@@ -264,7 +264,10 @@ static auto BindCall(BindCastInput &input, const ScalarFunction &function, const
 	if (!input.context) {
 		throw InvalidInputException("Cannot bind extension cast function %s without a context", function.GetName());
 	}
-	auto call = FunctionBinder(*input.context).BindScalarFunction(function, std::move(children));
+	// a function registered for every type of a kind is bound for the concrete types of this cast
+	auto concrete_function = function;
+	concrete_function.GetSignature() = FunctionSignature(vector<LogicalType> {source}, target);
+	auto call = FunctionBinder(*input.context).BindScalarFunction(concrete_function, std::move(children));
 	// the cast executes the function it was registered with, so a bind callback cannot replace the call
 	if (call->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
 	    call->Cast<BoundFunctionExpression>().Function().GetFunctionInfo() != function.GetFunctionInfo()) {
@@ -315,10 +318,10 @@ public:
 	//! Validates the configuration and builds the info the cast is registered with
 	unique_ptr<BindCastInfo> Build(DatabaseInstance &target) const {
 		CheckRegistrationTarget(db, target, "cast function");
-		if (!source_type.IsComplete()) {
+		if (!source_is_wildcard && !source_type.IsComplete()) {
 			throw InvalidInputException("Source type must be set to a fully defined concrete type");
 		}
-		if (!target_type.IsComplete()) {
+		if (!target_is_wildcard && !target_type.IsComplete()) {
 			throw InvalidInputException("Target type must be set to a fully defined concrete type");
 		}
 		if (!function || !try_function) {
@@ -326,7 +329,10 @@ public:
 		}
 		for (auto &entry : {function.get(), try_function.get()}) {
 			auto &signature = entry->GetSignature();
-			if (signature.GetParameter(0).GetType() != source_type || signature.GetReturnType() != target_type) {
+			// the side of a wildcard is bound for the concrete type of the cast: the function declares ANY there
+			const auto source_matches = source_is_wildcard || signature.GetParameter(0).GetType() == source_type;
+			const auto target_matches = target_is_wildcard || signature.GetReturnType() == target_type;
+			if (!source_matches || !target_matches) {
 				throw InvalidInputException("The scalar function %s of a cast must convert %s to %s, not %s to %s",
 				                            entry->GetName(), source_type.ToString(), target_type.ToString(),
 				                            signature.GetParameter(0).GetType().ToString(),
@@ -341,10 +347,37 @@ public:
 	DatabaseInstance &db;
 	LogicalType source_type;
 	LogicalType target_type;
+	//! Whether the type is the key the engine matches every type of its kind against.
+	bool source_is_wildcard = false;
+	bool target_is_wildcard = false;
 	int64_t implicit_cast_cost = -1;
 	unique_ptr<ScalarFunction> function;
 	unique_ptr<ScalarFunction> try_function;
 };
+
+//! The key CastFunctionSet matches every type of the kind against (see RelaxedTypeMatch).
+static auto WildcardCastType(DUCKDB_V2_CAST_WILDCARD_KIND kind) -> LogicalType {
+	switch (kind) {
+	case DUCKDB_V2_CAST_WILDCARD_KIND_DECIMAL:
+		return LogicalType(LogicalTypeId::DECIMAL);
+	case DUCKDB_V2_CAST_WILDCARD_KIND_ENUM:
+		return LogicalType(LogicalTypeId::ENUM);
+	case DUCKDB_V2_CAST_WILDCARD_KIND_LIST:
+		return LogicalType::LIST(LogicalType::ANY);
+	case DUCKDB_V2_CAST_WILDCARD_KIND_STRUCT:
+		return LogicalType::STRUCT({{"any", LogicalType::ANY}});
+	case DUCKDB_V2_CAST_WILDCARD_KIND_TUPLE:
+		return LogicalType::TUPLE({LogicalType::ANY});
+	case DUCKDB_V2_CAST_WILDCARD_KIND_MAP:
+		return LogicalType::MAP(LogicalType::ANY, LogicalType::ANY);
+	case DUCKDB_V2_CAST_WILDCARD_KIND_UNION:
+		return LogicalType::UNION({{"any", LogicalType::ANY}});
+	case DUCKDB_V2_CAST_WILDCARD_KIND_ARRAY:
+		return LogicalType::ARRAY(LogicalType::ANY, optional_idx());
+	default:
+		throw InvalidInputException("Unknown wildcard cast kind");
+	}
+}
 
 static auto Convert(duckdb_v2_cast_function_handle func) -> CV2CastFunction * {
 	return reinterpret_cast<CV2CastFunction *>(func);
@@ -381,6 +414,29 @@ DUCKDB_V2_ERROR duckdb_v2_cast_function_set_source_type(duckdb_v2_cast_function_
 	return WithErrorHandler(err, [&]() {
 		auto type = Convert(source_type);
 		Convert(function)->source_type = *type;
+		Convert(function)->source_is_wildcard = false;
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_cast_function_set_source_kind(duckdb_v2_cast_function_handle function,
+                                                        DUCKDB_V2_CAST_WILDCARD_KIND kind,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() {
+		auto type = WildcardCastType(kind);
+		Convert(function)->source_type = std::move(type);
+		Convert(function)->source_is_wildcard = true;
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_cast_function_set_target_kind(duckdb_v2_cast_function_handle function,
+                                                        DUCKDB_V2_CAST_WILDCARD_KIND kind,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() {
+		auto type = WildcardCastType(kind);
+		Convert(function)->target_type = std::move(type);
+		Convert(function)->target_is_wildcard = true;
 	});
 }
 
@@ -392,6 +448,7 @@ DUCKDB_V2_ERROR duckdb_v2_cast_function_set_target_type(duckdb_v2_cast_function_
 	return WithErrorHandler(err, [&]() {
 		auto type = Convert(target_type);
 		Convert(function)->target_type = *type;
+		Convert(function)->target_is_wildcard = false;
 	});
 }
 
