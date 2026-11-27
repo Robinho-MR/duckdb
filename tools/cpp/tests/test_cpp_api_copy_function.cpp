@@ -661,6 +661,125 @@ TEST_CASE("Stable C++API: copy function registration validation", "[cpp_api]") {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// COPY TO select: the function has the engine format a DATE column as VARCHAR before the rows are partitioned.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct {
+	LogicalTypeId first_column_type = LogicalTypeId::INVALID;
+	std::string column_names;
+	std::string options;
+
+	void Reset() {
+		first_column_type = LogicalTypeId::INVALID;
+		column_names.clear();
+		options.clear();
+	}
+} select_seen;
+
+void SelectSelect(CopyFunction::CopyToSelectInput &input) {
+	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+		select_seen.column_names += input.GetColumnName(i) + ":" + input.GetColumnType(i).ToText() + ",";
+		if (input.GetColumnType(i).GetTypeId() == LogicalTypeId::DATE && input.IsPartitionColumn(i)) {
+			auto &factory = input.GetContext().GetFactory();
+			std::vector<Value> arguments;
+			arguments.push_back(Value::Create(factory, varchar_t(std::string_view("%Y%m%d"))));
+			input.ApplyFunction(i, "strftime", arguments);
+		}
+	}
+	for (idx_t i = 0; i < input.GetOptionCount(); i++) {
+		select_seen.options += input.GetOptionName(i) + "=" + input.GetOptionValue(i).ToText() + "\n";
+	}
+}
+
+void SelectBind(CopyFunction::CopyToBindInput &input) {
+	select_seen.first_column_type = input.GetColumnType(0).GetTypeId();
+	input.SetBindData<idx_t>(input.GetColumnCount());
+}
+
+void BadSelect(CopyFunction::CopyToSelectInput &input) {
+	input.ApplyFunction(input.GetColumnCount(), "strftime");
+}
+
+void UnknownFunctionSelect(CopyFunction::CopyToSelectInput &input) {
+	input.ApplyFunction(0, "no_such_function_exists");
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: copy function select applies a function before partitioning", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	conn.Execute("SET threads = 1").Drain();
+	auto function = CopyFunction::Create(conn.GetFactory());
+	function.SetName("cpp_copy_select")
+	    .SetFileExtension("summary")
+	    .SetCopyToSelectCallback(SelectSelect)
+	    .SetCopyToBindCallback(SelectBind)
+	    .SetCopyToInitCallback(SummaryInit)
+	    .SetCopyToBatchCallback(SummaryBatch)
+	    .SetCopyToFlushCallback(SummaryFlush)
+	    .SetCopyToFinalizeCallback(SummaryFinalize);
+	conn.Register(function);
+
+	select_seen.Reset();
+	const auto dir = duckdb::TestCreatePath("cpp_copy_select_dir");
+	REQUIRE(conn.Execute("COPY (SELECT DATE '2024-01-02' AS dt, 7 AS v) TO '" + dir +
+	                     "' (FORMAT cpp_copy_select, PARTITION_BY dt, OVERWRITE_OR_IGNORE, TAG 'x')")
+	            .Drain() == 1);
+	// The select callback ran before bind: it saw the original columns and the options
+	REQUIRE(select_seen.column_names == "dt:DATE,v:INTEGER,");
+	REQUIRE(select_seen.options == "tag=x\n");
+	// the partition directory is named after the formatted value
+	auto files = conn.GetFileSystem().Glob(dir + "/*/*");
+	REQUIRE(files.size() == 1);
+	REQUIRE(files[0].find("dt=20240102") != std::string::npos);
+
+	// the bind callback sees the replaced column
+	select_seen.Reset();
+	const auto written_dir = duckdb::TestCreatePath("cpp_copy_select_written");
+	REQUIRE(
+	    conn.Execute("COPY (SELECT DATE '2024-01-02' AS dt, 7 AS v) TO '" + written_dir +
+	                 "' (FORMAT cpp_copy_select, PARTITION_BY dt, OVERWRITE_OR_IGNORE, WRITE_PARTITION_COLUMNS true)")
+	        .Drain() == 1);
+	REQUIRE(select_seen.first_column_type == LogicalTypeId::VARCHAR);
+	files = conn.GetFileSystem().Glob(written_dir + "/*/*");
+	REQUIRE(files.size() == 1);
+	REQUIRE(files[0].find("dt=20240102") != std::string::npos);
+	REQUIRE(ReadFile(files[0]) == "2 1");
+
+	// columns that are not partition columns are left alone
+	select_seen.Reset();
+	const auto path = duckdb::TestCreatePath("cpp_copy_select_plain.summary");
+	REQUIRE(conn.Execute("COPY (SELECT DATE '2024-01-02' AS dt) TO '" + path + "' (FORMAT cpp_copy_select)").Drain() ==
+	        1);
+	REQUIRE(select_seen.first_column_type == LogicalTypeId::DATE);
+}
+
+TEST_CASE("Stable C++API: copy function select errors fail the query", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	const auto path = duckdb::TestCreatePath("cpp_copy_select_error.summary");
+	for (auto select : {BadSelect, UnknownFunctionSelect}) {
+		auto function = CopyFunction::Create(conn.GetFactory());
+		function.SetName("cpp_copy_bad_select")
+		    .SetCopyToSelectCallback(select)
+		    .SetCopyToBindCallback(SelectBind)
+		    .SetCopyToInitCallback(SummaryInit)
+		    .SetCopyToBatchCallback(SummaryBatch)
+		    .SetCopyToFlushCallback(SummaryFlush)
+		    .SetCopyToFinalizeCallback(SummaryFinalize);
+		conn.Register(function);
+		REQUIRE_THROWS(conn.Execute("COPY (SELECT 1 AS i) TO '" + path + "' (FORMAT cpp_copy_bad_select)").Drain());
+	}
+}
+
+// ---------------------------------------------------------------------------
+// COPY TO file size: FILE_SIZE_BYTES rotates the files by the size the function reports.
+// ---------------------------------------------------------------------------
+
 TEST_CASE("Stable C++API: copy function reports footer size, extra info and file size", "[cpp_api]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
