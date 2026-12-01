@@ -198,6 +198,20 @@ static bool ReadSingleJSONFileClaimBatch(ClientContext &context, TableFunctionIn
 	return true;
 }
 
+//! Read (and decompress) the file ahead of the batch this thread claimed
+static AsyncResult ReadSingleJSONFileScheduleIO(ClientContext &context, TableFunctionInput &input) {
+	auto &gstate = input.global_state->Cast<ReadSingleJSONFileGlobalState>();
+	vector<unique_ptr<AsyncTask>> tasks;
+	{
+		lock_guard<mutex> guard(gstate.lock);
+		auto &reader = *gstate.reader;
+		if (reader.IsOpen()) {
+			tasks = reader.GetFileHandle().CreateReadAheadTasks();
+		}
+	}
+	return AsyncResult::FromTasks(std::move(tasks), TaskSchedulerType::ASYNC);
+}
+
 //! Release the batch this thread was reading - this also reports any errors that were found in it
 static void ReadSingleJSONFileFinishBatch(ClientContext &context, TableFunctionInput &input) {
 	auto &lstate = input.local_state->Cast<ReadSingleJSONFileLocalState>();
@@ -346,6 +360,7 @@ TableFunction JSONFunctions::GetJSONTableFunction(Identifier name, shared_ptr<JS
 	settings.combine_schema = ReadSingleJSONFileCombineSchema;
 	settings.claim_batch = ReadSingleJSONFileClaimBatch;
 	settings.finish_batch = ReadSingleJSONFileFinishBatch;
+	settings.schedule_io = ReadSingleJSONFileScheduleIO;
 	settings.reports_bytes_scanned = true;
 	auto result = TableFunctionMultiFileWrapper::CreateFunction(std::move(single_file_function), std::move(name),
 	                                                            std::move(settings));

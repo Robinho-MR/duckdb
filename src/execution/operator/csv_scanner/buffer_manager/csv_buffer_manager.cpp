@@ -32,6 +32,18 @@ bool CSVBufferManager::HasKnownBufferRanges() const {
 	return file_handle->HasKnownBufferRanges();
 }
 
+bool CSVBufferManager::HasPredictableBufferRanges() const {
+	return !HasKnownBufferRanges() && file_handle->SupportsSequentialReadAhead();
+}
+
+CSVBufferExtent CSVBufferManager::GetBufferExtent(const idx_t buffer_idx) {
+	throw InternalException("CSVBufferManager::GetBufferExtent is not supported for this buffer manager");
+}
+
+bool CSVBufferManager::TryScheduleLoad(const idx_t buffer_idx) {
+	return true;
+}
+
 idx_t CSVBufferManager::KnownBufferCount() const {
 	D_ASSERT(HasKnownBufferRanges());
 	const idx_t file_size = file_handle->FileSize();

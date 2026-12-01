@@ -38,7 +38,8 @@ static unique_ptr<AsyncTask> BufferLoadTask(const shared_ptr<CSVBufferManager> &
 static void TryPushBufferLoadTask(const shared_ptr<CSVBufferManager> &manager, const idx_t buffer_idx,
                                   vector<unique_ptr<AsyncTask>> &io_tasks) {
 	shared_ptr<CSVBufferHandle> buffer_handle;
-	if (manager->GetBufferResidency(buffer_idx, buffer_handle) == CSVBufferResidency::NEEDS_LOAD) {
+	if (manager->GetBufferResidency(buffer_idx, buffer_handle) == CSVBufferResidency::NEEDS_LOAD &&
+	    manager->TryScheduleLoad(buffer_idx)) {
 		io_tasks.push_back(BufferLoadTask(manager, buffer_idx));
 	}
 }
@@ -59,6 +60,13 @@ vector<unique_ptr<AsyncTask>> CSVCollectClaimIOTasks(CSVLocalState &lstate) {
 		// a boundary reaching the end of its buffer also touches the next one, for straddling values
 		// and first-line detection
 		TryPushBufferLoadTask(manager, start_buffer_idx + 1, io_tasks);
+	}
+	if (!io_tasks.empty()) {
+		// a compressed file is read and decompressed by tasks of its own, which produce the buffers loaded above
+		auto read_ahead_tasks = manager->file_handle->CreateReadAheadTasks();
+		for (auto &task : read_ahead_tasks) {
+			io_tasks.push_back(std::move(task));
+		}
 	}
 	return io_tasks;
 }

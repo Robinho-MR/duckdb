@@ -34,6 +34,7 @@
 
 namespace duckdb {
 
+class AsyncTask;
 class AttachedDatabase;
 class DatabaseInstance;
 class BaseFileSystem;
@@ -141,6 +142,9 @@ public:
 	DUCKDB_API bool Trim(idx_t offset_bytes, idx_t length_bytes);
 	DUCKDB_API virtual idx_t GetProgress();
 	DUCKDB_API virtual FileCompressionType GetFileCompressionType();
+	//! Tasks that read (and decompress) ahead of the reader of this handle, for the reader to schedule on the async
+	//! I/O pool. Returns no tasks for handles that do not read ahead
+	DUCKDB_API virtual vector<unique_ptr<AsyncTask>> CreateReadAheadTasks();
 
 	DUCKDB_API virtual bool CanSeek();
 	DUCKDB_API FileWriteMode GetWriteMode();

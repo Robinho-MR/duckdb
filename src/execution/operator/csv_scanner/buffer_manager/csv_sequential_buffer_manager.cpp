@@ -18,30 +18,14 @@ void CSVSequentialBufferManager::Initialize() {
 	}
 }
 
-bool CSVSequentialBufferManager::ReadNextAndCacheIt() {
-	D_ASSERT(last_buffer);
-	for (idx_t i = 0; i < 2; i++) {
-		if (!last_buffer->IsCSVFileLastBuffer()) {
-			auto maybe_last_buffer = last_buffer->Next(*file_handle, buffer_size);
-			if (!maybe_last_buffer) {
-				last_buffer->last_buffer = true;
-				return false;
-			}
-			last_buffer = std::move(maybe_last_buffer);
-			cached_buffers.emplace_back(last_buffer);
-			return true;
-		}
-	}
-	return false;
-}
-
 shared_ptr<CSVBufferHandle> CSVSequentialBufferManager::GetBuffer(const idx_t pos) {
-	lock_guard<mutex> parallel_lock(main_mutex);
+	unique_lock<mutex> parallel_lock(main_mutex);
 	if (pos == 0 && done && cached_buffers.empty()) {
 		if (is_pipe) {
 			throw InvalidInputException("Recursive CTEs are not allowed when using piped csv files");
 		}
 		// This is a recursive CTE, we have to reset out whole buffer
+		load_cv.wait(parallel_lock, [&]() { return !loading; });
 		done = false;
 		file_handle->Reset();
 		Initialize();
@@ -50,9 +34,42 @@ shared_ptr<CSVBufferHandle> CSVSequentialBufferManager::GetBuffer(const idx_t po
 		if (done) {
 			return nullptr;
 		}
-		if (!ReadNextAndCacheIt()) {
-			done = true;
+		if (loading) {
+			// another thread reads the next buffer, which may be the one we need
+			load_cv.wait(parallel_lock);
+			continue;
 		}
+		D_ASSERT(last_buffer);
+		if (last_buffer->IsCSVFileLastBuffer()) {
+			done = true;
+			break;
+		}
+		// read the next buffer without holding the lock, so the buffers that were read stay accessible
+		loading = true;
+		auto previous_buffer = last_buffer;
+		parallel_lock.unlock();
+		shared_ptr<CSVBuffer> next_buffer;
+		try {
+			next_buffer = previous_buffer->Next(*file_handle, buffer_size);
+		} catch (...) {
+			parallel_lock.lock();
+			loading = false;
+			load_cv.notify_all();
+			throw;
+		}
+		parallel_lock.lock();
+		loading = false;
+		load_cv.notify_all();
+		if (!next_buffer) {
+			previous_buffer->last_buffer = true;
+			done = true;
+			break;
+		}
+		last_buffer = next_buffer;
+		cached_buffers.emplace_back(std::move(next_buffer));
+	}
+	if (pos >= cached_buffers.size()) {
+		return nullptr;
 	}
 	UnpinPrevious(pos);
 	return cached_buffers[pos]->Pin(*file_handle);
@@ -87,6 +104,35 @@ CSVBufferResidency CSVSequentialBufferManager::GetBufferResidency(const idx_t po
 		return CSVBufferResidency::END_OF_FILE;
 	}
 	return CSVBufferResidency::NEEDS_LOAD;
+}
+
+bool CSVSequentialBufferManager::TryScheduleLoad(const idx_t buffer_idx) {
+	lock_guard<mutex> parallel_lock(main_mutex);
+	if (buffer_idx < scheduled_load_end) {
+		return false;
+	}
+	scheduled_load_end = buffer_idx + 1;
+	return true;
+}
+
+CSVBufferExtent CSVSequentialBufferManager::GetBufferExtent(const idx_t buffer_idx) {
+	lock_guard<mutex> parallel_lock(main_mutex);
+	CSVBufferExtent extent;
+	extent.size = buffer_size;
+	if (buffer_idx < cached_buffers.size()) {
+		auto &buffer = cached_buffers[buffer_idx];
+		if (buffer) {
+			extent.size = buffer->GetBufferSize();
+			extent.is_last = buffer->last_buffer;
+		}
+		return extent;
+	}
+	const bool read_last_buffer =
+	    !cached_buffers.empty() && cached_buffers.back() && cached_buffers.back()->last_buffer;
+	if (done || read_last_buffer) {
+		extent.exists = false;
+	}
+	return extent;
 }
 
 void CSVSequentialBufferManager::ResetBuffer(const idx_t buffer_idx) {
@@ -140,6 +186,7 @@ void CSVSequentialBufferManager::ResetBufferManager() {
 		last_buffer = nullptr;
 		done = false;
 		global_csv_pos = 0;
+		scheduled_load_end = 0;
 		Initialize();
 	}
 }

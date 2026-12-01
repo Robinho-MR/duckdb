@@ -395,14 +395,18 @@ static bool ReadSingleCSVFileClaimBatch(ClientContext &context, TableFunctionInp
 	return ClaimNextPart(gstate, lstate);
 }
 
-//! The CSV scanner can be read ahead when the buffers of the file can be addressed individually
+//! The CSV scanner can be read ahead when the buffers of the file can be addressed individually, or when the parts
+//! of a compressed file can be handed out before it is decompressed
 static bool ReadSingleCSVFileSupportsReadAhead(optional_ptr<const FunctionData> bind_data) {
 	if (!bind_data) {
 		return false;
 	}
 	auto &csv_data = bind_data->Cast<ReadSingleCSVFileData>();
-	return csv_data.buffer_manager && csv_data.buffer_manager->file_handle &&
-	       csv_data.buffer_manager->file_handle->HasKnownBufferRanges();
+	if (!csv_data.buffer_manager || !csv_data.buffer_manager->file_handle) {
+		return false;
+	}
+	auto &file_handle = *csv_data.buffer_manager->file_handle;
+	return file_handle.HasKnownBufferRanges() || file_handle.SupportsSequentialReadAhead();
 }
 
 //! Load the buffers of the claimed part of the file that are not in memory yet
