@@ -96,7 +96,6 @@ class ArrowImporter;
 class ArrowExporter;
 
 struct TypeParam;
-struct timestamp_tz_t;
 struct NamedParam;
 struct ArrowFormat;
 
@@ -106,7 +105,6 @@ enum class CastMode : uint8_t;
 template <class CTX>
 class TypeBuilder;
 class CustomType;
-class CastFunction;
 class PragmaFunction;
 class LogSink;
 class MacroFunction;
@@ -115,7 +113,6 @@ class QualifiedName;
 class Operator;
 class StrpTimeFormat;
 class StrpTimeResult;
-class StrfTimeFormat;
 class TableDescription;
 class ColumnDescription;
 class QueryMetrics;
@@ -377,6 +374,12 @@ public:
 	explicit OutOfMemoryException(const std::string &message, std::string raw_message = {});
 };
 
+/// Data that should be valid is not, e.g. a stored string that is not valid UTF-8.
+class DataCorruptionException : public Exception {
+public:
+	explicit DataCorruptionException(const std::string &message, std::string raw_message = {});
+};
+
 /// An internal error: a state that should never be reached.
 class InternalException : public Exception {
 public:
@@ -522,6 +525,12 @@ public:
 	/// @throws Exception When the text does not name a type.
 	auto ParseType(std::string_view text) const -> LogicalType;
 
+	/// The cost the binder assigns to converting `source` to `target` on its own, or -1 when it does not convert them
+	/// implicitly. A cast that implements a conversion the engine already knows, e.g. one that applies a time zone,
+	/// passes this to `CastFunction::SetImplicitCastCost` to keep the binder's choices between implicit casts as they
+	/// are. Includes the casts registered on the factory's database so far.
+	auto GetImplicitCastCost(const LogicalType &source, const LogicalType &target) const -> int64_t;
+
 	/// Builds a type from a type name plus parameters. Like a structured version of `ParseType`
 	/// @param name The type's unqualified name, e.g. "LIST" or "DECIMAL".
 	/// @param params The type's parameters, in the order SQL takes them. A `TypeParam` with an empty name is considered
@@ -600,11 +609,6 @@ public:
 	/// callback returns: a commit while it is still open rolls the transaction back.
 	/// @throws Exception When the context has no active transaction or the transaction was aborted.
 	auto ConnectInTransaction() const -> Connection;
-
-	/// The time the transaction of this context started, which SQL's `current_timestamp` returns: the same for every
-	/// statement of the transaction.
-	/// @throws Exception When the context has no active transaction.
-	auto GetTransactionStartTime() const -> timestamp_tz_t;
 
 	/// Throws `InterruptException` when the query of this context was interrupted, e.g. canceled or past the
 	/// `max_execution_time` setting. A callback that runs long without returning calls it now and then. Cheap.
@@ -3689,6 +3693,15 @@ enum class FunctionStability : uint8_t {
 	CONSISTENT_WITHIN_QUERY = 2,
 };
 
+/// How the rows of a table function are named in a query.
+enum class TableFunctionReturnType : uint8_t {
+	/// The function returns a table: an alias names the table, as in `FROM f() t`.
+	TABLE = 0,
+	/// The function returns a set of values, as PostgreSQL's set-returning functions: an alias of a function with a
+	/// single column names that column, so `FROM f() t` lets `t` refer to the value.
+	SET = 1,
+};
+
 /// Whether a function handles NULL inputs itself.
 enum class FunctionNullHandling : uint8_t {
 	/// If any argument is NULL the result is NULL and the function is not invoked for that row.
@@ -4049,15 +4062,19 @@ public:
 			return *static_cast<T *>(GetUserDataInternal());
 		}
 
+		/// Whether the function runs with a context. It runs without one e.g. to maintain the keys of an index.
+		auto HasContext() const -> bool {
+			return context.has_value();
+		}
 		/// The context the function is initialized in. Borrowed, valid only for the callback duration.
+		/// @throws InvalidInputException When the function runs without a context, see `HasContext`.
 		auto GetContext() -> Context &;
 
 	private:
-		InitInput(void *args, void *context) : args(args), context(detail::HandleFactory::Make<Context>(context)) {
-		}
+		InitInput(void *args, void *context);
 
 		void *args;
-		Context context;
+		std::optional<Context> context;
 
 		void SetInitDataInternal(void *data, void (*destructor)(void *));
 		void *GetBindDataInternal() const;
@@ -4109,15 +4126,19 @@ public:
 		/// The result vector to fill.
 		auto GetResult() const -> Vector;
 
+		/// Whether the function runs with a context. It runs without one e.g. to maintain the keys of an index.
+		auto HasContext() const -> bool {
+			return context.has_value();
+		}
 		/// The execution context. Borrowed, valid only for the callback duration.
+		/// @throws InvalidInputException When the function runs without a context, see `HasContext`.
 		auto GetContext() -> Context &;
 
 	private:
-		ExecInput(void *args, void *context) : args(args), context(detail::HandleFactory::Make<Context>(context)) {
-		}
+		ExecInput(void *args, void *context);
 
 		void *args;
-		Context context;
+		std::optional<Context> context;
 
 		void *GetBindDataInternal() const;
 		void *GetInitDataInternal() const;
@@ -4159,6 +4180,13 @@ public:
 
 		/// The statistics of the result, for the callback to narrow.
 		auto GetResultStats() const -> Stats;
+
+		/// Narrows the statistics of the result as the engine does for a function without a stats callback: from
+		/// the bounds of the arguments, through the monotonicity declared with `SetArgumentMonotonicity`. For a
+		/// callback that rules out the cases where that is wrong, then calls this.
+		/// @return Whether the statistics were narrowed: not when an argument has no bounds, its monotonicity is
+		/// unknown, or a corner of the bounds evaluates to NULL.
+		auto PropagateMonotoneBounds() -> bool;
 
 		/// The query's context. Borrowed, valid only for the callback duration.
 		auto GetContext() -> Context &;
@@ -5096,6 +5124,8 @@ public:
 	/// How stable the function's results are within and across queries. Defaults to `VOLATILE`; declare
 	/// `CONSISTENT_WITHIN_QUERY` to let the optimizer share identical scans.
 	auto SetStability(FunctionStability value) & -> TableFunction &;
+	/// How the function's rows are named in a query. Defaults to `TABLE`.
+	auto SetReturnType(TableFunctionReturnType value) & -> TableFunction &;
 	/// The documentation of this overload, borrowed for in-place mutation.
 	auto GetDocs() -> FunctionDocs;
 
@@ -5166,8 +5196,9 @@ public:
 
 	/// Makes this a table in-out function, whose rows `op` produces from its input, see `TableOperatorInput`. The bind
 	/// callback still declares the result columns; the operator replaces the exec callback and the callbacks of a scan
-	/// (init global and local, progress, partitioning, filter pushdown, ...). The operator is copied: `op` may be
-	/// destroyed or handed to other functions, but its user data moves to this function.
+	/// (init global and local, partitioning, filter pushdown, ...). A progress callback still applies and reads the
+	/// operator's global state. The operator is copied: `op` may be destroyed or handed to other functions, but its
+	/// user data moves to this function.
 	auto SetOperator(Operator &op, TableOperatorInput input) & -> TableFunction &;
 
 private:
@@ -7406,7 +7437,7 @@ private:
 // Date and Time Text
 //----------------------------------------------------------------------------------------------------------------------
 
-/// The parts of a date and time of day, as a `StrpTimeFormat` parses them and a `StrfTimeFormat` writes them. The month
+/// The parts of a date and time of day, as a `StrpTimeFormat` parses them. The month
 /// and day count from 1; the year is the proleptic Gregorian year, in which 1 BC is 0.
 struct TimeParts {
 	int32_t year = 0;
@@ -7415,7 +7446,7 @@ struct TimeParts {
 	int32_t hour = 0;
 	int32_t minute = 0;
 	int32_t second = 0;
-	/// The fraction of the second: nanoseconds when parsed, and in the unit `StrfTimeFormat::Write` is told otherwise.
+	/// The fraction of the second, in nanoseconds.
 	int32_t fraction = 0;
 	/// The offset from UTC in seconds, east positive.
 	int32_t utc_offset = 0;
@@ -7496,29 +7527,6 @@ private:
 	std::string_view tz_name;
 };
 
-/// A parsed strftime format string, e.g. `%A, %-d %B %Y`, writing dates and times exactly as the SQL function
-/// `strftime` does. Immutable: several threads may write with one format at once.
-class StrfTimeFormat final : public detail::Handle<StrfTimeFormat> {
-	friend detail::HandleFactory;
-
-public:
-	StrfTimeFormat(StrfTimeFormat &&) noexcept = default;
-	StrfTimeFormat &operator=(StrfTimeFormat &&) noexcept = default;
-	~StrfTimeFormat() override;
-
-	/// Parses a format string.
-	/// @throws InvalidInputException When it is not a valid format, with the message of `strftime`.
-	static auto Create(std::string_view format) -> StrfTimeFormat;
-
-	/// Writes a valid date and time into `out`, replacing its content. `%z` writes `parts.utc_offset`, `%Z` writes
-	/// `tz_name`.
-	/// @param nanoseconds Whether `parts.fraction` is in nanoseconds, rather than microseconds.
-	auto Write(const TimeParts &parts, bool nanoseconds, std::string_view tz_name, std::string &out) const -> void;
-
-private:
-	explicit StrfTimeFormat(void *impl);
-};
-
 /// A TIMESTAMP WITH TIME ZONE as `ParseTimestampTzText` parsed it.
 struct TimestampText {
 	/// With an offset, the instant in microseconds since the epoch, in UTC. Without one, the local date and time, in
@@ -7543,7 +7551,10 @@ enum class TimestampTextResult : uint8_t {
 
 /// Parses text in the grammar of the `VARCHAR` to `TIMESTAMP WITH TIME ZONE` cast, e.g. `2026-11-27 10:30+01` or
 /// `2026-11-27 10:30 Europe/Amsterdam`.
-auto ParseTimestampTzText(std::string_view text, TimestampText &result) -> TimestampTextResult;
+/// @param nanoseconds Whether to keep the nanoseconds of the text in `TimestampText::nanos`. Otherwise the fraction is
+/// rounded to microseconds as the cast rounds it.
+auto ParseTimestampTzText(std::string_view text, TimestampText &result, bool nanoseconds = false)
+    -> TimestampTextResult;
 
 /// Parses text in the grammar of the `VARCHAR` to `TIME WITH TIME ZONE` cast, e.g. `10:30:00+01`. Returns false when
 /// it is not a time; otherwise sets the time of day in microseconds, and the UTC offset in seconds if the text gives

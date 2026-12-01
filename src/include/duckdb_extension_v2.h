@@ -1847,8 +1847,6 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_copy_from_set_data_source)
 	(duckdb_v2_copy_function_handle function, duckdb_v2_data_source_handle data_source,
 	 duckdb_v2_error_info_handle *err);
-	DUCKDB_V2_ERROR(*duckdb_v2_context_get_transaction_start_time)
-	(duckdb_v2_context_handle context, int64_t *micros, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_context_interrupt_check)
 	(duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_data_source_exec_add_task)
@@ -1871,13 +1869,8 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_set_argument_monotonicity)
 	(duckdb_v2_scalar_function_handle function, idx_t index, DUCKDB_V2_FUNCTION_MONOTONICITY monotonicity,
 	 duckdb_v2_error_info_handle *err);
-	DUCKDB_V2_ERROR(*duckdb_v2_strftime_format_create)
-	(const char *format, idx_t format_length, duckdb_v2_strftime_format_handle *out_format,
-	 duckdb_v2_error_info_handle *err);
-	DUCKDB_V2_ERROR (*duckdb_v2_strftime_format_destroy)(duckdb_v2_strftime_format_handle *format);
-	DUCKDB_V2_ERROR(*duckdb_v2_strftime_format_write)
-	(duckdb_v2_strftime_format_handle format, const duckdb_v2_time_parts *parts, bool nanoseconds, const char *tz_name,
-	 idx_t tz_name_length, char *buffer, idx_t buffer_size, idx_t *length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_stats_propagate_monotone_bounds)
+	(duckdb_v2_scalar_function_stats_info_handle info, bool *propagated, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_strptime_format_create)
 	(const char *format, idx_t format_length, duckdb_v2_strptime_format_handle *out_format,
 	 duckdb_v2_error_info_handle *err);
@@ -1902,14 +1895,17 @@ typedef struct {
 	(const char *text, idx_t text_length, int64_t *micros, int32_t *offset, bool *has_offset, bool *success,
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_timestamp_tz_parse_text)
-	(const char *text, idx_t text_length, duckdb_v2_timestamp_text *parsed, DUCKDB_V2_TIMESTAMP_TEXT_RESULT *result,
-	 duckdb_v2_error_info_handle *err);
+	(const char *text, idx_t text_length, bool nanoseconds, duckdb_v2_timestamp_text *parsed,
+	 DUCKDB_V2_TIMESTAMP_TEXT_RESULT *result, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_cast_function_set_function)
 	(duckdb_v2_cast_function_handle function, duckdb_v2_scalar_function_handle scalar_function,
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_cast_function_set_try_function)
 	(duckdb_v2_cast_function_handle function, duckdb_v2_scalar_function_handle scalar_function,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_cast_get_implicit_cast_cost)
+	(duckdb_v2_factory_handle factory, duckdb_v2_logical_type_handle source_type,
+	 duckdb_v2_logical_type_handle target_type, int64_t *cost, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -4260,9 +4256,6 @@ typedef struct {
 #define duckdb_v2_copy_from_set_data_source duckdb_ext_api.duckdb_v2_copy_from_set_data_source
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
-#define duckdb_v2_context_get_transaction_start_time duckdb_ext_api.duckdb_v2_context_get_transaction_start_time
-#endif
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_context_interrupt_check duckdb_ext_api.duckdb_v2_context_interrupt_check
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -4289,13 +4282,8 @@ typedef struct {
 	duckdb_ext_api.duckdb_v2_scalar_function_set_argument_monotonicity
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
-#define duckdb_v2_strftime_format_create duckdb_ext_api.duckdb_v2_strftime_format_create
-#endif
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
-#define duckdb_v2_strftime_format_destroy duckdb_ext_api.duckdb_v2_strftime_format_destroy
-#endif
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
-#define duckdb_v2_strftime_format_write duckdb_ext_api.duckdb_v2_strftime_format_write
+#define duckdb_v2_scalar_function_stats_propagate_monotone_bounds                                                      \
+	duckdb_ext_api.duckdb_v2_scalar_function_stats_propagate_monotone_bounds
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_strptime_format_create duckdb_ext_api.duckdb_v2_strptime_format_create
@@ -4335,6 +4323,9 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_cast_function_set_try_function duckdb_ext_api.duckdb_v2_cast_function_set_try_function
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_cast_get_implicit_cast_cost duckdb_ext_api.duckdb_v2_cast_get_implicit_cast_cost
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

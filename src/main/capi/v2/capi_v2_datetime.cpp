@@ -16,11 +16,6 @@ public:
 	StrpTimeFormat::ParseResult result;
 };
 
-class CV2StrfTimeFormat {
-public:
-	StrfTimeFormat format;
-};
-
 static auto Convert(duckdb_v2_strptime_format_handle handle) -> CV2StrpTimeFormat * {
 	return reinterpret_cast<CV2StrpTimeFormat *>(handle);
 }
@@ -33,14 +28,8 @@ static auto Convert(duckdb_v2_strptime_result_handle handle) -> CV2StrpTimeResul
 static auto Convert(CV2StrpTimeResult *result) -> duckdb_v2_strptime_result_handle {
 	return reinterpret_cast<duckdb_v2_strptime_result_handle>(result);
 }
-static auto Convert(duckdb_v2_strftime_format_handle handle) -> CV2StrfTimeFormat * {
-	return reinterpret_cast<CV2StrfTimeFormat *>(handle);
-}
-static auto Convert(CV2StrfTimeFormat *format) -> duckdb_v2_strftime_format_handle {
-	return reinterpret_cast<duckdb_v2_strftime_format_handle>(format);
-}
 
-//! Parses a format string into `format`, with the error message of strptime and strftime
+//! Parses a format string into `format`, with the error message of strptime
 static void ParseFormatString(const char *text, idx_t length, StrTimeFormat &format) {
 	format.format_specifier = string(text, length);
 	auto error = StrTimeFormat::ParseFormatSpecifier(format.format_specifier, format);
@@ -136,8 +125,7 @@ DUCKDB_V2_ERROR duckdb_v2_strptime_result_create(duckdb_v2_strptime_result_handl
 }
 
 DUCKDB_V2_ERROR duckdb_v2_strptime_result_get_parts(duckdb_v2_strptime_result_handle result,
-                                                    duckdb_v2_strptime_parts *parts,
-                                                    duckdb_v2_error_info_handle *err) {
+                                                    duckdb_v2_strptime_parts *parts, duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(result);
 	DUCKDB_CHECK_ARG(parts);
 	return WithErrorHandler(err, [&]() {
@@ -168,7 +156,7 @@ DUCKDB_V2_ERROR duckdb_v2_strptime_result_get_error(duckdb_v2_strptime_result_ha
 	DUCKDB_CHECK_ARG(length);
 	return WithErrorHandler(err, [&]() {
 		auto message = Convert(result)->result.FormatError(duckdb::string_t(text ? text : "", text_length),
-		                                                    duckdb::string(format_string, format_string_length));
+		                                                   duckdb::string(format_string, format_string_length));
 		WriteToBuffer(message, buffer, buffer_size, *length);
 	});
 }
@@ -186,72 +174,10 @@ DUCKDB_V2_ERROR duckdb_v2_strptime_result_destroy(duckdb_v2_strptime_result_hand
 }
 
 //----------------------------------------------------------------------------------------------------------------------
-// strftime
-//----------------------------------------------------------------------------------------------------------------------
-
-DUCKDB_V2_ERROR duckdb_v2_strftime_format_create(const char *format, idx_t format_length,
-                                                 duckdb_v2_strftime_format_handle *out_format,
-                                                 duckdb_v2_error_info_handle *err) {
-	DUCKDB_CHECK_STR_ARG(format, format_length);
-	DUCKDB_CHECK_ARG(out_format);
-	*out_format = nullptr;
-	return WithErrorHandler(err, [&]() {
-		auto result = duckdb::make_uniq<CV2StrfTimeFormat>();
-		ParseFormatString(format, format_length, result->format);
-		*out_format = Convert(result.release());
-	});
-}
-
-DUCKDB_V2_ERROR duckdb_v2_strftime_format_write(duckdb_v2_strftime_format_handle format,
-                                                const duckdb_v2_time_parts *parts, bool nanoseconds,
-                                                const char *tz_name, idx_t tz_name_length, char *buffer,
-                                                idx_t buffer_size, idx_t *length, duckdb_v2_error_info_handle *err) {
-	DUCKDB_CHECK_ARG(format);
-	DUCKDB_CHECK_ARG(parts);
-	DUCKDB_CHECK_STR_ARG(tz_name, tz_name_length);
-	DUCKDB_CHECK_ARG(length);
-	return WithErrorHandler(err, [&]() {
-		auto &strftime_format = Convert(format)->format;
-		int32_t data[8] = {parts->year,   parts->month,    parts->day, parts->hour, parts->minute, parts->second,
-		                   parts->fraction, parts->utc_offset};
-		if (!nanoseconds) {
-			data[6] *= duckdb::Interval::NANOS_PER_MICRO;
-		}
-		duckdb::date_t date;
-		if (!duckdb::Date::TryFromDate(data[0], data[1], data[2], date)) {
-			throw duckdb::InvalidInputException("Invalid date %d-%d-%d", data[0], data[1], data[2]);
-		}
-		// the engine reads the time zone name as a null-terminated string
-		duckdb::string zone(tz_name ? tz_name : "", tz_name_length);
-		auto size = strftime_format.GetLength(date, data, zone.c_str());
-		*length = size;
-		if (size <= buffer_size && buffer) {
-			strftime_format.FormatStringNS(date, data, zone.c_str(), buffer);
-		} else if (buffer && buffer_size > 0) {
-			duckdb::string text(size, '\0');
-			strftime_format.FormatStringNS(date, data, zone.c_str(), &text[0]);
-			memcpy(buffer, text.data(), buffer_size);
-		}
-	});
-}
-
-DUCKDB_V2_ERROR duckdb_v2_strftime_format_destroy(duckdb_v2_strftime_format_handle *format) {
-	return WithErrorHandler(nullptr, [&]() {
-		if (!format) {
-			return;
-		}
-		if (*format) {
-			delete Convert(*format);
-			*format = nullptr;
-		}
-	});
-}
-
-//----------------------------------------------------------------------------------------------------------------------
 // Text of the time zone casts
 //----------------------------------------------------------------------------------------------------------------------
 
-DUCKDB_V2_ERROR duckdb_v2_timestamp_tz_parse_text(const char *text, idx_t text_length,
+DUCKDB_V2_ERROR duckdb_v2_timestamp_tz_parse_text(const char *text, idx_t text_length, bool nanoseconds,
                                                   duckdb_v2_timestamp_text *parsed,
                                                   DUCKDB_V2_TIMESTAMP_TEXT_RESULT *result,
                                                   duckdb_v2_error_info_handle *err) {
@@ -264,15 +190,23 @@ DUCKDB_V2_ERROR duckdb_v2_timestamp_tz_parse_text(const char *text, idx_t text_l
 		duckdb::string_t tz(nullptr, 0);
 		int32_t nanos = 0;
 		auto cast_result = duckdb::Timestamp::TryConvertTimestampTZ(text ? text : "", text_length, value, true,
-		                                                            has_offset, tz, &nanos);
+		                                                            has_offset, tz, nanoseconds ? &nanos : nullptr);
 		switch (cast_result) {
 		case duckdb::TimestampCastResult::SUCCESS:
 			*result = DUCKDB_V2_TIMESTAMP_TEXT_SUCCESS;
 			parsed->micros = value.value;
 			parsed->nanos = nanos;
 			parsed->has_offset = has_offset;
-			parsed->tz_name = tz.GetSize() ? tz.GetData() : nullptr;
-			parsed->tz_name_length = tz.GetSize();
+			parsed->tz_name = nullptr;
+			parsed->tz_name_length = 0;
+			if (tz.GetSize()) {
+				// a short name is inlined in the string_t: point into the text, where the name ends the timestamp
+				std::string_view input(text, text_length);
+				auto pos = input.rfind(std::string_view(tz.GetData(), tz.GetSize()));
+				D_ASSERT(pos != std::string_view::npos);
+				parsed->tz_name = text + pos;
+				parsed->tz_name_length = tz.GetSize();
+			}
 			return;
 		case duckdb::TimestampCastResult::ERROR_RANGE:
 			*result = DUCKDB_V2_TIMESTAMP_TEXT_ERROR_RANGE;

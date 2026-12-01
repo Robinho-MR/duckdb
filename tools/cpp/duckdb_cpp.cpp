@@ -192,10 +192,6 @@ struct HandleTraits<PragmaFunction> {
 	using handle = duckdb_v2_pragma_function_handle;
 };
 template <>
-struct HandleTraits<CastFunction> {
-	using handle = duckdb_v2_cast_function_handle;
-};
-template <>
 struct HandleTraits<ReplacementScan> {
 	using handle = duckdb_v2_replacement_scan_handle;
 };
@@ -214,10 +210,6 @@ struct HandleTraits<StrpTimeFormat> {
 template <>
 struct HandleTraits<StrpTimeResult> {
 	using handle = duckdb_v2_strptime_result_handle;
-};
-template <>
-struct HandleTraits<StrfTimeFormat> {
-	using handle = duckdb_v2_strftime_format_handle;
 };
 template <>
 struct HandleTraits<TableDescription> {
@@ -286,6 +278,10 @@ OutOfMemoryException::OutOfMemoryException(const std::string &message, std::stri
     : Exception(DUCKDB_V2_ERROR_RESOURCE_OUT_OF_MEMORY, message, std::move(raw_message)) {
 }
 
+DataCorruptionException::DataCorruptionException(const std::string &message, std::string raw_message)
+    : Exception(DUCKDB_V2_ERROR_DATABASE_CORRUPTION, message, std::move(raw_message)) {
+}
+
 InternalException::InternalException(const std::string &message, std::string raw_message)
     : Exception(DUCKDB_V2_ERROR_RUNTIME_INTERNAL, message, std::move(raw_message)) {
 }
@@ -326,6 +322,8 @@ namespace {
 		throw BinderException(message, std::move(raw));
 	case DUCKDB_V2_ERROR_RESOURCE_OUT_OF_MEMORY:
 		throw OutOfMemoryException(message, std::move(raw));
+	case DUCKDB_V2_ERROR_DATABASE_CORRUPTION:
+		throw DataCorruptionException(message, std::move(raw));
 	case DUCKDB_V2_ERROR_RUNTIME_INTERNAL:
 		throw InternalException(message, std::move(raw));
 	default:
@@ -532,6 +530,10 @@ auto WithExceptionGuard(duckdb_v2_error_info_handle *err, T callback) -> DUCKDB_
 		// An error raised by the engine carries its error-type prefix in what(); the engine adds that prefix again when
 		// it reports the error, so pass on the message without it.
 		text = ex.GetRawMessage().empty() ? ex.what() : ex.GetRawMessage();
+	} catch (const std::bad_alloc &) {
+		// as the engine reports it: an allocation failure is an out-of-memory error, not a misuse of the API
+		code = DUCKDB_V2_ERROR_RESOURCE_OUT_OF_MEMORY;
+		text = "Out of memory.";
 	} catch (const std::exception &ex) {
 		code = DUCKDB_V2_ERROR_API;
 		text = ex.what();
@@ -1324,12 +1326,6 @@ Context::~Context() {
 	// Context lifetime is managed by DuckDB, so we don't destroy the handle here
 }
 
-auto Context::GetTransactionStartTime() const -> timestamp_tz_t {
-	int64_t micros = 0;
-	CheckedAPICall(duckdb_v2_context_get_transaction_start_time, handle(), &micros);
-	return timestamp_tz_t {micros};
-}
-
 auto Context::InterruptCheck() const -> void {
 	CheckedAPICall(duckdb_v2_context_interrupt_check, handle());
 }
@@ -1475,6 +1471,12 @@ auto RunExtensionEntry(void (*body)(Extension &, Context &), void *extension, vo
 }
 
 } // namespace detail
+
+auto Factory::GetImplicitCastCost(const LogicalType &source, const LogicalType &target) const -> int64_t {
+	int64_t cost = -1;
+	CheckedAPICall(duckdb_v2_cast_get_implicit_cast_cost, handle(), source.handle(), target.handle(), &cost);
+	return cost;
+}
 
 auto Factory::ParseType(std::string_view text) const -> LogicalType {
 	duckdb_v2_logical_type_handle type = nullptr;
@@ -3753,8 +3755,17 @@ void *ScalarFunction::InitInput::GetUserDataInternal() const {
 	return RequireUserData(function.user_data);
 }
 
+ScalarFunction::InitInput::InitInput(void *args, void *context) : args(args) {
+	if (context) {
+		this->context.emplace(detail::HandleFactory::Make<Context>(context));
+	}
+}
+
 auto ScalarFunction::InitInput::GetContext() -> Context & {
-	return context;
+	if (!context) {
+		throw InvalidInputException("the function runs without a context");
+	}
+	return *context;
 }
 
 void *ScalarFunction::ExecInput::GetBindDataInternal() const {
@@ -3812,8 +3823,17 @@ auto ScalarFunction::ExecInput::GetResult() const -> Vector {
 	return detail::HandleFactory::Make<Vector>(vector);
 }
 
+ScalarFunction::ExecInput::ExecInput(void *args, void *context) : args(args) {
+	if (context) {
+		this->context.emplace(detail::HandleFactory::Make<Context>(context));
+	}
+}
+
 auto ScalarFunction::ExecInput::GetContext() -> Context & {
-	return context;
+	if (!context) {
+		throw InvalidInputException("the function runs without a context");
+	}
+	return *context;
 }
 
 void *ScalarFunction::StatsInput::GetBindDataInternal() const {
@@ -3855,6 +3875,13 @@ auto ScalarFunction::StatsInput::GetResultStats() const -> Stats {
 	CheckedAPICall(duckdb_v2_scalar_function_stats_get_result_stats,
 	               static_cast<duckdb_v2_scalar_function_stats_info_handle>(args), &stats);
 	return detail::HandleFactory::Make<Stats>(stats);
+}
+
+auto ScalarFunction::StatsInput::PropagateMonotoneBounds() -> bool {
+	bool propagated = false;
+	CheckedAPICall(duckdb_v2_scalar_function_stats_propagate_monotone_bounds,
+	               static_cast<duckdb_v2_scalar_function_stats_info_handle>(args), &propagated);
+	return propagated;
 }
 
 auto ScalarFunction::StatsInput::GetContext() -> Context & {
@@ -4590,6 +4617,13 @@ auto TableFunction::SetName(const std::string &name) & -> TableFunction & {
 auto TableFunction::SetStability(FunctionStability value) & -> TableFunction & {
 	CheckedAPICall(duckdb_v2_table_function_set_property, handle(), DUCKDB_V2_FUNCTION_PROPERTY_STABILITY,
 	               ToCValue(value));
+	return *this;
+}
+
+auto TableFunction::SetReturnType(TableFunctionReturnType value) & -> TableFunction & {
+	CheckedAPICall(duckdb_v2_table_function_set_property, handle(), DUCKDB_V2_FUNCTION_PROPERTY_TABLE_RETURN_TYPE,
+	               value == TableFunctionReturnType::SET ? DUCKDB_V2_FUNCTION_PROPERTY_TABLE_RETURN_TYPE_SET
+	                                                     : DUCKDB_V2_FUNCTION_PROPERTY_TABLE_RETURN_TYPE_TABLE);
 	return *this;
 }
 
@@ -7382,8 +7416,8 @@ auto Operator::SetInitGlobalCallback(InitGlobalCallback callback) & -> Operator 
 		WithExceptionGuard(err, [&]() {
 			void *user_data = nullptr;
 			CheckedAPICall(duckdb_v2_operator_init_global_get_user_data, info, &user_data);
-			auto input = detail::HandleFactory::Make<InitGlobalInput>(static_cast<void *>(info),
-			                                                         static_cast<void *>(context));
+			auto input =
+			    detail::HandleFactory::Make<InitGlobalInput>(static_cast<void *>(info), static_cast<void *>(context));
 			static_cast<OperatorInfo *>(user_data)->init_global_callback(input);
 		});
 	};
@@ -7398,8 +7432,8 @@ auto Operator::SetInitLocalCallback(InitLocalCallback callback) & -> Operator & 
 		WithExceptionGuard(err, [&]() {
 			void *user_data = nullptr;
 			CheckedAPICall(duckdb_v2_operator_init_local_get_user_data, info, &user_data);
-			auto input = detail::HandleFactory::Make<InitLocalInput>(static_cast<void *>(info),
-			                                                        static_cast<void *>(context));
+			auto input =
+			    detail::HandleFactory::Make<InitLocalInput>(static_cast<void *>(info), static_cast<void *>(context));
 			static_cast<OperatorInfo *>(user_data)->init_local_callback(input);
 		});
 	};
@@ -7695,44 +7729,10 @@ auto StrpTimeResult::GetError(std::string_view text, std::string_view format_str
 	return result;
 }
 
-StrfTimeFormat::StrfTimeFormat(void *impl) : detail::Handle<StrfTimeFormat>(impl) {
-}
-
-StrfTimeFormat::~StrfTimeFormat() {
-	auto _h = handle();
-	duckdb_v2_strftime_format_destroy(&_h);
-}
-
-auto StrfTimeFormat::Create(std::string_view format) -> StrfTimeFormat {
-	duckdb_v2_strftime_format_handle _h = nullptr;
-	CheckedAPICall(duckdb_v2_strftime_format_create, format.data(), format.size(), &_h);
-	return detail::HandleFactory::Make<StrfTimeFormat>(_h);
-}
-
-auto StrfTimeFormat::Write(const TimeParts &parts, bool nanoseconds, std::string_view tz_name, std::string &out) const
-    -> void {
-	duckdb_v2_time_parts c_parts {parts.year,   parts.month,  parts.day,      parts.hour,
-	                              parts.minute, parts.second, parts.fraction, parts.utc_offset};
-	// a format is mostly short: try the capacity the string already has first
-	if (out.capacity() < 64) {
-		out.reserve(64);
-	}
-	out.resize(out.capacity());
-	idx_t length = 0;
-	CheckedAPICall(duckdb_v2_strftime_format_write, handle(), &c_parts, nanoseconds, tz_name.data(), tz_name.size(),
-	               &out[0], out.size(), &length);
-	if (length > out.size()) {
-		out.resize(length);
-		CheckedAPICall(duckdb_v2_strftime_format_write, handle(), &c_parts, nanoseconds, tz_name.data(),
-		               tz_name.size(), &out[0], out.size(), &length);
-	}
-	out.resize(length);
-}
-
-auto ParseTimestampTzText(std::string_view text, TimestampText &result) -> TimestampTextResult {
+auto ParseTimestampTzText(std::string_view text, TimestampText &result, bool nanoseconds) -> TimestampTextResult {
 	duckdb_v2_timestamp_text parsed {};
 	auto c_result = DUCKDB_V2_TIMESTAMP_TEXT_SUCCESS;
-	CheckedAPICall(duckdb_v2_timestamp_tz_parse_text, text.data(), text.size(), &parsed, &c_result);
+	CheckedAPICall(duckdb_v2_timestamp_tz_parse_text, text.data(), text.size(), nanoseconds, &parsed, &c_result);
 	switch (c_result) {
 	case DUCKDB_V2_TIMESTAMP_TEXT_SUCCESS:
 		result.micros = parsed.micros;

@@ -604,6 +604,9 @@ typedef enum DUCKDB_V2_ERROR {
 	//! Serializing or deserializing a database object failed.
 	DUCKDB_V2_ERROR_DATABASE_SERIALIZATION = 6007,
 
+	//! Data that should be valid is not, e.g. a stored string that is not valid UTF-8.
+	DUCKDB_V2_ERROR_DATABASE_CORRUPTION = 6008,
+
 	//! A settings-related error occurred (e.g. setting an unknown option).
 	DUCKDB_V2_ERROR_CONFIGURATION_SETTINGS = 7001,
 
@@ -688,6 +691,12 @@ typedef enum DUCKDB_V2_FUNCTION_PROPERTY_KEY {
 	 * `FUNCTION_PROPERTY_AGG_DISTINCT_DEPENDENT_*` values. Defaults to `YES`.
 	 */
 	DUCKDB_V2_FUNCTION_PROPERTY_AGG_DISTINCT_DEPENDENT = 196864,
+
+	/*!
+	 * Table only. How the rows of the function are named in a query. Accepts the
+	 * `FUNCTION_PROPERTY_TABLE_RETURN_TYPE_*` values. Defaults to `TABLE`.
+	 */
+	DUCKDB_V2_FUNCTION_PROPERTY_TABLE_RETURN_TYPE = 327680,
 	DUCKDB_V2_FUNCTION_PROPERTY_KEY_MAX_ENUM = 0x7FFFFFFF,
 } DUCKDB_V2_FUNCTION_PROPERTY_KEY;
 
@@ -742,6 +751,15 @@ typedef enum DUCKDB_V2_FUNCTION_PROPERTY_VALUE {
 
 	//! The aggregate's result is not affected by a DISTINCT modifier.
 	DUCKDB_V2_FUNCTION_PROPERTY_AGG_DISTINCT_DEPENDENT_NO = 196865,
+
+	//! The function returns a table: an alias names the table, as in `FROM f() t` (default).
+	DUCKDB_V2_FUNCTION_PROPERTY_TABLE_RETURN_TYPE_TABLE = 327680,
+
+	/*!
+	 * The function returns a set of values, as PostgreSQL's set-returning functions: an alias of a function with a
+	 * single column names that column, so `FROM f() t` lets `t` refer to the value.
+	 */
+	DUCKDB_V2_FUNCTION_PROPERTY_TABLE_RETURN_TYPE_SET = 327681,
 	DUCKDB_V2_FUNCTION_PROPERTY_VALUE_MAX_ENUM = 0x7FFFFFFF,
 } DUCKDB_V2_FUNCTION_PROPERTY_VALUE;
 
@@ -1664,28 +1682,6 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_connection_create(duckdb_v2_instance_hand
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_connection_create_in_transaction(duckdb_v2_context_handle ctx,
                                                                         duckdb_v2_connection_handle *out_conn,
                                                                         duckdb_v2_error_info_handle *err);
-#endif
-
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
-/*!
- * Retrieves the time the transaction of a context started, as microseconds since 1970-01-01 00:00:00 UTC.
- *
- * This is the instant SQL's `current_timestamp` and `now()` return: it is the same for every statement of the
- * transaction, so a function that reads it is `FUNCTION_PROPERTY_STABILITY_CONSISTENT_WITHIN_QUERY`. Fails when the
- * context has no active transaction.
- *
- * history:
- * - unstable: v2.0.0
- *
- * @param context The context whose transaction to read.
- * @param micros Receives the start time of the transaction, in microseconds since the epoch.
- * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
- * `duckdb_v2_error_info_destroy()`.
- * @return DUCKDB_V2_ERROR
- */
-DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_get_transaction_start_time(duckdb_v2_context_handle context,
-                                                                          int64_t *micros,
-                                                                          duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -3168,15 +3164,6 @@ typedef struct _duckdb_v2_strptime_result {
 	void *internal_ptr;
 } * duckdb_v2_strptime_result_handle;
 
-/*!
- * An owned opaque handle to a parsed strftime format string, e.g. `%A, %-d %B %Y`. Created with
- * `duckdb_v2_strftime_format_create()`, used to write dates and times with `duckdb_v2_strftime_format_write()`, and
- * destroyed with `duckdb_v2_strftime_format_destroy()`. Immutable: several threads may write with it at once.
- */
-typedef struct _duckdb_v2_strftime_format {
-	void *internal_ptr;
-} * duckdb_v2_strftime_format_handle;
-
 /* --- Constants for datetime --- */
 
 /* --- Function pointer typedefs for datetime --- */
@@ -3348,74 +3335,6 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_strptime_result_destroy(duckdb_v2_strptim
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
- * Parses a strftime format string, as the SQL function `strftime` takes it.
- *
- * Fails with `ERROR_INPUT_INVALID` when the format string is not valid, with the message of `strftime`. The caller owns
- * the returned handle and must destroy it with `duckdb_v2_strftime_format_destroy()`.
- *
- * history:
- * - unstable: v2.0.0
- *
- * @param format The format string. Not necessarily null-terminated.
- * @param format_length The length of `format` in bytes.
- * @param out_format On success, receives the parsed format. Owned by the caller.
- * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
- * `duckdb_v2_error_info_destroy()`.
- * @return DUCKDB_V2_ERROR
- */
-DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_strftime_format_create(const char *format, idx_t format_length,
-                                                              duckdb_v2_strftime_format_handle *out_format,
-                                                              duckdb_v2_error_info_handle *err);
-#endif
-
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
-/*!
- * Writes a date and time with the format, as `strftime` does.
- *
- * The parts are those of a valid date and time of day. The day of the week, the day of the year and the week numbers
- * are computed from the date. `%z` writes `parts.utc_offset`, and `%Z` writes `tz_name`. Writes at most `buffer_size`
- * bytes into `buffer`, without a terminating null, and sets `*length` to the length of the whole text: when it exceeds
- * `buffer_size`, the caller calls again with a buffer of that size.
- *
- * history:
- * - unstable: v2.0.0
- *
- * @param format The format to write with.
- * @param parts The parts of the date and time to write.
- * @param nanoseconds Whether `parts.fraction` is in nanoseconds, rather than microseconds.
- * @param tz_name The time zone name `%Z` writes. Not necessarily null-terminated. May be null when `tz_name_length` is
- * 0.
- * @param tz_name_length The length of `tz_name` in bytes.
- * @param buffer A caller-owned buffer of at least `buffer_size` bytes, receiving the text. May be null when
- * `buffer_size` is 0.
- * @param buffer_size The size of `buffer` in bytes.
- * @param length Receives the length of the whole text in bytes.
- * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
- * `duckdb_v2_error_info_destroy()`.
- * @return DUCKDB_V2_ERROR
- */
-DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_strftime_format_write(duckdb_v2_strftime_format_handle format,
-                                                             const duckdb_v2_time_parts *parts, bool nanoseconds,
-                                                             const char *tz_name, idx_t tz_name_length, char *buffer,
-                                                             idx_t buffer_size, idx_t *length,
-                                                             duckdb_v2_error_info_handle *err);
-#endif
-
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
-/*!
- * Destroys a strftime format and sets the handle to null. Does nothing for a null handle.
- *
- * history:
- * - unstable: v2.0.0
- *
- * @param format The format to destroy.
- * @return DUCKDB_V2_ERROR
- */
-DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_strftime_format_destroy(duckdb_v2_strftime_format_handle *format);
-#endif
-
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
-/*!
  * Parses a text in the grammar of the `VARCHAR` to `TIMESTAMP WITH TIME ZONE` cast, e.g. `2026-11-27
  * 10:30:00.123456789+01:00` or `2026-11-27 10:30 Europe/Amsterdam`.
  *
@@ -3429,13 +3348,15 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_strftime_format_destroy(duckdb_v2_strftim
  *
  * @param text The text to parse. Not necessarily null-terminated.
  * @param text_length The length of `text` in bytes.
+ * @param nanoseconds Whether to keep the nanoseconds of the text in `parsed->nanos`. Otherwise the fraction of a second
+ * is rounded to microseconds as the cast to TIMESTAMP WITH TIME ZONE rounds it, half to even, and `parsed->nanos` is 0.
  * @param parsed On `TIMESTAMP_TEXT_SUCCESS`, receives the timestamp. The time zone name points into `text`.
  * @param result Receives whether the text is a timestamp.
  * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
  * `duckdb_v2_error_info_destroy()`.
  * @return DUCKDB_V2_ERROR
  */
-DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_timestamp_tz_parse_text(const char *text, idx_t text_length,
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_timestamp_tz_parse_text(const char *text, idx_t text_length, bool nanoseconds,
                                                                duckdb_v2_timestamp_text *parsed,
                                                                DUCKDB_V2_TIMESTAMP_TEXT_RESULT *result,
                                                                duckdb_v2_error_info_handle *err);
@@ -3470,9 +3391,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_time_tz_parse_text(const char *text, idx_
 /* --- Struct definitions for datetime --- */
 
 /*!
- * The parts of a date and time of day, as a strptime format parses them from text and a strftime format writes them.
- * The month and day count from 1. A year is the proleptic Gregorian year, which counts 1 BC as 0, -1 BC as -1, and so
- * on.
+ * The parts of a date and time of day, as a strptime format parses them from text. The month and day count from 1. A
+ * year is the proleptic Gregorian year, which counts 1 BC as 0, -1 BC as -1, and so on.
  */
 struct duckdb_v2_time_parts {
 	int32_t year;
@@ -3519,7 +3439,7 @@ struct duckdb_v2_timestamp_text {
 	 */
 	int64_t micros;
 
-	//! The nanoseconds of the text beyond the microseconds, in [0, 1000).
+	//! The nanoseconds of the text beyond the microseconds, in [0, 1000), when they were asked for.
 	int32_t nanos;
 
 	//! Whether the text gives a UTC offset, e.g. `+02:00`, which `micros` has applied.
@@ -13743,6 +13663,29 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_stats_get_result_stats(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Narrows the statistics of the result as the engine does for a function without a stats callback: from the bounds of
+ * the arguments, through the monotonicity declared with `duckdb_v2_scalar_function_set_argument_monotonicity()`.
+ *
+ * The engine evaluates the function at the corners of the arguments' bounds. A stats callback that knows when that is
+ * wrong, e.g. for a function whose result is NULL for an argument that can lie between the bounds, checks the arguments
+ * first and calls this otherwise. `*propagated` is set to whether the result statistics were narrowed: not when an
+ * argument has no bounds, its monotonicity is unknown, or a corner evaluates to NULL.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param info The stats info handle.
+ * @param propagated Receives whether the result statistics were narrowed.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_stats_propagate_monotone_bounds(
+    duckdb_v2_scalar_function_stats_info_handle info, bool *propagated, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Registers the scalar function, making it available for use in SQL queries.
  *
  * The function is registered on the connection's database, visible to every connection, in the connection's
@@ -16001,6 +15944,33 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_extension_register_cast_function(duckdb_v
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves the cost the binder assigns to converting `source_type` to `target_type` on its own, or -1 when it does not
+ * convert them implicitly.
+ *
+ * A cast that implements a conversion the engine already knows, e.g. one that applies a time zone, passes this to
+ * `duckdb_v2_cast_function_set_implicit_cast_cost()` to keep the binder's choices between implicit casts as they are.
+ * The rules of the engine are not part of the API: they change between versions, which is why they are read rather than
+ * copied. The cost includes the casts registered on the factory's database so far.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param factory The factory of the database to read the cost from.
+ * @param source_type The type to cast from. Borrowed for the call only.
+ * @param target_type The type to cast to. Borrowed for the call only.
+ * @param cost Receives the cost, or -1.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_cast_get_implicit_cast_cost(duckdb_v2_factory_handle factory,
+                                                                   duckdb_v2_logical_type_handle source_type,
+                                                                   duckdb_v2_logical_type_handle target_type,
+                                                                   int64_t *cost, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Destroys the cast function, releasing its resources.
  *
  * Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
@@ -16814,11 +16784,13 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_get_signature(duckdb_v2_ta
 /*!
  * Sets a property on the table function.
  *
- * Only `FUNCTION_PROPERTY_STABILITY` is supported for table functions; any other key, a key that is not valid for table
- * functions, or a value that does not belong to `key` results in an error. A table function defaults to
- * `FUNCTION_PROPERTY_STABILITY_VOLATILE`. Declaring `FUNCTION_PROPERTY_STABILITY_CONSISTENT_WITHIN_QUERY` promises that
- * repeated executions with the same bound data and input rows return equivalent rows within one query and have no
- * observable side effects, which allows the optimizer to share identical scans.
+ * Table functions support `FUNCTION_PROPERTY_STABILITY` and `FUNCTION_PROPERTY_TABLE_RETURN_TYPE`; any other key, a key
+ * that is not valid for table functions, or a value that does not belong to `key` results in an error. A table function
+ * defaults to `FUNCTION_PROPERTY_STABILITY_VOLATILE`. Declaring `FUNCTION_PROPERTY_STABILITY_CONSISTENT_WITHIN_QUERY`
+ * promises that repeated executions with the same bound data and input rows return equivalent rows within one query and
+ * have no observable side effects, which allows the optimizer to share identical scans.
+ * `FUNCTION_PROPERTY_TABLE_RETURN_TYPE_SET` makes an alias of a single-column call name its column, as for PostgreSQL's
+ * set-returning functions such as `generate_series`.
  *
  * history:
  * - unstable: v2.0.0
@@ -17781,13 +17753,13 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_to_string_set(duckdb_v2_ta
  * `duckdb_v2_operator_destroy()`; it may be handed to several functions. Calling this again replaces the operator.
  *
  * Registration rejects a function with an operator that also has a data source, or a callback that is part of scanning:
- * init global, init local, progress, metrics, filter pushdown, partition data, partitioning and claim batch callbacks,
- * projection pushdown and virtual columns. The operator itself carries the init and finalize callbacks. For
- * `TABLE_OPERATOR_INPUT_TABLE`, the signature must not declare positional parameters, since the table is the only
- * positional argument; registration adds it. It may declare named parameters, which are constant arguments of the call
- * as usual. Such a function cannot be overloaded, and its operator cannot have a finalize callback when it is called
- * with a table that is correlated with an outer query. For `TABLE_OPERATOR_INPUT_ARGUMENTS`, the operator cannot have a
- * finalize callback.
+ * init global, init local, metrics, filter pushdown, partition data, partitioning and claim batch callbacks, projection
+ * pushdown and virtual columns. The operator itself carries the init and finalize callbacks. A progress callback is
+ * allowed: it receives the operator's global state. For `TABLE_OPERATOR_INPUT_TABLE`, the signature must not declare
+ * positional parameters, since the table is the only positional argument; registration adds it. It may declare named
+ * parameters, which are constant arguments of the call as usual. Such a function cannot be overloaded, and its operator
+ * cannot have a finalize callback when it is called with a table that is correlated with an outer query. For
+ * `TABLE_OPERATOR_INPUT_ARGUMENTS`, the operator cannot have a finalize callback.
  *
  * history:
  * - unstable: v2.0.0
