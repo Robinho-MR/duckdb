@@ -20,7 +20,7 @@ CREATE VIEW vw AS SELECT 42 AS v;
 query I
 SELECT current_setting('sql_lint_level');
 ----
-OFF
+DEFAULT
 
 statement error
 SET sql_lint_level='maximum';
@@ -28,6 +28,18 @@ SET sql_lint_level='maximum';
 unrecognized value "maximum" for enum "SQLLintLevel"
 
 # lint is off by default: the queries below run without warnings
+statement ok
+SELECT i FROM tbl WHERE i = NULL;
+
+statement ok
+SET sql_lint_level='DEFAULT';
+
+statement ok
+SELECT i FROM tbl WHERE i = NULL;
+
+statement ok
+SET sql_lint_level='OFF';
+
 statement ok
 SELECT i FROM tbl WHERE i = NULL;
 

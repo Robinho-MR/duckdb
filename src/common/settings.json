@@ -1675,10 +1675,10 @@
     },
     {
         "name": "sql_lint_level",
-        "description": "Enables SQL lint warnings for queries that are valid but likely do not do what was intended (OFF or ON).",
+        "description": "Enables SQL lint warnings for queries that are valid but likely do not do what was intended (DEFAULT, OFF or ON). DEFAULT currently behaves like OFF.",
         "type": "ENUM<SQLLintLevel>",
         "scope": "local",
-        "default_value": "OFF"
+        "default_value": "DEFAULT"
     },
     {
         "name": "standard_vector_size",

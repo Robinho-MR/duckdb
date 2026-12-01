@@ -12,6 +12,6 @@
 
 namespace duckdb {
 
-enum class SQLLintLevel : uint8_t { OFF = 0, ON = 1 };
+enum class SQLLintLevel : uint8_t { DEFAULT = 0, OFF = 1, ON = 2 };
 
 } // namespace duckdb

@@ -2787,11 +2787,12 @@ struct SqlLintLevelSetting {
 	using RETURN_TYPE = SQLLintLevel;
 	static constexpr const char *Name = "sql_lint_level";
 	static constexpr const char *Description =
-	    "Enables SQL lint warnings for queries that are valid but likely do not do what was intended (OFF or ON).";
+	    "Enables SQL lint warnings for queries that are valid but likely do not do what was intended (DEFAULT, OFF or "
+	    "ON). DEFAULT currently behaves like OFF.";
 	static constexpr const char *InputType = "VARCHAR";
 	static constexpr bool IsDebug = false;
 	static constexpr bool IsDeprecated = false;
-	static constexpr const char *DefaultValue = "OFF";
+	static constexpr const char *DefaultValue = "DEFAULT";
 	static constexpr SettingScopeTarget Scope = SettingScopeTarget::LOCAL_ONLY;
 	static constexpr idx_t SettingIndex = NEXT_SETTING_INDEX();
 	static void OnSet(SettingCallbackInfo &info, Value &input);

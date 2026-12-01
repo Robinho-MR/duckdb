@@ -6099,6 +6099,7 @@ RowGroupAppendMode EnumUtil::FromString<RowGroupAppendMode>(const char *value) {
 
 const StringUtil::EnumStringLiteral *GetSQLLintLevelValues() {
 	static constexpr StringUtil::EnumStringLiteral values[] {
+		{ static_cast<uint32_t>(SQLLintLevel::DEFAULT), "DEFAULT" },
 		{ static_cast<uint32_t>(SQLLintLevel::OFF), "OFF" },
 		{ static_cast<uint32_t>(SQLLintLevel::ON), "ON" }
 	};
@@ -6107,12 +6108,12 @@ const StringUtil::EnumStringLiteral *GetSQLLintLevelValues() {
 
 template<>
 const char* EnumUtil::ToChars<SQLLintLevel>(SQLLintLevel value) {
-	return StringUtil::EnumToString(GetSQLLintLevelValues(), 2, "SQLLintLevel", static_cast<uint32_t>(value));
+	return StringUtil::EnumToString(GetSQLLintLevelValues(), 3, "SQLLintLevel", static_cast<uint32_t>(value));
 }
 
 template<>
 SQLLintLevel EnumUtil::FromString<SQLLintLevel>(const char *value) {
-	return static_cast<SQLLintLevel>(StringUtil::StringToEnum(GetSQLLintLevelValues(), 2, "SQLLintLevel", value));
+	return static_cast<SQLLintLevel>(StringUtil::StringToEnum(GetSQLLintLevelValues(), 3, "SQLLintLevel", value));
 }
 
 const StringUtil::EnumStringLiteral *GetSampleMethodValues() {
