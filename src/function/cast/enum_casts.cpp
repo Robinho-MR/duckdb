@@ -1,5 +1,6 @@
 #include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/function/cast/default_casts.hpp"
+#include "duckdb/planner/expression.hpp"
 #include "duckdb/function/cast/vector_cast_helpers.hpp"
 #include "duckdb/function/cast/cast_function_set.hpp"
 
@@ -93,8 +94,8 @@ BoundCastInfo DefaultCasts::EnumCastSwitch(BindCastInput &input, const LogicalTy
 	}
 	// Otherwise, fall back to ANY cast
 	BoundCastInfo result(EnumToAnyCast);
-	result.AddChildCast(input.GetCastFunction(source, LogicalType::VARCHAR));
-	result.AddChildCast(input.GetCastFunction(LogicalType::VARCHAR, target));
+	result.AddChildCast(input.BindChildCast(source, LogicalType::VARCHAR));
+	result.AddChildCast(input.BindChildCast(LogicalType::VARCHAR, target));
 	return result;
 }
 

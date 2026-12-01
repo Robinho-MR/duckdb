@@ -9,6 +9,7 @@
 #pragma once
 
 #include "duckdb/function/cast/default_casts.hpp"
+#include "duckdb/planner/expression.hpp"
 
 namespace duckdb {
 

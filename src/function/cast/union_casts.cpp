@@ -59,7 +59,7 @@ static BoundCastInfo BindToUnionMemberCast(BindCastInput &input, const LogicalTy
 			names.emplace_back(member_name);
 			BoundCastInfo candidate(
 			    function, make_uniq<UnionMemberBoundCastData>(vector<union_tag_t>(1, member_idx), member_type, false));
-			candidate.AddChildCast(input.GetCastFunction(source, member_type));
+			candidate.AddChildCast(input.BindChildCast(source, member_type));
 			candidates.push_back(std::move(candidate));
 		}
 	};
@@ -144,7 +144,7 @@ static BoundCastInfo BindUnionToUnionCast(BindCastInput &input, const LogicalTyp
 			if (source_member_name == target_member_name) {
 				auto &target_member_type = UnionType::GetMemberType(target, target_idx);
 				tag_map[source_idx] = static_cast<union_tag_t>(target_idx);
-				result.AddChildCast(input.GetCastFunction(source_member_type, target_member_type));
+				result.AddChildCast(input.BindChildCast(source_member_type, target_member_type));
 				found = true;
 				break;
 			}

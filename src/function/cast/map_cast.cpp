@@ -14,8 +14,8 @@ namespace duckdb {
 BoundCastInfo MapBoundCastData::BindMapToMapCast(BindCastInput &input, const LogicalType &source,
                                                  const LogicalType &target, cast_function_t function) {
 	BoundCastInfo result(function);
-	result.AddChildCast(input.GetCastFunction(MapType::KeyType(source), MapType::KeyType(target)));
-	result.AddChildCast(input.GetCastFunction(MapType::ValueType(source), MapType::ValueType(target)));
+	result.AddChildCast(input.BindChildCast(MapType::KeyType(source), MapType::KeyType(target)));
+	result.AddChildCast(input.BindChildCast(MapType::ValueType(source), MapType::ValueType(target)));
 	return result;
 }
 
@@ -213,7 +213,7 @@ BoundCastInfo DefaultCasts::MapCastSwitch(BindCastInput &input, const LogicalTyp
 			D_ASSERT(entry_cast.ChildCastCount() == 2);
 			auto &entry_children = StructType::GetChildTypes(ListType::GetChildType(source));
 			for (idx_t i = 0; i < entry_cast.ChildCastCount(); i++) {
-				NestedToVarcharCast::WrapChildCast(entry_cast.GetChildCastMutable(i),
+				NestedToVarcharCast::WrapChildCast(entry_cast, i,
 				                                   entry_children[struct_cast_data.source_indexes[i]].second);
 			}
 		}

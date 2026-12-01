@@ -96,7 +96,7 @@ BoundCastInfo StructBoundCastData::BindStructToStructCast(BindCastInput &input, 
 	for (idx_t i = 0; i < mapping.source_indexes.size(); i++) {
 		auto &source_child_type = source_children[mapping.source_indexes[i]].second;
 		auto &target_child_type = target_children[mapping.target_indexes[i]].second;
-		result.AddChildCast(input.GetCastFunction(source_child_type, target_child_type));
+		result.AddChildCast(input.BindChildCast(source_child_type, target_child_type));
 	}
 	return result;
 }
@@ -233,11 +233,11 @@ static BoundCastInfo BindStructToMapCast(BindCastInput &input, const LogicalType
 	}
 	BoundCastInfo result(function);
 	// the cast for the keys (struct has varchar keys, map has single-type keys)
-	result.AddChildCast(input.GetCastFunction(LogicalType::VARCHAR, MapType::KeyType(target)));
+	result.AddChildCast(input.BindChildCast(LogicalType::VARCHAR, MapType::KeyType(target)));
 	// the casts for the values (struct may have different value types per key, map has single-type values)
 	auto &target_value_type = MapType::ValueType(target);
 	for (idx_t i = 0; i < StructType::GetChildCount(source); i++) {
-		result.AddChildCast(input.GetCastFunction(StructType::GetChildType(source, i), target_value_type));
+		result.AddChildCast(input.BindChildCast(StructType::GetChildType(source, i), target_value_type));
 	}
 	return result;
 }
@@ -349,8 +349,7 @@ BoundCastInfo DefaultCasts::StructCastSwitch(BindCastInput &input, const Logical
 		auto result = StructBoundCastData::BindStructToStructCast(input, source, varchar_type, StructToVarcharCast);
 		auto &struct_cast_data = result.GetCastData()->Cast<StructBoundCastData>();
 		for (idx_t i = 0; i < result.ChildCastCount(); i++) {
-			NestedToVarcharCast::WrapChildCast(result.GetChildCastMutable(i),
-			                                   struct_children[struct_cast_data.source_indexes[i]].second);
+			NestedToVarcharCast::WrapChildCast(result, i, struct_children[struct_cast_data.source_indexes[i]].second);
 		}
 		return result;
 	}

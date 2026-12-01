@@ -70,7 +70,7 @@ public:
 void CastFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &cast_expr = state.expr.Cast<BoundFunctionExpression>();
 	auto &cast_data = cast_expr.BindInfo()->Cast<CastFunctionData>();
-	auto lstate = ExecuteFunctionState::GetFunctionState(state);
+	auto &cast_state = ExecuteFunctionState::GetFunctionState(state)->Cast<CastLocalState>();
 
 	auto &source = args.data[0];
 	idx_t count = args.size();
@@ -78,22 +78,27 @@ void CastFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	// Constant inputs are handled by the generic function executor (cardinality is reduced to 1). NULL handling is
 	// marked SPECIAL_HANDLING so that constant NULL inputs still reach the cast (required for e.g. UNION targets).
 	string error_message;
-	auto error_ref = cast_data.try_cast ? &error_message : nullptr;
-	auto cast_state = lstate ? &lstate->Cast<CastLocalState>() : nullptr;
-	CastParameters parameters(cast_data.bound_cast, false, error_ref, cast_state);
-	parameters.query_location = cast_expr.GetQueryLocation();
-	parameters.cast_source = &BoundCastExpression::Child(cast_expr);
-	parameters.cast_target = cast_expr;
-	cast_data.bound_cast.Cast(source, result, count, parameters);
+	CastParameters parameters(cast_data.bound_cast, false, cast_data.try_cast ? &error_message : nullptr, cast_state);
+	if (cast_state.has_parameters) {
+		// executed by a parent cast or by VectorOperations::TryCast, which decide how failures are handled
+		parameters.error_message = cast_state.error_message;
+		parameters.strict = cast_state.strict;
+		parameters.nullify_parent = cast_state.nullify_parent;
+		parameters.query_location = cast_state.query_location;
+	} else {
+		parameters.query_location = cast_expr.GetQueryLocation();
+		parameters.cast_source = &BoundCastExpression::Child(cast_expr);
+		parameters.cast_target = cast_expr;
+	}
+	if (!cast_data.bound_cast.Cast(source, result, count, parameters)) {
+		cast_state.all_converted = false;
+	}
 }
 
 static unique_ptr<FunctionLocalState> CastInitLocalState(ExpressionState &state, const BoundFunctionExpression &expr,
                                                          optional_ptr<const FunctionData> bind_data) {
 	auto &cast_data = bind_data->Cast<CastFunctionData>();
-	if (!cast_data.bound_cast.RequiresLocalState()) {
-		return nullptr;
-	}
-	return CastLocalState::Initialize(cast_data.bound_cast, state.root.executor->TryGetClientContext());
+	return CastLocalState::Initialize(cast_data.bound_cast, state.root.executor->TryGetContext());
 }
 
 static unique_ptr<FunctionData> BindCastFun(BindScalarFunctionInput &input) {

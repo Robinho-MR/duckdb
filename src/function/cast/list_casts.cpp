@@ -18,7 +18,7 @@ BoundCastInfo ListBoundCastData::BindListToListCast(BindCastInput &input, const 
 	BoundCastInfo result(function);
 	auto &target_child_type =
 	    target.id() == LogicalTypeId::ARRAY ? ArrayType::GetChildType(target) : ListType::GetChildType(target);
-	result.AddChildCast(input.GetCastFunction(ListType::GetChildType(source), target_child_type));
+	result.AddChildCast(input.BindChildCast(ListType::GetChildType(source), target_child_type));
 	return result;
 }
 
@@ -318,8 +318,7 @@ BoundCastInfo DefaultCasts::ListCastSwitch(BindCastInput &input, const LogicalTy
 	case LogicalTypeId::VARCHAR: {
 		auto result = ListBoundCastData::BindListToListCast(input, source, LogicalType::LIST(LogicalType::VARCHAR),
 		                                                    ListToVarcharCast);
-		NestedToVarcharCast::WrapChildCast(result.GetChildCastMutable(ListBoundCastData::ELEMENT_CAST),
-		                                   ListType::GetChildType(source));
+		NestedToVarcharCast::WrapChildCast(result, ListBoundCastData::ELEMENT_CAST, ListType::GetChildType(source));
 		return result;
 	}
 	case LogicalTypeId::ARRAY:

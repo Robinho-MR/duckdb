@@ -145,7 +145,7 @@ BoundCastInfo StructToUnionCast::Bind(BindCastInput &input, const LogicalType &s
 	for (idx_t i = 0; i < result_child_count; i++) {
 		auto &source_child = StructType::GetChildType(source, i);
 		auto &target_child = StructType::GetChildType(target, i);
-		result.AddChildCast(input.GetCastFunction(source_child, target_child));
+		result.AddChildCast(input.BindChildCast(source_child, target_child));
 	}
 	return result;
 }

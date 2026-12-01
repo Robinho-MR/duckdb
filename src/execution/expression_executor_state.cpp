@@ -23,7 +23,8 @@ void ExpressionState::Finalize() {
 	if (types.empty()) {
 		return;
 	}
-	auto &allocator = BufferAllocator::Get(GetContext());
+	auto services = root.executor->TryGetContext();
+	auto &allocator = services ? BufferAllocator::Get(*services) : Allocator::DefaultAllocator();
 	intermediate_chunk.Initialize(allocator, types, initialize);
 }
 

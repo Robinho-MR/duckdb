@@ -5,18 +5,28 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/context.hpp"
 #include "duckdb/function/scalar_function.hpp"
+#include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 
 namespace duckdb {
 
 bool VectorOperations::TryCast(CastFunctionSet &set, GetCastFunctionInput &input, Vector &source, Vector &result,
                                idx_t count, string *error_message, bool strict, const bool nullify_parent) {
+	// execute the cast expression "CAST(#0 AS target)" on the source vector
 	auto cast_function = set.GetCastFunction(source.GetType(), result.GetType(), input);
-	unique_ptr<CastLocalState> local_state;
-	if (cast_function.RequiresLocalState()) {
-		local_state = CastLocalState::Initialize(cast_function, input.client_context);
-	}
-	CastParameters parameters(cast_function, strict, error_message, local_state.get(), nullify_parent);
-	return cast_function.Cast(source, result, count, parameters);
+	auto cast_expr =
+	    BoundCastExpression::Create(make_uniq<BoundReferenceExpression>(source.GetType(), static_cast<storage_t>(0)),
+	                                result.GetType(), std::move(cast_function));
+	ExpressionExecutor executor(input.TryGetContext(), *cast_expr);
+	auto &cast_state = CastLocalState::Get(executor);
+	cast_state.SetParameters(error_message, strict, nullify_parent, input.query_location);
+	DataChunk chunk;
+	chunk.InitializeEmpty({source.GetType()});
+	chunk.data[0].Reference(source);
+	chunk.SetCardinalityUnsafe(count);
+	executor.ExecuteExpression(chunk, result);
+	return cast_state.all_converted;
 }
 
 bool VectorOperations::DefaultTryCast(Vector &source, Vector &result, idx_t count, string *error_message, bool strict) {

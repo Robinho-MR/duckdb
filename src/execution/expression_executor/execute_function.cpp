@@ -263,7 +263,7 @@ void ExpressionExecutor::Execute(const BoundFunctionExpression &expr, Expression
 	} else {
 		arguments.SetChildCardinality(count);
 	}
-	arguments.Verify(context.GetDatabase());
+	VerifyChunk(arguments);
 
 	auto dictionary_executed = expr.Function().HasFunctionCallback() && !all_constant &&
 	                           execute_function_state.TryExecuteDictionaryExpression(expr, arguments, *state, result);
@@ -321,7 +321,7 @@ idx_t ExpressionExecutor::Select(const BoundFunctionExpression &expr, Expression
 	} else {
 		arguments.SetChildCardinality(count);
 	}
-	arguments.Verify(context.GetDatabase());
+	VerifyChunk(arguments);
 	if (all_constant) {
 		Vector result(LogicalType::BOOLEAN);
 		if (expr.Function().HasFunctionCallback()) {
