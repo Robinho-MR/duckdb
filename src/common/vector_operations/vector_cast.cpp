@@ -15,8 +15,7 @@ bool VectorOperations::TryCast(CastFunctionSet &set, GetCastFunctionInput &input
 	if (cast_function.RequiresLocalState()) {
 		local_state = CastLocalState::Initialize(cast_function, input.client_context);
 	}
-	CastParameters parameters(cast_function.GetCastData().get(), strict, error_message, nullptr, nullify_parent);
-	parameters.SetCastState(local_state.get());
+	CastParameters parameters(cast_function, strict, error_message, local_state.get(), nullify_parent);
 	return cast_function.Cast(source, result, count, parameters);
 }
 

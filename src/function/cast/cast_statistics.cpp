@@ -1,5 +1,5 @@
 #include "duckdb/function/cast/cast_statistics.hpp"
-#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/function/cast/bound_cast_data.hpp"
 
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/array_stats.hpp"
@@ -326,37 +326,64 @@ unique_ptr<BaseStatistics> CastStatistics::TryPropagate(const BaseStatistics &st
 	return StatisticsOperationsNumericNumericCast(stats, target);
 }
 
-const LogicalType &CastStatistics::SourceType(FunctionStatisticsInput &input) {
-	return BoundCastExpression::Child(input.expr).GetReturnType();
+unique_ptr<BaseStatistics> CastStatistics::Propagate(CastStatisticsInput &input) {
+	return TryPropagate(input.child_stats, input.source_type, input.target_type);
 }
 
-const LogicalType &CastStatistics::TargetType(FunctionStatisticsInput &input) {
-	return BoundCastExpression::TargetType(input.expr);
-}
-
-unique_ptr<BaseStatistics> CastStatistics::Propagate(optional_ptr<ClientContext> context,
-                                                     FunctionStatisticsInput &input) {
-	D_ASSERT(input.child_stats.size() == 1);
-	return TryPropagate(input.child_stats[0], SourceType(input), TargetType(input));
-}
-
-unique_ptr<BaseStatistics> CastStatistics::PropagateListToList(optional_ptr<ClientContext> context,
-                                                               FunctionStatisticsInput &input) {
-	auto &list_stats = input.child_stats[0];
+unique_ptr<BaseStatistics> CastStatistics::PropagateListToList(CastStatisticsInput &input) {
+	auto &list_stats = input.child_stats;
 	if (list_stats.GetStatsType() != StatisticsType::LIST_STATS) {
 		return nullptr;
 	}
 	// casting the elements keeps the length of the lists
-	auto result = ListStats::CreateUnknown(TargetType(input));
+	auto result = ListStats::CreateUnknown(input.target_type);
 	result.CopyValidity(list_stats);
 	ListStats::SetLengthData(result, ListStats::GetLengthData(list_stats));
-	// the elements are cast by the child cast - a regular cast expression, which propagates its own statistics
-	auto &cast_data = *BoundCastExpression::GetBoundCastMutable(input.expr).GetCastData();
-	auto &child_cast = cast_data.child_casts[0]->Cast<BoundFunctionExpression>();
-	auto child_stats =
-	    BoundCastExpression::PropagateStatistics(child_cast, ListStats::GetChildStats(list_stats), context);
-	if (child_stats) {
-		ListStats::SetChildStats(result, std::move(child_stats));
+	auto element_stats =
+	    input.PropagateChild(ListBoundCastData::ELEMENT_CAST, ListType::GetChildType(input.source_type),
+	                         ListType::GetChildType(input.target_type), ListStats::GetChildStats(list_stats));
+	if (element_stats) {
+		ListStats::SetChildStats(result, std::move(element_stats));
+	}
+	return result.ToUnique();
+}
+
+unique_ptr<BaseStatistics> CastStatistics::PropagateArrayToArray(CastStatisticsInput &input) {
+	auto &array_stats = input.child_stats;
+	if (array_stats.GetStatsType() != StatisticsType::ARRAY_STATS ||
+	    ArrayType::GetSize(input.source_type) != ArrayType::GetSize(input.target_type)) {
+		// arrays of different sizes cannot be cast - every row fails
+		return nullptr;
+	}
+	auto result = ArrayStats::CreateUnknown(input.target_type);
+	result.CopyValidity(array_stats);
+	auto element_stats =
+	    input.PropagateChild(ArrayBoundCastData::ELEMENT_CAST, ArrayType::GetChildType(input.source_type),
+	                         ArrayType::GetChildType(input.target_type), ArrayStats::GetChildStats(array_stats));
+	if (element_stats) {
+		ArrayStats::SetChildStats(result, std::move(element_stats));
+	}
+	return result.ToUnique();
+}
+
+unique_ptr<BaseStatistics> CastStatistics::PropagateStructToStruct(CastStatisticsInput &input) {
+	auto &struct_stats = input.child_stats;
+	if (struct_stats.GetStatsType() != StatisticsType::STRUCT_STATS) {
+		return nullptr;
+	}
+	// the cast keeps the validity of the rows, and casts the matched fields - the other target fields are NULL
+	auto result = StructStats::CreateUnknown(input.target_type);
+	result.CopyValidity(struct_stats);
+	auto &cast_data = input.cast.GetCastData()->Cast<StructBoundCastData>();
+	for (idx_t i = 0; i < input.cast.ChildCastCount(); i++) {
+		auto source_idx = cast_data.source_indexes[i];
+		auto target_idx = cast_data.target_indexes[i];
+		auto field_stats = input.PropagateChild(i, StructType::GetChildType(input.source_type, source_idx),
+		                                        StructType::GetChildType(input.target_type, target_idx),
+		                                        StructStats::GetChildStats(struct_stats, source_idx));
+		if (field_stats) {
+			StructStats::SetChildStats(result, target_idx, std::move(field_stats));
+		}
 	}
 	return result.ToUnique();
 }

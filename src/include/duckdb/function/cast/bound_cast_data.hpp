@@ -9,20 +9,25 @@
 #pragma once
 
 #include "duckdb/function/cast/default_casts.hpp"
-#include "duckdb/planner/expression.hpp"
 
 namespace duckdb {
 
-//! LIST -> LIST/ARRAY casts - the child cast (0) casts the list elements
+//! LIST -> LIST/ARRAY casts - the child cast casts the list elements
 struct ListBoundCastData {
-	static unique_ptr<BoundCastData> BindListToListCast(BindCastInput &input, const LogicalType &source,
-	                                                    const LogicalType &target);
+	static constexpr idx_t ELEMENT_CAST = 0;
+
+	//! Binds the cast with the given function, and its element cast
+	static BoundCastInfo BindListToListCast(BindCastInput &input, const LogicalType &source, const LogicalType &target,
+	                                        cast_function_t function);
 };
 
-//! ARRAY -> ARRAY/LIST casts - the child cast (0) casts the array elements
+//! ARRAY -> ARRAY/LIST casts - the child cast casts the array elements
 struct ArrayBoundCastData {
-	static unique_ptr<BoundCastData> BindArrayToArrayCast(BindCastInput &input, const LogicalType &source,
-	                                                      const LogicalType &target);
+	static constexpr idx_t ELEMENT_CAST = 0;
+
+	//! Binds the cast with the given function, and its element cast
+	static BoundCastInfo BindArrayToArrayCast(BindCastInput &input, const LogicalType &source,
+	                                          const LogicalType &target, cast_function_t function);
 };
 
 struct ListCast {
@@ -65,36 +70,40 @@ struct StructBoundCastData : public BoundCastData {
 
 	//! Computes the field pairing of a STRUCT -> STRUCT cast without binding the child casts
 	static StructCastFieldMapping GetFieldMapping(const LogicalType &source, const LogicalType &target);
-	static unique_ptr<BoundCastData> BindStructToStructCast(BindCastInput &input, const LogicalType &source,
-	                                                        const LogicalType &target);
+	//! Binds the cast with the given function, and the casts of the matched fields
+	static BoundCastInfo BindStructToStructCast(BindCastInput &input, const LogicalType &source,
+	                                            const LogicalType &target, cast_function_t function);
 	//! The shared (positional/by-name) value cast - used by both the STRUCT and TUPLE cast switches
 	static bool StructToStructCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters);
 
 public:
 	unique_ptr<BoundCastData> Copy() const override {
-		return CopyChildCasts(
-		    make_uniq<StructBoundCastData>(target, source_indexes, target_indexes, target_null_indexes));
+		return make_uniq<StructBoundCastData>(target, source_indexes, target_indexes, target_null_indexes);
 	}
 };
 
-//! MAP -> MAP casts - the child casts cast the keys (0) and the values (1)
+//! MAP -> MAP casts - the child casts cast the keys and the values
 struct MapBoundCastData {
-	static unique_ptr<BoundCastData> BindMapToMapCast(BindCastInput &input, const LogicalType &source,
-	                                                  const LogicalType &target);
+	static constexpr idx_t KEY_CAST = 0;
+	static constexpr idx_t VALUE_CAST = 1;
+
+	//! Binds the cast with the given function, and its key and value casts
+	static BoundCastInfo BindMapToMapCast(BindCastInput &input, const LogicalType &source, const LogicalType &target,
+	                                      cast_function_t function);
 };
 
-//! STRUCT -> MAP casts - the child casts cast the keys (0) and the values of field i (i + 1)
+//! STRUCT -> MAP casts - the child casts cast the field names to keys, and the values of each field
 struct StructToMapBoundCastData {
-	static unique_ptr<BoundCastData> BindStructToMapCast(BindCastInput &input, const LogicalType &source,
-	                                                     const LogicalType &target);
+	static constexpr idx_t KEY_CAST = 0;
+	static idx_t ValueCast(idx_t field_idx) {
+		return field_idx + 1;
+	}
 };
 
 struct StructToUnionCast {
 public:
 	static bool AllowImplicitCastFromStruct(const LogicalType &source, const LogicalType &target);
 	static bool Cast(Vector &source, Vector &result, idx_t count, CastParameters &parameters);
-	static unique_ptr<BoundCastData> BindData(BindCastInput &input, const LogicalType &source,
-	                                          const LogicalType &target);
 	static BoundCastInfo Bind(BindCastInput &input, const LogicalType &source, const LogicalType &target);
 };
 

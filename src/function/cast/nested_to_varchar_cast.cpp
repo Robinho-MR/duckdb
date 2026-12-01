@@ -1,6 +1,4 @@
 #include "duckdb/function/cast/nested_to_varchar_cast.hpp"
-#include "duckdb/planner/expression/bound_cast_expression.hpp"
-#include "duckdb/planner/expression/bound_reference_expression.hpp"
 
 #include "duckdb/common/types/variant_iterator.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
@@ -116,18 +114,16 @@ bool QuotedChildCast(Vector &source, Vector &result, idx_t count, CastParameters
 
 } // namespace
 
-void NestedToVarcharCast::WrapChildCast(unique_ptr<Expression> &child_cast, const LogicalType &child_type) {
+void NestedToVarcharCast::WrapChildCast(BoundCastInfo &child_cast, const LogicalType &child_type) {
 	if (child_type.id() != LogicalTypeId::UNION && child_type.id() != LogicalTypeId::VARIANT) {
 		return;
 	}
 	// the wrapper casts the values with the original child cast, and then quotes them
-	auto stability = BoundCastExpression::GetBoundCast(child_cast->Cast<BoundFunctionExpression>()).GetStability();
-	auto cast_data = make_uniq<ChildCastsBoundCastData>();
-	cast_data->AddChildCast(std::move(child_cast));
-	BoundCastInfo quoted_cast(QuotedChildCast, std::move(cast_data));
+	auto stability = child_cast.GetStability();
+	BoundCastInfo quoted_cast(QuotedChildCast);
+	quoted_cast.AddChildCast(std::move(child_cast));
 	quoted_cast.SetStability(stability);
-	child_cast = BoundCastExpression::Create(make_uniq<BoundReferenceExpression>(child_type, static_cast<storage_t>(0)),
-	                                         LogicalType::VARCHAR, std::move(quoted_cast));
+	child_cast = std::move(quoted_cast);
 }
 
 } // namespace duckdb

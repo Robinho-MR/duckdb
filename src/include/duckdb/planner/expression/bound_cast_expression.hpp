@@ -37,14 +37,9 @@ struct BoundCastExpression {
 	static bool HasValidBindData(const BoundFunctionExpression &cast_expr);
 	static const BoundCastInfo &GetBoundCast(const BoundFunctionExpression &cast_expr);
 	static BoundCastInfo &GetBoundCastMutable(BoundFunctionExpression &cast_expr);
-	//! Propagates the statistics of the cast source through the cast (by calling the statistics callback of the cast)
-	DUCKDB_API static unique_ptr<BaseStatistics> PropagateStatistics(BoundFunctionExpression &cast_expr,
-	                                                                 const BaseStatistics &child_stats,
-	                                                                 optional_ptr<ClientContext> context = nullptr);
-	//! Propagates statistics through a cast that is not part of an expression
-	DUCKDB_API static unique_ptr<BaseStatistics>
-	PropagateStatistics(const BoundCastInfo &bound_cast, const LogicalType &source_type, const LogicalType &target_type,
-	                    const BaseStatistics &child_stats, optional_ptr<ClientContext> context = nullptr);
+	static unique_ptr<BaseStatistics> PropagateStatistics(BoundFunctionExpression &cast_expr,
+	                                                      const BaseStatistics &child_stats,
+	                                                      optional_ptr<ClientContext> context = nullptr);
 
 	//! Cast an expression to the specified SQL type if required
 	DUCKDB_API static unique_ptr<Expression> AddCastToType(Context &context, unique_ptr<Expression> expr,

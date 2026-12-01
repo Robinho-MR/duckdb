@@ -1,6 +1,5 @@
 #include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/function/cast/default_casts.hpp"
-#include "duckdb/function/cast/bound_cast_data.hpp"
 #include "duckdb/function/cast/vector_cast_helpers.hpp"
 #include "duckdb/function/cast/cast_function_set.hpp"
 
@@ -52,21 +51,16 @@ static bool EnumToVarcharCast(Vector &source, Vector &result, idx_t count, CastP
 	return true;
 }
 
-//! ENUM -> ANY casts cast to VARCHAR (child cast 0) and from VARCHAR to the target (child cast 1)
-static unique_ptr<BoundCastData> BindEnumCast(BindCastInput &input, const LogicalType &source,
-                                              const LogicalType &target) {
-	auto result = make_uniq<ChildCastsBoundCastData>();
-	result->AddChildCast(input.BindChildCast(source, LogicalType::VARCHAR));
-	result->AddChildCast(input.BindChildCast(LogicalType::VARCHAR, target));
-	return std::move(result);
-}
+//! ENUM -> ANY casts cast to VARCHAR, and then from VARCHAR to the target
+static constexpr idx_t ENUM_TO_VARCHAR_CAST = 0;
+static constexpr idx_t VARCHAR_TO_TARGET_CAST = 1;
 
 static bool EnumToAnyCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
 	Vector varchar_cast(LogicalType::VARCHAR, count);
-	if (!parameters.CastChild(0, source, varchar_cast, count)) {
+	if (!parameters.CastChild(ENUM_TO_VARCHAR_CAST, source, varchar_cast, count)) {
 		return false;
 	}
-	return parameters.CastChild(1, varchar_cast, result, count);
+	return parameters.CastChild(VARCHAR_TO_TARGET_CAST, varchar_cast, result, count);
 }
 
 BoundCastInfo DefaultCasts::EnumCastSwitch(BindCastInput &input, const LogicalType &source, const LogicalType &target) {
@@ -98,7 +92,10 @@ BoundCastInfo DefaultCasts::EnumCastSwitch(BindCastInput &input, const LogicalTy
 		}
 	}
 	// Otherwise, fall back to ANY cast
-	return BoundCastInfo(EnumToAnyCast, BindEnumCast(input, source, target));
+	BoundCastInfo result(EnumToAnyCast);
+	result.AddChildCast(input.GetCastFunction(source, LogicalType::VARCHAR));
+	result.AddChildCast(input.GetCastFunction(LogicalType::VARCHAR, target));
+	return result;
 }
 
 } // namespace duckdb

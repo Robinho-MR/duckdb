@@ -154,7 +154,7 @@ unique_ptr<BaseStatistics> CMHelper::PropagateCastStatistics(ClientContext &cont
 	auto &cast_functions = CastFunctionSet::Get(context);
 	GetCastFunctionInput get_input(context);
 	auto bound_cast = cast_functions.GetCastFunction(source_type, target_type, get_input);
-	return BoundCastExpression::PropagateStatistics(bound_cast, source_type, target_type, input_stats, context);
+	return bound_cast.PropagateStatistics(source_type, target_type, input_stats, context);
 }
 
 void CMHelper::RemapBindingMap(CompressedMaterializationInfo &info,

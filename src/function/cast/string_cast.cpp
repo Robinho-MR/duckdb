@@ -152,7 +152,8 @@ bool VectorStringToList::StringToNestedTypeCastLoop(const string_t *source_data,
 
 	auto &result_child = ListVector::GetChildMutable(result);
 	bool all_converted =
-	    parameters.CastChild(0, varchar_vector, result_child, total_list_size) && vector_cast_data.all_converted;
+	    parameters.CastChild(ListBoundCastData::ELEMENT_CAST, varchar_vector, result_child, total_list_size) &&
+	    vector_cast_data.all_converted;
 	// set the list size after the child cast, since the cast may have replaced the child buffer
 	ListVector::SetListSize(result, total_list_size);
 	if (!all_converted && parameters.nullify_parent) {
@@ -225,7 +226,7 @@ bool VectorStringToStruct::StringToNestedTypeCastLoop(const string_t *source_dat
 		}
 	}
 
-	D_ASSERT(parameters.cast_data->child_casts.size() == result_children.size());
+	D_ASSERT(parameters.cast->ChildCastCount() == result_children.size());
 
 	for (idx_t child_idx = 0; child_idx < result_children.size(); child_idx++) {
 		auto &child_varchar_vector = child_vectors[child_idx];
@@ -289,10 +290,10 @@ bool VectorStringToMap::StringToNestedTypeCastLoop(const string_t *source_data, 
 
 	auto &result_key_child = MapVector::GetKeys(result);
 	auto &result_val_child = MapVector::GetValues(result);
-	if (!parameters.CastChild(0, varchar_key_vector, result_key_child, total)) {
+	if (!parameters.CastChild(MapBoundCastData::KEY_CAST, varchar_key_vector, result_key_child, total)) {
 		vector_cast_data.all_converted = false;
 	}
-	if (!parameters.CastChild(1, varchar_val_vector, result_val_child, total)) {
+	if (!parameters.CastChild(MapBoundCastData::VALUE_CAST, varchar_val_vector, result_val_child, total)) {
 		vector_cast_data.all_converted = false;
 	}
 	// set the list size after the child casts, since the casts may have replaced the child buffers
@@ -403,7 +404,8 @@ bool VectorStringToArray::StringToNestedTypeCastLoop(const string_t *source_data
 	D_ASSERT(total == child_count);
 
 	auto &result_child = ArrayVector::GetChildMutable(result);
-	bool cast_result = parameters.CastChild(0, varchar_vector, result_child, child_count);
+	bool cast_result =
+	    parameters.CastChild(ArrayBoundCastData::ELEMENT_CAST, varchar_vector, result_child, child_count);
 
 	return all_lengths_match && cast_result && vector_cast_data.all_converted;
 }
@@ -479,22 +481,19 @@ BoundCastInfo DefaultCasts::StringCastSwitch(BindCastInput &input, const Logical
 		return &DefaultCasts::ReinterpretCast;
 	case LogicalTypeId::LIST:
 		// the second argument allows for a secondary casting function to be passed in the CastParameters
-		return BoundCastInfo(
-		    &StringToNestedTypeCast<VectorStringToList>,
-		    ListBoundCastData::BindListToListCast(input, LogicalType::LIST(LogicalType::VARCHAR), target));
+		return ListBoundCastData::BindListToListCast(input, LogicalType::LIST(LogicalType::VARCHAR), target,
+		                                             &StringToNestedTypeCast<VectorStringToList>);
 	case LogicalTypeId::ARRAY:
 		// the second argument allows for a secondary casting function to be passed in the CastParameters
-		return BoundCastInfo(&StringToNestedTypeCast<VectorStringToArray>,
-		                     ArrayBoundCastData::BindArrayToArrayCast(
-		                         input, LogicalType::ARRAY(LogicalType::VARCHAR, optional_idx()), target));
+		return ArrayBoundCastData::BindArrayToArrayCast(input, LogicalType::ARRAY(LogicalType::VARCHAR, optional_idx()),
+		                                                target, &StringToNestedTypeCast<VectorStringToArray>);
 	case LogicalTypeId::STRUCT:
 	case LogicalTypeId::TUPLE:
-		return BoundCastInfo(&StringToNestedTypeCast<VectorStringToStruct>,
-		                     StructBoundCastData::BindStructToStructCast(input, InitVarcharStructType(target), target));
+		return StructBoundCastData::BindStructToStructCast(input, InitVarcharStructType(target), target,
+		                                                   &StringToNestedTypeCast<VectorStringToStruct>);
 	case LogicalTypeId::MAP:
-		return BoundCastInfo(&StringToNestedTypeCast<VectorStringToMap>,
-		                     MapBoundCastData::BindMapToMapCast(
-		                         input, LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR), target));
+		return MapBoundCastData::BindMapToMapCast(input, LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR),
+		                                          target, &StringToNestedTypeCast<VectorStringToMap>);
 	case LogicalTypeId::BIGNUM:
 		return BoundCastInfo(&Bignum::VarcharToBignumCast);
 	default:

@@ -109,13 +109,14 @@ static bool WriteVariantResultData(ToVariantSourceData &source, ToVariantGlobalR
 }
 
 struct VariantCastData : BoundCastData {
-	explicit VariantCastData(LogicalType shredded_type_p) : shredded_type(std::move(shredded_type_p)) {
+	explicit VariantCastData(const LogicalType &source_type_p)
+	    : shredded_type(VariantUtils::ShreddedType(source_type_p)) {
 	}
 
 	LogicalType shredded_type;
 
 	unique_ptr<BoundCastData> Copy() const override {
-		return make_uniq<VariantCastData>(shredded_type);
+		return make_uniq<VariantCastData>(*this);
 	}
 };
 
@@ -283,8 +284,7 @@ BoundCastInfo DefaultCasts::ImplicitToVariantCast(BindCastInput &input, const Lo
 		//! TYPE has no VARIANT representation - only NULL values can be cast
 		return TryVectorNullCast;
 	}
-	return BoundCastInfo(variant::CastToVARIANT,
-	                     make_uniq<variant::VariantCastData>(VariantUtils::ShreddedType(source)),
+	return BoundCastInfo(variant::CastToVARIANT, make_uniq<variant::VariantCastData>(source),
 	                     variant::CastToVariantLocalState);
 }
 

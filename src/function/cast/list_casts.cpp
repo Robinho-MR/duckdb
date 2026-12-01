@@ -13,13 +13,13 @@
 
 namespace duckdb {
 
-unique_ptr<BoundCastData> ListBoundCastData::BindListToListCast(BindCastInput &input, const LogicalType &source,
-                                                                const LogicalType &target) {
-	auto result = make_uniq<ChildCastsBoundCastData>();
+BoundCastInfo ListBoundCastData::BindListToListCast(BindCastInput &input, const LogicalType &source,
+                                                    const LogicalType &target, cast_function_t function) {
+	BoundCastInfo result(function);
 	auto &target_child_type =
 	    target.id() == LogicalTypeId::ARRAY ? ArrayType::GetChildType(target) : ListType::GetChildType(target);
-	result->AddChildCast(input.BindChildCast(ListType::GetChildType(source), target_child_type));
-	return std::move(result);
+	result.AddChildCast(input.GetCastFunction(ListType::GetChildType(source), target_child_type));
+	return result;
 }
 
 bool ListCast::ListToListCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
@@ -57,7 +57,8 @@ bool ListCast::ListToListCast(Vector &source, Vector &result, idx_t count, CastP
 		}
 		ListVector::Reserve(result, source_size);
 		auto &append_vector = ListVector::GetChildMutable(result);
-		bool all_succeeded = parameters.CastChild(0, source_cc, append_vector, source_size);
+		bool all_succeeded =
+		    parameters.CastChild(ListBoundCastData::ELEMENT_CAST, source_cc, append_vector, source_size);
 		ListVector::SetListSize(result, source_size);
 		D_ASSERT(ListVector::GetListSize(result) == source_size);
 		return all_succeeded;
@@ -96,7 +97,8 @@ bool ListCast::ListToListCast(Vector &source, Vector &result, idx_t count, CastP
 	Vector source_slice(source_cc, child_sel, child_count);
 	ListVector::Reserve(result, child_count);
 	auto &append_vector = ListVector::GetChildMutable(result);
-	bool all_succeeded = parameters.CastChild(0, source_slice, append_vector, child_count);
+	bool all_succeeded =
+	    parameters.CastChild(ListBoundCastData::ELEMENT_CAST, source_slice, append_vector, child_count);
 	ListVector::SetListSize(result, child_count);
 	return all_succeeded;
 }
@@ -200,7 +202,7 @@ static bool ListToArrayCast(Vector &source, Vector &result, idx_t count, CastPar
 		if (ldata.offset == 0) {
 			// Fast path: offset is zero, we can just cast `array_size` elements of the child vectors directly
 			// Since the list was constant, there can only be one sequence of data in the child vector
-			return parameters.CastChild(0, source_cc, result_cc, array_size);
+			return parameters.CastChild(ListBoundCastData::ELEMENT_CAST, source_cc, result_cc, array_size);
 		}
 
 		// Else, we need to copy the range we want to cast to a new vector and cast that
@@ -210,7 +212,7 @@ static bool ListToArrayCast(Vector &source, Vector &result, idx_t count, CastPar
 
 		Vector payload_vector(source_cc.GetType(), array_size);
 		VectorOperations::Copy(source_cc, payload_vector, ldata.offset + array_size, ldata.offset, 0);
-		return parameters.CastChild(0, payload_vector, result_cc, array_size);
+		return parameters.CastChild(ListBoundCastData::ELEMENT_CAST, payload_vector, result_cc, array_size);
 
 	} else {
 		source.Flatten();
@@ -262,7 +264,7 @@ static bool ListToArrayCast(Vector &source, Vector &result, idx_t count, CastPar
 			Vector source_slice(source_cc, child_sel, child_count);
 			Vector payload_vector(result_cc.GetType(), child_count);
 
-			bool ok = parameters.CastChild(0, source_slice, payload_vector, child_count);
+			bool ok = parameters.CastChild(ListBoundCastData::ELEMENT_CAST, source_slice, payload_vector, child_count);
 			if (all_ok && !ok) {
 				all_ok = false;
 				HandleCastError::AssignError(*parameters.error_message, parameters);
@@ -289,7 +291,8 @@ static bool ListToArrayCast(Vector &source, Vector &result, idx_t count, CastPar
 				VectorOperations::Copy(source_cc, list_cast_input, list_entry.offset + array_size, list_entry.offset,
 				                       0);
 
-				bool ok = parameters.CastChild(0, list_cast_input, list_cast_output, array_size);
+				bool ok = parameters.CastChild(ListBoundCastData::ELEMENT_CAST, list_cast_input, list_cast_output,
+				                               array_size);
 				if (all_ok && !ok) {
 					all_ok = false;
 					HandleCastError::AssignError(*parameters.error_message, parameters);
@@ -308,17 +311,19 @@ static bool ListToArrayCast(Vector &source, Vector &result, idx_t count, CastPar
 BoundCastInfo DefaultCasts::ListCastSwitch(BindCastInput &input, const LogicalType &source, const LogicalType &target) {
 	switch (target.id()) {
 	case LogicalTypeId::LIST: {
-		BoundCastInfo result(ListCast::ListToListCast, ListBoundCastData::BindListToListCast(input, source, target));
+		auto result = ListBoundCastData::BindListToListCast(input, source, target, ListCast::ListToListCast);
 		result.SetStatisticsCallback(CastStatistics::PropagateListToList);
 		return result;
 	}
 	case LogicalTypeId::VARCHAR: {
-		auto cast_data = ListBoundCastData::BindListToListCast(input, source, LogicalType::LIST(LogicalType::VARCHAR));
-		NestedToVarcharCast::WrapChildCast(cast_data->child_casts[0], ListType::GetChildType(source));
-		return BoundCastInfo(ListToVarcharCast, std::move(cast_data));
+		auto result = ListBoundCastData::BindListToListCast(input, source, LogicalType::LIST(LogicalType::VARCHAR),
+		                                                    ListToVarcharCast);
+		NestedToVarcharCast::WrapChildCast(result.GetChildCastMutable(ListBoundCastData::ELEMENT_CAST),
+		                                   ListType::GetChildType(source));
+		return result;
 	}
 	case LogicalTypeId::ARRAY:
-		return BoundCastInfo(ListToArrayCast, ListBoundCastData::BindListToListCast(input, source, target));
+		return ListBoundCastData::BindListToListCast(input, source, target, ListToArrayCast);
 	default:
 		return DefaultCasts::TryVectorNullCast;
 	}

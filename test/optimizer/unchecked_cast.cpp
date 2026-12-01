@@ -8,7 +8,6 @@
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
-#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/planner.hpp"
@@ -27,17 +26,6 @@ static BoundCastInfo GetDefaultCast(const LogicalType &source, const LogicalType
 	CastFunctionSet function_set;
 	auto input = GetCastFunctionInput::Default();
 	return function_set.GetCastFunction(source, target, input);
-}
-
-//! Propagates statistics through a standalone cast, keeping the (possibly specialized) cast
-static unique_ptr<BaseStatistics> PropagateCastStatistics(BoundCastInfo &cast, const LogicalType &source,
-                                                          const LogicalType &target, const BaseStatistics &stats) {
-	auto expr = BoundCastExpression::Create(make_uniq<BoundReferenceExpression>(source, static_cast<storage_t>(0)),
-	                                        target, std::move(cast));
-	auto &cast_expr = expr->Cast<BoundFunctionExpression>();
-	auto result = BoundCastExpression::PropagateStatistics(cast_expr, stats);
-	cast = BoundCastExpression::GetBoundCast(cast_expr).Copy();
-	return result;
 }
 
 static BaseStatistics CreateNumericStats(const LogicalType &type, const Value &min, const Value &max) {
@@ -127,36 +115,32 @@ static bool TinyintToBigintOffsetCast(Vector &source, Vector &result, idx_t coun
 	return VectorCastHelpers::TemplatedCastLoop<int8_t, int64_t, OffsetCast>(source, result, count, parameters);
 }
 
-static unique_ptr<BaseStatistics> TinyintToBigintOffsetStatistics(optional_ptr<ClientContext> context,
-                                                                  FunctionStatisticsInput &input) {
-	auto &child_stats = input.child_stats[0];
-	auto &target_type = input.expr.GetReturnType();
-	if (child_stats.GetStatsType() != StatisticsType::NUMERIC_STATS || !NumericStats::HasMinMax(child_stats)) {
+static unique_ptr<BaseStatistics> TinyintToBigintOffsetStatistics(CastStatisticsInput &input) {
+	if (input.child_stats.GetStatsType() != StatisticsType::NUMERIC_STATS ||
+	    !NumericStats::HasMinMax(input.child_stats)) {
 		return nullptr;
 	}
-	auto result = NumericStats::CreateEmpty(target_type);
-	result.CopyBase(child_stats);
-	auto min = NumericStats::Min(child_stats).GetValue<int8_t>();
-	auto max = NumericStats::Max(child_stats).GetValue<int8_t>();
+	auto result = NumericStats::CreateEmpty(input.target_type);
+	result.CopyBase(input.child_stats);
+	auto min = NumericStats::Min(input.child_stats).GetValue<int8_t>();
+	auto max = NumericStats::Max(input.child_stats).GetValue<int8_t>();
 	NumericStats::SetMin(result, Value::BIGINT(static_cast<int64_t>(min) + 1));
 	NumericStats::SetMax(result, Value::BIGINT(static_cast<int64_t>(max) + 1));
 	return result.ToUnique();
 }
 
-static unique_ptr<BaseStatistics> BigintToTinyintOffsetStatistics(optional_ptr<ClientContext> context,
-                                                                  FunctionStatisticsInput &input) {
-	auto &child_stats = input.child_stats[0];
-	auto &target_type = input.expr.GetReturnType();
-	if (child_stats.GetStatsType() != StatisticsType::NUMERIC_STATS || !NumericStats::HasMinMax(child_stats)) {
+static unique_ptr<BaseStatistics> BigintToTinyintOffsetStatistics(CastStatisticsInput &input) {
+	if (input.child_stats.GetStatsType() != StatisticsType::NUMERIC_STATS ||
+	    !NumericStats::HasMinMax(input.child_stats)) {
 		return nullptr;
 	}
-	auto min = BigIntValue::Get(NumericStats::Min(child_stats));
-	auto max = BigIntValue::Get(NumericStats::Max(child_stats));
+	auto min = BigIntValue::Get(NumericStats::Min(input.child_stats));
+	auto max = BigIntValue::Get(NumericStats::Max(input.child_stats));
 	if (min < -129 || max > 126) {
 		return nullptr;
 	}
-	auto result = NumericStats::CreateEmpty(target_type);
-	result.CopyBase(child_stats);
+	auto result = NumericStats::CreateEmpty(input.target_type);
+	result.CopyBase(input.child_stats);
 	NumericStats::SetMin(result, Value::TINYINT(static_cast<int8_t>(min + 1)));
 	NumericStats::SetMax(result, Value::TINYINT(static_cast<int8_t>(max + 1)));
 	return result.ToUnique();
@@ -176,7 +160,7 @@ TEST_CASE("Cast statistics only specialize proven native integer ranges", "[opti
 
 	auto safe_stats = CreateNumericStats(LogicalType::BIGINT, Value::BIGINT(-128), Value::BIGINT(127));
 	auto safe_cast = checked_cast.Copy();
-	auto propagated = PropagateCastStatistics(safe_cast, LogicalType::BIGINT, LogicalType::TINYINT, safe_stats);
+	auto propagated = safe_cast.PropagateStatistics(LogicalType::BIGINT, LogicalType::TINYINT, safe_stats);
 	REQUIRE(propagated);
 	REQUIRE(NumericStats::Min(*propagated) == Value::TINYINT(-128));
 	REQUIRE(NumericStats::Max(*propagated) == Value::TINYINT(127));
@@ -185,23 +169,21 @@ TEST_CASE("Cast statistics only specialize proven native integer ranges", "[opti
 	auto all_null_stats = NumericStats::CreateEmpty(LogicalType::BIGINT);
 	all_null_stats.Set(StatsInfo::CAN_HAVE_NULL_VALUES);
 	auto all_null_cast = checked_cast.Copy();
-	auto all_null_result =
-	    PropagateCastStatistics(all_null_cast, LogicalType::BIGINT, LogicalType::TINYINT, all_null_stats);
+	auto all_null_result = all_null_cast.PropagateStatistics(LogicalType::BIGINT, LogicalType::TINYINT, all_null_stats);
 	REQUIRE(all_null_result);
 	REQUIRE(all_null_result->CanHaveNull());
 	REQUIRE(!all_null_result->CanHaveNoNull());
-	// a cast of only NULL values is NULL - the cast itself is not consulted
-	REQUIRE(all_null_cast.Equals(checked_cast));
+	REQUIRE(all_null_cast.Equals(checked_cast) != UNCHECKED_CASTS_ENABLED);
 
 	// Re-running propagation with unsafe statistics must restore the checked implementation.
 	auto unsafe_stats = CreateNumericStats(LogicalType::BIGINT, Value::BIGINT(-129), Value::BIGINT(127));
-	REQUIRE(!PropagateCastStatistics(safe_cast, LogicalType::BIGINT, LogicalType::TINYINT, unsafe_stats));
+	REQUIRE(!safe_cast.PropagateStatistics(LogicalType::BIGINT, LogicalType::TINYINT, unsafe_stats));
 	REQUIRE(safe_cast.Equals(checked_cast));
 
 	auto boolean_cast = GetDefaultCast(LogicalType::INTEGER, LogicalType::BOOLEAN);
 	auto boolean_stats = CreateNumericStats(LogicalType::INTEGER, Value::INTEGER(0), Value::INTEGER(1));
 	auto checked_boolean_cast = boolean_cast.Copy();
-	REQUIRE(!PropagateCastStatistics(boolean_cast, LogicalType::INTEGER, LogicalType::BOOLEAN, boolean_stats));
+	REQUIRE(!boolean_cast.PropagateStatistics(LogicalType::INTEGER, LogicalType::BOOLEAN, boolean_stats));
 	REQUIRE(boolean_cast.Equals(checked_boolean_cast));
 
 	auto hugeint_cast = GetDefaultCast(LogicalType::HUGEINT, LogicalType::TINYINT);
@@ -220,7 +202,7 @@ TEST_CASE("Specialized casts preserve vector encodings and validity", "[optimize
 	auto checked_cast = GetDefaultCast(LogicalType::BIGINT, LogicalType::TINYINT);
 	auto cast = checked_cast.Copy();
 	auto stats = CreateNumericStats(LogicalType::BIGINT, Value::BIGINT(-128), Value::BIGINT(127));
-	REQUIRE(PropagateCastStatistics(cast, LogicalType::BIGINT, LogicalType::TINYINT, stats));
+	REQUIRE(cast.PropagateStatistics(LogicalType::BIGINT, LogicalType::TINYINT, stats));
 	REQUIRE(cast.Equals(checked_cast) != UNCHECKED_CASTS_ENABLED);
 
 	Vector flat(LogicalType::BIGINT, 4);
@@ -317,30 +299,46 @@ TEST_CASE("Statistics specialize casts only after a successful proof", "[optimiz
 	REQUIRE_FAIL(connection.Query("SELECT sum(i::TINYINT) FROM unsafe_values"));
 }
 
-TEST_CASE("Statistics specialize the element cast of a LIST cast", "[optimizer][cast]") {
+TEST_CASE("Statistics specialize the child casts of nested casts", "[optimizer][cast]") {
 	DuckDB db;
 	Connection connection(db);
-	REQUIRE_NO_FAIL(connection.Query("CREATE TABLE safe_lists AS SELECT [i, i + 1]::BIGINT[] l FROM range(126) t(i)"));
 	REQUIRE_NO_FAIL(
-	    connection.Query("CREATE TABLE unsafe_lists AS SELECT [i, i + 1]::BIGINT[] l FROM range(255) t(i)"));
+	    connection.Query("CREATE TABLE safe_values AS SELECT [i, i + 1]::BIGINT[] l, [i, i + 1]::BIGINT[2] a, "
+	                     "{'x': i, 'y': i::VARCHAR}::STRUCT(x BIGINT, y VARCHAR) s FROM range(126) t(i)"));
+	REQUIRE_NO_FAIL(
+	    connection.Query("CREATE TABLE unsafe_values AS SELECT [i, i + 1]::BIGINT[] l, [i, i + 1]::BIGINT[2] "
+	                     "a, {'x': i, 'y': i::VARCHAR}::STRUCT(x BIGINT, y VARCHAR) s FROM range(255) t(i)"));
 
-	connection.BeginTransaction();
 	auto checked_element_cast = GetDefaultCast(LogicalType::BIGINT, LogicalType::TINYINT);
-	for (auto safe : {true, false}) {
-		auto plan = OptimizeQuery(connection, safe ? "SELECT l::TINYINT[] FROM safe_lists"
-		                                           : "SELECT l::TINYINT[] FROM unsafe_lists");
-		auto cast = FindCast(*plan);
-		REQUIRE(cast);
-		// the element cast is a regular cast expression - it is specialized by its own statistics callback
-		auto &element_cast = BoundCastExpression::GetBoundCast(*cast).GetCastData()->GetChildCast(0);
-		REQUIRE(element_cast.Equals(checked_element_cast) != (safe && UNCHECKED_CASTS_ENABLED));
+	struct NestedCastQuery {
+		const char *expression;
+		idx_t child_idx;
+	};
+	const NestedCastQuery queries[] = {{"l::TINYINT[]", 0}, {"a::TINYINT[2]", 0}, {"s::STRUCT(x TINYINT)", 0}};
+	connection.BeginTransaction();
+	for (auto &query : queries) {
+		for (auto safe : {true, false}) {
+			auto sql =
+			    StringUtil::Format("SELECT %s FROM %s", query.expression, safe ? "safe_values" : "unsafe_values");
+			auto plan = OptimizeQuery(connection, sql);
+			auto cast = FindCast(*plan);
+			REQUIRE(cast);
+			auto &child_cast = BoundCastExpression::GetBoundCast(*cast).GetChildCast(query.child_idx);
+			REQUIRE(child_cast.Equals(checked_element_cast) != (safe && UNCHECKED_CASTS_ENABLED));
+		}
 	}
 	connection.Rollback();
 
-	auto safe_result = connection.Query("SELECT max(list_max(l::TINYINT[])) FROM safe_lists");
+	auto safe_result = connection.Query(
+	    "SELECT max(list_max(l::TINYINT[])), max(list_max(a::TINYINT[2])), max((s::STRUCT(x TINYINT)).x) "
+	    "FROM safe_values");
 	REQUIRE_NO_FAIL(*safe_result);
 	REQUIRE(CHECK_COLUMN(safe_result, 0, {126}));
-	REQUIRE_FAIL(connection.Query("SELECT max(list_max(l::TINYINT[])) FROM unsafe_lists"));
+	REQUIRE(CHECK_COLUMN(safe_result, 1, {126}));
+	REQUIRE(CHECK_COLUMN(safe_result, 2, {125}));
+	REQUIRE_FAIL(connection.Query("SELECT max(list_max(l::TINYINT[])) FROM unsafe_values"));
+	REQUIRE_FAIL(connection.Query("SELECT max(list_max(a::TINYINT[2])) FROM unsafe_values"));
+	REQUIRE_FAIL(connection.Query("SELECT max((s::STRUCT(x TINYINT)).x) FROM unsafe_values"));
 }
 
 TEST_CASE("Compressed materialization uses cast-owned proofs", "[optimizer][cast]") {

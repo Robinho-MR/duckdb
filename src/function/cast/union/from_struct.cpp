@@ -134,27 +134,20 @@ bool StructToUnionCast::Cast(Vector &source, Vector &result, idx_t count, CastPa
 
 // Bind cast
 
-unique_ptr<BoundCastData> StructToUnionCast::BindData(BindCastInput &input, const LogicalType &source,
-                                                      const LogicalType &target) {
+BoundCastInfo StructToUnionCast::Bind(BindCastInput &input, const LogicalType &source, const LogicalType &target) {
 	D_ASSERT(source.id() == LogicalTypeId::STRUCT);
 	D_ASSERT(target.id() == LogicalTypeId::UNION);
 
 	auto result_child_count = StructType::GetChildCount(target);
 	D_ASSERT(result_child_count == StructType::GetChildCount(source));
 
-	auto result = make_uniq<StructBoundCastData>(target, result_child_count);
+	BoundCastInfo result(&StructToUnionCast::Cast, make_uniq<StructBoundCastData>(target, result_child_count));
 	for (idx_t i = 0; i < result_child_count; i++) {
 		auto &source_child = StructType::GetChildType(source, i);
 		auto &target_child = StructType::GetChildType(target, i);
-
-		result->AddChildCast(input.BindChildCast(source_child, target_child));
+		result.AddChildCast(input.GetCastFunction(source_child, target_child));
 	}
-	return std::move(result);
-}
-
-BoundCastInfo StructToUnionCast::Bind(BindCastInput &input, const LogicalType &source, const LogicalType &target) {
-	auto cast_data = StructToUnionCast::BindData(input, source, target);
-	return BoundCastInfo(&StructToUnionCast::Cast, std::move(cast_data));
+	return result;
 }
 
 } // namespace duckdb

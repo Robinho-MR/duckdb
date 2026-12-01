@@ -1,6 +1,5 @@
 #include "duckdb/function/cast/default_casts.hpp"
 #include "duckdb/function/cast/cast_statistics.hpp"
-#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/function/cast/vector_cast_helpers.hpp"
 #include "duckdb/common/operator/string_cast.hpp"
 #include "duckdb/common/operator/numeric_cast.hpp"
@@ -21,13 +20,11 @@ struct UncheckedNumericCast {
 };
 
 template <class SRC, class DST>
-static unique_ptr<BaseStatistics> PropagateNumericCastStatistics(optional_ptr<ClientContext> context,
-                                                                 FunctionStatisticsInput &input) {
-	auto &bound_cast = BoundCastExpression::GetBoundCastMutable(input.expr);
-	bound_cast.ReplaceFunction(&VectorCastHelpers::TryCastLoop<SRC, DST, duckdb::NumericTryCast>);
-	auto result = CastStatistics::Propagate(context, input);
+static unique_ptr<BaseStatistics> PropagateNumericCastStatistics(CastStatisticsInput &input) {
+	input.cast.ReplaceFunction(&VectorCastHelpers::TryCastLoop<SRC, DST, duckdb::NumericTryCast>);
+	auto result = CastStatistics::TryPropagate(input.child_stats, input.source_type, input.target_type);
 	if (result) {
-		bound_cast.ReplaceFunction(&VectorCastHelpers::TemplatedCastLoop<SRC, DST, UncheckedNumericCast>);
+		input.cast.ReplaceFunction(&VectorCastHelpers::TemplatedCastLoop<SRC, DST, UncheckedNumericCast>);
 	}
 	return result;
 }
