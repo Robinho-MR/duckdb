@@ -78,6 +78,7 @@
 #include "duckdb/common/enums/set_scope.hpp"
 #include "duckdb/common/enums/set_type.hpp"
 #include "duckdb/common/enums/show_behavior.hpp"
+#include "duckdb/common/enums/sql_lint_level.hpp"
 #include "duckdb/common/enums/statement_type.hpp"
 #include "duckdb/common/enums/storage_block_prefetch.hpp"
 #include "duckdb/common/enums/subquery_type.hpp"
@@ -6094,6 +6095,24 @@ const char* EnumUtil::ToChars<RowGroupAppendMode>(RowGroupAppendMode value) {
 template<>
 RowGroupAppendMode EnumUtil::FromString<RowGroupAppendMode>(const char *value) {
 	return static_cast<RowGroupAppendMode>(StringUtil::StringToEnum(GetRowGroupAppendModeValues(), 3, "RowGroupAppendMode", value));
+}
+
+const StringUtil::EnumStringLiteral *GetSQLLintLevelValues() {
+	static constexpr StringUtil::EnumStringLiteral values[] {
+		{ static_cast<uint32_t>(SQLLintLevel::OFF), "OFF" },
+		{ static_cast<uint32_t>(SQLLintLevel::ON), "ON" }
+	};
+	return values;
+}
+
+template<>
+const char* EnumUtil::ToChars<SQLLintLevel>(SQLLintLevel value) {
+	return StringUtil::EnumToString(GetSQLLintLevelValues(), 2, "SQLLintLevel", static_cast<uint32_t>(value));
+}
+
+template<>
+SQLLintLevel EnumUtil::FromString<SQLLintLevel>(const char *value) {
+	return static_cast<SQLLintLevel>(StringUtil::StringToEnum(GetSQLLintLevelValues(), 2, "SQLLintLevel", value));
 }
 
 const StringUtil::EnumStringLiteral *GetSampleMethodValues() {

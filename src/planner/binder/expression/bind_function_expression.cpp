@@ -6,6 +6,7 @@
 #include "duckdb/catalog/catalog_entry/window_function_catalog_entry.hpp"
 #include "duckdb/common/assert.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/lambda_expression.hpp"
@@ -305,9 +306,31 @@ BindResult ExpressionBinder::BindHasErrorFunction(FunctionExpression &function, 
 	return BindExpression(expr_ptr->Cast<OperatorExpression>(), depth);
 }
 
+void ExpressionBinder::LintLikeWithoutWildcard(const FunctionExpression &function) {
+	auto &name = function.FunctionName();
+	if (name != "~~" && name != "!~~") {
+		return;
+	}
+	vector<reference<const ParsedExpression>> arguments;
+	for (auto &child : function.Children()) {
+		arguments.push_back(child);
+	}
+	if (arguments.size() != 2 || arguments[1].get().GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return;
+	}
+	auto &literal = arguments[1].get().Cast<ConstantExpression>().GetLiteral();
+	if (literal.kind != LiteralKind::STRING || literal.text.find_first_of("%_") != string::npos) {
+		return;
+	}
+	binder.EmitLintWarning(
+	    "like-without-wildcard",
+	    StringUtil::Format("'%s' has no wildcard in the pattern. Use = or != instead.", function.ToString()));
+}
+
 BindResult ExpressionBinder::BindExpression(FunctionExpression &function, idx_t depth,
                                             unique_ptr<ParsedExpression> &expr_ptr) {
 	auto &func = BindFunction(function);
+	LintLikeWithoutWildcard(function);
 
 	switch (func.type) {
 	case CatalogType::AGGREGATE_FUNCTION_ENTRY:

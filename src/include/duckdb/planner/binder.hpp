@@ -219,6 +219,8 @@ struct GlobalBinderState {
 	identifier_map_t<unique_ptr<TableRef>> replacement_scans;
 	//! Using column sets
 	vector<unique_ptr<UsingColumnSet>> using_column_sets;
+	//! The SQL lint warnings that were already emitted for this query
+	unordered_set<string> emitted_lint_warnings;
 	//! The set of parameter expressions bound by this binder
 	optional_ptr<BoundParameterMap> parameters;
 	//! The parameters declared by the statement text, as found by the parser
@@ -419,6 +421,16 @@ public:
 
 	void SetBindingMode(BindingMode mode);
 	BindingMode GetBindingMode();
+	//! Emits a warning for a query that is valid but likely not what was intended (if sql_lint_level is ON)
+	void EmitLintWarning(const string &rule, const string &message);
+	//! Whether SQL lint warnings are enabled for the current query
+	bool IsLintEnabled();
+	//! Lints a CTE name that shadows a table, view or other CTE
+	void LintCTEName(const Identifier &ctename);
+	//! Lints WHERE conditions that filter the NULL rows produced by an outer join
+	void LintWhereOnOuterJoin(const Expression &where_clause, const vector<TableIndex> &null_extended_tables);
+	//! Lints the conjuncts of an outer join condition that only reference the preserved side of the join
+	void LintOuterJoinCondition(const Expression &condition, const vector<TableIndex> &preserved_tables);
 	void AddTableName(string table_name);
 	void AddReplacementScan(const Identifier &table_name, unique_ptr<TableRef> replacement);
 	const unordered_set<string> &GetTableNames();

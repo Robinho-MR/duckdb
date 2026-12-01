@@ -1,4 +1,6 @@
 #include "duckdb/parser/expression/comparison_expression.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -179,7 +181,32 @@ unique_ptr<Expression> ExpressionBinder::CreateBoundComparison(ExpressionType co
 	}
 }
 
+bool ExpressionBinder::IsNullLiteral(const ParsedExpression &expr) {
+	return expr.GetExpressionClass() == ExpressionClass::CONSTANT &&
+	       expr.Cast<ConstantExpression>().GetLiteral().IsNull();
+}
+
+static bool IsNullSensitiveComparison(ExpressionType type) {
+	switch (type) {
+	case ExpressionType::COMPARE_EQUAL:
+	case ExpressionType::COMPARE_NOTEQUAL:
+	case ExpressionType::COMPARE_LESSTHAN:
+	case ExpressionType::COMPARE_GREATERTHAN:
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		return true;
+	default:
+		return false;
+	}
+}
+
 BindResult ExpressionBinder::BindExpression(ComparisonExpression &expr, idx_t depth) {
+	if (IsNullSensitiveComparison(expr.GetExpressionType()) &&
+	    (IsNullLiteral(expr.Left()) || IsNullLiteral(expr.Right()))) {
+		binder.EmitLintWarning("null-comparison", StringUtil::Format("'%s' always evaluates to NULL. Use IS [NOT] NULL "
+		                                                             "or IS [NOT] DISTINCT FROM to compare with NULL.",
+		                                                             expr.ToString()));
+	}
 	// first try to bind the children of the case expression
 	ErrorData error;
 	auto left = BindChild(expr.LeftMutable(), depth, error);

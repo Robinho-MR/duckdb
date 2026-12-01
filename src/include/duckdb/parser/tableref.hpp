@@ -39,6 +39,8 @@ public:
 	shared_ptr<ExternalDependency> external_dependency;
 	//! Aliases for the column names
 	vector<Identifier> column_name_alias;
+	//! Whether the LATERAL keyword was written (not serialized, only used for linting)
+	bool lateral = false;
 
 public:
 	//! Convert the object to a string

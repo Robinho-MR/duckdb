@@ -29,6 +29,7 @@ namespace duckdb {
 class Binder;
 class ClientContext;
 class ColumnQualifier;
+class FunctionExpression;
 class QueryNode;
 
 class ScalarFunctionCatalogEntry;
@@ -251,6 +252,10 @@ public:
 	void ReplaceMacroParametersInLambda(FunctionExpression &function, vector<identifier_set_t> &lambda_params);
 
 	static LogicalType GetExpressionReturnType(const Expression &expr);
+	//! Whether the parsed expression is the NULL literal
+	static bool IsNullLiteral(const ParsedExpression &expr);
+	//! Lints a LIKE whose pattern has no wildcards
+	void LintLikeWithoutWildcard(const FunctionExpression &function);
 
 	virtual unique_ptr<ParsedExpression> QualifyColumnName(ColumnRefExpression &col_ref, ErrorData &error);
 

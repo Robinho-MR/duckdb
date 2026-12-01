@@ -1,6 +1,7 @@
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/common/exception/parser_exception.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/aggregate/distributive_function_utils.hpp"
@@ -23,6 +24,10 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include <algorithm>
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_expanded_expression.hpp"
 #include "duckdb/planner/expression_binder/column_alias_binder.hpp"
@@ -535,6 +540,68 @@ Identifier Binder::GetExpressionName(const ParsedExpression &expr) {
 	return expr.GetName();
 }
 
+static bool IsColumnOfTables(const Expression &expr, const vector<TableIndex> &tables) {
+	if (BoundCastExpression::IsCast(expr)) {
+		return IsColumnOfTables(BoundCastExpression::Child(expr.Cast<BoundFunctionExpression>()), tables);
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+		return false;
+	}
+	auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
+	return std::find(tables.begin(), tables.end(), binding.table_index) != tables.end();
+}
+
+void Binder::LintWhereOnOuterJoin(const Expression &where_clause, const vector<TableIndex> &null_extended_tables) {
+	if (where_clause.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		for (auto &child : where_clause.Cast<BoundConjunctionExpression>().GetChildren()) {
+			LintWhereOnOuterJoin(*child, null_extended_tables);
+		}
+		return;
+	}
+	if (!BoundComparisonExpression::IsComparison(where_clause)) {
+		return;
+	}
+	switch (where_clause.GetExpressionType()) {
+	case ExpressionType::COMPARE_DISTINCT_FROM:
+	case ExpressionType::COMPARE_NOT_DISTINCT_FROM:
+		return;
+	default:
+		break;
+	}
+	bool filters_null_extended_column = false;
+	ExpressionIterator::EnumerateChildren(where_clause, [&](const Expression &child) {
+		if (IsColumnOfTables(child, null_extended_tables)) {
+			filters_null_extended_column = true;
+		}
+	});
+	if (filters_null_extended_column) {
+		EmitLintWarning("outer-join-filtered-in-where",
+		                StringUtil::Format("The WHERE condition '%s' filters out the NULL rows produced by an outer "
+		                                   "join, which turns it into an inner join. Move the condition to the ON "
+		                                   "clause to keep the outer join semantics, or use an INNER JOIN.",
+		                                   where_clause.ToString()));
+	}
+}
+
+static void LintHavingWithoutAggregate(Binder &binder, const SelectNode &statement, const Expression &having,
+                                       TableIndex aggregate_index, TableIndex window_index) {
+	bool is_plain_filter = true;
+	ExpressionIterator::VisitExpressionClass(having, ExpressionClass::BOUND_COLUMN_REF, [&](const Expression &child) {
+		auto &binding = child.Cast<BoundColumnRefExpression>().Binding();
+		if (binding.table_index == aggregate_index || binding.table_index == window_index) {
+			is_plain_filter = false;
+		}
+	});
+	ExpressionIterator::VisitExpressionClass(having, ExpressionClass::BOUND_SUBQUERY,
+	                                         [&](const Expression &) { is_plain_filter = false; });
+	if (is_plain_filter) {
+		binder.EmitLintWarning("having-without-aggregate",
+		                       StringUtil::Format("The HAVING clause '%s' does not contain an aggregate. Conditions "
+		                                          "on non-aggregated values belong in the WHERE clause.",
+		                                          statement.having->ToString()));
+	}
+}
+
 BoundStatement Binder::BindSelectNode(SelectNode &statement, BoundStatement from_table) {
 	D_ASSERT(from_table.plan);
 	D_ASSERT(!statement.from_table);
@@ -615,6 +682,17 @@ BoundStatement Binder::BindSelectNode(SelectNode &statement, BoundStatement from
 		WhereBinder where_binder(*this, context, alias_binder);
 		unique_ptr<ParsedExpression> condition = std::move(statement.where_clause);
 		auto where_clause = where_binder.Bind(condition);
+		if (IsLintEnabled()) {
+			vector<TableIndex> null_extended_tables;
+			for (auto &binding : bind_context.GetBindingsList()) {
+				if (binding->IsNullExtended()) {
+					null_extended_tables.push_back(binding->GetIndex());
+				}
+			}
+			if (!null_extended_tables.empty()) {
+				LintWhereOnOuterJoin(*where_clause, null_extended_tables);
+			}
+		}
 		result.from_table.plan = PlanFilter(std::move(where_clause), std::move(result.from_table.plan));
 	}
 
@@ -825,6 +903,7 @@ BoundStatement Binder::BindSelectNode(SelectNode &statement, BoundStatement from
 		HavingBinder having_binder(*this, context, result, statement.aggregate_handling);
 		ExpressionBinder::QualifyColumnNames(having_binder, statement.having);
 		result.having = having_binder.Bind(statement.having);
+		LintHavingWithoutAggregate(*this, statement, *result.having, result.aggregate_index, result.window_index);
 	}
 	set<ProjectionIndex> group_by_all_indexes_set;
 	if (!group_by_all_indexes.empty()) {

@@ -13,6 +13,9 @@
 #include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include <algorithm>
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/planner/expression_binder/lateral_binder.hpp"
 #include "duckdb/planner/query_node/bound_select_node.hpp"
@@ -133,6 +136,33 @@ static vector<Identifier> RemoveDuplicateUsingColumns(const vector<Identifier> &
 	return result;
 }
 
+void Binder::LintOuterJoinCondition(const Expression &condition, const vector<TableIndex> &preserved_tables) {
+	if (condition.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		for (auto &child : condition.Cast<BoundConjunctionExpression>().GetChildren()) {
+			LintOuterJoinCondition(*child, preserved_tables);
+		}
+		return;
+	}
+	bool has_columns = false;
+	bool only_preserved = true;
+	ExpressionIterator::VisitExpressionClass(condition, ExpressionClass::BOUND_COLUMN_REF,
+	                                         [&](const Expression &child) {
+		                                         auto &binding = child.Cast<BoundColumnRefExpression>().Binding();
+		                                         has_columns = true;
+		                                         if (std::find(preserved_tables.begin(), preserved_tables.end(),
+		                                                       binding.table_index) == preserved_tables.end()) {
+			                                         only_preserved = false;
+		                                         }
+	                                         });
+	if (has_columns && only_preserved) {
+		EmitLintWarning("outer-join-preserved-side-condition",
+		                StringUtil::Format("The join condition '%s' only references the preserved side of an outer "
+		                                   "join. It does not filter rows, it only decides which rows are matched. "
+		                                   "Move it to the WHERE clause to filter rows.",
+		                                   condition.ToString()));
+	}
+}
+
 BoundStatement Binder::BindJoin(Binder &parent_binder, TableRef &ref) {
 	unnamed_subquery_index = parent_binder.unnamed_subquery_index;
 	auto result = Bind(ref);
@@ -180,6 +210,7 @@ BoundStatement Binder::BindNearestJoin(JoinRef &ref) {
 	lateral_join->type = ref.type;
 	lateral_join->left = std::move(ref.left);
 	lateral_join->right = make_uniq<SubqueryRef>(std::move(select_statement), std::move(target_alias));
+	lateral_join->right->lateral = true;
 	lateral_join->condition = ConstantExpression::Boolean(true);
 	lateral_join->query_location = ref.query_location;
 	return Bind(*lateral_join);
@@ -233,6 +264,14 @@ BoundStatement Binder::Bind(JoinRef &ref) {
 			}
 		}
 		result->lateral = is_lateral;
+		if (is_lateral && ref.right->type == TableReferenceType::SUBQUERY && !ref.right->lateral) {
+			EmitLintWarning(
+			    "implicit-lateral",
+			    StringUtil::Format("The subquery '%s' references columns of a preceding table in the FROM "
+			                       "clause, making it an implicit lateral join. Add the LATERAL keyword "
+			                       "to make this explicit.",
+			                       ref.right->alias.empty() ? "(unnamed)" : ref.right->alias.GetIdentifierName()));
+		}
 		if (result->lateral) {
 			// lateral join: can only be an INNER or LEFT join
 			if (result->type != JoinType::INNER && result->type != JoinType::LEFT) {
@@ -377,6 +416,19 @@ BoundStatement Binder::Bind(JoinRef &ref) {
 			binding->SetNullExtended();
 		}
 	}
+	vector<TableIndex> preserved_tables;
+	if (IsLintEnabled() && ref.condition) {
+		if (result->type == JoinType::LEFT || result->type == JoinType::OUTER) {
+			for (auto &binding : left_binder.bind_context.GetBindingsList()) {
+				preserved_tables.push_back(binding->GetIndex());
+			}
+		}
+		if (result->type == JoinType::RIGHT || result->type == JoinType::OUTER) {
+			for (auto &binding : right_binder.bind_context.GetBindingsList()) {
+				preserved_tables.push_back(binding->GetIndex());
+			}
+		}
+	}
 	auto right_bindings = right_binder.bind_context.GetBindingAliases();
 	auto left_bindings = left_binder.bind_context.GetBindingAliases();
 	bind_context.AddContext(std::move(left_binder.bind_context));
@@ -384,6 +436,9 @@ BoundStatement Binder::Bind(JoinRef &ref) {
 	if (ref.condition) {
 		WhereBinder condition_binder(*this, context);
 		result->condition = condition_binder.Bind(ref.condition);
+		if (!preserved_tables.empty()) {
+			LintOuterJoinCondition(*result->condition, preserved_tables);
+		}
 	}
 	// AND the USING/NATURAL conditions onto the condition written in the query, in that order
 	for (auto &condition : extra_conditions) {

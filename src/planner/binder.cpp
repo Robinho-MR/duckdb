@@ -1,4 +1,6 @@
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/common/enums/sql_lint_level.hpp"
+#include "duckdb/logging/logger.hpp"
 
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
@@ -428,6 +430,22 @@ optional_ptr<Binding> Binder::GetMatchingBinding(const BindingAlias &alias, cons
 
 void Binder::SetBindingMode(BindingMode mode) {
 	global_binder_state->mode = mode;
+}
+
+bool Binder::IsLintEnabled() {
+	return GetBindingMode() == BindingMode::STANDARD_BINDING &&
+	       Settings::Get<SqlLintLevelSetting>(context) == SQLLintLevel::ON;
+}
+
+void Binder::EmitLintWarning(const string &rule, const string &message) {
+	if (!IsLintEnabled()) {
+		return;
+	}
+	auto warning = StringUtil::Format("SQL lint (%s): %s", rule, message);
+	if (!global_binder_state->emitted_lint_warnings.insert(warning).second) {
+		return;
+	}
+	DUCKDB_LOG_WARNING(context, "%s", warning);
 }
 
 BindingMode Binder::GetBindingMode() {

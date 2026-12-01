@@ -1,0 +1,219 @@
+# name: test/sql/lint/sql_lint.test
+# description: Test the sql_lint_level setting and the SQL lint warnings
+# group: [lint]
+
+statement ok
+SET enable_logging=true;
+
+statement ok
+SET warnings_as_errors=true;
+
+statement ok
+CREATE TABLE tbl(i INTEGER, j INTEGER, s VARCHAR);
+
+statement ok
+CREATE TABLE other(i INTEGER, k INTEGER);
+
+statement ok
+CREATE VIEW vw AS SELECT 42 AS v;
+
+query I
+SELECT current_setting('sql_lint_level');
+----
+OFF
+
+statement error
+SET sql_lint_level='maximum';
+----
+unrecognized value "maximum" for enum "SQLLintLevel"
+
+# lint is off by default: the queries below run without warnings
+statement ok
+SELECT i FROM tbl WHERE i = NULL;
+
+statement ok
+SET sql_lint_level='ON';
+
+query I
+SELECT current_setting('sql_lint_level');
+----
+ON
+
+# null-comparison
+statement error
+SELECT i FROM tbl WHERE i = NULL;
+----
+SQL lint (null-comparison)
+
+statement error
+SELECT i FROM tbl WHERE NULL <> i;
+----
+SQL lint (null-comparison)
+
+statement ok
+SELECT i FROM tbl WHERE i IS NULL OR i IS DISTINCT FROM NULL;
+
+# reversed-between
+statement error
+SELECT i FROM tbl WHERE i BETWEEN 10 AND 1;
+----
+SQL lint (reversed-between)
+
+statement ok
+SELECT i FROM tbl WHERE i BETWEEN 1 AND 10;
+
+# null-in-list
+statement error
+SELECT i FROM tbl WHERE i IN (1, NULL);
+----
+SQL lint (null-in-list)
+
+statement error
+SELECT i FROM tbl WHERE i NOT IN (1, NULL);
+----
+SQL lint (null-in-list)
+
+statement ok
+SELECT i FROM tbl WHERE i IN (1, 2);
+
+# like-without-wildcard
+statement error
+SELECT s FROM tbl WHERE s LIKE 'abc';
+----
+SQL lint (like-without-wildcard)
+
+statement error
+SELECT s FROM tbl WHERE s NOT LIKE 'abc';
+----
+SQL lint (like-without-wildcard)
+
+statement ok
+SELECT s FROM tbl WHERE s LIKE 'abc%' AND s LIKE 'a_c';
+
+# having-without-aggregate
+statement error
+SELECT i FROM tbl GROUP BY i HAVING i > 5;
+----
+SQL lint (having-without-aggregate)
+
+statement ok
+SELECT i, sum(j) FROM tbl GROUP BY i HAVING sum(j) > 5;
+
+statement ok
+SELECT i FROM tbl GROUP BY i HAVING i > 5 AND count(*) > 1;
+
+# cte-shadows-table
+statement error
+WITH tbl AS (SELECT 1 AS i) SELECT * FROM tbl;
+----
+SQL lint (cte-shadows-table)
+
+statement error
+WITH vw AS (SELECT 1 AS v) SELECT * FROM vw;
+----
+SQL lint (cte-shadows-table)
+
+statement ok
+WITH cte AS (SELECT 1 AS i) SELECT * FROM cte;
+
+# cte-shadows-cte
+statement error
+WITH cte AS (SELECT 1 AS i) SELECT * FROM (WITH cte AS (SELECT 2 AS i) SELECT * FROM cte);
+----
+SQL lint (cte-shadows-cte)
+
+# implicit-lateral
+statement error
+SELECT * FROM tbl, (SELECT tbl.i + 1 AS x) t2;
+----
+SQL lint (implicit-lateral)
+
+statement ok
+SELECT * FROM tbl, LATERAL (SELECT tbl.i + 1 AS x) t2;
+
+statement ok
+SELECT * FROM tbl, (SELECT 1 AS x) t2;
+
+# implicit lateral table functions are idiomatic and not flagged
+statement ok
+SELECT * FROM tbl, range(tbl.i);
+
+# outer-join-preserved-side-condition
+statement error
+SELECT * FROM tbl LEFT JOIN other ON tbl.i = other.i AND tbl.j = 5;
+----
+SQL lint (outer-join-preserved-side-condition)
+
+statement error
+SELECT * FROM tbl RIGHT JOIN other ON tbl.i = other.i AND other.k = 5;
+----
+SQL lint (outer-join-preserved-side-condition)
+
+statement ok
+SELECT * FROM tbl LEFT JOIN other ON tbl.i = other.i AND other.k = 5;
+
+statement ok
+SELECT * FROM tbl JOIN other ON tbl.i = other.i AND tbl.j = 5;
+
+# outer-join-filtered-in-where
+statement error
+SELECT * FROM tbl LEFT JOIN other ON tbl.i = other.i WHERE other.k = 5;
+----
+SQL lint (outer-join-filtered-in-where)
+
+statement ok
+SELECT * FROM tbl LEFT JOIN other ON tbl.i = other.i WHERE other.k IS NULL;
+
+statement ok
+SELECT * FROM tbl LEFT JOIN other ON tbl.i = other.i WHERE tbl.j = 5;
+
+# lambda-parameter-shadows-column
+statement error
+SELECT list_transform([1, 2, 3], lambda i: i + 1) FROM tbl;
+----
+SQL lint (lambda-parameter-shadows-column)
+
+statement ok
+SELECT list_transform([1, 2, 3], lambda x: x + 1) FROM tbl;
+
+# column-masks-outer-column
+statement error
+SELECT (SELECT max(k) FROM other WHERE i = 1) FROM tbl;
+----
+SQL lint (column-masks-outer-column)
+
+statement ok
+SELECT (SELECT max(k) FROM other WHERE other.i = tbl.i) FROM tbl;
+
+statement ok
+SELECT (SELECT max(k) FROM other WHERE j = other.k) FROM tbl;
+
+# warnings are logged when they are not escalated to errors
+statement ok
+SET warnings_as_errors=false;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+SELECT i FROM tbl WHERE i = NULL;
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE log_level = 'WARNING' AND starts_with(message, 'SQL lint (null-comparison)');
+----
+1
+
+# off disables the warnings again
+statement ok
+SET sql_lint_level='OFF';
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+SELECT i FROM tbl WHERE i = NULL;
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE log_level = 'WARNING' AND starts_with(message, 'SQL lint');
+----
+0

@@ -107,6 +107,14 @@ BindResult ExpressionBinder::BindExpression(ColumnRefExpression &col_ref_p, idx_
 	}
 
 	expr->SetQueryLocation(col_ref_p.GetQueryLocation());
+	if (!col_ref_p.IsQualified() && ScopeCount() > 1 && binder.IsLintEnabled() &&
+	    ResolveColumn(col_ref_p, 1).qualified) {
+		binder.EmitLintWarning("column-masks-outer-column",
+		                       StringUtil::Format("The column '%s' resolves to the innermost query, but a column with "
+		                                          "the same name also exists in an enclosing query. Qualify the column "
+		                                          "name to make the reference explicit.",
+		                                          col_ref_p.GetColumnName().GetIdentifierName()));
+	}
 
 	// the above QualifyColumnName returns a generated expression for a generated
 	// column, and struct_extract for a struct, or a lambda reference expression,

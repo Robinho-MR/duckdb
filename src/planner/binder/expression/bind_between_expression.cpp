@@ -1,4 +1,6 @@
 #include "duckdb/parser/expression/between_expression.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -9,7 +11,28 @@
 
 namespace duckdb {
 
+static bool IsReversedBetween(const ParsedExpression &lower, const ParsedExpression &upper) {
+	if (lower.GetExpressionClass() != ExpressionClass::CONSTANT ||
+	    upper.GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return false;
+	}
+	auto &lower_literal = lower.Cast<ConstantExpression>().GetLiteral();
+	auto &upper_literal = upper.Cast<ConstantExpression>().GetLiteral();
+	if (lower_literal.IsNumeric() && upper_literal.IsNumeric()) {
+		return lower_literal.ToValue().GetValue<double>() > upper_literal.ToValue().GetValue<double>();
+	}
+	if (lower_literal.kind == LiteralKind::STRING && upper_literal.kind == LiteralKind::STRING) {
+		return lower_literal.text > upper_literal.text;
+	}
+	return false;
+}
+
 BindResult ExpressionBinder::BindExpression(BetweenExpression &expr, idx_t depth) {
+	if (IsReversedBetween(expr.LowerBound(), expr.UpperBound())) {
+		binder.EmitLintWarning("reversed-between", StringUtil::Format("'%s' is always false because the lower bound is "
+		                                                              "greater than the upper bound.",
+		                                                              expr.ToString()));
+	}
 	// first try to bind the children of the case expression
 	ErrorData error;
 	auto input = BindChild(expr.InputMutable(), depth, error);

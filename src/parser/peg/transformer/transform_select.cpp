@@ -792,6 +792,7 @@ unique_ptr<TableRef> PEGTransformerFactory::TransformTableFunctionLateralOpt(
 		throw ParserException("TABLESAMPLE cannot be applied to a LATERAL table function");
 	}
 	auto result = make_uniq<TableFunctionRef>();
+	result->lateral = lateral.value_or(false);
 
 	result->with_ordinality =
 	    with_ordinality.value_or(false) ? OrdinalityType::WITH_ORDINALITY : OrdinalityType::WITHOUT_ORDINALITY;
@@ -1393,6 +1394,7 @@ unique_ptr<TableRef> PEGTransformerFactory::TransformTableSubquery(PEGTransforme
 	if (lateral.value_or(false) && sample_clause) {
 		throw ParserException("TABLESAMPLE cannot be applied to a LATERAL subquery");
 	}
+	subquery_reference->lateral = lateral.value_or(false);
 	if (table_alias_colon) {
 		subquery_reference->alias = *table_alias_colon;
 	}
