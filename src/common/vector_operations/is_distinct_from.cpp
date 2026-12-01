@@ -6,7 +6,7 @@ namespace duckdb {
 
 void VectorOperations::DistinctFrom(const Vector &left, const Vector &right, Vector &result) {
 	D_ASSERT(result.GetType() == LogicalType::BOOLEAN);
-	Vector comparator_result(LogicalType::TINYINT);
+	Vector comparator_result(LogicalType::TINYINT, MaxValue<idx_t>(left.size(), right.size()));
 	VectorOperations::DistinctComparator(left, right, comparator_result);
 	const idx_t count = comparator_result.size();
 	auto cmp_data = comparator_result.Values<int8_t>();
@@ -19,7 +19,7 @@ void VectorOperations::DistinctFrom(const Vector &left, const Vector &right, Vec
 
 void VectorOperations::NotDistinctFrom(const Vector &left, const Vector &right, Vector &result) {
 	D_ASSERT(result.GetType() == LogicalType::BOOLEAN);
-	Vector comparator_result(LogicalType::TINYINT);
+	Vector comparator_result(LogicalType::TINYINT, MaxValue<idx_t>(left.size(), right.size()));
 	VectorOperations::DistinctComparator(left, right, comparator_result);
 	const idx_t count = comparator_result.size();
 	auto cmp_data = comparator_result.Values<int8_t>();

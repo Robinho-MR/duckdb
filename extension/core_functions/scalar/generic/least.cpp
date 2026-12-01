@@ -85,7 +85,9 @@ struct SortKeyLeastGreatest {
 	static DataChunk &Prepare(DataChunk &args, ExpressionState &state) {
 		auto &lstate = ExecuteFunctionState::GetFunctionState(state)->Cast<LeastGreatestSortKeyState>();
 		lstate.sort_keys.Reset();
+		lstate.intermediate.Reserve(args.size());
 		for (idx_t c_idx = 0; c_idx < args.ColumnCount(); c_idx++) {
+			lstate.sort_keys.data[c_idx].Reserve(args.size());
 			CreateSortKeyHelpers::CreateSortKey(args.data[c_idx], lstate.modifiers, lstate.sort_keys.data[c_idx]);
 		}
 		return lstate.sort_keys;
@@ -133,7 +135,14 @@ void LeastGreatestFunction(DataChunk &args, ExpressionState &state, Vector &resu
 	}
 
 	auto result_data = FlatVector::ScatterWriter<T>(result_vector);
-	bool result_has_value[STANDARD_VECTOR_SIZE] {false};
+	bool stack_has_value[STANDARD_VECTOR_SIZE];
+	unsafe_unique_array<bool> heap_has_value;
+	auto result_has_value = stack_has_value;
+	if (input.size() > STANDARD_VECTOR_SIZE) {
+		heap_has_value = make_unsafe_uniq_array<bool>(input.size());
+		result_has_value = heap_has_value.get();
+	}
+	memset(result_has_value, 0, input.size() * sizeof(bool));
 	// perform the operation column-by-column
 	for (idx_t col_idx = 0; col_idx < input.ColumnCount(); col_idx++) {
 		if (input.data[col_idx].GetVectorType() == VectorType::CONSTANT_VECTOR &&

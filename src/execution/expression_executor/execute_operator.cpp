@@ -149,11 +149,17 @@ bool ExpressionExecutor::ExecuteErrorCapture(const Expression &child, Expression
 	// an error was raised: evaluate per row to capture the failing rows
 	// the failed evaluation may have left values referencing buffers of its inputs, so reinitialize it
 	// before writing into it
-	values.Initialize();
 	// CASE/COALESCE write their result at the physical row index, so the intermediate must fit that index
+	idx_t max_row_idx = count;
+	if (sel) {
+		for (idx_t i = 0; i < count; i++) {
+			max_row_idx = MaxValue<idx_t>(max_row_idx, sel->get_index(i) + 1);
+		}
+	}
+	values.Initialize(VectorDataInitialization::UNINITIALIZED, MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE));
 	SelectionVector selvec(1);
 	DataChunk intermediate;
-	intermediate.Initialize(GetAllocator(), {values.GetType()}, STANDARD_VECTOR_SIZE);
+	intermediate.Initialize(GetAllocator(), {values.GetType()}, MaxValue<idx_t>(max_row_idx, STANDARD_VECTOR_SIZE));
 	unique_ptr<VectorWriter<bool>> flag_writer;
 	if (error_flags) {
 		flag_writer = make_uniq<VectorWriter<bool>>(*error_flags, count, 0ULL);
@@ -196,6 +202,7 @@ void ExpressionExecutor::Execute(const BoundOperatorExpression &expr, Expression
 			throw InvalidInputException("IN needs at least two children");
 		}
 
+		const auto capacity = MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE);
 		Vector left(expr.GetChildren()[0]->GetReturnType());
 		// eval left side
 		Execute(*expr.GetChildren()[0], state->child_states[0].get(), sel, count, left);
@@ -209,7 +216,7 @@ void ExpressionExecutor::Execute(const BoundOperatorExpression &expr, Expression
 		// to get the overall result.
 		for (idx_t child = 1; child < expr.GetChildren().size(); child++) {
 			Vector vector_to_check(expr.GetChildren()[child]->GetReturnType());
-			Vector comp_res(LogicalType::BOOLEAN);
+			Vector comp_res(LogicalType::BOOLEAN, capacity);
 
 			Execute(*expr.GetChildren()[child], state->child_states[child].get(), sel, count, vector_to_check);
 			VectorOperations::Equals(left, vector_to_check, comp_res);
@@ -219,7 +226,7 @@ void ExpressionExecutor::Execute(const BoundOperatorExpression &expr, Expression
 				intermediate.Reference(comp_res);
 			} else {
 				// otherwise OR together
-				Vector new_result(LogicalType::BOOLEAN);
+				Vector new_result(LogicalType::BOOLEAN, capacity);
 				VectorOperations::Or(intermediate, comp_res, new_result);
 				intermediate.Reference(new_result);
 			}

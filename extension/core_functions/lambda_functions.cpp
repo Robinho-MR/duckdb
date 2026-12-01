@@ -18,6 +18,9 @@ namespace duckdb {
 // Helper functions
 //===--------------------------------------------------------------------===//
 
+//! The maximum number of list elements the lambda expression is executed on at a time
+static constexpr idx_t LAMBDA_BATCH_SIZE = 32ULL * STANDARD_VECTOR_SIZE;
+
 //! LambdaExecuteInfo holds information for executing the lambda expression on an input chunk and
 //! a resulting lambda chunk.
 struct LambdaExecuteInfo {
@@ -299,10 +302,24 @@ static void ExecuteLambda(DataChunk &args, ExpressionState &state, Vector &resul
 	ListFilterInfo list_filter_info;
 	FUNCTION_FUNCTOR::ReserveNewLengths(list_filter_info.entry_lengths, info.row_count);
 
-	// additional index vector
-	Vector index_vector(LogicalType::BIGINT);
+	// count the child elements: the lambda is executed on batches of at most LAMBDA_BATCH_SIZE of them
+	idx_t total_elements = 0;
+	for (idx_t row_idx = 0; row_idx < info.row_count; row_idx++) {
+		auto list_idx = info.list_column_format.sel->get_index(row_idx);
+		if (info.list_column_format.validity.RowIsValid(list_idx)) {
+			total_elements += info.list_entries[list_idx].length;
+		}
+	}
+	const auto batch_capacity = MinValue<idx_t>(total_elements, LAMBDA_BATCH_SIZE);
+	child_info.ReserveSelection(batch_capacity);
+	for (auto &entry : mutable_column_infos) {
+		entry.get().ReserveSelection(batch_capacity);
+	}
 
-	// loop over the child entries and create chunks to be executed by the expression executor
+	// additional index vector
+	Vector index_vector(LogicalType::BIGINT, MaxValue<idx_t>(batch_capacity, STANDARD_VECTOR_SIZE));
+
+	// loop over the child entries and create the input of the lambda expression
 	idx_t elem_cnt = 0;
 	idx_t offset = 0;
 	for (idx_t row_idx = 0; row_idx < info.row_count; row_idx++) {
@@ -318,20 +335,13 @@ static void ExecuteLambda(DataChunk &args, ExpressionState &state, Vector &resul
 
 		FUNCTION_FUNCTOR::SetResultEntry(result_entries, offset, list_entry, row_idx, list_filter_info.entry_lengths);
 
-		// empty list, nothing to execute
-		if (list_entry.length == 0) {
-			continue;
-		}
-
 		// iterate the elements of the current list and create the corresponding selection vectors
 		for (idx_t child_idx = 0; child_idx < list_entry.length; child_idx++) {
-			// reached STANDARD_VECTOR_SIZE elements
-			if (elem_cnt == STANDARD_VECTOR_SIZE) {
-				state.GetContext().FastInterruptCheck();
+			if (elem_cnt == LAMBDA_BATCH_SIZE) {
+				state.GetContext().InterruptCheck();
 				execute_info.lambda_chunk.Reset();
 				ExecuteExpression(elem_cnt, child_info, info.column_infos, index_vector, execute_info);
 				auto &lambda_vector = execute_info.lambda_chunk.data[0];
-
 				FUNCTION_FUNCTOR::AppendResult(result, lambda_vector, elem_cnt, result_entries, list_filter_info,
 				                               execute_info);
 				elem_cnt = 0;

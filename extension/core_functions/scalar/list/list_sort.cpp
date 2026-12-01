@@ -59,13 +59,13 @@ ListSortBindData::ListSortBindData(OrderType order_type_p, OrderByNullType null_
     : order_type(order_type_p), null_order(null_order_p), return_type(return_type_p), child_type(child_type_p),
       is_grade_up(is_grade_up_p), context(context_p), default_collation(std::move(default_collation_p)) {
 	// get the vector types
-	types.emplace_back(LogicalType::USMALLINT);
+	types.emplace_back(LogicalType::UINTEGER);
 	types.emplace_back(child_type);
 	types.emplace_back(LogicalType::UINTEGER);
 	D_ASSERT(types.size() == 3);
 
 	// get the BoundOrderByNode
-	auto idx_col_expr = make_uniq_base<Expression, BoundReferenceExpression>(LogicalType::USMALLINT, 0U);
+	auto idx_col_expr = make_uniq_base<Expression, BoundReferenceExpression>(LogicalType::UINTEGER, 0U);
 	if (!sort_key_p) {
 		default_collation = Settings::Get<DefaultCollationSetting>(context);
 		sort_key_p = make_uniq_base<Expression, BoundReferenceExpression>(child_type, 1U);
@@ -86,8 +86,7 @@ ListSortBindData::ListSortBindData(OrderType order_type_p, OrderByNullType null_
 		auto position_expr = make_uniq_base<Expression, BoundReferenceExpression>(LogicalType::UINTEGER, 2U);
 		orders.emplace_back(OrderType::ASCENDING, OrderByNullType::ORDER_DEFAULT, std::move(position_expr));
 	}
-	sort =
-	    shared_ptr<Sort>(new Sort(context, orders, {LogicalType::USMALLINT, child_type, LogicalType::UINTEGER}, {2}));
+	sort = shared_ptr<Sort>(new Sort(context, orders, {LogicalType::UINTEGER, child_type, LogicalType::UINTEGER}, {2}));
 }
 
 ListSortBindData::ListSortBindData(const ListSortBindData &other)
@@ -182,7 +181,9 @@ static void ListSortFunction(DataChunk &args, ExpressionState &state, Vector &re
 	InterruptState interrupt_state;
 	OperatorSinkInput sink_input {*global_sink_state, *local_sink_state, interrupt_state};
 
-	Vector sort_result_vec = info.is_grade_up ? Vector(input_lists.GetType()) : Vector::Ref(result);
+	Vector sort_result_vec = info.is_grade_up
+	                             ? Vector(input_lists.GetType(), MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE))
+	                             : Vector::Ref(result);
 
 	// this ensures that we do not change the order of the entries in the input chunk
 	VectorOperations::Copy(input_lists, sort_result_vec, count, 0, 0);
@@ -197,8 +198,8 @@ static void ListSortFunction(DataChunk &args, ExpressionState &state, Vector &re
 	// create the lists_indices vector, this contains an element for each list's entry,
 	// the element corresponds to the list's index, e.g. for [1, 2, 4], [5, 4]
 	// lists_indices contains [0, 0, 0, 1, 1]
-	Vector lists_indices(LogicalType::USMALLINT);
-	auto lists_indices_data = FlatVector::ScatterWriter<uint16_t>(lists_indices);
+	Vector lists_indices(LogicalType::UINTEGER);
+	auto lists_indices_data = FlatVector::ScatterWriter<uint32_t>(lists_indices);
 
 	// create the payload_vector, this is just a vector containing incrementing integers
 	// this will later be used as the 'new' selection vector of the child_vector, after
@@ -240,7 +241,7 @@ static void ListSortFunction(DataChunk &args, ExpressionState &state, Vector &re
 
 			auto source_idx = list_entry.offset + child_idx;
 			sel.set_index(offset_lists_indices, source_idx);
-			lists_indices_data[offset_lists_indices] = UnsafeNumericCast<uint16_t>(i);
+			lists_indices_data[offset_lists_indices] = NumericCast<uint32_t>(i);
 			payload_vector_data[offset_lists_indices] = NumericCast<uint32_t>(source_idx);
 			offset_lists_indices++;
 			incr_payload_count++;
