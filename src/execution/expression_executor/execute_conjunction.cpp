@@ -49,7 +49,7 @@ void ExpressionExecutor::Execute(const BoundConjunctionExpression &expr, Express
 			// move the result
 			result.Reference(current_result);
 		} else {
-			Vector intermediate(LogicalType::BOOLEAN);
+			Vector intermediate(LogicalType::BOOLEAN, MaxValue<idx_t>(count, STANDARD_VECTOR_SIZE));
 			// AND/OR together
 			switch (expr.GetExpressionType()) {
 			case ExpressionType::CONJUNCTION_AND:

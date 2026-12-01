@@ -15,6 +15,13 @@ struct CaseExpressionState : public ExpressionState {
 	    : ExpressionState(expr, root), true_sel(STANDARD_VECTOR_SIZE), false_sel(STANDARD_VECTOR_SIZE) {
 	}
 
+	void Prepare(idx_t count) {
+		if (true_sel.Capacity() < count) {
+			true_sel.Initialize(NextPowerOfTwo(count));
+			false_sel.Initialize(NextPowerOfTwo(count));
+		}
+	}
+
 	SelectionVector true_sel;
 	SelectionVector false_sel;
 };
@@ -37,6 +44,7 @@ void ExpressionExecutor::Execute(const BoundCaseExpression &expr, ExpressionStat
 	auto &state = state_p->Cast<CaseExpressionState>();
 
 	state.intermediate_chunk.Reset();
+	state.Prepare(count);
 
 	// first execute the check expression
 	auto current_true_sel = &state.true_sel;
