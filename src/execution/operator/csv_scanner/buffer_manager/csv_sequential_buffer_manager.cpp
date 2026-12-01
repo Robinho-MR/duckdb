@@ -65,6 +65,11 @@ shared_ptr<CSVBufferHandle> CSVSequentialBufferManager::GetBuffer(const idx_t po
 			done = true;
 			break;
 		}
+		if (HasPredictableBufferRanges() && previous_buffer->GetBufferSize() != buffer_size) {
+			// the parts of such files are handed out assuming every buffer but the last is full
+			throw InternalException("CSV buffer %d of \"%s\" is not full but is followed by another buffer",
+			                        cached_buffers.size() - 1, GetFilePath());
+		}
 		last_buffer = next_buffer;
 		cached_buffers.emplace_back(std::move(next_buffer));
 	}
@@ -106,12 +111,12 @@ CSVBufferResidency CSVSequentialBufferManager::GetBufferResidency(const idx_t po
 	return CSVBufferResidency::NEEDS_LOAD;
 }
 
-bool CSVSequentialBufferManager::TryScheduleLoad(const idx_t buffer_idx) {
+bool CSVSequentialBufferManager::ChargeLoad(const idx_t buffer_idx) {
 	lock_guard<mutex> parallel_lock(main_mutex);
-	if (buffer_idx < scheduled_load_end) {
+	if (buffer_idx < charged_load_end) {
 		return false;
 	}
-	scheduled_load_end = buffer_idx + 1;
+	charged_load_end = buffer_idx + 1;
 	return true;
 }
 
@@ -186,7 +191,7 @@ void CSVSequentialBufferManager::ResetBufferManager() {
 		last_buffer = nullptr;
 		done = false;
 		global_csv_pos = 0;
-		scheduled_load_end = 0;
+		charged_load_end = 0;
 		Initialize();
 	}
 }

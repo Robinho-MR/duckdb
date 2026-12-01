@@ -38,6 +38,15 @@ public:
 	virtual idx_t GetIOSize() const {
 		return 0;
 	}
+	//! The pool the task runs on, the pool it is scheduled for by default. CPU-bound work returns the regular pool
+	virtual TaskSchedulerType GetPool(TaskSchedulerType scheduled_pool) const {
+		return scheduled_pool;
+	}
+	//! Called after Execute: tasks for the work this task made possible, which run detached - the operator waiting
+	//! for this task does not wait for them. They run on their own pools, and can have follow-up tasks themselves
+	virtual vector<unique_ptr<AsyncTask>> TakeFollowUpTasks() {
+		return vector<unique_ptr<AsyncTask>>();
+	}
 };
 
 class AsyncResult {

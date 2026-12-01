@@ -40,7 +40,7 @@ CSVBufferExtent CSVBufferManager::GetBufferExtent(const idx_t buffer_idx) {
 	throw InternalException("CSVBufferManager::GetBufferExtent is not supported for this buffer manager");
 }
 
-bool CSVBufferManager::TryScheduleLoad(const idx_t buffer_idx) {
+bool CSVBufferManager::ChargeLoad(const idx_t buffer_idx) {
 	return true;
 }
 

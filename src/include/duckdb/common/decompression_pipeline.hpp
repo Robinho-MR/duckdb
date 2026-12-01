@@ -64,7 +64,8 @@ public:
 	idx_t Read(data_ptr_t buffer, idx_t nr_bytes);
 	//! The compressed bytes consumed by the decompressed data handed out so far
 	idx_t GetProgress() const;
-	//! Tasks for the reads and the decoding that can be done ahead of the reader
+	//! Tasks for the reads that can be done ahead of the reader, on the async I/O pool. The decoding is done by their
+	//! follow-up tasks, on the regular pool
 	vector<unique_ptr<AsyncTask>> CreateTasks();
 	//! Stop handing out work and wait for the running tasks, after which the child handle is no longer used
 	void Shutdown();
@@ -95,9 +96,10 @@ private:
 		//! Position up to which the input was decoded
 		idx_t position = 0;
 		unique_ptr<StreamDecoder> decoder;
-		//! Whether a thread is decoding this job, and the input size it claimed
+		//! Whether a thread is decoding this job, the input size it claimed, and whether that thread is the reader
 		bool claimed = false;
 		idx_t claimed_size = 0;
+		bool claimed_by_reader = false;
 		bool finished = false;
 		//! Decoded blocks waiting for the reader
 		deque<DecodedBlock> blocks;
@@ -160,10 +162,20 @@ private:
 	idx_t ReadAhead() const;
 	//! The decoded blocks the jobs may hold
 	idx_t MaxBlocks() const;
+	struct TaskCounts {
+		idx_t reads = 0;
+		idx_t decodes = 0;
+	};
 	//! The number of tasks of the given type that have work to do
 	idx_t CountTaskWork(WorkType type) const;
-	//! Body of a task: performs work of its type until there is none left
-	void RunTask(WorkType type);
+	//! Whether the reader decodes a job, which a decode task takes over once the reader finished its step
+	bool ReaderDecodes() const;
+	//! Reserve the tasks for the work that can be done, with the lock held, and create them without it. Without
+	//! decode tasks, a read task is reserved for decode work, to hand out the decode tasks once it finished
+	TaskCounts ReserveTasks(bool decode_tasks);
+	vector<unique_ptr<AsyncTask>> MakeTasks(TaskCounts counts);
+	//! Body of a task: performs work of its type until there is none left, returns the follow-up tasks
+	vector<unique_ptr<AsyncTask>> RunTask(WorkType type);
 	//! Called for a task that is destroyed without running
 	void DropTask(WorkType type);
 	idx_t &PendingTasks(WorkType type);

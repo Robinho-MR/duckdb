@@ -23,7 +23,7 @@ public:
 	shared_ptr<CSVBufferHandle> GetBuffer(const idx_t buffer_idx) override;
 	CSVBufferResidency GetBufferResidency(const idx_t buffer_idx, shared_ptr<CSVBufferHandle> &handle) override;
 	CSVBufferExtent GetBufferExtent(const idx_t buffer_idx) override;
-	bool TryScheduleLoad(const idx_t buffer_idx) override;
+	bool ChargeLoad(const idx_t buffer_idx) override;
 	void ResetBuffer(const idx_t buffer_idx) override;
 	bool Done() const override;
 	void ResetBufferManager() override;
@@ -43,8 +43,8 @@ private:
 	bool loading = false;
 	//! Signalled when a thread finished reading a buffer
 	condition_variable load_cv;
-	//! Buffers before this index are loaded by a load that was scheduled, as buffers are loaded in order
-	idx_t scheduled_load_end = 0;
+	//! Buffers before this index are loaded by a load that was charged, as buffers are loaded in order
+	idx_t charged_load_end = 0;
 	unordered_set<idx_t> reset_when_possible;
 	bool is_pipe;
 };

@@ -9,7 +9,6 @@
 #include "duckdb/main/appender.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/execution/operator/csv_scanner/csv_schema_discovery.hpp"
-#include "duckdb/parallel/callback_async_task.hpp"
 
 namespace duckdb {
 
@@ -27,20 +26,41 @@ CSVGlobalState::CSVGlobalState(ClientContext &context_p, ReadCSVData &csv_data_p
 	initialized = false;
 }
 
-// A task that loads the buffer on the async pool, sized for the read-ahead I/O budget
-static unique_ptr<AsyncTask> BufferLoadTask(const shared_ptr<CSVBufferManager> &manager, const idx_t buffer_idx) {
-	const idx_t io_size =
-	    manager->HasKnownBufferRanges() ? manager->KnownBufferSize(buffer_idx) : manager->GetBufferSize();
-	return make_uniq<CallbackAsyncTask>([manager, buffer_idx] { manager->GetBuffer(buffer_idx); }, io_size);
-}
+//! Loads a buffer on the async pool. Once loaded, the file handle reads ahead (e.g. decompresses the next buffer)
+class CSVBufferLoadTask : public AsyncTask {
+public:
+	CSVBufferLoadTask(shared_ptr<CSVBufferManager> manager_p, idx_t buffer_idx_p)
+	    : manager(std::move(manager_p)), buffer_idx(buffer_idx_p) {
+		// several claims can wait for the load of a buffer, it takes up the read-ahead budget once
+		if (manager->HasKnownBufferRanges()) {
+			io_size = manager->KnownBufferSize(buffer_idx);
+		} else if (manager->ChargeLoad(buffer_idx)) {
+			io_size = manager->GetBufferSize();
+		}
+	}
+
+	void Execute() override {
+		manager->GetBuffer(buffer_idx);
+	}
+	idx_t GetIOSize() const override {
+		return io_size;
+	}
+	vector<unique_ptr<AsyncTask>> TakeFollowUpTasks() override {
+		return manager->file_handle->CreateReadAheadTasks();
+	}
+
+private:
+	shared_ptr<CSVBufferManager> manager;
+	idx_t buffer_idx;
+	idx_t io_size = 0;
+};
 
 // Adds a load task when the buffer is not in memory
 static void TryPushBufferLoadTask(const shared_ptr<CSVBufferManager> &manager, const idx_t buffer_idx,
                                   vector<unique_ptr<AsyncTask>> &io_tasks) {
 	shared_ptr<CSVBufferHandle> buffer_handle;
-	if (manager->GetBufferResidency(buffer_idx, buffer_handle) == CSVBufferResidency::NEEDS_LOAD &&
-	    manager->TryScheduleLoad(buffer_idx)) {
-		io_tasks.push_back(BufferLoadTask(manager, buffer_idx));
+	if (manager->GetBufferResidency(buffer_idx, buffer_handle) == CSVBufferResidency::NEEDS_LOAD) {
+		io_tasks.push_back(make_uniq<CSVBufferLoadTask>(manager, buffer_idx));
 	}
 }
 
@@ -63,6 +83,7 @@ vector<unique_ptr<AsyncTask>> CSVCollectClaimIOTasks(CSVLocalState &lstate) {
 	}
 	if (!io_tasks.empty()) {
 		// a compressed file is read and decompressed by tasks of its own, which produce the buffers loaded above
+		// while the load tasks wait for them
 		auto read_ahead_tasks = manager->file_handle->CreateReadAheadTasks();
 		for (auto &task : read_ahead_tasks) {
 			io_tasks.push_back(std::move(task));

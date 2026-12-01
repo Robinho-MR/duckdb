@@ -80,6 +80,39 @@ void ReadAheadJobCompletion::WaitForIO() {
 }
 
 //! Async task that runs one scan job's I/O and releases the job's pending count when done.
+//! Runs a follow-up task of read-ahead I/O, detached from the job the I/O belongs to
+class ReadAheadFollowUpTask : public BaseExecutorTask {
+public:
+	ReadAheadFollowUpTask(TaskExecutor &executor, unique_ptr<AsyncTask> task_p)
+	    : BaseExecutorTask(executor), task(std::move(task_p)) {
+	}
+
+	void ExecuteTask() override {
+		try {
+			task->Execute();
+			ScheduleAll(executor, task->TakeFollowUpTasks());
+		} catch (std::exception &ex) {
+			executor.PushTaskError(ex);
+		} catch (...) {
+			executor.PushTaskError("Unknown exception during read-ahead I/O");
+		}
+	}
+
+	string TaskType() const override {
+		return "ReadAheadFollowUpTask";
+	}
+
+	static void ScheduleAll(TaskExecutor &executor, vector<unique_ptr<AsyncTask>> tasks) {
+		for (auto &follow_up_task : tasks) {
+			auto pool = follow_up_task->GetPool(TaskSchedulerType::ASYNC);
+			executor.ScheduleTask(make_uniq<ReadAheadFollowUpTask>(executor, std::move(follow_up_task)), pool);
+		}
+	}
+
+private:
+	unique_ptr<AsyncTask> task;
+};
+
 class ReadAheadIOTask : public BaseExecutorTask {
 public:
 	ReadAheadIOTask(TaskExecutor &executor, unique_ptr<AsyncTask> task_p,
@@ -96,6 +129,7 @@ public:
 		try {
 			// Does the actual IO
 			task->Execute();
+			ReadAheadFollowUpTask::ScheduleAll(executor, task->TakeFollowUpTasks());
 		} catch (std::exception &ex) {
 			executor.PushTaskError(ex);
 		} catch (...) {
@@ -364,9 +398,11 @@ void ScanReadAhead::ScheduleReadyJob(unique_ptr<ScanReadAheadJob> job, vector<un
 		ReadAheadJobCompletion &completion;
 	} publish(*completion);
 	vector<unique_ptr<BaseExecutorTask>> read_tasks;
+	vector<unique_ptr<BaseExecutorTask>> regular_tasks;
 	read_tasks.reserve(io_tasks.size());
 	for (auto &task : io_tasks) {
-		read_tasks.push_back(make_uniq<ReadAheadIOTask>(*executor, std::move(task), completion));
+		auto &target = task->GetPool(TaskSchedulerType::ASYNC) == TaskSchedulerType::ASYNC ? read_tasks : regular_tasks;
+		target.push_back(make_uniq<ReadAheadIOTask>(*executor, std::move(task), completion));
 	}
 	if (job->budget_charge > minimum) {
 		pending_budget_charge += job->budget_charge - minimum;
@@ -375,8 +411,11 @@ void ScanReadAhead::ScheduleReadyJob(unique_ptr<ScanReadAheadJob> job, vector<un
 	completion->OwnJob(*this, std::move(job));
 	try {
 		UpdateBudget();
-		DUCKDB_LOG(context, AsyncTaskScheduleLogType, "READ_AHEAD", read_tasks.size());
+		DUCKDB_LOG(context, AsyncTaskScheduleLogType, "READ_AHEAD", read_tasks.size() + regular_tasks.size());
 		executor->ScheduleTasks(std::move(read_tasks));
+		for (auto &task : regular_tasks) {
+			executor->ScheduleTask(std::move(task), TaskSchedulerType::REGULAR);
+		}
 	} catch (std::exception &ex) {
 		executor->PushTaskError(ex);
 		throw;
@@ -637,19 +676,24 @@ void ScanReadAhead::PushJob(unique_ptr<ScanReadAheadJob> job, vector<unique_ptr<
 	job->io_completion = completion;
 	// wrap all reads before scheduling any, a wrapped task settles the completion even when scheduling throws
 	vector<unique_ptr<BaseExecutorTask>> read_tasks;
+	vector<unique_ptr<BaseExecutorTask>> regular_tasks;
 	read_tasks.reserve(io_tasks.size());
 	for (auto &task : io_tasks) {
 		job->budget_charge += task->GetIOSize();
-		read_tasks.push_back(make_uniq<ReadAheadIOTask>(*executor, std::move(task), completion));
+		auto &target = task->GetPool(TaskSchedulerType::ASYNC) == TaskSchedulerType::ASYNC ? read_tasks : regular_tasks;
+		target.push_back(make_uniq<ReadAheadIOTask>(*executor, std::move(task), completion));
 	}
 	job->budget_charge = MaxValue<idx_t>(job->budget_charge, MINIMUM_ORDERED_JOB_CHARGE);
 	// the minimum charge was taken by TryReserveSlot, charge the remainder
 	pending_budget_charge += job->budget_charge - MINIMUM_ORDERED_JOB_CHARGE;
 	// schedule the reads detached on the async pool right away, logged under their own label
-	if (!read_tasks.empty()) {
-		DUCKDB_LOG(context, AsyncTaskScheduleLogType, "READ_AHEAD", read_tasks.size());
+	if (!read_tasks.empty() || !regular_tasks.empty()) {
+		DUCKDB_LOG(context, AsyncTaskScheduleLogType, "READ_AHEAD", read_tasks.size() + regular_tasks.size());
 	}
 	executor->ScheduleTasks(std::move(read_tasks));
+	for (auto &task : regular_tasks) {
+		executor->ScheduleTask(std::move(task), TaskSchedulerType::REGULAR);
+	}
 	UpdateBudget();
 	lock_guard<mutex> guard(lock);
 	// producers push concurrently, so admit jobs to the queue in batch-index order

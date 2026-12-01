@@ -44,6 +44,8 @@ public:
 	DUCKDB_API idx_t NumberOfThreads();
 	//! Returns the number of async threads
 	DUCKDB_API idx_t NumberOfAsyncThreads();
+	//! Whether the calling thread is a worker of the async I/O pool, which should not run CPU-bound work
+	DUCKDB_API static bool IsAsyncWorkerThread();
 
 	idx_t GetNumberOfTasks() const;
 	idx_t GetProducerCount() const;
@@ -91,6 +93,7 @@ private:
 	TaskSchedulerQueue &GetQueue(TaskSchedulerType pool_type) const;
 	//! Actual CPU selected by a successful worker pin; unset for other threads.
 	static optional_idx &GetPinnedCPUId();
+	static bool &GetAsyncWorkerFlag();
 
 	//! Fetches a task, returns true if successful or false if no tasks were available
 	bool GetTaskInternal(ConsumerToken &consumer, shared_ptr<Task> &task);

@@ -30,6 +30,12 @@ SELECT count(*), sum(i), count(*) FILTER (WHERE h <> md5(i::VARCHAR)) FROM '{TES
 ----
 1000000	499999500000	0
 
+# zstd frames with a skippable frame between them, and an RLE block
+query III
+SELECT count(*), sum(a), sum(length(b)) FROM read_csv('{DATA_DIR}/csv/zstd/zstd_frames.csv.zst', header=false, columns={'a': 'BIGINT', 'b': 'VARCHAR'})
+----
+3000	4498500	312456
+
 # a BGZF file: gzip members that store their size in the header
 query III
 SELECT count(*), sum(a), sum(b) FROM read_csv('{DATA_DIR}/csv/test/bgzf_members.csv.gz', header=false, columns={'a': 'BIGINT', 'b': 'BIGINT'})

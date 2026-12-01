@@ -13,6 +13,10 @@ static constexpr idx_t REMOTE_READ_IN_BUF_SIZE = 16777216;
 StreamWrapper::~StreamWrapper() {
 }
 
+bool StreamWrapper::Read(StreamData &) {
+	throw InternalException("StreamWrapper::Read is not implemented by this compressed filesystem");
+}
+
 void StreamWrapper::FinalizeRead(StreamData &) {
 }
 

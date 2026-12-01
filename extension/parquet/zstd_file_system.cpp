@@ -32,7 +32,6 @@ struct ZstdStreamWrapper : public StreamWrapper {
 
 public:
 	void Initialize(Context &context, CompressedFile &file, bool write) override;
-	bool Read(StreamData &stream_data) override;
 	void Write(CompressedFile &file, StreamData &stream_data, data_ptr_t buffer, int64_t nr_bytes) override;
 
 	void Close() override;
@@ -70,10 +69,6 @@ void ZstdStreamWrapper::Initialize(Context &context, CompressedFile &file, bool 
 	}
 	this->file = &file;
 	zstd_compress_ptr = duckdb_zstd::ZSTD_createCStream();
-}
-
-bool ZstdStreamWrapper::Read(StreamData &sd) {
-	throw InternalException("ZstdStreamWrapper only writes, reads go through the ZstdStreamDecoder");
 }
 
 void ZstdStreamWrapper::Write(CompressedFile &file, StreamData &sd, data_ptr_t uncompressed_data,

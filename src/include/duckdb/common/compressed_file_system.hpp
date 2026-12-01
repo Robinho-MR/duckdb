@@ -37,7 +37,8 @@ struct StreamWrapper {
 	DUCKDB_API virtual ~StreamWrapper();
 
 	DUCKDB_API virtual void Initialize(Context &context, CompressedFile &file, bool write) = 0;
-	DUCKDB_API virtual bool Read(StreamData &stream_data) = 0;
+	//! Read through the stream, for compressed filesystems that do not provide a StreamDecoder
+	DUCKDB_API virtual bool Read(StreamData &stream_data);
 	DUCKDB_API virtual void FinalizeRead(StreamData &stream_data);
 	DUCKDB_API virtual void Write(CompressedFile &file, StreamData &stream_data, data_ptr_t buffer,
 	                              int64_t nr_bytes) = 0;

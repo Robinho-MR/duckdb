@@ -33,7 +33,7 @@ DecompressionPipelineConfig DecompressionPipelineConfig::Create(Context &context
 	auto &scheduler = context.GetTaskScheduler();
 	config.chunk_size = FileSystem::IsRemoteFile(child_handle.path) ? REMOTE_CHUNK_SIZE : LOCAL_CHUNK_SIZE;
 	config.block_size = DECODED_BLOCK_SIZE;
-	config.sequential_read_ahead = MaxValue<idx_t>(4 * LOCAL_CHUNK_SIZE, 2 * config.chunk_size);
+	config.sequential_read_ahead = MaxValue<idx_t>(16 * LOCAL_CHUNK_SIZE, 2 * config.chunk_size);
 	config.max_read_ahead = MAX_READ_AHEAD;
 	config.min_job_size = MIN_JOB_SIZE;
 	config.max_workers = MinValue<idx_t>(MaxValue<idx_t>(scheduler.NumberOfThreads(), 1), MAX_PIPELINE_WORKERS);
@@ -44,7 +44,8 @@ DecompressionPipelineConfig DecompressionPipelineConfig::Create(Context &context
 	return config;
 }
 
-//! Reads or decodes for a pipeline on the async I/O pool, until there is no work of its type left
+//! Reads (on the async I/O pool) or decodes (on the regular pool) for a pipeline, until there is no work of its type
+//! left. Its follow-up tasks perform the work it made possible
 class DecompressionTask : public AsyncTask {
 public:
 	DecompressionTask(weak_ptr<DecompressionPipeline> pipeline_p, DecompressionPipeline::WorkType type_p,
@@ -66,11 +67,17 @@ public:
 		// the task does nothing once the pipeline is gone
 		auto target = pipeline.lock();
 		if (target) {
-			target->RunTask(type);
+			follow_up_tasks = target->RunTask(type);
 		}
 	}
 	idx_t GetIOSize() const override {
 		return io_size;
+	}
+	TaskSchedulerType GetPool(TaskSchedulerType scheduled_pool) const override {
+		return type == DecompressionPipeline::WorkType::READ ? TaskSchedulerType::ASYNC : TaskSchedulerType::REGULAR;
+	}
+	vector<unique_ptr<AsyncTask>> TakeFollowUpTasks() override {
+		return std::move(follow_up_tasks);
 	}
 
 private:
@@ -78,6 +85,7 @@ private:
 	DecompressionPipeline::WorkType type;
 	idx_t io_size;
 	bool executed = false;
+	vector<unique_ptr<AsyncTask>> follow_up_tasks;
 };
 
 DecompressionPipeline::DecompressionPipeline(Context &context_p, CompressedFileSystem &fs_p, FileHandle &child_handle_p,
@@ -106,8 +114,6 @@ DecompressionPipeline::~DecompressionPipeline() {
 void DecompressionPipeline::Shutdown() {
 	unique_lock<mutex> guard(lock);
 	shutdown = true;
-	// wake up the tasks waiting for reads
-	reader_cv.notify_all();
 	task_cv.wait(guard, [&]() { return running_tasks == 0; });
 }
 
@@ -115,55 +121,67 @@ idx_t &DecompressionPipeline::PendingTasks(WorkType type) {
 	return type == WorkType::READ ? pending_read_tasks : pending_decode_tasks;
 }
 
+bool DecompressionPipeline::ReaderDecodes() const {
+	for (auto &job : jobs) {
+		if (job->claimed_by_reader) {
+			return true;
+		}
+	}
+	return false;
+}
+
 idx_t DecompressionPipeline::CountTaskWork(WorkType type) const {
 	if (type == WorkType::READ) {
 		return CanRead() ? config.max_reads - reads_in_flight : 0;
 	}
-	// decode tasks read the input of their jobs, and decode the jobs that the frames found while reading create
-	bool has_work = CanRead();
-	for (idx_t job_idx = 0; job_idx < jobs.size() && !has_work; job_idx++) {
-		auto &job = *jobs[job_idx];
-		has_work = !job.claimed && !job.finished &&
-		           (outstanding_blocks < MaxBlocks() || (job_idx == 0 && job.blocks.size() < HEAD_JOB_BLOCKS));
-	}
-	if (!has_work) {
-		return 0;
-	}
 	// a stream without independent frames is decoded by one task at a time
-	auto max_tasks = frame_count > 0 ? config.max_workers : 1;
-	return max_tasks > running_decode_tasks ? max_tasks - running_decode_tasks : 0;
+	const idx_t max_tasks = frame_count > 0 ? config.max_workers : 1;
+	idx_t count = running_decode_tasks;
+	shared_ptr<CompressedChunk> input;
+	for (idx_t job_idx = 0; job_idx < jobs.size() && count < max_tasks; job_idx++) {
+		if (CanDecode(*jobs[job_idx], job_idx == 0, input)) {
+			count++;
+		}
+	}
+	return count - running_decode_tasks;
 }
 
-vector<unique_ptr<AsyncTask>> DecompressionPipeline::CreateTasks() {
+DecompressionPipeline::TaskCounts DecompressionPipeline::ReserveTasks(bool decode_tasks) {
+	TaskCounts counts;
+	if (!config.background || shutdown || has_error) {
+		return counts;
+	}
+	UpdateReservation();
+	auto read_work = CountTaskWork(WorkType::READ);
+	auto decode_work = CountTaskWork(WorkType::DECODE);
+	if (decode_tasks) {
+		counts.decodes = decode_work > pending_decode_tasks ? decode_work - pending_decode_tasks : 0;
+	} else if (decode_work > 0) {
+		// a read task hands out the decode tasks when it finishes, even if there is nothing to read
+		read_work = MaxValue<idx_t>(read_work, 1);
+	}
+	counts.reads = read_work > pending_read_tasks ? read_work - pending_read_tasks : 0;
+	pending_read_tasks += counts.reads;
+	pending_decode_tasks += counts.decodes;
+	return counts;
+}
+
+vector<unique_ptr<AsyncTask>> DecompressionPipeline::MakeTasks(TaskCounts counts) {
 	vector<unique_ptr<AsyncTask>> tasks;
-	if (!config.background) {
+	const auto total = counts.reads + counts.decodes;
+	if (total == 0) {
 		return tasks;
 	}
-	idx_t read_tasks;
-	idx_t decode_tasks;
-	{
-		lock_guard<mutex> guard(lock);
-		if (shutdown || has_error) {
-			return tasks;
-		}
-		UpdateReservation();
-		auto read_work = CountTaskWork(WorkType::READ);
-		auto decode_work = CountTaskWork(WorkType::DECODE);
-		read_tasks = read_work > pending_read_tasks ? read_work - pending_read_tasks : 0;
-		decode_tasks = decode_work > pending_decode_tasks ? decode_work - pending_decode_tasks : 0;
-		pending_read_tasks += read_tasks;
-		pending_decode_tasks += decode_tasks;
-	}
-	// tasks that are not created are dropped, so their count is released
+	// a task that is destroyed without running releases its reservation, so only the ones not created are released
 	weak_ptr<DecompressionPipeline> self = shared_from_this();
-	for (idx_t task_idx = 0; task_idx < read_tasks + decode_tasks; task_idx++) {
-		auto type = task_idx < read_tasks ? WorkType::READ : WorkType::DECODE;
+	for (idx_t task_idx = 0; task_idx < total; task_idx++) {
+		auto type = task_idx < counts.reads ? WorkType::READ : WorkType::DECODE;
 		try {
 			tasks.push_back(make_uniq<DecompressionTask>(self, type, type == WorkType::READ ? config.chunk_size : 0));
 		} catch (...) {
 			lock_guard<mutex> guard(lock);
-			for (idx_t remaining_idx = task_idx; remaining_idx < read_tasks + decode_tasks; remaining_idx++) {
-				PendingTasks(remaining_idx < read_tasks ? WorkType::READ : WorkType::DECODE)--;
+			for (idx_t remaining_idx = task_idx; remaining_idx < total; remaining_idx++) {
+				PendingTasks(remaining_idx < counts.reads ? WorkType::READ : WorkType::DECODE)--;
 			}
 			reader_cv.notify_all();
 			throw;
@@ -172,20 +190,32 @@ vector<unique_ptr<AsyncTask>> DecompressionPipeline::CreateTasks() {
 	return tasks;
 }
 
+vector<unique_ptr<AsyncTask>> DecompressionPipeline::CreateTasks() {
+	// only read tasks: the caller may wait for these, and only the async I/O pool is sure to run them. The decode
+	// tasks on the regular pool are follow-up tasks, nothing waits for them
+	TaskCounts counts;
+	{
+		lock_guard<mutex> guard(lock);
+		counts = ReserveTasks(false);
+	}
+	return MakeTasks(counts);
+}
+
 void DecompressionPipeline::DropTask(WorkType type) {
 	lock_guard<mutex> guard(lock);
 	D_ASSERT(PendingTasks(type) > 0);
 	PendingTasks(type)--;
+	// a reader waiting for this task decodes itself instead
 	reader_cv.notify_all();
 }
 
-void DecompressionPipeline::RunTask(WorkType type) {
+vector<unique_ptr<AsyncTask>> DecompressionPipeline::RunTask(WorkType type) {
 	unique_lock<mutex> guard(lock);
 	D_ASSERT(PendingTasks(type) > 0);
 	PendingTasks(type)--;
 	if (shutdown || has_error) {
 		reader_cv.notify_all();
-		return;
+		return vector<unique_ptr<AsyncTask>>();
 	}
 	running_tasks++;
 	if (type == WorkType::DECODE) {
@@ -200,25 +230,24 @@ void DecompressionPipeline::RunTask(WorkType type) {
 			RunWork(guard, item);
 			continue;
 		}
-		if (shutdown || has_error || type != WorkType::DECODE) {
-			break;
-		}
-		// the jobs wait for input: read it, or wait for a read another thread performs
-		if (TryClaimRead(item)) {
-			RunWork(guard, item);
+		if (type == WorkType::DECODE && !shutdown && !has_error && ReaderDecodes()) {
+			// the reader decodes as no decode task was running: take over once it finished its step, as the reader
+			// leaves the decoding to running decode tasks
+			reader_cv.wait(guard);
 			continue;
 		}
-		if (reads_in_flight == 0) {
-			break;
-		}
-		reader_cv.wait(guard);
+		break;
 	}
 	running_tasks--;
 	if (type == WorkType::DECODE) {
 		running_decode_tasks--;
 	}
+	// the work this task made possible, e.g. decoding the input it read, is done by its follow-up tasks
+	auto counts = ReserveTasks(true);
 	reader_cv.notify_all();
 	task_cv.notify_all();
+	guard.unlock();
+	return MakeTasks(counts);
 }
 
 idx_t DecompressionPipeline::GetProgress() const {
@@ -269,9 +298,15 @@ bool DecompressionPipeline::NextBlock() {
 			jobs.pop_front();
 			continue;
 		}
-		// nothing to hand out yet: help out, or wait for the tasks
+		// nothing to hand out yet: help out, or wait for the tasks. On the async I/O pool, the reader leaves the
+		// decoding to the decode tasks running on the regular pool. A decode task that did not start may not run
+		// before this reader made progress (the regular threads can all be busy, or wait for this reader)
 		UpdateReservation();
-		auto item = ClaimWork(WorkType::NONE, nullptr);
+		const bool may_decode = running_decode_tasks == 0 || !TaskScheduler::IsAsyncWorkerThread();
+		auto item = ClaimWork(may_decode ? WorkType::NONE : WorkType::READ, nullptr);
+		if (item.type == WorkType::DECODE) {
+			item.job->claimed_by_reader = true;
+		}
 		if (item.type != WorkType::NONE) {
 			RunWork(guard, item);
 			continue;
@@ -588,6 +623,7 @@ void DecompressionPipeline::CompleteDecode(WorkItem &item) {
 	job.position += item.consumed;
 	job.claimed = false;
 	job.claimed_size = 0;
+	job.claimed_by_reader = false;
 	if (item.block.size > 0) {
 		item.block.compressed_end = job.position;
 		job.blocks.push_back(std::move(item.block));

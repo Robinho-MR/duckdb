@@ -59,8 +59,9 @@ public:
 	virtual void ResetBufferManager() = 0;
 	//! For files with predictable buffer ranges, the extent of a buffer, without loading it
 	virtual CSVBufferExtent GetBufferExtent(const idx_t buffer_idx);
-	//! Whether a load of the buffer should be scheduled, false if an earlier scheduled load already loads it
-	virtual bool TryScheduleLoad(const idx_t buffer_idx);
+	//! Whether a load of the buffer that is scheduled is the first to load it, so its size counts towards the I/O
+	//! scheduled ahead. Loads of later buffers load the earlier ones as well
+	virtual bool ChargeLoad(const idx_t buffer_idx);
 
 	//! unique_ptr to the file handle, gets stolen after sniffing
 	unique_ptr<CSVFileHandle> file_handle;

@@ -71,7 +71,6 @@ struct MiniZStreamWrapper : public StreamWrapper {
 public:
 	void Initialize(Context &context, CompressedFile &file, bool write) override;
 
-	bool Read(StreamData &stream_data) override;
 	void Write(CompressedFile &file, StreamData &stream_data, data_ptr_t buffer, int64_t nr_bytes) override;
 
 	void Close() override;
@@ -127,9 +126,6 @@ void MiniZStreamWrapper::Initialize(Context &context, CompressedFile &file, bool
 	}
 }
 
-bool MiniZStreamWrapper::Read(StreamData &sd) {
-	throw InternalException("MiniZStreamWrapper only writes, reads go through the GZipStreamDecoder");
-}
 void MiniZStreamWrapper::Write(CompressedFile &file, StreamData &sd, data_ptr_t uncompressed_data,
                                int64_t uncompressed_size) {
 	// update the src and the total size
