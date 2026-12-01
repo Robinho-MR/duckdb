@@ -53,6 +53,8 @@ public:
 
 	bool IsOpen() const;
 	void Close();
+	//! Tasks that read (and decompress) the file ahead of the reader
+	vector<unique_ptr<AsyncTask>> CreateReadAheadTasks();
 
 	void Reset();
 	bool RequestedReadsComplete();

@@ -38,18 +38,56 @@ private:
 	atomic<bool> callback_sent;
 };
 
+static void ScheduleFollowUpTasks(Executor &executor, AsyncTask &task, TaskSchedulerType pool_type);
+
+//! Runs a follow-up task of an AsyncTask, detached from the batch that task belonged to
+class DetachedAsyncExecutionTask : public ExecutorTask {
+public:
+	DetachedAsyncExecutionTask(Executor &executor, unique_ptr<AsyncTask> async_task_p, TaskSchedulerType pool_type_p)
+	    : ExecutorTask(executor, nullptr), async_task(std::move(async_task_p)), pool_type(pool_type_p) {
+	}
+	TaskExecutionResult ExecuteTask(TaskExecutionMode mode) override {
+		async_task->Execute();
+		ScheduleFollowUpTasks(executor, *async_task, pool_type);
+		return TaskExecutionResult::TASK_FINISHED;
+	}
+
+	string TaskType() const override {
+		return "DetachedAsyncTask";
+	}
+
+private:
+	unique_ptr<AsyncTask> async_task;
+	TaskSchedulerType pool_type;
+};
+
+static void ScheduleFollowUpTasks(Executor &executor, AsyncTask &task, TaskSchedulerType pool_type) {
+	auto follow_up_tasks = task.TakeFollowUpTasks();
+	if (follow_up_tasks.empty()) {
+		return;
+	}
+	DUCKDB_LOG(executor.context, AsyncTaskScheduleLogType, "FOLLOW_UP", follow_up_tasks.size());
+	auto &scheduler = TaskScheduler::GetScheduler(executor.context);
+	for (auto &follow_up_task : follow_up_tasks) {
+		auto follow_up_pool = follow_up_task->GetPool(pool_type);
+		auto detached_task = make_uniq<DetachedAsyncExecutionTask>(executor, std::move(follow_up_task), pool_type);
+		scheduler.ScheduleTask(executor.GetToken(), std::move(detached_task), follow_up_pool);
+	}
+}
+
 class AsyncExecutionTask : public ExecutorTask {
 	enum class CompletionSignal { BATCH_FINISHED, BATCH_ERRORED };
 
 public:
 	AsyncExecutionTask(Executor &executor, unique_ptr<AsyncTask> &&async_task, InterruptState &interrupt_state,
-	                   shared_ptr<AsyncBatchCompletion> completion)
+	                   shared_ptr<AsyncBatchCompletion> completion, TaskSchedulerType pool_type)
 	    : ExecutorTask(executor, nullptr), async_task(std::move(async_task)), interrupt_state(interrupt_state),
-	      completion(std::move(completion)) {
+	      completion(std::move(completion)), pool_type(pool_type) {
 	}
 	TaskExecutionResult ExecuteTask(TaskExecutionMode mode) override {
 		try {
 			async_task->Execute();
+			ScheduleFollowUpTasks(executor, *async_task, pool_type);
 		} catch (...) {
 			SignalCompletion(CompletionSignal::BATCH_ERRORED);
 			throw;
@@ -79,6 +117,7 @@ private:
 	unique_ptr<AsyncTask> async_task;
 	InterruptState interrupt_state;
 	shared_ptr<AsyncBatchCompletion> completion;
+	TaskSchedulerType pool_type;
 };
 
 AsyncResult::AsyncResult(SourceResultType t) : AsyncResult(GetAsyncResultType(t)) {
@@ -130,8 +169,10 @@ void AsyncResult::ScheduleTasks(InterruptState &interrupt_state, Executor &execu
 	shared_ptr<AsyncBatchCompletion> completion = make_shared_ptr<AsyncBatchCompletion>(async_tasks.size());
 
 	for (auto &async_task : async_tasks) {
-		auto task = make_uniq<AsyncExecutionTask>(executor, std::move(async_task), interrupt_state, completion);
-		TaskScheduler::GetScheduler(executor.context).ScheduleTask(executor.GetToken(), std::move(task), pool_type);
+		auto task_pool = async_task->GetPool(pool_type);
+		auto task =
+		    make_uniq<AsyncExecutionTask>(executor, std::move(async_task), interrupt_state, completion, pool_type);
+		TaskScheduler::GetScheduler(executor.context).ScheduleTask(executor.GetToken(), std::move(task), task_pool);
 	}
 
 	async_tasks.clear();
@@ -147,8 +188,12 @@ void AsyncResult::ExecuteTasksSynchronously() {
 		throw InternalException("AsyncResult::ExecuteTasksSynchronously called with no available tasks");
 	}
 
-	for (auto &async_task : async_tasks) {
-		async_task->Execute();
+	// follow-up tasks run here as well, after the tasks that made them possible
+	for (idx_t task_idx = 0; task_idx < async_tasks.size(); task_idx++) {
+		async_tasks[task_idx]->Execute();
+		for (auto &follow_up_task : async_tasks[task_idx]->TakeFollowUpTasks()) {
+			async_tasks.push_back(std::move(follow_up_task));
+		}
 	}
 
 	async_tasks.clear();
@@ -156,23 +201,32 @@ void AsyncResult::ExecuteTasksSynchronously() {
 	result_type = AsyncResultType::HAVE_MORE_OUTPUT;
 }
 
-//! Runs one AsyncTask as a task of a TaskExecutor
+//! Runs one AsyncTask as a task of a TaskExecutor, its follow-up tasks run on the same executor
 class ExecutorAsyncTask : public BaseExecutorTask {
 public:
-	ExecutorAsyncTask(TaskExecutor &executor, unique_ptr<AsyncTask> task_p)
-	    : BaseExecutorTask(executor), task(std::move(task_p)) {
+	ExecutorAsyncTask(TaskExecutor &executor, unique_ptr<AsyncTask> task_p, TaskSchedulerType pool_type_p)
+	    : BaseExecutorTask(executor), task(std::move(task_p)), pool_type(pool_type_p) {
 	}
 
 	void ExecuteTask() override {
 		task->Execute();
+		for (auto &follow_up_task : task->TakeFollowUpTasks()) {
+			Schedule(executor, std::move(follow_up_task), pool_type);
+		}
 	}
 
 	string TaskType() const override {
 		return "ExecutorAsyncTask";
 	}
 
+	static void Schedule(TaskExecutor &executor, unique_ptr<AsyncTask> task, TaskSchedulerType pool_type) {
+		auto task_pool = task->GetPool(pool_type);
+		executor.ScheduleTask(make_uniq<ExecutorAsyncTask>(executor, std::move(task), pool_type), task_pool);
+	}
+
 private:
 	unique_ptr<AsyncTask> task;
+	TaskSchedulerType pool_type;
 };
 
 void AsyncResult::ExecuteTasksSynchronously(ClientContext &context) {
@@ -184,13 +238,16 @@ void AsyncResult::ExecuteTasksSynchronously(ClientContext &context) {
 	}
 	if (async_tasks.size() == 1) {
 		async_tasks[0]->Execute();
-	} else {
+		auto follow_up_tasks = async_tasks[0]->TakeFollowUpTasks();
+		async_tasks = std::move(follow_up_tasks);
+	}
+	if (!async_tasks.empty()) {
 		// the tasks are independent (they run concurrently when scheduled on the pool): run them side by side
 		DUCKDB_LOG(context, AsyncTaskScheduleLogType, "SYNCHRONOUS_" + EnumUtil::ToString(pool_type),
 		           async_tasks.size());
 		TaskExecutor executor(context, pool_type);
 		for (auto &async_task : async_tasks) {
-			executor.ScheduleTask(make_uniq<ExecutorAsyncTask>(executor, std::move(async_task)));
+			ExecutorAsyncTask::Schedule(executor, std::move(async_task), pool_type);
 		}
 		executor.WorkOnTasks();
 	}

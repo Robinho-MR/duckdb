@@ -166,6 +166,10 @@ bool TaskExecutor::IsCancelled() const {
 }
 
 void TaskExecutor::ScheduleTask(unique_ptr<BaseExecutorTask> task) {
+	ScheduleTask(std::move(task), type);
+}
+
+void TaskExecutor::ScheduleTask(unique_ptr<BaseExecutorTask> task, TaskSchedulerType pool) {
 	// wrap before taking ownership of a slot, so that a failure to allocate the wrapper needs no rollback
 	shared_ptr<TaskExecutorTask> scheduled_task;
 	try {
@@ -183,7 +187,7 @@ void TaskExecutor::ScheduleTask(unique_ptr<BaseExecutorTask> task) {
 	}
 	try {
 		// hold on to our own reference, so that a task that fails to queue can still be retired
-		scheduler.ScheduleTask(*token, scheduled_task, type);
+		scheduler.ScheduleTask(*token, scheduled_task, pool);
 	} catch (...) {
 		{
 			const annotated_lock_guard<annotated_mutex> lock(token->producer_lock);

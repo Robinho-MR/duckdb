@@ -201,6 +201,7 @@ void TaskScheduler::ExecuteForever(atomic<bool> *marker, const TaskSchedulerType
 	if (cpu.IsValid() && SetThreadAffinity(cpu.GetIndex())) {
 		GetPinnedCPUId() = cpu;
 	}
+	GetAsyncWorkerFlag() = pool_type == TaskSchedulerType::ASYNC;
 	static constexpr int64_t INITIAL_FLUSH_WAIT = 500000; // initial wait time of 0.5s (in mus) before flushing
 	static constexpr int64_t RETRY_WAIT = 10000;    // wait time of 10ms (in mus) before retrying after an exception
 	static constexpr idx_t MAX_TASK_RETRIES = 1000; // retries of the held task, about 10s, before rethrowing
@@ -478,6 +479,19 @@ optional_idx &TaskScheduler::GetPinnedCPUId() {
 	static optional_idx cpu_id;
 #endif
 	return cpu_id;
+}
+
+bool &TaskScheduler::GetAsyncWorkerFlag() {
+#ifndef DUCKDB_NO_THREADS
+	static thread_local bool is_async_worker = false;
+#else
+	static bool is_async_worker = false;
+#endif
+	return is_async_worker;
+}
+
+bool TaskScheduler::IsAsyncWorkerThread() {
+	return GetAsyncWorkerFlag();
 }
 
 idx_t TaskScheduler::GetEstimatedCPUId() {

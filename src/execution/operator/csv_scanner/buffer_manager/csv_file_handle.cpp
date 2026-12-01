@@ -3,6 +3,7 @@
 #include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/common/compressed_file_system.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/parallel/async_result.hpp"
 #include "duckdb/execution/operator/csv_scanner/csv_reader_options.hpp"
 
 namespace duckdb {
@@ -39,6 +40,10 @@ unique_ptr<CSVFileHandle> CSVFileHandle::OpenFile(ClientContext &context, const 
 
 double CSVFileHandle::GetProgress() const {
 	return static_cast<double>(file_handle->GetProgress());
+}
+
+vector<unique_ptr<AsyncTask>> CSVFileHandle::CreateReadAheadTasks() {
+	return file_handle->CreateReadAheadTasks();
 }
 
 bool CSVFileHandle::CanSeek() const {
@@ -79,6 +84,10 @@ idx_t CSVFileHandle::FileSize() const {
 bool CSVFileHandle::HasKnownBufferRanges() const {
 	return compression_type == FileCompressionType::UNCOMPRESSED && can_seek && !is_pipe &&
 	       encoder.encoding_name == "utf-8";
+}
+
+bool CSVFileHandle::SupportsSequentialReadAhead() const {
+	return compression_type != FileCompressionType::UNCOMPRESSED && !is_pipe;
 }
 
 bool CSVFileHandle::FinishedReading() const {

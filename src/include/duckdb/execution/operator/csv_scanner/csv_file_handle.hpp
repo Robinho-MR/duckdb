@@ -40,6 +40,8 @@ public:
 	//! Whether buffer byte ranges follow deterministically from the file size
 	//! (i.e., seekable+uncompressed+utf-8+not a pipe)
 	bool HasKnownBufferRanges() const;
+	//! Whether the file is read sequentially but can be read ahead: a compressed file that is not a pipe
+	bool SupportsSequentialReadAhead() const;
 
 	bool FinishedReading() const;
 
@@ -59,6 +61,8 @@ public:
 	FileCompressionType compression_type;
 
 	double GetProgress() const;
+	//! Tasks that read (and decompress) the file ahead of the reader
+	vector<unique_ptr<AsyncTask>> CreateReadAheadTasks();
 	//! The number of (decompressed) bytes that have been read from the file
 	idx_t UncompressedBytesRead() const {
 		return uncompressed_bytes_read.load(std::memory_order_relaxed);

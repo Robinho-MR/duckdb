@@ -23,6 +23,15 @@ enum class CSVBufferResidency : uint8_t {
 	END_OF_FILE //! The buffer position lies past the end of the file
 };
 
+//! What is known about a buffer of a sequentially read file without loading it
+struct CSVBufferExtent {
+	//! Whether the buffer lies within the file, false once the file is known to end before it
+	bool exists = true;
+	//! The size of the buffer and whether it is the last one, buffers that were not loaded yet are assumed full
+	idx_t size = 0;
+	bool is_last = false;
+};
+
 //! This class is used to manage the CSV buffers.  Buffers are cached when used for auto detection.
 //! When parsing, buffer are not cached and just returned.
 //! A CSV Buffer Manager is created for each separate CSV File.
@@ -48,6 +57,11 @@ public:
 	virtual bool Done() const = 0;
 	//! Resets the buffer manager so the file can be scanned again from the top (e.g., a recursive CTE rescan)
 	virtual void ResetBufferManager() = 0;
+	//! For files with predictable buffer ranges, the extent of a buffer, without loading it
+	virtual CSVBufferExtent GetBufferExtent(const idx_t buffer_idx);
+	//! Whether a load of the buffer that is scheduled is the first to load it, so its size counts towards the I/O
+	//! scheduled ahead. Loads of later buffers load the earlier ones as well
+	virtual bool ChargeLoad(const idx_t buffer_idx);
 
 	//! unique_ptr to the file handle, gets stolen after sniffing
 	unique_ptr<CSVFileHandle> file_handle;
@@ -58,6 +72,9 @@ public:
 	idx_t KnownBufferCount() const;
 	//! For files with known buffer range, the actual size of a given buffer
 	idx_t KnownBufferSize(const idx_t buffer_idx) const;
+	//! Whether the buffer ranges can be predicted without reading the file: every buffer but the last is full,
+	//! and the end of the file is found by reading it. Parts of such files are handed out before they are read
+	bool HasPredictableBufferRanges() const;
 
 	//! Returns the buffer size set for this CSV buffer manager
 	idx_t GetBufferSize() const;

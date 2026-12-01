@@ -1,5 +1,6 @@
 #include "duckdb/main/context.hpp"
 #include "duckdb/common/base_file_system.hpp"
+#include "duckdb/parallel/async_result.hpp"
 #include "duckdb/common/file_system.hpp"
 
 #include "duckdb/common/checksum.hpp"
@@ -876,6 +877,10 @@ FileWriteMode FileHandle::GetWriteMode() {
 
 FileCompressionType FileHandle::GetFileCompressionType() {
 	return FileCompressionType::UNCOMPRESSED;
+}
+
+vector<unique_ptr<AsyncTask>> FileHandle::CreateReadAheadTasks() {
+	return vector<unique_ptr<AsyncTask>>();
 }
 
 bool FileHandle::IsPipe(Context &context) {

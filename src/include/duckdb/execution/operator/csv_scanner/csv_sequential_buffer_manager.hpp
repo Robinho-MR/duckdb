@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "duckdb/common/condition_variable.hpp"
+
 #include "duckdb/execution/operator/csv_scanner/csv_buffer_manager.hpp"
 
 namespace duckdb {
@@ -20,6 +22,8 @@ public:
 
 	shared_ptr<CSVBufferHandle> GetBuffer(const idx_t buffer_idx) override;
 	CSVBufferResidency GetBufferResidency(const idx_t buffer_idx, shared_ptr<CSVBufferHandle> &handle) override;
+	CSVBufferExtent GetBufferExtent(const idx_t buffer_idx) override;
+	bool ChargeLoad(const idx_t buffer_idx) override;
 	void ResetBuffer(const idx_t buffer_idx) override;
 	bool Done() const override;
 	void ResetBufferManager() override;
@@ -27,7 +31,6 @@ public:
 private:
 	void Initialize();
 	//! Reads next buffer in reference to cached_buffers.front()
-	bool ReadNextAndCacheIt();
 	//! Releases the chain's own pin on the predecessor of an accessed buffer
 	void UnpinPrevious(const idx_t pos);
 
@@ -36,6 +39,12 @@ private:
 	idx_t global_csv_pos = 0;
 	//! If this buffer manager is done (i.e., no more buffers to read beyond the ones that were cached
 	bool done = false;
+	//! Whether a thread reads the next buffer, which happens without holding the main mutex
+	bool loading = false;
+	//! Signalled when a thread finished reading a buffer
+	condition_variable load_cv;
+	//! Buffers before this index are loaded by a load that was charged, as buffers are loaded in order
+	idx_t charged_load_end = 0;
 	unordered_set<idx_t> reset_when_possible;
 	bool is_pipe;
 };

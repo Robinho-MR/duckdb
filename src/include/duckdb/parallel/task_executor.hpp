@@ -84,6 +84,8 @@ public:
 
 	//! Schedule a new task
 	void ScheduleTask(unique_ptr<BaseExecutorTask> task);
+	//! Schedule a new task on the given pool rather than the pool of the executor
+	void ScheduleTask(unique_ptr<BaseExecutorTask> task, TaskSchedulerType pool);
 	//! Schedule a batch, cancelling unscheduled tasks if submission fails.
 	void ScheduleTasks(vector<unique_ptr<BaseExecutorTask>> tasks);
 

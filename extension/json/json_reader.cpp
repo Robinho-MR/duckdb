@@ -1,4 +1,5 @@
 #include "json_reader.hpp"
+#include "duckdb/parallel/async_result.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/query_profiler.hpp"
 
@@ -27,6 +28,13 @@ JSONFileHandle::JSONFileHandle(Context &context_p, unique_ptr<FileHandle> file_h
 
 bool JSONFileHandle::IsOpen() const {
 	return file_handle != nullptr;
+}
+
+vector<unique_ptr<AsyncTask>> JSONFileHandle::CreateReadAheadTasks() {
+	if (!IsOpen()) {
+		return vector<unique_ptr<AsyncTask>>();
+	}
+	return file_handle->CreateReadAheadTasks();
 }
 
 void JSONFileHandle::Close() {
