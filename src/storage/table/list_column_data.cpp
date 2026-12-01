@@ -137,6 +137,54 @@ idx_t ListColumnData::Scan(TransactionData transaction, idx_t vector_index, Colu
 	return ScanCount(state, result, scan_count);
 }
 
+optional_idx ListColumnData::GetFixedListLength() const {
+	if (HasParent() || type.id() != LogicalTypeId::LIST || !stats) {
+		return optional_idx();
+	}
+	optional_idx min_length;
+	optional_idx max_length;
+	{
+		lock_guard<mutex> stats_guard(stats_lock);
+		if (stats->statistics.CanHaveNull()) {
+			return optional_idx();
+		}
+		min_length = ListStats::MinListLength(stats->statistics);
+		max_length = ListStats::MaxListLength(stats->statistics);
+	}
+	if (!min_length.IsValid() || !max_length.IsValid() || min_length.GetIndex() != max_length.GetIndex()) {
+		return optional_idx();
+	}
+	if (child_column->GetMaxEntry() != min_length.GetIndex() * count) {
+		return optional_idx();
+	}
+	return min_length;
+}
+
+idx_t ListColumnData::ScanFixedLength(ColumnScanState &state, Vector &result, idx_t count, idx_t list_length) {
+	auto scan_count = MinValue<idx_t>(count, this->count - state.offset_in_column);
+	if (scan_count == 0) {
+		return 0;
+	}
+	validity->ScanCount(state.child_states[0], result, scan_count);
+	// the offsets are implied by the list length
+	state.NextInternal(scan_count);
+	auto child_scan_count = scan_count * list_length;
+	ListVector::Reserve(result, child_scan_count);
+	if (child_scan_count > 0) {
+		auto &child_entry = ListVector::GetChildMutable(result);
+		if (child_entry.GetType().InternalType() != PhysicalType::STRUCT &&
+		    child_entry.GetType().InternalType() != PhysicalType::ARRAY &&
+		    state.child_states[1].offset_in_column + child_scan_count > child_column->GetMaxEntry()) {
+			throw InternalException("ListColumnData::ScanCount - internal list scan offset is out of range");
+		}
+		child_column->ScanCount(state.child_states[1], child_entry, child_scan_count);
+	}
+	state.last_offset += child_scan_count;
+	ListVector::SetListSize(result, child_scan_count);
+	FixedLengthListVector::Create(result, ListVector::GetChild(result), list_length, scan_count);
+	return scan_count;
+}
+
 idx_t ListColumnData::ScanCount(ColumnScanState &state, Vector &result, idx_t count, idx_t result_offset) {
 	if (result_offset > 0) {
 		throw InternalException("ListColumnData::ScanCount not supported with result_offset > 0");
@@ -146,6 +194,11 @@ idx_t ListColumnData::ScanCount(ColumnScanState &state, Vector &result, idx_t co
 	}
 	// updates not supported for lists
 	D_ASSERT(!updates);
+
+	auto fixed_list_length = GetFixedListLength();
+	if (fixed_list_length.IsValid()) {
+		return ScanFixedLength(state, result, count, fixed_list_length.GetIndex());
+	}
 
 	Vector offset_vector(LogicalType::UBIGINT, count);
 	idx_t scan_count = ScanVector(state, offset_vector, count, ScanVectorType::SCAN_FLAT_VECTOR);
@@ -203,6 +256,18 @@ idx_t ListColumnData::ScanCount(ColumnScanState &state, Vector &result, idx_t co
 }
 
 void ListColumnData::Skip(ColumnScanState &state, idx_t count) {
+	auto fixed_list_length = GetFixedListLength();
+	if (fixed_list_length.IsValid()) {
+		auto skip_count = MinValue<idx_t>(count, this->count - state.offset_in_column);
+		validity->Skip(state.child_states[0], skip_count);
+		state.NextInternal(skip_count);
+		auto child_skip_count = skip_count * fixed_list_length.GetIndex();
+		if (child_skip_count > 0) {
+			state.last_offset += child_skip_count;
+			child_column->Skip(state.child_states[1], child_skip_count);
+		}
+		return;
+	}
 	// skip inside the validity segment
 	validity->Skip(state.child_states[0], count);
 
