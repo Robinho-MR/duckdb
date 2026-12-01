@@ -1,4 +1,6 @@
 #include "duckdb/function/cast/nested_to_varchar_cast.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 
 #include "duckdb/common/types/variant_iterator.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
@@ -46,29 +48,6 @@ const bool NestedToVarcharCast::LOOKUP_TABLE[256] = {
 
 namespace {
 
-struct QuotedChildCastData : public BoundCastData {
-	QuotedChildCastData(BoundCastInfo child_cast_p, LogicalType child_type_p)
-	    : child_cast(std::move(child_cast_p)), child_type(std::move(child_type_p)) {
-	}
-
-	BoundCastInfo child_cast;
-	LogicalType child_type;
-
-public:
-	unique_ptr<BoundCastData> Copy() const override {
-		return make_uniq<QuotedChildCastData>(child_cast.Copy(), child_type);
-	}
-};
-
-unique_ptr<FunctionLocalState> InitQuotedChildLocalState(CastLocalStateParameters &parameters) {
-	auto &cast_data = parameters.cast_data->Cast<QuotedChildCastData>();
-	if (!cast_data.child_cast.HasInitLocalState()) {
-		return nullptr;
-	}
-	CastLocalStateParameters child_parameters(parameters, cast_data.child_cast.GetCastData());
-	return cast_data.child_cast.InitLocalState(child_parameters);
-}
-
 //! Marks the rows that are written as they are: NULL values, and nested values (a nested UNION member, or a VARIANT
 //! OBJECT or ARRAY)
 void GetUnquotedRows(const Vector &source, idx_t count, vector<bool> &is_unquoted) {
@@ -107,10 +86,8 @@ void GetUnquotedRows(const Vector &source, idx_t count, vector<bool> &is_unquote
 }
 
 bool QuotedChildCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
-	auto &cast_data = parameters.cast_data->Cast<QuotedChildCastData>();
 	Vector varchar_values(LogicalType::VARCHAR, count);
-	CastParameters child_parameters(parameters, cast_data.child_cast.GetCastData(), parameters.local_state);
-	auto all_ok = cast_data.child_cast.Cast(source, varchar_values, count, child_parameters);
+	auto all_ok = parameters.CastChild(0, source, varchar_values, count);
 
 	vector<bool> is_unquoted;
 	GetUnquotedRows(source, count, is_unquoted);
@@ -139,14 +116,18 @@ bool QuotedChildCast(Vector &source, Vector &result, idx_t count, CastParameters
 
 } // namespace
 
-void NestedToVarcharCast::WrapChildCast(BoundCastInfo &child_cast, const LogicalType &child_type) {
+void NestedToVarcharCast::WrapChildCast(unique_ptr<Expression> &child_cast, const LogicalType &child_type) {
 	if (child_type.id() != LogicalTypeId::UNION && child_type.id() != LogicalTypeId::VARIANT) {
 		return;
 	}
-	auto stability = child_cast.GetStability();
-	child_cast = BoundCastInfo(QuotedChildCast, make_uniq<QuotedChildCastData>(std::move(child_cast), child_type),
-	                           InitQuotedChildLocalState);
-	child_cast.SetStability(stability);
+	// the wrapper casts the values with the original child cast, and then quotes them
+	auto stability = BoundCastExpression::GetBoundCast(child_cast->Cast<BoundFunctionExpression>()).GetStability();
+	auto cast_data = make_uniq<ChildCastsBoundCastData>();
+	cast_data->AddChildCast(std::move(child_cast));
+	BoundCastInfo quoted_cast(QuotedChildCast, std::move(cast_data));
+	quoted_cast.SetStability(stability);
+	child_cast = BoundCastExpression::Create(make_uniq<BoundReferenceExpression>(child_type, static_cast<storage_t>(0)),
+	                                         LogicalType::VARCHAR, std::move(quoted_cast));
 }
 
 } // namespace duckdb

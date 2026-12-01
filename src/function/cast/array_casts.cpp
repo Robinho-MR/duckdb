@@ -14,32 +14,11 @@ namespace duckdb {
 
 unique_ptr<BoundCastData> ArrayBoundCastData::BindArrayToArrayCast(BindCastInput &input, const LogicalType &source,
                                                                    const LogicalType &target) {
-	vector<BoundCastInfo> child_cast_info;
-	auto &source_child_type = ArrayType::GetChildType(source);
-	auto &result_child_type = ArrayType::GetChildType(target);
-	auto child_cast = input.GetCastFunction(source_child_type, result_child_type);
-	return make_uniq<ArrayBoundCastData>(std::move(child_cast));
-}
-
-static unique_ptr<BoundCastData> BindArrayToListCast(BindCastInput &input, const LogicalType &source,
-                                                     const LogicalType &target) {
-	D_ASSERT(source.id() == LogicalTypeId::ARRAY);
-	D_ASSERT(target.id() == LogicalTypeId::LIST);
-
-	vector<BoundCastInfo> child_cast_info;
-	auto &source_child_type = ArrayType::GetChildType(source);
-	auto &result_child_type = ListType::GetChildType(target);
-	auto child_cast = input.GetCastFunction(source_child_type, result_child_type);
-	return make_uniq<ArrayBoundCastData>(std::move(child_cast));
-}
-
-unique_ptr<FunctionLocalState> ArrayBoundCastData::InitArrayLocalState(CastLocalStateParameters &parameters) {
-	auto &cast_data = parameters.cast_data->Cast<ArrayBoundCastData>();
-	if (!cast_data.child_cast_info.HasInitLocalState()) {
-		return nullptr;
-	}
-	CastLocalStateParameters child_parameters(parameters, cast_data.child_cast_info.GetCastData());
-	return cast_data.child_cast_info.InitLocalState(child_parameters);
+	auto result = make_uniq<ChildCastsBoundCastData>();
+	auto &target_child_type =
+	    target.id() == LogicalTypeId::LIST ? ListType::GetChildType(target) : ArrayType::GetChildType(target);
+	result->AddChildCast(input.BindChildCast(ArrayType::GetChildType(source), target_child_type));
+	return std::move(result);
 }
 
 //------------------------------------------------------------------------------
@@ -58,7 +37,6 @@ static bool ArrayToArrayCast(Vector &source, Vector &result, idx_t count, CastPa
 		return false;
 	}
 
-	auto &cast_data = parameters.cast_data->Cast<ArrayBoundCastData>();
 	if (source.GetVectorType() == VectorType::CONSTANT_VECTOR) {
 		result.SetVectorType(VectorType::CONSTANT_VECTOR);
 
@@ -73,8 +51,7 @@ static bool ArrayToArrayCast(Vector &source, Vector &result, idx_t count, CastPa
 		// If the array vector is constant, the child vector must be flat (or constant if array size is 1)
 		D_ASSERT(source_cc.GetVectorType() == VectorType::FLAT_VECTOR || source_array_size == 1);
 
-		CastParameters child_parameters(parameters, cast_data.child_cast_info.GetCastData(), parameters.local_state);
-		bool all_ok = cast_data.child_cast_info.Cast(source_cc, result_cc, source_array_size, child_parameters);
+		bool all_ok = parameters.CastChild(0, source_cc, result_cc, source_array_size);
 		FlatVector::SetSize(result, count_t(count));
 		return all_ok;
 	}
@@ -83,8 +60,7 @@ static bool ArrayToArrayCast(Vector &source, Vector &result, idx_t count, CastPa
 	auto &source_cc = ArrayVector::GetChildMutable(source);
 	auto &result_cc = ArrayVector::GetChildMutable(result);
 
-	CastParameters child_parameters(parameters, cast_data.child_cast_info.GetCastData(), parameters.local_state);
-	bool all_ok = cast_data.child_cast_info.Cast(source_cc, result_cc, count * source_array_size, child_parameters);
+	bool all_ok = parameters.CastChild(0, source_cc, result_cc, count * source_array_size);
 	return all_ok;
 }
 
@@ -171,8 +147,6 @@ static bool ArrayToVarcharCast(Vector &source, Vector &result, idx_t count, Cast
 // ARRAY -> LIST
 //------------------------------------------------------------------------------
 static bool ArrayToListCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
-	auto &cast_data = parameters.cast_data->Cast<ArrayBoundCastData>();
-
 	// FIXME: dont flatten
 	source.Flatten();
 
@@ -184,8 +158,7 @@ static bool ArrayToListCast(Vector &source, Vector &result, idx_t count, CastPar
 	auto &source_child = ArrayVector::GetChildMutable(source);
 	auto &result_child = ListVector::GetChildMutable(result);
 
-	CastParameters child_parameters(parameters, cast_data.child_cast_info.GetCastData(), parameters.local_state);
-	bool all_ok = cast_data.child_cast_info.Cast(source_child, result_child, child_count, child_parameters);
+	bool all_ok = parameters.CastChild(0, source_child, result_child, child_count);
 	// set the list size after the child cast, since the cast may have replaced the child buffer
 	ListVector::SetListSize(result, child_count);
 
@@ -208,16 +181,13 @@ BoundCastInfo DefaultCasts::ArrayCastSwitch(BindCastInput &input, const LogicalT
 		auto size = ArrayType::GetSize(source);
 		auto cast_data =
 		    ArrayBoundCastData::BindArrayToArrayCast(input, source, LogicalType::ARRAY(LogicalType::VARCHAR, size));
-		NestedToVarcharCast::WrapChildCast(cast_data->Cast<ArrayBoundCastData>().child_cast_info,
-		                                   ArrayType::GetChildType(source));
-		return BoundCastInfo(ArrayToVarcharCast, std::move(cast_data), ArrayBoundCastData::InitArrayLocalState);
+		NestedToVarcharCast::WrapChildCast(cast_data->child_casts[0], ArrayType::GetChildType(source));
+		return BoundCastInfo(ArrayToVarcharCast, std::move(cast_data));
 	}
 	case LogicalTypeId::ARRAY:
-		return BoundCastInfo(ArrayToArrayCast, ArrayBoundCastData::BindArrayToArrayCast(input, source, target),
-		                     ArrayBoundCastData::InitArrayLocalState);
+		return BoundCastInfo(ArrayToArrayCast, ArrayBoundCastData::BindArrayToArrayCast(input, source, target));
 	case LogicalTypeId::LIST:
-		return BoundCastInfo(ArrayToListCast, BindArrayToListCast(input, source, target),
-		                     ArrayBoundCastData::InitArrayLocalState);
+		return BoundCastInfo(ArrayToListCast, ArrayBoundCastData::BindArrayToArrayCast(input, source, target));
 	default:
 		return DefaultCasts::TryVectorNullCast;
 	};

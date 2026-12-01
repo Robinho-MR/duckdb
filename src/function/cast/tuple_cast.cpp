@@ -94,8 +94,7 @@ BoundCastInfo DefaultCasts::TupleCastSwitch(BindCastInput &input, const LogicalT
 	case LogicalTypeId::TUPLE:
 	case LogicalTypeId::STRUCT:
 		return BoundCastInfo(StructBoundCastData::StructToStructCast,
-		                     StructBoundCastData::BindStructToStructCast(input, source, target),
-		                     StructBoundCastData::InitStructCastLocalState);
+		                     StructBoundCastData::BindStructToStructCast(input, source, target));
 	case LogicalTypeId::VARCHAR: {
 		// bind a cast in which we convert all child entries to VARCHAR entries
 		auto &tuple_children = StructType::GetChildTypes(source);
@@ -105,8 +104,7 @@ BoundCastInfo DefaultCasts::TupleCastSwitch(BindCastInput &input, const LogicalT
 		}
 		auto varchar_type = LogicalType::TUPLE(std::move(varchar_children));
 		return BoundCastInfo(TupleToVarcharCast,
-		                     StructBoundCastData::BindStructToStructCast(input, source, varchar_type),
-		                     StructBoundCastData::InitStructCastLocalState);
+		                     StructBoundCastData::BindStructToStructCast(input, source, varchar_type));
 	}
 	case LogicalTypeId::MAP:
 		// a TUPLE is unnamed, so (unlike a named STRUCT) it cannot be cast to a MAP

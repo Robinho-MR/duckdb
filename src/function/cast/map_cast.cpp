@@ -13,14 +13,10 @@ namespace duckdb {
 
 unique_ptr<BoundCastData> MapBoundCastData::BindMapToMapCast(BindCastInput &input, const LogicalType &source,
                                                              const LogicalType &target) {
-	vector<BoundCastInfo> child_cast_info;
-	auto source_key = MapType::KeyType(source);
-	auto target_key = MapType::KeyType(target);
-	auto source_val = MapType::ValueType(source);
-	auto target_val = MapType::ValueType(target);
-	auto key_cast = input.GetCastFunction(source_key, target_key);
-	auto value_cast = input.GetCastFunction(source_val, target_val);
-	return make_uniq<MapBoundCastData>(std::move(key_cast), std::move(value_cast));
+	auto result = make_uniq<ChildCastsBoundCastData>();
+	result->AddChildCast(input.BindChildCast(MapType::KeyType(source), MapType::KeyType(target)));
+	result->AddChildCast(input.BindChildCast(MapType::ValueType(source), MapType::ValueType(target)));
+	return std::move(result);
 }
 
 static bool MapToVarcharCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
@@ -204,23 +200,22 @@ static bool MapToMapCast(Vector &source, Vector &result, idx_t count, CastParame
 BoundCastInfo DefaultCasts::MapCastSwitch(BindCastInput &input, const LogicalType &source, const LogicalType &target) {
 	switch (target.id()) {
 	case LogicalTypeId::MAP:
-		return BoundCastInfo(MapToMapCast, ListBoundCastData::BindListToListCast(input, source, target),
-		                     ListBoundCastData::InitListLocalState);
+		return BoundCastInfo(MapToMapCast, ListBoundCastData::BindListToListCast(input, source, target));
 	case LogicalTypeId::VARCHAR: {
 		auto varchar_type = LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR);
 		auto cast_data = ListBoundCastData::BindListToListCast(input, source, varchar_type);
 		// the entries are cast as STRUCT(key, value)
-		auto entry_cast_data = cast_data->Cast<ListBoundCastData>().child_cast_info.GetCastData();
+		auto entry_cast_data = cast_data->GetChildCastMutable(0).GetCastData();
 		if (entry_cast_data) {
 			auto &struct_cast_data = entry_cast_data->Cast<StructBoundCastData>();
-			D_ASSERT(struct_cast_data.child_cast_info.size() == 2);
+			D_ASSERT(struct_cast_data.child_casts.size() == 2);
 			auto &entry_children = StructType::GetChildTypes(ListType::GetChildType(source));
-			for (idx_t i = 0; i < struct_cast_data.child_cast_info.size(); i++) {
-				NestedToVarcharCast::WrapChildCast(struct_cast_data.child_cast_info[i],
+			for (idx_t i = 0; i < struct_cast_data.child_casts.size(); i++) {
+				NestedToVarcharCast::WrapChildCast(struct_cast_data.child_casts[i],
 				                                   entry_children[struct_cast_data.source_indexes[i]].second);
 			}
 		}
-		return BoundCastInfo(MapToVarcharCast, std::move(cast_data), ListBoundCastData::InitListLocalState);
+		return BoundCastInfo(MapToVarcharCast, std::move(cast_data));
 	}
 	default:
 		return TryVectorNullCast;

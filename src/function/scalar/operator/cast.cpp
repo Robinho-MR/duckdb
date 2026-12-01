@@ -3,6 +3,7 @@
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/legacy_bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
@@ -79,7 +80,8 @@ void CastFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	// marked SPECIAL_HANDLING so that constant NULL inputs still reach the cast (required for e.g. UNION targets).
 	string error_message;
 	auto error_ref = cast_data.try_cast ? &error_message : nullptr;
-	CastParameters parameters(cast_data.bound_cast.GetCastData(), false, error_ref, lstate);
+	CastParameters parameters(cast_data.bound_cast.GetCastData(), false, error_ref, nullptr);
+	parameters.SetCastState(lstate ? &lstate->Cast<CastLocalState>() : nullptr);
 	parameters.query_location = cast_expr.GetQueryLocation();
 	parameters.cast_source = &BoundCastExpression::Child(cast_expr);
 	parameters.cast_target = cast_expr;
@@ -89,12 +91,10 @@ void CastFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 static unique_ptr<FunctionLocalState> CastInitLocalState(ExpressionState &state, const BoundFunctionExpression &expr,
                                                          optional_ptr<const FunctionData> bind_data) {
 	auto &cast_data = bind_data->Cast<CastFunctionData>();
-	if (!cast_data.bound_cast.HasInitLocalState()) {
+	if (!cast_data.bound_cast.RequiresLocalState()) {
 		return nullptr;
 	}
-	auto context_ptr = state.root.executor->TryGetClientContext();
-	CastLocalStateParameters parameters(context_ptr, cast_data.bound_cast.GetCastData());
-	return cast_data.bound_cast.InitLocalState(parameters);
+	return CastLocalState::Initialize(cast_data.bound_cast, state.root.executor->TryGetClientContext());
 }
 
 static unique_ptr<FunctionData> BindCastFun(BindScalarFunctionInput &input) {
@@ -235,13 +235,28 @@ unique_ptr<BaseStatistics> BoundCastExpression::PropagateStatistics(BoundFunctio
 	    cast_expr.Function().GetNullHandling() == FunctionNullHandling::DEFAULT_NULL_HANDLING) {
 		return BaseStatistics::FromConstant(Value(cast_expr.GetReturnType())).ToUnique();
 	}
-	auto &cast_data = cast_expr.BindInfoMutable().write().Cast<CastFunctionData>();
-	auto result =
-	    cast_data.bound_cast.PropagateStatistics(cast_data.source_type, cast_data.target_type, child_stats, context);
-	if (cast_data.try_cast && result) {
+	auto &bound_cast = GetBoundCastMutable(cast_expr);
+	if (!bound_cast.HasStatisticsCallback()) {
+		return nullptr;
+	}
+	vector<BaseStatistics> child_stats_list;
+	child_stats_list.push_back(child_stats.Copy());
+	FunctionStatisticsInput input(cast_expr, cast_expr.BindInfoMutable(), child_stats_list, nullptr);
+	auto result = bound_cast.GetStatisticsCallback()(context, input);
+	if (IsTryCast(cast_expr) && result) {
 		result->Set(StatsInfo::CAN_HAVE_NULL_VALUES);
 	}
 	return result;
+}
+
+unique_ptr<BaseStatistics> BoundCastExpression::PropagateStatistics(const BoundCastInfo &bound_cast,
+                                                                    const LogicalType &source_type,
+                                                                    const LogicalType &target_type,
+                                                                    const BaseStatistics &child_stats,
+                                                                    optional_ptr<ClientContext> context) {
+	auto cast_expr = Create(make_uniq<BoundReferenceExpression>(source_type, static_cast<storage_t>(0)), target_type,
+	                        bound_cast.Copy());
+	return PropagateStatistics(cast_expr->Cast<BoundFunctionExpression>(), child_stats, context);
 }
 
 } // namespace duckdb

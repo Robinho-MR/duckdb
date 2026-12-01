@@ -14,6 +14,8 @@
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/function/cast/vector_cast_helpers.hpp"
 #include "duckdb/planner/expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 
 namespace duckdb {
@@ -21,18 +23,76 @@ namespace duckdb {
 BindCastInfo::~BindCastInfo() {
 }
 
+BoundCastData::BoundCastData() {
+}
+
 BoundCastData::~BoundCastData() {
 }
 
-CastStatisticsInput::CastStatisticsInput(BoundCastInfo &bound_cast_p, const LogicalType &source_type_p,
-                                         const LogicalType &target_type_p, const BaseStatistics &child_stats_p,
-                                         optional_ptr<ClientContext> context_p)
-    : source_type(source_type_p), target_type(target_type_p), child_stats(child_stats_p), context(context_p),
-      bound_cast(bound_cast_p) {
+idx_t BoundCastData::AddChildCast(unique_ptr<Expression> child_cast) {
+	D_ASSERT(child_cast && BoundCastExpression::IsCast(*child_cast));
+	child_casts.push_back(std::move(child_cast));
+	return child_casts.size() - 1;
 }
 
-void CastStatisticsInput::SetFunction(cast_function_t new_function) {
-	bound_cast.function = new_function;
+const BoundCastInfo &BoundCastData::GetChildCast(idx_t child_idx) const {
+	D_ASSERT(child_idx < child_casts.size());
+	return BoundCastExpression::GetBoundCast(child_casts[child_idx]->Cast<BoundFunctionExpression>());
+}
+
+BoundCastInfo &BoundCastData::GetChildCastMutable(idx_t child_idx) {
+	D_ASSERT(child_idx < child_casts.size());
+	return BoundCastExpression::GetBoundCastMutable(child_casts[child_idx]->Cast<BoundFunctionExpression>());
+}
+
+unique_ptr<BoundCastData> BoundCastData::CopyChildCasts(unique_ptr<BoundCastData> copy) const {
+	D_ASSERT(copy->child_casts.empty());
+	for (auto &child_cast : child_casts) {
+		copy->child_casts.push_back(child_cast->Copy());
+	}
+	return copy;
+}
+
+unique_ptr<BoundCastData> ChildCastsBoundCastData::Copy() const {
+	return CopyChildCasts(make_uniq<ChildCastsBoundCastData>());
+}
+
+unique_ptr<CastLocalState> CastLocalState::Initialize(const BoundCastInfo &cast, optional_ptr<ClientContext> context) {
+	auto result = make_uniq<CastLocalState>();
+	auto cast_data = cast.GetCastData();
+	if (cast.HasInitLocalState()) {
+		CastLocalStateParameters parameters(context, cast_data);
+		result->local_state = cast.InitLocalState(parameters);
+	}
+	if (cast_data) {
+		for (idx_t child_idx = 0; child_idx < cast_data->child_casts.size(); child_idx++) {
+			auto &child_cast = cast_data->GetChildCast(child_idx);
+			result->child_states.push_back(child_cast.RequiresLocalState() ? Initialize(child_cast, context) : nullptr);
+		}
+	}
+	return result;
+}
+
+void CastParameters::SetCastState(optional_ptr<CastLocalState> state) {
+	cast_state = state;
+	local_state = state ? state->local_state.get() : nullptr;
+}
+
+bool CastParameters::CastChild(idx_t child_idx, Vector &source, Vector &result, idx_t count, bool nullify_parent_p) {
+	D_ASSERT(cast_data);
+	auto &child_cast = cast_data->GetChildCast(child_idx);
+	CastParameters child_parameters(*this, child_cast.GetCastData(), nullptr);
+	child_parameters.nullify_parent = nullify_parent_p;
+	unique_ptr<CastLocalState> owned_state;
+	if (cast_state) {
+		D_ASSERT(child_idx < cast_state->child_states.size());
+		child_parameters.SetCastState(cast_state->child_states[child_idx].get());
+	} else if (child_cast.RequiresLocalState()) {
+		// the caller did not initialize the local state of this cast - initialize the child state for this call
+		owned_state = CastLocalState::Initialize(child_cast, nullptr);
+		child_parameters.SetCastState(owned_state.get());
+	}
+	return child_cast.Cast(source, result, count, child_parameters);
 }
 
 BoundCastInfo::BoundCastInfo(cast_function_t function_p, unique_ptr<BoundCastData> cast_data_p,
@@ -47,15 +107,31 @@ BoundCastInfo BoundCastInfo::Copy() const {
 	return result;
 }
 
-unique_ptr<BaseStatistics> BoundCastInfo::PropagateStatistics(const LogicalType &source_type,
-                                                              const LogicalType &target_type,
-                                                              const BaseStatistics &child_stats,
-                                                              optional_ptr<ClientContext> context) {
-	if (!statistics) {
-		return nullptr;
+bool BoundCastInfo::Equals(const BoundCastInfo &other) const {
+	if (function != other.function || statistics != other.statistics) {
+		return false;
 	}
-	CastStatisticsInput input(*this, source_type, target_type, child_stats, context);
-	return statistics(input);
+	auto child_count = cast_data ? cast_data->child_casts.size() : 0;
+	auto other_child_count = other.cast_data ? other.cast_data->child_casts.size() : 0;
+	if (child_count != other_child_count) {
+		return false;
+	}
+	for (idx_t child_idx = 0; child_idx < child_count; child_idx++) {
+		if (!cast_data->GetChildCast(child_idx).Equals(other.cast_data->GetChildCast(child_idx))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool BoundCastInfo::RequiresLocalState() const {
+	return init_local_state || (cast_data && !cast_data->child_casts.empty());
+}
+
+unique_ptr<Expression> BindCastInput::BindChildCast(const LogicalType &source, const LogicalType &target) {
+	auto child_cast = GetCastFunction(source, target);
+	return BoundCastExpression::Create(make_uniq<BoundReferenceExpression>(source, static_cast<storage_t>(0)), target,
+	                                   std::move(child_cast));
 }
 
 bool DefaultCasts::NopCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
