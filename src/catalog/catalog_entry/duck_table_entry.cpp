@@ -53,6 +53,16 @@ IndexStorageInfo GetIndexInfo(const IndexConstraintType type, const bool v1_0_0_
 	return index_info;
 }
 
+//! Throws when an expression an ALTER stores (in the catalog and the WAL) holds an empty member name that the storage
+//! version of the database cannot store; a replayed ALTER was checked when it was issued
+static void CheckAlterExpressionIsSupported(const AlterInfo &info, const ParsedExpression &expression,
+                                            AttachedDatabase &db) {
+	if (info.bind_mode == AlterBindMode::SKIP_BINDING) {
+		return;
+	}
+	db.GetStorageManager().CheckExpressionEmptyMemberNamesAreSupported(expression);
+}
+
 static void CheckTypeIsSupported(const LogicalType &logical_type, AttachedDatabase &db) {
 	if (TypeVisitor::Contains(logical_type, LogicalTypeId::TYPE)) {
 		throw InvalidInputException("A table cannot be created with a 'TYPE' column");
@@ -110,14 +120,19 @@ DuckTableEntry::DuckTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, Bou
 		if (col_def.Generated()) {
 			storage_manager.CheckDecimalWidthIsSupported(col_def.Type());
 			storage_manager.CheckExpressionDecimalsAreSupported(col_def.GeneratedExpression());
+			storage_manager.CheckEmptyMemberNamesAreSupported(col_def.Type(), "columns");
+			storage_manager.CheckExpressionEmptyMemberNamesAreSupported(col_def.GeneratedExpression());
 		}
 		if (col_def.HasDefaultValue()) {
 			storage_manager.CheckExpressionDecimalsAreSupported(col_def.DefaultValue());
+			storage_manager.CheckExpressionEmptyMemberNamesAreSupported(col_def.DefaultValue());
 		}
 	}
 	for (auto &constraint : constraints) {
 		if (constraint->type == ConstraintType::CHECK) {
 			storage_manager.CheckExpressionDecimalsAreSupported(*constraint->Cast<CheckConstraint>().expression);
+			storage_manager.CheckExpressionEmptyMemberNamesAreSupported(
+			    *constraint->Cast<CheckConstraint>().expression);
 		}
 	}
 
@@ -559,6 +574,12 @@ unique_ptr<CatalogEntry> DuckTableEntry::AddColumn(ClientContext &context, AddCo
 
 	// Check if type is supported in this database version
 	CheckTypeIsSupported(info.new_column.GetType(), catalog.GetAttached());
+	if (info.new_column.HasDefaultValue()) {
+		CheckAlterExpressionIsSupported(info, info.new_column.DefaultValue(), catalog.GetAttached());
+	}
+	if (info.new_column.Generated()) {
+		CheckAlterExpressionIsSupported(info, info.new_column.GeneratedExpression(), catalog.GetAttached());
+	}
 
 	info.new_column.SetOid(columns.LogicalColumnCount());
 	info.new_column.SetStorageOid(columns.PhysicalColumnCount());
@@ -705,6 +726,10 @@ unique_ptr<CatalogEntry> DuckTableEntry::AddField(ClientContext &context, AddFie
 	// follow the path - the parent column must exist regardless of IF NOT EXISTS (which only applies to the new field)
 	auto col_idx = GetColumnIndex(info.column_path[0], false);
 	auto &col = GetColumn(col_idx);
+	// the new field's default is stored with the ALTER (unlike the remap expression built from it below)
+	if (info.new_field.HasDefaultValue()) {
+		CheckAlterExpressionIsSupported(info, info.new_field.DefaultValue(), catalog.GetAttached());
+	}
 	auto res = AddFieldToStruct(col.Type(), info.column_path, info.new_field);
 	if (res.error.HasError()) {
 		if (!info.if_field_not_exists) {
@@ -1092,6 +1117,9 @@ unique_ptr<CatalogEntry> DuckTableEntry::SetDefault(ClientContext &context, SetD
 	if (col.Generated()) {
 		throw BinderException("Cannot SET DEFAULT for generated column %s", col.Name());
 	}
+	if (info.expression) {
+		CheckAlterExpressionIsSupported(info, *info.expression, catalog.GetAttached());
+	}
 	col.SetDefaultValue(info.expression ? info.expression->Copy() : nullptr);
 
 	auto binder = Binder::CreateBinder(context);
@@ -1180,7 +1208,11 @@ unique_ptr<CatalogEntry> DuckTableEntry::ChangeColumnType(ClientContext &context
 	create_info->comment = comment;
 	create_info->tags = tags;
 
-	// Bind the USING expression.
+	// Bind the USING expression. Only a user's USING expression is checked: ADD/REMOVE/RENAME_FIELD build an
+	// internal remap expression that is not stored.
+	if (alter_table_type == AlterTableType::ALTER_COLUMN_TYPE) {
+		CheckAlterExpressionIsSupported(info, *info.expression, catalog.GetAttached());
+	}
 	auto binder = Binder::CreateBinder(context);
 	vector<LogicalIndex> bound_columns;
 	AlterBinder expr_binder(*binder, context, *this, bound_columns, info.target_type);
