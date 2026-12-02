@@ -293,7 +293,7 @@ unique_ptr<ExpressionState> ExpressionExecutor::InitializeState(const Expression
 }
 
 void ExpressionExecutor::Execute(const Expression &expr, ExpressionState *state, const SelectionVector *sel,
-                                 idx_t count, Vector &result, optional_ptr<RowErrors> row_errors) {
+                                 idx_t count, Vector &result) {
 #ifdef DEBUG
 	// The result vector must be used for the first time, or must be reset.
 	// Otherwise, the validity mask can contain previous (now incorrect) data.
@@ -329,8 +329,7 @@ void ExpressionExecutor::Execute(const Expression &expr, ExpressionState *state,
 		Execute(expr.Cast<BoundConstantExpression>(), state, sel, count, result);
 		break;
 	case ExpressionClass::BOUND_FUNCTION:
-		// only function expressions know how to deal with the NULLs of error rows, so only they receive row_errors
-		Execute(expr.Cast<BoundFunctionExpression>(), state, sel, count, result, row_errors);
+		Execute(expr.Cast<BoundFunctionExpression>(), state, sel, count, result);
 		break;
 	case ExpressionClass::BOUND_LAMBDA:
 		Execute(expr.Cast<BoundLambdaExpression>(), state, sel, count, result);

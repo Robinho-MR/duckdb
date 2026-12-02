@@ -230,9 +230,10 @@ static void ExecuteConstantSelectFunction(const BoundFunctionExpression &expr, D
 }
 
 void ExpressionExecutor::Execute(const BoundFunctionExpression &expr, ExpressionState *state,
-                                 const SelectionVector *sel, idx_t count, Vector &result,
-                                 optional_ptr<RowErrors> row_errors) {
+                                 const SelectionVector *sel, idx_t count, Vector &result) {
 	state->intermediate_chunk.Reset();
+	// set by the parent: only a parent that can deal with the NULLs of error rows (a function, TRY) passes it on
+	auto row_errors = state->row_errors;
 	auto &arguments = state->intermediate_chunk;
 	// if the input is constant and there function is non-volatile we only need to run it on one value
 	bool all_constant = true;
@@ -245,7 +246,9 @@ void ExpressionExecutor::Execute(const BoundFunctionExpression &expr, Expression
 	if (!state->types.empty()) {
 		for (idx_t i = 0; i < expr.GetChildren().size(); i++) {
 			D_ASSERT(state->types[i] == expr.GetChildren()[i]->GetReturnType());
-			Execute(*expr.GetChildren()[i], state->child_states[i].get(), sel, count, arguments.data[i], row_errors);
+			state->child_states[i]->row_errors = row_errors;
+			Execute(*expr.GetChildren()[i], state->child_states[i].get(), sel, count, arguments.data[i]);
+			state->child_states[i]->row_errors = nullptr;
 			if (arguments.data[i].GetVectorType() != VectorType::CONSTANT_VECTOR) {
 				all_constant = false;
 			} else if (default_null_handling && ConstantVector::IsNull(arguments.data[i])) {
@@ -256,7 +259,6 @@ void ExpressionExecutor::Execute(const BoundFunctionExpression &expr, Expression
 		}
 	}
 	const auto errors_after_children = row_errors ? row_errors->Count() : 0;
-	state->row_errors = row_errors;
 	auto &execute_function_state = state->Cast<ExecuteFunctionState>();
 	if (execute_function_state.init_error.HasError()) {
 		execute_function_state.init_error.Throw();
@@ -316,7 +318,6 @@ idx_t ExpressionExecutor::Select(const BoundFunctionExpression &expr, Expression
 	if (!expr.Function().HasSelectCallback()) {
 		return DefaultSelect(expr, state, sel, count, true_sel, false_sel);
 	}
-	state->row_errors = nullptr;
 	state->intermediate_chunk.Reset();
 	auto &arguments = state->intermediate_chunk;
 	bool all_constant = true;
@@ -326,6 +327,7 @@ idx_t ExpressionExecutor::Select(const BoundFunctionExpression &expr, Expression
 	auto default_null_handling = expr.Function().GetNullHandling() == FunctionNullHandling::DEFAULT_NULL_HANDLING;
 	for (idx_t i = 0; i < expr.GetChildren().size(); i++) {
 		D_ASSERT(state->types[i] == expr.GetChildren()[i]->GetReturnType());
+		state->child_states[i]->row_errors = nullptr;
 		Execute(*expr.GetChildren()[i], state->child_states[i].get(), sel, count, arguments.data[i]);
 		if (arguments.data[i].GetVectorType() != VectorType::CONSTANT_VECTOR) {
 			all_constant = false;

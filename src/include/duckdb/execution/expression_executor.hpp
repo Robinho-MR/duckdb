@@ -130,9 +130,8 @@ protected:
 	static unique_ptr<ExpressionState> InitializeState(const BoundParameterExpression &expr,
 	                                                   ExpressionExecutorState &state);
 
-	//! row_errors: if set, functions report row errors here instead of throwing (see ExpressionState::ReportRowError)
 	void Execute(const Expression &expr, ExpressionState *state, const SelectionVector *sel, idx_t count,
-	             Vector &result, optional_ptr<RowErrors> row_errors = nullptr);
+	             Vector &result);
 
 	void Execute(const BoundCaseExpression &expr, ExpressionState *state, const SelectionVector *sel, idx_t count,
 	             Vector &result);
@@ -141,7 +140,7 @@ protected:
 	void Execute(const BoundConstantExpression &expr, ExpressionState *state, const SelectionVector *sel, idx_t count,
 	             Vector &result);
 	void Execute(const BoundFunctionExpression &expr, ExpressionState *state, const SelectionVector *sel, idx_t count,
-	             Vector &result, optional_ptr<RowErrors> row_errors);
+	             Vector &result);
 	void Execute(const BoundLambdaExpression &expr, ExpressionState *state, const SelectionVector *sel, idx_t count,
 	             Vector &result);
 	void Execute(const BoundOperatorExpression &expr, ExpressionState *state, const SelectionVector *sel, idx_t count,
