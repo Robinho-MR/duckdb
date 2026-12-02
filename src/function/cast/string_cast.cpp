@@ -38,7 +38,10 @@ static bool StringEnumCastLoop(const VectorIterator<string_t> &source_data, Vect
 }
 
 template <class T>
-static bool StringEnumCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void StringEnumCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto result_vector_type =
 	    source.GetVectorType() == VectorType::CONSTANT_VECTOR ? VectorType::CONSTANT_VECTOR : VectorType::FLAT_VECTOR;
 
@@ -48,7 +51,7 @@ static bool StringEnumCast(Vector &source, Vector &result, idx_t count, CastPara
 	VectorTryCastData vector_cast_data(result, parameters);
 	auto cast_result = StringEnumCastLoop(source_data, result_data, result.GetType(), count, vector_cast_data);
 	result.SetVectorType(result_vector_type);
-	return cast_result;
+	return parameters.AddResult(cast_result);
 }
 
 static BoundCastInfo VectorStringCastNumericSwitch(BindCastInput &input, const LogicalType &source,
@@ -420,7 +423,10 @@ bool VectorStringToArray::StringToNestedTypeCastLoop(const string_t *source_data
 }
 
 template <class T>
-static bool StringToNestedTypeCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void StringToNestedTypeCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	D_ASSERT(source.GetType().id() == LogicalTypeId::VARCHAR);
 
 	switch (source.GetVectorType()) {
@@ -432,7 +438,7 @@ static bool StringToNestedTypeCast(Vector &source, Vector &result, idx_t count, 
 		// a child may be neither flat nor constant - a VARIANT child is shredded - and setting the type
 		// directly would propagate into a buffer that cannot represent it
 		result.FlattenAndSetConstant();
-		return ret;
+		return parameters.AddResult(ret);
 	}
 	default: {
 		UnifiedVectorFormat unified_source;
@@ -443,8 +449,8 @@ static bool StringToNestedTypeCast(Vector &source, Vector &result, idx_t count, 
 		auto &source_mask = unified_source.validity;
 		auto &result_mask = FlatVector::ValidityMutable(result);
 
-		return T::StringToNestedTypeCastLoop(source_data, source_mask, result, result_mask, count, parameters,
-		                                     source_sel);
+		return parameters.AddResult(T::StringToNestedTypeCastLoop(source_data, source_mask, result, result_mask, count,
+		                                                          parameters, source_sel));
 	}
 	}
 }

@@ -52,9 +52,10 @@ idx_t SingletonJoinEstimate(Connection &connection) {
 	return std::stoull(plan.substr(cardinality, end - cardinality));
 }
 
-bool SingletonCollapsingCast(Vector &source, Vector &result, idx_t count, CastParameters &) {
+void SingletonCollapsingCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	UnaryExecutor::Execute<int32_t, int64_t>(source, result, count, [](int32_t) { return int64_t(0); });
-	return true;
 }
 
 void CheckSingletonResult(Connection &connection, const string &count) {

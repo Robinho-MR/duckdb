@@ -1307,9 +1307,12 @@ static bool TryFromShreddedCast(Vector &variant_vec, Vector &result) {
 	return false;
 }
 
-static bool CastFromVARIANT(Vector &variant_vec, Vector &result, idx_t count, CastParameters &parameters) {
+static void CastFromVARIANT(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &variant_vec = args.data[0];
+	const idx_t count = args.size();
 	if (TryFromShreddedCast(variant_vec, result)) {
-		return true;
+		return;
 	}
 	// fallback to conversion
 	D_ASSERT(variant_vec.GetType().id() == LogicalTypeId::VARIANT);
@@ -1336,9 +1339,8 @@ static bool CastFromVARIANT(Vector &variant_vec, Vector &result, idx_t count, Ca
 		result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	}
 	if (!success) {
-		return FinalizeErrorMessage(conversion_data, result, parameters);
+		return parameters.AddResult(FinalizeErrorMessage(conversion_data, result, parameters));
 	}
-	return true;
 }
 
 BoundCastInfo DefaultCasts::VariantCastSwitch(BindCastInput &input, const LogicalType &source,

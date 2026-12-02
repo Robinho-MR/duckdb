@@ -14,7 +14,7 @@
 namespace duckdb {
 
 BoundCastInfo ArrayBoundCastData::BindArrayToArrayCast(BindCastInput &input, const LogicalType &source,
-                                                       const LogicalType &target, cast_function_t function) {
+                                                       const LogicalType &target, cast_scalar_function_t function) {
 	BoundCastInfo result(function);
 	auto &target_child_type =
 	    target.id() == LogicalTypeId::LIST ? ListType::GetChildType(target) : ArrayType::GetChildType(target);
@@ -25,7 +25,10 @@ BoundCastInfo ArrayBoundCastData::BindArrayToArrayCast(BindCastInput &input, con
 //------------------------------------------------------------------------------
 // ARRAY -> ARRAY
 //------------------------------------------------------------------------------
-static bool ArrayToArrayCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void ArrayToArrayCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto source_array_size = ArrayType::GetSize(source.GetType());
 	auto target_array_size = ArrayType::GetSize(result.GetType());
 	if (source_array_size != target_array_size) {
@@ -35,7 +38,7 @@ static bool ArrayToArrayCast(Vector &source, Vector &result, idx_t count, CastPa
 		HandleCastError::AssignError(msg, parameters);
 		// every row fails, so just return null
 		ConstantVector::SetNull(result, count_t(count));
-		return false;
+		return parameters.SetFailed();
 	}
 
 	if (source.GetVectorType() == VectorType::CONSTANT_VECTOR) {
@@ -43,7 +46,7 @@ static bool ArrayToArrayCast(Vector &source, Vector &result, idx_t count, CastPa
 
 		if (ConstantVector::IsNull(source)) {
 			ConstantVector::SetNull(result, true);
-			return true;
+			return;
 		}
 
 		auto &source_cc = ArrayVector::GetChildMutable(source);
@@ -54,7 +57,7 @@ static bool ArrayToArrayCast(Vector &source, Vector &result, idx_t count, CastPa
 
 		bool all_ok = parameters.CastChild(ArrayBoundCastData::ELEMENT_CAST, source_cc, result_cc, source_array_size);
 		FlatVector::SetSize(result, count_t(count));
-		return all_ok;
+		return parameters.AddResult(all_ok);
 	}
 	source.Flatten();
 	FlatVector::CopyValidity(result, source, count);
@@ -63,19 +66,22 @@ static bool ArrayToArrayCast(Vector &source, Vector &result, idx_t count, CastPa
 
 	bool all_ok =
 	    parameters.CastChild(ArrayBoundCastData::ELEMENT_CAST, source_cc, result_cc, count * source_array_size);
-	return all_ok;
+	return parameters.AddResult(all_ok);
 }
 
 //------------------------------------------------------------------------------
 // ARRAY -> VARCHAR
 //------------------------------------------------------------------------------
-static bool ArrayToVarcharCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void ArrayToVarcharCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto is_constant = source.GetVectorType() == VectorType::CONSTANT_VECTOR;
 
 	auto size = ArrayType::GetSize(source.GetType());
 	Vector varchar_list(LogicalType::ARRAY(LogicalType::VARCHAR, size), count);
 	FlatVector::SetSize(varchar_list, count);
-	ArrayToArrayCast(source, varchar_list, count, parameters);
+	ArrayToArrayCast(args, state, varchar_list);
 
 	varchar_list.Flatten();
 	auto &validity = FlatVector::Validity(varchar_list);
@@ -141,14 +147,15 @@ static bool ArrayToVarcharCast(Vector &source, Vector &result, idx_t count, Cast
 	if (is_constant) {
 		result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	}
-
-	return true;
 }
 
 //------------------------------------------------------------------------------
 // ARRAY -> LIST
 //------------------------------------------------------------------------------
-static bool ArrayToListCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void ArrayToListCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	// FIXME: dont flatten
 	source.Flatten();
 
@@ -173,7 +180,7 @@ static bool ArrayToListCast(Vector &source, Vector &result, idx_t count, CastPar
 
 		list_data.WriteValue(list_entry_t(i * array_size, array_size));
 	}
-	return all_ok;
+	return parameters.AddResult(all_ok);
 }
 
 BoundCastInfo DefaultCasts::ArrayCastSwitch(BindCastInput &input, const LogicalType &source,

@@ -107,12 +107,20 @@ struct OffsetCast {
 	}
 };
 
-static bool BigintToTinyintOffsetCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
-	return VectorCastHelpers::TemplatedCastLoop<int64_t, int8_t, OffsetCast>(source, result, count, parameters);
+static void BigintToTinyintOffsetCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
+	return parameters.AddResult(
+	    VectorCastHelpers::TemplatedCastLoop<int64_t, int8_t, OffsetCast>(source, result, count, parameters));
 }
 
-static bool TinyintToBigintOffsetCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
-	return VectorCastHelpers::TemplatedCastLoop<int8_t, int64_t, OffsetCast>(source, result, count, parameters);
+static void TinyintToBigintOffsetCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
+	return parameters.AddResult(
+	    VectorCastHelpers::TemplatedCastLoop<int8_t, int64_t, OffsetCast>(source, result, count, parameters));
 }
 
 static unique_ptr<BaseStatistics> TinyintToBigintOffsetStatistics(CastStatisticsInput &input) {
@@ -213,8 +221,8 @@ TEST_CASE("Specialized casts preserve vector encodings and validity", "[optimize
 	flat_data[3] = 127;
 	FlatVector::ValidityMutable(flat).SetInvalid(2);
 	Vector flat_result(LogicalType::TINYINT, 4);
-	CastParameters parameters;
-	REQUIRE(cast.Cast(flat, flat_result, 4, parameters));
+	CastExecutor executor(nullptr, std::move(cast), LogicalType::BIGINT, LogicalType::TINYINT);
+	REQUIRE(executor.Cast(flat, flat_result, 4));
 	REQUIRE(flat_result.GetValue(0) == Value::TINYINT(-128));
 	REQUIRE(flat_result.GetValue(1) == Value::TINYINT(0));
 	REQUIRE(flat_result.GetValue(2).IsNull());
@@ -228,7 +236,7 @@ TEST_CASE("Specialized casts preserve vector encodings and validity", "[optimize
 	Vector dictionary(LogicalType::BIGINT, 4);
 	dictionary.Slice(flat, selection, 4);
 	Vector dictionary_result(LogicalType::TINYINT, 4);
-	REQUIRE(cast.Cast(dictionary, dictionary_result, 4, parameters));
+	REQUIRE(executor.Cast(dictionary, dictionary_result, 4));
 	REQUIRE(dictionary_result.GetValue(0) == Value::TINYINT(127));
 	REQUIRE(dictionary_result.GetValue(1).IsNull());
 	REQUIRE(dictionary_result.GetValue(2) == Value::TINYINT(0));
@@ -236,7 +244,7 @@ TEST_CASE("Specialized casts preserve vector encodings and validity", "[optimize
 
 	Vector constant(Value::BIGINT(127), count_t(4));
 	Vector constant_result(LogicalType::TINYINT, 4);
-	REQUIRE(cast.Cast(constant, constant_result, 4, parameters));
+	REQUIRE(executor.Cast(constant, constant_result, 4));
 	REQUIRE(constant_result.GetVectorType() == VectorType::CONSTANT_VECTOR);
 	REQUIRE(constant_result.GetValue(0) == Value::TINYINT(127));
 }

@@ -217,7 +217,10 @@ struct ICUFromNaiveTimestamp : public ICUDateFunc {
 	}
 
 	template <class SRC, class DST>
-	static bool CastFromNaive(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+	static void CastFromNaive(DataChunk &args, ExpressionState &state, Vector &result) {
+		auto &parameters = CastParameters::Get(state);
+		auto &source = args.data[0];
+		const idx_t count = args.size();
 		auto &cast_data = parameters.cast_data->Cast<CastData>();
 		auto &info = cast_data.info->Cast<BindData>();
 		CalendarPtr calendar(info.calendar->Copy());
@@ -241,7 +244,7 @@ struct ICUFromNaiveTimestamp : public ICUDateFunc {
 			}
 			return shifted;
 		});
-		return all_converted;
+		return parameters.AddResult(all_converted);
 	}
 
 	template <typename SRC>
@@ -391,7 +394,10 @@ struct ICUToNaiveTimestamp : public ICUDateFunc {
 	}
 
 	template <class SRC, class DST>
-	static bool CastToNaive(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+	static void CastToNaive(DataChunk &args, ExpressionState &state, Vector &result) {
+		auto &parameters = CastParameters::Get(state);
+		auto &source = args.data[0];
+		const idx_t count = args.size();
 		auto &cast_data = parameters.cast_data->Cast<CastData>();
 		auto &info = cast_data.info->Cast<BindData>();
 		CalendarPtr calendar(info.calendar->Copy());
@@ -430,7 +436,7 @@ struct ICUToNaiveTimestamp : public ICUDateFunc {
 			}
 			return output;
 		});
-		return all_converted;
+		return parameters.AddResult(all_converted);
 	}
 
 	static BoundCastInfo BindCastToNaive(BindCastInput &input, const LogicalType &source, const LogicalType &target) {
@@ -610,7 +616,10 @@ bool ICUToTimeTZ::ToTimeTZ(Calendar *calendar, timestamp_tz_t instant, dtime_tz_
 	return true;
 }
 
-bool ICUToTimeTZ::CastToTimeTZ(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+void ICUToTimeTZ::CastToTimeTZ(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto &cast_data = parameters.cast_data->Cast<CastData>();
 	auto &info = cast_data.info->Cast<BindData>();
 	CalendarPtr calendar(info.calendar->Copy());
@@ -627,7 +636,6 @@ bool ICUToTimeTZ::CastToTimeTZ(Vector &source, Vector &result, idx_t count, Cast
 		                                                   }
 		                                                   return nullopt;
 	                                                   });
-	return true;
 }
 
 BoundCastInfo ICUToTimeTZ::BindCastToTimeTZ(BindCastInput &input, const LogicalType &source,
@@ -641,7 +649,10 @@ BoundCastInfo ICUToTimeTZ::BindCastToTimeTZ(BindCastInput &input, const LogicalT
 	return BoundCastInfo(CastToTimeTZ, std::move(cast_data));
 }
 
-bool ICUToTimeTZ::CastFromTime(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+void ICUToTimeTZ::CastFromTime(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto &cast_data = parameters.cast_data->Cast<CastData>();
 	auto &info = cast_data.info->Cast<BindData>();
 	CalendarPtr calendar_ptr(info.calendar->Copy());
@@ -657,12 +668,11 @@ bool ICUToTimeTZ::CastFromTime(Vector &source, Vector &result, idx_t count, Cast
 			HandleCastError::AssignError(error_message, parameters);
 			return nullopt;
 		});
-		return false;
+		return parameters.SetFailed();
 	}
 
 	UnaryExecutor::Execute<dtime_t, dtime_tz_t>(source, result, count,
 	                                            [&](dtime_t input) { return dtime_tz_t(input, offset); });
-	return true;
 }
 
 BoundCastInfo ICUToTimeTZ::BindCastFromTime(BindCastInput &input, const LogicalType &source,

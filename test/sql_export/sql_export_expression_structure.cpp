@@ -48,14 +48,17 @@ struct OffsetCastOperation {
 	}
 };
 
-static bool IntegerToBigintPlusOne(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
-	return VectorCastHelpers::TemplatedCastLoop<int32_t, int64_t, OffsetCastOperation<1>>(source, result, count,
-	                                                                                      parameters);
+static void IntegerToBigintPlusOne(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
+	return parameters.AddResult(VectorCastHelpers::TemplatedCastLoop<int32_t, int64_t, OffsetCastOperation<1>>(
+	    source, result, count, parameters));
 }
 
-static bool StringToIntegerEight(Vector &, Vector &result, idx_t count, CastParameters &) {
+static void StringToIntegerEight(DataChunk &args, ExpressionState &state, Vector &result) {
+	const idx_t count = args.size();
 	result.Reference(Value::INTEGER(8), count_t(count));
-	return true;
 }
 
 static idx_t cast_bind_calls = 0;

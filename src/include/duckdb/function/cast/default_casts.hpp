@@ -23,7 +23,9 @@ struct GetCastFunctionInput;
 class BaseStatistics;
 struct FunctionLocalState;
 struct BoundCastInfo;
+struct CastLocalState;
 class ExpressionExecutor;
+class CastExecutor;
 
 //! Extra data that can be attached to a bind function of a cast, and is available during binding
 struct BindCastInfo {
@@ -57,37 +59,6 @@ struct BoundCastData {
 		DynamicCastCheck<TARGET>(this);
 		return reinterpret_cast<const TARGET &>(*this);
 	}
-};
-
-//! The local state of a cast expression (the "__cast" scalar function). It holds the local state of the cast itself,
-//! the expression executors of its child casts, and the run-time parameters and result of its execution.
-struct CastLocalState : public FunctionLocalState {
-	DUCKDB_API CastLocalState();
-	DUCKDB_API ~CastLocalState() override;
-
-	//! The local state of the cast itself (if any)
-	unique_ptr<FunctionLocalState> local_state;
-	//! The executors of the child cast expressions, and their input chunks
-	vector<unique_ptr<ExpressionExecutor>> child_executors;
-	vector<unique_ptr<DataChunk>> child_inputs;
-
-	//! Run-time parameters set by the caller of the cast expression (a parent cast or VectorOperations::TryCast).
-	//! Without them, the cast throws on failure unless it is a TRY_CAST.
-	bool has_parameters = false;
-	string *error_message = nullptr;
-	bool strict = false;
-	bool nullify_parent = false;
-	QueryLocation query_location;
-	//! Whether all values were cast successfully since the parameters were set
-	bool all_converted = true;
-
-public:
-	DUCKDB_API void SetParameters(string *error_message, bool strict, bool nullify_parent,
-	                              QueryLocation query_location);
-	//! Initializes the local state of a cast, including the executors of its child casts
-	DUCKDB_API static unique_ptr<CastLocalState> Initialize(const BoundCastInfo &cast, optional_ptr<Context> services);
-	//! The local state of the cast expression executed by the given executor
-	DUCKDB_API static CastLocalState &Get(ExpressionExecutor &executor);
 };
 
 struct CastParameters {
@@ -129,11 +100,82 @@ struct CastParameters {
 	QueryLocation query_location;
 	//! In the case of a nested type, when facing a cast error, if we nullify the parent
 	bool nullify_parent = false;
+	//! Whether all values were cast successfully
+	bool all_converted = true;
 
 public:
+	//! The parameters of the cast executed with the given state (the state of a cast expression)
+	DUCKDB_API static CastParameters &Get(ExpressionState &state);
+	//! Report that some values failed to convert
+	void SetFailed() {
+		all_converted = false;
+	}
+	void AddResult(bool success) {
+		all_converted = all_converted && success;
+	}
 	//! Executes the child cast with the given index (see BoundCastInfo::AddChildCast)
 	DUCKDB_API bool CastChild(idx_t child_idx, Vector &source, Vector &result, idx_t count,
 	                          bool nullify_parent = false);
+};
+
+//! The local state of a cast expression (the "__cast" scalar function). It holds the local state of the cast itself,
+//! the expression executors of its child casts, and the run-time parameters and result of its execution.
+struct CastLocalState : public FunctionLocalState {
+	DUCKDB_API CastLocalState();
+	DUCKDB_API ~CastLocalState() override;
+
+	//! The local state of the cast itself (if any)
+	unique_ptr<FunctionLocalState> local_state;
+	//! The executors of the child cast expressions
+	vector<unique_ptr<CastExecutor>> child_executors;
+
+	//! Run-time parameters set by the caller of the cast expression (a parent cast or VectorOperations::TryCast).
+	//! Without them, the cast throws on failure unless it is a TRY_CAST.
+	bool has_parameters = false;
+	string *error_message = nullptr;
+	bool strict = false;
+	bool nullify_parent = false;
+	QueryLocation query_location;
+	//! Whether all values were cast successfully since the parameters were set
+	bool all_converted = true;
+	//! The parameters of the current execution of the cast
+	CastParameters parameters;
+	//! The error message of a TRY_CAST
+	string try_error_message;
+
+public:
+	DUCKDB_API void SetParameters(string *error_message, bool strict, bool nullify_parent,
+	                              QueryLocation query_location);
+	//! Initializes the local state of a cast, including the executors of its child casts
+	DUCKDB_API static unique_ptr<CastLocalState> Initialize(const BoundCastInfo &cast, optional_ptr<Context> services);
+	//! The local state of the cast expression executed by the given executor
+	DUCKDB_API static CastLocalState &Get(ExpressionExecutor &executor);
+};
+
+//! Executes a cast on vectors: the cast expression CAST(#0 AS target), run by an expression executor. The state of
+//! the cast is kept across calls.
+class CastExecutor {
+public:
+	//! Executes the given cast expression, which must outlive the executor
+	DUCKDB_API CastExecutor(optional_ptr<Context> context, const Expression &cast_expr);
+	//! Executes the bound cast from the source to the target type
+	DUCKDB_API CastExecutor(optional_ptr<Context> context, BoundCastInfo cast, const LogicalType &source,
+	                        const LogicalType &target);
+	DUCKDB_API ~CastExecutor();
+
+	//! Casts the values of the source into the result. Failures throw, unless an error message is given: then the
+	//! values that fail to convert become NULL, the first error is reported, and the result is false.
+	DUCKDB_API bool Cast(Vector &source, Vector &result, idx_t count, string *error_message = nullptr,
+	                     bool strict = false, bool nullify_parent = false,
+	                     QueryLocation query_location = QueryLocation());
+
+private:
+	void Initialize(optional_ptr<Context> context, const Expression &cast_expr);
+
+private:
+	unique_ptr<Expression> owned_cast_expr;
+	unique_ptr<ExpressionExecutor> executor;
+	DataChunk input;
 };
 
 struct CastLocalStateParameters {
@@ -152,7 +194,10 @@ struct CastLocalStateParameters {
 	optional_ptr<BoundCastData> cast_data;
 };
 
-typedef bool (*cast_function_t)(Vector &source, Vector &result, idx_t count, CastParameters &parameters);
+//! A cast is a scalar function: it casts the values in args.data[0] into the result. Its parameters (bind data,
+//! error handling, local state) are available through CastParameters::Get(state), and a cast that fails to convert
+//! some values reports this with CastParameters::SetFailed.
+typedef void (*cast_scalar_function_t)(DataChunk &args, ExpressionState &state, Vector &result);
 typedef unique_ptr<FunctionLocalState> (*init_cast_local_state_t)(CastLocalStateParameters &parameters);
 
 struct CastStatisticsInput {
@@ -176,16 +221,17 @@ typedef unique_ptr<BaseStatistics> (*cast_statistics_t)(CastStatisticsInput &inp
 
 struct BoundCastInfo {
 	DUCKDB_API
-	BoundCastInfo( // NOLINT: allow explicit cast from cast_function_t
-	    cast_function_t function, unique_ptr<BoundCastData> cast_data = nullptr,
+	BoundCastInfo( // NOLINT: allow explicit cast from cast_scalar_function_t
+	    cast_scalar_function_t function, unique_ptr<BoundCastData> cast_data = nullptr,
 	    init_cast_local_state_t init_local_state = nullptr);
 	DUCKDB_API ~BoundCastInfo();
 	DUCKDB_API BoundCastInfo(BoundCastInfo &&other) noexcept;
 	DUCKDB_API BoundCastInfo &operator=(BoundCastInfo &&other) noexcept;
 
-	//! Executes the cast. If the cast requires a local state and the parameters carry none, a local state is
-	//! initialized for this call - callers that cast repeatedly should initialize one with CastLocalState::Initialize
-	DUCKDB_API bool Cast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) const;
+	//! The scalar function that executes the cast
+	cast_scalar_function_t GetFunction() const {
+		return function;
+	}
 
 public:
 	BoundCastInfo Copy() const;
@@ -233,12 +279,12 @@ public:
 	                                                          const BaseStatistics &child_stats,
 	                                                          optional_ptr<ClientContext> context = nullptr);
 	//! Replace the execution function and clear the statistics callback
-	void SetFunction(cast_function_t new_function) {
+	void SetFunction(cast_scalar_function_t new_function) {
 		function = new_function;
 		statistics = nullptr;
 	}
 	//! Replace the execution function while preserving the statistics callback (for later propagation passes)
-	void ReplaceFunction(cast_function_t new_function) {
+	void ReplaceFunction(cast_scalar_function_t new_function) {
 		function = new_function;
 	}
 
@@ -259,7 +305,7 @@ public:
 	DUCKDB_API BoundCastInfo &GetChildCastMutable(idx_t child_idx);
 
 private:
-	cast_function_t function;
+	cast_scalar_function_t function;
 	init_cast_local_state_t init_local_state;
 	unique_ptr<BoundCastData> cast_data;
 	vector<unique_ptr<Expression>> child_casts;
@@ -299,9 +345,9 @@ struct DefaultCasts {
 	//! The client context of a cast with a WideDecimalCastState, null for a cast without one
 	DUCKDB_API static optional_ptr<ClientContext> WideDecimalCastContext(CastParameters &parameters);
 
-	DUCKDB_API static bool NopCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters);
-	DUCKDB_API static bool TryVectorNullCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters);
-	DUCKDB_API static bool ReinterpretCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters);
+	DUCKDB_API static void NopCast(DataChunk &args, ExpressionState &state, Vector &result);
+	DUCKDB_API static void TryVectorNullCast(DataChunk &args, ExpressionState &state, Vector &result);
+	DUCKDB_API static void ReinterpretCast(DataChunk &args, ExpressionState &state, Vector &result);
 
 private:
 	static BoundCastInfo BlobCastSwitch(BindCastInput &input, const LogicalType &source, const LogicalType &target);

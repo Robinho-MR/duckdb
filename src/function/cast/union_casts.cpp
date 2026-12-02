@@ -37,7 +37,7 @@ public:
 // if the source can be implicitly cast to a member of the target union, the cast is valid
 
 static BoundCastInfo BindToUnionMemberCast(BindCastInput &input, const LogicalType &source, const LogicalType &target,
-                                           cast_function_t function) {
+                                           cast_scalar_function_t function) {
 	D_ASSERT(target.id() == LogicalTypeId::UNION);
 
 	// Vector of names/candidates that are optimal for cost
@@ -122,7 +122,7 @@ static BoundCastInfo BindToUnionMemberCast(BindCastInput &input, const LogicalTy
 // INVALID:	UNION(A, B, D) 	->	UNION(A, B, C)
 
 static BoundCastInfo BindUnionToUnionCast(BindCastInput &input, const LogicalType &source, const LogicalType &target,
-                                          cast_function_t function) {
+                                          cast_scalar_function_t function) {
 	D_ASSERT(source.id() == LogicalTypeId::UNION);
 	D_ASSERT(target.id() == LogicalTypeId::UNION);
 
@@ -309,24 +309,30 @@ struct UnionImpossibleCastData : public BoundCastData {
 	}
 };
 
-static bool UnionImpossibleCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void UnionImpossibleCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	bool success = true;
 	if (VectorOperations::HasNotNull(source)) {
 		HandleCastError::AssignError(parameters.cast_data->Cast<UnionImpossibleCastData>().message, parameters);
 		success = false;
 	}
 	ConstantVector::SetNull(result, count_t(count));
-	return success;
+	return parameters.AddResult(success);
 }
 
-static bool ToUnionCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void ToUnionCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	D_ASSERT(result.GetType().id() == LogicalTypeId::UNION);
 	auto &cast_data = parameters.cast_data->Cast<UnionMemberBoundCastData>();
 
 	if (cast_data.is_member_to_member) {
-		return UnionMemberToMemberCast(source, result, count, parameters);
+		return parameters.AddResult(UnionMemberToMemberCast(source, result, count, parameters));
 	}
-	return ToUnionMemberCast(source, result, count, parameters);
+	return parameters.AddResult(ToUnionMemberCast(source, result, count, parameters));
 }
 
 BoundCastInfo DefaultCasts::ImplicitToUnionCast(BindCastInput &input, const LogicalType &source,
@@ -342,17 +348,20 @@ BoundCastInfo DefaultCasts::ImplicitToUnionCast(BindCastInput &input, const Logi
 	}
 }
 
-static bool UnionToVarcharCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void UnionToVarcharCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	if (count == 0) {
 		// the intermediate union vector would not have any storage
 		FlatVector::SetSize(result, count_t(0));
-		return true;
+		return;
 	}
 	// first cast all union members to varchar
 	auto &cast_data = parameters.cast_data->Cast<UnionMemberBoundCastData>();
 	Vector varchar_union(cast_data.type, count);
 
-	ToUnionCast(source, varchar_union, count, parameters);
+	ToUnionCast(args, state, varchar_union);
 
 	// now construct the actual varchar vector
 	// varchar_union.Flatten(count);
@@ -378,7 +387,6 @@ static bool UnionToVarcharCast(Vector &source, Vector &result, idx_t count, Cast
 		}
 	}
 	result.Verify();
-	return true;
 }
 
 BoundCastInfo DefaultCasts::UnionCastSwitch(BindCastInput &input, const LogicalType &source,

@@ -7,7 +7,10 @@
 namespace duckdb {
 
 template <class SRC_TYPE, class RES_TYPE>
-static bool EnumEnumCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void EnumEnumCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto &enum_dictionary = EnumType::GetValuesInsertOrder(source.GetType());
 	auto dictionary_data = FlatVector::GetData<string_t>(enum_dictionary);
 	auto res_enum_type = result.GetType();
@@ -25,7 +28,7 @@ static bool EnumEnumCast(Vector &source, Vector &result, idx_t count, CastParame
 			return UnsafeNumericCast<RES_TYPE>(key);
 		}
 	});
-	return vector_cast_data.all_converted;
+	return parameters.AddResult(vector_cast_data.all_converted);
 }
 
 template <class SRC_TYPE>
@@ -43,25 +46,29 @@ static BoundCastInfo EnumEnumCastSwitch(BindCastInput &input, const LogicalType 
 }
 
 template <class SRC>
-static bool EnumToVarcharCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void EnumToVarcharCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto &enum_dictionary = EnumType::GetValuesInsertOrder(source.GetType());
 	auto dictionary_data = FlatVector::GetData<string_t>(enum_dictionary);
 
 	UnaryExecutor::Execute<SRC, string_t>(source, result, count,
 	                                      [&](SRC enum_idx) { return dictionary_data[enum_idx]; });
-	return true;
 }
 
 //! ENUM -> ANY casts cast to VARCHAR, and then from VARCHAR to the target
 static constexpr idx_t ENUM_TO_VARCHAR_CAST = 0;
 static constexpr idx_t VARCHAR_TO_TARGET_CAST = 1;
 
-static bool EnumToAnyCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void EnumToAnyCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	Vector varchar_cast(LogicalType::VARCHAR, count);
 	if (!parameters.CastChild(ENUM_TO_VARCHAR_CAST, source, varchar_cast, count)) {
-		return false;
+		return parameters.SetFailed();
 	}
-	return parameters.CastChild(VARCHAR_TO_TARGET_CAST, varchar_cast, result, count);
+	return parameters.AddResult(parameters.CastChild(VARCHAR_TO_TARGET_CAST, varchar_cast, result, count));
 }
 
 BoundCastInfo DefaultCasts::EnumCastSwitch(BindCastInput &input, const LogicalType &source, const LogicalType &target) {

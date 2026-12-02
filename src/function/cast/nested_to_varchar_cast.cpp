@@ -85,7 +85,10 @@ void GetUnquotedRows(const Vector &source, idx_t count, vector<bool> &is_unquote
 	}
 }
 
-bool QuotedChildCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+void QuotedChildCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	Vector varchar_values(LogicalType::VARCHAR, count);
 	auto all_ok = parameters.CastChild(0, source, varchar_values, count);
 
@@ -111,7 +114,7 @@ bool QuotedChildCast(Vector &source, Vector &result, idx_t count, CastParameters
 		VectorCastHelpers::WriteEscapedString<false>(result_str.GetDataWriteable(), value, needs_quotes);
 		result_str.Finalize();
 	}
-	return all_ok;
+	return parameters.AddResult(all_ok);
 }
 
 } // namespace

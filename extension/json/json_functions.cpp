@@ -263,7 +263,10 @@ unique_ptr<TableRef> JSONFunctions::ReadJSONReplacement(ClientContext &context, 
 	return std::move(table_function);
 }
 
-static bool CastVarcharToJSON(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void CastVarcharToJSON(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto &lstate = parameters.local_state->Cast<JSONFunctionLocalState>();
 	lstate.json_allocator->Reset();
 	auto alc = lstate.json_allocator->GetYYAlc();
@@ -287,10 +290,12 @@ static bool CastVarcharToJSON(Vector &source, Vector &result, idx_t count, CastP
 		return input;
 	});
 	StringVector::AddHeapReference(result, source);
-	return success;
+	return parameters.AddResult(success);
 }
 
-static bool CastJSONListToVarchar(Vector &source, Vector &result, idx_t count, CastParameters &) {
+static void CastJSONListToVarchar(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	static constexpr char const *NULL_STRING = "NULL";
 	static constexpr idx_t NULL_STRING_LENGTH = 4;
 
@@ -343,10 +348,12 @@ static bool CastJSONListToVarchar(Vector &source, Vector &result, idx_t count, C
 
 		res.Finalize();
 	}
-	return true;
 }
 
-static bool CastVarcharToJSONList(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void CastVarcharToJSONList(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto &lstate = parameters.local_state->Cast<JSONFunctionLocalState>();
 	lstate.json_allocator->Reset();
 	auto alc = lstate.json_allocator->GetYYAlc();
@@ -401,7 +408,7 @@ static bool CastVarcharToJSONList(Vector &source, Vector &result, idx_t count, C
 	    });
 
 	JSONAllocator::AddBuffer(ListVector::GetChildMutable(result), alc);
-	return success;
+	return parameters.AddResult(success);
 }
 
 void JSONFunctions::RegisterSimpleCastFunctions(ExtensionLoader &loader) {

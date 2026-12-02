@@ -1301,7 +1301,10 @@ ScalarFunctionSet JSONFunctions::GetTransformStrictFunction() {
 	return set;
 }
 
-static bool JSONToAnyCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void JSONToAnyCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto &lstate = parameters.local_state->Cast<JSONFunctionLocalState>();
 	lstate.json_allocator->Reset();
 	auto alc = lstate.json_allocator->GetYYAlc();
@@ -1315,7 +1318,7 @@ static bool JSONToAnyCast(Vector &source, Vector &result, idx_t count, CastParam
 	if (!success) {
 		HandleCastError::AssignError(options.error_message, parameters);
 	}
-	return success;
+	return parameters.AddResult(success);
 }
 
 static BoundCastInfo JSONToAnyCastBind(BindCastInput &input, const LogicalType &source, const LogicalType &target) {

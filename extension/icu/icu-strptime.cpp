@@ -424,7 +424,10 @@ struct ICUStrptime : public ICUDateFunc {
 		return timestamp_tz_t(us);
 	}
 
-	static bool VarcharToTimestampTZ(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+	static void VarcharToTimestampTZ(DataChunk &args, ExpressionState &state, Vector &result) {
+		auto &parameters = CastParameters::Get(state);
+		auto &source = args.data[0];
+		const idx_t count = args.size();
 		auto &cast_data = parameters.cast_data->Cast<CastData>();
 		auto &info = cast_data.info->Cast<BindData>();
 		auto &cache = parameters.local_state->Cast<CalendarCacheState>();
@@ -436,10 +439,13 @@ struct ICUStrptime : public ICUDateFunc {
 			all_converted = all_converted && converted;
 			return converted;
 		});
-		return all_converted;
+		return parameters.AddResult(all_converted);
 	}
 
-	static bool VarcharToTimestampTZNS(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+	static void VarcharToTimestampTZNS(DataChunk &args, ExpressionState &state, Vector &result) {
+		auto &parameters = CastParameters::Get(state);
+		auto &source = args.data[0];
+		const idx_t count = args.size();
 		auto &cast_data = parameters.cast_data->Cast<CastData>();
 		auto &info = cast_data.info->Cast<BindData>();
 		auto &cache = parameters.local_state->Cast<CalendarCacheState>();
@@ -465,10 +471,13 @@ struct ICUStrptime : public ICUDateFunc {
 
 			    return timestamp_tz_ns_t(result);
 		    });
-		return all_converted;
+		return parameters.AddResult(all_converted);
 	}
 
-	static bool VarcharToTimeTZ(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+	static void VarcharToTimeTZ(DataChunk &args, ExpressionState &state, Vector &result) {
+		auto &parameters = CastParameters::Get(state);
+		auto &source = args.data[0];
+		const idx_t count = args.size();
 		auto &cast_data = parameters.cast_data->Cast<CastData>();
 		auto &info = cast_data.info->Cast<BindData>();
 		CalendarPtr cal(info.calendar->Copy());
@@ -504,7 +513,7 @@ struct ICUStrptime : public ICUDateFunc {
 
 			    return result;
 		    });
-		return all_converted;
+		return parameters.AddResult(all_converted);
 	}
 
 	static BoundCastInfo BindCastFromVarchar(BindCastInput &input, const LogicalType &source,
@@ -706,14 +715,17 @@ struct ICUStrftime : public ICUDateFunc {
 	}
 
 	template <typename T>
-	static bool CastToVarchar(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+	static void CastToVarchar(DataChunk &args, ExpressionState &state, Vector &result) {
+		auto &parameters = CastParameters::Get(state);
+		auto &source = args.data[0];
+		const idx_t count = args.size();
 		auto &cast_data = parameters.cast_data->Cast<CastData>();
 		auto &info = cast_data.info->Cast<BindData>();
 		CalendarPtr calendar(info.calendar->Copy());
 
 		UnaryExecutor::Execute<T, string_t>(source, result, count,
 		                                    [&](T input) { return CastOperation<T>(calendar.get(), input, result); });
-		return true;
+		return;
 	}
 
 	static BoundCastInfo BindCastToVarchar(BindCastInput &input, const LogicalType &source, const LogicalType &target) {

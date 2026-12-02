@@ -54,7 +54,10 @@ struct CCastFunctionData final : public BoundCastData {
 	}
 };
 
-static bool CAPICastFunction(Vector &input, Vector &output, idx_t count, CastParameters &parameters) {
+static void CAPICastFunction(DataChunk &args, ExpressionState &state, Vector &output) {
+	auto &parameters = CastParameters::Get(state);
+	auto &input = args.data[0];
+	const idx_t count = args.size();
 	PrepareCAPIVector(output);
 	const auto is_const = input.GetVectorType() == VectorType::CONSTANT_VECTOR;
 	input.Flatten();
@@ -77,7 +80,7 @@ static bool CAPICastFunction(Vector &input, Vector &output, idx_t count, CastPar
 		output.SetVectorType(VectorType::CONSTANT_VECTOR);
 	}
 
-	return success;
+	return parameters.AddResult(success);
 }
 
 } // namespace duckdb

@@ -179,6 +179,42 @@ struct VectorCastHelpers {
 		}
 	}
 
+	//! The scalar functions of the casts that are a vector cast loop: they resolve where a cast function is expected
+	//! (e.g. BoundCastInfo(&VectorCastHelpers::TryCastLoop<SRC, DST, OP>))
+	template <bool (*LOOP)(Vector &, Vector &, idx_t, CastParameters &)>
+	static void ExecuteLoop(DataChunk &args, ExpressionState &state, Vector &result) {
+		auto &parameters = CastParameters::Get(state);
+		parameters.AddResult(LOOP(args.data[0], result, args.size(), parameters));
+	}
+	template <class SRC, class DST, class OP>
+	static void TemplatedCastLoop(DataChunk &args, ExpressionState &state, Vector &result) {
+		ExecuteLoop<TemplatedCastLoop<SRC, DST, OP>>(args, state, result);
+	}
+	template <class SRC, class DST, class OP>
+	static void TryCastLoop(DataChunk &args, ExpressionState &state, Vector &result) {
+		ExecuteLoop<TryCastLoop<SRC, DST, OP>>(args, state, result);
+	}
+	template <class SRC, class DST, class OP>
+	static void TryCastStrictLoop(DataChunk &args, ExpressionState &state, Vector &result) {
+		ExecuteLoop<TryCastStrictLoop<SRC, DST, OP>>(args, state, result);
+	}
+	template <class SRC, class DST, class OP>
+	static void TryCastErrorLoop(DataChunk &args, ExpressionState &state, Vector &result) {
+		ExecuteLoop<TryCastErrorLoop<SRC, DST, OP>>(args, state, result);
+	}
+	template <class SRC, class DST, class OP>
+	static void TryCastStringLoop(DataChunk &args, ExpressionState &state, Vector &result) {
+		ExecuteLoop<TryCastStringLoop<SRC, DST, OP>>(args, state, result);
+	}
+	template <class SRC, class OP, class RES = string_t>
+	static void StringCast(DataChunk &args, ExpressionState &state, Vector &result) {
+		ExecuteLoop<StringCast<SRC, OP, RES>>(args, state, result);
+	}
+	template <class T>
+	static void ToDecimalCast(DataChunk &args, ExpressionState &state, Vector &result) {
+		ExecuteLoop<ToDecimalCast<T>>(args, state, result);
+	}
+
 	template <bool STRUCT_KEY>
 	static idx_t CalculateEscapedStringLength(const string_t &string, bool &needs_quotes) {
 		auto base_length = string.GetSize();

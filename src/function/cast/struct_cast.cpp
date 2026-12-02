@@ -74,7 +74,7 @@ StructCastFieldMapping StructBoundCastData::GetFieldMapping(const LogicalType &s
 }
 
 BoundCastInfo StructBoundCastData::BindStructToStructCast(BindCastInput &input, const LogicalType &source,
-                                                          const LogicalType &target, cast_function_t function) {
+                                                          const LogicalType &target, cast_scalar_function_t function) {
 	auto mapping = GetFieldMapping(source, target);
 	switch (mapping.kind) {
 	case StructCastFieldMapping::MatchKind::SIZE_MISMATCH:
@@ -101,7 +101,10 @@ BoundCastInfo StructBoundCastData::BindStructToStructCast(BindCastInput &input, 
 	return result;
 }
 
-bool StructBoundCastData::StructToStructCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+void StructBoundCastData::StructToStructCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto &cast_data = parameters.cast_data->Cast<StructBoundCastData>();
 
 	auto &source_vectors = StructVector::GetEntries(source);
@@ -132,16 +135,19 @@ bool StructBoundCastData::StructToStructCast(Vector &source, Vector &result, idx
 	FlatVector::CopyValidity(result, source, count);
 	FlatVector::SetSize(result, count);
 	result.Verify();
-	return all_converted;
+	return parameters.AddResult(all_converted);
 }
 
-static bool StructToVarcharCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void StructToVarcharCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	// renders a named STRUCT as "{'name': value, ...}" - unnamed structs (TUPLEs) are handled by TupleToVarcharCast
 	// first cast all child elements to varchar
 	auto &cast_data = parameters.cast_data->Cast<StructBoundCastData>();
 	Vector varchar_struct(cast_data.target, count);
 	FlatVector::SetSize(varchar_struct, count);
-	StructBoundCastData::StructToStructCast(source, varchar_struct, count, parameters);
+	StructBoundCastData::StructToStructCast(args, state, varchar_struct);
 	auto &base_children = StructVector::GetEntries(source);
 
 	// now construct the actual varchar vector
@@ -223,11 +229,10 @@ static bool StructToVarcharCast(Vector &source, Vector &result, idx_t count, Cas
 		dataptr[offset++] = '}';
 		result_str.Finalize();
 	}
-	return true;
 }
 
 static BoundCastInfo BindStructToMapCast(BindCastInput &input, const LogicalType &source, const LogicalType &target,
-                                         cast_function_t function) {
+                                         cast_scalar_function_t function) {
 	if (StructType::IsUnnamed(source)) {
 		throw TypeMismatchException(input.query_location, source, target, "Cannot cast unnamed STRUCTs to MAP");
 	}
@@ -242,7 +247,10 @@ static BoundCastInfo BindStructToMapCast(BindCastInput &input, const LogicalType
 	return result;
 }
 
-static bool StructToMapCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void StructToMapCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	// Grab all struct columns
 	auto &source_children = StructVector::GetEntries(source);
 	idx_t field_count = source_children.size();
@@ -265,7 +273,7 @@ static bool StructToMapCast(Vector &source, Vector &result, idx_t count, CastPar
 			null_list_data.WriteNull();
 		}
 		ListVector::SetListSize(result, 0);
-		return true;
+		return;
 	}
 
 	// Allocate result
@@ -325,7 +333,7 @@ static bool StructToMapCast(Vector &source, Vector &result, idx_t count, CastPar
 	// Set the size
 	ListVector::SetListSize(result, total_count);
 
-	return keys_converted && values_converted;
+	return parameters.AddResult(keys_converted && values_converted);
 }
 
 BoundCastInfo DefaultCasts::StructCastSwitch(BindCastInput &input, const LogicalType &source,

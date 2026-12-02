@@ -54,7 +54,10 @@ static auto CV2CastInitLocalState(CastLocalStateParameters &parameters) -> uniqu
 	return std::move(state);
 }
 
-static auto CV2CastExec(Vector &input, Vector &output, idx_t count, CastParameters &parameters) -> bool {
+static void CV2CastExec(DataChunk &chunk, ExpressionState &state, Vector &output) {
+	auto &parameters = CastParameters::Get(state);
+	auto &input = chunk.data[0];
+	const idx_t count = chunk.size();
 	const auto &bound_data = parameters.cast_data->Cast<CV2CastBoundData>();
 
 	// A try cast is exactly the case where the engine handed us a slot to write a message into instead of aborting.
@@ -77,12 +80,12 @@ static auto CV2CastExec(Vector &input, Vector &output, idx_t count, CastParamete
 	bound_data.exec_cb(Convert(&args), Convert(context.get()), &err_ptr);
 
 	if (!err.HasError()) {
-		return true;
+		return;
 	}
 	if (is_try_cast) {
 		// The engine discards the message and keeps whatever the callback left in the output vector.
 		HandleCastError::AssignError(err.message, parameters);
-		return false;
+		return parameters.SetFailed();
 	}
 	err.ThrowAsException();
 }

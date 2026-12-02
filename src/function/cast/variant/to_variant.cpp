@@ -217,12 +217,15 @@ static bool TryToShreddedCast(Vector &source, Vector &result, idx_t count, CastP
 	return true;
 }
 
-static bool CastToVARIANT(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void CastToVARIANT(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	if (!count) {
-		return true;
+		return;
 	}
 	if (TryToShreddedCast(source, result, count, parameters)) {
-		return true;
+		return;
 	}
 	auto &local_data = parameters.local_state->Cast<VariantLocalData>();
 	DataChunk offsets;
@@ -244,7 +247,7 @@ static bool CastToVARIANT(Vector &source, Vector &result, idx_t count, CastParam
 		ToVariantGlobalResultData result_data(variant_data, offsets, dictionary, keys_arena, keys_selvec,
 		                                      local_data.allocator);
 		if (!GatherOffsetsAndSizes(source_data, result_data, count)) {
-			return false;
+			return parameters.SetFailed();
 		}
 	}
 
@@ -257,7 +260,7 @@ static bool CastToVARIANT(Vector &source, Vector &result, idx_t count, CastParam
 		ToVariantGlobalResultData result_data(variant_data, offsets, dictionary, keys_arena, keys_selvec,
 		                                      local_data.allocator);
 		if (!WriteVariantResultData(source_data, result_data, count)) {
-			return false;
+			return parameters.SetFailed();
 		}
 	}
 
@@ -273,7 +276,6 @@ static bool CastToVARIANT(Vector &source, Vector &result, idx_t count, CastParam
 
 	keys_entry.Slice(keys_selvec, keys_selvec_size);
 	result.Verify();
-	return true;
 }
 
 } // namespace variant

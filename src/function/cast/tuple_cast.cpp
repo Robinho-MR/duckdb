@@ -8,12 +8,15 @@
 namespace duckdb {
 
 //! Renders an unnamed TUPLE as "(value, ...)" - a single-element tuple gets a trailing comma "(x,)" so it round-trips
-static bool TupleToVarcharCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void TupleToVarcharCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	// first cast all child elements to varchar
 	auto &cast_data = parameters.cast_data->Cast<StructBoundCastData>();
 	Vector varchar_tuple(cast_data.target, count);
 	FlatVector::SetSize(varchar_tuple, count);
-	StructBoundCastData::StructToStructCast(source, varchar_tuple, count, parameters);
+	StructBoundCastData::StructToStructCast(args, state, varchar_tuple);
 	auto &base_children = StructVector::GetEntries(source);
 
 	auto &children = StructVector::GetEntries(varchar_tuple);
@@ -84,7 +87,6 @@ static bool TupleToVarcharCast(Vector &source, Vector &result, idx_t count, Cast
 		dataptr[offset++] = ')';
 		result_str.Finalize();
 	}
-	return true;
 }
 
 BoundCastInfo DefaultCasts::TupleCastSwitch(BindCastInput &input, const LogicalType &source,

@@ -72,13 +72,13 @@ void CastFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &cast_data = cast_expr.BindInfo()->Cast<CastFunctionData>();
 	auto &cast_state = ExecuteFunctionState::GetFunctionState(state)->Cast<CastLocalState>();
 
-	auto &source = args.data[0];
-	idx_t count = args.size();
-
 	// Constant inputs are handled by the generic function executor (cardinality is reduced to 1). NULL handling is
 	// marked SPECIAL_HANDLING so that constant NULL inputs still reach the cast (required for e.g. UNION targets).
-	string error_message;
-	CastParameters parameters(cast_data.bound_cast, false, cast_data.try_cast ? &error_message : nullptr, cast_state);
+	cast_state.try_error_message.clear();
+	auto &parameters = cast_state.parameters;
+	parameters = CastParameters(cast_data.bound_cast, false,
+	                            cast_data.try_cast ? &cast_state.try_error_message : nullptr, cast_state);
+	parameters.cast = cast_data.bound_cast;
 	if (cast_state.has_parameters) {
 		// executed by a parent cast or by VectorOperations::TryCast, which decide how failures are handled
 		parameters.error_message = cast_state.error_message;
@@ -90,7 +90,10 @@ void CastFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 		parameters.cast_source = &BoundCastExpression::Child(cast_expr);
 		parameters.cast_target = cast_expr;
 	}
-	if (!cast_data.bound_cast.Cast(source, result, count, parameters)) {
+	// the cast is a scalar function - it reads its parameters with CastParameters::Get(state)
+	cast_data.bound_cast.GetFunction()(args, state, result);
+	FlatVector::SetSize(result, args.size());
+	if (!parameters.all_converted) {
 		cast_state.all_converted = false;
 	}
 }

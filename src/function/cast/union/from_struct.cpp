@@ -61,7 +61,10 @@ static string GetUnionInvalidReasonMessage(UnionInvalidReason reason) {
 	}
 }
 
-bool StructToUnionCast::Cast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+void StructToUnionCast::Cast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto &cast_data = parameters.cast_data->Cast<StructBoundCastData>();
 
 	D_ASSERT(source.GetType().id() == LogicalTypeId::STRUCT);
@@ -129,7 +132,7 @@ bool StructToUnionCast::Cast(Vector &source, Vector &result, idx_t count, CastPa
 
 	FlatVector::SetSize(result, count_t(count));
 	result.Verify();
-	return all_converted;
+	return parameters.AddResult(all_converted);
 }
 
 // Bind cast
