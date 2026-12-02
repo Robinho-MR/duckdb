@@ -73,8 +73,10 @@ struct ExpressionState {
 	vector<LogicalType> types;
 	DataChunk intermediate_chunk;
 	vector<bool> initialize;
-	//! Where the function reports row errors during the current execution (if the caller collects them)
+	//! Set by the parent if it collects the row errors of this expression (instead of having them thrown)
 	optional_ptr<RowErrors> row_errors;
+	//! Where the function currently being executed reports its row errors
+	optional_ptr<RowErrors> active_row_errors;
 
 public:
 	void AddChild(const Expression &child_expr);
@@ -87,10 +89,9 @@ public:
 
 	void Verify(ExpressionExecutorState &root);
 
-	//! Whether errors reported through ReportRowError are collected per row instead of thrown
-	DUCKDB_API bool CollectsRowErrors() const;
 	//! Report an error for a single row of the function result - the row is turned into NULL.
-	//! If no caller collects row errors, the error is thrown instead, so functions can use this unconditionally.
+	//! The error is thrown after the function has processed all rows, unless the parent collects row errors.
+	//! If the function is executed outside of the expression executor, the error is thrown immediately.
 	DUCKDB_API void ReportRowError(idx_t row, const ErrorData &error);
 
 	//! Reset any cached dictionary expression states in this expression state and its children

@@ -53,15 +53,11 @@ ExpressionState::ExpressionState(const Expression &expr, ExpressionExecutorState
 ExpressionExecutorState::ExpressionExecutorState() {
 }
 
-bool ExpressionState::CollectsRowErrors() const {
-	return row_errors.get() != nullptr;
-}
-
 void ExpressionState::ReportRowError(idx_t row, const ErrorData &error) {
-	if (!row_errors) {
+	if (!active_row_errors) {
 		error.Throw();
 	}
-	row_errors->Add(row, error);
+	active_row_errors->Add(row, error);
 }
 
 void ExpressionState::Verify(ExpressionExecutorState &root_executor) {
