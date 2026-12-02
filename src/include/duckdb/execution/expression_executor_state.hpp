@@ -73,6 +73,8 @@ struct ExpressionState {
 	vector<LogicalType> types;
 	DataChunk intermediate_chunk;
 	vector<bool> initialize;
+	//! Where the function reports row errors during the current execution (if the caller collects them)
+	optional_ptr<RowErrors> row_errors;
 
 public:
 	void AddChild(const Expression &child_expr);
@@ -145,30 +147,10 @@ struct ExpressionExecutorState {
 
 	unique_ptr<ExpressionState> root_state;
 	ExpressionExecutor *executor = nullptr;
-	//! If set, scalar functions report row errors here instead of throwing
-	optional_ptr<RowErrors> row_errors;
 	//! True while initializing the states below a TRY
 	bool inside_try = false;
 
 	void Verify();
-};
-
-//! Sets (or clears, when passing nullptr) the row error collector for the lifetime of the scope
-class RowErrorScope {
-public:
-	RowErrorScope(ExpressionExecutorState &root_p, optional_ptr<RowErrors> errors)
-	    : root(root_p), previous(root_p.row_errors) {
-		root.row_errors = errors;
-	}
-	~RowErrorScope() {
-		root.row_errors = previous;
-	}
-	RowErrorScope(const RowErrorScope &) = delete;
-	RowErrorScope &operator=(const RowErrorScope &) = delete;
-
-private:
-	ExpressionExecutorState &root;
-	optional_ptr<RowErrors> previous;
 };
 
 } // namespace duckdb

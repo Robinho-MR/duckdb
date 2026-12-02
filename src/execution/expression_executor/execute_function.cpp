@@ -230,7 +230,8 @@ static void ExecuteConstantSelectFunction(const BoundFunctionExpression &expr, D
 }
 
 void ExpressionExecutor::Execute(const BoundFunctionExpression &expr, ExpressionState *state,
-                                 const SelectionVector *sel, idx_t count, Vector &result) {
+                                 const SelectionVector *sel, idx_t count, Vector &result,
+                                 optional_ptr<RowErrors> row_errors) {
 	state->intermediate_chunk.Reset();
 	auto &arguments = state->intermediate_chunk;
 	// if the input is constant and there function is non-volatile we only need to run it on one value
@@ -240,12 +241,11 @@ void ExpressionExecutor::Execute(const BoundFunctionExpression &expr, Expression
 		all_constant = false;
 	}
 	auto default_null_handling = expr.Function().GetNullHandling() == FunctionNullHandling::DEFAULT_NULL_HANDLING;
-	auto row_errors = state->root.row_errors;
 	const auto errors_before_children = row_errors ? row_errors->Count() : 0;
 	if (!state->types.empty()) {
 		for (idx_t i = 0; i < expr.GetChildren().size(); i++) {
 			D_ASSERT(state->types[i] == expr.GetChildren()[i]->GetReturnType());
-			Execute(*expr.GetChildren()[i], state->child_states[i].get(), sel, count, arguments.data[i]);
+			Execute(*expr.GetChildren()[i], state->child_states[i].get(), sel, count, arguments.data[i], row_errors);
 			if (arguments.data[i].GetVectorType() != VectorType::CONSTANT_VECTOR) {
 				all_constant = false;
 			} else if (default_null_handling && ConstantVector::IsNull(arguments.data[i])) {
@@ -256,11 +256,7 @@ void ExpressionExecutor::Execute(const BoundFunctionExpression &expr, Expression
 		}
 	}
 	const auto errors_after_children = row_errors ? row_errors->Count() : 0;
-	if (errors_after_children > errors_before_children && !default_null_handling) {
-		// Only functions with default NULL handling are guaranteed to propagate the NULLs of error rows
-		// Others could turn an error row into a regular value, so we fall back to throwing the error
-		row_errors->FirstError().Throw();
-	}
+	state->row_errors = row_errors;
 	auto &execute_function_state = state->Cast<ExecuteFunctionState>();
 	if (execute_function_state.init_error.HasError()) {
 		execute_function_state.init_error.Throw();
@@ -285,12 +281,15 @@ void ExpressionExecutor::Execute(const BoundFunctionExpression &expr, Expression
 		}
 	}
 	const auto function_errors = row_errors ? row_errors->Count() : 0;
-	if (function_errors > errors_after_children) {
-		// the function reported errors for some rows: these rows are NULL
+	if (function_errors > errors_before_children) {
+		// rows with an error (reported by the function or by its inputs) are NULL, whatever the function returned
 		result.Flatten();
 		auto &error_rows = row_errors->Rows();
-		for (idx_t i = errors_after_children; i < function_errors; i++) {
-			FlatVector::SetNull(result, error_rows[i], true);
+		const auto result_rows = all_constant ? 1 : count;
+		for (idx_t i = errors_before_children; i < function_errors; i++) {
+			if (error_rows[i] < result_rows) {
+				FlatVector::SetNull(result, error_rows[i], true);
+			}
 		}
 	}
 	if (all_constant) {
@@ -317,6 +316,7 @@ idx_t ExpressionExecutor::Select(const BoundFunctionExpression &expr, Expression
 	if (!expr.Function().HasSelectCallback()) {
 		return DefaultSelect(expr, state, sel, count, true_sel, false_sel);
 	}
+	state->row_errors = nullptr;
 	state->intermediate_chunk.Reset();
 	auto &arguments = state->intermediate_chunk;
 	bool all_constant = true;

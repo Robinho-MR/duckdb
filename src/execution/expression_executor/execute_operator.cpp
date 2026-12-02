@@ -139,8 +139,7 @@ bool ExpressionExecutor::ExecuteErrorCapture(const Expression &child, Expression
 	try {
 		// functions that support it report errors per row, instead of throwing
 		RowErrors row_errors;
-		RowErrorScope scope(child_state.root, row_errors);
-		Execute(child, &child_state, sel, count, values);
+		Execute(child, &child_state, sel, count, values, row_errors);
 		if (row_errors.Count() == 0) {
 			return true;
 		}
@@ -187,8 +186,7 @@ bool ExpressionExecutor::ExecuteErrorCapture(const Expression &child, Expression
 		bool has_error = false;
 		try {
 			RowErrors row_errors;
-			RowErrorScope scope(child_state.root, row_errors);
-			Execute(child, &child_state, &selvec, 1, intermediate.data[0]);
+			Execute(child, &child_state, &selvec, 1, intermediate.data[0], row_errors);
 			if (row_errors.Count() > 0) {
 				has_error = true;
 			} else {

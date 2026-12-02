@@ -293,7 +293,7 @@ unique_ptr<ExpressionState> ExpressionExecutor::InitializeState(const Expression
 }
 
 void ExpressionExecutor::Execute(const Expression &expr, ExpressionState *state, const SelectionVector *sel,
-                                 idx_t count, Vector &result) {
+                                 idx_t count, Vector &result, optional_ptr<RowErrors> row_errors) {
 #ifdef DEBUG
 	// The result vector must be used for the first time, or must be reset.
 	// Otherwise, the validity mask can contain previous (now incorrect) data.
@@ -315,16 +315,6 @@ void ExpressionExecutor::Execute(const Expression &expr, ExpressionState *state,
 		    "ExpressionExecutor::Execute called with a result vector of type %s that does not match expression type %s",
 		    result.GetType(), expr.GetReturnType());
 	}
-	// Only function expressions know how to deal with the NULLs of error rows (and TRY installs its own collector)
-	// Other expressions could turn an error row into a regular value, so row errors are not collected below them
-	const auto class_type = expr.GetExpressionClass();
-	const bool passes_row_errors =
-	    class_type == ExpressionClass::BOUND_FUNCTION || class_type == ExpressionClass::BOUND_REF ||
-	    class_type == ExpressionClass::BOUND_CONSTANT || class_type == ExpressionClass::BOUND_PARAMETER;
-	unique_ptr<RowErrorScope> scope_storage;
-	if (!passes_row_errors && state && state->root.row_errors) {
-		scope_storage = make_uniq<RowErrorScope>(state->root, nullptr);
-	}
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::BOUND_REF:
 		Execute(expr.Cast<BoundReferenceExpression>(), state, sel, count, result);
@@ -339,7 +329,8 @@ void ExpressionExecutor::Execute(const Expression &expr, ExpressionState *state,
 		Execute(expr.Cast<BoundConstantExpression>(), state, sel, count, result);
 		break;
 	case ExpressionClass::BOUND_FUNCTION:
-		Execute(expr.Cast<BoundFunctionExpression>(), state, sel, count, result);
+		// only function expressions know how to deal with the NULLs of error rows, so only they receive row_errors
+		Execute(expr.Cast<BoundFunctionExpression>(), state, sel, count, result, row_errors);
 		break;
 	case ExpressionClass::BOUND_LAMBDA:
 		Execute(expr.Cast<BoundLambdaExpression>(), state, sel, count, result);

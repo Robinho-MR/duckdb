@@ -54,14 +54,14 @@ ExpressionExecutorState::ExpressionExecutorState() {
 }
 
 bool ExpressionState::CollectsRowErrors() const {
-	return root.row_errors.get() != nullptr;
+	return row_errors.get() != nullptr;
 }
 
 void ExpressionState::ReportRowError(idx_t row, const ErrorData &error) {
-	if (!root.row_errors) {
+	if (!row_errors) {
 		error.Throw();
 	}
-	root.row_errors->Add(row, error);
+	row_errors->Add(row, error);
 }
 
 void ExpressionState::Verify(ExpressionExecutorState &root_executor) {
