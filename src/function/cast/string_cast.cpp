@@ -38,7 +38,10 @@ static bool StringEnumCastLoop(const VectorIterator<string_t> &source_data, Vect
 }
 
 template <class T>
-static bool StringEnumCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void StringEnumCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto result_vector_type =
 	    source.GetVectorType() == VectorType::CONSTANT_VECTOR ? VectorType::CONSTANT_VECTOR : VectorType::FLAT_VECTOR;
 
@@ -48,7 +51,7 @@ static bool StringEnumCast(Vector &source, Vector &result, idx_t count, CastPara
 	VectorTryCastData vector_cast_data(result, parameters);
 	auto cast_result = StringEnumCastLoop(source_data, result_data, result.GetType(), count, vector_cast_data);
 	result.SetVectorType(result_vector_type);
-	return cast_result;
+	return parameters.AddResult(cast_result);
 }
 
 static BoundCastInfo VectorStringCastNumericSwitch(BindCastInput &input, const LogicalType &source,
@@ -106,6 +109,15 @@ static BoundCastInfo VectorStringCastNumericSwitch(BindCastInput &input, const L
 //===--------------------------------------------------------------------===//
 // string -> list casting
 //===--------------------------------------------------------------------===//
+//! Casts the parsed VARCHAR children of a nested value - children of type NULL are NULL
+static bool CastStringChild(CastParameters &parameters, idx_t child_idx, Vector &source, Vector &result, idx_t count) {
+	if (result.GetType().id() == LogicalTypeId::SQLNULL) {
+		ConstantVector::SetNull(result, count_t(count));
+		return true;
+	}
+	return parameters.CastChild(child_idx, source, result, count);
+}
+
 bool VectorStringToList::StringToNestedTypeCastLoop(const string_t *source_data, ValidityMask &source_mask,
                                                     Vector &result, ValidityMask &result_mask, idx_t count,
                                                     CastParameters &parameters, const SelectionVector *sel) {
@@ -152,7 +164,7 @@ bool VectorStringToList::StringToNestedTypeCastLoop(const string_t *source_data,
 
 	auto &result_child = ListVector::GetChildMutable(result);
 	bool all_converted =
-	    parameters.CastChild(ListBoundCastData::ELEMENT_CAST, varchar_vector, result_child, total_list_size) &&
+	    CastStringChild(parameters, ListBoundCastData::ELEMENT_CAST, varchar_vector, result_child, total_list_size) &&
 	    vector_cast_data.all_converted;
 	// set the list size after the child cast, since the cast may have replaced the child buffer
 	ListVector::SetListSize(result, total_list_size);
@@ -231,7 +243,7 @@ bool VectorStringToStruct::StringToNestedTypeCastLoop(const string_t *source_dat
 	for (idx_t child_idx = 0; child_idx < result_children.size(); child_idx++) {
 		auto &child_varchar_vector = child_vectors[child_idx];
 		auto &result_child_vector = result_children[child_idx];
-		if (!parameters.CastChild(child_idx, child_varchar_vector, result_child_vector, count)) {
+		if (!CastStringChild(parameters, child_idx, child_varchar_vector, result_child_vector, count)) {
 			vector_cast_data.all_converted = false;
 		}
 	}
@@ -290,10 +302,10 @@ bool VectorStringToMap::StringToNestedTypeCastLoop(const string_t *source_data, 
 
 	auto &result_key_child = MapVector::GetKeys(result);
 	auto &result_val_child = MapVector::GetValues(result);
-	if (!parameters.CastChild(MapBoundCastData::KEY_CAST, varchar_key_vector, result_key_child, total)) {
+	if (!CastStringChild(parameters, MapBoundCastData::KEY_CAST, varchar_key_vector, result_key_child, total)) {
 		vector_cast_data.all_converted = false;
 	}
-	if (!parameters.CastChild(MapBoundCastData::VALUE_CAST, varchar_val_vector, result_val_child, total)) {
+	if (!CastStringChild(parameters, MapBoundCastData::VALUE_CAST, varchar_val_vector, result_val_child, total)) {
 		vector_cast_data.all_converted = false;
 	}
 	// set the list size after the child casts, since the casts may have replaced the child buffers
@@ -405,13 +417,16 @@ bool VectorStringToArray::StringToNestedTypeCastLoop(const string_t *source_data
 
 	auto &result_child = ArrayVector::GetChildMutable(result);
 	bool cast_result =
-	    parameters.CastChild(ArrayBoundCastData::ELEMENT_CAST, varchar_vector, result_child, child_count);
+	    CastStringChild(parameters, ArrayBoundCastData::ELEMENT_CAST, varchar_vector, result_child, child_count);
 
 	return all_lengths_match && cast_result && vector_cast_data.all_converted;
 }
 
 template <class T>
-static bool StringToNestedTypeCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void StringToNestedTypeCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	D_ASSERT(source.GetType().id() == LogicalTypeId::VARCHAR);
 
 	switch (source.GetVectorType()) {
@@ -423,7 +438,7 @@ static bool StringToNestedTypeCast(Vector &source, Vector &result, idx_t count, 
 		// a child may be neither flat nor constant - a VARIANT child is shredded - and setting the type
 		// directly would propagate into a buffer that cannot represent it
 		result.FlattenAndSetConstant();
-		return ret;
+		return parameters.AddResult(ret);
 	}
 	default: {
 		UnifiedVectorFormat unified_source;
@@ -434,8 +449,8 @@ static bool StringToNestedTypeCast(Vector &source, Vector &result, idx_t count, 
 		auto &source_mask = unified_source.validity;
 		auto &result_mask = FlatVector::ValidityMutable(result);
 
-		return T::StringToNestedTypeCastLoop(source_data, source_mask, result, result_mask, count, parameters,
-		                                     source_sel);
+		return parameters.AddResult(T::StringToNestedTypeCastLoop(source_data, source_mask, result, result_mask, count,
+		                                                          parameters, source_sel));
 	}
 	}
 }

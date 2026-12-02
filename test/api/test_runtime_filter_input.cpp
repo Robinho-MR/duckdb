@@ -23,11 +23,13 @@ struct RuntimeFilterCastData : public BoundCastData {
 	}
 };
 
-bool RuntimeFilterOffsetCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+void RuntimeFilterOffsetCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto offset = parameters.cast_data->Cast<RuntimeFilterCastData>().offset;
 	UnaryExecutor::Execute<int32_t, int64_t>(source, result, count,
 	                                         [offset](int32_t value) { return int64_t(value) + offset; });
-	return true;
 }
 
 } // namespace

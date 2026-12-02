@@ -9,16 +9,17 @@
 
 namespace duckdb {
 
-static bool GeometryToVarcharCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void GeometryToVarcharCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto &heap = StringVector::GetStringHeap(result);
 	UnaryExecutor::Execute<string_t, string_t>(
 	    source, result, count, [&](const string_t &input) -> string_t { return Geometry::ToString(heap, input); });
-	return true;
 }
 
-static bool GeometryToBlobCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void GeometryToBlobCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &source = args.data[0];
 	Geometry::ToBinary(source, result);
-	return true;
 }
 
 struct TryCastBlobToGeometry {
@@ -67,7 +68,10 @@ BoundCastInfo DefaultCasts::BlobToGeoCast(BindCastInput &input, const LogicalTyp
 // Validating reinterpret cast used for GEOMETRY -> GEOGRAPHY: the WKB representation is unchanged, but every
 // geometry must lie within the canonical GEOGRAPHY coordinate ranges. Out-of-range rows error (CAST) or NULL
 // (TRY_CAST).
-static bool GeometryToGeographyCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void GeometryToGeographyCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	bool success = true;
 	UnaryExecutor::Execute<string_t, string_t>(source, result, count, [&](const string_t &input) -> optional<string_t> {
 		if (!Geometry::IsValidGeography(input)) {
@@ -82,7 +86,7 @@ static bool GeometryToGeographyCast(Vector &source, Vector &result, idx_t count,
 	});
 	// The result strings alias the source WKB blobs, so keep the source heap alive.
 	StringVector::AddHeapReference(result, source);
-	return success;
+	return parameters.AddResult(success);
 }
 
 // GEOMETRY/GEOGRAPHY only carry CRS metadata; a CRS-erasing or CRS-preserving cast keeps the coordinates intact.

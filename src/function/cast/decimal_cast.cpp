@@ -34,26 +34,29 @@ optional_ptr<ClientContext> DefaultCasts::WideDecimalCastContext(CastParameters 
 }
 
 template <class T>
-static bool FromDecimalCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void FromDecimalCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto &source_type = source.GetType();
 	auto width = DecimalType::GetWidth(source_type);
 	auto scale = DecimalType::GetScale(source_type);
 	switch (source_type.InternalType()) {
 	case PhysicalType::INT16:
-		return VectorCastHelpers::TemplatedDecimalCast<int16_t, T, TryCastFromDecimal>(source, result, count,
-		                                                                               parameters, width, scale);
+		return parameters.AddResult(VectorCastHelpers::TemplatedDecimalCast<int16_t, T, TryCastFromDecimal>(
+		    source, result, count, parameters, width, scale));
 	case PhysicalType::INT32:
-		return VectorCastHelpers::TemplatedDecimalCast<int32_t, T, TryCastFromDecimal>(source, result, count,
-		                                                                               parameters, width, scale);
+		return parameters.AddResult(VectorCastHelpers::TemplatedDecimalCast<int32_t, T, TryCastFromDecimal>(
+		    source, result, count, parameters, width, scale));
 	case PhysicalType::INT64:
-		return VectorCastHelpers::TemplatedDecimalCast<int64_t, T, TryCastFromDecimal>(source, result, count,
-		                                                                               parameters, width, scale);
+		return parameters.AddResult(VectorCastHelpers::TemplatedDecimalCast<int64_t, T, TryCastFromDecimal>(
+		    source, result, count, parameters, width, scale));
 	case PhysicalType::INT128:
-		return VectorCastHelpers::TemplatedDecimalCast<hugeint_t, T, TryCastFromDecimal>(source, result, count,
-		                                                                                 parameters, width, scale);
+		return parameters.AddResult(VectorCastHelpers::TemplatedDecimalCast<hugeint_t, T, TryCastFromDecimal>(
+		    source, result, count, parameters, width, scale));
 	case PhysicalType::VARCHAR:
-		return VectorCastHelpers::TemplatedDecimalCast<bignum_t, T, TryCastFromDecimal>(source, result, count,
-		                                                                                parameters, width, scale);
+		return parameters.AddResult(VectorCastHelpers::TemplatedDecimalCast<bignum_t, T, TryCastFromDecimal>(
+		    source, result, count, parameters, width, scale));
 	default:
 		throw InternalException("Unimplemented internal type for decimal");
 	}
@@ -259,51 +262,58 @@ static bool TemplatedBignumDecimalScale(Vector &source, Vector &result, idx_t co
 	return input.vector_cast_data.all_converted;
 }
 
-static bool BignumDecimalDecimalCastSwitch(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void BignumDecimalDecimalCastSwitch(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	source.GetType().Verify();
 	result.GetType().Verify();
 	switch (result.GetType().InternalType()) {
 	case PhysicalType::INT16:
-		return TemplatedBignumDecimalScale<bignum_t, int16_t>(source, result, count, parameters);
+		return parameters.AddResult(TemplatedBignumDecimalScale<bignum_t, int16_t>(source, result, count, parameters));
 	case PhysicalType::INT32:
-		return TemplatedBignumDecimalScale<bignum_t, int32_t>(source, result, count, parameters);
+		return parameters.AddResult(TemplatedBignumDecimalScale<bignum_t, int32_t>(source, result, count, parameters));
 	case PhysicalType::INT64:
-		return TemplatedBignumDecimalScale<bignum_t, int64_t>(source, result, count, parameters);
+		return parameters.AddResult(TemplatedBignumDecimalScale<bignum_t, int64_t>(source, result, count, parameters));
 	case PhysicalType::INT128:
-		return TemplatedBignumDecimalScale<bignum_t, hugeint_t>(source, result, count, parameters);
+		return parameters.AddResult(
+		    TemplatedBignumDecimalScale<bignum_t, hugeint_t>(source, result, count, parameters));
 	case PhysicalType::VARCHAR:
-		return TemplatedBignumDecimalScale<bignum_t, bignum_t>(source, result, count, parameters);
+		return parameters.AddResult(TemplatedBignumDecimalScale<bignum_t, bignum_t>(source, result, count, parameters));
 	default:
 		throw NotImplementedException("Unimplemented internal type for decimal");
 	}
 }
 
 template <class SOURCE, class POWERS_SOURCE>
-static bool DecimalDecimalCastSwitch(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void DecimalDecimalCastSwitch(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto source_scale = DecimalType::GetScale(source.GetType());
 	auto result_scale = DecimalType::GetScale(result.GetType());
 	source.GetType().Verify();
 	result.GetType().Verify();
 
 	if (result.GetType().InternalType() == PhysicalType::VARCHAR) {
-		return TemplatedBignumDecimalScale<SOURCE, bignum_t>(source, result, count, parameters);
+		return parameters.AddResult(TemplatedBignumDecimalScale<SOURCE, bignum_t>(source, result, count, parameters));
 	}
 	// we need to either multiply or divide by the difference in scales
 	if (result_scale >= source_scale) {
 		// multiply
 		switch (result.GetType().InternalType()) {
 		case PhysicalType::INT16:
-			return TemplatedDecimalScaleUp<SOURCE, int16_t, POWERS_SOURCE, NumericHelper>(source, result, count,
-			                                                                              parameters);
+			return parameters.AddResult(TemplatedDecimalScaleUp<SOURCE, int16_t, POWERS_SOURCE, NumericHelper>(
+			    source, result, count, parameters));
 		case PhysicalType::INT32:
-			return TemplatedDecimalScaleUp<SOURCE, int32_t, POWERS_SOURCE, NumericHelper>(source, result, count,
-			                                                                              parameters);
+			return parameters.AddResult(TemplatedDecimalScaleUp<SOURCE, int32_t, POWERS_SOURCE, NumericHelper>(
+			    source, result, count, parameters));
 		case PhysicalType::INT64:
-			return TemplatedDecimalScaleUp<SOURCE, int64_t, POWERS_SOURCE, NumericHelper>(source, result, count,
-			                                                                              parameters);
+			return parameters.AddResult(TemplatedDecimalScaleUp<SOURCE, int64_t, POWERS_SOURCE, NumericHelper>(
+			    source, result, count, parameters));
 		case PhysicalType::INT128:
-			return TemplatedDecimalScaleUp<SOURCE, hugeint_t, POWERS_SOURCE, Hugeint>(source, result, count,
-			                                                                          parameters);
+			return parameters.AddResult(
+			    TemplatedDecimalScaleUp<SOURCE, hugeint_t, POWERS_SOURCE, Hugeint>(source, result, count, parameters));
 		default:
 			throw NotImplementedException("Unimplemented internal type for decimal");
 		}
@@ -311,13 +321,17 @@ static bool DecimalDecimalCastSwitch(Vector &source, Vector &result, idx_t count
 		// divide
 		switch (result.GetType().InternalType()) {
 		case PhysicalType::INT16:
-			return TemplatedDecimalScaleDown<SOURCE, int16_t, POWERS_SOURCE>(source, result, count, parameters);
+			return parameters.AddResult(
+			    TemplatedDecimalScaleDown<SOURCE, int16_t, POWERS_SOURCE>(source, result, count, parameters));
 		case PhysicalType::INT32:
-			return TemplatedDecimalScaleDown<SOURCE, int32_t, POWERS_SOURCE>(source, result, count, parameters);
+			return parameters.AddResult(
+			    TemplatedDecimalScaleDown<SOURCE, int32_t, POWERS_SOURCE>(source, result, count, parameters));
 		case PhysicalType::INT64:
-			return TemplatedDecimalScaleDown<SOURCE, int64_t, POWERS_SOURCE>(source, result, count, parameters);
+			return parameters.AddResult(
+			    TemplatedDecimalScaleDown<SOURCE, int64_t, POWERS_SOURCE>(source, result, count, parameters));
 		case PhysicalType::INT128:
-			return TemplatedDecimalScaleDown<SOURCE, hugeint_t, POWERS_SOURCE>(source, result, count, parameters);
+			return parameters.AddResult(
+			    TemplatedDecimalScaleDown<SOURCE, hugeint_t, POWERS_SOURCE>(source, result, count, parameters));
 		default:
 			throw NotImplementedException("Unimplemented internal type for decimal");
 		}
@@ -342,7 +356,10 @@ struct StringCastFromDecimalOperator {
 };
 
 //! The bignum_t tier formats through the context of the cast, so that a long conversion checks for interrupts
-static bool BignumDecimalToStringCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void BignumDecimalToStringCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto &source_type = source.GetType();
 	auto width = DecimalType::GetWidth(source_type);
 	auto scale = DecimalType::GetScale(source_type);
@@ -350,18 +367,18 @@ static bool BignumDecimalToStringCast(Vector &source, Vector &result, idx_t coun
 	UnaryExecutor::Execute<bignum_t, string_t>(source, result, count, [&](bignum_t input) {
 		return StringVector::AddString(result, Decimal::ToString(input, width, scale, context));
 	});
-	return true;
 }
 
 template <class SRC>
-static bool DecimalToStringCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void DecimalToStringCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto &source_type = source.GetType();
 	auto width = DecimalType::GetWidth(source_type);
 	auto scale = DecimalType::GetScale(source_type);
 	DecimalStringCastInput input(result, width, scale);
 
 	UnaryExecutor::GenericExecute<SRC, string_t, StringCastFromDecimalOperator>(source, result, count, input);
-	return true;
 }
 
 static BoundCastInfo DecimalCastSwitchInternal(BindCastInput &input, const LogicalType &source,

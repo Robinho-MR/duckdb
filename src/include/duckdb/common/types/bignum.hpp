@@ -22,6 +22,8 @@ namespace duckdb {
 
 struct BoundCastInfo;
 struct CastParameters;
+class DataChunk;
+struct ExpressionState;
 
 //! Scratch space of the VARCHAR <-> BIGNUM conversions, reused across the values of a vector
 struct BignumCastScratch {
@@ -84,7 +86,7 @@ public:
 	DUCKDB_API static bool TryVarcharToBignum(const string_t &value, bignum_t &result_value, Vector &result,
 	                                          BignumCastScratch &scratch);
 	//! The VARCHAR -> BIGNUM cast function
-	DUCKDB_API static bool VarcharToBignumCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters);
+	DUCKDB_API static void VarcharToBignumCast(DataChunk &args, ExpressionState &state, Vector &result);
 	//! Converts a char to a Digit
 	DUCKDB_API static int CharToDigit(char c);
 	//! Converts a Digit to a char
@@ -100,7 +102,7 @@ public:
 	//! Writes the decimal representation of a BIGNUM into the string heap of the result vector
 	DUCKDB_API static string_t BignumToVarchar(const bignum_t &blob, Vector &result, BignumCastScratch &scratch);
 	//! The BIGNUM -> VARCHAR cast function
-	DUCKDB_API static bool BignumToVarcharCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters);
+	DUCKDB_API static void BignumToVarcharCast(DataChunk &args, ExpressionState &state, Vector &result);
 	//! Function to convert Varchar to BIGNUM blob, a long conversion checks for interrupts through the context
 	DUCKDB_API static string VarcharToBignum(const string_t &value, optional_ptr<ClientContext> context = nullptr);
 	//! ----------------------------------- Double Cast ----------------------------------- //

@@ -9,6 +9,7 @@
 #pragma once
 
 #include "duckdb/function/cast/default_casts.hpp"
+#include "duckdb/planner/expression.hpp"
 
 namespace duckdb {
 
@@ -18,7 +19,7 @@ struct ListBoundCastData {
 
 	//! Binds the cast with the given function, and its element cast
 	static BoundCastInfo BindListToListCast(BindCastInput &input, const LogicalType &source, const LogicalType &target,
-	                                        cast_function_t function);
+	                                        cast_scalar_function_t function);
 };
 
 //! ARRAY -> ARRAY/LIST casts - the child cast casts the array elements
@@ -27,11 +28,11 @@ struct ArrayBoundCastData {
 
 	//! Binds the cast with the given function, and its element cast
 	static BoundCastInfo BindArrayToArrayCast(BindCastInput &input, const LogicalType &source,
-	                                          const LogicalType &target, cast_function_t function);
+	                                          const LogicalType &target, cast_scalar_function_t function);
 };
 
 struct ListCast {
-	static bool ListToListCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters);
+	static void ListToListCast(DataChunk &args, ExpressionState &state, Vector &result);
 };
 
 //! How the fields of a STRUCT -> STRUCT cast are paired - positionally for unnamed structs, by name otherwise
@@ -72,9 +73,9 @@ struct StructBoundCastData : public BoundCastData {
 	static StructCastFieldMapping GetFieldMapping(const LogicalType &source, const LogicalType &target);
 	//! Binds the cast with the given function, and the casts of the matched fields
 	static BoundCastInfo BindStructToStructCast(BindCastInput &input, const LogicalType &source,
-	                                            const LogicalType &target, cast_function_t function);
+	                                            const LogicalType &target, cast_scalar_function_t function);
 	//! The shared (positional/by-name) value cast - used by both the STRUCT and TUPLE cast switches
-	static bool StructToStructCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters);
+	static void StructToStructCast(DataChunk &args, ExpressionState &state, Vector &result);
 
 public:
 	unique_ptr<BoundCastData> Copy() const override {
@@ -89,7 +90,7 @@ struct MapBoundCastData {
 
 	//! Binds the cast with the given function, and its key and value casts
 	static BoundCastInfo BindMapToMapCast(BindCastInput &input, const LogicalType &source, const LogicalType &target,
-	                                      cast_function_t function);
+	                                      cast_scalar_function_t function);
 };
 
 //! STRUCT -> MAP casts - the child casts cast the field names to keys, and the values of each field
@@ -103,7 +104,7 @@ struct StructToMapBoundCastData {
 struct StructToUnionCast {
 public:
 	static bool AllowImplicitCastFromStruct(const LogicalType &source, const LogicalType &target);
-	static bool Cast(Vector &source, Vector &result, idx_t count, CastParameters &parameters);
+	static void Cast(DataChunk &args, ExpressionState &state, Vector &result);
 	static BoundCastInfo Bind(BindCastInput &input, const LogicalType &source, const LogicalType &target);
 };
 

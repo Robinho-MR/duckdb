@@ -339,9 +339,7 @@ unique_ptr<BaseStatistics> CastStatistics::PropagateListToList(CastStatisticsInp
 	auto result = ListStats::CreateUnknown(input.target_type);
 	result.CopyValidity(list_stats);
 	ListStats::SetLengthData(result, ListStats::GetLengthData(list_stats));
-	auto element_stats =
-	    input.PropagateChild(ListBoundCastData::ELEMENT_CAST, ListType::GetChildType(input.source_type),
-	                         ListType::GetChildType(input.target_type), ListStats::GetChildStats(list_stats));
+	auto element_stats = input.PropagateChild(ListBoundCastData::ELEMENT_CAST, ListStats::GetChildStats(list_stats));
 	if (element_stats) {
 		ListStats::SetChildStats(result, std::move(element_stats));
 	}
@@ -357,9 +355,7 @@ unique_ptr<BaseStatistics> CastStatistics::PropagateArrayToArray(CastStatisticsI
 	}
 	auto result = ArrayStats::CreateUnknown(input.target_type);
 	result.CopyValidity(array_stats);
-	auto element_stats =
-	    input.PropagateChild(ArrayBoundCastData::ELEMENT_CAST, ArrayType::GetChildType(input.source_type),
-	                         ArrayType::GetChildType(input.target_type), ArrayStats::GetChildStats(array_stats));
+	auto element_stats = input.PropagateChild(ArrayBoundCastData::ELEMENT_CAST, ArrayStats::GetChildStats(array_stats));
 	if (element_stats) {
 		ArrayStats::SetChildStats(result, std::move(element_stats));
 	}
@@ -378,9 +374,7 @@ unique_ptr<BaseStatistics> CastStatistics::PropagateStructToStruct(CastStatistic
 	for (idx_t i = 0; i < input.cast.ChildCastCount(); i++) {
 		auto source_idx = cast_data.source_indexes[i];
 		auto target_idx = cast_data.target_indexes[i];
-		auto field_stats = input.PropagateChild(i, StructType::GetChildType(input.source_type, source_idx),
-		                                        StructType::GetChildType(input.target_type, target_idx),
-		                                        StructStats::GetChildStats(struct_stats, source_idx));
+		auto field_stats = input.PropagateChild(i, StructStats::GetChildStats(struct_stats, source_idx));
 		if (field_stats) {
 			StructStats::SetChildStats(result, target_idx, std::move(field_stats));
 		}

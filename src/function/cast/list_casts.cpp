@@ -14,15 +14,18 @@
 namespace duckdb {
 
 BoundCastInfo ListBoundCastData::BindListToListCast(BindCastInput &input, const LogicalType &source,
-                                                    const LogicalType &target, cast_function_t function) {
+                                                    const LogicalType &target, cast_scalar_function_t function) {
 	BoundCastInfo result(function);
 	auto &target_child_type =
 	    target.id() == LogicalTypeId::ARRAY ? ArrayType::GetChildType(target) : ListType::GetChildType(target);
-	result.AddChildCast(input.GetCastFunction(ListType::GetChildType(source), target_child_type));
+	result.AddChildCast(input.BindChildCast(ListType::GetChildType(source), target_child_type));
 	return result;
 }
 
-bool ListCast::ListToListCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+void ListCast::ListToListCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto source_data = source.Values<list_entry_t>();
 	auto &source_cc = ListVector::GetChildMutable(source);
 	auto source_size = ListVector::GetListSize(source);
@@ -61,7 +64,7 @@ bool ListCast::ListToListCast(Vector &source, Vector &result, idx_t count, CastP
 		    parameters.CastChild(ListBoundCastData::ELEMENT_CAST, source_cc, append_vector, source_size);
 		ListVector::SetListSize(result, source_size);
 		D_ASSERT(ListVector::GetListSize(result) == source_size);
-		return all_succeeded;
+		return parameters.AddResult(all_succeeded);
 	}
 
 	// gather the referenced elements in list order, so only those are cast
@@ -100,14 +103,17 @@ bool ListCast::ListToListCast(Vector &source, Vector &result, idx_t count, CastP
 	bool all_succeeded =
 	    parameters.CastChild(ListBoundCastData::ELEMENT_CAST, source_slice, append_vector, child_count);
 	ListVector::SetListSize(result, child_count);
-	return all_succeeded;
+	return parameters.AddResult(all_succeeded);
 }
 
-static bool ListToVarcharCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void ListToVarcharCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	// first cast the child vector to varchar[]
 	Vector varchar_list(LogicalType::LIST(LogicalType::VARCHAR), count);
 	FlatVector::SetSize(varchar_list, count);
-	ListCast::ListToListCast(source, varchar_list, count, parameters);
+	ListCast::ListToListCast(args, state, varchar_list);
 
 	// now construct the actual varchar vector
 	auto &child_vec = ListVector::GetChild(source);
@@ -172,10 +178,12 @@ static bool ListToVarcharCast(Vector &source, Vector &result, idx_t count, CastP
 		dataptr[offset] = ']';
 		result_str.Finalize();
 	}
-	return true;
 }
 
-static bool ListToArrayCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void ListToArrayCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto array_size = ArrayType::GetSize(result.GetType());
 
 	// only handle constant and flat vectors here for now
@@ -183,7 +191,7 @@ static bool ListToArrayCast(Vector &source, Vector &result, idx_t count, CastPar
 		result.SetVectorType(source.GetVectorType());
 		if (ConstantVector::IsNull(source)) {
 			ConstantVector::SetNull(result, count_t(count));
-			return true;
+			return;
 		}
 
 		auto ldata = ConstantVector::GetData<list_entry_t>(source)[0];
@@ -193,7 +201,7 @@ static bool ListToArrayCast(Vector &source, Vector &result, idx_t count, CastPar
 			                              array_size);
 			HandleCastError::AssignError(msg, parameters);
 			ConstantVector::SetNull(result, count_t(count));
-			return false;
+			return parameters.SetFailed();
 		}
 
 		auto &source_cc = ListVector::GetChildMutable(source);
@@ -202,7 +210,8 @@ static bool ListToArrayCast(Vector &source, Vector &result, idx_t count, CastPar
 		if (ldata.offset == 0) {
 			// Fast path: offset is zero, we can just cast `array_size` elements of the child vectors directly
 			// Since the list was constant, there can only be one sequence of data in the child vector
-			return parameters.CastChild(ListBoundCastData::ELEMENT_CAST, source_cc, result_cc, array_size);
+			return parameters.AddResult(
+			    parameters.CastChild(ListBoundCastData::ELEMENT_CAST, source_cc, result_cc, array_size));
 		}
 
 		// Else, we need to copy the range we want to cast to a new vector and cast that
@@ -212,7 +221,8 @@ static bool ListToArrayCast(Vector &source, Vector &result, idx_t count, CastPar
 
 		Vector payload_vector(source_cc.GetType(), array_size);
 		VectorOperations::Copy(source_cc, payload_vector, ldata.offset + array_size, ldata.offset, 0);
-		return parameters.CastChild(ListBoundCastData::ELEMENT_CAST, payload_vector, result_cc, array_size);
+		return parameters.AddResult(
+		    parameters.CastChild(ListBoundCastData::ELEMENT_CAST, payload_vector, result_cc, array_size));
 
 	} else {
 		source.Flatten();
@@ -271,7 +281,7 @@ static bool ListToArrayCast(Vector &source, Vector &result, idx_t count, CastPar
 			}
 			// The slice already put the entries in list order, so this is a straight copy
 			VectorOperations::Copy(payload_vector, result_cc, child_count, 0, 0);
-			return all_ok;
+			return parameters.AddResult(all_ok);
 		}
 
 		// Slow path: Some lists are null, so we need to copy the data list by list to the right place
@@ -304,7 +314,7 @@ static bool ListToArrayCast(Vector &source, Vector &result, idx_t count, CastPar
 			}
 		}
 
-		return all_ok;
+		return parameters.AddResult(all_ok);
 	}
 }
 
@@ -318,8 +328,7 @@ BoundCastInfo DefaultCasts::ListCastSwitch(BindCastInput &input, const LogicalTy
 	case LogicalTypeId::VARCHAR: {
 		auto result = ListBoundCastData::BindListToListCast(input, source, LogicalType::LIST(LogicalType::VARCHAR),
 		                                                    ListToVarcharCast);
-		NestedToVarcharCast::WrapChildCast(result.GetChildCastMutable(ListBoundCastData::ELEMENT_CAST),
-		                                   ListType::GetChildType(source));
+		NestedToVarcharCast::WrapChildCast(result, ListBoundCastData::ELEMENT_CAST, ListType::GetChildType(source));
 		return result;
 	}
 	case LogicalTypeId::ARRAY:

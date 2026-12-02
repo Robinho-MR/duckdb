@@ -42,17 +42,22 @@ date_t ICUMakeDate::ToDate(Context &context, timestamp_tz_t instant) {
 	return Operation(data.calendar.get(), instant);
 }
 
-bool ICUMakeDate::CastToDate(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+void ICUMakeDate::CastToDate(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto &cast_data = parameters.cast_data->Cast<CastData>();
 	auto &info = cast_data.info->Cast<BindData>();
 	CalendarPtr calendar(info.calendar->Copy());
 
 	UnaryExecutor::Execute<timestamp_tz_t, date_t>(
 	    source, result, count, [&](timestamp_tz_t input) { return Operation(calendar.get(), input); });
-	return true;
 }
 
-bool ICUMakeDate::CastNsToDate(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+void ICUMakeDate::CastNsToDate(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto &cast_data = parameters.cast_data->Cast<CastData>();
 	auto &info = cast_data.info->Cast<BindData>();
 	CalendarPtr calendar(info.calendar->Copy());
@@ -69,7 +74,6 @@ bool ICUMakeDate::CastNsToDate(Vector &source, Vector &result, idx_t count, Cast
 		}
 		return Operation(calendar.get(), timestamp_tz_t(micros));
 	});
-	return true;
 }
 
 static unique_ptr<ICUDateFunc::CastData> BindCastToDateData(BindCastInput &input) {

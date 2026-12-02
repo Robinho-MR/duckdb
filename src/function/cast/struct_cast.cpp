@@ -74,7 +74,7 @@ StructCastFieldMapping StructBoundCastData::GetFieldMapping(const LogicalType &s
 }
 
 BoundCastInfo StructBoundCastData::BindStructToStructCast(BindCastInput &input, const LogicalType &source,
-                                                          const LogicalType &target, cast_function_t function) {
+                                                          const LogicalType &target, cast_scalar_function_t function) {
 	auto mapping = GetFieldMapping(source, target);
 	switch (mapping.kind) {
 	case StructCastFieldMapping::MatchKind::SIZE_MISMATCH:
@@ -96,12 +96,15 @@ BoundCastInfo StructBoundCastData::BindStructToStructCast(BindCastInput &input, 
 	for (idx_t i = 0; i < mapping.source_indexes.size(); i++) {
 		auto &source_child_type = source_children[mapping.source_indexes[i]].second;
 		auto &target_child_type = target_children[mapping.target_indexes[i]].second;
-		result.AddChildCast(input.GetCastFunction(source_child_type, target_child_type));
+		result.AddChildCast(input.BindChildCast(source_child_type, target_child_type));
 	}
 	return result;
 }
 
-bool StructBoundCastData::StructToStructCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+void StructBoundCastData::StructToStructCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto &cast_data = parameters.cast_data->Cast<StructBoundCastData>();
 
 	auto &source_vectors = StructVector::GetEntries(source);
@@ -132,16 +135,19 @@ bool StructBoundCastData::StructToStructCast(Vector &source, Vector &result, idx
 	FlatVector::CopyValidity(result, source, count);
 	FlatVector::SetSize(result, count);
 	result.Verify();
-	return all_converted;
+	return parameters.AddResult(all_converted);
 }
 
-static bool StructToVarcharCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void StructToVarcharCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	// renders a named STRUCT as "{'name': value, ...}" - unnamed structs (TUPLEs) are handled by TupleToVarcharCast
 	// first cast all child elements to varchar
 	auto &cast_data = parameters.cast_data->Cast<StructBoundCastData>();
 	Vector varchar_struct(cast_data.target, count);
 	FlatVector::SetSize(varchar_struct, count);
-	StructBoundCastData::StructToStructCast(source, varchar_struct, count, parameters);
+	StructBoundCastData::StructToStructCast(args, state, varchar_struct);
 	auto &base_children = StructVector::GetEntries(source);
 
 	// now construct the actual varchar vector
@@ -223,26 +229,28 @@ static bool StructToVarcharCast(Vector &source, Vector &result, idx_t count, Cas
 		dataptr[offset++] = '}';
 		result_str.Finalize();
 	}
-	return true;
 }
 
 static BoundCastInfo BindStructToMapCast(BindCastInput &input, const LogicalType &source, const LogicalType &target,
-                                         cast_function_t function) {
+                                         cast_scalar_function_t function) {
 	if (StructType::IsUnnamed(source)) {
 		throw TypeMismatchException(input.query_location, source, target, "Cannot cast unnamed STRUCTs to MAP");
 	}
 	BoundCastInfo result(function);
 	// the cast for the keys (struct has varchar keys, map has single-type keys)
-	result.AddChildCast(input.GetCastFunction(LogicalType::VARCHAR, MapType::KeyType(target)));
+	result.AddChildCast(input.BindChildCast(LogicalType::VARCHAR, MapType::KeyType(target)));
 	// the casts for the values (struct may have different value types per key, map has single-type values)
 	auto &target_value_type = MapType::ValueType(target);
 	for (idx_t i = 0; i < StructType::GetChildCount(source); i++) {
-		result.AddChildCast(input.GetCastFunction(StructType::GetChildType(source, i), target_value_type));
+		result.AddChildCast(input.BindChildCast(StructType::GetChildType(source, i), target_value_type));
 	}
 	return result;
 }
 
-static bool StructToMapCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void StructToMapCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	// Grab all struct columns
 	auto &source_children = StructVector::GetEntries(source);
 	idx_t field_count = source_children.size();
@@ -265,7 +273,7 @@ static bool StructToMapCast(Vector &source, Vector &result, idx_t count, CastPar
 			null_list_data.WriteNull();
 		}
 		ListVector::SetListSize(result, 0);
-		return true;
+		return;
 	}
 
 	// Allocate result
@@ -325,7 +333,7 @@ static bool StructToMapCast(Vector &source, Vector &result, idx_t count, CastPar
 	// Set the size
 	ListVector::SetListSize(result, total_count);
 
-	return keys_converted && values_converted;
+	return parameters.AddResult(keys_converted && values_converted);
 }
 
 BoundCastInfo DefaultCasts::StructCastSwitch(BindCastInput &input, const LogicalType &source,
@@ -349,8 +357,7 @@ BoundCastInfo DefaultCasts::StructCastSwitch(BindCastInput &input, const Logical
 		auto result = StructBoundCastData::BindStructToStructCast(input, source, varchar_type, StructToVarcharCast);
 		auto &struct_cast_data = result.GetCastData()->Cast<StructBoundCastData>();
 		for (idx_t i = 0; i < result.ChildCastCount(); i++) {
-			NestedToVarcharCast::WrapChildCast(result.GetChildCastMutable(i),
-			                                   struct_children[struct_cast_data.source_indexes[i]].second);
+			NestedToVarcharCast::WrapChildCast(result, i, struct_children[struct_cast_data.source_indexes[i]].second);
 		}
 		return result;
 	}

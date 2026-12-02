@@ -12,21 +12,24 @@
 namespace duckdb {
 
 BoundCastInfo MapBoundCastData::BindMapToMapCast(BindCastInput &input, const LogicalType &source,
-                                                 const LogicalType &target, cast_function_t function) {
+                                                 const LogicalType &target, cast_scalar_function_t function) {
 	BoundCastInfo result(function);
-	result.AddChildCast(input.GetCastFunction(MapType::KeyType(source), MapType::KeyType(target)));
-	result.AddChildCast(input.GetCastFunction(MapType::ValueType(source), MapType::ValueType(target)));
+	result.AddChildCast(input.BindChildCast(MapType::KeyType(source), MapType::KeyType(target)));
+	result.AddChildCast(input.BindChildCast(MapType::ValueType(source), MapType::ValueType(target)));
 	return result;
 }
 
-static bool MapToVarcharCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void MapToVarcharCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto constant = source.GetVectorType() == VectorType::CONSTANT_VECTOR;
 	auto varchar_type = LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR);
 	Vector varchar_map(varchar_type, count);
 	FlatVector::SetSize(varchar_map, count);
 
 	// since map's physical type is a list, the ListCast can be utilized
-	ListCast::ListToListCast(source, varchar_map, count, parameters);
+	ListCast::ListToListCast(args, state, varchar_map);
 
 	varchar_map.Flatten();
 	auto &validity = FlatVector::ValidityMutable(varchar_map);
@@ -145,11 +148,14 @@ static bool MapToVarcharCast(Vector &source, Vector &result, idx_t count, CastPa
 	if (constant) {
 		result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	}
-	return true;
 }
 
-static bool MapToMapCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
-	bool all_valid = ListCast::ListToListCast(source, result, count, parameters);
+static void MapToMapCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
+	ListCast::ListToListCast(args, state, result);
+	bool all_valid = parameters.all_converted;
 
 	// CAST: throw exception if error occurred.
 	if (!parameters.error_message) {
@@ -158,7 +164,7 @@ static bool MapToMapCast(Vector &source, Vector &result, idx_t count, CastParame
 			// throws exceptions
 		}
 		MapVector::MapConversionVerify(result, count);
-		return true;
+		return;
 	}
 
 	// TRY_CAST: error message, so we need to nullify the invalid map entries.
@@ -181,7 +187,7 @@ static bool MapToMapCast(Vector &source, Vector &result, idx_t count, CastParame
 		if (nullify_invalid_map(MapVector::CheckMapValidity(result, count))) {
 			ConstantVector::SetNull(result, count_t(count));
 		}
-		return all_valid;
+		return parameters.AddResult(all_valid);
 	}
 
 	auto &result_validity = FlatVector::ValidityMutable(result);
@@ -194,7 +200,7 @@ static bool MapToMapCast(Vector &source, Vector &result, idx_t count, CastParame
 			result_validity.SetInvalid(idx);
 		}
 	}
-	return all_valid;
+	return parameters.AddResult(all_valid);
 }
 
 BoundCastInfo DefaultCasts::MapCastSwitch(BindCastInput &input, const LogicalType &source, const LogicalType &target) {
@@ -213,7 +219,7 @@ BoundCastInfo DefaultCasts::MapCastSwitch(BindCastInput &input, const LogicalTyp
 			D_ASSERT(entry_cast.ChildCastCount() == 2);
 			auto &entry_children = StructType::GetChildTypes(ListType::GetChildType(source));
 			for (idx_t i = 0; i < entry_cast.ChildCastCount(); i++) {
-				NestedToVarcharCast::WrapChildCast(entry_cast.GetChildCastMutable(i),
+				NestedToVarcharCast::WrapChildCast(entry_cast, i,
 				                                   entry_children[struct_cast_data.source_indexes[i]].second);
 			}
 		}

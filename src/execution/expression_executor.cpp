@@ -19,7 +19,13 @@
 namespace duckdb {
 
 ExpressionExecutor::ExpressionExecutor(Context &context_p) : context(context_p) {
-	debug_vector_verification = Settings::Get<DebugVerifyVectorSetting>(context);
+	debug_vector_verification = Settings::Get<DebugVerifyVectorSetting>(context_p);
+}
+
+ExpressionExecutor::ExpressionExecutor(optional_ptr<Context> context_p, const Expression &expression)
+    : context(context_p) {
+	// no debug vector verification: it executes casts itself, which would recurse
+	AddExpression(expression);
 }
 
 ExpressionExecutor::ExpressionExecutor(Context &context, const Expression *expression) : ExpressionExecutor(context) {
@@ -70,15 +76,18 @@ ExpressionExecutor::ExpressionExecutor(DatabaseInstance &db, const vector<unique
 }
 
 Context &ExpressionExecutor::GetContext() {
-	return context;
+	if (!context) {
+		throw InternalException("ExpressionExecutor::GetContext called on an executor without services");
+	}
+	return *context;
 }
 
 bool ExpressionExecutor::HasClientContext() {
-	return context.IsClient();
+	return context && context->IsClient();
 }
 
 ClientContext &ExpressionExecutor::GetClientContext() {
-	auto client_context = context.TryGetClientContext();
+	auto client_context = TryGetClientContext();
 	if (!client_context) {
 		throw InternalException(
 		    "Calling ExpressionExecutor::GetClientContext on an expression executor without a client context");
@@ -87,11 +96,19 @@ ClientContext &ExpressionExecutor::GetClientContext() {
 }
 
 optional_ptr<ClientContext> ExpressionExecutor::TryGetClientContext() {
-	return context.TryGetClientContext();
+	return context ? context->TryGetClientContext() : nullptr;
 }
 
 Allocator &ExpressionExecutor::GetAllocator() {
-	return Allocator::Get(context.GetDatabase());
+	return context ? Allocator::Get(context->GetDatabase()) : Allocator::DefaultAllocator();
+}
+
+void ExpressionExecutor::VerifyChunk(DataChunk &chunk) {
+	if (context) {
+		chunk.Verify(context->GetDatabase());
+	} else {
+		chunk.Verify();
+	}
 }
 
 void ExpressionExecutor::AddExpression(const Expression &expr) {
@@ -121,7 +138,7 @@ void ExpressionExecutor::Execute(DataChunk *input, DataChunk &result) {
 		ExecuteExpression(i, result.data[i]);
 	}
 	result.SetChildCardinality(input ? input->size() : 1);
-	result.Verify(context.GetDatabase());
+	VerifyChunk(result);
 }
 
 void ExpressionExecutor::ExecuteExpression(DataChunk &input, Vector &result) {

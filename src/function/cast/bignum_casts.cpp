@@ -194,18 +194,22 @@ struct VarcharToBignumOperator {
 	}
 };
 
-bool Bignum::BignumToVarcharCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+void Bignum::BignumToVarcharCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	D_ASSERT(result.GetType().InternalType() == PhysicalType::VARCHAR);
 	BignumCastScratch scratch;
 	UnaryExecutor::Execute<bignum_t, string_t>(
 	    source, result, count, [&](bignum_t input) { return Bignum::BignumToVarchar(input, result, scratch); });
-	return true;
 }
 
-bool Bignum::VarcharToBignumCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+void Bignum::VarcharToBignumCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &parameters = CastParameters::Get(state);
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	VarcharToBignumCastData data(result, parameters);
 	UnaryExecutor::GenericExecute<string_t, bignum_t, VarcharToBignumOperator>(source, result, count, data);
-	return data.vector_cast_data.all_converted;
+	return parameters.AddResult(data.vector_cast_data.all_converted);
 }
 
 template <class T>

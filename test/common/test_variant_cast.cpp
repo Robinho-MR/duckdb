@@ -7,7 +7,9 @@ using namespace duckdb;
 
 namespace {
 
-bool VariantCustomVarcharCast(Vector &source, Vector &result, idx_t count, CastParameters &) {
+void VariantCustomVarcharCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto writer = FlatVector::Writer<string_t>(result, count);
 	auto validity = source.Validity();
 	for (idx_t i = 0; i < count; i++) {
@@ -17,7 +19,6 @@ bool VariantCustomVarcharCast(Vector &source, Vector &result, idx_t count, CastP
 			writer.WriteNull();
 		}
 	}
-	return true;
 }
 
 } // namespace

@@ -635,19 +635,22 @@ static void BoundedToAsciiFunc(DataChunk &args, ExpressionState &state, Vector &
 	});
 }
 
-static bool BoundedToBoundedCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void BoundedToBoundedCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &source = args.data[0];
 	auto input_max_val = BoundedType::GetMaxValue(source.GetType());
 	auto output_max_val = BoundedType::GetMaxValue(result.GetType());
 
 	if (input_max_val <= output_max_val) {
 		result.Reinterpret(source);
-		return true;
+		return;
 	} else {
 		throw ConversionException(source.GetType(), result.GetType());
 	}
 }
 
-static bool IntToBoundedCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void IntToBoundedCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto &ty = result.GetType();
 	auto output_max_val = BoundedType::GetMaxValue(ty);
 	UnaryExecutor::Execute<int32_t, int32_t>(source, result, count, [&](int32_t input) {
@@ -657,7 +660,6 @@ static bool IntToBoundedCast(Vector &source, Vector &result, idx_t count, CastPa
 		}
 		return input;
 	});
-	return true;
 }
 
 //===--------------------------------------------------------------------===//
@@ -715,7 +717,9 @@ struct MinMaxType {
 	}
 };
 
-static bool IntToMinMaxCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+static void IntToMinMaxCast(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &source = args.data[0];
+	const idx_t count = args.size();
 	auto &ty = result.GetType();
 	auto min_val = MinMaxType::GetMinValue(ty);
 	auto max_val = MinMaxType::GetMaxValue(ty);
@@ -726,7 +730,6 @@ static bool IntToMinMaxCast(Vector &source, Vector &result, idx_t count, CastPar
 		}
 		return input;
 	});
-	return true;
 }
 
 static void MinMaxRangeFunc(DataChunk &args, ExpressionState &state, Vector &result) {

@@ -38,6 +38,9 @@ public:
 	DUCKDB_API explicit ExpressionExecutor(DatabaseInstance &db);
 	DUCKDB_API ExpressionExecutor(DatabaseInstance &db, const Expression &expression);
 	DUCKDB_API ExpressionExecutor(DatabaseInstance &db, const vector<unique_ptr<Expression>> &expressions);
+	//! Creates an executor to execute casts - it may run without any services (e.g. for the default casts), and does
+	//! not apply debug vector verification
+	DUCKDB_API ExpressionExecutor(optional_ptr<Context> context, const Expression &expression);
 	ExpressionExecutor(ExpressionExecutor &&) = delete;
 
 	//! The expressions of the executor
@@ -47,13 +50,19 @@ public:
 	DataChunk *chunk = nullptr;
 
 public:
+	//! The services of the executor - throws if the executor runs without services
 	Context &GetContext();
+	optional_ptr<Context> TryGetContext() {
+		return context;
+	}
 	//! Whether or not the executor runs in the context of a client
 	bool HasClientContext();
 	//! The client context - throws if the executor has no client context
 	ClientContext &GetClientContext();
 	optional_ptr<ClientContext> TryGetClientContext();
 	Allocator &GetAllocator();
+	//! Verifies a chunk produced by the executor
+	void VerifyChunk(DataChunk &chunk);
 
 	//! Add an expression to the set of to-be-executed expressions of the executor
 	DUCKDB_API void AddExpression(const Expression &expr);
@@ -175,7 +184,7 @@ protected:
 	void FillSwitch(const Vector &vector, Vector &result, const SelectionVector &sel, sel_t count);
 
 private:
-	Context &context;
+	optional_ptr<Context> context;
 	//! The states of the expression executor; this holds any intermediates and temporary states of expressions
 	vector<unique_ptr<ExpressionExecutorState>> states;
 	//! The vector verification (debug setting)
