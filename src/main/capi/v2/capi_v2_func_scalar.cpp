@@ -568,7 +568,8 @@ private:
 	}
 
 	//! The scalar function made of the validated configuration and `function_info`
-	ScalarFunction Assemble(CV2ScalarFunctionInfo function_info, shared_ptr<const ScalarFunction> overridden = nullptr) {
+	ScalarFunction Assemble(CV2ScalarFunctionInfo function_info,
+	                        shared_ptr<const ScalarFunction> overridden = nullptr) {
 		const auto &return_type = signature.GetReturnType();
 		ScalarFunction function(name, {}, return_type, CV2ScalarExec);
 		function.SetProperties(properties);
@@ -594,21 +595,6 @@ private:
 		function.SetExtraFunctionInfo<CV2ScalarFunctionInfo>(std::move(function_info));
 
 		return function;
-	}
-
-	//! Builds the function a cast is registered from: one concrete parameter, converting to the concrete return type
-	ScalarFunction BuildForCast(DatabaseInstance &target) {
-		if (signature.GetParameterCount() != 1 || signature.IsVariadic() ||
-		    !signature.GetParameter(0).AcceptsPosition()) {
-			throw InvalidInputException("A cast function must take exactly one standard parameter: the value to cast.");
-		}
-		if (!signature.GetParameter(0).GetType().IsComplete()) {
-			throw InvalidInputException("The parameter of a cast function must be a fully defined concrete type");
-		}
-		if (info.resolve_types_cb) {
-			throw InvalidInputException("A cast function cannot have a resolve types callback: its types are fixed.");
-		}
-		return Build(target);
 	}
 
 public:

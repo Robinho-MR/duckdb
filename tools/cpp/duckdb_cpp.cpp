@@ -192,6 +192,10 @@ struct HandleTraits<PragmaFunction> {
 	using handle = duckdb_v2_pragma_function_handle;
 };
 template <>
+struct HandleTraits<CastFunction> {
+	using handle = duckdb_v2_cast_function_handle;
+};
+template <>
 struct HandleTraits<ReplacementScan> {
 	using handle = duckdb_v2_replacement_scan_handle;
 };

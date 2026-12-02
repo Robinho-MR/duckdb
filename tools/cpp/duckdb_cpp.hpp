@@ -105,6 +105,7 @@ enum class CastMode : uint8_t;
 template <class CTX>
 class TypeBuilder;
 class CustomType;
+class CastFunction;
 class PragmaFunction;
 class LogSink;
 class MacroFunction;
