@@ -111,6 +111,9 @@ class LogSink;
 class MacroFunction;
 class ReplacementScan;
 class QualifiedName;
+class Operator;
+class StrpTimeFormat;
+class StrpTimeResult;
 class TableDescription;
 class ColumnDescription;
 class QueryMetrics;
@@ -342,6 +345,48 @@ public:
 	explicit InterruptException(const std::string &message, std::string raw_message = {});
 };
 
+/// A value could not be converted, e.g. a text that is not a date, or a date outside the range of a type.
+class ConversionException : public Exception {
+public:
+	explicit ConversionException(const std::string &message, std::string raw_message = {});
+};
+
+/// A value is out of the range an operation accepts or can produce.
+class OutOfRangeException : public Exception {
+public:
+	explicit OutOfRangeException(const std::string &message, std::string raw_message = {});
+};
+
+/// An operation or a value is not supported, e.g. an unknown time zone.
+class NotImplementedException : public Exception {
+public:
+	explicit NotImplementedException(const std::string &message, std::string raw_message = {});
+};
+
+/// A query cannot be bound, e.g. a function called with arguments it refuses.
+class BinderException : public Exception {
+public:
+	explicit BinderException(const std::string &message, std::string raw_message = {});
+};
+
+/// Memory could not be allocated.
+class OutOfMemoryException : public Exception {
+public:
+	explicit OutOfMemoryException(const std::string &message, std::string raw_message = {});
+};
+
+/// Data that should be valid is not, e.g. a stored string that is not valid UTF-8.
+class DataCorruptionException : public Exception {
+public:
+	explicit DataCorruptionException(const std::string &message, std::string raw_message = {});
+};
+
+/// An internal error: a state that should never be reached.
+class InternalException : public Exception {
+public:
+	explicit InternalException(const std::string &message, std::string raw_message = {});
+};
+
 //----------------------------------------------------------------------------------------------------------------------
 // Instance Option
 //----------------------------------------------------------------------------------------------------------------------
@@ -481,6 +526,12 @@ public:
 	/// @throws Exception When the text does not name a type.
 	auto ParseType(std::string_view text) const -> LogicalType;
 
+	/// The cost the binder assigns to converting `source` to `target` on its own, or -1 when it does not convert them
+	/// implicitly. A cast that implements a conversion the engine already knows, e.g. one that applies a time zone,
+	/// passes this to `CastFunction::SetImplicitCastCost` to keep the binder's choices between implicit casts as they
+	/// are. Includes the casts registered on the factory's database so far.
+	auto GetImplicitCastCost(const LogicalType &source, const LogicalType &target) const -> int64_t;
+
 	/// Builds a type from a type name plus parameters. Like a structured version of `ParseType`
 	/// @param name The type's unqualified name, e.g. "LIST" or "DECIMAL".
 	/// @param params The type's parameters, in the order SQL takes them. A `TypeParam` with an empty name is considered
@@ -559,6 +610,10 @@ public:
 	/// callback returns: a commit while it is still open rolls the transaction back.
 	/// @throws Exception When the context has no active transaction or the transaction was aborted.
 	auto ConnectInTransaction() const -> Connection;
+
+	/// Throws `InterruptException` when the query of this context was interrupted, e.g. canceled or past the
+	/// `max_execution_time` setting. A callback that runs long without returning calls it now and then. Cheap.
+	auto InterruptCheck() const -> void;
 
 	/// Writes a message to DuckDB's log, readable through `SELECT * FROM duckdb_logs`.
 	/// Whether the entry is recorded is up to the database's log configuration; a message it filters out is dropped
@@ -3639,6 +3694,15 @@ enum class FunctionStability : uint8_t {
 	CONSISTENT_WITHIN_QUERY = 2,
 };
 
+/// How the rows of a table function are named in a query.
+enum class TableFunctionReturnType : uint8_t {
+	/// The function returns a table: an alias names the table, as in `FROM f() t`.
+	TABLE = 0,
+	/// The function returns a set of values, as PostgreSQL's set-returning functions: an alias of a function with a
+	/// single column names that column, so `FROM f() t` lets `t` refer to the value.
+	SET = 1,
+};
+
 /// Whether a function handles NULL inputs itself.
 enum class FunctionNullHandling : uint8_t {
 	/// If any argument is NULL the result is NULL and the function is not invoked for that row.
@@ -3957,6 +4021,10 @@ public:
 		/// types, and its return type, bind data and properties replace this call's. The bind data set here is
 		/// discarded.
 		auto ReplaceCall(const std::string &name, const std::vector<idx_t> &arg_indices) -> void;
+		/// Replaces this call, once the callback returns, with a call of the overload this function replaced when it
+		/// was registered under the name and parameter types of an existing overload, on the same arguments. Lets a
+		/// function that extends a built-in hand back the calls it does not handle.
+		auto CallOverridden() -> void;
 
 	private:
 		BindInput(void *args, void *result, void *context) : FunctionBindInput(args, context), result(result) {
@@ -4113,6 +4181,13 @@ public:
 
 		/// The statistics of the result, for the callback to narrow.
 		auto GetResultStats() const -> Stats;
+
+		/// Narrows the statistics of the result as the engine does for a function without a stats callback: from
+		/// the bounds of the arguments, through the monotonicity declared with `SetArgumentMonotonicity`. For a
+		/// callback that rules out the cases where that is wrong, then calls this.
+		/// @return Whether the statistics were narrowed: not when an argument has no bounds, its monotonicity is
+		/// unknown, or a corner of the bounds evaluates to NULL.
+		auto PropagateMonotoneBounds() -> bool;
 
 		/// The query's context. Borrowed, valid only for the callback duration.
 		auto GetContext() -> Context &;
@@ -4703,6 +4778,227 @@ private:
 };
 
 //----------------------------------------------------------------------------------------------------------------------
+// Operator
+//----------------------------------------------------------------------------------------------------------------------
+
+/// What an operator's execute callback reports about its input chunk, with `Operator::ExecuteInput::SetResult`.
+enum class OperatorResult : uint8_t {
+	/// Done with the input chunk: the next call receives the next one (default).
+	NEED_MORE_INPUT = 0,
+	/// The output chunk is full but the input chunk is not done: the next call receives the same input chunk.
+	HAVE_MORE_OUTPUT = 1,
+	/// No more input is needed at all.
+	FINISHED = 2,
+};
+
+/// Where the input of a table function's operator comes from, see `TableFunction::SetOperator`.
+enum class TableOperatorInput : uint8_t {
+	/// The positional arguments of a call are the operator's input columns, one row per set of arguments: a call with
+	/// constant arguments gives a single row, a call on the columns of a preceding table, e.g. `FROM t, f(t.x)`, one
+	/// row per row of `t`, each row produced joined to the row it was produced for.
+	ARGUMENTS = 0,
+	/// The function takes a table as its first argument, written as a subquery, and the operator receives its rows.
+	TABLE = 1,
+};
+
+/// A streaming operator: transforms a stream of input chunks into output chunks, possibly on several threads, each
+/// with a local state of its own next to a global state they share. Create one through a `Factory`, set its callbacks,
+/// and hand it to `TableFunction::SetOperator`, which copies it, to make a table in-out function.
+///
+/// The callbacks reach the table function's bind data through `GetBindData`. A callback reports failure by throwing.
+class Operator final : public detail::Handle<Operator> {
+	friend detail::HandleFactory;
+	friend class TableFunction;
+
+public:
+	class InitGlobalInput;
+	class InitLocalInput;
+	class ExecuteInput;
+	class FinalizeInput;
+
+	/// Called once before any thread runs the operator. Optional.
+	using InitGlobalCallback = void (*)(InitGlobalInput &input);
+	/// Called once per thread before it first runs the execute callback. Optional.
+	using InitLocalCallback = void (*)(InitLocalInput &input);
+	/// Called for every input chunk, and again for the same chunk while it reports `HAVE_MORE_OUTPUT`. Required.
+	using ExecuteCallback = void (*)(ExecuteInput &input);
+	/// Called once per thread after its input is exhausted, to write the output it held back. Optional.
+	using FinalizeCallback = void (*)(FinalizeInput &input);
+
+	Operator(Operator &&) noexcept = default;
+	Operator &operator=(Operator &&) noexcept = default;
+	~Operator() override;
+
+	/// Creates an operator without callbacks through `factory`.
+	static auto Create(Factory &factory) -> Operator;
+
+	/// Constructs user data of type `T`, carried by the operator and readable from every callback via
+	/// `GetUserData<T>`. Consumed when the operator is handed to a function: set it again before handing it to another.
+	template <class T, class... ARGS>
+	auto SetUserData(ARGS &&...args) & -> Operator & {
+		auto ptr = new T(std::forward<ARGS>(args)...);
+		user_data = detail::UserData(ptr, detail::TypedDelete<T>);
+		return *this;
+	}
+
+	auto SetInitGlobalCallback(InitGlobalCallback callback) & -> Operator &;
+	auto SetInitLocalCallback(InitLocalCallback callback) & -> Operator &;
+	auto SetExecuteCallback(ExecuteCallback callback) & -> Operator &;
+	auto SetFinalizeCallback(FinalizeCallback callback) & -> Operator &;
+
+private:
+	explicit Operator(void *impl);
+	//! Moves what the callbacks need into the C handle, right before it is handed to a function.
+	auto PrepareRegistration() -> void;
+
+	InitGlobalCallback init_global_callback = nullptr;
+	InitLocalCallback init_local_callback = nullptr;
+	ExecuteCallback execute_callback = nullptr;
+	FinalizeCallback finalize_callback = nullptr;
+	detail::UserData user_data;
+
+	/// @internal What every callback input shares.
+	class InputBase {
+	public:
+		/// The user data set via `Operator::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+		/// The bind data of the table function running the operator.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetBindData() const -> const T & {
+			return *static_cast<const T *>(GetBindDataInternal());
+		}
+		/// The context of the query. Borrowed, valid only for the callback duration.
+		auto GetContext() -> Context & {
+			return context;
+		}
+
+	protected:
+		InputBase(void *args, void *context) : args(args), context(detail::HandleFactory::Make<Context>(context)) {
+		}
+		virtual ~InputBase() = default;
+
+		void *args;
+		Context context;
+
+		virtual void *GetUserDataInternal() const = 0;
+		virtual void *GetBindDataInternal() const = 0;
+	};
+
+	/// @internal What the inputs after the global init share.
+	class StateInputBase : public InputBase {
+	public:
+		/// The global state set via `InitGlobalInput::SetGlobalState`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetGlobalState() const -> T & {
+			return *static_cast<T *>(GetGlobalStateInternal());
+		}
+
+	protected:
+		using InputBase::InputBase;
+		virtual void *GetGlobalStateInternal() const = 0;
+	};
+
+public:
+	/// What the global init callback works with. Borrowed, valid only for the callback duration.
+	class InitGlobalInput final : public InputBase {
+		friend detail::HandleFactory;
+
+	public:
+		/// Constructs the global state of type `T`, shared by every thread: synchronize access to it.
+		template <class T, class... ARGS>
+		void SetGlobalState(ARGS &&...args) {
+			auto ptr = new T(std::forward<ARGS>(args)...);
+			SetGlobalStateInternal(ptr, detail::TypedDelete<T>);
+		}
+		/// The most threads that may run the operator at once; at least 1.
+		auto SetMaxThreads(idx_t max_threads) -> void;
+
+	private:
+		using InputBase::InputBase;
+		void SetGlobalStateInternal(void *data, void (*destructor)(void *));
+		void *GetUserDataInternal() const override;
+		void *GetBindDataInternal() const override;
+	};
+
+	/// What the local init callback works with. Borrowed, valid only for the callback duration.
+	class InitLocalInput final : public StateInputBase {
+		friend detail::HandleFactory;
+
+	public:
+		/// Constructs the local state of type `T` of this thread.
+		template <class T, class... ARGS>
+		void SetLocalState(ARGS &&...args) {
+			auto ptr = new T(std::forward<ARGS>(args)...);
+			SetLocalStateInternal(ptr, detail::TypedDelete<T>);
+		}
+
+	private:
+		using StateInputBase::StateInputBase;
+		void SetLocalStateInternal(void *data, void (*destructor)(void *));
+		void *GetUserDataInternal() const override;
+		void *GetBindDataInternal() const override;
+		void *GetGlobalStateInternal() const override;
+	};
+
+	/// What the execute callback works with. Borrowed, valid only for the callback duration.
+	class ExecuteInput final : public StateInputBase {
+		friend detail::HandleFactory;
+
+	public:
+		/// The local state set via `InitLocalInput::SetLocalState` on this thread.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetLocalState() const -> T & {
+			return *static_cast<T *>(GetLocalStateInternal());
+		}
+		/// The input chunk. Borrowed; do not modify it other than flattening its vectors.
+		auto GetInput() const -> DataChunk;
+		/// The output chunk to write into, empty on every call; set its row count with `Vector::SetSize` on its first
+		/// vector. Holds at most a vector's worth of rows.
+		auto GetOutput() const -> DataChunk;
+		/// Whether the operator is done with the input chunk. Defaults to `NEED_MORE_INPUT`.
+		auto SetResult(OperatorResult result) -> void;
+
+	private:
+		using StateInputBase::StateInputBase;
+		void *GetUserDataInternal() const override;
+		void *GetBindDataInternal() const override;
+		void *GetGlobalStateInternal() const override;
+		void *GetLocalStateInternal() const;
+	};
+
+	/// What the finalize callback works with. Borrowed, valid only for the callback duration.
+	class FinalizeInput final : public StateInputBase {
+		friend detail::HandleFactory;
+
+	public:
+		/// The local state set via `InitLocalInput::SetLocalState` on this thread.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetLocalState() const -> T & {
+			return *static_cast<T *>(GetLocalStateInternal());
+		}
+		/// The output chunk to write the held-back rows into.
+		auto GetOutput() const -> DataChunk;
+		/// Whether finalize has more output, so that it is called again.
+		auto SetHaveMoreOutput(bool have_more_output) -> void;
+
+	private:
+		using StateInputBase::StateInputBase;
+		void *GetUserDataInternal() const override;
+		void *GetBindDataInternal() const override;
+		void *GetGlobalStateInternal() const override;
+		void *GetLocalStateInternal() const;
+	};
+};
+
+//----------------------------------------------------------------------------------------------------------------------
 // Table Function
 //----------------------------------------------------------------------------------------------------------------------
 
@@ -4829,6 +5125,8 @@ public:
 	/// How stable the function's results are within and across queries. Defaults to `VOLATILE`; declare
 	/// `CONSISTENT_WITHIN_QUERY` to let the optimizer share identical scans.
 	auto SetStability(FunctionStability value) & -> TableFunction &;
+	/// How the function's rows are named in a query. Defaults to `TABLE`.
+	auto SetReturnType(TableFunctionReturnType value) & -> TableFunction &;
 	/// The documentation of this overload, borrowed for in-place mutation.
 	auto GetDocs() -> FunctionDocs;
 
@@ -4896,6 +5194,13 @@ public:
 
 	/// Lets the function describe a bound call in query plans: see `ToStringCallback`. Unstable API.
 	auto SetToStringCallback(ToStringCallback callback) & -> TableFunction &;
+
+	/// Makes this a table in-out function, whose rows `op` produces from its input, see `TableOperatorInput`. The bind
+	/// callback still declares the result columns; the operator replaces the exec callback and the callbacks of a scan
+	/// (init global and local, partitioning, filter pushdown, ...). A progress callback still applies and reads the
+	/// operator's global state. The operator is copied: `op` may be destroyed or handed to other functions, but its
+	/// user data moves to this function.
+	auto SetOperator(Operator &op, TableOperatorInput input) & -> TableFunction &;
 
 private:
 	explicit TableFunction(void *impl);
@@ -7130,6 +7435,134 @@ public:
 private:
 	explicit FileSystem(void *impl);
 };
+
+//----------------------------------------------------------------------------------------------------------------------
+// Date and Time Text
+//----------------------------------------------------------------------------------------------------------------------
+
+/// The parts of a date and time of day, as a `StrpTimeFormat` parses them. The month
+/// and day count from 1; the year is the proleptic Gregorian year, in which 1 BC is 0.
+struct TimeParts {
+	int32_t year = 0;
+	int32_t month = 1;
+	int32_t day = 1;
+	int32_t hour = 0;
+	int32_t minute = 0;
+	int32_t second = 0;
+	/// The fraction of the second, in nanoseconds.
+	int32_t fraction = 0;
+	/// The offset from UTC in seconds, east positive.
+	int32_t utc_offset = 0;
+};
+
+class StrpTimeResult;
+
+/// A parsed strptime format string, e.g. `%Y-%m-%d %H:%M:%S %Z`, parsing text exactly as the SQL function `strptime`
+/// does. Immutable: several threads may parse with one format at once, each into a `StrpTimeResult` of its own.
+class StrpTimeFormat final : public detail::Handle<StrpTimeFormat> {
+	friend detail::HandleFactory;
+
+public:
+	StrpTimeFormat(StrpTimeFormat &&) noexcept = default;
+	StrpTimeFormat &operator=(StrpTimeFormat &&) noexcept = default;
+	~StrpTimeFormat() override;
+
+	/// Parses a format string.
+	/// @throws InvalidInputException When it is not a valid format, with the message of `strptime`.
+	static auto Create(std::string_view format) -> StrpTimeFormat;
+
+	/// Whether the format has a UTC offset, `%z`.
+	auto HasUtcOffset() const -> bool;
+	/// Whether the format has a time zone name, `%Z`.
+	auto HasTimeZoneName() const -> bool;
+	/// Whether the format has nanoseconds, `%n`.
+	auto HasNanoseconds() const -> bool;
+
+	/// Parses `text` into `result`. On a match, returns true and `result` holds the parts; otherwise returns false and
+	/// `result` holds why, for `StrpTimeResult::GetError`.
+	auto Parse(std::string_view text, StrpTimeResult &result) const -> bool;
+
+private:
+	explicit StrpTimeFormat(void *impl);
+	auto GetFlags() const -> uint32_t;
+};
+
+/// What a `StrpTimeFormat` last parsed. A thread reuses one result for every text it parses; not thread-safe.
+class StrpTimeResult final : public detail::Handle<StrpTimeResult> {
+	friend detail::HandleFactory;
+	friend class StrpTimeFormat;
+
+public:
+	/// Creates an empty result.
+	StrpTimeResult();
+	StrpTimeResult(StrpTimeResult &&) noexcept = default;
+	StrpTimeResult &operator=(StrpTimeResult &&) noexcept = default;
+	~StrpTimeResult() override;
+
+	/// The parts of the matched text. Not set for a special date, see `IsSpecial`.
+	auto GetParts() const -> const TimeParts & {
+		return parts;
+	}
+	/// Whether the text was a special date such as `infinity`, rather than parts.
+	auto IsSpecial() const -> bool {
+		return is_special;
+	}
+	/// The special date the text was, see `IsSpecial`.
+	auto GetSpecialDate() const -> date_t {
+		return date_t {special_days};
+	}
+	/// The time zone name the text gave for `%Z`, empty when none. Valid until the result parses again.
+	auto GetTimeZoneName() const -> std::string_view {
+		return tz_name;
+	}
+
+	/// The error message of `strptime` for a text the last parse did not match, naming `format_string`.
+	auto GetError(std::string_view text, std::string_view format_string) const -> std::string;
+
+private:
+	explicit StrpTimeResult(void *impl);
+	//! Reads what a matching parse produced
+	auto Read() -> void;
+
+	TimeParts parts;
+	bool is_special = false;
+	int32_t special_days = 0;
+	std::string_view tz_name;
+};
+
+/// A TIMESTAMP WITH TIME ZONE as `ParseTimestampTzText` parsed it.
+struct TimestampText {
+	/// With an offset, the instant in microseconds since the epoch, in UTC. Without one, the local date and time, in
+	/// microseconds since 1970-01-01 00:00:00, to place in the time zone `tz_name` or the session's.
+	int64_t micros = 0;
+	/// The nanoseconds beyond the microseconds, in [0, 1000).
+	int32_t nanos = 0;
+	/// Whether the text gave a UTC offset, which `micros` has applied.
+	bool has_offset = false;
+	/// The time zone name that follows the time, empty when none. Points into the parsed text.
+	std::string_view tz_name;
+};
+
+/// What `ParseTimestampTzText` made of a text.
+enum class TimestampTextResult : uint8_t {
+	SUCCESS = 0,
+	/// Not in the format of a timestamp.
+	ERROR_FORMAT = 1,
+	/// In the format of a timestamp, but out of range.
+	ERROR_RANGE = 2,
+};
+
+/// Parses text in the grammar of the `VARCHAR` to `TIMESTAMP WITH TIME ZONE` cast, e.g. `2026-11-27 10:30+01` or
+/// `2026-11-27 10:30 Europe/Amsterdam`.
+/// @param nanoseconds Whether to keep the nanoseconds of the text in `TimestampText::nanos`. Otherwise the fraction is
+/// rounded to microseconds as the cast rounds it.
+auto ParseTimestampTzText(std::string_view text, TimestampText &result, bool nanoseconds = false)
+    -> TimestampTextResult;
+
+/// Parses text in the grammar of the `VARCHAR` to `TIME WITH TIME ZONE` cast, e.g. `10:30:00+01`. Returns false when
+/// it is not a time; otherwise sets the time of day in microseconds, and the UTC offset in seconds if the text gives
+/// one.
+auto ParseTimeTzText(std::string_view text, int64_t &micros, int32_t &offset, bool &has_offset) -> bool;
 
 //----------------------------------------------------------------------------------------------------------------------
 // Qualified Name
