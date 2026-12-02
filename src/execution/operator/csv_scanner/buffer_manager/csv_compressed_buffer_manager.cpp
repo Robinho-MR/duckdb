@@ -1,0 +1,217 @@
+#include "duckdb/execution/operator/csv_scanner/csv_compressed_buffer_manager.hpp"
+
+#include "duckdb/common/compression/compressed_file_reader.hpp"
+#include "duckdb/execution/operator/csv_scanner/csv_buffer.hpp"
+#include "duckdb/parallel/async_result.hpp"
+
+namespace duckdb {
+
+CSVCompressedBufferManager::CSVCompressedBufferManager(ClientContext &context_p, const CSVReaderOptions &options,
+                                                       const OpenFileInfo &file_p, bool per_file_single_threaded_p,
+                                                       unique_ptr<CSVFileHandle> file_handle_p)
+    : CSVBufferManager(context_p, options, file_p, per_file_single_threaded_p, std::move(file_handle_p)),
+      reader(*file_handle->GetCompressedReader()) {
+	D_ASSERT(reader.BlockSize() == buffer_size);
+}
+
+bool CSVCompressedBufferManager::HasPredictableBufferRanges() const {
+	return true;
+}
+
+shared_ptr<CSVBufferHandle> CSVCompressedBufferManager::GetBuffer(const idx_t buffer_idx) {
+	shared_ptr<CSVBufferHandle> result;
+	TryGetBuffer(buffer_idx, nullptr, result);
+	return result;
+}
+
+bool CSVCompressedBufferManager::TryLoadBuffer(const idx_t buffer_idx, const InterruptState &interrupt_state) {
+	shared_ptr<CSVBufferHandle> result;
+	return TryGetBuffer(buffer_idx, &interrupt_state, result);
+}
+
+bool CSVCompressedBufferManager::TryPinDecoded(const idx_t buffer_idx, shared_ptr<CSVBufferHandle> &result) {
+	if (buffer_idx < cached_buffers.size() && cached_buffers[buffer_idx]) {
+		UnpinPrevious(buffer_idx);
+		result = cached_buffers[buffer_idx]->Pin(*file_handle);
+		return true;
+	}
+	if (buffer_idx < decoded.size() && decoded[buffer_idx]) {
+		if (PastLastBuffer(buffer_idx)) {
+			result = nullptr;
+			return true;
+		}
+		throw InternalException("CSV buffer %llu of \"%s\" is needed again after it was released", buffer_idx,
+		                        GetFilePath());
+	}
+	if (buffer_idx > 0 && !reader.GetBlockExtent(buffer_idx).exists) {
+		result = nullptr;
+		return true;
+	}
+	return false;
+}
+
+bool CSVCompressedBufferManager::TryGetBuffer(const idx_t buffer_idx,
+                                              optional_ptr<const InterruptState> interrupt_state,
+                                              shared_ptr<CSVBufferHandle> &result) {
+	shared_ptr<CSVBuffer> buffer;
+	{
+		lock_guard<mutex> guard(main_mutex);
+		if (TryPinDecoded(buffer_idx, result)) {
+			return true;
+		}
+		auto entry = pending.find(buffer_idx);
+		if (entry != pending.end()) {
+			buffer = entry->second;
+		}
+	}
+	if (!buffer) {
+		// threads that need the buffer at the same time decode into the buffer of the first one
+		auto allocated = make_shared_ptr<CSVBuffer>(context, buffer_size, buffer_idx);
+		lock_guard<mutex> guard(main_mutex);
+		if (TryPinDecoded(buffer_idx, result)) {
+			return true;
+		}
+		buffer = pending.emplace(buffer_idx, std::move(allocated)).first->second;
+	}
+	idx_t size;
+	if (!reader.TryDecode(buffer_idx, buffer->GetDataMutable(), interrupt_state, size)) {
+		return false;
+	}
+	lock_guard<mutex> guard(main_mutex);
+	if (buffer_idx >= decoded.size() || !decoded[buffer_idx]) {
+		FinishBuffer(buffer_idx, std::move(buffer), size);
+	}
+	if (!TryPinDecoded(buffer_idx, result)) {
+		throw InternalException("CSV buffer %llu of \"%s\" was not decoded", buffer_idx, GetFilePath());
+	}
+	return true;
+}
+
+void CSVCompressedBufferManager::FinishBuffer(const idx_t buffer_idx, shared_ptr<CSVBuffer> buffer, idx_t size) {
+	pending.erase(buffer_idx);
+	if (decoded.size() <= buffer_idx) {
+		decoded.resize(buffer_idx + 1, false);
+	}
+	decoded[buffer_idx] = true;
+	buffer->SetDecodedSize(size, size < buffer_size || reader.GetBlockExtent(buffer_idx).is_last);
+	// the compressed bytes the decoding read count as read from storage
+	auto progress = reader.GetProgress();
+	if (progress > counted_progress) {
+		file_handle->AddStoredBytesRead(progress - counted_progress);
+		counted_progress = progress;
+	}
+	file_handle->AddUncompressedBytesRead(size);
+	if (size == 0 && buffer_idx > 0) {
+		// the file ends with the buffer before, which was full
+		if (buffer_idx - 1 < cached_buffers.size() && cached_buffers[buffer_idx - 1]) {
+			cached_buffers[buffer_idx - 1]->last_buffer = true;
+		}
+		done = true;
+		return;
+	}
+	if (cached_buffers.size() <= buffer_idx) {
+		cached_buffers.resize(buffer_idx + 1);
+	}
+	cached_buffers[buffer_idx] = std::move(buffer);
+	if (cached_buffers[buffer_idx]->last_buffer) {
+		done = true;
+	}
+}
+
+void CSVCompressedBufferManager::UnpinPrevious(const idx_t buffer_idx) {
+	if (buffer_idx != 0 && (sniffing || per_file_single_threaded) && buffer_idx - 1 < cached_buffers.size() &&
+	    cached_buffers[buffer_idx - 1]) {
+		// when parsing in parallel the scans unpin the buffers themselves
+		cached_buffers[buffer_idx - 1]->Unpin();
+	}
+}
+
+CSVBufferResidency CSVCompressedBufferManager::GetBufferResidency(const idx_t buffer_idx,
+                                                                  shared_ptr<CSVBufferHandle> &handle) {
+	lock_guard<mutex> guard(main_mutex);
+	if (buffer_idx < cached_buffers.size() && cached_buffers[buffer_idx]) {
+		UnpinPrevious(buffer_idx);
+		handle = cached_buffers[buffer_idx]->Pin(*file_handle);
+		return CSVBufferResidency::IN_MEMORY;
+	}
+	if (PastLastBuffer(buffer_idx) || (buffer_idx > 0 && !reader.GetBlockExtent(buffer_idx).exists)) {
+		return CSVBufferResidency::END_OF_FILE;
+	}
+	return CSVBufferResidency::NEEDS_LOAD;
+}
+
+bool CSVCompressedBufferManager::PastLastBuffer(const idx_t buffer_idx) const {
+	// the empty buffer after the last one can be decoded before the last one is: that one is still pending
+	return done && buffer_idx >= cached_buffers.size() && pending.find(buffer_idx) == pending.end();
+}
+
+CSVBufferExtent CSVCompressedBufferManager::GetBufferExtent(const idx_t buffer_idx) {
+	auto block_extent = reader.GetBlockExtent(buffer_idx);
+	CSVBufferExtent extent;
+	extent.exists = block_extent.exists || buffer_idx == 0;
+	extent.size = block_extent.size;
+	extent.is_last = block_extent.is_last;
+	lock_guard<mutex> guard(main_mutex);
+	if (buffer_idx < cached_buffers.size() && cached_buffers[buffer_idx]) {
+		// the buffer was decoded, which tells whether it was the last one even for an exact multiple
+		extent.size = cached_buffers[buffer_idx]->GetBufferSize();
+		extent.is_last = cached_buffers[buffer_idx]->last_buffer;
+	} else if (PastLastBuffer(buffer_idx)) {
+		extent.exists = false;
+	}
+	return extent;
+}
+
+vector<unique_ptr<AsyncTask>> CSVCompressedBufferManager::ScheduleBufferLoad(const idx_t buffer_idx) {
+	{
+		lock_guard<mutex> guard(main_mutex);
+		if (buffer_idx < decoded.size() && decoded[buffer_idx]) {
+			return vector<unique_ptr<AsyncTask>>();
+		}
+	}
+	// the I/O reads the compressed data of the buffer, the scan decodes it
+	return reader.ScheduleIO(buffer_idx);
+}
+
+void CSVCompressedBufferManager::ResetBuffer(const idx_t buffer_idx) {
+	lock_guard<mutex> guard(main_mutex);
+	if (buffer_idx >= cached_buffers.size() || !cached_buffers[buffer_idx]) {
+		// Nothing to reset
+		return;
+	}
+	// a buffer is released once the one before it was: the parts that start there can still read into it. Buffers
+	// are decoded out of order, so the one before may not have been decoded yet
+	const bool previous_released =
+	    buffer_idx == 0
+	        ? cached_buffers.size() > 1
+	        : decoded[buffer_idx - 1] && (buffer_idx - 1 >= cached_buffers.size() || !cached_buffers[buffer_idx - 1]);
+	if (!previous_released) {
+		reset_when_possible.insert(buffer_idx);
+		return;
+	}
+	cached_buffers[buffer_idx].reset();
+	idx_t cur_buffer = buffer_idx + 1;
+	while (reset_when_possible.find(cur_buffer) != reset_when_possible.end()) {
+		cached_buffers[cur_buffer].reset();
+		reset_when_possible.erase(cur_buffer);
+		cur_buffer++;
+	}
+}
+
+bool CSVCompressedBufferManager::Done() const {
+	lock_guard<mutex> guard(main_mutex);
+	return done;
+}
+
+void CSVCompressedBufferManager::ResetBufferManager() {
+	lock_guard<mutex> guard(main_mutex);
+	pending.clear();
+	cached_buffers.clear();
+	reset_when_possible.clear();
+	decoded.clear();
+	done = false;
+	counted_progress = 0;
+	file_handle->Reset();
+}
+
+} // namespace duckdb
