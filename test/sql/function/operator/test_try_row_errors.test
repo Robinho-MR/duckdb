@@ -1,0 +1,144 @@
+# name: test/sql/function/operator/test_try_row_errors.test
+# description: Scalar functions reporting row errors instead of throwing, consumed by TRY
+# group: [operator]
+
+statement error
+SELECT 9223372036854775807::BIGINT + i FROM range(1, 4) t(i)
+----
+<REGEX>:Out of Range Error: Overflow in addition of INT64.*
+
+query I
+SELECT TRY(9223372036854775807::BIGINT + i) FROM range(0, 4) t(i)
+----
+9223372036854775807
+NULL
+NULL
+NULL
+
+# row errors propagate through functions with default NULL handling
+query I
+SELECT TRY((9223372036854775807::BIGINT + i) + 1) FROM range(0, 3) t(i)
+----
+NULL
+NULL
+NULL
+
+query I
+SELECT TRY((9223372036854775807::BIGINT + i) - 1) FROM range(-1, 3) t(i)
+----
+9223372036854775805
+9223372036854775806
+NULL
+NULL
+
+# a constant input errors for all rows
+query I
+SELECT TRY(9223372036854775807::BIGINT + 1) FROM range(3)
+----
+NULL
+NULL
+NULL
+
+# error rows must not be turned into regular values by COALESCE/CASE
+query I
+SELECT TRY(COALESCE(9223372036854775807::BIGINT + i, -1)) FROM range(0, 3) t(i)
+----
+9223372036854775807
+NULL
+NULL
+
+query I
+SELECT TRY(CASE WHEN i < 5 THEN 9223372036854775807::BIGINT + i ELSE 0 END) FROM range(0, 3) t(i)
+----
+9223372036854775807
+NULL
+NULL
+
+# non-default NULL handling functions fall back to the exception
+query I
+SELECT TRY(list_value(9223372036854775807::BIGINT + i)) FROM range(0, 3) t(i)
+----
+[9223372036854775807]
+NULL
+NULL
+
+# multiplication and subtraction
+query I
+SELECT TRY(i * 4611686018427387904::BIGINT) FROM range(0, 4) t(i)
+----
+0
+4611686018427387904
+NULL
+NULL
+
+query I
+SELECT TRY((-9223372036854775807::BIGINT - 1) - i) FROM range(0, 3) t(i)
+----
+-9223372036854775808
+NULL
+NULL
+
+# smaller and unsigned types, mixed with errors from other functions
+query I
+SELECT TRY(i::UTINYINT + 250::UTINYINT) FROM range(0, 10) t(i)
+----
+250
+251
+252
+253
+254
+255
+NULL
+NULL
+NULL
+NULL
+
+query I
+SELECT TRY(CAST(i AS TINYINT) * 100::TINYINT) FROM range(0, 3) t(i)
+----
+0
+100
+NULL
+
+query I
+SELECT TRY((9223372036854775807::BIGINT + i)::INTEGER) FROM range(0, 3) t(i)
+----
+NULL
+NULL
+NULL
+
+# nested TRY scopes
+query I
+SELECT TRY(TRY(9223372036854775807::BIGINT + i) + 1) FROM range(0, 3) t(i)
+----
+NULL
+NULL
+NULL
+
+query I
+SELECT TRY(coalesce(TRY(9223372036854775807::BIGINT + i), 7)) FROM range(0, 3) t(i)
+----
+9223372036854775807
+7
+7
+
+# NULL inputs and selections
+query I
+SELECT TRY(9223372036854775807::BIGINT + NULLIF(i, 1)) FROM range(0, 3) t(i)
+----
+9223372036854775807
+NULL
+NULL
+
+# has_error captures row errors as well
+query I
+SELECT has_error(9223372036854775807::BIGINT + i) FROM range(0, 3) t(i)
+----
+false
+true
+true
+
+query I
+SELECT has_error(9223372036854775807::BIGINT + 1)
+----
+true

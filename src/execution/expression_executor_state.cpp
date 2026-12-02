@@ -53,6 +53,17 @@ ExpressionState::ExpressionState(const Expression &expr, ExpressionExecutorState
 ExpressionExecutorState::ExpressionExecutorState() {
 }
 
+bool ExpressionState::CollectsRowErrors() const {
+	return root.row_errors.get() != nullptr;
+}
+
+void ExpressionState::ReportRowError(idx_t row, const ErrorData &error) {
+	if (!root.row_errors) {
+		error.Throw();
+	}
+	root.row_errors->Add(row, error);
+}
+
 void ExpressionState::Verify(ExpressionExecutorState &root_executor) {
 	D_ASSERT(&root_executor == &root);
 	for (auto &entry : child_states) {

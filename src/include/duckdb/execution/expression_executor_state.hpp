@@ -10,6 +10,7 @@
 
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/function/function.hpp"
 
@@ -20,6 +21,46 @@ class BoundFunctionExpression;
 class ExpressionExecutor;
 struct ExpressionExecutorState;
 struct FunctionLocalState;
+
+//! Collects rows for which a scalar function reported an error, instead of the function throwing an exception.
+//! Installed by expressions that tolerate errors (e.g. TRY).
+class RowErrors {
+public:
+	//! Number of distinct rows that have an error
+	idx_t Count() const {
+		return rows.size();
+	}
+	//! The rows with an error, in the order they were reported
+	const vector<idx_t> &Rows() const {
+		return rows;
+	}
+	bool IsError(idx_t row) const {
+		return row < flags.size() && flags[row];
+	}
+	//! The first error that was reported (only valid if Count() > 0)
+	const ErrorData &FirstError() const {
+		return first_error;
+	}
+	//! Record an error for a row. Only the first error per row is kept.
+	void Add(idx_t row, const ErrorData &error) {
+		if (IsError(row)) {
+			return;
+		}
+		if (rows.empty()) {
+			first_error = error;
+		}
+		if (row >= flags.size()) {
+			flags.resize(row + 1, false);
+		}
+		flags[row] = true;
+		rows.push_back(row);
+	}
+
+private:
+	vector<bool> flags;
+	vector<idx_t> rows;
+	ErrorData first_error;
+};
 
 struct ExpressionState {
 	ExpressionState(const Expression &expr, ExpressionExecutorState &root);
@@ -43,6 +84,12 @@ public:
 	DUCKDB_API ClientContext &GetClientContext();
 
 	void Verify(ExpressionExecutorState &root);
+
+	//! Whether errors reported through ReportRowError are collected per row instead of thrown
+	DUCKDB_API bool CollectsRowErrors() const;
+	//! Report an error for a single row of the function result - the row is turned into NULL.
+	//! If no caller collects row errors, the error is thrown instead, so functions can use this unconditionally.
+	DUCKDB_API void ReportRowError(idx_t row, const ErrorData &error);
 
 	//! Reset any cached dictionary expression states in this expression state and its children
 	virtual void ResetDictionaryStates();
@@ -98,10 +145,30 @@ struct ExpressionExecutorState {
 
 	unique_ptr<ExpressionState> root_state;
 	ExpressionExecutor *executor = nullptr;
+	//! If set, scalar functions report row errors here instead of throwing
+	optional_ptr<RowErrors> row_errors;
 	//! True while initializing the states below a TRY
 	bool inside_try = false;
 
 	void Verify();
+};
+
+//! Sets (or clears, when passing nullptr) the row error collector for the lifetime of the scope
+class RowErrorScope {
+public:
+	RowErrorScope(ExpressionExecutorState &root_p, optional_ptr<RowErrors> errors)
+	    : root(root_p), previous(root_p.row_errors) {
+		root.row_errors = errors;
+	}
+	~RowErrorScope() {
+		root.row_errors = previous;
+	}
+	RowErrorScope(const RowErrorScope &) = delete;
+	RowErrorScope &operator=(const RowErrorScope &) = delete;
+
+private:
+	ExpressionExecutorState &root;
+	optional_ptr<RowErrors> previous;
 };
 
 } // namespace duckdb

@@ -240,6 +240,8 @@ void ExpressionExecutor::Execute(const BoundFunctionExpression &expr, Expression
 		all_constant = false;
 	}
 	auto default_null_handling = expr.Function().GetNullHandling() == FunctionNullHandling::DEFAULT_NULL_HANDLING;
+	auto row_errors = state->root.row_errors;
+	const auto errors_before_children = row_errors ? row_errors->Count() : 0;
 	if (!state->types.empty()) {
 		for (idx_t i = 0; i < expr.GetChildren().size(); i++) {
 			D_ASSERT(state->types[i] == expr.GetChildren()[i]->GetReturnType());
@@ -252,6 +254,12 @@ void ExpressionExecutor::Execute(const BoundFunctionExpression &expr, Expression
 				return;
 			}
 		}
+	}
+	const auto errors_after_children = row_errors ? row_errors->Count() : 0;
+	if (errors_after_children > errors_before_children && !default_null_handling) {
+		// Only functions with default NULL handling are guaranteed to propagate the NULLs of error rows
+		// Others could turn an error row into a regular value, so we fall back to throwing the error
+		row_errors->FirstError().Throw();
 	}
 	auto &execute_function_state = state->Cast<ExecuteFunctionState>();
 	if (execute_function_state.init_error.HasError()) {
@@ -276,7 +284,23 @@ void ExpressionExecutor::Execute(const BoundFunctionExpression &expr, Expression
 			throw InternalException("Scalar function %s has no execution callback", expr.Function().GetName());
 		}
 	}
+	const auto function_errors = row_errors ? row_errors->Count() : 0;
+	if (function_errors > errors_after_children) {
+		// the function reported errors for some rows: these rows are NULL
+		result.Flatten();
+		auto &error_rows = row_errors->Rows();
+		for (idx_t i = errors_after_children; i < function_errors; i++) {
+			FlatVector::SetNull(result, error_rows[i], true);
+		}
+	}
 	if (all_constant) {
+		if (function_errors > errors_after_children) {
+			// the function was executed on a single row: all rows have the same error
+			const auto error = row_errors->FirstError();
+			for (idx_t row = 1; row < count; row++) {
+				row_errors->Add(row, error);
+			}
+		}
 		RestoreConstantArgumentCardinality(arguments, execute_function_state.constant_argument_buffers, count);
 		// ensure the result type is constant
 		result.FlattenAndSetConstant();
