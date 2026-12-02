@@ -12,6 +12,8 @@
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry.hpp"
+#include "duckdb/common/string_util.hpp"
 
 namespace duckdb {
 
@@ -162,12 +164,38 @@ void CTEBindState::Bind(CTEBinding &binding) {
 	QueryResult::DeduplicateColumns(names);
 }
 
+void Binder::LintCTEName(const Identifier &ctename) {
+	if (GetCTEBinding(BindingAlias(ctename))) {
+		EmitLintWarning("cte-shadows-cte", StringUtil::Format("The CTE '%s' has the same name as another CTE that is "
+		                                                      "in scope, and shadows it.",
+		                                                      ctename.GetIdentifierName()));
+	}
+	// the lookup is best-effort: a lint must never fail the query
+	optional_ptr<CatalogEntry> entry;
+	try {
+		EntryLookupInfo table_lookup(CatalogType::TABLE_ENTRY, BindTableName(QualifiedName(ctename)));
+		entry = entry_retriever.GetEntry(table_lookup, OnEntryNotFound::RETURN_NULL);
+	} catch (std::exception &) { // NOLINT
+	}
+	if (entry) {
+		EmitLintWarning("cte-shadows-table",
+		                StringUtil::Format("The CTE '%s' has the same name as the %s '%s' and shadows it.",
+		                                   ctename.GetIdentifierName(),
+		                                   entry->type == CatalogType::VIEW_ENTRY ? "view" : "table",
+		                                   ctename.GetIdentifierName()));
+	}
+}
+
 BoundCTEData Binder::PrepareCTE(const Identifier &ctename, CommonTableExpressionInfo &statement) {
 	BoundCTEData result;
 
 	// first recursively visit the materialized CTE operations
 	// the left side is visited first and is added to the BindContext of the right side
 	D_ASSERT(statement.query_node);
+
+	if (IsLintEnabled() && !statement.is_trigger_generated) {
+		LintCTEName(ctename);
+	}
 
 	result.ctename = ctename;
 	result.materialized = statement.materialized;

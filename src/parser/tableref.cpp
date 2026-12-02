@@ -58,6 +58,7 @@ bool TableRef::Equals(const TableRef &other) const {
 void TableRef::CopyProperties(TableRef &target) const {
 	D_ASSERT(type == target.type);
 	target.alias = alias;
+	target.lateral = lateral;
 	target.query_location = query_location;
 	target.sample = sample ? sample->Copy() : nullptr;
 	target.external_dependency = external_dependency;

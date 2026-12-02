@@ -6,6 +6,8 @@
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_parameter_expression.hpp"
 #include "duckdb/planner/expression/bound_subquery_expression.hpp"
@@ -176,6 +178,18 @@ BindResult ExpressionBinder::BindExpression(OperatorExpression &op, idx_t depth)
 			}
 		}
 		return BindGroupingFunction(op, depth);
+	}
+
+	if (operator_type == ExpressionType::COMPARE_IN || operator_type == ExpressionType::COMPARE_NOT_IN) {
+		for (idx_t i = 1; i < op.GetChildren().size(); i++) {
+			if (IsNullLiteral(*op.GetChildren()[i])) {
+				binder.EmitLintWarning("null-in-list",
+				                       StringUtil::Format("'%s' contains NULL in the list of values. NULL never "
+				                                          "matches in an IN list and makes NOT IN never true.",
+				                                          op.ToString()));
+				break;
+			}
+		}
 	}
 
 	// Bind the children of the operator expression. We already create bound expressions.

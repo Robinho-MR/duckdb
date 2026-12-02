@@ -4,6 +4,7 @@
 #include "duckdb/planner/bind_context.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_lambdaref_expression.hpp"
@@ -103,6 +104,17 @@ BindResult ExpressionBinder::BindExpression(LambdaExpression &expr, idx_t depth,
 	auto table_alias = StringUtil::Join(column_aliases, ", ");
 	if (column_aliases.size() > 1) {
 		table_alias = "(" + table_alias + ")";
+	}
+
+	if (binder.IsLintEnabled()) {
+		for (auto &column_name : column_names) {
+			if (!binder.bind_context.GetMatchingBindings(column_name).empty()) {
+				binder.EmitLintWarning("lambda-parameter-shadows-column",
+				                       StringUtil::Format("The lambda parameter '%s' has the same name as a column "
+				                                          "and shadows it inside the lambda.",
+				                                          column_name.GetIdentifierName()));
+			}
+		}
 	}
 
 	// create a lambda binding and push it to the lambda bindings vector

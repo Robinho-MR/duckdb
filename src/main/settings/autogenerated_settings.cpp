@@ -235,6 +235,16 @@ void ShowBehaviorSetting::OnSet(SettingCallbackInfo &info, Value &parameter) {
 }
 
 //===----------------------------------------------------------------------===//
+// Sql Lint Level
+//===----------------------------------------------------------------------===//
+void SqlLintLevelSetting::OnSet(SettingCallbackInfo &info, Value &parameter) {
+	if (parameter.IsNull()) {
+		throw InvalidInputException("sql_lint_level setting cannot be NULL");
+	}
+	EnumUtil::FromString<SQLLintLevel>(StringValue::Get(parameter));
+}
+
+//===----------------------------------------------------------------------===//
 // Storage Block Prefetch
 //===----------------------------------------------------------------------===//
 void StorageBlockPrefetchSetting::OnSet(SettingCallbackInfo &info, Value &parameter) {

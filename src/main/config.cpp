@@ -270,6 +270,7 @@ static const ConfigurationOption internal_options[] = {
     DUCKDB_LOCAL(SearchPathSetting),
     DUCKDB_GLOBAL(SecretDirectorySetting),
     DUCKDB_SETTING_CALLBACK(ShowBehaviorSetting),
+    DUCKDB_SETTING_CALLBACK(SqlLintLevelSetting),
     DUCKDB_GLOBAL(StandardVectorSizeSetting),
     DUCKDB_SETTING_CALLBACK(StorageBlockPrefetchSetting),
     DUCKDB_SETTING_CALLBACK(StorageCompatibilityVersionSetting),
