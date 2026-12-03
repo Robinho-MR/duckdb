@@ -25,6 +25,7 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/function/scalar/operators.hpp"
 #include "duckdb/function/scalar/operator_functions.hpp"
+#include "duckdb/function/row_error_function.hpp"
 #include "duckdb/function/scalar/string_functions.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/optimizer/statistics_propagator.hpp"
@@ -75,6 +76,36 @@ static scalar_function_t GetScalarIntegerFunction(PhysicalType type) {
 		throw NotImplementedException("Unimplemented type for GetScalarBinaryFunction: %s", TypeIdToString(type));
 	}
 	return function;
+}
+
+//! Integer function that reports overflows as row errors instead of throwing (see RowErrorFunction)
+template <class TRY_OP, class CHECK_OP>
+static scalar_function_t GetScalarIntegerRowErrorFunction(PhysicalType type) {
+	switch (type) {
+	case PhysicalType::INT8:
+		return &RowErrorFunction::BinaryFunction<int8_t, int8_t, int8_t, TRY_OP, CHECK_OP>;
+	case PhysicalType::INT16:
+		return &RowErrorFunction::BinaryFunction<int16_t, int16_t, int16_t, TRY_OP, CHECK_OP>;
+	case PhysicalType::INT32:
+		return &RowErrorFunction::BinaryFunction<int32_t, int32_t, int32_t, TRY_OP, CHECK_OP>;
+	case PhysicalType::INT64:
+		return &RowErrorFunction::BinaryFunction<int64_t, int64_t, int64_t, TRY_OP, CHECK_OP>;
+	case PhysicalType::INT128:
+		return &RowErrorFunction::BinaryFunction<hugeint_t, hugeint_t, hugeint_t, TRY_OP, CHECK_OP>;
+	case PhysicalType::UINT8:
+		return &RowErrorFunction::BinaryFunction<uint8_t, uint8_t, uint8_t, TRY_OP, CHECK_OP>;
+	case PhysicalType::UINT16:
+		return &RowErrorFunction::BinaryFunction<uint16_t, uint16_t, uint16_t, TRY_OP, CHECK_OP>;
+	case PhysicalType::UINT32:
+		return &RowErrorFunction::BinaryFunction<uint32_t, uint32_t, uint32_t, TRY_OP, CHECK_OP>;
+	case PhysicalType::UINT64:
+		return &RowErrorFunction::BinaryFunction<uint64_t, uint64_t, uint64_t, TRY_OP, CHECK_OP>;
+	case PhysicalType::UINT128:
+		return &RowErrorFunction::BinaryFunction<uhugeint_t, uhugeint_t, uhugeint_t, TRY_OP, CHECK_OP>;
+	default:
+		throw NotImplementedException("Unimplemented type for GetScalarIntegerRowErrorFunction: %s",
+		                              TypeIdToString(type));
+	}
 }
 
 template <class OP>
@@ -638,10 +669,10 @@ ScalarFunction AddFunction::GetFunction(const LogicalType &left_type, const Logi
 			function.SetArgProperties({inc, inc});
 			return function;
 		} else if (left_type.IsIntegral()) {
-			ScalarFunction function("+", {left_type, right_type}, left_type,
-			                        GetScalarIntegerFunction<AddOperatorOverflowCheck>(left_type.InternalType()),
-			                        nullptr,
-			                        PropagateNumericStats<TryAddOperator, AddPropagateStatistics, AddOperator>);
+			ScalarFunction function(
+			    "+", {left_type, right_type}, left_type,
+			    GetScalarIntegerRowErrorFunction<TryAddOperator, AddOperatorOverflowCheck>(left_type.InternalType()),
+			    nullptr, PropagateNumericStats<TryAddOperator, AddPropagateStatistics, AddOperator>);
 			function.SetFallible();
 			function.SetArgProperties({inc, inc});
 			return function;
@@ -1037,8 +1068,9 @@ ScalarFunction SubtractFunction::GetFunction(const LogicalType &left_type, const
 		} else if (left_type.IsIntegral()) {
 			ScalarFunction function(
 			    "-", {left_type, right_type}, left_type,
-			    GetScalarIntegerFunction<SubtractOperatorOverflowCheck>(left_type.InternalType()), nullptr,
-			    PropagateNumericStats<TrySubtractOperator, SubtractPropagateStatistics, SubtractOperator>);
+			    GetScalarIntegerRowErrorFunction<TrySubtractOperator, SubtractOperatorOverflowCheck>(
+			        left_type.InternalType()),
+			    nullptr, PropagateNumericStats<TrySubtractOperator, SubtractPropagateStatistics, SubtractOperator>);
 			function.SetFallible();
 			function.SetArgProperties({ArgProperties().StrictlyIncreasing(), ArgProperties().StrictlyDecreasing()});
 			return function;
@@ -1364,7 +1396,9 @@ ScalarFunctionSet OperatorMultiplyFun::GetFunctions() {
 			multiply.AddFunction(function);
 		} else if (TypeIsIntegral(type.InternalType())) {
 			multiply.AddFunction(ScalarFunction(
-			    {type, type}, type, GetScalarIntegerFunction<MultiplyOperatorOverflowCheck>(type.InternalType()),
+			    {type, type}, type,
+			    GetScalarIntegerRowErrorFunction<TryMultiplyOperator, MultiplyOperatorOverflowCheck>(
+			        type.InternalType()),
 			    nullptr, PropagateNumericStats<TryMultiplyOperator, MultiplyPropagateStatistics, MultiplyOperator>));
 		} else if (type.IsFloating()) {
 			multiply.AddFunction(ScalarFunction({type, type}, type,

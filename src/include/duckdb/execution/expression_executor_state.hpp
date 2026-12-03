@@ -10,6 +10,7 @@
 
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/function/function.hpp"
 
@@ -20,6 +21,46 @@ class BoundFunctionExpression;
 class ExpressionExecutor;
 struct ExpressionExecutorState;
 struct FunctionLocalState;
+
+//! Collects rows for which a scalar function reported an error, instead of the function throwing an exception.
+//! Installed by expressions that tolerate errors (e.g. TRY).
+class RowErrors {
+public:
+	//! Number of distinct rows that have an error
+	idx_t Count() const {
+		return rows.size();
+	}
+	//! The rows with an error, in the order they were reported
+	const vector<idx_t> &Rows() const {
+		return rows;
+	}
+	bool IsError(idx_t row) const {
+		return row < flags.size() && flags[row];
+	}
+	//! The first error that was reported (only valid if Count() > 0)
+	const ErrorData &FirstError() const {
+		return first_error;
+	}
+	//! Record an error for a row. Only the first error per row is kept.
+	void Add(idx_t row, const ErrorData &error) {
+		if (IsError(row)) {
+			return;
+		}
+		if (rows.empty()) {
+			first_error = error;
+		}
+		if (row >= flags.size()) {
+			flags.resize(row + 1, false);
+		}
+		flags[row] = true;
+		rows.push_back(row);
+	}
+
+private:
+	vector<bool> flags;
+	vector<idx_t> rows;
+	ErrorData first_error;
+};
 
 struct ExpressionState {
 	ExpressionState(const Expression &expr, ExpressionExecutorState &root);
@@ -32,6 +73,10 @@ struct ExpressionState {
 	vector<LogicalType> types;
 	DataChunk intermediate_chunk;
 	vector<bool> initialize;
+	//! Set by the parent if it collects the row errors of this expression (instead of having them thrown)
+	optional_ptr<RowErrors> row_errors;
+	//! Where the function currently being executed reports its row errors
+	optional_ptr<RowErrors> active_row_errors;
 
 public:
 	void AddChild(const Expression &child_expr);
@@ -43,6 +88,11 @@ public:
 	DUCKDB_API ClientContext &GetClientContext();
 
 	void Verify(ExpressionExecutorState &root);
+
+	//! Report an error for a single row of the function result - the row is turned into NULL.
+	//! The error is thrown after the function has processed all rows, unless the parent collects row errors.
+	//! If the function is executed outside of the expression executor, the error is thrown immediately.
+	DUCKDB_API void ReportRowError(idx_t row, const ErrorData &error);
 
 	//! Reset any cached dictionary expression states in this expression state and its children
 	virtual void ResetDictionaryStates();
