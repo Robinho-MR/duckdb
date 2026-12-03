@@ -248,7 +248,6 @@ LogicalType BindStructType(BindLogicalTypeInput &input) {
 	for (auto &arg : arguments) {
 		children.emplace_back(Identifier(arg.GetName()), TypeValue::GetType(arg.GetValue()));
 	}
-
 	return LogicalType::STRUCT(std::move(children));
 }
 

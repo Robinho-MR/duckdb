@@ -18,7 +18,7 @@ vector<unique_ptr<ParsedExpression>> WindowExpression::SerializedChildren(Serial
 
 	for (idx_t i = 0; i < nargs; ++i) {
 		auto copy = arguments[i].GetExpression().Copy();
-		copy->SetAlias(Identifier(arguments[i].GetSerializedName()));
+		copy->SetAlias(arguments[i].GetName());
 		result.emplace_back(std::move(copy));
 	}
 
@@ -160,8 +160,7 @@ unique_ptr<ParsedExpression> WindowExpression::Deserialize(Deserializer &deseria
 	if (!children.empty()) {
 		result->arguments.reserve(children.size());
 		for (auto &child : children) {
-			auto name = Identifier::FromSerializedName(child->GetAlias().GetIdentifierName());
-			child->SetAlias(name);
+			auto name = child->GetAlias();
 			result->arguments.emplace_back(std::move(name), std::move(child));
 		}
 		// Mark this function expression as a legacy function call, so that the binder can handle it accordingly.

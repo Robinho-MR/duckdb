@@ -256,6 +256,15 @@ const LogicalTypeInfo &LogicalType::AdoptNewTypeInfo(LogicalTypeId id, unique_pt
 	if (!type_info) {
 		return GetBuiltinTypeInfo(id);
 	}
+	if (type_info->type == LogicalTypeInfoType::INVALID_TYPE_INFO &&
+	    (!type_info->alias.empty() || type_info->extension_info)) {
+		// serialization drops a parameterless info entirely, losing its metadata: adopt the
+		// serializable representation the stock factories produce instead
+		auto generic_info =
+		    make_uniq<LogicalTypeInfo>(LogicalTypeInfoType::GENERIC_TYPE_INFO, std::move(type_info->alias));
+		generic_info->extension_info = std::move(type_info->extension_info);
+		type_info = std::move(generic_info);
+	}
 	if (!TryGetPhysicalType(id, *type_info, type_info->physical_type)) {
 		throw InternalException("Invalid LogicalType %d", static_cast<uint8_t>(id));
 	}
@@ -2326,14 +2335,15 @@ static LogicalType TryDefaultBindTypeExpression(const ParsedExpression &expr) {
 
 	vector<pair<string, Value>> bound_args;
 	for (auto &arg : args) {
+		string arg_name = arg->HasAlias() ? arg->GetAlias().GetIdentifierName() : string();
 		switch (arg->GetExpressionType()) {
 		case ExpressionType::TYPE: {
 			auto type = TryDefaultBindTypeExpression(*arg);
-			bound_args.emplace_back(arg->GetAlias().GetIdentifierName(), Value::TYPE(type));
+			bound_args.emplace_back(std::move(arg_name), Value::TYPE(type));
 		} break;
 		case ExpressionType::VALUE_CONSTANT: {
 			auto &const_expr = arg->Cast<ConstantExpression>();
-			bound_args.emplace_back(arg->GetAlias().GetIdentifierName(), const_expr.GetLiteral().ToValue());
+			bound_args.emplace_back(std::move(arg_name), const_expr.GetLiteral().ToValue());
 		} break;
 		default:
 			throw InvalidInputException("Cannot default bind unbound type with non-type, non-expression parameter");
