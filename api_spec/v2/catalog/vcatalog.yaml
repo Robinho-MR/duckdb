@@ -2798,6 +2798,43 @@ functions:
         description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_table_create_get_column_generated:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Retrieves the expression of a generated column (`GENERATED ALWAYS AS (...)`) at the given index, as SQL in
+      DuckDB's dialect. Fails if the index is out of bounds. A column that is not generated has none: `present` then
+      receives false and `sql` is left untouched. The type of a generated column declared without one is `ANY`. A
+      generated column has no default. The SQL is borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_table_create_info
+        description: The table create info handle.
+      index:
+        type: idx
+        description: The index of the column.
+      sql:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the SQL of the expression. Valid only for the duration of the callback.
+      sql_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*sql` in bytes. `*sql` is not guaranteed to be null-terminated.
+      present:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the column is generated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_table_create_get_constraint_count:
     lifecycle:
       - [ "unstable", "v2.0.0", "2026-11-10" ]

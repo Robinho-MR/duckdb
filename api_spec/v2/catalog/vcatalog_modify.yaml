@@ -12,8 +12,10 @@ module: vcatalog_modify
 # implementation only applies them to the backing store. `UPDATE` and `DELETE` find the rows to change through the row
 # ids of the table, so they need a table built with a row id (see `[[vcatalog_table_builder_set_row_id]]`): the scan
 # produces the row id of every row, and the sink callback receives it next to the new values. The callbacks of one
-# modification never run concurrently, and run in the transaction of the statement. `RETURNING` and `ON CONFLICT` are
-# not supported.
+# modification never run concurrently, and run in the transaction of the statement. `ON CONFLICT` and `INSERT OR
+# IGNORE / REPLACE` match rows by the primary key and `UNIQUE` constraints of the table, which DuckDB checks itself.
+# A statement with `RETURNING` returns the rows the sink callback reports with
+# `[[vcatalog_table_modify_sink_get_returning_chunk]]`.
 #
 # Columns: `ALTER TABLE` statements that rename the table or one of its columns, add a column or drop one are passed on
 # to the alter callback, see `[[vcatalog_set_table_alter_callback]]`. DuckDB resolves `IF EXISTS` and `IF NOT EXISTS` of
@@ -647,6 +649,29 @@ functions:
           Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_table_modify_begin_is_returning:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Retrieves whether the statement returns the rows it changes (`RETURNING`). The sink callback of such a
+      modification then reports every row it inserts, updates or deletes, see
+      `[[vcatalog_table_modify_sink_get_returning_chunk]]`. A `CREATE TABLE ... AS` never returns rows.
+    parameters:
+      info:
+        type: vcatalog_table_modify_begin_info
+        description: The info handle.
+      returning:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the statement returns the rows it changes.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_table_modify_begin_get_column_count:
     lifecycle:
       - [ "unstable", "v2.0.0", "2026-12-07" ]
@@ -796,6 +821,35 @@ functions:
       `[[vcatalog_table_modify_begin_get_column_index]]` gives and in the types set with
       `[[vcatalog_table_modify_begin_set_column_type]]`, then, for an update or a delete, the row ids of the rows as a
       last `BIGINT` column. A delete receives the row ids only.
+
+      The chunk is borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_table_modify_sink_info
+        description: The info handle.
+      chunk:
+        type: data_chunk
+        indirection: 1
+        kind: OUT
+        description: Receives the borrowed chunk.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_sink_get_returning_chunk:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Retrieves the chunk the sink callback reports the rows of the batch in when the statement returns them (see
+      `[[vcatalog_table_modify_begin_is_returning]]`). Fails when it does not.
+
+      The chunk has a vector for every column of the table, in the order and the types of the table's columns, and for
+      a delete from a table with a row id a last `BIGINT` vector for the row id of the deleted row. The callback writes a row for every row the batch inserted, updated or deleted, as the row is after an insert or an
+      update and was before a delete, and sets the size of the vectors to the number of rows it wrote: at most the
+      number of rows of the batch. It starts empty for every batch.
 
       The chunk is borrowed and valid only for the duration of the callback.
     parameters:
@@ -1600,6 +1654,34 @@ functions:
         indirection: 2
         kind: OUT
         description: Receives the transaction state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+  vcatalog_database_transaction_modifies:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Retrieves whether the transaction of the connection of the context writes to the database.
+
+      It does when one of its statements wrote to the database, or the statement that runs writes to it: when a
+      statement runs, its scans are initialized after DuckDB registered what it writes, e.g. the target of an
+      `INSERT ... SELECT`. Does not begin the transaction on the database. Use it e.g. to read the backing store through
+      other connections only while the transaction does not write to it.
+    parameters:
+      database:
+        type: vcatalog_database
+        description: The database.
+      context:
+        type: context
+        description: The context of the connection whose transaction to check.
+      out_modifies:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the transaction writes to the database.
       err:
         type: error_info
         indirection: 1

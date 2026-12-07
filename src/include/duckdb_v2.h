@@ -1668,6 +1668,27 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_connection_create_in_transaction(duckdb_v
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves whether the transaction of a context is an auto-commit transaction.
+ *
+ * An auto-commit transaction runs a single statement and commits when it ends; the statements after `BEGIN` run in an
+ * explicit transaction instead. Use it e.g. to read a backing store through other connections, whose snapshots then
+ * cannot differ from one the transaction took in an earlier statement.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param ctx The context. It must have an active transaction.
+ * @param out_auto_commit Receives whether the transaction is an auto-commit transaction.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_is_auto_commit(duckdb_v2_context_handle ctx, bool *out_auto_commit,
+                                                              duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Destroys the connection.
  *
  * Always succeeds. Releases the connection's reference on the underlying database instance, which survives for as long
@@ -16121,6 +16142,44 @@ typedef enum DUCKDB_V2_TABLE_OPERATOR_INPUT {
 	DUCKDB_V2_TABLE_OPERATOR_INPUT_MAX_ENUM = 0x7FFFFFFF,
 } DUCKDB_V2_TABLE_OPERATOR_INPUT;
 
+/*!
+ * What a statement that consists of a call of a table function returns, e.g. `CALL f()` or `FROM f()`. Set with
+ * `duckdb_v2_table_function_bind_set_statement_result()`.
+ */
+typedef enum DUCKDB_V2_TABLE_STATEMENT_RESULT {
+	//! The rows the function produces, like any query.
+	DUCKDB_V2_TABLE_STATEMENT_RESULT_QUERY_RESULT = 0,
+
+	/*!
+	 * The number of rows the statement changed, like `INSERT`, `UPDATE` and `DELETE` report it: the function produces a
+	 * single row with a single `BIGINT` column holding it.
+	 */
+	DUCKDB_V2_TABLE_STATEMENT_RESULT_CHANGED_ROWS = 1,
+
+	//! Nothing, like DDL statements. The rows the function produces are discarded.
+	DUCKDB_V2_TABLE_STATEMENT_RESULT_NOTHING = 2,
+	DUCKDB_V2_TABLE_STATEMENT_RESULT_MAX_ENUM = 0x7FFFFFFF,
+} DUCKDB_V2_TABLE_STATEMENT_RESULT;
+
+/*!
+ * How a call of a table function accesses an attached database, registered with
+ * `duckdb_v2_table_function_bind_register_database_access()`.
+ */
+typedef enum DUCKDB_V2_TABLE_DATABASE_ACCESS {
+	//! The call reads the database.
+	DUCKDB_V2_TABLE_DATABASE_ACCESS_READ = 0,
+
+	//! The call changes the data of the database.
+	DUCKDB_V2_TABLE_DATABASE_ACCESS_MODIFY_DATA = 1,
+
+	/*!
+	 * The call changes the data and the catalog of the database, e.g. creates or alters a table: prepared statements
+	 * that use the database are bound again before they run next.
+	 */
+	DUCKDB_V2_TABLE_DATABASE_ACCESS_ALTER_CATALOG = 2,
+	DUCKDB_V2_TABLE_DATABASE_ACCESS_MAX_ENUM = 0x7FFFFFFF,
+} DUCKDB_V2_TABLE_DATABASE_ACCESS;
+
 /* --- Struct forward declarations for table --- */
 
 /* --- Types for table --- */
@@ -16609,6 +16668,54 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_bind_set_cardinality(
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_bind_set_order_preservation(
     duckdb_v2_table_function_bind_info_handle info, DUCKDB_V2_ORDER_PRESERVATION order,
     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets what a statement consisting of this call of the function returns, e.g. `CALL f()` or `FROM f()`: the rows of the
+ * function, the number of rows it changed, or nothing. A call in any other query, e.g. a join, always produces its
+ * rows. Defaults to `TABLE_STATEMENT_RESULT_QUERY_RESULT`. With `TABLE_STATEMENT_RESULT_CHANGED_ROWS` the function must
+ * produce a single row with a single `BIGINT` column. Fails with `ERROR_INPUT_INVALID` when result is not one of the
+ * enum's declared values.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param info The bind info handle.
+ * @param result What the statement returns.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_bind_set_statement_result(
+    duckdb_v2_table_function_bind_info_handle info, DUCKDB_V2_TABLE_STATEMENT_RESULT result,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Registers that this call of the function reads or changes the attached database with the given name, as DuckDB
+ * registers the databases a statement uses itself. DuckDB then checks the transaction against it like against any
+ * statement: a change fails in a read-only transaction or database, and a transaction cannot change two databases. A
+ * change of the catalog also binds prepared statements that use the database again before they run next. Fails with
+ * `ERROR_INPUT_INVALID` when access is not one of the enum's declared values, and with `ERROR_CATALOG` when no database
+ * with the name is attached. A bind outside of a statement, e.g. of a function called by another function, registers
+ * nothing.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param info The bind info handle.
+ * @param database The name of the attached database. Not required to be null-terminated.
+ * @param database_length The length of `database` in bytes.
+ * @param access How the call accesses the database.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_bind_register_database_access(
+    duckdb_v2_table_function_bind_info_handle info, const char *database, idx_t database_length,
+    DUCKDB_V2_TABLE_DATABASE_ACCESS access, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -21703,6 +21810,30 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_create_get_column_default(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves the expression of a generated column (`GENERATED ALWAYS AS (...)`) at the given index, as SQL in DuckDB's
+ * dialect. Fails if the index is out of bounds. A column that is not generated has none: `present` then receives false
+ * and `sql` is left untouched. The type of a generated column declared without one is `ANY`. A generated column has no
+ * default. The SQL is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param info The table create info handle.
+ * @param index The index of the column.
+ * @param sql Receives a borrowed pointer to the SQL of the expression. Valid only for the duration of the callback.
+ * @param sql_length Receives the length of `*sql` in bytes. `*sql` is not guaranteed to be null-terminated.
+ * @param present Receives whether the column is generated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_create_get_column_generated(
+    duckdb_v2_vcatalog_table_create_info_handle info, idx_t index, const char **sql, idx_t *sql_length, bool *present,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves the number of constraints of the table to create, other than the `NOT NULL` of its columns: its `PRIMARY
  * KEY`, `UNIQUE`, `CHECK` and `FOREIGN KEY` constraints, whether the statement declares them on a column or on the
  * table.
@@ -23844,6 +23975,25 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_get_kind(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves whether the statement returns the rows it changes (`RETURNING`). The sink callback of such a modification
+ * then reports every row it inserts, updates or deletes, see
+ * `duckdb_v2_vcatalog_table_modify_sink_get_returning_chunk()`. A `CREATE TABLE ... AS` never returns rows.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param info The info handle.
+ * @param returning Receives whether the statement returns the rows it changes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_is_returning(
+    duckdb_v2_vcatalog_table_modify_begin_info_handle info, bool *returning, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves how many columns of the table the modification writes: every column of the table for an insert, the columns
  * the `SET` clause assigns for an update, and none for a delete.
  *
@@ -23979,6 +24129,33 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_sink_get_state(
 DUCKDB_C_API DUCKDB_V2_ERROR
 duckdb_v2_vcatalog_table_modify_sink_get_chunk(duckdb_v2_vcatalog_table_modify_sink_info_handle info,
                                                duckdb_v2_data_chunk_handle *chunk, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the chunk the sink callback reports the rows of the batch in when the statement returns them (see
+ * `duckdb_v2_vcatalog_table_modify_begin_is_returning()`). Fails when it does not.
+ *
+ * The chunk has a vector for every column of the table, in the order and the types of the table's columns, and for a
+ * delete from a table with a row id a last `BIGINT` vector for the row id of the deleted row. The callback writes a row
+ * for every row the batch inserted, updated or deleted, as the row is after an insert or an update and was before a
+ * delete, and sets the size of the vectors to the number of rows it wrote: at most the number of rows of the batch. It
+ * starts empty for every batch.
+ *
+ * The chunk is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param info The info handle.
+ * @param chunk Receives the borrowed chunk.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_sink_get_returning_chunk(
+    duckdb_v2_vcatalog_table_modify_sink_info_handle info, duckdb_v2_data_chunk_handle *chunk,
+    duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -24595,6 +24772,30 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_find(duckdb_v2_context_
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_get_transaction_state(
     duckdb_v2_vcatalog_database_handle database, duckdb_v2_context_handle context, bool modifies, void **data,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves whether the transaction of the connection of the context writes to the database.
+ *
+ * It does when one of its statements wrote to the database, or the statement that runs writes to it: when a statement
+ * runs, its scans are initialized after DuckDB registered what it writes, e.g. the target of an `INSERT ... SELECT`.
+ * Does not begin the transaction on the database. Use it e.g. to read the backing store through other connections only
+ * while the transaction does not write to it.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param database The database.
+ * @param context The context of the connection whose transaction to check.
+ * @param out_modifies Receives whether the transaction writes to the database.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_transaction_modifies(
+    duckdb_v2_vcatalog_database_handle database, duckdb_v2_context_handle context, bool *out_modifies,
     duckdb_v2_error_info_handle *err);
 #endif
 

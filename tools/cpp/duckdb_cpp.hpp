@@ -563,6 +563,11 @@ public:
 	/// @throws Exception When the context has no active transaction or the transaction was aborted.
 	auto ConnectInTransaction() const -> Connection;
 
+	/// Whether the transaction of this context is an auto-commit transaction, which runs a single statement, rather
+	/// than one started with `BEGIN`. Unstable API.
+	/// @throws Exception When the context has no active transaction.
+	auto IsAutoCommit() const -> bool;
+
 	/// Writes a message to DuckDB's log, readable through `SELECT * FROM duckdb_logs`.
 	/// Whether the entry is recorded is up to the database's log configuration; a message it filters out is dropped
 	/// without error.
@@ -3698,6 +3703,26 @@ enum class FunctionMonotonicity : uint8_t {
 };
 
 /// The order guarantee a producer of rows makes about its output.
+/// What a statement that consists of a call of a table function returns, e.g. `CALL f()`. Unstable API.
+enum class StatementResult : uint8_t {
+	/// The rows the function produces, like any query.
+	QUERY_RESULT = 0,
+	/// The number of rows the statement changed, like `INSERT` reports it: the function produces a single `BIGINT`.
+	CHANGED_ROWS = 1,
+	/// Nothing, like DDL statements.
+	NOTHING = 2,
+};
+
+/// How a call of a table function accesses an attached database. Unstable API.
+enum class DatabaseAccess : uint8_t {
+	/// The call reads the database.
+	READ = 0,
+	/// The call changes the data of the database.
+	MODIFY_DATA = 1,
+	/// The call changes the data and the catalog of the database: prepared statements are bound again.
+	ALTER_CATALOG = 2,
+};
+
 enum class OrderPreservation : uint8_t {
 	/// The rows have no meaningful order and may be reordered freely.
 	NO_ORDER = 0,
@@ -5010,6 +5035,16 @@ public:
 		/// @param order The order guarantee of the produced rows.
 		/// @throws InvalidInputException When order is not a declared enum value.
 		auto SetOrderPreservation(OrderPreservation order) -> void;
+
+		/// Sets what a statement consisting of this call returns, e.g. `CALL f()`: its rows (the default), the
+		/// number of rows it changed, which the function produces as a single `BIGINT`, or nothing. Unstable API.
+		auto SetStatementResult(StatementResult result) -> void;
+
+		/// Registers that this call reads or changes the attached database `database`, so that DuckDB checks the
+		/// transaction against it as against any statement, e.g. that a read-only transaction does not change it.
+		/// Unstable API.
+		/// @throws Exception When no database of that name is attached.
+		auto RegisterDatabaseAccess(std::string_view database, DatabaseAccess access) -> void;
 
 	private:
 		BindInput(void *args, void *result, void *context) : FunctionBindInput(args, context), result(result) {
@@ -8084,6 +8119,11 @@ public:
 	/// is not a callback of the database, e.g. a table function reading from the backing store.
 	auto GetTransaction(Context &context, bool modifies) -> VirtualCatalogTransaction &;
 
+	/// Whether the transaction the connection of `context` runs writes to this database: one of its statements wrote,
+	/// or the running statement writes to it (registered before its scans are initialized). Does not begin the
+	/// transaction on the database.
+	auto TransactionModifies(Context &context) -> bool;
+
 protected:
 	explicit VirtualDatabase(VirtualCatalog::AttachInput &input);
 
@@ -8285,6 +8325,9 @@ public:
 		auto IsColumnNotNull(idx_t index) const -> bool;
 		/// The default of a column as SQL text, in DuckDB's dialect; nothing when the column has none.
 		auto GetColumnDefault(idx_t index) const -> std::optional<std::string_view>;
+		/// The expression of a generated column (`GENERATED ALWAYS AS (...)`) as SQL text, in DuckDB's dialect;
+		/// nothing when the column is not generated. A generated column declared without a type has type `ANY`.
+		auto GetColumnGenerated(idx_t index) const -> std::optional<std::string_view>;
 		/// How many constraints the table has besides `NOT NULL`.
 		auto GetConstraintCount() const -> idx_t;
 		/// A constraint as SQL text, in DuckDB's dialect, e.g. `PRIMARY KEY(id)`. Borrowed, valid only for the call.
@@ -8586,6 +8629,9 @@ public:
 	public:
 		/// What the statement does.
 		auto GetKind() const -> Modification;
+		/// Whether the statement returns the rows it changes (`RETURNING`): `Sink` then reports them through
+		/// `SinkInput::GetReturningChunk`.
+		auto IsReturning() const -> bool;
 		/// How many columns of the table the batches hold, before the row ids of an update or a delete.
 		auto GetColumnCount() const -> idx_t;
 		/// The column of the table at a position of the batches.
@@ -8651,6 +8697,12 @@ public:
 	public:
 		/// The batch to write. Borrowed, valid only for the call.
 		auto GetChunk() const -> DataChunk;
+		/// For a statement that returns the rows it changes, the chunk to write them to: one vector per column of
+		/// the table, in its order and types, then for a delete from a table with a row id the row id as `BIGINT`.
+		/// Write a row for every row the batch changed, as it is after an insert or an update and was before a
+		/// delete, and set the size of every vector to the number of rows written. Borrowed, valid only for the call.
+		/// @throws Exception When the statement returns no rows.
+		auto GetReturningChunk() const -> DataChunk;
 
 	private:
 		SinkInput(void *info, void *context);
