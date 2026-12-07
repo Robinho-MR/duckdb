@@ -4814,6 +4814,10 @@ public:
 		/// `file_row_number`, a BIGINT holding the position of the row within the file it was read from, counting
 		/// from 0. Produced by a function that reads a single file when it is wrapped in a `MultiFileFunction`.
 		FILE_ROW_NUMBER = 0,
+		/// `rowid`, the BIGINT row id of a row of a `VirtualTableEntry` built with a row id
+		/// (`VirtualTableInfo::SetRowId`). Produced by the scan function of such a table; not declarable with
+		/// `AddVirtualColumn`.
+		ROW_ID = 1,
 	};
 
 	/// The first column index that stands for a virtual column rather than a declared one. The index the inputs'
@@ -7842,6 +7846,8 @@ class VirtualCatalogEntry;
 class VirtualSchemaEntry;
 class VirtualTableEntry;
 class VirtualViewEntry;
+class VirtualIndexEntry;
+class VirtualTableModification;
 class VirtualScanFunction;
 class VirtualCatalog;
 
@@ -7972,6 +7978,13 @@ public:
 		return *this;
 	}
 
+	/// The database attached under `database_name` with the virtual catalog registered as `type`, as the connection
+	/// of `context` sees it; null when there is none, or it is a database of another type. Valid while the database
+	/// stays attached: use it within the call that received the context, e.g. the bind of a table function that
+	/// takes the name of a database.
+	static auto FindDatabase(Context &context, std::string_view type, std::string_view database_name)
+	    -> VirtualDatabase *;
+
 private:
 	using AttachFunction = std::unique_ptr<VirtualDatabase> (*)(AttachInput &input);
 
@@ -8065,6 +8078,12 @@ public:
 	/// transactions that still use it. Fails as not supported unless overridden.
 	virtual auto DropSchema(VirtualSchemaEntry &schema, SchemaDropInput &input) -> void;
 
+	/// The transaction the connection of `context` runs on this database, begun first when the connection's
+	/// transaction has not used the database yet. With `modifies`, the transaction also counts as writing to the
+	/// database: this fails when it is read-only, or already writes to another database. Use it from a function that
+	/// is not a callback of the database, e.g. a table function reading from the backing store.
+	auto GetTransaction(Context &context, bool modifies) -> VirtualCatalogTransaction &;
+
 protected:
 	explicit VirtualDatabase(VirtualCatalog::AttachInput &input);
 
@@ -8142,6 +8161,7 @@ class VirtualCatalogEntry : public detail::VirtualCatalogObject {
 	friend class VirtualSchemaEntry;
 	friend class VirtualTableEntry;
 	friend class VirtualViewEntry;
+	friend class VirtualIndexEntry;
 
 public:
 	~VirtualCatalogEntry() override;
@@ -8150,7 +8170,7 @@ public:
 	auto GetName() const -> std::string_view;
 
 private:
-	enum class Kind : uint8_t { SCHEMA, TABLE, VIEW };
+	enum class Kind : uint8_t { SCHEMA, TABLE, VIEW, INDEX };
 
 	explicit VirtualCatalogEntry(Kind kind) : kind(kind), entry(nullptr) {
 	}
@@ -8171,6 +8191,10 @@ public:
 	class ViewCreateInput;
 	class TableDropInput;
 	class ViewDropInput;
+	class IndexFindInput;
+	class IndexListInput;
+	class IndexCreateInput;
+	class IndexDropInput;
 
 	/// The database the schema belongs to.
 	auto GetDatabase() const -> VirtualDatabase & {
@@ -8195,6 +8219,18 @@ public:
 	virtual auto DropTable(VirtualTableEntry &table, TableDropInput &input) -> void;
 	/// Drops a view `FindTable` found: see `DropTable`.
 	virtual auto DropView(VirtualViewEntry &view, ViewDropInput &input) -> void;
+
+	/// The index of the given name, or null when the schema has none. Indexes have a namespace of their own. Finds
+	/// none unless overridden.
+	virtual auto FindIndex(IndexFindInput &input) -> VirtualIndexEntry *;
+	/// Adds every index of the schema to the input. Lists none unless overridden.
+	virtual auto ListIndexes(IndexListInput &input) -> void;
+	/// Creates the index `CREATE INDEX` asks for in the backing store and returns it, or null to report none. Only
+	/// called for a name `FindIndex` does not find: DuckDB handles `IF NOT EXISTS` itself. DuckDB builds nothing for
+	/// the index. Fails as not supported unless overridden.
+	virtual auto CreateIndex(IndexCreateInput &input) -> VirtualIndexEntry *;
+	/// Drops an index `FindIndex` found: see `DropTable`.
+	virtual auto DropIndex(VirtualIndexEntry &index, IndexDropInput &input) -> void;
 
 protected:
 	/// Builds a schema of `database` named `name`.
@@ -8301,6 +8337,67 @@ public:
 		ViewDropInput(void *info, void *context) : VirtualCatalogDropInput(info, context) {
 		}
 	};
+
+	/// What `FindIndex` works with. Borrowed, valid only for the call.
+	class IndexFindInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The name to resolve, as written in the statement. Borrowed, valid only for the call.
+		auto GetName() const -> std::string_view;
+
+	private:
+		IndexFindInput(void *info, void *context);
+
+		void *info;
+	};
+
+	/// What `ListIndexes` works with. Borrowed, valid only for the call.
+	class IndexListInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// Adds an index of this schema to the listing. An index added twice is listed once.
+		auto Add(VirtualIndexEntry &index) -> void;
+
+	private:
+		IndexListInput(void *info, void *context);
+
+		void *info;
+	};
+
+	/// What `CreateIndex` works with: the index `CREATE INDEX` describes. Borrowed, valid only for the call.
+	class IndexCreateInput final : public VirtualCatalogCreateInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The table to index.
+		auto GetTable() const -> VirtualTableEntry &;
+		/// Whether the index is declared `UNIQUE`.
+		auto IsUnique() const -> bool;
+		/// How many expressions the index is on.
+		auto GetExpressionCount() const -> idx_t;
+		/// An expression the index is on as SQL text, in DuckDB's dialect, with unqualified column names, e.g. `id`.
+		/// Borrowed, valid only for the call.
+		/// @param index Expression index in [0, GetExpressionCount()).
+		auto GetExpression(idx_t index) const -> std::string_view;
+
+	private:
+		IndexCreateInput(void *info, void *index_info, void *context)
+		    : VirtualCatalogCreateInput(info, context), index_info(index_info) {
+		}
+
+		void *index_info;
+	};
+
+	/// What `DropIndex` works with. Borrowed, valid only for the call.
+	class IndexDropInput final : public VirtualCatalogDropInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	private:
+		IndexDropInput(void *info, void *context) : VirtualCatalogDropInput(info, context) {
+		}
+	};
 };
 
 /// The table function the tables of a virtual catalog are read with. Build it once from a `TableFunction` with an
@@ -8340,6 +8437,29 @@ public:
 		return *this;
 	}
 
+	/// Sets the default of the column at `index` to `sql`, an expression in DuckDB's dialect, e.g. `42` or
+	/// `now()`. An `INSERT` that leaves the column out writes the default.
+	auto SetColumnDefault(idx_t index, std::string sql) & -> VirtualTableInfo & {
+		column_defaults.emplace_back(index, std::move(sql));
+		return *this;
+	}
+
+	/// Adds the column at `index` to the primary key of the table, in key order. DuckDB reports the key, e.g. in
+	/// `duckdb_constraints()`; it does not check the rows against it.
+	auto AddPrimaryKeyColumn(idx_t index) & -> VirtualTableInfo & {
+		primary_key_columns.push_back(index);
+		return *this;
+	}
+
+	/// Gives the table a row id: the `rowid` column, which the scan function produces as
+	/// `TableFunction::VirtualColumn::ROW_ID` and by which `UPDATE` and `DELETE` find their rows. Without one, the
+	/// rows of the table can be inserted but not updated or deleted. Requires projection pushdown on the scan
+	/// function.
+	auto SetRowId(bool has_row_id_p = true) & -> VirtualTableInfo & {
+		has_row_id = has_row_id_p;
+		return *this;
+	}
+
 	/// Sets the function the table is read with. Borrowed until the table is built. A table without one cannot be
 	/// read.
 	auto SetScanFunction(const VirtualScanFunction &function) & -> VirtualTableInfo & {
@@ -8352,6 +8472,9 @@ private:
 	std::vector<std::string> column_names;
 	std::vector<LogicalType> column_types;
 	std::vector<idx_t> not_null_columns;
+	std::vector<std::pair<idx_t, std::string>> column_defaults;
+	std::vector<idx_t> primary_key_columns;
+	bool has_row_id = false;
 	const VirtualScanFunction *scan_function = nullptr;
 };
 
@@ -8361,6 +8484,30 @@ class VirtualTableEntry : public VirtualCatalogEntry {
 
 public:
 	class ScanBindInput;
+	class ModifyBeginInput;
+	class AlterInput;
+
+	/// What a statement modifying the rows of a table does.
+	enum class Modification : uint8_t {
+		/// `INSERT`, or `CREATE TABLE ... AS` once the table is created: every column, in table order.
+		INSERT_ROWS = 0,
+		/// `DELETE`: no columns, only the row ids.
+		DELETE_ROWS = 1,
+		/// `UPDATE`: the columns assigned, then the row ids.
+		UPDATE_ROWS = 2,
+	};
+
+	/// What an `ALTER TABLE` does.
+	enum class Alteration : uint8_t {
+		/// `RENAME TO`: the new name is `AlterInput::GetNewName`.
+		RENAME_TABLE = 0,
+		/// `RENAME COLUMN`: `AlterInput::GetColumnName` gets the name `AlterInput::GetNewName`.
+		RENAME_COLUMN = 1,
+		/// `ADD COLUMN`: named `AlterInput::GetNewName`, of type `AlterInput::GetColumnType`.
+		ADD_COLUMN = 2,
+		/// `DROP COLUMN`: the column is `AlterInput::GetColumnName`.
+		DROP_COLUMN = 3,
+	};
 
 	/// Builds a table of `schema` from `info`.
 	/// @throws InvalidInputException When the table has no columns or two columns of the same name, a column
@@ -8385,6 +8532,16 @@ public:
 	/// Binds a scan of the table: called once per reference to the table in a query, in place of the bind callback
 	/// of the scan function. Sets what the scan needs as bind data. Does nothing unless overridden.
 	virtual auto BindScan(ScanBindInput &input) -> void;
+
+	/// Begins a statement that modifies the rows of the table, which then hands the rows to the returned object
+	/// batch by batch. The input says which columns the batches hold, and may change the types they arrive in.
+	/// Fails as not supported unless overridden.
+	virtual auto BeginModification(ModifyBeginInput &input) -> std::unique_ptr<VirtualTableModification>;
+
+	/// Alters the table in the backing store. DuckDB checks that a column renamed or dropped exists and that a
+	/// column added does not, handling `IF [NOT] EXISTS` itself; DuckDB finds the table anew afterwards, so hand out
+	/// an entry that reflects the change from then on. Fails as not supported unless overridden.
+	virtual auto Alter(AlterInput &input) -> void;
 
 private:
 	VirtualSchemaEntry &schema;
@@ -8418,6 +8575,99 @@ public:
 		ScanBindInput(void *info, void *context);
 
 		void SetBindDataInternal(void *data, bool (*equals)(void *a, void *b), void (*destructor)(void *));
+
+		void *info;
+	};
+
+	/// What `BeginModification` works with. Borrowed, valid only for the call.
+	class ModifyBeginInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// What the statement does.
+		auto GetKind() const -> Modification;
+		/// How many columns of the table the batches hold, before the row ids of an update or a delete.
+		auto GetColumnCount() const -> idx_t;
+		/// The column of the table at a position of the batches.
+		/// @param position Position in [0, GetColumnCount()).
+		auto GetColumnIndex(idx_t position) const -> idx_t;
+		/// Sets the type the column at a position arrives in: DuckDB casts the values to it. Defaults to the type
+		/// of the column.
+		auto SetColumnType(idx_t position, const LogicalType &type) -> void;
+
+	private:
+		ModifyBeginInput(void *info, void *context);
+
+		void *info;
+	};
+
+	/// What `Alter` works with. Borrowed, valid only for the call.
+	class AlterInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// What the statement does.
+		auto GetKind() const -> Alteration;
+		/// The existing column renamed or dropped. Borrowed, valid only for the call.
+		auto GetColumnName() const -> std::string_view;
+		/// The new name of the table or the column, or the name of the column added. Borrowed, valid only for the
+		/// call.
+		auto GetNewName() const -> std::string_view;
+		/// An owned copy of the type of the column added.
+		auto GetColumnType() const -> LogicalType;
+		/// The default of the column added as SQL text, in DuckDB's dialect; nothing when it has none.
+		auto GetColumnDefault() const -> std::optional<std::string_view>;
+
+	private:
+		AlterInput(void *info, void *context);
+
+		void *info;
+	};
+};
+
+/// A statement modifying the rows of a table of a virtual catalog, begun by `VirtualTableEntry::BeginModification`.
+/// Owned by DuckDB, and destroyed once the statement is done with it. Its functions run one at a time.
+class VirtualTableModification : public detail::VirtualCatalogObject {
+	friend struct detail::VirtualCatalogAccess;
+
+public:
+	class SinkInput;
+	class FinalizeInput;
+
+	/// Writes a batch of rows: the columns `ModifyBeginInput` describes, then, for an update or a delete, the row
+	/// ids as `BIGINT`.
+	virtual auto Sink(SinkInput &input) -> void = 0;
+	/// Called once every batch was written. Does nothing unless overridden.
+	virtual auto Finalize(FinalizeInput &input) -> void;
+
+protected:
+	VirtualTableModification() = default;
+
+public:
+	/// What `Sink` works with. Borrowed, valid only for the call.
+	class SinkInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The batch to write. Borrowed, valid only for the call.
+		auto GetChunk() const -> DataChunk;
+
+	private:
+		SinkInput(void *info, void *context);
+
+		void *info;
+	};
+
+	/// What `Finalize` works with. Borrowed, valid only for the call.
+	class FinalizeInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// Sets the row count the statement reports, in place of the number of rows written.
+		auto SetRowCount(idx_t count) -> void;
+
+	private:
+		FinalizeInput(void *info, void *context);
 
 		void *info;
 	};
@@ -8475,6 +8725,27 @@ public:
 
 private:
 	VirtualSchemaEntry &schema;
+};
+
+/// An index of a table of a virtual catalog. DuckDB lists it, e.g. in `duckdb_indexes()`, and drops it, but never
+/// uses it to answer a query. Usable as it is, or derive from it to carry state.
+class VirtualIndexEntry : public VirtualCatalogEntry {
+	friend struct detail::VirtualCatalogAccess;
+
+public:
+	/// Builds an index of `table` from a `CREATE INDEX` statement in DuckDB's dialect. The table the statement names
+	/// is ignored.
+	/// @throws Exception When the statement does not parse, is not a single `CREATE INDEX`, or refers to a column
+	/// the table does not have.
+	VirtualIndexEntry(VirtualTableEntry &table, std::string_view create_index_sql);
+
+	/// The table the index belongs to.
+	auto GetTable() const -> VirtualTableEntry & {
+		return table;
+	}
+
+private:
+	VirtualTableEntry &table;
 };
 
 //----------------------------------------------------------------------------------------------------------------------

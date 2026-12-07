@@ -1,0 +1,1608 @@
+module: vcatalog_modify
+#
+# Changing the data and the shape of the tables of a vcatalog (see the notes of the vcatalog module), and reaching an
+# attached database from outside its callbacks.
+#
+# Rows: `INSERT`, `CREATE TABLE ... AS`, `UPDATE` and `DELETE` on a table of a vcatalog run as a modification of the
+# table, in three steps implemented by the callbacks set with `[[vcatalog_set_table_modify_begin_callback]]`,
+# `[[vcatalog_set_table_modify_sink_callback]]` and `[[vcatalog_set_table_modify_finalize_callback]]`: the begin
+# callback sets up the state of the modification, the sink callback receives the rows in batches, and the finalize
+# callback completes it. DuckDB computes the rows itself: it evaluates the `VALUES` or the query of an `INSERT`, fills
+# in the defaults of the columns the statement leaves out, and evaluates the `SET` expressions of an `UPDATE`. The
+# implementation only applies them to the backing store. `UPDATE` and `DELETE` find the rows to change through the row
+# ids of the table, so they need a table built with a row id (see `[[vcatalog_table_builder_set_row_id]]`): the scan
+# produces the row id of every row, and the sink callback receives it next to the new values. The callbacks of one
+# modification never run concurrently, and run in the transaction of the statement. `RETURNING` and `ON CONFLICT` are
+# not supported.
+#
+# Columns: `ALTER TABLE` statements that rename the table or one of its columns, add a column or drop one are passed on
+# to the alter callback, see `[[vcatalog_set_table_alter_callback]]`. DuckDB resolves `IF EXISTS` and `IF NOT EXISTS` of
+# tables and columns itself, from the find callbacks and the columns of the table. Other alterations fail as not
+# supported.
+#
+# Indexes: the indexes of a schema are entries of their own, found and listed by the index find and list callbacks, and
+# created and dropped by `CREATE INDEX` and `DROP INDEX` through the index create and drop callbacks. They follow the
+# rules of the other entries of the vcatalog module, and DuckDB resolves `IF NOT EXISTS` and `IF EXISTS` through the
+# index find callback. DuckDB does not use the indexes to run queries: they describe the indexes of the backing store,
+# e.g. for `duckdb_indexes()`.
+#
+# Outside the callbacks, a function can reach an attached database of a vcatalog with `[[vcatalog_database_find]]`, and
+# the state of its transaction with `[[vcatalog_database_get_transaction_state]]`, e.g. to run a query of the backing
+# store in the transaction of the statement that calls the function.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Handles
+#-----------------------------------------------------------------------------------------------------------------------
+handles:
+  vcatalog_table_modify_begin_info:
+    description: |
+      A borrowed opaque handle to a modification of a table beginning, received by the table modify begin callback and
+      valid only for the duration of that call. It tells what kind of modification it is, of which table and of which
+      columns, sets the types the sink callback receives the columns in, and sets the state of the modification.
+
+  vcatalog_table_modify_sink_info:
+    description: |
+      A borrowed opaque handle to a batch of rows of a modification of a table, received by the table modify sink
+      callback and valid only for the duration of that call. It gives access to the state of the modification and the
+      rows.
+
+  vcatalog_table_modify_finalize_info:
+    description: |
+      A borrowed opaque handle to a modification of a table completing, received by the table modify finalize callback
+      and valid only for the duration of that call. It gives access to the state of the modification, and sets the
+      number of rows the statement reports.
+
+  vcatalog_table_alter_info:
+    description: |
+      A borrowed opaque handle to an alteration of a table, received by the table alter callback and valid only for the
+      duration of that call. It tells what kind of alteration it is, of which table, and gives access to the new names
+      and the column to add.
+
+  vcatalog_index_builder:
+    description: |
+      An owned opaque handle to an index being built. Created with `[[vcatalog_index_builder_create_from_sql]]`,
+      configured with `[[vcatalog_index_builder_set_state]]`, turned into an index with
+      `[[vcatalog_index_builder_build]]`, and destroyed with `[[vcatalog_index_builder_destroy]]`.
+
+  vcatalog_index:
+    description: |
+      An owned opaque handle to an index of a schema of a database attached with a vcatalog. Built with
+      `[[vcatalog_index_builder_build]]`, handed to DuckDB by the index find and list callbacks, and destroyed with
+      `[[vcatalog_index_destroy]]` within the rules of the notes of the vcatalog module. It carries a name, the table it
+      indexes, its expressions, and the implementation's own state, and is immutable.
+
+  vcatalog_index_find_info:
+    description: |
+      A borrowed opaque handle to a request to find an index of a schema by name, received by the index find callback
+      and valid only for the duration of that call. It gives access to the transaction state, the schema and the name,
+      and reports the index found.
+
+  vcatalog_index_list_info:
+    description: |
+      A borrowed opaque handle to the listing of the indexes of a schema, received by the index list callback and valid
+      only for the duration of that call. It gives access to the transaction state and the schema, and receives the
+      indexes.
+
+  vcatalog_index_create_info:
+    description: |
+      A borrowed opaque handle to an index to create, received by the index create callback and valid only for the
+      duration of that call. It gives access to the table, the expressions and the uniqueness of the index, and reports
+      the index created.
+
+  vcatalog_index_drop_info:
+    description: |
+      A borrowed opaque handle to an index to drop, received by the index drop callback and valid only for the duration
+      of that call. It gives access to the index.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Enums
+#-----------------------------------------------------------------------------------------------------------------------
+enums:
+  VCATALOG_TABLE_MODIFICATION:
+    description: What a modification of a table of a vcatalog does, see `[[vcatalog_table_modify_begin_get_kind]]`.
+    values:
+      VCATALOG_TABLE_MODIFICATION_INSERT:
+        value: 0
+        description: |
+          `INSERT`, or `CREATE TABLE ... AS` into the table it created: the sink callback receives new rows.
+      VCATALOG_TABLE_MODIFICATION_DELETE:
+        value: 1
+        description: |
+          `DELETE`: the sink callback receives the row ids of the rows to delete.
+      VCATALOG_TABLE_MODIFICATION_UPDATE:
+        value: 2
+        description: |
+          `UPDATE`: the sink callback receives the new values of the updated columns and the row ids of the rows.
+  VCATALOG_TABLE_ALTERATION:
+    description: What an alteration of a table of a vcatalog does, see `[[vcatalog_table_alter_get_kind]]`.
+    values:
+      VCATALOG_TABLE_ALTERATION_RENAME_TABLE:
+        value: 0
+        description: |
+          `ALTER TABLE ... RENAME TO`: the new name is `[[vcatalog_table_alter_get_new_name]]`.
+      VCATALOG_TABLE_ALTERATION_RENAME_COLUMN:
+        value: 1
+        description: |
+          `ALTER TABLE ... RENAME COLUMN`: the column `[[vcatalog_table_alter_get_column_name]]` gets the name
+          `[[vcatalog_table_alter_get_new_name]]`.
+      VCATALOG_TABLE_ALTERATION_ADD_COLUMN:
+        value: 2
+        description: |
+          `ALTER TABLE ... ADD COLUMN`: the new column is named `[[vcatalog_table_alter_get_new_name]]`, with the type
+          and default the alter info gives.
+      VCATALOG_TABLE_ALTERATION_DROP_COLUMN:
+        value: 3
+        description: |
+          `ALTER TABLE ... DROP COLUMN`: the column to drop is `[[vcatalog_table_alter_get_column_name]]`.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Callbacks
+#-----------------------------------------------------------------------------------------------------------------------
+callbacks:
+  vcatalog_table_modify_begin_callback:
+    parameters:
+      info:
+        type: vcatalog_table_modify_begin_info
+        description: Borrowed opaque handle to the modification.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection running the statement. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement modifying the table.
+    return_type: void
+
+  vcatalog_table_modify_sink_callback:
+    parameters:
+      info:
+        type: vcatalog_table_modify_sink_info
+        description: Borrowed opaque handle to the batch of rows.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection running the statement. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement modifying the table.
+    return_type: void
+
+  vcatalog_table_modify_finalize_callback:
+    parameters:
+      info:
+        type: vcatalog_table_modify_finalize_info
+        description: Borrowed opaque handle to the modification.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection running the statement. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement modifying the table.
+    return_type: void
+
+  vcatalog_table_alter_callback:
+    parameters:
+      info:
+        type: vcatalog_table_alter_info
+        description: Borrowed opaque handle to the alteration.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection altering the table. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement altering the table.
+    return_type: void
+
+  vcatalog_index_find_callback:
+    parameters:
+      info:
+        type: vcatalog_index_find_info
+        description: Borrowed opaque handle to the request.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection the index is found for. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement that needed the index.
+    return_type: void
+
+  vcatalog_index_list_callback:
+    parameters:
+      info:
+        type: vcatalog_index_list_info
+        description: Borrowed opaque handle to the listing.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection listing the indexes. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement listing the indexes.
+    return_type: void
+
+  vcatalog_index_create_callback:
+    parameters:
+      info:
+        type: vcatalog_entry_create_info
+        description: Borrowed opaque handle to what creating any kind of entry has in common.
+      index_info:
+        type: vcatalog_index_create_info
+        description: Borrowed opaque handle to the index to create.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection creating the index. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement creating the index.
+    return_type: void
+
+  vcatalog_index_drop_callback:
+    parameters:
+      info:
+        type: vcatalog_entry_drop_info
+        description: Borrowed opaque handle to what dropping any kind of entry has in common.
+      index_info:
+        type: vcatalog_index_drop_info
+        description: Borrowed opaque handle to the index to drop.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection dropping the index. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement dropping the index.
+    return_type: void
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Functions
+#-----------------------------------------------------------------------------------------------------------------------
+functions:
+  #---------------------------------------------------------------------------------------------------------------------
+  # Callbacks of the Vcatalog
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_set_table_modify_begin_callback:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Sets the optional table modify begin callback of the vcatalog, invoked when a statement starts to modify the rows
+      of a table of a database of its type: `INSERT`, `UPDATE`, `DELETE`, and `CREATE TABLE ... AS` once the table is
+      created.
+
+      The callback tells the kind of modification and the columns it changes from
+      `[[vcatalog_table_modify_begin_info]]`, may set the types it wants to receive the columns in, and sets the state
+      the sink and finalize callbacks receive with `[[vcatalog_table_modify_begin_set_state]]`. Without both a begin and
+      a sink callback, modifying the rows of a table fails as not supported.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_table_modify_begin_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_table_modify_sink_callback:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Sets the optional table modify sink callback of the vcatalog, invoked with every batch of rows of a modification
+      the begin callback began, see `[[vcatalog_table_modify_sink_get_chunk]]` for what the batch holds.
+
+      The callback applies the rows to the backing store, or collects them until the finalize callback. A modification
+      of no rows invokes it never.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_table_modify_sink_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_table_modify_finalize_callback:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Sets the optional table modify finalize callback of the vcatalog, invoked once a modification has received all of
+      its rows, before the statement completes.
+
+      The callback completes the modification, and may report how many rows it changed with
+      `[[vcatalog_table_modify_finalize_set_row_count]]`. Without a finalize callback, or when it reports none, the
+      statement reports the number of rows the sink callback received. The state of the modification is destroyed after
+      the statement completes, whether the finalize callback was invoked or the statement failed.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_table_modify_finalize_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_table_alter_callback:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Sets the optional table alter callback of the vcatalog, invoked for `ALTER TABLE` statements that rename a table
+      of a database of its type, rename one of its columns, add a column or drop one.
+
+      The callback alters the table in the backing store. The table stays owned by the implementation, which must keep
+      it alive as the notes of the vcatalog module describe: the find callbacks hand out the table as it is after the
+      alteration from then on. Without a table alter callback, altering a table fails as not supported.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_table_alter_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_index_find_callback:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Sets the optional index find callback of the vcatalog, invoked whenever DuckDB resolves the name of an index in a
+      schema of a database of its type, e.g. for `DROP INDEX`.
+
+      The callback resolves the name with `[[vcatalog_index_find_set_index]]`, or leaves it unresolved when the schema
+      has no such index. Without an index find callback, no index of a database of the type can be resolved by name.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_index_find_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_index_list_callback:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Sets the optional index list callback of the vcatalog, invoked whenever DuckDB lists the indexes of a schema of a
+      database of its type, e.g. for `duckdb_indexes()`.
+
+      The callback adds every index of the schema with `[[vcatalog_index_list_add_index]]`. Without an index list
+      callback, the schemas of a database of the type list no indexes.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_index_list_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_index_create_callback:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Sets the optional index create callback of the vcatalog, invoked for `CREATE INDEX` on a table of a database of
+      its type, unless the index exists and the statement says `IF NOT EXISTS`.
+
+      The callback creates the index `[[vcatalog_index_create_info]]` describes in the backing store, and may report the
+      index entry it built for it with `[[vcatalog_index_create_set_index]]`. Without an index create callback, creating
+      an index fails as not supported.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_index_create_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_index_drop_callback:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Sets the optional index drop callback of the vcatalog, invoked for `DROP INDEX` of an index the index find
+      callback found.
+
+      The callback drops the index `[[vcatalog_index_drop_get_index]]` gives in the backing store. The handle stays
+      owned by the implementation, which must keep it alive as the notes of the vcatalog module describe. Without an
+      index drop callback, dropping an index fails as not supported.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_index_drop_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Table Builder
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_table_builder_set_column_default:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Sets the default of a column of the table being built, as the SQL of an expression in DuckDB's dialect, e.g. `42`
+      or `'text'`.
+
+      DuckDB fills in the default for the column when an `INSERT` leaves it out, and reports it, e.g. in
+      `duckdb_columns()`. The expression must not refer to columns. Fails if the index is out of bounds, or the SQL is
+      not a single expression. Calling this again replaces the default of the column.
+    parameters:
+      builder:
+        type: vcatalog_table_builder
+        description: The builder of the table.
+      index:
+        type: idx
+        description: The index of the column, in the order the columns were added.
+      sql:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The SQL of the default. Borrowed and copied.
+      sql_length:
+        type: idx
+        description: |
+          The length of `sql` in bytes. `sql` must be valid UTF-8, need not be null-terminated, and may be NULL only
+          when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_builder_add_primary_key_column:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Adds a column to the primary key of the table being built.
+
+      DuckDB reports the primary key, e.g. in `duckdb_constraints()` and `DESCRIBE`, and declares its columns `NOT
+      NULL`. It does not check the rows against it: the backing store does. The columns of the key are in the order they
+      are added. Fails if the index is out of bounds or the column is already part of the key.
+    parameters:
+      builder:
+        type: vcatalog_table_builder
+        description: The builder of the table.
+      index:
+        type: idx
+        description: The index of the column, in the order the columns were added.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_builder_set_row_id:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Declares whether the table being built has a row id: a `BIGINT` that identifies a row within the table, as the
+      `rowid` column of a table of DuckDB does.
+
+      A table with a row id has the virtual column `rowid`, which a statement can select, and which `UPDATE` and
+      `DELETE` find the rows to change by. A scan of the table produces it when the engine asks for the column
+      `DUCKDB_V2_TABLE_VIRTUAL_COLUMN_ROW_ID` (see `[[data_source_exec_get_column_index]]`), so the scan function must
+      have projection pushdown. Defaults to false.
+    parameters:
+      builder:
+        type: vcatalog_table_builder
+        description: The builder of the table.
+      has_row_id:
+        type: bool
+        description: Whether the table has a row id.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Table Modify Begin Info
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_table_modify_begin_get_transaction_state:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Retrieves the transaction state of the transaction the modification runs in, as set via
+      `[[vcatalog_transaction_begin_set_transaction_state]]`.
+    parameters:
+      info:
+        type: vcatalog_table_modify_begin_info
+        description: The info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the transaction state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_begin_get_table:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: Retrieves the table the modification changes.
+    parameters:
+      info:
+        type: vcatalog_table_modify_begin_info
+        description: The info handle.
+      table:
+        type: vcatalog_table
+        indirection: 1
+        kind: OUT
+        description: Receives the borrowed table handle.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_begin_get_kind:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: Retrieves what the modification does.
+    parameters:
+      info:
+        type: vcatalog_table_modify_begin_info
+        description: The info handle.
+      kind:
+        type: VCATALOG_TABLE_MODIFICATION
+        indirection: 1
+        kind: OUT
+        description: Receives the kind of the modification.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_begin_get_column_count:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Retrieves how many columns of the table the modification writes: every column of the table for an insert, the
+      columns the `SET` clause assigns for an update, and none for a delete.
+    parameters:
+      info:
+        type: vcatalog_table_modify_begin_info
+        description: The info handle.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of columns.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_begin_get_column_index:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Retrieves which column of the table the modification writes at the given position, as the index of the column in
+      the table. The columns of an insert are those of the table, in order.
+    parameters:
+      info:
+        type: vcatalog_table_modify_begin_info
+        description: The info handle.
+      position:
+        type: idx
+        description: The position among the columns the modification writes.
+      index:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the index of the column in the table.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_begin_set_column_type:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Sets the type the sink callback receives the column at the given position in: DuckDB casts the values to it, and
+      fails the statement when a value cannot be cast.
+
+      Defaults to the type of the column in the table. Useful when the backing store keeps a column in another type,
+      e.g. dates as text.
+    parameters:
+      info:
+        type: vcatalog_table_modify_begin_info
+        description: The info handle.
+      position:
+        type: idx
+        description: The position among the columns the modification writes.
+      type:
+        type: logical_type
+        description: The type to receive the column in. Borrowed.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_begin_set_state:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Sets the state of the modification, retrievable from the sink and finalize callbacks.
+
+      The opaque handle bundles the pointer with an optional destructor, invoked once the statement is done with the
+      modification, whether it completed or failed. Calling this again replaces the previous state, destroying it.
+    parameters:
+      info:
+        type: vcatalog_table_modify_begin_info
+        description: The info handle.
+      data:
+        type: opaque
+        indirection: 1
+        description: Opaque handle bundling the state pointer plus an optional destructor.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Table Modify Sink Info
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_table_modify_sink_get_transaction_state:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Retrieves the transaction state of the transaction the modification runs in, as set via
+      `[[vcatalog_transaction_begin_set_transaction_state]]`.
+    parameters:
+      info:
+        type: vcatalog_table_modify_sink_info
+        description: The info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the transaction state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_sink_get_state:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: Retrieves the state of the modification, as set by the begin callback.
+    parameters:
+      info:
+        type: vcatalog_table_modify_sink_info
+        description: The info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_sink_get_chunk:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Retrieves the batch of rows: first the columns the modification writes, in the order
+      `[[vcatalog_table_modify_begin_get_column_index]]` gives and in the types set with
+      `[[vcatalog_table_modify_begin_set_column_type]]`, then, for an update or a delete, the row ids of the rows as a
+      last `BIGINT` column. A delete receives the row ids only.
+
+      The chunk is borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_table_modify_sink_info
+        description: The info handle.
+      chunk:
+        type: data_chunk
+        indirection: 1
+        kind: OUT
+        description: Receives the borrowed chunk.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Table Modify Finalize Info
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_table_modify_finalize_get_transaction_state:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Retrieves the transaction state of the transaction the modification runs in, as set via
+      `[[vcatalog_transaction_begin_set_transaction_state]]`.
+    parameters:
+      info:
+        type: vcatalog_table_modify_finalize_info
+        description: The info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the transaction state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_finalize_get_state:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: Retrieves the state of the modification, as set by the begin callback.
+    parameters:
+      info:
+        type: vcatalog_table_modify_finalize_info
+        description: The info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_finalize_set_row_count:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Sets the number of rows the statement reports as changed. Defaults to the number of rows the sink callback
+      received.
+    parameters:
+      info:
+        type: vcatalog_table_modify_finalize_info
+        description: The info handle.
+      count:
+        type: idx
+        description: The number of rows changed.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Table Alter Info
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_table_alter_get_transaction_state:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Retrieves the transaction state of the transaction the alteration runs in, as set via
+      `[[vcatalog_transaction_begin_set_transaction_state]]`.
+    parameters:
+      info:
+        type: vcatalog_table_alter_info
+        description: The info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the transaction state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_alter_get_table:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: Retrieves the table to alter.
+    parameters:
+      info:
+        type: vcatalog_table_alter_info
+        description: The info handle.
+      table:
+        type: vcatalog_table
+        indirection: 1
+        kind: OUT
+        description: Receives the borrowed table handle.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_alter_get_kind:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: Retrieves what the alteration does.
+    parameters:
+      info:
+        type: vcatalog_table_alter_info
+        description: The info handle.
+      kind:
+        type: VCATALOG_TABLE_ALTERATION
+        indirection: 1
+        kind: OUT
+        description: Receives the kind of the alteration.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_alter_get_column_name:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Retrieves the name of the existing column the alteration renames or drops, as the table names it. Fails for the
+      other kinds of alterations. The name is borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_table_alter_info
+        description: The info handle.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_alter_get_new_name:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Retrieves the new name of the table or the column the alteration renames, or the name of the column it adds. Fails
+      for a drop. The name is borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_table_alter_info
+        description: The info handle.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_alter_get_column_type:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Retrieves an owned copy of the type of the column the alteration adds. Fails for the other kinds of alterations.
+      The caller must destroy it with `[[logical_type_destroy]]`.
+    parameters:
+      info:
+        type: vcatalog_table_alter_info
+        description: The info handle.
+      type:
+        type: logical_type
+        indirection: 1
+        kind: OUT
+        description: Receives the type. Owned by the caller.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_alter_get_column_default:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Retrieves the default of the column the alteration adds, as the SQL of its expression in DuckDB's dialect. Fails
+      for the other kinds of alterations. A column without a default has none: `present` then receives false and `sql`
+      is left untouched. The SQL is borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_table_alter_info
+        description: The info handle.
+      sql:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the SQL of the default. Valid only for the duration of the callback.
+      sql_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*sql` in bytes. `*sql` is not guaranteed to be null-terminated.
+      present:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the column has a default.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Index Builder
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_index_builder_create_from_sql:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Creates a builder for an index of the given table, described by a `CREATE INDEX` statement in DuckDB's dialect,
+      e.g. `CREATE UNIQUE INDEX i ON t(a, lower(b))`.
+
+      The index takes its name, its uniqueness and its expressions from the statement, and is an index of the schema of
+      the table. The catalog, schema and table the statement names are ignored: the index is one of `table`. Fails if
+      the SQL is not a single `CREATE INDEX` statement, or an expression refers to a column the table does not have. The
+      SQL is borrowed and copied. The caller owns the returned builder and must destroy it with
+      `[[vcatalog_index_builder_destroy]]`.
+    role: constructor
+    belongs_to: vcatalog_index_builder
+    parameters:
+      table:
+        type: vcatalog_table
+        description: The table the index is of.
+      sql:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The `CREATE INDEX` statement. Borrowed and copied.
+      sql_length:
+        type: idx
+        description: |
+          The length of `sql` in bytes. `sql` must be valid UTF-8, need not be null-terminated, and may be NULL only
+          when this is 0.
+      builder:
+        type: vcatalog_index_builder
+        indirection: 1
+        kind: OUT
+        description: On success, receives the newly created builder. Owned by the caller.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_index_builder_destroy:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: Destroys an index builder. Does nothing if `builder` or `*builder` is null.
+    role: destructor
+    belongs_to: vcatalog_index_builder
+    parameters:
+      builder:
+        type: vcatalog_index_builder
+        indirection: 1
+        description: The builder to destroy. Set to null.
+    return_type: ERROR
+
+  vcatalog_index_builder_set_state:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Sets the implementation's own state of the index being built, retrievable from the index via
+      `[[vcatalog_index_get_state]]`.
+
+      DuckDB never reads the state itself. The builder shares it with every index it builds from now on. The opaque
+      handle bundles the pointer with an optional destructor, invoked once the builder and every index sharing the state
+      are destroyed. Calling this again replaces the state of the builder.
+    parameters:
+      builder:
+        type: vcatalog_index_builder
+        description: The builder to set the state of.
+      data:
+        type: opaque
+        indirection: 1
+        description: Opaque handle bundling the state pointer plus an optional destructor.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_index_builder_build:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Builds an index. Building an index does not make it visible: DuckDB only sees the indexes the find and list
+      callbacks hand it. The caller owns the returned handle and must destroy it with `[[vcatalog_index_destroy]]`,
+      within the rules of the notes of the vcatalog module, and before the schema.
+    role: constructor
+    belongs_to: vcatalog_index
+    parameters:
+      builder:
+        type: vcatalog_index_builder
+        description: The builder to build an index from.
+      index:
+        type: vcatalog_index
+        indirection: 1
+        kind: OUT
+        description: On success, receives the newly built index. Owned by the caller.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Index
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_index_destroy:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Destroys an index, and with it the state it shares, once no other index or builder shares it. Does nothing if
+      `index` or `*index` is null. The index must not be in use, see the notes of the vcatalog module.
+    role: destructor
+    belongs_to: vcatalog_index
+    parameters:
+      index:
+        type: vcatalog_index
+        indirection: 1
+        description: The index to destroy. Set to null.
+    return_type: ERROR
+
+  vcatalog_index_get_name:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: Retrieves the name of the index. Borrowed, valid while the index is.
+    parameters:
+      index:
+        type: vcatalog_index
+        description: The index.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the name.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_index_get_state:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: Retrieves the implementation's own state of the index, as set on its builder.
+    parameters:
+      index:
+        type: vcatalog_index
+        description: The index.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Index Find Info
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_index_find_get_transaction_state:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Retrieves the transaction state of the transaction the request runs in, as set via
+      `[[vcatalog_transaction_begin_set_transaction_state]]`.
+    parameters:
+      info:
+        type: vcatalog_index_find_info
+        description: The info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the transaction state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_index_find_get_schema:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: Retrieves the schema the index is searched for in.
+    parameters:
+      info:
+        type: vcatalog_index_find_info
+        description: The info handle.
+      schema:
+        type: vcatalog_schema
+        indirection: 1
+        kind: OUT
+        description: Receives the borrowed schema handle.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_index_find_get_name:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Retrieves the name to resolve, as written in the statement. How it is matched is up to the vcatalog. The name is
+      borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_index_find_info
+        description: The info handle.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_index_find_set_index:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Reports the index the name refers to. The index must have been built in the schema it is searched for in. It stays
+      owned by the caller. Calling this again replaces what was reported before. If the callback reports none, nothing
+      is found.
+    parameters:
+      info:
+        type: vcatalog_index_find_info
+        description: The info handle.
+      index:
+        type: vcatalog_index
+        description: The index the name resolves to. Remains owned by the caller.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Index List Info
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_index_list_get_transaction_state:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Retrieves the transaction state of the transaction the listing runs in, as set via
+      `[[vcatalog_transaction_begin_set_transaction_state]]`.
+    parameters:
+      info:
+        type: vcatalog_index_list_info
+        description: The info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the transaction state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_index_list_get_schema:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: Retrieves the schema whose indexes are listed.
+    parameters:
+      info:
+        type: vcatalog_index_list_info
+        description: The info handle.
+      schema:
+        type: vcatalog_schema
+        indirection: 1
+        kind: OUT
+        description: Receives the borrowed schema handle.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_index_list_add_index:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Adds an index to the listing. The index must have been built in the schema whose indexes are listed. It stays
+      owned by the caller. An index added twice is listed once.
+    parameters:
+      info:
+        type: vcatalog_index_list_info
+        description: The info handle.
+      index:
+        type: vcatalog_index
+        description: The index to list. Remains owned by the caller.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Index Create Info
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_index_create_get_table:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: Retrieves the table the index is created on.
+    parameters:
+      info:
+        type: vcatalog_index_create_info
+        description: The info handle.
+      table:
+        type: vcatalog_table
+        indirection: 1
+        kind: OUT
+        description: Receives the borrowed table handle.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_index_create_is_unique:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: Retrieves whether the index is a `UNIQUE` index.
+    parameters:
+      info:
+        type: vcatalog_index_create_info
+        description: The info handle.
+      unique:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the index is unique.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_index_create_get_expression_count:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: Retrieves how many expressions the index has.
+    parameters:
+      info:
+        type: vcatalog_index_create_info
+        description: The info handle.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of expressions.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_index_create_get_expression:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Retrieves an expression of the index as SQL in DuckDB's dialect, with its column references unqualified, e.g. `a`
+      or `lower(b)`. Fails if the index is out of bounds. The SQL is borrowed and valid only for the duration of the
+      callback.
+    parameters:
+      info:
+        type: vcatalog_index_create_info
+        description: The info handle.
+      index:
+        type: idx
+        description: The index of the expression.
+      sql:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the SQL. Valid only for the duration of the callback.
+      sql_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*sql` in bytes. `*sql` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_index_create_set_index:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Reports the index created, built in the schema of the table. Optional: the index find callback finds the index
+      from then on either way. The index stays owned by the caller.
+    parameters:
+      info:
+        type: vcatalog_index_create_info
+        description: The info handle.
+      index:
+        type: vcatalog_index
+        description: The index created. Remains owned by the caller.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Index Drop Info
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_index_drop_get_index:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: Retrieves the index to drop.
+    parameters:
+      info:
+        type: vcatalog_index_drop_info
+        description: The info handle.
+      index:
+        type: vcatalog_index
+        indirection: 1
+        kind: OUT
+        description: Receives the borrowed index handle.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Attached Databases
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_database_find:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Finds the database attached under the given name that was attached with the vcatalog registered under the given
+      name, as the connection of the context sees it.
+
+      `database` receives null when no database is attached under the name, or when it is a database of another type.
+      The handle is borrowed and valid while the database stays attached: use it within the call that received the
+      context. Use it e.g. from the bind callback of a table function that takes the name of a database.
+    parameters:
+      context:
+        type: context
+        description: The context of the connection to look in.
+      vcatalog_name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name the vcatalog was registered under. Borrowed and copied.
+      vcatalog_name_length:
+        type: idx
+        description: |
+          The length of `vcatalog_name` in bytes. `vcatalog_name` must be valid UTF-8, need not be null-terminated, and
+          may be NULL only when this is 0.
+      database_name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name the database is attached under. Borrowed and copied.
+      database_name_length:
+        type: idx
+        description: |
+          The length of `database_name` in bytes. `database_name` must be valid UTF-8, need not be null-terminated, and
+          may be NULL only when this is 0.
+      database:
+        type: vcatalog_database
+        indirection: 1
+        kind: OUT
+        description: Receives the borrowed database handle, or null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_database_get_transaction_state:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Retrieves the transaction state of the transaction the connection of the context runs on the database, beginning
+      the transaction on the database first when the connection's transaction has not used it yet.
+
+      With `modifies` set, the transaction also counts as writing to the database: this fails when the transaction is
+      read-only, or already writes to another database. Use it e.g. to run a query of the backing store in the
+      transaction of the statement calling a table function.
+    parameters:
+      database:
+        type: vcatalog_database
+        description: The database.
+      context:
+        type: context
+        description: The context of the connection whose transaction to use.
+      modifies:
+        type: bool
+        description: Whether the caller writes to the database in the transaction.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the transaction state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
