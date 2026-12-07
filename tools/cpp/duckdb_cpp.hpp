@@ -8070,6 +8070,11 @@ public:
 		/// @throws InvalidInputException When the name is empty.
 		auto SetDefaultSchema(std::string_view name) -> void;
 
+		/// Enables query pushdown for the database: DuckDB offers the queries that read only from it to
+		/// `VirtualDatabase::PushdownQuery`. The database then counts as remote: a two-part name such as
+		/// `<database>.<x>` is not checked against its schemas.
+		auto EnableQueryPushdown() -> void;
+
 		/// The user data set via `VirtualCatalog::SetUserData`.
 		/// @throws InvalidInputException When none was set.
 		template <class T>
@@ -8105,6 +8110,7 @@ public:
 	class SchemaListInput;
 	class SchemaCreateInput;
 	class SchemaDropInput;
+	class QueryPushdownInput;
 
 	/// Begins a transaction on the database. Called under a lock of the connection, before the transaction is
 	/// first used: keep it cheap, and defer the work of beginning to the first use where possible.
@@ -8122,6 +8128,13 @@ public:
 	/// Drops a schema `FindSchema` found: DuckDB handles `IF EXISTS` itself. The object has to outlive the
 	/// transactions that still use it. Fails as not supported unless overridden.
 	virtual auto DropSchema(VirtualSchemaEntry &schema, SchemaDropInput &input) -> void;
+
+	/// Offered every query that reads only from the database, once `AttachInput::EnableQueryPushdown` enabled pushdown
+	/// for it: a `SELECT` or a set operation, the whole statement or a part of it. Claim the query by naming a table
+	/// function producing its result with `QueryPushdownInput::SetFunctionName`, or leave it to DuckDB by not claiming
+	/// it. Only claim a query whose result is exactly the one DuckDB would produce. Leaves every query to DuckDB unless
+	/// overridden.
+	virtual auto PushdownQuery(QueryPushdownInput &input) -> void;
 
 	/// The transaction the connection of `context` runs on this database, begun first when the connection's
 	/// transaction has not used the database yet. With `modifies`, the transaction also counts as writing to the
@@ -8182,6 +8195,40 @@ public:
 		SchemaListInput(void *info, void *context);
 
 		void *info;
+	};
+
+	/// What `PushdownQuery` works with. Borrowed, valid only for the call.
+	class QueryPushdownInput final {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The context of the connection binding the query. Borrowed, valid only for the call.
+		auto GetContext() -> Context &;
+		/// The query, as the JSON `json_serialize_sql` produces for a query node, without the properties that are
+		/// null or empty. Its tables are referenced without the name of the database. Borrowed, valid only for the
+		/// call.
+		auto GetQuery() const -> std::string_view;
+		/// The number of columns DuckDB would produce for the query.
+		auto GetColumnCount() const -> idx_t;
+		/// The name DuckDB would give a column of the query. Borrowed, valid only for the call.
+		auto GetColumnName(idx_t index) const -> std::string_view;
+		/// The type DuckDB would give a column of the query.
+		auto GetColumnType(idx_t index) const -> LogicalType;
+
+		/// Claims the query: DuckDB calls the table function instead, takes its first columns in order and casts
+		/// them to the types of the query.
+		auto SetFunctionName(std::string_view name) -> void;
+		auto SetFunctionName(const QualifiedName &name) -> void;
+		/// Appends a positional argument of the table function. Positional arguments come before named ones.
+		auto AddArgument(const Value &value) -> void;
+		/// Appends a named argument of the table function, as `name := value`.
+		auto AddNamedArgument(std::string_view name, const Value &value) -> void;
+
+	private:
+		QueryPushdownInput(void *info, void *context);
+
+		void *info;
+		Context context;
 	};
 
 	/// What `CreateSchema` works with. Borrowed, valid only for the call.

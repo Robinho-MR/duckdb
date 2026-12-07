@@ -24880,6 +24880,217 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_transaction_modifies(
 
 /* --- Struct definitions for vcatalog_modify --- */
 
+/* ============================================================================
+ * MODULE: vcatalog_pushdown
+ * ============================================================================ */
+
+/* --- Enums for vcatalog_pushdown --- */
+
+/* --- Struct forward declarations for vcatalog_pushdown --- */
+
+/* --- Types for vcatalog_pushdown --- */
+
+/*!
+ * A borrowed opaque handle to a query offered for pushdown, received by the query pushdown callback and valid only for
+ * the duration of that call. It gives access to the query and its columns, and claims it.
+ */
+typedef struct _duckdb_v2_vcatalog_query_pushdown_info {
+	void *internal_ptr;
+} * duckdb_v2_vcatalog_query_pushdown_info_handle;
+
+/* --- Constants for vcatalog_pushdown --- */
+
+/* --- Function pointer typedefs for vcatalog_pushdown --- */
+
+typedef void (*duckdb_v2_vcatalog_query_pushdown_callback_fn)(duckdb_v2_vcatalog_query_pushdown_info_handle info,
+                                                              duckdb_v2_vcatalog_database_handle database,
+                                                              duckdb_v2_context_handle context,
+                                                              duckdb_v2_error_info_handle *err);
+
+/* --- Functions for vcatalog_pushdown --- */
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional query pushdown callback of the vcatalog, invoked with the queries that read only from a database of
+ * its type that enabled pushdown, see `duckdb_v2_vcatalog_attach_enable_query_pushdown()`.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_query_pushdown_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_query_pushdown_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Enables query pushdown for the database being attached: the queries that read only from it are offered to the query
+ * pushdown callback of its vcatalog. Fails when the vcatalog has no query pushdown callback.
+ *
+ * A database with pushdown enabled counts as a remote database: DuckDB does not resolve a two-part name such as
+ * `<database>.<table>` against the schemas of the database, only against its default schema.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param info The attach info handle.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_enable_query_pushdown(duckdb_v2_vcatalog_attach_info_handle info,
+                                                                             duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the query, as the JSON `json_serialize_sql` produces for a query node, without the properties that are null
+ * or empty. The tables of the database are referenced by schema and name, without the name of the database. The JSON is
+ * borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param info The info handle.
+ * @param json Receives a borrowed pointer to the JSON. Valid only for the duration of the callback.
+ * @param json_length Receives the length of `*json` in bytes. `*json` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_query_pushdown_get_query(duckdb_v2_vcatalog_query_pushdown_info_handle info, const char **json,
+                                            idx_t *json_length, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the number of columns DuckDB would produce for the query.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param info The info handle.
+ * @param count Receives the number of columns.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_query_pushdown_get_column_count(
+    duckdb_v2_vcatalog_query_pushdown_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the name DuckDB would give a column of the query. Fails for an index out of range. The name is borrowed and
+ * valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param info The info handle.
+ * @param index The position of the column.
+ * @param name Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_query_pushdown_get_column_name(
+    duckdb_v2_vcatalog_query_pushdown_info_handle info, idx_t index, const char **name, idx_t *name_length,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves an owned copy of the type DuckDB would give a column of the query. Fails for an index out of range. The
+ * caller must destroy it with `duckdb_v2_logical_type_destroy()`.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param info The info handle.
+ * @param index The position of the column.
+ * @param type Receives the type. Owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_query_pushdown_get_column_type(
+    duckdb_v2_vcatalog_query_pushdown_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Claims the query by naming the table function that produces its result, called with the arguments added with
+ * `duckdb_v2_vcatalog_query_pushdown_add_argument()` and `duckdb_v2_vcatalog_query_pushdown_add_named_argument()`. The
+ * function must produce at least as many columns as the query, which DuckDB takes in order and casts to the types of
+ * the columns of the query. The name is borrowed and copied, and resolved when the call is bound. Calling this again
+ * replaces the name and keeps the arguments added so far.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param info The info handle.
+ * @param name The table function to call instead. Borrowed and copied.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_query_pushdown_set_function_name(
+    duckdb_v2_vcatalog_query_pushdown_info_handle info, duckdb_v2_qname_handle name, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Appends a positional argument to the table function that claims the query. Positional arguments are passed in the
+ * order they are added, before any named ones. Requires `duckdb_v2_vcatalog_query_pushdown_set_function_name()` to have
+ * been called first.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param info The info handle.
+ * @param value The argument value. Borrowed and copied.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_query_pushdown_add_argument(
+    duckdb_v2_vcatalog_query_pushdown_info_handle info, duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Appends a named argument to the table function that claims the query, as writing `name := value` at the call site.
+ * Requires `duckdb_v2_vcatalog_query_pushdown_set_function_name()` to have been called first.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param info The info handle.
+ * @param name The name of the parameter to bind the value to. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and must
+ * not be 0.
+ * @param value The argument value. Borrowed and copied.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_query_pushdown_add_named_argument(
+    duckdb_v2_vcatalog_query_pushdown_info_handle info, const char *name, idx_t name_length,
+    duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
+#endif
+
+/* --- Struct definitions for vcatalog_pushdown --- */
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,15 +1,23 @@
+//===----------------------------------------------------------------------===//
+//                         DuckDB
+//
+// duckdb/common/serializer/json_serializer.hpp
+//
+//
+//===----------------------------------------------------------------------===//
+
 #pragma once
 
-#include "json_common.hpp"
 #include "duckdb/common/serializer/serializer.hpp"
+#include "yyjson.hpp"
 
 namespace duckdb {
 
 struct JsonSerializer : Serializer {
 private:
-	yyjson_mut_doc *doc;
-	yyjson_mut_val *current_tag;
-	vector<yyjson_mut_val *> stack;
+	duckdb_yyjson::yyjson_mut_doc *doc;
+	duckdb_yyjson::yyjson_mut_val *current_tag;
+	vector<duckdb_yyjson::yyjson_mut_val *> stack;
 	vector<bool> stack_can_be_omitted;
 	vector<bool> property_can_be_omitted;
 
@@ -19,7 +27,7 @@ private:
 	bool skip_if_empty = false;
 
 	// Get the current json value
-	inline yyjson_mut_val *Current() {
+	inline duckdb_yyjson::yyjson_mut_val *Current() {
 		return stack.back();
 	};
 	inline bool CurrentPropertyCanBeOmitted() {
@@ -27,39 +35,40 @@ private:
 	}
 
 	// Either adds a value to the current object with the current tag, or appends it to the current array
-	void PushValue(yyjson_mut_val *val);
+	void PushValue(duckdb_yyjson::yyjson_mut_val *val);
 
 public:
-	explicit JsonSerializer(yyjson_mut_doc *doc, bool skip_if_null, bool skip_if_empty, bool skip_if_default,
-	                        SerializationOptions options_p = SerializationOptions())
-	    : doc(doc), stack({yyjson_mut_obj(doc)}), stack_can_be_omitted({false}), skip_if_null(skip_if_null),
-	      skip_if_empty(skip_if_empty) {
+	explicit JsonSerializer(duckdb_yyjson::yyjson_mut_doc *doc, bool skip_if_null, bool skip_if_empty,
+	                        bool skip_if_default, SerializationOptions options_p = SerializationOptions())
+	    : doc(doc), stack({duckdb_yyjson::yyjson_mut_obj(doc)}), stack_can_be_omitted({false}),
+	      skip_if_null(skip_if_null), skip_if_empty(skip_if_empty) {
 		options = std::move(options_p);
 		options.serialize_enum_as_string = true;
 		options.serialize_default_values = !skip_if_default;
 	}
 
 	template <class T>
-	static yyjson_mut_val *Serialize(T &value, yyjson_mut_doc *doc, bool skip_if_null, bool skip_if_empty,
-	                                 bool skip_if_default, SerializationOptions options_p = SerializationOptions()) {
+	static duckdb_yyjson::yyjson_mut_val *Serialize(T &value, duckdb_yyjson::yyjson_mut_doc *doc, bool skip_if_null,
+	                                                bool skip_if_empty, bool skip_if_default,
+	                                                SerializationOptions options_p = SerializationOptions()) {
 		JsonSerializer serializer(doc, skip_if_null, skip_if_empty, skip_if_default, options_p);
 		value.Serialize(serializer);
 		return serializer.GetRootObject();
 	}
 
+	//! Serializes the value to a JSON string, skipping null, empty and default properties
 	template <class T>
 	static string SerializeToString(T &value) {
-		auto doc = yyjson_mut_doc_new(nullptr);
-		JsonSerializer serializer(doc, false, false, false);
+		auto doc = duckdb_yyjson::yyjson_mut_doc_new(nullptr);
+		JsonSerializer serializer(doc, true, true, true);
 		value.Serialize(serializer);
-		auto result_obj = serializer.GetRootObject();
-		idx_t len = 0;
-		auto data = yyjson_mut_val_write_opts(result_obj, JSONCommon::WRITE_PRETTY_FLAG, nullptr,
-		                                      reinterpret_cast<size_t *>(&len), nullptr);
-		return string(data, len);
+		return WriteToString(doc, serializer.GetRootObject());
 	}
 
-	yyjson_mut_val *GetRootObject() {
+	//! Writes the value as JSON and frees the document
+	static string WriteToString(duckdb_yyjson::yyjson_mut_doc *doc, duckdb_yyjson::yyjson_mut_val *value);
+
+	duckdb_yyjson::yyjson_mut_val *GetRootObject() {
 		D_ASSERT(stack.size() == 1); // or we forgot to pop somewhere
 		return stack.front();
 	};
