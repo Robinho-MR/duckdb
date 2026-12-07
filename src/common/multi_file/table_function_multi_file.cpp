@@ -19,9 +19,12 @@ namespace duckdb {
 //===--------------------------------------------------------------------===//
 class TableFunctionMultiFileGlobalState : public GlobalTableFunctionState {
 public:
-	//! The operator the files are scanned for, and how many files that scan reads
+	explicit TableFunctionMultiFileGlobalState(const MultiFileList &file_list_p) : file_list(file_list_p) {
+	}
+
+	//! The operator and file list of the scan
 	optional_ptr<const PhysicalOperator> op;
-	idx_t file_count = 1;
+	const MultiFileList &file_list;
 	//! What the wrapped function has reported for the files of this scan - collected whenever a file may have
 	//! counted more, so that a reader can be released without losing what it counted.
 	//! "scanned" is handed over and cleared on every report - the profiler sums what each thread reports, so a
@@ -73,6 +76,10 @@ bool TableFunctionFileReader::UseCastMap() const {
 	return settings.supports_cast_map;
 }
 
+bool TableFunctionFileReader::SupportsDeletionFilter() const {
+	return settings.supports_deletion_filter;
+}
+
 void TableFunctionFileReader::BindFunction(ClientContext &context, const TableFunctionFileReaderOptions &options,
                                            const MultiFileOptions &file_options, bool schema_only,
                                            optional_ptr<const FunctionData> file_bind_data) {
@@ -94,6 +101,7 @@ void TableFunctionFileReader::BindFunction(ClientContext &context, const TableFu
 	vector<Identifier> input_table_names;
 	TableFunctionRef empty_ref;
 	BoundTableFunction bound_function(function);
+	bound_function.SetCallArguments(inputs, parameters);
 	TableFunctionBindInput bind_input(inputs, parameters, input_table_types, input_table_names,
 	                                  function.function_info.get(), nullptr, bound_function, empty_ref);
 	TableFunctionFileBindInput file_input;
@@ -166,7 +174,8 @@ unique_ptr<BaseStatistics> TableFunctionUnionData::GetStatistics(ClientContext &
 	}
 	for (idx_t col_idx = 0; col_idx < names.size(); col_idx++) {
 		if (Identifier(names[col_idx]) == name) {
-			return statistics(context, bind_data.get(), col_idx);
+			TableFunctionGetStatisticsInput input(bind_data.get(), ColumnIndex(col_idx));
+			return statistics(context, input);
 		}
 	}
 	return nullptr;
@@ -177,7 +186,8 @@ unique_ptr<BaseStatistics> TableFunctionUnionData::GetVirtualColumnStatistics(Cl
 	if (!statistics || !bind_data) {
 		return nullptr;
 	}
-	return statistics(context, bind_data.get(), virtual_column_id);
+	TableFunctionGetStatisticsInput input(bind_data.get(), ColumnIndex(virtual_column_id));
+	return statistics(context, input);
 }
 
 shared_ptr<BaseUnionData> TableFunctionFileReader::GetUnionData(idx_t file_idx) {
@@ -186,7 +196,7 @@ shared_ptr<BaseUnionData> TableFunctionFileReader::GetUnionData(idx_t file_idx) 
 	result->types = types;
 	result->cardinality = cardinality;
 	result->bind_data = bind_data;
-	result->statistics = function.statistics;
+	result->statistics = function.statistics_extended;
 	if (file_idx == 0) {
 		// keep the first reader around so we don't need to bind it again
 		result->reader = shared_from_this();
@@ -195,12 +205,13 @@ shared_ptr<BaseUnionData> TableFunctionFileReader::GetUnionData(idx_t file_idx) 
 }
 
 unique_ptr<BaseStatistics> TableFunctionFileReader::GetStatistics(ClientContext &context, const Identifier &name) {
-	if (!function.statistics || !bind_data) {
+	if (!function.statistics_extended || !bind_data) {
 		return nullptr;
 	}
 	for (idx_t col_idx = 0; col_idx < names.size(); col_idx++) {
 		if (names[col_idx] == name) {
-			return function.statistics(context, bind_data.get(), col_idx);
+			TableFunctionGetStatisticsInput input(bind_data.get(), ColumnIndex(col_idx));
+			return function.statistics_extended(context, input);
 		}
 	}
 	return nullptr;
@@ -208,10 +219,11 @@ unique_ptr<BaseStatistics> TableFunctionFileReader::GetStatistics(ClientContext 
 
 unique_ptr<BaseStatistics> TableFunctionFileReader::GetVirtualColumnStatistics(ClientContext &context,
                                                                                column_t virtual_column_id) {
-	if (!function.statistics || !bind_data) {
+	if (!function.statistics_extended || !bind_data) {
 		return nullptr;
 	}
-	return function.statistics(context, bind_data.get(), virtual_column_id);
+	TableFunctionGetStatisticsInput input(bind_data.get(), ColumnIndex(virtual_column_id));
+	return function.statistics_extended(context, input);
 }
 
 void TableFunctionFileReader::AddVirtualColumn(column_t virtual_column_id) {
@@ -266,7 +278,7 @@ TableFunctionInitInput TableFunctionFileReader::GetInitInput(TableFunctionFileIn
 		file_input.filter_global_indices = filter_global_indices;
 	}
 	file_input.file_index = file_list_idx;
-	file_input.file_count = scan_file_count;
+	file_input.file_list = scan_file_list;
 	if (!cast_map.empty()) {
 		file_input.cast_map = cast_map;
 	}
@@ -287,7 +299,7 @@ optional_idx TableFunctionFileReader::MaxThreads(ClientContext &context, GlobalT
 void TableFunctionFileReader::SetScanState(GlobalTableFunctionState &gstate) {
 	auto &scan_state = gstate.Cast<TableFunctionMultiFileGlobalState>();
 	scan_op = scan_state.op;
-	scan_file_count = scan_state.file_count;
+	scan_file_list = scan_state.file_list;
 }
 
 void TableFunctionFileReader::InitializeFunctionState(ClientContext &context) {
@@ -374,6 +386,15 @@ AsyncResult TableFunctionFileReader::ScheduleIO(ClientContext &context, GlobalTa
 	// the file may already have been finished while this batch was queued - collect what scheduling it counted
 	CollectMetrics(context, gstate);
 	return result;
+}
+
+optional_idx TableFunctionFileReader::GetScanAffinity(LocalTableFunctionState &lstate_p) {
+	if (!settings.get_scan_affinity) {
+		return optional_idx();
+	}
+	auto &lstate = lstate_p.Cast<TableFunctionMultiFileLocalState>();
+	TableFunctionInput input(bind_data.get(), lstate.local_state.get(), global_state.get());
+	return settings.get_scan_affinity(input);
 }
 
 AsyncResult TableFunctionFileReader::Scan(ClientContext &context, GlobalTableFunctionState &gstate,
@@ -670,9 +691,8 @@ void TableFunctionMultiFileWrapper::BindReader(ClientContext &context, vector<Lo
 unique_ptr<GlobalTableFunctionState>
 TableFunctionMultiFileWrapper::InitializeGlobalState(ClientContext &, MultiFileBindData &,
                                                      MultiFileGlobalState &global_state) {
-	auto result = make_uniq<TableFunctionMultiFileGlobalState>();
+	auto result = make_uniq<TableFunctionMultiFileGlobalState>(global_state.file_list);
 	result->op = global_state.op;
-	result->file_count = global_state.file_list.GetTotalFileCount();
 	return std::move(result);
 }
 
@@ -681,9 +701,9 @@ unique_ptr<LocalTableFunctionState> TableFunctionMultiFileWrapper::InitializeLoc
 	return make_uniq<TableFunctionMultiFileLocalState>(context);
 }
 
-bool TableFunctionMultiFileWrapper::SupportsReadAhead(const MultiFileBindData &bind_data) const {
+MultiFileReadAhead TableFunctionMultiFileWrapper::GetReadAheadType(const MultiFileBindData &bind_data) const {
 	if (!settings.supports_read_ahead || !settings.schedule_io) {
-		return false;
+		return MultiFileReadAhead::NONE;
 	}
 	auto &data = bind_data.bind_data->Cast<TableFunctionMultiFileData>();
 	auto file_bind_data = data.options.schema_bind_data;
@@ -691,7 +711,10 @@ bool TableFunctionMultiFileWrapper::SupportsReadAhead(const MultiFileBindData &b
 		// the schema was combined from the files rather than taken from one of them - ask the first of them
 		file_bind_data = bind_data.union_readers[0]->Cast<TableFunctionUnionData>().bind_data;
 	}
-	return settings.supports_read_ahead(file_bind_data.get());
+	if (!settings.supports_read_ahead(file_bind_data.get())) {
+		return MultiFileReadAhead::NONE;
+	}
+	return settings.get_scan_affinity ? MultiFileReadAhead::AFFINITY : MultiFileReadAhead::ORDERED;
 }
 
 void TableFunctionMultiFileWrapper::FinishReading(ClientContext &context, GlobalTableFunctionState &,
@@ -744,12 +767,12 @@ static constexpr idx_t MIN_ESTIMATED_BYTES_PER_ROW = 10;
 
 //! The row count the caller gives for the whole scan, read_parquet's explicit_cardinality (0 means not given). Looked
 //! up by name, by convention: read_parquet is the only wrapped function that declares it
-static optional_idx ExplicitCardinality(const TableFunctionMultiFileData &data) {
+static optional_idx ExplicitCardinality(Context &context, const TableFunctionMultiFileData &data) {
 	auto entry = data.options.named_parameters.find(Identifier("explicit_cardinality"));
 	if (entry == data.options.named_parameters.end() || entry->second.IsNull()) {
 		return optional_idx();
 	}
-	auto cardinality = entry->second.DefaultCastAs(LogicalType::UBIGINT).GetValue<uint64_t>();
+	auto cardinality = entry->second.CastAs(context, LogicalType::UBIGINT).GetValue<uint64_t>();
 	if (cardinality == 0) {
 		return optional_idx();
 	}
@@ -764,7 +787,7 @@ unique_ptr<NodeStatistics> TableFunctionMultiFileWrapper::GetCardinality(ClientC
 	}
 	auto &data = bind_data.bind_data->Cast<TableFunctionMultiFileData>();
 	auto result = make_uniq<NodeStatistics>();
-	auto explicit_cardinality = ExplicitCardinality(data);
+	auto explicit_cardinality = ExplicitCardinality(context.GetContext(), data);
 	if (explicit_cardinality.IsValid()) {
 		result->has_estimated_cardinality = true;
 		result->estimated_cardinality = explicit_cardinality.GetIndex();
@@ -932,9 +955,36 @@ TableFunction TableFunctionMultiFileWrapper::CreateFunction(TableFunction single
 	result.bind = bind ? bind : TableFunctionMultiFileBind;
 	// forward the options and the pushdown capabilities of the wrapped function
 	auto &signature = result.GetSignature();
-	auto wrapped_options = single_file_function.GetSignature().GetTypedKwargs();
+	// the multi-file reader takes its own options, so a keyword-only parameter of that name would never be passed on
+	for (idx_t i = 0; i < wrapped_signature.GetParameterCount(); i++) {
+		auto &param = wrapped_signature.GetParameter(i);
+		if (param.GetKind() == FunctionParameterKind::KEYWORD_ONLY && MultiFileReader::IsOption(param.GetName())) {
+			throw InvalidInputException("Table function %s cannot be wrapped in multi-file function %s: its named-only "
+			                            "parameter %s clashes with the multi-file option of that name",
+			                            single_file_function.name, result.name, param.GetName());
+		}
+	}
+	auto wrapped_options = wrapped_signature.GetTypedKwargs();
 	if (wrapped_options) {
 		signature.ExtendTypedKwargs([&](TypedKwargs &options) { options = options.Merge(*wrapped_options); });
+	}
+	// keyword-only parameters are options as well: the C API declares the options of a function that way
+	TypedKwargs keyword_parameters;
+	bool has_keyword_parameters = false;
+	for (idx_t i = 0; i < wrapped_signature.GetParameterCount(); i++) {
+		auto &param = wrapped_signature.GetParameter(i);
+		if (param.GetKind() != FunctionParameterKind::KEYWORD_ONLY) {
+			continue;
+		}
+		auto existing = signature.GetTypedKwargs();
+		if (existing && existing->Find(param.GetName())) {
+			continue;
+		}
+		keyword_parameters.Add(param.GetName(), param.GetType());
+		has_keyword_parameters = true;
+	}
+	if (has_keyword_parameters) {
+		signature.ExtendTypedKwargs([&](TypedKwargs &options) { options = options.Merge(keyword_parameters); });
 	}
 	result.projection_pushdown = single_file_function.projection_pushdown;
 	result.filter_pushdown = single_file_function.filter_pushdown;
@@ -952,7 +1002,12 @@ TableFunction TableFunctionMultiFileWrapper::CreateFunction(TableFunction single
 		// the metrics of the scan include those the wrapped function keeps per file
 		result.get_metrics = TableFunctionMultiFileGetMetrics;
 	}
-	if (single_file_function.statistics) {
+	if (single_file_function.statistics && !single_file_function.statistics_extended) {
+		throw InternalException("Table function %s defines statistics, but a function wrapped in a multi file function "
+		                        "needs statistics_extended",
+		                        single_file_function.name);
+	}
+	if (single_file_function.statistics_extended) {
 		// the statistics of the scan are those of its files, combined
 		result.statistics_extended = TableFunctionMultiFileFunction::MultiFileScanStatsExtended;
 	}

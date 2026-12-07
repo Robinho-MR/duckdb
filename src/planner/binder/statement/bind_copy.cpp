@@ -1,3 +1,4 @@
+#include "duckdb/function/cast/cast_function_set.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/copy_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
@@ -60,7 +61,9 @@ void IsFormatExtensionKnown(const string &format) {
 identifier_map_t<CopyOption> Binder::GetFullCopyOptionsList(const CopyFunction &function, CopyOptionMode mode) {
 	identifier_map_t<CopyOption> copy_options;
 	CopyOptionsInput input(copy_options);
-	function.copy_options(context, input);
+	if (function.copy_options) {
+		function.copy_options(context, input);
+	}
 
 	// first erase all options that don't match this type
 	if (mode != CopyOptionMode::READ_WRITE) {
@@ -714,6 +717,9 @@ BoundStatement Binder::BindCopyFrom(CopyStatement &stmt, const CopyFunction &fun
 	auto copy_from_function = function.copy_from_function;
 	CopyFromFunctionBindInput input(*stmt.info, copy_from_function);
 	auto function_data = function.copy_from_bind(context, input, expected_names, expected_types);
+	if (function_data && !function_data->SupportStatementCache()) {
+		SetAlwaysRequireRebind();
+	}
 	auto get = make_uniq<LogicalGet>(source_bindings[0].table_index, BoundTableFunction(copy_from_function),
 	                                 std::move(function_data), expected_types, expected_names);
 	for (idx_t i = 0; i < expected_types.size(); i++) {
@@ -805,10 +811,8 @@ void Binder::BindCopyFormat(CopyInfo &info) {
 }
 
 void Binder::BindCopyOptions(CopyInfo &info, const CopyFunction &function) {
-	identifier_map_t<CopyOption> copy_options;
-	if (function.copy_options) {
-		copy_options = GetFullCopyOptionsList(function, CopyOptionMode::READ_WRITE);
-	}
+	// formats without their own option list still take the generic ones, such as PARTITION_BY
+	auto copy_options = GetFullCopyOptionsList(function, CopyOptionMode::READ_WRITE);
 	unique_ptr<ParsedExpression> partition_path;
 	for (auto &[option_name, option_expr] : info.parsed_options) {
 		if (option_name == "partition_path") {
