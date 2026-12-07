@@ -34,6 +34,12 @@ enums:
           `file_row_number`, a BIGINT holding the position of the row within the file it was read from, counting
           from 0. A function that reads a single file produces it when it is wrapped in a multi-file function (see
           `[[multi_file_function_create]]`), which is where the name of the file comes from.
+      TABLE_VIRTUAL_COLUMN_ROW_ID:
+        value: 1
+        description: |
+          `rowid`, the BIGINT row id of a row of a table of a vcatalog that has one (see
+          `[[vcatalog_table_builder_set_row_id]]`). The scan function of such a table produces it; a table function
+          cannot declare it with `[[table_function_add_virtual_column]]`.
 
   TABLE_OPERATOR_INPUT:
     description: |

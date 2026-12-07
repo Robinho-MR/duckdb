@@ -312,6 +312,9 @@ static auto CV2VirtualColumnIndex(column_t engine_id) -> column_t {
 	if (engine_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) {
 		return CV2_VIRTUAL_COLUMN_START + DUCKDB_V2_TABLE_VIRTUAL_COLUMN_FILE_ROW_NUMBER;
 	}
+	if (engine_id == COLUMN_IDENTIFIER_ROW_ID) {
+		return CV2_VIRTUAL_COLUMN_START + DUCKDB_V2_TABLE_VIRTUAL_COLUMN_ROW_ID;
+	}
 	throw InternalException("Unsupported virtual column %llu in a table function scan", engine_id);
 }
 

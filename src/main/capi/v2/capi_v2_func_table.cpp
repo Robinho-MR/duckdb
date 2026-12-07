@@ -58,9 +58,10 @@ public:
 	auto Equals(const FunctionData &other) const -> bool override {
 		return table == other.Cast<CV2TableFunctionData>().table && CV2DataSourceBindData::Equals(other);
 	}
-	//! A function of the C API is bound from its call only, unless its scan took over filters of the plan
+	//! A function of the C API is bound from its call only, unless its scan took over filters of the plan or it scans
+	//! a catalog table, which its call does not name
 	auto IsIdentifiedByCall() const -> bool override {
-		return !accepted_filters;
+		return !accepted_filters && !table;
 	}
 };
 
