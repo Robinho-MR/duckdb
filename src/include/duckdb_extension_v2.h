@@ -2145,6 +2145,12 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_context_is_auto_commit)
 	(duckdb_v2_context_handle ctx, bool *out_auto_commit, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_extension_loaded_callback)
+	(duckdb_v2_extension_handle extension, duckdb_v2_extension_loaded_callback_fn callback, duckdb_v2_opaque *user_data,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_register_extension_loaded_callback)
+	(duckdb_v2_instance_handle instance, duckdb_v2_extension_loaded_callback_fn callback, duckdb_v2_opaque *user_data,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_register_database_access)
 	(duckdb_v2_table_function_bind_info_handle info, const char *database, idx_t database_length,
 	 DUCKDB_V2_TABLE_DATABASE_ACCESS access, duckdb_v2_error_info_handle *err);
@@ -5026,6 +5032,14 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_context_is_auto_commit duckdb_ext_api.duckdb_v2_context_is_auto_commit
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_extension_register_extension_loaded_callback                                                         \
+	duckdb_ext_api.duckdb_v2_extension_register_extension_loaded_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_instance_register_extension_loaded_callback                                                          \
+	duckdb_ext_api.duckdb_v2_instance_register_extension_loaded_callback
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_register_database_access                                                         \

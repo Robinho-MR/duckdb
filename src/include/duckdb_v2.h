@@ -3345,6 +3345,83 @@ struct duckdb_v2_extension_input {
 };
 
 /* ============================================================================
+ * MODULE: extension_callback
+ * ============================================================================ */
+
+/* --- Enums for extension_callback --- */
+
+/* --- Struct forward declarations for extension_callback --- */
+
+/* --- Types for extension_callback --- */
+
+/* --- Constants for extension_callback --- */
+
+/* --- Function pointer typedefs for extension_callback --- */
+
+/*!
+ * Called after an extension finished loading on the instance the callback is registered on.
+ *
+ * Called for every extension loaded after the registration. To act on the extensions that were loaded before, query
+ * `duckdb_extensions()`.
+ *
+ * `err` is a live error slot, never NULL. An error reported through it does not fail the load: DuckDB logs it as a
+ * warning. The callback must not throw or unwind across the boundary.
+ */
+typedef void (*duckdb_v2_extension_loaded_callback_fn)(duckdb_v2_connection_handle conn, const char *name,
+                                                       idx_t name_length, void *user_data,
+                                                       duckdb_v2_error_info_handle *err);
+
+/* --- Functions for extension_callback --- */
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Registers a callback DuckDB calls after each extension that loads on the instance from now on.
+ *
+ * Registration is not transactional and cannot be undone: the callback stays registered for the lifetime of the
+ * instance, which then destroys the user data.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param instance The instance to register on.
+ * @param callback The callback.
+ * @param user_data Optional. Opaque handle bundling the user data pointer, handed to the callback, plus an optional
+ * destructor invoked when the instance is destroyed, or right away when the registration fails.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_instance_register_extension_loaded_callback(
+    duckdb_v2_instance_handle instance, duckdb_v2_extension_loaded_callback_fn callback, duckdb_v2_opaque *user_data,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Registers a callback DuckDB calls after each extension that loads on the loading extension's instance from now on.
+ *
+ * Use this from the extension's load callback. Registration follows the rules of
+ * `duckdb_v2_instance_register_extension_loaded_callback()`.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param extension The loading extension.
+ * @param callback The callback.
+ * @param user_data Optional. Opaque handle bundling the user data pointer, handed to the callback, plus an optional
+ * destructor invoked when the instance is destroyed, or right away when the registration fails.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_extension_register_extension_loaded_callback(
+    duckdb_v2_extension_handle extension, duckdb_v2_extension_loaded_callback_fn callback, duckdb_v2_opaque *user_data,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+/* --- Struct definitions for extension_callback --- */
+
+/* ============================================================================
  * MODULE: factory
  * ============================================================================ */
 
@@ -3508,7 +3585,9 @@ typedef struct _duckdb_v2_file_open_options {
 /*!
  * An owned opaque handle to an open file, produced by `duckdb_v2_file_system_open()` and destroyed with
  * `duckdb_v2_file_destroy()`. Read, write, seek and sync through the `file_*` functions. Only usable while the file
- * system it was opened through is still valid.
+ * system it was opened through is still valid, except that a file opened through the file system of a context stays
+ * usable for as long as the connection of the context: also after the call that lent the context returned, e.g. to read
+ * it in later callbacks of the same connection.
  */
 typedef struct _duckdb_v2_file {
 	void *internal_ptr;

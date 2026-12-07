@@ -2071,6 +2071,12 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_context_is_auto_commit)
 	(duckdb_v2_context_handle ctx, bool *out_auto_commit, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_extension_loaded_callback)
+	(duckdb_v2_extension_handle extension, duckdb_v2_extension_loaded_callback_fn callback, duckdb_v2_opaque *user_data,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_register_extension_loaded_callback)
+	(duckdb_v2_instance_handle instance, duckdb_v2_extension_loaded_callback_fn callback, duckdb_v2_opaque *user_data,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_register_database_access)
 	(duckdb_v2_table_function_bind_info_handle info, const char *database, idx_t database_length,
 	 DUCKDB_V2_TABLE_DATABASE_ACCESS access, duckdb_v2_error_info_handle *err);
@@ -3141,6 +3147,10 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_cast_function_set_function = duckdb_v2_cast_function_set_function;
 	result.duckdb_v2_cast_function_set_try_function = duckdb_v2_cast_function_set_try_function;
 	result.duckdb_v2_context_is_auto_commit = duckdb_v2_context_is_auto_commit;
+	result.duckdb_v2_extension_register_extension_loaded_callback =
+	    duckdb_v2_extension_register_extension_loaded_callback;
+	result.duckdb_v2_instance_register_extension_loaded_callback =
+	    duckdb_v2_instance_register_extension_loaded_callback;
 	result.duckdb_v2_table_function_bind_register_database_access =
 	    duckdb_v2_table_function_bind_register_database_access;
 	result.duckdb_v2_table_function_bind_set_statement_result = duckdb_v2_table_function_bind_set_statement_result;

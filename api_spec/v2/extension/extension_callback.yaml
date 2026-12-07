@@ -1,0 +1,98 @@
+module: extension_callback
+#
+# Callbacks DuckDB invokes when an extension finished loading, e.g. to register with an extension that is loaded after
+# the one registering the callback.
+callbacks:
+  extension_loaded_callback:
+    description: |
+      Called after an extension finished loading on the instance the callback is registered on.
+
+      Called for every extension loaded after the registration. To act on the extensions that were loaded before,
+      query `duckdb_extensions()`.
+
+      `err` is a live error slot, never NULL. An error reported through it does not fail the load: DuckDB logs it as
+      a warning. The callback must not throw or unwind across the boundary.
+    parameters:
+      conn:
+        type: connection
+        description: |
+          A borrowed connection to the instance, to run SQL through, e.g. to call a function of the loaded extension.
+          Valid only for the duration of the callback: do not destroy it.
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the loaded extension, borrowed. Not guaranteed to be null-terminated.
+      name_length:
+        type: idx
+        description: The length of `name` in bytes.
+      user_data:
+        type: void
+        indirection: 1
+        description: The user data pointer of the registration, untouched.
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: Live error slot, never NULL. Populate it to report a failure; do not destroy it.
+    return_type: void
+functions:
+  instance_register_extension_loaded_callback:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Registers a callback DuckDB calls after each extension that loads on the instance from now on.
+
+      Registration is not transactional and cannot be undone: the callback stays registered for the lifetime of the
+      instance, which then destroys the user data.
+    role: method
+    belongs_to: instance
+    parameters:
+      instance:
+        type: instance
+        description: The instance to register on.
+      callback:
+        type: extension_loaded_callback
+        description: The callback.
+      user_data:
+        type: opaque
+        indirection: 1
+        description: |
+          Optional. Opaque handle bundling the user data pointer, handed to the callback, plus an optional destructor
+          invoked when the instance is destroyed, or right away when the registration fails.
+      err:
+        type: error_info
+        indirection: 1
+        description: "Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`."
+    return_type: ERROR
+
+  extension_register_extension_loaded_callback:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Registers a callback DuckDB calls after each extension that loads on the loading extension's instance from now
+      on.
+
+      Use this from the extension's load callback. Registration follows the rules of
+      `[[instance_register_extension_loaded_callback]]`.
+    role: method
+    belongs_to: extension
+    parameters:
+      extension:
+        type: extension
+        description: The loading extension.
+      callback:
+        type: extension_loaded_callback
+        description: The callback.
+      user_data:
+        type: opaque
+        indirection: 1
+        description: |
+          Optional. Opaque handle bundling the user data pointer, handed to the callback, plus an optional destructor
+          invoked when the instance is destroyed, or right away when the registration fails.
+      err:
+        type: error_info
+        indirection: 1
+        description: "Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`."
+    return_type: ERROR

@@ -2,6 +2,8 @@
 #include "test_helpers.hpp"
 
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/capi_v2/capi_v2_internal.hpp"
+#include "test_capi_v2.hpp"
 
 //! Defined by test/api/capi/v2/static_extension/cpp_api_static_demo.cpp, built as a static V2 C API extension.
 extern "C" void cpp_api_static_demo_init_c_api_v2(struct duckdb_v2_extension_input *input);
@@ -37,4 +39,70 @@ TEST_CASE("Test loading a statically linked V2 C API extension", "[capi_v2]") {
 
 	// Loading it a second time is a no-op rather than an error
 	db.LoadStaticCAPIExtensionV2("cpp_api_static_demo", cpp_api_static_demo_init_c_api_v2);
+}
+
+namespace {
+
+struct LoadedProbe {
+	std::vector<std::string> names;
+	bool ran_query = false;
+	bool fail = false;
+	int destroyed = 0;
+};
+
+void RecordLoadedExtension(duckdb_v2_connection_handle conn, const char *name, idx_t name_length, void *user_data,
+                           duckdb_v2_error_info_handle *err) {
+	auto &probe = *static_cast<LoadedProbe *>(user_data);
+	probe.names.emplace_back(name, name_length);
+	// The connection runs SQL, e.g. a function of the loaded extension
+	probe.ran_query = test_capi_v2::RunSql(conn, "SELECT cpp_demo_madd(5, 2)") == DUCKDB_V2_ERROR_NONE;
+	if (probe.fail) {
+		duckdb_v2_error_info_set_code(*err, DUCKDB_V2_ERROR_INPUT_INVALID);
+	}
+}
+
+void DestroyLoadedProbe(void *data) {
+	static_cast<LoadedProbe *>(data)->destroyed++;
+}
+
+} // namespace
+
+TEST_CASE("V2 extension: a callback runs after each extension that loads", "[capi_v2]") {
+	LoadedProbe probe;
+	{
+		test_capi_v2::EnvFixture fx;
+		duckdb_v2_opaque user_data = {&probe, DestroyLoadedProbe, nullptr};
+		REQUIRE(duckdb_v2_instance_register_extension_loaded_callback(fx.instance, RecordLoadedExtension, &user_data,
+		                                                              nullptr) == DUCKDB_V2_ERROR_NONE);
+		auto &db = duckdb::capiv2::Convert(fx.instance)->GetDatabase();
+		db.LoadStaticCAPIExtensionV2("cpp_api_static_demo", cpp_api_static_demo_init_c_api_v2);
+		REQUIRE(probe.names == std::vector<std::string> {"cpp_api_static_demo"});
+		REQUIRE(probe.ran_query);
+		// Loading it again does not finish another load
+		db.LoadStaticCAPIExtensionV2("cpp_api_static_demo", cpp_api_static_demo_init_c_api_v2);
+		REQUIRE(probe.names.size() == 1);
+		REQUIRE(probe.destroyed == 0);
+
+		REQUIRE(duckdb_v2_instance_register_extension_loaded_callback(fx.instance, nullptr, nullptr, nullptr) ==
+		        DUCKDB_V2_ERROR_INPUT_INVALID);
+		REQUIRE(duckdb_v2_instance_register_extension_loaded_callback(nullptr, RecordLoadedExtension, nullptr,
+		                                                              nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+		REQUIRE(duckdb_v2_extension_register_extension_loaded_callback(nullptr, RecordLoadedExtension, nullptr,
+		                                                               nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	}
+	// The instance destroys the user data
+	REQUIRE(probe.destroyed == 1);
+}
+
+TEST_CASE("V2 extension: a failing loaded callback does not fail the load", "[capi_v2]") {
+	LoadedProbe probe;
+	probe.fail = true;
+	test_capi_v2::EnvFixture fx;
+	duckdb_v2_opaque user_data = {&probe, nullptr, nullptr};
+	REQUIRE(duckdb_v2_instance_register_extension_loaded_callback(fx.instance, RecordLoadedExtension, &user_data,
+	                                                              nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto &db = duckdb::capiv2::Convert(fx.instance)->GetDatabase();
+	db.LoadStaticCAPIExtensionV2("cpp_api_static_demo", cpp_api_static_demo_init_c_api_v2);
+	REQUIRE(probe.names.size() == 1);
+	REQUIRE(test_capi_v2::RunSql(fx.conn, "SELECT cpp_demo_madd(5, 2)") == DUCKDB_V2_ERROR_NONE);
 }

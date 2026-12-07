@@ -1485,6 +1485,14 @@ public:
 	/// DuckDB provides itself or by one registered before.
 	auto Register(LogSink &log_sink) -> void;
 
+	/// Called after an extension finished loading on the database, with the name of the extension.
+	using ExtensionLoadedCallback = std::function<void(Connection &connection, std::string_view name)>;
+	/// Registers a callback DuckDB calls after each extension that loads on the database from now on, e.g. to
+	/// register with an extension loaded after this one. The connection is borrowed for the call. A callback that
+	/// throws does not fail the load: DuckDB logs the error as a warning. Not transactional; the callback lives as
+	/// long as the database. Query `duckdb_extensions()` for the extensions loaded before. Unstable API.
+	auto OnExtensionLoaded(ExtensionLoadedCallback callback) -> void;
+
 private:
 	explicit Extension(void *impl);
 };
@@ -7382,7 +7390,9 @@ enum class FileFlags : uint8_t {
 };
 
 /// An open file, obtained from `FileSystem::OpenFile`. Closes on destruction.
-/// Only usable while the `FileSystem` it came from is still valid.
+/// Only usable while the `FileSystem` it came from is still valid, except that a file opened through the file system
+/// of a `Context` stays usable for as long as the connection of the context, also after the callback that received
+/// the context returned.
 class FileHandle final : public detail::Handle<FileHandle> {
 	friend detail::HandleFactory;
 

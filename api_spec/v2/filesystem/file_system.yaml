@@ -75,7 +75,9 @@ handles:
     description: |
       An owned opaque handle to an open file, produced by `[[file_system_open]]` and destroyed with
       `[[file_destroy]]`. Read, write, seek and sync through the `file_*` functions. Only usable while the file
-      system it was opened through is still valid.
+      system it was opened through is still valid, except that a file opened through the file system of a context
+      stays usable for as long as the connection of the context: also after the call that lent the context returned,
+      e.g. to read it in later callbacks of the same connection.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Callbacks
