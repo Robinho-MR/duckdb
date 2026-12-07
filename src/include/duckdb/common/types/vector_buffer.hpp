@@ -39,17 +39,26 @@ enum class VectorBufferType : uint8_t {
 	FSST_BUFFER,       // VectorType::FSST          - String          - Holds string_t array, StringHeap and FSST table
 	SHREDDED_BUFFER,   // VectorType::SHREDDED      - Variant         - Holds shredded variant
 	SEQUENCE_BUFFER,   // VectorType::SEQUENCE      - Any             - Holds linear numeric sequence (start, increment)
+	SHARED_DATA_BUFFER,      // VectorType::FLAT          - Fixed-Size Type - Holds immutable data shared between owners
 	FIXED_LENGTH_LIST_BUFFER // VectorType::FIXED_LENGTH_LIST - List    - Holds list child vector and list length
 };
 
 enum class VectorAppendMode { ALLOW_RESIZE, ERROR_ON_NO_SPACE };
 
+//! Identifies the holders that are looked up again in the auxiliary data of a buffer
+enum class AuxiliaryDataType : uint8_t { GENERIC, VARIANT_WRITER_STATE };
+
 struct AuxiliaryDataHolder {
+	AuxiliaryDataHolder() = default;
+	explicit AuxiliaryDataHolder(AuxiliaryDataType type) : type(type) {
+	}
 	virtual ~AuxiliaryDataHolder() = default;
 
 	virtual idx_t GetAllocationSize() const {
 		return 0;
 	}
+
+	AuxiliaryDataType type = AuxiliaryDataType::GENERIC;
 };
 
 struct AuxiliaryDataSet {
