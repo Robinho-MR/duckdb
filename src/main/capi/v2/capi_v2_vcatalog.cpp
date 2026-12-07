@@ -217,13 +217,42 @@ public:
 		return result;
 	}
 
+	//! UPDATE and DELETE find their rows by the row id
+	vector<column_t> GetRowIdColumns() const override {
+		if (!has_row_id) {
+			throw NotImplementedException("UPDATE and DELETE are not supported for the table %s, which has no row id",
+			                              name);
+		}
+		return TableCatalogEntry::GetRowIdColumns();
+	}
+
 	//! The backing store checks its own constraints: an update writes the columns it assigns, and nothing else
 	void BindUpdateConstraints(Binder &binder, LogicalGet &get, LogicalProjection &proj, LogicalUpdate &update,
 	                           ClientContext &context) override {
 	}
 
+	//! The primary key, which ON CONFLICT and MERGE INTO match rows by
 	TableStorageInfo GetStorageInfo(ClientContext &context) override {
-		return TableStorageInfo();
+		TableStorageInfo result;
+		for (auto &constraint : GetConstraints()) {
+			if (constraint->type != ConstraintType::UNIQUE) {
+				continue;
+			}
+			auto &unique = constraint->Cast<UniqueConstraint>();
+			IndexInfo index_info;
+			index_info.is_unique = true;
+			index_info.is_primary = unique.IsPrimaryKey();
+			index_info.is_foreign = false;
+			if (unique.HasIndex()) {
+				index_info.column_set.insert(GetColumns().GetColumn(unique.GetIndex()).Physical().index);
+			} else {
+				for (auto &column_name : unique.GetColumnNames()) {
+					index_info.column_set.insert(GetColumns().GetColumn(column_name).Physical().index);
+				}
+			}
+			result.index_info.push_back(std::move(index_info));
+		}
+		return result;
 	}
 
 	//! Throws unless the table can be handed to DuckDB as a table of `schema`.
@@ -1358,6 +1387,16 @@ static auto Convert(CV2VCatalogTableScanBindInfo *info) -> duckdb_v2_vcatalog_ta
 	return reinterpret_cast<duckdb_v2_vcatalog_table_scan_bind_info_handle>(info);
 }
 
+//! A scan of a table is bound through the table, which a serialized plan cannot reach: copying it fails, and e.g. CTE
+//! inlining keeps the CTE materialized instead
+static void CV2VCatalogScanSerialize(Serializer &, const optional_ptr<const FunctionData>, const BoundTableFunction &) {
+	throw NotImplementedException("Scans of virtual catalog tables cannot be serialized");
+}
+
+static unique_ptr<FunctionData> CV2VCatalogScanDeserialize(Deserializer &, BoundTableFunction &) {
+	throw NotImplementedException("Scans of virtual catalog tables cannot be deserialized");
+}
+
 TableFunction CV2VCatalogTable::GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) {
 	if (!scan.function) {
 		throw NotImplementedException("The table %s cannot be read: it has no scan function.", name);
@@ -1371,6 +1410,9 @@ TableFunction CV2VCatalogTable::GetScanFunction(ClientContext &context, unique_p
 		                      });
 	}
 	auto function = *scan.function;
+	function.SetSerializeCallback(CV2VCatalogScanSerialize);
+	function.SetDeserializeCallback(CV2VCatalogScanDeserialize);
+	function.verify_serialization = false;
 	bind_data = CV2BindTableScan(function, *this, std::move(info.result));
 	return function;
 }
@@ -1900,7 +1942,7 @@ void CV2VirtualCatalog::AlterTable(CatalogTransaction transaction, CV2VCatalogSc
 	case AlterTableType::RENAME_COLUMN: {
 		auto &rename = info.Cast<RenameColumnInfo>();
 		if (!table.ColumnExists(rename.old_name)) {
-			throw BinderException("Table \"%s\" does not have a column with name \"%s\"", table.name, rename.old_name);
+			throw BinderException("Table %s does not have a column with name %s", table.name, rename.old_name);
 		}
 		if (table.ColumnExists(rename.new_name)) {
 			throw CatalogException("Column with name %s already exists!", rename.new_name);
@@ -1926,7 +1968,7 @@ void CV2VirtualCatalog::AlterTable(CatalogTransaction transaction, CV2VCatalogSc
 			if (remove.if_column_exists) {
 				return;
 			}
-			throw CatalogException("Table does not have a column with name \"%s\"", remove.removed_column);
+			throw CatalogException("Table does not have a column with name %s", remove.removed_column);
 		}
 		if (table.GetColumns().LogicalColumnCount() == 1) {
 			throw CatalogException("Cannot drop column: table only has one column remaining!");

@@ -61,6 +61,7 @@ struct StoreData {
 	std::vector<std::string> columns;
 	std::vector<std::optional<std::string>> defaults;
 	bool primary_key = false;
+	bool row_id = true;
 	std::vector<StoreRow> rows;
 	int64_t next_rowid = 0;
 };
@@ -263,6 +264,7 @@ public:
 			stored->defaults.push_back(column_default ? std::optional<std::string>(*column_default) : std::nullopt);
 		}
 		stored->primary_key = input.GetConstraintCount() > 0;
+		stored->row_id = name.rfind("no_rowid", 0) != 0;
 		data[name] = std::move(stored);
 		return Rebuild(name, input.GetContext().GetFactory());
 	}
@@ -383,7 +385,10 @@ StoreTable &StoreSchema::Rebuild(const std::string &name, Factory &factory) {
 	if (stored.primary_key) {
 		info.AddPrimaryKeyColumn(0);
 	}
-	info.SetRowId().SetScanFunction(store.scan);
+	if (stored.row_id) {
+		info.SetRowId();
+	}
+	info.SetScanFunction(store.scan);
 	Retire(name);
 	auto &slot = tables[name];
 	slot = std::make_unique<StoreTable>(*this, info, stored, *this);
@@ -548,8 +553,36 @@ TEST_CASE("Stable C++API: virtual catalog modifies rows", "[cpp_api][cpp_api_vca
 		                    Catch::Matchers::Contains("RETURNING is not yet supported"));
 		REQUIRE_THROWS_WITH(conn.Execute("UPDATE store.items SET qty = 1 RETURNING id").Drain(),
 		                    Catch::Matchers::Contains("RETURNING is not yet supported"));
-		REQUIRE_THROWS_WITH(conn.Execute("INSERT INTO store.items VALUES (1, 1) ON CONFLICT DO NOTHING").Drain(),
-		                    Catch::Matchers::Contains("ON CONFLICT"));
+	}
+
+	SECTION("a table without a row id is only inserted into") {
+		conn.Execute("CREATE TABLE store.no_rowid (id INTEGER, qty INTEGER)").Drain();
+		REQUIRE(StoreQueryBigint(conn, "INSERT INTO store.no_rowid VALUES (1, 10)") == 1);
+		REQUIRE_THROWS_WITH(conn.Execute("UPDATE store.no_rowid SET qty = 1").Drain(),
+		                    Catch::Matchers::Contains("which has no row id"));
+		REQUIRE_THROWS_WITH(conn.Execute("DELETE FROM store.no_rowid").Drain(),
+		                    Catch::Matchers::Contains("which has no row id"));
+	}
+
+	SECTION("on conflict uses the primary key") {
+		REQUIRE(StoreQueryBigint(conn, "INSERT INTO store.items VALUES (1, 1), (9, 90) ON CONFLICT DO NOTHING") == 1);
+		REQUIRE(StoreQueryBigint(conn, "SELECT count(*) FROM store.items") == 4);
+		REQUIRE(StoreQueryBigint(conn, "SELECT qty FROM store.items WHERE id = 1") == 10);
+		conn.Execute("INSERT OR IGNORE INTO store.items VALUES (2, 2)").Drain();
+		REQUIRE(StoreQueryBigint(conn, "SELECT qty FROM store.items WHERE id = 2") == 20);
+	}
+
+	SECTION("scans of tables with the same columns are not shared") {
+		conn.Execute("CREATE TABLE store.other AS SELECT id, qty FROM store.items WHERE id < 2").Drain();
+		auto result = conn.Execute("SELECT (SELECT count(*) FROM store.items WHERE qty > 0)::BIGINT * 10 + "
+		                           "(SELECT count(*) FROM store.other WHERE qty > 0)::BIGINT");
+		auto chunk = result.FetchChunk();
+		REQUIRE(chunk.GetVector(0).GetValue(0).ToText() == "31");
+	}
+
+	SECTION("a scan referenced twice through a CTE stays materialized, as it cannot be copied") {
+		REQUIRE(StoreQueryBigint(conn, "WITH p AS (SELECT id FROM store.items) SELECT count(*) FROM (SELECT * FROM p "
+		                               "UNION ALL SELECT * FROM p LIMIT 5)") == 5);
 	}
 
 	SECTION("an update assigns a default like any other value") {
