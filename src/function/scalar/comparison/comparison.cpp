@@ -1,10 +1,12 @@
 #include "duckdb/common/types/decimal.hpp"
+#include "duckdb/common/type_visitor.hpp"
 #include "duckdb/common/enums/expression_type.hpp"
 #include "duckdb/common/operator/comparison_operators.hpp"
 #include "duckdb/common/uhugeint.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/vector_iterator.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
+#include "duckdb/common/vector_operations/string_comparison.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/common/smaller_binary.hpp"
 #include "duckdb/function/scalar/comparison_functions.hpp"
@@ -68,7 +70,7 @@ static bool TryPrimitiveComparisonExecute(const Vector &left, const Vector &righ
 		BinaryExecutor::Execute<interval_t, interval_t, bool, OP>(left, right, result);
 		return true;
 	case PhysicalType::VARCHAR:
-		BinaryExecutor::Execute<string_t, string_t, bool, OP>(left, right, result);
+		StringComparison::Execute<OP>(left, right, result);
 		return true;
 	default:
 		return false;
@@ -167,6 +169,12 @@ static void NotDistinctFromExecute(const Vector &left, const Vector &right, Vect
 	for (idx_t i = 0; i < count; i++) {
 		result_data.WriteValue(cmp_data[i].GetValueUnsafe() == 0);
 	}
+}
+
+bool BoundComparisonExpression::EqualityPreservesValueRepresentation(const LogicalType &type) {
+	return !TypeVisitor::Contains(type, [](const LogicalType &child) {
+		return child.IsFloating() || child.id() == LogicalTypeId::INTERVAL || child.id() == LogicalTypeId::VARIANT;
+	});
 }
 
 template <ExpressionType TYPE>
