@@ -61,6 +61,40 @@ enums:
           the operator receives the rows of that table as its input, chunk by chunk, possibly on several threads. The
           columns of its input are the columns of the table.
 
+  TABLE_STATEMENT_RESULT:
+    description: |
+      What a statement that consists of a call of a table function returns, e.g. `CALL f()` or `FROM f()`. Set with
+      `[[table_function_bind_set_statement_result]]`.
+    values:
+      TABLE_STATEMENT_RESULT_QUERY_RESULT:
+        value: 0
+        description: The rows the function produces, like any query.
+      TABLE_STATEMENT_RESULT_CHANGED_ROWS:
+        value: 1
+        description: |
+          The number of rows the statement changed, like `INSERT`, `UPDATE` and `DELETE` report it: the function
+          produces a single row with a single `BIGINT` column holding it.
+      TABLE_STATEMENT_RESULT_NOTHING:
+        value: 2
+        description: Nothing, like DDL statements. The rows the function produces are discarded.
+
+  TABLE_DATABASE_ACCESS:
+    description: |
+      How a call of a table function accesses an attached database, registered with
+      `[[table_function_bind_register_database_access]]`.
+    values:
+      TABLE_DATABASE_ACCESS_READ:
+        value: 0
+        description: The call reads the database.
+      TABLE_DATABASE_ACCESS_MODIFY_DATA:
+        value: 1
+        description: The call changes the data of the database.
+      TABLE_DATABASE_ACCESS_ALTER_CATALOG:
+        value: 2
+        description: |
+          The call changes the data and the catalog of the database, e.g. creates or alters a table: prepared statements
+          that use the database are bound again before they run next.
+
 #-----------------------------------------------------------------------------------------------------------------------
 # Handles
 #-----------------------------------------------------------------------------------------------------------------------
@@ -625,6 +659,60 @@ functions:
       order:
         type: ORDER_PRESERVATION
         description: The order guarantee of the produced rows.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_bind_set_statement_result:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Sets what a statement consisting of this call of the function returns, e.g. `CALL f()` or `FROM f()`: the rows
+      of the function, the number of rows it changed, or nothing. A call in any other query, e.g. a join, always
+      produces its rows. Defaults to `TABLE_STATEMENT_RESULT_QUERY_RESULT`. With `TABLE_STATEMENT_RESULT_CHANGED_ROWS`
+      the function must produce a single row with a single `BIGINT` column. Fails with `ERROR_INPUT_INVALID` when
+      result is not one of the enum's declared values.
+    parameters:
+      info:
+        type: table_function_bind_info
+        description: The bind info handle.
+      result:
+        type: TABLE_STATEMENT_RESULT
+        description: What the statement returns.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_bind_register_database_access:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Registers that this call of the function reads or changes the attached database with the given name, as
+      DuckDB registers the databases a statement uses itself. DuckDB then checks the transaction against it like
+      against any statement: a change fails in a read-only transaction or database, and a transaction cannot change
+      two databases. A change of the catalog also binds prepared statements that use the database again before they
+      run next. Fails with `ERROR_INPUT_INVALID` when access is not one of the enum's declared values, and with
+      `ERROR_CATALOG` when no database with the name is attached. A bind outside of a statement, e.g. of a function
+      called by another function, registers nothing.
+    parameters:
+      info:
+        type: table_function_bind_info
+        description: The bind info handle.
+      database:
+        type: char
+        indirection: 1
+        const: true
+        description: The name of the attached database. Not required to be null-terminated.
+      database_length:
+        type: idx
+        description: The length of `database` in bytes.
+      access:
+        type: TABLE_DATABASE_ACCESS
+        description: How the call accesses the database.
       err:
         type: error_info
         indirection: 1

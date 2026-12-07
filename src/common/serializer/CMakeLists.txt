@@ -7,6 +7,7 @@ add_library_unity(
   async_write_queue.cpp
   binary_serializer.cpp
   binary_deserializer.cpp
+  json_serializer.cpp
   buffered_file_reader.cpp
   buffered_file_writer.cpp
   memory_stream.cpp

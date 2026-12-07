@@ -2461,4 +2461,102 @@ TEST_CASE("V2 table: stability property", "[capi_v2][table_function]") {
 	duckdb_v2_logical_type_destroy(&bigint);
 }
 
+namespace {
+
+struct StatementProbe {
+	DUCKDB_V2_TABLE_STATEMENT_RESULT result = DUCKDB_V2_TABLE_STATEMENT_RESULT_QUERY_RESULT;
+	DUCKDB_V2_TABLE_DATABASE_ACCESS access = DUCKDB_V2_TABLE_DATABASE_ACCESS_READ;
+	std::string database = "memory";
+	bool auto_commit = false;
+};
+StatementProbe statement_probe;
+
+void StatementBindCb(duckdb_v2_function_bind_info_handle info, duckdb_v2_table_function_bind_info_handle result,
+                     duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	RangeBindCb(info, result, context, err);
+	if (duckdb_v2_context_is_auto_commit(context, &statement_probe.auto_commit, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_table_function_bind_set_statement_result(result, statement_probe.result, err) !=
+	        DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_table_function_bind_register_database_access(
+	    result, statement_probe.database.data(), statement_probe.database.size(), statement_probe.access, err);
+}
+
+DUCKDB_V2_RESULT_TYPE ResultType(duckdb_v2_connection_handle conn, std::string_view sql) {
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(Query(conn, sql, &result) == DUCKDB_V2_ERROR_NONE);
+	DUCKDB_V2_RESULT_TYPE type = DUCKDB_V2_RESULT_TYPE_QUERY_RESULT;
+	REQUIRE(duckdb_v2_result_get_result_type(result, &type, nullptr) == DUCKDB_V2_ERROR_NONE);
+	DrainRowCount(result);
+	duckdb_v2_result_destroy(&result);
+	return type;
+}
+
+} // namespace
+
+TEST_CASE("V2 table: statement result and database access of a call", "[capi_v2][table_function]") {
+	EnvFixture fx;
+	auto bigint = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
+	auto function = MakeTable(fx.conn, "statement_fn");
+	TableSigParam(SigOf(function), "n", bigint);
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(function, StatementBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_init_global_callback(TestSourceOf(function), RangeInitGlobalCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_exec_callback(TestSourceOf(function), RangeExecCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(TestRegisterTable(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	TestDestroyTable(&function);
+	duckdb_v2_logical_type_destroy(&bigint);
+	statement_probe = StatementProbe();
+
+	// The statement result applies to a statement that consists of the call only.
+	REQUIRE(ResultType(fx.conn, "CALL statement_fn(3)") == DUCKDB_V2_RESULT_TYPE_QUERY_RESULT);
+	REQUIRE(statement_probe.auto_commit);
+	statement_probe.result = DUCKDB_V2_TABLE_STATEMENT_RESULT_CHANGED_ROWS;
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(Query(fx.conn, "CALL statement_fn(1)", &result) == DUCKDB_V2_ERROR_NONE);
+	DUCKDB_V2_RESULT_TYPE type = DUCKDB_V2_RESULT_TYPE_QUERY_RESULT;
+	REQUIRE(duckdb_v2_result_get_result_type(result, &type, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(type == DUCKDB_V2_RESULT_TYPE_CHANGED_ROWS);
+	REQUIRE(DrainChangedRows(result) == 0);
+	duckdb_v2_result_destroy(&result);
+	statement_probe.result = DUCKDB_V2_TABLE_STATEMENT_RESULT_NOTHING;
+	REQUIRE(ResultType(fx.conn, "CALL statement_fn(3)") == DUCKDB_V2_RESULT_TYPE_NOTHING);
+	REQUIRE(ResultType(fx.conn, "SELECT count(*) FROM statement_fn(3)") == DUCKDB_V2_RESULT_TYPE_QUERY_RESULT);
+	statement_probe.result = static_cast<DUCKDB_V2_TABLE_STATEMENT_RESULT>(7);
+	REQUIRE(Query(fx.conn, "CALL statement_fn(3)", &result) != DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_result_destroy(&result);
+	statement_probe.result = DUCKDB_V2_TABLE_STATEMENT_RESULT_QUERY_RESULT;
+
+	// A call that changes a database fails in a read-only transaction, like any statement changing it.
+	ExecSQL(fx.conn, "BEGIN TRANSACTION READ ONLY");
+	REQUIRE(QueryI64(fx.conn, "SELECT count(*) FROM statement_fn(3)") == 3);
+	REQUIRE(!statement_probe.auto_commit);
+	statement_probe.access = DUCKDB_V2_TABLE_DATABASE_ACCESS_MODIFY_DATA;
+	REQUIRE(Query(fx.conn, "SELECT count(*) FROM statement_fn(3)", &result) != DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_result_destroy(&result);
+	ExecSQL(fx.conn, "ROLLBACK");
+	REQUIRE(QueryI64(fx.conn, "SELECT count(*) FROM statement_fn(3)") == 3);
+	statement_probe.access = DUCKDB_V2_TABLE_DATABASE_ACCESS_ALTER_CATALOG;
+	REQUIRE(QueryI64(fx.conn, "SELECT count(*) FROM statement_fn(3)") == 3);
+
+	// Unknown databases and access kinds fail the bind.
+	statement_probe.access = static_cast<DUCKDB_V2_TABLE_DATABASE_ACCESS>(9);
+	REQUIRE(Query(fx.conn, "SELECT count(*) FROM statement_fn(3)", &result) != DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_result_destroy(&result);
+	statement_probe.access = DUCKDB_V2_TABLE_DATABASE_ACCESS_READ;
+	statement_probe.database = "no_such_database";
+	REQUIRE(Query(fx.conn, "SELECT count(*) FROM statement_fn(3)", &result) != DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_result_destroy(&result);
+	statement_probe = StatementProbe();
+
+	REQUIRE(duckdb_v2_table_function_bind_set_statement_result(nullptr, DUCKDB_V2_TABLE_STATEMENT_RESULT_NOTHING,
+	                                                           nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_table_function_bind_register_database_access(
+	            nullptr, "memory", 6, DUCKDB_V2_TABLE_DATABASE_ACCESS_READ, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	bool auto_commit = false;
+	REQUIRE(duckdb_v2_context_is_auto_commit(nullptr, &auto_commit, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+}
+
 } // namespace test_capi_v2

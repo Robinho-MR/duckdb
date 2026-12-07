@@ -73,6 +73,32 @@ functions:
         kind: OUT
         description: "Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`."
     return_type: ERROR
+  context_is_auto_commit:
+    lifecycle:
+      - [ "unstable", "v2.0.0", "2026-12-07" ]
+    description: |
+      Retrieves whether the transaction of a context is an auto-commit transaction.
+
+      An auto-commit transaction runs a single statement and commits when it ends; the statements after `BEGIN`
+      run in an explicit transaction instead. Use it e.g. to read a backing store through other connections, whose
+      snapshots then cannot differ from one the transaction took in an earlier statement.
+    role: getter
+    belongs_to: context
+    parameters:
+      ctx:
+        type: context
+        description: "The context. It must have an active transaction."
+      out_auto_commit:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: "Receives whether the transaction is an auto-commit transaction."
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: "Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`."
+    return_type: ERROR
   connection_destroy:
     lifecycle:
       - [ "unstable", "v2.0.0", "2026-08-04" ]

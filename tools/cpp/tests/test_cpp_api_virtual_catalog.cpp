@@ -49,6 +49,11 @@ struct MemObserved {
 	std::string created_view_query;
 	std::vector<std::string> created_view_aliases;
 	int cascade_drops = 0;
+
+	int pushdowns = 0;
+	bool claim_pushdown = false;
+	std::string pushdown_query;
+	std::vector<std::string> pushdown_columns;
 };
 MemObserved observed;
 
@@ -210,6 +215,10 @@ public:
 		if (default_schema) {
 			input.SetDefaultSchema(default_schema->ToText());
 		}
+		auto pushdown = input.GetOption("pushdown");
+		if (pushdown && pushdown->ToText() == "true") {
+			input.EnableQueryPushdown();
+		}
 
 		auto main = std::make_unique<MemSchema>(*this, "main");
 
@@ -246,6 +255,20 @@ public:
 		auto function = TableFunction::Create(factory);
 		function.SetInitGlobalCallback(MemScanInitGlobal).SetExecCallback(MemScanExec);
 		return VirtualScanFunction(std::move(function));
+	}
+
+	void PushdownQuery(QueryPushdownInput &input) override {
+		observed.pushdowns++;
+		observed.pushdown_query = std::string(input.GetQuery());
+		observed.pushdown_columns.clear();
+		for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+			observed.pushdown_columns.push_back(std::string(input.GetColumnName(i)) + " " +
+			                                    input.GetColumnType(i).ToText());
+		}
+		if (observed.claim_pushdown) {
+			input.SetFunctionName("range");
+			input.AddArgument(Value::Create(input.GetContext().GetFactory(), int64_t {7}));
+		}
 	}
 
 	std::unique_ptr<VirtualCatalogTransaction> BeginTransaction(BeginTransactionInput &input) override {
@@ -634,4 +657,46 @@ TEST_CASE("Stable C++API: virtual catalog objects cast to the class of the imple
 	REQUIRE(&base.Cast<BareTransaction>() == &transaction);
 	const VirtualCatalogTransaction &const_base = transaction;
 	REQUIRE(&const_base.Cast<BareTransaction>() == &transaction);
+}
+
+TEST_CASE("Stable C++API: virtual catalog query pushdown", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	observed.pushdowns = 0;
+	observed.claim_pushdown = false;
+
+	SECTION("a database without pushdown is not offered queries") {
+		conn.Execute("ATTACH 'somewhere' AS mem (TYPE vmem, rows 5)").Drain();
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.main.numbers") == 5);
+		REQUIRE(observed.pushdowns == 0);
+	}
+
+	SECTION("a query that is not claimed runs in DuckDB") {
+		conn.Execute("ATTACH 'somewhere' AS mem (TYPE vmem, rows 5, pushdown true)").Drain();
+		REQUIRE(QueryBigint(conn, "SELECT sum(value)::BIGINT AS total FROM mem.main.numbers WHERE value > 11") == 39);
+		REQUIRE(observed.pushdowns >= 1);
+		REQUIRE(observed.pushdown_columns == std::vector<std::string> {"total BIGINT"});
+		REQUIRE(observed.pushdown_query.find("\"table_name\":\"numbers\"") != std::string::npos);
+		REQUIRE(observed.pushdown_query.find("\"mem\"") == std::string::npos);
+	}
+
+	SECTION("a claimed query is replaced by the table function") {
+		observed.claim_pushdown = true;
+		conn.Execute("ATTACH 'somewhere' AS mem (TYPE vmem, rows 5, pushdown true)").Drain();
+		conn.Execute("CREATE TABLE local_one AS SELECT 1 AS one").Drain();
+		// range(7) instead of the five rows of the table, for the input of the UNION that reads only from the database
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM (SELECT value FROM mem.main.numbers UNION ALL SELECT one FROM "
+		                          "local_one)") == 8);
+		REQUIRE(QueryBigint(conn, "SELECT max(value) FROM (SELECT value FROM mem.main.numbers UNION ALL SELECT one "
+		                          "FROM local_one)") == 6);
+		REQUIRE(observed.pushdowns >= 2);
+		// the whole query is claimed when it reads only from the database: one row per row of range(7)
+		auto result = conn.Execute("SELECT count(*) FROM mem.main.numbers");
+		idx_t rows = 0;
+		for (auto chunk = result.FetchChunk(); chunk; chunk = result.FetchChunk()) {
+			rows += chunk.GetRowCount();
+		}
+		REQUIRE(rows == 7);
+	}
 }

@@ -10,7 +10,9 @@
 #include "duckdb/main/capi/capi_function_signature.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/common/enums/database_modification_type.hpp"
 #include "duckdb/common/multi_file/table_function_multi_file.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
@@ -71,8 +73,13 @@ public:
 	optional_ptr<const vector<LogicalType>> in_input_types;
 	optional_ptr<const vector<Identifier>> in_input_names;
 
+	//! The statement being bound, to register the databases the call accesses; null outside of a statement
+	optional_ptr<ClientContext> in_context;
+	optional_ptr<Binder> in_binder;
+
 	vector<LogicalType> out_column_types;
 	vector<Identifier> out_column_names;
+	optional<StatementReturnType> out_statement_result;
 	idx_t out_cardinality = 0;
 	bool out_cardinality_is_exact = false;
 	bool out_cardinality_set = false;
@@ -236,6 +243,8 @@ static auto CV2TableBind(ClientContext &context, TableFunctionBindInput &input, 
 	CV2TableBindInfo args = {};
 	args.in_input_types = &input.input_table_types;
 	args.in_input_names = &input.input_table_names;
+	args.in_context = &context;
+	args.in_binder = input.binder;
 
 	CV2ErrorInfo err = {};
 	auto err_ptr = Convert(&err);
@@ -265,6 +274,9 @@ static auto CV2TableBind(ClientContext &context, TableFunctionBindInput &input, 
 
 	// The binder hands each call site its own copy of the function, so this does not leak into other calls.
 	input.table_function.order_preservation_type = args.out_order_preservation;
+	if (args.out_statement_result) {
+		input.table_function.call_return_type = *args.out_statement_result;
+	}
 
 	result->column_types = args.out_column_types;
 	result->column_names = args.out_column_names;
@@ -722,7 +734,8 @@ private:
 		// Virtual columns are told apart from the declared columns by their place among the columns the scan was asked
 		// for
 		if (info.file_row_number && !info.scan.projection_pushdown) {
-			throw InvalidInputException("A table function that produces a virtual column requires projection pushdown.");
+			throw InvalidInputException(
+			    "A table function that produces a virtual column requires projection pushdown.");
 		}
 	}
 
@@ -1124,6 +1137,58 @@ DUCKDB_V2_ERROR duckdb_v2_table_function_bind_set_order_preservation(duckdb_v2_t
                                                                      duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(info);
 	return WithErrorHandler(err, [&]() { Convert(info)->out_order_preservation = CV2ConvertOrderPreservation(order); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_bind_set_statement_result(duckdb_v2_table_function_bind_info_handle info,
+                                                                   DUCKDB_V2_TABLE_STATEMENT_RESULT result,
+                                                                   duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() {
+		switch (result) {
+		case DUCKDB_V2_TABLE_STATEMENT_RESULT_QUERY_RESULT:
+			Convert(info)->out_statement_result = duckdb::StatementReturnType::QUERY_RESULT;
+			break;
+		case DUCKDB_V2_TABLE_STATEMENT_RESULT_CHANGED_ROWS:
+			Convert(info)->out_statement_result = duckdb::StatementReturnType::CHANGED_ROWS;
+			break;
+		case DUCKDB_V2_TABLE_STATEMENT_RESULT_NOTHING:
+			Convert(info)->out_statement_result = duckdb::StatementReturnType::NOTHING;
+			break;
+		default:
+			throw duckdb::InvalidInputException("'%d' is not a statement result.", static_cast<int>(result));
+		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_bind_register_database_access(duckdb_v2_table_function_bind_info_handle info,
+                                                                       const char *database, idx_t database_length,
+                                                                       DUCKDB_V2_TABLE_DATABASE_ACCESS access,
+                                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_STR_ARG(database, database_length);
+	return WithErrorHandler(err, [&]() {
+		auto &bind = *Convert(info);
+		if (access != DUCKDB_V2_TABLE_DATABASE_ACCESS_READ && access != DUCKDB_V2_TABLE_DATABASE_ACCESS_MODIFY_DATA &&
+		    access != DUCKDB_V2_TABLE_DATABASE_ACCESS_ALTER_CATALOG) {
+			throw duckdb::InvalidInputException("'%d' is not a database access.", static_cast<int>(access));
+		}
+		if (!bind.in_context) {
+			return;
+		}
+		auto &context = *bind.in_context;
+		auto &catalog =
+		    duckdb::Catalog::GetCatalog(context, duckdb::Identifier(duckdb::string(database, database_length)));
+		if (!bind.in_binder) {
+			return;
+		}
+		auto &properties = bind.in_binder->GetStatementProperties();
+		properties.RegisterDBRead(catalog, context);
+		if (access == DUCKDB_V2_TABLE_DATABASE_ACCESS_MODIFY_DATA) {
+			properties.RegisterDBModify(catalog, context, duckdb::DatabaseModificationType::UPDATE_DATA);
+		} else if (access == DUCKDB_V2_TABLE_DATABASE_ACCESS_ALTER_CATALOG) {
+			properties.RegisterDBModify(catalog, context, duckdb::DatabaseModificationType::ALTER_TABLE);
+		}
+	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_table_function_stats_get_user_data(duckdb_v2_table_function_stats_info_handle info,

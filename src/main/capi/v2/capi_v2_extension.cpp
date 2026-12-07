@@ -3,6 +3,9 @@
 #include "duckdb/main/capi_v2/extension_api_v2.hpp"
 #include "duckdb/main/capi_v2/extension_load_v2.hpp"
 #include "duckdb/main/extension_helper.hpp"
+#include "duckdb/logging/logger.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/planner/extension_callback.hpp"
 
 namespace duckdb {
 
@@ -193,3 +196,70 @@ void InvokeCAPIV2Entrypoint(DatabaseInstance &db, const ExtensionInitResult &ini
 }
 
 } // namespace duckdb
+
+namespace duckdb::capiv2 {
+
+namespace {
+
+//! Calls a V2 extension_loaded_callback after each extension that loads on the instance
+class CV2ExtensionLoadedCallback final : public ExtensionCallback {
+public:
+	CV2ExtensionLoadedCallback(duckdb_v2_extension_loaded_callback_fn callback, CV2UserData user_data)
+	    : callback(callback), user_data(std::move(user_data)) {
+	}
+
+	void OnExtensionLoaded(DatabaseInstance &db, const string &name) override {
+		try {
+			CV2Connection connection {Connection(db)};
+			InvokeWithErrorSlot([&](duckdb_v2_error_info_handle *err) {
+				callback(Convert(&connection), name.c_str(), name.size(), user_data.GetData(), err);
+			});
+		} catch (std::exception &ex) {
+			ErrorData error(ex);
+			DUCKDB_LOG_WARNING(db, "The callback for the loaded extension '%s' failed: %s", name, error.Message());
+		}
+	}
+
+private:
+	duckdb_v2_extension_loaded_callback_fn callback;
+	CV2UserData user_data;
+};
+
+void RegisterExtensionLoadedCallback(DatabaseInstance &db, duckdb_v2_extension_loaded_callback_fn callback,
+                                     duckdb_v2_opaque *user_data) {
+	CV2UserData data;
+	if (user_data) {
+		data = CV2UserData(user_data->ptr, user_data->destroy, user_data->equals);
+	}
+	if (!callback) {
+		throw InvalidInputException("The extension loaded callback must not be null.");
+	}
+	ExtensionCallback::Register(DBConfig::GetConfig(db),
+	                            make_shared_ptr<CV2ExtensionLoadedCallback>(callback, std::move(data)));
+}
+
+} // namespace
+
+} // namespace duckdb::capiv2
+
+using namespace duckdb::capiv2;
+
+DUCKDB_V2_ERROR duckdb_v2_instance_register_extension_loaded_callback(duckdb_v2_instance_handle instance,
+                                                                      duckdb_v2_extension_loaded_callback_fn callback,
+                                                                      duckdb_v2_opaque *user_data,
+                                                                      duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(instance);
+	return WithErrorHandler(err, [&]() {
+		RegisterExtensionLoadedCallback(*Convert(instance)->GetDatabase().instance, callback, user_data);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_extension_register_extension_loaded_callback(duckdb_v2_extension_handle extension,
+                                                                       duckdb_v2_extension_loaded_callback_fn callback,
+                                                                       duckdb_v2_opaque *user_data,
+                                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(extension);
+	return WithErrorHandler(err, [&]() {
+		RegisterExtensionLoadedCallback(GetExtensionLoader(extension).GetDatabaseInstance(), callback, user_data);
+	});
+}

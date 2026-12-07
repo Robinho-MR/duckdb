@@ -10,7 +10,7 @@
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "json_deserializer.hpp"
 #include "json_functions.hpp"
-#include "json_serializer.hpp"
+#include "duckdb/common/serializer/json_serializer.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/literal.hpp"
 

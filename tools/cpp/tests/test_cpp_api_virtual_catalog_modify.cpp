@@ -29,6 +29,9 @@ struct StoreObserved {
 	std::vector<std::string> index_expressions;
 	bool index_unique = false;
 	std::string added_default;
+	//! What the last scan saw of its transaction when it began
+	bool scan_auto_commit = false;
+	bool scan_transaction_modifies = false;
 };
 StoreObserved store_observed;
 
@@ -40,6 +43,24 @@ int64_t StoreQueryBigint(Connection &conn, const std::string &sql) {
 	auto view = chunk.GetVector(0).GetView();
 	REQUIRE(view.IsValid(0));
 	return view.Data<int64_t>()[view.SelAt(0)];
+}
+
+// The values of the single BIGINT column of a result, sorted, e.g. "[1, 2]"
+std::string StoreQuerySorted(Connection &conn, const std::string &sql) {
+	auto result = conn.Execute(sql);
+	std::vector<int64_t> values;
+	while (auto chunk = result.FetchChunk()) {
+		auto view = chunk.GetVector(0).GetView();
+		for (idx_t i = 0; i < chunk.GetRowCount(); i++) {
+			values.push_back(view.Data<int64_t>()[view.SelAt(i)]);
+		}
+	}
+	std::sort(values.begin(), values.end());
+	std::string text;
+	for (auto value : values) {
+		text += (text.empty() ? "" : ", ") + std::to_string(value);
+	}
+	return "[" + text + "]";
 }
 
 std::string StoreQueryText(Connection &conn, const std::string &sql) {
@@ -87,6 +108,10 @@ constexpr idx_t STORE_BATCH_ROWS = 2;
 void StoreScanInitGlobal(TableFunction::InitGlobalInput &input) {
 	StoreScanGlobal global;
 	global.rows = input.GetBindData<StoreScanData>().data->rows;
+	auto &context = input.GetContext();
+	store_observed.scan_auto_commit = context.IsAutoCommit();
+	auto database = VirtualCatalog::FindDatabase(context, "vstore", "store");
+	store_observed.scan_transaction_modifies = database && database->TransactionModifies(context);
 	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
 		global.columns.push_back(input.GetColumnIndex(i));
 	}
@@ -138,8 +163,8 @@ class StoreSchema;
 
 class StoreModification final : public VirtualTableModification {
 public:
-	StoreModification(StoreData &data, VirtualTableEntry::Modification kind, std::vector<idx_t> columns)
-	    : data(data), kind(kind), columns(std::move(columns)) {
+	StoreModification(StoreData &data, VirtualTableEntry::Modification kind, std::vector<idx_t> columns, bool returning)
+	    : data(data), kind(kind), columns(std::move(columns)), returning(returning) {
 		store_observed.live_modifications++;
 	}
 	~StoreModification() override {
@@ -159,6 +184,30 @@ public:
 			}
 			return view.Data<int64_t>()[view.SelAt(row)];
 		};
+		// With RETURNING, every changed row is reported: its columns, then the row id of a deleted row
+		std::vector<Vector> returned;
+		idx_t returned_count = 0;
+		if (returning) {
+			auto returning_chunk = input.GetReturningChunk();
+			for (idx_t i = 0; i < returning_chunk.GetVectorCount(); i++) {
+				returned.push_back(returning_chunk.GetVector(i));
+				returned.back().SetSize(returning_chunk.GetCapacity());
+			}
+		}
+		auto report = [&](const StoreRow &row) {
+			if (!returning) {
+				return;
+			}
+			for (idx_t c = 0; c < returned.size(); c++) {
+				auto value = c < row.values.size() ? row.values[c] : std::optional<int64_t>(row.rowid);
+				if (value) {
+					returned[c].GetDataMutable<int64_t>()[returned_count] = *value;
+				} else {
+					returned[c].SetNull(returned_count);
+				}
+			}
+			returned_count++;
+		};
 		for (idx_t r = 0; r < chunk.GetRowCount(); r++) {
 			switch (kind) {
 			case VirtualTableEntry::Modification::INSERT_ROWS: {
@@ -170,12 +219,18 @@ public:
 				if (row.values[0] && *row.values[0] < 0) {
 					continue;
 				}
+				report(row);
 				data.rows.push_back(std::move(row));
 				affected++;
 				break;
 			}
 			case VirtualTableEntry::Modification::DELETE_ROWS: {
 				auto rowid = *read(0, r);
+				for (auto &row : data.rows) {
+					if (row.rowid == rowid) {
+						report(row);
+					}
+				}
 				auto erased = std::remove_if(data.rows.begin(), data.rows.end(),
 				                             [&](const StoreRow &row) { return row.rowid == rowid; });
 				affected += static_cast<idx_t>(data.rows.end() - erased);
@@ -189,12 +244,16 @@ public:
 						for (idx_t p = 0; p < columns.size(); p++) {
 							row.values[columns[p]] = read(p, r);
 						}
+						report(row);
 						affected++;
 					}
 				}
 				break;
 			}
 			}
+		}
+		for (auto &vec : returned) {
+			vec.SetSize(returned_count);
 		}
 	}
 
@@ -206,6 +265,7 @@ public:
 	StoreData &data;
 	VirtualTableEntry::Modification kind;
 	std::vector<idx_t> columns;
+	bool returning;
 	idx_t affected = 0;
 };
 
@@ -229,7 +289,7 @@ public:
 			input.SetColumnType(i, factory.ParseType("BIGINT"));
 			store_observed.sunk_types.push_back(std::string(GetColumnName(columns.back())));
 		}
-		return std::make_unique<StoreModification>(data, input.GetKind(), std::move(columns));
+		return std::make_unique<StoreModification>(data, input.GetKind(), std::move(columns), input.IsReturning());
 	}
 
 	void Alter(AlterInput &input) override;
@@ -546,13 +606,18 @@ TEST_CASE("Stable C++API: virtual catalog modifies rows", "[cpp_api][cpp_api_vca
 		REQUIRE(StoreQueryBigint(conn, "SELECT count(*) FROM store.items") == 0);
 	}
 
-	SECTION("what the store cannot do fails") {
-		REQUIRE_THROWS_WITH(conn.Execute("INSERT INTO store.items VALUES (9, 9) RETURNING id").Drain(),
-		                    Catch::Matchers::Contains("RETURNING is not yet supported"));
-		REQUIRE_THROWS_WITH(conn.Execute("DELETE FROM store.items RETURNING id").Drain(),
-		                    Catch::Matchers::Contains("RETURNING is not yet supported"));
-		REQUIRE_THROWS_WITH(conn.Execute("UPDATE store.items SET qty = 1 RETURNING id").Drain(),
-		                    Catch::Matchers::Contains("RETURNING is not yet supported"));
+	SECTION("returning reports the rows the store changed") {
+		// The store drops the negative key: only the row it kept is returned
+		REQUIRE(StoreQuerySorted(
+		            conn, "INSERT INTO store.items VALUES (4, 40), (-1, 0) RETURNING (id * 100 + qty)::BIGINT") ==
+		        "[440]");
+		REQUIRE(StoreQuerySorted(conn, "UPDATE store.items SET qty = qty + 1 WHERE id >= 3 RETURNING qty::BIGINT") ==
+		        "[31, 41]");
+		REQUIRE(StoreQuerySorted(conn, "DELETE FROM store.items WHERE id <= 2 RETURNING (id * 10 + rowid)::BIGINT") ==
+		        "[10, 21]");
+		REQUIRE(StoreQueryBigint(conn, "SELECT count(*) FROM store.items") == 2);
+		// Without RETURNING the modification does not ask for the rows
+		REQUIRE(StoreQueryBigint(conn, "DELETE FROM store.items") == 2);
 	}
 
 	SECTION("a table without a row id is only inserted into") {
@@ -705,5 +770,34 @@ TEST_CASE("Stable C++API: virtual catalog databases are reachable from functions
 	REQUIRE(StoreQueryBigint(conn, "SELECT count FROM store_count('store', 'items')") == 3);
 	REQUIRE(StoreQueryBigint(conn, "SELECT count FROM store_count('store', 'items')") == 3);
 	REQUIRE(store_observed.transaction_uses == 2);
+	conn.Execute("COMMIT").Drain();
+}
+
+TEST_CASE("Stable C++API: virtual catalog scans see whether their transaction writes", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterStore(conn);
+	conn.Execute("ATTACH 'x' AS store (TYPE vstore)").Drain();
+
+	REQUIRE(StoreQueryBigint(conn, "SELECT count(*) FROM store.items") == 3);
+	REQUIRE(store_observed.scan_auto_commit);
+	REQUIRE_FALSE(store_observed.scan_transaction_modifies);
+	// The statement writes to the database it reads: registered before its scans begin
+	REQUIRE(StoreQueryBigint(conn, "INSERT INTO store.items SELECT id + 10, qty FROM store.items") == 3);
+	REQUIRE(store_observed.scan_auto_commit);
+	REQUIRE(store_observed.scan_transaction_modifies);
+	// Writing to another database does not count
+	conn.Execute("CREATE TABLE local_items (id BIGINT, qty BIGINT)").Drain();
+	REQUIRE(StoreQueryBigint(conn, "INSERT INTO local_items SELECT id, qty FROM store.items") == 6);
+	REQUIRE_FALSE(store_observed.scan_transaction_modifies);
+
+	conn.Execute("BEGIN").Drain();
+	REQUIRE(StoreQueryBigint(conn, "SELECT count(*) FROM store.items") == 6);
+	REQUIRE_FALSE(store_observed.scan_auto_commit);
+	REQUIRE_FALSE(store_observed.scan_transaction_modifies);
+	REQUIRE(StoreQueryBigint(conn, "DELETE FROM store.items WHERE id > 10") == 3);
+	// A later statement of a transaction that wrote
+	REQUIRE(StoreQueryBigint(conn, "SELECT count(*) FROM store.items") == 3);
+	REQUIRE(store_observed.scan_transaction_modifies);
 	conn.Execute("COMMIT").Drain();
 }
