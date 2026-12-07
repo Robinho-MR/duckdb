@@ -23,6 +23,7 @@
 #include "duckdb/storage/storage_manager.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/database.hpp"
 
 namespace duckdb {
 
@@ -164,16 +165,16 @@ void VariantColumnData::CreateScanStates(ColumnScanState &state) {
 	//! Re-initialize the scan state, since VARIANT can have a different shape for every RowGroup
 	state.child_states.clear();
 
-	state.child_states.emplace_back(state.parent);
+	state.child_states.emplace_back(state.parent, state.context);
 	state.child_states[0].scan_options = state.scan_options;
 
 	auto unshredded_type = VariantShredding::GetUnshreddedType();
-	state.child_states.emplace_back(state.parent);
+	state.child_states.emplace_back(state.parent, state.context);
 	state.child_states[1].Initialize(state.context, unshredded_type, state.scan_options);
 
 	if (IsShredded()) {
 		auto &shredded_column = sub_columns[1];
-		state.child_states.emplace_back(state.parent);
+		state.child_states.emplace_back(state.parent, state.context);
 		if (state.storage_index.IsPushdownExtract()) {
 			StorageIndex struct_extract;
 			if (PushdownShreddedFieldExtract(state.storage_index.GetChildIndex(0), struct_extract)) {
@@ -385,43 +386,40 @@ struct VariantShreddedAppendInput {
 
 } // namespace
 
-//! Checks that a VARIANT value can be stored in the given storage version: engines that predate wide decimals, TYPE
-//! values and values of extension types cannot read them
-static void CheckVariantValue(StorageManager &storage_manager, StorageVersion storage_version,
-                              const VariantNode &root) {
+//! A value inside a VARIANT that engines of an older storage version cannot read back
+enum class VariantUnsupportedValue : uint8_t { NONE, WIDE_DECIMAL, GEOGRAPHY, TYPE, EXTENSION_TYPE };
+
+//! Finds a value in a VARIANT that the given storage version cannot represent, 'unsupported_type' is its type
+static VariantUnsupportedValue FindUnsupportedValue(const VariantNode &root, StorageVersion storage_version,
+                                                    LogicalType &unsupported_type) {
+	const bool check_wide_decimals = storage_version < Decimal::WIDE_VERSION_ADDED;
+	const bool check_geography = storage_version < Geometry::GEOGRAPHY_VERSION_ADDED;
+	const bool check_type = storage_version < Variant::TYPE_VERSION_ADDED;
+	const bool check_extension_types = storage_version < Variant::EXTENSION_VERSION_ADDED;
 	// an explicit work list, deeply nested values must not consume stack
 	vector<VariantNode> pending;
 	pending.push_back(root);
 	while (!pending.empty()) {
 		auto node = pending.back();
 		pending.pop_back();
-		if (node.HasAlias() && storage_version < Variant::EXTENSION_VERSION_ADDED) {
-			auto required = GetStorageVersionName(Variant::EXTENSION_VERSION_ADDED, false);
-			auto current = GetStorageVersionName(storage_version, false);
-			throw InvalidInputException(
-			    "VARIANT values of type %s cannot be stored in a VARIANT column in storage versions prior to %s "
-			    "(database %s is using storage version %s)",
-			    node.GetType().ToString(), required, storage_manager.GetAttached().GetName(), current);
+		if (check_extension_types && node.HasAlias()) {
+			unsupported_type = node.GetType();
+			return VariantUnsupportedValue::EXTENSION_TYPE;
 		}
 		switch (node.GetTypeId()) {
 		case LogicalTypeId::DECIMAL:
-			if (storage_version < Decimal::WIDE_VERSION_ADDED && Decimal::IsWide(node.GetDecimalProperties().width)) {
-				auto required = GetStorageVersionName(Decimal::WIDE_VERSION_ADDED, false);
-				auto current = GetStorageVersionName(storage_version, false);
-				throw InvalidInputException(
-				    "DECIMAL values wider than %d digits cannot be stored in a VARIANT column in "
-				    "storage versions prior to %s (database %s is using storage version %s)",
-				    Decimal::MAX_WIDTH_INT128, required, storage_manager.GetAttached().GetName(), current);
+			if (check_wide_decimals && Decimal::IsWide(node.GetDecimalProperties().width)) {
+				return VariantUnsupportedValue::WIDE_DECIMAL;
+			}
+			break;
+		case LogicalTypeId::GEOGRAPHY:
+			if (check_geography) {
+				return VariantUnsupportedValue::GEOGRAPHY;
 			}
 			break;
 		case LogicalTypeId::TYPE:
-			if (storage_version < Variant::TYPE_VERSION_ADDED) {
-				auto required = GetStorageVersionName(Variant::TYPE_VERSION_ADDED, false);
-				auto current = GetStorageVersionName(storage_version, false);
-				throw InvalidInputException(
-				    "TYPE values cannot be stored in a VARIANT column in storage versions prior to %s "
-				    "(database %s is using storage version %s)",
-				    required, storage_manager.GetAttached().GetName(), current);
+			if (check_type) {
+				return VariantUnsupportedValue::TYPE;
 			}
 			break;
 		case LogicalTypeId::STRUCT:
@@ -438,20 +436,51 @@ static void CheckVariantValue(StorageManager &storage_manager, StorageVersion st
 			break;
 		}
 	}
+	return VariantUnsupportedValue::NONE;
 }
 
-//! The unshredded payload is stored as it is, so a storage version that predates a value refuses it
-static void CheckVariantStorageVersion(StorageManager &storage_manager, const Vector &vector, idx_t count) {
+//! The unshredded payload stores values as they are, so a storage version that predates a value's type refuses it
+static void CheckStorageVersionSupport(StorageManager &storage_manager, const Vector &vector, idx_t count) {
 	const auto storage_version = storage_manager.GetStorageVersion();
-	if (storage_version >= Decimal::WIDE_VERSION_ADDED && storage_version >= Variant::TYPE_VERSION_ADDED &&
-	    storage_version >= Variant::EXTENSION_VERSION_ADDED) {
+	if (storage_version >= Decimal::WIDE_VERSION_ADDED && storage_version >= Geometry::GEOGRAPHY_VERSION_ADDED &&
+	    storage_version >= Variant::TYPE_VERSION_ADDED && storage_version >= Variant::EXTENSION_VERSION_ADDED) {
 		return;
 	}
 	VariantIterator iterator(vector);
 	for (idx_t row = 0; row < count; row++) {
-		if (iterator.RowIsValid(row)) {
-			CheckVariantValue(storage_manager, storage_version, iterator.Root(row));
+		if (!iterator.RowIsValid(row)) {
+			continue;
 		}
+		LogicalType unsupported_type;
+		auto unsupported = FindUnsupportedValue(iterator.Root(row), storage_version, unsupported_type);
+		if (unsupported == VariantUnsupportedValue::NONE) {
+			continue;
+		}
+		auto current = GetStorageVersionName(storage_version, false);
+		if (unsupported == VariantUnsupportedValue::GEOGRAPHY) {
+			auto required = GetStorageVersionName(Geometry::GEOGRAPHY_VERSION_ADDED, false);
+			throw InvalidInputException("GEOGRAPHY values cannot be stored in a VARIANT column in storage versions "
+			                            "prior to %s (database %s is using storage version %s)",
+			                            required, storage_manager.GetAttached().GetName(), current);
+		}
+		if (unsupported == VariantUnsupportedValue::EXTENSION_TYPE) {
+			auto required = GetStorageVersionName(Variant::EXTENSION_VERSION_ADDED, false);
+			throw InvalidInputException(
+			    "VARIANT values of type %s cannot be stored in a VARIANT column in storage versions prior to %s "
+			    "(database %s is using storage version %s)",
+			    unsupported_type.ToString(), required, storage_manager.GetAttached().GetName(), current);
+		}
+		if (unsupported == VariantUnsupportedValue::TYPE) {
+			auto required = GetStorageVersionName(Variant::TYPE_VERSION_ADDED, false);
+			throw InvalidInputException("TYPE values cannot be stored in a VARIANT column in storage versions prior "
+			                            "to %s (database %s is using storage version %s)",
+			                            required, storage_manager.GetAttached().GetName(), current);
+		}
+		auto required = GetStorageVersionName(Decimal::WIDE_VERSION_ADDED, false);
+		throw InvalidInputException("DECIMAL values wider than %d digits cannot be stored in a VARIANT column in "
+		                            "storage versions prior to %s (database %s is using storage version %s)",
+		                            Decimal::MAX_WIDTH_INT128, required, storage_manager.GetAttached().GetName(),
+		                            current);
 	}
 }
 
@@ -462,7 +491,7 @@ void VariantColumnData::Append(ColumnAppendState &state, const Vector &vector, i
 		Append(state, append_vector, count);
 		return;
 	}
-	CheckVariantStorageVersion(GetStorageManager(), vector, count);
+	CheckStorageVersionSupport(GetStorageManager(), vector, count);
 
 	// append the null values
 	validity->Append(state.child_appends[0], vector, count);
@@ -586,7 +615,7 @@ void VariantColumnData::FetchRows(TransactionData transaction, ColumnFetchState 
 
 		//! Need to perform the cast here as well
 		auto &cast_set = CastFunctionSet::Get(GetDatabase());
-		auto cast_input = GetCastFunctionInput::Default();
+		GetCastFunctionInput cast_input(state.context);
 		auto fetched_row = extracted_variant.GetValue(0).CastAs(cast_set, cast_input, result.GetType());
 		result.SetValue(result_idx, fetched_row);
 	}
@@ -758,7 +787,7 @@ vector<shared_ptr<ColumnData>> VariantColumnData::WriteShreddedData(const RowGro
 	ColumnAppendState shredded_append_state;
 	shredded->InitializeAppend(shredded_append_state);
 
-	ColumnScanState scan_state(nullptr);
+	ColumnScanState scan_state(nullptr, GetDatabase().GetContext());
 
 	InitializeScan(scan_state);
 	//! Scan + transform + append
@@ -793,7 +822,7 @@ LogicalType VariantColumnData::GetShreddedType() {
 	scan_chunk.Initialize(Allocator::DefaultAllocator(), {LogicalType::VARIANT()}, STANDARD_VECTOR_SIZE);
 	auto &scan_vector = scan_chunk.data[0];
 
-	ColumnScanState scan_state(nullptr);
+	ColumnScanState scan_state(nullptr, GetDatabase().GetContext());
 	InitializeScan(scan_state);
 	idx_t total_count = count.load();
 	idx_t vector_index = 0;
@@ -953,7 +982,7 @@ void VariantColumnData::InitializeColumn(PersistentColumnData &column_data, Base
 	this->count = validity->count.load();
 }
 
-void VariantColumnData::GetColumnSegmentInfo(const QueryContext &context, idx_t row_group_index, vector<idx_t> col_path,
+void VariantColumnData::GetColumnSegmentInfo(Context &context, idx_t row_group_index, vector<idx_t> col_path,
                                              vector<ColumnSegmentInfo> &result,
                                              const ColumnSegmentInfoScanOptions &options) {
 	col_path.push_back(0);
