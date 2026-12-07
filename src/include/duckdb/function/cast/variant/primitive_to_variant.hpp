@@ -2,6 +2,7 @@
 
 #include "duckdb/function/cast/variant/to_variant_fwd.hpp"
 #include "duckdb/function/cast/variant/type_to_variant.hpp"
+#include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/types.hpp"
 
 namespace duckdb {
