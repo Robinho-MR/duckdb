@@ -10,9 +10,16 @@ ColumnList::ColumnList(bool allow_duplicate_names) : allow_duplicate_names(allow
 
 ColumnList::ColumnList(vector<ColumnDefinition> columns, bool allow_duplicate_names)
     : allow_duplicate_names(allow_duplicate_names) {
+	Reserve(columns.size());
 	for (auto &col : columns) {
 		AddColumn(std::move(col));
 	}
+}
+
+void ColumnList::Reserve(idx_t capacity) {
+	columns.reserve(capacity);
+	physical_columns.reserve(capacity);
+	name_map.reserve(capacity);
 }
 
 void ColumnList::AddColumn(ColumnDefinition column) {
@@ -36,16 +43,17 @@ void ColumnList::Finalize() {
 }
 
 void ColumnList::AddToNameMap(ColumnDefinition &col) {
-	if (allow_duplicate_names) {
-		idx_t index = 1;
-		string base_name = col.Name().GetIdentifierName();
-		while (name_map.ContainsExact(col.Name())) {
-			col.SetName(Identifier(base_name + "_" + to_string(index++)));
-		}
+	if (name_map.emplace(col.Name(), col.Oid()).second) {
+		return;
 	}
-	if (!name_map.emplace(col.Name(), col.Oid()).second) {
+	if (!allow_duplicate_names) {
 		throw CatalogException("Column with name %s already exists!", col.Name());
 	}
+	idx_t index = 1;
+	string base_name = col.Name().GetIdentifierName();
+	do {
+		col.SetName(Identifier(base_name + "_" + to_string(index++)));
+	} while (!name_map.emplace(col.Name(), col.Oid()).second);
 }
 
 ColumnDefinition &ColumnList::GetColumnMutable(LogicalIndex logical) {
@@ -168,6 +176,7 @@ LogicalIndex ColumnList::GetColumnIndex(Identifier &column_name) const {
 
 ColumnList ColumnList::Copy() const {
 	ColumnList result(allow_duplicate_names);
+	result.Reserve(columns.size());
 	for (auto &col : columns) {
 		result.AddColumn(col.Copy());
 	}
