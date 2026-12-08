@@ -97,11 +97,15 @@ workloads pay nothing.
 Expressions that reference columns cannot be bound while the child is lazy, so they are analyzed on the parse tree. What
 the binder contributes over the current pass:
 
-* **scoping / correlation** - the binder's own scope stack replaces `local_table_names`. A column reference qualified
-  with a name in a lazy child's `scope_names` is remote; one resolving to a planned binding (outer query) makes the
-  subtree correlated with a local table and forces materialization. Unqualified columns inside a lazy subtree are
-  resolved by the remote; unqualified ones that the outer scope could capture are checked against the outer
-  `BindContext` the same way the binder resolves them.
+* **scoping / correlation** - the binder's own scope stack replaces `local_table_names`. A lazy result exposes no
+  columns, not even names, so attribution works on qualifiers and on the *outer* scope, whose planned bindings do know
+  their columns:
+  * a column qualified with a name in a lazy child's `scope_names` is remote;
+  * a column qualified with a name that resolves to a planned outer binding is correlated with a local table → the
+    subtree is materialized;
+  * an unqualified column is left to the remote *unless* its name matches a column of a planned binding in an enclosing
+    scope (the remote's own FROM would shadow it, but we cannot tell) → materialize. At the top level there is no
+    enclosing scope, so this never triggers.
 * **foldability** - column-free subtrees are bound standalone (`ConstantBinder`, as `TryConstantFold` does now),
   evaluated once with `ExpressionExecutor::TryEvaluateScalar` and substituted in `source` as a constant;
   `SetAlwaysRequireRebind` still applies. Volatile/inconsistent rules unchanged.
@@ -136,7 +140,7 @@ Buys:
 * One name-resolution, scoping and CTE implementation (the binder's). The pass shrinks from ~1,900 lines to the
   per-node lazy hooks and `Materialize`.
 * Views, macros and replacement scans are visible, so they are pushed.
-* No locally-computed schema: names/types come only from the real bind, so no lazy/real mismatch.
+* No locally-computed schema: names/types (and column names) come only from the real bind, so no lazy/real mismatch.
 * Remote-only functions keep working: lazy nodes never bind functions, same as today.
 * No speculative plan: no double bind and no binder state to restore.
 
@@ -144,9 +148,10 @@ Costs / risks:
 
 1. **No type-aware pushdown decisions.** Without a schema the decision is parse-level, as today. Type-aware vetoes would
    need an optional describe-the-subtree call at materialization.
-2. **Column-level scoping without a schema.** Unqualified column references in a lazy subtree can't be attributed
-   locally; the rule is "resolved by the remote unless the outer scope can capture the name", and
-   when in doubt, materialize. Needs differential tests against the current pass (phase 0).
+2. **Conservative unqualified-column rule.** Without remote column names, a subquery whose unqualified column shares a
+   name with an enclosing planned binding is materialized even if the remote would have resolved it itself. This
+   loses some pushdown for correlated subqueries, never correctness. Needs differential tests against the current pass
+   (phase 0).
 3. **Multiple consumers.** A lazy CTE/view referenced twice must be materialized once per reference (or once and
    shared) - the rule is "materialize on second use" until a shared-materialization story exists.
 4. **Prepared statements**: `Planner::PrepareSQLStatement` copies the unbound statement and rebinds on execute; no
@@ -177,8 +182,6 @@ Costs / risks:
 
 ## 6. Open questions
 
-* Unqualified-column attribution (risk 2): conservative "materialize when in doubt", or let the lazy leaf expose its
-  remote column names (read from the entry, names only, still no types)?
 * Optional type-aware veto at materialization (risk 1) - worth it, or leave to the remote?
 * Should `source` be built incrementally from children or copied from the parsed node when the decision is made
   (proposed; simpler, slightly more copying)?
