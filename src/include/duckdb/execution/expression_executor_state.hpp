@@ -77,6 +77,8 @@ struct ExpressionState {
 	optional_ptr<RowErrors> row_errors;
 	//! Where the function currently being executed reports its row errors
 	optional_ptr<RowErrors> active_row_errors;
+	//! Whether the expression is foldable: a successful non-empty execution then yields a constant vector
+	bool is_foldable;
 
 public:
 	void AddChild(const Expression &child_expr);
