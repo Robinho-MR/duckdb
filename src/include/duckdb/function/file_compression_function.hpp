@@ -11,6 +11,7 @@
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/enums/file_compression_type.hpp"
 #include "duckdb/common/optional_idx.hpp"
+#include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/function/scalar_function.hpp"
@@ -36,7 +37,10 @@ struct CreateFunctionInfo;
 //!   with is_first starts) and their decompressed size (NULL if the frame does not store it). recognized is false
 //!   once the stream is not made of frames the function knows. Readers decompress frames with known sizes in
 //!   parallel.
-//! * <name>_compress(data BLOB [, level INTEGER]) -> BLOB (optional) compresses a complete stream.
+//! * <name>_compress(data BLOB [, level INTEGER]) -> BLOB (optional) compresses a complete stream. Files are written
+//!   as the concatenated outputs of compressing consecutive pieces of the data (frames), so the streaming decompress
+//!   function must accept such a stream. The function has a UBIGINT property FRAME_SIZE_PROPERTY: the size of the
+//!   pieces (DEFAULT_FRAME_SIZE if it has none).
 //! The functions of a codec are found by their VARCHAR property CODEC_PROPERTY, the codec name, and their arguments:
 //! the names above are a convention for calling them in SQL. The streaming decompress function has a LIST(VARCHAR)
 //! property FILE_EXTENSIONS_PROPERTY: the file extensions (e.g. ".gz") a compressed file is detected by.
@@ -44,6 +48,8 @@ struct FileCompressionFunction {
 	static constexpr const char *SCHEMA = "compression";
 	static constexpr const char *CODEC_PROPERTY = "duckdb.compression.codec";
 	static constexpr const char *FILE_EXTENSIONS_PROPERTY = "duckdb.compression.file_extensions";
+	static constexpr const char *FRAME_SIZE_PROPERTY = "duckdb.compression.frame_size";
+	static constexpr idx_t DEFAULT_FRAME_SIZE = 1ULL << 20;
 
 	DUCKDB_API static string DecompressName(const string &codec);
 	DUCKDB_API static string FramesName(const string &codec);
@@ -58,6 +64,11 @@ struct FileCompressionFunction {
 	DUCKDB_API static LogicalType FramesResultType();
 	//! Whether there are functions to decompress the codec
 	DUCKDB_API static bool Exists(ClientContext &context, const string &codec);
+	//! The compression type a user named: a built-in one or a codec with functions. Throws otherwise
+	DUCKDB_API static FileCompressionType ParseCompression(optional_ptr<ClientContext> context,
+	                                                       const string &compression);
+	//! The codec a file extension of the path names (e.g. "gzip" for ".gz"), empty if there is none
+	DUCKDB_API static string DetectCodec(ClientContext &context, const string &path);
 	//! The codec to read a file with that was opened with the given compression (auto-detected by its file
 	//! extension). Empty if the file is uncompressed or there are no functions for the codec
 	DUCKDB_API static string FindCodec(ClientContext &context, const FileCompressionType &compression,
@@ -66,6 +77,10 @@ struct FileCompressionFunction {
 	DUCKDB_API static shared_ptr<const ScalarFunction> GetStreamDecompress(ClientContext &context, const string &codec);
 	//! The frames function of a codec, nullptr if it has none
 	DUCKDB_API static shared_ptr<const ScalarFunction> GetFrames(ClientContext &context, const string &codec);
+	//! The compress function of a codec (with the default level), nullptr if it has none
+	DUCKDB_API static shared_ptr<const ScalarFunction> GetCompress(ClientContext &context, const string &codec);
+	//! The size of the pieces a file is compressed in with the compress function
+	DUCKDB_API static idx_t GetFrameSize(const ScalarFunction &compress);
 };
 
 //! The buffers of one FileDecoder::Decode call, the decoder advances the pointers past what it used
@@ -120,6 +135,8 @@ struct FileCompressionCodecFunctions {
 	//! Optional
 	file_compress_t compress = nullptr;
 	int32_t default_level = 0;
+	//! The size of the pieces files are compressed in
+	idx_t frame_size = FileCompressionFunction::DEFAULT_FRAME_SIZE;
 
 	//! The function sets of the codec, to register in the compression schema
 	DUCKDB_API vector<ScalarFunctionSet> CreateFunctions() const;
@@ -153,6 +170,23 @@ private:
 	DataChunk output;
 	bool start_stream = false;
 	bool finished = false;
+};
+
+//! Compresses frames by running the compress function of a codec
+class FileCompressionExecutor {
+public:
+	FileCompressionExecutor(ClientContext &context, const ScalarFunction &function, string path);
+	~FileCompressionExecutor();
+
+	//! Compress a frame, the result is valid until the next call
+	string_t Compress(const_data_ptr_t data, idx_t size);
+
+private:
+	string path;
+	unique_ptr<Expression> expression;
+	unique_ptr<ExpressionExecutor> executor;
+	DataChunk input;
+	DataChunk output;
 };
 
 //! Finds the frames of a stream fed in order by running the frames function of a codec
