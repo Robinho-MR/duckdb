@@ -387,19 +387,25 @@ struct VariantShreddedAppendInput {
 } // namespace
 
 //! A value inside a VARIANT that engines of an older storage version cannot read back
-enum class VariantUnsupportedValue : uint8_t { NONE, WIDE_DECIMAL, GEOGRAPHY, TYPE };
+enum class VariantUnsupportedValue : uint8_t { NONE, WIDE_DECIMAL, GEOGRAPHY, TYPE, EXTENSION_TYPE };
 
-//! Finds a value in a VARIANT that the given storage version cannot represent
-static VariantUnsupportedValue FindUnsupportedValue(const VariantNode &root, StorageVersion storage_version) {
+//! Finds a value in a VARIANT that the given storage version cannot represent, 'unsupported_type' is its type
+static VariantUnsupportedValue FindUnsupportedValue(const VariantNode &root, StorageVersion storage_version,
+                                                    LogicalType &unsupported_type) {
 	const bool check_wide_decimals = storage_version < Decimal::WIDE_VERSION_ADDED;
 	const bool check_geography = storage_version < Geometry::GEOGRAPHY_VERSION_ADDED;
 	const bool check_type = storage_version < Variant::TYPE_VERSION_ADDED;
+	const bool check_extension_types = storage_version < Variant::EXTENSION_VERSION_ADDED;
 	// an explicit work list, deeply nested values must not consume stack
 	vector<VariantNode> pending;
 	pending.push_back(root);
 	while (!pending.empty()) {
 		auto node = pending.back();
 		pending.pop_back();
+		if (check_extension_types && node.HasAlias()) {
+			unsupported_type = node.GetType();
+			return VariantUnsupportedValue::EXTENSION_TYPE;
+		}
 		switch (node.GetTypeId()) {
 		case LogicalTypeId::DECIMAL:
 			if (check_wide_decimals && Decimal::IsWide(node.GetDecimalProperties().width)) {
@@ -437,7 +443,7 @@ static VariantUnsupportedValue FindUnsupportedValue(const VariantNode &root, Sto
 static void CheckStorageVersionSupport(StorageManager &storage_manager, const Vector &vector, idx_t count) {
 	const auto storage_version = storage_manager.GetStorageVersion();
 	if (storage_version >= Decimal::WIDE_VERSION_ADDED && storage_version >= Geometry::GEOGRAPHY_VERSION_ADDED &&
-	    storage_version >= Variant::TYPE_VERSION_ADDED) {
+	    storage_version >= Variant::TYPE_VERSION_ADDED && storage_version >= Variant::EXTENSION_VERSION_ADDED) {
 		return;
 	}
 	VariantIterator iterator(vector);
@@ -445,7 +451,8 @@ static void CheckStorageVersionSupport(StorageManager &storage_manager, const Ve
 		if (!iterator.RowIsValid(row)) {
 			continue;
 		}
-		auto unsupported = FindUnsupportedValue(iterator.Root(row), storage_version);
+		LogicalType unsupported_type;
+		auto unsupported = FindUnsupportedValue(iterator.Root(row), storage_version, unsupported_type);
 		if (unsupported == VariantUnsupportedValue::NONE) {
 			continue;
 		}
@@ -455,6 +462,13 @@ static void CheckStorageVersionSupport(StorageManager &storage_manager, const Ve
 			throw InvalidInputException("GEOGRAPHY values cannot be stored in a VARIANT column in storage versions "
 			                            "prior to %s (database %s is using storage version %s)",
 			                            required, storage_manager.GetAttached().GetName(), current);
+		}
+		if (unsupported == VariantUnsupportedValue::EXTENSION_TYPE) {
+			auto required = GetStorageVersionName(Variant::EXTENSION_VERSION_ADDED, false);
+			throw InvalidInputException(
+			    "VARIANT values of type %s cannot be stored in a VARIANT column in storage versions prior to %s "
+			    "(database %s is using storage version %s)",
+			    unsupported_type.ToString(), required, storage_manager.GetAttached().GetName(), current);
 		}
 		if (unsupported == VariantUnsupportedValue::TYPE) {
 			auto required = GetStorageVersionName(Variant::TYPE_VERSION_ADDED, false);
