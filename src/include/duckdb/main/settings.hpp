@@ -1118,8 +1118,8 @@ struct DebugRemoteBindingSetting {
 	using RETURN_TYPE = bool;
 	static constexpr const char *Name = "debug_remote_binding";
 	static constexpr const char *Description =
-	    "Let the binder propagate remote catalog references upwards and push down remote queries, instead of the "
-	    "RemotePushdownOptimizer pre-pass (experimental, SELECT statements only).";
+	    "Let the binder propagate remote catalog references upwards and push down remote SELECT statements, instead of "
+	    "the RemotePushdownOptimizer pre-pass (experimental).";
 	static constexpr const char *InputType = "BOOLEAN";
 	static constexpr bool IsDebug = true;
 	static constexpr bool IsDeprecated = false;

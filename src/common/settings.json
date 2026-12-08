@@ -574,7 +574,7 @@
     },
     {
         "name": "debug_remote_binding",
-        "description": "Let the binder propagate remote catalog references upwards and push down remote queries, instead of the RemotePushdownOptimizer pre-pass (experimental, SELECT statements only).",
+        "description": "Let the binder propagate remote catalog references upwards and push down remote SELECT statements, instead of the RemotePushdownOptimizer pre-pass (experimental).",
         "type": "BOOLEAN",
         "default_scope": "local",
         "default_value": "false",

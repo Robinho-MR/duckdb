@@ -223,39 +223,49 @@ CatalogPushdownResult RemotePushdownOptimizer::Merge(CatalogPushdownResult a, Ca
 }
 
 void RemotePushdownOptimizer::Rewrite(unique_ptr<SQLStatement> &statement) {
-	CatalogPushdownResult result;
-	switch (statement->type) {
-	case StatementType::SELECT_STATEMENT:
-		result = Rewrite(*statement->Cast<SelectStatement>().node);
-		break;
-	case StatementType::INSERT_STATEMENT:
-		result = Rewrite(*statement->Cast<InsertStatement>().node);
-		break;
-	case StatementType::DELETE_STATEMENT:
-		result = Rewrite(*statement->Cast<DeleteStatement>().node);
-		break;
-	case StatementType::UPDATE_STATEMENT:
-		result = Rewrite(*statement->Cast<UpdateStatement>().node);
-		break;
-	case StatementType::MERGE_INTO_STATEMENT:
-		result = Rewrite(*statement->Cast<MergeIntoStatement>().node);
-		break;
-	case StatementType::CREATE_STATEMENT:
-		result = RewriteStatement(statement->Cast<CreateStatement>());
-		break;
-	case StatementType::DROP_STATEMENT:
-		result = RewriteStatement(statement->Cast<DropStatement>());
-		break;
-	case StatementType::ALTER_STATEMENT:
-		result = RewriteStatement(statement->Cast<AlterStatement>());
-		break;
-	case StatementType::EXPLAIN_STATEMENT:
+	if (statement->type == StatementType::EXPLAIN_STATEMENT) {
 		Rewrite(statement->Cast<ExplainStatement>().stmt);
 		return;
-	default:
-		return;
 	}
+	auto result = AnalyzeStatement(*statement);
 	FinishPushdown(statement, result);
+}
+
+void RemotePushdownOptimizer::UseBinderResolution() {
+	pushdown_state.use_binder_resolution = true;
+}
+
+CatalogPushdownResult RemotePushdownOptimizer::AnalyzeStatement(SQLStatement &statement) {
+	switch (statement.type) {
+	case StatementType::SELECT_STATEMENT:
+		return Rewrite(*statement.Cast<SelectStatement>().node);
+	case StatementType::INSERT_STATEMENT:
+		return Rewrite(*statement.Cast<InsertStatement>().node);
+	case StatementType::DELETE_STATEMENT:
+		return Rewrite(*statement.Cast<DeleteStatement>().node);
+	case StatementType::UPDATE_STATEMENT:
+		return Rewrite(*statement.Cast<UpdateStatement>().node);
+	case StatementType::MERGE_INTO_STATEMENT:
+		return Rewrite(*statement.Cast<MergeIntoStatement>().node);
+	case StatementType::CREATE_STATEMENT:
+		return RewriteStatement(statement.Cast<CreateStatement>());
+	case StatementType::DROP_STATEMENT:
+		return RewriteStatement(statement.Cast<DropStatement>());
+	case StatementType::ALTER_STATEMENT:
+		return RewriteStatement(statement.Cast<AlterStatement>());
+	default:
+		return CatalogPushdownResult::Unknown();
+	}
+}
+
+unique_ptr<SQLStatement> RemotePushdownOptimizer::PushdownStatement(const SQLStatement &statement,
+                                                                    CatalogPushdownResult result) {
+	if (result.reference_type != CatalogReferenceType::SINGLE_REMOTE_CATALOG) {
+		return nullptr;
+	}
+	auto pushed = statement.Copy();
+	FinishPushdown(pushed, std::move(result));
+	return pushed;
 }
 
 CatalogPushdownResult RemotePushdownOptimizer::Rewrite(QueryNode &node) {
@@ -1017,6 +1027,23 @@ bool RemotePushdownOptimizer::RefersToCTE(const Identifier &cte_name, CatalogPus
 }
 
 CatalogPushdownResult RemotePushdownOptimizer::Rewrite(BaseTableRef &ref) {
+	if (pushdown_state.use_binder_resolution) {
+		// the binder resolves which catalog the table lives in, using its own name resolution
+		auto &name = ref.GetQualifiedName();
+		CatalogPushdownResult cte_result;
+		if (name.Catalog().empty() && name.Schema().empty() && RefersToCTE(ref.Table(), cte_result)) {
+			if (cte_result.reference_type == CatalogReferenceType::UNKNOWN_CATALOG_REFERENCE) {
+				TrackLocalTable(ref);
+			}
+			return cte_result;
+		}
+		auto remote_catalog = binder.ResolveRemoteTable(ref);
+		if (remote_catalog) {
+			return CatalogPushdownResult::RemoteReference(*remote_catalog);
+		}
+		TrackLocalTable(ref);
+		return CatalogPushdownResult::Unknown();
+	}
 	// Resolve the schema-as-catalog ambiguity using the binder's own resolution logic. This keeps the whole
 	// (possibly nested) schema path, so a reference like s1.child.t is not mistaken for catalog "s1"
 	Identifier catalog_name;
@@ -1876,6 +1903,14 @@ unique_ptr<QueryNode> GetNodeFromStatement(SQLStatement &statement) {
 	default:
 		return nullptr;
 	}
+}
+
+CatalogPushdownResult RemotePushdownOptimizer::AnalyzeQueryNode(QueryNode &node) {
+	return Rewrite(node);
+}
+
+CatalogPushdownResult RemotePushdownOptimizer::AnalyzeTableRef(unique_ptr<TableRef> &ref) {
+	return Rewrite(ref);
 }
 
 CatalogPushdownResult RemotePushdownOptimizer::AnalyzeExpressionTree(unique_ptr<ParsedExpression> &expr) {

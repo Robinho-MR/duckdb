@@ -81,6 +81,8 @@ struct RemotePushdownState {
 	bool search_path_initialized = false;
 	vector<reference<Catalog>> remote_catalogs_in_search_path;
 	vector<CatalogSearchEntry> local_catalogs_in_search_path;
+	//! Resolve the catalog of table references with the binder instead of the optimizer's own name resolution
+	bool use_binder_resolution = false;
 };
 
 class RemotePushdownOptimizer {
@@ -94,6 +96,15 @@ public:
 	//! enabled. Expressions are still analyzed (and constant-folded) here
 	//! Analyze a SELECT node whose FROM clause has already been analyzed by the caller
 	CatalogPushdownResult RewriteSelectNode(SelectNode &node, CatalogPushdownResult from_result);
+	//! Let the binder resolve which catalog table references live in
+	void UseBinderResolution();
+	//! Analyze a statement without rewriting it. A statement that is not covered is Unknown
+	CatalogPushdownResult AnalyzeStatement(SQLStatement &statement);
+	//! The statement that executes an analyzed, fully remote statement remotely, or nullptr
+	unique_ptr<SQLStatement> PushdownStatement(const SQLStatement &statement, CatalogPushdownResult result);
+	//! Analyze a query node / table reference the binder does not propagate natively (yet)
+	CatalogPushdownResult AnalyzeQueryNode(QueryNode &node);
+	CatalogPushdownResult AnalyzeTableRef(unique_ptr<TableRef> &ref);
 	//! Analyze (and constant-fold) a single expression tree
 	CatalogPushdownResult AnalyzeExpressionTree(unique_ptr<ParsedExpression> &expr);
 	static CatalogPushdownResult Merge(CatalogPushdownResult a, CatalogPushdownResult b);

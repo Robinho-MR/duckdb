@@ -182,23 +182,42 @@ Costs / risks:
 
 ### Implementation status
 
-Phase 0/1 are implemented behind `SET debug_remote_binding = true` (default off, behavior unchanged):
+Implemented behind `SET debug_remote_binding = true` (default off, behavior unchanged). With the flag on the optimizer
+no longer runs the pass at all: `Binder::Bind(SQLStatement &)` invokes it (`TryRemoteStatement`, `bind_remote.cpp`)
+for SELECT, INSERT, UPDATE, DELETE, MERGE, CREATE, DROP, ALTER and EXPLAIN.
 
-* `Binder::BindLazy(TableRef / QueryNode)` (`bind_remote.cpp`) carries the existing `CatalogPushdownResult` lattice
-  upwards through base tables, joins, subqueries and select nodes. Base tables are resolved with the binder's own
-  `BindTableName` + `GetEntry`. `Bind(SelectStatement)` materializes a fully remote statement as
-  `SELECT * FROM <RemoteExecute ref>`, as the optimizer does.
-* Deviation from section 2: a lazy result is never bound, so it is returned as a `CatalogPushdownResult` instead of
-  being stored in `BoundStatement`; `Unknown` means "bind eagerly". `Bind(TableRef &)` is untouched.
-* Covered statements: SELECT statements built from select nodes, base tables, joins, FROM subqueries and expressions
-  without subqueries/windows. Everything else (CTEs, set operations, table functions, VALUES, DML/DDL, ...) still runs
-  the `RemotePushdownOptimizer`.
-* Expressions are still analyzed (and constant-folded) by the optimizer class, through
-  `RewriteSelectNode` / `AnalyzeExpressionTree`. This is the main thing left to migrate into the binder.
-* Only whole statements are pushed, as the optimizer does for SELECT today.
-* Known difference: an unqualified name is resolved by the binder (first match in the search path), whereas the
-  optimizer treats a local entry anywhere in the search path as blocking pushdown.
-* `test/api/test_remote_binding.cpp` runs a query corpus with both paths and requires identical pushed SQL and results.
+Native in the binder:
+
+* `Binder::BindLazy(TableRef / QueryNode)` carries the existing `CatalogPushdownResult` lattice upwards through base
+  tables, joins, FROM subqueries and select nodes, and decides on the statement as a whole.
+* Table references are resolved with the binder's own `BindTableName` + `GetEntry` (`ResolveRemoteTable`). The
+  analysis the binder delegates (below) uses the same resolver for its table references (CTE references excepted), so
+  the optimizer's search-path logic is no longer used for tables on this path.
+* A fully remote statement is replaced by `SELECT * FROM <RemoteExecute ref>`, as the optimizer does.
+
+Still delegated to `RemotePushdownOptimizer` code, now invoked by the binder:
+
+* expression analysis and constant folding (`RewriteSelectNode`, `AnalyzeExpressionTree`),
+* CTEs, set operations, table functions, VALUES and other table references (`AnalyzeQueryNode`, `AnalyzeTableRef`),
+* DML/DDL statements and DDL target resolution (`AnalyzeStatement`), and EXPLAIN.
+
+Deviations from section 2:
+
+* A lazy result is never bound, so it is returned as a `CatalogPushdownResult` instead of being stored in
+  `BoundStatement`; `Unknown` means "bind eagerly". `Bind(TableRef &)` is untouched.
+* Only whole statements are pushed (plus the partial set-operation / INSERT ... SELECT pushdown the delegated code
+  already performs), as the optimizer does today.
+* An unqualified name is resolved by the binder (first match in the search path), whereas the optimizer treated a
+  local entry anywhere in the search path as blocking pushdown.
+
+Validation: `test/api/test_remote_binding.cpp` runs about 110 statements (SELECT shapes, DML, DDL, EXPLAIN, views,
+macros, correlated subqueries, set operations, CTEs, ...) with both paths against a mock remote catalog inside a rolled
+back transaction and requires identical pushed SQL and results. The pre-existing remote-catalog C++ tests were also run
+with the flag defaulted to on and pass.
+
+Left: migrate expression analysis, CTEs, set operations and DML/DDL into the binder proper, then delete the pass
+(section 5, phases 2-4) and flip the default after the out-of-tree remote catalogs (quack, postgres, ...) have been run
+against it.
 
 ## 6. Open questions
 

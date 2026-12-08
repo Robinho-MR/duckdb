@@ -1,9 +1,8 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry.hpp"
 #include "duckdb/optimizer/remote_pushdown_optimizer.hpp"
-#include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
-#include "duckdb/parser/result_modifier.hpp"
+#include "duckdb/parser/statement/explain_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
@@ -13,100 +12,23 @@
 namespace duckdb {
 
 //===--------------------------------------------------------------------===//
-// Coverage
+// Entry points
 //===--------------------------------------------------------------------===//
-// The binder only takes over statements built from constructs it propagates itself - everything else still goes
-// through the RemotePushdownOptimizer
-
-static bool IsCovered(const ParsedExpression &expr) {
-	switch (expr.GetExpressionClass()) {
-	case ExpressionClass::SUBQUERY:
-	case ExpressionClass::WINDOW:
-		return false;
-	default:
-		break;
-	}
-	bool covered = true;
-	ParsedExpressionIterator::EnumerateChildren(
-	    expr, [&](const ParsedExpression &child) { covered = covered && IsCovered(child); });
-	return covered;
-}
-
-static bool IsCovered(const QueryNode &node);
-
-static bool IsCovered(const TableRef &ref) {
-	switch (ref.type) {
-	case TableReferenceType::BASE_TABLE:
-	case TableReferenceType::EMPTY_FROM:
-		return true;
-	case TableReferenceType::JOIN: {
-		auto &join = ref.Cast<JoinRef>();
-		return IsCovered(*join.left) && IsCovered(*join.right) && (!join.condition || IsCovered(*join.condition));
-	}
-	case TableReferenceType::SUBQUERY:
-		return IsCovered(*ref.Cast<SubqueryRef>().subquery->node);
-	default:
-		return false;
-	}
-}
-
-static bool IsCovered(const unique_ptr<ParsedExpression> &expr) {
-	return !expr || IsCovered(*expr);
-}
-
-static bool IsCovered(const QueryNode &node) {
-	if (node.type != QueryNodeType::SELECT_NODE || !node.cte_map.map.empty()) {
-		return false;
-	}
-	auto &select = node.Cast<SelectNode>();
-	if (select.from_table && !IsCovered(*select.from_table)) {
-		return false;
-	}
-	for (auto &expr : select.select_list) {
-		if (!IsCovered(expr)) {
-			return false;
-		}
-	}
-	for (auto &expr : select.groups.group_expressions) {
-		if (!IsCovered(expr)) {
-			return false;
-		}
-	}
-	if (!IsCovered(select.where_clause) || !IsCovered(select.having) || !IsCovered(select.qualify)) {
-		return false;
-	}
-	for (auto &modifier : select.modifiers) {
-		switch (modifier->type) {
-		case ResultModifierType::ORDER_MODIFIER:
-			for (auto &order : modifier->Cast<OrderModifier>().orders) {
-				if (!IsCovered(order.expression)) {
-					return false;
-				}
-			}
-			break;
-		case ResultModifierType::LIMIT_MODIFIER: {
-			auto &limit = modifier->Cast<LimitModifier>();
-			if (!IsCovered(limit.limit) || !IsCovered(limit.offset)) {
-				return false;
-			}
-			break;
-		}
-		case ResultModifierType::DISTINCT_MODIFIER:
-			for (auto &expr : modifier->Cast<DistinctModifier>().distinct_on_targets) {
-				if (!IsCovered(expr)) {
-					return false;
-				}
-			}
-			break;
-		default:
-			break;
-		}
-	}
-	return true;
-}
-
 bool Binder::CanBindRemotely(const SQLStatement &statement) {
-	return statement.type == StatementType::SELECT_STATEMENT && IsCovered(*statement.Cast<SelectStatement>().node);
+	switch (statement.type) {
+	case StatementType::SELECT_STATEMENT:
+	case StatementType::INSERT_STATEMENT:
+	case StatementType::DELETE_STATEMENT:
+	case StatementType::UPDATE_STATEMENT:
+	case StatementType::MERGE_INTO_STATEMENT:
+	case StatementType::CREATE_STATEMENT:
+	case StatementType::DROP_STATEMENT:
+	case StatementType::ALTER_STATEMENT:
+	case StatementType::EXPLAIN_STATEMENT:
+		return true;
+	default:
+		return false;
+	}
 }
 
 void Binder::EnableRemoteBinding() {
@@ -117,7 +39,7 @@ void Binder::EnableRemoteBinding() {
 // Lazy binding
 //===--------------------------------------------------------------------===//
 optional_ptr<Catalog> Binder::ResolveRemoteTable(BaseTableRef &ref) {
-	if (ref.at_clause || GetCTEBinding(BindingAlias(ref.GetQualifiedName().Schema(), ref.Table()))) {
+	if (GetCTEBinding(BindingAlias(ref.GetQualifiedName().Schema(), ref.Table()))) {
 		return nullptr;
 	}
 	try {
@@ -140,7 +62,8 @@ optional_ptr<Catalog> Binder::ResolveRemoteTable(BaseTableRef &ref) {
 	}
 }
 
-CatalogPushdownResult Binder::BindLazy(RemotePushdownOptimizer &analyzer, TableRef &ref) {
+CatalogPushdownResult Binder::BindLazy(RemotePushdownOptimizer &analyzer, unique_ptr<TableRef> &ref_ptr) {
+	auto &ref = *ref_ptr;
 	CatalogPushdownResult result;
 	switch (ref.type) {
 	case TableReferenceType::BASE_TABLE: {
@@ -150,7 +73,7 @@ CatalogPushdownResult Binder::BindLazy(RemotePushdownOptimizer &analyzer, TableR
 	}
 	case TableReferenceType::JOIN: {
 		auto &join = ref.Cast<JoinRef>();
-		result = RemotePushdownOptimizer::Merge(BindLazy(analyzer, *join.left), BindLazy(analyzer, *join.right));
+		result = RemotePushdownOptimizer::Merge(BindLazy(analyzer, join.left), BindLazy(analyzer, join.right));
 		if (join.condition) {
 			result = RemotePushdownOptimizer::Merge(std::move(result), analyzer.AnalyzeExpressionTree(join.condition));
 		}
@@ -163,7 +86,8 @@ CatalogPushdownResult Binder::BindLazy(RemotePushdownOptimizer &analyzer, TableR
 		result = CatalogPushdownResult::NoCatalogReference();
 		break;
 	default:
-		return CatalogPushdownResult::Unknown();
+		// table functions, VALUES lists, ...: still analyzed by the optimizer (which also performs the checks below)
+		return analyzer.AnalyzeTableRef(ref_ptr);
 	}
 	if (result.reference_type == CatalogReferenceType::SINGLE_REMOTE_CATALOG) {
 		// the remote catalog can veto the table reference (e.g. DuckDB-specific join types or TABLESAMPLE)
@@ -179,12 +103,13 @@ CatalogPushdownResult Binder::BindLazy(RemotePushdownOptimizer &analyzer, TableR
 
 CatalogPushdownResult Binder::BindLazy(RemotePushdownOptimizer &analyzer, QueryNode &node) {
 	if (node.type != QueryNodeType::SELECT_NODE || !node.cte_map.map.empty()) {
-		return CatalogPushdownResult::Unknown();
+		// CTEs, set operations, DML nodes: still analyzed by the optimizer
+		return analyzer.AnalyzeQueryNode(node);
 	}
 	auto &select = node.Cast<SelectNode>();
 	auto from_result = CatalogPushdownResult::NoCatalogReference();
 	if (select.from_table) {
-		from_result = BindLazy(analyzer, *select.from_table);
+		from_result = BindLazy(analyzer, select.from_table);
 	}
 	auto result = analyzer.RewriteSelectNode(select, std::move(from_result));
 	if (result.reference_type == CatalogReferenceType::SINGLE_REMOTE_CATALOG) {
@@ -200,14 +125,23 @@ CatalogPushdownResult Binder::BindLazy(RemotePushdownOptimizer &analyzer, QueryN
 //===--------------------------------------------------------------------===//
 // Materialization
 //===--------------------------------------------------------------------===//
-BoundStatement Binder::MaterializeRemote(SelectStatement &stmt, CatalogPushdownResult lazy) {
-	// strip the catalog name so the remote server doesn't recursively re-push
-	RemotePushdownOptimizer::StripCatalogName(stmt, lazy.catalog->GetName());
-	auto remote_ref = lazy.catalog->RemoteExecute(context, std::move(stmt.node));
-	// the statement becomes "SELECT * FROM <remote query>" - exactly what the RemotePushdownOptimizer produces
-	auto wrapped = RemotePushdownOptimizer::WrapRemoteRef(std::move(remote_ref));
-	stmt.node = std::move(wrapped->node);
-	return Bind(stmt);
+unique_ptr<SQLStatement> Binder::TryRemoteStatement(SQLStatement &statement) {
+	RemotePushdownOptimizer analyzer(*this);
+	analyzer.UseBinderResolution();
+	if (statement.type == StatementType::EXPLAIN_STATEMENT) {
+		// the explained statement is rewritten in place
+		analyzer.Rewrite(statement.Cast<ExplainStatement>().stmt);
+		return nullptr;
+	}
+	CatalogPushdownResult result;
+	if (statement.type == StatementType::SELECT_STATEMENT) {
+		result = BindLazy(analyzer, *statement.Cast<SelectStatement>().node);
+	} else {
+		// DML and DDL statements are still analyzed by the optimizer
+		result = analyzer.AnalyzeStatement(statement);
+	}
+	// a fully remote statement becomes "SELECT * FROM <remote query>" - exactly what the optimizer produces
+	return analyzer.PushdownStatement(statement, std::move(result));
 }
 
 } // namespace duckdb

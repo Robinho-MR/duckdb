@@ -352,7 +352,9 @@ public:
 	//! Remote binding (experimental, see src/planner/binder/REMOTE_BINDING.md). Whether the statement is covered by
 	//! the binder's remote propagation; all other statements keep using the RemotePushdownOptimizer
 	static bool CanBindRemotely(const SQLStatement &statement);
-	//! Let the next Bind(SelectStatement) on this binder propagate remote references and push down the statement
+	//! The remote catalog a table reference resolves to using the binder's own name resolution, or nullptr
+	optional_ptr<Catalog> ResolveRemoteTable(BaseTableRef &ref);
+	//! Let the next Bind(SQLStatement) on this binder propagate remote references and push down the statement
 	void EnableRemoteBinding();
 
 	//! Generates an unused index for a table
@@ -504,8 +506,10 @@ private:
 	reference_set_t<CatalogEntry> bound_table_macros;
 	//! Used to retrieve CatalogEntry's
 	CatalogEntryRetriever entry_retriever;
-	//! Whether the next SELECT statement bound by this binder uses remote binding
+	//! Whether the next statement bound by this binder uses remote binding
 	bool remote_binding_enabled = false;
+	//! The statement that replaced a fully remote statement (kept alive while the plan is in use)
+	unique_ptr<SQLStatement> remote_statement;
 	//! Unnamed subquery index
 	idx_t unnamed_subquery_index = 1;
 	//! The number of innermost enclosing scopes that are lateral scopes of the FROM clause being bound
@@ -536,12 +540,11 @@ private:
 	BoundStatement Bind(SelectStatement &stmt);
 	//! Remote binding: table references and query nodes are not bound but analyzed. A remote reference is carried
 	//! upwards as a lazy result until it is materialized by a real bind of the (remote) subtree
-	CatalogPushdownResult BindLazy(RemotePushdownOptimizer &analyzer, TableRef &ref);
+	CatalogPushdownResult BindLazy(RemotePushdownOptimizer &analyzer, unique_ptr<TableRef> &ref);
 	CatalogPushdownResult BindLazy(RemotePushdownOptimizer &analyzer, QueryNode &node);
-	//! The remote catalog a table reference resolves to using the binder's own name resolution, or nullptr
-	optional_ptr<Catalog> ResolveRemoteTable(BaseTableRef &ref);
-	//! Bind the remote query that replaces a fully remote SELECT statement
-	BoundStatement MaterializeRemote(SelectStatement &stmt, CatalogPushdownResult lazy);
+	//! The statement that executes a fully remote statement remotely, or nullptr if the statement is bound as is.
+	//! Statements that are only partially remote are rewritten in place
+	unique_ptr<SQLStatement> TryRemoteStatement(SQLStatement &statement);
 	BoundStatement Bind(InsertStatement &stmt);
 	BoundStatement Bind(CopyStatement &stmt, CopyToType copy_to_type);
 	BoundStatement Bind(DeleteStatement &stmt);
