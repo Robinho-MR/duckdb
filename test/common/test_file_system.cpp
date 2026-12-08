@@ -5,6 +5,7 @@
 #include "duckdb/common/file_buffer.hpp"
 #include "duckdb/common/base_file_system.hpp"
 #include "duckdb/common/fstream.hpp"
+#include "duckdb/common/hive_partitioning.hpp"
 #include "duckdb/common/local_file_system.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string.hpp"
@@ -1262,15 +1263,34 @@ TEST_CASE("Path::FromString/ToString round-trips", "[file_system]") {
 		    make_tuple(OK_, "/a/b",     "/a/b"),
 		    make_tuple(OK_, "/a/b/",    "/a/b/"),
 
-		    // backslash ok separator on all platforms; confirm output sep = first sep in input
-		    make_tuple(OK_, R"(a\b)",             "a/b"),
-		    make_tuple(OK_, R"(/a\b\c)",          "/a/b/c"),
-		    make_tuple(OK_, R"(/data\csv\*.csv)", "/data/csv/*.csv"),
-
 		    make_tuple(OK_, "foo/bar://baz",  "foo/bar:/baz"),
 		    make_tuple(OK_, "/foo/bar://baz", "/foo/bar:/baz"),
 		}));
 	}
+
+#if defined(_WIN32)
+	SECTION("local files (windows backslash)") {
+		std::tie(return_exp, input, output_exp) = GENERATE(table<ResultType, std::string, std::string>({
+		    // backslash is a separator; confirm output sep = first sep in input
+		    make_tuple(OK_, R"(a\b)",             "a/b"),
+		    make_tuple(OK_, R"(/a\b\c)",          "/a/b/c"),
+		    make_tuple(OK_, R"(/data\csv\*.csv)", "/data/csv/*.csv"),
+		}));
+	}
+#else
+	SECTION("local files (backslash is a file name character)") {
+		std::tie(return_exp, input, output_exp) = GENERATE(table<ResultType, std::string, std::string>({
+		    make_tuple(OK_, R"(a\b)",                 R"(a\b)"),
+		    make_tuple(OK_, R"(/a\b\c)",              R"(/a\b\c)"),
+		    make_tuple(OK_, R"(\a)",                  R"(\a)"),
+		    make_tuple(OK_, R"(a\)",                  R"(a\)"),
+		    make_tuple(OK_, R"(\\server\share\p)",   R"(\\server\share\p)"),
+		    make_tuple(OK_, R"(d/p0=a\b/f.parquet)",  R"(d/p0=a\b/f.parquet)"),
+		    make_tuple(OK_, R"(d/p0=a\b/../x)",       "d/x"),
+		    make_tuple(OK_, R"(c:\foo)",              R"(c:\foo)"),
+		}));
+	}
+#endif
 
 #if defined(_WIN32)
 	SECTION("local files (windows drive)") {
@@ -1323,6 +1343,11 @@ TEST_CASE("Path::FromString/ToString round-trips", "[file_system]") {
 		    make_tuple(OK_, "s3://bucket/..",          "s3://bucket/"),
 		    make_tuple(OK_, "s3://bucket/../..",       "s3://bucket/"),
 		    make_tuple(OK_, "s3://bucket/c:/B/",       "s3://bucket/c:/B/"),
+
+		    // backslash is a file name character in URIs on all platforms
+		    make_tuple(OK_, R"(s3://bucket/p0=a\b/f.parquet)", R"(s3://bucket/p0=a\b/f.parquet)"),
+		    make_tuple(OK_, R"(s3://bucket/a\..\b)",          R"(s3://bucket/a\..\b)"),
+		    make_tuple(OK_, R"(https://host/a\)",              R"(https://host/a\)"),
 		}));
 	}
 	// clang-format on
@@ -1432,6 +1457,12 @@ TEST_CASE("Path::JoinPath table-based tests", "[file_system]") {
 		    make_tuple(OK_, "s3://host", "..",      "s3://host/"),
 		    make_tuple(OK_, "s3://host", "../..",   "s3://host/"),
 
+		    // a path joined onto a URI keeps its backslashes on all platforms
+		    make_tuple(OK_, "s3://host/d", R"(p0=a\b)",          R"(s3://host/d/p0=a\b)"),
+		    make_tuple(OK_, "s3://host/d", R"(p0=a\b/k=1)",      R"(s3://host/d/p0=a\b/k=1)"),
+		    make_tuple(OK_, "s3://host/d", R"(\\server\share)", R"(s3://host/d/\\server\share)"),
+		    make_tuple(OK_, "s3://host/d", R"(c:\x)",            R"(s3://host/d/c:\x)"),
+
 		    make_tuple(ERR, "/usr/local", "/var/log",   ""),
 		    make_tuple(ERR, "s3://foo", "/foo/bar/baz", ""),
 		    make_tuple(ERR, "s3://foo", "az://foo",     ""),
@@ -1492,6 +1523,43 @@ TEST_CASE("Path::JoinPath table-based tests", "[file_system]") {
 	} else {
 		CHECK_THROWS(do_join(lhs, rhs));
 	}
+}
+
+TEST_CASE("Path backslash separators", "[file_system]") {
+	auto segments = [](const string &path) {
+		return StringUtil::Join(Path::FromString(path).GetPathSegments(), "|");
+	};
+	auto hive_value = [](const string &path) {
+		auto partitions = HivePartitioning::Parse(path);
+		auto entry = partitions.find("p0");
+		return entry == partitions.end() ? string("<none>") : entry->second;
+	};
+
+	// URIs only use '/' as separator on all platforms
+	CHECK(!Path::BackslashIsSeparator(R"(s3://bucket/p0=a\b)"));
+	CHECK(!Path::BackslashIsSeparator(R"(https://host/p0=a\b)"));
+	CHECK(segments(R"(s3://bucket/p0=a\b/f.parquet)") == R"(p0=a\b|f.parquet)");
+	CHECK(StringUtil::Join(Path::FromString("s3://bucket/d").Join(R"(p0=a\b)").GetPathSegments(), "|") ==
+	      R"(d|p0=a\b)");
+	CHECK(hive_value(R"(s3://bucket/p0=a\b/f.parquet)") == R"(a\b)");
+	CHECK(hive_value(R"(https://host/d/p0=a\b/f.parquet?v=1)") == R"(a\b)");
+
+#if defined(_WIN32)
+	CHECK(Path::BackslashIsSeparator(R"(d/p0=a\b)"));
+	CHECK(Path::BackslashIsSeparator(R"(C:\d)"));
+	CHECK(Path::BackslashIsSeparator("file:///d"));
+	CHECK(segments(R"(d/p0=a\b/f.parquet)") == "d|p0=a|b|f.parquet");
+	CHECK(StringUtil::Join(Path::FromString("d").Join(R"(p0=a\b)").GetPathSegments(), "|") == "d|p0=a|b");
+	CHECK(hive_value(R"(d\p0=a\f.parquet)") == "a");
+	CHECK(hive_value(R"(file:///d/p0=a\b/f.parquet)") == "a");
+#else
+	CHECK(!Path::BackslashIsSeparator(R"(d/p0=a\b)"));
+	CHECK(!Path::BackslashIsSeparator("file:///d"));
+	CHECK(segments(R"(d/p0=a\b/f.parquet)") == R"(d|p0=a\b|f.parquet)");
+	CHECK(StringUtil::Join(Path::FromString("d").Join(R"(p0=a\b)").GetPathSegments(), "|") == R"(d|p0=a\b)");
+	CHECK(hive_value(R"(d/p0=a\b/f.parquet)") == R"(a\b)");
+	CHECK(hive_value(R"(file:///d/p0=a\b/f.parquet)") == R"(a\b)");
+#endif
 }
 
 TEST_CASE("Path attributes", "[file_system]") {

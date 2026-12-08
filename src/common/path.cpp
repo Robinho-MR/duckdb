@@ -6,9 +6,19 @@
 
 namespace duckdb {
 
-// cleanly handle both separator types
+#if defined(_WIN32)
+static constexpr bool WINDOWS_PATHS = true;
+#else
+static constexpr bool WINDOWS_PATHS = false;
+#endif
+
+// separator characters of anchors and UNC schemes, which are only ever built from these
 static inline bool IsPathSeparator(char c) {
 	return c == '/' || c == '\\';
+}
+
+static inline bool IsSegmentSeparator(char c, bool backslash_separates) {
+	return c == '/' || (backslash_separates && c == '\\');
 }
 
 // Appends "normal" segments, ignores ".", and consumes trailing segment via "..", popping "<segment>/.."
@@ -24,11 +34,11 @@ static void MaybeAppendSegment(vector<string> &segments, string::const_iterator 
 	}
 }
 
-static void SegmentAndNormalizePath(string::const_iterator begin, string::const_iterator end,
-                                    vector<string> &segments) {
+static void SegmentAndNormalizePath(string::const_iterator begin, string::const_iterator end, vector<string> &segments,
+                                    bool backslash_separates) {
 	auto prev_pos = begin;
 	for (auto pos = prev_pos; pos != end; pos++) {
-		if (IsPathSeparator(*pos)) {
+		if (IsSegmentSeparator(*pos, backslash_separates)) {
 			MaybeAppendSegment(segments, prev_pos, pos);
 			prev_pos = pos + 1;
 		}
@@ -40,37 +50,52 @@ static void SegmentAndNormalizePath(string::const_iterator begin, string::const_
 // Public methods (order matches path.hpp)
 // ---------------------------------------------------------------------------
 
-Path Path::FromString(const string &raw) {
-	Path parsed;
-#if defined(_WIN32)
-	const auto first_slash_pos = raw.find_first_of(R"(/\)");
-#else
-	const auto first_slash_pos = raw.find('/');
-#endif
+static size_t FindFirstSeparator(const string &raw, bool windows_rules) {
+	return windows_rules ? raw.find_first_of(R"(/\)") : raw.find('/');
+}
+
+// "proto://..." other than file: URIs (handled separately as local paths)
+static bool IsURIPath(const string &raw, size_t first_slash_pos, bool windows_rules) {
+	if (StringUtil::StartsWith(raw, "file:/")) {
+		return false;
+	}
 	const auto scheme_pos = raw.find("://");
-	const auto drive_leads = (false
-#if defined(_WIN32)
-	                          || (first_slash_pos == 1 && StringUtil::CharacterIsAlpha(raw[0]))
-#endif
-	);
+	const auto drive_leads = windows_rules && first_slash_pos == 1 && StringUtil::CharacterIsAlpha(raw[0]);
+	return scheme_pos != string::npos && scheme_pos > 1 && scheme_pos < first_slash_pos && !drive_leads;
+}
+
+Path Path::FromString(const string &raw) {
+	return FromString(raw, WINDOWS_PATHS);
+}
+
+bool Path::BackslashIsSeparator(const string &raw) {
+	return WINDOWS_PATHS && !IsURIPath(raw, FindFirstSeparator(raw, true), true);
+}
+
+Path Path::FromString(const string &raw, bool windows_rules) {
+	Path parsed;
+	const auto first_slash_pos = FindFirstSeparator(raw, windows_rules);
 	parsed.separator = first_slash_pos == string::npos ? '/' : raw[first_slash_pos];
 
+	bool backslash_separates = windows_rules;
 	size_t path_offset;
 	if (StringUtil::StartsWith(raw, "file:/")) {
 		path_offset = ParseFileSchemes(raw, parsed);
 	}
 #if defined(_WIN32)
-	else if (raw.size() >= 5 && StringUtil::StartsWith(raw, R"(\\)") && raw.find_first_of('\\', 3) != string::npos) {
+	else if (windows_rules && raw.size() >= 5 && StringUtil::StartsWith(raw, R"(\\)") &&
+	         raw.find_first_of('\\', 3) != string::npos) {
 		path_offset = ParseUNCScheme(raw, parsed);
 	}
 #endif
-	else if (scheme_pos != string::npos && scheme_pos > 1 && scheme_pos < first_slash_pos && !drive_leads) {
+	else if (IsURIPath(raw, first_slash_pos, windows_rules)) {
 		path_offset = ParseURIScheme(raw, parsed);
+		backslash_separates = false;
 	} else {
-		path_offset = ParseFilePathTail(raw, 0, parsed);
+		path_offset = ParseFilePathTail(raw, 0, parsed, windows_rules);
 	}
-	parsed.NormalizeSegments(raw, path_offset);
-	if (!raw.empty() && IsPathSeparator(raw.back())) {
+	parsed.NormalizeSegments(raw, path_offset, backslash_separates);
+	if (!raw.empty() && IsSegmentSeparator(raw.back(), backslash_separates)) {
 		parsed.has_trailing_separator = true;
 	}
 	D_ASSERT(parsed.HasScheme() || !parsed.HasAuthority());
@@ -178,7 +203,13 @@ Path Path::Join(const Path &rhs) const {
 }
 
 Path Path::Join(const string &rhs) const {
-	return Join(Path::FromString(rhs));
+	// a relative path joined onto a URI becomes part of that URI, so it follows the URI separator rules
+	return Join(Path::FromString(rhs, WINDOWS_PATHS && !HasURIScheme()));
+}
+
+bool Path::HasURIScheme() const {
+	// UNC schemes start with a separator; file: URIs are local paths
+	return HasScheme() && !IsPathSeparator(scheme[0]) && !StringUtil::StartsWith(scheme, "file:");
 }
 
 // NOTE: instead of chopping off segments, apply '..'; this guards against traps with odd paths (leading ..,
@@ -198,7 +229,7 @@ Path Path::Parent(int n) const {
 // Private methods (order matches path.hpp)
 // ---------------------------------------------------------------------------
 
-void Path::NormalizeSegments(const string &raw, size_t path_offset) {
+void Path::NormalizeSegments(const string &raw, size_t path_offset, bool backslash_separates) {
 	// normalize URI schemes to lowercase; UNC prefixes (\\, \\?, \\?\UNC\) are not URI schemes
 	if (!scheme.empty() && !IsPathSeparator(scheme[0])) {
 		scheme = StringUtil::Lower(scheme);
@@ -222,7 +253,8 @@ void Path::NormalizeSegments(const string &raw, size_t path_offset) {
 
 	vector<string> raw_segs;
 	D_ASSERT(path_offset <= raw.size());
-	SegmentAndNormalizePath(raw.begin() + static_cast<string::difference_type>(path_offset), raw.end(), raw_segs);
+	SegmentAndNormalizePath(raw.begin() + static_cast<string::difference_type>(path_offset), raw.end(), raw_segs,
+	                        backslash_separates);
 	segments.clear();
 	for (auto &seg : raw_segs) {
 		if (IsAbsolute() && segments.empty() && seg == "..") {
@@ -251,18 +283,16 @@ size_t Path::ParseURIScheme(const string &input, Path &parsed) {
 	return path_begin == string::npos ? input.size() : path_begin + 1;
 }
 
-size_t Path::ParseFilePathTail(const string &input, size_t start, Path &parsed) {
+size_t Path::ParseFilePathTail(const string &input, size_t start, Path &parsed, bool windows_rules) {
 	size_t pos = start;
 
-#if defined(_WIN32)
-	if (input.size() >= pos + 2 && input[pos + 1] == ':' && StringUtil::CharacterIsAlpha(input[pos])) {
+	if (windows_rules && input.size() >= pos + 2 && input[pos + 1] == ':' && StringUtil::CharacterIsAlpha(input[pos])) {
 		parsed.anchor.append(1, input[pos]);
 		parsed.anchor.append(1, ':');
 		pos += 2;
 	}
-#endif
 
-	if (input.size() > pos && IsPathSeparator(input[pos])) {
+	if (input.size() > pos && IsSegmentSeparator(input[pos], windows_rules)) {
 		parsed.anchor.append(1, parsed.separator);
 		parsed.is_absolute = true;
 		pos += 1;
@@ -313,7 +343,7 @@ size_t Path::ParseFileSchemes(const string &input, Path &parsed) {
 
 	D_ASSERT(parsed.scheme == "file:" || parsed.scheme == "file://");
 	D_ASSERT(parsed.scheme == "file://" || !parsed.HasAuthority());
-	return ParseFilePathTail(input, path_begin, parsed);
+	return ParseFilePathTail(input, path_begin, parsed, WINDOWS_PATHS);
 }
 
 #if defined(_WIN32)
@@ -337,7 +367,7 @@ size_t Path::ParseUNCScheme(const string &input, Path &parsed) {
 	if (extended && !extended_unc) {
 		parsed.anchor = '\\';
 		parsed.scheme = R"(\\?)";
-		return ParseFilePathTail(input, 4, parsed);
+		return ParseFilePathTail(input, 4, parsed, true);
 	}
 
 	const auto server_begin = extended_unc ? sizeof(extended_unc_prefix) - 1 : 2;

@@ -44,12 +44,16 @@ namespace duckdb {
 // meaningful) in distinguishing e.g. '/foo/*/'=dirs from '/foo/*'=all.
 //
 // Windows local paths may use '/' or '\\' -- whichever is found first will be applied to
-// remainder of the normalized path; defaults to '/'.
+// remainder of the normalized path; defaults to '/'. Everywhere else (non-Windows paths, and URI
+// paths such as "s3://bucket/a\\b" on any platform) '\\' is an ordinary file name character.
 //
 class Path {
 public:
 	// Primary Constructor
 	static Path FromString(const string &raw);
+
+	// true if '\\' separates segments of this path: only for local paths on Windows
+	static bool BackslashIsSeparator(const string &raw);
 
 	string ToString() const;
 
@@ -147,10 +151,14 @@ private:
 	bool has_trailing_separator = false;
 	bool is_absolute = false;
 
-	void NormalizeSegments(const string &raw, size_t path_offset);
+	// windows_rules: '\\' separators, drives and UNC prefixes; off for URIs and for paths joined onto a URI
+	static Path FromString(const string &raw, bool windows_rules);
+	bool HasURIScheme() const;
+
+	void NormalizeSegments(const string &raw, size_t path_offset, bool backslash_separates);
 
 	static size_t ParseURIScheme(const string &input, Path &parsed);
-	static size_t ParseFilePathTail(const string &input, size_t start, Path &parsed);
+	static size_t ParseFilePathTail(const string &input, size_t start, Path &parsed, bool windows_rules);
 	static size_t ParseFileSchemes(const string &input, Path &parsed);
 #if defined(_WIN32)
 	static size_t ParseUNCScheme(const string &input, Path &parsed);
