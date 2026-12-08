@@ -1,3 +1,4 @@
+#include "duckdb/optimizer/remote_pushdown_optimizer.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/bound_query_node.hpp"
@@ -6,6 +7,14 @@
 namespace duckdb {
 
 BoundStatement Binder::Bind(SelectStatement &stmt) {
+	if (remote_binding_enabled) {
+		remote_binding_enabled = false;
+		RemotePushdownOptimizer analyzer(*this);
+		auto lazy = BindLazy(analyzer, *stmt.node);
+		if (lazy.reference_type == CatalogReferenceType::SINGLE_REMOTE_CATALOG) {
+			return MaterializeRemote(stmt, std::move(lazy));
+		}
+	}
 	auto &properties = GetStatementProperties();
 	properties.return_type = StatementReturnType::QUERY_RESULT;
 	auto result = Bind(*stmt.node);

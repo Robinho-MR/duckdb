@@ -180,6 +180,26 @@ Costs / risks:
 4. Flip default, delete `RemotePushdownOptimizer`. `OptimizerType::REMOTE_PUSHDOWN` remains as a deprecated no-op so
    `disabled_optimizers = 'remote_pushdown'` keeps parsing.
 
+### Implementation status
+
+Phase 0/1 are implemented behind `SET debug_remote_binding = true` (default off, behavior unchanged):
+
+* `Binder::BindLazy(TableRef / QueryNode)` (`bind_remote.cpp`) carries the existing `CatalogPushdownResult` lattice
+  upwards through base tables, joins, subqueries and select nodes. Base tables are resolved with the binder's own
+  `BindTableName` + `GetEntry`. `Bind(SelectStatement)` materializes a fully remote statement as
+  `SELECT * FROM <RemoteExecute ref>`, as the optimizer does.
+* Deviation from section 2: a lazy result is never bound, so it is returned as a `CatalogPushdownResult` instead of
+  being stored in `BoundStatement`; `Unknown` means "bind eagerly". `Bind(TableRef &)` is untouched.
+* Covered statements: SELECT statements built from select nodes, base tables, joins, FROM subqueries and expressions
+  without subqueries/windows. Everything else (CTEs, set operations, table functions, VALUES, DML/DDL, ...) still runs
+  the `RemotePushdownOptimizer`.
+* Expressions are still analyzed (and constant-folded) by the optimizer class, through
+  `RewriteSelectNode` / `AnalyzeExpressionTree`. This is the main thing left to migrate into the binder.
+* Only whole statements are pushed, as the optimizer does for SELECT today.
+* Known difference: an unqualified name is resolved by the binder (first match in the search path), whereas the
+  optimizer treats a local entry anywhere in the search path as blocking pushdown.
+* `test/api/test_remote_binding.cpp` runs a query corpus with both paths and requires identical pushed SQL and results.
+
 ## 6. Open questions
 
 * Optional type-aware veto at materialization (risk 1) - worth it, or leave to the remote?

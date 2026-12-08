@@ -138,6 +138,11 @@ void Optimizer::OptimizeStatement(unique_ptr<SQLStatement> &statement) {
 	if (DatabaseManager::Get(context).GetRemoteCatalogCount() > 0) {
 		// if we have any remote catalogs attached then pushdown into remote
 		RunOptimizer(OptimizerType::REMOTE_PUSHDOWN, [&]() {
+			if (Settings::Get<DebugRemoteBindingSetting>(context) && Binder::CanBindRemotely(*statement)) {
+				// the binder propagates the remote references and pushes down the statement itself
+				binder.EnableRemoteBinding();
+				return;
+			}
 			RemotePushdownOptimizer optimizer(binder);
 			optimizer.Rewrite(statement);
 		});

@@ -46,6 +46,8 @@ class BoundResultModifier;
 struct PreparedExecution;
 class BoundSelectNode;
 class ClientContext;
+class RemotePushdownOptimizer;
+struct CatalogPushdownResult;
 class ExpressionBinder;
 struct ExternalResourceOptions;
 class LimitModifier;
@@ -347,6 +349,12 @@ public:
 
 	BoundStatement Bind(TableRef &ref);
 
+	//! Remote binding (experimental, see src/planner/binder/REMOTE_BINDING.md). Whether the statement is covered by
+	//! the binder's remote propagation; all other statements keep using the RemotePushdownOptimizer
+	static bool CanBindRemotely(const SQLStatement &statement);
+	//! Let the next Bind(SelectStatement) on this binder propagate remote references and push down the statement
+	void EnableRemoteBinding();
+
 	//! Generates an unused index for a table
 	TableIndex GenerateTableIndex();
 
@@ -496,6 +504,8 @@ private:
 	reference_set_t<CatalogEntry> bound_table_macros;
 	//! Used to retrieve CatalogEntry's
 	CatalogEntryRetriever entry_retriever;
+	//! Whether the next SELECT statement bound by this binder uses remote binding
+	bool remote_binding_enabled = false;
 	//! Unnamed subquery index
 	idx_t unnamed_subquery_index = 1;
 	//! The number of innermost enclosing scopes that are lateral scopes of the FROM clause being bound
@@ -524,6 +534,14 @@ private:
 	BoundStatement BindWithReplacementScan(ClientContext &context, BaseTableRef &ref);
 
 	BoundStatement Bind(SelectStatement &stmt);
+	//! Remote binding: table references and query nodes are not bound but analyzed. A remote reference is carried
+	//! upwards as a lazy result until it is materialized by a real bind of the (remote) subtree
+	CatalogPushdownResult BindLazy(RemotePushdownOptimizer &analyzer, TableRef &ref);
+	CatalogPushdownResult BindLazy(RemotePushdownOptimizer &analyzer, QueryNode &node);
+	//! The remote catalog a table reference resolves to using the binder's own name resolution, or nullptr
+	optional_ptr<Catalog> ResolveRemoteTable(BaseTableRef &ref);
+	//! Bind the remote query that replaces a fully remote SELECT statement
+	BoundStatement MaterializeRemote(SelectStatement &stmt, CatalogPushdownResult lazy);
 	BoundStatement Bind(InsertStatement &stmt);
 	BoundStatement Bind(CopyStatement &stmt, CopyToType copy_to_type);
 	BoundStatement Bind(DeleteStatement &stmt);

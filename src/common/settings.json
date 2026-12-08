@@ -573,6 +573,14 @@
         "is_debug": true
     },
     {
+        "name": "debug_remote_binding",
+        "description": "Let the binder propagate remote catalog references upwards and push down remote queries, instead of the RemotePushdownOptimizer pre-pass (experimental, SELECT statements only).",
+        "type": "BOOLEAN",
+        "default_scope": "local",
+        "default_value": "false",
+        "is_debug": true
+    },
+    {
         "name": "debug_skip_checkpoint_on_commit",
         "description": "Skip checkpointing on commit.",
         "type": "BOOLEAN",

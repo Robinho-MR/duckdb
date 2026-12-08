@@ -90,6 +90,16 @@ public:
 
 	void Rewrite(unique_ptr<SQLStatement> &statement);
 
+	//! Entry points for the binder, which owns the table reference / query node propagation when remote binding is
+	//! enabled. Expressions are still analyzed (and constant-folded) here
+	//! Analyze a SELECT node whose FROM clause has already been analyzed by the caller
+	CatalogPushdownResult RewriteSelectNode(SelectNode &node, CatalogPushdownResult from_result);
+	//! Analyze (and constant-fold) a single expression tree
+	CatalogPushdownResult AnalyzeExpressionTree(unique_ptr<ParsedExpression> &expr);
+	static CatalogPushdownResult Merge(CatalogPushdownResult a, CatalogPushdownResult b);
+	//! Wrap a table ref that produces a remote statement's result into "SELECT * FROM <ref>"
+	static unique_ptr<SelectStatement> WrapRemoteRef(unique_ptr<TableRef> ref);
+
 	//! Drop the given catalog qualifier from every name in the tree. A two-part name (e.g. "db1.t") parses as
 	//! schema.name, so the catalog can sit in either slot
 	static void StripCatalogName(SQLStatement &statement, const Identifier &catalog_name);
@@ -193,10 +203,6 @@ private:
 
 	void FinishPushdown(unique_ptr<SQLStatement> &statement, CatalogPushdownResult result);
 	void FinishPushdown(unique_ptr<QueryNode> &node, CatalogPushdownResult result);
-	//! Wrap a table ref that produces a remote statement's result into "SELECT * FROM <ref>"
-	static unique_ptr<SelectStatement> WrapRemoteRef(unique_ptr<TableRef> ref);
-
-	static CatalogPushdownResult Merge(CatalogPushdownResult a, CatalogPushdownResult b);
 	unique_ptr<TableRef> CreateRemoteFunctionRef(CatalogPushdownResult &result, unique_ptr<QueryNode> node);
 	bool RefersToLocalTable(const ColumnRefExpression &col_ref) const;
 
