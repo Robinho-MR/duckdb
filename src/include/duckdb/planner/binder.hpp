@@ -46,7 +46,7 @@ class BoundResultModifier;
 struct PreparedExecution;
 class BoundSelectNode;
 class ClientContext;
-class RemotePushdownOptimizer;
+class RemoteBindAnalyzer;
 struct CatalogPushdownResult;
 class ExpressionBinder;
 struct ExternalResourceOptions;
@@ -349,13 +349,11 @@ public:
 
 	BoundStatement Bind(TableRef &ref);
 
-	//! Remote binding (experimental, see src/planner/binder/REMOTE_BINDING.md). Whether the statement is covered by
-	//! the binder's remote propagation; all other statements keep using the RemotePushdownOptimizer
-	static bool CanBindRemotely(const SQLStatement &statement);
+	//! Remote binding (see src/planner/binder/REMOTE_BINDING.md): a statement that refers to a remote catalog is
+	//! pushed down into it. Called by the planner for the statement the binder is about to bind
+	void EnableRemoteBinding(const SQLStatement &statement);
 	//! The remote catalog a table reference resolves to using the binder's own name resolution, or nullptr
 	optional_ptr<Catalog> ResolveRemoteTable(BaseTableRef &ref);
-	//! Let the next Bind(SQLStatement) on this binder propagate remote references and push down the statement
-	void EnableRemoteBinding();
 
 	//! Generates an unused index for a table
 	TableIndex GenerateTableIndex();
@@ -540,8 +538,8 @@ private:
 	BoundStatement Bind(SelectStatement &stmt);
 	//! Remote binding: table references and query nodes are not bound but analyzed. A remote reference is carried
 	//! upwards as a lazy result until it is materialized by a real bind of the (remote) subtree
-	CatalogPushdownResult BindLazy(RemotePushdownOptimizer &analyzer, unique_ptr<TableRef> &ref);
-	CatalogPushdownResult BindLazy(RemotePushdownOptimizer &analyzer, QueryNode &node);
+	CatalogPushdownResult BindLazy(RemoteBindAnalyzer &analyzer, unique_ptr<TableRef> &ref);
+	CatalogPushdownResult BindLazy(RemoteBindAnalyzer &analyzer, QueryNode &node);
 	//! The statement that executes a fully remote statement remotely, or nullptr if the statement is bound as is.
 	//! Statements that are only partially remote are rewritten in place
 	unique_ptr<SQLStatement> TryRemoteStatement(SQLStatement &statement);

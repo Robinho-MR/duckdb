@@ -1114,20 +1114,6 @@ struct DebugPhysicalTableScanExecutionStrategySetting {
 	static void OnSet(SettingCallbackInfo &info, Value &input);
 };
 
-struct DebugRemoteBindingSetting {
-	using RETURN_TYPE = bool;
-	static constexpr const char *Name = "debug_remote_binding";
-	static constexpr const char *Description =
-	    "Let the binder propagate remote catalog references upwards and push down remote SELECT statements, instead of "
-	    "the RemotePushdownOptimizer pre-pass (experimental).";
-	static constexpr const char *InputType = "BOOLEAN";
-	static constexpr bool IsDebug = true;
-	static constexpr bool IsDeprecated = false;
-	static constexpr const char *DefaultValue = "false";
-	static constexpr SettingScopeTarget Scope = SettingScopeTarget::LOCAL_DEFAULT;
-	static constexpr idx_t SettingIndex = NEXT_SETTING_INDEX();
-};
-
 struct DebugSkipCheckpointOnCommitSetting {
 	using RETURN_TYPE = bool;
 	static constexpr const char *Name = "debug_skip_checkpoint_on_commit";

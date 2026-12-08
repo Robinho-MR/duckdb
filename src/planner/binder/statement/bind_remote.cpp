@@ -1,6 +1,8 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry.hpp"
-#include "duckdb/optimizer/remote_pushdown_optimizer.hpp"
+#include "duckdb/main/database_manager.hpp"
+#include "duckdb/optimizer/optimizer.hpp"
+#include "duckdb/planner/remote_bind_analyzer.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/explain_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
@@ -14,7 +16,7 @@ namespace duckdb {
 //===--------------------------------------------------------------------===//
 // Entry points
 //===--------------------------------------------------------------------===//
-bool Binder::CanBindRemotely(const SQLStatement &statement) {
+static bool CanBindRemotely(const SQLStatement &statement) {
 	switch (statement.type) {
 	case StatementType::SELECT_STATEMENT:
 	case StatementType::INSERT_STATEMENT:
@@ -31,8 +33,10 @@ bool Binder::CanBindRemotely(const SQLStatement &statement) {
 	}
 }
 
-void Binder::EnableRemoteBinding() {
-	remote_binding_enabled = true;
+void Binder::EnableRemoteBinding(const SQLStatement &statement) {
+	// without remote catalogs there is nothing to push down. Disabling the optimizers disables the pushdown
+	remote_binding_enabled = CanBindRemotely(statement) && DatabaseManager::Get(context).GetRemoteCatalogCount() > 0 &&
+	                         !Optimizer::OptimizerDisabled(context, OptimizerType::REMOTE_PUSHDOWN);
 }
 
 //===--------------------------------------------------------------------===//
@@ -62,7 +66,7 @@ optional_ptr<Catalog> Binder::ResolveRemoteTable(BaseTableRef &ref) {
 	}
 }
 
-CatalogPushdownResult Binder::BindLazy(RemotePushdownOptimizer &analyzer, unique_ptr<TableRef> &ref_ptr) {
+CatalogPushdownResult Binder::BindLazy(RemoteBindAnalyzer &analyzer, unique_ptr<TableRef> &ref_ptr) {
 	auto &ref = *ref_ptr;
 	CatalogPushdownResult result;
 	switch (ref.type) {
@@ -73,9 +77,9 @@ CatalogPushdownResult Binder::BindLazy(RemotePushdownOptimizer &analyzer, unique
 	}
 	case TableReferenceType::JOIN: {
 		auto &join = ref.Cast<JoinRef>();
-		result = RemotePushdownOptimizer::Merge(BindLazy(analyzer, join.left), BindLazy(analyzer, join.right));
+		result = RemoteBindAnalyzer::Merge(BindLazy(analyzer, join.left), BindLazy(analyzer, join.right));
 		if (join.condition) {
-			result = RemotePushdownOptimizer::Merge(std::move(result), analyzer.AnalyzeExpressionTree(join.condition));
+			result = RemoteBindAnalyzer::Merge(std::move(result), analyzer.AnalyzeExpressionTree(join.condition));
 		}
 		break;
 	}
@@ -101,7 +105,7 @@ CatalogPushdownResult Binder::BindLazy(RemotePushdownOptimizer &analyzer, unique
 	return result;
 }
 
-CatalogPushdownResult Binder::BindLazy(RemotePushdownOptimizer &analyzer, QueryNode &node) {
+CatalogPushdownResult Binder::BindLazy(RemoteBindAnalyzer &analyzer, QueryNode &node) {
 	if (node.type != QueryNodeType::SELECT_NODE || !node.cte_map.map.empty()) {
 		// CTEs, set operations, DML nodes: still analyzed by the optimizer
 		return analyzer.AnalyzeQueryNode(node);
@@ -126,8 +130,7 @@ CatalogPushdownResult Binder::BindLazy(RemotePushdownOptimizer &analyzer, QueryN
 // Materialization
 //===--------------------------------------------------------------------===//
 unique_ptr<SQLStatement> Binder::TryRemoteStatement(SQLStatement &statement) {
-	RemotePushdownOptimizer analyzer(*this);
-	analyzer.UseBinderResolution();
+	RemoteBindAnalyzer analyzer(*this);
 	if (statement.type == StatementType::EXPLAIN_STATEMENT) {
 		// the explained statement is rewritten in place
 		analyzer.Rewrite(statement.Cast<ExplainStatement>().stmt);

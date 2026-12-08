@@ -1,4 +1,4 @@
-#include "duckdb/optimizer/remote_pushdown_optimizer.hpp"
+#include "duckdb/planner/remote_bind_analyzer.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
@@ -75,17 +75,17 @@ CatalogPushdownResult CatalogPushdownResult::RemoteReference(Catalog &catalog) {
 	return result;
 }
 
-RemotePushdownOptimizer::RemotePushdownOptimizer(Binder &binder)
+RemoteBindAnalyzer::RemoteBindAnalyzer(Binder &binder)
     : binder(binder), owned_pushdown_state(make_uniq<RemotePushdownState>()), pushdown_state(*owned_pushdown_state) {
 }
 
-RemotePushdownOptimizer::RemotePushdownOptimizer(optional_ptr<RemotePushdownOptimizer> parent_p)
+RemoteBindAnalyzer::RemoteBindAnalyzer(optional_ptr<RemoteBindAnalyzer> parent_p)
     : binder(parent_p->binder), parent(parent_p), pushdown_state(parent->pushdown_state) {
 	// inherit table / column names from parent (for correlated subquery detection)
 	local_table_names = parent->local_table_names;
 }
 
-void RemotePushdownOptimizer::FindRemoteCatalogsInSearchPath() {
+void RemoteBindAnalyzer::FindRemoteCatalogsInSearchPath() {
 	if (pushdown_state.search_path_initialized) {
 		return;
 	}
@@ -110,8 +110,8 @@ void RemotePushdownOptimizer::FindRemoteCatalogsInSearchPath() {
 	}
 }
 
-bool RemotePushdownOptimizer::ResolveQualification(const QualifiedName &name, Identifier &catalog_name,
-                                                   vector<Identifier> &schema_path, CatalogType type) {
+bool RemoteBindAnalyzer::ResolveQualification(const QualifiedName &name, Identifier &catalog_name,
+                                              vector<Identifier> &schema_path, CatalogType type) {
 	// BindTableName resolves the "x.name" catalog-or-schema ambiguity the same way the binder does, and returns
 	// [catalog, schema path..., name] - so a nested schema path survives instead of collapsing onto Catalog()
 	if (name.Path().empty()) {
@@ -131,9 +131,9 @@ bool RemotePushdownOptimizer::ResolveQualification(const QualifiedName &name, Id
 	return true;
 }
 
-optional_ptr<CatalogEntry> RemotePushdownOptimizer::LookupEntry(const Identifier &catalog_name,
-                                                                const EntryLookupInfo &lookup,
-                                                                const vector<Identifier> &schema_path) {
+optional_ptr<CatalogEntry> RemoteBindAnalyzer::LookupEntry(const Identifier &catalog_name,
+                                                           const EntryLookupInfo &lookup,
+                                                           const vector<Identifier> &schema_path) {
 	vector<Identifier> qualification;
 	if (!catalog_name.empty()) {
 		qualification.push_back(catalog_name);
@@ -148,8 +148,8 @@ optional_ptr<CatalogEntry> RemotePushdownOptimizer::LookupEntry(const Identifier
 	    OnEntryNotFound::RETURN_NULL);
 }
 
-bool RemotePushdownOptimizer::EntryExistsInLocalCatalog(const EntryLookupInfo &lookup,
-                                                        const vector<Identifier> &schema_path) {
+bool RemoteBindAnalyzer::EntryExistsInLocalCatalog(const EntryLookupInfo &lookup,
+                                                   const vector<Identifier> &schema_path) {
 	for (auto &local_entry : pushdown_state.local_catalogs_in_search_path) {
 		// if the name specifies a schema use it, otherwise use the search path schema
 		auto schema = schema_path.empty() ? local_entry.GetSchemaPath() : schema_path;
@@ -160,8 +160,8 @@ bool RemotePushdownOptimizer::EntryExistsInLocalCatalog(const EntryLookupInfo &l
 	return false;
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::ResolveRemoteCatalog(const Identifier &catalog_name,
-                                                                    RemoteCapability capability) {
+CatalogPushdownResult RemoteBindAnalyzer::ResolveRemoteCatalog(const Identifier &catalog_name,
+                                                               RemoteCapability capability) {
 	auto catalog = Catalog::GetCatalogEntry(binder.context, catalog_name);
 	if (!catalog || !catalog->Supports(capability)) {
 		// a local catalog, or a catalog that does not exist
@@ -170,7 +170,7 @@ CatalogPushdownResult RemotePushdownOptimizer::ResolveRemoteCatalog(const Identi
 	return CatalogPushdownResult::RemoteReference(*catalog);
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::Merge(CatalogPushdownResult a, CatalogPushdownResult b) {
+CatalogPushdownResult RemoteBindAnalyzer::Merge(CatalogPushdownResult a, CatalogPushdownResult b) {
 	if (a.reference_type == CatalogReferenceType::NO_CATALOG_REFERENCED &&
 	    b.reference_type == CatalogReferenceType::NO_CATALOG_REFERENCED) {
 		// both sides refer to no catalog - append the references of "b" to "a" in-place, so that folding
@@ -222,7 +222,7 @@ CatalogPushdownResult RemotePushdownOptimizer::Merge(CatalogPushdownResult a, Ca
 	return CatalogPushdownResult::Unknown();
 }
 
-void RemotePushdownOptimizer::Rewrite(unique_ptr<SQLStatement> &statement) {
+void RemoteBindAnalyzer::Rewrite(unique_ptr<SQLStatement> &statement) {
 	if (statement->type == StatementType::EXPLAIN_STATEMENT) {
 		Rewrite(statement->Cast<ExplainStatement>().stmt);
 		return;
@@ -231,11 +231,7 @@ void RemotePushdownOptimizer::Rewrite(unique_ptr<SQLStatement> &statement) {
 	FinishPushdown(statement, result);
 }
 
-void RemotePushdownOptimizer::UseBinderResolution() {
-	pushdown_state.use_binder_resolution = true;
-}
-
-CatalogPushdownResult RemotePushdownOptimizer::AnalyzeStatement(SQLStatement &statement) {
+CatalogPushdownResult RemoteBindAnalyzer::AnalyzeStatement(SQLStatement &statement) {
 	switch (statement.type) {
 	case StatementType::SELECT_STATEMENT:
 		return Rewrite(*statement.Cast<SelectStatement>().node);
@@ -258,8 +254,8 @@ CatalogPushdownResult RemotePushdownOptimizer::AnalyzeStatement(SQLStatement &st
 	}
 }
 
-unique_ptr<SQLStatement> RemotePushdownOptimizer::PushdownStatement(const SQLStatement &statement,
-                                                                    CatalogPushdownResult result) {
+unique_ptr<SQLStatement> RemoteBindAnalyzer::PushdownStatement(const SQLStatement &statement,
+                                                               CatalogPushdownResult result) {
 	if (result.reference_type != CatalogReferenceType::SINGLE_REMOTE_CATALOG) {
 		return nullptr;
 	}
@@ -268,17 +264,17 @@ unique_ptr<SQLStatement> RemotePushdownOptimizer::PushdownStatement(const SQLSta
 	return pushed;
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::Rewrite(QueryNode &node) {
+CatalogPushdownResult RemoteBindAnalyzer::Rewrite(QueryNode &node) {
 	if (!cte_results.empty()) {
 		throw InternalException(
-		    "RemotePushdownOptimizer already has CTEs defined - this means no child was created correctly");
+		    "RemoteBindAnalyzer already has CTEs defined - this means no child was created correctly");
 	}
 	for (auto &cte_pair : node.cte_map.map) {
 		const Identifier &cte_name = cte_pair.first;
 		auto &cte_info = *cte_pair.second;
 		CatalogPushdownResult cte_result;
 		if (cte_info.query_node) {
-			RemotePushdownOptimizer child_optimizer(this);
+			RemoteBindAnalyzer child_optimizer(this);
 			cte_result = child_optimizer.Rewrite(*cte_info.query_node);
 		} else {
 			cte_result = CatalogPushdownResult::Unknown();
@@ -334,16 +330,16 @@ CatalogPushdownResult RemotePushdownOptimizer::Rewrite(QueryNode &node) {
 	return result;
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::RewriteNode(RecursiveCTENode &node) {
-	RemotePushdownOptimizer left_optimizer(this);
+CatalogPushdownResult RemoteBindAnalyzer::RewriteNode(RecursiveCTENode &node) {
+	RemoteBindAnalyzer left_optimizer(this);
 	CatalogPushdownResult left_result = left_optimizer.Rewrite(*node.left);
 
 	// for recursive CTEs - the right-hand side of the CTE can refer to the recursive CTE itself
 	// we use whatever the CatalogPushdownResult of the LHS was to count this reference
-	RemotePushdownOptimizer recursive_optimizer(this);
+	RemoteBindAnalyzer recursive_optimizer(this);
 	recursive_optimizer.cte_results[node.ctename] = left_result;
 
-	RemotePushdownOptimizer right_optimizer(&recursive_optimizer);
+	RemoteBindAnalyzer right_optimizer(&recursive_optimizer);
 	CatalogPushdownResult right_result = right_optimizer.Rewrite(*node.right);
 
 	auto result = Merge(std::move(left_result), std::move(right_result));
@@ -387,7 +383,7 @@ CatalogPushdownResult RemotePushdownOptimizer::RewriteNode(RecursiveCTENode &nod
 	return result;
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::RewriteNode(SelectNode &node) {
+CatalogPushdownResult RemoteBindAnalyzer::RewriteNode(SelectNode &node) {
 	auto from_result = CatalogPushdownResult::NoCatalogReference();
 	if (node.from_table) {
 		from_result = Rewrite(node.from_table);
@@ -395,7 +391,7 @@ CatalogPushdownResult RemotePushdownOptimizer::RewriteNode(SelectNode &node) {
 	return RewriteSelectNode(node, std::move(from_result));
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::RewriteSelectNode(SelectNode &node, CatalogPushdownResult from_result) {
+CatalogPushdownResult RemoteBindAnalyzer::RewriteSelectNode(SelectNode &node, CatalogPushdownResult from_result) {
 	// Merge from_table result with all expressions to determine if the whole node can be pushed
 	CatalogPushdownResult result = from_result;
 	for (auto &expr : node.select_list) {
@@ -452,15 +448,15 @@ CatalogPushdownResult RemotePushdownOptimizer::RewriteSelectNode(SelectNode &nod
 	return result;
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::RewriteNode(InsertQueryNode &node) {
+CatalogPushdownResult RemoteBindAnalyzer::RewriteNode(InsertQueryNode &node) {
 	// first bind the target table for the insert
 	BaseTableRef target_ref;
 	target_ref.SetQualifiedName(node.qualified_name);
 
-	RemotePushdownOptimizer target_optimizer(this);
+	RemoteBindAnalyzer target_optimizer(this);
 	auto result = target_optimizer.Rewrite(target_ref);
 	if (node.select_statement) {
-		RemotePushdownOptimizer select_optimizer(this);
+		RemoteBindAnalyzer select_optimizer(this);
 		auto select_result = select_optimizer.Rewrite(*node.select_statement->node);
 		result = Merge(std::move(result), select_result);
 		if (select_result.reference_type == CatalogReferenceType::SINGLE_REMOTE_CATALOG) {
@@ -497,7 +493,7 @@ CatalogPushdownResult RemotePushdownOptimizer::RewriteNode(InsertQueryNode &node
 	return result;
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::RewriteNode(DeleteQueryNode &node) {
+CatalogPushdownResult RemoteBindAnalyzer::RewriteNode(DeleteQueryNode &node) {
 	auto result = Rewrite(node.table);
 	vector<CatalogPushdownResult> using_results;
 	for (auto &using_clause : node.using_clauses) {
@@ -517,7 +513,7 @@ CatalogPushdownResult RemotePushdownOptimizer::RewriteNode(DeleteQueryNode &node
 	return result;
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::RewriteNode(UpdateQueryNode &node) {
+CatalogPushdownResult RemoteBindAnalyzer::RewriteNode(UpdateQueryNode &node) {
 	auto result = Rewrite(node.table);
 	auto from_result = CatalogPushdownResult::NoCatalogReference();
 	if (node.from_table) {
@@ -543,7 +539,7 @@ CatalogPushdownResult RemotePushdownOptimizer::RewriteNode(UpdateQueryNode &node
 	return result;
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::RewriteNode(MergeQueryNode &node) {
+CatalogPushdownResult RemoteBindAnalyzer::RewriteNode(MergeQueryNode &node) {
 	// the target and the source form a join - like UPDATE ... FROM they are analyzed in the same scope,
 	// so a local table on either side is tracked for the action expressions below
 	auto result = Rewrite(node.target);
@@ -575,13 +571,13 @@ CatalogPushdownResult RemotePushdownOptimizer::RewriteNode(MergeQueryNode &node)
 	return result;
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::RewriteNode(SetOperationNode &node) {
+CatalogPushdownResult RemoteBindAnalyzer::RewriteNode(SetOperationNode &node) {
 	// Rewrite each child independently so we can push down individual children if needed
 	vector<CatalogPushdownResult> child_results;
 	child_results.reserve(node.children.size());
 	auto result = CatalogPushdownResult::NoCatalogReference();
 	for (auto &child : node.children) {
-		RemotePushdownOptimizer child_optimizer(this);
+		RemoteBindAnalyzer child_optimizer(this);
 		auto child_result = child_optimizer.Rewrite(*child);
 		result = Merge(std::move(result), child_result);
 		child_results.push_back(child_result);
@@ -647,8 +643,8 @@ CatalogPushdownResult RemotePushdownOptimizer::RewriteNode(SetOperationNode &nod
 //===--------------------------------------------------------------------===//
 // DDL statements
 //===--------------------------------------------------------------------===//
-CatalogPushdownResult RemotePushdownOptimizer::ResolveDDLTarget(const QualifiedName &name, DDLTarget target,
-                                                                CatalogType entry_type) {
+CatalogPushdownResult RemoteBindAnalyzer::ResolveDDLTarget(const QualifiedName &name, DDLTarget target,
+                                                           CatalogType entry_type) {
 	Identifier catalog_name;
 	vector<Identifier> schema_path;
 	if (!ResolveQualification(name, catalog_name, schema_path, entry_type)) {
@@ -686,8 +682,8 @@ CatalogPushdownResult RemotePushdownOptimizer::ResolveDDLTarget(const QualifiedN
 	return ResolveRemoteCatalog(remote_catalog.GetName(), RemoteCapability::EXECUTE_STATEMENT);
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::VerifyStatementSupport(const SQLStatement &statement,
-                                                                      CatalogPushdownResult target) {
+CatalogPushdownResult RemoteBindAnalyzer::VerifyStatementSupport(const SQLStatement &statement,
+                                                                 CatalogPushdownResult target) {
 	if (target.reference_type != CatalogReferenceType::SINGLE_REMOTE_CATALOG) {
 		return target;
 	}
@@ -699,8 +695,7 @@ CatalogPushdownResult RemotePushdownOptimizer::VerifyStatementSupport(const SQLS
 	return target;
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::RewriteCreateInfo(CreateInfo &info,
-                                                                 const CatalogPushdownResult &target) {
+CatalogPushdownResult RemoteBindAnalyzer::RewriteCreateInfo(CreateInfo &info, const CatalogPushdownResult &target) {
 	if (info.type != CatalogType::TABLE_ENTRY) {
 		return CatalogPushdownResult::NoCatalogReference();
 	}
@@ -711,7 +706,7 @@ CatalogPushdownResult RemotePushdownOptimizer::RewriteCreateInfo(CreateInfo &inf
 	// CREATE TABLE AS - the query is evaluated once, so it is analyzed like any other query. Everything
 	// else a CREATE carries (column types and defaults, constraints, view / macro bodies, ...) is shipped
 	// verbatim: whether the statement can be pushed is decided by the target catalog alone
-	RemotePushdownOptimizer child_optimizer(this);
+	RemoteBindAnalyzer child_optimizer(this);
 	auto result = child_optimizer.Rewrite(*table_info.query->node);
 	if (result.reference_type == CatalogReferenceType::SINGLE_REMOTE_CATALOG &&
 	    (target.reference_type != CatalogReferenceType::SINGLE_REMOTE_CATALOG || target.catalog != result.catalog)) {
@@ -721,7 +716,7 @@ CatalogPushdownResult RemotePushdownOptimizer::RewriteCreateInfo(CreateInfo &inf
 	return result;
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::RewriteStatement(CreateStatement &statement) {
+CatalogPushdownResult RemoteBindAnalyzer::RewriteStatement(CreateStatement &statement) {
 	auto &info = *statement.info;
 	CatalogPushdownResult target;
 	switch (info.type) {
@@ -758,7 +753,7 @@ CatalogPushdownResult RemotePushdownOptimizer::RewriteStatement(CreateStatement 
 	return Merge(target, RewriteCreateInfo(info, target));
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::RewriteStatement(DropStatement &statement) {
+CatalogPushdownResult RemoteBindAnalyzer::RewriteStatement(DropStatement &statement) {
 	auto &info = *statement.info;
 	switch (info.type) {
 	case CatalogType::TABLE_ENTRY:
@@ -778,7 +773,7 @@ CatalogPushdownResult RemotePushdownOptimizer::RewriteStatement(DropStatement &s
 	return VerifyStatementSupport(statement, std::move(target));
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::RewriteStatement(AlterStatement &statement) {
+CatalogPushdownResult RemoteBindAnalyzer::RewriteStatement(AlterStatement &statement) {
 	auto &info = *statement.info;
 	switch (info.type) {
 	case AlterType::ALTER_TABLE:
@@ -802,7 +797,7 @@ CatalogPushdownResult RemotePushdownOptimizer::RewriteStatement(AlterStatement &
 	return VerifyStatementSupport(statement, std::move(target));
 }
 
-void RemotePushdownOptimizer::TrackLocalTable(const TableRef &ref) {
+void RemoteBindAnalyzer::TrackLocalTable(const TableRef &ref) {
 	switch (ref.type) {
 	case TableReferenceType::BASE_TABLE:
 		TrackLocalTable(ref.Cast<BaseTableRef>());
@@ -818,7 +813,7 @@ void RemotePushdownOptimizer::TrackLocalTable(const TableRef &ref) {
 	}
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::Rewrite(unique_ptr<TableRef> &ref) {
+CatalogPushdownResult RemoteBindAnalyzer::Rewrite(unique_ptr<TableRef> &ref) {
 	CatalogPushdownResult result;
 	switch (ref->type) {
 	case TableReferenceType::BASE_TABLE:
@@ -857,7 +852,7 @@ CatalogPushdownResult RemotePushdownOptimizer::Rewrite(unique_ptr<TableRef> &ref
 	return result;
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::Rewrite(ExpressionListRef &ref) {
+CatalogPushdownResult RemoteBindAnalyzer::Rewrite(ExpressionListRef &ref) {
 	auto result = CatalogPushdownResult::NoCatalogReference();
 	for (auto &row : ref.values) {
 		for (auto &expr : row) {
@@ -867,8 +862,8 @@ CatalogPushdownResult RemotePushdownOptimizer::Rewrite(ExpressionListRef &ref) {
 	return result;
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::Rewrite(SubqueryRef &ref) {
-	RemotePushdownOptimizer child_binder(this);
+CatalogPushdownResult RemoteBindAnalyzer::Rewrite(SubqueryRef &ref) {
+	RemoteBindAnalyzer child_binder(this);
 	auto result = child_binder.Rewrite(*ref.subquery->node);
 	if (result.reference_type == CatalogReferenceType::UNKNOWN_CATALOG_REFERENCE) {
 		TrackLocalTable(ref);
@@ -876,9 +871,9 @@ CatalogPushdownResult RemotePushdownOptimizer::Rewrite(SubqueryRef &ref) {
 	return result;
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::RewriteTableFunctionOnly(TableFunctionRef &ref) {
+CatalogPushdownResult RemoteBindAnalyzer::RewriteTableFunctionOnly(TableFunctionRef &ref) {
 	if (ref.function->GetExpressionClass() != ExpressionClass::FUNCTION) {
-		throw InternalException("RemotePushdownOptimizer: TableFunctionRef does not hold a function expression");
+		throw InternalException("RemoteBindAnalyzer: TableFunctionRef does not hold a function expression");
 	}
 	auto &func_expr = ref.function->Cast<FunctionExpression>();
 
@@ -948,7 +943,7 @@ CatalogPushdownResult RemotePushdownOptimizer::RewriteTableFunctionOnly(TableFun
 	return CatalogPushdownResult::Unknown();
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::RewriteTableFunctionArgument(unique_ptr<ParsedExpression> &arg) {
+CatalogPushdownResult RemoteBindAnalyzer::RewriteTableFunctionArgument(unique_ptr<ParsedExpression> &arg) {
 	// folding names the constant after the expression it replaces, but the binder reads an alias on a
 	// table function argument as a named parameter - so only an alias the user wrote may survive
 	const bool user_aliased = !arg->GetAlias().empty();
@@ -959,7 +954,7 @@ CatalogPushdownResult RemotePushdownOptimizer::RewriteTableFunctionArgument(uniq
 	return result;
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::Rewrite(TableFunctionRef &ref) {
+CatalogPushdownResult RemoteBindAnalyzer::Rewrite(TableFunctionRef &ref) {
 	// rewrite the table function only
 	auto result = RewriteTableFunctionOnly(ref);
 	if (result.reference_type == CatalogReferenceType::UNKNOWN_CATALOG_REFERENCE) {
@@ -974,11 +969,11 @@ CatalogPushdownResult RemotePushdownOptimizer::Rewrite(TableFunctionRef &ref) {
 	return result;
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::Rewrite(JoinRef &ref) {
+CatalogPushdownResult RemoteBindAnalyzer::Rewrite(JoinRef &ref) {
 	auto left_result = Rewrite(ref.left);
 
 	// the right side of a join can be correlated to the left side - use a child optimizer to track this
-	RemotePushdownOptimizer child_optimizer(this);
+	RemoteBindAnalyzer child_optimizer(this);
 	auto right_result = child_optimizer.Rewrite(ref.right);
 
 	auto result = Merge(std::move(left_result), std::move(right_result));
@@ -990,7 +985,7 @@ CatalogPushdownResult RemotePushdownOptimizer::Rewrite(JoinRef &ref) {
 	return result;
 }
 
-void RemotePushdownOptimizer::TrackLocalTable(const BaseTableRef &ref) {
+void RemoteBindAnalyzer::TrackLocalTable(const BaseTableRef &ref) {
 	if (!ref.alias.empty()) {
 		local_table_names.insert(ref.alias);
 	} else {
@@ -998,7 +993,7 @@ void RemotePushdownOptimizer::TrackLocalTable(const BaseTableRef &ref) {
 	}
 }
 
-void RemotePushdownOptimizer::TrackLocalTable(const TableFunctionRef &ref) {
+void RemoteBindAnalyzer::TrackLocalTable(const TableFunctionRef &ref) {
 	if (!ref.alias.empty()) {
 		local_table_names.insert(ref.alias);
 	} else {
@@ -1006,7 +1001,7 @@ void RemotePushdownOptimizer::TrackLocalTable(const TableFunctionRef &ref) {
 	}
 }
 
-void RemotePushdownOptimizer::TrackLocalTable(const SubqueryRef &ref) {
+void RemoteBindAnalyzer::TrackLocalTable(const SubqueryRef &ref) {
 	if (!ref.alias.empty()) {
 		local_table_names.insert(ref.alias);
 	} else {
@@ -1014,7 +1009,7 @@ void RemotePushdownOptimizer::TrackLocalTable(const SubqueryRef &ref) {
 	}
 }
 
-bool RemotePushdownOptimizer::RefersToCTE(const Identifier &cte_name, CatalogPushdownResult &result) const {
+bool RemoteBindAnalyzer::RefersToCTE(const Identifier &cte_name, CatalogPushdownResult &result) const {
 	auto entry = cte_results.find(cte_name);
 	if (entry != cte_results.end()) {
 		result = entry->second;
@@ -1026,84 +1021,29 @@ bool RemotePushdownOptimizer::RefersToCTE(const Identifier &cte_name, CatalogPus
 	return false;
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::Rewrite(BaseTableRef &ref) {
-	if (pushdown_state.use_binder_resolution) {
-		// the binder resolves which catalog the table lives in, using its own name resolution
-		auto &name = ref.GetQualifiedName();
-		CatalogPushdownResult cte_result;
-		if (name.Catalog().empty() && name.Schema().empty() && RefersToCTE(ref.Table(), cte_result)) {
-			if (cte_result.reference_type == CatalogReferenceType::UNKNOWN_CATALOG_REFERENCE) {
-				TrackLocalTable(ref);
-			}
-			return cte_result;
+CatalogPushdownResult RemoteBindAnalyzer::Rewrite(BaseTableRef &ref) {
+	// CTE references have no catalog: they take the result of their definition
+	auto &name = ref.GetQualifiedName();
+	CatalogPushdownResult cte_result;
+	if (name.Catalog().empty() && name.Schema().empty() && RefersToCTE(ref.Table(), cte_result)) {
+		if (cte_result.reference_type == CatalogReferenceType::UNKNOWN_CATALOG_REFERENCE) {
+			// local/unknown CTE - track as local for correlated subquery detection
+			TrackLocalTable(ref);
 		}
-		auto remote_catalog = binder.ResolveRemoteTable(ref);
-		if (remote_catalog) {
-			return CatalogPushdownResult::RemoteReference(*remote_catalog);
-		}
-		TrackLocalTable(ref);
-		return CatalogPushdownResult::Unknown();
+		return cte_result;
 	}
-	// Resolve the schema-as-catalog ambiguity using the binder's own resolution logic. This keeps the whole
-	// (possibly nested) schema path, so a reference like s1.child.t is not mistaken for catalog "s1"
-	Identifier catalog_name;
-	vector<Identifier> schema_path;
-	if (!ResolveQualification(ref.GetQualifiedName(), catalog_name, schema_path)) {
-		TrackLocalTable(ref);
-		return CatalogPushdownResult::Unknown();
+	// the binder resolves which catalog the table lives in, using its own name resolution
+	auto remote_catalog = binder.ResolveRemoteTable(ref);
+	if (remote_catalog) {
+		return CatalogPushdownResult::RemoteReference(*remote_catalog);
 	}
-
-	// Case 0: check if this is a CTE reference (must have no explicit catalog/schema)
-	if (catalog_name.empty() && schema_path.empty()) {
-		CatalogPushdownResult pushdown_result;
-		if (RefersToCTE(ref.Table(), pushdown_result)) {
-			if (pushdown_result.reference_type == CatalogReferenceType::UNKNOWN_CATALOG_REFERENCE) {
-				// Local/unknown CTE - track as local for correlated subquery detection
-				TrackLocalTable(ref);
-			}
-			return pushdown_result;
-		}
-	}
-
-	EntryLookupInfo table_lookup(CatalogType::TABLE_ENTRY, QualifiedName(ref.Table()));
-
-	// Case 1: catalog is explicitly specified - check if it's a remote catalog
-	if (!catalog_name.empty()) {
-		auto result = ResolveRemoteCatalog(catalog_name, RemoteCapability::EXECUTE_QUERY_NODE);
-		// verify the table actually exists in the remote catalog - if it does not, fall back
-		// to the binder so it can report a proper error message
-		if (result.reference_type == CatalogReferenceType::SINGLE_REMOTE_CATALOG &&
-		    LookupEntry(result.catalog->GetName(), table_lookup, schema_path)) {
-			return result;
-		}
-		// A local table always blocks pushdown of any query that contains it.
-		// Returning UNKNOWN (not NO_CATALOG) ensures Merge(SINGLE_REMOTE, UNKNOWN) = UNKNOWN
-		// rather than the otherwise-neutral SINGLE_REMOTE.
-		TrackLocalTable(ref);
-		return CatalogPushdownResult::Unknown();
-	}
-
-	// Case 2: no explicit catalog - lazily populate search path catalogs on first use
-	FindRemoteCatalogsInSearchPath();
-
-	if (pushdown_state.remote_catalogs_in_search_path.size() != 1 ||
-	    EntryExistsInLocalCatalog(table_lookup, schema_path)) {
-		// Same as Case 1: a local table → UNKNOWN to prevent Merge from treating it as neutral.
-		TrackLocalTable(ref);
-		return CatalogPushdownResult::Unknown();
-	}
-
-	// Not found in any local catalog - push to the single remote catalog in the search path,
-	// but only if the table actually exists there (otherwise fall back to the binder for a proper error)
-	auto &remote_catalog = pushdown_state.remote_catalogs_in_search_path.front().get();
-	if (!LookupEntry(remote_catalog.GetName(), table_lookup, schema_path)) {
-		TrackLocalTable(ref);
-		return CatalogPushdownResult::Unknown();
-	}
-	return CatalogPushdownResult::RemoteReference(remote_catalog);
+	// a local table always blocks pushdown of any query that contains it - returning UNKNOWN (not NO_CATALOG)
+	// ensures Merge(SINGLE_REMOTE, UNKNOWN) = UNKNOWN rather than the otherwise-neutral SINGLE_REMOTE
+	TrackLocalTable(ref);
+	return CatalogPushdownResult::Unknown();
 }
 
-bool RemotePushdownOptimizer::RefersToLocalTable(const ColumnRefExpression &col_ref) const {
+bool RemoteBindAnalyzer::RefersToLocalTable(const ColumnRefExpression &col_ref) const {
 	// figuring out if a column refers to a local table is challenging without knowing all of the columns
 	// challenges are:
 	// (1) we might have a subquery (e.g. FROM (SELECT ...), (SELECT ...))
@@ -1119,15 +1059,15 @@ bool RemotePushdownOptimizer::RefersToLocalTable(const ColumnRefExpression &col_
 	return true;
 }
 
-ExpressionPushdownResult RemotePushdownOptimizer::AnalyzeExpression(const SubqueryExpression &subquery_expr) {
+ExpressionPushdownResult RemoteBindAnalyzer::AnalyzeExpression(const SubqueryExpression &subquery_expr) {
 	ExpressionPushdownResult state;
-	RemotePushdownOptimizer child_optimizer(this);
+	RemoteBindAnalyzer child_optimizer(this);
 	state.result = child_optimizer.Rewrite(*subquery_expr.Subquery()->node);
 	return state;
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::CheckCatalogQualification(const ParsedExpression &expr,
-                                                                         const QualifiedName &name) {
+CatalogPushdownResult RemoteBindAnalyzer::CheckCatalogQualification(const ParsedExpression &expr,
+                                                                    const QualifiedName &name) {
 	Identifier catalog_name;
 	vector<Identifier> schema_path;
 	if (!ResolveQualification(name, catalog_name, schema_path)) {
@@ -1141,7 +1081,7 @@ CatalogPushdownResult RemotePushdownOptimizer::CheckCatalogQualification(const P
 	return ResolveRemoteCatalog(catalog_name, RemoteCapability::EXECUTE_QUERY_NODE);
 }
 
-ExpressionPushdownResult RemotePushdownOptimizer::AnalyzeExpression(const FunctionExpression &func) {
+ExpressionPushdownResult RemoteBindAnalyzer::AnalyzeExpression(const FunctionExpression &func) {
 	ExpressionPushdownResult state;
 	state.result = CheckCatalogQualification(func, func.GetQualifiedName());
 	// look up the function once - this determines both whether it can be constant-folded and
@@ -1183,19 +1123,19 @@ ExpressionPushdownResult RemotePushdownOptimizer::AnalyzeExpression(const Functi
 	return state;
 }
 
-ExpressionPushdownResult RemotePushdownOptimizer::AnalyzeExpression(const WindowExpression &func) {
+ExpressionPushdownResult RemoteBindAnalyzer::AnalyzeExpression(const WindowExpression &func) {
 	ExpressionPushdownResult state;
 	state.result = CheckCatalogQualification(func, func.GetQualifiedName());
 	return state;
 }
 
-ExpressionPushdownResult RemotePushdownOptimizer::AnalyzeExpression(const TypeExpression &type_expr) {
+ExpressionPushdownResult RemoteBindAnalyzer::AnalyzeExpression(const TypeExpression &type_expr) {
 	ExpressionPushdownResult state;
 	state.result = CheckCatalogQualification(type_expr, type_expr.GetQualifiedName());
 	return state;
 }
 
-ExpressionPushdownResult RemotePushdownOptimizer::AnalyzeExpression(const ColumnRefExpression &col_ref) {
+ExpressionPushdownResult RemoteBindAnalyzer::AnalyzeExpression(const ColumnRefExpression &col_ref) {
 	ExpressionPushdownResult state;
 	if (RefersToLocalTable(col_ref)) {
 		// column refers to local table - bail
@@ -1204,8 +1144,7 @@ ExpressionPushdownResult RemotePushdownOptimizer::AnalyzeExpression(const Column
 	return state;
 }
 
-RemotePushdownOptimizer::ConstantFoldResult
-RemotePushdownOptimizer::TryConstantFold(unique_ptr<ParsedExpression> &expr) {
+RemoteBindAnalyzer::ConstantFoldResult RemoteBindAnalyzer::TryConstantFold(unique_ptr<ParsedExpression> &expr) {
 	// bind a copy of the expression (binding modifies the expression in-place)
 	unique_ptr<Expression> bound_expr;
 	bool requires_rebind = false;
@@ -1244,7 +1183,7 @@ RemotePushdownOptimizer::TryConstantFold(unique_ptr<ParsedExpression> &expr) {
 	return ConstantFoldResult::FOLDED;
 }
 
-ExpressionPushdownResult RemotePushdownOptimizer::AnalyzeExpression(const ParsedExpression &expr) {
+ExpressionPushdownResult RemoteBindAnalyzer::AnalyzeExpression(const ParsedExpression &expr) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::SUBQUERY:
 		return AnalyzeExpression(expr.Cast<SubqueryExpression>());
@@ -1273,8 +1212,8 @@ ExpressionPushdownResult RemotePushdownOptimizer::AnalyzeExpression(const Parsed
 	}
 }
 
-ExpressionPushdownResult RemotePushdownOptimizer::RewriteExpression(unique_ptr<ParsedExpression> &expr,
-                                                                    ExpressionFoldingMode mode) {
+ExpressionPushdownResult RemoteBindAnalyzer::RewriteExpression(unique_ptr<ParsedExpression> &expr,
+                                                               ExpressionFoldingMode mode) {
 	// rewrite the children - foldable subtrees are folded at the last possible moment, so that
 	// every maximal foldable subtree is bound and evaluated exactly once
 	auto result = CatalogPushdownResult::NoCatalogReference();
@@ -1318,7 +1257,7 @@ ExpressionPushdownResult RemotePushdownOptimizer::RewriteExpression(unique_ptr<P
 	return state;
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::FoldExpression(unique_ptr<ParsedExpression> &expr) {
+CatalogPushdownResult RemoteBindAnalyzer::FoldExpression(unique_ptr<ParsedExpression> &expr) {
 	if (expr->GetExpressionClass() != ExpressionClass::CONSTANT) {
 		// replace the expression with its locally-evaluated result
 		switch (TryConstantFold(expr)) {
@@ -1338,7 +1277,7 @@ CatalogPushdownResult RemotePushdownOptimizer::FoldExpression(unique_ptr<ParsedE
 	return result;
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::Rewrite(unique_ptr<ParsedExpression> &expr, ExpressionFoldingMode mode) {
+CatalogPushdownResult RemoteBindAnalyzer::Rewrite(unique_ptr<ParsedExpression> &expr, ExpressionFoldingMode mode) {
 	auto state = RewriteExpression(expr, mode);
 	if (state.foldability == ExpressionFoldability::FOLDABLE) {
 		// the entire expression is foldable - fold it at the root
@@ -1347,8 +1286,8 @@ CatalogPushdownResult RemotePushdownOptimizer::Rewrite(unique_ptr<ParsedExpressi
 	return state.result;
 }
 
-unique_ptr<TableRef> RemotePushdownOptimizer::CreateRemoteFunctionRef(CatalogPushdownResult &result,
-                                                                      unique_ptr<QueryNode> node) {
+unique_ptr<TableRef> RemoteBindAnalyzer::CreateRemoteFunctionRef(CatalogPushdownResult &result,
+                                                                 unique_ptr<QueryNode> node) {
 	return result.catalog->RemoteExecute(binder.context, std::move(node));
 }
 
@@ -1362,7 +1301,7 @@ static void StripCatalogFromName(QualifiedName &name, const Identifier &catalog_
 	}
 }
 
-void RemotePushdownOptimizer::StripCatalogName(TableRef &ref, const Identifier &catalog_name) {
+void RemoteBindAnalyzer::StripCatalogName(TableRef &ref, const Identifier &catalog_name) {
 	switch (ref.type) {
 	case TableReferenceType::BASE_TABLE: {
 		auto &base = ref.Cast<BaseTableRef>();
@@ -1424,7 +1363,7 @@ void RemotePushdownOptimizer::StripCatalogName(TableRef &ref, const Identifier &
 	}
 }
 
-void RemotePushdownOptimizer::StripCatalogName(ParsedExpression &expr, const Identifier &catalog_name) {
+void RemoteBindAnalyzer::StripCatalogName(ParsedExpression &expr, const Identifier &catalog_name) {
 	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
 		auto &col_ref = expr.Cast<ColumnRefExpression>();
 		// Strip the catalog prefix from qualified column references, keeping everything after it.
@@ -1490,7 +1429,7 @@ void RemotePushdownOptimizer::StripCatalogName(ParsedExpression &expr, const Ide
 	    expr, [&](ParsedExpression &child) { StripCatalogName(child, catalog_name); });
 }
 
-void RemotePushdownOptimizer::StripCatalogName(QueryNode &node, const Identifier &catalog_name) {
+void RemoteBindAnalyzer::StripCatalogName(QueryNode &node, const Identifier &catalog_name) {
 	switch (node.type) {
 	case QueryNodeType::SELECT_NODE: {
 		auto &select = node.Cast<SelectNode>();
@@ -1782,7 +1721,7 @@ void RemotePushdownOptimizer::StripCatalogName(QueryNode &node, const Identifier
 	}
 }
 
-void RemotePushdownOptimizer::StripCatalogName(CreateInfo &info, const Identifier &catalog_name) {
+void RemoteBindAnalyzer::StripCatalogName(CreateInfo &info, const Identifier &catalog_name) {
 	if (info.type == CatalogType::SCHEMA_ENTRY) {
 		// the name is [catalog, parent schemas..., new schema, <empty name>] - the catalog is only ever
 		// the leading component, so the two-part fallback below must not be applied
@@ -1847,13 +1786,13 @@ void RemotePushdownOptimizer::StripCatalogName(CreateInfo &info, const Identifie
 	}
 }
 
-void RemotePushdownOptimizer::StripCatalogName(AlterInfo &info, const Identifier &catalog_name) {
+void RemoteBindAnalyzer::StripCatalogName(AlterInfo &info, const Identifier &catalog_name) {
 	auto name = info.GetQualifiedName();
 	StripCatalogFromName(name, catalog_name);
 	info.SetQualifiedName(std::move(name));
 }
 
-void RemotePushdownOptimizer::StripCatalogName(SQLStatement &statement, const Identifier &catalog_name) {
+void RemoteBindAnalyzer::StripCatalogName(SQLStatement &statement, const Identifier &catalog_name) {
 	switch (statement.type) {
 	case StatementType::SELECT_STATEMENT:
 		StripCatalogName(*statement.Cast<SelectStatement>().node, catalog_name);
@@ -1905,19 +1844,19 @@ unique_ptr<QueryNode> GetNodeFromStatement(SQLStatement &statement) {
 	}
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::AnalyzeQueryNode(QueryNode &node) {
+CatalogPushdownResult RemoteBindAnalyzer::AnalyzeQueryNode(QueryNode &node) {
 	return Rewrite(node);
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::AnalyzeTableRef(unique_ptr<TableRef> &ref) {
+CatalogPushdownResult RemoteBindAnalyzer::AnalyzeTableRef(unique_ptr<TableRef> &ref) {
 	return Rewrite(ref);
 }
 
-CatalogPushdownResult RemotePushdownOptimizer::AnalyzeExpressionTree(unique_ptr<ParsedExpression> &expr) {
+CatalogPushdownResult RemoteBindAnalyzer::AnalyzeExpressionTree(unique_ptr<ParsedExpression> &expr) {
 	return Rewrite(expr);
 }
 
-unique_ptr<SelectStatement> RemotePushdownOptimizer::WrapRemoteRef(unique_ptr<TableRef> ref) {
+unique_ptr<SelectStatement> RemoteBindAnalyzer::WrapRemoteRef(unique_ptr<TableRef> ref) {
 	auto select_node = make_uniq<SelectNode>();
 	select_node->select_list.push_back(make_uniq<StarExpression>());
 	select_node->from_table = std::move(ref);
@@ -1926,7 +1865,7 @@ unique_ptr<SelectStatement> RemotePushdownOptimizer::WrapRemoteRef(unique_ptr<Ta
 	return select_stmt;
 }
 
-void RemotePushdownOptimizer::FinishPushdown(unique_ptr<SQLStatement> &statement, CatalogPushdownResult result) {
+void RemoteBindAnalyzer::FinishPushdown(unique_ptr<SQLStatement> &statement, CatalogPushdownResult result) {
 	if (result.reference_type != CatalogReferenceType::SINGLE_REMOTE_CATALOG) {
 		return;
 	}
@@ -1949,7 +1888,7 @@ void RemotePushdownOptimizer::FinishPushdown(unique_ptr<SQLStatement> &statement
 	statement = WrapRemoteRef(result.catalog->RemoteExecute(binder.context, std::move(statement)));
 }
 
-void RemotePushdownOptimizer::FinishPushdown(unique_ptr<QueryNode> &node, CatalogPushdownResult result) {
+void RemoteBindAnalyzer::FinishPushdown(unique_ptr<QueryNode> &node, CatalogPushdownResult result) {
 	if (result.reference_type != CatalogReferenceType::SINGLE_REMOTE_CATALOG) {
 		return;
 	}

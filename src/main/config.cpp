@@ -144,7 +144,6 @@ static const ConfigurationOption internal_options[] = {
     DUCKDB_SETTING(DebugLocalFileSystemDelayMsSetting),
     DUCKDB_SETTING_CALLBACK(DebugOrderVerificationSetting),
     DUCKDB_SETTING_CALLBACK(DebugPhysicalTableScanExecutionStrategySetting),
-    DUCKDB_SETTING(DebugRemoteBindingSetting),
     DUCKDB_SETTING(DebugSkipCheckpointOnCommitSetting),
     DUCKDB_SETTING_CALLBACK(DebugVerificationModeSetting),
     DUCKDB_SETTING(DebugVerificationProjectionSetting),

@@ -1,7 +1,7 @@
 //===----------------------------------------------------------------------===//
 //                         DuckDB
 //
-// duckdb/optimizer/remote_pushdown_optimizer.hpp
+// duckdb/planner/remote_bind_analyzer.hpp
 //
 //
 //===----------------------------------------------------------------------===//
@@ -81,14 +81,12 @@ struct RemotePushdownState {
 	bool search_path_initialized = false;
 	vector<reference<Catalog>> remote_catalogs_in_search_path;
 	vector<CatalogSearchEntry> local_catalogs_in_search_path;
-	//! Resolve the catalog of table references with the binder instead of the optimizer's own name resolution
-	bool use_binder_resolution = false;
 };
 
-class RemotePushdownOptimizer {
+class RemoteBindAnalyzer {
 public:
-	explicit RemotePushdownOptimizer(Binder &binder);
-	explicit RemotePushdownOptimizer(optional_ptr<RemotePushdownOptimizer> parent);
+	explicit RemoteBindAnalyzer(Binder &binder);
+	explicit RemoteBindAnalyzer(optional_ptr<RemoteBindAnalyzer> parent);
 
 	void Rewrite(unique_ptr<SQLStatement> &statement);
 
@@ -96,8 +94,6 @@ public:
 	//! enabled. Expressions are still analyzed (and constant-folded) here
 	//! Analyze a SELECT node whose FROM clause has already been analyzed by the caller
 	CatalogPushdownResult RewriteSelectNode(SelectNode &node, CatalogPushdownResult from_result);
-	//! Let the binder resolve which catalog table references live in
-	void UseBinderResolution();
 	//! Analyze a statement without rewriting it. A statement that is not covered is Unknown
 	CatalogPushdownResult AnalyzeStatement(SQLStatement &statement);
 	//! The statement that executes an analyzed, fully remote statement remotely, or nullptr
@@ -221,7 +217,7 @@ private:
 
 private:
 	Binder &binder;
-	optional_ptr<RemotePushdownOptimizer> parent;
+	optional_ptr<RemoteBindAnalyzer> parent;
 	unique_ptr<RemotePushdownState> owned_pushdown_state;
 	RemotePushdownState &pushdown_state;
 	//! Names/aliases of non-remote tables seen in the current FROM scope, used to detect correlated subqueries
