@@ -18,16 +18,14 @@ namespace duckdb {
 
 Binding::Binding(BindingType binding_type, BindingAlias alias_p, vector<LogicalType> coltypes,
                  vector<Identifier> colnames, TableIndex index)
-    : binding_type(binding_type), alias(std::move(alias_p)), index(index), types(std::move(coltypes)) {
-	names.reserve(colnames.size());
-	for (auto &colname : colnames) {
-		names.emplace_back(std::move(colname));
-	}
+    : binding_type(binding_type), alias(std::move(alias_p)), index(index), types(std::move(coltypes)),
+      names(std::move(colnames)) {
 	Initialize();
 }
 
 void Binding::Initialize() {
 	D_ASSERT(types.size() == names.size());
+	name_map.reserve(names.size());
 	for (idx_t i = 0; i < names.size(); i++) {
 		auto &name = names[i];
 		D_ASSERT(!name.empty());
