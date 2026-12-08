@@ -30,22 +30,24 @@ Consequences:
 
 ## 2. Idea
 
-A bind of a remote table does **not** build a plan. It returns a *lazy bind result*: the catalog, the parse tree of the
-subtree, and the output schema (names/types, taken from the remote `TableCatalogEntry`). Parents carry it upward as long
-as they stay on the same catalog. A real bind happens exactly once, on the largest subtree that remained lazy - when we
-reach the root, or meet a different catalog / a local operand.
+A bind of a remote table does **not** build a plan, and does not compute a schema. It returns a *lazy bind result*: just
+the catalog, the parse tree of the subtree, and the set of table names/aliases the subtree introduces into scope.
+Parents carry it upward as long as they stay on the same catalog. A real bind happens exactly once, on the largest
+subtree that remained lazy - when we reach the root, or meet a different catalog / a local operand. Output names and
+types exist only after that real bind, so there is never a locally-computed schema that could diverge from the remote's.
 
 ```cpp
 struct LazyRemoteBind {
     Catalog &catalog;                // the single remote catalog
     unique_ptr<TableRef> source;     // catalog-stripped, constant-folded parse tree of exactly this subtree
+    identifier_set_t scope_names;    // table names/aliases visible to parents (for correlation checks)
 };
 
 struct BoundStatement {
     unique_ptr<LogicalOperator> plan;        // empty while lazy
-+   unique_ptr<LazyRemoteBind> lazy;         // set instead of plan
-    vector<LogicalType> types;               // always valid, also while lazy
-    vector<Identifier> names;                // always valid, also while lazy
++   unique_ptr<LazyRemoteBind> lazy;         // set instead of plan; types/names are NOT valid while lazy
+    vector<LogicalType> types;
+    vector<Identifier> names;
     ExtraBoundInfo extra_info;
 };
 ```
@@ -53,28 +55,27 @@ struct BoundStatement {
 `CatalogPushdownResult`'s `NO_CATALOG_REFERENCED / SINGLE_REMOTE_CATALOG / UNKNOWN` lattice and `Merge` carry over: a
 lazy result *is* `SINGLE_REMOTE_CATALOG`, a planned one is `NO_CATALOG_REFERENCED`/`UNKNOWN`.
 
-Nothing speculative is built, so there is no discarded plan and nothing to undo: the binder state (`bind_context`,
-table indexes, parameters) is only touched by the one real bind.
+Nothing speculative is built: no discarded plan, no binder state (`bind_context`, table indexes, parameters) to undo.
 
 ### 2.1 Leaves
 
-* `Binder::Bind(BaseTableRef)`: the binder already resolves the entry via `GetCatalogEntry`. If the entry's catalog
-  `Supports(IS_REMOTE | EXECUTE_QUERY_NODE)`, return `{lazy = {catalog, ref with catalog qualifier stripped}, types,
-  names}` from the entry's columns. Schema and name resolution are the binder's own, so ambiguity handling cannot drift.
+* `Binder::Bind(BaseTableRef)`: the binder already resolves the entry via `GetCatalogEntry` (its own catalog / schema /
+  search-path logic, so ambiguity handling cannot drift). If the entry's catalog `Supports(IS_REMOTE |
+  EXECUTE_QUERY_NODE)`, return `lazy = {catalog, ref with catalog qualifier stripped, {alias or table name}}`. Columns are
+  not read.
 * Views and macros are expanded by the binder before it decides, so a local view over remote tables is lazy iff its
-  body is. A remote table function is lazy; everything else is planned as today (foldable arguments are folded, 2.3).
+  body is. A remote table function is lazy; everything else is planned as today.
 * `EmptyTableRef`, `ExpressionListRef`: neutral - they adopt the catalog of whatever they are combined with.
 
 ### 2.2 Interior nodes
 
 Lazy-aware binders (JoinRef, SubqueryRef, SetOperationNode, SelectNode, CTE) bind their children and look at
-`child.lazy`:
+`child.lazy`. Because a lazy child has no schema, the node cannot bind its expressions against it; the decision is made
+on the parse tree, exactly as the pass does today but with the binder's scoping:
 
-* **all children lazy on the same catalog (or neutral)**: bind the node's *expressions only* - against the children's
-  names/types, with the existing `ExpressionBinder`, no `LogicalOperator` is created - to learn their types, foldability
-  and correlation (2.3). If every expression passes `C->SupportsPushdown(const Expression &)` and the node passes
-  `C->SupportsPushdown(const QueryNode &/TableRef &)`, the node is itself lazy: `source = node.Copy()` with the
-  children's sources substituted, `types/names` from the bound expressions. No plan is built.
+* **all children lazy on the same catalog (or neutral)**, and the node passes `C->SupportsPushdown(const QueryNode &/
+  TableRef &)`, and each of its parsed expressions passes `C->SupportsPushdown(const ParsedExpression &)` and the
+  correlation check (2.3) → the node is itself lazy: `source = node.Copy()` with the children's sources substituted.
 * **otherwise**: *materialize* each lazy child, then bind the node normally.
 
 ```cpp
@@ -89,22 +90,23 @@ returning. Only the lazy-aware callers use `BindLazy(TableRef &)`. Binders that 
 see a lazy result, and each node type can be converted independently.
 
 The parse-tree copy is only taken when `DatabaseManager::GetRemoteCatalogCount() > 0` (same guard as today), so local
-workloads pay nothing. `source` is the *parsed* node (copied before the in-place `ExpressionBinder` mutation): remote
-engines receive SQL in the user's terms, not an unparsed logical plan.
+workloads pay nothing.
 
 ### 2.3 Expressions
 
-Expressions are bound with the existing `ExpressionBinder`, only for analysis while the node is lazy; the bound tree is
-dropped when the node stays lazy and rebuilt by the real bind otherwise. The bound `Expression` gives what the pass
-currently approximates:
+Expressions that reference columns cannot be bound while the child is lazy, so they are analyzed on the parse tree. What
+the binder contributes over the current pass:
 
-* **catalog attribution** - column bindings resolve to the lazy child's bindings.
-* **correlation** - `Binder::correlated_columns` already lists outer references. A correlated subquery stays lazy iff
-  every correlated binding belongs to the same lazy catalog (replaces `local_table_names`).
-* **foldability** - `Expression::IsFoldable()` / `IsVolatile()` / `IsConsistent()` on the bound tree. A foldable
-  subtree that the remote cannot evaluate is evaluated once with `ExpressionExecutor::TryEvaluateScalar` and
-  substituted in `source` as a constant (no second bind of a copy; `SetAlwaysRequireRebind` still applies).
-* **types** - new `Catalog::SupportsPushdown(const Expression &)` can reject on `return_type`/child types.
+* **scoping / correlation** - the binder's own scope stack replaces `local_table_names`. A column reference qualified
+  with a name in a lazy child's `scope_names` is remote; one resolving to a planned binding (outer query) makes the
+  subtree correlated with a local table and forces materialization. Unqualified columns inside a lazy subtree are
+  resolved by the remote; unqualified ones that the outer scope could capture are checked against the outer
+  `BindContext` the same way the binder resolves them.
+* **foldability** - column-free subtrees are bound standalone (`ConstantBinder`, as `TryConstantFold` does now),
+  evaluated once with `ExpressionExecutor::TryEvaluateScalar` and substituted in `source` as a constant;
+  `SetAlwaysRequireRebind` still applies. Volatile/inconsistent rules unchanged.
+* **types** - not available to the pushdown decision. A catalog that must refuse on types cannot do so during lazy
+  propagation (it can still refuse at materialization by erroring or by the remote rejecting the query).
 
 ### 2.4 Where a lazy result ends
 
@@ -134,27 +136,21 @@ Buys:
 * One name-resolution, scoping and CTE implementation (the binder's). The pass shrinks from ~1,900 lines to the
   per-node lazy hooks and `Materialize`.
 * Views, macros and replacement scans are visible, so they are pushed.
-* Type-aware pushdown decisions.
-* Correlated-subquery handling by construction.
-* No speculative plan: no double bind of the pushed subtree and no binder state to restore on materialization.
+* No locally-computed schema: names/types come only from the real bind, so no lazy/real mismatch.
+* Remote-only functions keep working: lazy nodes never bind functions, same as today.
+* No speculative plan: no double bind and no binder state to restore.
 
 Costs / risks:
 
-1. **Remote-only functions/types.** The pass never binds functions, so `SELECT remote_udf(x) FROM remote.t` works
-   today. Analysis-binding a lazy node's expressions needs the function to bind locally. Mitigation (open question):
-   when expression binding of a node over lazy children throws a `BinderException`, keep the node lazy but *opaque*:
-   its `types/names` come from a new `Catalog::DescribeRemoteQuery` hook (does not exist yet), and it can only be
-   combined with other lazy nodes of the same catalog after a successful describe. Without this the redesign
-   regresses remote-only UDFs.
-2. **Lazy schema must match the real one.** `types/names` of a lazy result are computed locally (entry columns +
-   bound expressions) and the materialized scan reports the remote's own. Materialization compares them and
-   fails/casts on mismatch (e.g. remote type mapping), instead of silently changing the schema parents bound against.
+1. **No type-aware pushdown decisions.** Without a schema the decision is parse-level, as today. Type-aware vetoes would
+   need an optional describe-the-subtree call at materialization.
+2. **Column-level scoping without a schema.** Unqualified column references in a lazy subtree can't be attributed
+   locally; the rule is "resolved by the remote unless the outer scope can capture the name", and
+   when in doubt, materialize. Needs differential tests against the current pass (phase 0).
 3. **Multiple consumers.** A lazy CTE/view referenced twice must be materialized once per reference (or once and
    shared) - the rule is "materialize on second use" until a shared-materialization story exists.
 4. **Prepared statements**: `Planner::PrepareSQLStatement` copies the unbound statement and rebinds on execute; no
    change, but pushed sources containing parameters must keep placeholders (`BindingMode::PREPARE`).
-5. **API**: new `Catalog::SupportsPushdown(const Expression &)` (default: delegate to the parsed overload on the
-   expression's original, else `false` → conservative).
 
 ## 4. Alternatives considered
 
@@ -181,8 +177,9 @@ Costs / risks:
 
 ## 6. Open questions
 
-* Opaque lazy nodes for remote-only functions (risk 1): bind-error retry vs. an explicit `Catalog::BindRemoteFunction`
-  hook.
+* Unqualified-column attribution (risk 2): conservative "materialize when in doubt", or let the lazy leaf expose its
+  remote column names (read from the entry, names only, still no types)?
+* Optional type-aware veto at materialization (risk 1) - worth it, or leave to the remote?
 * Should `source` be built incrementally from children or copied from the parsed node when the decision is made
   (proposed; simpler, slightly more copying)?
 * Where does a lazy result materialize when its parent is a not-yet-converted binder: at `Bind(TableRef &)` (proposed)
