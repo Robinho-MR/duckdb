@@ -239,7 +239,12 @@ void DecompressAll(DataChunk &args, ExpressionState &state, Vector &result) {
 				}
 				break;
 			}
-			output.resize(output.size() * 2);
+			if (output.size() > string_t::MAX_STRING_SIZE) {
+				throw InvalidInputException(
+				    "Failed to decompress: the output is larger than the maximum BLOB size of %llu bytes",
+				    string_t::MAX_STRING_SIZE);
+			}
+			output.resize(MinValue<idx_t>(output.size() * 2, string_t::MAX_STRING_SIZE + 1));
 		}
 		decoder->Finish();
 		writer.WriteValue(string_t(output.data(), UnsafeNumericCast<uint32_t>(size)));
@@ -416,6 +421,7 @@ vector<ScalarFunctionSet> FileCompressionCodecFunctions::CreateFunctions() const
 		frames.GetSignature().GetParameter(0).SetName(Identifier("data"));
 		frames.GetSignature().GetParameter(1).SetName(Identifier("is_first"));
 		frames.SetInitStateCallback(InitFrameScanner);
+		frames.SetFallible();
 		frames.SetVolatile();
 		frames.SetRequiresOrderedExecution(true);
 		frames.SetExtraFunctionInfo(info);
@@ -479,7 +485,7 @@ unique_ptr<Expression> BindCodecFunction(ClientContext &context, const ScalarFun
 	}
 	auto expression = function.Bind(context, std::move(children));
 	if (expression->GetReturnType() != result_type) {
-		throw InvalidInputException("Compression function \"%s\" must return %s", function.GetName(),
+		throw InvalidInputException("Compression function %s must return %s", function.GetName(),
 		                            result_type.ToString());
 	}
 	return std::move(expression);
