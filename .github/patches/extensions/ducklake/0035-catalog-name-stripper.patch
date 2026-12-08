@@ -5,7 +5,7 @@
  #include "storage/ducklake_macro_entry.hpp"
  #include "common/ducklake_util.hpp"
 -#include "duckdb/optimizer/remote_pushdown_optimizer.hpp"
-+#include "duckdb/planner/remote_bind_analyzer.hpp"
++#include "duckdb/parser/catalog_name_stripper.hpp"
  #include "duckdb/parser/tableref/pivotref.hpp"
  #include "duckdb/parser/parsed_expression_iterator.hpp"
  #include "duckdb/parser/expression/subquery_expression.hpp"
@@ -14,7 +14,7 @@
  
  static void StripCatalogFromPivots(ParsedExpression &expr, const Identifier &catalog_name) {
 -	RemotePushdownOptimizer::StripCatalogName(expr, catalog_name);
-+	RemoteBindAnalyzer::StripCatalogName(expr, catalog_name);
++	CatalogNameStripper::Strip(expr, catalog_name);
  	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
  		StripCatalogFromPivots(*expr.Cast<SubqueryExpression>().SubqueryMutable()->node, catalog_name);
  	}
@@ -23,7 +23,7 @@
  	};
  	auto strip_ref = [&](TableRef &ref) {
 -		RemotePushdownOptimizer::StripCatalogName(ref, catalog_name);
-+		RemoteBindAnalyzer::StripCatalogName(ref, catalog_name);
++		CatalogNameStripper::Strip(ref, catalog_name);
  		if (ref.type != TableReferenceType::PIVOT) {
  			return;
  		}

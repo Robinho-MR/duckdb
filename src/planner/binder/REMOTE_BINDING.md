@@ -130,8 +130,8 @@ query parts are bound first (so subquery sources can be pushed or sealed) and th
 
 ### 2.6 Static helpers
 
-`StripCatalogName(...)` is used outside the pass (`bind_create.cpp`, ducklake `ducklake_schema_entry.cpp`). Move them
-to a `CatalogNameStripper` utility (`src/parser/`), unchanged.
+The catalog strippers now live in `CatalogNameStripper` (`src/parser/catalog_name_stripper.cpp`), built on
+`ParsedExpressionIterator`; they are used by the analyzer, `bind_create.cpp` and ducklake `ducklake_schema_entry.cpp`.
 
 ## 3. What this buys / costs
 
@@ -219,7 +219,7 @@ pushed SQL and results while both implementations existed. The pre-existing remo
 
 Left: rewrite the delegated analysis in `RemoteBindAnalyzer` as native binder logic (phases 2-3 above) and give DDL
 target / function resolution the binder's resolver. The out-of-tree ducklake extension is adapted with
-`.github/patches/extensions/ducklake/0035-remote-bind-analyzer-rename.patch`.
+`.github/patches/extensions/ducklake/0035-catalog-name-stripper.patch`.
 
 ## 6. Open questions
 

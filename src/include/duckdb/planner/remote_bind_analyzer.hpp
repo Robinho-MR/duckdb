@@ -107,17 +107,6 @@ public:
 	//! Wrap a table ref that produces a remote statement's result into "SELECT * FROM <ref>"
 	static unique_ptr<SelectStatement> WrapRemoteRef(unique_ptr<TableRef> ref);
 
-	//! Drop the given catalog qualifier from every name in the tree. A two-part name (e.g. "db1.t") parses as
-	//! schema.name, so the catalog can sit in either slot
-	static void StripCatalogName(SQLStatement &statement, const Identifier &catalog_name);
-	static void StripCatalogName(QueryNode &node, const Identifier &catalog_name);
-	static void StripCatalogName(TableRef &ref, const Identifier &catalog_name);
-	static void StripCatalogName(CreateInfo &info, const Identifier &catalog_name);
-	static void StripCatalogName(AlterInfo &info, const Identifier &catalog_name);
-	//! Strip catalog prefix from expression column refs. When strip_subquery_bodies=false, leaves subquery
-	//! bodies untouched (used for partial pushdown where inner subqueries are not being pushed).
-	static void StripCatalogName(ParsedExpression &expr, const Identifier &catalog_name);
-
 private:
 	void FindRemoteCatalogsInSearchPath();
 	CatalogPushdownResult Rewrite(QueryNode &node);
