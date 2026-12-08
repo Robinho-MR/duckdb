@@ -442,8 +442,10 @@ struct CCopyToSinkInfo {
 	bool success = true;
 };
 
-void CCopyToSink(ExecutionContext &context, const FunctionData &bind_data, GlobalFunctionData &gstate,
-                 LocalFunctionData &lstate, DataChunk &input) {
+CopyToResultType CCopyToSink(ExecutionContext &context, CopyToSinkInput &sink_input) {
+	auto &bind_data = sink_input.bind_data;
+	auto &gstate = sink_input.global_state;
+	auto &input = sink_input.chunk;
 	auto &bind_info = bind_data.Cast<CCopyToBindInfo>();
 	auto &function_info = bind_info.function_info->Cast<CCopyFunctionInfo>();
 
@@ -463,6 +465,7 @@ void CCopyToSink(ExecutionContext &context, const FunctionData &bind_data, Globa
 	if (!copy_to_sink_info.success) {
 		throw InvalidInputException(copy_to_sink_info.error);
 	}
+	return CopyToResultType::FINISHED;
 }
 
 } // namespace

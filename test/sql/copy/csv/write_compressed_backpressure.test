@@ -1,0 +1,33 @@
+# name: test/sql/copy/csv/write_compressed_backpressure.test
+# description: Writes of compressed files wait for the compression of the frames written before them
+# group: [csv]
+
+require json
+
+statement ok
+SET threads=8
+
+foreach preserve_order true false
+
+statement ok
+SET preserve_insertion_order=${preserve_order}
+
+foreach format csv json
+
+foreach codec gz zst
+
+statement ok
+COPY (SELECT i, md5(i::VARCHAR) AS h FROM range(2000000) t(i)) TO '{TEMP_DIR}/backpressure_${preserve_order}.${format}.${codec}'
+
+query IIIII
+SELECT count(*), count(DISTINCT i), sum(i), min(i), max(i)
+FROM read_${format}('{TEMP_DIR}/backpressure_${preserve_order}.${format}.${codec}')
+WHERE h = md5(i::VARCHAR)
+----
+2000000	2000000	1999999000000	0	1999999
+
+endloop
+
+endloop
+
+endloop

@@ -210,8 +210,8 @@ unique_ptr<GlobalFunctionData> LifecycleCopyInitializeGlobal(ClientContext &cont
 	return std::move(state);
 }
 
-void LifecycleCopySink(ExecutionContext &, const FunctionData &, GlobalFunctionData &, LocalFunctionData &,
-                       DataChunk &) {
+CopyToResultType LifecycleCopySink(ExecutionContext &, CopyToSinkInput &) {
+	return CopyToResultType::FINISHED;
 }
 
 void LifecycleCopyCombine(ExecutionContext &, const FunctionData &, GlobalFunctionData &, LocalFunctionData &) {
@@ -248,9 +248,9 @@ unique_ptr<PreparedBatchData> LifecycleCopyPrepareBatch(ClientContext &, const F
 	return make_uniq<LifecycleCopyPreparedData>();
 }
 
-void LifecycleCopyFlushBatch(ClientContext &, const FunctionData &, GlobalFunctionData &global_data,
-                             PreparedBatchData &) {
-	global_data.Cast<LifecycleCopyGlobalData>().flushed_batches++;
+CopyToResultType LifecycleCopyFlushBatch(ClientContext &, CopyToFlushBatchInput &input) {
+	input.global_state.Cast<LifecycleCopyGlobalData>().flushed_batches++;
+	return CopyToResultType::FINISHED;
 }
 
 idx_t LifecycleCopyFileSize(GlobalFunctionData &global_data) {
@@ -341,11 +341,12 @@ unique_ptr<PreparedBatchData> BackpressurePrepare(ClientContext &, const Functio
 	return std::move(result);
 }
 
-void BackpressureFlush(ClientContext &, const FunctionData &bind_data, GlobalFunctionData &, PreparedBatchData &batch) {
-	auto &info = bind_data.Cast<LifecycleCopyBindData>().info->Cast<BackpressureCopyInfo>();
+CopyToResultType BackpressureFlush(ClientContext &, CopyToFlushBatchInput &input) {
+	auto &info = input.bind_data.Cast<LifecycleCopyBindData>().info->Cast<BackpressureCopyInfo>();
 	lock_guard<mutex> guard(info.lock);
-	auto &rows = batch.Cast<BackpressurePreparedData>().rows;
+	auto &rows = input.batch.Cast<BackpressurePreparedData>().rows;
 	info.rows.insert(info.rows.end(), rows.begin(), rows.end());
+	return CopyToResultType::FINISHED;
 }
 
 class BackpressureTask : public Task {

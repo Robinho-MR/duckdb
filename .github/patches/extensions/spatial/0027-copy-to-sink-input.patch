@@ -1,0 +1,26 @@
+diff --git a/src/spatial/modules/gdal/gdal_module.cpp b/src/spatial/modules/gdal/gdal_module.cpp
+--- a/src/spatial/modules/gdal/gdal_module.cpp
++++ b/src/spatial/modules/gdal/gdal_module.cpp
+@@ -1769,8 +1769,8 @@
+ //----------------------------------------------------------------------------------------------------------------------
+ // Sink
+ //----------------------------------------------------------------------------------------------------------------------
+-void Sink(ExecutionContext &context, const FunctionData &bdata_p, GlobalFunctionData &gstate_p, LocalFunctionData &lstate_p,
+-          DataChunk &input) {
++void SinkChunk(ExecutionContext &context, const FunctionData &bdata_p, GlobalFunctionData &gstate_p,
++               LocalFunctionData &lstate_p, DataChunk &input) {
+ 
+ 	const auto &bdata = bdata_p.Cast<BindData>();
+ 	auto &gstate = gstate_p.Cast<GlobalState>();
+@@ -1879,7 +1879,10 @@
+ 	info.copy_to_bind = Bind;
+ 	info.copy_to_initialize_local = InitLocal;
+ 	info.copy_to_initialize_global = InitGlobal;
+-	info.copy_to_sink = Sink;
++	info.copy_to_sink = [](ExecutionContext &context, CopyToSinkInput &input) {
++		SinkChunk(context, input.bind_data, input.global_state, input.local_state, input.chunk);
++		return CopyToResultType::FINISHED;
++	};
+ 	info.copy_to_combine = Combine;
+ 	info.copy_to_finalize = Finalize;
+ 	info.execution_mode = Mode;

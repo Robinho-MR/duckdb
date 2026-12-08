@@ -453,11 +453,11 @@ static void ParquetWriteGetWrittenStatistics(ClientContext &context, const Funct
 	global_state.writer->SetWrittenStatistics(statistics);
 }
 
-static void ParquetWriteSink(ExecutionContext &context, const FunctionData &bind_data_p, GlobalFunctionData &gstate,
-                             LocalFunctionData &lstate, DataChunk &input) {
-	auto &bind_data = bind_data_p.Cast<ParquetWriteBindData>();
-	auto &global_state = gstate.Cast<ParquetWriteGlobalState>();
-	auto &local_state = lstate.Cast<ParquetWriteLocalState>();
+static CopyToResultType ParquetWriteSink(ExecutionContext &context, CopyToSinkInput &sink_input) {
+	auto &bind_data = sink_input.bind_data.Cast<ParquetWriteBindData>();
+	auto &global_state = sink_input.global_state.Cast<ParquetWriteGlobalState>();
+	auto &local_state = sink_input.local_state.Cast<ParquetWriteLocalState>();
+	auto &input = sink_input.chunk;
 
 	// append data to the local (buffered) chunk collection
 	local_state.buffer.Append(local_state.append_state, input);
@@ -469,6 +469,7 @@ static void ParquetWriteSink(ExecutionContext &context, const FunctionData &bind
 		global_state.writer->Flush(local_state.buffer, local_state.transform_data);
 		local_state.buffer.InitializeAppend(local_state.append_state);
 	}
+	return CopyToResultType::FINISHED;
 }
 
 static void ParquetWriteCombine(ExecutionContext &context, const FunctionData &bind_data_p, GlobalFunctionData &gstate,
@@ -935,11 +936,11 @@ static unique_ptr<PreparedBatchData> ParquetWritePrepareBatch(ClientContext &con
 //===--------------------------------------------------------------------===//
 // Flush Batch
 //===--------------------------------------------------------------------===//
-static void ParquetWriteFlushBatch(ClientContext &context, const FunctionData &bind_data, GlobalFunctionData &gstate,
-                                   PreparedBatchData &batch_p) {
-	auto &global_state = gstate.Cast<ParquetWriteGlobalState>();
-	auto &batch = batch_p.Cast<ParquetWriteBatchData>();
+static CopyToResultType ParquetWriteFlushBatch(ClientContext &context, CopyToFlushBatchInput &input) {
+	auto &global_state = input.global_state.Cast<ParquetWriteGlobalState>();
+	auto &batch = input.batch.Cast<ParquetWriteBatchData>();
 	global_state.writer->FlushRowGroup(batch.prepared_row_group);
+	return CopyToResultType::FINISHED;
 }
 
 //===--------------------------------------------------------------------===//

@@ -43,6 +43,7 @@ set(TEST_API_OBJECTS
     test_dictionary_filter_cache.cpp
     test_connection_callbacks.cpp
     test_connection_secrets.cpp
+    test_copy_blocking_flush.cpp
     test_copy_output_lifecycle.cpp
     test_custom_allocator.cpp
     test_database_instance_partial_init.cpp

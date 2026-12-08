@@ -1,0 +1,61 @@
+diff --git a/src/execution/helpers/equality_delete_helpers.cpp b/src/execution/helpers/equality_delete_helpers.cpp
+--- a/src/execution/helpers/equality_delete_helpers.cpp
++++ b/src/execution/helpers/equality_delete_helpers.cpp
+@@ -472,8 +472,8 @@
+ 			}
+ 		}
+ 		write_chunk.SetChildCardinality(chunk_count);
+-		copy_fun.function.copy_to_sink(execution_context, *function_data, *copy_global_state, *copy_local_state,
+-		                               write_chunk);
++		copy_fun.function.Sink(execution_context, *function_data, *copy_global_state, *copy_local_state,
++		                       write_chunk);
+ 		rows_written += chunk_count;
+ 	}
+ 
+diff --git a/src/execution/operator/iceberg_delete.cpp b/src/execution/operator/iceberg_delete.cpp
+--- a/src/execution/operator/iceberg_delete.cpp
++++ b/src/execution/operator/iceberg_delete.cpp
+@@ -278,15 +278,15 @@
+ 		row_data[row_count++] = NumericCast<int64_t>(row_idx);
+ 		if (row_count >= STANDARD_VECTOR_SIZE) {
+ 			write_chunk.SetChildCardinality(row_count);
+-			copy_fun.function.copy_to_sink(execution_context, *function_data, *copy_global_state, *copy_local_state,
+-			                               write_chunk);
++			copy_fun.function.Sink(execution_context, *function_data, *copy_global_state, *copy_local_state,
++			                       write_chunk);
+ 			row_count = 0;
+ 		}
+ 	}
+ 	if (row_count > 0) {
+ 		write_chunk.SetChildCardinality(row_count);
+-		copy_fun.function.copy_to_sink(execution_context, *function_data, *copy_global_state, *copy_local_state,
+-		                               write_chunk);
++		copy_fun.function.Sink(execution_context, *function_data, *copy_global_state, *copy_local_state,
++		                       write_chunk);
+ 	}
+ 
+ 	copy_fun.function.copy_to_combine(execution_context, *function_data, *copy_global_state, *copy_local_state);
+diff --git a/src/core/metadata/manifest/iceberg_manifest_list.cpp b/src/core/metadata/manifest/iceberg_manifest_list.cpp
+--- a/src/core/metadata/manifest/iceberg_manifest_list.cpp
++++ b/src/core/metadata/manifest/iceberg_manifest_list.cpp
+@@ -701,7 +701,7 @@
+ 		}
+ 
+ 		data.SetChildCardinality(chunk_count);
+-		copy.copy_to_sink(execution_context, *bind_data, *global_state, *local_state, data);
++		copy.Sink(execution_context, *bind_data, *global_state, *local_state, data);
+ 	}
+ 	copy.copy_to_combine(execution_context, *bind_data, *global_state, *local_state);
+ 	copy.copy_to_finalize(context, *bind_data, *global_state);
+diff --git a/src/core/metadata/manifest/iceberg_manifest.cpp b/src/core/metadata/manifest/iceberg_manifest.cpp
+--- a/src/core/metadata/manifest/iceberg_manifest.cpp
++++ b/src/core/metadata/manifest/iceberg_manifest.cpp
+@@ -856,7 +856,7 @@
+ 		}
+ 
+ 		chunk.SetChildCardinality(chunk_count);
+-		copy.copy_to_sink(execution_context, *bind_data, *global_state, *local_state, chunk);
++		copy.Sink(execution_context, *bind_data, *global_state, *local_state, chunk);
+ 	}
+ 	copy.copy_to_combine(execution_context, *bind_data, *global_state, *local_state);
+ 	copy.copy_to_finalize(context, *bind_data, *global_state);

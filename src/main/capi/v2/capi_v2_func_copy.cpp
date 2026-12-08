@@ -407,8 +407,8 @@ static auto CV2CopyToPrepareBatch(ClientContext &context, const FunctionData &bi
 	return std::move(result);
 }
 
-static auto CV2CopyToFlushBatch(ClientContext &context, const FunctionData &bind_data, GlobalFunctionData &gstate,
-                                PreparedBatchData &batch) -> void {
+static auto CV2FlushBatch(ClientContext &context, const FunctionData &bind_data, GlobalFunctionData &gstate,
+                          PreparedBatchData &batch) -> void {
 	const auto &info = GetFunctionInfo(bind_data);
 
 	CV2CopyToFlushInfo args = {};
@@ -425,6 +425,11 @@ static auto CV2CopyToFlushBatch(ClientContext &context, const FunctionData &bind
 	if (err.HasError()) {
 		err.ThrowAsException();
 	}
+}
+
+static auto CV2CopyToFlushBatch(ClientContext &context, CopyToFlushBatchInput &input) -> CopyToResultType {
+	CV2FlushBatch(context, input.bind_data, input.global_state, input.batch);
+	return CopyToResultType::FINISHED;
 }
 
 static auto CV2CopyToReportStatistics(ClientContext &context, const FunctionData &bind_data,
@@ -492,17 +497,20 @@ static auto CV2CopyToInitLocal(ExecutionContext &context, const FunctionData &bi
 	return make_uniq<CV2CopyToLocalState>();
 }
 
-static auto CV2CopyToSink(ExecutionContext &context, const FunctionData &bind_data, GlobalFunctionData &gstate,
-                          LocalFunctionData &lstate, DataChunk &input) -> void {
+static auto CV2CopyToSink(ExecutionContext &context, CopyToSinkInput &sink_input) -> CopyToResultType {
+	auto &bind_data = sink_input.bind_data;
+	auto &gstate = sink_input.global_state;
+	auto &input = sink_input.chunk;
 	if (input.size() == 0) {
-		return;
+		return CopyToResultType::FINISHED;
 	}
 	auto batch = make_uniq<ColumnDataCollection>(context.client, input.GetTypes());
 	batch->Append(input);
 	auto prepared = CV2CopyToPrepareBatch(context.client, bind_data, gstate, std::move(batch));
 	// batches are never flushed concurrently for the same file
 	lock_guard<mutex> guard(gstate.Cast<CV2CopyToGlobalState>().flush_lock);
-	CV2CopyToFlushBatch(context.client, bind_data, gstate, *prepared);
+	CV2FlushBatch(context.client, bind_data, gstate, *prepared);
+	return CopyToResultType::FINISHED;
 }
 
 // Batches are prepared by any thread: in order when the insertion order is kept, as they come otherwise

@@ -1,0 +1,33 @@
+diff --git a/src/include/postgres_binary_copy.hpp b/src/include/postgres_binary_copy.hpp
+--- a/src/include/postgres_binary_copy.hpp
++++ b/src/include/postgres_binary_copy.hpp
+@@ -27,8 +27,7 @@
+ 	PostgresBinaryWriteInitializeGlobal(ClientContext &context, const FunctionData &bind_data, const string &file_path);
+ 	static unique_ptr<LocalFunctionData> PostgresBinaryWriteInitializeLocal(ExecutionContext &context,
+ 	                                                                        const FunctionData &bind_data_p);
+-	static void PostgresBinaryWriteSink(ExecutionContext &context, const FunctionData &bind_data_p,
+-	                                    GlobalFunctionData &gstate, LocalFunctionData &lstate, DataChunk &input);
++	static CopyToResultType PostgresBinaryWriteSink(ExecutionContext &context, CopyToSinkInput &input);
+ 	static void PostgresBinaryWriteCombine(ExecutionContext &context, const FunctionData &bind_data,
+ 	                                       GlobalFunctionData &gstate, LocalFunctionData &lstate);
+ 	static void PostgresBinaryWriteFinalize(ClientContext &context, const FunctionData &bind_data,
+diff --git a/src/postgres_binary_copy.cpp b/src/postgres_binary_copy.cpp
+--- a/src/postgres_binary_copy.cpp
++++ b/src/postgres_binary_copy.cpp
+@@ -78,11 +78,11 @@
+ 	return make_uniq<LocalFunctionData>();
+ }
+ 
+-void PostgresBinaryCopyFunction::PostgresBinaryWriteSink(ExecutionContext &context, const FunctionData &bind_data_p,
+-                                                         GlobalFunctionData &gstate_p, LocalFunctionData &lstate,
+-                                                         DataChunk &input) {
+-	auto &gstate = gstate_p.Cast<PostgresBinaryCopyGlobalState>();
+-	gstate.WriteChunk(input);
++CopyToResultType PostgresBinaryCopyFunction::PostgresBinaryWriteSink(ExecutionContext &context,
++                                                                     CopyToSinkInput &input) {
++	auto &gstate = input.global_state.Cast<PostgresBinaryCopyGlobalState>();
++	gstate.WriteChunk(input.chunk);
++	return CopyToResultType::FINISHED;
+ }
+ 
+ void PostgresBinaryCopyFunction::PostgresBinaryWriteCombine(ExecutionContext &context, const FunctionData &bind_data,
