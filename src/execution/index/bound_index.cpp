@@ -24,14 +24,15 @@ BoundIndex::BoundIndex(const Identifier &name, const string &index_type, IndexCo
                        const vector<unique_ptr<Expression>> &unbound_expressions_p, AttachedDatabase &db)
     : Index(column_ids, table_io_manager, db), name(name), index_type(index_type),
       index_constraint_type(index_constraint_type) {
+	initialize_expr_chunk.reserve(unbound_expressions_p.size());
 	for (auto &expr : unbound_expressions_p) {
 		types.push_back(expr->GetReturnType().InternalType());
 		logical_types.push_back(expr->GetReturnType());
 		unbound_expressions.emplace_back(expr->Copy());
 		bound_expressions.push_back(BindExpression(expr->Copy()));
-		if (bound_expressions.back()->GetExpressionClass() != ExpressionClass::BOUND_REF) {
-			only_column_references = false;
-		}
+		const bool computed = bound_expressions.back()->GetExpressionClass() != ExpressionClass::BOUND_REF;
+		initialize_expr_chunk.push_back(computed);
+		has_computed_expressions = has_computed_expressions || computed;
 	}
 }
 
@@ -144,9 +145,17 @@ idx_t BoundIndex::GetInMemorySize() const {
 	return GetInMemorySize(state);
 }
 
+void BoundIndex::InitializeExpressionChunk(DataChunk &result, idx_t capacity) const {
+	if (!has_computed_expressions || capacity == 0) {
+		result.InitializeEmpty(logical_types);
+		return;
+	}
+	result.Initialize(Allocator::DefaultAllocator(), logical_types, initialize_expr_chunk, capacity);
+}
+
 void BoundIndex::ExecuteExpressions(DataChunk &input, DataChunk &result) const {
 	// plain column indexes only need to reference the input columns
-	if (only_column_references) {
+	if (!has_computed_expressions) {
 		for (idx_t i = 0; i < bound_expressions.size(); i++) {
 			auto &ref = bound_expressions[i]->Cast<BoundReferenceExpression>();
 			result.data[i].Reference(input.data[ref.Index()]);
