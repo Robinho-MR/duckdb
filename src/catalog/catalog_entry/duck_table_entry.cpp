@@ -1603,8 +1603,8 @@ void DuckTableEntry::SetAsRoot() {
 	storage->SetTableName(name);
 }
 
-void DuckTableEntry::CommitAlter(string &column_name, CommitDropState &drop_state) {
-	D_ASSERT(!column_name.empty());
+void DuckTableEntry::CommitAlter(const Identifier &column_name, CommitDropState &drop_state) {
+	D_ASSERT(column_name.IsSet());
 	Identifier resolved_name(column_name);
 	auto logical_column_index = columns.GetColumnIndex(resolved_name);
 	if (!logical_column_index.IsValid() || logical_column_index.index == COLUMN_IDENTIFIER_ROW_ID) {

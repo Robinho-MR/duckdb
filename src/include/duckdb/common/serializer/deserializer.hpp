@@ -543,7 +543,7 @@ private:
 	// Deserialize an Identifier (stored identically to a plain string)
 	template <typename T = void>
 	inline typename std::enable_if<std::is_same<T, Identifier>::value, T>::type Read() {
-		return Identifier(ReadString());
+		return ReadIdentifier();
 	}
 
 	// Deserialize a Enum
@@ -638,6 +638,9 @@ protected:
 	virtual float ReadFloat() = 0;
 	virtual double ReadDouble() = 0;
 	virtual string ReadString() = 0;
+	virtual Identifier ReadIdentifier() {
+		return Identifier(ReadString());
+	}
 	virtual void ReadDataPtr(data_ptr_t &ptr, idx_t count) = 0;
 };
 
