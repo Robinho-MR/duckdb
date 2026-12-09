@@ -16,7 +16,8 @@
 #include "duckdb/common/vector_size.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/execution/expression_executor.hpp"
-#include "duckdb/execution/index/art/art.hpp"
+#include "duckdb/execution/index/index_type_set.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/execution/index/unbound_index.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -835,7 +836,7 @@ void DataTable::VerifyForeignKeyConstraint(optional_ptr<LocalTableStorage> stora
 	auto fk_type = is_append ? ForeignKeyType::FK_TYPE_PRIMARY_KEY_TABLE : ForeignKeyType::FK_TYPE_FOREIGN_KEY_TABLE;
 	auto fk_index = data_table.info->indexes.FindForeignKeyIndex(dst_keys_ptr, fk_type);
 	if (fk_index && fk_index->GetBindState() != IndexBindState::BOUND) {
-		data_table.info->BindIndexes(context, ART::TYPE_NAME);
+		data_table.info->BindIndexes(context, fk_index->GetIndexType());
 	}
 
 	data_table.info->indexes.VerifyForeignKey(sibling_delete_indexes, dst_keys_ptr, dst_chunk, global_conflict_manager);
@@ -1060,7 +1061,7 @@ void DataTable::LocalAppend(LocalAppendState &state, DuckTableEntry &table_entry
 	}
 	chunk.Verify(context.db);
 
-	// Insert any row ids into the DELETE ART and verify constraints afterward.
+	// Insert any row ids into the DELETE index and verify constraints afterward.
 	// This happens only for the global indexes.
 	if (!unsafe) {
 		auto &constraint_state = *state.constraint_state;
@@ -1914,12 +1915,14 @@ unique_ptr<Index> DataTable::CreateConstraintIndex(const ColumnList &columns,
 	}
 
 	auto &io_manager = TableIOManager::Get(*this);
-	if (index_info.IsValid() && !ART::DescribeVariantKeyEncodingDifference(key_types, index_info).empty()) {
+	auto &index_type = DBConfig::GetConfig(db.GetDatabase()).GetIndexTypes().GetConstraintIndexTypeOrThrow();
+	if (index_info.IsValid() && index_type.describe_key_mismatch &&
+	    !index_type.describe_key_mismatch(key_types, index_info).empty()) {
 		// Binding the unbound index refuses the writes that would have to maintain it.
 		auto create_info = make_uniq<CreateIndexInfo>();
 		create_info->table = GetTableName();
 		create_info->SetIndexName(index_info.name);
-		create_info->index_type = ART::TYPE_NAME;
+		create_info->index_type = index_type.name;
 		create_info->constraint_type = type;
 		// the index of a constraint has no catalog entry
 		create_info->internal = true;
@@ -1932,9 +1935,8 @@ unique_ptr<Index> DataTable::CreateConstraintIndex(const ColumnList &columns,
 		return make_uniq<UnboundIndex>(std::move(create_info), std::move(index_info), io_manager, db);
 	}
 
-	// Create an ART around the expressions.
-	return make_uniq<ART>(index_info.name, type, physical_ids, io_manager, std::move(expressions), db, nullptr,
-	                      index_info);
+	CreateConstraintIndexInput input(io_manager, db, type, index_info.name, physical_ids, expressions, index_info);
+	return index_type.create_constraint_instance(input);
 }
 
 } // namespace duckdb

@@ -2,7 +2,8 @@
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/duck_catalog.hpp"
-#include "duckdb/execution/index/art/art.hpp"
+#include "duckdb/execution/index/index_type_set.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/parser/constraints/unique_constraint.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
@@ -50,7 +51,7 @@ BoundStatement Binder::BindAlterAddIndex(BoundStatement &result, CatalogEntry &e
 	// Create the CreateIndexInfo.
 	auto create_index_info = make_uniq<CreateIndexInfo>();
 	create_index_info->table = table_info.GetQualifiedName().Name();
-	create_index_info->index_type = ART::TYPE_NAME;
+	create_index_info->index_type = DBConfig::GetConfig(context).GetIndexTypes().GetConstraintIndexTypeOrThrow().name;
 	create_index_info->constraint_type = unique_constraint.GetIndexConstraintType();
 
 	for (const auto &physical_index : bound_unique.keys) {

@@ -23,7 +23,7 @@
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/common/types/decimal.hpp"
-#include "duckdb/execution/index/art/art.hpp"
+#include "duckdb/execution/index/index_type_set.hpp"
 #include "duckdb/function/cast/bound_cast_data.hpp"
 #include "duckdb/function/cast/cast_function_set.hpp"
 #include "duckdb/main/attached_database.hpp"
@@ -343,14 +343,16 @@ string DescribeStoredKeyTypeDifference(const UnboundIndex &unbound_index, const 
 			                          keys[i]->ToString(), stored_types[i].ToString(), type.ToString());
 		}
 	}
-	if (unbound_index.GetIndexType() != ART::TYPE_NAME) {
+	auto index_type =
+	    DBConfig::GetConfig(unbound_index.db.GetDatabase()).GetIndexTypes().FindByName(unbound_index.GetIndexType());
+	if (!index_type || !index_type->describe_key_mismatch) {
 		return string();
 	}
 	vector<LogicalType> key_types;
 	for (auto &key : keys) {
 		key_types.push_back(key->GetReturnType());
 	}
-	return ART::DescribeVariantKeyEncodingDifference(key_types, storage_info);
+	return index_type->describe_key_mismatch(key_types, storage_info);
 }
 
 void ThrowMismatchedStoredKeyType(const UnboundIndex &unbound_index, const string &difference) {

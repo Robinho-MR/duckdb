@@ -177,6 +177,8 @@ IndexType ART::GetARTIndexType() {
 	IndexType art_index_type;
 	art_index_type.name = ART::TYPE_NAME;
 	art_index_type.create_instance = ART::Create;
+	art_index_type.create_constraint_instance = ART::CreateConstraint;
+	art_index_type.describe_key_mismatch = ART::DescribeVariantKeyEncodingDifference;
 	art_index_type.build_bind = ARTBuildBind;
 	art_index_type.build_sort = ARTBuildSort;
 	art_index_type.build_global_init = ARTBuildGlobalInit;

@@ -146,6 +146,10 @@ public:
 	bool IsUnique() const;
 	//! Returns whether the constraint enforced by the physical index is only checked when committing.
 	bool IsDeferred() const;
+	//! Returns whether the index type enforces PRIMARY KEY, UNIQUE and FOREIGN KEY constraints.
+	bool SupportsConstraints() const {
+		return supports_constraints;
+	}
 	//! Returns whether the physical index matches the foreign key columns and role.
 	bool IsForeignKeyIndex(const vector<PhysicalIndex> &fk_keys, ForeignKeyType fk_type) const;
 	//! Returns the name of the physical index.
@@ -266,6 +270,8 @@ private:
 	mutable StorageLock lock;
 	//! The physical index owned by this stable logical entry.
 	unique_ptr<Index> owned_index;
+	//! Whether the index type enforces constraints. The type stays the same when the index is bound or replaced.
+	bool supports_constraints;
 	//! Whether the enforced constraint is deferred. Derived from the catalog constraint, not serialized.
 	atomic<ConstraintCheckMode> check_mode;
 	IndexDeltas deltas;

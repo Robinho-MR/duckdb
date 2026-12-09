@@ -1367,6 +1367,14 @@ bool ART::SupportsDeltaIndexes() const {
 	return true;
 }
 
+bool ART::SupportsVacuumRebuild() const {
+	return true;
+}
+
+bool ART::SupportsVacuumRemap() const {
+	return !HasLegacyGeometryKeys();
+}
+
 unique_ptr<BoundIndex> ART::CreateEmptyCopy(const IndexConstraintType constraint_type) const {
 	return make_uniq<ART>(name, constraint_type, GetColumnIds(), table_io_manager, unbound_expressions, db);
 }

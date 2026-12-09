@@ -118,8 +118,8 @@ public:
 	idx_t GetInMemorySize() const;
 	//! Returns the set of distinct index types across all bound indexes.
 	unordered_set<string> DistinctIndexTypes() const;
-	//! Returns true if every index is bound and has the given type (vacuously true for an empty list).
-	bool AllIndexesBoundOfType(const string &index_type) const;
+	//! Returns true if every index is bound and vacuum can rebuild it (vacuously true for an empty list).
+	bool AllIndexesSupportVacuumRebuild() const;
 	//! Overwrite this list with the other list.
 	void Move(TableIndexList &other) DUCKDB_NO_THREAD_SAFETY_ANALYSIS {
 		D_ASSERT(this != &other);

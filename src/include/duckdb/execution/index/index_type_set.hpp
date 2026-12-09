@@ -27,6 +27,8 @@ struct RegisteredIndexType {
 class IndexTypeSet {
 	mutex lock;
 	identifier_tree_t<IndexType> functions;
+	//! The index type backing PRIMARY KEY, UNIQUE and FOREIGN KEY constraints
+	optional_ptr<IndexType> constraint_index_type;
 
 public:
 	IndexTypeSet();
@@ -36,6 +38,10 @@ public:
 	DUCKDB_API void RegisterIndexType(const IndexType &index_type);
 	//! All registered index types (CREATE INDEX ... USING name) with the extension that registered them
 	DUCKDB_API vector<RegisteredIndexType> GetIndexTypes();
+	//! The index type backing PRIMARY KEY, UNIQUE and FOREIGN KEY constraints, if one is registered
+	DUCKDB_API optional_ptr<IndexType> GetConstraintIndexType();
+	//! Like GetConstraintIndexType, but throws if no index type supports constraints
+	DUCKDB_API IndexType &GetConstraintIndexTypeOrThrow();
 };
 
 } // namespace duckdb
