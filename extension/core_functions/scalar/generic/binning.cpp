@@ -443,7 +443,7 @@ void EquiWidthBinFunction(DataChunk &args, ExpressionState &state, Vector &resul
 	const auto &bin_count = args.data[2];
 	const auto &nice_rounding = args.data[3];
 
-	Vector intermediate_result(LogicalType::LIST(OP::LOGICAL_TYPE));
+	Vector intermediate_result(LogicalType::LIST(OP::LOGICAL_TYPE), args.size());
 	GenericExecutor::ExecuteQuaternary<PrimitiveType<T>, PrimitiveType<T>, PrimitiveType<int64_t>, PrimitiveType<bool>,
 	                                   GenericListType<PrimitiveType<T>>>(
 	    min_arg, max_arg, bin_count, nice_rounding, intermediate_result,

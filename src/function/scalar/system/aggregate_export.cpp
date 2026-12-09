@@ -89,12 +89,25 @@ struct CombineState : public FunctionLocalState {
 	Vector addresses0, addresses1;
 
 	ArenaAllocator allocator;
+	//! The number of states the state buffers can hold
+	idx_t capacity = STANDARD_VECTOR_SIZE;
 
 	explicit CombineState(const ExportAggregateBindData &bind_data)
 	    : layout(GetLayout(bind_data.aggr, bind_data.bind_data.get())),
 	      state_buffer0(make_unsafe_uniq_array<data_t>(STANDARD_VECTOR_SIZE * layout.total_state_size)),
 	      state_buffer1(make_unsafe_uniq_array<data_t>(STANDARD_VECTOR_SIZE * layout.total_state_size)),
 	      addresses0(LogicalType::POINTER), addresses1(LogicalType::POINTER), allocator(Allocator::DefaultAllocator()) {
+	}
+
+	void Reserve(idx_t count) {
+		if (count <= capacity) {
+			return;
+		}
+		capacity = NextPowerOfTwo(count);
+		state_buffer0 = make_unsafe_uniq_array<data_t>(capacity * layout.total_state_size);
+		state_buffer1 = make_unsafe_uniq_array<data_t>(capacity * layout.total_state_size);
+		addresses0.Reserve(capacity);
+		addresses1.Reserve(capacity);
 	}
 };
 
@@ -112,11 +125,22 @@ struct FinalizeState : public FunctionLocalState {
 	Vector addresses;
 
 	ArenaAllocator allocator;
+	//! The number of states the state buffer can hold
+	idx_t capacity = STANDARD_VECTOR_SIZE;
 
 	explicit FinalizeState(const ExportAggregateBindData &bind_data)
 	    : layout(GetLayout(bind_data.aggr, bind_data.bind_data.get())),
 	      state_buffer(make_unsafe_uniq_array<data_t>(STANDARD_VECTOR_SIZE * layout.total_state_size)),
 	      addresses(LogicalType::POINTER), allocator(Allocator::DefaultAllocator()) {
+	}
+
+	void Reserve(idx_t count) {
+		if (count <= capacity) {
+			return;
+		}
+		capacity = NextPowerOfTwo(count);
+		state_buffer = make_unsafe_uniq_array<data_t>(capacity * layout.total_state_size);
+		addresses.Reserve(capacity);
 	}
 };
 
@@ -137,6 +161,7 @@ void AggregateStateFinalize(DataChunk &input, ExpressionState &state_p, Vector &
 	auto &layout = local_state.layout;
 
 	auto count = input.size();
+	local_state.Reserve(count);
 	// initialize the states - fields that are NULL in the input are not written by the deserialization
 	AggregateStateInput state_input(bind_data.aggr, bind_data.bind_data.get());
 	auto state_vec_writer = FlatVector::Writer<data_ptr_t>(local_state.addresses, count);
@@ -178,6 +203,7 @@ void AggregateStateCombine(DataChunk &input, ExpressionState &state_p, Vector &r
 
 	auto &layout = local_state.layout;
 	auto count = input.size();
+	local_state.Reserve(count);
 
 	result.Flatten();
 

@@ -165,7 +165,7 @@ void ListLoopHash(const Vector &input, Vector &hashes, const SelectionVector *rs
 
 	// Reduce the number of entries to check to the non-empty ones
 	SelectionVector unprocessed(count);
-	SelectionVector cursor(HAS_RSEL ? STANDARD_VECTOR_SIZE : count);
+	SelectionVector cursor(HAS_RSEL ? MaxValue<idx_t>(input.size(), STANDARD_VECTOR_SIZE) : count);
 	idx_t remaining = 0;
 	idx_t referenced = 0;
 	for (idx_t i = 0; i < count; ++i) {
