@@ -1591,6 +1591,21 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_context_state_set_user_data)
 	(duckdb_v2_context_state_handle state, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_copy_function_add_option)
+	(duckdb_v2_copy_function_handle function, const char *name, idx_t name_length, duckdb_v2_logical_type_handle type,
+	 DUCKDB_V2_COPY_OPTION_MODE mode, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_copy_to_bind_stats_get_bind_data)
+	(duckdb_v2_copy_to_bind_stats_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_copy_to_bind_stats_get_column_count)
+	(duckdb_v2_copy_to_bind_stats_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_copy_to_bind_stats_get_column_stats)
+	(duckdb_v2_copy_to_bind_stats_info_handle info, idx_t index, duckdb_v2_stats_handle *stats,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_copy_to_bind_stats_get_user_data)
+	(duckdb_v2_copy_to_bind_stats_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_copy_to_set_bind_stats_callback)
+	(duckdb_v2_copy_function_handle function, duckdb_v2_copy_to_bind_stats_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_crypto_cipher_create)
 	(duckdb_v2_instance_handle instance, DUCKDB_V2_CRYPTO_CIPHER cipher, DUCKDB_V2_CRYPTO_MODE mode, const uint8_t *key,
 	 idx_t key_length, duckdb_v2_crypto_cipher_handle *stream, duckdb_v2_error_info_handle *err);
@@ -3910,6 +3925,24 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_context_state_set_user_data duckdb_ext_api.duckdb_v2_context_state_set_user_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_copy_function_add_option duckdb_ext_api.duckdb_v2_copy_function_add_option
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_copy_to_bind_stats_get_bind_data duckdb_ext_api.duckdb_v2_copy_to_bind_stats_get_bind_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_copy_to_bind_stats_get_column_count duckdb_ext_api.duckdb_v2_copy_to_bind_stats_get_column_count
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_copy_to_bind_stats_get_column_stats duckdb_ext_api.duckdb_v2_copy_to_bind_stats_get_column_stats
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_copy_to_bind_stats_get_user_data duckdb_ext_api.duckdb_v2_copy_to_bind_stats_get_user_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_copy_to_set_bind_stats_callback duckdb_ext_api.duckdb_v2_copy_to_set_bind_stats_callback
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_crypto_cipher_create duckdb_ext_api.duckdb_v2_crypto_cipher_create
