@@ -2006,6 +2006,29 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_copy_to_statistics_set_footer_size)
 	(duckdb_v2_copy_to_statistics_info_handle info, idx_t footer_size_bytes, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_file_decompressor_create)
+	(duckdb_v2_context_handle context, const char *compression, idx_t compression_length, const char *path,
+	 idx_t path_length, duckdb_v2_file_decompressor_handle *decompressor, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_file_decompressor_decode)
+	(duckdb_v2_file_decompressor_handle decompressor, const uint8_t *in, idx_t in_size, uint8_t *out,
+	 idx_t out_capacity, bool is_last, idx_t *consumed, idx_t *written, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_file_decompressor_destroy)(duckdb_v2_file_decompressor_handle *decompressor);
+	DUCKDB_V2_ERROR(*duckdb_v2_file_decompressor_is_finished)
+	(duckdb_v2_file_decompressor_handle decompressor, bool *finished, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_file_decompressor_start_stream)
+	(duckdb_v2_file_decompressor_handle decompressor, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_file_frame_scanner_create)
+	(duckdb_v2_context_handle context, const char *compression, idx_t compression_length, const char *path,
+	 idx_t path_length, duckdb_v2_file_frame_scanner_handle *scanner, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_file_frame_scanner_destroy)(duckdb_v2_file_frame_scanner_handle *scanner);
+	DUCKDB_V2_ERROR(*duckdb_v2_file_frame_scanner_get_frame)
+	(duckdb_v2_file_frame_scanner_handle scanner, idx_t index, idx_t *compressed_end, bool *has_decompressed_size,
+	 idx_t *decompressed_size, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_file_frame_scanner_get_frame_count)
+	(duckdb_v2_file_frame_scanner_handle scanner, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_file_frame_scanner_scan)
+	(duckdb_v2_file_frame_scanner_handle scanner, const uint8_t *data, idx_t size, bool *recognized,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_set_require_rebind)
 	(duckdb_v2_table_function_bind_info_handle info, duckdb_v2_error_info_handle *err);
 #endif
@@ -4563,6 +4586,36 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_copy_to_statistics_set_footer_size duckdb_ext_api.duckdb_v2_copy_to_statistics_set_footer_size
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_file_decompressor_create duckdb_ext_api.duckdb_v2_file_decompressor_create
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_file_decompressor_decode duckdb_ext_api.duckdb_v2_file_decompressor_decode
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_file_decompressor_destroy duckdb_ext_api.duckdb_v2_file_decompressor_destroy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_file_decompressor_is_finished duckdb_ext_api.duckdb_v2_file_decompressor_is_finished
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_file_decompressor_start_stream duckdb_ext_api.duckdb_v2_file_decompressor_start_stream
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_file_frame_scanner_create duckdb_ext_api.duckdb_v2_file_frame_scanner_create
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_file_frame_scanner_destroy duckdb_ext_api.duckdb_v2_file_frame_scanner_destroy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_file_frame_scanner_get_frame duckdb_ext_api.duckdb_v2_file_frame_scanner_get_frame
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_file_frame_scanner_get_frame_count duckdb_ext_api.duckdb_v2_file_frame_scanner_get_frame_count
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_file_frame_scanner_scan duckdb_ext_api.duckdb_v2_file_frame_scanner_scan
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_set_require_rebind duckdb_ext_api.duckdb_v2_table_function_bind_set_require_rebind

@@ -119,6 +119,8 @@ class FileSystem;
 class FileHandle;
 class FileOpenOptions;
 class MemoryReservation;
+class FileDecompressor;
+class FileFrameScanner;
 class MultiFileFunction;
 class ScalarFunction;
 class AggregateFunction;
@@ -605,6 +607,18 @@ public:
 	/// @throws Exception With the out of memory error code when the memory does not fit within the memory limit.
 	auto ReserveMemory(idx_t size) const -> MemoryReservation;
 
+	/// A decompressor of the compression of a file, to decompress its bytes yourself. Unstable API.
+	/// @param compression As `FileOpenOptions::SetCompression(name)` takes it: `auto` finds the codec by the extension
+	/// of `path`.
+	/// @return The decompressor, or nothing if the file is not compressed. It must not outlive the context.
+	auto CreateFileDecompressor(std::string_view compression, std::string_view path) const
+	    -> std::optional<FileDecompressor>;
+
+	/// A scanner for the frames of the compressed file, to decompress them in parallel. Unstable API.
+	/// @return The scanner, or nothing if the file is not compressed or its codec cannot find frames.
+	auto CreateFileFrameScanner(std::string_view compression, std::string_view path) const
+	    -> std::optional<FileFrameScanner>;
+
 	/// The factory values, types and data chunks are created through in this context.
 	auto GetFactory() -> Factory & {
 		return factory;
@@ -660,6 +674,64 @@ public:
 
 private:
 	explicit MemoryReservation(void *impl);
+};
+
+/// The progress of one `FileDecompressor::Decode` call.
+struct DecodeResult {
+	/// How many bytes of the input were used.
+	idx_t consumed = 0;
+	/// How many bytes were written to the output.
+	idx_t written = 0;
+};
+
+/// Decompresses one stream at a time, fed in pieces and in order. One decompressor is used by one thread. Unstable API.
+class FileDecompressor final : public detail::Handle<FileDecompressor> {
+	friend detail::HandleFactory;
+
+public:
+	FileDecompressor(FileDecompressor &&) noexcept = default;
+	FileDecompressor &operator=(FileDecompressor &&) noexcept = default;
+
+	~FileDecompressor() override;
+
+	/// The next `Decode` call starts a new stream.
+	auto StartStream() -> void;
+
+	/// Decompresses a prefix of `in` into `out`. With `is_last` the input ends the stream, which is then verified.
+	/// @throws Exception If the data is not a valid stream, or is truncated.
+	auto Decode(const uint8_t *in, idx_t in_size, uint8_t *out, idx_t out_capacity, bool is_last) -> DecodeResult;
+
+	/// Whether the stream was decoded to its end and verified.
+	auto IsFinished() const -> bool;
+
+private:
+	explicit FileDecompressor(void *impl);
+};
+
+/// A frame of a compressed stream: a part decompressed without the data before it.
+struct CompressionFrame {
+	/// The offset in the stream at which the frame ends.
+	idx_t compressed_end = 0;
+	/// The decompressed size, if the format stores it.
+	std::optional<idx_t> decompressed_size;
+};
+
+/// Finds the frames of a compressed stream, fed in pieces and in order. Unstable API.
+class FileFrameScanner final : public detail::Handle<FileFrameScanner> {
+	friend detail::HandleFactory;
+
+public:
+	FileFrameScanner(FileFrameScanner &&) noexcept = default;
+	FileFrameScanner &operator=(FileFrameScanner &&) noexcept = default;
+
+	~FileFrameScanner() override;
+
+	/// Scans the next bytes of the stream, appending the frames that end in them.
+	/// @return False once the stream is not made of frames the codec knows.
+	auto Scan(const uint8_t *data, idx_t size, std::vector<CompressionFrame> &frames) -> bool;
+
+private:
+	explicit FileFrameScanner(void *impl);
 };
 
 //----------------------------------------------------------------------------------------------------------------------

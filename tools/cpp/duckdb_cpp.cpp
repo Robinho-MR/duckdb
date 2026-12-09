@@ -236,6 +236,14 @@ struct HandleTraits<MemoryReservation> {
 	using handle = duckdb_v2_memory_reservation_handle;
 };
 template <>
+struct HandleTraits<FileDecompressor> {
+	using handle = duckdb_v2_file_decompressor_handle;
+};
+template <>
+struct HandleTraits<FileFrameScanner> {
+	using handle = duckdb_v2_file_frame_scanner_handle;
+};
+template <>
 struct HandleTraits<FileOpenOptions> {
 	using handle = duckdb_v2_file_open_options_handle;
 };
@@ -1530,6 +1538,81 @@ auto Context::ReserveMemory(idx_t size) const -> MemoryReservation {
 	duckdb_v2_memory_reservation_handle _h = nullptr;
 	CheckedAPICall(duckdb_v2_context_reserve_memory, handle(), size, &_h);
 	return detail::HandleFactory::Make<MemoryReservation>(_h);
+}
+
+auto Context::CreateFileDecompressor(std::string_view compression, std::string_view path) const
+    -> std::optional<FileDecompressor> {
+	duckdb_v2_file_decompressor_handle _h = nullptr;
+	CheckedAPICall(duckdb_v2_file_decompressor_create, handle(), compression.data(), compression.size(), path.data(),
+	               path.size(), &_h);
+	if (!_h) {
+		return std::nullopt;
+	}
+	return detail::HandleFactory::Make<FileDecompressor>(_h);
+}
+
+auto Context::CreateFileFrameScanner(std::string_view compression, std::string_view path) const
+    -> std::optional<FileFrameScanner> {
+	duckdb_v2_file_frame_scanner_handle _h = nullptr;
+	CheckedAPICall(duckdb_v2_file_frame_scanner_create, handle(), compression.data(), compression.size(), path.data(),
+	               path.size(), &_h);
+	if (!_h) {
+		return std::nullopt;
+	}
+	return detail::HandleFactory::Make<FileFrameScanner>(_h);
+}
+
+FileDecompressor::FileDecompressor(void *impl) : detail::Handle<FileDecompressor>(impl) {
+}
+
+FileDecompressor::~FileDecompressor() {
+	auto _h = handle();
+	duckdb_v2_file_decompressor_destroy(&_h);
+}
+
+auto FileDecompressor::StartStream() -> void {
+	CheckedAPICall(duckdb_v2_file_decompressor_start_stream, handle());
+}
+
+auto FileDecompressor::Decode(const uint8_t *in, idx_t in_size, uint8_t *out, idx_t out_capacity, bool is_last)
+    -> DecodeResult {
+	DecodeResult result;
+	CheckedAPICall(duckdb_v2_file_decompressor_decode, handle(), in, in_size, out, out_capacity, is_last,
+	               &result.consumed, &result.written);
+	return result;
+}
+
+auto FileDecompressor::IsFinished() const -> bool {
+	bool finished = false;
+	CheckedAPICall(duckdb_v2_file_decompressor_is_finished, handle(), &finished);
+	return finished;
+}
+
+FileFrameScanner::FileFrameScanner(void *impl) : detail::Handle<FileFrameScanner>(impl) {
+}
+
+FileFrameScanner::~FileFrameScanner() {
+	auto _h = handle();
+	duckdb_v2_file_frame_scanner_destroy(&_h);
+}
+
+auto FileFrameScanner::Scan(const uint8_t *data, idx_t size, std::vector<CompressionFrame> &frames) -> bool {
+	bool recognized = false;
+	CheckedAPICall(duckdb_v2_file_frame_scanner_scan, handle(), data, size, &recognized);
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_file_frame_scanner_get_frame_count, handle(), &count);
+	for (idx_t i = 0; i < count; i++) {
+		idx_t end = 0, decompressed = 0;
+		bool has_size = false;
+		CheckedAPICall(duckdb_v2_file_frame_scanner_get_frame, handle(), i, &end, &has_size, &decompressed);
+		CompressionFrame frame;
+		frame.compressed_end = end;
+		if (has_size) {
+			frame.decompressed_size = decompressed;
+		}
+		frames.push_back(frame);
+	}
+	return recognized;
 }
 
 MemoryReservation::MemoryReservation(void *impl) : detail::Handle<MemoryReservation>(impl) {

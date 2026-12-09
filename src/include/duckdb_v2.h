@@ -1195,6 +1195,264 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_column_data_collection_scan(
 /* --- Struct definitions for column_data_collection --- */
 
 /* ============================================================================
+ * MODULE: compression
+ * ============================================================================ */
+
+/* --- Enums for compression --- */
+
+/* --- Struct forward declarations for compression --- */
+
+/* --- Types for compression --- */
+
+/*!
+ * An owned opaque handle that decompresses one stream at a time, created with `duckdb_v2_file_decompressor_create()`.
+ * It keeps the state of the decoder, so one handle is used by one thread, and a thread that decompresses several
+ * independent parts creates a handle of its own. Must be destroyed before the context it was created in.
+ */
+typedef struct _duckdb_v2_file_decompressor {
+	void *internal_ptr;
+} * duckdb_v2_file_decompressor_handle;
+
+/*!
+ * An owned opaque handle that finds the frames of a compressed stream, created with
+ * `duckdb_v2_file_frame_scanner_create()`. A frame is a part of the stream that is decompressed without the data before
+ * it, such as a member of a gzip file written in blocks or a Zstandard frame. Must be destroyed before the context it
+ * was created in.
+ */
+typedef struct _duckdb_v2_file_frame_scanner {
+	void *internal_ptr;
+} * duckdb_v2_file_frame_scanner_handle;
+
+/* --- Constants for compression --- */
+
+/* --- Function pointer typedefs for compression --- */
+
+/* --- Functions for compression --- */
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates a decompressor for the compression of a file.
+ *
+ * `compression` is a name as `duckdb_v2_file_open_options_set_compression_name()` takes it: `auto` determines the codec
+ * from the extension of `path`, and `gzip`, `zstd` or the name of a codec an extension provides names it. If the file
+ * is not compressed (`none`, or `auto` with an extension no codec claims) the call succeeds and `decompressor` is NULL.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param context The context whose codecs to use.
+ * @param compression The name of the compression. Borrowed and copied.
+ * @param compression_length The length of `compression` in bytes.
+ * @param path The path of the file, to detect the codec by and to name it in errors. Borrowed and copied.
+ * @param path_length The length of `path` in bytes.
+ * @param decompressor On success, receives the decompressor, or NULL if the file is not compressed. Owned by the
+ * caller; destroy via `duckdb_v2_file_decompressor_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_decompressor_create(duckdb_v2_context_handle context,
+                                                                const char *compression, idx_t compression_length,
+                                                                const char *path, idx_t path_length,
+                                                                duckdb_v2_file_decompressor_handle *decompressor,
+                                                                duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Starts a new stream: the next `duckdb_v2_file_decompressor_decode()` call decompresses from its beginning, forgetting
+ * what the decompressor had before.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param decompressor The decompressor.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_decompressor_start_stream(duckdb_v2_file_decompressor_handle decompressor,
+                                                                      duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Decompresses the next piece of the stream.
+ *
+ * Reads a prefix of `[in, in + in_size)` and writes at most `out_capacity` decompressed bytes, so a call that fills the
+ * output has consumed only part of the input: call again with the rest. A call may consume less than it was given and
+ * write nothing while the decoder waits for more input. With `is_last` the input ends the stream: the decompressor then
+ * verifies that the stream is complete, and fails if it is not (a truncated file).
+ * `duckdb_v2_file_decompressor_is_finished()` reports whether it was.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param decompressor The decompressor.
+ * @param in The compressed bytes. Borrowed for the call.
+ * @param in_size The number of bytes in `in`.
+ * @param out The buffer receiving the decompressed bytes.
+ * @param out_capacity The number of bytes `out` can hold.
+ * @param is_last Whether the input ends the stream.
+ * @param consumed Receives how many bytes of `in` were used.
+ * @param written Receives how many bytes were written to `out`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`. The error names the file, and says what is wrong with the data.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_decompressor_decode(duckdb_v2_file_decompressor_handle decompressor,
+                                                                const uint8_t *in, idx_t in_size, uint8_t *out,
+                                                                idx_t out_capacity, bool is_last, idx_t *consumed,
+                                                                idx_t *written, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns whether the stream is finished: its last piece was decoded, was complete, and all output was written.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param decompressor The decompressor.
+ * @param finished Receives whether the stream is finished.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_decompressor_is_finished(duckdb_v2_file_decompressor_handle decompressor,
+                                                                     bool *finished, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys the decompressor.
+ *
+ * Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
+ * double-destruction.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param decompressor The decompressor to destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_decompressor_destroy(duckdb_v2_file_decompressor_handle *decompressor);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates a frame scanner for the compression of a file.
+ *
+ * `compression` and `path` select the codec as for `duckdb_v2_file_decompressor_create()`. If the file is not
+ * compressed, or its codec cannot find frames without decompressing, the call succeeds and `scanner` is NULL: the file
+ * is then decompressed as one stream.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param context The context whose codecs to use.
+ * @param compression The name of the compression. Borrowed and copied.
+ * @param compression_length The length of `compression` in bytes.
+ * @param path The path of the file. Borrowed and copied.
+ * @param path_length The length of `path` in bytes.
+ * @param scanner On success, receives the scanner, or NULL. Owned by the caller; destroy via
+ * `duckdb_v2_file_frame_scanner_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_frame_scanner_create(duckdb_v2_context_handle context,
+                                                                 const char *compression, idx_t compression_length,
+                                                                 const char *path, idx_t path_length,
+                                                                 duckdb_v2_file_frame_scanner_handle *scanner,
+                                                                 duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Scans the next piece of the compressed stream, in order, for frames.
+ *
+ * The first call starts the stream. The frames that end in the piece replace those of the previous call; read them with
+ * `duckdb_v2_file_frame_scanner_get_frame_count()` and `duckdb_v2_file_frame_scanner_get_frame()`. A frame that ends in
+ * a later piece is reported by the call that reaches its end.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param scanner The scanner.
+ * @param data The next compressed bytes. Borrowed for the call.
+ * @param size The number of bytes in `data`.
+ * @param recognized Receives false once the stream is not made of frames the codec knows. The file must then be
+ * decompressed as one stream.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_frame_scanner_scan(duckdb_v2_file_frame_scanner_handle scanner,
+                                                               const uint8_t *data, idx_t size, bool *recognized,
+                                                               duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the number of frames the last `duckdb_v2_file_frame_scanner_scan()` call found.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param scanner The scanner.
+ * @param count Receives the number of frames.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_frame_scanner_get_frame_count(duckdb_v2_file_frame_scanner_handle scanner,
+                                                                          idx_t *count,
+                                                                          duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns a frame the last `duckdb_v2_file_frame_scanner_scan()` call found.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param scanner The scanner.
+ * @param index The index of the frame, below the frame count.
+ * @param compressed_end Receives the offset in the stream at which the frame ends.
+ * @param has_decompressed_size Receives whether the format stores the decompressed size of the frame.
+ * @param decompressed_size Receives the decompressed size of the frame, 0 if it is not stored.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_frame_scanner_get_frame(duckdb_v2_file_frame_scanner_handle scanner,
+                                                                    idx_t index, idx_t *compressed_end,
+                                                                    bool *has_decompressed_size,
+                                                                    idx_t *decompressed_size,
+                                                                    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys the scanner.
+ *
+ * Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
+ * double-destruction.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param scanner The scanner to destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_frame_scanner_destroy(duckdb_v2_file_frame_scanner_handle *scanner);
+#endif
+
+/* --- Struct definitions for compression --- */
+
+/* ============================================================================
  * MODULE: configuration
  * ============================================================================ */
 
