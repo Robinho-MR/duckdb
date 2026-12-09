@@ -4507,6 +4507,7 @@ struct TableFunctionInfo {
 	TableFunction::StatsCallback stats_callback = nullptr;
 	TableFunction::MetricsCallback metrics_callback = nullptr;
 	TableFunction::ToStringCallback to_string_callback = nullptr;
+	TableFunction::PartitionStatsCallback partition_stats_callback = nullptr;
 	detail::UserData user_data;
 
 	TableFunctionInfo(TableFunction::BindCallback bind_callback, TableFunction::InitGlobalCallback init_global_callback,
@@ -4518,13 +4519,15 @@ struct TableFunctionInfo {
 	                  TableFunction::ClaimBatchCallback claim_batch_callback,
 	                  TableFunction::GetBindInfoCallback get_bind_info_callback,
 	                  TableFunction::StatsCallback stats_callback, TableFunction::MetricsCallback metrics_callback,
-	                  TableFunction::ToStringCallback to_string_callback, detail::UserData user_data)
+	                  TableFunction::ToStringCallback to_string_callback,
+	                  TableFunction::PartitionStatsCallback partition_stats_callback, detail::UserData user_data)
 	    : bind_callback(bind_callback), init_global_callback(init_global_callback),
 	      init_local_callback(init_local_callback), exec_callback(exec_callback), progress_callback(progress_callback),
 	      filter_pushdown_callback(filter_pushdown_callback), partition_data_callback(partition_data_callback),
 	      partitioning_callback(partitioning_callback), claim_batch_callback(claim_batch_callback),
 	      get_bind_info_callback(get_bind_info_callback), stats_callback(stats_callback),
-	      metrics_callback(metrics_callback), to_string_callback(to_string_callback), user_data(std::move(user_data)) {
+	      metrics_callback(metrics_callback), to_string_callback(to_string_callback),
+	      partition_stats_callback(partition_stats_callback), user_data(std::move(user_data)) {
 	}
 
 	bool operator==(const TableFunctionInfo &other) const {
@@ -4537,7 +4540,7 @@ struct TableFunctionInfo {
 		       claim_batch_callback == other.claim_batch_callback &&
 		       get_bind_info_callback == other.get_bind_info_callback && stats_callback == other.stats_callback &&
 		       metrics_callback == other.metrics_callback && to_string_callback == other.to_string_callback &&
-		       user_data.get() == other.user_data.get();
+		       partition_stats_callback == other.partition_stats_callback && user_data.get() == other.user_data.get();
 	}
 };
 
@@ -5011,6 +5014,31 @@ auto TableFunction::SetToStringCallback(ToStringCallback callback) & -> TableFun
 	return *this;
 }
 
+auto TableFunction::SetPartitionStatsCallback(PartitionStatsCallback callback) & -> TableFunction & {
+	if (!callback) {
+		CheckedAPICall(duckdb_v2_table_function_set_partition_stats_callback, handle(), nullptr);
+		partition_stats_callback = nullptr;
+		return *this;
+	}
+
+	static auto trampoline = [](duckdb_v2_table_function_partition_stats_info_handle info,
+	                            duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *user_data = nullptr;
+			CheckedAPICall(duckdb_v2_table_function_partition_stats_get_user_data, info, &user_data);
+			const auto &function = *static_cast<TableFunctionInfo *>(user_data);
+
+			auto input = detail::HandleFactory::Make<PartitionStatsInput>(static_cast<void *>(info),
+			                                                              static_cast<void *>(context));
+			function.partition_stats_callback(input);
+		});
+	};
+
+	CheckedAPICall(duckdb_v2_table_function_set_partition_stats_callback, handle(), trampoline);
+	partition_stats_callback = callback;
+	return *this;
+}
+
 auto TableFunction::PrepareRegistration() -> void {
 	if (has_operator) {
 		const char *scanning = init_global_callback       ? "an init global callback"
@@ -5021,6 +5049,7 @@ auto TableFunction::PrepareRegistration() -> void {
 		                       : partitioning_callback    ? "a partitioning callback"
 		                       : claim_batch_callback     ? "a claim batch callback"
 		                       : metrics_callback         ? "a metrics callback"
+		                       : partition_stats_callback ? "a partition stats callback"
 		                                                  : nullptr;
 		if (scanning) {
 			throw InvalidInputException(std::string("A table function with an operator cannot have ") + scanning);
@@ -5028,10 +5057,11 @@ auto TableFunction::PrepareRegistration() -> void {
 	}
 	// The callback table rides the C user_data slot so the trampolines can find
 	// it; the user's own data (SetUserData, moved out here) rides inside it.
-	auto info = std::unique_ptr<TableFunctionInfo>(new TableFunctionInfo(
-	    bind_callback, init_global_callback, init_local_callback, exec_callback, progress_callback,
-	    filter_pushdown_callback, partition_data_callback, partitioning_callback, claim_batch_callback,
-	    get_bind_info_callback, stats_callback, metrics_callback, to_string_callback, std::move(user_data)));
+	auto info = std::unique_ptr<TableFunctionInfo>(
+	    new TableFunctionInfo(bind_callback, init_global_callback, init_local_callback, exec_callback,
+	                          progress_callback, filter_pushdown_callback, partition_data_callback,
+	                          partitioning_callback, claim_batch_callback, get_bind_info_callback, stats_callback,
+	                          metrics_callback, to_string_callback, partition_stats_callback, std::move(user_data)));
 	duckdb_v2_opaque opaque {info.get(), detail::TypedDelete<TableFunctionInfo>,
 	                         detail::TypedEquals<TableFunctionInfo>};
 	CheckedAPICall(duckdb_v2_table_function_set_user_data, handle(), &opaque);
@@ -5620,6 +5650,30 @@ auto TableFunction::ToStringInput::Set(std::string_view key, std::string_view va
 	CheckedAPICall(duckdb_v2_table_function_to_string_set,
 	               static_cast<duckdb_v2_table_function_to_string_info_handle>(args), key.data(),
 	               static_cast<idx_t>(key.size()), value.data(), static_cast<idx_t>(value.size()));
+}
+
+void *TableFunction::PartitionStatsInput::GetBindDataInternal() const {
+	void *bind_data = nullptr;
+	CheckedAPICall(duckdb_v2_table_function_partition_stats_get_bind_data,
+	               static_cast<duckdb_v2_table_function_partition_stats_info_handle>(args), &bind_data);
+	return RequireTableBindData(bind_data);
+}
+
+void *TableFunction::PartitionStatsInput::GetUserDataInternal() const {
+	void *user_data = nullptr;
+	CheckedAPICall(duckdb_v2_table_function_partition_stats_get_user_data,
+	               static_cast<duckdb_v2_table_function_partition_stats_info_handle>(args), &user_data);
+	const auto &function = *static_cast<const TableFunctionInfo *>(user_data);
+	return RequireTableUserData(function.user_data);
+}
+
+auto TableFunction::PartitionStatsInput::AddPartition(idx_t row_count, bool is_exact) -> void {
+	CheckedAPICall(duckdb_v2_table_function_partition_stats_add_partition,
+	               static_cast<duckdb_v2_table_function_partition_stats_info_handle>(args), row_count, is_exact);
+}
+
+auto TableFunction::PartitionStatsInput::GetContext() -> Context & {
+	return context;
 }
 
 //----------------------------------------------------------------------------------------------------------------------
