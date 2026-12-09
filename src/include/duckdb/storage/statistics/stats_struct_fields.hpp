@@ -46,6 +46,8 @@ public:
 
 private:
 	Value value;
+	//! The fields of the struct, in declaration order
+	vector<Value> fields;
 	string path;
 	vector<bool> read;
 };

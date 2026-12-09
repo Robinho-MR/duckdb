@@ -241,7 +241,7 @@ void VectorListBuffer::SetValue(const LogicalType &type, idx_t index, const Valu
 		entry.length = 1;
 		entry.offset = offset;
 	} else {
-		auto &val_children = ListValue::GetChildren(val);
+		auto val_children = ListValue::GetChildren(val);
 		for (idx_t i = 0; i < val_children.size(); i++) {
 			PushBack(val_children[i]);
 		}
@@ -259,14 +259,17 @@ Value VectorListBuffer::GetValue(const LogicalType &type, idx_t index) const {
 		return Value(type);
 	}
 	auto offlen = reinterpret_cast<const list_entry_t *>(data_ptr)[index];
-	duckdb::vector<Value> children;
-	for (idx_t i = offlen.offset; i < offlen.offset + offlen.length; i++) {
-		children.push_back(child->GetValue(i));
+	// copy the child range into a single-row list vector
+	auto result_buffer =
+	    make_buffer<VectorListBuffer>(capacity_t(1ULL), type, capacity_t(MaxValue<idx_t>(offlen.length, 1)));
+	Vector result(type, std::move(result_buffer));
+	if (offlen.length > 0) {
+		VectorOperations::Copy(*child, ListVector::GetChildMutable(result), offlen.offset + offlen.length,
+		                       offlen.offset, 0);
 	}
-	if (type.id() == LogicalTypeId::MAP) {
-		return Value::MAP(ListType::GetChildType(type), std::move(children));
-	}
-	return Value::LIST(ListType::GetChildType(type), std::move(children));
+	ListVector::SetListSize(result, offlen.length);
+	FlatVector::GetDataMutable<list_entry_t>(result)[0] = list_entry_t(0, offlen.length);
+	return Value::FromNestedVector(std::move(result));
 }
 
 template <class T>

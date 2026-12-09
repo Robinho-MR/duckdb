@@ -39,14 +39,14 @@ idx_t CompositeChildCount(const Value &v) {
 	}
 	switch (v.type().id()) {
 	case LogicalTypeId::LIST:
-		return ListValue::GetChildren(v).size();
+		return ListValue::GetChildCount(v);
 	case LogicalTypeId::ARRAY:
-		return ArrayValue::GetChildren(v).size();
+		return ArrayValue::GetChildCount(v);
 	case LogicalTypeId::STRUCT:
 	case LogicalTypeId::TUPLE:
-		return StructValue::GetChildren(v).size();
+		return StructValue::GetChildCount(v);
 	case LogicalTypeId::MAP:
-		return MapValue::GetChildren(v).size() * 2;
+		return MapValue::GetChildCount(v) * 2;
 	case LogicalTypeId::UNION:
 		return 2;
 	default:
@@ -956,20 +956,20 @@ DUCKDB_V2_ERROR duckdb_v2_value_get_child(duckdb_v2_value_handle value, idx_t in
 		duckdb::Value child;
 		switch (v.type().id()) {
 		case duckdb::LogicalTypeId::LIST:
-			child = duckdb::ListValue::GetChildren(v)[index];
+			child = duckdb::ListValue::GetChild(v, index);
 			break;
 		case duckdb::LogicalTypeId::ARRAY:
-			child = duckdb::ArrayValue::GetChildren(v)[index];
+			child = duckdb::ArrayValue::GetChild(v, index);
 			break;
 		case duckdb::LogicalTypeId::STRUCT:
 		case duckdb::LogicalTypeId::TUPLE:
-			child = duckdb::StructValue::GetChildren(v)[index];
+			child = duckdb::StructValue::GetChild(v, index);
 			break;
 		case duckdb::LogicalTypeId::MAP: {
 			// Entries are STRUCT(key, value) internally; surface them
 			// alternating, symmetric with value_create.
-			auto &entry = duckdb::MapValue::GetChildren(v)[index / 2];
-			child = duckdb::StructValue::GetChildren(entry)[index % 2];
+			auto entry = duckdb::MapValue::GetChild(v, index / 2);
+			child = duckdb::StructValue::GetChild(entry, index % 2);
 			break;
 		}
 		case duckdb::LogicalTypeId::UNION:

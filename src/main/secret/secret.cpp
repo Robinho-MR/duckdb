@@ -103,8 +103,15 @@ void KeyValueSecret::Serialize(Serializer &serializer) const {
 
 	// Warning: the secret map is serialized into a single MAP value with type ANY
 	auto map_type = LogicalType::MAP(LogicalType::VARCHAR, LogicalType::ANY);
-	auto map = Value::MAP(ListType::GetChildType(map_type), map_values);
-	serializer.WriteProperty(201, "secret_map", map);
+	// the entries are written individually since a Value cannot be of type ANY
+	serializer.WriteObject(201, "secret_map", [&](Serializer &map) {
+		map.WriteProperty(100, "type", map_type);
+		map.WriteProperty(101, "is_null", false);
+		map.WriteObject(102, "value", [&](Serializer &obj) {
+			obj.WriteList(100, "children", map_values.size(),
+			              [&](Serializer::List &list, idx_t i) { list.WriteElement(map_values[i]); });
+		});
+	});
 
 	vector<Value> redact_key_values;
 	for (auto it = redact_keys.begin(); it != redact_keys.end(); it++) {
@@ -135,7 +142,7 @@ void KeyValueSecret::ReadSecretMap(Deserializer &deserializer, identifier_tree_t
 				if (entry.IsNull() || entry.type().id() != LogicalTypeId::STRUCT) {
 					throw SerializationException("Secret map entry must be a non-NULL struct");
 				}
-				const auto &children = StructValue::GetChildren(entry);
+				const auto children = StructValue::GetChildren(entry);
 				if (children.size() != 2) {
 					throw SerializationException("Secret map entry must have two fields");
 				}

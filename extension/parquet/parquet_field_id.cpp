@@ -85,7 +85,7 @@ void FieldID::GetFieldIDs(Context &context, const Value &field_ids_value, ChildF
 		    "Expected FIELD_IDS to be a STRUCT, e.g., {col1: 42, col2: {%s: 43, nested_col: 44}, col3: 44}",
 		    FieldID::DUCKDB_FIELD_ID);
 	}
-	const auto &struct_children = StructValue::GetChildren(field_ids_value);
+	const auto struct_children = StructValue::GetChildren(field_ids_value);
 	D_ASSERT(StructType::GetChildTypes(struct_type).size() == struct_children.size());
 	for (idx_t i = 0; i < struct_children.size(); i++) {
 		const auto &col_name = StringUtil::Lower(StructType::GetChildName(struct_type, i).GetIdentifierName());
@@ -112,11 +112,12 @@ void FieldID::GetFieldIDs(Context &context, const Value &field_ids_value, ChildF
 
 		const auto &child_value = struct_children[i];
 		const auto &child_type = child_value.type();
+		vector<Value> nested_children;
 		optional_ptr<const Value> field_id_value;
 		optional_ptr<const Value> child_field_ids_value;
 
 		if (child_type.id() == LogicalTypeId::STRUCT) {
-			const auto &nested_children = StructValue::GetChildren(child_value);
+			nested_children = StructValue::GetChildren(child_value);
 			D_ASSERT(StructType::GetChildTypes(child_type).size() == nested_children.size());
 			for (idx_t nested_i = 0; nested_i < nested_children.size(); nested_i++) {
 				const auto &field_id_or_nested_col = StructType::GetChildName(child_type, nested_i);

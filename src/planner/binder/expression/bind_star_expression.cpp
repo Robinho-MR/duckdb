@@ -578,7 +578,7 @@ void Binder::ExpandStarExpression(unique_ptr<ParsedExpression> expr,
 				    StringUtil::Format("Star expression \"%s\" resulted in an empty set of columns", star->ToString());
 				throw BinderException(*star, err);
 			}
-			auto &children = ListValue::GetChildren(val);
+			auto children = ListValue::GetChildren(val);
 			vector<unique_ptr<ParsedExpression>> new_list;
 			// scan the list for all selected columns and construct a lookup table
 			case_insensitive_map_t<bool> selected_set;

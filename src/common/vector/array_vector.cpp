@@ -216,7 +216,7 @@ void VectorArrayBuffer::SetValue(const LogicalType &type, idx_t index, const Val
 			child->SetValue(index * array_size + i, Value());
 		}
 	} else {
-		auto &val_children = ArrayValue::GetChildren(val);
+		auto val_children = ArrayValue::GetChildren(val);
 		for (idx_t i = 0; i < array_size; i++) {
 			child->SetValue(index * array_size + i, val_children[i]);
 		}
@@ -232,11 +232,11 @@ Value VectorArrayBuffer::GetValue(const LogicalType &type, idx_t index) const {
 	}
 	auto stride = ArrayType::GetSize(type);
 	auto offset = index * stride;
-	duckdb::vector<Value> children;
-	for (idx_t i = offset; i < offset + stride; i++) {
-		children.push_back(child->GetValue(i));
+	Vector result(type, 1);
+	if (stride > 0) {
+		VectorOperations::Copy(*child, ArrayVector::GetChildMutable(result), offset + stride, offset, 0);
 	}
-	return Value::ARRAY(ArrayType::GetChildType(type), std::move(children));
+	return Value::FromNestedVector(std::move(result));
 }
 
 template <class T>

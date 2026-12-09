@@ -105,7 +105,7 @@ static void NegatePercentileFractions(ClientContext &context, unique_ptr<Express
 	Value value = ExpressionExecutor::EvaluateScalar(context, *bound);
 	// a NULL list stays NULL, the quantile binder rejects it
 	if (value.type().id() == LogicalTypeId::LIST && !value.IsNull()) {
-		auto &fractions = ListValue::GetChildren(value);
+		auto fractions = ListValue::GetChildren(value);
 		auto values = vector<Value>::WithCapacity(fractions.size());
 		for (const auto &element_val : fractions) {
 			values.push_back(NegatePercentileValue(element_val, desc));

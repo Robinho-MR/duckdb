@@ -354,6 +354,14 @@ void Vector::Copy(const Vector &source, const SelectionVector &source_sel, idx_t
 }
 
 void Vector::SetValue(idx_t index, const Value &val) {
+	if (!val.IsNull() && val.type() == GetType()) {
+		auto nested = val.GetNestedVector();
+		if (nested) {
+			// copy the contents directly instead of going through the individual children
+			VectorOperations::Copy(*nested, *this, 1, 0, index);
+			return;
+		}
+	}
 	buffer->SetValue(GetType(), index, val);
 }
 

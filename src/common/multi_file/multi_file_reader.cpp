@@ -367,14 +367,14 @@ static vector<MultiFileColumnDefinition> ParseSchemaMap(ClientContext &context, 
 
 static MultiFileColumnDefinition ParseSchemaDefinition(ClientContext &context, const Value &column_value,
                                                        const LogicalType &root_key_type) {
-	auto &map_entry = StructValue::GetChildren(column_value);
+	auto map_entry = StructValue::GetChildren(column_value);
 	const auto &column_def = map_entry[1];
 	if (column_def.IsNull()) {
 		throw BinderException("'schema' definition cannot be NULL");
 	}
 	VerifySchemaDefinitionType(column_def.type(), false);
 
-	const auto &children = StructValue::GetChildren(column_def);
+	const auto children = StructValue::GetChildren(column_def);
 	auto type = TransformStringToLogicalType(StringValue::Get(children[1]), context);
 	MultiFileColumnDefinition result(StringValue::Get(children[0]), type);
 	result.identifier = map_entry[0];
@@ -417,7 +417,7 @@ static vector<MultiFileColumnDefinition> ParseSchemaMap(ClientContext &context, 
 		                      root_key_type.ToString(), key_type.ToString());
 	}
 
-	auto &entries = ListValue::GetChildren(schema_value);
+	auto entries = ListValue::GetChildren(schema_value);
 	vector<MultiFileColumnDefinition> result;
 	result.reserve(entries.size());
 	for (auto &entry : entries) {
@@ -439,7 +439,7 @@ void MultiFileOptions::SetBoundSchema(const Value &value, ClientContext &context
 	if (value.IsNull() || value.type().id() != LogicalTypeId::STRUCT) {
 		throw BinderException("'bound_schema' expects a non-NULL STRUCT of column names to type strings");
 	}
-	auto &values = StructValue::GetChildren(value);
+	auto values = StructValue::GetChildren(value);
 	if (values.empty()) {
 		throw BinderException("'bound_schema' cannot be empty");
 	}
@@ -605,7 +605,7 @@ bool MultiFileReader::ParseOption(const Identifier &key, const Value &val, Multi
 			    val.type().ToString());
 		}
 		// verify that all the children of the struct value are VARCHAR
-		auto &children = StructValue::GetChildren(val);
+		auto children = StructValue::GetChildren(val);
 		if (children.empty()) {
 			throw InvalidInputException("'hive_types' must specify the type of at least one column");
 		}
@@ -1560,7 +1560,7 @@ static void ApplyColumnStatistics(Context &context, BaseStatistics &result, cons
 	Value min, max;
 	optional<idx_t> count, null_count, distinct_count;
 	for (auto &stat : MapValue::GetChildren(given)) {
-		auto &stat_key_value = StructValue::GetChildren(stat);
+		auto stat_key_value = StructValue::GetChildren(stat);
 		if (stat_key_value[0].IsNull() || stat_key_value[1].IsNull()) {
 			continue;
 		}
@@ -1655,7 +1655,7 @@ void MultiFileOptions::VerifyColumnStatistics(Context &context, const vector<Ide
 		return;
 	}
 	for (auto &entry : MapValue::GetChildren(column_statistics)) {
-		auto &key_value = StructValue::GetChildren(entry);
+		auto key_value = StructValue::GetChildren(entry);
 		if (key_value[0].IsNull() || key_value[1].IsNull()) {
 			continue;
 		}
@@ -1690,7 +1690,7 @@ unique_ptr<BaseStatistics> MultiFileOptions::GetColumnStatistics(Context &contex
 	}
 	unique_ptr<BaseStatistics> result;
 	for (auto &entry : MapValue::GetChildren(column_statistics)) {
-		auto &key_value = StructValue::GetChildren(entry);
+		auto key_value = StructValue::GetChildren(entry);
 		if (key_value[0].IsNull() || key_value[1].IsNull()) {
 			continue;
 		}

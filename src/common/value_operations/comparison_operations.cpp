@@ -136,8 +136,8 @@ static bool TemplatedBooleanOperation(const Value &left, const Value &right) {
 			auto right_value = VariantUtils::ConvertVariantToValue(right_variant_data, 0, 0);
 			return TemplatedBooleanOperation<OP>(left_value, right_value);
 		}
-		auto &left_children = StructValue::GetChildren(left);
-		auto &right_children = StructValue::GetChildren(right);
+		auto left_children = StructValue::GetChildren(left);
+		auto right_children = StructValue::GetChildren(right);
 		// this should be enforced by the type
 		D_ASSERT(left_children.size() == right_children.size());
 		if (left_children.empty()) {
@@ -157,8 +157,8 @@ static bool TemplatedBooleanOperation(const Value &left, const Value &right) {
 		return ValuePositionComparator::Final<OP>(left_children[i], right_children[i]);
 	}
 	case PhysicalType::LIST: {
-		auto &left_children = ListValue::GetChildren(left);
-		auto &right_children = ListValue::GetChildren(right);
+		auto left_children = ListValue::GetChildren(left);
+		auto right_children = ListValue::GetChildren(right);
 		for (idx_t pos = 0;; ++pos) {
 			if (pos == left_children.size() || pos == right_children.size()) {
 				return ValuePositionComparator::TieBreak<OP>(left_children.size(), right_children.size());
@@ -173,8 +173,8 @@ static bool TemplatedBooleanOperation(const Value &left, const Value &right) {
 		return false;
 	}
 	case PhysicalType::ARRAY: {
-		auto &left_children = ArrayValue::GetChildren(left);
-		auto &right_children = ArrayValue::GetChildren(right);
+		auto left_children = ArrayValue::GetChildren(left);
+		auto right_children = ArrayValue::GetChildren(right);
 
 		// Should be enforced by the type
 		D_ASSERT(left_children.size() == right_children.size());

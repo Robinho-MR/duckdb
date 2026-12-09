@@ -2449,7 +2449,7 @@ GROUP BY ALL;
 		auto column_val = row.GetBaseValue(3);
 		for (auto &column_entry : duckdb::ListValue::GetChildren(column_val)) {
 			ShellColumnInfo column;
-			auto &struct_children = duckdb::StructValue::GetChildren(column_entry);
+			auto struct_children = duckdb::StructValue::GetChildren(column_entry);
 			column.column_name = struct_children[0].GetValue<string>();
 			column.column_type = struct_children[1].GetValue<string>();
 			column.is_primary_key = struct_children[2].GetValue<bool>();

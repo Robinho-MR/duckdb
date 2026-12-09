@@ -99,7 +99,7 @@ void ApplyLaunchedResource(const LaunchedResource &launched, AttachInfo &info) {
 	// The remaining connect options (e.g. token) flow through as attach options.
 	if (!launched.result.IsNull()) {
 		for (auto &entry : MapValue::GetChildren(launched.result)) {
-			auto &kv = StructValue::GetChildren(entry);
+			auto kv = StructValue::GetChildren(entry);
 			auto key = StringValue::Get(kv[0]);
 			if (key == "uri" || key == "attached_db_type") {
 				continue;

@@ -286,7 +286,7 @@ static vector<LogicalType> AggregateStateArgumentTypes(const LogicalType &state_
 			result.push_back(TypeValue::GetType(parameter));
 		} else if (parameter.type().id() == LogicalTypeId::STRUCT) {
 			// a (type, value) pair of a parameter bound to a constant
-			auto &children = StructValue::GetChildren(parameter);
+			auto children = StructValue::GetChildren(parameter);
 			if (!children.empty() && !children[0].IsNull() && children[0].type().id() == LogicalTypeId::TYPE) {
 				result.push_back(TypeValue::GetType(children[0]));
 			}

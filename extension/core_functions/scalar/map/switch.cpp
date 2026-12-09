@@ -72,11 +72,11 @@ unique_ptr<Expression> SwitchBindExpression(FunctionBindExpressionInput &input) 
 	}
 
 	// every entry of the cases map becomes a WHEN key THEN value check
-	auto &entries = MapValue::GetChildren(function_data.cases);
+	auto entries = MapValue::GetChildren(function_data.cases);
 	result->CaseChecksMutable().reserve(entries.size());
 	for (auto &entry : entries) {
-		auto &key_value = StructValue::GetChildren(entry)[0];
-		auto &then_value = StructValue::GetChildren(entry)[1];
+		auto key_value = StructValue::GetChild(entry, 0);
+		auto then_value = StructValue::GetChild(entry, 1);
 		auto key = make_uniq<BoundConstantExpression>(key_value);
 		BoundCaseCheck case_check;
 		if (base_expr) {

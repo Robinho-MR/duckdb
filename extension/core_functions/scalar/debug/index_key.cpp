@@ -52,7 +52,7 @@ IndexKeyPath EvaluateIndexKeyPath(const Value &input_struct) {
 		throw BinderException("index_key: path parameter cannot be NULL");
 	}
 	auto &field_types = StructType::GetChildTypes(input_struct.type());
-	auto &field_values = StructValue::GetChildren(input_struct);
+	auto field_values = StructValue::GetChildren(input_struct);
 
 	unordered_map<string, string> fields;
 	fields["catalog"] = INVALID_CATALOG;

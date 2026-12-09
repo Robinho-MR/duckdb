@@ -143,7 +143,7 @@ child_list_t<Value> StructStats::ToStruct(const BaseStatistics &stats, bool exac
 //! The children of a TUPLE's `child_stats` are positional: a TUPLE as ToStruct renders it, or a LIST as stats() does
 static void SetTupleChildrenFromValue(BaseStatistics &stats, const Value &children, StatsStructFields &fields) {
 	auto plain = StatsStructFields::Plain(children);
-	optional_ptr<const vector<Value>> values;
+	vector<Value> values;
 	switch (plain.type().id()) {
 	case LogicalTypeId::TUPLE:
 		values = StructValue::GetChildren(plain);
@@ -156,13 +156,13 @@ static void SetTupleChildrenFromValue(BaseStatistics &stats, const Value &childr
 		                                               plain.type().ToString()));
 	}
 	auto count = StructType::GetChildCount(stats.GetType());
-	if (values->size() != count) {
+	if (values.size() != count) {
 		fields.Throw("child_stats",
-		             StringUtil::Format("expected the statistics of %llu elements, got %llu", count, values->size()));
+		             StringUtil::Format("expected the statistics of %llu elements, got %llu", count, values.size()));
 	}
 	auto path = fields.FieldPath("child_stats");
 	for (idx_t i = 0; i < count; i++) {
-		auto &child = (*values)[i];
+		auto &child = values[i];
 		if (child.IsNull()) {
 			continue;
 		}

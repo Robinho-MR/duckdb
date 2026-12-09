@@ -31,6 +31,7 @@ class String;
 class CastFunctionSet;
 struct GetCastFunctionInput;
 struct ExtraValueInfo;
+class Vector;
 struct bignum_t;
 
 //! The Value object holds a single arbitrary value of any type that can be
@@ -43,6 +44,7 @@ class Value {
 	friend struct ArrayValue;
 	friend struct MapValue;
 	friend struct TypeValue;
+	friend struct NestedValueAccess;
 
 public:
 	//! Create an empty NULL value of the specified type
@@ -339,6 +341,12 @@ public:
 	}
 	DUCKDB_API void Print() const;
 
+	//! The single-row vector holding the contents of a non-NULL nested value (STRUCT, LIST, MAP, ARRAY, UNION), or
+	//! nullptr for other values
+	DUCKDB_API optional_ptr<const Vector> GetNestedVector() const;
+	//! Create a nested value from a single-row vector of the value's type
+	DUCKDB_API static Value FromNestedVector(Vector vector);
+
 private:
 	void SerializeInternal(Serializer &serializer, bool serialize_type) const;
 	static void SerializeChildren(Serializer &serializer, const vector<Value> &children,
@@ -486,23 +494,36 @@ struct IntervalValue {
 };
 
 struct StructValue {
-	DUCKDB_API static const vector<Value> &GetChildren(const Value &value);
+	//! Returns the children (materialized from the underlying vector - prefer GetChild/GetChildCount)
+	DUCKDB_API static vector<Value> GetChildren(const Value &value);
+	DUCKDB_API static idx_t GetChildCount(const Value &value);
+	DUCKDB_API static Value GetChild(const Value &value, idx_t index);
 };
 
 struct MapValue {
-	DUCKDB_API static const vector<Value> &GetChildren(const Value &value);
+	DUCKDB_API static vector<Value> GetChildren(const Value &value);
+	DUCKDB_API static idx_t GetChildCount(const Value &value);
+	DUCKDB_API static Value GetChild(const Value &value, idx_t index);
 };
 
 struct ListValue {
-	DUCKDB_API static const vector<Value> &GetChildren(const Value &value);
+	DUCKDB_API static vector<Value> GetChildren(const Value &value);
+	DUCKDB_API static idx_t GetChildCount(const Value &value);
+	DUCKDB_API static Value GetChild(const Value &value, idx_t index);
+	//! The vector holding the children of the list, with GetChildCount entries
+	DUCKDB_API static const Vector &GetChildVector(const Value &value);
 };
 
 struct ArrayValue {
-	DUCKDB_API static const vector<Value> &GetChildren(const Value &value);
+	DUCKDB_API static vector<Value> GetChildren(const Value &value);
+	DUCKDB_API static idx_t GetChildCount(const Value &value);
+	DUCKDB_API static Value GetChild(const Value &value, idx_t index);
+	//! The vector holding the children of the array, with GetChildCount entries
+	DUCKDB_API static const Vector &GetChildVector(const Value &value);
 };
 
 struct UnionValue {
-	DUCKDB_API static const Value &GetValue(const Value &value);
+	DUCKDB_API static Value GetValue(const Value &value);
 	DUCKDB_API static uint8_t GetTag(const Value &value);
 	DUCKDB_API static const LogicalType &GetType(const Value &value);
 };

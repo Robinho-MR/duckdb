@@ -372,7 +372,13 @@ TEST_CASE("Test KeyValueSecret deserialization validates redact_keys", "[seriali
 		BinarySerializer serializer(stream);
 		serializer.Begin();
 		auto map_type = LogicalType::MAP(LogicalType::VARCHAR, LogicalType::ANY);
-		serializer.WriteProperty(201, "secret_map", Value::MAP(ListType::GetChildType(map_type), vector<Value>()));
+		serializer.WriteObject(201, "secret_map", [&](Serializer &map) {
+			map.WriteProperty(100, "type", map_type);
+			map.WriteProperty(101, "is_null", false);
+			map.WriteObject(102, "value", [&](Serializer &obj) {
+				obj.WriteList(100, "children", 0, [&](Serializer::List &list, idx_t i) {});
+			});
+		});
 		auto redact_keys = valid ? Value::LIST(LogicalType::VARCHAR, vector<Value>()) : Value::INTEGER(42);
 		serializer.WriteProperty(202, "redact_keys", redact_keys);
 		serializer.End();

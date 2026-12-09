@@ -64,7 +64,7 @@ static bool ParseBoolean(Context &context, const Value &value, const Identifier 
 		throw BinderException("%s expects a non-null boolean value (e.g. TRUE or 1)", loption);
 	}
 	if (value.type().id() == LogicalTypeId::LIST) {
-		auto &children = ListValue::GetChildren(value);
+		auto children = ListValue::GetChildren(value);
 		return ParseBoolean(context, children, loption);
 	}
 	if (value.type() == LogicalType::FLOAT || value.type() == LogicalType::DOUBLE ||
@@ -79,7 +79,7 @@ static string ParseString(const Value &value, const Identifier &loption) {
 		return string();
 	}
 	if (value.type().id() == LogicalTypeId::LIST) {
-		auto &children = ListValue::GetChildren(value);
+		auto children = ListValue::GetChildren(value);
 		if (children.size() != 1) {
 			throw BinderException("%s expects a single argument as a string value", loption);
 		}
@@ -96,7 +96,7 @@ static int64_t ParseInteger(const Value &value, const Identifier &loption) {
 		throw BinderException("%s expects a non-null integer value", loption);
 	}
 	if (value.type().id() == LogicalTypeId::LIST) {
-		auto &children = ListValue::GetChildren(value);
+		auto children = ListValue::GetChildren(value);
 		if (children.size() != 1) {
 			// no option specified or multiple options specified
 			throw BinderException("%s expects a single argument as an integer value", loption);
@@ -305,7 +305,7 @@ void CSVReaderOptions::SetReadOption(Context &context, const Identifier &loption
 				throw BinderException("Invalid value for 'force_not_null' parameter");
 			}
 			// Get the list of columns to use as a recovery key
-			auto &children = ListValue::GetChildren(value);
+			auto children = ListValue::GetChildren(value);
 			for (auto &child : children) {
 				auto col_name = child.GetValue<string>();
 				force_not_null_names.insert(col_name);
@@ -418,31 +418,33 @@ bool CSVReaderOptions::SetBaseOption(Context &context, const Identifier &loption
 		}
 		if (child_type.id() == LogicalTypeId::LIST) {
 			auto &list_child = ListType::GetChildType(child_type);
-			const vector<Value> *children = nullptr;
+			vector<Value> children;
+			bool has_children = false;
 			if (list_child.id() == LogicalTypeId::LIST) {
 				// This can happen if it comes from a copy FROM/TO
 				auto &list_grandchild = ListType::GetChildType(list_child);
-				auto &children_ref = ListValue::GetChildren(value);
+				auto children_ref = ListValue::GetChildren(value);
 				if (list_grandchild.id() != LogicalTypeId::VARCHAR || children_ref.size() != 1) {
 					throw BinderException("CSV Reader function option %s requires a non-empty list of possible null "
 					                      "strings (varchar) as input",
 					                      loption);
 				}
-				children = &ListValue::GetChildren(children_ref.back());
+				children = ListValue::GetChildren(children_ref.back());
+				has_children = true;
 			} else if (list_child.id() != LogicalTypeId::VARCHAR) {
 				throw BinderException("CSV Reader function option %s requires a non-empty list of possible null "
 				                      "strings (varchar) as input",
 				                      loption);
 			}
-			if (!children) {
-				children = &ListValue::GetChildren(value);
+			if (!has_children) {
+				children = ListValue::GetChildren(value);
 			}
-			if (children->empty()) {
+			if (children.empty()) {
 				throw BinderException("CSV Reader function option %s requires a non-empty list of possible null "
 				                      "strings (varchar) as input",
 				                      loption);
 			}
-			for (auto &child : *children) {
+			for (auto &child : children) {
 				if (child.IsNull()) {
 					throw BinderException(
 					    "CSV Reader function option %s does not accept NULL values as a valid nullstr option", loption);
@@ -654,7 +656,7 @@ void CSVReaderOptions::ParseOption(ClientContext &context, const Identifier &key
 		if (val.IsNull()) {
 			throw BinderException("read_csv columns cannot be NULL");
 		}
-		auto &struct_children = StructValue::GetChildren(val);
+		auto struct_children = StructValue::GetChildren(val);
 		D_ASSERT(StructType::GetChildCount(child_type) == struct_children.size());
 
 		// Parse into temporary lists first
@@ -699,7 +701,7 @@ void CSVReaderOptions::ParseOption(ClientContext &context, const Identifier &key
 		if (val.IsNull()) {
 			throw BinderException("auto_type_candidates cannot be NULL");
 		}
-		auto &list_children = ListValue::GetChildren(val);
+		auto list_children = ListValue::GetChildren(val);
 		if (list_children.empty()) {
 			throw BinderException("auto_type_candidates requires at least one type");
 		}
@@ -724,7 +726,7 @@ void CSVReaderOptions::ParseOption(ClientContext &context, const Identifier &key
 		if (val.IsNull()) {
 			throw BinderException("read_csv %s cannot be NULL", key);
 		}
-		auto &children = ListValue::GetChildren(val);
+		auto children = ListValue::GetChildren(val);
 		for (auto &child : children) {
 			if (child.IsNull()) {
 				throw BinderException("read_csv %s parameter cannot have a NULL value", key);
@@ -763,7 +765,7 @@ void CSVReaderOptions::ParseOption(ClientContext &context, const Identifier &key
 		vector<string> sql_type_names;
 		identifier_map_t<idx_t> parsed_types_per_column;
 		if (child_type.id() == LogicalTypeId::STRUCT) {
-			auto &struct_children = StructValue::GetChildren(val);
+			auto struct_children = StructValue::GetChildren(val);
 			D_ASSERT(StructType::GetChildCount(child_type) == struct_children.size());
 			for (idx_t i = 0; i < struct_children.size(); i++) {
 				auto &name = StructType::GetChildName(child_type, i);
@@ -782,7 +784,7 @@ void CSVReaderOptions::ParseOption(ClientContext &context, const Identifier &key
 			if (list_child.id() != LogicalTypeId::VARCHAR) {
 				throw BinderException("read_csv %s requires a list of types (varchar) as input", key);
 			}
-			auto &children = ListValue::GetChildren(val);
+			auto children = ListValue::GetChildren(val);
 			for (auto &child : children) {
 				if (child.IsNull()) {
 					throw BinderException("read_csv %s cannot have a NULL type", key);

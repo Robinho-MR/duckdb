@@ -1,3 +1,4 @@
+#include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/common/enums/vector_type.hpp"
 #include "duckdb/common/vector/constant_vector.hpp"
@@ -209,7 +210,7 @@ void VectorStructBuffer::SetValue(const LogicalType &type, idx_t index, const Va
 			child.SetValue(index, Value());
 		}
 	} else {
-		auto &val_children = StructValue::GetChildren(val);
+		auto val_children = StructValue::GetChildren(val);
 		D_ASSERT(children.size() == val_children.size());
 		for (idx_t i = 0; i < children.size(); i++) {
 			children[i].SetValue(index, val_children[i]);
@@ -251,11 +252,12 @@ Value VectorStructBuffer::GetValue(const LogicalType &type, idx_t index) const {
 		return Value::VARIANT(child_values);
 	}
 	default: {
-		duckdb::vector<Value> child_values;
+		Vector result(type, 1);
+		auto &result_entries = StructVector::GetEntries(result);
 		for (idx_t i = 0; i < children.size(); i++) {
-			child_values.push_back(children[i].GetValue(index));
+			VectorOperations::Copy(children[i], result_entries[i], index + 1, index, 0);
 		}
-		return Value::STRUCT(type, std::move(child_values));
+		return Value::FromNestedVector(std::move(result));
 	}
 	}
 }

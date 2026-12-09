@@ -249,7 +249,7 @@ static unique_ptr<FunctionData> ParquetWriteBind(ClientContext &context, CopyFun
 					                      "'INTEGER[]', col2: 'BOOLEAN'}");
 				}
 				const auto &struct_type = shredding_types_value.type();
-				const auto &struct_children = StructValue::GetChildren(shredding_types_value);
+				const auto struct_children = StructValue::GetChildren(shredding_types_value);
 				D_ASSERT(StructType::GetChildTypes(struct_type).size() == struct_children.size());
 				for (idx_t i = 0; i < struct_children.size(); i++) {
 					const auto &col_name = StructType::GetChildName(struct_type, i).GetIdentifierName();
