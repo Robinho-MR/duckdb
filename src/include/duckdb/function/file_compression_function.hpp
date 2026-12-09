@@ -66,6 +66,8 @@ struct FileCompressionFunction {
 	DUCKDB_API static shared_ptr<const ScalarFunction> GetStreamDecompress(ClientContext &context, const string &codec);
 	//! The frames function of a codec, nullptr if it has none
 	DUCKDB_API static shared_ptr<const ScalarFunction> GetFrames(ClientContext &context, const string &codec);
+	//! The function of a codec that compresses a complete stream (data BLOB) -> BLOB, nullptr if it has none
+	DUCKDB_API static shared_ptr<const ScalarFunction> GetCompress(ClientContext &context, const string &codec);
 };
 
 //! The buffers of one FileDecoder::Decode call, the decoder advances the pointers past what it used
@@ -171,6 +173,23 @@ private:
 	DataChunk input;
 	DataChunk output;
 	bool start_stream = true;
+};
+
+//! Compresses complete streams by running the compress function of a codec: the concatenation of compressed streams
+//! is a compressed stream, so a file is written as any number of them
+class FileCompressExecutor {
+public:
+	FileCompressExecutor(ClientContext &context, const ScalarFunction &function);
+	~FileCompressExecutor();
+
+	//! Compress the data as one stream, replacing the contents of result
+	void Compress(const_data_ptr_t data, idx_t size, string &result);
+
+private:
+	unique_ptr<Expression> expression;
+	unique_ptr<ExpressionExecutor> executor;
+	DataChunk input;
+	DataChunk output;
 };
 
 } // namespace duckdb

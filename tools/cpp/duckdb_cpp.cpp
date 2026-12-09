@@ -240,6 +240,10 @@ struct HandleTraits<FileDecompressor> {
 	using handle = duckdb_v2_file_decompressor_handle;
 };
 template <>
+struct HandleTraits<FileCompressor> {
+	using handle = duckdb_v2_file_compressor_handle;
+};
+template <>
 struct HandleTraits<FileFrameScanner> {
 	using handle = duckdb_v2_file_frame_scanner_handle;
 };
@@ -1560,6 +1564,33 @@ auto Context::CreateFileFrameScanner(std::string_view compression, std::string_v
 		return std::nullopt;
 	}
 	return detail::HandleFactory::Make<FileFrameScanner>(_h);
+}
+
+auto Context::CreateFileCompressor(std::string_view compression, std::string_view path) const
+    -> std::optional<FileCompressor> {
+	duckdb_v2_file_compressor_handle _h = nullptr;
+	CheckedAPICall(duckdb_v2_file_compressor_create, handle(), compression.data(), compression.size(), path.data(),
+	               path.size(), &_h);
+	if (!_h) {
+		return std::nullopt;
+	}
+	return detail::HandleFactory::Make<FileCompressor>(_h);
+}
+
+FileCompressor::FileCompressor(void *impl) : detail::Handle<FileCompressor>(impl) {
+}
+
+FileCompressor::~FileCompressor() {
+	auto _h = handle();
+	duckdb_v2_file_compressor_destroy(&_h);
+}
+
+auto FileCompressor::Compress(const uint8_t *data, idx_t size) -> std::pair<const uint8_t *, idx_t> {
+	CheckedAPICall(duckdb_v2_file_compressor_compress, handle(), data, size);
+	const uint8_t *output = nullptr;
+	idx_t output_size = 0;
+	CheckedAPICall(duckdb_v2_file_compressor_get_output, handle(), &output, &output_size);
+	return {output, output_size};
 }
 
 FileDecompressor::FileDecompressor(void *impl) : detail::Handle<FileDecompressor>(impl) {
@@ -8235,27 +8266,6 @@ auto FileOpenOptions::SetFlag(FileFlags flag) & -> FileOpenOptions & {
 	return *this;
 }
 
-static_assert(static_cast<uint8_t>(FileCompression::AUTO_DETECT) == DUCKDB_V2_FILE_COMPRESSION_AUTO_DETECT,
-              "FileCompression::AUTO_DETECT mismatch");
-static_assert(static_cast<uint8_t>(FileCompression::NONE) == DUCKDB_V2_FILE_COMPRESSION_NONE,
-              "FileCompression::NONE mismatch");
-static_assert(static_cast<uint8_t>(FileCompression::GZIP) == DUCKDB_V2_FILE_COMPRESSION_GZIP,
-              "FileCompression::GZIP mismatch");
-static_assert(static_cast<uint8_t>(FileCompression::ZSTD) == DUCKDB_V2_FILE_COMPRESSION_ZSTD,
-              "FileCompression::ZSTD mismatch");
-
-auto FileOpenOptions::SetCompression(FileCompression compression) & -> FileOpenOptions & {
-	CheckedAPICall(duckdb_v2_file_open_options_set_compression, handle(),
-	               static_cast<DUCKDB_V2_FILE_COMPRESSION>(compression));
-	return *this;
-}
-
-auto FileOpenOptions::SetCompression(std::string_view name) & -> FileOpenOptions & {
-	auto name_str = ToStr(name);
-	CheckedAPICall(duckdb_v2_file_open_options_set_compression_name, handle(), name_str.data(), name_str.size());
-	return *this;
-}
-
 auto FileOpenOptions::SetValue(std::string_view name, const Value &value) & -> FileOpenOptions & {
 	auto name_str = ToStr(name);
 	CheckedAPICall(duckdb_v2_file_open_options_set_value, handle(), name_str.data(), name_str.size(), value.handle());
@@ -8347,12 +8357,6 @@ auto FileHandle::Tell() const -> idx_t {
 	idx_t position = 0;
 	CheckedAPICall(duckdb_v2_file_tell, handle(), &position);
 	return position;
-}
-
-auto FileHandle::GetProgress() const -> idx_t {
-	idx_t progress = 0;
-	CheckedAPICall(duckdb_v2_file_get_progress, handle(), &progress);
-	return progress;
 }
 
 auto FileHandle::Size() const -> idx_t {

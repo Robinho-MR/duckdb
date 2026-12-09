@@ -387,17 +387,6 @@ static std::pair<JSONFormat, JSONRecordType> DetectFormatAndRecordType(char *con
 	return std::make_pair(JSONFormat::ARRAY, JSONRecordType::VALUES);
 }
 
-static bool HasCompressedExtension(const string &path) {
-	auto ends_with = [&](const char *suffix) {
-		const idx_t len = std::strlen(suffix);
-		if (path.size() < len) {
-			return false;
-		}
-		return StringUtil::CIEquals(path.data() + path.size() - len, len, suffix, len);
-	};
-	return ends_with(".gz") || ends_with(".zst");
-}
-
 //===--------------------------------------------------------------------===//
 // JSONReader
 //===--------------------------------------------------------------------===//
@@ -408,42 +397,11 @@ JSONReader::JSONReader(const JSONReaderOptions &options_p, string file_name_p, J
       read_flag(JSONCommon::GetReadFlag(JSONCommon::READ_STOP_FLAG, JSONCommon::NumbersAsRaw(options.sql_type_list))) {
 }
 
-static bool IsCompressed(const JSONReaderOptions &options, const string &file_name) {
-	switch (options.compression) {
-	case JSONCompression::GZIP:
-	case JSONCompression::ZSTD:
-	case JSONCompression::OTHER:
-		return true;
-	case JSONCompression::UNCOMPRESSED:
-		return false;
-	default:
-		return HasCompressedExtension(file_name);
-	}
-}
-
-static cxx::FileCompression ToFileCompression(JSONCompression compression) {
-	switch (compression) {
-	case JSONCompression::GZIP:
-		return cxx::FileCompression::GZIP;
-	case JSONCompression::ZSTD:
-		return cxx::FileCompression::ZSTD;
-	case JSONCompression::UNCOMPRESSED:
-		return cxx::FileCompression::NONE;
-	default:
-		return cxx::FileCompression::AUTO_DETECT;
-	}
-}
-
 static FileHandle OpenFileHandle(Context &context, const Value &file, const string &file_name,
                                  const JSONReaderOptions &options) {
 	auto fs = context.GetFileSystem();
 	auto open_options = fs.CreateOpenOptions();
 	open_options.SetFlag(cxx::FileFlags::READ).SetFlag(cxx::FileFlags::PARALLEL_ACCESS).SetValues(file);
-	if (options.compression == JSONCompression::OTHER) {
-		open_options.SetCompression(options.compression_name);
-	} else {
-		open_options.SetCompression(ToFileCompression(options.compression));
-	}
 	return fs.OpenFile(file_name, open_options);
 }
 
@@ -472,17 +430,15 @@ static string CompressionName(const JSONReaderOptions &options) {
 }
 
 void JSONReader::Open(Context &context, const Value &file, bool allow_partial) {
-	// a compressed file is read front to back, and its size does not bound the size of what is read
-	compressed = IsCompressed(options, file_name);
 	buffer_capacity = options.maximum_object_size * 2;
-	if (compressed) {
+	if (options.compression != JSONCompression::UNCOMPRESSED) {
 		// a compressed file that can be read at an offset is read in blocks of its decompressed contents, which
 		// threads scan in parallel when the lines are independent
 		blocks =
 		    JSONBlockReader::TryCreate(context, file, file_name, CompressionName(options), options.maximum_object_size);
 		if (blocks) {
 			file_size = blocks->CompressedSize();
-			partial = allow_partial && format == JSONFormat::NEWLINE_DELIMITED;
+			partial = allow_partial && format == JSONFormat::NEWLINE_DELIMITED && !blocks->FrontToBack();
 			if (partial) {
 				chunk_size = options.maximum_object_size;
 				// the size of the decompressed file is only known once its end was read
@@ -511,7 +467,7 @@ void JSONReader::DetectFormat(Context &context, const Value &file, const string 
                               const JSONReaderOptions &options, JSONFormat &format, JSONRecordType &record_type,
                               bool &skip_feature_collection_prefix) {
 	skip_feature_collection_prefix = false;
-	const bool is_compressed = IsCompressed(options, file_name);
+	const bool is_compressed = options.compression != JSONCompression::UNCOMPRESSED;
 	auto blocks = is_compressed ? JSONBlockReader::TryCreate(context, file, file_name, CompressionName(options),
 	                                                         options.maximum_object_size)
 	                            : nullptr;
@@ -520,7 +476,7 @@ void JSONReader::DetectFormat(Context &context, const Value &file, const string 
 		handle.emplace(OpenFileHandle(context, file, file_name, options));
 	}
 	const idx_t capacity = options.maximum_object_size * 2;
-	const auto file_size = is_compressed ? 0 : TryGetFileSize(*handle);
+	const auto file_size = blocks ? 0 : TryGetFileSize(*handle);
 	const idx_t request = std::min<idx_t>(capacity - YYJSON_PADDING_SIZE, file_size == 0 ? capacity : file_size);
 	std::unique_ptr<char, decltype(&std::free)> buffer(static_cast<char *>(std::malloc(request + YYJSON_PADDING_SIZE)),
 	                                                   &std::free);
@@ -654,6 +610,9 @@ void JSONReader::ThrowErrorsIfPossible() {
 
 double JSONReader::GetProgress() const {
 	if (blocks) {
+		if (file_size == 0) {
+			return 0;
+		}
 		return std::min(static_cast<double>(blocks->CompressedProgress()) / static_cast<double>(file_size), 1.0);
 	}
 	if (file_size == 0) {
@@ -1031,15 +990,7 @@ bool JSONReader::ReadNextBuffer(Context &context, JSONReaderScanState &state) {
 	}
 	const auto read_size = ReadSequential(context, state.buffer_ptr + read_offset, request_size);
 	bytes_read += read_size;
-	if (blocks) {
-		bytes_scanned += read_size;
-	} else if (compressed) {
-		const auto stored = handle->GetProgress();
-		const auto counted = stored_bytes_counted.exchange(stored);
-		bytes_scanned += stored > counted ? stored - counted : 0;
-	} else {
-		bytes_scanned += read_size;
-	}
+	bytes_scanned += read_size;
 	{
 		std::lock_guard<std::mutex> guard(lock);
 		state.buffer_index = GetBufferIndex();

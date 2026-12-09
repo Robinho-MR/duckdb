@@ -1,5 +1,6 @@
 #include "duckdb/main/capi_v2/capi_v2_internal.hpp"
 
+#include "duckdb/common/virtual_file_system.hpp"
 #include "duckdb/function/file_compression_function.hpp"
 
 namespace duckdb {
@@ -28,6 +29,57 @@ public:
 	vector<FileCompressionFrame> frames;
 };
 
+//! A compressor of one codec, holding the result of its last call.
+class CV2FileCompressor {
+public:
+	CV2FileCompressor(ClientContext &context, shared_ptr<const ScalarFunction> function_p)
+	    : function(std::move(function_p)), executor(context, *function) {
+	}
+
+	shared_ptr<const ScalarFunction> function;
+	FileCompressExecutor executor;
+	string output;
+};
+
+//! The codec of a file, empty if the file is not compressed. Fails for a compression nothing provides, as opening
+//! the file would
+static duckdb::string FindCodecOrThrow(duckdb::ClientContext &client, const duckdb::string &compression,
+                                       const duckdb::string &path) {
+	duckdb::FileCompressionType type(compression);
+	auto codec = duckdb::FileCompressionFunction::FindCodec(client, type, path);
+	if (!codec.empty() || type.IsUncompressed()) {
+		return codec;
+	}
+	auto &vfs = duckdb::VirtualFileSystem::Get(client);
+	duckdb::string name;
+	duckdb::string hint;
+	if (type.IsAutoDetect()) {
+		auto detected = duckdb::VirtualFileSystem::CompressionFromPath(path);
+		if (detected.IsUncompressed()) {
+			return codec;
+		}
+		name = detected.ToString();
+		hint = duckdb::StringUtil::Format("\nThe compression was detected from the name of \"%s\"; set compression = "
+		                                  "'none' to treat it as uncompressed",
+		                                  path);
+	} else {
+		// throws for a name that no file system handles
+		name = vfs.ParseCompression(compression).ToString();
+	}
+	if (name == "zstd") {
+		hint = "\nConsider explicitly \"INSTALL parquet; LOAD parquet;\" to support this compression scheme" + hint;
+	}
+	throw duckdb::NotImplementedException(
+	    "Attempting to open a compressed file, but the compression type is not supported (compression type \"%s\")%s",
+	    name, hint);
+}
+
+static auto Convert(duckdb_v2_file_compressor_handle handle) -> CV2FileCompressor * {
+	return reinterpret_cast<CV2FileCompressor *>(handle);
+}
+static auto Convert(CV2FileCompressor *handle) -> duckdb_v2_file_compressor_handle {
+	return reinterpret_cast<duckdb_v2_file_compressor_handle>(handle);
+}
 static auto Convert(duckdb_v2_file_decompressor_handle handle) -> CV2FileDecompressor * {
 	return reinterpret_cast<CV2FileDecompressor *>(handle);
 }
@@ -62,8 +114,7 @@ DUCKDB_V2_ERROR duckdb_v2_file_decompressor_create(duckdb_v2_context_handle cont
 	return WithErrorHandler(err, [&]() {
 		Convert(context)->WithContext([&](duckdb::ClientContext &client) {
 			duckdb::string path_str(path, path_length);
-			duckdb::FileCompressionType type(duckdb::string(compression, compression_length));
-			auto codec = duckdb::FileCompressionFunction::FindCodec(client, type, path_str);
+			auto codec = FindCodecOrThrow(client, duckdb::string(compression, compression_length), path_str);
 			if (codec.empty()) {
 				return;
 			}
@@ -190,6 +241,64 @@ DUCKDB_V2_ERROR duckdb_v2_file_frame_scanner_destroy(duckdb_v2_file_frame_scanne
 	if (scanner && *scanner) {
 		delete Convert(*scanner);
 		*scanner = nullptr;
+	}
+	return DUCKDB_V2_ERROR_NONE;
+}
+
+DUCKDB_V2_ERROR duckdb_v2_file_compressor_create(duckdb_v2_context_handle context, const char *compression,
+                                                 idx_t compression_length, const char *path, idx_t path_length,
+                                                 duckdb_v2_file_compressor_handle *compressor,
+                                                 duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(compressor);
+	*compressor = nullptr;
+	DUCKDB_CHECK_ARG(context);
+	DUCKDB_CHECK_STR_ARG(compression, compression_length);
+	DUCKDB_CHECK_STR_ARG(path, path_length);
+	return WithErrorHandler(err, [&]() {
+		Convert(context)->WithContext([&](duckdb::ClientContext &client) {
+			auto codec = FindCodecOrThrow(client, duckdb::string(compression, compression_length),
+			                              duckdb::string(path, path_length));
+			if (codec.empty()) {
+				return;
+			}
+			auto function = duckdb::FileCompressionFunction::GetCompress(client, codec);
+			if (!function) {
+				throw duckdb::InvalidInputException("The compression '%s' cannot compress.", codec);
+			}
+			*compressor = Convert(new CV2FileCompressor(client, std::move(function)));
+		});
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_file_compressor_compress(duckdb_v2_file_compressor_handle compressor, const uint8_t *data,
+                                                   idx_t size, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(compressor);
+	if (!data && size) {
+		return duckdb::capiv2::NullArgumentError(err, __func__, "data");
+	}
+	return WithErrorHandler(err, [&]() {
+		auto &state = *Convert(compressor);
+		state.executor.Compress(reinterpret_cast<duckdb::const_data_ptr_t>(data), size, state.output);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_file_compressor_get_output(duckdb_v2_file_compressor_handle compressor, const uint8_t **data,
+                                                     idx_t *size, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(data);
+	DUCKDB_CHECK_ARG(size);
+	*data = nullptr;
+	*size = 0;
+	DUCKDB_CHECK_ARG(compressor);
+	auto &state = *Convert(compressor);
+	*data = reinterpret_cast<const uint8_t *>(state.output.data());
+	*size = state.output.size();
+	return DUCKDB_V2_ERROR_NONE;
+}
+
+DUCKDB_V2_ERROR duckdb_v2_file_compressor_destroy(duckdb_v2_file_compressor_handle *compressor) {
+	if (compressor && *compressor) {
+		delete Convert(*compressor);
+		*compressor = nullptr;
 	}
 	return DUCKDB_V2_ERROR_NONE;
 }

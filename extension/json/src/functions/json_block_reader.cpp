@@ -31,7 +31,6 @@ std::unique_ptr<JSONBlockReader> JSONBlockReader::TryCreate(Context &context, co
 	auto fs = context.GetFileSystem();
 	auto open_options = fs.CreateOpenOptions();
 	open_options.SetFlag(cxx::FileFlags::READ).SetFlag(cxx::FileFlags::PARALLEL_ACCESS).SetValues(file);
-	open_options.SetCompression(cxx::FileCompression::NONE);
 	auto raw = fs.OpenFile(path, open_options);
 	idx_t size = 0;
 	try {
@@ -47,7 +46,7 @@ std::unique_ptr<JSONBlockReader> JSONBlockReader::TryCreate(Context &context, co
 	reader->stream = std::make_unique<FileDecompressor>(std::move(*decompressor));
 	reader->stream->StartStream();
 	reader->input.resize(INPUT_PIECE_SIZE);
-	auto scanner = context.CreateFileFrameScanner(compression, path);
+	auto scanner = size == 0 ? std::nullopt : context.CreateFileFrameScanner(compression, path);
 	if (scanner) {
 		reader->scanner.emplace(std::move(*scanner));
 	} else {
@@ -247,15 +246,27 @@ idx_t JSONBlockReader::ReadInOrder(Context &context, char *pointer, idx_t size, 
 }
 
 void JSONBlockReader::RestartInOrder() {
+	if (compressed_size == 0) {
+		throw InternalException("A compressed file that is read front to back cannot be read again");
+	}
 	stream->StartStream();
 	input_offset = 0;
 	input_size = 0;
 	raw_position = 0;
 	next_block = 0;
 	stream_finished = false;
+	input_ended = false;
 }
 
 void JSONBlockReader::FillInput() {
+	if (compressed_size == 0) {
+		const idx_t n = raw.Read(input.data(), input.size());
+		input_ended = n == 0;
+		input_offset = 0;
+		input_size = n;
+		progress += n;
+		return;
+	}
 	const idx_t n = std::min<idx_t>(input.size(), compressed_size - raw_position);
 	raw.ReadAt(input.data(), n, raw_position);
 	raw_position += n;
@@ -273,10 +284,11 @@ std::shared_ptr<std::vector<char>> JSONBlockReader::DecodeNextBlock(Context &con
 	block->resize(block_size);
 	idx_t filled = 0;
 	while (filled < block_size && !stream_finished) {
-		if (input_offset == input_size && raw_position < compressed_size) {
+		const bool front_to_back = compressed_size == 0;
+		if (input_offset == input_size && (front_to_back ? !input_ended : raw_position < compressed_size)) {
 			FillInput();
 		}
-		const bool is_last = raw_position >= compressed_size;
+		const bool is_last = front_to_back ? input_ended : raw_position >= compressed_size;
 		auto step = stream->Decode(input.data() + input_offset, input_size - input_offset,
 		                           reinterpret_cast<uint8_t *>(block->data()) + filled, block_size - filled, is_last);
 		input_offset += step.consumed;

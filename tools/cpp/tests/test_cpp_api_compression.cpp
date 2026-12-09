@@ -26,6 +26,8 @@ struct Observed {
 	std::string decompressed;
 	bool finished = false;
 	bool truncated_refused = false;
+	bool compressed_round_trip = false;
+	bool uncompressed_has_compressor = true;
 	bool frames_recognized = true;
 };
 Observed observed;
@@ -69,6 +71,19 @@ void ProbeBind(TableFunction::BindInput &input) {
 	const auto compressed = ReadFile(path);
 	observed.decompressed = DecodeAll(*decompressor, compressed, 777);
 	observed.finished = decompressor->IsFinished();
+
+	// two compressed streams concatenate into one that decompresses to both
+	observed.uncompressed_has_compressor = context.CreateFileCompressor("auto", "plain.csv").has_value();
+	auto compressor = context.CreateFileCompressor("auto", path);
+	if (compressor) {
+		const std::string piece = observed.decompressed.substr(0, 1000);
+		std::string joined;
+		for (int i = 0; i < 2; i++) {
+			auto output = compressor->Compress(reinterpret_cast<const uint8_t *>(piece.data()), piece.size());
+			joined.append(reinterpret_cast<const char *>(output.first), output.second);
+		}
+		observed.compressed_round_trip = DecodeAll(*decompressor, joined, 100) == piece + piece;
+	}
 
 	// a truncated stream is refused once the input ends
 	auto truncated = compressed.substr(0, compressed.size() / 2);
@@ -122,6 +137,8 @@ TEST_CASE("Stable C++API: decompress a file in pieces", "[cpp_api]") {
 	REQUIRE(observed.finished);
 	REQUIRE(observed.decompressed == ReadFile(plain));
 	REQUIRE(observed.truncated_refused);
+	REQUIRE(observed.compressed_round_trip);
+	REQUIRE_FALSE(observed.uncompressed_has_compressor);
 
 	// an uncompressed file has no decompressor
 	observed = Observed {};

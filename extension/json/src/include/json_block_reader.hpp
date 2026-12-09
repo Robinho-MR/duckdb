@@ -44,9 +44,13 @@ public:
 
 	//! The decompressed size, once the end of the file was reached
 	std::optional<idx_t> KnownSize() const;
-	//! The size of the compressed file
+	//! The size of the compressed file, 0 if it is read front to back
 	idx_t CompressedSize() const {
 		return compressed_size;
+	}
+	//! Whether the file cannot be read at an offset (a pipe): it is decompressed front to back, once
+	bool FrontToBack() const {
+		return compressed_size == 0;
 	}
 	//! The compressed bytes read so far
 	idx_t CompressedProgress() const {
@@ -110,6 +114,8 @@ private:
 	idx_t input_offset = 0;
 	idx_t input_size = 0;
 	idx_t raw_position = 0;
+	//! Whether the end of a file that is read front to back was reached
+	bool input_ended = false;
 	idx_t next_block = 0;
 	bool stream_finished = false;
 	idx_t max_cached_blocks;

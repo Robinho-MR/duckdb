@@ -475,6 +475,10 @@ shared_ptr<const ScalarFunction> FileCompressionFunction::GetFrames(ClientContex
 	return FindCodecFunction(context, codec, FramesArguments());
 }
 
+shared_ptr<const ScalarFunction> FileCompressionFunction::GetCompress(ClientContext &context, const string &codec) {
+	return FindCodecFunction(context, codec, {LogicalType::BLOB});
+}
+
 namespace {
 
 unique_ptr<Expression> BindCodecFunction(ClientContext &context, const ScalarFunction &function,
@@ -603,6 +607,33 @@ bool FileFrameScanExecutor::Scan(const_data_ptr_t data, idx_t size, vector<FileC
 		frames.push_back(frame);
 	}
 	return true;
+}
+
+FileCompressExecutor::FileCompressExecutor(ClientContext &context, const ScalarFunction &function) {
+	const vector<LogicalType> arguments {LogicalType::BLOB};
+	expression = BindCodecFunction(context, function, arguments, LogicalType::BLOB);
+	executor = make_uniq<ExpressionExecutor>(context, *expression);
+	input.Initialize(context, arguments, 1);
+	output.Initialize(context, {LogicalType::BLOB}, 1);
+}
+
+FileCompressExecutor::~FileCompressExecutor() {
+}
+
+void FileCompressExecutor::Compress(const_data_ptr_t data, idx_t size, string &result) {
+	input.Reset();
+	FlatVector::Writer<string_t>(input.data[0], 1)
+	    .WriteStringRef(string_t(const_char_ptr_cast(data), UnsafeNumericCast<uint32_t>(size)));
+	input.CheckCardinality(1);
+	output.Reset();
+	executor->ExecuteExpression(input, output.data[0]);
+	auto values = output.data[0].Values<string_t>();
+	auto entry = values[0];
+	if (!entry.IsValid()) {
+		throw InvalidInputException("The compress function returned NULL");
+	}
+	auto compressed = entry.GetValue();
+	result.assign(compressed.GetData(), compressed.GetSize());
 }
 
 } // namespace duckdb

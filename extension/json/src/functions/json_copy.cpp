@@ -13,7 +13,6 @@ namespace duckdb {
 namespace json {
 
 using cxx::CopyFunction;
-using cxx::FileCompression;
 using cxx::FileFlags;
 using cxx::FileHandle;
 
@@ -70,10 +69,15 @@ struct JSONCopyBindData {
 };
 
 //! The state of a file that is being written
+static constexpr idx_t COMPRESS_PIECE_SIZE = 4 * 1024 * 1024;
+
 struct JSONCopyFile {
 	JSONCopyFile(FileHandle file_p, idx_t bytes_p) : file(std::move(file_p)), bytes(bytes_p) {
 	}
 	FileHandle file;
+	//! Compresses what is written, in streams of at least COMPRESS_PIECE_SIZE bytes: they concatenate into one file
+	std::optional<cxx::FileCompressor> compressor;
+	string pending;
 	bool written_anything = false;
 	idx_t rows = 0;
 	idx_t bytes;
@@ -350,15 +354,48 @@ static void WriteAll(FileHandle &file, const string &text) {
 	}
 }
 
+static void WriteAll(FileHandle &file, const uint8_t *data, idx_t size) {
+	idx_t written = 0;
+	while (written < size) {
+		auto n = file.Write(data + written, size - written);
+		if (n == 0) {
+			throw InvalidInputException("Failed to write to the file");
+		}
+		written += n;
+	}
+}
+
+static void FlushPending(JSONCopyFile &state) {
+	auto compressed =
+	    state.compressor->Compress(reinterpret_cast<const uint8_t *>(state.pending.data()), state.pending.size());
+	WriteAll(state.file, compressed.first, compressed.second);
+	state.pending.clear();
+}
+
+//! Writes to the file, compressed if it is
+static void WriteText(JSONCopyFile &state, const string &text) {
+	if (!state.compressor) {
+		WriteAll(state.file, text);
+		return;
+	}
+	state.pending += text;
+	if (state.pending.size() >= COMPRESS_PIECE_SIZE) {
+		FlushPending(state);
+	}
+}
+
 static void CopyToInit(CopyFunction::CopyToInitInput &input) {
 	auto &bind = input.GetBindData<JSONCopyBindData>();
 	auto fs = input.GetContext().GetFileSystem();
 	auto open_options = fs.CreateOpenOptions();
-	open_options.SetFlag(FileFlags::WRITE).SetFlag(FileFlags::FILE_CREATE_NEW).SetCompression(bind.compression);
+	open_options.SetFlag(FileFlags::WRITE).SetFlag(FileFlags::FILE_CREATE_NEW);
+	auto compressor = input.GetContext().CreateFileCompressor(bind.compression, input.GetFilePath());
 	auto file = fs.OpenFile(input.GetFilePath(), open_options);
 	const string prefix = Prefix(bind);
-	WriteAll(file, prefix);
-	input.SetInitData<JSONCopyFile>(std::move(file), prefix.size());
+	JSONCopyFile state(std::move(file), prefix.size());
+	state.compressor = std::move(compressor);
+	WriteText(state, prefix);
+	input.SetInitData<JSONCopyFile>(std::move(state));
 }
 
 //! The objects of the rows of a chunk: {"column": value, ...}
@@ -511,10 +548,10 @@ static void CopyToFlush(CopyFunction::CopyToFlushInput &input) {
 	}
 	if (state.written_anything) {
 		const string separator = Separator(bind);
-		WriteAll(state.file, separator);
+		WriteText(state, separator);
 		state.bytes += separator.size();
 	}
-	WriteAll(state.file, batch.text);
+	WriteText(state, batch.text);
 	state.bytes += batch.text.size();
 	state.rows += batch.rows;
 	state.written_anything = true;
@@ -530,8 +567,11 @@ static void CopyToFinalize(CopyFunction::CopyToFinalizeInput &input) {
 		suffix = "\n";
 	}
 	if (!suffix.empty()) {
-		WriteAll(state.file, suffix);
+		WriteText(state, suffix);
 		state.bytes += suffix.size();
+	}
+	if (state.compressor) {
+		FlushPending(state);
 	}
 	state.file.Close();
 }

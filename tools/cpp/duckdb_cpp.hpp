@@ -120,6 +120,7 @@ class FileHandle;
 class FileOpenOptions;
 class MemoryReservation;
 class FileDecompressor;
+class FileCompressor;
 class FileFrameScanner;
 class MultiFileFunction;
 class ScalarFunction;
@@ -608,11 +609,16 @@ public:
 	auto ReserveMemory(idx_t size) const -> MemoryReservation;
 
 	/// A decompressor of the compression of a file, to decompress its bytes yourself. Unstable API.
-	/// @param compression As `FileOpenOptions::SetCompression(name)` takes it: `auto` finds the codec by the extension
+	/// @param compression As the file system takes it: `auto` finds the codec by the extension
 	/// of `path`.
 	/// @return The decompressor, or nothing if the file is not compressed. It must not outlive the context.
 	auto CreateFileDecompressor(std::string_view compression, std::string_view path) const
 	    -> std::optional<FileDecompressor>;
+
+	/// A compressor of the compression of a file to write. Unstable API.
+	/// @return The compressor, or nothing if the file is not compressed.
+	auto CreateFileCompressor(std::string_view compression, std::string_view path) const
+	    -> std::optional<FileCompressor>;
 
 	/// A scanner for the frames of the compressed file, to decompress them in parallel. Unstable API.
 	/// @return The scanner, or nothing if the file is not compressed or its codec cannot find frames.
@@ -714,6 +720,25 @@ struct CompressionFrame {
 	idx_t compressed_end = 0;
 	/// The decompressed size, if the format stores it.
 	std::optional<idx_t> decompressed_size;
+};
+
+/// Compresses data into streams that concatenate into one compressed file. One compressor is used by one thread.
+/// Unstable API.
+class FileCompressor final : public detail::Handle<FileCompressor> {
+	friend detail::HandleFactory;
+
+public:
+	FileCompressor(FileCompressor &&) noexcept = default;
+	FileCompressor &operator=(FileCompressor &&) noexcept = default;
+
+	~FileCompressor() override;
+
+	/// Compresses the data as a stream of its own and returns the compressed bytes, which stay valid until the next
+	/// call. Compressing larger pieces compresses better.
+	auto Compress(const uint8_t *data, idx_t size) -> std::pair<const uint8_t *, idx_t>;
+
+private:
+	explicit FileCompressor(void *impl);
 };
 
 /// Finds the frames of a compressed stream, fed in pieces and in order. Unstable API.
@@ -7910,19 +7935,6 @@ enum class FileFlags : uint8_t {
 	EXTERNAL_FILE_CACHE = 8,
 };
 
-/// How the contents of a file are compressed, as set with `FileOpenOptions::SetCompression`.
-enum class FileCompression : uint8_t {
-	/// Determine the compression from the extension of the file (e.g. `.gz`, `.zst`). A file without such an
-	/// extension is read and written as it is, whatever its contents.
-	AUTO_DETECT = 0,
-	/// The file is not compressed, whatever its name. This is what a file opened without a compression gets.
-	NONE = 1,
-	/// The file is gzip compressed.
-	GZIP = 2,
-	/// The file is Zstandard compressed. The implementation is provided by the `parquet` extension.
-	ZSTD = 3,
-};
-
 /// An open file, obtained from `FileSystem::OpenFile`. Closes on destruction.
 /// Only usable while the `FileSystem` it came from is still valid.
 class FileHandle final : public detail::Handle<FileHandle> {
@@ -7948,11 +7960,6 @@ public:
 
 	/// The current read/write position, as a byte offset from the start of the file.
 	auto Tell() const -> idx_t;
-
-	/// How many bytes of the stored file the reads have consumed so far. For a compressed file that is the number of
-	/// compressed bytes read from the underlying file (`Tell` can fail on a compressed file); for any other file it is
-	/// the same as `Tell`. Unstable API.
-	auto GetProgress() const -> idx_t;
 
 	/// The total size of the file in bytes.
 	auto Size() const -> idx_t;
@@ -8003,17 +8010,6 @@ public:
 	/// Attaches a named value, a hint for whichever file system ends up handling the path. What a name means is that
 	/// file system's business, and one it does not recognize is ignored. Setting the same name again replaces it.
 	auto SetValue(std::string_view name, const Value &value) & -> FileOpenOptions &;
-
-	/// Sets the compression of the files opened with the options, for reading as well as for writing: the engine
-	/// decompresses what is read and compresses what is written. Without it files are opened with
-	/// `FileCompression::NONE`. A compressed file can only be read and written sequentially, so `FileHandle::ReadAt`,
-	/// `FileHandle::WriteAt` and `FileHandle::Seek` can fail on it. Unstable API.
-	/// @throws InvalidInputException When the value is not a `FileCompression`.
-	auto SetCompression(FileCompression compression) & -> FileOpenOptions &;
-	/// Sets the compression by its name, as SQL options like `COMPRESSION` take it: `auto`, `none`, `gzip`, `zstd` or
-	/// a compression an extension provides. Opening a file with a compression that is not available fails. Unstable
-	/// API.
-	auto SetCompression(std::string_view name) & -> FileOpenOptions &;
 
 	/// Attaches the options a file is specified with, as table functions that read files take it: a STRUCT holding
 	/// the path of the file in its `filename` field, and an option to open the file with in every other field - e.g.

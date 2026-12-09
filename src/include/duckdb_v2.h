@@ -1223,6 +1223,14 @@ typedef struct _duckdb_v2_file_frame_scanner {
 	void *internal_ptr;
 } * duckdb_v2_file_frame_scanner_handle;
 
+/*!
+ * An owned opaque handle that compresses data, created with `duckdb_v2_file_compressor_create()`. One handle is used by
+ * one thread. Must be destroyed before the context it was created in.
+ */
+typedef struct _duckdb_v2_file_compressor {
+	void *internal_ptr;
+} * duckdb_v2_file_compressor_handle;
+
 /* --- Constants for compression --- */
 
 /* --- Function pointer typedefs for compression --- */
@@ -1233,9 +1241,9 @@ typedef struct _duckdb_v2_file_frame_scanner {
 /*!
  * Creates a decompressor for the compression of a file.
  *
- * `compression` is a name as `duckdb_v2_file_open_options_set_compression_name()` takes it: `auto` determines the codec
- * from the extension of `path`, and `gzip`, `zstd` or the name of a codec an extension provides names it. If the file
- * is not compressed (`none`, or `auto` with an extension no codec claims) the call succeeds and `decompressor` is NULL.
+ * `compression` is a name as SQL options such as `COMPRESSION` take it: `auto` determines the codec from the extension
+ * of `path`, and `gzip`, `zstd` or the name of a codec an extension provides names it. If the file is not compressed
+ * (`none`, or `auto` with an extension no codec claims) the call succeeds and `decompressor` is NULL.
  *
  * history:
  * - unstable: v2.0.0
@@ -1448,6 +1456,92 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_frame_scanner_get_frame(duckdb_v2_fi
  * @return DUCKDB_V2_ERROR
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_frame_scanner_destroy(duckdb_v2_file_frame_scanner_handle *scanner);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates a compressor for the compression of a file to write.
+ *
+ * `compression` and `path` select the codec as for `duckdb_v2_file_decompressor_create()`. If the file is not to be
+ * compressed the call succeeds and `compressor` is NULL. A codec that cannot compress fails.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param context The context whose codecs to use.
+ * @param compression The name of the compression. Borrowed and copied.
+ * @param compression_length The length of `compression` in bytes.
+ * @param path The path of the file. Borrowed and copied.
+ * @param path_length The length of `path` in bytes.
+ * @param compressor On success, receives the compressor, or NULL. Owned by the caller; destroy via
+ * `duckdb_v2_file_compressor_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_compressor_create(duckdb_v2_context_handle context, const char *compression,
+                                                              idx_t compression_length, const char *path,
+                                                              idx_t path_length,
+                                                              duckdb_v2_file_compressor_handle *compressor,
+                                                              duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Compresses `data` as a stream of its own.
+ *
+ * The compressed streams of a codec can be concatenated: a file written as any number of them is one compressed file.
+ * Compressing larger pieces compresses better. The result is read with `duckdb_v2_file_compressor_get_output()`.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param compressor The compressor.
+ * @param data The bytes to compress. Borrowed for the call.
+ * @param size The number of bytes in `data`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_compressor_compress(duckdb_v2_file_compressor_handle compressor,
+                                                                const uint8_t *data, idx_t size,
+                                                                duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the result of the last `duckdb_v2_file_compressor_compress()` call.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param compressor The compressor.
+ * @param data Receives the compressed bytes. Borrowed, valid until the next compress call or until the compressor is
+ * destroyed.
+ * @param size Receives the number of compressed bytes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_compressor_get_output(duckdb_v2_file_compressor_handle compressor,
+                                                                  const uint8_t **data, idx_t *size,
+                                                                  duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys the compressor.
+ *
+ * Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
+ * double-destruction.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param compressor The compressor to destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_compressor_destroy(duckdb_v2_file_compressor_handle *compressor);
 #endif
 
 /* --- Struct definitions for compression --- */
@@ -3760,30 +3854,6 @@ typedef enum DUCKDB_V2_FILE_FLAG {
 	DUCKDB_V2_FILE_FLAG_MAX_ENUM = 0x7FFFFFFF,
 } DUCKDB_V2_FILE_FLAG;
 
-/*!
- * How the contents of a file are compressed, as set with `duckdb_v2_file_open_options_set_compression()`. A file opened
- * with a compression is read and written through its decompressed contents: the bytes the caller reads are the
- * decompressed ones, and the bytes it writes are compressed on their way to the file.
- */
-typedef enum DUCKDB_V2_FILE_COMPRESSION {
-	/*!
-	 * Determine the compression from the extension of the file (e.g. `.gz`, `.zst`). A file without such an extension
-	 * is read and written as it is, whatever its contents.
-	 */
-	DUCKDB_V2_FILE_COMPRESSION_AUTO_DETECT = 0,
-
-	//! The file is not compressed, whatever its name. This is what a file opened without a compression gets.
-	DUCKDB_V2_FILE_COMPRESSION_NONE = 1,
-
-	//! The file is gzip compressed.
-	DUCKDB_V2_FILE_COMPRESSION_GZIP = 2,
-
-	//! The file is Zstandard compressed. The implementation is provided by the `parquet` extension, which must be
-	//! loaded.
-	DUCKDB_V2_FILE_COMPRESSION_ZSTD = 3,
-	DUCKDB_V2_FILE_COMPRESSION_MAX_ENUM = 0x7FFFFFFF,
-} DUCKDB_V2_FILE_COMPRESSION;
-
 /* --- Struct forward declarations for file system --- */
 
 /* --- Types for file system --- */
@@ -3977,59 +4047,6 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_open_options_set_value(duckdb_v2_fil
                                                                    const char *name, idx_t name_length,
                                                                    duckdb_v2_value_handle value,
                                                                    duckdb_v2_error_info_handle *err);
-#endif
-
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
-/*!
- * Sets the compression of the files opened with the options.
- *
- * Works for files opened for reading as well as for writing (see `DUCKDB_V2_FILE_FLAG`). The compression is applied by
- * the engine itself, on top of the file system that handles the path, so it also works for virtual and remote file
- * systems. Without this call, files are opened with `FILE_COMPRESSION_NONE`. Setting it again replaces the previous
- * compression. Opening a file with a compression that is not available (e.g. `FILE_COMPRESSION_ZSTD` without its
- * implementation loaded) fails in `duckdb_v2_file_system_open()`.
- *
- * A compressed file can only be read and written sequentially, so the positional functions (`duckdb_v2_file_read_at()`,
- * `duckdb_v2_file_write_at()`, `duckdb_v2_file_seek()`) can fail on it. Fails with `ERROR_INPUT_INVALID` when the
- * compression is not one of the `DUCKDB_V2_FILE_COMPRESSION` values.
- *
- * history:
- * - unstable: v2.0.0
- *
- * @param options The options to set the compression of.
- * @param compression The compression of the files.
- * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
- * `duckdb_v2_error_info_destroy()`.
- * @return DUCKDB_V2_ERROR
- */
-DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_open_options_set_compression(duckdb_v2_file_open_options_handle options,
-                                                                         DUCKDB_V2_FILE_COMPRESSION compression,
-                                                                         duckdb_v2_error_info_handle *err);
-#endif
-
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
-/*!
- * Sets the compression of the files opened with the options by its name, as SQL options such as `COMPRESSION` take it:
- * `auto` (also `auto_detect`, `infer`), `none` (also `uncompressed`), `gzip`, `zstd`, or the name of a compression an
- * extension provides.
- *
- * Like `duckdb_v2_file_open_options_set_compression()`, which it replaces. The name is not checked here: opening a file
- * with a compression no file system provides fails in `duckdb_v2_file_system_open()`, with the error the engine reports
- * for it (naming the extension that provides it, if one is known).
- *
- * history:
- * - unstable: v2.0.0
- *
- * @param options The options to set the compression of.
- * @param name The name of the compression. Borrowed and copied.
- * @param name_length The length of `name` in bytes. `name` need not be null-terminated and may be NULL only when this
- * is 0.
- * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
- * `duckdb_v2_error_info_destroy()`.
- * @return DUCKDB_V2_ERROR
- */
-DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_open_options_set_compression_name(
-    duckdb_v2_file_open_options_handle options, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -4363,28 +4380,6 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_write_at(duckdb_v2_file_handle file,
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_tell(duckdb_v2_file_handle file, idx_t *position,
                                                  duckdb_v2_error_info_handle *err);
-#endif
-
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
-/*!
- * Returns how many bytes of the stored file have been consumed by the reads so far.
- *
- * For a file opened with a compression (see `duckdb_v2_file_open_options_set_compression()`) this is the number of
- * compressed bytes read from the underlying file, which is what a read of decompressed data costs in I/O (a compressed
- * file cannot report a position with `duckdb_v2_file_tell()`). For any other file it is the same as
- * `duckdb_v2_file_tell()`.
- *
- * history:
- * - unstable: v2.0.0
- *
- * @param file The file to query.
- * @param progress Receives the number of stored bytes consumed.
- * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
- * `duckdb_v2_error_info_destroy()`.
- * @return DUCKDB_V2_ERROR
- */
-DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_get_progress(duckdb_v2_file_handle file, idx_t *progress,
-                                                         duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
