@@ -1,0 +1,17 @@
+# name: benchmark/micro/copy/to_parquet_ordered_zstd.benchmark
+# description: Ordered COPY to zstd Parquet, whose batches are prepared on a task executor the client thread helps with
+# group: [copy]
+
+name Copy to Parquet, ordered, zstd
+group copy
+
+require parquet
+
+load
+CREATE TABLE mixed AS SELECT i AS id, i % 1000 AS k, (i * 7919) % 100003 AS v, i / 7 AS d, 'item_' || (i % 50000) AS s FROM range(20000000) t(i);
+
+run
+COPY mixed TO '${BENCHMARK_DIR}/ordered_copy_zstd.parquet' (FORMAT PARQUET, COMPRESSION zstd);
+
+result I
+20000000
