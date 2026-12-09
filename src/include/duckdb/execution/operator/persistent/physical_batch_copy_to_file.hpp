@@ -90,11 +90,16 @@ public:
 	}
 
 public:
-	void AddLocalBatch(ClientContext &context, GlobalSinkState &gstate, LocalSinkState &state) const;
+	void AddLocalBatch(ClientContext &context, GlobalSinkState &gstate, LocalSinkState &state,
+	                   const InterruptState &flush_interrupt) const;
 	void AddRawBatchData(ClientContext &context, GlobalSinkState &gstate_p, idx_t batch_index,
 	                     unique_ptr<FixedRawBatchData> collection) const;
-	void RepartitionBatches(ClientContext &context, GlobalSinkState &gstate_p, bool final = false) const;
-	void FlushBatchData(ClientContext &context, GlobalSinkState &gstate_p) const;
+	//! Prepare the batches that are ready, and flush them with the interrupt state
+	void RepartitionBatches(ClientContext &context, GlobalSinkState &gstate_p, const InterruptState &flush_interrupt,
+	                        bool final = false) const;
+	//! Flush the prepared batches in order, returns BLOCKED if a flush blocked with the interrupt state
+	CopyToResultType FlushBatchData(ClientContext &context, GlobalSinkState &gstate_p,
+	                                const InterruptState &interrupt_state) const;
 	SinkFinalizeType FinalFlush(ClientContext &context, GlobalSinkState &gstate_p) const;
 
 private:

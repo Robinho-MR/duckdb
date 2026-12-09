@@ -16,6 +16,7 @@
 #include "duckdb/common/enums/copy_option_mode.hpp"
 #include "duckdb/common/insertion_order_preserving_map.hpp"
 #include "duckdb/common/optional_ptr.hpp"
+#include "duckdb/parallel/interrupt.hpp"
 
 namespace duckdb {
 
@@ -134,6 +135,34 @@ struct CopyToPropagateStatsInput {
 	const vector<optional_ptr<BaseStatistics>> &column_stats;
 };
 
+//! The result of sinking a chunk into, or flushing a batch with, a copy function
+enum class CopyToResultType : uint8_t {
+	//! The input was written
+	FINISHED,
+	//! The input was not written: the function registered the interrupt state, and calls it back once it can continue.
+	//! The function is then called again with the same input
+	BLOCKED
+};
+
+struct CopyToSinkInput {
+	const FunctionData &bind_data;
+	GlobalFunctionData &global_state;
+	LocalFunctionData &local_state;
+	DataChunk &chunk;
+	//! The function only returns BLOCKED if it can call back the interrupt state (CanCallback()), it writes the chunk
+	//! otherwise
+	const InterruptState &interrupt_state;
+};
+
+struct CopyToFlushBatchInput {
+	const FunctionData &bind_data;
+	GlobalFunctionData &global_state;
+	PreparedBatchData &batch;
+	//! The function only returns BLOCKED if it can call back the interrupt state (CanCallback()), it writes the batch
+	//! otherwise
+	const InterruptState &interrupt_state;
+};
+
 enum class CopyFunctionExecutionMode { REGULAR_COPY_TO_FILE, PARALLEL_COPY_TO_FILE, BATCH_COPY_TO_FILE };
 
 typedef BoundStatement (*copy_to_plan_t)(Binder &binder, CopyStatement &stmt);
@@ -146,8 +175,7 @@ typedef unique_ptr<LocalFunctionData> (*copy_to_initialize_local_t)(ExecutionCon
 typedef unique_ptr<GlobalFunctionData> (*copy_to_initialize_global_t)(ClientContext &context,
                                                                       const FunctionData &bind_data,
                                                                       const string &file_path);
-typedef void (*copy_to_sink_t)(ExecutionContext &context, const FunctionData &bind_data, GlobalFunctionData &gstate,
-                               LocalFunctionData &lstate, DataChunk &input);
+typedef CopyToResultType (*copy_to_sink_t)(ExecutionContext &context, CopyToSinkInput &input);
 typedef void (*copy_to_combine_t)(ExecutionContext &context, const FunctionData &bind_data, GlobalFunctionData &gstate,
                                   LocalFunctionData &lstate);
 typedef void (*copy_to_finalize_t)(ClientContext &context, const FunctionData &bind_data, GlobalFunctionData &gstate);
@@ -165,8 +193,7 @@ typedef CopyFunctionExecutionMode (*copy_to_execution_mode_t)(bool preserve_inse
 typedef unique_ptr<PreparedBatchData> (*copy_prepare_batch_t)(ClientContext &context, const FunctionData &bind_data,
                                                               GlobalFunctionData &gstate,
                                                               unique_ptr<ColumnDataCollection> collection);
-typedef void (*copy_flush_batch_t)(ClientContext &context, const FunctionData &bind_data, GlobalFunctionData &gstate,
-                                   PreparedBatchData &batch);
+typedef CopyToResultType (*copy_flush_batch_t)(ClientContext &context, CopyToFlushBatchInput &input);
 
 typedef optional_idx (*copy_default_batch_size_t)();
 typedef optional_idx (*copy_default_batch_size_bytes_t)();
@@ -252,6 +279,15 @@ class CopyFunction : public Function { // NOLINT: work-around bug in clang-tidy
 public:
 	explicit CopyFunction(const Identifier &name);
 
+public:
+	//! Sink a chunk into the copy function, without blocking
+	DUCKDB_API void Sink(ExecutionContext &context, const FunctionData &bind_data, GlobalFunctionData &gstate,
+	                     LocalFunctionData &lstate, DataChunk &chunk) const;
+	//! Flush a prepared batch with the copy function, without blocking
+	DUCKDB_API void FlushBatch(ClientContext &context, const FunctionData &bind_data, GlobalFunctionData &gstate,
+	                           PreparedBatchData &batch) const;
+
+public:
 	//! Plan rewrite copy function
 	copy_to_plan_t plan;
 	copy_to_select_t copy_to_select;

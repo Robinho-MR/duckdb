@@ -69,10 +69,11 @@ public:
 	PrepareBatch(ClientContext &context, GlobalSinkState &gstate_p, FileStateHandle &file_state,
 	             const std::function<void(FileStateHandle &)> &create_file_state_fun,
 	             unique_ptr<ColumnDataCollection> batch) const;
-	void FlushBatch(ClientContext &context, GlobalSinkState &gstate_p, FileStateHandle &file_state,
-	                const std::function<void(FileStateHandle &)> &create_file_state_fun,
-	                const CopyFunctionBatchAnalyzer &batch_analyzer,
-	                unique_ptr<PreparedBatchData> prepared_batch) const;
+	//! Flush a prepared batch, returns BLOCKED (without flushing it) only if the interrupt state can call back
+	CopyToResultType FlushBatch(ClientContext &context, GlobalSinkState &gstate_p, FileStateHandle &file_state,
+	                            const std::function<void(FileStateHandle &)> &create_file_state_fun,
+	                            const CopyFunctionBatchAnalyzer &batch_analyzer, PreparedBatchData &prepared_batch,
+	                            const InterruptState &interrupt_state) const;
 
 public:
 	//===--------------------------------------------------------------------===//

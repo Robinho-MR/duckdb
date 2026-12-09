@@ -1,0 +1,26 @@
+diff --git a/src/excel/xlsx/copy_xlsx.cpp b/src/excel/xlsx/copy_xlsx.cpp
+--- a/src/excel/xlsx/copy_xlsx.cpp
++++ b/src/excel/xlsx/copy_xlsx.cpp
+@@ -381,8 +381,8 @@
+ //------------------------------------------------------------------------------
+ // Sink
+ //------------------------------------------------------------------------------
+-static void Sink(ExecutionContext &context, const FunctionData &bind_data, GlobalFunctionData &gstate,
+-                 LocalFunctionData &lstate, DataChunk &input) {
++static void SinkChunk(ExecutionContext &context, const FunctionData &bind_data, GlobalFunctionData &gstate,
++                      LocalFunctionData &lstate, DataChunk &input) {
+ 	auto &data = bind_data.Cast<WriteXLSXData>();
+ 	auto &state = gstate.Cast<GlobalWriteXLSXData>();
+ 	WriteDispatch writer {state};
+@@ -618,7 +618,10 @@
+ 	info.copy_to_bind = Bind;
+ 	info.copy_to_initialize_global = InitGlobal;
+ 	info.copy_to_initialize_local = InitLocal;
+-	info.copy_to_sink = Sink;
++	info.copy_to_sink = [](ExecutionContext &context, CopyToSinkInput &input) {
++		SinkChunk(context, input.bind_data, input.global_state, input.local_state, input.chunk);
++		return CopyToResultType::FINISHED;
++	};
+ 	info.copy_to_combine = Combine;
+ 	info.copy_to_finalize = Finalize;
+ 	info.execution_mode = ExecutionMode;

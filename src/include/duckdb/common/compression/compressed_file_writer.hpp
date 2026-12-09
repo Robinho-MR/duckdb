@@ -14,6 +14,7 @@
 
 namespace duckdb {
 class ClientContext;
+class InterruptState;
 class TaskExecutor;
 struct CompressedFileWriterState;
 
@@ -21,7 +22,7 @@ struct CompressedFileWriterState;
 //! their own (BGZF members for gzip, zstd frames that store their content size), so readers decompress them in
 //! parallel. The frames are compressed by running the compress function of the codec in the compression schema, in
 //! parallel by tasks on the scheduler, and are written to the target in order by the thread that writes.
-//! Calls into the writer must be serialized.
+//! Calls into the writer must be serialized, except for BlockWrite.
 class CompressedFileWriter : public WriteStream {
 public:
 	DUCKDB_API CompressedFileWriter(ClientContext &context, const string &codec, WriteStream &target, string path);
@@ -29,6 +30,10 @@ public:
 
 public:
 	DUCKDB_API void WriteData(const_data_ptr_t buffer, idx_t write_size) override;
+	//! Whether a write should wait for the compression of the frames written before: the interrupt state is then
+	//! registered, and called back once a frame is compressed. A write that does not wait helps compressing, or waits
+	//! itself, when too many frames are pending
+	DUCKDB_API bool BlockWrite(const InterruptState &interrupt_state);
 	//! Compress and write what was not written yet, once all data was written. An empty stream is written as one
 	//! empty frame
 	DUCKDB_API void Finish();
@@ -47,6 +52,10 @@ private:
 	unique_ptr<TaskExecutor> executor;
 	idx_t frame_size;
 	idx_t max_tasks;
+	//! The uncompressed frames above which BlockWrite blocks
+	idx_t block_frames;
+	//! The pending frames above which a write helps compressing, or waits
+	idx_t max_pending_frames;
 	idx_t bytes_written = 0;
 	bool wrote_frame = false;
 	bool finished = false;

@@ -576,6 +576,11 @@ public:
 	ColumnDataAppendState batch_append_state;
 	//! Cuts chunks so BATCH_SIZE_BYTES is reachable
 	unique_ptr<CopyBatchSlicer> batch_slicer;
+	//! A prepared batch whose flush blocked, flushed before the rest of the chunk is sunk (unpartitioned write)
+	unique_ptr<PreparedBatchData> blocked_batch;
+	unique_ptr<CopyFunctionBatchAnalyzer> blocked_batch_analyzer;
+	//! The offset in the chunk to continue at once the blocked batch is flushed
+	idx_t blocked_chunk_offset = 0;
 
 	//! Local state (partitioned write)
 	unique_ptr<PartitionedCopyLocalState> partitioned_copy_local_state;
@@ -4320,8 +4325,9 @@ void PartitionedCopy::FlushPreparedPartitionBatch(const vector<Value> &values, P
 	const auto create_file_state_fun = [&](FileStateHandle &file_state) {
 		RequestPartitionFileState(file_state, values);
 	};
+	InterruptState no_interrupts;
 	op.FlushBatch(context, copy_gstate, write_info.file_state, create_file_state_fun, batch->batch_analyzer,
-	              std::move(batch->prepared_batch));
+	              *batch->prepared_batch, no_interrupts);
 }
 
 void PartitionedCopy::FlushDelayedPartitionRun(const vector<Value> &values, PartitionWriteInfo &write_info,
@@ -5045,7 +5051,6 @@ SinkResultType PhysicalCopyToFile::Sink(ExecutionContext &context, DataChunk &ch
 		}
 		return result;
 	}
-	lstate.total_rows_copied += chunk.size();
 
 	if (per_thread_output) {
 		if (!lstate.global_file_state) {
@@ -5057,6 +5062,16 @@ SinkResultType PhysicalCopyToFile::Sink(ExecutionContext &context, DataChunk &ch
 	auto &file_state = per_thread_output ? lstate.global_file_state : gstate.global_state;
 
 	idx_t offset = 0;
+	if (lstate.blocked_batch) {
+		// the sink is called again with the same chunk: flush the batch that blocked, and continue after it
+		if (FlushBatch(context.client, gstate, file_state, gstate.create_file_state_fun, *lstate.blocked_batch_analyzer,
+		               *lstate.blocked_batch, input.interrupt_state) == CopyToResultType::BLOCKED) {
+			return SinkResultType::BLOCKED;
+		}
+		lstate.blocked_batch.reset();
+		lstate.blocked_batch_analyzer.reset();
+		offset = lstate.blocked_chunk_offset;
+	}
 	while (offset < chunk.size()) {
 		if (!lstate.batch) {
 			if (!parallel && !per_thread_output) {
@@ -5075,10 +5090,18 @@ SinkResultType PhysicalCopyToFile::Sink(ExecutionContext &context, DataChunk &ch
 		const CopyFunctionBatchAnalyzer batch_analyzer(*lstate.batch, batch_size, batch_size_bytes);
 		if (batch_analyzer.MeetsFlushCriteria()) {
 			lstate.batch_append_state.current_chunk_state.handles.clear();
-			PrepareAndFlushBatch(context.client, gstate, file_state, gstate.create_file_state_fun,
-			                     std::move(lstate.batch));
+			auto prepared =
+			    PrepareBatch(context.client, gstate, file_state, gstate.create_file_state_fun, std::move(lstate.batch));
+			if (FlushBatch(context.client, gstate, file_state, gstate.create_file_state_fun, prepared.first,
+			               *prepared.second, input.interrupt_state) == CopyToResultType::BLOCKED) {
+				lstate.blocked_batch = std::move(prepared.second);
+				lstate.blocked_batch_analyzer = make_uniq<CopyFunctionBatchAnalyzer>(prepared.first);
+				lstate.blocked_chunk_offset = offset;
+				return SinkResultType::BLOCKED;
+			}
 		}
 	}
+	lstate.total_rows_copied += chunk.size();
 
 	return SinkResultType::NEED_MORE_INPUT;
 }
@@ -5197,7 +5220,9 @@ void PhysicalCopyToFile::PrepareAndFlushBatch(ClientContext &context, GlobalSink
                                               unique_ptr<ColumnDataCollection> batch) const {
 	auto [batch_analyzer, prepared_batch] =
 	    PrepareBatch(context, gstate_p, file_state, create_file_state_fun, std::move(batch));
-	FlushBatch(context, gstate_p, file_state, create_file_state_fun, batch_analyzer, std::move(prepared_batch));
+	// without an interrupt state the copy function does not block
+	InterruptState no_interrupts;
+	FlushBatch(context, gstate_p, file_state, create_file_state_fun, batch_analyzer, *prepared_batch, no_interrupts);
 }
 
 //===--------------------------------------------------------------------===//
@@ -5236,7 +5261,7 @@ static void FlushLegacyCopyBatch(ClientContext &context, const CopyFunction &fun
 	ExecutionContext execution_context(context, thread_context, nullptr);
 	auto local_state = function.copy_to_initialize_local(execution_context, bind_data);
 	for (auto &chunk : legacy_batch.collection->Chunks()) {
-		function.copy_to_sink(execution_context, bind_data, gstate, *local_state, chunk);
+		function.Sink(execution_context, bind_data, gstate, *local_state, chunk);
 	}
 	function.copy_to_combine(execution_context, bind_data, gstate, *local_state);
 }
@@ -5267,10 +5292,12 @@ PhysicalCopyToFile::PrepareBatch(ClientContext &context, GlobalSinkState &gstate
 	return {batch_analyzer, function.prepare_batch(context, *bind_data, *prepare_global_state->data, std::move(batch))};
 }
 
-void PhysicalCopyToFile::FlushBatch(ClientContext &context, GlobalSinkState &gstate_p, FileStateHandle &file_state,
-                                    const std::function<void(FileStateHandle &)> &create_file_state_fun,
-                                    const CopyFunctionBatchAnalyzer &batch_analyzer,
-                                    unique_ptr<PreparedBatchData> prepared_batch) const {
+CopyToResultType PhysicalCopyToFile::FlushBatch(ClientContext &context, GlobalSinkState &gstate_p,
+                                                FileStateHandle &file_state,
+                                                const std::function<void(FileStateHandle &)> &create_file_state_fun,
+                                                const CopyFunctionBatchAnalyzer &batch_analyzer,
+                                                PreparedBatchData &prepared_batch,
+                                                const InterruptState &interrupt_state) const {
 	auto &gstate = gstate_p.Cast<CopyToFileGlobalState>();
 
 	while (true) {
@@ -5309,19 +5336,23 @@ void PhysicalCopyToFile::FlushBatch(ClientContext &context, GlobalSinkState &gst
 			}
 		} else {
 			global_guard.unlock();
+			if (UsesLegacyCopyBatchAPI(function)) {
+				FlushLegacyCopyBatch(context, function, *bind_data, *ready_file_state->data, prepared_batch);
+			} else {
+				CopyToFlushBatchInput flush_input {*bind_data, *ready_file_state->data, prepared_batch,
+				                                   interrupt_state};
+				if (function.flush_batch(context, flush_input) == CopyToResultType::BLOCKED) {
+					D_ASSERT(interrupt_state.CanCallback());
+					return CopyToResultType::BLOCKED;
+				}
+			}
 			ready_file_state->num_batches++;
-
 			DUCKDB_LOG(context, PhysicalOperatorLogType, *this, "PhysicalCopyToFile", "FlushBatch",
 			           {{"file", ready_file_state->path},
 			            {"rows", to_string(batch_analyzer.current_batch_size)},
 			            {"size", to_string(batch_analyzer.current_batch_size_bytes)},
 			            {"reason", EnumUtil::ToString(batch_analyzer.ToReason())}});
-			if (UsesLegacyCopyBatchAPI(function)) {
-				FlushLegacyCopyBatch(context, function, *bind_data, *ready_file_state->data, *prepared_batch);
-			} else {
-				function.flush_batch(context, *bind_data, *ready_file_state->data, *prepared_batch);
-			}
-			break;
+			return CopyToResultType::FINISHED;
 		}
 	}
 }

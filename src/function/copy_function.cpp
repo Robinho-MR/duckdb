@@ -12,6 +12,24 @@ CopyFunction::CopyFunction(const Identifier &name)
       desired_batch_size(nullptr), serialize(nullptr), deserialize(nullptr), copy_from_bind(nullptr) {
 }
 
+void CopyFunction::Sink(ExecutionContext &context, const FunctionData &bind_data, GlobalFunctionData &gstate,
+                        LocalFunctionData &lstate, DataChunk &chunk) const {
+	InterruptState no_interrupts;
+	CopyToSinkInput input {bind_data, gstate, lstate, chunk, no_interrupts};
+	if (copy_to_sink(context, input) == CopyToResultType::BLOCKED) {
+		throw InternalException("Copy function \"%s\" blocked a sink that cannot block", name);
+	}
+}
+
+void CopyFunction::FlushBatch(ClientContext &context, const FunctionData &bind_data, GlobalFunctionData &gstate,
+                              PreparedBatchData &batch) const {
+	InterruptState no_interrupts;
+	CopyToFlushBatchInput input {bind_data, gstate, batch, no_interrupts};
+	if (flush_batch(context, input) == CopyToResultType::BLOCKED) {
+		throw InternalException("Copy function \"%s\" blocked a batch flush that cannot block", name);
+	}
+}
+
 CopyOption::CopyOption() : type(LogicalType::ANY), mode(CopyOptionMode::READ_WRITE) {
 }
 

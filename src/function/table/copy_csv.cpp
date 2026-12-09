@@ -300,6 +300,11 @@ struct GlobalWriteCSVData : public GlobalFunctionData {
 		writer.Flush(local_state);
 	}
 
+	//! Whether a write waits for the compression of the data written before, see CompressedFileWriter::BlockWrite
+	bool BlockWrite(const InterruptState &interrupt_state) {
+		return compressed_writer && compressed_writer->BlockWrite(interrupt_state);
+	}
+
 	void Close() {
 		if (compressed_writer) {
 			compressed_writer->Finish();
@@ -360,13 +365,16 @@ static void WriteCSVChunkInternal(CSVWriter &writer, CSVWriterState &writer_loca
 	writer.WriteChunk(cast_chunk, writer_local_state);
 }
 
-static void WriteCSVSink(ExecutionContext &context, const FunctionData &bind_data, GlobalFunctionData &gstate,
-                         LocalFunctionData &lstate, DataChunk &input) {
-	auto &local_data = lstate.Cast<LocalWriteCSVData>();
-	auto &global_state = gstate.Cast<GlobalWriteCSVData>();
+static CopyToResultType WriteCSVSink(ExecutionContext &context, CopyToSinkInput &input) {
+	auto &local_data = input.local_state.Cast<LocalWriteCSVData>();
+	auto &global_state = input.global_state.Cast<GlobalWriteCSVData>();
+	if (global_state.BlockWrite(input.interrupt_state)) {
+		return CopyToResultType::BLOCKED;
+	}
 
-	WriteCSVChunkInternal(global_state.GetWriter(), local_data.writer_local_state, local_data.cast_chunk, input,
+	WriteCSVChunkInternal(global_state.GetWriter(), local_data.writer_local_state, local_data.cast_chunk, input.chunk,
 	                      local_data.executor);
+	return CopyToResultType::FINISHED;
 }
 
 //===--------------------------------------------------------------------===//
@@ -447,12 +455,15 @@ unique_ptr<PreparedBatchData> WriteCSVPrepareBatch(ClientContext &context, const
 //===--------------------------------------------------------------------===//
 // Flush Batch
 //===--------------------------------------------------------------------===//
-void WriteCSVFlushBatch(ClientContext &context, const FunctionData &bind_data, GlobalFunctionData &gstate,
-                        PreparedBatchData &batch) {
-	auto &csv_batch = batch.Cast<WriteCSVBatchData>();
-	auto &global_state = gstate.Cast<GlobalWriteCSVData>();
+CopyToResultType WriteCSVFlushBatch(ClientContext &context, CopyToFlushBatchInput &input) {
+	auto &csv_batch = input.batch.Cast<WriteCSVBatchData>();
+	auto &global_state = input.global_state.Cast<GlobalWriteCSVData>();
+	if (global_state.BlockWrite(input.interrupt_state)) {
+		return CopyToResultType::BLOCKED;
+	}
 	global_state.Flush(*csv_batch.writer_local_state);
 	global_state.StoreLocalState(std::move(csv_batch.writer_local_state));
+	return CopyToResultType::FINISHED;
 }
 
 //===--------------------------------------------------------------------===//

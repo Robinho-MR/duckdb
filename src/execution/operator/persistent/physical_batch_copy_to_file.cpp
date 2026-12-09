@@ -24,11 +24,25 @@ struct ActiveFlushGuard {
 		bool_value = true;
 	}
 	~ActiveFlushGuard() {
-		bool_value = false;
+		Release();
+	}
+
+	void Release() {
+		if (!released) {
+			released = true;
+			bool_value = false;
+		}
 	}
 
 	atomic<bool> &bool_value;
+	bool released = false;
 };
+
+//! An interrupt state that can be called back, but whose callback does nothing: a flush that blocks with it is left
+//! to the sinks, which flush it again with their own interrupt state
+static InterruptState TryFlushInterrupt() {
+	return InterruptState(weak_ptr<InterruptDoneSignalState>());
+}
 
 PhysicalBatchCopyToFile::PhysicalBatchCopyToFile(PhysicalPlan &physical_plan, vector<LogicalType> types,
                                                  CopyFunction function_p, cow_ptr<FunctionData> bind_data_p,
@@ -116,6 +130,8 @@ public:
 	atomic<idx_t> flushed_batch_index;
 	//! Whether or not any thread is flushing
 	atomic<bool> any_flushing;
+	//! Whether a flush blocked without an interrupt state that is called back: the sinks flush again
+	atomic<bool> flush_blocked {false};
 	//! Minimum memory per thread
 	idx_t minimum_memory_per_thread;
 	//! Written file info (for RETURN_STATS)
@@ -222,6 +238,10 @@ SinkResultType PhysicalBatchCopyToFile::Sink(ExecutionContext &context, DataChun
 	auto &state = input.local_state.Cast<FixedBatchCopyLocalState>();
 	auto &gstate = input.global_state.Cast<FixedBatchCopyGlobalState>();
 	auto &memory_manager = gstate.memory_manager;
+	if (gstate.flush_blocked &&
+	    FlushBatchData(context.client, gstate, input.interrupt_state) == CopyToResultType::BLOCKED) {
+		return SinkResultType::BLOCKED;
+	}
 	auto batch_index = state.partition_info.batch_index.GetIndex();
 	memory_manager.UpdateMinBatchIndex(state.partition_info.min_batch_index.GetIndex());
 	if (memory_manager.IsMinimumBatchIndex(batch_index) &&
@@ -230,7 +250,7 @@ SinkResultType PhysicalBatchCopyToFile::Sink(ExecutionContext &context, DataChun
 		annotated_lock_guard<annotated_mutex> guard(gstate.repartition_lock);
 	}
 	if (!memory_manager.IsMinimumBatchIndex(batch_index) && memory_manager.OutOfMemory(batch_index)) {
-		RepartitionBatches(context.client, gstate);
+		RepartitionBatches(context.client, gstate, TryFlushInterrupt());
 		annotated_lock_guard<annotated_mutex> guard(memory_manager.lock);
 		if (!memory_manager.IsMinimumBatchIndex(batch_index) &&
 		    memory_manager.GetUnflushedMemory() >= memory_manager.AvailableMemory()) {
@@ -266,10 +286,11 @@ SinkCombineResultType PhysicalBatchCopyToFile::Combine(ExecutionContext &context
 	gstate.rows_copied += state.rows_copied;
 
 	// add any final remaining local batches
-	AddLocalBatch(context.client, gstate, state);
+	AddLocalBatch(context.client, gstate, state, InterruptState());
 
 	memory_manager.UpdateMinBatchIndex(state.partition_info.min_batch_index.GetIndex());
-	RepartitionBatches(context.client, gstate);
+	// the sinks that would flush a blocked batch again are finishing: flush without blocking
+	RepartitionBatches(context.client, gstate, InterruptState());
 
 	return SinkCombineResultType::FINISHED;
 }
@@ -279,7 +300,7 @@ SinkCombineResultType PhysicalBatchCopyToFile::Combine(ExecutionContext &context
 //===--------------------------------------------------------------------===//
 SinkFinalizeType PhysicalBatchCopyToFile::FinalFlush(ClientContext &context, GlobalSinkState &gstate_p) const {
 	auto &gstate = gstate_p.Cast<FixedBatchCopyGlobalState>();
-	FlushBatchData(context, gstate_p);
+	FlushBatchData(context, gstate_p, InterruptState());
 	if (gstate.scheduled_batch_index != gstate.flushed_batch_index) {
 		throw InternalException("Not all batches were flushed to disk - incomplete file?");
 	}
@@ -304,7 +325,7 @@ SinkFinalizeType PhysicalBatchCopyToFile::FinalFlush(ClientContext &context, Glo
 
 SinkFinalizeType PhysicalBatchCopyToFile::Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
                                                    OperatorSinkFinalizeInput &input) const {
-	RepartitionBatches(context, input.global_state, true);
+	RepartitionBatches(context, input.global_state, InterruptState(), true);
 	return FinalFlush(context, input.global_state);
 }
 
@@ -314,9 +335,10 @@ SinkFinalizeType PhysicalBatchCopyToFile::Finalize(Pipeline &pipeline, Event &ev
 class PrepareBatchTask : public BaseExecutorTask {
 public:
 	PrepareBatchTask(TaskExecutor &executor, const PhysicalBatchCopyToFile &op, ClientContext &context,
-	                 FixedBatchCopyGlobalState &gstate, idx_t batch_index, unique_ptr<FixedRawBatchData> batch_data)
+	                 FixedBatchCopyGlobalState &gstate, idx_t batch_index, unique_ptr<FixedRawBatchData> batch_data,
+	                 const InterruptState &flush_interrupt)
 	    : BaseExecutorTask(executor), op(op), context(context), gstate(gstate), batch_index(batch_index),
-	      batch_data(std::move(batch_data)) {
+	      batch_data(std::move(batch_data)), flush_interrupt(flush_interrupt) {
 	}
 
 	void ExecuteTask() override {
@@ -326,7 +348,7 @@ public:
 		    op.function.prepare_batch(context, *op.bind_data, *gstate.prepare_state.load(std::memory_order_acquire),
 		                              std::move(batch_data->collection));
 		gstate.AddBatchData(batch_index, std::move(prepared_batch), memory_usage, batch_analyzer);
-		op.FlushBatchData(context, gstate);
+		op.FlushBatchData(context, gstate, flush_interrupt);
 	}
 
 	string TaskType() const override {
@@ -339,6 +361,7 @@ private:
 	FixedBatchCopyGlobalState &gstate;
 	idx_t batch_index;
 	unique_ptr<FixedRawBatchData> batch_data;
+	InterruptState flush_interrupt;
 };
 
 //===--------------------------------------------------------------------===//
@@ -356,7 +379,8 @@ void PhysicalBatchCopyToFile::AddRawBatchData(ClientContext &context, GlobalSink
 	}
 }
 
-void PhysicalBatchCopyToFile::RepartitionBatches(ClientContext &context, GlobalSinkState &gstate_p, bool final) const {
+void PhysicalBatchCopyToFile::RepartitionBatches(ClientContext &context, GlobalSinkState &gstate_p,
+                                                 const InterruptState &flush_interrupt, bool final) const {
 	auto &gstate = gstate_p.Cast<FixedBatchCopyGlobalState>();
 	annotated_unique_lock<annotated_mutex> guard(gstate.lock);
 	annotated_unique_lock<annotated_mutex> repartition_guard(gstate.repartition_lock, std::try_to_lock);
@@ -371,11 +395,11 @@ void PhysicalBatchCopyToFile::RepartitionBatches(ClientContext &context, GlobalS
 	                    gstate.memory_manager.AvailableMemory() / gstate.minimum_memory_per_thread + 1);
 	idx_t pending_tasks = 0;
 	auto schedule_batch = [&](unique_ptr<FixedRawBatchData> batch) {
-		executor.ScheduleTask(make_uniq<PrepareBatchTask>(executor, *this, context, gstate,
-		                                                  gstate.scheduled_batch_index++, std::move(batch)));
+		executor.ScheduleTask(make_uniq<PrepareBatchTask>(
+		    executor, *this, context, gstate, gstate.scheduled_batch_index++, std::move(batch), flush_interrupt));
 		if (++pending_tasks >= max_tasks) {
 			executor.WorkOnTasks();
-			FlushBatchData(context, gstate);
+			FlushBatchData(context, gstate, flush_interrupt);
 			pending_tasks = 0;
 		}
 	};
@@ -475,7 +499,7 @@ void PhysicalBatchCopyToFile::RepartitionBatches(ClientContext &context, GlobalS
 			append_batch.reset();
 		}
 		executor.WorkOnTasks();
-		FlushBatchData(context, gstate);
+		FlushBatchData(context, gstate, flush_interrupt);
 		pending_tasks = 0;
 		guard.lock();
 		if (append_batch && append_batch->collection->Count() > 0) {
@@ -484,7 +508,8 @@ void PhysicalBatchCopyToFile::RepartitionBatches(ClientContext &context, GlobalS
 	}
 }
 
-void PhysicalBatchCopyToFile::FlushBatchData(ClientContext &context, GlobalSinkState &gstate_p) const {
+CopyToResultType PhysicalBatchCopyToFile::FlushBatchData(ClientContext &context, GlobalSinkState &gstate_p,
+                                                         const InterruptState &interrupt_state) const {
 	auto &gstate = gstate_p.Cast<FixedBatchCopyGlobalState>();
 	auto &memory_manager = gstate.memory_manager;
 
@@ -494,9 +519,10 @@ void PhysicalBatchCopyToFile::FlushBatchData(ClientContext &context, GlobalSinkS
 	{
 		annotated_lock_guard<annotated_mutex> l(gstate.flush_lock);
 		if (gstate.any_flushing) {
-			return;
+			return CopyToResultType::FINISHED;
 		}
 		gstate.any_flushing = true;
+		gstate.flush_blocked = false;
 	}
 	ActiveFlushGuard active_flush(gstate.any_flushing);
 	while (true) {
@@ -519,12 +545,30 @@ void PhysicalBatchCopyToFile::FlushBatchData(ClientContext &context, GlobalSinkS
 			gstate.batch_data.erase(entry);
 		}
 		RotateFile(context, gstate_p);
+		CopyToFlushBatchInput flush_input {*bind_data, *gstate.global_state, *batch_data->prepared_data,
+		                                   interrupt_state};
+		if (function.flush_batch(context, flush_input) == CopyToResultType::BLOCKED) {
+			D_ASSERT(interrupt_state.CanCallback());
+			{
+				// put the batch back, it is flushed first the next time
+				annotated_lock_guard<annotated_mutex> l(gstate.lock);
+				gstate.batch_data[gstate.flushed_batch_index] = std::move(batch_data);
+			}
+			{
+				annotated_lock_guard<annotated_mutex> l(gstate.flush_lock);
+				gstate.flush_blocked = true;
+				active_flush.Release();
+			}
+			// sinks that wait for memory are woken up to flush again
+			annotated_lock_guard<annotated_mutex> guard(memory_manager.lock);
+			memory_manager.UnblockTasks();
+			return CopyToResultType::BLOCKED;
+		}
 		DUCKDB_LOG(context, PhysicalOperatorLogType, *this, "PhysicalBatchCopyToFile", "FlushBatch",
 		           {{"file", gstate.current_file_path},
 		            {"rows", to_string(batch_data->batch_analyzer.current_batch_size)},
 		            {"size", to_string(batch_data->batch_analyzer.current_batch_size_bytes)},
 		            {"reason", EnumUtil::ToString(batch_data->batch_analyzer.ToReason())}});
-		function.flush_batch(context, *bind_data, *gstate.global_state, *batch_data->prepared_data);
 		gstate.current_file_batches++;
 		batch_data->prepared_data.reset();
 		memory_manager.ReduceUnflushedMemory(batch_data->memory_usage);
@@ -532,6 +576,7 @@ void PhysicalBatchCopyToFile::FlushBatchData(ClientContext &context, GlobalSinkS
 		annotated_lock_guard<annotated_mutex> guard(memory_manager.lock);
 		memory_manager.UnblockTasks();
 	}
+	return CopyToResultType::FINISHED;
 }
 
 void PhysicalBatchCopyToFile::RotateFile(ClientContext &context, GlobalSinkState &gstate_p) const {
@@ -563,8 +608,8 @@ void PhysicalBatchCopyToFile::RotateFile(ClientContext &context, GlobalSinkState
 //===--------------------------------------------------------------------===//
 // Next Batch
 //===--------------------------------------------------------------------===//
-void PhysicalBatchCopyToFile::AddLocalBatch(ClientContext &context, GlobalSinkState &gstate_p,
-                                            LocalSinkState &lstate) const {
+void PhysicalBatchCopyToFile::AddLocalBatch(ClientContext &context, GlobalSinkState &gstate_p, LocalSinkState &lstate,
+                                            const InterruptState &flush_interrupt) const {
 	auto &state = lstate.Cast<FixedBatchCopyLocalState>();
 	auto &gstate = gstate_p.Cast<FixedBatchCopyGlobalState>();
 	auto &memory_manager = gstate.memory_manager;
@@ -579,7 +624,7 @@ void PhysicalBatchCopyToFile::AddLocalBatch(ClientContext &context, GlobalSinkSt
 	AddRawBatchData(context, gstate, state.batch_index.GetIndex(), std::move(raw_batch));
 	// attempt to repartition to our desired batch size
 	memory_manager.UpdateMinBatchIndex(state.partition_info.min_batch_index.GetIndex());
-	RepartitionBatches(context, gstate);
+	RepartitionBatches(context, gstate, flush_interrupt);
 }
 
 SinkNextBatchType PhysicalBatchCopyToFile::NextBatch(ExecutionContext &context,
@@ -588,9 +633,13 @@ SinkNextBatchType PhysicalBatchCopyToFile::NextBatch(ExecutionContext &context,
 	auto &state = lstate.Cast<FixedBatchCopyLocalState>();
 	auto &gstate = input.global_state.Cast<FixedBatchCopyGlobalState>();
 	auto &memory_manager = gstate.memory_manager;
+	if (gstate.flush_blocked &&
+	    FlushBatchData(context.client, gstate, input.interrupt_state) == CopyToResultType::BLOCKED) {
+		return SinkNextBatchType::BLOCKED;
+	}
 
 	// add the previously finished batch (if any) to the state
-	AddLocalBatch(context.client, gstate, state);
+	AddLocalBatch(context.client, gstate, state, TryFlushInterrupt());
 
 	// update the minimum batch index
 	memory_manager.UpdateMinBatchIndex(state.partition_info.min_batch_index.GetIndex());
@@ -604,7 +653,7 @@ SinkNextBatchType PhysicalBatchCopyToFile::UpdateMinBatchIndex(ExecutionContext 
                                                                OperatorSinkNextBatchInput &input) const {
 	auto &gstate = input.global_state.Cast<FixedBatchCopyGlobalState>();
 	gstate.memory_manager.UpdateMinBatchIndex(input.local_state.partition_info.min_batch_index.GetIndex());
-	RepartitionBatches(context.client, gstate);
+	RepartitionBatches(context.client, gstate, TryFlushInterrupt());
 	return SinkNextBatchType::READY;
 }
 

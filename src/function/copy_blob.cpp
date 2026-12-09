@@ -102,11 +102,11 @@ void WriteBlobData(Context &query_context, FileHandle &handle, data_ptr_t blob_p
 //----------------------------------------------------------------------------------------------------------------------
 // Sink
 //----------------------------------------------------------------------------------------------------------------------
-void WriteBlobSink(ExecutionContext &context, const FunctionData &bind_data, GlobalFunctionData &gstate,
-                   LocalFunctionData &lstate, DataChunk &input) {
+CopyToResultType WriteBlobSink(ExecutionContext &context, CopyToSinkInput &sink_input) {
+	auto &input = sink_input.chunk;
 	D_ASSERT(input.ColumnCount() == 1);
 
-	auto &state = gstate.Cast<WriteBlobGlobalState>();
+	auto &state = sink_input.global_state.Cast<WriteBlobGlobalState>();
 	lock_guard<mutex> glock(state.lock);
 
 	auto &handle = state.handle;
@@ -119,6 +119,7 @@ void WriteBlobSink(ExecutionContext &context, const FunctionData &bind_data, Glo
 			WriteBlobData(query_context, *handle, data_ptr_cast(blob.GetDataWriteable()), blob.GetSize());
 		}
 	}
+	return CopyToResultType::FINISHED;
 }
 
 //----------------------------------------------------------------------------------------------------------------------
@@ -150,16 +151,16 @@ unique_ptr<PreparedBatchData> WriteBlobPrepareBatch(ClientContext &context, cons
 //----------------------------------------------------------------------------------------------------------------------
 // Flush Batch
 //----------------------------------------------------------------------------------------------------------------------
-void WriteBlobFlushBatch(ClientContext &context, const FunctionData &bind_data, GlobalFunctionData &gstate,
-                         PreparedBatchData &batch) {
-	auto &state = gstate.Cast<WriteBlobGlobalState>();
-	auto &blob_batch = batch.Cast<WriteBlobPreparedBatch>();
+CopyToResultType WriteBlobFlushBatch(ClientContext &context, CopyToFlushBatchInput &input) {
+	auto &state = input.global_state.Cast<WriteBlobGlobalState>();
+	auto &blob_batch = input.batch.Cast<WriteBlobPreparedBatch>();
 	lock_guard<mutex> glock(state.lock);
 
 	Context &query_context(context);
 	for (auto &blob : blob_batch.blobs) {
 		WriteBlobData(query_context, *state.handle, data_ptr_cast(blob.data()), blob.size());
 	}
+	return CopyToResultType::FINISHED;
 }
 
 //----------------------------------------------------------------------------------------------------------------------

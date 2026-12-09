@@ -6,10 +6,9 @@
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/function/file_compression_function.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/parallel/interrupt.hpp"
 #include "duckdb/parallel/task_executor.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
-
-#include <condition_variable>
 
 namespace duckdb {
 
@@ -31,9 +30,12 @@ struct PendingFrame {
 //! The state the writer shares with its compression tasks
 struct CompressedFileWriterState {
 	mutex lock;
-	std::condition_variable frame_done;
+	//! The writes that wait for frames to be compressed, called back whenever a frame is compressed
+	StateWithBlockableTasks waiters;
 	//! The frames that were handed to the compression and are not written yet, in order
 	deque<unique_ptr<PendingFrame>> frames;
+	//! The frames that were handed to the compression and are not compressed yet
+	idx_t uncompressed_frames = 0;
 	//! The executors no thread uses: one per compression task, and one for the thread that writes
 	vector<unique_ptr<FileCompressionExecutor>> idle_executors;
 	//! Input buffers of written frames, to reuse
@@ -53,11 +55,16 @@ struct CompressedFileWriterState {
 		return FindUnclaimedFrame() != nullptr;
 	}
 
-	//! Compress the oldest frame no thread compresses, returns false if there is none
-	bool CompressNextFrame() {
+	//! Compress the oldest frame no thread compresses, returns false if there is none. A task that finds none finishes
+	//! in the same step, so that a frame submitted afterwards schedules a new task
+	bool CompressNextFrame(bool is_task) {
 		unique_lock<mutex> guard(lock);
 		auto frame = FindUnclaimedFrame();
 		if (!frame) {
+			if (is_task) {
+				D_ASSERT(active_tasks > 0);
+				active_tasks--;
+			}
 			return false;
 		}
 		D_ASSERT(!idle_executors.empty());
@@ -77,14 +84,31 @@ struct CompressedFileWriterState {
 		idle_executors.push_back(std::move(executor));
 		free_inputs.push_back(std::move(frame->input));
 		frame->done = true;
-		frame_done.notify_all();
+		D_ASSERT(uncompressed_frames > 0);
+		uncompressed_frames--;
+		guard.unlock();
+		WakeWaiters();
 		return true;
 	}
 
-	void FinishTask() {
-		lock_guard<mutex> guard(lock);
-		D_ASSERT(active_tasks > 0);
-		active_tasks--;
+	//! Register the interrupt state, to be called back once a frame is compressed (must hold the lock)
+	bool Wait(const InterruptState &interrupt_state) {
+		annotated_lock_guard<annotated_mutex> guard(waiters.lock);
+		return waiters.BlockTask(interrupt_state);
+	}
+
+	void WakeWaiters() {
+		annotated_lock_guard<annotated_mutex> guard(waiters.lock);
+		waiters.UnblockTasks();
+	}
+
+	void CancelTask() {
+		{
+			lock_guard<mutex> guard(lock);
+			D_ASSERT(active_tasks > 0);
+			active_tasks--;
+		}
+		WakeWaiters();
 	}
 };
 
@@ -98,13 +122,12 @@ public:
 	}
 
 	void ExecuteTask() override {
-		while (state->CompressNextFrame()) {
+		while (state->CompressNextFrame(true)) {
 		}
-		state->FinishTask();
 	}
 
 	void Cancel() override {
-		state->FinishTask();
+		state->CancelTask();
 	}
 
 	string TaskType() const override {
@@ -128,6 +151,8 @@ CompressedFileWriter::CompressedFileWriter(ClientContext &context, const string 
 	frame_size = FileCompressionFunction::GetFrameSize(*compress);
 	auto threads = TaskScheduler::GetScheduler(context).NumberOfThreads();
 	max_tasks = threads > 1 ? threads : 0;
+	block_frames = 2 * max_tasks;
+	max_pending_frames = 4 * max_tasks + 1;
 	for (idx_t i = 0; i < max_tasks + 1; i++) {
 		state->idle_executors.push_back(make_uniq<FileCompressionExecutor>(context, *compress, path));
 	}
@@ -159,7 +184,7 @@ void CompressedFileWriter::WriteData(const_data_ptr_t buffer, idx_t write_size) 
 		if (frame.input_size == frame_size) {
 			SubmitFrame();
 			// bound the frames held in memory
-			WriteCompressedFrames(2 * max_tasks + 1);
+			WriteCompressedFrames(max_pending_frames);
 		}
 	}
 }
@@ -171,6 +196,7 @@ void CompressedFileWriter::SubmitFrame() {
 		// the submitted frame becomes claimable, a new frame is filled after it
 		auto &frame = *state->frames.back();
 		frame.claimed = false;
+		state->uncompressed_frames++;
 		auto next = make_uniq<PendingFrame>();
 		if (!state->free_inputs.empty()) {
 			next->input = std::move(state->free_inputs.back());
@@ -191,11 +217,23 @@ void CompressedFileWriter::SubmitFrame() {
 	}
 }
 
+bool CompressedFileWriter::BlockWrite(const InterruptState &interrupt_state) {
+	if (!executor || !interrupt_state.CanCallback()) {
+		return false;
+	}
+	lock_guard<mutex> guard(state->lock);
+	if (state->uncompressed_frames <= block_frames || state->active_tasks == 0) {
+		return false;
+	}
+	return state->Wait(interrupt_state);
+}
+
 void CompressedFileWriter::WriteCompressedFrames(idx_t max_pending) {
 	while (true) {
 		unique_ptr<PendingFrame> frame;
+		shared_ptr<InterruptDoneSignalState> signal;
 		{
-			unique_lock<mutex> guard(state->lock);
+			lock_guard<mutex> guard(state->lock);
 			// the frame being filled is not pending
 			auto pending_count = state->frames.size() - 1;
 			if (pending_count > 0 && state->frames.front()->done) {
@@ -204,14 +242,18 @@ void CompressedFileWriter::WriteCompressedFrames(idx_t max_pending) {
 			} else if (pending_count <= max_pending) {
 				return;
 			} else if (!state->HasUnclaimedFrame()) {
-				// other threads compress the pending frames
-				state->frame_done.wait(guard, [&]() { return state->frames.front()->done; });
-				continue;
+				// the tasks compress the pending frames: wait until one of them is compressed
+				signal = make_shared_ptr<InterruptDoneSignalState>();
+				state->Wait(InterruptState(weak_ptr<InterruptDoneSignalState>(signal)));
 			}
+		}
+		if (signal) {
+			signal->Await();
+			continue;
 		}
 		if (!frame) {
 			// help compressing
-			state->CompressNextFrame();
+			state->CompressNextFrame(false);
 			continue;
 		}
 		if (frame->error.HasError()) {

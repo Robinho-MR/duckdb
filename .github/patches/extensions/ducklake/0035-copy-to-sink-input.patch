@@ -1,0 +1,23 @@
+diff --git a/src/storage/ducklake_delete.cpp b/src/storage/ducklake_delete.cpp
+--- a/src/storage/ducklake_delete.cpp
++++ b/src/storage/ducklake_delete.cpp
+@@ -121,15 +121,15 @@
+ 		row_count++;
+ 		if (row_count >= STANDARD_VECTOR_SIZE) {
+ 			write_chunk.SetChildCardinality(row_count);
+-			copy_fun.function.copy_to_sink(execution_context, *function_data, *copy_global_state, *copy_local_state,
+-			                               write_chunk);
++			copy_fun.function.Sink(execution_context, *function_data, *copy_global_state, *copy_local_state,
++			                       write_chunk);
+ 			row_count = 0;
+ 		}
+ 	}
+ 	if (row_count > 0) {
+ 		write_chunk.SetChildCardinality(row_count);
+-		copy_fun.function.copy_to_sink(execution_context, *function_data, *copy_global_state, *copy_local_state,
+-		                               write_chunk);
++		copy_fun.function.Sink(execution_context, *function_data, *copy_global_state, *copy_local_state,
++		                       write_chunk);
+ 	}
+ 
+ 	copy_fun.function.copy_to_combine(execution_context, *function_data, *copy_global_state, *copy_local_state);
