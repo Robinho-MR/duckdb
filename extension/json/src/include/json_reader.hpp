@@ -13,6 +13,7 @@
 #pragma once
 
 #include "json_allocator.hpp"
+#include "json_block_reader.hpp"
 #include "json_functions.hpp"
 
 #include <atomic>
@@ -217,7 +218,7 @@ public:
 	//! Claims the next batch of the file for the scan state. False when all batches are claimed
 	bool ClaimBatch(JSONReaderScanState &state);
 	//! Scans the next documents of the claimed batch (0 when the batch is exhausted)
-	idx_t Scan(JSONReaderScanState &state);
+	idx_t Scan(Context &context, JSONReaderScanState &state);
 
 	//! Records a transform error found in the object `object_index` of the last scan
 	void AddTransformError(JSONReaderScanState &state, idx_t object_index, const string &error_message);
@@ -246,7 +247,7 @@ private:
 		string error_msg;
 	};
 
-	void PrepareForScan(JSONReaderScanState &state);
+	void PrepareForScan(Context &context, JSONReaderScanState &state);
 	bool ParseNextChunk(JSONReaderScanState &state);
 	bool ParseJSON(JSONReaderScanState &state, char *const json_start, const idx_t json_size, const idx_t remaining);
 	void AddParseError(JSONReaderScanState &state, idx_t line_or_object_in_buf, yyjson_read_err &err,
@@ -254,12 +255,14 @@ private:
 	void SkipOverArrayStart(JSONReaderScanState &state);
 	void FinalizeBuffer(JSONReaderScanState &state);
 	//! Reads the next buffer of the file front to back
-	bool ReadNextBuffer(JSONReaderScanState &state);
+	bool ReadNextBuffer(Context &context, JSONReaderScanState &state);
 	//! Reads the chunk that was claimed
-	void ReadChunk(JSONReaderScanState &state);
+	void ReadChunk(Context &context, JSONReaderScanState &state);
+	//! Reads from the file at a position of its (decompressed) contents, returning how many bytes there were
+	idx_t ReadAtPosition(Context &context, char *pointer, idx_t size, idx_t position);
 	idx_t GetBufferIndex();
 	void ThrowObjectSizeError(const idx_t object_size);
-	idx_t ReadSequential(char *pointer, idx_t size);
+	idx_t ReadSequential(Context &context, char *pointer, idx_t size);
 
 	void AddError(idx_t buf_index, idx_t line_or_object_in_buf, const string &error_msg);
 	void ThrowErrorsIfPossible();
@@ -275,7 +278,11 @@ private:
 	yyjson_read_flag read_flag;
 
 	std::optional<FileHandle> handle;
+	//! Reads a compressed file at any offset, instead of handle
+	std::unique_ptr<JSONBlockReader> blocks;
 	idx_t file_size = 0;
+	//! The position of the sequential reads of a file that is read in blocks
+	idx_t sequential_position = 0;
 	//! Whether the file is split in chunks that are read at an offset
 	bool partial = false;
 	idx_t chunk_size = 0;

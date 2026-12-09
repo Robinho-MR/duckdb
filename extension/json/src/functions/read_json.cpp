@@ -436,7 +436,7 @@ static unique_ptr<JSONStructureNode> DetectStructure(Context &context, JSONScanD
 	idx_t bytes_consumed = 0;
 	if (reader.ClaimBatch(state)) {
 		while (remaining != 0) {
-			const auto read_count = reader.Scan(state);
+			const auto read_count = reader.Scan(context, state);
 			if (read_count == 0) {
 				break;
 			}
@@ -677,7 +677,7 @@ idx_t JSONScanToVectors(Context &context, JSONScanGlobalState &gstate, JSONScanL
 	auto &reader = *gstate.reader;
 	auto &data = gstate.data;
 	state.ReserveBuffer(context, reader.BufferCapacity());
-	const auto count = reader.Scan(state);
+	const auto count = reader.Scan(context, state);
 	if (count == 0) {
 		return 0;
 	}
