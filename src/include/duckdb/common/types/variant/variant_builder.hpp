@@ -601,13 +601,14 @@ void EmitIterator(const NODE &root, VariantBuilder &builder) {
 			}
 			break;
 		}
-		case VariantLogicalType::ARRAY: {
+		case VariantLogicalType::ARRAY:
+		case VariantLogicalType::TYPE: {
 			auto array_iter = node.GetArrayChildren();
 			auto n = array_iter.size();
 			if (stack.size() >= stack.capacity()) {
 				stack.reserve(NextPowerOfTwo(stack.size() + 1));
 			}
-			auto block = builder.BeginContainer(VariantLogicalType::ARRAY, n);
+			auto block = builder.BeginContainer(type_id, n);
 			if (block.IsValid()) {
 				Frame frame;
 				frame.is_object = false;
