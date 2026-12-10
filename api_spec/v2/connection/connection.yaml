@@ -64,6 +64,223 @@ functions:
         kind: OUT
         description: "Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`."
     return_type: ERROR
+  connection_create_from_context:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Opens a new connection to the instance of a context, independent of the context's transaction.
+
+      Lets a callback run SQL that must not be part of the statement it is called in, such as provisioning steps that
+      commit on their own. The connection starts with the default settings and search path of a new connection, runs its
+      statements in transactions of its own (auto-commit unless it starts one with `BEGIN`), and does not see the
+      uncommitted changes or the temporary objects of the context. A failing statement of the connection does not affect
+      the context's transaction. The caller destroys it via `[[connection_destroy]]`; it may outlive the callback, but
+      not the instance.
+    role: constructor
+    belongs_to: connection
+    parameters:
+      ctx:
+        type: context
+        description: "The context whose instance the connection connects to."
+      out_conn:
+        type: connection
+        indirection: 1
+        kind: OUT
+        description: "Receives the new connection handle."
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: "Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`."
+    return_type: ERROR
+  context_get_environment_variable:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Reads an environment variable of the process, the way DuckDB reads one on behalf of a user.
+
+      Fails with `ERROR_CONFIGURATION_PERMISSION` when `enable_external_access` is off, as reading the environment is
+      external access. When the variable is not set, `present` receives false and `value` is left untouched; a variable
+      set to the empty string is present.
+    role: getter
+    belongs_to: context
+    parameters:
+      ctx:
+        type: context
+        description: "The context to read the variable for."
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the variable. Borrowed for the duration of the call.
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      value:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a pointer to the value of the variable. Borrowed from the context; valid until the next
+          call of this function through the same context handle, at most for the duration of the callback.
+      value_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*value` in bytes.
+      present:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the variable is set.
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: "Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`."
+    return_type: ERROR
+  context_autoload_extension:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Loads an extension the way DuckDB autoloads one it needs, e.g. `postgres_scanner` for `ATTACH (TYPE postgres)`.
+
+      Does nothing when the extension is loaded already. Otherwise installs it first when `autoinstall_known_extensions`
+      is on, from the autoinstall repository, then loads it. Fails with `ERROR_RESOURCE_AUTOLOAD` when installing or
+      loading fails, with the reason in the error text.
+    role: method
+    belongs_to: context
+    parameters:
+      ctx:
+        type: context
+        description: "The context to load the extension for."
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the extension. Borrowed for the duration of the call.
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: "Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`."
+    return_type: ERROR
+  context_get_extension_repository:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Looks up the extension repository stored under a name by `CREATE EXTENSION REPOSITORY`, as
+      `INSTALL ... FROM <name>` resolves it.
+
+      The repository is read from DuckDB's extension directory, through its file system: that fails with
+      `ERROR_CONFIGURATION_PERMISSION` when `enable_external_access` is off. When no repository is stored under the
+      name, `present` receives false and the outputs are left untouched. `host` receives the empty string for a
+      repository added with a prefix rather than resolved from a host.
+    role: getter
+    belongs_to: context
+    parameters:
+      ctx:
+        type: context
+        description: "The context to look the repository up for."
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the repository. Borrowed for the duration of the call.
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      path:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a pointer to the path (prefix) extensions are installed from. Borrowed from the context;
+          valid until the next call of this function through the same context handle, at most for the duration of the
+          callback.
+      path_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*path` in bytes.
+      host:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a pointer to the host the repository was resolved from, empty when it was added with a
+          prefix. Borrowed like `path`.
+      host_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*host` in bytes.
+      present:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether a repository is stored under the name.
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: "Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`."
+    return_type: ERROR
+  context_is_extension_installed_from:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Whether an extension was installed from a named extension repository (`INSTALL <extension> FROM <repository>`):
+      whether its file sits in the repository's own folder of an extension directory.
+
+      The extension directories are read through DuckDB's file system: that fails with `ERROR_CONFIGURATION_PERMISSION`
+      when `enable_external_access` is off.
+    role: getter
+    belongs_to: context
+    parameters:
+      ctx:
+        type: context
+        description: "The context to look the extension up for."
+      extension:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the extension. Borrowed for the duration of the call.
+      extension_length:
+        type: idx
+        description: The length of `extension` in bytes. `extension` must be valid UTF-8, need not be null-terminated,
+          and may be NULL only when this is 0.
+      repository:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the repository. Borrowed for the duration of the call.
+      repository_length:
+        type: idx
+        description: The length of `repository` in bytes. `repository` must be valid UTF-8, need not be null-terminated,
+          and may be NULL only when this is 0.
+      installed:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the extension is installed from the repository.
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: "Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`."
+    return_type: ERROR
   context_interrupt_check:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-11-27"]

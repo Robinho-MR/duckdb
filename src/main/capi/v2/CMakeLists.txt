@@ -18,8 +18,10 @@ add_library_unity(
   capi_v2_environment.cpp
   capi_v2_error.cpp
   capi_v2_extension.cpp
+  capi_v2_external_resource_type.cpp
   capi_v2_factory.cpp
   capi_v2_file_system.cpp
+  capi_v2_forwarding_database_type.cpp
   capi_v2_func.cpp
   capi_v2_func_aggregate.cpp
   capi_v2_func_cast.cpp
@@ -33,6 +35,7 @@ add_library_unity(
   capi_v2_func_table.cpp
   capi_v2_identifier.cpp
   capi_v2_instance.cpp
+  capi_v2_instance_ref.cpp
   capi_v2_log_sink.cpp
   capi_v2_logging.cpp
   capi_v2_logical_type.cpp

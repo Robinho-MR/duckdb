@@ -165,23 +165,6 @@ public:
 		}
 
 		auto &manager = *DBConfig::GetConfig(target).secret_manager;
-		// a type an extension defines is loaded as CREATE SECRET would load it, never defined here
-		auto owner = ExtensionHelper::FindExtensionInEntries(type, EXTENSION_SECRET_TYPES);
-		if (!owner.empty() && owner != extension_name) {
-			SecretType existing_type;
-			if (!manager.TryLookupType(type, existing_type)) {
-				throw InvalidInputException(
-				    "Secret type %s is defined by the %s extension, load it before registering provider %s", type,
-				    owner, provider);
-			}
-		}
-
-		SecretType secret_type;
-		secret_type.name = type;
-		secret_type.deserializer = KeyValueSecret::Deserialize<KeyValueSecret>;
-		secret_type.default_provider = is_default ? provider.GetIdentifierName() : string();
-		secret_type.extension = extension_name;
-
 		auto info = make_shared_ptr<CV2CreateSecretInfo>();
 		info->callback = callback;
 		info->user_data = user_data;
@@ -192,6 +175,24 @@ public:
 		function.function = CallCreateCallback;
 		function.named_parameters = named_parameters;
 		function.info = std::move(info);
+
+		// a type another extension defines is never defined here: the provider joins it, the extension defines it
+		auto owner = ExtensionHelper::FindExtensionInEntries(type, EXTENSION_SECRET_TYPES);
+		if (!owner.empty() && owner != extension_name) {
+			if (is_default) {
+				throw InvalidInputException("Only the secret function that defines the type %s can be its default "
+				                            "provider.",
+				                            type);
+			}
+			manager.RegisterSecretFunction(std::move(function), OnCreateConflict::ERROR_ON_CONFLICT);
+			return;
+		}
+
+		SecretType secret_type;
+		secret_type.name = type;
+		secret_type.deserializer = KeyValueSecret::Deserialize<KeyValueSecret>;
+		secret_type.default_provider = is_default ? provider.GetIdentifierName() : string();
+		secret_type.extension = extension_name;
 		manager.RegisterSecretFunctionAndType(std::move(function), secret_type);
 	}
 
@@ -674,4 +675,458 @@ DUCKDB_V2_ERROR duckdb_v2_connection_create_secret(duckdb_v2_connection_handle c
                                                    duckdb_v2_secret_handle *created, duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(conn);
 	return CreateSecret(Convert(conn)->context_handle, secret, on_conflict, created, err);
+}
+
+//-------------------------------------------------------- Secret storage ----------------------------------------------
+
+namespace duckdb::capiv2 {
+
+//! One request of the secret manager to a secret storage: its arguments and the answer of the callback.
+class CV2SecretStorageInfo {
+public:
+	enum class Request { LOOKUP, LIST, GET, STORE, DROP };
+
+	CV2SecretStorageInfo(Request request, const string &storage_name, CV2Factory &factory)
+	    : request(request), storage_name(storage_name), factory(factory) {
+	}
+
+	void AddSecret(const CV2Secret &secret) {
+		if (request == Request::DROP) {
+			throw InvalidInputException("A drop request is not answered with secrets.");
+		}
+		if (secret.type.empty()) {
+			throw InvalidInputException("The secret has no type.");
+		}
+		if (secret.name.empty()) {
+			throw InvalidInputException("The secret has no name.");
+		}
+		if ((request == Request::GET || request == Request::STORE) && !secrets.empty()) {
+			throw InvalidInputException("A get or store request is answered with one secret at most.");
+		}
+		auto entry = make_uniq<SecretEntry>(secret.ToKeyValueSecret());
+		entry->storage_mode = storage_name;
+		entry->persist_type =
+		    secret.persist_type == SecretPersistType::DEFAULT ? SecretPersistType::TEMPORARY : secret.persist_type;
+		secrets.push_back(std::move(entry));
+	}
+
+public:
+	Request request;
+	const string &storage_name;
+	CV2Factory &factory;
+	string path;
+	string type;
+	string name;
+	unique_ptr<CV2Secret> input;
+	OnCreateConflict on_conflict = OnCreateConflict::ERROR_ON_CONFLICT;
+	vector<unique_ptr<SecretEntry>> secrets;
+	bool found = false;
+};
+
+static auto Convert(duckdb_v2_secret_storage_info_handle info) -> CV2SecretStorageInfo * {
+	return reinterpret_cast<CV2SecretStorageInfo *>(info);
+}
+static auto Convert(CV2SecretStorageInfo *info) -> duckdb_v2_secret_storage_info_handle {
+	return reinterpret_cast<duckdb_v2_secret_storage_info_handle>(info);
+}
+
+//! The callbacks of a secret storage, copied from the handle being built into the registered storage.
+struct CV2SecretStorageCallbacks {
+	duckdb_v2_secret_storage_callback_fn lookup = nullptr;
+	duckdb_v2_secret_storage_callback_fn list = nullptr;
+	duckdb_v2_secret_storage_callback_fn get = nullptr;
+	duckdb_v2_secret_storage_callback_fn store = nullptr;
+	duckdb_v2_secret_storage_callback_fn drop = nullptr;
+	shared_ptr<CV2UserData> user_data;
+};
+
+//! A secret storage answering the requests of the secret manager through the callbacks of an extension.
+class CV2SecretStorage final : public SecretStorage {
+public:
+	CV2SecretStorage(DatabaseInstance &db, const string &name, int64_t tie_break_offset,
+	                 CV2SecretStorageCallbacks callbacks_p)
+	    : SecretStorage(name, tie_break_offset), factory(db), callbacks(std::move(callbacks_p)) {
+	}
+
+	SecretMatch LookupSecret(const string &path, const string &type,
+	                         optional_ptr<CatalogTransaction> transaction) override {
+		SecretMatch best_match;
+		if (!callbacks.lookup) {
+			return best_match;
+		}
+		CV2SecretStorageInfo info(CV2SecretStorageInfo::Request::LOOKUP, storage_name, factory);
+		info.path = path;
+		info.type = type;
+		Call(callbacks.lookup, info, transaction);
+		for (auto &entry : info.secrets) {
+			if (entry->secret->GetType() != Identifier(type)) {
+				continue;
+			}
+			best_match = SelectBestMatch(*entry, path, tie_break_offset, best_match);
+		}
+		return best_match;
+	}
+
+	vector<SecretEntry> AllSecrets(optional_ptr<CatalogTransaction> transaction) override {
+		vector<SecretEntry> result;
+		if (!callbacks.list) {
+			return result;
+		}
+		CV2SecretStorageInfo info(CV2SecretStorageInfo::Request::LIST, storage_name, factory);
+		Call(callbacks.list, info, transaction);
+		for (auto &entry : info.secrets) {
+			result.push_back(*entry);
+		}
+		return result;
+	}
+
+	unique_ptr<SecretEntry> GetSecretByName(const string &name, optional_ptr<CatalogTransaction> transaction) override {
+		if (!callbacks.get) {
+			return nullptr;
+		}
+		CV2SecretStorageInfo info(CV2SecretStorageInfo::Request::GET, storage_name, factory);
+		info.name = name;
+		Call(callbacks.get, info, transaction);
+		if (info.secrets.empty()) {
+			return nullptr;
+		}
+		return std::move(info.secrets[0]);
+	}
+
+	unique_ptr<SecretEntry> StoreSecret(unique_ptr<const BaseSecret> secret, OnCreateConflict on_conflict,
+	                                    optional_ptr<CatalogTransaction> transaction) override {
+		if (!callbacks.store) {
+			throw InvalidInputException("Secrets cannot be created in the '%s' secret storage", storage_name);
+		}
+		SecretEntry stored(std::move(secret));
+		stored.storage_mode = storage_name;
+		stored.persist_type = SecretPersistType::TEMPORARY;
+		CV2SecretStorageInfo info(CV2SecretStorageInfo::Request::STORE, storage_name, factory);
+		info.input = CV2Secret::FromEntry(stored);
+		info.input->mode = CV2Secret::Mode::READ_ONLY;
+		info.name = info.input->name.GetIdentifierName();
+		info.type = info.input->type.GetIdentifierName();
+		info.on_conflict = on_conflict;
+		Call(callbacks.store, info, transaction);
+		if (info.secrets.empty()) {
+			return make_uniq<SecretEntry>(stored);
+		}
+		return std::move(info.secrets[0]);
+	}
+
+	void DropSecretByName(const Identifier &name, OnEntryNotFound on_entry_not_found,
+	                      optional_ptr<CatalogTransaction> transaction) override {
+		CV2SecretStorageInfo info(CV2SecretStorageInfo::Request::DROP, storage_name, factory);
+		info.name = name.GetIdentifierName();
+		if (callbacks.drop) {
+			Call(callbacks.drop, info, transaction);
+		}
+		if (!info.found && on_entry_not_found == OnEntryNotFound::THROW_EXCEPTION) {
+			throw InvalidInputException("Failed to remove non-existent secret with name %s", name);
+		}
+	}
+
+private:
+	void Call(duckdb_v2_secret_storage_callback_fn callback, CV2SecretStorageInfo &info,
+	          optional_ptr<CatalogTransaction> transaction) {
+		CV2ErrorInfo err = {};
+		auto err_ptr = Convert(&err);
+		auto user_data = callbacks.user_data ? callbacks.user_data->GetData() : nullptr;
+		if (transaction && transaction->context) {
+			CV2CallbackContext callback_context(*transaction->context);
+			callback(Convert(&info), Convert(&callback_context), user_data, &err_ptr);
+		} else {
+			callback(Convert(&info), nullptr, user_data, &err_ptr);
+		}
+		if (err.HasError()) {
+			err.ThrowAsException();
+		}
+	}
+
+private:
+	CV2DatabaseFactory factory;
+	CV2SecretStorageCallbacks callbacks;
+};
+
+//! A secret storage being built, registrable on the instance it was created for.
+class CV2SecretStorageBuilder {
+public:
+	explicit CV2SecretStorageBuilder(DatabaseInstance &db) : db(db) {
+	}
+
+	DatabaseInstance &db;
+	string name;
+	int64_t tie_break_offset = 0;
+	CV2SecretStorageCallbacks callbacks;
+};
+
+static auto Convert(duckdb_v2_secret_storage_handle storage) -> CV2SecretStorageBuilder * {
+	return reinterpret_cast<CV2SecretStorageBuilder *>(storage);
+}
+static auto Convert(CV2SecretStorageBuilder *storage) -> duckdb_v2_secret_storage_handle {
+	return reinterpret_cast<duckdb_v2_secret_storage_handle>(storage);
+}
+
+//! A snapshot of the secrets of every storage.
+struct CV2SecretList {
+	vector<SecretEntry> secrets;
+};
+
+static auto Convert(duckdb_v2_secret_list_handle list) -> CV2SecretList * {
+	return reinterpret_cast<CV2SecretList *>(list);
+}
+static auto Convert(CV2SecretList *list) -> duckdb_v2_secret_list_handle {
+	return reinterpret_cast<duckdb_v2_secret_list_handle>(list);
+}
+
+} // namespace duckdb::capiv2
+
+DUCKDB_V2_ERROR duckdb_v2_secret_storage_create(duckdb_v2_factory_handle factory,
+                                                duckdb_v2_secret_storage_handle *storage,
+                                                duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(factory);
+	DUCKDB_CHECK_ARG(storage);
+	*storage = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto result = duckdb::make_uniq<CV2SecretStorageBuilder>(Convert(factory)->GetDatabase());
+		*storage = Convert(result.release());
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_secret_storage_set_name(duckdb_v2_secret_storage_handle storage, const char *name,
+                                                  idx_t name_length, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(storage);
+	DUCKDB_CHECK_STR_ARG(name, name_length);
+	return WithErrorHandler(err, [&]() { Convert(storage)->name = duckdb::string(Convert(name, name_length)); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_secret_storage_set_tie_break_offset(duckdb_v2_secret_storage_handle storage, int64_t offset,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(storage);
+	return WithErrorHandler(err, [&]() { Convert(storage)->tie_break_offset = offset; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_secret_storage_set_user_data(duckdb_v2_secret_storage_handle storage, duckdb_v2_opaque *data,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(storage);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() {
+		Convert(storage)->callbacks.user_data =
+		    duckdb::make_shared_ptr<CV2UserData>(data->ptr, data->destroy, data->equals);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_secret_storage_set_lookup_callback(duckdb_v2_secret_storage_handle storage,
+                                                             duckdb_v2_secret_storage_callback_fn callback,
+                                                             duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(storage);
+	return WithErrorHandler(err, [&]() { Convert(storage)->callbacks.lookup = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_secret_storage_set_list_callback(duckdb_v2_secret_storage_handle storage,
+                                                           duckdb_v2_secret_storage_callback_fn callback,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(storage);
+	return WithErrorHandler(err, [&]() { Convert(storage)->callbacks.list = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_secret_storage_set_get_callback(duckdb_v2_secret_storage_handle storage,
+                                                          duckdb_v2_secret_storage_callback_fn callback,
+                                                          duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(storage);
+	return WithErrorHandler(err, [&]() { Convert(storage)->callbacks.get = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_secret_storage_set_store_callback(duckdb_v2_secret_storage_handle storage,
+                                                            duckdb_v2_secret_storage_callback_fn callback,
+                                                            duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(storage);
+	return WithErrorHandler(err, [&]() { Convert(storage)->callbacks.store = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_secret_storage_set_drop_callback(duckdb_v2_secret_storage_handle storage,
+                                                           duckdb_v2_secret_storage_callback_fn callback,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(storage);
+	return WithErrorHandler(err, [&]() { Convert(storage)->callbacks.drop = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_extension_register_secret_storage(duckdb_v2_extension_handle extension,
+                                                            duckdb_v2_secret_storage_handle storage,
+                                                            duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(extension);
+	DUCKDB_CHECK_ARG(storage);
+	return WithErrorHandler(err, [&]() {
+		auto &loader = GetExtensionLoader(extension);
+		auto &self = *Convert(storage);
+		auto &db = loader.GetDatabaseInstance();
+		CheckRegistrationTarget(self.db, db, "secret storage");
+		if (self.name.empty()) {
+			throw duckdb::InvalidInputException("A name must be set for the secret storage.");
+		}
+		duckdb::SecretManager::Get(db).LoadSecretStorage(
+		    duckdb::make_uniq<CV2SecretStorage>(db, self.name, self.tie_break_offset, self.callbacks));
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_secret_storage_destroy(duckdb_v2_secret_storage_handle *storage) {
+	return WithErrorHandler(nullptr, [&]() {
+		if (!storage) {
+			return;
+		}
+		if (*storage) {
+			delete Convert(*storage);
+			*storage = nullptr;
+		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_secret_storage_info_get_argument(duckdb_v2_secret_storage_info_handle info,
+                                                           DUCKDB_V2_SECRET_STORAGE_ARGUMENT argument,
+                                                           const char **value, idx_t *value_length,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(value);
+	DUCKDB_CHECK_ARG(value_length);
+	return WithErrorHandler(err, [&]() {
+		auto &self = *Convert(info);
+		const duckdb::string *text;
+		switch (argument) {
+		case DUCKDB_V2_SECRET_STORAGE_ARGUMENT_PATH:
+			text = &self.path;
+			break;
+		case DUCKDB_V2_SECRET_STORAGE_ARGUMENT_TYPE:
+			text = &self.type;
+			break;
+		case DUCKDB_V2_SECRET_STORAGE_ARGUMENT_NAME:
+			text = &self.name;
+			break;
+		default:
+			throw duckdb::InvalidInputException("Unknown secret storage argument.");
+		}
+		*value = text->c_str();
+		*value_length = text->size();
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_secret_storage_info_get_factory(duckdb_v2_secret_storage_info_handle info,
+                                                          duckdb_v2_factory_handle *factory,
+                                                          duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(factory);
+	*factory = nullptr;
+	return WithErrorHandler(err, [&]() { *factory = Convert(&Convert(info)->factory); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_secret_storage_info_get_secret(duckdb_v2_secret_storage_info_handle info,
+                                                         duckdb_v2_secret_handle *secret,
+                                                         duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(secret);
+	*secret = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &self = *Convert(info);
+		if (!self.input) {
+			throw duckdb::InvalidInputException("Only a store request has a secret to read.");
+		}
+		*secret = Convert(self.input.get());
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_secret_storage_info_get_on_conflict(duckdb_v2_secret_storage_info_handle info,
+                                                              DUCKDB_V2_SECRET_ON_CONFLICT *on_conflict,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(on_conflict);
+	return WithErrorHandler(err, [&]() {
+		switch (Convert(info)->on_conflict) {
+		case duckdb::OnCreateConflict::IGNORE_ON_CONFLICT:
+			*on_conflict = DUCKDB_V2_SECRET_ON_CONFLICT_IGNORE;
+			break;
+		case duckdb::OnCreateConflict::REPLACE_ON_CONFLICT:
+			*on_conflict = DUCKDB_V2_SECRET_ON_CONFLICT_REPLACE;
+			break;
+		default:
+			*on_conflict = DUCKDB_V2_SECRET_ON_CONFLICT_ERROR;
+			break;
+		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_secret_storage_info_add_secret(duckdb_v2_secret_storage_info_handle info,
+                                                         duckdb_v2_secret_handle secret,
+                                                         duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(secret);
+	return WithErrorHandler(err, [&]() { Convert(info)->AddSecret(*Convert(secret)); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_secret_storage_info_set_found(duckdb_v2_secret_storage_info_handle info, bool found,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() { Convert(info)->found = found; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_context_list_secrets(duckdb_v2_context_handle ctx, duckdb_v2_secret_list_handle *list,
+                                               duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(ctx);
+	DUCKDB_CHECK_ARG(list);
+	*list = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto result = duckdb::make_uniq<CV2SecretList>();
+		Convert(ctx)->WithContext([&](duckdb::ClientContext &context) {
+			auto transaction = duckdb::CatalogTransaction::GetSystemCatalogTransaction(context);
+			result->secrets = duckdb::SecretManager::Get(context).AllSecrets(transaction);
+		});
+		*list = Convert(result.release());
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_secret_list_get_count(duckdb_v2_secret_list_handle list, idx_t *count,
+                                                duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(list);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(list)->secrets.size(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_secret_list_get_secret(duckdb_v2_secret_list_handle list, idx_t index,
+                                                 duckdb_v2_secret_handle *secret, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(list);
+	DUCKDB_CHECK_ARG(secret);
+	*secret = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &secrets = Convert(list)->secrets;
+		if (index >= secrets.size()) {
+			throw duckdb::OutOfRangeException("Secret index %llu is out of range for a list of %llu secrets.", index,
+			                                  secrets.size());
+		}
+		*secret = Convert(CV2Secret::FromEntry(secrets[index]).release());
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_secret_list_destroy(duckdb_v2_secret_list_handle *list) {
+	return WithErrorHandler(nullptr, [&]() {
+		if (!list) {
+			return;
+		}
+		if (*list) {
+			delete Convert(*list);
+			*list = nullptr;
+		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_secret_get_match_score(duckdb_v2_secret_handle secret, const char *path, idx_t path_length,
+                                                 int64_t *score, bool *matches, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(secret);
+	DUCKDB_CHECK_STR_ARG(path, path_length);
+	DUCKDB_CHECK_ARG(score);
+	DUCKDB_CHECK_ARG(matches);
+	return WithErrorHandler(err, [&]() {
+		auto result = Convert(secret)->ToKeyValueSecret()->MatchScore(duckdb::string(Convert(path, path_length)));
+		*matches = result != duckdb::NumericLimits<int64_t>::Minimum();
+		if (*matches) {
+			*score = result;
+		}
+	});
 }

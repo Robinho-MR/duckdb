@@ -1,0 +1,155 @@
+module: external resource type
+#
+# External resource types: named kinds of resources outside DuckDB (a bucket, a cluster, a stack) that
+# `CREATE EXTERNAL RESOURCE` provisions and `DROP EXTERNAL RESOURCE` reaps. A type is described by the names of the table
+# functions that implement its lifecycle, resolved when the type is used: registering one makes those calls available
+# under the type's name, the way `register_external_resource_type()` does from SQL.
+#
+# Registration is not transactional: a registered type is visible to every connection at once, is not undone by a
+# rollback, and lives for as long as the instance does. A name is claimed by its first registration.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Enums
+#-----------------------------------------------------------------------------------------------------------------------
+enums:
+  EXTERNAL_RESOURCE_TYPE_PROPERTY:
+    description: |
+      A string property of an external resource type. Set with `[[external_resource_type_set_property]]`.
+    values:
+      EXTERNAL_RESOURCE_TYPE_PROPERTY_NAME:
+        value: 0
+        description: The name of the type, e.g. `aws.s3.bucket`. Required.
+      EXTERNAL_RESOURCE_TYPE_PROPERTY_KIND:
+        value: 1
+        description: |
+          What kind of resource the type is, a free-form classification such as `catalog` (attached by
+          `ATTACH EXTERNAL RESOURCE`) or `storage`. Required.
+      EXTERNAL_RESOURCE_TYPE_PROPERTY_CREATE_FUNCTION:
+        value: 2
+        description: The table function that provisions a resource and returns its handle. Required.
+      EXTERNAL_RESOURCE_TYPE_PROPERTY_STATUS_FUNCTION:
+        value: 3
+        description: The table function that reports whether a resource is ready. Optional.
+      EXTERNAL_RESOURCE_TYPE_PROPERTY_DESTROY_FUNCTION:
+        value: 4
+        description: The table function that tears a resource down. Optional.
+      EXTERNAL_RESOURCE_TYPE_PROPERTY_RESOLVE_FUNCTION:
+        value: 5
+        description: The table function that reconnects to an existing resource by its name. Optional.
+      EXTERNAL_RESOURCE_TYPE_PROPERTY_LIST_FUNCTION:
+        value: 6
+        description: The table function that lists the resources of the type that exist externally. Optional.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Handles
+#-----------------------------------------------------------------------------------------------------------------------
+handles:
+  external_resource_type:
+    description: |
+      An owned opaque handle to an external resource type being built. Created with `[[external_resource_type_create]]`,
+      configured with `[[external_resource_type_set_property]]`, made available with
+      `[[extension_register_external_resource_type]]`, and destroyed with `[[external_resource_type_destroy]]`.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Functions
+#-----------------------------------------------------------------------------------------------------------------------
+functions:
+  external_resource_type_create:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Creates a new, empty external resource type through a factory.
+
+      The caller owns the returned handle and must destroy it with `[[external_resource_type_destroy]]`, also after
+      registration. The type can only be registered on the instance the factory belongs to.
+    role: constructor
+    belongs_to: external_resource_type
+    parameters:
+      factory:
+        type: factory
+        description: "The factory to create the type through."
+      type:
+        type: external_resource_type
+        indirection: 1
+        kind: OUT
+        description: "On success, receives the newly created type. Owned by the caller."
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  external_resource_type_set_property:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Sets a string property of an external resource type, see `[[EXTERNAL_RESOURCE_TYPE_PROPERTY]]`.
+
+      The value is borrowed and copied. Calling this again replaces the previous value; an empty value unsets an
+      optional function.
+    role: setter
+    belongs_to: external_resource_type
+    parameters:
+      type:
+        type: external_resource_type
+        description: "The type to configure."
+      property:
+        type: EXTERNAL_RESOURCE_TYPE_PROPERTY
+        description: "The property to set."
+      value:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The value to set."
+      value_length:
+        type: idx
+        description: The length of `value` in bytes. `value` must be valid UTF-8, need not be null-terminated, and may
+          be NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  extension_register_external_resource_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Registers the external resource type on the loading extension's instance, attributed to the extension.
+
+      The type's origin reads `extension` in `external_resource_types()`. Its functions are resolved by name when the
+      type is used, against the default search path. Fails with `ERROR_INPUT_INVALID` when the name, the kind or the
+      create function is missing, a function name is malformed, or a type of the same name is registered already. The
+      caller still owns the handle after registration and must destroy it with `[[external_resource_type_destroy]]`.
+    role: method
+    belongs_to: external_resource_type
+    parameters:
+      extension:
+        type: extension
+        description: "The extension being loaded."
+      type:
+        type: external_resource_type
+        description: "The type to register."
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  external_resource_type_destroy:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Destroys an external resource type handle and sets it to NULL. A registered type is not affected.
+    role: destructor
+    belongs_to: external_resource_type
+    parameters:
+      type:
+        type: external_resource_type
+        indirection: 1
+        description: "The type handle to destroy. Null-safe."
+    return_type: ERROR

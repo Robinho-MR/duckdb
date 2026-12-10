@@ -1,0 +1,552 @@
+module: forwarding database type
+#
+# Database types that `ATTACH` hands on to another database type: `ATTACH '<path>' (TYPE <name>, ...)` runs the attach
+# callback, which reads the path and the options, rewrites them, and forwards the attach to the database type that
+# really serves it, e.g. one an extension such as postgres registers. The attached database is that type's: its catalog
+# and transactions are the target's. The callback can catch the target's error and report one of its own instead.
+#
+# Registration is not transactional and the type lives for as long as the instance. A type registered under a name
+# another type takes over later, e.g. when an extension that registers the same name loads, stays valid for the
+# attaches that are running through it.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Handles
+#-----------------------------------------------------------------------------------------------------------------------
+handles:
+  forwarding_database_type:
+    description: |
+      An owned opaque handle to a forwarding database type being built. Created with
+      `[[forwarding_database_type_create]]`, configured with the setters, made available with
+      `[[extension_register_forwarding_database_type]]`, and destroyed with `[[forwarding_database_type_destroy]]`.
+
+  forwarding_attach_info:
+    description: |
+      A borrowed opaque handle to the `ATTACH` a forwarding database type serves: its name, path and options, and the
+      forward. Valid only for the duration of the attach callback.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Callbacks
+#-----------------------------------------------------------------------------------------------------------------------
+callbacks:
+  forwarding_attach_callback:
+    parameters:
+      info:
+        type: forwarding_attach_info
+        description: Borrowed handle to the attach.
+      context:
+        type: context
+        description: Borrowed handle to the context running the `ATTACH`.
+      user_data:
+        type: void
+        indirection: 1
+        description: The user data set via `[[forwarding_database_type_set_user_data]]`, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the `ATTACH`, also after a successful forward.
+    return_type: void
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Functions
+#-----------------------------------------------------------------------------------------------------------------------
+functions:
+  forwarding_database_type_create:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Creates a new forwarding database type through a factory.
+
+      The caller owns the returned handle and must destroy it with `[[forwarding_database_type_destroy]]`, also after
+      registration. The type can only be registered on the instance the factory belongs to.
+    role: constructor
+    belongs_to: forwarding_database_type
+    parameters:
+      factory:
+        type: factory
+        description: "The factory to create the type through."
+      type:
+        type: forwarding_database_type
+        indirection: 1
+        kind: OUT
+        description: "On success, receives the newly created type. Owned by the caller."
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  forwarding_database_type_set_name:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Sets the name of the type, as `ATTACH ... (TYPE <name>)` names it. Required.
+    role: setter
+    belongs_to: forwarding_database_type
+    parameters:
+      type:
+        type: forwarding_database_type
+        description: "The type to configure."
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The name. Borrowed and copied."
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  forwarding_database_type_set_attach_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Sets the attach callback. Required. It must forward the attach with `[[forwarding_attach_forward]]` exactly once,
+      or report an error.
+    role: setter
+    belongs_to: forwarding_database_type
+    parameters:
+      type:
+        type: forwarding_database_type
+        description: "The type to configure."
+      callback:
+        type: forwarding_attach_callback
+        description: "The callback to set."
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  forwarding_database_type_set_user_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Sets arbitrary user data on the type, handed to its attach callback.
+
+      The opaque handle bundles the pointer with an optional destructor, invoked when the data is no longer needed: when
+      the type handle is destroyed without being registered, or when the instance it is registered on closes.
+    role: setter
+    belongs_to: forwarding_database_type
+    parameters:
+      type:
+        type: forwarding_database_type
+        description: "The type to set the user data of."
+      data:
+        type: opaque
+        indirection: 1
+        description: "Opaque handle bundling the user data pointer plus an optional destructor."
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  extension_register_forwarding_database_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Registers the forwarding database type on the loading extension's instance, attributed to the extension (see
+      `[[context_find_database_type]]`).
+
+      Fails with `ERROR_INPUT_INVALID` when the name or the attach callback is missing, or when a database type of the
+      name is registered already. The caller still owns the handle after registration and must destroy it with
+      `[[forwarding_database_type_destroy]]`.
+    role: method
+    belongs_to: forwarding_database_type
+    parameters:
+      extension:
+        type: extension
+        description: "The extension being loaded."
+      type:
+        type: forwarding_database_type
+        description: "The type to register."
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  forwarding_database_type_destroy:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Destroys a forwarding database type handle and sets it to NULL. A registered type is not affected.
+    role: destructor
+    belongs_to: forwarding_database_type
+    parameters:
+      type:
+        type: forwarding_database_type
+        indirection: 1
+        description: "The type handle to destroy. Null-safe."
+    return_type: ERROR
+
+  context_find_database_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Looks up the database type `ATTACH ... (TYPE <name>)` uses, as registered so far: whether one exists, and which
+      extension registered it through `[[extension_register_forwarding_database_type]]`. The extension name reads back
+      empty for every other database type.
+    role: getter
+    belongs_to: context
+    parameters:
+      ctx:
+        type: context
+        description: "The context."
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The name of the type. Borrowed for the duration of the call."
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      exists:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether a database type of the name is registered.
+      extension_name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a pointer to the name of the extension that registered it as a forwarding type, or to an
+          empty string. Borrowed; valid until the next call on the context.
+      extension_name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*extension_name` in bytes.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  forwarding_attach_get_name:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Reads the name the database is attached under: the alias of `ATTACH ... AS <alias>`, or else the name DuckDB
+      derived from the path.
+    role: getter
+    belongs_to: forwarding_attach_info
+    parameters:
+      info:
+        type: forwarding_attach_info
+        description: "The attach."
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a pointer to the name. Borrowed, valid for the duration of the callback.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  forwarding_attach_get_path:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Reads the path the attach is forwarded with: the path of the `ATTACH` with a leading `<type>:` prefix removed,
+      until `[[forwarding_attach_set_path]]` replaces it.
+    role: getter
+    belongs_to: forwarding_attach_info
+    parameters:
+      info:
+        type: forwarding_attach_info
+        description: "The attach."
+      path:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a pointer to the path. Borrowed, valid until the path is set or the callback returns.
+      path_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*path` in bytes.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  forwarding_attach_set_path:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: Replaces the path the attach is forwarded with.
+    role: setter
+    belongs_to: forwarding_attach_info
+    parameters:
+      info:
+        type: forwarding_attach_info
+        description: "The attach."
+      path:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The path. Borrowed and copied."
+      path_length:
+        type: idx
+        description: The length of `path` in bytes. `path` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  forwarding_attach_get_original_path:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Reads the path exactly as the `ATTACH` statement gave it, before a `<type>:` prefix was removed. A database
+      attached other than by a statement has none: `present` then receives false.
+    role: getter
+    belongs_to: forwarding_attach_info
+    parameters:
+      info:
+        type: forwarding_attach_info
+        description: "The attach."
+      path:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a pointer to the path. Borrowed, valid for the duration of the callback.
+      path_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*path` in bytes.
+      present:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the statement gave a path.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  forwarding_attach_get_option_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Reads how many options the attach is forwarded with: the options of the `ATTACH` but those DuckDB interprets
+      itself, such as `TYPE` and `READ_ONLY`, as changed by the callback so far.
+    role: getter
+    belongs_to: forwarding_attach_info
+    parameters:
+      info:
+        type: forwarding_attach_info
+        description: "The attach."
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of options.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  forwarding_attach_get_option_name:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Reads the name of an option, in the case the statement spelled it. The order is unspecified and changes when an
+      option is set or removed. Fails with `ERROR_INPUT_OUT_OF_RANGE` when the index is out of range.
+    role: getter
+    belongs_to: forwarding_attach_info
+    parameters:
+      info:
+        type: forwarding_attach_info
+        description: "The attach."
+      index:
+        type: idx
+        description: The index of the option, in `[0, count)`.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a pointer to the name. Borrowed, valid until an option is set or removed.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  forwarding_attach_get_option:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Reads the value of an option, by its name in exactly the case the statement spelled it. An option of no such name
+      has no value: `present` then receives false and `value` is left untouched.
+    role: getter
+    belongs_to: forwarding_attach_info
+    parameters:
+      info:
+        type: forwarding_attach_info
+        description: "The attach."
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The name of the option. Borrowed for the duration of the call."
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      value:
+        type: value
+        indirection: 1
+        kind: OUT
+        description: Receives the value, if present. Owned by the caller; destroy via `[[value_destroy]]`.
+      present:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the option exists.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  forwarding_attach_set_option:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Sets an option the attach is forwarded with, under exactly the name given: an option whose name differs only in
+      case is a different option, and is kept.
+    role: setter
+    belongs_to: forwarding_attach_info
+    parameters:
+      info:
+        type: forwarding_attach_info
+        description: "The attach."
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The name of the option. Borrowed and copied."
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      value:
+        type: value
+        description: "The value. Borrowed and copied."
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  forwarding_attach_remove_option:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Removes an option, by its name in exactly the case the statement spelled it, so the attach is forwarded without
+      it. Removing an option that does not exist does nothing.
+    role: method
+    belongs_to: forwarding_attach_info
+    parameters:
+      info:
+        type: forwarding_attach_info
+        description: "The attach."
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The name of the option. Borrowed for the duration of the call."
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  forwarding_attach_forward:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Attaches the database through another database type, with the path and options as they are now. Runs the target's
+      attach at once and reports its error, which the callback can replace with one of its own.
+
+      Fails with `ERROR_CONFIGURATION_INVALID` when no database type of the name is registered, or it does not attach,
+      and with `ERROR_INPUT_INVALID` when the attach was forwarded already or the name is that of the type itself.
+    role: method
+    belongs_to: forwarding_attach_info
+    parameters:
+      info:
+        type: forwarding_attach_info
+        description: "The attach."
+      type_name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The name of the database type to forward to. Borrowed for the duration of the call."
+      type_name_length:
+        type: idx
+        description: The length of `type_name` in bytes. `type_name` must be valid UTF-8, need not be null-terminated,
+          and may be NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR

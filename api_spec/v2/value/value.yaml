@@ -2373,3 +2373,43 @@ functions:
         description: Optional. On failure, receives an opaque info handle the caller must destroy via
           error_info_destroy.
     return_type: ERROR
+
+  value_to_sql_string:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Renders the value as a SQL literal that evaluates back to an equal value, e.g. `'it''s'` for a VARCHAR,
+      `'2024-01-01'::DATE` for a DATE, or `NULL::INTEGER` for a NULL. Numbers are written bare, so they read back as the
+      type a SQL number literal takes. Meant for building SQL text.
+
+      Writes into a caller-supplied buffer exactly like `[[value_to_string]]`: pass `out_string = NULL` to receive the
+      required length, otherwise out_capacity must be at least `out_length + 1` or the call returns
+      ERROR_INPUT_OBJECT_SIZE.
+    role: getter
+    belongs_to: value
+    parameters:
+      value:
+        type: value
+        description: The value to render.
+      out_string:
+        type: char
+        indirection: 1
+        kind: OUT
+        description: Caller-owned buffer receiving the text plus a null terminator, or NULL to only report the required
+          length in out_length.
+      out_capacity:
+        type: idx
+        description: Bytes available in out_string, terminator included. Ignored when out_string is NULL.
+      out_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the text length excluding the null terminator — written on success and on
+          ERROR_INPUT_OBJECT_SIZE.
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          error_info_destroy.
+    return_type: ERROR

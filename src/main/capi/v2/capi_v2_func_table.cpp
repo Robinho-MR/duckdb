@@ -14,6 +14,9 @@
 #include "duckdb/common/multi_file/table_function_multi_file.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
 
 namespace duckdb::capiv2 {
 
@@ -121,6 +124,7 @@ auto CV2ConvertOrderPreservation(DUCKDB_V2_ORDER_PRESERVATION value) -> OrderPre
 class CV2TableFunctionInfo : public TableFunctionInfo {
 public:
 	duckdb_v2_table_function_bind_callback_fn bind_cb = nullptr;
+	duckdb_v2_table_function_bind_replace_callback_fn bind_replace_cb = nullptr;
 	duckdb_v2_table_function_stats_callback_fn stats_cb = nullptr;
 	duckdb_v2_table_function_get_bind_info_callback_fn get_bind_info_cb = nullptr;
 	duckdb_v2_table_function_to_string_callback_fn to_string_cb = nullptr;
@@ -272,6 +276,51 @@ static auto CV2TableBind(ClientContext &context, TableFunctionBindInput &input, 
 	return_types = std::move(args.out_column_types);
 	names = std::move(args.out_column_names);
 	return std::move(result);
+}
+
+//! What a bind replace callback replaces the call with
+class CV2TableBindReplaceInfo {
+public:
+	optional<string> query;
+};
+
+static auto Convert(duckdb_v2_table_function_bind_replace_info_handle info) -> CV2TableBindReplaceInfo * {
+	return reinterpret_cast<CV2TableBindReplaceInfo *>(info);
+}
+static auto Convert(CV2TableBindReplaceInfo *info) -> duckdb_v2_table_function_bind_replace_info_handle {
+	return reinterpret_cast<duckdb_v2_table_function_bind_replace_info_handle>(info);
+}
+
+static auto CV2TableBindReplace(ClientContext &context, TableFunctionBindInput &input) -> unique_ptr<TableRef> {
+	const auto &info = input.info->Cast<CV2TableFunctionInfo>();
+	D_ASSERT(info.bind_replace_cb);
+
+	CV2ConstantBindInfo bind_info(input.table_function, input.table_function.GetSignature(),
+	                              info.user_data ? info.user_data->GetData() : nullptr, input.inputs,
+	                              input.named_parameters);
+	CV2TableBindReplaceInfo args;
+
+	CV2ErrorInfo err = {};
+	auto err_ptr = Convert(&err);
+	CV2CallbackContext callback_context(context);
+	info.bind_replace_cb(Convert(&bind_info), Convert(&args), Convert(&callback_context), &err_ptr);
+	if (err.HasError()) {
+		err.ThrowAsException();
+	}
+	if (bind_info.out_bind_data) {
+		throw InvalidInputException("The bind replace callback of table function %s cannot set bind data.",
+		                            input.table_function.GetName());
+	}
+	if (!args.query) {
+		return nullptr;
+	}
+	Parser parser(context);
+	parser.ParseQuery(*args.query);
+	if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
+		throw InvalidInputException("The query replacing a call of table function %s must be a single SELECT statement",
+		                            input.table_function.GetName());
+	}
+	return make_uniq<SubqueryRef>(unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0])));
 }
 
 //----------------------------------------------------------------------------------------------------------------------
@@ -706,6 +755,7 @@ public:
 		auto scan_info = info;
 		auto scan_name = name.empty() ? default_name : name;
 		function.bind = nullptr;
+		function.bind_replace = nullptr;
 		function.name = scan_name;
 		function.get_table_entry = CV2TableScanGetTableEntry;
 		FinishInfo(scan_info, scan_name);
@@ -771,6 +821,9 @@ private:
 		// The extended variant: setting the plain one would turn off pushing field extraction into the scan
 		if (info.stats_cb) {
 			function.statistics_extended = CV2TableStats;
+		}
+		if (info.bind_replace_cb) {
+			function.bind_replace = CV2TableBindReplace;
 		}
 		if (info.get_bind_info_cb) {
 			function.get_bind_info = CV2TableGetBindInfo;
@@ -1069,6 +1122,22 @@ DUCKDB_V2_ERROR duckdb_v2_table_function_set_bind_callback(duckdb_v2_table_funct
                                                            duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(function);
 	return WithErrorHandler(err, [&]() { Convert(function)->info.bind_cb = callback; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_table_function_set_bind_replace_callback(duckdb_v2_table_function_handle function,
+                                                   duckdb_v2_table_function_bind_replace_callback_fn callback,
+                                                   duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() { Convert(function)->info.bind_replace_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_bind_replace_set_query(duckdb_v2_table_function_bind_replace_info_handle info,
+                                                                const char *query, idx_t query_length,
+                                                                duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_STR_ARG(query, query_length);
+	return WithErrorHandler(err, [&]() { Convert(info)->query = duckdb::string(Convert(query, query_length)); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_table_function_set_projection_pushdown(duckdb_v2_table_function_handle function, bool enable,
