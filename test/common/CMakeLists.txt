@@ -78,6 +78,7 @@ add_library_unity(
   test_tuple_data_allocation.cpp
   test_versioning_utils.cpp
   test_value_to_sql_string.cpp
+  test_nested_value_any.cpp
   test_value_to_expression.cpp
   test_variant_cast.cpp
   test_variant_size.cpp

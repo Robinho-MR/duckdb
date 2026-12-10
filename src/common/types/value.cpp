@@ -170,13 +170,66 @@ public:
 	Vector vec;
 };
 
+//! ANY children are stored as VARIANT in the vector of a nested value
+static bool ContainsAnyType(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::ANY:
+		return true;
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::MAP:
+		return ContainsAnyType(ListType::GetChildType(type));
+	case LogicalTypeId::ARRAY:
+		return ContainsAnyType(ArrayType::GetChildType(type));
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::TUPLE:
+		for (auto &child : StructType::GetChildTypes(type)) {
+			if (ContainsAnyType(child.second)) {
+				return true;
+			}
+		}
+		return false;
+	default:
+		return false;
+	}
+}
+
+static LogicalType StorageType(const LogicalType &type) {
+	if (!ContainsAnyType(type)) {
+		return type;
+	}
+	switch (type.id()) {
+	case LogicalTypeId::ANY:
+		return LogicalType::VARIANT();
+	case LogicalTypeId::LIST:
+		return LogicalType::LIST(StorageType(ListType::GetChildType(type)));
+	case LogicalTypeId::MAP:
+		return LogicalType::MAP(StorageType(MapType::KeyType(type)), StorageType(MapType::ValueType(type)));
+	case LogicalTypeId::ARRAY:
+		return LogicalType::ARRAY(StorageType(ArrayType::GetChildType(type)), ArrayType::GetSize(type));
+	case LogicalTypeId::TUPLE: {
+		vector<LogicalType> children;
+		for (auto &child : StructType::GetChildTypes(type)) {
+			children.push_back(StorageType(child.second));
+		}
+		return LogicalType::TUPLE(std::move(children));
+	}
+	default: {
+		child_list_t<LogicalType> children;
+		for (auto &child : StructType::GetChildTypes(type)) {
+			children.emplace_back(child.first, StorageType(child.second));
+		}
+		return LogicalType::STRUCT(std::move(children));
+	}
+	}
+}
+
 static Vector MakeListVector(const LogicalType &type, idx_t child_count) {
 	auto buffer = make_buffer<VectorListBuffer>(capacity_t(1), type, capacity_t(MaxValue<idx_t>(child_count, 1)));
 	return Vector(type, std::move(buffer));
 }
 
 static shared_ptr<NestedValueInfo> MakeStructInfo(const LogicalType &type, const vector<Value> &children) {
-	Vector vec(type, 1);
+	Vector vec(StorageType(type), 1);
 	auto &entries = StructVector::GetEntries(vec);
 	if (entries.size() != children.size()) {
 		throw InternalException("Struct value child count does not match the type");
@@ -188,7 +241,7 @@ static shared_ptr<NestedValueInfo> MakeStructInfo(const LogicalType &type, const
 }
 
 static shared_ptr<NestedValueInfo> MakeListInfo(const LogicalType &type, const vector<Value> &children) {
-	auto vec = MakeListVector(type, children.size());
+	auto vec = MakeListVector(StorageType(type), children.size());
 	auto &child = ListVector::GetChildMutable(vec);
 	for (idx_t i = 0; i < children.size(); i++) {
 		child.SetValue(i, children[i]);
@@ -199,7 +252,7 @@ static shared_ptr<NestedValueInfo> MakeListInfo(const LogicalType &type, const v
 }
 
 static shared_ptr<NestedValueInfo> MakeArrayInfo(const LogicalType &type, const vector<Value> &children) {
-	Vector vec(type, 1);
+	Vector vec(StorageType(type), 1);
 	auto &child = ArrayVector::GetChildMutable(vec);
 	for (idx_t i = 0; i < children.size(); i++) {
 		child.SetValue(i, children[i]);
@@ -953,7 +1006,7 @@ Value Value::MAP(const LogicalType &key_type, const LogicalType &value_type, vec
 	result.is_null = false;
 	value_set_t unique_keys;
 
-	auto vec = MakeListVector(result.type_, keys.size());
+	auto vec = MakeListVector(StorageType(result.type_), keys.size());
 	auto &entries = StructVector::GetEntries(ListVector::GetChildMutable(vec));
 	for (idx_t i = 0; i < keys.size(); i++) {
 		auto key = keys[i].DefaultCastAs(key_type);
@@ -2101,6 +2154,9 @@ interval_t IntervalValue::Get(const Value &value) {
 }
 
 struct NestedValueAccess {
+	static void SetType(Value &value, const LogicalType &type) {
+		value.type_ = type;
+	}
 	static NestedValueInfo &Get(const Value &value, const char *name) {
 		if (value.IsNull()) {
 			throw InternalException("Calling %s on a NULL value", name);
@@ -2114,9 +2170,48 @@ static NestedValueInfo &GetNestedInfo(const Value &value, const char *name) {
 	return NestedValueAccess::Get(value, name);
 }
 
+static const LogicalType &DeclaredChildType(const LogicalType &type, idx_t index) {
+	switch (type.InternalType()) {
+	case PhysicalType::STRUCT:
+		return StructType::GetChildType(type, index);
+	case PhysicalType::LIST:
+		return ListType::GetChildType(type);
+	default:
+		return ArrayType::GetChildType(type);
+	}
+}
+
+//! Gives a child read from the vector the type its parent declares - ANY children are stored as VARIANT
+static Value RestoreAnyType(const LogicalType &declared, Value child) {
+	if (child.IsNull() || !ContainsAnyType(declared)) {
+		return child;
+	}
+	if (declared.id() == LogicalTypeId::ANY) {
+		return child.type().id() == LogicalTypeId::VARIANT ? VariantValue::GetValue(child) : child;
+	}
+	NestedValueAccess::SetType(child, declared);
+	return child;
+}
+
+static Value GetNestedChild(const Value &value, idx_t index, const char *name) {
+	auto &info = GetNestedInfo(value, name);
+	return RestoreAnyType(DeclaredChildType(value.type(), index), info.GetChild(index));
+}
+
+static vector<Value> GetNestedChildren(const Value &value, const char *name) {
+	auto &info = GetNestedInfo(value, name);
+	auto result = info.GetValues();
+	if (ContainsAnyType(value.type())) {
+		for (idx_t i = 0; i < result.size(); i++) {
+			result[i] = RestoreAnyType(DeclaredChildType(value.type(), i), std::move(result[i]));
+		}
+	}
+	return result;
+}
+
 vector<Value> StructValue::GetChildren(const Value &value) {
 	D_ASSERT(value.type().InternalType() == PhysicalType::STRUCT);
-	return GetNestedInfo(value, "StructValue::GetChildren").GetValues();
+	return GetNestedChildren(value, "StructValue::GetChildren");
 }
 
 idx_t StructValue::GetChildCount(const Value &value) {
@@ -2126,12 +2221,12 @@ idx_t StructValue::GetChildCount(const Value &value) {
 
 Value StructValue::GetChild(const Value &value, idx_t index) {
 	D_ASSERT(value.type().InternalType() == PhysicalType::STRUCT);
-	return GetNestedInfo(value, "StructValue::GetChild").GetChild(index);
+	return GetNestedChild(value, index, "StructValue::GetChild");
 }
 
 vector<Value> MapValue::GetChildren(const Value &value) {
 	D_ASSERT(value.type().id() == LogicalTypeId::MAP);
-	return GetNestedInfo(value, "MapValue::GetChildren").GetValues();
+	return GetNestedChildren(value, "MapValue::GetChildren");
 }
 
 idx_t MapValue::GetChildCount(const Value &value) {
@@ -2141,12 +2236,12 @@ idx_t MapValue::GetChildCount(const Value &value) {
 
 Value MapValue::GetChild(const Value &value, idx_t index) {
 	D_ASSERT(value.type().id() == LogicalTypeId::MAP);
-	return GetNestedInfo(value, "MapValue::GetChild").GetChild(index);
+	return GetNestedChild(value, index, "MapValue::GetChild");
 }
 
 vector<Value> ListValue::GetChildren(const Value &value) {
 	D_ASSERT(value.type().InternalType() == PhysicalType::LIST);
-	return GetNestedInfo(value, "ListValue::GetChildren").GetValues();
+	return GetNestedChildren(value, "ListValue::GetChildren");
 }
 
 idx_t ListValue::GetChildCount(const Value &value) {
@@ -2156,7 +2251,7 @@ idx_t ListValue::GetChildCount(const Value &value) {
 
 Value ListValue::GetChild(const Value &value, idx_t index) {
 	D_ASSERT(value.type().InternalType() == PhysicalType::LIST);
-	return GetNestedInfo(value, "ListValue::GetChild").GetChild(index);
+	return GetNestedChild(value, index, "ListValue::GetChild");
 }
 
 const Vector &ListValue::GetChildVector(const Value &value) {
@@ -2166,7 +2261,7 @@ const Vector &ListValue::GetChildVector(const Value &value) {
 
 vector<Value> ArrayValue::GetChildren(const Value &value) {
 	D_ASSERT(value.type().InternalType() == PhysicalType::ARRAY);
-	return GetNestedInfo(value, "ArrayValue::GetChildren").GetValues();
+	return GetNestedChildren(value, "ArrayValue::GetChildren");
 }
 
 idx_t ArrayValue::GetChildCount(const Value &value) {
@@ -2176,7 +2271,7 @@ idx_t ArrayValue::GetChildCount(const Value &value) {
 
 Value ArrayValue::GetChild(const Value &value, idx_t index) {
 	D_ASSERT(value.type().InternalType() == PhysicalType::ARRAY);
-	return GetNestedInfo(value, "ArrayValue::GetChild").GetChild(index);
+	return GetNestedChild(value, index, "ArrayValue::GetChild");
 }
 
 const Vector &ArrayValue::GetChildVector(const Value &value) {
@@ -2509,10 +2604,6 @@ static bool ChildTypeMatches(const Value &child, const LogicalType &expected_typ
 	return expected_type.id() == LogicalTypeId::ANY || child.type() == expected_type;
 }
 
-static bool TypesEqual(const Value &child, const LogicalType &expected_type) {
-	return child.type() == expected_type;
-}
-
 static shared_ptr<NestedValueInfo> MakeDeserializedNestedInfo(const LogicalType &type, const vector<Value> &children) {
 	auto invalid = [&]() {
 		return SerializationException("Failed to deserialize value: value is not valid for type %s", type.ToString());
@@ -2523,7 +2614,7 @@ static shared_ptr<NestedValueInfo> MakeDeserializedNestedInfo(const LogicalType 
 			throw invalid();
 		}
 		for (idx_t i = 0; i < children.size(); i++) {
-			if (!TypesEqual(children[i], StructType::GetChildType(type, i))) {
+			if (!ChildTypeMatches(children[i], StructType::GetChildType(type, i))) {
 				throw invalid();
 			}
 		}
@@ -2531,7 +2622,7 @@ static shared_ptr<NestedValueInfo> MakeDeserializedNestedInfo(const LogicalType 
 	}
 	case PhysicalType::LIST:
 		for (auto &child : children) {
-			if (!TypesEqual(child, ListType::GetChildType(type))) {
+			if (!ChildTypeMatches(child, ListType::GetChildType(type))) {
 				throw invalid();
 			}
 		}
@@ -2541,7 +2632,7 @@ static shared_ptr<NestedValueInfo> MakeDeserializedNestedInfo(const LogicalType 
 			throw invalid();
 		}
 		for (auto &child : children) {
-			if (!TypesEqual(child, ArrayType::GetChildType(type))) {
+			if (!ChildTypeMatches(child, ArrayType::GetChildType(type))) {
 				throw invalid();
 			}
 		}
@@ -2687,7 +2778,7 @@ bool Value::IsValid() const {
 	case PhysicalType::STRUCT:
 	case PhysicalType::LIST:
 	case PhysicalType::ARRAY:
-		for (auto &child : value_info_->Get<NestedValueInfo>().GetValues()) {
+		for (auto &child : GetNestedChildren(*this, "Value::IsValid")) {
 			if (!child.IsValid()) {
 				return false;
 			}
