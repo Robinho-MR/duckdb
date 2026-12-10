@@ -697,6 +697,14 @@ IndexTypeSet &DBConfig::GetIndexTypes() {
 	return *index_types;
 }
 
+void DBConfig::SetDatabaseFileStorage(create_database_file_storage_t create_storage) {
+	database_file_storage = create_storage;
+}
+
+create_database_file_storage_t DBConfig::GetDatabaseFileStorage() const {
+	return database_file_storage.load();
+}
+
 idx_t DBConfig::GetDefaultMaxMemory() const {
 	auto default_memory = default_max_memory.load();
 	if (default_memory != 0) {

@@ -69,6 +69,13 @@ class HTTPUtil;
 class DatabaseFilePathManager;
 class ExtensionCallbackManager;
 class TypeManager;
+class StorageManager;
+class AttachedDatabase;
+struct AttachOptions;
+
+//! Creates the storage manager of a DuckDB database file
+typedef unique_ptr<StorageManager> (*create_database_file_storage_t)(AttachedDatabase &db, string path,
+                                                                     AttachOptions &options);
 
 struct CompressionFunctionSet;
 struct DatabaseCacheEntry;
@@ -319,6 +326,10 @@ public:
 	DUCKDB_API TypeManager &GetTypeManager();
 	DUCKDB_API CollationBinding &GetCollationBinding();
 	DUCKDB_API IndexTypeSet &GetIndexTypes();
+	//! Registers how DuckDB database files are opened, replacing the previous registration
+	DUCKDB_API void SetDatabaseFileStorage(create_database_file_storage_t create_storage);
+	//! How DuckDB database files are opened, or nullptr if no storage for them is registered
+	DUCKDB_API create_database_file_storage_t GetDatabaseFileStorage() const;
 	static idx_t GetSystemMaxThreads();
 	static idx_t GetSystemMaxAsyncThreads();
 	static idx_t GetSystemAvailableMemory();
@@ -397,6 +408,7 @@ private:
 	unique_ptr<CollationBinding> collation_bindings;
 	unique_ptr<IndexTypeSet> index_types;
 	unique_ptr<ExtensionCallbackManager> callback_manager;
+	atomic<create_database_file_storage_t> database_file_storage {nullptr};
 	bool is_user_config = true;
 	//! HTTP provider publication and bounded client ownership
 	unique_ptr<HTTPTransportManager> http_transport_manager;
