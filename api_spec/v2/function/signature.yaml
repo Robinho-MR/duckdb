@@ -93,6 +93,79 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  function_signature_add_unnamed_parameter:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Adds a positional-only parameter without a name, after the positional-only parameters added so far.
+
+      Like a positional-only parameter, it is passed by position only; it has no name a caller or the function's
+      documentation could show, as `duckdb_functions()` reports it without one.
+    parameters:
+      sig:
+        type: function_signature
+        kind: IN
+        description: The signature to configure.
+      type:
+        type: logical_type
+        kind: IN
+        description: The parameter type. ANY accepts an argument of any type without casting it. Borrowed and copied.
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  function_signature_add_typed_kwarg:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Adds an option to the typed `**kwargs` parameter of a signature, declaring the parameter on the first call.
+
+      A typed `**kwargs` parameter accepts only the options it declares, each cast to its own type, and rejects any
+      other named argument. An option the caller leaves out is not passed at all, so the function can tell it apart from
+      an explicit NULL. Unlike named-only parameters, the options take no part in overload resolution. Fails with
+      `ERROR_INPUT_INVALID` when the signature already has an untyped `**kwargs` parameter, or a typed one of another
+      name. Registration fails when two options share a name.
+    parameters:
+      sig:
+        type: function_signature
+        kind: IN
+        description: The signature to configure.
+      kwargs_name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the `**kwargs` parameter. Borrowed and copied.
+      kwargs_name_length:
+        type: idx
+        description: The length of `kwargs_name` in bytes. `kwargs_name` must be valid UTF-8, need not be
+          null-terminated, and may be NULL only when this is 0.
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the option. Borrowed and copied.
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      type:
+        type: logical_type
+        kind: IN
+        description: The option type. Borrowed and copied.
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   function_signature_set_return_type:
     lifecycle:
       - ["unstable", "v2.0.0", "2026-08-11"]

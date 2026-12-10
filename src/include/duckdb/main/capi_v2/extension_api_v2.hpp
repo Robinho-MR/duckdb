@@ -2179,6 +2179,185 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_view_builder_set_comment)
 	(duckdb_v2_vcatalog_view_builder_handle builder, const char *comment, idx_t comment_length,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_connection_create_from_context)
+	(duckdb_v2_context_handle ctx, duckdb_v2_connection_handle *out_conn, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_autoload_extension)
+	(duckdb_v2_context_handle ctx, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_find_database_type)
+	(duckdb_v2_context_handle ctx, const char *name, idx_t name_length, bool *exists, const char **extension_name,
+	 idx_t *extension_name_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_get_environment_variable)
+	(duckdb_v2_context_handle ctx, const char *name, idx_t name_length, const char **value, idx_t *value_length,
+	 bool *present, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_get_extension_repository)
+	(duckdb_v2_context_handle ctx, const char *name, idx_t name_length, const char **path, idx_t *path_length,
+	 const char **host, idx_t *host_length, bool *present, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_get_instance_ref)
+	(duckdb_v2_context_handle ctx, duckdb_v2_instance_ref_handle *ref, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_is_extension_installed_from)
+	(duckdb_v2_context_handle ctx, const char *extension, idx_t extension_length, const char *repository,
+	 idx_t repository_length, bool *installed, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_list_secrets)
+	(duckdb_v2_context_handle ctx, duckdb_v2_secret_list_handle *list, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_custom_option_set_debug)
+	(duckdb_v2_custom_option_handle option, bool is_debug, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_external_resource_type)
+	(duckdb_v2_extension_handle extension, duckdb_v2_external_resource_type_handle type,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_forwarding_database_type)
+	(duckdb_v2_extension_handle extension, duckdb_v2_forwarding_database_type_handle type,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_secret_storage)
+	(duckdb_v2_extension_handle extension, duckdb_v2_secret_storage_handle storage, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_external_resource_type_create)
+	(duckdb_v2_factory_handle factory, duckdb_v2_external_resource_type_handle *type, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_external_resource_type_destroy)(duckdb_v2_external_resource_type_handle *type);
+	DUCKDB_V2_ERROR(*duckdb_v2_external_resource_type_set_property)
+	(duckdb_v2_external_resource_type_handle type, DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY property,
+	 const char *value, idx_t value_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_attach_forward)
+	(duckdb_v2_forwarding_attach_info_handle info, const char *type_name, idx_t type_name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_attach_get_name)
+	(duckdb_v2_forwarding_attach_info_handle info, const char **name, idx_t *name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_attach_get_option)
+	(duckdb_v2_forwarding_attach_info_handle info, const char *name, idx_t name_length, duckdb_v2_value_handle *value,
+	 bool *present, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_attach_get_option_count)
+	(duckdb_v2_forwarding_attach_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_attach_get_option_name)
+	(duckdb_v2_forwarding_attach_info_handle info, idx_t index, const char **name, idx_t *name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_attach_get_original_path)
+	(duckdb_v2_forwarding_attach_info_handle info, const char **path, idx_t *path_length, bool *present,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_attach_get_path)
+	(duckdb_v2_forwarding_attach_info_handle info, const char **path, idx_t *path_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_attach_remove_option)
+	(duckdb_v2_forwarding_attach_info_handle info, const char *name, idx_t name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_attach_set_option)
+	(duckdb_v2_forwarding_attach_info_handle info, const char *name, idx_t name_length, duckdb_v2_value_handle value,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_attach_set_path)
+	(duckdb_v2_forwarding_attach_info_handle info, const char *path, idx_t path_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_database_type_create)
+	(duckdb_v2_factory_handle factory, duckdb_v2_forwarding_database_type_handle *type,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_forwarding_database_type_destroy)(duckdb_v2_forwarding_database_type_handle *type);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_database_type_set_attach_callback)
+	(duckdb_v2_forwarding_database_type_handle type, duckdb_v2_forwarding_attach_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_database_type_set_name)
+	(duckdb_v2_forwarding_database_type_handle type, const char *name, idx_t name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_database_type_set_user_data)
+	(duckdb_v2_forwarding_database_type_handle type, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_function_signature_add_typed_kwarg)
+	(duckdb_v2_function_signature_handle sig, const char *kwargs_name, idx_t kwargs_name_length, const char *name,
+	 idx_t name_length, duckdb_v2_logical_type_handle type, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_function_signature_add_unnamed_parameter)
+	(duckdb_v2_function_signature_handle sig, duckdb_v2_logical_type_handle type, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_request_create)
+	(DUCKDB_V2_HTTP_METHOD method, const char *url, idx_t url_length, duckdb_v2_http_request_handle *request,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_http_request_destroy)(duckdb_v2_http_request_handle *request);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_request_set_body)
+	(duckdb_v2_http_request_handle request, const void *data, idx_t data_length, const char *content_type,
+	 idx_t content_type_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_request_set_header)
+	(duckdb_v2_http_request_handle request, const char *name, idx_t name_length, const char *value, idx_t value_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_http_response_destroy)(duckdb_v2_http_response_handle *response);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_response_get_body)
+	(duckdb_v2_http_response_handle response, const void **data, idx_t *data_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_response_get_error)
+	(duckdb_v2_http_response_handle response, const char **text, idx_t *text_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_response_get_header)
+	(duckdb_v2_http_response_handle response, idx_t index, const char **name, idx_t *name_length, const char **value,
+	 idx_t *value_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_response_get_header_count)
+	(duckdb_v2_http_response_handle response, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_response_get_status)
+	(duckdb_v2_http_response_handle response, int32_t *status, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_ref_copy)
+	(duckdb_v2_instance_ref_handle ref, duckdb_v2_instance_ref_handle *copy, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_instance_ref_destroy)(duckdb_v2_instance_ref_handle *ref);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_ref_get_http_transport_name)
+	(duckdb_v2_instance_ref_handle ref, char *out_name, idx_t out_capacity, idx_t *out_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_ref_get_setting)
+	(duckdb_v2_instance_ref_handle ref, const char *name, idx_t name_length, duckdb_v2_value_handle *value,
+	 bool *present, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_ref_http_request)
+	(duckdb_v2_instance_ref_handle ref, duckdb_v2_http_request_handle request, duckdb_v2_http_response_handle *response,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_ref_is_alive)
+	(duckdb_v2_instance_ref_handle ref, bool *alive, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_ref_is_same)
+	(duckdb_v2_instance_ref_handle ref, duckdb_v2_instance_ref_handle other, bool *same,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_ref_try_autoload_extension)
+	(duckdb_v2_instance_ref_handle ref, const char *name, idx_t name_length, bool *loaded,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_get_match_score)
+	(duckdb_v2_secret_handle secret, const char *path, idx_t path_length, int64_t *score, bool *matches,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_secret_list_destroy)(duckdb_v2_secret_list_handle *list);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_list_get_count)
+	(duckdb_v2_secret_list_handle list, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_list_get_secret)
+	(duckdb_v2_secret_list_handle list, idx_t index, duckdb_v2_secret_handle *secret, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_create)
+	(duckdb_v2_factory_handle factory, duckdb_v2_secret_storage_handle *storage, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_secret_storage_destroy)(duckdb_v2_secret_storage_handle *storage);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_info_add_secret)
+	(duckdb_v2_secret_storage_info_handle info, duckdb_v2_secret_handle secret, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_info_get_argument)
+	(duckdb_v2_secret_storage_info_handle info, DUCKDB_V2_SECRET_STORAGE_ARGUMENT argument, const char **value,
+	 idx_t *value_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_info_get_factory)
+	(duckdb_v2_secret_storage_info_handle info, duckdb_v2_factory_handle *factory, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_info_get_on_conflict)
+	(duckdb_v2_secret_storage_info_handle info, DUCKDB_V2_SECRET_ON_CONFLICT *on_conflict,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_info_get_secret)
+	(duckdb_v2_secret_storage_info_handle info, duckdb_v2_secret_handle *secret, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_info_set_found)
+	(duckdb_v2_secret_storage_info_handle info, bool found, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_set_drop_callback)
+	(duckdb_v2_secret_storage_handle storage, duckdb_v2_secret_storage_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_set_get_callback)
+	(duckdb_v2_secret_storage_handle storage, duckdb_v2_secret_storage_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_set_list_callback)
+	(duckdb_v2_secret_storage_handle storage, duckdb_v2_secret_storage_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_set_lookup_callback)
+	(duckdb_v2_secret_storage_handle storage, duckdb_v2_secret_storage_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_set_name)
+	(duckdb_v2_secret_storage_handle storage, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_set_store_callback)
+	(duckdb_v2_secret_storage_handle storage, duckdb_v2_secret_storage_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_set_tie_break_offset)
+	(duckdb_v2_secret_storage_handle storage, int64_t offset, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_set_user_data)
+	(duckdb_v2_secret_storage_handle storage, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_replace_set_query)
+	(duckdb_v2_table_function_bind_replace_info_handle info, const char *query, idx_t query_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_bind_replace_callback)
+	(duckdb_v2_table_function_handle function, duckdb_v2_table_function_bind_replace_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_value_to_sql_string)
+	(duckdb_v2_value_handle value, char *out_string, idx_t out_capacity, idx_t *out_length,
+	 duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3137,6 +3316,81 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_vcatalog_transaction_begin_is_auto_commit = duckdb_v2_vcatalog_transaction_begin_is_auto_commit;
 	result.duckdb_v2_vcatalog_transaction_get_state = duckdb_v2_vcatalog_transaction_get_state;
 	result.duckdb_v2_vcatalog_view_builder_set_comment = duckdb_v2_vcatalog_view_builder_set_comment;
+	result.duckdb_v2_connection_create_from_context = duckdb_v2_connection_create_from_context;
+	result.duckdb_v2_context_autoload_extension = duckdb_v2_context_autoload_extension;
+	result.duckdb_v2_context_find_database_type = duckdb_v2_context_find_database_type;
+	result.duckdb_v2_context_get_environment_variable = duckdb_v2_context_get_environment_variable;
+	result.duckdb_v2_context_get_extension_repository = duckdb_v2_context_get_extension_repository;
+	result.duckdb_v2_context_get_instance_ref = duckdb_v2_context_get_instance_ref;
+	result.duckdb_v2_context_is_extension_installed_from = duckdb_v2_context_is_extension_installed_from;
+	result.duckdb_v2_context_list_secrets = duckdb_v2_context_list_secrets;
+	result.duckdb_v2_custom_option_set_debug = duckdb_v2_custom_option_set_debug;
+	result.duckdb_v2_extension_register_external_resource_type = duckdb_v2_extension_register_external_resource_type;
+	result.duckdb_v2_extension_register_forwarding_database_type =
+	    duckdb_v2_extension_register_forwarding_database_type;
+	result.duckdb_v2_extension_register_secret_storage = duckdb_v2_extension_register_secret_storage;
+	result.duckdb_v2_external_resource_type_create = duckdb_v2_external_resource_type_create;
+	result.duckdb_v2_external_resource_type_destroy = duckdb_v2_external_resource_type_destroy;
+	result.duckdb_v2_external_resource_type_set_property = duckdb_v2_external_resource_type_set_property;
+	result.duckdb_v2_forwarding_attach_forward = duckdb_v2_forwarding_attach_forward;
+	result.duckdb_v2_forwarding_attach_get_name = duckdb_v2_forwarding_attach_get_name;
+	result.duckdb_v2_forwarding_attach_get_option = duckdb_v2_forwarding_attach_get_option;
+	result.duckdb_v2_forwarding_attach_get_option_count = duckdb_v2_forwarding_attach_get_option_count;
+	result.duckdb_v2_forwarding_attach_get_option_name = duckdb_v2_forwarding_attach_get_option_name;
+	result.duckdb_v2_forwarding_attach_get_original_path = duckdb_v2_forwarding_attach_get_original_path;
+	result.duckdb_v2_forwarding_attach_get_path = duckdb_v2_forwarding_attach_get_path;
+	result.duckdb_v2_forwarding_attach_remove_option = duckdb_v2_forwarding_attach_remove_option;
+	result.duckdb_v2_forwarding_attach_set_option = duckdb_v2_forwarding_attach_set_option;
+	result.duckdb_v2_forwarding_attach_set_path = duckdb_v2_forwarding_attach_set_path;
+	result.duckdb_v2_forwarding_database_type_create = duckdb_v2_forwarding_database_type_create;
+	result.duckdb_v2_forwarding_database_type_destroy = duckdb_v2_forwarding_database_type_destroy;
+	result.duckdb_v2_forwarding_database_type_set_attach_callback =
+	    duckdb_v2_forwarding_database_type_set_attach_callback;
+	result.duckdb_v2_forwarding_database_type_set_name = duckdb_v2_forwarding_database_type_set_name;
+	result.duckdb_v2_forwarding_database_type_set_user_data = duckdb_v2_forwarding_database_type_set_user_data;
+	result.duckdb_v2_function_signature_add_typed_kwarg = duckdb_v2_function_signature_add_typed_kwarg;
+	result.duckdb_v2_function_signature_add_unnamed_parameter = duckdb_v2_function_signature_add_unnamed_parameter;
+	result.duckdb_v2_http_request_create = duckdb_v2_http_request_create;
+	result.duckdb_v2_http_request_destroy = duckdb_v2_http_request_destroy;
+	result.duckdb_v2_http_request_set_body = duckdb_v2_http_request_set_body;
+	result.duckdb_v2_http_request_set_header = duckdb_v2_http_request_set_header;
+	result.duckdb_v2_http_response_destroy = duckdb_v2_http_response_destroy;
+	result.duckdb_v2_http_response_get_body = duckdb_v2_http_response_get_body;
+	result.duckdb_v2_http_response_get_error = duckdb_v2_http_response_get_error;
+	result.duckdb_v2_http_response_get_header = duckdb_v2_http_response_get_header;
+	result.duckdb_v2_http_response_get_header_count = duckdb_v2_http_response_get_header_count;
+	result.duckdb_v2_http_response_get_status = duckdb_v2_http_response_get_status;
+	result.duckdb_v2_instance_ref_copy = duckdb_v2_instance_ref_copy;
+	result.duckdb_v2_instance_ref_destroy = duckdb_v2_instance_ref_destroy;
+	result.duckdb_v2_instance_ref_get_http_transport_name = duckdb_v2_instance_ref_get_http_transport_name;
+	result.duckdb_v2_instance_ref_get_setting = duckdb_v2_instance_ref_get_setting;
+	result.duckdb_v2_instance_ref_http_request = duckdb_v2_instance_ref_http_request;
+	result.duckdb_v2_instance_ref_is_alive = duckdb_v2_instance_ref_is_alive;
+	result.duckdb_v2_instance_ref_is_same = duckdb_v2_instance_ref_is_same;
+	result.duckdb_v2_instance_ref_try_autoload_extension = duckdb_v2_instance_ref_try_autoload_extension;
+	result.duckdb_v2_secret_get_match_score = duckdb_v2_secret_get_match_score;
+	result.duckdb_v2_secret_list_destroy = duckdb_v2_secret_list_destroy;
+	result.duckdb_v2_secret_list_get_count = duckdb_v2_secret_list_get_count;
+	result.duckdb_v2_secret_list_get_secret = duckdb_v2_secret_list_get_secret;
+	result.duckdb_v2_secret_storage_create = duckdb_v2_secret_storage_create;
+	result.duckdb_v2_secret_storage_destroy = duckdb_v2_secret_storage_destroy;
+	result.duckdb_v2_secret_storage_info_add_secret = duckdb_v2_secret_storage_info_add_secret;
+	result.duckdb_v2_secret_storage_info_get_argument = duckdb_v2_secret_storage_info_get_argument;
+	result.duckdb_v2_secret_storage_info_get_factory = duckdb_v2_secret_storage_info_get_factory;
+	result.duckdb_v2_secret_storage_info_get_on_conflict = duckdb_v2_secret_storage_info_get_on_conflict;
+	result.duckdb_v2_secret_storage_info_get_secret = duckdb_v2_secret_storage_info_get_secret;
+	result.duckdb_v2_secret_storage_info_set_found = duckdb_v2_secret_storage_info_set_found;
+	result.duckdb_v2_secret_storage_set_drop_callback = duckdb_v2_secret_storage_set_drop_callback;
+	result.duckdb_v2_secret_storage_set_get_callback = duckdb_v2_secret_storage_set_get_callback;
+	result.duckdb_v2_secret_storage_set_list_callback = duckdb_v2_secret_storage_set_list_callback;
+	result.duckdb_v2_secret_storage_set_lookup_callback = duckdb_v2_secret_storage_set_lookup_callback;
+	result.duckdb_v2_secret_storage_set_name = duckdb_v2_secret_storage_set_name;
+	result.duckdb_v2_secret_storage_set_store_callback = duckdb_v2_secret_storage_set_store_callback;
+	result.duckdb_v2_secret_storage_set_tie_break_offset = duckdb_v2_secret_storage_set_tie_break_offset;
+	result.duckdb_v2_secret_storage_set_user_data = duckdb_v2_secret_storage_set_user_data;
+	result.duckdb_v2_table_function_bind_replace_set_query = duckdb_v2_table_function_bind_replace_set_query;
+	result.duckdb_v2_table_function_set_bind_replace_callback = duckdb_v2_table_function_set_bind_replace_callback;
+	result.duckdb_v2_value_to_sql_string = duckdb_v2_value_to_sql_string;
 	return result;
 }
 

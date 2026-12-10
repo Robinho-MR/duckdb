@@ -189,6 +189,28 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  custom_option_set_debug:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Sets whether the custom option is a debug option. Defaults to false.
+
+      A debug option works like any other, but `duckdb_settings()` lists it only when asked for debug settings, so it is
+      meant for testing and diagnostics rather than for users.
+    parameters:
+      option:
+        type: custom_option
+        description: The option to configure.
+      is_debug:
+        type: bool
+        description: Whether the option is a debug option.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   custom_option_set_default_scope:
     lifecycle:
       - ["unstable", "v2.0.0", "2026-10-11"]

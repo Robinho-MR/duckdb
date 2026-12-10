@@ -96,6 +96,7 @@ public:
 		option.default_scope = scope;
 		option.supports_global = supports_global;
 		option.supports_session = supports_session;
+		option.is_debug = is_debug;
 		auto option_info = make_shared_ptr<CV2CustomOptionInfo>();
 		option_info->update_cb = update_cb;
 		option_info->user_data = user_data;
@@ -115,6 +116,7 @@ public:
 	SetScope default_scope = SetScope::AUTOMATIC;
 	bool supports_global = true;
 	bool supports_session = true;
+	bool is_debug = false;
 	duckdb_v2_custom_option_update_callback_fn update_cb = nullptr;
 	shared_ptr<CV2UserData> user_data = nullptr;
 };
@@ -180,6 +182,12 @@ DUCKDB_V2_ERROR duckdb_v2_custom_option_set_default_value(duckdb_v2_custom_optio
 	DUCKDB_CHECK_ARG(option);
 	DUCKDB_CHECK_ARG(value);
 	return WithErrorHandler(err, [&]() { Convert(option)->default_value = *Convert(value); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_custom_option_set_debug(duckdb_v2_custom_option_handle option, bool is_debug,
+                                                  duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(option);
+	return WithErrorHandler(err, [&]() { Convert(option)->is_debug = is_debug; });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_custom_option_set_description(duckdb_v2_custom_option_handle option, const char *description,

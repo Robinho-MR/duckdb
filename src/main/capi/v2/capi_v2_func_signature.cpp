@@ -55,3 +55,48 @@ DUCKDB_V2_ERROR duckdb_v2_function_signature_set_return_type(duckdb_v2_function_
 		signature.SetReturnType(*return_type);
 	});
 }
+
+DUCKDB_V2_ERROR duckdb_v2_function_signature_add_unnamed_parameter(duckdb_v2_function_signature_handle sig,
+                                                                   duckdb_v2_logical_type_handle type,
+                                                                   duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(sig);
+	DUCKDB_CHECK_ARG(type);
+	return WithErrorHandler(err, [&]() {
+		auto param_type = Convert(type);
+		duckdb::CAPIFunctionSignature::AddPositionalOnly(*Convert(sig), *param_type);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_function_signature_add_typed_kwarg(duckdb_v2_function_signature_handle sig,
+                                                             const char *kwargs_name, idx_t kwargs_name_length,
+                                                             const char *name, idx_t name_length,
+                                                             duckdb_v2_logical_type_handle type,
+                                                             duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(sig);
+	DUCKDB_CHECK_STR_ARG(kwargs_name, kwargs_name_length);
+	DUCKDB_CHECK_STR_ARG(name, name_length);
+	DUCKDB_CHECK_ARG(type);
+	return WithErrorHandler(err, [&]() {
+		auto &signature = *Convert(sig);
+		auto kwargs = duckdb::Identifier(ConvertIdentifierName(kwargs_name, kwargs_name_length));
+		auto option = duckdb::Identifier(ConvertIdentifierName(name, name_length));
+		auto type_ref = Convert(type);
+		const duckdb::LogicalType &option_type = *type_ref;
+		auto existing = signature.GetKwargs();
+		if (existing) {
+			if (!signature.GetTypedKwargs()) {
+				throw duckdb::InvalidInputException("The signature already has an untyped **kwargs parameter \"%s\"",
+				                                    existing->GetName());
+			}
+			if (existing->GetName() != kwargs) {
+				throw duckdb::InvalidInputException("The signature already has a typed **kwargs parameter \"%s\"",
+				                                    existing->GetName());
+			}
+			signature.ExtendTypedKwargs([&](duckdb::TypedKwargs &options) { options.Add(option, option_type); });
+			return;
+		}
+		duckdb::TypedKwargs schema;
+		schema.Add(option, option_type);
+		signature.AddTypedKwargs(kwargs, std::move(schema));
+	});
+}

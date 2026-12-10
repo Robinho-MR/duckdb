@@ -606,12 +606,20 @@ TEST_CASE("V2 secret: a type an extension defines is loaded, not defined by a pr
 	EnvFixture fx;
 	REQUIRE(RunSql(fx.conn, "SET autoload_known_extensions = false") == DUCKDB_V2_ERROR_NONE);
 	idx_t calls = 0;
-	// mysql belongs to mysql_scanner, which is not loaded
+	// mysql belongs to mysql_scanner, which is not loaded: a provider joins the type without defining it
 	auto function = MakeFunction(fx.factory, "mysql", "vault", CreateDemo, &calls, false);
-	REQUIRE(duckdb_v2_connection_register_secret_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_connection_register_secret_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
 	duckdb_v2_secret_function_destroy(&function);
 	REQUIRE(RunSql(fx.conn, "SELECT CASE WHEN count(*) > 0 THEN error('mysql was defined') END "
 	                        "FROM duckdb_secret_types() WHERE type = 'mysql'") == DUCKDB_V2_ERROR_NONE);
+	// until mysql_scanner defines the type, its secrets cannot be created
+	REQUIRE(RunSql(fx.conn, "CREATE SECRET m (TYPE mysql, PROVIDER vault)") != DUCKDB_V2_ERROR_NONE);
+	calls = 0;
+	// only the extension that defines a type picks its default provider
+	auto default_function = MakeFunction(fx.factory, "mysql", "other_vault", CreateDemo, &calls, true);
+	REQUIRE(duckdb_v2_connection_register_secret_function(fx.conn, default_function, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_secret_function_destroy(&default_function);
 	// a type no extension defines is defined by its first provider
 	auto own = MakeFunction(fx.factory, "my_vault", "vault", CreateDemo, &calls, true);
 	REQUIRE(duckdb_v2_connection_register_secret_function(fx.conn, own, nullptr) == DUCKDB_V2_ERROR_NONE);

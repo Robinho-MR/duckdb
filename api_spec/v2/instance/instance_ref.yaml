@@ -1,0 +1,577 @@
+module: instance reference
+#
+# Weak references to a database instance, for work that outlives the call it starts in: a client of another library
+# that calls back into DuckDB, e.g. to send its HTTP requests through DuckDB's HTTP layer, from threads DuckDB does not
+# know. A reference does not keep the instance open: once the instance closes, every call through the reference fails
+# with `ERROR_CONFIGURATION_INVALID`.
+#
+# An HTTP request is built with `[[http_request_create]]` and sent with `[[instance_ref_http_request]]`, through the
+# HTTP layer of the instance (httpfs when loaded), with its HTTP settings, proxy and logging.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Enums
+#-----------------------------------------------------------------------------------------------------------------------
+enums:
+  HTTP_METHOD:
+    description: The method of an HTTP request.
+    values:
+      HTTP_METHOD_GET:
+        value: 0
+        description: GET.
+      HTTP_METHOD_POST:
+        value: 1
+        description: POST.
+      HTTP_METHOD_PUT:
+        value: 2
+        description: PUT.
+      HTTP_METHOD_HEAD:
+        value: 3
+        description: HEAD.
+      HTTP_METHOD_DELETE:
+        value: 4
+        description: DELETE.
+      HTTP_METHOD_OPTIONS:
+        value: 5
+        description: OPTIONS.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Handles
+#-----------------------------------------------------------------------------------------------------------------------
+handles:
+  instance_ref:
+    description: |
+      An owned weak reference to a database instance. Thread-safe. Destroyed with `[[instance_ref_destroy]]`.
+
+  http_request:
+    description: |
+      An owned HTTP request being built. Created with `[[http_request_create]]` and destroyed with
+      `[[http_request_destroy]]`.
+
+  http_response:
+    description: |
+      An owned HTTP response, as `[[instance_ref_http_request]]` returns it. Destroyed with `[[http_response_destroy]]`.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Functions
+#-----------------------------------------------------------------------------------------------------------------------
+functions:
+  context_get_instance_ref:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: Takes a weak reference to the instance of a context.
+    role: getter
+    belongs_to: context
+    parameters:
+      ctx:
+        type: context
+        description: "The context."
+      ref:
+        type: instance_ref
+        indirection: 1
+        kind: OUT
+        description: Receives the reference. Owned by the caller; destroy it with `[[instance_ref_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  instance_ref_copy:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: Copies a reference. Copying the reference to a closed instance succeeds.
+    role: method
+    belongs_to: instance_ref
+    parameters:
+      ref:
+        type: instance_ref
+        description: "The reference to copy."
+      copy:
+        type: instance_ref
+        indirection: 1
+        kind: OUT
+        description: Receives the copy. Owned by the caller; destroy it with `[[instance_ref_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  instance_ref_destroy:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: Destroys a reference and sets it to NULL. The instance is not affected.
+    role: destructor
+    belongs_to: instance_ref
+    parameters:
+      ref:
+        type: instance_ref
+        indirection: 1
+        description: "The reference to destroy. Null-safe."
+    return_type: ERROR
+
+  instance_ref_is_alive:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: Reads whether the instance is still open. It may close right after.
+    role: getter
+    belongs_to: instance_ref
+    parameters:
+      ref:
+        type: instance_ref
+        description: "The reference."
+      alive:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the instance is open.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  instance_ref_is_same:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: Reads whether two references refer to the same instance, also once it is closed.
+    role: getter
+    belongs_to: instance_ref
+    parameters:
+      ref:
+        type: instance_ref
+        description: "The reference."
+      other:
+        type: instance_ref
+        description: "The other reference."
+      same:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether both refer to one instance.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  instance_ref_get_setting:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Reads the global value of a setting of the instance, as `SET GLOBAL` sets it, extension options included. A
+      setting of no such name, or one without a value, has none: `present` then receives false.
+    role: getter
+    belongs_to: instance_ref
+    parameters:
+      ref:
+        type: instance_ref
+        description: "The reference."
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The name of the setting. Borrowed for the duration of the call."
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      value:
+        type: value
+        indirection: 1
+        kind: OUT
+        description: Receives the value, if present. Owned by the caller; destroy via `[[value_destroy]]`.
+      present:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the setting has a value.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  instance_ref_try_autoload_extension:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Loads an extension of DuckDB's into the instance the way autoloading does, installing it first when
+      `autoinstall_known_extensions` is set. Fails only when the instance is closed: whether the extension could be
+      loaded, which needs `autoload_known_extensions`, is reported in `loaded`.
+    role: method
+    belongs_to: instance_ref
+    parameters:
+      ref:
+        type: instance_ref
+        description: "The reference."
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The name of the extension. Borrowed for the duration of the call."
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      loaded:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the extension is loaded now.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  instance_ref_get_http_transport_name:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Reads the name of the HTTP layer requests go through: `Built-In` for DuckDB's own, which sends GET requests only,
+      or the name an extension such as httpfs gives its own.
+
+      Writes into a caller-supplied buffer exactly like `[[value_to_string]]`: pass `out_name = NULL` to receive the
+      required length, otherwise out_capacity must be at least `out_length + 1` or the call returns
+      ERROR_INPUT_OBJECT_SIZE.
+    role: getter
+    belongs_to: instance_ref
+    parameters:
+      ref:
+        type: instance_ref
+        description: "The reference."
+      out_name:
+        type: char
+        indirection: 1
+        kind: OUT
+        description: Caller-owned buffer receiving the name plus a null terminator, or NULL to only report the required
+          length in out_length.
+      out_capacity:
+        type: idx
+        description: Bytes available in out_name, terminator included. Ignored when out_name is NULL.
+      out_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the name length excluding the null terminator — written on success and on
+          ERROR_INPUT_OBJECT_SIZE.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_request_create:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: Creates an HTTP request of a method to a URL, without headers or body.
+    role: constructor
+    belongs_to: http_request
+    parameters:
+      method:
+        type: HTTP_METHOD
+        description: "The method."
+      url:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The URL. Borrowed and copied."
+      url_length:
+        type: idx
+        description: The length of `url` in bytes. `url` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      request:
+        type: http_request
+        indirection: 1
+        kind: OUT
+        description: Receives the request. Owned by the caller; destroy it with `[[http_request_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_request_set_header:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Sets a header of the request, replacing one of the same name set before. It also replaces a header of the same
+      name that DuckDB adds to every request of the instance, such as `User-Agent`.
+    role: setter
+    belongs_to: http_request
+    parameters:
+      request:
+        type: http_request
+        description: "The request."
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The name. Borrowed and copied."
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      value:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The value. Borrowed and copied."
+      value_length:
+        type: idx
+        description: The length of `value` in bytes. `value` need not be null-terminated, and may be NULL only when this
+          is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_request_set_body:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Sets the body of a POST or PUT request, and for a PUT its content type. Other methods send no body.
+    role: setter
+    belongs_to: http_request
+    parameters:
+      request:
+        type: http_request
+        description: "The request."
+      data:
+        type: void
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The body. Borrowed and copied."
+      data_length:
+        type: idx
+        description: The length of `data` in bytes. `data` may be NULL only when this is 0.
+      content_type:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The content type of a PUT body; ignored for POST. Borrowed and copied."
+      content_type_length:
+        type: idx
+        description: The length of `content_type` in bytes. `content_type` may be NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_request_destroy:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: Destroys an HTTP request and sets it to NULL.
+    role: destructor
+    belongs_to: http_request
+    parameters:
+      request:
+        type: http_request
+        indirection: 1
+        description: "The request to destroy. Null-safe."
+    return_type: ERROR
+
+  instance_ref_http_request:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Sends an HTTP request through the HTTP layer of the instance, once: with the HTTP settings of the instance, its
+      default headers under the request's, and its log. A response with an error status is a response, not an error; a
+      request that got no response at all, e.g. because the connection failed, returns a response of status 0 with the
+      reason as its error text. Runs on the calling thread, which need not be one of DuckDB's.
+    role: method
+    belongs_to: instance_ref
+    parameters:
+      ref:
+        type: instance_ref
+        description: "The reference."
+      request:
+        type: http_request
+        description: "The request. Borrowed."
+      response:
+        type: http_response
+        indirection: 1
+        kind: OUT
+        description: Receives the response. Owned by the caller; destroy it with `[[http_response_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_response_get_status:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: Reads the status code of the response, or 0 when the request got no response.
+    role: getter
+    belongs_to: http_response
+    parameters:
+      response:
+        type: http_response
+        description: "The response."
+      status:
+        type: i32
+        indirection: 1
+        kind: OUT
+        description: Receives the status code.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_response_get_error:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: Reads why a request got no response, or an empty text when it got one.
+    role: getter
+    belongs_to: http_response
+    parameters:
+      response:
+        type: http_response
+        description: "The response."
+      text:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a pointer to the text. Borrowed, valid as long as the response.
+      text_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*text` in bytes.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_response_get_header_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: Reads how many headers the response has.
+    role: getter
+    belongs_to: http_response
+    parameters:
+      response:
+        type: http_response
+        description: "The response."
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of headers.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_response_get_header:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Reads a header of the response by index. Fails with `ERROR_INPUT_OUT_OF_RANGE` when the index is out of range.
+    role: getter
+    belongs_to: http_response
+    parameters:
+      response:
+        type: http_response
+        description: "The response."
+      index:
+        type: idx
+        description: The index of the header, in `[0, count)`.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a pointer to the name. Borrowed, valid as long as the response.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes.
+      value:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a pointer to the value. Borrowed, valid as long as the response.
+      value_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*value` in bytes.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_response_get_body:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: Reads the body of the response.
+    role: getter
+    belongs_to: http_response
+    parameters:
+      response:
+        type: http_response
+        description: "The response."
+      data:
+        type: void
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a pointer to the body. Borrowed, valid as long as the response.
+      data_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of the body in bytes.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_response_destroy:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: Destroys an HTTP response and sets it to NULL.
+    role: destructor
+    belongs_to: http_response
+    parameters:
+      response:
+        type: http_response
+        indirection: 1
+        description: "The response to destroy. Null-safe."
+    return_type: ERROR

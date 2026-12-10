@@ -261,6 +261,22 @@ struct HandleTraits<SecretFunction> {
 	using handle = duckdb_v2_secret_function_handle;
 };
 template <>
+struct HandleTraits<ExternalResourceType> {
+	using handle = duckdb_v2_external_resource_type_handle;
+};
+template <>
+struct HandleTraits<SecretStorage> {
+	using handle = duckdb_v2_secret_storage_handle;
+};
+template <>
+struct HandleTraits<InstanceRef> {
+	using handle = duckdb_v2_instance_ref_handle;
+};
+template <>
+struct HandleTraits<ForwardingDatabaseType> {
+	using handle = duckdb_v2_forwarding_database_type_handle;
+};
+template <>
 struct HandleTraits<VirtualCatalog> {
 	using handle = duckdb_v2_vcatalog_handle;
 };
@@ -327,6 +343,10 @@ PermissionException::PermissionException(const std::string &message, std::string
     : Exception(DUCKDB_V2_ERROR_CONFIGURATION_PERMISSION, message, std::move(raw_message)) {
 }
 
+MissingExtensionException::MissingExtensionException(const std::string &message, std::string raw_message)
+    : Exception(DUCKDB_V2_ERROR_RESOURCE_MISSING_EXTENSION, message, std::move(raw_message)) {
+}
+
 //----------------------------------------------------------------------------------------------------------------------
 // Error Handling Helpers
 //----------------------------------------------------------------------------------------------------------------------
@@ -377,6 +397,8 @@ namespace {
 		throw InvalidConfigurationException(message, std::move(raw));
 	case DUCKDB_V2_ERROR_CONFIGURATION_PERMISSION:
 		throw PermissionException(message, std::move(raw));
+	case DUCKDB_V2_ERROR_RESOURCE_MISSING_EXTENSION:
+		throw MissingExtensionException(message, std::move(raw));
 	default:
 		throw Exception(code, message, std::move(raw));
 	}
@@ -820,6 +842,11 @@ auto CustomOption::SetDefaultValue(const Value &value) & -> CustomOption & {
 auto CustomOption::SetDescription(std::string_view description) & -> CustomOption & {
 	auto view = ToStr(description);
 	CheckedAPICall(duckdb_v2_custom_option_set_description, handle(), view.data(), view.size());
+	return *this;
+}
+
+auto CustomOption::SetDebug(bool is_debug) & -> CustomOption & {
+	CheckedAPICall(duckdb_v2_custom_option_set_debug, handle(), is_debug);
 	return *this;
 }
 
@@ -1542,6 +1569,49 @@ auto Context::ConnectInTransaction() const -> Connection {
 	return detail::HandleFactory::Make<Connection>(conn, true);
 }
 
+auto Context::GetEnvironmentVariable(std::string_view name) const -> std::optional<std::string> {
+	const char *value = nullptr;
+	idx_t length = 0;
+	bool present = false;
+	CheckedAPICall(duckdb_v2_context_get_environment_variable, handle(), name.data(), name.size(), &value, &length,
+	               &present);
+	if (!present) {
+		return std::nullopt;
+	}
+	return std::string(value, length);
+}
+
+auto Context::AutoloadExtension(std::string_view name) const -> void {
+	CheckedAPICall(duckdb_v2_context_autoload_extension, handle(), name.data(), name.size());
+}
+
+auto Context::GetExtensionRepository(std::string_view name) const -> std::optional<ExtensionRepository> {
+	const char *path = nullptr;
+	idx_t path_length = 0;
+	const char *host = nullptr;
+	idx_t host_length = 0;
+	bool present = false;
+	CheckedAPICall(duckdb_v2_context_get_extension_repository, handle(), name.data(), name.size(), &path, &path_length,
+	               &host, &host_length, &present);
+	if (!present) {
+		return std::nullopt;
+	}
+	return ExtensionRepository {std::string(path, path_length), std::string(host, host_length)};
+}
+
+auto Context::IsExtensionInstalledFrom(std::string_view extension, std::string_view repository) const -> bool {
+	bool installed = false;
+	CheckedAPICall(duckdb_v2_context_is_extension_installed_from, handle(), extension.data(), extension.size(),
+	               repository.data(), repository.size(), &installed);
+	return installed;
+}
+
+auto Context::Connect() const -> Connection {
+	duckdb_v2_connection_handle conn = nullptr;
+	CheckedAPICall(duckdb_v2_connection_create_from_context, handle(), &conn);
+	return detail::HandleFactory::Make<Connection>(conn, true);
+}
+
 auto Context::Log(LogLevel level, std::string_view message, std::string_view log_type) const -> void {
 	auto log_type_str = ToStr(log_type);
 	auto message_str = ToStr(message);
@@ -1931,6 +2001,10 @@ auto Value::GetLogicalType() const -> LogicalType {
 
 auto Value::ToText() const -> std::string {
 	return RenderText(duckdb_v2_value_to_string, handle());
+}
+
+auto Value::ToSQLString() const -> std::string {
+	return RenderText(duckdb_v2_value_to_sql_string, handle());
 }
 
 auto Value::Cast(Factory &factory, const LogicalType &target) const -> Value {
@@ -3242,6 +3316,20 @@ auto FunctionSignature::AddKwargs(const std::string &name, const LogicalType &ty
 	return AddParameter(name, type, FunctionParameterKind::NAMED_VARIADIC);
 }
 
+auto FunctionSignature::AddParameter(const LogicalType &type) -> FunctionSignature & {
+	CheckedAPICall(duckdb_v2_function_signature_add_unnamed_parameter,
+	               static_cast<duckdb_v2_function_signature_handle>(handle()), type.handle());
+	return *this;
+}
+
+auto FunctionSignature::AddTypedKwarg(const std::string &kwargs_name, const std::string &name, const LogicalType &type)
+    -> FunctionSignature & {
+	CheckedAPICall(duckdb_v2_function_signature_add_typed_kwarg,
+	               static_cast<duckdb_v2_function_signature_handle>(handle()), kwargs_name.data(), kwargs_name.size(),
+	               name.data(), name.size(), type.handle());
+	return *this;
+}
+
 //----------------------------------------------------------------------------------------------------------------------
 // Function Bind Input
 //----------------------------------------------------------------------------------------------------------------------
@@ -4546,6 +4634,7 @@ namespace {
 // inside it. Owned by the registered function, freed at engine teardown.
 struct TableFunctionInfo {
 	TableFunction::BindCallback bind_callback = nullptr;
+	TableFunction::BindReplaceCallback bind_replace_callback = nullptr;
 	TableFunction::InitGlobalCallback init_global_callback = nullptr;
 	TableFunction::InitLocalCallback init_local_callback = nullptr;
 	TableFunction::ExecCallback exec_callback = nullptr;
@@ -4579,9 +4668,9 @@ struct TableFunctionInfo {
 	}
 
 	bool operator==(const TableFunctionInfo &other) const {
-		return bind_callback == other.bind_callback && init_global_callback == other.init_global_callback &&
-		       init_local_callback == other.init_local_callback && exec_callback == other.exec_callback &&
-		       progress_callback == other.progress_callback &&
+		return bind_callback == other.bind_callback && bind_replace_callback == other.bind_replace_callback &&
+		       init_global_callback == other.init_global_callback && init_local_callback == other.init_local_callback &&
+		       exec_callback == other.exec_callback && progress_callback == other.progress_callback &&
 		       filter_pushdown_callback == other.filter_pushdown_callback &&
 		       partition_data_callback == other.partition_data_callback &&
 		       partitioning_callback == other.partitioning_callback &&
@@ -4715,6 +4804,42 @@ auto TableFunction::SetBindCallback(BindCallback callback) & -> TableFunction & 
 	CheckedAPICall(duckdb_v2_table_function_set_bind_callback, handle(), trampoline);
 	bind_callback = callback;
 	return *this;
+}
+
+auto TableFunction::SetBindReplaceCallback(BindReplaceCallback callback) & -> TableFunction & {
+	if (!callback) {
+		CheckedAPICall(duckdb_v2_table_function_set_bind_replace_callback, handle(), nullptr);
+		bind_replace_callback = nullptr;
+		return *this;
+	}
+
+	static auto trampoline = [](duckdb_v2_function_bind_info_handle info,
+	                            duckdb_v2_table_function_bind_replace_info_handle result,
+	                            duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *user_data = nullptr;
+			CheckedAPICall(duckdb_v2_function_bind_get_user_data, info, &user_data);
+			const auto &function = *static_cast<TableFunctionInfo *>(user_data);
+
+			auto input = detail::HandleFactory::Make<BindReplaceInput>(
+			    static_cast<void *>(info), static_cast<void *>(result), static_cast<void *>(context));
+			function.bind_replace_callback(input);
+		});
+	};
+
+	CheckedAPICall(duckdb_v2_table_function_set_bind_replace_callback, handle(), trampoline);
+	bind_replace_callback = callback;
+	return *this;
+}
+
+auto TableFunction::BindReplaceInput::ReplaceWithQuery(std::string_view query) -> void {
+	CheckedAPICall(duckdb_v2_table_function_bind_replace_set_query,
+	               static_cast<duckdb_v2_table_function_bind_replace_info_handle>(result), query.data(), query.size());
+}
+
+void *TableFunction::BindReplaceInput::GetUserDataInternal() const {
+	const auto &function = *static_cast<const TableFunctionInfo *>(GetFunctionInfo());
+	return RequireUserData(function.user_data);
 }
 
 auto TableFunction::SetInitGlobalCallback(InitGlobalCallback callback) & -> TableFunction & {
@@ -5083,6 +5208,7 @@ auto TableFunction::PrepareRegistration() -> void {
 	    bind_callback, init_global_callback, init_local_callback, exec_callback, progress_callback,
 	    filter_pushdown_callback, partition_data_callback, partitioning_callback, claim_batch_callback,
 	    get_bind_info_callback, stats_callback, metrics_callback, to_string_callback, std::move(user_data)));
+	info->bind_replace_callback = bind_replace_callback;
 	duckdb_v2_opaque opaque {info.get(), detail::TypedDelete<TableFunctionInfo>,
 	                         detail::TypedEquals<TableFunctionInfo>};
 	CheckedAPICall(duckdb_v2_table_function_set_user_data, handle(), &opaque);
@@ -8905,6 +9031,573 @@ auto Connection::Register(SecretFunction &secret_function) -> void {
 auto Extension::Register(SecretFunction &secret_function) -> void {
 	secret_function.PrepareRegistration();
 	CheckedAPICall(duckdb_v2_extension_register_secret_function, handle(), secret_function.handle());
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Secret Storage
+//----------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+// The callback table of one registered secret storage: rides the C user_data slot, with the user's own data inside it.
+struct SecretStorageInfo {
+	SecretStorage::LookupCallback lookup;
+	SecretStorage::ListCallback list;
+	SecretStorage::GetCallback get;
+	SecretStorage::StoreCallback store;
+	SecretStorage::DropCallback drop;
+	detail::UserData user_data;
+};
+
+auto GetSecretStorageArgument(duckdb_v2_secret_storage_info_handle info, DUCKDB_V2_SECRET_STORAGE_ARGUMENT argument)
+    -> std::string_view {
+	const char *value = nullptr;
+	idx_t length = 0;
+	CheckedAPICall(duckdb_v2_secret_storage_info_get_argument, info, argument, &value, &length);
+	return value ? std::string_view(value, length) : std::string_view();
+}
+
+void AddSecretStorageSecret(duckdb_v2_secret_storage_info_handle info, const Secret &secret) {
+	CheckedAPICall(duckdb_v2_secret_storage_info_add_secret, info, secret.handle());
+}
+
+template <class FN>
+void WithSecretStorageInfo(duckdb_v2_secret_storage_info_handle info, duckdb_v2_context_handle context, void *user_data,
+                           duckdb_v2_error_info_handle *err, FN fn) {
+	WithExceptionGuard(err, [&]() {
+		const auto &table = *static_cast<const SecretStorageInfo *>(user_data);
+		auto storage_info = detail::HandleFactory::Make<SecretStorage::Info>(static_cast<void *>(info),
+		                                                                     static_cast<void *>(context), user_data);
+		fn(table, storage_info);
+	});
+}
+
+void SecretStorageLookupTrampoline(duckdb_v2_secret_storage_info_handle info, duckdb_v2_context_handle context,
+                                   void *user_data, duckdb_v2_error_info_handle *err) {
+	WithSecretStorageInfo(info, context, user_data, err, [&](const SecretStorageInfo &table, SecretStorage::Info &in) {
+		auto path = GetSecretStorageArgument(info, DUCKDB_V2_SECRET_STORAGE_ARGUMENT_PATH);
+		auto type = GetSecretStorageArgument(info, DUCKDB_V2_SECRET_STORAGE_ARGUMENT_TYPE);
+		for (auto &secret : table.lookup(in, path, type)) {
+			AddSecretStorageSecret(info, secret);
+		}
+	});
+}
+
+void SecretStorageListTrampoline(duckdb_v2_secret_storage_info_handle info, duckdb_v2_context_handle context,
+                                 void *user_data, duckdb_v2_error_info_handle *err) {
+	WithSecretStorageInfo(info, context, user_data, err, [&](const SecretStorageInfo &table, SecretStorage::Info &in) {
+		for (auto &secret : table.list(in)) {
+			AddSecretStorageSecret(info, secret);
+		}
+	});
+}
+
+void SecretStorageGetTrampoline(duckdb_v2_secret_storage_info_handle info, duckdb_v2_context_handle context,
+                                void *user_data, duckdb_v2_error_info_handle *err) {
+	WithSecretStorageInfo(info, context, user_data, err, [&](const SecretStorageInfo &table, SecretStorage::Info &in) {
+		auto secret = table.get(in, GetSecretStorageArgument(info, DUCKDB_V2_SECRET_STORAGE_ARGUMENT_NAME));
+		if (secret) {
+			AddSecretStorageSecret(info, *secret);
+		}
+	});
+}
+
+void SecretStorageStoreTrampoline(duckdb_v2_secret_storage_info_handle info, duckdb_v2_context_handle context,
+                                  void *user_data, duckdb_v2_error_info_handle *err) {
+	WithSecretStorageInfo(info, context, user_data, err, [&](const SecretStorageInfo &table, SecretStorage::Info &in) {
+		duckdb_v2_secret_handle input = nullptr;
+		CheckedAPICall(duckdb_v2_secret_storage_info_get_secret, info, &input);
+		DUCKDB_V2_SECRET_ON_CONFLICT on_conflict = DUCKDB_V2_SECRET_ON_CONFLICT_ERROR;
+		CheckedAPICall(duckdb_v2_secret_storage_info_get_on_conflict, info, &on_conflict);
+		auto secret = detail::HandleFactory::Make<Secret>(static_cast<void *>(input), false);
+		auto stored = table.store(in, secret, static_cast<SecretOnConflict>(on_conflict));
+		AddSecretStorageSecret(info, stored);
+	});
+}
+
+void SecretStorageDropTrampoline(duckdb_v2_secret_storage_info_handle info, duckdb_v2_context_handle context,
+                                 void *user_data, duckdb_v2_error_info_handle *err) {
+	WithSecretStorageInfo(info, context, user_data, err, [&](const SecretStorageInfo &table, SecretStorage::Info &in) {
+		auto found = table.drop(in, GetSecretStorageArgument(info, DUCKDB_V2_SECRET_STORAGE_ARGUMENT_NAME));
+		CheckedAPICall(duckdb_v2_secret_storage_info_set_found, info, found);
+	});
+}
+
+auto GetSecretStorageFactory(void *info) -> void * {
+	duckdb_v2_factory_handle factory = nullptr;
+	CheckedAPICall(duckdb_v2_secret_storage_info_get_factory, static_cast<duckdb_v2_secret_storage_info_handle>(info),
+	               &factory);
+	return static_cast<void *>(factory);
+}
+
+} // namespace
+
+SecretStorage::SecretStorage(void *impl) : detail::Handle<SecretStorage>(impl) {
+}
+
+SecretStorage::~SecretStorage() {
+	auto _h = handle();
+	duckdb_v2_secret_storage_destroy(&_h);
+}
+
+auto SecretStorage::Create(Factory &factory) -> SecretStorage {
+	duckdb_v2_secret_storage_handle _h = nullptr;
+	CheckedAPICall(duckdb_v2_secret_storage_create, factory.handle(), &_h);
+	return detail::HandleFactory::Make<SecretStorage>(static_cast<void *>(_h));
+}
+
+auto SecretStorage::SetName(std::string_view name) & -> SecretStorage & {
+	CheckedAPICall(duckdb_v2_secret_storage_set_name, handle(), name.data(), name.size());
+	return *this;
+}
+
+auto SecretStorage::SetTieBreakOffset(int64_t offset) & -> SecretStorage & {
+	CheckedAPICall(duckdb_v2_secret_storage_set_tie_break_offset, handle(), offset);
+	return *this;
+}
+
+auto SecretStorage::SetLookupCallback(LookupCallback callback) & -> SecretStorage & {
+	lookup = callback;
+	return *this;
+}
+
+auto SecretStorage::SetListCallback(ListCallback callback) & -> SecretStorage & {
+	list = callback;
+	return *this;
+}
+
+auto SecretStorage::SetGetCallback(GetCallback callback) & -> SecretStorage & {
+	get = callback;
+	return *this;
+}
+
+auto SecretStorage::SetStoreCallback(StoreCallback callback) & -> SecretStorage & {
+	store = callback;
+	return *this;
+}
+
+auto SecretStorage::SetDropCallback(DropCallback callback) & -> SecretStorage & {
+	drop = callback;
+	return *this;
+}
+
+SecretStorage::Info::Info(void *info, void *context_p, void *user_data)
+    : factory(detail::HandleFactory::Make<Factory>(GetSecretStorageFactory(info))), user_data(user_data) {
+	if (context_p) {
+		context.emplace(detail::HandleFactory::Make<Context>(context_p));
+	}
+}
+
+auto SecretStorage::Info::TryGetContext() -> Context * {
+	return context ? &*context : nullptr;
+}
+
+void *SecretStorage::Info::GetUserDataInternal() const {
+	auto ptr = static_cast<const SecretStorageInfo *>(user_data)->user_data.get();
+	if (!ptr) {
+		throw InvalidInputException("no user data was set; call SecretStorage::SetUserData before Register");
+	}
+	return ptr;
+}
+
+auto SecretStorage::PrepareRegistration() -> void {
+	auto storage = handle();
+	CheckedAPICall(duckdb_v2_secret_storage_set_lookup_callback, storage,
+	               lookup ? SecretStorageLookupTrampoline : nullptr);
+	CheckedAPICall(duckdb_v2_secret_storage_set_list_callback, storage, list ? SecretStorageListTrampoline : nullptr);
+	CheckedAPICall(duckdb_v2_secret_storage_set_get_callback, storage, get ? SecretStorageGetTrampoline : nullptr);
+	CheckedAPICall(duckdb_v2_secret_storage_set_store_callback, storage,
+	               store ? SecretStorageStoreTrampoline : nullptr);
+	CheckedAPICall(duckdb_v2_secret_storage_set_drop_callback, storage, drop ? SecretStorageDropTrampoline : nullptr);
+	// The callback table rides the C user_data slot so the trampolines can find it; the user's own data (SetUserData,
+	// moved out here) rides inside it.
+	auto info = std::unique_ptr<SecretStorageInfo>(
+	    new SecretStorageInfo {lookup, list, get, store, drop, std::move(user_data)});
+	duckdb_v2_opaque opaque {info.get(), detail::TypedDelete<SecretStorageInfo>, nullptr};
+	CheckedAPICall(duckdb_v2_secret_storage_set_user_data, storage, &opaque);
+	// The storage handle owns the table now, and hands it to the registered storage.
+	info.release(); // NOLINT(bugprone-unused-return-value)
+}
+
+auto Extension::Register(SecretStorage &secret_storage) -> void {
+	secret_storage.PrepareRegistration();
+	CheckedAPICall(duckdb_v2_extension_register_secret_storage, handle(), secret_storage.handle());
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Forwarding Database Type
+//----------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+struct ForwardingDatabaseTypeInfo {
+	ForwardingDatabaseType::AttachCallback attach_callback;
+	detail::UserData user_data;
+};
+
+void ForwardingAttachTrampoline(duckdb_v2_forwarding_attach_info_handle info, duckdb_v2_context_handle context,
+                                void *user_data, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() {
+		const auto &table = *static_cast<const ForwardingDatabaseTypeInfo *>(user_data);
+		auto input = detail::HandleFactory::Make<ForwardingDatabaseType::AttachInput>(
+		    static_cast<void *>(info), static_cast<void *>(context), user_data);
+		table.attach_callback(input);
+	});
+}
+
+auto ForwardingInfo(void *info) -> duckdb_v2_forwarding_attach_info_handle {
+	return static_cast<duckdb_v2_forwarding_attach_info_handle>(info);
+}
+
+} // namespace
+
+ForwardingDatabaseType::ForwardingDatabaseType(void *impl) : detail::Handle<ForwardingDatabaseType>(impl) {
+}
+
+ForwardingDatabaseType::~ForwardingDatabaseType() {
+	auto _h = handle();
+	duckdb_v2_forwarding_database_type_destroy(&_h);
+}
+
+auto ForwardingDatabaseType::Create(Factory &factory) -> ForwardingDatabaseType {
+	duckdb_v2_forwarding_database_type_handle _h = nullptr;
+	CheckedAPICall(duckdb_v2_forwarding_database_type_create, factory.handle(), &_h);
+	return detail::HandleFactory::Make<ForwardingDatabaseType>(static_cast<void *>(_h));
+}
+
+auto ForwardingDatabaseType::SetName(std::string_view name) & -> ForwardingDatabaseType & {
+	CheckedAPICall(duckdb_v2_forwarding_database_type_set_name, handle(), name.data(), name.size());
+	return *this;
+}
+
+auto ForwardingDatabaseType::SetAttachCallback(AttachCallback callback) & -> ForwardingDatabaseType & {
+	CheckedAPICall(duckdb_v2_forwarding_database_type_set_attach_callback, handle(),
+	               callback ? ForwardingAttachTrampoline : nullptr);
+	attach_callback = callback;
+	return *this;
+}
+
+auto ForwardingDatabaseType::PrepareRegistration() -> void {
+	auto info = std::unique_ptr<ForwardingDatabaseTypeInfo>(
+	    new ForwardingDatabaseTypeInfo {attach_callback, std::move(user_data)});
+	duckdb_v2_opaque opaque {info.get(), detail::TypedDelete<ForwardingDatabaseTypeInfo>, nullptr};
+	CheckedAPICall(duckdb_v2_forwarding_database_type_set_user_data, handle(), &opaque);
+	info.release(); // NOLINT(bugprone-unused-return-value)
+}
+
+auto Extension::Register(ForwardingDatabaseType &database_type) -> void {
+	database_type.PrepareRegistration();
+	CheckedAPICall(duckdb_v2_extension_register_forwarding_database_type, handle(), database_type.handle());
+}
+
+ForwardingDatabaseType::AttachInput::AttachInput(void *info, void *context_p, void *user_data)
+    : info(info), context(detail::HandleFactory::Make<Context>(context_p)), user_data(user_data) {
+}
+
+void *ForwardingDatabaseType::AttachInput::GetUserDataInternal() const {
+	auto ptr = static_cast<const ForwardingDatabaseTypeInfo *>(user_data)->user_data.get();
+	if (!ptr) {
+		throw InvalidInputException("no user data was set; call ForwardingDatabaseType::SetUserData before Register");
+	}
+	return ptr;
+}
+
+auto ForwardingDatabaseType::AttachInput::GetName() const -> std::string {
+	const char *value = nullptr;
+	idx_t length = 0;
+	CheckedAPICall(duckdb_v2_forwarding_attach_get_name, ForwardingInfo(info), &value, &length);
+	return std::string(value, length);
+}
+
+auto ForwardingDatabaseType::AttachInput::GetPath() const -> std::string {
+	const char *value = nullptr;
+	idx_t length = 0;
+	CheckedAPICall(duckdb_v2_forwarding_attach_get_path, ForwardingInfo(info), &value, &length);
+	return std::string(value, length);
+}
+
+auto ForwardingDatabaseType::AttachInput::SetPath(std::string_view path) -> void {
+	CheckedAPICall(duckdb_v2_forwarding_attach_set_path, ForwardingInfo(info), path.data(), path.size());
+}
+
+auto ForwardingDatabaseType::AttachInput::GetOriginalPath() const -> std::optional<std::string> {
+	const char *value = nullptr;
+	idx_t length = 0;
+	bool present = false;
+	CheckedAPICall(duckdb_v2_forwarding_attach_get_original_path, ForwardingInfo(info), &value, &length, &present);
+	if (!present) {
+		return std::nullopt;
+	}
+	return std::string(value, length);
+}
+
+auto ForwardingDatabaseType::AttachInput::GetOptionNames() const -> std::vector<std::string> {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_forwarding_attach_get_option_count, ForwardingInfo(info), &count);
+	std::vector<std::string> result;
+	result.reserve(count);
+	for (idx_t i = 0; i < count; i++) {
+		const char *value = nullptr;
+		idx_t length = 0;
+		CheckedAPICall(duckdb_v2_forwarding_attach_get_option_name, ForwardingInfo(info), i, &value, &length);
+		result.emplace_back(value, length);
+	}
+	return result;
+}
+
+auto ForwardingDatabaseType::AttachInput::GetOption(std::string_view name) const -> std::optional<Value> {
+	duckdb_v2_value_handle value = nullptr;
+	bool present = false;
+	CheckedAPICall(duckdb_v2_forwarding_attach_get_option, ForwardingInfo(info), name.data(), name.size(), &value,
+	               &present);
+	if (!present) {
+		return std::nullopt;
+	}
+	return detail::HandleFactory::Make<Value>(value);
+}
+
+auto ForwardingDatabaseType::AttachInput::SetOption(std::string_view name, const Value &value) -> void {
+	CheckedAPICall(duckdb_v2_forwarding_attach_set_option, ForwardingInfo(info), name.data(), name.size(),
+	               value.handle());
+}
+
+auto ForwardingDatabaseType::AttachInput::RemoveOption(std::string_view name) -> void {
+	CheckedAPICall(duckdb_v2_forwarding_attach_remove_option, ForwardingInfo(info), name.data(), name.size());
+}
+
+auto ForwardingDatabaseType::AttachInput::Forward(std::string_view type_name) -> void {
+	CheckedAPICall(duckdb_v2_forwarding_attach_forward, ForwardingInfo(info), type_name.data(), type_name.size());
+}
+
+auto Context::FindDatabaseType(std::string_view name) const -> std::optional<std::string> {
+	bool exists = false;
+	const char *extension = nullptr;
+	idx_t length = 0;
+	CheckedAPICall(duckdb_v2_context_find_database_type, handle(), name.data(), name.size(), &exists, &extension,
+	               &length);
+	if (!exists) {
+		return std::nullopt;
+	}
+	return std::string(extension, length);
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Instance Reference
+//----------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+auto CopyInstanceRef(duckdb_v2_instance_ref_handle ref) -> void * {
+	if (!ref) {
+		return nullptr;
+	}
+	duckdb_v2_instance_ref_handle copy = nullptr;
+	CheckedAPICall(duckdb_v2_instance_ref_copy, ref, &copy);
+	return static_cast<void *>(copy);
+}
+
+} // namespace
+
+InstanceRef::InstanceRef(void *impl) : detail::Handle<InstanceRef>(impl) {
+}
+
+InstanceRef::InstanceRef(const InstanceRef &other) : detail::Handle<InstanceRef>(CopyInstanceRef(other.handle())) {
+}
+
+InstanceRef &InstanceRef::operator=(const InstanceRef &other) {
+	if (this != &other) {
+		InstanceRef copy(other);
+		*this = std::move(copy);
+	}
+	return *this;
+}
+
+InstanceRef::~InstanceRef() {
+	auto _h = handle();
+	duckdb_v2_instance_ref_destroy(&_h);
+}
+
+auto Context::GetInstanceRef() const -> InstanceRef {
+	duckdb_v2_instance_ref_handle ref = nullptr;
+	CheckedAPICall(duckdb_v2_context_get_instance_ref, handle(), &ref);
+	return detail::HandleFactory::Make<InstanceRef>(static_cast<void *>(ref));
+}
+
+auto InstanceRef::IsAlive() const -> bool {
+	bool alive = false;
+	CheckedAPICall(duckdb_v2_instance_ref_is_alive, handle(), &alive);
+	return alive;
+}
+
+auto InstanceRef::IsSame(const InstanceRef &other) const -> bool {
+	bool same = false;
+	CheckedAPICall(duckdb_v2_instance_ref_is_same, handle(), other.handle(), &same);
+	return same;
+}
+
+auto InstanceRef::GetSetting(std::string_view name) const -> std::optional<Value> {
+	duckdb_v2_value_handle value = nullptr;
+	bool present = false;
+	CheckedAPICall(duckdb_v2_instance_ref_get_setting, handle(), name.data(), name.size(), &value, &present);
+	if (!present) {
+		return std::nullopt;
+	}
+	return detail::HandleFactory::Make<Value>(value);
+}
+
+auto InstanceRef::TryAutoloadExtension(std::string_view name) const -> bool {
+	bool loaded = false;
+	CheckedAPICall(duckdb_v2_instance_ref_try_autoload_extension, handle(), name.data(), name.size(), &loaded);
+	return loaded;
+}
+
+auto InstanceRef::GetHttpTransportName() const -> std::string {
+	return RenderText(duckdb_v2_instance_ref_get_http_transport_name, handle());
+}
+
+auto InstanceRef::SendHttpRequest(const HttpRequest &request) const -> HttpResponse {
+	duckdb_v2_http_request_handle c_request = nullptr;
+	CheckedAPICall(duckdb_v2_http_request_create, static_cast<DUCKDB_V2_HTTP_METHOD>(request.method),
+	               request.url.data(), request.url.size(), &c_request);
+	struct RequestGuard {
+		duckdb_v2_http_request_handle &handle;
+		~RequestGuard() {
+			duckdb_v2_http_request_destroy(&handle);
+		}
+	} request_guard {c_request};
+	for (auto &header : request.headers) {
+		CheckedAPICall(duckdb_v2_http_request_set_header, c_request, header.first.data(), header.first.size(),
+		               header.second.data(), header.second.size());
+	}
+	CheckedAPICall(duckdb_v2_http_request_set_body, c_request, static_cast<const void *>(request.body.data()),
+	               request.body.size(), request.content_type.data(), request.content_type.size());
+
+	duckdb_v2_http_response_handle c_response = nullptr;
+	CheckedAPICall(duckdb_v2_instance_ref_http_request, handle(), c_request, &c_response);
+	struct ResponseGuard {
+		duckdb_v2_http_response_handle &handle;
+		~ResponseGuard() {
+			duckdb_v2_http_response_destroy(&handle);
+		}
+	} response_guard {c_response};
+
+	HttpResponse result;
+	CheckedAPICall(duckdb_v2_http_response_get_status, c_response, &result.status);
+	const char *text = nullptr;
+	idx_t length = 0;
+	CheckedAPICall(duckdb_v2_http_response_get_error, c_response, &text, &length);
+	result.error.assign(text, length);
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_http_response_get_header_count, c_response, &count);
+	for (idx_t i = 0; i < count; i++) {
+		const char *name = nullptr;
+		idx_t name_length = 0;
+		const char *value = nullptr;
+		idx_t value_length = 0;
+		CheckedAPICall(duckdb_v2_http_response_get_header, c_response, i, &name, &name_length, &value, &value_length);
+		result.headers.emplace_back(std::string(name, name_length), std::string(value, value_length));
+	}
+	const void *body = nullptr;
+	idx_t body_length = 0;
+	CheckedAPICall(duckdb_v2_http_response_get_body, c_response, &body, &body_length);
+	result.body.assign(static_cast<const char *>(body), body_length);
+	return result;
+}
+
+auto Context::ListSecrets() const -> std::vector<Secret> {
+	duckdb_v2_secret_list_handle list = nullptr;
+	CheckedAPICall(duckdb_v2_context_list_secrets, handle(), &list);
+	struct Guard {
+		duckdb_v2_secret_list_handle &handle;
+		~Guard() {
+			duckdb_v2_secret_list_destroy(&handle);
+		}
+	} guard {list};
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_secret_list_get_count, list, &count);
+	std::vector<Secret> result;
+	result.reserve(count);
+	for (idx_t i = 0; i < count; i++) {
+		duckdb_v2_secret_handle secret = nullptr;
+		CheckedAPICall(duckdb_v2_secret_list_get_secret, list, i, &secret);
+		result.push_back(detail::HandleFactory::Make<Secret>(static_cast<void *>(secret), true));
+	}
+	return result;
+}
+
+auto Secret::MatchScore(std::string_view path) const -> std::optional<int64_t> {
+	int64_t score = 0;
+	bool matches = false;
+	CheckedAPICall(duckdb_v2_secret_get_match_score, handle(), path.data(), path.size(), &score, &matches);
+	if (!matches) {
+		return std::nullopt;
+	}
+	return score;
+}
+
+auto Extension::Register(ExternalResourceType &external_resource_type) -> void {
+	CheckedAPICall(duckdb_v2_extension_register_external_resource_type, handle(), external_resource_type.handle());
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// External Resource Type
+//----------------------------------------------------------------------------------------------------------------------
+
+ExternalResourceType::ExternalResourceType(void *impl) : detail::Handle<ExternalResourceType>(impl) {
+}
+
+ExternalResourceType::~ExternalResourceType() {
+	auto _h = handle();
+	duckdb_v2_external_resource_type_destroy(&_h);
+}
+
+auto ExternalResourceType::Create(Factory &factory) -> ExternalResourceType {
+	duckdb_v2_external_resource_type_handle _h = nullptr;
+	CheckedAPICall(duckdb_v2_external_resource_type_create, factory.handle(), &_h);
+	return detail::HandleFactory::Make<ExternalResourceType>(static_cast<void *>(_h));
+}
+
+namespace {
+auto SetExternalResourceTypeProperty(duckdb_v2_external_resource_type_handle type,
+                                     DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY property, std::string_view value)
+    -> void {
+	CheckedAPICall(duckdb_v2_external_resource_type_set_property, type, property, value.data(), value.size());
+}
+} // namespace
+
+auto ExternalResourceType::SetName(std::string_view name) -> ExternalResourceType & {
+	SetExternalResourceTypeProperty(handle(), DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY_NAME, name);
+	return *this;
+}
+
+auto ExternalResourceType::SetKind(std::string_view kind) -> ExternalResourceType & {
+	SetExternalResourceTypeProperty(handle(), DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY_KIND, kind);
+	return *this;
+}
+
+auto ExternalResourceType::SetCreateFunction(std::string_view function) -> ExternalResourceType & {
+	SetExternalResourceTypeProperty(handle(), DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY_CREATE_FUNCTION, function);
+	return *this;
+}
+
+auto ExternalResourceType::SetStatusFunction(std::string_view function) -> ExternalResourceType & {
+	SetExternalResourceTypeProperty(handle(), DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY_STATUS_FUNCTION, function);
+	return *this;
+}
+
+auto ExternalResourceType::SetDestroyFunction(std::string_view function) -> ExternalResourceType & {
+	SetExternalResourceTypeProperty(handle(), DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY_DESTROY_FUNCTION, function);
+	return *this;
+}
+
+auto ExternalResourceType::SetResolveFunction(std::string_view function) -> ExternalResourceType & {
+	SetExternalResourceTypeProperty(handle(), DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY_RESOLVE_FUNCTION, function);
+	return *this;
+}
+
+auto ExternalResourceType::SetListFunction(std::string_view function) -> ExternalResourceType & {
+	SetExternalResourceTypeProperty(handle(), DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY_LIST_FUNCTION, function);
+	return *this;
 }
 
 //----------------------------------------------------------------------------------------------------------------------

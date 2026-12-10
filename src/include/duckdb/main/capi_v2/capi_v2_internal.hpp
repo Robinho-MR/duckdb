@@ -426,6 +426,26 @@ private:
 };
 
 //! A context's factory: the context's catalog and settings.
+//! A factory for a database without a client: built-in types and casts only, no catalog.
+class CV2DatabaseFactory final : public CV2Factory {
+public:
+	explicit CV2DatabaseFactory(DatabaseInstance &db) : db(db) {
+	}
+
+	DatabaseInstance &GetDatabase() override {
+		return db;
+	}
+	optional_ptr<ClientContext> TryGetClientContext() override {
+		return nullptr;
+	}
+	void WithTransaction(const std::function<void(ClientContext &)> &fn) override {
+		throw InvalidInputException("this requires a catalog: use the factory of a connection or a context");
+	}
+
+private:
+	DatabaseInstance &db;
+};
+
 class CV2ContextFactory final : public CV2Factory {
 public:
 	explicit CV2ContextFactory(CV2Context &context) : context(context) {
@@ -455,6 +475,13 @@ public:
 	CV2ContextFactory factory;
 	CV2ClientConfig config_handle;
 	CV2FileSystem file_system;
+	//! The value the last environment variable lookup through this handle returned, which the caller borrows
+	string environment_value;
+	//! The last repository context_get_extension_repository found, its strings borrowed by the caller
+	string repository_path;
+	string repository_host;
+	//! Backs the borrowed extension name `context_find_database_type` returns.
+	string database_type_extension;
 };
 
 inline DatabaseInstance &CV2ContextFactory::GetDatabase() {

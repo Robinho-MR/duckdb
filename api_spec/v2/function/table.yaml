@@ -81,6 +81,12 @@ handles:
       It must use this handle to declare the columns the function returns, and can use it to hint at the number of rows
       the scan will produce.
 
+  table_function_bind_replace_info:
+    description: |
+      A borrowed opaque handle to the result of a table function's "bind replace" phase. The "bind replace" callback
+      receives it next to a `[[function_bind_info]]` with the arguments of the call, and can use it to replace the call
+      by a query.
+
   table_function_filter_pushdown_info:
     description: |
       A borrowed opaque handle to the arguments supplied to a table function during the "filter pushdown" phase of query
@@ -141,6 +147,25 @@ callbacks:
       context:
         type: context
         description: Borrowed handle to the context of the query currently executing the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to use to report errors that occur during the callback.
+    return_type: void
+
+  table_function_bind_replace_callback:
+    parameters:
+      info:
+        type: function_bind_info
+        description: |
+          Borrowed opaque handle providing access to the arguments of the call site being bound and the user data. It
+          has no bind data: setting it fails.
+      result:
+        type: table_function_bind_replace_info
+        description: Borrowed opaque handle to replace the call through.
+      context:
+        type: context
+        description: Borrowed handle to the context of the query currently binding the call.
       err:
         type: error_info
         indirection: 1
@@ -411,6 +436,60 @@ functions:
       callback:
         type: table_function_bind_callback
         description: The bind callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_set_bind_replace_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Sets the bind replace callback of the table function.
+
+      The callback runs before the bind callback, for each call site of the function. It can replace the call by a query
+      via `[[table_function_bind_replace_set_query]]`: the call is then bound as that query, written as a subquery in
+      its place, and the bind callback does not run for it. When it does not replace the call, the call is bound by the
+      bind callback as usual, which must still be set.
+    parameters:
+      function:
+        type: table_function
+        description: The function to set the callback of.
+      callback:
+        type: table_function_bind_replace_callback
+        description: The bind replace callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_bind_replace_set_query:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-10"]
+    description: |
+      Replaces the call being bound by a query, from within a bind replace callback.
+
+      The query is one `SELECT` statement; the call site is bound as if the query had been written there as a subquery,
+      so its columns are the query's. The text is parsed once the callback returns: when it does not parse, or is not a
+      single `SELECT` statement, binding the call fails. Calling this again replaces the query.
+    parameters:
+      info:
+        type: table_function_bind_replace_info
+        description: The bind replace info handle.
+      query:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The text of the query. Borrowed and copied.
+      query_length:
+        type: idx
+        description: The length of `query` in bytes. `query` must be valid UTF-8, need not be null-terminated, and may
+          be NULL only when this is 0.
       err:
         type: error_info
         indirection: 1

@@ -1,4 +1,9 @@
 #include "duckdb/main/capi_v2/capi_v2_internal.hpp"
+#include "duckdb/common/file_system.hpp"
+#include "duckdb/main/extension_helper.hpp"
+#include "duckdb/main/extension_install_info.hpp"
+#include "duckdb/main/extension_repository_manager.hpp"
+#include "duckdb/main/os_util.hpp"
 
 using namespace duckdb::capiv2;
 
@@ -24,6 +29,102 @@ DUCKDB_V2_ERROR duckdb_v2_connection_create_in_transaction(duckdb_v2_context_han
 		auto &context = Convert(ctx)->context;
 		auto connection = duckdb::make_uniq<CV2Connection>(duckdb::Connection::CreateInTransaction(context));
 		*out_conn = Convert(connection.release());
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_connection_create_from_context(duckdb_v2_context_handle ctx,
+                                                         duckdb_v2_connection_handle *out_conn,
+                                                         duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(ctx);
+	DUCKDB_CHECK_ARG(out_conn);
+	*out_conn = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &db = duckdb::DatabaseInstance::GetDatabase(Convert(ctx)->context);
+		auto connection = duckdb::make_uniq<CV2Connection>(duckdb::Connection(db));
+		*out_conn = Convert(connection.release());
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_context_get_environment_variable(duckdb_v2_context_handle ctx, const char *name,
+                                                           idx_t name_length, const char **value, idx_t *value_length,
+                                                           bool *present, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(ctx);
+	DUCKDB_CHECK_STR_ARG(name, name_length);
+	DUCKDB_CHECK_ARG(value);
+	DUCKDB_CHECK_ARG(value_length);
+	DUCKDB_CHECK_ARG(present);
+	return WithErrorHandler(err, [&]() {
+		auto &context = *Convert(ctx);
+		auto &db = duckdb::DatabaseInstance::GetDatabase(context.context);
+		duckdb::string result;
+		*present = duckdb::OSUtil::Get(db).GetEnv(duckdb::string(name, name_length), result);
+		if (*present) {
+			context.environment_value = std::move(result);
+			*value = context.environment_value.c_str();
+			*value_length = context.environment_value.size();
+		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_context_autoload_extension(duckdb_v2_context_handle ctx, const char *name, idx_t name_length,
+                                                     duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(ctx);
+	DUCKDB_CHECK_STR_ARG(name, name_length);
+	return WithErrorHandler(err, [&]() {
+		auto &db = duckdb::DatabaseInstance::GetDatabase(Convert(ctx)->context);
+		duckdb::ExtensionHelper::AutoLoadExtension(db, duckdb::string(name, name_length));
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_context_get_extension_repository(duckdb_v2_context_handle ctx, const char *name,
+                                                           idx_t name_length, const char **path, idx_t *path_length,
+                                                           const char **host, idx_t *host_length, bool *present,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(ctx);
+	DUCKDB_CHECK_STR_ARG(name, name_length);
+	DUCKDB_CHECK_ARG(path);
+	DUCKDB_CHECK_ARG(path_length);
+	DUCKDB_CHECK_ARG(host);
+	DUCKDB_CHECK_ARG(host_length);
+	DUCKDB_CHECK_ARG(present);
+	return WithErrorHandler(err, [&]() {
+		auto &context = *Convert(ctx);
+		auto &db = duckdb::DatabaseInstance::GetDatabase(context.context);
+		duckdb::ExtensionRepository repository;
+		*present = duckdb::ExtensionRepositoryManager::TryGetRepository(db, duckdb::FileSystem::GetFileSystem(db),
+		                                                                duckdb::string(name, name_length), repository);
+		if (*present) {
+			context.repository_path = std::move(repository.path);
+			context.repository_host = std::move(repository.host);
+			*path = context.repository_path.c_str();
+			*path_length = context.repository_path.size();
+			*host = context.repository_host.c_str();
+			*host_length = context.repository_host.size();
+		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_context_is_extension_installed_from(duckdb_v2_context_handle ctx, const char *extension,
+                                                              idx_t extension_length, const char *repository,
+                                                              idx_t repository_length, bool *installed,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(ctx);
+	DUCKDB_CHECK_STR_ARG(extension, extension_length);
+	DUCKDB_CHECK_STR_ARG(repository, repository_length);
+	DUCKDB_CHECK_ARG(installed);
+	return WithErrorHandler(err, [&]() {
+		auto &db = duckdb::DatabaseInstance::GetDatabase(Convert(ctx)->context);
+		auto &fs = duckdb::FileSystem::GetFileSystem(db);
+		auto file_name = duckdb::string(extension, extension_length) + ".duckdb_extension";
+		auto repository_name = duckdb::string(repository, repository_length);
+		*installed = false;
+		for (auto &directory : duckdb::ExtensionHelper::GetExtensionDirectoryPath(db, fs)) {
+			auto path = fs.JoinPath(fs.JoinPath(fs.JoinPath(directory, "repositories"), repository_name), file_name);
+			if (fs.FileExists(path)) {
+				*installed = true;
+				return;
+			}
+		}
 	});
 }
 

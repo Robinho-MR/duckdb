@@ -197,6 +197,17 @@ DUCKDB_V2_ERROR duckdb_v2_value_to_string(duckdb_v2_value_handle value, char *ou
 	});
 }
 
+DUCKDB_V2_ERROR duckdb_v2_value_to_sql_string(duckdb_v2_value_handle value, char *out_string, idx_t out_capacity,
+                                              idx_t *out_length, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(value);
+	DUCKDB_CHECK_ARG(out_length);
+	return WithErrorHandler(err, [&]() {
+		*out_length = 0;
+		FillCallerText(out_string, out_capacity, out_length, Convert(value)->ToSQLString(),
+		               "duckdb_v2_value_to_sql_string");
+	});
+}
+
 // ---------------------------------------------------------------------------
 // Typed accessors
 //

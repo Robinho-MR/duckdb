@@ -127,6 +127,10 @@ class VirtualFile;
 class VirtualFileSystem;
 class Secret;
 class SecretFunction;
+class SecretStorage;
+class InstanceRef;
+class ForwardingDatabaseType;
+class ExternalResourceType;
 class ContextState;
 class Context;
 class MultiFileFunction;
@@ -433,6 +437,12 @@ public:
 	explicit PermissionException(const std::string &message, std::string raw_message = {});
 };
 
+/// An operation needs an extension that is not installed or could not be loaded.
+class MissingExtensionException : public Exception {
+public:
+	explicit MissingExtensionException(const std::string &message, std::string raw_message = {});
+};
+
 //----------------------------------------------------------------------------------------------------------------------
 // Instance Option
 //----------------------------------------------------------------------------------------------------------------------
@@ -555,6 +565,14 @@ enum class LogLevel : uint32_t {
 };
 
 /// What `CreateSecret` does when a secret of the same name exists. The names stay clear of the `<windows.h>` macros.
+/// An extension repository stored by `CREATE EXTENSION REPOSITORY`.
+struct ExtensionRepository {
+	/// Where extensions are installed from: the prefix the repository was added with, or the one its host resolved to.
+	std::string path;
+	/// The host the repository was resolved from; empty when it was added with a prefix.
+	std::string host;
+};
+
 enum class SecretOnConflict : uint8_t {
 	/// Fail, as a plain `CREATE SECRET` does.
 	FAIL = 0,
@@ -742,6 +760,34 @@ public:
 	/// callback returns: a commit while it is still open rolls the transaction back.
 	/// @throws Exception When the context has no active transaction or the transaction was aborted.
 	auto ConnectInTransaction() const -> Connection;
+	/// Opens a new connection to this context's database, independent of its transaction: statements run in
+	/// transactions of their own (auto-commit), with a new connection's default settings and search path, and do not
+	/// see this context's uncommitted changes or temporary objects. It may outlive the callback, not the database.
+	auto Connect() const -> Connection;
+
+	/// Reads an environment variable of the process, the way DuckDB reads one on behalf of a user.
+	/// @return The value, or nothing when the variable is not set.
+	/// @throws PermissionException When `enable_external_access` is off.
+	auto GetEnvironmentVariable(std::string_view name) const -> std::optional<std::string>;
+
+	/// Loads an extension the way DuckDB autoloads one it needs: nothing when it is loaded already, else installs it
+	/// (when `autoinstall_known_extensions` is on) and loads it.
+	/// @throws Exception When installing or loading fails.
+	auto AutoloadExtension(std::string_view name) const -> void;
+	/// Looks up the extension repository stored under a name by `CREATE EXTENSION REPOSITORY`.
+	/// @return Nothing when no repository is stored under the name.
+	/// @throws PermissionException When `enable_external_access` is off.
+	auto GetExtensionRepository(std::string_view name) const -> std::optional<ExtensionRepository>;
+	/// Whether `INSTALL <extension> FROM <repository>` installed the extension: its file is in the repository's folder.
+	/// @throws PermissionException When `enable_external_access` is off.
+	auto IsExtensionInstalledFrom(std::string_view extension, std::string_view repository) const -> bool;
+	/// Looks up the database type `ATTACH ... (TYPE <name>)` uses, as registered so far.
+	/// @return Nothing when no type of the name is registered; otherwise the name of the extension that registered it
+	/// as a `ForwardingDatabaseType`, or an empty string for any other type.
+	auto FindDatabaseType(std::string_view name) const -> std::optional<std::string>;
+	/// A weak reference to the database of this context, for work that outlives the call, e.g. on threads of another
+	/// library. Unstable API.
+	auto GetInstanceRef() const -> InstanceRef;
 
 	/// Throws `InterruptException` when the query of this context was interrupted, e.g. canceled or past the
 	/// `max_execution_time` setting. A callback that runs long without returning calls it now and then. Cheap.
@@ -771,6 +817,9 @@ public:
 	/// @return A copy of the secret that exists now, which with `SecretOnConflict::KEEP` is the existing one.
 	/// @throws Exception When the secret cannot be created, e.g. its name is taken and `on_conflict` is `FAIL`.
 	auto CreateSecret(const Secret &secret, SecretOnConflict on_conflict = SecretOnConflict::FAIL) const -> Secret;
+	/// Lists the secrets of every storage, as `duckdb_secrets()` does, with their values unredacted. Each secret's
+	/// `GetStorage` names the storage it lives in.
+	auto ListSecrets() const -> std::vector<Secret>;
 
 	/// Gets the state of your own registered under a key on this context's connection, creating it with `create` first
 	/// when there is none. `T` must derive from `ContextState`. The state lives until `RemoveState` or until the
@@ -868,6 +917,8 @@ public:
 	/// Sets the scope a write at `SettingScope::DEFAULT` goes to: GLOBAL or SESSION, and one the option supports.
 	/// Defaults to SESSION, or to GLOBAL when the option does not support SESSION.
 	auto SetDefaultScope(SettingScope scope) & -> CustomOption &;
+	/// Marks the option as a debug option, which `duckdb_settings()` lists only when asked for debug settings.
+	auto SetDebug(bool is_debug = true) & -> CustomOption &;
 	/// Sets whether the option can be written at a scope, GLOBAL or SESSION. Both are supported unless told otherwise.
 	auto SetSupportsScope(SettingScope scope, bool supported) & -> CustomOption &;
 
@@ -1750,6 +1801,20 @@ public:
 	/// @throws InvalidInputException When the type, provider or create callback is missing, or the type and provider
 	/// are already registered.
 	auto Register(SecretFunction &secret_function) -> void;
+	/// Registers the external resource type, attributed to the extension (its origin reads `extension`). Not
+	/// transactional; the type lives as long as the database. The type object remains valid. Unstable API.
+	/// @throws InvalidInputException When the name, kind or create function is missing, a function name is malformed,
+	/// or a type of the same name is registered already.
+	auto Register(ExternalResourceType &external_resource_type) -> void;
+	/// Registers the secret storage on the extension's database; see `SecretStorage`. Unstable API.
+	/// @throws InvalidInputException When the storage has no name.
+	/// @throws InvalidConfigurationException When a storage of the name or of the tie-break offset exists already.
+	auto Register(SecretStorage &secret_storage) -> void;
+	/// Registers the forwarding database type on the extension's database, attributed to the extension; see
+	/// `ForwardingDatabaseType`. Unstable API.
+	/// @throws InvalidInputException When the name or attach callback is missing, or a database type of the name
+	/// exists.
+	auto Register(ForwardingDatabaseType &database_type) -> void;
 
 private:
 	explicit Extension(void *impl);
@@ -2363,6 +2428,9 @@ public:
 
 	/// The value rendered the way DuckDB prints it, e.g. in query output.
 	auto ToText() const -> std::string;
+	/// The value rendered as a SQL literal that evaluates back to an equal value, e.g. `'it''s'` or
+	/// `'2024-01-01'::DATE`. Numbers are written bare, so they read back as the type a SQL number literal takes.
+	auto ToSQLString() const -> std::string;
 
 	/// Casts the value to another type, following the same rules as a SQL cast.
 	/// @param factory The factory supplying the casts.
@@ -3780,6 +3848,20 @@ public:
 	/// @param type The type every such named argument is cast to.
 	auto AddKwargs(const std::string &name, const LogicalType &type) -> FunctionSignature &;
 
+	/// Adds a positional-only parameter without a name, after the positional-only parameters added so far.
+	/// @param type The parameter's type.
+	auto AddParameter(const LogicalType &type) -> FunctionSignature &;
+
+	/// Adds an option to the typed `**kwargs` parameter, declaring it on the first call. A typed `**kwargs` accepts
+	/// only the options it declares, each cast to its type; an option the caller leaves out is not passed at all, so
+	/// it can be told apart from an explicit NULL. The options take no part in overload resolution.
+	/// @param kwargs_name The name of the `**kwargs` parameter.
+	/// @param name The name of the option.
+	/// @param type The option's type.
+	/// @throws InvalidInputException When the signature has an untyped `**kwargs`, or a typed one of another name.
+	auto AddTypedKwarg(const std::string &kwargs_name, const std::string &name, const LogicalType &type)
+	    -> FunctionSignature &;
+
 	/// Sets the return type. Overwrites any prior return type.
 	/// @param type The return type.
 	auto SetReturnType(const LogicalType &type) -> FunctionSignature &;
@@ -5027,6 +5109,7 @@ class TableFunction final : public detail::Handle<TableFunction> {
 
 public:
 	class BindInput;
+	class BindReplaceInput;
 	class InitGlobalInput;
 	class InitLocalInput;
 	class ExecInput;
@@ -5054,6 +5137,9 @@ public:
 
 	/// Called once per query while the function call is bound; declares the columns the function returns. Required.
 	using BindCallback = void (*)(BindInput &input);
+	/// Called before the bind callback for each call site; may replace the call by a query, in which case the bind
+	/// callback does not run for it. Optional; unstable API.
+	using BindReplaceCallback = void (*)(BindReplaceInput &input);
 	/// Called once per scan, before the first `ExecCallback`. Optional.
 	using InitGlobalCallback = void (*)(InitGlobalInput &input);
 	/// Called once per scanning thread, before the first `ExecCallback` on it. Optional.
@@ -5171,6 +5257,9 @@ public:
 	}
 
 	auto SetBindCallback(BindCallback callback) & -> TableFunction &;
+	/// Sets the callback that may replace a call by a query before it is bound; see `BindReplaceCallback`. Unstable
+	/// API.
+	auto SetBindReplaceCallback(BindReplaceCallback callback) & -> TableFunction &;
 	auto SetInitGlobalCallback(InitGlobalCallback callback) & -> TableFunction &;
 	auto SetInitLocalCallback(InitLocalCallback callback) & -> TableFunction &;
 	auto SetExecCallback(ExecCallback callback) & -> TableFunction &;
@@ -5237,6 +5326,7 @@ private:
 	auto SetUserDataInternal(void *data, void (*destructor)(void *)) -> void;
 
 	BindCallback bind_callback = nullptr;
+	BindReplaceCallback bind_replace_callback = nullptr;
 	InitGlobalCallback init_global_callback = nullptr;
 	InitLocalCallback init_local_callback = nullptr;
 	ExecCallback exec_callback = nullptr;
@@ -5256,6 +5346,33 @@ private:
 	bool has_operator = false;
 
 public:
+	/// What the bind replace callback works with: the arguments of the call. Borrowed, valid only for the callback
+	/// duration. Setting bind data fails. Unstable API.
+	class BindReplaceInput final : public FunctionBindInput {
+		friend detail::HandleFactory;
+
+	public:
+		/// Replaces the call by a query: a single `SELECT` statement, bound in place of the call as a subquery, whose
+		/// columns become the call's. Calling it again replaces the query.
+		/// @throws Exception When the text does not parse or is not a single `SELECT` statement.
+		auto ReplaceWithQuery(std::string_view query) -> void;
+
+		/// The user data set via `TableFunction::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+
+	private:
+		BindReplaceInput(void *args, void *result, void *context) : FunctionBindInput(args, context), result(result) {
+		}
+
+		void *result;
+
+		void *GetUserDataInternal() const;
+	};
+
 	/// What the bind callback works with. Borrowed, valid only for the callback duration.
 	class BindInput final : public FunctionBindInput {
 		friend detail::HandleFactory;
@@ -8341,6 +8458,11 @@ public:
 	/// Whether a key is marked as redacted.
 	auto IsKeyRedacted(std::string_view key) const -> bool;
 
+	/// Scores how well the scope of the secret matches a path, the way DuckDB ranks secrets for a lookup: the length of
+	/// the longest scope that is a prefix of the path, or 0 for a secret without a scope.
+	/// @return The score, or nothing when no scope matches the path.
+	auto MatchScore(std::string_view path) const -> std::optional<int64_t>;
+
 private:
 	Secret(void *impl, bool owned);
 
@@ -8352,11 +8474,11 @@ private:
 /// describe it (type, provider, named parameters, create callback), then register it with `Extension::Register` or
 /// `Connection::Register`. Registering the first function of a type defines the type; the function marked with
 /// `SetDefault` is the provider used when the statement names none. A type DuckDB or one of its extensions defines
-/// (e.g. `s3`) is never defined here: registering a provider for it loads that extension first. The function object
-/// may be destroyed after registration.
+/// (e.g. `s3`) is never defined here: the provider joins it, and the extension defines it when it loads. The function
+/// object may be destroyed after registration.
 ///
 /// Registration is not transactional: a registered secret function is visible to every connection at once, is not
-/// undone by a rollback, and lives for as long as the database does. Custom secret storages are not part of this API.
+/// undone by a rollback, and lives for as long as the database does. Custom secret storages are `SecretStorage`.
 /// Unstable API.
 class SecretFunction final : public detail::Handle<SecretFunction> {
 	friend detail::HandleFactory;
@@ -8446,6 +8568,319 @@ public:
 
 		void *GetUserDataInternal() const;
 	};
+};
+
+//----------------------------------------------------------------------------------------------------------------------
+// Secret Storage
+//----------------------------------------------------------------------------------------------------------------------
+
+/// A secret storage of your own, next to the `memory` and `local_file` storages: where `CREATE SECRET ... IN <name>`
+/// stores secrets, which `duckdb_secrets()` lists, and which lookups search. Its callbacks answer the secret manager's
+/// requests, so it can hold secrets it computes on demand. Create it through a `Factory`, configure it, then register
+/// it with `Extension::Register`; the object may be destroyed after registration.
+///
+/// For a lookup, the storage returns its candidate secrets of the type, and DuckDB picks the one whose scope matches
+/// the path best; between storages, a lower tie-break offset wins a tie. Callbacks may run on any thread, concurrently,
+/// with or without a context. Registration is not transactional and the storage lives as long as the database.
+/// Unstable API.
+class SecretStorage final : public detail::Handle<SecretStorage> {
+	friend detail::HandleFactory;
+	friend class Extension;
+
+public:
+	class Info;
+
+	/// Returns the secrets of `type` that could apply to `path`. Without it the storage takes part in no lookup.
+	using LookupCallback = std::vector<Secret> (*)(Info &info, std::string_view path, std::string_view type);
+	/// Returns every secret of the storage. Without it the storage lists none.
+	using ListCallback = std::vector<Secret> (*)(Info &info);
+	/// Returns the secret of a name, or nothing. Without it the storage holds no secret of any name.
+	using GetCallback = std::optional<Secret> (*)(Info &info, std::string_view name);
+	/// Stores a secret and returns it as stored. Throwing refuses it. Without it the storage refuses every secret.
+	using StoreCallback = Secret (*)(Info &info, const Secret &secret, SecretOnConflict on_conflict);
+	/// Drops the secret of a name and returns whether the storage held it. When it held none, `DROP SECRET` fails
+	/// unless it says `IF EXISTS`. Without it the storage holds no secret to drop.
+	using DropCallback = bool (*)(Info &info, std::string_view name);
+
+	SecretStorage(SecretStorage &&) noexcept = default;
+	SecretStorage &operator=(SecretStorage &&) noexcept = default;
+
+	~SecretStorage() override;
+
+	/// Creates an empty secret storage through `factory`.
+	static auto Create(Factory &factory) -> SecretStorage;
+
+	/// Names the storage, as `CREATE SECRET ... IN <name>` names it. Required, and unique.
+	auto SetName(std::string_view name) & -> SecretStorage &;
+	/// Sets the tie-break offset: between equally good matches of several storages the lower offset wins. Must differ
+	/// from that of every other storage; DuckDB's storages use 0 to 20.
+	auto SetTieBreakOffset(int64_t offset) & -> SecretStorage &;
+
+	/// Constructs user data of type `T`, carried by the registered storage and freed when the database closes; read it
+	/// from a callback via `Info::GetUserData<T>`. Consumed by `Register`.
+	template <class T, class... ARGS>
+	auto SetUserData(ARGS &&...args) & -> SecretStorage & {
+		auto ptr = new T(std::forward<ARGS>(args)...);
+		user_data = detail::UserData(ptr, detail::TypedDelete<T>);
+		return *this;
+	}
+
+	auto SetLookupCallback(LookupCallback callback) & -> SecretStorage &;
+	auto SetListCallback(ListCallback callback) & -> SecretStorage &;
+	auto SetGetCallback(GetCallback callback) & -> SecretStorage &;
+	auto SetStoreCallback(StoreCallback callback) & -> SecretStorage &;
+	auto SetDropCallback(DropCallback callback) & -> SecretStorage &;
+
+private:
+	explicit SecretStorage(void *impl);
+	//! Moves what the callbacks need into the C handle, right before it is registered.
+	auto PrepareRegistration() -> void;
+
+	LookupCallback lookup = nullptr;
+	ListCallback list = nullptr;
+	GetCallback get = nullptr;
+	StoreCallback store = nullptr;
+	DropCallback drop = nullptr;
+	detail::UserData user_data;
+
+public:
+	/// What every callback works with. Borrowed, valid only for the callback duration.
+	class Info {
+		friend detail::HandleFactory;
+
+	public:
+		/// The user data set via `SecretStorage::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+		/// The context the request is made in, or null when it is made without one, e.g. while DuckDB loads its
+		/// secrets. Borrowed, valid only for the callback duration.
+		auto TryGetContext() -> Context *;
+		/// A factory of the storage's database, to create the secrets to return also without a context. It knows the
+		/// built-in types only.
+		auto GetFactory() -> Factory & {
+			return factory;
+		}
+
+	private:
+		Info(void *info, void *context, void *user_data);
+
+		std::optional<Context> context;
+		Factory factory;
+		void *user_data;
+
+		void *GetUserDataInternal() const;
+	};
+};
+
+//----------------------------------------------------------------------------------------------------------------------
+// Forwarding Database Type
+//----------------------------------------------------------------------------------------------------------------------
+
+/// A database type that `ATTACH` hands on to another one: `ATTACH '<path>' (TYPE <name>, ...)` runs the attach
+/// callback, which rewrites the path and options and calls `AttachInput::Forward` with the type that really serves the
+/// attach, e.g. `postgres_scanner`. The attached database is that type's. The callback may catch the exception
+/// `Forward` throws and throw one of its own instead. Create one through a `Factory`, configure it, and register it
+/// with `Extension::Register`; the object may be destroyed after registration. Not transactional; the type lives as
+/// long as the database, also after another type takes over its name. Unstable API.
+class ForwardingDatabaseType final : public detail::Handle<ForwardingDatabaseType> {
+	friend detail::HandleFactory;
+	friend class Extension;
+
+public:
+	class AttachInput;
+
+	/// Serves an `ATTACH`: must call `AttachInput::Forward` exactly once, or throw.
+	using AttachCallback = void (*)(AttachInput &input);
+
+	ForwardingDatabaseType(ForwardingDatabaseType &&) noexcept = default;
+	ForwardingDatabaseType &operator=(ForwardingDatabaseType &&) noexcept = default;
+
+	~ForwardingDatabaseType() override;
+
+	/// Creates an empty forwarding database type through `factory`.
+	static auto Create(Factory &factory) -> ForwardingDatabaseType;
+
+	/// Names the type, as `ATTACH ... (TYPE <name>)` names it. Required.
+	auto SetName(std::string_view name) & -> ForwardingDatabaseType &;
+	/// Sets the attach callback. Required.
+	auto SetAttachCallback(AttachCallback callback) & -> ForwardingDatabaseType &;
+
+	/// Constructs user data of type `T`, carried by the registered type and freed when the database closes; read it
+	/// from the callback via `AttachInput::GetUserData<T>`. Consumed by registration.
+	template <class T, class... ARGS>
+	auto SetUserData(ARGS &&...args) & -> ForwardingDatabaseType & {
+		auto ptr = new T(std::forward<ARGS>(args)...);
+		user_data = detail::UserData(ptr, detail::TypedDelete<T>);
+		return *this;
+	}
+
+private:
+	explicit ForwardingDatabaseType(void *impl);
+	//! Moves what the callback needs into the C handle, right before it is registered.
+	auto PrepareRegistration() -> void;
+
+	AttachCallback attach_callback = nullptr;
+	detail::UserData user_data;
+
+public:
+	/// The `ATTACH` the callback serves. Borrowed, valid only for the callback duration.
+	class AttachInput {
+		friend detail::HandleFactory;
+
+	public:
+		/// The name the database is attached under.
+		auto GetName() const -> std::string;
+		/// The path the attach is forwarded with: that of the statement without its `<type>:` prefix, until `SetPath`.
+		auto GetPath() const -> std::string;
+		/// Replaces the path the attach is forwarded with.
+		auto SetPath(std::string_view path) -> void;
+		/// The path exactly as the statement gave it, or nothing for a database attached other than by a statement.
+		auto GetOriginalPath() const -> std::optional<std::string>;
+		/// The names of the options the attach is forwarded with, as the statement spelled them. The options DuckDB
+		/// interprets itself, such as `TYPE` and `READ_ONLY`, are not among them.
+		auto GetOptionNames() const -> std::vector<std::string>;
+		/// The value of an option, by its name in exactly the case the statement spelled it.
+		auto GetOption(std::string_view name) const -> std::optional<Value>;
+		/// Sets an option under exactly this name; one whose name differs only in case is kept.
+		auto SetOption(std::string_view name, const Value &value) -> void;
+		/// Removes an option, by its name in exactly the case the statement spelled it.
+		auto RemoveOption(std::string_view name) -> void;
+		/// Attaches the database through the database type `type_name`, with the path and options as they are now.
+		/// @throws Exception What the target's attach throws.
+		/// @throws InvalidConfigurationException When no type of the name is registered, or it does not attach.
+		auto Forward(std::string_view type_name) -> void;
+		/// The context running the `ATTACH`.
+		auto GetContext() -> Context & {
+			return context;
+		}
+		/// The user data set via `ForwardingDatabaseType::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+
+	private:
+		AttachInput(void *info, void *context, void *user_data);
+
+		void *info;
+		Context context;
+		void *user_data;
+
+		void *GetUserDataInternal() const;
+	};
+};
+
+//----------------------------------------------------------------------------------------------------------------------
+// Instance Reference
+//----------------------------------------------------------------------------------------------------------------------
+
+/// The method of an HTTP request. The names stay clear of the `<windows.h>` macros.
+enum class HttpMethod : uint8_t {
+	HTTP_GET = 0,
+	HTTP_POST = 1,
+	HTTP_PUT = 2,
+	HTTP_HEAD = 3,
+	HTTP_DELETE = 4,
+	HTTP_OPTIONS = 5,
+};
+
+/// An HTTP request to send with `InstanceRef::SendHttpRequest`.
+struct HttpRequest {
+	HttpMethod method = HttpMethod::HTTP_GET;
+	std::string url;
+	/// Replace the headers of the same name DuckDB adds to every request, such as `User-Agent`.
+	std::vector<std::pair<std::string, std::string>> headers;
+	/// The body of a POST or PUT request; other methods send none.
+	std::string body;
+	/// The content type of a PUT body.
+	std::string content_type;
+};
+
+/// What an HTTP request got back.
+struct HttpResponse {
+	/// The status code, or 0 when the request got no response.
+	int32_t status = 0;
+	/// Why the request got no response; empty when it got one.
+	std::string error;
+	std::vector<std::pair<std::string, std::string>> headers;
+	std::string body;
+};
+
+/// A weak reference to a database instance: it does not keep the database open, and once the database closes every
+/// call through it throws `InvalidConfigurationException`. Copyable and thread-safe. Unstable API.
+class InstanceRef final : public detail::Handle<InstanceRef> {
+	friend detail::HandleFactory;
+
+public:
+	InstanceRef(const InstanceRef &other);
+	InstanceRef &operator=(const InstanceRef &other);
+	InstanceRef(InstanceRef &&) noexcept = default;
+	InstanceRef &operator=(InstanceRef &&) noexcept = default;
+
+	~InstanceRef() override;
+
+	/// Whether the database is still open. It may close right after.
+	auto IsAlive() const -> bool;
+	/// Whether both refer to the same database, also once it is closed.
+	auto IsSame(const InstanceRef &other) const -> bool;
+	/// The global value of a setting, extension options included, or nothing when it has none.
+	auto GetSetting(std::string_view name) const -> std::optional<Value>;
+	/// Loads an extension of DuckDB's the way autoloading does.
+	/// @return Whether the extension is loaded now.
+	auto TryAutoloadExtension(std::string_view name) const -> bool;
+	/// The name of the HTTP layer requests go through: `Built-In` for DuckDB's own, which sends GET requests only, or
+	/// the name an extension such as httpfs gives its own.
+	auto GetHttpTransportName() const -> std::string;
+	/// Sends an HTTP request through the HTTP layer of the database, once, with its HTTP settings, default headers and
+	/// log, on the calling thread. A response with an error status is a response; a request that got none returns a
+	/// response of status 0 with the reason in `error`.
+	auto SendHttpRequest(const HttpRequest &request) const -> HttpResponse;
+
+private:
+	explicit InstanceRef(void *impl);
+};
+
+//----------------------------------------------------------------------------------------------------------------------
+// External Resource Type
+//----------------------------------------------------------------------------------------------------------------------
+
+/// A named kind of resource outside DuckDB (a bucket, a cluster, a stack) that `CREATE EXTERNAL RESOURCE` provisions
+/// and `DROP EXTERNAL RESOURCE` reaps, described by the names of the table functions implementing its lifecycle. The
+/// functions are resolved by name when the type is used. Create one through a `Factory`, set its properties, then
+/// register it with `Extension::Register`. Unstable API.
+class ExternalResourceType final : public detail::Handle<ExternalResourceType> {
+	friend detail::HandleFactory;
+
+public:
+	ExternalResourceType(ExternalResourceType &&) noexcept = default;
+	ExternalResourceType &operator=(ExternalResourceType &&) noexcept = default;
+
+	~ExternalResourceType() override;
+
+	/// Creates an empty external resource type through `factory`.
+	static auto Create(Factory &factory) -> ExternalResourceType;
+
+	/// Sets the name of the type, e.g. `aws.s3.bucket`. Required.
+	auto SetName(std::string_view name) -> ExternalResourceType &;
+	/// Sets what kind of resource the type is, e.g. `catalog` (attachable) or `storage`. Required.
+	auto SetKind(std::string_view kind) -> ExternalResourceType &;
+	/// Sets the table function that provisions a resource and returns its handle. Required.
+	auto SetCreateFunction(std::string_view function) -> ExternalResourceType &;
+	/// Sets the table function that reports whether a resource is ready.
+	auto SetStatusFunction(std::string_view function) -> ExternalResourceType &;
+	/// Sets the table function that tears a resource down.
+	auto SetDestroyFunction(std::string_view function) -> ExternalResourceType &;
+	/// Sets the table function that reconnects to an existing resource by its name.
+	auto SetResolveFunction(std::string_view function) -> ExternalResourceType &;
+	/// Sets the table function that lists the resources of the type that exist externally.
+	auto SetListFunction(std::string_view function) -> ExternalResourceType &;
+
+private:
+	explicit ExternalResourceType(void *impl);
 };
 
 //----------------------------------------------------------------------------------------------------------------------

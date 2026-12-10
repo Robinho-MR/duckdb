@@ -49,6 +49,7 @@ add_library_unity(
   test_capi_v2_vcatalog.cpp
   test_capi_v2_tokenizer.cpp
   test_capi_v2_static_extension.cpp
+  test_capi_v2_static_storage_extension.cpp
   test_capi_v2_value.cpp
   test_capi_v2_vector_cast.cpp
   test_capi_v2_vector_write.cpp
@@ -68,7 +69,17 @@ target_compile_definitions(
 target_include_directories(test_capi_v2_static_extension
                            PRIVATE ${CMAKE_SOURCE_DIR}/tools/cpp)
 
+add_library(test_capi_v2_static_storage_extension OBJECT
+            static_extension/cpp_api_static_storage_demo.cpp)
+target_compile_definitions(
+  test_capi_v2_static_storage_extension
+  PRIVATE DUCKDB_EXTENSION_NAME=cpp_api_static_storage_demo
+          DUCKDB_EXTENSION_API_VERSION_UNSTABLE=${DUCKDB_NORMALIZED_VERSION})
+target_include_directories(test_capi_v2_static_storage_extension
+                           PRIVATE ${CMAKE_SOURCE_DIR}/tools/cpp)
+
 set(UNITTEST_OBJECT_FILES
     ${UNITTEST_OBJECT_FILES} $<TARGET_OBJECTS:test_sql_capi_v2>
     $<TARGET_OBJECTS:test_capi_v2_static_extension>
+    $<TARGET_OBJECTS:test_capi_v2_static_storage_extension>
     PARENT_SCOPE)
