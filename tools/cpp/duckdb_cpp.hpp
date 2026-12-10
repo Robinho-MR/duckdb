@@ -6508,7 +6508,6 @@ public:
 	class CopyToFlushInput;
 	class CopyToFinalizeInput;
 	class CopyToStatisticsInput;
-	class CopyToSelectInput;
 	class CopyToFileSizeInput;
 	class CopyFromBindInput;
 	class CopyFromInitGlobalInput;
@@ -6534,9 +6533,6 @@ public:
 	/// Called once per output file after its finalize callback, to report the statistics of the written file when the
 	/// statement asks for them (`RETURN_STATS`). Optional: without it, `RETURN_STATS` is rejected. Unstable API.
 	using CopyToStatisticsCallback = void (*)(CopyToStatisticsInput &input);
-	/// Called once per `COPY ... TO` statement before the bind callback, to have the engine apply scalar functions to
-	/// columns before the rows are partitioned (see `CopyToSelectInput::ApplyFunction`). Optional. Unstable API.
-	using CopyToSelectCallback = void (*)(CopyToSelectInput &input);
 	/// Called while writing a file to learn its current size, which `FILE_SIZE_BYTES` uses to rotate to a new file;
 	/// must call `SetFileSize`. Optional: without it, `FILE_SIZE_BYTES` is rejected. Unstable API.
 	using CopyToFileSizeCallback = void (*)(CopyToFileSizeInput &input);
@@ -6590,8 +6586,16 @@ public:
 	auto SetCopyToFlushCallback(CopyToFlushCallback callback) & -> CopyFunction &;
 	auto SetCopyToFinalizeCallback(CopyToFinalizeCallback callback) & -> CopyFunction &;
 	auto SetCopyToStatisticsCallback(CopyToStatisticsCallback callback) & -> CopyFunction &;
-	auto SetCopyToSelectCallback(CopyToSelectCallback callback) & -> CopyFunction &;
 	auto SetCopyToFileSizeCallback(CopyToFileSizeCallback callback) & -> CopyFunction &;
+
+	/// Declares an option that holds the format of the dates in the names of partitions: when a statement with
+	/// `PARTITION_BY` sets it to a VARCHAR, the engine formats the DATE partition columns with `strftime` and that
+	/// format before it partitions the rows. May be called for several options; the last one a statement sets wins.
+	/// Unstable API.
+	auto AddPartitionDateFormatOption(std::string_view option_name) & -> CopyFunction &;
+	/// As `AddPartitionDateFormatOption`, for the TIMESTAMP, TIMESTAMP_NS, TIMESTAMP_TZ and TIMESTAMP_TZ_NS partition
+	/// columns. Unstable API.
+	auto AddPartitionTimestampFormatOption(std::string_view option_name) & -> CopyFunction &;
 
 	auto SetCopyFromBindCallback(CopyFromBindCallback callback) & -> CopyFunction &;
 	auto SetCopyFromInitGlobalCallback(CopyFromInitGlobalCallback callback) & -> CopyFunction &;
@@ -6616,7 +6620,6 @@ private:
 	CopyToFlushCallback copy_to_flush_callback = nullptr;
 	CopyToFinalizeCallback copy_to_finalize_callback = nullptr;
 	CopyToStatisticsCallback copy_to_statistics_callback = nullptr;
-	CopyToSelectCallback copy_to_select_callback = nullptr;
 	CopyToFileSizeCallback copy_to_file_size_callback = nullptr;
 	CopyFromBindCallback copy_from_bind_callback = nullptr;
 	CopyFromInitGlobalCallback copy_from_init_global_callback = nullptr;
@@ -6988,69 +6991,6 @@ public:
 
 		void *GetBindDataInternal() const;
 		void *GetInitDataInternal() const;
-		void *GetUserDataInternal() const;
-	};
-
-	/// What the `COPY ... TO` select callback works with. Borrowed, valid only for the callback duration. Unstable API.
-	class CopyToSelectInput {
-		friend detail::HandleFactory;
-
-	public:
-		/// The user data set via `CopyFunction::SetUserData`.
-		/// @throws InvalidInputException When none was set.
-		template <class T>
-		auto GetUserData() const -> T & {
-			return *static_cast<T *>(GetUserDataInternal());
-		}
-
-		/// How many columns the copied query has, before any function is applied. Includes the `PARTITION_BY`
-		/// columns. Valid indices for `GetColumnName` and `GetColumnType` are [0, GetColumnCount()).
-		auto GetColumnCount() const -> idx_t;
-
-		/// One column's name.
-		/// @throws InvalidInputException When the index is out of range.
-		auto GetColumnName(idx_t index) const -> std::string;
-
-		/// One column's type.
-		/// @throws InvalidInputException When the index is out of range.
-		auto GetColumnType(idx_t index) const -> LogicalType;
-
-		/// Whether the column is one of the statement's `PARTITION_BY` columns.
-		/// @throws InvalidInputException When the index is out of range.
-		auto IsPartitionColumn(idx_t index) const -> bool;
-
-		/// How many options the statement passed to the function, ordered by name.
-		auto GetOptionCount() const -> idx_t;
-
-		/// One option's name, a SQL identifier matched case-insensitively.
-		/// @throws InvalidInputException When the index is out of range.
-		auto GetOptionName(idx_t index) const -> std::string;
-
-		/// One option's value, as in `CopyToBindInput::GetOptionValue`.
-		/// @throws InvalidInputException When the index is out of range.
-		auto GetOptionValue(idx_t index) const -> Value;
-
-		/// Has the engine replace a column with the result of the scalar function `function` called with the column
-		/// followed by the constant `arguments`, as in `SELECT function(column, arguments...) AS column`. The function
-		/// is looked up in the default schema, overload resolution is as in SQL. The replacement happens before the
-		/// rows are partitioned and before the bind callback, which then sees the new column type; with
-		/// `PARTITION_BY`, the partition directories are named after the new values. A second call for the same
-		/// column replaces the first.
-		/// @throws InvalidInputException When the column index is out of range.
-		auto ApplyFunction(idx_t column_index, const std::string &function, const std::vector<Value> &arguments = {})
-		    -> void;
-
-		/// The binding context. Borrowed, valid only for the callback duration.
-		auto GetContext() -> Context &;
-
-	private:
-		CopyToSelectInput(void *args, void *context)
-		    : args(args), context(detail::HandleFactory::Make<Context>(context)) {
-		}
-
-		void *args;
-		Context context;
-
 		void *GetUserDataInternal() const;
 	};
 

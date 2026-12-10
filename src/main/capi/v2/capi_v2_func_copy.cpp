@@ -17,7 +17,9 @@ namespace duckdb::capiv2 {
 class CV2CopyFunctionInfo final : public CopyFunctionInfo {
 public:
 	// COPY ... TO
-	duckdb_v2_copy_to_select_callback_fn to_select_cb = nullptr;
+	//! The options that hold the format of the dates and timestamps in the names of partitions
+	vector<string> partition_date_format_options;
+	vector<string> partition_timestamp_format_options;
 	duckdb_v2_copy_to_bind_callback_fn to_bind_cb = nullptr;
 	duckdb_v2_copy_to_batch_size_callback_fn to_batch_size_cb = nullptr;
 	duckdb_v2_copy_to_init_callback_fn to_init_cb = nullptr;
@@ -38,8 +40,9 @@ public:
 	shared_ptr<CV2UserData> user_data = nullptr;
 
 	bool HasCopyTo() const {
-		return to_select_cb || to_bind_cb || to_batch_size_cb || to_init_cb || to_batch_cb || to_flush_cb ||
-		       to_finalize_cb || to_statistics_cb || to_file_size_cb;
+		return !partition_date_format_options.empty() || !partition_timestamp_format_options.empty() || to_bind_cb ||
+		       to_batch_size_cb || to_init_cb || to_batch_cb || to_flush_cb || to_finalize_cb || to_statistics_cb ||
+		       to_file_size_cb;
 	}
 	bool HasCopyFrom() const {
 		return from_bind_cb || from_source_set;
@@ -256,31 +259,6 @@ static auto Convert(CV2CopyToStatisticsInfo *info) -> duckdb_v2_copy_to_statisti
 	return reinterpret_cast<duckdb_v2_copy_to_statistics_info_handle>(info);
 }
 
-class CV2CopyToSelectInfo {
-public:
-	//! A function applied to a column: its name and the constant arguments following the column
-	struct AppliedFunction {
-		string name;
-		vector<Value> arguments;
-	};
-
-	void *in_user_data = nullptr;
-	const vector<Identifier> *in_names = nullptr;
-	const vector<LogicalType> *in_types = nullptr;
-	const vector<idx_t> *in_partition_columns = nullptr;
-	CV2CopyOptionList in_options;
-
-	//! Indexed by column
-	unordered_map<idx_t, AppliedFunction> out_functions;
-};
-
-static auto Convert(duckdb_v2_copy_to_select_info_handle info) -> CV2CopyToSelectInfo * {
-	return reinterpret_cast<CV2CopyToSelectInfo *>(info);
-}
-static auto Convert(CV2CopyToSelectInfo *info) -> duckdb_v2_copy_to_select_info_handle {
-	return reinterpret_cast<duckdb_v2_copy_to_select_info_handle>(info);
-}
-
 //----------------------------------------------------------------------------------------------------------------------
 // COPY FROM callback info
 //----------------------------------------------------------------------------------------------------------------------
@@ -335,54 +313,64 @@ static auto MakeBindData(const shared_ptr<CopyFunctionInfo> &info, shared_ptr<CV
 // COPY TO hooks
 //----------------------------------------------------------------------------------------------------------------------
 
+//! The value of the last of the options that is set to a VARCHAR
+static auto FindFormat(const identifier_map_t<vector<Value>> &options, const vector<string> &names) -> string {
+	string result;
+	for (auto &name : names) {
+		auto entry = options.find(Identifier(name));
+		if (entry == options.end() || entry->second.size() != 1) {
+			continue;
+		}
+		auto &value = entry->second[0];
+		if (!value.IsNull() && value.type().id() == LogicalTypeId::VARCHAR) {
+			result = StringValue::Get(value);
+		}
+	}
+	return result;
+}
+
+//! Formats the partition columns of dates and timestamps with the formats of the declared options
 static auto CV2CopyToSelect(CopyToSelectInput &input) -> vector<unique_ptr<Expression>> {
 	if (!input.function_info) {
 		throw InvalidInputException("The COPY TO select of a copy function was called without its function info");
 	}
 	const auto &info = input.function_info->Cast<CV2CopyFunctionInfo>();
-
-	vector<Identifier> names;
-	vector<LogicalType> types;
-	for (auto &expr : input.select_list) {
-		names.push_back(expr->GetAlias());
-		types.push_back(expr->GetReturnType());
-	}
-
-	CV2CopyToSelectInfo args = {};
-	args.in_user_data = GetUserData(info);
-	args.in_names = &names;
-	args.in_types = &types;
-	args.in_partition_columns = &input.partition_columns;
-	args.in_options = CV2CopyCollectOptions(input.options);
-
-	CV2ErrorInfo err = {};
-	auto err_ptr = Convert(&err);
-	CV2CallbackContext callback_context(input.context);
-	info.to_select_cb(Convert(&args), Convert(&callback_context), &err_ptr);
-	if (err.HasError()) {
-		err.ThrowAsException();
-	}
-	if (args.out_functions.empty()) {
+	const auto date_format = FindFormat(input.options, info.partition_date_format_options);
+	const auto timestamp_format = FindFormat(input.options, info.partition_timestamp_format_options);
+	if (date_format.empty() && timestamp_format.empty()) {
 		// an empty list leaves the columns as they are
 		return {};
 	}
-
 	FunctionBinder binder(input.context);
 	vector<unique_ptr<Expression>> result;
 	for (idx_t i = 0; i < input.select_list.size(); i++) {
-		auto entry = args.out_functions.find(i);
-		if (entry == args.out_functions.end()) {
+		const string *format = nullptr;
+		if (std::find(input.partition_columns.begin(), input.partition_columns.end(), i) !=
+		    input.partition_columns.end()) {
+			switch (input.select_list[i]->GetReturnType().id()) {
+			case LogicalTypeId::DATE:
+				format = &date_format;
+				break;
+			case LogicalTypeId::TIMESTAMP:
+			case LogicalTypeId::TIMESTAMP_NS:
+			case LogicalTypeId::TIMESTAMP_TZ:
+			case LogicalTypeId::TIMESTAMP_TZ_NS:
+				format = &timestamp_format;
+				break;
+			default:
+				break;
+			}
+		}
+		if (!format || format->empty()) {
 			result.push_back(std::move(input.select_list[i]));
 			continue;
 		}
 		auto alias = input.select_list[i]->GetAlias();
 		vector<unique_ptr<Expression>> children;
 		children.push_back(std::move(input.select_list[i]));
-		for (auto &argument : entry->second.arguments) {
-			children.push_back(make_uniq<BoundConstantExpression>(argument));
-		}
+		children.push_back(make_uniq<BoundConstantExpression>(Value(*format)));
 		auto bound =
-		    binder.BindScalarFunction(Identifier::DefaultSchema(), Identifier(entry->second.name), std::move(children));
+		    binder.BindScalarFunction(Identifier::DefaultSchema(), Identifier("strftime"), std::move(children));
 		bound->SetAlias(alias);
 		result.push_back(std::move(bound));
 	}
@@ -768,7 +756,8 @@ public:
 			if (function_info->to_file_size_cb) {
 				function.file_size_bytes = CV2CopyToFileSize;
 			}
-			if (function_info->to_select_cb) {
+			if (!function_info->partition_date_format_options.empty() ||
+			    !function_info->partition_timestamp_format_options.empty()) {
 				function.copy_to_select = CV2CopyToSelect;
 			}
 			if (function_info->to_statistics_cb) {
@@ -1438,119 +1427,26 @@ DUCKDB_V2_ERROR duckdb_v2_copy_to_statistics_set_extra_info(duckdb_v2_copy_to_st
 }
 
 //----------------------------------------------------------------------------------------------------------------------
-// COPY TO select
+// COPY TO partition formats
 //----------------------------------------------------------------------------------------------------------------------
 
-DUCKDB_V2_ERROR duckdb_v2_copy_to_set_select_callback(duckdb_v2_copy_function_handle function,
-                                                      duckdb_v2_copy_to_select_callback_fn callback,
-                                                      duckdb_v2_error_info_handle *err) {
+DUCKDB_V2_ERROR duckdb_v2_copy_to_add_partition_date_format_option(duckdb_v2_copy_function_handle function,
+                                                                   const char *option_name, idx_t option_name_length,
+                                                                   duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(function);
-	return WithErrorHandler(err, [&]() { Convert(function)->info.to_select_cb = callback; });
-}
-
-DUCKDB_V2_ERROR duckdb_v2_copy_to_select_get_user_data(duckdb_v2_copy_to_select_info_handle info, void **data,
-                                                       duckdb_v2_error_info_handle *err) {
-	DUCKDB_CHECK_ARG(info);
-	DUCKDB_CHECK_ARG(data);
-	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_user_data; });
-}
-
-DUCKDB_V2_ERROR duckdb_v2_copy_to_select_get_column_count(duckdb_v2_copy_to_select_info_handle info, idx_t *count,
-                                                          duckdb_v2_error_info_handle *err) {
-	DUCKDB_CHECK_ARG(info);
-	DUCKDB_CHECK_ARG(count);
-	return WithErrorHandler(err, [&]() { *count = Convert(info)->in_types->size(); });
-}
-
-DUCKDB_V2_ERROR duckdb_v2_copy_to_select_get_column_type(duckdb_v2_copy_to_select_info_handle info, idx_t index,
-                                                         duckdb_v2_logical_type_handle *type,
-                                                         duckdb_v2_error_info_handle *err) {
-	DUCKDB_CHECK_ARG(info);
-	DUCKDB_CHECK_ARG(type);
-	*type = nullptr;
-	return WithErrorHandler(
-	    err, [&]() { *type = GetColumnType(*Convert(info), index, "duckdb_v2_copy_to_select_get_column_type"); });
-}
-
-DUCKDB_V2_ERROR duckdb_v2_copy_to_select_get_column_name(duckdb_v2_copy_to_select_info_handle info, idx_t index,
-                                                         const char **name, idx_t *name_length,
-                                                         duckdb_v2_error_info_handle *err) {
-	DUCKDB_CHECK_ARG(info);
-	DUCKDB_CHECK_ARG(name);
-	DUCKDB_CHECK_ARG(name_length);
+	DUCKDB_CHECK_STR_ARG(option_name, option_name_length);
 	return WithErrorHandler(err, [&]() {
-		SetStringOut(name, name_length,
-		             GetColumnName(*Convert(info), index, "duckdb_v2_copy_to_select_get_column_name"));
+		Convert(function)->info.partition_date_format_options.emplace_back(option_name, option_name_length);
 	});
 }
 
-DUCKDB_V2_ERROR duckdb_v2_copy_to_select_get_option_count(duckdb_v2_copy_to_select_info_handle info, idx_t *count,
-                                                          duckdb_v2_error_info_handle *err) {
-	DUCKDB_CHECK_ARG(info);
-	DUCKDB_CHECK_ARG(count);
-	return WithErrorHandler(err, [&]() { *count = Convert(info)->in_options.size(); });
-}
-
-DUCKDB_V2_ERROR duckdb_v2_copy_to_select_get_option_name(duckdb_v2_copy_to_select_info_handle info, idx_t index,
-                                                         const char **name, idx_t *name_length,
-                                                         duckdb_v2_error_info_handle *err) {
-	DUCKDB_CHECK_ARG(info);
-	DUCKDB_CHECK_ARG(name);
-	DUCKDB_CHECK_ARG(name_length);
+DUCKDB_V2_ERROR duckdb_v2_copy_to_add_partition_timestamp_format_option(duckdb_v2_copy_function_handle function,
+                                                                        const char *option_name,
+                                                                        idx_t option_name_length,
+                                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	DUCKDB_CHECK_STR_ARG(option_name, option_name_length);
 	return WithErrorHandler(err, [&]() {
-		SetStringOut(name, name_length,
-		             *GetOption(*Convert(info), index, "duckdb_v2_copy_to_select_get_option_name").first);
-	});
-}
-
-DUCKDB_V2_ERROR duckdb_v2_copy_to_select_get_option_value(duckdb_v2_copy_to_select_info_handle info, idx_t index,
-                                                          duckdb_v2_value_handle *value,
-                                                          duckdb_v2_error_info_handle *err) {
-	DUCKDB_CHECK_ARG(info);
-	DUCKDB_CHECK_ARG(value);
-	*value = nullptr;
-	return WithErrorHandler(
-	    err, [&]() { *value = GetOptionValue(*Convert(info), index, "duckdb_v2_copy_to_select_get_option_value"); });
-}
-
-DUCKDB_V2_ERROR duckdb_v2_copy_to_select_is_partition_column(duckdb_v2_copy_to_select_info_handle info, idx_t index,
-                                                             bool *is_partition_column,
-                                                             duckdb_v2_error_info_handle *err) {
-	DUCKDB_CHECK_ARG(info);
-	DUCKDB_CHECK_ARG(is_partition_column);
-	return WithErrorHandler(err, [&]() {
-		auto &select_info = *Convert(info);
-		if (index >= select_info.in_types->size()) {
-			throw duckdb::InvalidInputException("Index out of bounds in duckdb_v2_copy_to_select_is_partition_column");
-		}
-		const auto &partition_columns = *select_info.in_partition_columns;
-		*is_partition_column =
-		    std::find(partition_columns.begin(), partition_columns.end(), index) != partition_columns.end();
-	});
-}
-
-DUCKDB_V2_ERROR duckdb_v2_copy_to_select_apply_function(duckdb_v2_copy_to_select_info_handle info, idx_t column_index,
-                                                        const char *function_name, idx_t function_name_length,
-                                                        const duckdb_v2_value_handle *arguments, idx_t argument_count,
-                                                        duckdb_v2_error_info_handle *err) {
-	DUCKDB_CHECK_ARG(info);
-	DUCKDB_CHECK_STR_ARG(function_name, function_name_length);
-	return WithErrorHandler(err, [&]() {
-		auto &select_info = *Convert(info);
-		if (column_index >= select_info.in_types->size()) {
-			throw duckdb::InvalidInputException("Index out of bounds in duckdb_v2_copy_to_select_apply_function");
-		}
-		if (argument_count > 0 && !arguments) {
-			throw duckdb::InvalidInputException("'arguments' cannot be null when argument_count > 0");
-		}
-		CV2CopyToSelectInfo::AppliedFunction applied;
-		applied.name = duckdb::string(ConvertIdentifierName(function_name, function_name_length));
-		for (idx_t i = 0; i < argument_count; i++) {
-			if (!arguments[i]) {
-				throw duckdb::InvalidInputException("null argument value at index %llu", i);
-			}
-			applied.arguments.push_back(*Convert(arguments[i]));
-		}
-		select_info.out_functions[column_index] = std::move(applied);
+		Convert(function)->info.partition_timestamp_format_options.emplace_back(option_name, option_name_length);
 	});
 }
