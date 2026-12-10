@@ -1,0 +1,56 @@
+name: VerifyCcacheShim
+on:
+  push:
+    branches:
+      - ci-ccache-shim-windows-verify
+
+jobs:
+  verify:
+    name: ${{ matrix.runner }} (remove unzip=${{ matrix.remove_unzip }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, windows-2025-vs2026, windows-11-arm]
+        remove_unzip: [true, false]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Report Git and unzip
+        shell: bash
+        run: |
+          git --version
+          command -v unzip || echo "unzip not on PATH"
+
+      - name: Remove unzip from Git for Windows
+        if: ${{ matrix.remove_unzip }}
+        shell: bash
+        run: |
+          while command -v unzip >/dev/null 2>&1; do
+            path="$(command -v unzip)"
+            echo "removing $path"
+            rm -f "$path" "$path.exe"
+          done
+          command -v unzip || echo "unzip removed"
+
+      - uses: ./.github/actions/ccache-action
+        with:
+          key: verify-ccache-shim-${{ matrix.runner }}
+          save: false
+
+      - name: Check ccache works
+        shell: bash
+        run: |
+          command -v ccache
+          ccache --version
+          command -v unzip || true
+
+      - name: Check shim rejects unsupported forms
+        if: ${{ matrix.remove_unzip }}
+        shell: bash
+        run: |
+          if unzip -o a.zip -d out 2>err.txt; then
+            echo "expected rejection" >&2
+            exit 1
+          fi
+          cat err.txt
