@@ -138,6 +138,8 @@ class CopyFunction;
 class Factory;
 class Extension;
 class Stats;
+class ObjectCache;
+class CryptoProvider;
 
 //----------------------------------------------------------------------------------------------------------------------
 // Internal Implementation Details
@@ -710,6 +712,9 @@ public:
 
 	/// The file system this context reads and writes through. Borrowed, and valid only while the context is.
 	auto GetFileSystem() const -> FileSystem;
+
+	/// The object cache of the database this context belongs to. Borrowed, and valid only while the context is.
+	auto GetObjectCache() const -> ObjectCache;
 
 	/// The factory values, types and data chunks are created through in this context.
 	auto GetFactory() -> Factory & {
@@ -1645,6 +1650,45 @@ private:
 // the extension's identity, so DuckDB can attribute them to the extension that provided them. Outside a load, the same
 // objects are registered on a `Connection` or an `Instance` instead.
 
+/// A cipher and its mode of operation.
+enum class CryptoCipher : uint8_t {
+	/// AES-GCM: 12-byte IV, optional additional authenticated data, 16-byte authentication tag.
+	AES_GCM = 1,
+	/// AES-CTR: 16-byte IV (initial counter block), no authentication tag.
+	AES_CTR = 2,
+};
+
+/// The direction of a cipher stream.
+enum class CryptoMode : uint8_t { ENCRYPT = 0, DECRYPT = 1 };
+
+/// The cryptography DuckDB encrypts and decrypts with: database files, temporary files and Parquet encryption. The
+/// built-in provider only decrypts; writing encrypted data needs a provider DuckDB considers secure, which an
+/// extension supplies by deriving from this class and registering it with `Extension::RegisterCryptoProvider`. Hashing
+/// and HMAC fall back to the built-in provider. Every member may be called concurrently, on any thread.
+class CryptoProvider {
+public:
+	/// One stream of a cipher: initialized with an IV, fed with data, and finished.
+	class Cipher {
+	public:
+		virtual ~Cipher() = default;
+		/// Starts the stream with an IV, and for AES-GCM the additional authenticated data (possibly empty).
+		virtual void Init(const uint8_t *iv, idx_t iv_length, const uint8_t *aad, idx_t aad_length) = 0;
+		/// Processes input, writing at most `out_capacity` bytes of output.
+		/// @return The number of bytes written.
+		virtual auto Update(const uint8_t *in, idx_t in_length, uint8_t *out, idx_t out_capacity) -> idx_t = 0;
+		/// Ends the stream. AES-GCM encryption writes the authentication tag, decryption verifies it: throw on a
+		/// mismatch. AES-CTR has no tag, and `tag_length` is 0.
+		virtual void Finalize(uint8_t *tag, idx_t tag_length) = 0;
+	};
+
+	virtual ~CryptoProvider() = default;
+	/// Creates a stream of a cipher with a 16-, 24- or 32-byte key.
+	virtual auto CreateCipher(CryptoCipher cipher, CryptoMode mode, const uint8_t *key, idx_t key_length)
+	    -> std::unique_ptr<Cipher> = 0;
+	/// Fills a buffer with cryptographically secure random bytes.
+	virtual void RandomBytes(uint8_t *out, idx_t length) = 0;
+};
+
 /// The extension being loaded, handed to its load entry point.
 /// Borrowed for the duration of the load: never store or outlive one.
 class Extension final : public detail::Handle<Extension> {
@@ -1671,6 +1715,11 @@ public:
 	/// @throws InvalidInputException When the name or the single-file function is missing, or the single-file
 	/// function does not exist or does not take the file to read as its only positional parameter.
 	auto Register(MultiFileFunction &multi_file_function) -> void;
+	/// Registers the crypto provider the database encrypts and decrypts with, for its lifetime. Fails when the database
+	/// already has one.
+	/// @param factory The factory of the loading context.
+	/// @throws Exception When the database already has a provider.
+	auto RegisterCryptoProvider(Factory &factory, std::unique_ptr<CryptoProvider> provider) -> void;
 	/// Registers the type. The type object remains valid and may be adjusted
 	/// and registered again.
 	/// @throws InvalidInputException When the name or the base type is missing, or the base type is not concrete.
@@ -7933,6 +7982,71 @@ private:
 /// @param file The file, a VARCHAR path or a file struct.
 /// @throws InvalidInputException When the file is neither, or a file struct has no VARCHAR `filename` field.
 auto GetFilePath(const Value &file) -> std::string;
+
+/// A cache of objects shared by every connection of a database, which lives as long as the database does. Entries are
+/// addressed by a type and a key, and are accounted against the memory the database allows its cached objects: an
+/// entry with a size is evicted when the cache is over the limit, one without a size is pinned until it is deleted.
+/// Borrowed from a `Context`, and valid only for as long as that is.
+class ObjectCache final : public detail::Handle<ObjectCache> {
+	friend detail::HandleFactory;
+
+public:
+	ObjectCache(ObjectCache &&) noexcept = default;
+	ObjectCache &operator=(ObjectCache &&) noexcept = default;
+
+	~ObjectCache() override;
+
+	/// Looks an entry up, creating it first with `create` when there is none. Of threads racing for the same entry
+	/// one runs its `create` and the others wait for it. `create` must not use the object cache itself.
+	/// @param type The type of the entry, which together with the key addresses it.
+	/// @param key The key of the entry.
+	/// @param create Called as `create(size_bytes)`, returns the object. It sets `size_bytes` to the approximate
+	/// memory the object takes up; left at 0 the entry is pinned.
+	/// @return The object, which stays alive for as long as it is held, even when the entry is evicted or deleted.
+	/// @throws Exception When `create` throws, or the entry holds an object of another type.
+	template <class T, class CREATE>
+	auto GetOrCreate(std::string_view type, std::string_view key, CREATE &&create) const -> std::shared_ptr<T> {
+		struct Creator {
+			CREATE &create;
+		};
+		Creator creator {create};
+		auto object = GetOrCreateInternal(
+		    type, key,
+		    [](void *user_data, idx_t &size_bytes) -> std::shared_ptr<void> {
+			    return std::static_pointer_cast<void>(static_cast<Creator *>(user_data)->create(size_bytes));
+		    },
+		    &creator);
+		return std::static_pointer_cast<T>(object);
+	}
+
+	/// Looks an entry up.
+	/// @return The object, or null when there is no such entry.
+	template <class T>
+	auto Get(std::string_view type, std::string_view key) const -> std::shared_ptr<T> {
+		return std::static_pointer_cast<T>(GetInternal(type, key));
+	}
+
+	/// Puts an object into the cache, replacing the entry of the same type and key.
+	/// @param size_bytes The approximate memory the object takes up, or 0 to pin the entry.
+	template <class T>
+	auto Put(std::string_view type, std::string_view key, std::shared_ptr<T> object, idx_t size_bytes = 0) const
+	    -> void {
+		PutInternal(type, key, std::static_pointer_cast<void>(std::move(object)), size_bytes);
+	}
+
+	/// Deletes an entry. Deleting an entry that is not there is not an error.
+	auto Delete(std::string_view type, std::string_view key) const -> void;
+
+private:
+	explicit ObjectCache(void *impl);
+
+	auto GetOrCreateInternal(std::string_view type, std::string_view key,
+	                         std::shared_ptr<void> (*create)(void *user_data, idx_t &size_bytes), void *user_data) const
+	    -> std::shared_ptr<void>;
+	auto GetInternal(std::string_view type, std::string_view key) const -> std::shared_ptr<void>;
+	auto PutInternal(std::string_view type, std::string_view key, std::shared_ptr<void> object, idx_t size_bytes) const
+	    -> void;
+};
 
 /// The file system DuckDB itself reads and writes through, so files open the way the engine would open them --
 /// including through virtual and remote file systems registered by other extensions.
