@@ -315,12 +315,20 @@ FileNotFoundException::FileNotFoundException(const std::string &message, std::st
     : Exception(DUCKDB_V2_ERROR_IO_FILE_NOT_FOUND, message, std::move(raw_message)) {
 }
 
+FileExistsException::FileExistsException(const std::string &message, std::string raw_message)
+    : Exception(DUCKDB_V2_ERROR_IO_FILE_EXISTS, message, std::move(raw_message)) {
+}
+
 IOException::IOException(const std::string &message, std::string raw_message)
     : Exception(DUCKDB_V2_ERROR_IO_GENERAL, message, std::move(raw_message)) {
 }
 
 HTTPException::HTTPException(const std::string &message, std::string raw_message)
     : Exception(DUCKDB_V2_ERROR_IO_HTTP, message, std::move(raw_message)) {
+}
+
+InvalidConfigurationException::InvalidConfigurationException(const std::string &message, std::string raw_message)
+    : Exception(DUCKDB_V2_ERROR_CONFIGURATION_INVALID, message, std::move(raw_message)) {
 }
 
 PermissionException::PermissionException(const std::string &message, std::string raw_message)
@@ -369,10 +377,14 @@ namespace {
 		throw InternalException(message, std::move(raw));
 	case DUCKDB_V2_ERROR_IO_FILE_NOT_FOUND:
 		throw FileNotFoundException(message, std::move(raw));
+	case DUCKDB_V2_ERROR_IO_FILE_EXISTS:
+		throw FileExistsException(message, std::move(raw));
 	case DUCKDB_V2_ERROR_IO_GENERAL:
 		throw IOException(message, std::move(raw));
 	case DUCKDB_V2_ERROR_IO_HTTP:
 		throw HTTPException(message, std::move(raw));
+	case DUCKDB_V2_ERROR_CONFIGURATION_INVALID:
+		throw InvalidConfigurationException(message, std::move(raw));
 	case DUCKDB_V2_ERROR_CONFIGURATION_PERMISSION:
 		throw PermissionException(message, std::move(raw));
 	default:
