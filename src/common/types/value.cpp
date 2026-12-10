@@ -224,12 +224,13 @@ static LogicalType StorageType(const LogicalType &type) {
 }
 
 static Vector MakeListVector(const LogicalType &type, idx_t child_count) {
-	auto buffer = make_buffer<VectorListBuffer>(capacity_t(1), type, capacity_t(MaxValue<idx_t>(child_count, 1)));
-	return Vector(type, std::move(buffer));
+	auto vec = Vector::CreateWithCapacity(type, 1);
+	ListVector::Reserve(vec, child_count);
+	return vec;
 }
 
 static shared_ptr<NestedValueInfo> MakeStructInfo(const LogicalType &type, const vector<Value> &children) {
-	Vector vec(StorageType(type), 1);
+	auto vec = Vector::CreateWithCapacity(StorageType(type), 1);
 	auto &entries = StructVector::GetEntries(vec);
 	if (entries.size() != children.size()) {
 		throw InternalException("Struct value child count does not match the type");
@@ -252,7 +253,7 @@ static shared_ptr<NestedValueInfo> MakeListInfo(const LogicalType &type, const v
 }
 
 static shared_ptr<NestedValueInfo> MakeArrayInfo(const LogicalType &type, const vector<Value> &children) {
-	Vector vec(StorageType(type), 1);
+	auto vec = Vector::CreateWithCapacity(StorageType(type), 1);
 	auto &child = ArrayVector::GetChildMutable(vec);
 	for (idx_t i = 0; i < children.size(); i++) {
 		child.SetValue(i, children[i]);

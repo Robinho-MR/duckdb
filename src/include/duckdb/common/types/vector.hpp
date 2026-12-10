@@ -94,6 +94,10 @@ public:
 	//! Creates a dictionary on the reusable dict
 	DUCKDB_API void Dictionary(buffer_ptr<DictionaryEntry> reusable_dict, const SelectionVector &sel, idx_t sel_count);
 
+	//! Creates a vector with room for exactly `capacity` rows. The children of nested types start with the smallest
+	//! capacity and grow when rows are appended to them
+	DUCKDB_API static Vector CreateWithCapacity(const LogicalType &type, idx_t capacity);
+
 	//! Creates the data of this vector with the specified type. Any data that
 	//! is currently in the vector is destroyed.
 	DUCKDB_API void Initialize(VectorDataInitialization data_initialize = VectorDataInitialization::UNINITIALIZED,

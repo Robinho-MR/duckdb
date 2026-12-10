@@ -232,7 +232,7 @@ Value VectorArrayBuffer::GetValue(const LogicalType &type, idx_t index) const {
 	}
 	auto stride = ArrayType::GetSize(type);
 	auto offset = index * stride;
-	Vector result(type, 1);
+	auto result = Vector::CreateWithCapacity(type, 1);
 	if (stride > 0) {
 		VectorOperations::Copy(*child, ArrayVector::GetChildMutable(result), offset + stride, offset, 0);
 	}

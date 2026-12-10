@@ -252,7 +252,7 @@ Value VectorStructBuffer::GetValue(const LogicalType &type, idx_t index) const {
 		return Value::VARIANT(child_values);
 	}
 	default: {
-		Vector result(type, 1);
+		auto result = Vector::CreateWithCapacity(type, 1);
 		auto &result_entries = StructVector::GetEntries(result);
 		for (idx_t i = 0; i < children.size(); i++) {
 			VectorOperations::Copy(children[i], result_entries[i], index + 1, index, 0);
