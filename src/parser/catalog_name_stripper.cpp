@@ -127,7 +127,8 @@ void CatalogNameStripper::Strip(QueryNode &node, const Identifier &catalog_name)
 		    auto name = base.GetQualifiedName();
 		    StripCatalogFromName(name, catalog_name);
 		    base.SetQualifiedName(std::move(name));
-	    });
+	    },
+	    [](QueryNode &) {});
 }
 
 void CatalogNameStripper::Strip(CreateInfo &info, const Identifier &catalog_name) {
