@@ -21,6 +21,11 @@ jobs:
         run: |
           git --version
           command -v unzip || echo "unzip not on PATH"
+          # A preinstalled ccache would skip the install and never call unzip.
+          if command -v ccache; then
+            echo "ccache already on PATH; this run would not exercise the shim" >&2
+            exit 1
+          fi
 
       - name: Remove unzip from Git for Windows
         if: ${{ matrix.remove_unzip }}
