@@ -26,7 +26,29 @@ void IndexTypeSet::RegisterIndexType(const IndexType &index_type) {
 	if (functions.find(Identifier(index_type.name)) != functions.end()) {
 		throw CatalogException("Index type with name \"%s\" already exists!", index_type.name.c_str());
 	}
-	functions[Identifier(index_type.name)] = index_type;
+	if (index_type.create_constraint_instance && constraint_index_type) {
+		throw CatalogException("Cannot register index type \"%s\": index type \"%s\" already backs constraints",
+		                       index_type.name, constraint_index_type->name);
+	}
+	auto &entry = functions[Identifier(index_type.name)];
+	entry = index_type;
+	if (entry.create_constraint_instance) {
+		constraint_index_type = &entry;
+	}
+}
+
+optional_ptr<IndexType> IndexTypeSet::GetConstraintIndexType() {
+	lock_guard<mutex> g(lock);
+	return constraint_index_type;
+}
+
+IndexType &IndexTypeSet::GetConstraintIndexTypeOrThrow() {
+	auto result = GetConstraintIndexType();
+	if (!result) {
+		throw CatalogException("PRIMARY KEY, UNIQUE and FOREIGN KEY constraints require an index type that "
+		                       "supports constraints, but none is registered");
+	}
+	return *result;
 }
 
 vector<RegisteredIndexType> IndexTypeSet::GetIndexTypes() {

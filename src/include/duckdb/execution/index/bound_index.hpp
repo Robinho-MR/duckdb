@@ -20,7 +20,7 @@
 
 namespace duckdb {
 
-enum class VerifyExistenceType : uint8_t;
+enum class VerifyExistenceType : uint8_t { APPEND = 0, APPEND_FK = 1, DELETE_FK = 2 };
 class BoundIndex;
 
 class ClientContext;
@@ -32,6 +32,7 @@ class IndexEntry;
 
 struct DUCKDB_CAPABILITY("mutex") DUCKDB_SCOPED_CAPABILITY IndexLock;
 struct IndexScanState;
+class RowIdVectorOutput;
 
 enum class IndexAppendMode : uint8_t { DEFAULT = 0, IGNORE_DUPLICATES = 1, INSERT_DUPLICATES = 2 };
 
@@ -168,6 +169,19 @@ public:
 
 	//! Whether or not the index supports delta indexes, used by checkpoints and online index builds
 	virtual bool SupportsDeltaIndexes() const;
+	//! Whether vacuum can rebuild the index from the remaining rows
+	virtual bool SupportsVacuumRebuild() const;
+	//! Whether vacuum can remap the row IDs of the index by regenerating its keys from the column values
+	virtual bool SupportsVacuumRemap() const;
+
+	//! Try to initialize a row ID scan for a filter on the index expression, or return nullptr.
+	//! The scan can return a superset of the rows matching the filter.
+	virtual unique_ptr<IndexScanState> TryInitializeScan(const Expression &expr, const Expression &filter_expr) const;
+	//! Initializes a row ID scan for multiple equality lookup values, or returns nullptr.
+	virtual unique_ptr<IndexScanState> InitializeBatchScan(unique_ptr<DataChunk> key_columns) const;
+	//! Appends the row IDs matching the scan to the output.
+	//! Returns true on completion, or false and clears the output if its capacity is exceeded.
+	virtual bool Scan(IndexScanState &state, RowIdVectorOutput &row_ids) const DUCKDB_EXCLUDES(lock);
 
 	//! Returns the in-memory usage of the index. The index lock must be held
 	virtual idx_t GetInMemorySize(IndexLock &state) const DUCKDB_REQUIRES(state) = 0;

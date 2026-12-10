@@ -50,6 +50,25 @@ struct CreateIndexInput {
 	      options(options) {};
 };
 
+//! The input to create the index backing a PRIMARY KEY, UNIQUE or FOREIGN KEY constraint
+struct CreateConstraintIndexInput {
+	TableIOManager &table_io_manager;
+	AttachedDatabase &db;
+	IndexConstraintType constraint_type;
+	const Identifier &name;
+	const vector<column_t> &column_ids;
+	const vector<unique_ptr<Expression>> &unbound_expressions;
+	const IndexStorageInfo &storage_info;
+
+	CreateConstraintIndexInput(TableIOManager &table_io_manager, AttachedDatabase &db,
+	                           IndexConstraintType constraint_type, const Identifier &name,
+	                           const vector<column_t> &column_ids,
+	                           const vector<unique_ptr<Expression>> &unbound_expressions,
+	                           const IndexStorageInfo &storage_info)
+	    : table_io_manager(table_io_manager), db(db), constraint_type(constraint_type), name(name),
+	      column_ids(column_ids), unbound_expressions(unbound_expressions), storage_info(storage_info) {};
+};
+
 struct IndexTypeInfo {
 	DUCKDB_API virtual ~IndexTypeInfo() = default;
 
@@ -185,6 +204,10 @@ struct PlanIndexInput {
 
 typedef unique_ptr<BoundIndex> (*index_create_function_t)(CreateIndexInput &input);
 typedef PhysicalOperator &(*index_build_plan_t)(PlanIndexInput &input);
+typedef unique_ptr<BoundIndex> (*index_create_constraint_function_t)(CreateConstraintIndexInput &input);
+//! Why stored keys of an index with these key types cannot be matched by the keys this engine computes, else empty
+typedef string (*index_describe_key_mismatch_t)(const vector<LogicalType> &key_types,
+                                                const IndexStorageInfo &storage_info);
 
 //! A index "type"
 class IndexType {
@@ -206,6 +229,10 @@ public:
 
 	index_build_plan_t create_plan = nullptr;          // escape hatch for creating the physical plan
 	index_create_function_t create_instance = nullptr; // function to create an instance of the index
+	//! Creates the index backing a PRIMARY KEY, UNIQUE or FOREIGN KEY constraint, set if the type supports them
+	index_create_constraint_function_t create_constraint_instance = nullptr;
+	//! Optional check whether stored keys still match, used before binding a stored index
+	index_describe_key_mismatch_t describe_key_mismatch = nullptr;
 
 	//! Extension that registered the index type through its loader, else empty
 	string extension_name;

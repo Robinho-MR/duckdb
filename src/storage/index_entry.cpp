@@ -8,15 +8,22 @@
 #include "duckdb/storage/checkpoint/table_index_writer.hpp"
 
 #include "duckdb/common/types/conflict_manager.hpp"
-#include "duckdb/execution/index/art/art.hpp"
+#include "duckdb/execution/index/index_type_set.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/execution/index/unbound_index.hpp"
 #include "duckdb/planner/expression_binder/index_binder.hpp"
 
 namespace duckdb {
 
+static bool IndexTypeSupportsConstraints(const Index &index) {
+	auto index_type = DBConfig::GetConfig(index.db.GetDatabase()).GetIndexTypes().FindByName(index.GetIndexType());
+	return index_type && index_type->create_constraint_instance;
+}
+
 IndexEntry::IndexEntry(unique_ptr<Index> index_p, idx_t index_oid_p, const ConstraintCheckMode check_mode_p)
-    : index_oid(index_oid_p), last_commit(0), owned_index(std::move(index_p)), check_mode(check_mode_p),
-      building(false), build_transaction(0) {
+    : index_oid(index_oid_p), last_commit(0), owned_index(std::move(index_p)),
+      supports_constraints(IndexTypeSupportsConstraints(*owned_index)), check_mode(check_mode_p), building(false),
+      build_transaction(0) {
 	if (owned_index->IsBound()) {
 		bind_state = IndexBindState::BOUND;
 	} else {
@@ -26,7 +33,8 @@ IndexEntry::IndexEntry(unique_ptr<Index> index_p, idx_t index_oid_p, const Const
 
 IndexEntry::IndexEntry(const BoundIndex &index_template, transaction_t build_commit, transaction_t build_transaction_p)
     : bind_state(IndexBindState::BOUND), index_oid(DConstants::INVALID_INDEX), last_commit(build_commit),
-      owned_index(index_template.CreateEmptyCopy(IndexConstraintType::NONE)), check_mode(ConstraintCheckMode::DEFAULT),
+      owned_index(index_template.CreateEmptyCopy(IndexConstraintType::NONE)),
+      supports_constraints(IndexTypeSupportsConstraints(*owned_index)), check_mode(ConstraintCheckMode::DEFAULT),
       building(true), build_transaction(build_transaction_p) {
 	D_ASSERT(owned_index->GetConstraintType() == IndexConstraintType::NONE);
 	D_ASSERT(owned_index->Cast<BoundIndex>().SupportsDeltaIndexes());
@@ -181,7 +189,7 @@ void IndexEntry::AppendToDeleteIndexes(DataChunk &chunk, Vector &row_ids) {
 		if (result.Type() != ExceptionType::CONSTRAINT) {
 			result.Throw();
 		}
-		throw InternalException("unexpected constraint violation on delete ART: ", result.Message());
+		throw InternalException("unexpected constraint violation on delete index: ", result.Message());
 	}
 }
 
