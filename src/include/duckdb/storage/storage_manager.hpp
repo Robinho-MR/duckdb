@@ -63,6 +63,8 @@ public:
 public:
 	static StorageManager &Get(AttachedDatabase &db);
 	static StorageManager &Get(Catalog &catalog);
+	//! Creates the storage manager of an in-memory database, or of a database file through the registered factory
+	static unique_ptr<StorageManager> Create(AttachedDatabase &db, string path, AttachOptions &options);
 
 	//! Initialize a database or load an existing database from the database file path. The block_alloc_size is
 	//! either set, or invalid. If invalid, then DuckDB defaults to the default_block_alloc_size (DBConfig),
@@ -91,11 +93,6 @@ public:
 	void IncrementWALEntriesCount();
 	//! Gets the WAL of the StorageManager, or nullptr, if there is no WAL.
 	optional_ptr<WriteAheadLog> GetWAL();
-	//! Write that we started a checkpoint to the WAL if there is one - returns whether or not there is a WAL
-	bool WALStartCheckpoint(MetaBlockPointer meta_block, CheckpointOptions &options,
-	                        ActiveCheckpointWrapper &active_checkpoint);
-	//! Finishes a checkpoint
-	void WALFinishCheckpoint(unique_lock<mutex> &commit_lock);
 	//! Acquires commit_lock
 	unique_lock<mutex> GetCommitLock();
 
@@ -249,11 +246,10 @@ public:
 	}
 };
 
-//! Stores the database in a single file.
-class SingleFileStorageManager : public StorageManager {
+//! The storage manager of a database stored in DuckDB's native block format, in a file or in memory.
+class DuckStorageManager : public StorageManager {
 public:
-	SingleFileStorageManager() = delete;
-	SingleFileStorageManager(AttachedDatabase &db, string path, AttachOptions &options);
+	DuckStorageManager(AttachedDatabase &db, string path, AttachOptions &options);
 
 	//! The BlockManager to read from and write to blocks, both for the metadata and the data itself.
 	unique_ptr<BlockManager> block_manager;
@@ -262,24 +258,23 @@ public:
 
 public:
 	bool AutomaticCheckpoint(idx_t estimated_wal_bytes) override;
-	unique_ptr<StorageCommitState> GenStorageCommitState(WriteAheadLog &wal) override;
 	bool IsCheckpointClean(MetaBlockPointer checkpoint_id) override;
 	void CreateCheckpoint(Context &context, CheckpointOptions options,
 	                      optional_ptr<ClientContext> client_context) override;
-	DatabaseSize GetDatabaseSize() override;
 	vector<MetadataBlockInfo> GetMetadataInfo() override;
 	shared_ptr<TableIOManager> GetTableIOManager(BoundCreateTableInfo *info) override;
 	BlockManager &GetBlockManager() override;
 	void Destroy() override;
 
 protected:
-	void LoadDatabase(Context &context) override;
-
-	unique_ptr<CheckpointWriter> CreateCheckpointWriter(Context &context, CheckpointOptions options,
-	                                                    optional_ptr<ClientContext> checkpoint_context);
+	virtual unique_ptr<CheckpointWriter> CreateCheckpointWriter(Context &context, CheckpointOptions options,
+	                                                            optional_ptr<ClientContext> checkpoint_context) = 0;
+	//! Creates the table I/O manager that reads and writes through the block manager
+	void InitializeTableIOManager(idx_t row_group_size);
 
 private:
 	//! Returns false if the checkpoint must be skipped to keep buffered index replays.
 	bool BindIndexesForCheckpoint(optional_ptr<ClientContext> checkpoint_context, bool explicit_checkpoint);
 };
+
 } // namespace duckdb
