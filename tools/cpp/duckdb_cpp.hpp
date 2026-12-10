@@ -413,6 +413,13 @@ public:
 	explicit IOException(const std::string &message, std::string raw_message = {});
 };
 
+/// An HTTP request that came back with an error status, or failed on the way: what an HTTP-based file system reports.
+/// It is an I/O failure that callers can tell from a local one, e.g. to retry it.
+class HTTPException : public Exception {
+public:
+	explicit HTTPException(const std::string &message, std::string raw_message = {});
+};
+
 /// An operation the configuration does not allow, e.g. one that needs external access while `enable_external_access`
 /// is off.
 class PermissionException : public Exception {
