@@ -13,6 +13,11 @@ void ConstantVector::ThrowVectorTypeMismatch(PhysicalType expected, PhysicalType
 
 buffer_ptr<VectorBuffer> CreateConstantBuffer(const Value &value, count_t count) {
 	auto &type = value.type();
+	auto nested = value.GetNestedVector();
+	if (nested && nested->GetType() == type) {
+		// share the contents of a nested value instead of copying them
+		return VectorBuffer::ConstantReference(*nested, 0, count);
+	}
 	auto internal_type = type.InternalType();
 	buffer_ptr<VectorBuffer> result;
 	capacity_t capacity(1ULL);

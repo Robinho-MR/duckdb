@@ -260,8 +260,7 @@ Value VectorListBuffer::GetValue(const LogicalType &type, idx_t index) const {
 	}
 	auto offlen = reinterpret_cast<const list_entry_t *>(data_ptr)[index];
 	// copy the child range into a single-row list vector
-	auto result = Vector::CreateWithCapacity(type, 1);
-	ListVector::Reserve(result, offlen.length);
+	auto result = Vector::CreateWithCapacity(type, 1, offlen.length);
 	if (offlen.length > 0) {
 		VectorOperations::Copy(*child, ListVector::GetChildMutable(result), offlen.offset + offlen.length,
 		                       offlen.offset, 0);

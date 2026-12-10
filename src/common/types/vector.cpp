@@ -272,7 +272,7 @@ void Vector::Dictionary(buffer_ptr<DictionaryEntry> reusable_dict, const Selecti
 	buffer = make_buffer<DictionaryBuffer>(sel, sel_count, std::move(reusable_dict));
 }
 
-Vector Vector::CreateWithCapacity(const LogicalType &type, idx_t capacity) {
+Vector Vector::CreateWithCapacity(const LogicalType &type, idx_t capacity, idx_t list_child_capacity) {
 	auto physical_type = type.InternalType();
 	if (physical_type == PhysicalType::STRUCT) {
 		duckdb::vector<Vector> children;
@@ -282,7 +282,7 @@ Vector Vector::CreateWithCapacity(const LogicalType &type, idx_t capacity) {
 		return Vector(type, make_buffer<VectorStructBuffer>(std::move(children), capacity_t(capacity)));
 	}
 	if (physical_type == PhysicalType::LIST) {
-		auto child = make_uniq<Vector>(CreateWithCapacity(ListType::GetChildType(type), 1));
+		auto child = make_uniq<Vector>(CreateWithCapacity(ListType::GetChildType(type), list_child_capacity));
 		return Vector(
 		    type, make_buffer<VectorListBuffer>(Allocator::DefaultAllocator(), capacity_t(capacity), std::move(child)));
 	}

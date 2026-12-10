@@ -162,7 +162,16 @@ public:
 protected:
 	bool EqualsInternal(ExtraValueInfo *other_p) const override {
 		auto &other = other_p->Get<NestedValueInfo>();
-		return other.GetValues() == GetValues();
+		auto count = ChildCount();
+		if (count != other.ChildCount()) {
+			return false;
+		}
+		for (idx_t i = 0; i < count; i++) {
+			if (!(GetChild(i) == other.GetChild(i))) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 public:
@@ -224,9 +233,7 @@ static LogicalType StorageType(const LogicalType &type) {
 }
 
 static Vector MakeListVector(const LogicalType &type, idx_t child_count) {
-	auto vec = Vector::CreateWithCapacity(type, 1);
-	ListVector::Reserve(vec, child_count);
-	return vec;
+	return Vector::CreateWithCapacity(type, 1, child_count);
 }
 
 static shared_ptr<NestedValueInfo> MakeStructInfo(const LogicalType &type, const vector<Value> &children) {
@@ -2413,6 +2420,9 @@ optional<Value> Value::TryCastAs(Context &context, const LogicalType &target_typ
 }
 
 optional<Value> Value::DefaultTryCastAs(const LogicalType &target_type, string *error_message, bool strict) const {
+	if (type_ == target_type) {
+		return Copy();
+	}
 	CastFunctionSet set;
 	auto get_input = GetCastFunctionInput::Default();
 	return TryCastAs(set, get_input, target_type, error_message, strict);
@@ -2442,6 +2452,9 @@ Value Value::CastAs(Context &context, const LogicalType &target_type, bool stric
 }
 
 Value Value::DefaultCastAs(const LogicalType &target_type, bool strict) const {
+	if (target_type.id() == LogicalTypeId::ANY || type_ == target_type) {
+		return *this;
+	}
 	CastFunctionSet set;
 	auto get_input = GetCastFunctionInput::Default();
 	return CastAs(set, get_input, target_type, strict);
