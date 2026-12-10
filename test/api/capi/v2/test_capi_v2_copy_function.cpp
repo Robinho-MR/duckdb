@@ -5,6 +5,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <thread>
 
@@ -1355,6 +1357,141 @@ TEST_CASE("V2 copy: set_file_extension", "[capi_v2][copy_function]") {
 	REQUIRE(duckdb_v2_copy_function_set_file_extension(nullptr, extension.data(), extension.size(), nullptr) ==
 	        DUCKDB_V2_ERROR_INPUT_INVALID);
 	TestDestroyCopy(&function);
+}
+
+// ===========================================================================
+// COPY TO partition formats.
+// ===========================================================================
+
+namespace {
+
+// The files of the function below: each file counts the rows flushed to it and writes the count to itself when it is
+// finalized.
+struct FileProbe {
+	std::string path;
+	idx_t rows = 0;
+};
+
+void DestroyFileProbe(void *data) {
+	delete static_cast<FileProbe *>(data);
+}
+
+void DestroyRowCount(void *data) {
+	delete static_cast<idx_t *>(data);
+}
+
+void FileInit(duckdb_v2_copy_to_init_info_handle info, duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
+	const char *path = nullptr;
+	idx_t path_length = 0;
+	if (duckdb_v2_copy_to_init_get_file_path(info, &path, &path_length, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto probe = new FileProbe();
+	probe->path = std::string(path, path_length);
+	duckdb_v2_opaque init_data = {probe, DestroyFileProbe, nullptr};
+	duckdb_v2_copy_to_init_set_init_data(info, &init_data, err);
+}
+
+void FileBatch(duckdb_v2_copy_to_batch_info_handle info, duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_column_data_collection_handle input = nullptr;
+	if (duckdb_v2_copy_to_batch_take_input(info, &input, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	idx_t count = 0;
+	auto rc = duckdb_v2_column_data_collection_row_count(input, &count, err);
+	duckdb_v2_column_data_collection_destroy(&input);
+	if (rc != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_opaque batch_data = {new idx_t(count), DestroyRowCount, nullptr};
+	duckdb_v2_copy_to_batch_set_batch_data(info, &batch_data, err);
+}
+
+void FileFlush(duckdb_v2_copy_to_flush_info_handle info, duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
+	void *init_data = nullptr;
+	void *batch_data = nullptr;
+	if (duckdb_v2_copy_to_flush_get_init_data(info, &init_data, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_copy_to_flush_get_batch_data(info, &batch_data, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	static_cast<FileProbe *>(init_data)->rows += *static_cast<idx_t *>(batch_data);
+}
+
+void FileFinalize(duckdb_v2_copy_to_finalize_info_handle info, duckdb_v2_context_handle,
+                  duckdb_v2_error_info_handle *err) {
+	void *init_data = nullptr;
+	if (duckdb_v2_copy_to_finalize_get_init_data(info, &init_data, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto probe = static_cast<FileProbe *>(init_data);
+	std::ofstream out(probe->path, std::ios::binary);
+	out << probe->rows;
+}
+
+std::string ReadWholeFile(const std::string &path) {
+	std::ifstream in(path, std::ios::binary);
+	std::stringstream out;
+	out << in.rdbuf();
+	return out.str();
+}
+
+DUCKDB_V2_LOGICAL_TYPE_ID partition_first_type = DUCKDB_V2_LOGICAL_TYPE_ID_INVALID;
+
+void PartitionBind(duckdb_v2_copy_to_bind_info_handle info, duckdb_v2_context_handle,
+                   duckdb_v2_error_info_handle *err) {
+	duckdb_v2_logical_type_handle type = nullptr;
+	if (duckdb_v2_copy_to_bind_get_column_type(info, 0, &type, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_logical_type_get_id(type, &partition_first_type, err);
+	duckdb_v2_logical_type_destroy(&type);
+}
+
+} // namespace
+
+TEST_CASE("V2 copy: COPY TO formats partition values with a declared option", "[capi_v2][copy_function]") {
+	EnvFixture fx;
+	ExecSQL(fx.conn, "SET threads = 1");
+	auto function = MakeCopy(fx.conn, "v2_copy_partition");
+	std::string_view extension = "summary";
+	std::string_view date_option = "date_format";
+	std::string_view timestamp_option = "timestamp_format";
+	REQUIRE(duckdb_v2_copy_function_set_file_extension(function, extension.data(), extension.size(), nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_copy_to_add_partition_date_format_option(function, date_option.data(), date_option.size(),
+	                                                           nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_copy_to_add_partition_timestamp_format_option(
+	            function, timestamp_option.data(), timestamp_option.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_copy_to_set_bind_callback(function, PartitionBind, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_copy_to_set_init_callback(function, FileInit, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_copy_to_set_batch_callback(function, FileBatch, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_copy_to_set_flush_callback(function, FileFlush, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_copy_to_set_finalize_callback(function, FileFinalize, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_copy_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+
+	// the partition directory is named after the formatted value, and the bind callback sees the formatted column
+	partition_first_type = DUCKDB_V2_LOGICAL_TYPE_ID_INVALID;
+	const auto dir = duckdb::TestCreatePath("v2_copy_partition_dir");
+	REQUIRE(RunCopy(fx.conn, "COPY (SELECT DATE '2024-01-02' AS dt, 7 AS v) TO '" + dir +
+	                             "' (FORMAT v2_copy_partition, PARTITION_BY dt, OVERWRITE_OR_IGNORE, "
+	                             "WRITE_PARTITION_COLUMNS true, DATE_FORMAT '%Y%m%d')") == 1);
+	REQUIRE(partition_first_type == DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+	REQUIRE(ReadWholeFile(dir + "/dt=20240102/data_0.summary") == "1");
+
+	// without the option the column is left alone
+	partition_first_type = DUCKDB_V2_LOGICAL_TYPE_ID_INVALID;
+	REQUIRE(RunCopy(fx.conn, "COPY (SELECT DATE '2024-01-02' AS dt, 7 AS v) TO '" +
+	                             duckdb::TestCreatePath("v2_copy_partition_plain") +
+	                             "' (FORMAT v2_copy_partition, PARTITION_BY dt, OVERWRITE_OR_IGNORE, "
+	                             "WRITE_PARTITION_COLUMNS true)") == 1);
+	REQUIRE(partition_first_type == DUCKDB_V2_LOGICAL_TYPE_ID_DATE);
+
+	// invalid arguments
+	REQUIRE(duckdb_v2_copy_to_add_partition_date_format_option(nullptr, date_option.data(), date_option.size(),
+	                                                           nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_copy_to_add_partition_date_format_option(function, nullptr, 1, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_copy_function_destroy(&function) == DUCKDB_V2_ERROR_NONE);
 }
 
 } // namespace test_capi_v2

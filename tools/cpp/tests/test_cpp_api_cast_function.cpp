@@ -900,3 +900,179 @@ TEST_CASE("Stable C++API: a cast through VARIANT to a failing registered cast re
 	            "SELECT count(*)::INTEGER FROM input WHERE TRY(CAST([CAST(value AS VARIANT)] AS VARCHAR)) IS NULL")) ==
 	        std::vector<std::optional<int32_t>> {2});
 }
+
+namespace {
+
+// Source wildcards: renders the concrete type of the input, proving the callback was reached for that type.
+void SourceTypeToText(ScalarFunction::ExecInput &input) {
+	auto in = input.GetArg(0);
+	auto out = input.GetResult();
+	const auto text = in.GetLogicalType().ToText();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		out.AssignString(i, text);
+	}
+}
+
+std::string last_target_type;
+
+// Target wildcards: latches the concrete type of the output and leaves every row NULL.
+void TargetTypeProbe(ScalarFunction::ExecInput &input) {
+	auto out = input.GetResult();
+	last_target_type = out.GetLogicalType().ToText();
+	auto validity = out.GetValidityMutable();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		validity.SetInvalid(i);
+	}
+}
+
+void ExactListCast(ScalarFunction::ExecInput &input) {
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		input.GetResult().AssignString(i, "exact");
+	}
+}
+
+// Sets the functions of a cast with the wildcard side declared ANY and the other side `concrete`.
+void SetWildcardFunctions(Connection &conn, CastFunction &cast, bool wildcard_source, const LogicalType &concrete,
+                          ScalarFunction::ExecCallback exec) {
+	auto &factory = conn.GetFactory();
+	auto any = factory.CreateType(LogicalTypeId::ANY);
+	auto function = wildcard_source ? MakeCast(conn, "wildcard_cast", any, concrete, exec)
+	                                : MakeCast(conn, "wildcard_cast", concrete, any, exec);
+	auto try_function = wildcard_source ? MakeCast(conn, "wildcard_try_cast", any, concrete, exec)
+	                                    : MakeCast(conn, "wildcard_try_cast", concrete, any, exec);
+	cast.SetFunction(function).SetTryFunction(try_function);
+}
+
+auto RegisterTag(Connection &conn) -> LogicalType {
+	auto &factory = conn.GetFactory();
+	auto type = CustomType::Create(factory);
+	type.SetName("WILD_TAG").SetBaseType(factory.ParseType("VARCHAR"));
+	conn.Register(type);
+	return factory.ParseType("VARCHAR").WithAlias(factory, "WILD_TAG");
+}
+
+const std::vector<CastWildcardKind> WILDCARD_KINDS = {
+    CastWildcardKind::LIST,  CastWildcardKind::STRUCT,  CastWildcardKind::MAP,  CastWildcardKind::UNION,
+    CastWildcardKind::ARRAY, CastWildcardKind::DECIMAL, CastWildcardKind::ENUM, CastWildcardKind::TUPLE};
+
+} // namespace
+
+TEST_CASE("Stable C++API: wildcard source casts match every type of a kind", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto tag = RegisterTag(conn);
+	for (auto kind : WILDCARD_KINDS) {
+		auto function = CastFunction::Create(conn.GetFactory());
+		function.SetSourceKind(kind).SetTargetType(tag);
+		SetWildcardFunctions(conn, function, true, tag, SourceTypeToText);
+		conn.Register(function);
+	}
+	auto text = [&](const std::string &expr) {
+		return CollectCastStrings(conn.Execute("SELECT CAST(CAST(" + expr + " AS WILD_TAG) AS VARCHAR)"));
+	};
+	REQUIRE(text("[1, 2]") == std::vector<std::string> {"INTEGER[]"});
+	REQUIRE(text("[['a']]") == std::vector<std::string> {"VARCHAR[][]"});
+	REQUIRE(text("{'a': 1, 'b': 'x'}") == std::vector<std::string> {"STRUCT(a INTEGER, b VARCHAR)"});
+	REQUIRE(text("map {1: 'x'}") == std::vector<std::string> {"MAP(INTEGER, VARCHAR)"});
+	REQUIRE(text("union_value(num := 1)") == std::vector<std::string> {"UNION(num INTEGER)"});
+	REQUIRE(text("[1, 2, 3]::INTEGER[3]") == std::vector<std::string> {"INTEGER[3]"});
+	REQUIRE(text("[1]::BIGINT[1]") == std::vector<std::string> {"BIGINT[1]"});
+	REQUIRE(text("1.5::DECIMAL(4, 1)") == std::vector<std::string> {"DECIMAL(4,1)"});
+	REQUIRE(text("1::DECIMAL(30, 2)") == std::vector<std::string> {"DECIMAL(30,2)"});
+	conn.Execute("CREATE TYPE mood AS ENUM ('sad', 'ok')").Drain();
+	REQUIRE(text("'ok'::mood") == std::vector<std::string> {"ENUM('sad', 'ok')"});
+}
+
+TEST_CASE("Stable C++API: wildcard target casts match every type of a kind", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto tag = RegisterTag(conn);
+	for (auto kind : WILDCARD_KINDS) {
+		auto function = CastFunction::Create(conn.GetFactory());
+		function.SetSourceType(tag).SetTargetKind(kind);
+		SetWildcardFunctions(conn, function, false, tag, TargetTypeProbe);
+		conn.Register(function);
+	}
+	conn.Execute("CREATE TYPE mood AS ENUM ('sad', 'ok')").Drain();
+	const std::vector<std::pair<std::string, std::string>> cases = {
+	    {"INTEGER[]", "INTEGER[]"},
+	    {"STRUCT(a INTEGER, b VARCHAR)", "STRUCT(a INTEGER, b VARCHAR)"},
+	    {"MAP(VARCHAR, INTEGER)", "MAP(VARCHAR, INTEGER)"},
+	    {"UNION(num INTEGER, str VARCHAR)", "UNION(num INTEGER, str VARCHAR)"},
+	    {"INTEGER[3]", "INTEGER[3]"},
+	    {"DECIMAL(10, 2)", "DECIMAL(10,2)"},
+	    {"mood", "ENUM('sad', 'ok')"},
+	};
+	for (auto &test : cases) {
+		last_target_type.clear();
+		conn.Execute("SELECT CAST(CAST('x' AS WILD_TAG) AS " + test.first + ")").Drain();
+		REQUIRE(last_target_type == test.second);
+	}
+}
+
+TEST_CASE("Stable C++API: wildcard cast types: a concrete cast wins, other ids are refused", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	auto tag = RegisterTag(conn);
+
+	auto wildcard = CastFunction::Create(factory);
+	wildcard.SetSourceKind(CastWildcardKind::LIST).SetTargetType(tag);
+	SetWildcardFunctions(conn, wildcard, true, tag, SourceTypeToText);
+	conn.Register(wildcard);
+	auto exact = CastFunction::Create(factory);
+	exact.SetSourceType(factory.ParseType("INTEGER[]")).SetTargetType(tag);
+	{
+		auto list = factory.ParseType("INTEGER[]");
+		auto cast_function = MakeCast(conn, "exact_cast", list, tag, ExactListCast);
+		auto try_function = MakeCast(conn, "exact_try_cast", list, tag, ExactListCast);
+		exact.SetFunction(cast_function).SetTryFunction(try_function);
+	}
+	conn.Register(exact);
+	REQUIRE(CollectCastStrings(conn.Execute("SELECT CAST(CAST([1] AS WILD_TAG) AS VARCHAR)")) ==
+	        std::vector<std::string> {"exact"});
+	REQUIRE(CollectCastStrings(conn.Execute("SELECT CAST(CAST(['a'] AS WILD_TAG) AS VARCHAR)")) ==
+	        std::vector<std::string> {"VARCHAR[]"});
+
+	// An unknown kind is refused.
+	auto function = CastFunction::Create(factory);
+	auto bogus = static_cast<CastWildcardKind>(99);
+	REQUIRE_THROWS_MATCHES(function.SetSourceKind(bogus), Exception, HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
+	REQUIRE_THROWS_MATCHES(function.SetTargetKind(bogus), Exception, HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
+
+	// ANY is not a concrete source type, and a wildcard does not make it one.
+	auto any_source = CastFunction::Create(factory);
+	any_source.SetSourceType(factory.CreateType(LogicalTypeId::ANY)).SetTargetType(tag);
+	SetWildcardFunctions(conn, any_source, true, tag, NoopCast);
+	REQUIRE_THROWS_MATCHES(conn.Register(any_source), Exception, HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
+
+	// Setting a concrete type replaces the wildcard, so the function is complete again.
+	auto replaced = CastFunction::Create(factory);
+	replaced.SetSourceKind(CastWildcardKind::LIST).SetSourceType(factory.ParseType("INTEGER"));
+	replaced.SetTargetType(tag);
+	{
+		auto integer = factory.ParseType("INTEGER");
+		auto cast_function = MakeCast(conn, "replaced_cast", integer, tag, NoopCast);
+		auto try_function = MakeCast(conn, "replaced_try_cast", integer, tag, NoopCast);
+		replaced.SetFunction(cast_function).SetTryFunction(try_function);
+	}
+	conn.Register(replaced);
+}
+
+// Casts run in expressions evaluated without a client context (index keys, generated columns) too.
+TEST_CASE("Stable C++API: cast function runs in an index key and a generated column", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+
+	auto temperature = RegisterTemperature(conn);
+	RegisterTemperatureCasts(conn, temperature, -1);
+
+	conn.Execute("CREATE TABLE temps (t VARCHAR, g INTEGER GENERATED ALWAYS AS "
+	             "(CAST(CAST(t AS TEMPERATURE_CELSIUS) AS INTEGER)) VIRTUAL)")
+	    .Drain();
+	conn.Execute("CREATE UNIQUE INDEX temps_ix ON temps ((CAST(CAST(t AS TEMPERATURE_CELSIUS) AS INTEGER)))").Drain();
+	conn.Execute("INSERT INTO temps VALUES ('1 degrees celsius'), ('2 degrees celsius')").Drain();
+	REQUIRE(CollectMaybeInts(conn.Execute("SELECT g FROM temps ORDER BY g")) ==
+	        std::vector<std::optional<int32_t>> {1, 2});
+	REQUIRE_THROWS(conn.Execute("INSERT INTO temps VALUES ('1 degrees celsius')").Drain());
+}

@@ -56,6 +56,8 @@ public:
 	DUCKDB_API void RegisterCompressionFilesystem(unique_ptr<CompressedFileSystem> fs);
 	//! The compression type a user named: a built-in one or one a registered file system handles. Throws otherwise.
 	DUCKDB_API FileCompressionType ParseCompression(const string &compression);
+	//! The compression a path indicates by its extension, whether or not a filesystem for it is registered
+	DUCKDB_API static FileCompressionType CompressionFromPath(const string &path);
 	DUCKDB_API void UnregisterSubSystem(const string &name);
 	DUCKDB_API unique_ptr<BaseFileSystem> ExtractSubSystem(const string &name);
 	DUCKDB_API vector<string> ListSubSystems();

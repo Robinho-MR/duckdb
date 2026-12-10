@@ -218,7 +218,8 @@ static auto CV2ScalarResolveTypes(ResolveScalarFunctionTypesInput &input) -> voi
 
 	CV2ErrorInfo err = {};
 	auto err_ptr = Convert(&err);
-	CV2CallbackContext callback_context(input.GetClientContext());
+	const auto decimal_width_limit = input.GetDecimalWidthLimit();
+	CV2CallbackContext callback_context(input.GetClientContext(), decimal_width_limit);
 	info.resolve_types_cb(Convert(&bind_info), Convert(&result_info), Convert(&callback_context), &err_ptr);
 
 	if (err.HasError()) {
@@ -317,7 +318,8 @@ static auto CV2ScalarBind(BindScalarFunctionInput &input) -> unique_ptr<Function
 
 	CV2ErrorInfo err = {};
 	auto err_ptr = Convert(&err);
-	CV2CallbackContext callback_context(input.GetClientContext());
+	const auto decimal_width_limit = input.GetDecimalWidthLimit();
+	CV2CallbackContext callback_context(input.GetClientContext(), decimal_width_limit);
 	info.bind_cb(Convert(&bind_info), Convert(&result_info), Convert(&callback_context), &err_ptr);
 
 	unique_ptr<FunctionData> result = nullptr;
@@ -489,8 +491,9 @@ public:
 		    !signature.GetParameter(0).AcceptsPosition()) {
 			throw InvalidInputException("A cast function must take exactly one standard parameter: the value to cast.");
 		}
-		if (!signature.GetParameter(0).GetType().IsComplete()) {
-			throw InvalidInputException("The parameter of a cast function must be a fully defined concrete type");
+		// the parameter of a cast from every type of a kind, and its return type for a cast to one, are not concrete
+		if (signature.GetParameter(0).GetType().id() == LogicalTypeId::INVALID) {
+			throw InvalidInputException("The parameter of a cast function must be a type");
 		}
 		if (info.resolve_types_cb) {
 			throw InvalidInputException("A cast function cannot have a resolve types callback: its types are fixed.");
@@ -499,12 +502,12 @@ public:
 		if (properties.GetCollationHandling() != FunctionCollationHandling::PROPAGATE_COLLATIONS) {
 			throw InvalidInputException("A cast function cannot declare a collation handling other than the default.");
 		}
-		Validate(target);
+		Validate(target, true);
 	}
 
 private:
 	//! Throws unless the configuration can be registered on `target`
-	void Validate(DatabaseInstance &target) {
+	void Validate(DatabaseInstance &target, bool for_cast = false) {
 		CheckRegistrationTarget(db, target, "scalar function");
 		if (name.empty()) {
 			throw InvalidInputException("Function name cannot be empty.");
@@ -515,9 +518,13 @@ private:
 
 		const auto &return_type = signature.GetReturnType();
 
-		// ANY is allowed as a placeholder return type only when a resolve types callback is present to resolve the
-		// actual type.
-		if (return_type.id() == LogicalTypeId::ANY) {
+		if (for_cast) {
+			if (return_type.id() == LogicalTypeId::INVALID) {
+				throw InvalidInputException("Return type must be set for the function.");
+			}
+		} else if (return_type.id() == LogicalTypeId::ANY) {
+			// ANY is allowed as a placeholder return type only when a resolve types callback is present to resolve
+			// the actual type.
 			if (info.resolve_types_cb == nullptr) {
 				throw InvalidInputException(
 				    "An ANY return type requires a resolve types callback to set the concrete return type.");
@@ -753,6 +760,26 @@ duckdb_v2_scalar_function_resolve_types_set_return_type(duckdb_v2_scalar_functio
 	return WithErrorHandler(err, [&]() {
 		auto type = Convert(return_type);
 		Convert(info)->bound_function.SetReturnType(*type);
+	});
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_scalar_function_resolve_types_set_arg_type(duckdb_v2_scalar_function_resolve_types_info_handle info,
+                                                     idx_t index, duckdb_v2_logical_type_handle type,
+                                                     duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(type);
+	return WithErrorHandler(err, [&]() {
+		auto &arguments = Convert(info)->bound_function.GetArguments();
+		if (index >= arguments.size()) {
+			throw duckdb::InvalidInputException(
+			    "Index out of bounds in duckdb_v2_scalar_function_resolve_types_set_arg_type");
+		}
+		auto arg_type = Convert(type);
+		if (!arg_type->IsComplete()) {
+			throw duckdb::InvalidInputException("Argument type must be a fully defined concrete type");
+		}
+		arguments[index] = *arg_type;
 	});
 }
 

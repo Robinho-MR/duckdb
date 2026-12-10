@@ -36,6 +36,8 @@ public:
 	idx_t collected_scanned = 0;
 	idx_t collected_total = 0;
 	idx_t collected_bytes_scanned = 0;
+	//! Whether the wrapped function reports bytes scanned
+	bool collected_bytes_reported = false;
 };
 
 class TableFunctionMultiFileLocalState : public LocalTableFunctionState {
@@ -250,6 +252,7 @@ void TableFunctionFileReader::CollectMetrics(ClientContext &context, GlobalTable
 	function.get_metrics(input);
 	gstate.collected_scanned += file_metrics.row_groups_scanned;
 	gstate.collected_bytes_scanned += file_metrics.bytes_scanned;
+	gstate.collected_bytes_reported = gstate.collected_bytes_reported || file_metrics.bytes_scanned_reported;
 	// the function reports the size of its file as a whole - only add what it has grown by since we last asked
 	gstate.collected_total += file_metrics.total_row_groups_to_scan - collected_file_total;
 	collected_file_total = file_metrics.total_row_groups_to_scan;
@@ -947,6 +950,8 @@ static void TableFunctionMultiFileGetMetrics(TableFunctionGetMetricsInput &input
 	scan_state.collected_scanned = 0;
 	input.operator_metrics.bytes_scanned += scan_state.collected_bytes_scanned;
 	scan_state.collected_bytes_scanned = 0;
+	input.operator_metrics.bytes_scanned_reported =
+	    input.operator_metrics.bytes_scanned_reported || scan_state.collected_bytes_reported;
 	// the size of the scan is reported as-is - it is not summed across the threads that report it
 	input.operator_metrics.total_row_groups_to_scan = scan_state.collected_total;
 }
@@ -992,7 +997,8 @@ TableFunction TableFunctionMultiFileWrapper::CreateFunction(TableFunction single
 	// the multi-file reader takes its own options, so a keyword-only parameter of that name would never be passed on
 	for (idx_t i = 0; i < wrapped_signature.GetParameterCount(); i++) {
 		auto &param = wrapped_signature.GetParameter(i);
-		if (param.GetKind() == FunctionParameterKind::KEYWORD_ONLY && MultiFileReader::IsOption(param.GetName())) {
+		if (param.GetKind() == FunctionParameterKind::KEYWORD_ONLY && MultiFileReader::IsOption(param.GetName()) &&
+		    param.GetName() != settings.sample_files_parameter) {
 			throw InvalidInputException("Table function %s cannot be wrapped in multi-file function %s: its named-only "
 			                            "parameter %s clashes with the multi-file option of that name",
 			                            single_file_function.name, result.name, param.GetName());
