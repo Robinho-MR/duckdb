@@ -343,10 +343,6 @@ PermissionException::PermissionException(const std::string &message, std::string
     : Exception(DUCKDB_V2_ERROR_CONFIGURATION_PERMISSION, message, std::move(raw_message)) {
 }
 
-InvalidConfigurationException::InvalidConfigurationException(const std::string &message, std::string raw_message)
-    : Exception(DUCKDB_V2_ERROR_CONFIGURATION_INVALID, message, std::move(raw_message)) {
-}
-
 MissingExtensionException::MissingExtensionException(const std::string &message, std::string raw_message)
     : Exception(DUCKDB_V2_ERROR_RESOURCE_MISSING_EXTENSION, message, std::move(raw_message)) {
 }
@@ -401,8 +397,6 @@ namespace {
 		throw InvalidConfigurationException(message, std::move(raw));
 	case DUCKDB_V2_ERROR_CONFIGURATION_PERMISSION:
 		throw PermissionException(message, std::move(raw));
-	case DUCKDB_V2_ERROR_CONFIGURATION_INVALID:
-		throw InvalidConfigurationException(message, std::move(raw));
 	case DUCKDB_V2_ERROR_RESOURCE_MISSING_EXTENSION:
 		throw MissingExtensionException(message, std::move(raw));
 	default:

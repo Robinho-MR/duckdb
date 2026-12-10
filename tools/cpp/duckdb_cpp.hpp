@@ -437,12 +437,6 @@ public:
 	explicit PermissionException(const std::string &message, std::string raw_message = {});
 };
 
-/// A configuration that cannot work, e.g. a setting or a combination of options that is invalid.
-class InvalidConfigurationException : public Exception {
-public:
-	explicit InvalidConfigurationException(const std::string &message, std::string raw_message = {});
-};
-
 /// An operation needs an extension that is not installed or could not be loaded.
 class MissingExtensionException : public Exception {
 public:
