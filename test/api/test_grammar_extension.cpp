@@ -3177,10 +3177,10 @@ TEST_CASE("The session selection replaces the database default", "[api][grammar_
 	RequireEight(con);
 	// the settings surface the session list and the database default independently
 	auto session_value = ActiveGrammarExtensionsSetting::GetSetting(*con.context);
-	REQUIRE(ListValue::GetChildren(session_value).size() == 2);
+	REQUIRE(ListValue::GetChildCount(session_value) == 2);
 	auto default_value = DefaultGrammarExtensionsSetting::GetSetting(*con.context);
-	REQUIRE(ListValue::GetChildren(default_value).size() == 1);
-	REQUIRE(ListValue::GetChildren(default_value)[0] == Value("seven"));
+	REQUIRE(ListValue::GetChildCount(default_value) == 1);
+	REQUIRE(ListValue::GetChild(default_value, 0) == Value("seven"));
 	// RESET returns the session to the database default
 	REQUIRE_NO_FAIL(*con.Query("RESET active_grammar_extensions"));
 	RequireSeven(con);
@@ -3337,7 +3337,7 @@ TEST_CASE("The database default rejects values it cannot validate", "[api][gramm
 	REQUIRE_NO_FAIL(*con.Query("SELECT 1"));
 	REQUIRE_FAIL(con.Query("SET GLOBAL default_grammar_extensions = ['dependent_grammar']"));
 	default_value = DefaultGrammarExtensionsSetting::GetSetting(*con.context);
-	REQUIRE(ListValue::GetChildren(default_value).size() == 2);
+	REQUIRE(ListValue::GetChildCount(default_value) == 2);
 	REQUIRE_NO_FAIL(*con.Query("SELECT 1"));
 	// RESET deactivates the default for sessions without an explicit selection
 	REQUIRE_NO_FAIL(*con.Query("RESET GLOBAL default_grammar_extensions"));
@@ -4660,7 +4660,7 @@ TEST_CASE("Invalid Grammar extensions fail grammar compilation", "[api][grammar_
 	REQUIRE_FAIL(result);
 	CheckGrammarExtensionTestSyntax(con);
 	auto setting = con.Query("SELECT current_setting('active_grammar_extensions')")->Collection().GetValue(0, 0);
-	REQUIRE(ListValue::GetChildren(setting).size() == 2);
+	REQUIRE(ListValue::GetChildCount(setting) == 2);
 }
 
 TEST_CASE("Grammar extensions that fail to compile do not evict cached grammars", "[api][grammar_extension]") {

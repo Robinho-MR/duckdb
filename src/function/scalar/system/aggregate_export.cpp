@@ -332,7 +332,7 @@ void ParseStateParameters(const Value &parameters, vector<LogicalType> &argument
 		}
 		if (!val.IsNull() && val.type().id() == LogicalTypeId::STRUCT) {
 			// (type, value) pair
-			auto &children = StructValue::GetChildren(val);
+			auto children = StructValue::GetChildren(val);
 			if (children.size() != 2 || children[0].IsNull() || children[0].type().id() != LogicalTypeId::TYPE ||
 			    children[1].type().id() != LogicalTypeId::VARIANT) {
 				throw InternalException("Aggregate state parameter entry should be a (type, value) pair");
@@ -705,7 +705,7 @@ void ParseConstantParameters(const Value &constants, idx_t argument_count, map<i
 		throw BinderException("to_aggregate_state: the constant parameters must be a list with one entry per argument "
 		                      "(use NULL for arguments that are not bound to a constant), e.g. [NULL, '|']");
 	}
-	auto &children = ListValue::GetChildren(constants);
+	auto children = ListValue::GetChildren(constants);
 	if (children.size() != argument_count) {
 		throw BinderException("to_aggregate_state: the constant parameters list has %llu entries but the aggregate has "
 		                      "%llu arguments - it must have exactly one entry per argument (use NULL for arguments "
@@ -737,7 +737,7 @@ void ParseOrderBys(const Value &order_value, idx_t column_count, vector<SortedAg
 			throw BinderException("to_aggregate_state: each ORDER BY entry must be a {column, order} struct");
 		}
 		auto &field_types = StructType::GetChildTypes(entry.type());
-		auto &field_values = StructValue::GetChildren(entry);
+		auto field_values = StructValue::GetChildren(entry);
 		Value column, order;
 		for (idx_t f = 0; f < field_types.size(); f++) {
 			if (field_types[f].first == "column") {

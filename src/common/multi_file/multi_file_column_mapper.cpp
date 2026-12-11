@@ -508,7 +508,7 @@ static ColumnMapResult MapColumnStruct(ClientContext &context, const MultiFileCo
 				child_column_index.SetType(child_mapping.local_column->type);
 				if (child_mapping.column_map.type().id() == LogicalTypeId::TUPLE) {
 					// the mapping of a nested struct is (local name, mapping) - we extract the field directly
-					auto map_entry = StructValue::GetChildren(child_mapping.column_map)[1];
+					auto map_entry = StructValue::GetChild(child_mapping.column_map, 1);
 					child_mapping.column_map = std::move(map_entry);
 				}
 			}
@@ -673,7 +673,7 @@ static unique_ptr<Expression> ConstructMapExpression(ClientContext &context, Mul
 	unique_ptr<Expression> expr = make_uniq<BoundReferenceExpression>(local_column_type, local_idx.GetIndex());
 	if (mapping.column_map.type().id() == LogicalTypeId::TUPLE) {
 		// A pushed-down extract already selects the source column; retain only its child mapping.
-		auto child_mapping = StructValue::GetChildren(mapping.column_map)[1];
+		auto child_mapping = StructValue::GetChild(mapping.column_map, 1);
 		mapping.column_map = std::move(child_mapping);
 	}
 	const bool can_use_remap_struct =

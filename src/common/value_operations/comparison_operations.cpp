@@ -136,58 +136,63 @@ static bool TemplatedBooleanOperation(const Value &left, const Value &right) {
 			auto right_value = VariantUtils::ConvertVariantToValue(right_variant_data, 0, 0);
 			return TemplatedBooleanOperation<OP>(left_value, right_value);
 		}
-		auto &left_children = StructValue::GetChildren(left);
-		auto &right_children = StructValue::GetChildren(right);
+		auto child_count = StructValue::GetChildCount(left);
 		// this should be enforced by the type
-		D_ASSERT(left_children.size() == right_children.size());
-		if (left_children.empty()) {
+		D_ASSERT(child_count == StructValue::GetChildCount(right));
+		if (child_count == 0) {
 			const auto const_true = Value::BOOLEAN(true);
 			return ValuePositionComparator::Final<OP>(const_true, const_true);
 		}
 
 		idx_t i = 0;
-		for (; i < left_children.size() - 1; ++i) {
-			if (ValuePositionComparator::Definite<OP>(left_children[i], right_children[i])) {
+		for (; i < child_count - 1; ++i) {
+			auto left_child = StructValue::GetChild(left, i);
+			auto right_child = StructValue::GetChild(right, i);
+			if (ValuePositionComparator::Definite<OP>(left_child, right_child)) {
 				return true;
 			}
-			if (!ValuePositionComparator::Possible<OP>(left_children[i], right_children[i])) {
+			if (!ValuePositionComparator::Possible<OP>(left_child, right_child)) {
 				return false;
 			}
 		}
-		return ValuePositionComparator::Final<OP>(left_children[i], right_children[i]);
+		return ValuePositionComparator::Final<OP>(StructValue::GetChild(left, i), StructValue::GetChild(right, i));
 	}
 	case PhysicalType::LIST: {
-		auto &left_children = ListValue::GetChildren(left);
-		auto &right_children = ListValue::GetChildren(right);
+		auto left_count = ListValue::GetChildCount(left);
+		auto right_count = ListValue::GetChildCount(right);
 		for (idx_t pos = 0;; ++pos) {
-			if (pos == left_children.size() || pos == right_children.size()) {
-				return ValuePositionComparator::TieBreak<OP>(left_children.size(), right_children.size());
+			if (pos == left_count || pos == right_count) {
+				return ValuePositionComparator::TieBreak<OP>(left_count, right_count);
 			}
-			if (ValuePositionComparator::Definite<OP>(left_children[pos], right_children[pos])) {
+			auto left_child = ListValue::GetChild(left, pos);
+			auto right_child = ListValue::GetChild(right, pos);
+			if (ValuePositionComparator::Definite<OP>(left_child, right_child)) {
 				return true;
 			}
-			if (!ValuePositionComparator::Possible<OP>(left_children[pos], right_children[pos])) {
+			if (!ValuePositionComparator::Possible<OP>(left_child, right_child)) {
 				return false;
 			}
 		}
 		return false;
 	}
 	case PhysicalType::ARRAY: {
-		auto &left_children = ArrayValue::GetChildren(left);
-		auto &right_children = ArrayValue::GetChildren(right);
+		auto left_count = ArrayValue::GetChildCount(left);
+		auto right_count = ArrayValue::GetChildCount(right);
 
 		// Should be enforced by the type
-		D_ASSERT(left_children.size() == right_children.size());
+		D_ASSERT(left_count == right_count);
 
-		for (idx_t i = 0; i < left_children.size(); i++) {
-			if (ValuePositionComparator::Definite<OP>(left_children[i], right_children[i])) {
+		for (idx_t i = 0; i < left_count; i++) {
+			auto left_child = ArrayValue::GetChild(left, i);
+			auto right_child = ArrayValue::GetChild(right, i);
+			if (ValuePositionComparator::Definite<OP>(left_child, right_child)) {
 				return true;
 			}
-			if (!ValuePositionComparator::Possible<OP>(left_children[i], right_children[i])) {
+			if (!ValuePositionComparator::Possible<OP>(left_child, right_child)) {
 				return false;
 			}
 		}
-		return ValuePositionComparator::TieBreak<OP>(left_children.size(), right_children.size());
+		return ValuePositionComparator::TieBreak<OP>(left_count, right_count);
 	}
 	default:
 		throw InternalException("Unimplemented type for value comparison");

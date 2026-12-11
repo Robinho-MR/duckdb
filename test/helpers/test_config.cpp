@@ -675,7 +675,7 @@ void TestConfiguration::LoadTestEnvFromConfig() {
 		if (entry != options.end()) {
 			auto list_children = ListValue::GetChildren(entry->second);
 			for (const auto &value : list_children) {
-				auto &struct_children = StructValue::GetChildren(value);
+				auto struct_children = StructValue::GetChildren(value);
 				auto &env = StringValue::Get(struct_children[0]);
 				auto &env_value = StringValue::Get(struct_children[1]);
 				test_env_from_config_keys.insert(env);
@@ -800,7 +800,7 @@ vector<ConfigSetting> TestConfiguration::GetConfigSettings() {
 		auto entry = options["settings"];
 		auto list_children = ListValue::GetChildren(entry);
 		for (const auto &value : list_children) {
-			auto &struct_children = StructValue::GetChildren(value);
+			auto struct_children = StructValue::GetChildren(value);
 			ConfigSetting config_setting;
 			config_setting.name = struct_children[0].GetValue<Identifier>();
 			config_setting.value = StringValue::Get(struct_children[1]);
@@ -816,7 +816,7 @@ unordered_map<string, Value> TestConfiguration::GetMainDatabaseOptions() {
 		auto entry = options["attach_options"];
 		auto list_children = ListValue::GetChildren(entry);
 		for (const auto &value : list_children) {
-			auto &struct_children = StructValue::GetChildren(value);
+			auto struct_children = StructValue::GetChildren(value);
 			result[StringValue::Get(struct_children[0])] = struct_children[1];
 		}
 	}

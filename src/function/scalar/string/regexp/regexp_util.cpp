@@ -105,7 +105,7 @@ void ParseGroupNameList(const string &function_name, const Value &list_val, cons
 	if (list_val.IsNull() || list_val.type().id() != LogicalTypeId::LIST) {
 		throw BinderException("Group specification must be a non-NULL LIST");
 	}
-	auto &children = ListValue::GetChildren(list_val);
+	auto children = ListValue::GetChildren(list_val);
 	if (children.empty()) {
 		throw BinderException("Group name list must be non-empty");
 	}

@@ -1377,14 +1377,14 @@ TEST_CASE("Shared list views detach on mutation", "[column_data_compact]") {
 	ColumnDataScanState null_chunk_scan;
 	scan_view(null_chunk_scan, null_chunk);
 	FlatVector::ValidityMutable(ListVector::GetChildMutable(null_chunk.data[0])).SetInvalid(0);
-	REQUIRE(ListValue::GetChildren(copy_first(null_chunk))[0].IsNull());
+	REQUIRE(ListValue::GetChild(copy_first(null_chunk), 0).IsNull());
 
 	// a data write lands in a private copy: the appended copy sees it, the shared storage does not
 	DataChunk write_chunk;
 	ColumnDataScanState write_chunk_scan;
 	scan_view(write_chunk_scan, write_chunk);
 	FlatVector::GetDataMutable<int64_t>(ListVector::GetChildMutable(write_chunk.data[0]))[0] = 99;
-	REQUIRE(ListValue::GetChildren(copy_first(write_chunk))[0] == Value::BIGINT(99));
+	REQUIRE(ListValue::GetChild(copy_first(write_chunk), 0) == Value::BIGINT(99));
 	DataChunk fresh;
 	ColumnDataScanState fresh_scan;
 	scan_view(fresh_scan, fresh);
@@ -1577,7 +1577,7 @@ TEST_CASE("Shared list views that diverge from their storage are copied", "[colu
 	ColumnDataScanState null_chunk_scan;
 	ScanFirstChunk(*collection, null_chunk_scan, null_chunk);
 	ListVector::GetChildMutable(null_chunk.data[0]).SetValue(0, Value(LogicalType::BIGINT));
-	REQUIRE(ListValue::GetChildren(AppendAndReadFirst(buffer_manager, null_chunk))[0].IsNull());
+	REQUIRE(ListValue::GetChild(AppendAndReadFirst(buffer_manager, null_chunk), 0).IsNull());
 
 	// a view reinterpreted as a constant no longer presents the stored entries
 	DataChunk constant_chunk;
@@ -1686,7 +1686,7 @@ TEST_CASE("Shared list storage accounting drops a removed longest reference", "[
 	REQUIRE(a.Count() == 1);
 	REQUIRE(a.GetSegments().size() == 1);
 	REQUIRE(shared_bytes(a) == 3000 * sizeof(int64_t));
-	REQUIRE(ListValue::GetChildren(a.GetValue(0, 0)).size() == 3000);
+	REQUIRE(ListValue::GetChildCount(a.GetValue(0, 0)) == 3000);
 }
 
 // Operators never write into a vector a zero-copy scan handed out, so writes through the inherited vector buffer
@@ -1733,10 +1733,10 @@ TEST_CASE("Writes to shared list views never reach the storage", "[column_data_c
 		};
 
 		auto set_value = mutate([](Vector &child) { child.SetValue(0, Value::BIGINT(99)); });
-		REQUIRE(ListValue::GetChildren(set_value)[0] == Value::BIGINT(99));
+		REQUIRE(ListValue::GetChild(set_value, 0) == Value::BIGINT(99));
 
 		auto set_null = mutate([](Vector &child) { child.SetValue(1, Value(LogicalType::BIGINT)); });
-		REQUIRE(ListValue::GetChildren(set_null)[1].IsNull());
+		REQUIRE(ListValue::GetChild(set_null, 1).IsNull());
 
 		auto slice_write = mutate([](Vector &child) {
 			Vector slice(child, 1, 11);
@@ -1846,8 +1846,8 @@ TEST_CASE("Writes to a sunk list_concat result never reach the storage", "[colum
 		sink.EnableSharedListChildren();
 		AppendChunk(sink, result);
 		const auto sunk = ReadFirstCopied(sink);
-		REQUIRE(ListValue::GetChildren(sunk).size() == 3001);
-		REQUIRE(ListValue::GetChildren(sunk)[3000] == Value::BIGINT(7));
+		REQUIRE(ListValue::GetChildCount(sunk) == 3001);
+		REQUIRE(ListValue::GetChild(sunk, 3000) == Value::BIGINT(7));
 		if (write == 0) {
 			result_child.SetValue(0, Value::BIGINT(99));
 		} else {
@@ -1895,7 +1895,7 @@ TEST_CASE("A list_concat result reports the storage it created", "[column_data_c
 	// like a slice of a StandardVectorBuffer, the extension keeps borrowing once the creator is gone
 	grown.reset();
 	REQUIRE(extended_child.GetAllocationSize() < payload);
-	REQUIRE(ListValue::GetChildren(extended.GetValue(0, 0)).size() == length + 2);
+	REQUIRE(ListValue::GetChildCount(extended.GetValue(0, 0)) == length + 2);
 }
 
 // SQL keeps at most a few list_concat-created storages alive at once (older versions are released as the recursion

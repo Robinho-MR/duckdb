@@ -522,8 +522,7 @@ idx_t duckdb_get_map_size(duckdb_value value) {
 		return 0;
 	}
 
-	auto &children = duckdb::MapValue::GetChildren(val);
-	return children.size();
+	return duckdb::MapValue::GetChildCount(val);
 }
 
 duckdb_value duckdb_get_map_key(duckdb_value value, idx_t index) {
@@ -536,14 +535,12 @@ duckdb_value duckdb_get_map_key(duckdb_value value, idx_t index) {
 		return nullptr;
 	}
 
-	auto &children = duckdb::MapValue::GetChildren(val);
-	if (index >= children.size()) {
+	if (index >= duckdb::MapValue::GetChildCount(val)) {
 		return nullptr;
 	}
 
-	auto &child = children[index];
-	auto &child_struct = duckdb::StructValue::GetChildren(child);
-	return WrapValue(new duckdb::Value(child_struct[0]));
+	auto child = duckdb::MapValue::GetChild(val, index);
+	return WrapValue(new duckdb::Value(duckdb::StructValue::GetChild(child, 0)));
 }
 
 duckdb_value duckdb_get_map_value(duckdb_value value, idx_t index) {
@@ -556,14 +553,12 @@ duckdb_value duckdb_get_map_value(duckdb_value value, idx_t index) {
 		return nullptr;
 	}
 
-	auto &children = duckdb::MapValue::GetChildren(val);
-	if (index >= children.size()) {
+	if (index >= duckdb::MapValue::GetChildCount(val)) {
 		return nullptr;
 	}
 
-	auto &child = children[index];
-	auto &child_struct = duckdb::StructValue::GetChildren(child);
-	return WrapValue(new duckdb::Value(child_struct[1]));
+	auto child = duckdb::MapValue::GetChild(val, index);
+	return WrapValue(new duckdb::Value(duckdb::StructValue::GetChild(child, 1)));
 }
 
 bool duckdb_is_null_value(duckdb_value value) {
@@ -587,8 +582,7 @@ idx_t duckdb_get_list_size(duckdb_value value) {
 		return 0;
 	}
 
-	auto &children = duckdb::ListValue::GetChildren(val);
-	return children.size();
+	return duckdb::ListValue::GetChildCount(val);
 }
 
 duckdb_value duckdb_get_list_child(duckdb_value value, idx_t index) {
@@ -601,12 +595,11 @@ duckdb_value duckdb_get_list_child(duckdb_value value, idx_t index) {
 		return nullptr;
 	}
 
-	auto &children = duckdb::ListValue::GetChildren(val);
-	if (index >= children.size()) {
+	if (index >= duckdb::ListValue::GetChildCount(val)) {
 		return nullptr;
 	}
 
-	return WrapValue(new duckdb::Value(children[index]));
+	return WrapValue(new duckdb::Value(duckdb::ListValue::GetChild(val, index)));
 }
 
 duckdb_value duckdb_create_enum_value(duckdb_logical_type type, uint64_t value) {
@@ -649,12 +642,11 @@ duckdb_value duckdb_get_struct_child(duckdb_value value, idx_t index) {
 		return nullptr;
 	}
 
-	auto &children = duckdb::StructValue::GetChildren(val);
-	if (index >= children.size()) {
+	if (index >= duckdb::StructValue::GetChildCount(val)) {
 		return nullptr;
 	}
 
-	return WrapValue(new duckdb::Value(children[index]));
+	return WrapValue(new duckdb::Value(duckdb::StructValue::GetChild(val, index)));
 }
 
 char *duckdb_value_to_string(duckdb_value val) {

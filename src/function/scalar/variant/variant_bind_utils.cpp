@@ -96,7 +96,7 @@ bool VariantPathBindData::Equals(const FunctionData &other) const {
 
 static vector<string> CollectPaths(const Value &constant_arg, const string &function_name) {
 	vector<string> paths;
-	const auto &children = ListValue::GetChildren(constant_arg);
+	const auto children = ListValue::GetChildren(constant_arg);
 	for (const auto &child : children) {
 		if (child.IsNull()) {
 			throw BinderException("'%s' does not accept NULL paths", function_name);

@@ -19,7 +19,8 @@ StatsStructFields::StatsStructFields(const Value &input, string path_p) : value(
 	if (value.type().id() != LogicalTypeId::STRUCT) {
 		Throw(StringUtil::Format("expected a struct of statistics, got a value of type %s", value.type().ToString()));
 	}
-	read.resize(StructType::GetChildCount(value.type()), false);
+	fields = StructValue::GetChildren(value);
+	read.resize(fields.size(), false);
 }
 
 optional_ptr<const Value> StatsStructFields::Get(const string &name) {
@@ -58,15 +59,14 @@ const string &StatsStructFields::FieldName(idx_t index) const {
 
 optional_ptr<const Value> StatsStructFields::FieldValue(idx_t index) {
 	read[index] = true;
-	auto &child = StructValue::GetChildren(value)[index];
-	if (child.IsNull()) {
+	if (fields[index].IsNull()) {
 		return nullptr;
 	}
-	return child;
+	return fields[index];
 }
 
 LogicalType StatsStructFields::FieldType(idx_t index) const {
-	return Plain(StructValue::GetChildren(value)[index]).type();
+	return Plain(fields[index]).type();
 }
 
 const string &StatsStructFields::Path() const {

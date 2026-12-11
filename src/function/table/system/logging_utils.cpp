@@ -131,7 +131,7 @@ static unique_ptr<FunctionData> BindEnableLogging(ClientContext &context, TableF
 			if (param.second.type().id() != LogicalTypeId::STRUCT) {
 				throw InvalidInputException("EnableLogging: storage_config must be a struct");
 			}
-			auto &children = StructValue::GetChildren(param.second);
+			auto children = StructValue::GetChildren(param.second);
 			for (idx_t i = 0; i < children.size(); i++) {
 				result->storage_config[StructType::GetChildName(param.second.type(), i).GetIdentifierName()] =
 				    children[i];

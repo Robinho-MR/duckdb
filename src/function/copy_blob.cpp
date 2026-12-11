@@ -22,7 +22,7 @@ string ParseStringOption(const Value &value, const Identifier &option_name) {
 		return string();
 	}
 	if (value.type().id() == LogicalTypeId::LIST) {
-		auto &children = ListValue::GetChildren(value);
+		auto children = ListValue::GetChildren(value);
 		if (children.size() != 1) {
 			throw BinderException("%s expects a single argument as a string value", option_name);
 		}

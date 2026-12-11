@@ -626,7 +626,7 @@ static FormatterConfig ParseFormatterConfig(const Value &map_val) {
 		return config;
 	}
 	for (const auto &pair : MapValue::GetChildren(map_val)) {
-		const auto &kv = StructValue::GetChildren(pair);
+		const auto kv = StructValue::GetChildren(pair);
 		const auto key = StringUtil::Lower(kv[0].ToString());
 		const auto val_str = kv[1].ToString();
 		if (key == "indent_size") {

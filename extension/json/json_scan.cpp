@@ -219,7 +219,7 @@ bool JSONScan::ParseOption(ClientContext &context, const Identifier &key, const 
 		if (child_type.id() != LogicalTypeId::STRUCT) {
 			throw BinderException("read_json \"columns\" parameter requires a struct as input.");
 		}
-		auto &struct_children = StructValue::GetChildren(value);
+		auto struct_children = StructValue::GetChildren(value);
 		D_ASSERT(StructType::GetChildCount(child_type) == struct_children.size());
 		for (idx_t i = 0; i < struct_children.size(); i++) {
 			auto &name = StructType::GetChildName(child_type, i);

@@ -633,7 +633,7 @@ static Value GetParameterNames(CatalogEntry &entry, idx_t function_idx, Function
 	// otherwise fall back to function.json entry
 	auto &function = entry.Cast<T>();
 	vector<Value> parameter_names = OP::GetParameters(function, function_idx);
-	idx_t parameter_count = ListValue::GetChildren(parameter_types).size();
+	idx_t parameter_count = ListValue::GetChildCount(parameter_types);
 	if (parameter_names.size() != parameter_count) {
 		parameter_names.clear();
 		for (idx_t param_idx = 0; param_idx < parameter_count; param_idx++) {

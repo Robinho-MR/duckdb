@@ -516,7 +516,7 @@ static optional_idx GetConstantUnnestLength(const Expression &unnest_expr) {
 	}
 	if (list.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
 		auto &value = list.Cast<BoundConstantExpression>().GetValue();
-		return value.IsNull() ? 0 : ListValue::GetChildren(value).size();
+		return value.IsNull() ? 0 : ListValue::GetChildCount(value);
 	}
 	if (list.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 		// list_value never returns NULL and has one entry per argument
