@@ -679,6 +679,47 @@ callbacks:
         description: Borrowed error info handle to use to report errors that occur during the callback.
     return_type: void
 
+  vfs_glob_next_callback:
+    description: |
+      Resolves the next batch of files of a lazy glob.
+
+      A "glob" callback that cannot know all its matches cheaply, such as the listing of an object store that returns
+      them a page at a time, hands the engine this callback with `[[vfs_glob_set_lazy_listing]]` instead of a listing.
+      The engine then calls it only as far as the query needs matches, so a `LIMIT` stops the listing early. It reports
+      the next batch of matches in `listing`, in the order the files are to be read, and in `has_more` whether another
+      batch can follow. Calls of one glob never run concurrently, but may run on different threads, and a call can come
+      after the "glob" callback returned. It may report an empty batch while more follow.
+    parameters:
+      info:
+        type: vfs_info
+        description: Borrowed opaque handle to the shared info of the operation. Valid only for the duration of the
+          callback.
+      op_info:
+        type: vfs_glob_info
+        description: Borrowed opaque handle to this glob operation. Valid only for the duration of the callback.
+      data:
+        type: void
+        indirection: 1
+        description: The state attached with `[[vfs_glob_set_lazy_listing]]`. Never null.
+      listing:
+        type: file_listing
+        indirection: 1
+        kind: OUT
+        description: |
+          Receives the next batch: an owned listing the callback creates with `[[file_listing_create]]` and fills in.
+          Starts out null, and left null the batch is empty. Owned by the engine from here on, also when the callback
+          fails.
+      has_more:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether another batch may follow. Starts out false, which ends the glob.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to use to report errors that occur during the callback.
+    return_type: void
+
   vfs_remove_file_callback:
     description: |
       Removes a file.
@@ -1431,6 +1472,61 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives the borrowed file system.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vfs_glob_set_lazy_listing:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-11"]
+    description: |
+      Answers the glob lazily: the engine asks `next` for batches of matches as the query consumes them, instead of
+      reading a listing the "glob" callback fills in.
+
+      Call it from the "glob" callback, which then leaves its listing null. The opaque handle bundles the state `next`
+      receives with an optional destructor, invoked once the engine is done with the glob, also when the query stops
+      reading it early. Calling this again destroys the previous state and replaces it.
+    parameters:
+      op_info:
+        type: vfs_glob_info
+        description: The glob info handle of the "glob" callback.
+      next:
+        type: vfs_glob_next_callback
+        description: The callback that reports the next batch of matches.
+      data:
+        type: opaque
+        indirection: 1
+        description: Opaque handle bundling the state of the glob plus an optional destructor.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vfs_info_get_database_context:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-11"]
+    description: |
+      Borrows a context of the database itself, for an operation that no client performs.
+
+      It is how a backend reaches the settings and secrets of the database when `[[vfs_info_try_get_context]]` reports
+      none, as when a database is attached by a path this file system claims. The settings it reads are the global ones.
+      A call through it runs in a transaction of its own and belongs to no query, so it must not be used to look at what
+      a query changed. It is borrowed, valid for as long as the registered file system is, and must not be destroyed. A
+      call through it takes a lock of its own: a file system must not hold a lock across such a call.
+    parameters:
+      info:
+        type: vfs_info
+        description: The shared info handle.
+      context:
+        type: context
+        indirection: 1
+        kind: OUT
+        description: Receives the borrowed context of the database.
       err:
         type: error_info
         indirection: 1

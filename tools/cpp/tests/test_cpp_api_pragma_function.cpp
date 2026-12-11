@@ -92,6 +92,10 @@ void ThrowPermissionExec(PragmaFunction::ExecInput &) {
 	throw PermissionException("the exec pragma is not allowed");
 }
 
+void ThrowHTTPExec(PragmaFunction::ExecInput &) {
+	throw HTTPException("the exec pragma got an HTTP error");
+}
+
 } // namespace
 
 TEST_CASE("Stable C++API: query pragma without parameters", "[cpp_api]") {
@@ -217,4 +221,10 @@ TEST_CASE("Stable C++API: IO, configuration and permission errors keep their typ
 	conn.Register(permission_function);
 	REQUIRE_THROWS_MATCHES(conn.Execute("PRAGMA cpp_permission_error").Drain(), PermissionException,
 	                       HasErrorCode(DUCKDB_V2_ERROR_CONFIGURATION_PERMISSION));
+
+	auto http_function = PragmaFunction::Create(factory);
+	http_function.SetName("cpp_http_error").SetExecCallback(ThrowHTTPExec);
+	conn.Register(http_function);
+	REQUIRE_THROWS_MATCHES(conn.Execute("PRAGMA cpp_http_error").Drain(), HTTPException,
+	                       HasErrorCode(DUCKDB_V2_ERROR_IO_HTTP));
 }

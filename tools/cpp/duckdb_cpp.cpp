@@ -229,6 +229,10 @@ struct HandleTraits<FileSystem> {
 	using handle = duckdb_v2_file_system_handle;
 };
 template <>
+struct HandleTraits<ObjectCache> {
+	using handle = duckdb_v2_object_cache_handle;
+};
+template <>
 struct HandleTraits<FileHandle> {
 	using handle = duckdb_v2_file_handle;
 };
@@ -319,6 +323,10 @@ IOException::IOException(const std::string &message, std::string raw_message)
     : Exception(DUCKDB_V2_ERROR_IO_GENERAL, message, std::move(raw_message)) {
 }
 
+HTTPException::HTTPException(const std::string &message, std::string raw_message)
+    : Exception(DUCKDB_V2_ERROR_IO_HTTP, message, std::move(raw_message)) {
+}
+
 InvalidConfigurationException::InvalidConfigurationException(const std::string &message, std::string raw_message)
     : Exception(DUCKDB_V2_ERROR_CONFIGURATION_INVALID, message, std::move(raw_message)) {
 }
@@ -373,6 +381,8 @@ namespace {
 		throw FileExistsException(message, std::move(raw));
 	case DUCKDB_V2_ERROR_IO_GENERAL:
 		throw IOException(message, std::move(raw));
+	case DUCKDB_V2_ERROR_IO_HTTP:
+		throw HTTPException(message, std::move(raw));
 	case DUCKDB_V2_ERROR_CONFIGURATION_INVALID:
 		throw InvalidConfigurationException(message, std::move(raw));
 	case DUCKDB_V2_ERROR_CONFIGURATION_PERMISSION:
@@ -1478,6 +1488,81 @@ auto Connection::Register(CustomOption &custom_option) -> void {
 auto Extension::Register(CustomOption &custom_option) -> void {
 	custom_option.PrepareRegistration();
 	CheckedAPICall(duckdb_v2_extension_register_custom_option, handle(), custom_option.handle());
+}
+
+namespace {
+
+// The provider callbacks reach the user's provider through the user data of the C provider.
+auto ProviderOf(void *user_data) -> CryptoProvider & {
+	return *static_cast<CryptoProvider *>(user_data);
+}
+
+auto CipherOf(void *stream) -> CryptoProvider::Cipher & {
+	return *static_cast<CryptoProvider::Cipher *>(stream);
+}
+
+void CipherCreateTrampoline(void *user_data, DUCKDB_V2_CRYPTO_CIPHER cipher, DUCKDB_V2_CRYPTO_MODE mode,
+                            const uint8_t *key, idx_t key_length, void **stream, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() {
+		auto created = ProviderOf(user_data).CreateCipher(static_cast<CryptoCipher>(cipher),
+		                                                  static_cast<CryptoMode>(mode), key, key_length);
+		*stream = created.release();
+	});
+}
+
+void CipherInitTrampoline(void *, void *stream, const uint8_t *iv, idx_t iv_length, const uint8_t *aad,
+                          idx_t aad_length, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() { CipherOf(stream).Init(iv, iv_length, aad, aad_length); });
+}
+
+void CipherUpdateTrampoline(void *, void *stream, const uint8_t *in, idx_t in_length, uint8_t *out, idx_t out_capacity,
+                            idx_t *out_length, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() { *out_length = CipherOf(stream).Update(in, in_length, out, out_capacity); });
+}
+
+void CipherFinalizeTrampoline(void *, void *stream, uint8_t *tag, idx_t tag_length, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() { CipherOf(stream).Finalize(tag, tag_length); });
+}
+
+void CipherDestroyTrampoline(void *, void *stream) {
+	delete static_cast<CryptoProvider::Cipher *>(stream);
+}
+
+void RandomTrampoline(void *user_data, uint8_t *out, idx_t length, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() { ProviderOf(user_data).RandomBytes(out, length); });
+}
+
+// Destroys the C provider handle however registration ends.
+struct ProviderHandle {
+	duckdb_v2_crypto_provider_handle provider = nullptr;
+	~ProviderHandle() {
+		duckdb_v2_crypto_provider_destroy(&provider);
+	}
+};
+
+} // namespace
+
+auto Extension::RegisterCryptoProvider(Factory &factory, std::unique_ptr<CryptoProvider> provider) -> void {
+	if (!provider) {
+		throw InvalidInputException("a crypto provider is required");
+	}
+	ProviderHandle holder;
+	CheckedAPICall(duckdb_v2_crypto_provider_create, factory.handle(), &holder.provider);
+	// The C provider owns the user's provider from here on, even when registration fails.
+	duckdb_v2_opaque opaque {provider.release(), detail::TypedDelete<CryptoProvider>, nullptr};
+	CheckedAPICall(duckdb_v2_crypto_provider_set_user_data, holder.provider, &opaque);
+	CheckedAPICall(duckdb_v2_crypto_provider_set_cipher_create_callback, holder.provider, CipherCreateTrampoline);
+	CheckedAPICall(duckdb_v2_crypto_provider_set_cipher_init_callback, holder.provider, CipherInitTrampoline);
+	CheckedAPICall(duckdb_v2_crypto_provider_set_cipher_update_callback, holder.provider, CipherUpdateTrampoline);
+	CheckedAPICall(duckdb_v2_crypto_provider_set_cipher_finalize_callback, holder.provider, CipherFinalizeTrampoline);
+	CheckedAPICall(duckdb_v2_crypto_provider_set_cipher_destroy_callback, holder.provider, CipherDestroyTrampoline);
+	CheckedAPICall(duckdb_v2_crypto_provider_set_random_callback, holder.provider, RandomTrampoline);
+	CheckedAPICall(duckdb_v2_extension_register_crypto_provider, handle(), holder.provider);
+}
+
+auto Extension::RegisterLogType(std::string_view name, LogLevel level) -> void {
+	CheckedAPICall(duckdb_v2_extension_register_log_type, handle(), name.data(), name.size(),
+	               static_cast<DUCKDB_V2_LOG_LEVEL>(level));
 }
 
 auto Connection::Register(ReplacementScan &replacement_scan) -> void {
@@ -7657,6 +7742,84 @@ void *LogSink::FlushInput::GetUserDataInternal() const {
 FileSystem::FileSystem(void *impl) : detail::Handle<FileSystem>(impl) {
 }
 
+auto Context::GetObjectCache() const -> ObjectCache {
+	duckdb_v2_object_cache_handle cache = nullptr;
+	CheckedAPICall(duckdb_v2_context_get_object_cache, handle(), &cache);
+	return detail::HandleFactory::Make<ObjectCache>(cache);
+}
+
+ObjectCache::ObjectCache(void *impl) : Handle(static_cast<duckdb_v2_object_cache_handle>(impl)) {
+}
+
+ObjectCache::~ObjectCache() {
+	// Borrowed: the database owns the cache, so there is nothing to release here.
+}
+
+namespace {
+
+// What an entry holds: the object, kept alive by whoever still holds it when the entry goes away.
+using CachedObject = std::shared_ptr<void>;
+
+struct ObjectCreation {
+	std::shared_ptr<void> (*create)(void *user_data, idx_t &size_bytes);
+	void *user_data;
+};
+
+void CreateCachedObject(void *user_data, duckdb_v2_opaque *data, idx_t *size_bytes, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() {
+		auto &creation = *static_cast<ObjectCreation *>(user_data);
+		idx_t size = 0;
+		auto object = creation.create(creation.user_data, size);
+		*data = duckdb_v2_opaque {new CachedObject(std::move(object)), detail::TypedDelete<CachedObject>, nullptr};
+		*size_bytes = size;
+	});
+}
+
+auto TakeCachedObject(duckdb_v2_object_cache_entry_handle entry) -> std::shared_ptr<void> {
+	if (!entry) {
+		return nullptr;
+	}
+	void *data = nullptr;
+	duckdb_v2_error_info_handle err = nullptr;
+	auto code = duckdb_v2_object_cache_entry_get_data(entry, &data, &err);
+	if (code != DUCKDB_V2_ERROR_NONE) {
+		duckdb_v2_object_cache_entry_destroy(&entry);
+		ThrowAPIError(code, err);
+	}
+	auto object = *static_cast<CachedObject *>(data);
+	duckdb_v2_object_cache_entry_destroy(&entry);
+	return object;
+}
+
+} // namespace
+
+auto ObjectCache::GetOrCreateInternal(std::string_view type, std::string_view key,
+                                      std::shared_ptr<void> (*create)(void *user_data, idx_t &size_bytes),
+                                      void *user_data) const -> std::shared_ptr<void> {
+	ObjectCreation creation {create, user_data};
+	duckdb_v2_object_cache_entry_handle entry = nullptr;
+	CheckedAPICall(duckdb_v2_object_cache_get_or_create, handle(), type.data(), type.size(), key.data(), key.size(),
+	               CreateCachedObject, &creation, &entry);
+	return TakeCachedObject(entry);
+}
+
+auto ObjectCache::GetInternal(std::string_view type, std::string_view key) const -> std::shared_ptr<void> {
+	duckdb_v2_object_cache_entry_handle entry = nullptr;
+	CheckedAPICall(duckdb_v2_object_cache_get, handle(), type.data(), type.size(), key.data(), key.size(), &entry);
+	return TakeCachedObject(entry);
+}
+
+auto ObjectCache::PutInternal(std::string_view type, std::string_view key, std::shared_ptr<void> object,
+                              idx_t size_bytes) const -> void {
+	duckdb_v2_opaque data {new CachedObject(std::move(object)), detail::TypedDelete<CachedObject>, nullptr};
+	CheckedAPICall(duckdb_v2_object_cache_put, handle(), type.data(), type.size(), key.data(), key.size(), &data,
+	               size_bytes);
+}
+
+auto ObjectCache::Delete(std::string_view type, std::string_view key) const -> void {
+	CheckedAPICall(duckdb_v2_object_cache_delete, handle(), type.data(), type.size(), key.data(), key.size());
+}
+
 FileSystem::~FileSystem() {
 	// Borrowed: the context or connection owns the file system, so there is nothing to release here.
 }
@@ -8148,6 +8311,7 @@ struct VirtualFileSystemInfo {
 	VirtualFileSystem::StatCallback stat = nullptr;
 	VirtualFileSystem::ListCallback list = nullptr;
 	VirtualFileSystem::GlobCallback glob = nullptr;
+	VirtualFileSystem::LazyGlobCallback lazy_glob = nullptr;
 	VirtualFileSystem::PathCallback remove_file = nullptr;
 	VirtualFileSystem::PathCallback create_directory = nullptr;
 	VirtualFileSystem::PathCallback remove_directory = nullptr;
@@ -8240,6 +8404,29 @@ void GlobTrampoline(duckdb_v2_vfs_info_handle info, duckdb_v2_vfs_glob_info_hand
 		auto wrapped = InfoOf(info);
 		auto result = TableOf(info).glob(wrapped, FromStr(pattern, pattern_length));
 		*listing = detail::VfsReport::Release(result);
+	});
+}
+
+void GlobNextTrampoline(duckdb_v2_vfs_info_handle info, duckdb_v2_vfs_glob_info_handle, void *data,
+                        duckdb_v2_file_listing_handle *listing, bool *has_more, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() {
+		auto wrapped = InfoOf(info);
+		auto batch = FileListing::Create();
+		*has_more = static_cast<VirtualFileSystem::GlobListing *>(data)->Next(wrapped, batch);
+		*listing = detail::VfsReport::Release(batch);
+	});
+}
+
+void LazyGlobTrampoline(duckdb_v2_vfs_info_handle info, duckdb_v2_vfs_glob_info_handle op_info, const char *pattern,
+                        idx_t pattern_length, duckdb_v2_file_listing_handle *, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() {
+		auto wrapped = InfoOf(info);
+		auto producer = TableOf(info).lazy_glob(wrapped, FromStr(pattern, pattern_length));
+		if (!producer) {
+			throw InvalidInputException("a lazy glob callback must return its listing");
+		}
+		duckdb_v2_opaque opaque {producer.release(), detail::TypedDelete<VirtualFileSystem::GlobListing>, nullptr};
+		CheckedAPICall(duckdb_v2_vfs_glob_set_lazy_listing, op_info, GlobNextTrampoline, &opaque);
 	});
 }
 
@@ -8401,6 +8588,11 @@ auto VirtualFileSystem::SetGlobCallback(GlobCallback callback) & -> VirtualFileS
 	return *this;
 }
 
+auto VirtualFileSystem::SetLazyGlobCallback(LazyGlobCallback callback) & -> VirtualFileSystem & {
+	lazy_glob = callback;
+	return *this;
+}
+
 auto VirtualFileSystem::SetRemoveFileCallback(PathCallback callback) & -> VirtualFileSystem & {
 	remove_file = callback;
 	return *this;
@@ -8485,7 +8677,8 @@ auto VirtualFileSystem::RegisterInternal(void *vfs) -> void {
 	CheckedAPICall(duckdb_v2_vfs_set_claim_callback, handle, claim ? ClaimTrampoline : nullptr);
 	CheckedAPICall(duckdb_v2_vfs_set_stat_callback, handle, stat ? StatTrampoline : nullptr);
 	CheckedAPICall(duckdb_v2_vfs_set_list_callback, handle, list ? ListTrampoline : nullptr);
-	CheckedAPICall(duckdb_v2_vfs_set_glob_callback, handle, glob ? GlobTrampoline : nullptr);
+	CheckedAPICall(duckdb_v2_vfs_set_glob_callback, handle,
+	               lazy_glob ? LazyGlobTrampoline : (glob ? GlobTrampoline : nullptr));
 	CheckedAPICall(duckdb_v2_vfs_set_remove_file_callback, handle, remove_file ? RemoveFileTrampoline : nullptr);
 	CheckedAPICall(duckdb_v2_vfs_set_create_directory_callback, handle,
 	               create_directory ? CreateDirectoryTrampoline : nullptr);
@@ -8509,6 +8702,7 @@ auto VirtualFileSystem::RegisterInternal(void *vfs) -> void {
 	table->stat = stat;
 	table->list = list;
 	table->glob = glob;
+	table->lazy_glob = lazy_glob;
 	table->remove_file = remove_file;
 	table->create_directory = create_directory;
 	table->remove_directory = remove_directory;
@@ -8561,6 +8755,15 @@ VirtualFileSystem::Info::Info(void *info) : info(info) {
 
 auto VirtualFileSystem::Info::TryGetContext() -> Context * {
 	return context ? &*context : nullptr;
+}
+
+auto VirtualFileSystem::Info::GetDatabaseContext() -> Context & {
+	if (!database_context) {
+		duckdb_v2_context_handle handle = nullptr;
+		CheckedAPICall(duckdb_v2_vfs_info_get_database_context, static_cast<duckdb_v2_vfs_info_handle>(info), &handle);
+		database_context.emplace(detail::HandleFactory::Make<Context>(handle));
+	}
+	return *database_context;
 }
 
 auto VirtualFileSystem::OpenInput::GetPath() const -> std::string_view {

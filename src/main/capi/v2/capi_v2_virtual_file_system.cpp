@@ -115,6 +115,8 @@ public:
 	bool from_connection = false;
 	//! The client context as a handle, built the first time a callback asks for it.
 	unique_ptr<CV2Context> context_handle;
+	//! A connection of the database's own, built the first time a callback asks for a context without a client.
+	unique_ptr<CV2Connection> database_connection;
 
 	auto ContextHandle() -> duckdb_v2_context_handle {
 		auto client = context ? context->TryGetClientContext() : nullptr;
@@ -131,6 +133,8 @@ public:
 		}
 		return Convert(context_handle.get());
 	}
+
+	auto DatabaseContextHandle() -> duckdb_v2_context_handle;
 };
 
 // The per-operation handle of every callback but open. Nothing in it yet, so one shared instance serves them all.
@@ -186,6 +190,19 @@ public:
 	bool is_on_disk = false;
 };
 
+// The glob callback's own handle: the glob request it answers, which may turn lazy.
+class CV2VirtualFileGlobInfo {
+public:
+	CV2UserData data;
+	duckdb_v2_vfs_glob_next_callback_fn next = nullptr;
+};
+
+static auto Convert(duckdb_v2_vfs_glob_info_handle info) -> CV2VirtualFileGlobInfo * {
+	return reinterpret_cast<CV2VirtualFileGlobInfo *>(info);
+}
+static auto Convert(CV2VirtualFileGlobInfo *info) -> duckdb_v2_vfs_glob_info_handle {
+	return reinterpret_cast<duckdb_v2_vfs_glob_info_handle>(info);
+}
 static auto Convert(duckdb_v2_vfs_info_handle info) -> CV2VirtualFileSystemInfo * {
 	return reinterpret_cast<CV2VirtualFileSystemInfo *>(info);
 }
@@ -277,6 +294,13 @@ public:
 	bool IsCAPIFileSystem() const override {
 		return true;
 	}
+
+	DatabaseInstance &Database() const {
+		return db;
+	}
+
+	//! Serializes the lazy creation of the database connections the callbacks of this file system ask for.
+	mutex database_context_lock;
 
 	//===--------------------------------------------------------------------===//
 	// Open / close
@@ -679,12 +703,22 @@ protected:
 		if (cb.glob) {
 			unique_ptr<CV2FileListing> listing;
 			auto pattern = SystemInfo(&context);
+			CV2VirtualFileGlobInfo glob_info;
 			VfsInvokeCallback([&](duckdb_v2_error_info_handle err) {
 				duckdb_v2_file_listing_handle out_listing = nullptr;
-				cb.glob(Convert(&pattern), EmptyOperationInfo<duckdb_v2_vfs_glob_info_handle>(), path.data(),
-				        path.size(), &out_listing, &err);
+				cb.glob(Convert(&pattern), Convert(&glob_info), path.data(), path.size(), &out_listing, &err);
 				listing = AdoptReported(out_listing);
 			});
+			if (glob_info.next) {
+				// A listing reported next to a lazy one comes first.
+				auto lazy = make_uniq<LazyGlobList>(*this, &context, std::move(glob_info));
+				if (listing) {
+					for (auto &entry : listing->entries) {
+						lazy->AddExpanded(ToOpenFileInfo(entry));
+					}
+				}
+				return std::move(lazy);
+			}
 			if (listing) {
 				for (auto &entry : listing->entries) {
 					result.push_back(ToOpenFileInfo(entry));
@@ -712,6 +746,45 @@ private:
 			throw NotImplementedException("File system \"%s\" has no \"%s\" callback", config.name, what);
 		}
 	}
+
+	//! The matches of a glob, asked for batch by batch as the query consumes them.
+	class LazyGlobList final : public LazyMultiFileList {
+	public:
+		LazyGlobList(CV2VirtualFileSystem &owner_p, optional_ptr<Context> context, CV2VirtualFileGlobInfo glob_p)
+		    : LazyMultiFileList(context), owner(owner_p), glob(std::move(glob_p)) {
+		}
+
+		void AddExpanded(OpenFileInfo file) {
+			expanded_files.push_back(std::move(file));
+		}
+
+	protected:
+		bool ExpandNextPath() const override {
+			if (finished) {
+				return false;
+			}
+			auto info = owner.SystemInfo(services);
+			unique_ptr<CV2FileListing> listing;
+			bool has_more = false;
+			VfsInvokeCallback([&](duckdb_v2_error_info_handle err) {
+				duckdb_v2_file_listing_handle out_listing = nullptr;
+				glob.next(Convert(&info), Convert(&glob), glob.data.GetData(), &out_listing, &has_more, &err);
+				listing = AdoptReported(out_listing);
+			});
+			finished = !has_more;
+			if (listing) {
+				for (auto &entry : listing->entries) {
+					expanded_files.push_back(ToOpenFileInfo(entry));
+				}
+			}
+			return true;
+		}
+
+	private:
+		CV2VirtualFileSystem &owner;
+		mutable CV2VirtualFileGlobInfo glob;
+		mutable bool finished = false;
+	};
 
 	CV2VirtualFileSystemInfo SystemInfo(optional_ptr<Context> context) {
 		CV2VirtualFileSystemInfo info;
@@ -913,6 +986,14 @@ void CV2VirtualFile::Close() {
 }
 
 // The builder. Holds the configuration until registration copies it into a fresh engine-side file system.
+auto CV2VirtualFileSystemInfo::DatabaseContextHandle() -> duckdb_v2_context_handle {
+	lock_guard<mutex> guard(owner->database_context_lock);
+	if (!database_connection) {
+		database_connection = make_uniq<CV2Connection>(Connection::CreateInternal(owner->Database()));
+	}
+	return Convert(&database_connection->context_handle);
+}
+
 class CV2VirtualFileSystemBuilder {
 public:
 	explicit CV2VirtualFileSystemBuilder(DatabaseInstance &db) : db(db) {
@@ -1248,6 +1329,28 @@ DUCKDB_V2_ERROR duckdb_v2_vfs_info_get_file_system(duckdb_v2_vfs_info_handle inf
 	DUCKDB_CHECK_ARG(file_system);
 	*file_system = nullptr;
 	return WithErrorHandler(err, [&]() { *file_system = Convert(&Convert(info)->owner->Delegate()); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vfs_glob_set_lazy_listing(duckdb_v2_vfs_glob_info_handle op_info,
+                                                    duckdb_v2_vfs_glob_next_callback_fn next, duckdb_v2_opaque *data,
+                                                    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(op_info);
+	DUCKDB_CHECK_ARG(next);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() {
+		auto &glob = *Convert(op_info);
+		glob.data = CV2UserData(data->ptr, data->destroy, data->equals);
+		glob.next = next;
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vfs_info_get_database_context(duckdb_v2_vfs_info_handle info,
+                                                        duckdb_v2_context_handle *context,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(context);
+	*context = nullptr;
+	return WithErrorHandler(err, [&]() { *context = Convert(info)->DatabaseContextHandle(); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vfs_info_try_get_context(duckdb_v2_vfs_info_handle info, duckdb_v2_context_handle *context,

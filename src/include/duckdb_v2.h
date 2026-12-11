@@ -5724,6 +5724,32 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_instance_log(duckdb_v2_instance_handle in
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Registers a log type on the loading extension's instance, which makes `CALL enable_logging('<name>')` and the
+ * `log_type` of the logging functions accept it.
+ *
+ * A log type is a name and the level its entries are written at. Its entries are plain text. Use this from the
+ * extension's load callback. A name is taken for the life of the instance, so registering one that is already
+ * registered, built in or by another extension, fails.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param extension The loading extension.
+ * @param name The name of the log type, matched case-sensitively. Borrowed for the call only.
+ * @param name_length The length of `name` in bytes. `name` need not be null-terminated and may not be empty.
+ * @param level The level the entries of this type are written at.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_extension_register_log_type(duckdb_v2_extension_handle extension,
+                                                                   const char *name, idx_t name_length,
+                                                                   DUCKDB_V2_LOG_LEVEL level,
+                                                                   duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Writes a message to DuckDB's log.
  *
  * The entry is attributed to the connection scope, so it carries the connection's ids. Whether it is recorded at all is
@@ -16463,6 +16489,21 @@ typedef void (*duckdb_v2_vfs_glob_callback_fn)(duckdb_v2_vfs_info_handle info, d
                                                duckdb_v2_error_info_handle *err);
 
 /*!
+ * Resolves the next batch of files of a lazy glob.
+ *
+ * A "glob" callback that cannot know all its matches cheaply, such as the listing of an object store that returns them
+ * a page at a time, hands the engine this callback with `duckdb_v2_vfs_glob_set_lazy_listing()` instead of a listing.
+ * The engine then calls it only as far as the query needs matches, so a `LIMIT` stops the listing early. It reports the
+ * next batch of matches in `listing`, in the order the files are to be read, and in `has_more` whether another batch
+ * can follow. Calls of one glob never run concurrently, but may run on different threads, and a call can come after the
+ * "glob" callback returned. It may report an empty batch while more follow.
+ */
+typedef void (*duckdb_v2_vfs_glob_next_callback_fn)(duckdb_v2_vfs_info_handle info,
+                                                    duckdb_v2_vfs_glob_info_handle op_info, void *data,
+                                                    duckdb_v2_file_listing_handle *listing, bool *has_more,
+                                                    duckdb_v2_error_info_handle *err);
+
+/*!
  * Removes a file.
  *
  * The engine calls it when it overwrites or cleans up a file it wrote. Report a missing file as
@@ -17057,6 +17098,55 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vfs_info_get_user_data(duckdb_v2_vfs_info
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vfs_info_get_file_system(duckdb_v2_vfs_info_handle info,
                                                                 duckdb_v2_file_system_handle *file_system,
                                                                 duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Answers the glob lazily: the engine asks `next` for batches of matches as the query consumes them, instead of reading
+ * a listing the "glob" callback fills in.
+ *
+ * Call it from the "glob" callback, which then leaves its listing null. The opaque handle bundles the state `next`
+ * receives with an optional destructor, invoked once the engine is done with the glob, also when the query stops
+ * reading it early. Calling this again destroys the previous state and replaces it.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param op_info The glob info handle of the "glob" callback.
+ * @param next The callback that reports the next batch of matches.
+ * @param data Opaque handle bundling the state of the glob plus an optional destructor.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vfs_glob_set_lazy_listing(duckdb_v2_vfs_glob_info_handle op_info,
+                                                                 duckdb_v2_vfs_glob_next_callback_fn next,
+                                                                 duckdb_v2_opaque *data,
+                                                                 duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Borrows a context of the database itself, for an operation that no client performs.
+ *
+ * It is how a backend reaches the settings and secrets of the database when `duckdb_v2_vfs_info_try_get_context()`
+ * reports none, as when a database is attached by a path this file system claims. The settings it reads are the global
+ * ones. A call through it runs in a transaction of its own and belongs to no query, so it must not be used to look at
+ * what a query changed. It is borrowed, valid for as long as the registered file system is, and must not be destroyed.
+ * A call through it takes a lock of its own: a file system must not hold a lock across such a call.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The shared info handle.
+ * @param context Receives the borrowed context of the database.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vfs_info_get_database_context(duckdb_v2_vfs_info_handle info,
+                                                                     duckdb_v2_context_handle *context,
+                                                                     duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
