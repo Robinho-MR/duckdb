@@ -73,3 +73,17 @@ DUCKDB_V2_ERROR duckdb_v2_connection_log(duckdb_v2_connection_handle conn, DUCKD
 		         Convert(message, message_length));
 	});
 }
+
+DUCKDB_V2_ERROR duckdb_v2_extension_register_log_type(duckdb_v2_extension_handle extension, const char *name,
+                                                      idx_t name_length, DUCKDB_V2_LOG_LEVEL level,
+                                                      duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(extension);
+	DUCKDB_CHECK_STR_ARG(name, name_length);
+	return WithErrorHandler(err, [&]() {
+		if (name_length == 0) {
+			throw duckdb::InvalidInputException("A log type needs a name");
+		}
+		GetExtensionLoader(extension).RegisterLogType(
+		    duckdb::make_uniq<duckdb::LogType>(std::string(name, name_length), ConvertLogLevel(level)));
+	});
+}

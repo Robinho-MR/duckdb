@@ -1548,6 +1548,11 @@ auto Extension::RegisterCryptoProvider(Factory &factory, std::unique_ptr<CryptoP
 	CheckedAPICall(duckdb_v2_extension_register_crypto_provider, handle(), holder.provider);
 }
 
+auto Extension::RegisterLogType(std::string_view name, LogLevel level) -> void {
+	CheckedAPICall(duckdb_v2_extension_register_log_type, handle(), name.data(), name.size(),
+	               static_cast<DUCKDB_V2_LOG_LEVEL>(level));
+}
+
 auto Connection::Register(ReplacementScan &replacement_scan) -> void {
 	replacement_scan.PrepareRegistration();
 	CheckedAPICall(duckdb_v2_connection_register_replacement_scan, handle(), replacement_scan.handle());
@@ -8294,6 +8299,7 @@ struct VirtualFileSystemInfo {
 	VirtualFileSystem::StatCallback stat = nullptr;
 	VirtualFileSystem::ListCallback list = nullptr;
 	VirtualFileSystem::GlobCallback glob = nullptr;
+	VirtualFileSystem::LazyGlobCallback lazy_glob = nullptr;
 	VirtualFileSystem::PathCallback remove_file = nullptr;
 	VirtualFileSystem::PathCallback create_directory = nullptr;
 	VirtualFileSystem::PathCallback remove_directory = nullptr;
@@ -8386,6 +8392,29 @@ void GlobTrampoline(duckdb_v2_vfs_info_handle info, duckdb_v2_vfs_glob_info_hand
 		auto wrapped = InfoOf(info);
 		auto result = TableOf(info).glob(wrapped, FromStr(pattern, pattern_length));
 		*listing = detail::VfsReport::Release(result);
+	});
+}
+
+void GlobNextTrampoline(duckdb_v2_vfs_info_handle info, duckdb_v2_vfs_glob_info_handle, void *data,
+                        duckdb_v2_file_listing_handle *listing, bool *has_more, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() {
+		auto wrapped = InfoOf(info);
+		auto batch = FileListing::Create();
+		*has_more = static_cast<VirtualFileSystem::GlobListing *>(data)->Next(wrapped, batch);
+		*listing = detail::VfsReport::Release(batch);
+	});
+}
+
+void LazyGlobTrampoline(duckdb_v2_vfs_info_handle info, duckdb_v2_vfs_glob_info_handle op_info, const char *pattern,
+                        idx_t pattern_length, duckdb_v2_file_listing_handle *, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() {
+		auto wrapped = InfoOf(info);
+		auto producer = TableOf(info).lazy_glob(wrapped, FromStr(pattern, pattern_length));
+		if (!producer) {
+			throw InvalidInputException("a lazy glob callback must return its listing");
+		}
+		duckdb_v2_opaque opaque {producer.release(), detail::TypedDelete<VirtualFileSystem::GlobListing>, nullptr};
+		CheckedAPICall(duckdb_v2_vfs_glob_set_lazy_listing, op_info, GlobNextTrampoline, &opaque);
 	});
 }
 
@@ -8547,6 +8576,11 @@ auto VirtualFileSystem::SetGlobCallback(GlobCallback callback) & -> VirtualFileS
 	return *this;
 }
 
+auto VirtualFileSystem::SetLazyGlobCallback(LazyGlobCallback callback) & -> VirtualFileSystem & {
+	lazy_glob = callback;
+	return *this;
+}
+
 auto VirtualFileSystem::SetRemoveFileCallback(PathCallback callback) & -> VirtualFileSystem & {
 	remove_file = callback;
 	return *this;
@@ -8631,7 +8665,8 @@ auto VirtualFileSystem::RegisterInternal(void *vfs) -> void {
 	CheckedAPICall(duckdb_v2_vfs_set_claim_callback, handle, claim ? ClaimTrampoline : nullptr);
 	CheckedAPICall(duckdb_v2_vfs_set_stat_callback, handle, stat ? StatTrampoline : nullptr);
 	CheckedAPICall(duckdb_v2_vfs_set_list_callback, handle, list ? ListTrampoline : nullptr);
-	CheckedAPICall(duckdb_v2_vfs_set_glob_callback, handle, glob ? GlobTrampoline : nullptr);
+	CheckedAPICall(duckdb_v2_vfs_set_glob_callback, handle,
+	               lazy_glob ? LazyGlobTrampoline : (glob ? GlobTrampoline : nullptr));
 	CheckedAPICall(duckdb_v2_vfs_set_remove_file_callback, handle, remove_file ? RemoveFileTrampoline : nullptr);
 	CheckedAPICall(duckdb_v2_vfs_set_create_directory_callback, handle,
 	               create_directory ? CreateDirectoryTrampoline : nullptr);
@@ -8655,6 +8690,7 @@ auto VirtualFileSystem::RegisterInternal(void *vfs) -> void {
 	table->stat = stat;
 	table->list = list;
 	table->glob = glob;
+	table->lazy_glob = lazy_glob;
 	table->remove_file = remove_file;
 	table->create_directory = create_directory;
 	table->remove_directory = remove_directory;
@@ -8707,6 +8743,15 @@ VirtualFileSystem::Info::Info(void *info) : info(info) {
 
 auto VirtualFileSystem::Info::TryGetContext() -> Context * {
 	return context ? &*context : nullptr;
+}
+
+auto VirtualFileSystem::Info::GetDatabaseContext() -> Context & {
+	if (!database_context) {
+		duckdb_v2_context_handle handle = nullptr;
+		CheckedAPICall(duckdb_v2_vfs_info_get_database_context, static_cast<duckdb_v2_vfs_info_handle>(info), &handle);
+		database_context.emplace(detail::HandleFactory::Make<Context>(handle));
+	}
+	return *database_context;
 }
 
 auto VirtualFileSystem::OpenInput::GetPath() const -> std::string_view {

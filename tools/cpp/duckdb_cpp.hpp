@@ -1720,6 +1720,10 @@ public:
 	/// @param factory The factory of the loading context.
 	/// @throws Exception When the database already has a provider.
 	auto RegisterCryptoProvider(Factory &factory, std::unique_ptr<CryptoProvider> provider) -> void;
+	/// Registers a log type, which `CALL enable_logging('<name>')` and the `log_type` of `Log` then accept. Its
+	/// entries are plain text, written at `level`.
+	/// @throws InvalidInputException When the name is empty or already taken.
+	auto RegisterLogType(std::string_view name, LogLevel level) -> void;
 	/// Registers the type. The type object remains valid and may be adjusted
 	/// and registered again.
 	/// @throws InvalidInputException When the name or the base type is missing, or the base type is not concrete.
@@ -8177,6 +8181,19 @@ public:
 	/// pattern syntax is the file system's own. A path naming one existing file is returned as its own single match,
 	/// and a pattern or path matching nothing returns no entries.
 	using GlobCallback = FileListing (*)(Info &info, std::string_view pattern);
+	/// The matches of a glob, produced batch by batch as the query consumes them, so that a `LIMIT` stops the listing
+	/// early. Returned by a `LazyGlobCallback`, and freed when the engine is done with the glob.
+	class GlobListing {
+	public:
+		virtual ~GlobListing() = default;
+		/// Adds the next batch of matches to `batch`, in the order the files are to be read. A batch may be empty
+		/// while more follow. Calls never run concurrently, but may run on different threads.
+		/// @return Whether another batch may follow.
+		virtual auto Next(Info &info, FileListing &batch) -> bool = 0;
+	};
+	/// Like `GlobCallback`, for a backend that lists a page at a time: it returns the producer of the matches, which
+	/// the engine asks for batches only as far as the query needs.
+	using LazyGlobCallback = std::unique_ptr<GlobListing> (*)(Info &info, std::string_view pattern);
 	/// Removes a file, or creates or removes a directory. Removing a file or directory that does not exist throws
 	/// an `Exception` with the `IO_FILE_NOT_FOUND` code; a backend without directories cannot tell a missing
 	/// directory from an empty one and succeeds instead. Creating a directory that exists, or whose parents are
@@ -8236,6 +8253,8 @@ public:
 	auto SetStatCallback(StatCallback callback) & -> VirtualFileSystem &;
 	auto SetListCallback(ListCallback callback) & -> VirtualFileSystem &;
 	auto SetGlobCallback(GlobCallback callback) & -> VirtualFileSystem &;
+	/// Sets the glob callback as a lazy one, replacing `SetGlobCallback`.
+	auto SetLazyGlobCallback(LazyGlobCallback callback) & -> VirtualFileSystem &;
 	auto SetRemoveFileCallback(PathCallback callback) & -> VirtualFileSystem &;
 	auto SetCreateDirectoryCallback(PathCallback callback) & -> VirtualFileSystem &;
 	auto SetRemoveDirectoryCallback(PathCallback callback) & -> VirtualFileSystem &;
@@ -8268,6 +8287,7 @@ private:
 	StatCallback stat = nullptr;
 	ListCallback list = nullptr;
 	GlobCallback glob = nullptr;
+	LazyGlobCallback lazy_glob = nullptr;
 	PathCallback remove_file = nullptr;
 	PathCallback create_directory = nullptr;
 	PathCallback remove_directory = nullptr;
@@ -8307,11 +8327,17 @@ public:
 		/// system's own across one. Borrowed, valid only for the callback duration.
 		auto TryGetContext() -> Context *;
 
+		/// A context of the database itself, for an operation no client performs, when `TryGetContext` is null: its
+		/// global settings and secrets. A call through it runs in a transaction of its own and belongs to no query.
+		/// Borrowed, valid only for the callback duration.
+		auto GetDatabaseContext() -> Context &;
+
 	protected:
 		explicit Info(void *info);
 
 		void *info;
 		std::optional<Context> context;
+		std::optional<Context> database_context;
 
 	private:
 		void *GetUserDataInternal() const;
