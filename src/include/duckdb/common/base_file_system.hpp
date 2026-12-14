@@ -129,6 +129,8 @@ public:
 	DUCKDB_API void Read(void *buffer, idx_t nr_bytes, idx_t location);
 	DUCKDB_API void Read(Context &context, void *buffer, idx_t nr_bytes, idx_t location);
 	DUCKDB_API void Write(Context &context, void *buffer, idx_t nr_bytes, idx_t location);
+	//! The context of the read or write running on this thread, if it was given one.
+	DUCKDB_API static optional_ptr<Context> CurrentOperationContext();
 	DUCKDB_API void Seek(idx_t location);
 	DUCKDB_API void Reset();
 	DUCKDB_API idx_t SeekPosition();

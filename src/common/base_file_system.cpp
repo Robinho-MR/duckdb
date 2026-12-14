@@ -789,6 +789,27 @@ int64_t FileHandle::Read(void *buffer, idx_t nr_bytes) {
 	return file_system.Read(*this, buffer, UnsafeNumericCast<int64_t>(nr_bytes));
 }
 
+static thread_local Context *current_operation_context = nullptr;
+
+namespace {
+class OperationContextScope {
+public:
+	explicit OperationContextScope(Context &context) : previous(current_operation_context) {
+		current_operation_context = &context;
+	}
+	~OperationContextScope() {
+		current_operation_context = previous;
+	}
+
+private:
+	Context *previous;
+};
+} // namespace
+
+optional_ptr<Context> FileHandle::CurrentOperationContext() {
+	return current_operation_context;
+}
+
 static optional_ptr<QueryProfiler> GetTrackingProfiler(bool track_io, Context &context) {
 	if (!track_io) {
 		return nullptr;
@@ -797,6 +818,7 @@ static optional_ptr<QueryProfiler> GetTrackingProfiler(bool track_io, Context &c
 }
 
 int64_t FileHandle::Read(Context &context, void *buffer, idx_t nr_bytes) {
+	OperationContextScope scope(context);
 	auto profiler = GetTrackingProfiler(track_io, context);
 	const bool track = profiler != nullptr;
 	const auto start = track ? TimePoint::Tick() : TimePoint();
@@ -820,6 +842,7 @@ int64_t FileHandle::Write(void *buffer, idx_t nr_bytes) {
 }
 
 int64_t FileHandle::Write(Context &context, void *buffer, idx_t nr_bytes) {
+	OperationContextScope scope(context);
 	auto profiler = GetTrackingProfiler(track_io, context);
 	const bool track = profiler != nullptr;
 	const auto start = track ? TimePoint::Tick() : TimePoint();
@@ -837,6 +860,7 @@ void FileHandle::Read(void *buffer, idx_t nr_bytes, idx_t location) {
 }
 
 void FileHandle::Read(Context &context, void *buffer, idx_t nr_bytes, idx_t location) {
+	OperationContextScope scope(context);
 	auto profiler = GetTrackingProfiler(track_io, context);
 	const bool track = profiler != nullptr;
 	const auto start = track ? TimePoint::Tick() : TimePoint();
@@ -848,6 +872,7 @@ void FileHandle::Read(Context &context, void *buffer, idx_t nr_bytes, idx_t loca
 }
 
 void FileHandle::Write(Context &context, void *buffer, idx_t nr_bytes, idx_t location) {
+	OperationContextScope scope(context);
 	auto profiler = GetTrackingProfiler(track_io, context);
 	const bool track = profiler != nullptr;
 	const auto start = track ? TimePoint::Tick() : TimePoint();

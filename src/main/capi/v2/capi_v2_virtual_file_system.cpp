@@ -177,8 +177,6 @@ public:
 	FileMetadata metadata;
 	//! Whether the file was written or truncated since, which makes that metadata stale.
 	std::atomic<bool> written {false};
-	//! What the file callbacks receive. Without a per-call context from the engine it is fixed for the file's life.
-	CV2VirtualFileSystemInfo op_info;
 };
 
 // The open callback's own handle: the open request it answers.
@@ -357,7 +355,6 @@ protected:
 		}
 
 		auto handle = make_uniq<CV2VirtualFile>(*this, file.path, flags, std::move(info.data));
-		handle->op_info = SystemInfo(nullptr);
 		handle->is_seekable = info.is_seekable;
 		handle->is_on_disk = info.is_on_disk;
 		if (!cb.stat) {
@@ -378,7 +375,8 @@ public:
 			return;
 		}
 		VfsInvokeCallback([&](duckdb_v2_error_info_handle err) {
-			config.callbacks.close(Convert(&handle.op_info), EmptyOperationInfo<duckdb_v2_vfs_file_close_info_handle>(),
+			auto file_info = FileOpInfo();
+			config.callbacks.close(Convert(&file_info), EmptyOperationInfo<duckdb_v2_vfs_file_close_info_handle>(),
 			                       handle.Data(), &err);
 		});
 	}
@@ -399,7 +397,8 @@ public:
 		// Abort takes the place of close, so the close callback never sees an aborted file.
 		handle.closed = true;
 		VfsInvokeCallback([&](duckdb_v2_error_info_handle err) {
-			config.callbacks.abort(Convert(&handle.op_info), EmptyOperationInfo<duckdb_v2_vfs_file_abort_info_handle>(),
+			auto file_info = FileOpInfo();
+			config.callbacks.abort(Convert(&file_info), EmptyOperationInfo<duckdb_v2_vfs_file_abort_info_handle>(),
 			                       handle.Data(), &err);
 		});
 	}
@@ -519,7 +518,8 @@ public:
 		auto &handle = handle_p.Cast<CV2VirtualFile>();
 		RequireOpen(handle, "sync");
 		VfsInvokeCallback([&](duckdb_v2_error_info_handle err) {
-			config.callbacks.sync(Convert(&handle.op_info), EmptyOperationInfo<duckdb_v2_vfs_file_sync_info_handle>(),
+			auto file_info = FileOpInfo();
+			config.callbacks.sync(Convert(&file_info), EmptyOperationInfo<duckdb_v2_vfs_file_sync_info_handle>(),
 			                      handle.Data(), &err);
 		});
 	}
@@ -531,7 +531,8 @@ public:
 		RequireCallback(cb.truncate, "truncate");
 		handle.written = true;
 		VfsInvokeCallback([&](duckdb_v2_error_info_handle err) {
-			cb.truncate(Convert(&handle.op_info), EmptyOperationInfo<duckdb_v2_vfs_file_truncate_info_handle>(),
+			auto file_info = FileOpInfo();
+			cb.truncate(Convert(&file_info), EmptyOperationInfo<duckdb_v2_vfs_file_truncate_info_handle>(),
 			            handle.Data(), NumericCast<idx_t>(new_size), &err);
 		});
 		// Only a truncate that happened moves the end that appends continue from.
@@ -795,6 +796,11 @@ private:
 		return info;
 	}
 
+	//! What a file callback receives: the context of the operation running on this thread, when it has one.
+	CV2VirtualFileSystemInfo FileOpInfo() {
+		return SystemInfo(FileHandle::CurrentOperationContext());
+	}
+
 	static OpenFileInfo ToOpenFileInfo(const CV2FileListing::Entry &entry) {
 		OpenFileInfo info(entry.path);
 		info.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
@@ -826,8 +832,9 @@ private:
 		RequireSequential(handle, "read", location);
 		idx_t bytes_read = 0;
 		VfsInvokeCallback([&](duckdb_v2_error_info_handle err) {
-			cb.read_at(Convert(&handle.op_info), EmptyOperationInfo<duckdb_v2_vfs_file_read_at_info_handle>(),
-			           handle.Data(), buffer, count, location, &bytes_read, &err);
+			auto file_info = FileOpInfo();
+			cb.read_at(Convert(&file_info), EmptyOperationInfo<duckdb_v2_vfs_file_read_at_info_handle>(), handle.Data(),
+			           buffer, count, location, &bytes_read, &err);
 		});
 		if (bytes_read > count) {
 			throw IOException("The read at callback of file system \"%s\" reported %llu bytes read into a buffer "
@@ -849,7 +856,8 @@ private:
 		handle.written = true;
 		idx_t written = 0;
 		VfsInvokeCallback([&](duckdb_v2_error_info_handle err) {
-			cb.write_at(Convert(&handle.op_info), EmptyOperationInfo<duckdb_v2_vfs_file_write_at_info_handle>(),
+			auto file_info = FileOpInfo();
+			cb.write_at(Convert(&file_info), EmptyOperationInfo<duckdb_v2_vfs_file_write_at_info_handle>(),
 			            handle.Data(), buffer, count, location, &written, &err);
 		});
 		if (written > count) {
@@ -877,8 +885,9 @@ private:
 			unique_ptr<CV2FileMetadata> reported;
 			VfsInvokeCallback([&](duckdb_v2_error_info_handle err) {
 				duckdb_v2_file_metadata_handle out_metadata = nullptr;
-				cb.stat(Convert(&handle.op_info), EmptyOperationInfo<duckdb_v2_vfs_file_stat_info_handle>(),
-				        handle.Data(), &out_metadata, &err);
+				auto file_info = FileOpInfo();
+				cb.stat(Convert(&file_info), EmptyOperationInfo<duckdb_v2_vfs_file_stat_info_handle>(), handle.Data(),
+				        &out_metadata, &err);
 				reported = AdoptReported(out_metadata);
 			});
 			if (reported) {

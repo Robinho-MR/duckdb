@@ -349,10 +349,10 @@ TEST_CASE("Stable C++ API: a virtual file system serves read_csv and glob", "[cp
 	auto rows = CollectBigints(conn.Execute("SELECT i FROM read_csv('mem://data/*.csv') ORDER BY i"));
 	REQUIRE(rows == std::vector<int64_t> {1, 2, 3});
 
-	// Opens from a query carry its context; file operations get none; every open closed its file.
+	// Opens from a query carry its context; the reads of a query carry it too; every open closed its file.
 	REQUIRE(store.opens > 0);
 	REQUIRE(store.open_had_context == store.opens);
-	REQUIRE(store.reads_had_context == 0);
+	REQUIRE(store.reads_had_context > 0);
 	REQUIRE(store.closes == store.opens);
 }
 

@@ -8390,9 +8390,10 @@ public:
 		/// The context of the client performing the operation, or null if there is none. A query's operations,
 		/// also those as it ends, receive the query's context, and an operation through a connection's file system
 		/// receives the connection's. Opening a file shared between clients, such as a database being attached, has
-		/// none, and so do an operation no client performs and the file operations, which the engine does not yet
-		/// pass a context to. A call through a connection's context takes its lock, so hold no lock of the file
-		/// system's own across one. Borrowed, valid only for the callback duration.
+		/// none, and so does an operation no client performs. The read and write callbacks of a file receive the
+		/// context of the read or write being served, the other file callbacks none. A call through a connection's
+		/// context takes its lock, so hold no lock of the file system's own across one. Borrowed, valid only for the
+		/// callback duration.
 		auto TryGetContext() -> Context *;
 
 		/// A context of the database itself, for an operation no client performs, when `TryGetContext` is null: its

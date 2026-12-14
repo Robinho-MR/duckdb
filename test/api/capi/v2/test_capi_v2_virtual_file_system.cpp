@@ -272,12 +272,10 @@ void MemReadAt(duckdb_v2_vfs_info_handle info, duckdb_v2_vfs_file_read_at_info_h
 	auto &fs = VfsOf(file);
 	auto &handle = VfsFile(file);
 	fs.read_at_calls++;
-	// A file callback's info reaches the file system's user data; only the query context is missing there.
+	// A file callback's info reaches the file system's user data.
 	void *user_data = nullptr;
 	duckdb_v2_vfs_info_get_user_data(info, &user_data, err);
-	duckdb_v2_context_handle context = nullptr;
-	duckdb_v2_vfs_info_try_get_context(info, &context, err);
-	if (user_data != &fs || context) {
+	if (user_data != &fs) {
 		VfsFail(err, DUCKDB_V2_ERROR_IO_GENERAL, "mem: unexpected info in a file callback");
 		return;
 	}

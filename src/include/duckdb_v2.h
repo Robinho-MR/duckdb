@@ -17298,7 +17298,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vfs_info_get_database_context(duckdb_v2_v
  * context: the call would wait for the query, and the query for that lock. Make the call first, as the secret lookup of
  * an open, and take the lock afterwards.
  *
- * Always null in the file callbacks: the engine does not yet pass a context to individual file operations.
+ * In the file callbacks it is the context of the read or write being served, and null for the operations that are given
+ * none, such as close, sync and stat.
  *
  * history:
  * - unstable: v2.1.0
