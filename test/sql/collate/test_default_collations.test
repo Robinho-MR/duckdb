@@ -71,3 +71,45 @@ query T
 SELECT finalize(combine(a.st, b.st)) FROM upper_states a, (SELECT max(s COLLATE nocase) EXPORT_STATE st FROM collate_test) b
 ----
 WöRlD
+
+# keys collated by the default collation are collated once, also after a serializer round trip
+statement ok
+SET default_collation='nocase'
+
+query IIII
+SELECT len(regexp_extract_all(json_serialize_plan('SELECT max(s) FROM collate_test')::VARCHAR, '"collations","nocase"')),
+       len(regexp_extract_all(json_serialize_plan('SELECT arg_max(s, s) FROM collate_test')::VARCHAR, '"collations","nocase"')),
+       len(regexp_extract_all(json_serialize_plan('SELECT max(s, 2) FROM collate_test')::VARCHAR, '"collations","nocase"')),
+       len(regexp_extract_all(json_serialize_plan('SELECT first(s ORDER BY s) FROM collate_test')::VARCHAR, '"collations","nocase"'))
+----
+1	1	1	1
+
+# states of different ICU default collations do not combine
+require icu
+
+statement ok
+SET default_collation='de'
+
+statement ok
+CREATE TEMP TABLE de_states AS SELECT arg_max(v, k) EXPORT_STATE am, first(v ORDER BY k) EXPORT_STATE fo FROM (VALUES (1, 'ä')) t(v, k)
+
+statement ok
+SET default_collation='sv'
+
+statement ok
+CREATE TEMP TABLE sv_states AS SELECT arg_max(v, k) EXPORT_STATE am, first(v ORDER BY k) EXPORT_STATE fo FROM (VALUES (2, 'z')) t(v, k)
+
+statement error
+SELECT finalize(combine(de_states.am, sv_states.am)) FROM de_states, sv_states
+----
+<REGEX>:Binder Error: Cannot COMBINE aggregate states of "arg_max" that were created with different collations.*
+
+statement error
+SELECT finalize(combine(de_states.fo, sv_states.fo)) FROM de_states, sv_states
+----
+<REGEX>:Binder Error: Cannot COMBINE aggregate states of "first" that were created with different collations.*
+
+query II
+SELECT finalize(combine(a.am, b.am)), finalize(combine(a.fo, b.fo)) FROM sv_states a, sv_states b
+----
+2	2
