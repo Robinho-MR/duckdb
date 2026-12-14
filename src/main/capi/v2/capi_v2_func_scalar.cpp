@@ -491,8 +491,9 @@ public:
 		    !signature.GetParameter(0).AcceptsPosition()) {
 			throw InvalidInputException("A cast function must take exactly one standard parameter: the value to cast.");
 		}
-		if (!signature.GetParameter(0).GetType().IsComplete()) {
-			throw InvalidInputException("The parameter of a cast function must be a fully defined concrete type");
+		// the parameter of a cast from every type of a kind, and its return type for a cast to one, are not concrete
+		if (signature.GetParameter(0).GetType().id() == LogicalTypeId::INVALID) {
+			throw InvalidInputException("The parameter of a cast function must be a type");
 		}
 		if (info.resolve_types_cb) {
 			throw InvalidInputException("A cast function cannot have a resolve types callback: its types are fixed.");
@@ -501,12 +502,12 @@ public:
 		if (properties.GetCollationHandling() != FunctionCollationHandling::PROPAGATE_COLLATIONS) {
 			throw InvalidInputException("A cast function cannot declare a collation handling other than the default.");
 		}
-		Validate(target);
+		Validate(target, true);
 	}
 
 private:
 	//! Throws unless the configuration can be registered on `target`
-	void Validate(DatabaseInstance &target) {
+	void Validate(DatabaseInstance &target, bool for_cast = false) {
 		CheckRegistrationTarget(db, target, "scalar function");
 		if (name.empty()) {
 			throw InvalidInputException("Function name cannot be empty.");
@@ -517,9 +518,13 @@ private:
 
 		const auto &return_type = signature.GetReturnType();
 
-		// ANY is allowed as a placeholder return type only when a resolve types callback is present to resolve the
-		// actual type.
-		if (return_type.id() == LogicalTypeId::ANY) {
+		if (for_cast) {
+			if (return_type.id() == LogicalTypeId::INVALID) {
+				throw InvalidInputException("Return type must be set for the function.");
+			}
+		} else if (return_type.id() == LogicalTypeId::ANY) {
+			// ANY is allowed as a placeholder return type only when a resolve types callback is present to resolve
+			// the actual type.
 			if (info.resolve_types_cb == nullptr) {
 				throw InvalidInputException(
 				    "An ANY return type requires a resolve types callback to set the concrete return type.");

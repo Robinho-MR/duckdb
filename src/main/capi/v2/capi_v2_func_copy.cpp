@@ -5,6 +5,8 @@
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/function/copy_function.hpp"
+#include "duckdb/function/function_binder.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/parser/parsed_data/create_copy_function_info.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
 
@@ -15,6 +17,9 @@ namespace duckdb::capiv2 {
 class CV2CopyFunctionInfo final : public CopyFunctionInfo {
 public:
 	// COPY ... TO
+	//! The options that hold the format of the dates and timestamps in the names of partitions
+	vector<string> partition_date_format_options;
+	vector<string> partition_timestamp_format_options;
 	duckdb_v2_copy_to_bind_callback_fn to_bind_cb = nullptr;
 	duckdb_v2_copy_to_batch_size_callback_fn to_batch_size_cb = nullptr;
 	duckdb_v2_copy_to_init_callback_fn to_init_cb = nullptr;
@@ -35,8 +40,9 @@ public:
 	shared_ptr<CV2UserData> user_data = nullptr;
 
 	bool HasCopyTo() const {
-		return to_bind_cb || to_batch_size_cb || to_init_cb || to_batch_cb || to_flush_cb || to_finalize_cb ||
-		       to_statistics_cb || to_file_size_cb;
+		return !partition_date_format_options.empty() || !partition_timestamp_format_options.empty() || to_bind_cb ||
+		       to_batch_size_cb || to_init_cb || to_batch_cb || to_flush_cb || to_finalize_cb || to_statistics_cb ||
+		       to_file_size_cb;
 	}
 	bool HasCopyFrom() const {
 		return from_bind_cb || from_source_set;
@@ -306,6 +312,70 @@ static auto MakeBindData(const shared_ptr<CopyFunctionInfo> &info, shared_ptr<CV
 //----------------------------------------------------------------------------------------------------------------------
 // COPY TO hooks
 //----------------------------------------------------------------------------------------------------------------------
+
+//! The value of the last of the options that is set to a VARCHAR
+static auto FindFormat(const identifier_map_t<vector<Value>> &options, const vector<string> &names) -> string {
+	string result;
+	for (auto &name : names) {
+		auto entry = options.find(Identifier(name));
+		if (entry == options.end() || entry->second.size() != 1) {
+			continue;
+		}
+		auto &value = entry->second[0];
+		if (!value.IsNull() && value.type().id() == LogicalTypeId::VARCHAR) {
+			result = StringValue::Get(value);
+		}
+	}
+	return result;
+}
+
+//! Formats the partition columns of dates and timestamps with the formats of the declared options
+static auto CV2CopyToSelect(CopyToSelectInput &input) -> vector<unique_ptr<Expression>> {
+	if (!input.function_info) {
+		throw InvalidInputException("The COPY TO select of a copy function was called without its function info");
+	}
+	const auto &info = input.function_info->Cast<CV2CopyFunctionInfo>();
+	const auto date_format = FindFormat(input.options, info.partition_date_format_options);
+	const auto timestamp_format = FindFormat(input.options, info.partition_timestamp_format_options);
+	if (date_format.empty() && timestamp_format.empty()) {
+		// an empty list leaves the columns as they are
+		return {};
+	}
+	FunctionBinder binder(input.context);
+	vector<unique_ptr<Expression>> result;
+	for (idx_t i = 0; i < input.select_list.size(); i++) {
+		const string *format = nullptr;
+		if (std::find(input.partition_columns.begin(), input.partition_columns.end(), i) !=
+		    input.partition_columns.end()) {
+			switch (input.select_list[i]->GetReturnType().id()) {
+			case LogicalTypeId::DATE:
+				format = &date_format;
+				break;
+			case LogicalTypeId::TIMESTAMP:
+			case LogicalTypeId::TIMESTAMP_NS:
+			case LogicalTypeId::TIMESTAMP_TZ:
+			case LogicalTypeId::TIMESTAMP_TZ_NS:
+				format = &timestamp_format;
+				break;
+			default:
+				break;
+			}
+		}
+		if (!format || format->empty()) {
+			result.push_back(std::move(input.select_list[i]));
+			continue;
+		}
+		auto alias = input.select_list[i]->GetAlias();
+		vector<unique_ptr<Expression>> children;
+		children.push_back(std::move(input.select_list[i]));
+		children.push_back(make_uniq<BoundConstantExpression>(Value(*format)));
+		auto bound =
+		    binder.BindScalarFunction(Identifier::DefaultSchema(), Identifier("strftime"), std::move(children));
+		bound->SetAlias(alias);
+		result.push_back(std::move(bound));
+	}
+	return result;
+}
 
 static auto CV2CopyToBind(ClientContext &context, CopyFunctionBindInput &input, const vector<Identifier> &names,
                           const vector<LogicalType> &sql_types) -> unique_ptr<FunctionData> {
@@ -685,6 +755,10 @@ public:
 			}
 			if (function_info->to_file_size_cb) {
 				function.file_size_bytes = CV2CopyToFileSize;
+			}
+			if (!function_info->partition_date_format_options.empty() ||
+			    !function_info->partition_timestamp_format_options.empty()) {
+				function.copy_to_select = CV2CopyToSelect;
 			}
 			if (function_info->to_statistics_cb) {
 				function.copy_to_get_written_statistics = CV2CopyToGetWrittenStatistics;
@@ -1349,5 +1423,30 @@ DUCKDB_V2_ERROR duckdb_v2_copy_to_statistics_set_extra_info(duckdb_v2_copy_to_st
 			extra_info.erase(existing);
 		}
 		extra_info.insert(key, duckdb::Value::UBIGINT(value));
+	});
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// COPY TO partition formats
+//----------------------------------------------------------------------------------------------------------------------
+
+DUCKDB_V2_ERROR duckdb_v2_copy_to_add_partition_date_format_option(duckdb_v2_copy_function_handle function,
+                                                                   const char *option_name, idx_t option_name_length,
+                                                                   duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	DUCKDB_CHECK_STR_ARG(option_name, option_name_length);
+	return WithErrorHandler(err, [&]() {
+		Convert(function)->info.partition_date_format_options.emplace_back(option_name, option_name_length);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_copy_to_add_partition_timestamp_format_option(duckdb_v2_copy_function_handle function,
+                                                                        const char *option_name,
+                                                                        idx_t option_name_length,
+                                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	DUCKDB_CHECK_STR_ARG(option_name, option_name_length);
+	return WithErrorHandler(err, [&]() {
+		Convert(function)->info.partition_timestamp_format_options.emplace_back(option_name, option_name_length);
 	});
 }

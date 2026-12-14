@@ -6875,6 +6875,18 @@ auto CopyFunction::SetCopyToStatisticsCallback(CopyToStatisticsCallback callback
 	return *this;
 }
 
+auto CopyFunction::AddPartitionDateFormatOption(std::string_view option_name) & -> CopyFunction & {
+	auto name = ToStr(option_name);
+	CheckedAPICall(duckdb_v2_copy_to_add_partition_date_format_option, handle(), name.data(), name.size());
+	return *this;
+}
+
+auto CopyFunction::AddPartitionTimestampFormatOption(std::string_view option_name) & -> CopyFunction & {
+	auto name = ToStr(option_name);
+	CheckedAPICall(duckdb_v2_copy_to_add_partition_timestamp_format_option, handle(), name.data(), name.size());
+	return *this;
+}
+
 auto CopyFunction::SetCopyFromBindCallback(CopyFromBindCallback callback) & -> CopyFunction & {
 	if (!callback) {
 		CheckedAPICall(duckdb_v2_copy_from_set_bind_callback, handle(), nullptr);
@@ -7629,6 +7641,30 @@ auto CastFunction::SetSourceType(const LogicalType &type) & -> CastFunction & {
 
 auto CastFunction::SetTargetType(const LogicalType &type) & -> CastFunction & {
 	CheckedAPICall(duckdb_v2_cast_function_set_target_type, handle(), type.handle());
+	return *this;
+}
+
+#define CHECK_WILDCARD_KIND(member)                                                                                    \
+	static_assert(static_cast<DUCKDB_V2_CAST_WILDCARD_KIND>(CastWildcardKind::member) ==                               \
+	                  DUCKDB_V2_CAST_WILDCARD_KIND_##member,                                                           \
+	              "CastWildcardKind::" #member " must mirror DUCKDB_V2_CAST_WILDCARD_KIND_" #member)
+CHECK_WILDCARD_KIND(DECIMAL);
+CHECK_WILDCARD_KIND(ENUM);
+CHECK_WILDCARD_KIND(LIST);
+CHECK_WILDCARD_KIND(STRUCT);
+CHECK_WILDCARD_KIND(TUPLE);
+CHECK_WILDCARD_KIND(MAP);
+CHECK_WILDCARD_KIND(UNION);
+CHECK_WILDCARD_KIND(ARRAY);
+#undef CHECK_WILDCARD_KIND
+
+auto CastFunction::SetSourceKind(CastWildcardKind kind) & -> CastFunction & {
+	CheckedAPICall(duckdb_v2_cast_function_set_source_kind, handle(), static_cast<DUCKDB_V2_CAST_WILDCARD_KIND>(kind));
+	return *this;
+}
+
+auto CastFunction::SetTargetKind(CastWildcardKind kind) & -> CastFunction & {
+	CheckedAPICall(duckdb_v2_cast_function_set_target_kind, handle(), static_cast<DUCKDB_V2_CAST_WILDCARD_KIND>(kind));
 	return *this;
 }
 

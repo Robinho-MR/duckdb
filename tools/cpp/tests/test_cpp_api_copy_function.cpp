@@ -661,6 +661,80 @@ TEST_CASE("Stable C++API: copy function registration validation", "[cpp_api]") {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// COPY TO partition formats: the engine formats the dates and timestamps of the partition columns with the format of
+// a declared option before it partitions the rows.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+LogicalTypeId partition_first_column_type = LogicalTypeId::INVALID;
+
+void PartitionBind(CopyFunction::CopyToBindInput &input) {
+	partition_first_column_type = input.GetColumnType(0).GetTypeId();
+	input.SetBindData<idx_t>(input.GetColumnCount());
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: copy function formats partition values with a declared option", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	conn.Execute("SET threads = 1").Drain();
+	auto function = CopyFunction::Create(conn.GetFactory());
+	function.SetName("cpp_copy_partition")
+	    .SetFileExtension("summary")
+	    .AddPartitionDateFormatOption("date_format")
+	    .AddPartitionTimestampFormatOption("timestamp_format")
+	    .SetCopyToBindCallback(PartitionBind)
+	    .SetCopyToInitCallback(SummaryInit)
+	    .SetCopyToBatchCallback(SummaryBatch)
+	    .SetCopyToFlushCallback(SummaryFlush)
+	    .SetCopyToFinalizeCallback(SummaryFinalize);
+	conn.Register(function);
+
+	// the partition directory is named after the formatted value, and the bind callback sees the formatted column
+	partition_first_column_type = LogicalTypeId::INVALID;
+	const auto dir = duckdb::TestCreatePath("cpp_copy_partition_dir");
+	REQUIRE(conn.Execute("COPY (SELECT DATE '2024-01-02' AS dt, 7 AS v) TO '" + dir +
+	                     "' (FORMAT cpp_copy_partition, PARTITION_BY dt, OVERWRITE_OR_IGNORE, DATE_FORMAT '%Y%m%d', "
+	                     "WRITE_PARTITION_COLUMNS true)")
+	            .Drain() == 1);
+	REQUIRE(partition_first_column_type == LogicalTypeId::VARCHAR);
+	auto files = conn.GetFileSystem().Glob(dir + "/*/*");
+	REQUIRE(files.size() == 1);
+	REQUIRE(files[0].find("dt=20240102") != std::string::npos);
+
+	// timestamps have an option of their own
+	const auto ts_dir = duckdb::TestCreatePath("cpp_copy_partition_ts");
+	REQUIRE(conn.Execute("COPY (SELECT TIMESTAMP '2024-01-02 03:04:05' AS ts, 7 AS v) TO '" + ts_dir +
+	                     "' (FORMAT cpp_copy_partition, PARTITION_BY ts, OVERWRITE_OR_IGNORE, TIMESTAMP_FORMAT "
+	                     "'%H%M%S')")
+	            .Drain() == 1);
+	files = conn.GetFileSystem().Glob(ts_dir + "/*/*");
+	REQUIRE(files.size() == 1);
+	REQUIRE(files[0].find("ts=030405") != std::string::npos);
+
+	// without the option, or for columns that are not partition columns, the columns are left alone
+	partition_first_column_type = LogicalTypeId::INVALID;
+	const auto plain_dir = duckdb::TestCreatePath("cpp_copy_partition_plain");
+	REQUIRE(conn.Execute("COPY (SELECT DATE '2024-01-02' AS dt, 7 AS v) TO '" + plain_dir +
+	                     "' (FORMAT cpp_copy_partition, PARTITION_BY dt, OVERWRITE_OR_IGNORE, "
+	                     "WRITE_PARTITION_COLUMNS true)")
+	            .Drain() == 1);
+	REQUIRE(partition_first_column_type == LogicalTypeId::DATE);
+	partition_first_column_type = LogicalTypeId::INVALID;
+	const auto path = duckdb::TestCreatePath("cpp_copy_partition_not_partitioned.summary");
+	REQUIRE(conn.Execute("COPY (SELECT DATE '2024-01-02' AS dt) TO '" + path +
+	                     "' (FORMAT cpp_copy_partition, DATE_FORMAT '%Y%m%d')")
+	            .Drain() == 1);
+	REQUIRE(partition_first_column_type == LogicalTypeId::DATE);
+}
+
+// ---------------------------------------------------------------------------
+// COPY TO file size: FILE_SIZE_BYTES rotates the files by the size the function reports.
+// ---------------------------------------------------------------------------
+
 TEST_CASE("Stable C++API: copy function reports footer size, extra info and file size", "[cpp_api]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
