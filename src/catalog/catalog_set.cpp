@@ -1,4 +1,7 @@
 #include "duckdb/catalog/catalog_set.hpp"
+#include "duckdb/catalog/default/default_generator.hpp"
+#include "duckdb/catalog/similar_catalog_entry.hpp"
+#include "duckdb/main/attached_database.hpp"
 #include "duckdb/storage/storage_manager.hpp"
 #include "duckdb/transaction/transaction_data.hpp"
 
@@ -116,6 +119,9 @@ optional_ptr<CatalogEntry> CatalogSet::ResolveChain(CatalogTransaction transacti
 		result = chain;
 	}
 	return result ? result : exact;
+}
+
+CatalogSet::CatalogSet(Catalog &catalog_p) : CatalogSet(catalog_p, nullptr) {
 }
 
 CatalogSet::CatalogSet(Catalog &catalog_p, unique_ptr<DefaultGenerator> defaults)
