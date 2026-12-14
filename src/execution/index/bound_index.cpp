@@ -8,8 +8,6 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/execution/index/index_lock.hpp"
-#include "duckdb/execution/index/row_id_vector_output.hpp"
-#include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/common/types/selection_vector.hpp"
 #include "duckdb/common/types/column/column_data_scan_states.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
@@ -199,18 +197,6 @@ bool BoundIndex::SupportsVacuumRebuild() const {
 
 bool BoundIndex::SupportsVacuumRemap() const {
 	return false;
-}
-
-unique_ptr<IndexScanState> BoundIndex::TryInitializeScan(const Expression &, const Expression &) const {
-	return nullptr;
-}
-
-unique_ptr<IndexScanState> BoundIndex::InitializeBatchScan(unique_ptr<DataChunk>) const {
-	return nullptr;
-}
-
-bool BoundIndex::Scan(IndexScanState &, RowIdVectorOutput &) const {
-	throw InternalException("Index type %s does not support row ID scans", GetIndexType());
 }
 
 unique_ptr<BoundIndex> BoundIndex::CreateEmptyCopy(IndexConstraintType) const {
