@@ -237,8 +237,6 @@ protected:
 	vector<unique_ptr<Expression>> bound_expressions;
 
 private:
-	//! Expression executor to execute the index expressions
-	mutable ExpressionExecutor executor;
 	//! Whether each bound expression needs an allocated output vector (non-BOUND_REF)
 	vector<bool> initialize_expr_chunk;
 	//! Whether any bound expression is computed (non-BOUND_REF)
