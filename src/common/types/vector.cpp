@@ -434,7 +434,9 @@ string Vector::ToString() const {
 	auto count = size();
 	string retval =
 	    VectorTypeToString(GetVectorType()) + " " + GetType().ToString() + ": " + to_string(count) + " = [ ";
-	retval += Buffer().ToString(GetType(), count);
+	if (buffer) {
+		retval += Buffer().ToString(GetType(), count);
+	}
 	retval += "]";
 	return retval;
 }
