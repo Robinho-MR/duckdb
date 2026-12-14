@@ -2253,14 +2253,22 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_view_builder_set_comment)
 	(duckdb_v2_vcatalog_view_builder_handle builder, const char *comment, idx_t comment_length,
 	 duckdb_v2_error_info_handle *err);
-	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_log_type)
-	(duckdb_v2_extension_handle extension, const char *name, idx_t name_length, DUCKDB_V2_LOG_LEVEL level,
-	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vfs_glob_set_lazy_listing)
 	(duckdb_v2_vfs_glob_info_handle op_info, duckdb_v2_vfs_glob_next_callback_fn next, duckdb_v2_opaque *data,
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vfs_info_get_database_context)
 	(duckdb_v2_vfs_info_handle info, duckdb_v2_context_handle *context, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_log_type)
+	(duckdb_v2_extension_handle extension, duckdb_v2_log_type_handle log_type, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_register_log_type)
+	(duckdb_v2_instance_handle instance, duckdb_v2_log_type_handle log_type, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_log_type_create)
+	(duckdb_v2_factory_handle factory, duckdb_v2_log_type_handle *log_type, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_log_type_destroy)(duckdb_v2_log_type_handle *log_type);
+	DUCKDB_V2_ERROR(*duckdb_v2_log_type_set_level)
+	(duckdb_v2_log_type_handle log_type, DUCKDB_V2_LOG_LEVEL level, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_log_type_set_name)
+	(duckdb_v2_log_type_handle log_type, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5121,13 +5129,28 @@ typedef struct {
 #define duckdb_v2_vcatalog_view_builder_set_comment duckdb_ext_api.duckdb_v2_vcatalog_view_builder_set_comment
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
-#define duckdb_v2_extension_register_log_type duckdb_ext_api.duckdb_v2_extension_register_log_type
-#endif
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vfs_glob_set_lazy_listing duckdb_ext_api.duckdb_v2_vfs_glob_set_lazy_listing
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vfs_info_get_database_context duckdb_ext_api.duckdb_v2_vfs_info_get_database_context
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_extension_register_log_type duckdb_ext_api.duckdb_v2_extension_register_log_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_instance_register_log_type duckdb_ext_api.duckdb_v2_instance_register_log_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_log_type_create duckdb_ext_api.duckdb_v2_log_type_create
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_log_type_destroy duckdb_ext_api.duckdb_v2_log_type_destroy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_log_type_set_level duckdb_ext_api.duckdb_v2_log_type_set_level
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_log_type_set_name duckdb_ext_api.duckdb_v2_log_type_set_name
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

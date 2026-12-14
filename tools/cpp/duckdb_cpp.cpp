@@ -193,6 +193,10 @@ struct HandleTraits<LogSink> {
 	using handle = duckdb_v2_log_sink_handle;
 };
 template <>
+struct HandleTraits<LogType> {
+	using handle = duckdb_v2_log_type_handle;
+};
+template <>
 struct HandleTraits<PragmaFunction> {
 	using handle = duckdb_v2_pragma_function_handle;
 };
@@ -1560,11 +1564,6 @@ auto Extension::RegisterCryptoProvider(Factory &factory, std::unique_ptr<CryptoP
 	CheckedAPICall(duckdb_v2_extension_register_crypto_provider, handle(), holder.provider);
 }
 
-auto Extension::RegisterLogType(std::string_view name, LogLevel level) -> void {
-	CheckedAPICall(duckdb_v2_extension_register_log_type, handle(), name.data(), name.size(),
-	               static_cast<DUCKDB_V2_LOG_LEVEL>(level));
-}
-
 auto Connection::Register(ReplacementScan &replacement_scan) -> void {
 	replacement_scan.PrepareRegistration();
 	CheckedAPICall(duckdb_v2_connection_register_replacement_scan, handle(), replacement_scan.handle());
@@ -1588,6 +1587,14 @@ auto Instance::Register(LogSink &log_sink) -> void {
 auto Extension::Register(LogSink &log_sink) -> void {
 	log_sink.PrepareRegistration();
 	CheckedAPICall(duckdb_v2_extension_register_log_sink, handle(), log_sink.handle());
+}
+
+auto Instance::Register(LogType &log_type) -> void {
+	CheckedAPICall(duckdb_v2_instance_register_log_type, handle(), log_type.handle());
+}
+
+auto Extension::Register(LogType &log_type) -> void {
+	CheckedAPICall(duckdb_v2_extension_register_log_type, handle(), log_type.handle());
 }
 
 Extension::~Extension() {
@@ -7608,6 +7615,31 @@ auto ReadLogEntryId(void *info, GETTER getter) -> std::optional<idx_t> {
 } // namespace
 
 LogSink::LogSink(void *impl) : detail::Handle<LogSink>(impl) {
+}
+
+LogType::LogType(void *impl) : detail::Handle<LogType>(impl) {
+}
+
+LogType::~LogType() {
+	auto _h = handle();
+	duckdb_v2_log_type_destroy(&_h);
+}
+
+auto LogType::Create(Factory &factory) -> LogType {
+	duckdb_v2_log_type_handle _h = nullptr;
+	CheckedAPICall(duckdb_v2_log_type_create, factory.handle(), &_h);
+	return detail::HandleFactory::Make<LogType>(_h);
+}
+
+auto LogType::SetName(const std::string &name) & -> LogType & {
+	auto view = ToStr(name);
+	CheckedAPICall(duckdb_v2_log_type_set_name, handle(), view.data(), view.size());
+	return *this;
+}
+
+auto LogType::SetLevel(LogLevel level) & -> LogType & {
+	CheckedAPICall(duckdb_v2_log_type_set_level, handle(), static_cast<DUCKDB_V2_LOG_LEVEL>(level));
+	return *this;
 }
 
 LogSink::~LogSink() {
