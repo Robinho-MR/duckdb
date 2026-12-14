@@ -768,6 +768,21 @@ TEST_CASE("V2 file system: path queries", "[capi_v2][file_system]") {
 	REQUIRE(expand("~/book.xlsx") == "/v2_home/book.xlsx");
 	REQUIRE(expand("/abs/book.xlsx") == "/abs/book.xlsx");
 
+	// A relative path becomes absolute, and an absolute one stays as it is.
+	auto canonicalize = [&](const std::string &path) {
+		TextSinkTarget target;
+		REQUIRE(duckdb_v2_file_system_path_canonicalize(fs, path.data(), path.size(), AppendToString, &target,
+		                                                nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(target.calls == 1);
+		return target.text;
+	};
+	REQUIRE(canonicalize("/abs/book.xlsx") == "/abs/book.xlsx");
+	REQUIRE(canonicalize("~/book.xlsx") == "/v2_home/book.xlsx");
+	auto relative = canonicalize("relative/book.xlsx");
+	REQUIRE(relative.size() > std::string("relative/book.xlsx").size());
+	REQUIRE(relative.front() == '/');
+	REQUIRE(relative.find("relative/book.xlsx") == relative.size() - std::string("relative/book.xlsx").size());
+
 	auto path_str = std::string_view(path);
 	bool out = false;
 	REQUIRE(duckdb_v2_file_system_path_exists(nullptr, path_str.data(), path_str.size(), &out, nullptr) ==

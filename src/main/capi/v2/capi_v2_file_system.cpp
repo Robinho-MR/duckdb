@@ -284,6 +284,23 @@ DUCKDB_V2_ERROR duckdb_v2_file_system_path_expand(duckdb_v2_file_system_handle f
 	});
 }
 
+DUCKDB_V2_ERROR duckdb_v2_file_system_path_canonicalize(duckdb_v2_file_system_handle file_system, const char *path,
+                                                        idx_t path_length, duckdb_v2_text_sink_fn sink, void *user_data,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(file_system);
+	DUCKDB_CHECK_STR_ARG(path, path_length);
+	DUCKDB_CHECK_ARG(sink);
+	return WithErrorHandler(err, [&]() {
+		duckdb::string canonical;
+		{
+			auto &slot = *Convert(file_system);
+			CV2FileSystemOperation operation(slot);
+			canonical = slot.fs.CanonicalizePath(duckdb::string(Convert(path, path_length)));
+		}
+		InvokeTextSink(sink, canonical, user_data);
+	});
+}
+
 DUCKDB_V2_ERROR duckdb_v2_file_system_path_glob(duckdb_v2_file_system_handle file_system, const char *pattern,
                                                 idx_t pattern_length,
                                                 duckdb_v2_file_system_path_glob_callback_fn callback, void *user_data,

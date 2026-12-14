@@ -3837,6 +3837,33 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_system_path_expand(duckdb_v2_file_sy
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Canonicalizes a path as the file system does for a setting that names a file: a leading `~` becomes the home
+ * directory and a relative path becomes absolute, resolved against the working directory.
+ *
+ * The canonical path is handed to `sink` in a single call.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param file_system The file system whose settings canonicalize the path.
+ * @param path The path to canonicalize. Borrowed for the call only.
+ * @param path_length The length of `path` in bytes. `path` need not be null-terminated and may be NULL only when this
+ * is 0.
+ * @param sink Receives the canonical path in a single call. Borrowed for the duration of that call; see `text_sink` for
+ * the full contract.
+ * @param user_data Opaque pointer passed through to `sink` untouched. May be NULL.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_system_path_canonicalize(duckdb_v2_file_system_handle file_system,
+                                                                     const char *path, idx_t path_length,
+                                                                     duckdb_v2_text_sink_fn sink, void *user_data,
+                                                                     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Finds the files matching a glob pattern, e.g. `*.csv` or `data_?.json` in a directory, handing each matched path to
  * `callback`.
  *
@@ -10813,6 +10840,45 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_custom_option_set_default_scope(duckdb_v2
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_custom_option_set_supports_scope(duckdb_v2_custom_option_handle option,
                                                                         DUCKDB_V2_SETTING_SCOPE scope, bool supported,
                                                                         duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets whether the option is a debug option.
+ *
+ * A debug option is left out of `duckdb_settings()` unless it is asked for with `debug := true`. Defaults to false.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param option The option to configure.
+ * @param debug Whether the option is a debug option.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_custom_option_set_debug(duckdb_v2_custom_option_handle option, bool debug,
+                                                               duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets whether the option is deprecated.
+ *
+ * A deprecated option is left out of `duckdb_settings()` unless it is asked for with `deprecated := true`. Defaults to
+ * false.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param option The option to configure.
+ * @param deprecated Whether the option is deprecated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_custom_option_set_deprecated(duckdb_v2_custom_option_handle option,
+                                                                    bool deprecated, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE

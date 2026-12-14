@@ -883,6 +883,10 @@ public:
 	auto SetDefaultScope(SettingScope scope) & -> CustomOption &;
 	/// Sets whether the option can be written at a scope, GLOBAL or SESSION. Both are supported unless told otherwise.
 	auto SetSupportsScope(SettingScope scope, bool supported) & -> CustomOption &;
+	/// Marks the option as a debug option, which `duckdb_settings()` lists only for `debug := true`.
+	auto SetDebug(bool debug) & -> CustomOption &;
+	/// Marks the option as deprecated, which `duckdb_settings()` lists only for `deprecated := true`.
+	auto SetDeprecated(bool deprecated) & -> CustomOption &;
 
 	/// Constructs user data of type `T`, carried by the registered option and freed at database teardown; read it from
 	/// the update callback via `UpdateInput::GetUserData<T>`. Consumed by registration: set it again before
@@ -8164,6 +8168,8 @@ public:
 	auto IsRemote(const std::string &path) const -> bool;
 	/// `path` expanded as `OpenFile` expands it: a leading `~` becomes the configured home directory.
 	auto Expand(const std::string &path) const -> std::string;
+	/// `path` as a setting that names a file keeps it: `~` expanded and a relative path made absolute.
+	auto Canonicalize(const std::string &path) const -> std::string;
 
 	/// The paths of the files matching a glob pattern, e.g. `data/*.csv`, in the order the file system lists them.
 	/// A pattern without glob characters matches the file it names, if there is one.

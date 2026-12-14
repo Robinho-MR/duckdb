@@ -848,6 +848,16 @@ auto CustomOption::SetSupportsScope(SettingScope scope, bool supported) & -> Cus
 	return *this;
 }
 
+auto CustomOption::SetDebug(bool debug) & -> CustomOption & {
+	CheckedAPICall(duckdb_v2_custom_option_set_debug, handle(), debug);
+	return *this;
+}
+
+auto CustomOption::SetDeprecated(bool deprecated) & -> CustomOption & {
+	CheckedAPICall(duckdb_v2_custom_option_set_deprecated, handle(), deprecated);
+	return *this;
+}
+
 auto CustomOption::SetUserDataInternal(void *data, void (*destructor)(void *)) -> void {
 	user_data = detail::UserData(data, destructor);
 }
@@ -7881,6 +7891,20 @@ auto FileSystem::Expand(const std::string &path) const -> std::string {
 	auto path_str = ToStr(path);
 	std::string out;
 	CheckedAPICall(duckdb_v2_file_system_path_expand, handle(), path_str.data(), path_str.size(), sink, &out);
+	return out;
+}
+
+auto FileSystem::Canonicalize(const std::string &path) const -> std::string {
+	auto sink = [](const char *text, idx_t text_length, void *user_data, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&] {
+			if (text && text_length) {
+				static_cast<std::string *>(user_data)->assign(text, text_length);
+			}
+		});
+	};
+	auto path_str = ToStr(path);
+	std::string out;
+	CheckedAPICall(duckdb_v2_file_system_path_canonicalize, handle(), path_str.data(), path_str.size(), sink, &out);
 	return out;
 }
 

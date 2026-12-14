@@ -2258,8 +2258,15 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vfs_info_get_database_context)
 	(duckdb_v2_vfs_info_handle info, duckdb_v2_context_handle *context, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_custom_option_set_debug)
+	(duckdb_v2_custom_option_handle option, bool debug, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_custom_option_set_deprecated)
+	(duckdb_v2_custom_option_handle option, bool deprecated, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_log_type)
 	(duckdb_v2_extension_handle extension, duckdb_v2_log_type_handle log_type, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_file_system_path_canonicalize)
+	(duckdb_v2_file_system_handle file_system, const char *path, idx_t path_length, duckdb_v2_text_sink_fn sink,
+	 void *user_data, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_instance_register_log_type)
 	(duckdb_v2_instance_handle instance, duckdb_v2_log_type_handle log_type, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_log_type_create)
@@ -5135,7 +5142,16 @@ typedef struct {
 #define duckdb_v2_vfs_info_get_database_context duckdb_ext_api.duckdb_v2_vfs_info_get_database_context
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_custom_option_set_debug duckdb_ext_api.duckdb_v2_custom_option_set_debug
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_custom_option_set_deprecated duckdb_ext_api.duckdb_v2_custom_option_set_deprecated
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_extension_register_log_type duckdb_ext_api.duckdb_v2_extension_register_log_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_file_system_path_canonicalize duckdb_ext_api.duckdb_v2_file_system_path_canonicalize
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_instance_register_log_type duckdb_ext_api.duckdb_v2_instance_register_log_type
