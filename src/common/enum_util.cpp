@@ -324,6 +324,25 @@ ARTScanProgress EnumUtil::FromString<ARTScanProgress>(const char *value) {
 	return static_cast<ARTScanProgress>(StringUtil::StringToEnum(GetARTScanProgressValues(), 2, "ARTScanProgress", value));
 }
 
+const StringUtil::EnumStringLiteral *GetARTScanTypeValues() {
+	static constexpr StringUtil::EnumStringLiteral values[] {
+		{ static_cast<uint32_t>(ARTScanType::EQUALITY), "EQUALITY" },
+		{ static_cast<uint32_t>(ARTScanType::RANGE), "RANGE" },
+		{ static_cast<uint32_t>(ARTScanType::BATCH_EQUALITY), "BATCH_EQUALITY" }
+	};
+	return values;
+}
+
+template<>
+const char* EnumUtil::ToChars<ARTScanType>(ARTScanType value) {
+	return StringUtil::EnumToString(GetARTScanTypeValues(), 3, "ARTScanType", static_cast<uint32_t>(value));
+}
+
+template<>
+ARTScanType EnumUtil::FromString<ARTScanType>(const char *value) {
+	return static_cast<ARTScanType>(StringUtil::StringToEnum(GetARTScanTypeValues(), 3, "ARTScanType", value));
+}
+
 const StringUtil::EnumStringLiteral *GetARTSearchResultValues() {
 	static constexpr StringUtil::EnumStringLiteral values[] {
 		{ static_cast<uint32_t>(ARTSearchResult::COMPLETED), "COMPLETED" },
@@ -2320,19 +2339,20 @@ const StringUtil::EnumStringLiteral *GetExceptionTypeValues() {
 		{ static_cast<uint32_t>(ExceptionType::SEQUENCE), "SEQUENCE" },
 		{ static_cast<uint32_t>(ExceptionType::INVALID_CONFIGURATION), "INVALID_CONFIGURATION" },
 		{ static_cast<uint32_t>(ExceptionType::DATA_CORRUPTION), "DATA_CORRUPTION" },
-		{ static_cast<uint32_t>(ExceptionType::RESOURCE_IN_USE), "RESOURCE_IN_USE" }
+		{ static_cast<uint32_t>(ExceptionType::RESOURCE_IN_USE), "RESOURCE_IN_USE" },
+		{ static_cast<uint32_t>(ExceptionType::FILE_NOT_FOUND), "FILE_NOT_FOUND" }
 	};
 	return values;
 }
 
 template<>
 const char* EnumUtil::ToChars<ExceptionType>(ExceptionType value) {
-	return StringUtil::EnumToString(GetExceptionTypeValues(), 45, "ExceptionType", static_cast<uint32_t>(value));
+	return StringUtil::EnumToString(GetExceptionTypeValues(), 46, "ExceptionType", static_cast<uint32_t>(value));
 }
 
 template<>
 ExceptionType EnumUtil::FromString<ExceptionType>(const char *value) {
-	return static_cast<ExceptionType>(StringUtil::StringToEnum(GetExceptionTypeValues(), 45, "ExceptionType", value));
+	return static_cast<ExceptionType>(StringUtil::StringToEnum(GetExceptionTypeValues(), 46, "ExceptionType", value));
 }
 
 const StringUtil::EnumStringLiteral *GetExplainOutputTypeValues() {
@@ -6113,19 +6133,20 @@ const StringUtil::EnumStringLiteral *GetResultModifierTypeValues() {
 		{ static_cast<uint32_t>(ResultModifierType::LIMIT_MODIFIER), "LIMIT_MODIFIER" },
 		{ static_cast<uint32_t>(ResultModifierType::ORDER_MODIFIER), "ORDER_MODIFIER" },
 		{ static_cast<uint32_t>(ResultModifierType::DISTINCT_MODIFIER), "DISTINCT_MODIFIER" },
-		{ static_cast<uint32_t>(ResultModifierType::LEGACY_LIMIT_PERCENT_MODIFIER), "LEGACY_LIMIT_PERCENT_MODIFIER" }
+		{ static_cast<uint32_t>(ResultModifierType::LEGACY_LIMIT_PERCENT_MODIFIER), "LEGACY_LIMIT_PERCENT_MODIFIER" },
+		{ static_cast<uint32_t>(ResultModifierType::LIMIT_BY_MODIFIER), "LIMIT_BY_MODIFIER" }
 	};
 	return values;
 }
 
 template<>
 const char* EnumUtil::ToChars<ResultModifierType>(ResultModifierType value) {
-	return StringUtil::EnumToString(GetResultModifierTypeValues(), 4, "ResultModifierType", static_cast<uint32_t>(value));
+	return StringUtil::EnumToString(GetResultModifierTypeValues(), 5, "ResultModifierType", static_cast<uint32_t>(value));
 }
 
 template<>
 ResultModifierType EnumUtil::FromString<ResultModifierType>(const char *value) {
-	return static_cast<ResultModifierType>(StringUtil::StringToEnum(GetResultModifierTypeValues(), 4, "ResultModifierType", value));
+	return static_cast<ResultModifierType>(StringUtil::StringToEnum(GetResultModifierTypeValues(), 5, "ResultModifierType", value));
 }
 
 const StringUtil::EnumStringLiteral *GetResultOrderingValues() {

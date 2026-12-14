@@ -237,7 +237,7 @@ unique_ptr<ParsedExpression> BindContext::CreateColumnReference(const BindingAli
 	names.push_back(table_alias.GetAlias());
 	names.push_back(column_name);
 
-	auto result = make_uniq<ColumnRefExpression>(names);
+	auto result = make_uniq<ColumnRefExpression>(std::move(names));
 	auto binding = GetBinding(table_alias, column_name, error);
 	if (!binding) {
 		return std::move(result);
@@ -279,7 +279,7 @@ unique_ptr<ParsedExpression> BindContext::CreateColumnReference(const Identifier
 	names.push_back(column_name);
 
 	BindingAlias alias {catalog_name, schema_name, table_name};
-	auto result = make_uniq<ColumnRefExpression>(names);
+	auto result = make_uniq<ColumnRefExpression>(std::move(names));
 	auto binding = GetBinding(alias, column_name, error);
 	if (!binding) {
 		return std::move(result);
@@ -322,10 +322,15 @@ string GetCandidateAlias(const BindingAlias &main_alias, const BindingAlias &new
 }
 
 vector<reference<Binding>> BindContext::GetBindings(const BindingAlias &alias, ErrorData &out_error) {
+	vector<reference<Binding>> matching_bindings;
+	if (alias.IsEmptyName()) {
+		// relations cannot have an empty name
+		out_error = ErrorData(ExceptionType::BINDER, "Referenced table \"\" not found!");
+		return matching_bindings;
+	}
 	if (!alias.IsSet()) {
 		throw InternalException("BindingAlias is not set");
 	}
-	vector<reference<Binding>> matching_bindings;
 	for (auto &binding : bindings_list) {
 		if (binding->GetBindingAlias().Matches(alias)) {
 			matching_bindings.push_back(*binding);
@@ -433,7 +438,7 @@ optional_ptr<Binding> BindContext::GetBinding(const Identifier &name, ErrorData 
 	return GetBinding(BindingAlias(name), out_error);
 }
 
-BindingAlias GetBindingAlias(ColumnRefExpression &colref) {
+BindingAlias GetBindingAlias(const ColumnRefExpression &colref) {
 	auto &names = colref.ColumnNames();
 	if (names.size() <= 1) {
 		throw InternalException("Cannot get binding alias from column ref unless it has 2 or more entries");
@@ -454,7 +459,7 @@ BindingAlias GetBindingAlias(ColumnRefExpression &colref) {
 	return BindingAlias(catalog, schema_path, table_name);
 }
 
-BindResult BindContext::BindColumn(ColumnRefExpression &colref, idx_t depth) {
+BindResult BindContext::BindColumn(const ColumnRefExpression &colref, idx_t depth) {
 	if (!colref.IsQualified()) {
 		throw InternalException("Could not bind alias %s!", colref.GetColumnName());
 	}
@@ -468,7 +473,8 @@ BindResult BindContext::BindColumn(ColumnRefExpression &colref, idx_t depth) {
 	return binding->Bind(colref, depth);
 }
 
-string BindContext::BindColumn(PositionalReferenceExpression &ref, Identifier &table_name, Identifier &column_name) {
+string BindContext::BindColumn(const PositionalReferenceExpression &ref, Identifier &table_name,
+                               Identifier &column_name) {
 	idx_t total_columns = 0;
 	idx_t current_position = ref.Index() - 1;
 	for (auto &entry : bindings_list) {
@@ -493,7 +499,7 @@ string BindContext::BindColumn(PositionalReferenceExpression &ref, Identifier &t
 	return StringUtil::Format("Positional reference %d out of range (total %d columns)", ref.Index(), total_columns);
 }
 
-unique_ptr<ColumnRefExpression> BindContext::PositionToColumn(PositionalReferenceExpression &ref) {
+unique_ptr<ColumnRefExpression> BindContext::PositionToColumn(const PositionalReferenceExpression &ref) {
 	Identifier table_name, column_name;
 
 	string error = BindColumn(ref, table_name, column_name);
@@ -558,11 +564,11 @@ string CandidateColumnMessage(const vector<Identifier> &candidate_columns, const
 
 void BindContext::GenerateAllColumnExpressions(StarExpression &expr,
                                                vector<unique_ptr<ParsedExpression>> &new_select_list) {
-	if (bindings_list.empty() && expr.RelationName().empty()) {
+	if (bindings_list.empty() && !expr.RelationName().IsSet()) {
 		throw BinderException("* expression without FROM clause!");
 	}
 	StarBindState star_state(new_select_list);
-	if (expr.RelationName().empty()) {
+	if (!expr.RelationName().IsSet()) {
 		// SELECT * case
 		// bind all expressions of each table in-order
 		reference_set_t<UsingColumnSet> handled_using_columns;
@@ -701,7 +707,7 @@ void BindContext::GenerateAllColumnExpressions(StarExpression &expr,
 		if (star_state.excluded_qualified_columns.find(excluded) == star_state.excluded_qualified_columns.end()) {
 			auto candidate_str = CandidateColumnMessage(star_state.candidate_columns, excluded.column);
 			throw BinderException("Column %s in EXCLUDE list not found in %s%s", excluded.ToDisplayString(),
-			                      expr.RelationName().empty() ? "FROM clause" : expr.RelationName().c_str(),
+			                      !expr.RelationName().IsSet() ? "FROM clause" : expr.RelationName().c_str(),
 			                      candidate_str);
 		}
 	}
@@ -711,8 +717,8 @@ void BindContext::GenerateAllColumnExpressions(StarExpression &expr,
 		if (star_state.excluded_columns.find(entry.first) == star_state.excluded_columns.end()) {
 			auto candidate_str = CandidateColumnMessage(star_state.candidate_columns, entry.first);
 			throw BinderException("Column %s in REPLACE list not found in %s%s", entry.first,
-			                      expr.RelationName().empty() ? string("FROM clause")
-			                                                  : expr.RelationName().GetIdentifierName(),
+			                      !expr.RelationName().IsSet() ? string("FROM clause")
+			                                                   : expr.RelationName().GetIdentifierName(),
 			                      candidate_str);
 		}
 	}
