@@ -22,7 +22,11 @@ using Info = VirtualFileSystem::Info;
 std::atomic<idx_t> reads_with_context {0};
 std::atomic<idx_t> reads_without_context {0};
 
-auto CtxOpen(VirtualFileSystem::OpenInput &) -> std::unique_ptr<VirtualFile> {
+auto CtxOpen(VirtualFileSystem::OpenInput &input) -> std::unique_ptr<VirtualFile> {
+	if (input.GetPath().find("missing") != std::string_view::npos) {
+		throw HTTPException::FromResponse("HTTP GET error (HTTP 404 Not Found)", 404, "Not Found", "no such key",
+		                                  {{"Content-Type", "text/plain"}, {"x-request-id", "abc"}});
+	}
 	return std::unique_ptr<VirtualFile>(new VirtualFile());
 }
 
@@ -55,7 +59,11 @@ TEST_CASE("Stable C++ API: file read callbacks receive the reading context", "[c
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
 	VirtualFileSystem vfs;
-	vfs.SetName("ctxfs").AddPrefix("ctxfs://").SetFileOpenCallback(CtxOpen).SetFileReadAtCallback(CtxRead).SetFileStatCallback(CtxStat);
+	vfs.SetName("ctxfs")
+	    .AddPrefix("ctxfs://")
+	    .SetFileOpenCallback(CtxOpen)
+	    .SetFileReadAtCallback(CtxRead)
+	    .SetFileStatCallback(CtxStat);
 	vfs.Register(conn);
 
 	auto result = conn.Execute("SELECT length(content::VARCHAR) FROM read_blob('ctxfs://x')");
@@ -63,4 +71,25 @@ TEST_CASE("Stable C++ API: file read callbacks receive the reading context", "[c
 	}
 	REQUIRE(reads_with_context > 0);
 	REQUIRE(reads_without_context == 0);
+}
+
+TEST_CASE("Stable C++ API: an HTTP error keeps the detail of its response", "[cpp_api][vfs]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	VirtualFileSystem vfs;
+	vfs.SetName("ctxfs").AddPrefix("ctxfs://").SetFileOpenCallback(CtxOpen).SetFileReadAtCallback(CtxRead);
+	vfs.Register(conn);
+
+	try {
+		conn.Execute("SELECT * FROM read_blob('ctxfs://missing')").Drain();
+		FAIL("the open was meant to fail");
+	} catch (HTTPException &ex) {
+		REQUIRE(ex.GetStatusCode() == 404);
+		REQUIRE(ex.GetReason() == "Not Found");
+		REQUIRE(ex.GetResponseBody() == "no such key");
+		auto headers = ex.GetResponseHeaders();
+		REQUIRE(headers.size() == 2);
+		REQUIRE(headers[0].first == "Content-Type");
+		REQUIRE(headers[0].second == "text/plain");
+	}
 }

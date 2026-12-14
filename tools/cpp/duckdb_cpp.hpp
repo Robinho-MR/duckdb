@@ -34,6 +34,7 @@
 #include <type_traits>
 #include <functional>
 #include <memory>
+#include <map>
 #include <optional>
 #include <tuple>
 #include <vector>
@@ -332,6 +333,12 @@ public:
 	Exception(const int code, const std::string &message, std::string raw_message = {})
 	    : std::runtime_error(message), code(code), raw_message(std::move(raw_message)) {
 	}
+	/// @param extra_info Structured detail that comes with the error, such as the status code of an HTTP error.
+	Exception(const int code, const std::string &message, std::string raw_message,
+	          std::map<std::string, std::string> extra_info)
+	    : std::runtime_error(message), code(code), raw_message(std::move(raw_message)),
+	      extra_info(std::move(extra_info)) {
+	}
 
 	/// The numeric error code identifying the kind of error. Prefer catching a typed subclass where one exists.
 	auto GetCode() const -> int {
@@ -344,9 +351,15 @@ public:
 		return raw_message;
 	}
 
+	/// The structured detail that came with the error, in the engine's key-value form. Empty for most errors.
+	auto GetExtraInfo() const -> const std::map<std::string, std::string> & {
+		return extra_info;
+	}
+
 private:
 	int code;
 	std::string raw_message;
+	std::map<std::string, std::string> extra_info;
 };
 
 /// Invalid input: a malformed SQL string, an argument of the wrong kind, a misused handle, and the like.
@@ -428,6 +441,23 @@ public:
 class HTTPException : public Exception {
 public:
 	explicit HTTPException(const std::string &message, std::string raw_message = {});
+	/// An error with the detail of the response that caused it, as the engine reports it: the keys of `extra_info`
+	/// are `status_code`, `reason`, `response_body` and a `header_<name>` for each response header.
+	HTTPException(const std::string &message, std::map<std::string, std::string> extra_info,
+	              std::string raw_message = {});
+	/// Builds the detail from a response: its status code, reason, body and headers.
+	static auto FromResponse(const std::string &message, int status_code, const std::string &reason,
+	                         const std::string &response_body,
+	                         const std::vector<std::pair<std::string, std::string>> &headers) -> HTTPException;
+
+	/// The status code of the response, or none when the error did not come with one.
+	auto GetStatusCode() const -> std::optional<int>;
+	/// The reason phrase of the response, empty when there is none.
+	auto GetReason() const -> std::string;
+	/// The body of the response, empty when there is none.
+	auto GetResponseBody() const -> std::string;
+	/// The response headers: the first value of each header name.
+	auto GetResponseHeaders() const -> std::vector<std::pair<std::string, std::string>>;
 };
 
 /// A configuration that is not valid, e.g. a setting or a secret option whose value cannot be used.

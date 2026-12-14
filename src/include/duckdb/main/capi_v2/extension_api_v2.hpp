@@ -2188,6 +2188,12 @@ typedef struct {
 	(duckdb_v2_custom_option_handle option, bool debug, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_custom_option_set_deprecated)
 	(duckdb_v2_custom_option_handle option, bool deprecated, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_error_info_get_extra_info_at)
+	(duckdb_v2_error_info_handle info, idx_t index, const char **out_key, idx_t *out_key_length, const char **out_value,
+	 idx_t *out_value_length);
+	DUCKDB_V2_ERROR (*duckdb_v2_error_info_get_extra_info_count)(duckdb_v2_error_info_handle info, idx_t *out_count);
+	DUCKDB_V2_ERROR(*duckdb_v2_error_info_set_extra_info)
+	(duckdb_v2_error_info_handle info, const char *key, idx_t key_length, const char *value, idx_t value_length);
 	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_log_type)
 	(duckdb_v2_extension_handle extension, duckdb_v2_log_type_handle log_type, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_file_system_path_canonicalize)
@@ -3164,6 +3170,9 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_vfs_info_get_database_context = duckdb_v2_vfs_info_get_database_context;
 	result.duckdb_v2_custom_option_set_debug = duckdb_v2_custom_option_set_debug;
 	result.duckdb_v2_custom_option_set_deprecated = duckdb_v2_custom_option_set_deprecated;
+	result.duckdb_v2_error_info_get_extra_info_at = duckdb_v2_error_info_get_extra_info_at;
+	result.duckdb_v2_error_info_get_extra_info_count = duckdb_v2_error_info_get_extra_info_count;
+	result.duckdb_v2_error_info_set_extra_info = duckdb_v2_error_info_set_extra_info;
 	result.duckdb_v2_extension_register_log_type = duckdb_v2_extension_register_log_type;
 	result.duckdb_v2_file_system_path_canonicalize = duckdb_v2_file_system_path_canonicalize;
 	result.duckdb_v2_instance_register_log_type = duckdb_v2_instance_register_log_type;

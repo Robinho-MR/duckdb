@@ -317,3 +317,57 @@ TEST_CASE("V2 error: error_info_destroy is null-safe", "[capi_v2][error]") {
 	}
 }
 } // namespace test_capi_v2
+
+namespace test_capi_v2 {
+
+// ===========================================================================
+// Extra info: structured detail of an error, set and read back by position.
+// ===========================================================================
+
+TEST_CASE("V2 error: extra info is set and read back", "[capi_v2][error]") {
+	EnvFixture fx;
+	auto err = FailingQuery(fx.conn, "SELECT * FROM no_such_table", DUCKDB_V2_ERROR_DATABASE_CATALOG);
+
+	// An error of the engine that has no detail besides its text carries none, or only what it was raised with.
+	idx_t before = 0;
+	REQUIRE(duckdb_v2_error_info_get_extra_info_count(err, &before) == DUCKDB_V2_ERROR_NONE);
+
+	std::string key = "status_code";
+	std::string value = "404";
+	REQUIRE(duckdb_v2_error_info_set_extra_info(err, key.data(), key.size(), value.data(), value.size()) ==
+	        DUCKDB_V2_ERROR_NONE);
+	// A key that is there is replaced.
+	value = "403";
+	REQUIRE(duckdb_v2_error_info_set_extra_info(err, key.data(), key.size(), value.data(), value.size()) ==
+	        DUCKDB_V2_ERROR_NONE);
+
+	idx_t count = 0;
+	REQUIRE(duckdb_v2_error_info_get_extra_info_count(err, &count) == DUCKDB_V2_ERROR_NONE);
+	bool found = false;
+	for (idx_t i = 0; i < count; i++) {
+		const char *k = nullptr;
+		const char *v = nullptr;
+		idx_t k_length = 0;
+		idx_t v_length = 0;
+		REQUIRE(duckdb_v2_error_info_get_extra_info_at(err, i, &k, &k_length, &v, &v_length) == DUCKDB_V2_ERROR_NONE);
+		if (std::string(k, k_length) == "status_code") {
+			REQUIRE(std::string(v, v_length) == "403");
+			found = true;
+		}
+	}
+	REQUIRE(found);
+
+	const char *k = nullptr;
+	const char *v = nullptr;
+	idx_t k_length = 0;
+	idx_t v_length = 0;
+	REQUIRE(duckdb_v2_error_info_get_extra_info_at(err, count, &k, &k_length, &v, &v_length) ==
+	        DUCKDB_V2_ERROR_INPUT_OUT_OF_RANGE);
+	REQUIRE(duckdb_v2_error_info_get_extra_info_count(nullptr, &count) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_error_info_set_extra_info(nullptr, key.data(), key.size(), value.data(), value.size()) ==
+	        DUCKDB_V2_ERROR_NONE);
+
+	duckdb_v2_error_info_destroy(&err);
+}
+
+} // namespace test_capi_v2
