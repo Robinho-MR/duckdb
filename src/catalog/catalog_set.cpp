@@ -883,10 +883,9 @@ void CatalogSet::ScanWithPrefix(CatalogTransaction transaction, const std::funct
 	CreateDefaultEntries(transaction, lock);
 
 	auto &entries = map.Entries();
-	auto it = entries.lower_bound(prefix);
-	auto end = entries.upper_bound(Identifier(prefix.GetIdentifierName() + char(255)));
-	for (; it != end; it++) {
-		if (!StringUtil::StartsWith(it->first.GetIdentifierName(), prefix.GetIdentifierName())) {
+	auto &prefix_str = prefix.GetIdentifierName();
+	for (auto it = entries.lower_bound(prefix); it != entries.end() && it->first.StartsWith(prefix_str); ++it) {
+		if (!StringUtil::StartsWith(it->first.GetIdentifierName(), prefix_str)) {
 			// the range contains the names that only match the prefix case-insensitively
 			continue;
 		}
