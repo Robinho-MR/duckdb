@@ -2270,6 +2270,9 @@ typedef struct {
 	(duckdb_v2_error_info_handle info, const char *key, idx_t key_length, const char *value, idx_t value_length);
 	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_log_type)
 	(duckdb_v2_extension_handle extension, duckdb_v2_log_type_handle log_type, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_file_system_path_can_access)
+	(duckdb_v2_file_system_handle file_system, const char *path, idx_t path_length, bool *out_can_access,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_file_system_path_canonicalize)
 	(duckdb_v2_file_system_handle file_system, const char *path, idx_t path_length, duckdb_v2_text_sink_fn sink,
 	 void *user_data, duckdb_v2_error_info_handle *err);
@@ -5164,6 +5167,9 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_extension_register_log_type duckdb_ext_api.duckdb_v2_extension_register_log_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_file_system_path_can_access duckdb_ext_api.duckdb_v2_file_system_path_can_access
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_file_system_path_canonicalize duckdb_ext_api.duckdb_v2_file_system_path_canonicalize

@@ -3931,6 +3931,33 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_system_path_canonicalize(duckdb_v2_f
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Whether the configuration lets a path be accessed: `enable_external_access`, and without it `allowed_paths` and
+ * `allowed_directories`.
+ *
+ * This is the check the engine makes before it opens a path, for a backend that reaches a path of its own accord, such
+ * as the source of a server-side copy. The path is checked as it is written, with `~` expanded and a remote path that
+ * climbs out of its prefix refused. It need not exist.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param file_system The file system whose configuration decides.
+ * @param path The path to check. Borrowed for the call only.
+ * @param path_length The length of `path` in bytes. `path` need not be null-terminated and may be NULL only when this
+ * is 0.
+ * @param out_can_access Receives whether the path may be accessed.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_system_path_can_access(duckdb_v2_file_system_handle file_system,
+                                                                   const char *path, idx_t path_length,
+                                                                   bool *out_can_access,
+                                                                   duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Finds the files matching a glob pattern, e.g. `*.csv` or `data_?.json` in a directory, handing each matched path to
  * `callback`.
  *

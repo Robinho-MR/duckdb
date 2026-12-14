@@ -793,6 +793,29 @@ TEST_CASE("V2 file system: path queries", "[capi_v2][file_system]") {
 	        DUCKDB_V2_ERROR_INPUT_INVALID);
 }
 
+TEST_CASE("V2 file system: path_can_access follows the access configuration", "[capi_v2][file_system]") {
+	EnvFixture fx;
+	auto fs = FsOf(fx.conn);
+	auto can_access = [&](const std::string &path) {
+		bool result = false;
+		REQUIRE(duckdb_v2_file_system_path_can_access(fs, path.data(), path.size(), &result, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+		return result;
+	};
+	auto run = [&](const char *sql) {
+		duckdb_v2_result_handle result = nullptr;
+		REQUIRE(Query(fx.conn, sql, &result) == DUCKDB_V2_ERROR_NONE);
+		DrainRowCount(result);
+		duckdb_v2_result_destroy(&result);
+	};
+	REQUIRE(can_access("s3://bucket/key"));
+	run("SET allowed_directories = ['s3://allowed/']");
+	run("SET enable_external_access = false");
+	REQUIRE(can_access("s3://allowed/key"));
+	REQUIRE_FALSE(can_access("s3://other/key"));
+	REQUIRE_FALSE(can_access("s3://allowed/../other/key"));
+}
+
 namespace {
 
 void FsCollectGlob(const char *path, idx_t path_length, void *user_data, duckdb_v2_error_info_handle *) {
