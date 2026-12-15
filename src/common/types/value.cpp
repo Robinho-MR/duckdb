@@ -964,7 +964,7 @@ Value Value::TIMESTAMP(int32_t year, int32_t month, int32_t day, int32_t hour, i
 
 Value Value::STRUCT(const LogicalType &type, vector<Value> struct_values) {
 	Value result;
-	auto child_types = StructType::GetChildTypes(type);
+	auto &child_types = StructType::GetChildTypes(type);
 	for (size_t i = 0; i < struct_values.size(); i++) {
 		struct_values[i] = struct_values[i].DefaultCastAs(child_types[i].second);
 	}
@@ -1013,6 +1013,11 @@ void MapKeyCheck(value_set_t &unique_keys, const Value &key) {
 		MapVector::EvalMapInvalidReason(MapInvalidReason::DUPLICATE_KEY);
 	}
 	unique_keys.insert(key);
+}
+
+//! Whether a child value has the type its parent expects - ANY accepts values of any type (e.g. in secrets)
+static bool ChildTypeMatches(const Value &child, const LogicalType &expected_type) {
+	return expected_type.id() == LogicalTypeId::ANY || child.type() == expected_type;
 }
 
 Value Value::MAP(const LogicalType &child_type, vector<Value> values) { // NOLINT
@@ -2449,7 +2454,7 @@ optional<Value> Value::TryCastAs(CastFunctionSet &set, GetCastFunctionInput &get
 		return Copy();
 	}
 	Vector input(*this, count_t(1));
-	Vector result(target_type);
+	Vector result(target_type, 1);
 	// always pass an error string - VectorOperations::TryCast throws instead of returning false without one
 	string local_error;
 	if (!VectorOperations::TryCast(set, get_input, input, result, 1, error_message ? error_message : &local_error,
@@ -2473,6 +2478,7 @@ optional<Value> Value::TryCastAs(Context &context, const LogicalType &target_typ
 
 optional<Value> Value::DefaultTryCastAs(const LogicalType &target_type, string *error_message, bool strict) const {
 	if (type_ == target_type) {
+		// nothing to cast - return the copy TryCastAs returns without building a CastFunctionSet
 		return Copy();
 	}
 	CastFunctionSet set;
@@ -2504,8 +2510,9 @@ Value Value::CastAs(Context &context, const LogicalType &target_type, bool stric
 }
 
 Value Value::DefaultCastAs(const LogicalType &target_type, bool strict) const {
-	if (target_type.id() == LogicalTypeId::ANY || type_ == target_type) {
-		return *this;
+	if (ChildTypeMatches(*this, target_type)) {
+		// nothing to cast - return the copy CastAs returns without building a CastFunctionSet
+		return Copy();
 	}
 	CastFunctionSet set;
 	auto get_input = GetCastFunctionInput::Default();
@@ -2664,12 +2671,6 @@ void Value::Serialize(Serializer &serializer) const {
 	SerializeInternal(serializer, true);
 }
 
-//! Whether the value (excluding its children) is within the domain of its type
-//! Whether a child value has the type its parent expects - ANY accepts values of any type (e.g. in secrets)
-static bool ChildTypeMatches(const Value &child, const LogicalType &expected_type) {
-	return expected_type.id() == LogicalTypeId::ANY || child.type() == expected_type;
-}
-
 static shared_ptr<NestedValueInfo> MakeDeserializedNestedInfo(const LogicalType &type, const vector<Value> &children) {
 	auto invalid = [&]() {
 		return SerializationException("Failed to deserialize value: value is not valid for type %s", type.ToString());
@@ -2709,6 +2710,7 @@ static shared_ptr<NestedValueInfo> MakeDeserializedNestedInfo(const LogicalType 
 	return MakeNestedInfo(type, children);
 }
 
+//! Whether the value (excluding its children) is within the domain of its type
 static bool ValueIsValidShallow(const Value &value) {
 	if (value.IsNull()) {
 		return true;
