@@ -16,6 +16,7 @@
 #include "duckdb/parser/peg/compiled_grammar.hpp"
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/storage/storage_extension.hpp"
+#include "duckdb/storage/in_memory_storage_manager.hpp"
 #include "duckdb/storage/storage_manager.hpp"
 #include "duckdb/transaction/duck_transaction_manager.hpp"
 #include "duckdb/main/database_path_and_type.hpp"
@@ -143,7 +144,7 @@ AttachedDatabase::AttachedDatabase(DatabaseInstance &db, AttachedDatabaseType ty
 		auto &services = db.GetContext();
 		AttachOptions attach_options(services, options, AccessMode::READ_WRITE);
 		options["storage_version"] = "latest";
-		storage = make_uniq<SingleFileStorageManager>(*this, string(IN_MEMORY_PATH), attach_options);
+		storage = make_uniq<InMemoryStorageManager>(*this, string(IN_MEMORY_PATH), attach_options);
 	}
 
 	catalog = make_uniq<DuckCatalog>(*this);
@@ -174,7 +175,7 @@ AttachedDatabase::AttachedDatabase(DatabaseInstance &db, Catalog &catalog_p, Ide
 	// We create the storage after the catalog to guarantee we allow extensions to instantiate the DuckCatalog.
 	catalog = make_uniq<DuckCatalog>(*this);
 	stored_database_path = std::move(options.stored_database_path);
-	storage = make_uniq<SingleFileStorageManager>(*this, std::move(file_path_p), options);
+	storage = StorageManager::Create(*this, std::move(file_path_p), options);
 	transaction_manager = make_uniq<DuckTransactionManager>(*this);
 	attach_options = options.options;
 	internal = true;
@@ -208,7 +209,7 @@ AttachedDatabase::AttachedDatabase(DatabaseInstance &db, Catalog &catalog_p, Sto
 	}
 	if (catalog->IsDuckCatalog()) {
 		// The attached database uses the DuckCatalog.
-		storage = make_uniq<SingleFileStorageManager>(*this, info.path, options);
+		storage = StorageManager::Create(*this, info.path, options);
 	}
 	transaction_manager = storage_extension->create_transaction_manager(storage_info, *this, *catalog);
 	if (!transaction_manager) {

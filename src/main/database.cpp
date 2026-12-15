@@ -1,4 +1,5 @@
 #include "duckdb/main/database.hpp"
+#include "duckdb/storage/single_file_storage_manager.hpp"
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/arrow/arrow_type_extension.hpp"
 #include "duckdb/main/profiler/metrics_manager.hpp"
@@ -595,6 +596,7 @@ void DatabaseInstance::Configure(DBConfig &new_config, const char *database_path
 	// This is used to open e.g. parquet files. See DBPathAndType::CheckMagicBytes
 	// registered as internal: it is provided by DuckDB, not registered by an extension
 	config.callback_manager->Register("__open_file__", OpenFileStorageExtension::Create(), string(), true);
+	config.SetDatabaseFileStorage(SingleFileStorageManager::Create);
 
 	config.error_manager = std::move(new_config.error_manager);
 	if (!config.error_manager) {
