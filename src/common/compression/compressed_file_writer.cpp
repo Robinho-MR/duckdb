@@ -203,6 +203,12 @@ unsafe_unique_array<data_t> CompressedFileWriter::AllocateInput() {
 	return result;
 }
 
+idx_t CompressedFileWriter::BufferedBytes(ClientContext &context) {
+	auto budget =
+	    context.GetContext().GetRegisteredState().Get<CompressedFileWriterBudget>(CompressedFileWriterBudget::KEY);
+	return budget ? budget->allocated_bytes.load() : 0;
+}
+
 bool CompressedFileWriter::OverBudget() const {
 	return budget->allocated_bytes.load() > budget_bytes;
 }

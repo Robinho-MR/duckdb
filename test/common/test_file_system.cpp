@@ -1793,6 +1793,47 @@ TEST_CASE("files opened with a compression are (de)compressed by the codec funct
 	TestLocalFileSystem().RemoveFile(filepath);
 }
 
+TEST_CASE("compressed files that are written are not reset and are removed when opening fails", "[file_system]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &context = *con.context;
+	auto &vfs = VirtualFileSystem::Get(context);
+	auto &local_fs = TestLocalFileSystem();
+	auto filepath = TestCreatePath("compressed_vfs_write.txt.gz");
+	if (local_fs.FileExists(filepath)) {
+		local_fs.RemoveFile(filepath);
+	}
+	const FileOpenFlags write_flags =
+	    FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE_NEW | FileFlags::FILE_FLAGS_EXCLUSIVE_CREATE;
+
+	// a written compressed file cannot be reset, and is still written completely
+	{
+		auto flags = write_flags;
+		flags.SetCompression(FileCompressionType::GZIP);
+		auto handle = vfs.OpenFile(context, OpenFileInfo(filepath), flags);
+		string payload = "hello";
+		handle->Write(context, &payload[0], payload.size());
+		REQUIRE_THROWS_WITH(handle->Reset(), Catch::Contains("cannot be reset"));
+		handle->Close();
+	}
+	{
+		FileOpenFlags flags = FileFlags::FILE_FLAGS_READ;
+		flags.SetCompression(FileCompressionType::GZIP);
+		auto handle = vfs.OpenFile(context, OpenFileInfo(filepath), flags);
+		char buffer[16];
+		REQUIRE(handle->Read(buffer, sizeof(buffer)) == 5);
+		REQUIRE(string(buffer, 5) == "hello");
+	}
+	local_fs.RemoveFile(filepath);
+
+	// a compression without functions does not leave the file behind
+	auto flags = write_flags;
+	flags.SetCompression(FileCompressionType("no_such_codec"));
+	REQUIRE_THROWS_WITH(vfs.OpenFile(context, OpenFileInfo(filepath), flags),
+	                    Catch::Contains("compression type is not supported"));
+	REQUIRE(!local_fs.FileExists(filepath));
+}
+
 TEST_CASE("JoinPath keeps a remote URL's query string at the end of the path", "[file_system]") {
 	LocalFileSystem fs;
 	// A query string rides at the end, not buried before the appended segment.

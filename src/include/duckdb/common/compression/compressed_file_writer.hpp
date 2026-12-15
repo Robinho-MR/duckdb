@@ -34,6 +34,8 @@ public:
 	//! Compress and write what was not written yet, once all data was written. An empty stream is written as one
 	//! empty frame
 	DUCKDB_API void Finish();
+	//! The size of the input buffers that the compressed file writers of a client hold together
+	DUCKDB_API static idx_t BufferedBytes(ClientContext &context);
 
 private:
 	//! Hand the current frame to the compression
