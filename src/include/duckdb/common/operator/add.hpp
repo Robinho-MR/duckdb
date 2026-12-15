@@ -11,6 +11,7 @@
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/type_util.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/types/cast_helpers.hpp"
 
 namespace duckdb {
@@ -111,12 +112,17 @@ template <>
 bool TryAddOperator::Operation(hugeint_t left, hugeint_t right, hugeint_t &result);
 
 struct AddOperatorOverflowCheck {
+	template <class TA, class TB>
+	static inline ErrorData Error(TA left, TB right) {
+		return ErrorData(OutOfRangeException("Overflow in addition of %s (%s + %s)!", TypeIdToString(GetTypeId<TA>()),
+		                                     NumericHelper::ToString(left), NumericHelper::ToString(right)));
+	}
+
 	template <class TA, class TB, class TR>
 	static inline TR Operation(TA left, TB right) {
 		TR result;
 		if (!TryAddOperator::Operation(left, right, result)) {
-			throw OutOfRangeException("Overflow in addition of %s (%s + %s)!", TypeIdToString(GetTypeId<TA>()),
-			                          NumericHelper::ToString(left), NumericHelper::ToString(right));
+			Error<TA, TB>(left, right).Throw();
 		}
 		return result;
 	}

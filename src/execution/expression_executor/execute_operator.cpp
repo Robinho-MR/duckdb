@@ -137,9 +137,28 @@ bool ExpressionExecutor::ExecuteErrorCapture(const Expression &child, Expression
                                              const SelectionVector *sel, idx_t count, Vector &values,
                                              optional_ptr<Vector> error_flags) {
 	try {
+		// functions that support it report errors per row, instead of throwing
+		RowErrors row_errors;
+		child_state.row_errors = row_errors;
 		Execute(child, &child_state, sel, count, values);
-		return true;
+		child_state.row_errors = nullptr;
+		if (row_errors.Count() == 0) {
+			return true;
+		}
+		// rows with an error are NULL
+		values.Flatten();
+		for (auto row : row_errors.Rows()) {
+			FlatVector::SetNull(values, row, true);
+		}
+		if (error_flags) {
+			VectorWriter<bool> flag_writer(*error_flags, count, 0ULL);
+			for (idx_t i = 0; i < count; i++) {
+				flag_writer.WriteValue(row_errors.IsError(i));
+			}
+		}
+		return false;
 	} catch (std::exception &ex) {
+		child_state.row_errors = nullptr;
 		ErrorData error(ex);
 		if (!Exception::IsExecutionError(error.Type())) {
 			throw;
@@ -169,9 +188,17 @@ bool ExpressionExecutor::ExecuteErrorCapture(const Expression &child, Expression
 		Value val(values.GetType());
 		bool has_error = false;
 		try {
+			RowErrors row_errors;
+			child_state.row_errors = row_errors;
 			Execute(child, &child_state, &selvec, 1, intermediate.data[0]);
-			val = intermediate.GetValue(0, 0);
+			child_state.row_errors = nullptr;
+			if (row_errors.Count() > 0) {
+				has_error = true;
+			} else {
+				val = intermediate.GetValue(0, 0);
+			}
 		} catch (std::exception &ex) {
+			child_state.row_errors = nullptr;
 			ErrorData error(ex);
 			if (!Exception::IsExecutionError(error.Type())) {
 				throw;
