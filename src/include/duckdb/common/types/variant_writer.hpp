@@ -79,7 +79,8 @@ private:
 
 	void WriteNode(const VariantNode &node, VariantLogicalType type_id) {
 		auto &builder = BeginRow();
-		if (type_id == VariantLogicalType::OBJECT || type_id == VariantLogicalType::ARRAY) {
+		if (type_id == VariantLogicalType::OBJECT || type_id == VariantLogicalType::ARRAY ||
+		    type_id == VariantLogicalType::TYPE) {
 			EmitContainer(node, builder);
 		} else {
 			builder.EmitPrimitiveNode(node, type_id);

@@ -106,6 +106,8 @@ public:
 			auto nested_data = VariantUtils::DecodeNestedData(variant, row, values_idx);
 			return Visitor::VisitObject(variant, row, nested_data, depth, std::forward<Args>(args)...);
 		}
+		case VariantLogicalType::TYPE:
+			return Visitor::VisitType(variant, row, values_idx, depth, std::forward<Args>(args)...);
 		case VariantLogicalType::TIME_MICROS:
 			return Visitor::VisitTime(Load<dtime_t>(ptr), std::forward<Args>(args)...);
 		case VariantLogicalType::TIME_NANOS:
@@ -186,6 +188,8 @@ public:
 			return Visitor::VisitArray(node, depth, std::forward<Args>(args)...);
 		case LogicalTypeId::STRUCT:
 			return Visitor::VisitObject(node, depth, std::forward<Args>(args)...);
+		case LogicalTypeId::TYPE:
+			return Visitor::VisitType(node, depth, std::forward<Args>(args)...);
 		case LogicalTypeId::TIME:
 			return Visitor::VisitTime(node.GetData<dtime_t>(), std::forward<Args>(args)...);
 		case LogicalTypeId::TIME_NS:

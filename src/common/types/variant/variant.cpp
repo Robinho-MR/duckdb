@@ -127,6 +127,9 @@ bool TryVariantTypeFromLogicalTypeId(LogicalTypeId id, VariantLogicalType &resul
 	case LogicalTypeId::GEOGRAPHY:
 		result = VariantLogicalType::GEOGRAPHY;
 		return true;
+	case LogicalTypeId::TYPE:
+		result = VariantLogicalType::TYPE;
+		return true;
 	default:
 		return false;
 	}
