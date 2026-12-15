@@ -1996,7 +1996,7 @@ namespace {
 template <>
 struct EnumStringInfo<DebugVectorVerification> {
 	static constexpr const char *NAME = "DebugVectorVerification";
-	static constexpr uint32_t COUNT = 8;
+	static constexpr uint32_t COUNT = 9;
 	static const StringUtil::EnumStringLiteral *Values() {
 	static constexpr StringUtil::EnumStringLiteral values[] {
 		{ static_cast<uint32_t>(DebugVectorVerification::NONE), "NONE" },
@@ -2006,7 +2006,8 @@ struct EnumStringInfo<DebugVectorVerification> {
 		{ static_cast<uint32_t>(DebugVectorVerification::SEQUENCE_OPERATOR), "SEQUENCE_OPERATOR" },
 		{ static_cast<uint32_t>(DebugVectorVerification::NESTED_SHUFFLE), "NESTED_SHUFFLE" },
 		{ static_cast<uint32_t>(DebugVectorVerification::VARIANT_VECTOR), "VARIANT_VECTOR" },
-		{ static_cast<uint32_t>(DebugVectorVerification::SHREDDED_VECTOR), "SHREDDED_VECTOR" }
+		{ static_cast<uint32_t>(DebugVectorVerification::SHREDDED_VECTOR), "SHREDDED_VECTOR" },
+		{ static_cast<uint32_t>(DebugVectorVerification::FIXED_LENGTH_LIST_VECTOR), "FIXED_LENGTH_LIST_VECTOR" }
 	};
 	return values;
 	}
@@ -7944,7 +7945,7 @@ namespace {
 template <>
 struct EnumStringInfo<VectorBufferType> {
 	static constexpr const char *NAME = "VectorBufferType";
-	static constexpr uint32_t COUNT = 10;
+	static constexpr uint32_t COUNT = 11;
 	static const StringUtil::EnumStringLiteral *Values() {
 	static constexpr StringUtil::EnumStringLiteral values[] {
 		{ static_cast<uint32_t>(VectorBufferType::STANDARD_BUFFER), "STANDARD_BUFFER" },
@@ -7956,7 +7957,8 @@ struct EnumStringInfo<VectorBufferType> {
 		{ static_cast<uint32_t>(VectorBufferType::FSST_BUFFER), "FSST_BUFFER" },
 		{ static_cast<uint32_t>(VectorBufferType::SHREDDED_BUFFER), "SHREDDED_BUFFER" },
 		{ static_cast<uint32_t>(VectorBufferType::SEQUENCE_BUFFER), "SEQUENCE_BUFFER" },
-		{ static_cast<uint32_t>(VectorBufferType::SHARED_DATA_BUFFER), "SHARED_DATA_BUFFER" }
+		{ static_cast<uint32_t>(VectorBufferType::SHARED_DATA_BUFFER), "SHARED_DATA_BUFFER" },
+		{ static_cast<uint32_t>(VectorBufferType::FIXED_LENGTH_LIST_BUFFER), "FIXED_LENGTH_LIST_BUFFER" }
 	};
 	return values;
 	}
@@ -7989,7 +7991,7 @@ namespace {
 template <>
 struct EnumStringInfo<VectorType> {
 	static constexpr const char *NAME = "VectorType";
-	static constexpr uint32_t COUNT = 6;
+	static constexpr uint32_t COUNT = 7;
 	static const StringUtil::EnumStringLiteral *Values() {
 	static constexpr StringUtil::EnumStringLiteral values[] {
 		{ static_cast<uint32_t>(VectorType::FLAT_VECTOR), "FLAT_VECTOR" },
@@ -7997,7 +7999,8 @@ struct EnumStringInfo<VectorType> {
 		{ static_cast<uint32_t>(VectorType::CONSTANT_VECTOR), "CONSTANT_VECTOR" },
 		{ static_cast<uint32_t>(VectorType::DICTIONARY_VECTOR), "DICTIONARY_VECTOR" },
 		{ static_cast<uint32_t>(VectorType::SEQUENCE_VECTOR), "SEQUENCE_VECTOR" },
-		{ static_cast<uint32_t>(VectorType::SHREDDED_VECTOR), "SHREDDED_VECTOR" }
+		{ static_cast<uint32_t>(VectorType::SHREDDED_VECTOR), "SHREDDED_VECTOR" },
+		{ static_cast<uint32_t>(VectorType::FIXED_LENGTH_LIST_VECTOR), "FIXED_LENGTH_LIST_VECTOR" }
 	};
 	return values;
 	}
