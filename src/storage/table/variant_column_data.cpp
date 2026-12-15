@@ -389,8 +389,9 @@ struct VariantShreddedAppendInput {
 //! A value inside a VARIANT that engines of an older storage version cannot read back
 enum class VariantUnsupportedValue : uint8_t { NONE, WIDE_DECIMAL, GEOGRAPHY };
 
-//! Finds a value in a VARIANT that the given storage version cannot represent
-static VariantUnsupportedValue FindUnsupportedValue(const VariantNode &root, StorageVersion storage_version) {
+//! Finds a value in a VARIANT that the given storage version cannot represent, and whether it contains ALIASED values
+static VariantUnsupportedValue FindUnsupportedValue(const VariantNode &root, StorageVersion storage_version,
+                                                    bool &has_aliased) {
 	const bool check_wide_decimals = storage_version < Decimal::WIDE_VERSION_ADDED;
 	const bool check_geography = storage_version < Geometry::GEOGRAPHY_VERSION_ADDED;
 	// an explicit work list, deeply nested values must not consume stack
@@ -399,6 +400,7 @@ static VariantUnsupportedValue FindUnsupportedValue(const VariantNode &root, Sto
 	while (!pending.empty()) {
 		auto node = pending.back();
 		pending.pop_back();
+		has_aliased = has_aliased || node.HasAlias();
 		switch (node.GetTypeId()) {
 		case LogicalTypeId::DECIMAL:
 			if (check_wide_decimals && Decimal::IsWide(node.GetDecimalProperties().width)) {
@@ -427,18 +429,21 @@ static VariantUnsupportedValue FindUnsupportedValue(const VariantNode &root, Sto
 	return VariantUnsupportedValue::NONE;
 }
 
-//! The unshredded payload stores values as they are, so a storage version that predates a value's type refuses it
-static void CheckStorageVersionSupport(StorageManager &storage_manager, const Vector &vector, idx_t count) {
+//! Checks that the values can be stored in the storage version. Returns whether the ALIASED values have to be stored
+//! as their underlying value, as the storage version predates them.
+static bool CheckStorageVersionSupport(StorageManager &storage_manager, const Vector &vector, idx_t count) {
 	const auto storage_version = storage_manager.GetStorageVersion();
-	if (storage_version >= Decimal::WIDE_VERSION_ADDED && storage_version >= Geometry::GEOGRAPHY_VERSION_ADDED) {
-		return;
+	if (storage_version >= Decimal::WIDE_VERSION_ADDED && storage_version >= Geometry::GEOGRAPHY_VERSION_ADDED &&
+	    storage_version >= Variant::ALIASED_VERSION_ADDED) {
+		return false;
 	}
+	bool has_aliased = false;
 	VariantIterator iterator(vector);
 	for (idx_t row = 0; row < count; row++) {
 		if (!iterator.RowIsValid(row)) {
 			continue;
 		}
-		auto unsupported = FindUnsupportedValue(iterator.Root(row), storage_version);
+		auto unsupported = FindUnsupportedValue(iterator.Root(row), storage_version, has_aliased);
 		if (unsupported == VariantUnsupportedValue::NONE) {
 			continue;
 		}
@@ -455,6 +460,7 @@ static void CheckStorageVersionSupport(StorageManager &storage_manager, const Ve
 		                            Decimal::MAX_WIDTH_INT128, required, storage_manager.GetAttached().GetName(),
 		                            current);
 	}
+	return has_aliased && storage_version < Variant::ALIASED_VERSION_ADDED;
 }
 
 void VariantColumnData::Append(ColumnAppendState &state, const Vector &vector, idx_t count) {
@@ -464,7 +470,13 @@ void VariantColumnData::Append(ColumnAppendState &state, const Vector &vector, i
 		Append(state, append_vector, count);
 		return;
 	}
-	CheckStorageVersionSupport(GetStorageManager(), vector, count);
+	if (CheckStorageVersionSupport(GetStorageManager(), vector, count)) {
+		// the storage version predates ALIASED values: store their underlying value instead
+		Vector unaliased(LogicalType::VARIANT(), count);
+		VariantUtils::ToVariant(VariantIterator(vector), count, unaliased, false);
+		Append(state, unaliased, count);
+		return;
+	}
 
 	// append the null values
 	validity->Append(state.child_appends[0], vector, count);

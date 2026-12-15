@@ -22,6 +22,8 @@ static void TypeofUnshredded(const Vector &variant_vec, idx_t count, Vector &res
 	//! Reused across rows to avoid allocating per row
 	string type_str;
 	vector<string_t> object_keys;
+	//! Only built once a row holds a value of an aliased type
+	unique_ptr<VariantIterator> aliased_values;
 	for (idx_t i = 0; i < count; i++) {
 		if (!variant.RowIsValid(i)) {
 			result_data.WriteValue(string_t("VARIANT_NULL"));
@@ -30,7 +32,13 @@ static void TypeofUnshredded(const Vector &variant_vec, idx_t count, Vector &res
 
 		auto type = variant.GetTypeId(i, 0);
 
-		if (IsPrimitiveType(type)) {
+		if (type == VariantLogicalType::ALIASED) {
+			if (!aliased_values) {
+				aliased_values = make_uniq<VariantIterator>(variant_vec);
+			}
+			//! The name of the type, including its modifiers
+			type_str = aliased_values->Root(i).GetType().ToString();
+		} else if (IsPrimitiveType(type)) {
 			if (type != VariantLogicalType::DECIMAL) {
 				type_str = EnumUtil::ToString(type);
 			} else {
@@ -78,7 +86,10 @@ static void TypeofShredded(const Vector &variant_vec, idx_t count, Vector &resul
 
 		auto type = VariantNodeStorageAccess::GetStorageType(root);
 
-		if (IsPrimitiveType(type)) {
+		if (root.HasAlias()) {
+			//! The name of the type, including its modifiers
+			type_str = root.GetType().ToString();
+		} else if (IsPrimitiveType(type)) {
 			if (type != VariantLogicalType::DECIMAL) {
 				type_str = EnumUtil::ToString(type);
 			} else {
