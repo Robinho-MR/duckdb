@@ -102,11 +102,11 @@ public:
 	static void ListReduceFunction(DataChunk &args, ExpressionState &state, Vector &result);
 
 public:
-	//! Lambda expressions can only be executed on one STANDARD_VECTOR_SIZE list child elements at a time, so for
-	//! list_transform and list_filter we need to prepare the input vectors for the lambda expression.  In list_reduce
-	//! the input size can never exceed row_count so it doesn't need ColumnInfo.
+	//! For list_transform and list_filter we need to prepare the input vectors for the lambda expression: every list
+	//! child element is paired with the row it originates from.  In list_reduce the input size can never exceed
+	//! row_count so it doesn't need ColumnInfo.
 	struct ColumnInfo {
-		explicit ColumnInfo(Vector &vector) : vector(vector), sel(SelectionVector(STANDARD_VECTOR_SIZE)) {};
+		explicit ColumnInfo(Vector &vector) : vector(vector) {};
 
 		//! The original vector taken from args
 		reference<Vector> vector;
@@ -114,6 +114,13 @@ public:
 		SelectionVector sel;
 		//! The unified vector format of the original vector
 		UnifiedVectorFormat format;
+
+		//! Ensures the selection vector can hold the given number of entries
+		void ReserveSelection(idx_t count) {
+			if (sel.Capacity() < count) {
+				sel.Initialize(count);
+			}
+		}
 	};
 
 	//! LambdaInfo sets up and stores the information needed by all lambda functions

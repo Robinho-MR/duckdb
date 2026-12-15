@@ -296,6 +296,12 @@ unique_ptr<ExpressionState> ExpressionExecutor::InitializeState(const Expression
 
 void ExpressionExecutor::Execute(const Expression &expr, ExpressionState *state, const SelectionVector *sel,
                                  idx_t count, Vector &result) {
+	if (count > STANDARD_VECTOR_SIZE && expr.GetExpressionClass() != ExpressionClass::BOUND_REF &&
+	    result.GetVectorType() == VectorType::FLAT_VECTOR) {
+		// results are allocated for STANDARD_VECTOR_SIZE rows - grow them (to a power of two) for larger inputs
+		// BoundReferenceExpression shares the buffer of its source - we cannot resize it
+		result.Reserve(count);
+	}
 #ifdef DEBUG
 	// The result vector must be used for the first time, or must be reset.
 	// Otherwise, the validity mask can contain previous (now incorrect) data.
@@ -398,7 +404,9 @@ idx_t ExpressionExecutor::DefaultSelect(const Expression &expr, ExpressionState 
 	// resolve the true/false expression first
 	// then use that to generate the selection vector
 	bool intermediate_bools[STANDARD_VECTOR_SIZE];
-	Vector intermediate(LogicalType::BOOLEAN, data_ptr_cast(intermediate_bools), STANDARD_VECTOR_SIZE);
+	Vector intermediate = count > STANDARD_VECTOR_SIZE
+	                          ? Vector(LogicalType::BOOLEAN, count)
+	                          : Vector(LogicalType::BOOLEAN, data_ptr_cast(intermediate_bools), STANDARD_VECTOR_SIZE);
 	Execute(expr, state, sel, count, intermediate);
 
 	if (!sel && intermediate.GetVectorType() == VectorType::FLAT_VECTOR &&

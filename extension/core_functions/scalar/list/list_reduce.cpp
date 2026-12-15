@@ -193,6 +193,7 @@ bool ExecuteReduce(const idx_t loops, ReduceExecuteInfo &execute_info, LambdaFun
 	}
 
 	result_chunk.Reset();
+	result_chunk.data[0].Reserve(reduced_row_idx);
 	result_chunk.SetChildCardinality(reduced_row_idx);
 	execute_info.expr_executor->Execute(input_chunk, result_chunk);
 

@@ -234,7 +234,7 @@ static void DeserializeField(const LogicalType &type, const AggregateStateField 
 		break;
 	}
 	case AggregateFieldKind::SORT_KEY: {
-		Vector sort_keys(LogicalType::BLOB);
+		Vector sort_keys(LogicalType::BLOB, count);
 		CreateSortKeyHelpers::CreateSortKey(
 		    input_vec, count, OrderModifiers(field.sort_key_order, OrderByNullType::NULLS_LAST), sort_keys);
 		auto *key_data = FlatVector::GetData<string_t>(sort_keys);
