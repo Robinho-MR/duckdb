@@ -6,7 +6,7 @@
 #include "duckdb/common/thread.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/execution/expression_executor.hpp"
-#include "duckdb/execution/index/art/art.hpp"
+#include "duckdb/execution/index/bound_index.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/profiler/profiling_utils.hpp"
 #include "duckdb/main/query_profiler.hpp"
@@ -43,11 +43,11 @@ static bool CanRebuildExistingIndexesAfterVacuum(DataTableInfo &info, AttachedDa
 	}
 	// Rebuild only applies when there are indexes to rebuild: indexless tables use the NO_INDEXES strategy.
 	auto &indexes = info.GetIndexes();
-	return !indexes.Empty() && indexes.AllIndexesBoundOfType(ART::TYPE_NAME);
+	return !indexes.Empty() && indexes.AllIndexesSupportVacuumRebuild();
 }
 
 //! Returns true if checkpoint vacuum can incrementally remap every index: rowid gaps are persistable and
-//! every index is a bound ART without legacy-encoded geometry keys. If set, remap_indexes is filled with the indexes.
+//! every index is bound and supports remapping its row IDs. If set, remap_indexes is filled with the indexes.
 static bool CanVacuumRemap(DataTableInfo &table_info, AttachedDatabase &attached,
                            optional_ptr<vector<shared_ptr<IndexEntry>>> remap_indexes) {
 	if (remap_indexes) {
@@ -59,15 +59,14 @@ static bool CanVacuumRemap(DataTableInfo &table_info, AttachedDatabase &attached
 	bool any_index = false;
 	for (auto entry : table_info.GetIndexes().IndexEntries()) {
 		any_index = true;
-		if (entry->GetBindState() != IndexBindState::BOUND || entry->GetIndexType() != ART::TYPE_NAME) {
+		if (entry->GetBindState() != IndexBindState::BOUND) {
 			if (remap_indexes) {
 				remap_indexes->clear();
 			}
 			return false;
 		}
-		const auto art = entry->GetReadHandle<ART>();
-		// Remap regenerates keys from column values, which cannot reproduce legacy-encoded geometry keys.
-		if (art->HasLegacyGeometryKeys()) {
+		const auto index = entry->GetReadHandle<BoundIndex>();
+		if (!index->SupportsVacuumRemap()) {
 			if (remap_indexes) {
 				remap_indexes->clear();
 			}

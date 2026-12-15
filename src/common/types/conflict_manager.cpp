@@ -1,7 +1,7 @@
 #include "duckdb/common/types/conflict_manager.hpp"
 
 #include "duckdb/common/types/constraint_conflict_info.hpp"
-#include "duckdb/execution/index/art/art.hpp"
+#include "duckdb/execution/index/bound_index.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/transaction/local_storage.hpp"
 
