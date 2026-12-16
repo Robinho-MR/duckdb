@@ -1747,10 +1747,10 @@ functions:
 
       A multi-file function registered with `[[connection_register_multi_file_function]]` or
       `[[extension_register_multi_file_function]]` binds the function it wraps for each of the first files of a scan
-      (see `[[multi_file_function_set_maximum_sample_files]]`) and combines the columns they bound to by name, taking
-      the highest type of every column. It invokes the callback with the bind data of those files when it needs more
-      than that - e.g. to determine the schema of the scan as if all sampled files had been one - and the callback can
-      declare the combined columns and the bind data every file of the scan is bound with from then on. Without a
+      (the `maximum_sample_files` option of the call sets how many) and combines the columns they bound to by name,
+      taking the highest type of every column. It invokes the callback with the bind data of those files when it needs
+      more than that - e.g. to determine the schema of the scan as if all sampled files had been one - and the callback
+      can declare the combined columns and the bind data every file of the scan is bound with from then on. Without a
       callback the columns of the files are combined by name only, and every file is bound on its own.
     parameters:
       function:
@@ -2182,63 +2182,6 @@ functions:
         type: idx
         description: The length of `extension` in bytes. `extension` need not be null-terminated and may be NULL only
           when this is 0.
-      err:
-        type: error_info
-        indirection: 1
-        description: Optional. On failure, receives an opaque info handle the caller must destroy via
-          `[[error_info_destroy]]`.
-    return_type: ERROR
-
-  multi_file_function_set_maximum_sample_files:
-    lifecycle:
-      - ["unstable", "v2.0.0", "2026-11-10"]
-    description: |
-      Sets how many files the function samples by default to determine the schema of a scan.
-
-      Optional: without it only the first file is sampled. The single-file function is bound for each of the sampled
-      files and, when it has a combine schema callback (see `[[table_function_set_combine_schema_callback]]`), the
-      schemas of the files are combined with it. The maximum `idx_t` samples all files; the count must be at least 1. A
-      named parameter of the single-file function can override it per call, see
-      `[[multi_file_function_set_sample_files_parameter]]`.
-    parameters:
-      function:
-        type: multi_file_function
-        description: The function to set the number of sampled files of.
-      count:
-        type: idx
-        description: The number of files to sample.
-      err:
-        type: error_info
-        indirection: 1
-        description: Optional. On failure, receives an opaque info handle the caller must destroy via
-          `[[error_info_destroy]]`.
-    return_type: ERROR
-
-  multi_file_function_set_sample_files_parameter:
-    lifecycle:
-      - ["unstable", "v2.0.0", "2026-11-10"]
-    description: |
-      Sets the name of the named parameter of the single-file function that sets how many files are sampled to determine
-      the schema of a scan.
-
-      Optional. A call that passes the parameter samples that many files instead of the default (see
-      `[[multi_file_function_set_maximum_sample_files]]`); a value that is not usable as a count is left to the
-      single-file function to report when it binds. The parameter is still forwarded to the single-file function as
-      given. The name is borrowed and copied.
-    parameters:
-      function:
-        type: multi_file_function
-        description: The function to set the sample files parameter of.
-      name:
-        type: char
-        indirection: 1
-        const: true
-        kind: IN
-        description: The name of the named parameter. Borrowed and copied.
-      name_length:
-        type: idx
-        description: The length of `name` in bytes. `name` need not be null-terminated and may be NULL only when this is
-          0.
       err:
         type: error_info
         indirection: 1

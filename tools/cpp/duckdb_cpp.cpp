@@ -6373,17 +6373,6 @@ auto MultiFileFunction::SetFileExtension(const std::string &extension) & -> Mult
 	return *this;
 }
 
-auto MultiFileFunction::SetMaximumSampleFiles(idx_t count) & -> MultiFileFunction & {
-	CheckedAPICall(duckdb_v2_multi_file_function_set_maximum_sample_files, handle(), count);
-	return *this;
-}
-
-auto MultiFileFunction::SetSampleFilesParameter(const std::string &name) & -> MultiFileFunction & {
-	auto view = ToStr(name);
-	CheckedAPICall(duckdb_v2_multi_file_function_set_sample_files_parameter, handle(), view.data(), view.size());
-	return *this;
-}
-
 auto MultiFileFunction::PrepareRegistration() -> void {
 }
 

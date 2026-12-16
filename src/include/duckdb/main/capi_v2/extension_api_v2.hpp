@@ -1444,11 +1444,6 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_add_virtual_column)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t identifier, const char *name, idx_t name_length,
 	 duckdb_v2_logical_type_handle type, duckdb_v2_error_info_handle *err);
-	DUCKDB_V2_ERROR(*duckdb_v2_multi_file_function_set_maximum_sample_files)
-	(duckdb_v2_multi_file_function_handle function, idx_t count, duckdb_v2_error_info_handle *err);
-	DUCKDB_V2_ERROR(*duckdb_v2_multi_file_function_set_sample_files_parameter)
-	(duckdb_v2_multi_file_function_handle function, const char *name, idx_t name_length,
-	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_bind_data)
 	(duckdb_v2_table_function_bind_info_handle info, void **data, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_count)
@@ -2578,10 +2573,6 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_stats_get_value = duckdb_v2_stats_get_value;
 	result.duckdb_v2_stats_set_value = duckdb_v2_stats_set_value;
 	result.duckdb_v2_table_function_bind_add_virtual_column = duckdb_v2_table_function_bind_add_virtual_column;
-	result.duckdb_v2_multi_file_function_set_maximum_sample_files =
-	    duckdb_v2_multi_file_function_set_maximum_sample_files;
-	result.duckdb_v2_multi_file_function_set_sample_files_parameter =
-	    duckdb_v2_multi_file_function_set_sample_files_parameter;
 	result.duckdb_v2_table_function_bind_get_expected_bind_data = duckdb_v2_table_function_bind_get_expected_bind_data;
 	result.duckdb_v2_table_function_bind_get_expected_column_count =
 	    duckdb_v2_table_function_bind_get_expected_column_count;
