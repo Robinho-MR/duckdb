@@ -869,8 +869,8 @@ unique_ptr<GlobalTableFunctionState> DuckTableScanInitGlobal(ClientContext &cont
 	}
 
 	// Check if row_number column is requested and initialize row_number_base
-	for (idx_t i = 0; i < input.column_ids.size(); i++) {
-		if (input.column_ids[i] == COLUMN_IDENTIFIER_ROW_NUMBER) {
+	for (idx_t i = 0; i < input.column_indexes.size(); i++) {
+		if (bind_data.table.GetColumnKind(input.column_indexes[i]) == ColumnKind::ROW_NUMBER) {
 			g_state->state.scan_state.row_number_base = 0;
 			claim_mode = ParallelScanClaimMode::LOCKED;
 			break;
@@ -888,7 +888,7 @@ unique_ptr<GlobalTableFunctionState> DuckTableScanInitGlobal(ClientContext &cont
 	auto &duck_table = bind_data.table.Cast<DuckTableEntry>();
 	const auto &columns = duck_table.GetColumns();
 	for (const auto &col_idx : input.column_indexes) {
-		if (col_idx.IsRowIdColumn() || col_idx.IsRowNumberColumn()) {
+		if (IsVirtualColumnKind(bind_data.table.GetColumnKind(col_idx))) {
 			g_state->scanned_types.emplace_back(LogicalType::ROW_TYPE);
 		} else if (col_idx.HasType()) {
 			g_state->scanned_types.push_back(col_idx.GetScanType());
@@ -915,7 +915,7 @@ unique_ptr<GlobalTableFunctionState> DuckIndexScanInitGlobal(ClientContext &cont
 	const auto &columns = duck_table.GetColumns();
 	for (const auto &col_idx : input.column_indexes) {
 		storage_ids.push_back(bind_data.table.GetStorageIndex(col_idx));
-		if (col_idx.IsRowIdColumn()) {
+		if (bind_data.table.GetColumnKind(col_idx) == ColumnKind::ROW_ID) {
 			g_state->scanned_types.emplace_back(LogicalType::ROW_TYPE);
 		} else if (col_idx.HasType()) {
 			g_state->scanned_types.emplace_back(col_idx.GetScanType());
@@ -973,7 +973,8 @@ unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
 
 	// Row fetch can produce row IDs, but not other virtual columns such as row_number.
 	for (const auto &column : input.column_indexes) {
-		if (column.IsVirtualColumn() && !column.IsRowIdColumn()) {
+		auto kind = duck_table.GetColumnKind(column);
+		if (kind != ColumnKind::REGULAR && kind != ColumnKind::ROW_ID) {
 			return DuckTableScanInitGlobal(context, input, storage, bind_data);
 		}
 	}
@@ -1030,12 +1031,12 @@ unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
 
 static unique_ptr<BaseStatistics> TableScanStatistics(ClientContext &context, TableFunctionGetStatisticsInput &input) {
 	auto &column_id = input.column_index;
-	if (column_id.IsRowIdColumn() || column_id.IsRowNumberColumn()) {
+	auto &bind_data = input.bind_data->Cast<TableScanBindData>();
+	auto &duck_table = bind_data.table.Cast<DuckTableEntry>();
+	if (duck_table.GetColumnKind(column_id) != ColumnKind::REGULAR) {
 		return nullptr;
 	}
 
-	auto &bind_data = input.bind_data->Cast<TableScanBindData>();
-	auto &duck_table = bind_data.table.Cast<DuckTableEntry>();
 	auto &column = duck_table.GetColumn(LogicalIndex(column_id.GetPrimaryIndex()));
 	if (column.Generated()) {
 		return nullptr;
@@ -1170,22 +1171,18 @@ bool TableScanPushdownExpression(ClientContext &context, const LogicalGet &get, 
 	ExpressionIterator::VisitExpression<BoundColumnRefExpression>(expression, [&](const BoundColumnRefExpression &ref) {
 		const auto &column = get.GetColumnIndex(ref.Binding());
 		// Exact predicates must work for sequential scans and ART fetches. Only rowid supports both.
-		if (column.IsVirtualColumn() && column.GetPrimaryIndex() != COLUMN_IDENTIFIER_ROW_ID) {
+		// the other virtual columns are not available to a scan of the index
+		auto kind = get.GetColumnKind(column);
+		if (kind != ColumnKind::REGULAR && kind != ColumnKind::ROW_ID) {
 			supported = false;
 		}
 	});
 	return supported;
 }
 
-virtual_column_map_t TableScanGetVirtualColumns(ClientContext &context, optional_ptr<FunctionData> bind_data_p) {
+vector<column_t> TableScanGetRowIdColumns(ClientContext &context, optional_ptr<const FunctionData> bind_data_p) {
 	auto &bind_data = bind_data_p->Cast<TableScanBindData>();
-	return bind_data.table.GetVirtualColumns();
-}
-
-vector<column_t> TableScanGetRowIdColumns(ClientContext &context, optional_ptr<const FunctionData> bind_data) {
-	vector<column_t> result;
-	result.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
-	return result;
+	return bind_data.table.GetRowIdColumns();
 }
 
 void SetScanOrder(unique_ptr<RowGroupOrderOptions> order_options, cow_ptr<FunctionData> &bind_data_p) {
@@ -1217,13 +1214,14 @@ static string TableScanToSQLGuard(const LogicalGet &get, bool has_input) {
 	}
 	const bool has_filters = get.table_filters.HasFilters() || get.dynamic_filters;
 	for (auto &index : get.GetColumnIds()) {
-		if (index.IsRowNumberColumn() && has_filters) {
+		auto kind = get.GetColumnKind(index);
+		if (kind == ColumnKind::ROW_NUMBER && has_filters) {
 			return "row_number_with_filters";
 		}
-		if (index.IsVirtualColumn() && !index.IsRowIdColumn() && !index.IsRowNumberColumn()) {
+		if (kind != ColumnKind::REGULAR && kind != ColumnKind::ROW_ID && kind != ColumnKind::ROW_NUMBER) {
 			return "virtual_column";
 		}
-		if (!index.IsVirtualColumn()) {
+		if (kind == ColumnKind::REGULAR) {
 			auto &definition = data.table.GetColumn(index.ToLogical());
 			if (!index.IsPushdownExtract() && definition.Type() != get.GetColumnType(index)) {
 				return "column_type";
@@ -1267,7 +1265,6 @@ TableFunction TableScanFunction::GetFunction() {
 	scan_function.serialize = TableScanSerialize;
 	scan_function.deserialize = TableScanDeserialize;
 	scan_function.pushdown_expression = TableScanPushdownExpression;
-	scan_function.get_virtual_columns = TableScanGetVirtualColumns;
 	scan_function.get_row_id_columns = TableScanGetRowIdColumns;
 	scan_function.set_scan_order = SetScanOrder;
 	scan_function.set_partitions_to_scan = SetPartitionsToScan;

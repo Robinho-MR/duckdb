@@ -328,7 +328,7 @@ bool DuckDBReader::TryInitializeScan(ClientContext &context, GlobalTableFunction
 		scan_function = table_entry.GetScanFunction(context, bind_data);
 		for (auto &col : column_indexes) {
 			if (col.GetPrimaryIndex() >= column_count) {
-				col = ColumnIndex(COLUMN_IDENTIFIER_ROW_ID);
+				col = ColumnIndex(table_entry.GetColumns().LogicalColumnCount());
 			} else {
 				auto &column = table_entry.GetColumn(LogicalIndex(col.GetPrimaryIndex()));
 				if (column.Generated()) {
@@ -518,7 +518,8 @@ double DuckDBReader::GetProgressInFile(ClientContext &context) {
 }
 
 void DuckDBReader::AddVirtualColumn(column_t virtual_column_id) {
-	if (virtual_column_id != COLUMN_IDENTIFIER_ROW_ID && virtual_column_id != COLUMN_IDENTIFIER_ROW_NUMBER) {
+	if (virtual_column_id != MultiFileReader::COLUMN_IDENTIFIER_ROW_ID &&
+	    virtual_column_id != MultiFileReader::COLUMN_IDENTIFIER_ROW_NUMBER) {
 		throw InternalException("Unsupported virtual column id %d for duckdb reader", virtual_column_id);
 	}
 }
@@ -655,8 +656,9 @@ FileGlobInput DuckDBMultiFileInfo::GetGlobInput() {
 }
 
 void DuckDBMultiFileInfo::GetVirtualColumns(ClientContext &, MultiFileBindData &, virtual_column_map_t &result) {
-	result.insert(make_pair(COLUMN_IDENTIFIER_ROW_ID, TableColumn("rowid", LogicalType::BIGINT)));
-	result.insert(make_pair(COLUMN_IDENTIFIER_ROW_NUMBER, TableColumn("row_number", LogicalType::BIGINT)));
+	result.insert(make_pair(MultiFileReader::COLUMN_IDENTIFIER_ROW_ID, TableColumn("rowid", LogicalType::BIGINT)));
+	result.insert(
+	    make_pair(MultiFileReader::COLUMN_IDENTIFIER_ROW_NUMBER, TableColumn("row_number", LogicalType::BIGINT)));
 }
 
 void ReadDuckDBAddNamedParameters(TableFunction &table_function) {
@@ -666,10 +668,11 @@ void ReadDuckDBAddNamedParameters(TableFunction &table_function) {
 	});
 }
 
-static vector<column_t> DuckDBGetRowIdColumns(ClientContext &, optional_ptr<const FunctionData>) {
+static vector<column_t> DuckDBGetRowIdColumns(ClientContext &, optional_ptr<const FunctionData> bind_data) {
+	auto &data = bind_data->Cast<MultiFileBindData>();
 	vector<column_t> result;
-	result.emplace_back(MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX);
-	result.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
+	result.emplace_back(data.GetVirtualPosition(MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX));
+	result.emplace_back(data.GetVirtualPosition(MultiFileReader::COLUMN_IDENTIFIER_ROW_ID));
 	return result;
 }
 

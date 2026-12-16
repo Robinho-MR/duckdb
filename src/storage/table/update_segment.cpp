@@ -140,7 +140,7 @@ void UpdateInfo::Initialize(UpdateInfo &info, DuckTableEntry &table_entry, trans
 	info.max = UnsafeNumericCast<sel_t>(capacity);
 	info.row_group_start = row_group_start;
 	info.table = &table_entry;
-	info.column_index = COLUMN_IDENTIFIER_ROW_ID;
+	info.column_index = STORAGE_COLUMN_ROW_ID;
 	info.segment = nullptr;
 	info.vector_index = 0;
 	info.prev = UndoBufferPointer();

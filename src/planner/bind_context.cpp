@@ -216,7 +216,8 @@ static bool ColumnIsGenerated(Binding &binding, column_t index) {
 	if (!catalog_entry) {
 		return false;
 	}
-	if (IsVirtualColumn(index)) {
+	if (index >= binding.GetColumnTypes().size()) {
+		// virtual column
 		return false;
 	}
 	D_ASSERT(catalog_entry->type == CatalogType::TABLE_ENTRY);
@@ -746,7 +747,7 @@ void BindContext::AddBinding(unique_ptr<Binding> binding) {
 
 void BindContext::AddBaseTable(TableIndex index, const Identifier &alias, const vector<Identifier> &names,
                                const vector<LogicalType> &types, vector<ColumnIndex> &bound_column_ids,
-                               TableCatalogEntry &entry, virtual_column_map_t virtual_columns) {
+                               TableCatalogEntry &entry, vector<TableColumn> virtual_columns) {
 	AddBinding(
 	    make_uniq<TableBinding>(alias, types, names, bound_column_ids, &entry, index, std::move(virtual_columns)));
 }
@@ -754,7 +755,7 @@ void BindContext::AddBaseTable(TableIndex index, const Identifier &alias, const 
 void BindContext::AddBaseTable(TableIndex index, const Identifier &alias, const vector<Identifier> &names,
                                const vector<LogicalType> &types, vector<ColumnIndex> &bound_column_ids,
                                TableCatalogEntry &entry, bool add_virtual_columns) {
-	virtual_column_map_t virtual_columns;
+	vector<TableColumn> virtual_columns;
 	if (add_virtual_columns) {
 		virtual_columns = entry.GetVirtualColumns();
 	}
@@ -764,16 +765,17 @@ void BindContext::AddBaseTable(TableIndex index, const Identifier &alias, const 
 void BindContext::AddBaseTable(TableIndex index, const Identifier &alias, const vector<Identifier> &names,
                                const vector<LogicalType> &types, vector<ColumnIndex> &bound_column_ids,
                                const Identifier &table_name) {
-	virtual_column_map_t virtual_columns;
+	vector<TableColumn> virtual_columns;
 	AddBinding(make_uniq<TableBinding>(alias.empty() ? table_name : alias, types, names, bound_column_ids, nullptr,
 	                                   index, std::move(virtual_columns)));
 }
 
 void BindContext::AddTableFunction(TableIndex index, const Identifier &alias, const vector<Identifier> &names,
                                    const vector<LogicalType> &types, vector<ColumnIndex> &bound_column_ids,
-                                   optional_ptr<StandardEntry> entry, virtual_column_map_t virtual_columns) {
-	AddBinding(
-	    make_uniq<TableBinding>(alias, types, names, bound_column_ids, entry, index, std::move(virtual_columns)));
+                                   optional_ptr<StandardEntry> entry, vector<TableColumn> virtual_columns,
+                                   vector<column_t> column_positions) {
+	AddBinding(make_uniq<TableBinding>(alias, types, names, bound_column_ids, entry, index, std::move(virtual_columns),
+	                                   std::move(column_positions)));
 }
 
 static Identifier AddColumnNameToBinding(const Identifier &base_name, identifier_set_t &current_names) {

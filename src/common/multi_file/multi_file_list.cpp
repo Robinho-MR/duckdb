@@ -28,7 +28,7 @@ bool PushdownInternal(ClientContext &context, const MultiFileOptions &options, M
                       vector<unique_ptr<Expression>> &filters, vector<OpenFileInfo> &expanded_files) {
 	HivePartitioningFilterInfo filter_info;
 	for (idx_t i = 0; i < info.column_ids.size(); i++) {
-		if (IsVirtualColumn(info.column_ids[i])) {
+		if (MultiFileReader::IsVirtualColumnId(info.column_ids[i])) {
 			continue;
 		}
 		filter_info.column_map.insert({info.column_names[info.column_ids[i]], i});
@@ -62,7 +62,7 @@ bool PushdownInternal(ClientContext &context, const MultiFileOptions &options, c
 		auto filter_idx = entry.GetIndex();
 		auto &column_idx = column_indexes[filter_idx];
 		auto primary_index = column_idx.GetPrimaryIndex();
-		if (IsVirtualColumn(primary_index)) {
+		if (MultiFileReader::IsVirtualColumnId(primary_index)) {
 			continue;
 		}
 		auto column_ref =

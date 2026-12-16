@@ -45,13 +45,15 @@ static LogicalPlanVerificationResult<ExportedRowId> ExportedRowIdName(const Tabl
                                                                       const LogicalPlanVerificationPath &path) {
 	auto row_id_columns = table.GetRowIdColumns();
 	auto virtual_columns = table.GetVirtualColumns();
+	const auto first_virtual_column = table.GetColumns().LogicalColumnCount();
 	optional<column_t> selected;
 	idx_t ordinal = 0;
 	if (row_id_columns.size() == 1) {
 		selected = row_id_columns[0];
 	} else {
 		for (idx_t i = 0; i < row_id_columns.size(); i++) {
-			if (row_id_columns[i] == COLUMN_IDENTIFIER_ROW_ID) {
+			if (row_id_columns[i] >= first_virtual_column &&
+			    virtual_columns[row_id_columns[i] - first_virtual_column].kind == ColumnKind::ROW_ID) {
 				selected = row_id_columns[i];
 				ordinal = i;
 				break;
@@ -60,9 +62,8 @@ static LogicalPlanVerificationResult<ExportedRowId> ExportedRowIdName(const Tabl
 	}
 	optional_ptr<const TableColumn> column;
 	if (selected) {
-		auto entry = virtual_columns.find(*selected);
-		if (entry != virtual_columns.end()) {
-			column = &entry->second;
+		if (*selected >= first_virtual_column && *selected - first_virtual_column < virtual_columns.size()) {
+			column = &virtual_columns[*selected - first_virtual_column];
 		}
 	}
 	if (!column || table.ColumnExists(column->name)) {
@@ -571,7 +572,7 @@ ReturningBindingContext(ClientContext &client, const LogicalProjection &projecti
 		                ResolvedSQLColumnReference {{column.Name()}, column.Type()});
 	}
 	for (auto &entry : table.GetVirtualColumns()) {
-		statement_columns.push_back(entry.second);
+		statement_columns.push_back(entry);
 	}
 	optional<LogicalPlanVerificationIssue> unsupported;
 	for (auto &expression : projection.expressions) {

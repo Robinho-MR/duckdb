@@ -127,14 +127,18 @@ public:
 public:
 	TableBinding(const Identifier &alias, vector<LogicalType> types, vector<Identifier> names,
 	             vector<ColumnIndex> &bound_column_ids, optional_ptr<StandardEntry> entry, TableIndex index,
-	             virtual_column_map_t virtual_columns);
+	             vector<TableColumn> virtual_columns, vector<column_t> column_positions = vector<column_t>());
 
 	//! A reference to the set of bound column ids
 	vector<ColumnIndex> &bound_column_ids;
 	//! The underlying catalog entry (if any)
 	optional_ptr<StandardEntry> entry;
-	//! Virtual columns
-	virtual_column_map_t virtual_columns;
+	//! The virtual columns of the scan. They are found under the binding index types.size() + i (i.e. after the
+	//! columns of the schema, which are what the binding exposes)
+	vector<TableColumn> virtual_columns;
+	//! The column id (position in the scan) of every binding index, the virtual columns included. If empty, the
+	//! columns of the schema are the first columns of the scan, directly followed by the virtual columns
+	vector<column_t> column_positions;
 
 public:
 	unique_ptr<ParsedExpression> ExpandGeneratedColumn(const Identifier &column_name);
@@ -145,7 +149,9 @@ public:
 	const vector<ColumnIndex> &GetBoundColumnIds() const;
 
 protected:
-	ColumnBinding GetColumnBinding(column_t column_index);
+	//! The column id of a binding index
+	column_t GetColumnId(column_t binding_index) const;
+	ColumnBinding GetColumnBinding(column_t column_id);
 };
 
 //! DummyBinding is like the Binding, except the alias and index are set by default.

@@ -353,9 +353,6 @@ static unique_ptr<GlobalTableFunctionState> ReadSingleCSVFileInitGlobal(ClientCo
 	auto &file_scan = *result->file_scan;
 	for (auto &column_index : input.column_indexes) {
 		const auto col_id = column_index.GetPrimaryIndex();
-		if (IsVirtualColumn(col_id)) {
-			continue;
-		}
 		file_scan.column_ids.push_back(MultiFileLocalColumnId(col_id));
 	}
 	// the index of this file in the scan it is part of - it identifies the file in the rejects tables

@@ -451,8 +451,8 @@ BoundStatement Binder::BindNode(MergeQueryNode &node) {
 		unique_ptr<LogicalOperator> index_as_logicaloperator = std::move(merge_into);
 
 		// add the merge_action virtual column
-		virtual_column_map_t virtual_columns;
-		virtual_columns.insert(make_pair(VIRTUAL_COLUMN_START, TableColumn("merge_action", LogicalType::VARCHAR)));
+		vector<TableColumn> virtual_columns;
+		virtual_columns.emplace_back("merge_action", LogicalType::VARCHAR, ColumnKind::VIRTUAL);
 		return BindReturning(std::move(node.returning_list), table, table_alias, merge_table_index,
 		                     std::move(index_as_logicaloperator), std::move(virtual_columns));
 	}

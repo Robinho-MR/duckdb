@@ -84,7 +84,8 @@ unique_ptr<ArrowArrayStreamWrapper> ProduceArrowScan(const ArrowScanFunctionData
 	auto &arrow_types = function.arrow_table.GetColumns();
 	for (idx_t idx = 0; idx < column_ids.size(); idx++) {
 		auto col_idx = column_ids[idx];
-		if (col_idx != COLUMN_IDENTIFIER_ROW_ID) {
+		// a column past the columns of the arrow table is a virtual column, which arrow does not provide
+		if (col_idx < function.all_types.size()) {
 			auto &schema = *function.schema_root.arrow_schema.children[col_idx];
 			arrow_types.at(col_idx)->ThrowIfInvalid();
 			parameters.projected_columns.projection_map[idx] = schema.name;
@@ -131,7 +132,7 @@ unique_ptr<GlobalTableFunctionState> ArrowTableFunction::ArrowScanInitGlobal(Cli
 	if (!input.projection_ids.empty()) {
 		result->projection_ids = input.projection_ids;
 		for (const auto &col_idx : input.column_ids) {
-			if (col_idx == COLUMN_IDENTIFIER_ROW_ID) {
+			if (col_idx >= bind_data.all_types.size()) {
 				result->scanned_types.emplace_back(LogicalType::ROW_TYPE);
 			} else {
 				result->scanned_types.push_back(bind_data.all_types[col_idx]);

@@ -47,7 +47,7 @@ BaseTableColumnInfo FindBaseTableColumn(LogicalOperator &op, ColumnBinding bindi
 			throw InternalException("Projection ids should not exist here");
 		}
 		auto base_column_id = get.GetColumnIndex(binding.column_index);
-		if (base_column_id.IsVirtualColumn()) {
+		if (get.IsVirtualColumn(base_column_id)) {
 			//! Virtual column (like ROW_ID) does not have a ColumnDefinition entry in the TableCatalogEntry
 			return result;
 		}

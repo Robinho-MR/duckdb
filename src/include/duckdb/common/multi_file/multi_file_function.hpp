@@ -122,7 +122,6 @@ public:
 		projection_pushdown = true;
 		pushdown_complex_filter = MultiFileComplexFilterPushdown;
 		get_partition_info = MultiFileGetPartitionInfo;
-		get_virtual_columns = MultiFileGetVirtualColumns;
 		get_metrics = MultiFileGetMetrics;
 		MultiFileReader::AddParameters(*this, parameters);
 	}
@@ -294,8 +293,47 @@ public:
 			}
 			throw NotImplementedException("Unimplemented option %s", kv.first);
 		}
-		return MultiFileBindInternal(context, std::move(multi_file_reader), std::move(file_list), return_types, names,
-		                             std::move(file_options), std::move(options), std::move(interface));
+		auto result = MultiFileBindInternal(context, std::move(multi_file_reader), std::move(file_list), return_types,
+		                                    names, std::move(file_options), std::move(options), std::move(interface));
+		AddVirtualColumns(context, input, result->Cast<MultiFileBindData>(), return_types, names);
+		return result;
+	}
+
+	//! Emit the virtual columns of the scan after the regular columns, recording their reader-level ids
+	static void AddVirtualColumns(ClientContext &context, TableFunctionBindInput &input, MultiFileBindData &bind_data,
+	                              vector<LogicalType> &return_types, vector<Identifier> &names) {
+		bind_data.virtual_column_start = return_types.size();
+		bind_data.virtual_column_ids.clear();
+		if (IsEmptyResult(bind_data) || !input.table_function.projection_pushdown) {
+			// virtual columns are only scanned when they are asked for, which needs projection pushdown
+			return;
+		}
+		virtual_column_map_t virtual_columns;
+		MultiFileReader::GetVirtualColumns(context, bind_data.reader_bind, virtual_columns);
+		bind_data.interface->GetVirtualColumns(context, bind_data, virtual_columns);
+		if (bind_data.file_options.file_row_number) {
+			// the file_row_number column reads from the row number virtual column of the reader
+			auto entry = bind_data.virtual_columns.find(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
+			if (entry != bind_data.virtual_columns.end()) {
+				virtual_columns.insert(*entry);
+			}
+		}
+		vector<column_t> ids;
+		for (auto &entry : virtual_columns) {
+			ids.push_back(entry.first);
+		}
+		// emit in a deterministic order
+		std::sort(ids.begin(), ids.end());
+		for (auto id : ids) {
+			auto &column = virtual_columns.at(id);
+			auto kind = id == MultiFileReader::COLUMN_IDENTIFIER_EMPTY ? ColumnKind::EMPTY : column.kind;
+			if (kind == ColumnKind::REGULAR) {
+				kind = ColumnKind::VIRTUAL;
+			}
+			input.AddVirtualColumn(return_types, names, column.name, column.type, kind);
+			bind_data.virtual_column_ids.push_back(id);
+		}
+		bind_data.virtual_columns = std::move(virtual_columns);
 	}
 
 	static unique_ptr<FunctionData> MultiFileBindCopy(ClientContext &context, CopyFromFunctionBindInput &input,
@@ -701,7 +739,7 @@ public:
 			} else if (expr_entry != reader.expression_map.end()) {
 				auto &expression = expr_entry->second.expression;
 				intermediate_chunk_types.push_back(expression->GetReturnType());
-			} else if (local_id.IsRowIdColumn()) {
+			} else if (local_id.GetPrimaryIndex() == MultiFileReader::COLUMN_IDENTIFIER_ROW_ID) {
 				//! FIXME: should this generically check for all virtual columns??
 				intermediate_chunk_types.push_back(LogicalType::ROW_TYPE);
 			} else {
@@ -879,12 +917,13 @@ public:
 	                                                                TableFunctionInitInput &input) {
 		auto &bind_data = input.bind_data->CastNoConst<MultiFileBindData>();
 		unique_ptr<MultiFileGlobalState> result;
+		const auto column_indexes = bind_data.ToReaderIndexes(input.column_indexes);
 
 		if (IsEmptyResult(bind_data)) {
 			result = make_uniq<MultiFileGlobalState>(*bind_data.file_list);
 			result->file_list.InitializeScan(result->file_list_scan);
 			result->file_index = 0;
-			result->column_indexes = input.column_indexes;
+			result->column_indexes = column_indexes;
 			result->filters = input.filters.get();
 			result->op = input.op;
 			result->max_threads = 1;
@@ -892,7 +931,7 @@ public:
 		}
 
 		// before instantiating a scan trigger a dynamic filter pushdown if possible
-		auto new_list = MultiFileFilterPushdown(context, bind_data, input.column_indexes, input.filters);
+		auto new_list = MultiFileFilterPushdown(context, bind_data, column_indexes, input.filters);
 		if (new_list) {
 			result = make_uniq<MultiFileGlobalState>(std::move(new_list));
 		} else {
@@ -903,7 +942,7 @@ public:
 
 		auto &global_columns = bind_data.reader_bind.schema.empty() ? bind_data.columns : bind_data.reader_bind.schema;
 		result->multi_file_reader_state = bind_data.multi_file_reader->InitializeGlobalState(
-		    context, bind_data.file_options, bind_data.reader_bind, file_list, global_columns, input.column_indexes);
+		    context, bind_data.file_options, bind_data.reader_bind, file_list, global_columns, column_indexes);
 
 		if (file_list.IsEmpty()) {
 			result->readers.clear();
@@ -926,7 +965,7 @@ public:
 		}
 
 		result->file_index = 0;
-		result->column_indexes = input.column_indexes;
+		result->column_indexes = column_indexes;
 		result->filters = input.filters.get();
 		result->op = input.op;
 		result->global_state = bind_data.interface->InitializeGlobalState(context, bind_data, *result);
@@ -946,8 +985,8 @@ public:
 				if (file_name.path != reader_data->reader->GetFileName()) {
 					InternalException::Throw("Mismatch in filename order and reader order in multi file scan");
 				}
-				auto init_result = InitializeReader(*reader_data, bind_data, input.column_indexes, input.filters,
-				                                    context, file_idx, *result);
+				auto init_result = InitializeReader(*reader_data, bind_data, column_indexes, input.filters, context,
+				                                    file_idx, *result);
 				result->files_opened++;
 				if (init_result == ReaderInitializeType::SKIP_READING_FILE) {
 					//! File can be skipped entirely, close it - the scan moves past skipped files when it reaches them,
@@ -969,16 +1008,16 @@ public:
 			if (!input.projection_ids.empty()) {
 				result->projection_ids = input.projection_ids;
 			} else {
-				result->projection_ids.resize(input.column_indexes.size());
-				for (idx_t i = 0; i < input.column_indexes.size(); i++) {
+				result->projection_ids.resize(column_indexes.size());
+				for (idx_t i = 0; i < column_indexes.size(); i++) {
 					result->projection_ids[i] = i;
 				}
 			}
 
 			const auto table_types = bind_data.types;
-			for (const auto &col_idx : input.column_indexes) {
+			for (const auto &col_idx : column_indexes) {
 				auto column_id = col_idx.GetPrimaryIndex();
-				if (col_idx.IsVirtualColumn()) {
+				if (MultiFileReader::IsVirtualColumnId(column_id)) {
 					auto entry = bind_data.virtual_columns.find(column_id);
 					if (entry == bind_data.virtual_columns.end()) {
 						InternalException::Throw("MultiFileReader - virtual column definition not found");
@@ -1213,6 +1252,11 @@ public:
 		} while (true);
 	}
 
+	static bool IsVirtualPosition(const MultiFileBindData &bind_data, const ColumnIndex &column_index) {
+		return !bind_data.virtual_column_ids.empty() &&
+		       column_index.GetPrimaryIndex() >= bind_data.virtual_column_start;
+	}
+
 	static unique_ptr<BaseStatistics> MultiFileScanStatsExtended(ClientContext &context,
 	                                                             TableFunctionGetStatisticsInput &input) {
 		auto result = MultiFileScanStatsInternal(context, input);
@@ -1221,7 +1265,7 @@ public:
 		}
 		auto &bind_data = input.bind_data->Cast<MultiFileBindData>();
 		auto &column_index = input.column_index;
-		if (!column_index.IsVirtualColumn() && !column_index.IsPushdownExtract() &&
+		if (!IsVirtualPosition(bind_data, column_index) && !column_index.IsPushdownExtract() &&
 		    result->GetType() != bind_data.types[column_index.GetPrimaryIndex()]) {
 			// the column is read as a type other than the one the file stores it as - the statistics of the file
 			// describe the stored type, so they say nothing about the column the scan produces
@@ -1238,7 +1282,7 @@ public:
 		optional_ptr<BaseUnionData> file = bind_data.union_readers.empty() ? nullptr : bind_data.union_readers[0].get();
 		// a scan whose schema was given opens no file at bind - the column_statistics option below still applies
 		const bool opened_a_file = file || bind_data.initial_reader;
-		if (column_index.IsVirtualColumn()) {
+		if (IsVirtualPosition(bind_data, column_index)) {
 			return nullptr;
 		}
 
@@ -1463,7 +1507,8 @@ public:
 	                                           vector<unique_ptr<Expression>> &filters) {
 		auto &data = get.bind_data.write().Cast<MultiFileBindData>();
 
-		MultiFilePushdownInfo info(get.table_index, data.names, get.GetColumnIds(), get.extra_info);
+		MultiFilePushdownInfo info(get.table_index, data.names, data.ToReaderIndexes(get.GetColumnIds()),
+		                           get.extra_info);
 		auto new_list =
 		    data.multi_file_reader->ComplexFilterPushdown(context, *data.file_list, data.file_options, info, filters);
 
@@ -1496,21 +1541,6 @@ public:
 			return TablePartitionInfo::NOT_PARTITIONED;
 		}
 		return bind_data.multi_file_reader->GetPartitionInfo(context, bind_data.reader_bind, input);
-	}
-
-	static virtual_column_map_t MultiFileGetVirtualColumns(ClientContext &context,
-	                                                       optional_ptr<FunctionData> bind_data_p) {
-		auto &bind_data = bind_data_p->Cast<MultiFileBindData>();
-		virtual_column_map_t result;
-		if (IsEmptyResult(bind_data)) {
-			return result;
-		}
-		MultiFileReader::GetVirtualColumns(context, bind_data.reader_bind, result);
-
-		bind_data.interface->GetVirtualColumns(context, bind_data, result);
-
-		bind_data.virtual_columns = result;
-		return result;
 	}
 
 	static void MultiFileGetMetrics(TableFunctionGetMetricsInput &input) {

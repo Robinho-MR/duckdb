@@ -114,6 +114,29 @@ struct ReadSingleParquetFileLocalState : public LocalTableFunctionState {
 	bool has_row_group = false;
 };
 
+//! The virtual columns the parquet reader can produce for a file, by reader-level id. They are emitted after the
+//! columns of the file, in this order
+static vector<pair<column_t, TableColumn>> ReadSingleParquetFileVirtualColumns() {
+	vector<pair<column_t, TableColumn>> result;
+	result.emplace_back(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER,
+	                    TableColumn("file_row_number", LogicalType::BIGINT));
+	result.emplace_back(ParquetReader::COLUMN_IDENTIFIER_FILE_ROW_GROUP_NUMBER,
+	                    TableColumn("file_row_group_number", LogicalType::UBIGINT));
+	return result;
+}
+
+//! The reader-level id of a virtual column of the function: a column past the columns of the file, or an id
+static column_t ReadSingleParquetFileVirtualId(const ReadSingleParquetFileData &data, column_t column_id) {
+	if (MultiFileReader::IsVirtualColumnId(column_id)) {
+		return column_id;
+	}
+	auto virtual_columns = ReadSingleParquetFileVirtualColumns();
+	if (column_id < data.parquet_names.size() || column_id - data.parquet_names.size() >= virtual_columns.size()) {
+		throw InternalException("Unsupported virtual column %d for read_single_parquet_file", column_id);
+	}
+	return virtual_columns[column_id - data.parquet_names.size()].first;
+}
+
 static unique_ptr<FunctionData> ReadSingleParquetFileBind(ClientContext &context, TableFunctionBindInput &input,
                                                           vector<LogicalType> &return_types,
                                                           vector<Identifier> &names) {
@@ -171,12 +194,11 @@ static unique_ptr<FunctionData> ReadSingleParquetFileBind(ClientContext &context
 		// this file is read with this bind data - keep the reader so the scan does not open the file a second time
 		result->SetBindReader(std::move(reader));
 	}
+	for (auto &entry : ReadSingleParquetFileVirtualColumns()) {
+		input.AddVirtualColumn(return_types, names, entry.second.name, entry.second.type);
+	}
 	return std::move(result);
 }
-
-//! The virtual columns the parquet reader can produce for a file
-static virtual_column_map_t ReadSingleParquetFileVirtualColumns(ClientContext &context,
-                                                                optional_ptr<FunctionData> bind_data);
 
 //! The columns of this file, as the parquet reader describes them
 static vector<MultiFileColumnDefinition> ReadSingleParquetFileColumns(ClientContext &context,
@@ -207,34 +229,40 @@ static unique_ptr<GlobalTableFunctionState> ReadSingleParquetFileInitGlobal(Clie
 			reader.root_schema->children[column_idx].type = entry.second.return_type;
 		}
 	}
-	auto virtual_column_types = ReadSingleParquetFileVirtualColumns(context, nullptr);
+	auto virtual_column_types = ReadSingleParquetFileVirtualColumns();
 	// perform projection pushdown - the reader emits the columns in the order they are requested
 	vector<ColumnIndex> column_indexes;
 	for (auto &column_index : input.column_indexes) {
 		const auto col_id = column_index.GetPrimaryIndex();
-		// a virtual column is either projected under its own id, or - when our caller reads several files - under
-		// an index of its own past the columns of this file
-		auto virtual_id = col_id;
-		if (file_input.virtual_columns) {
-			auto entry = file_input.virtual_columns->find(col_id);
-			if (entry != file_input.virtual_columns->end()) {
-				virtual_id = entry->second;
-			}
-		}
-		if (!IsVirtualColumn(virtual_id)) {
+		if (col_id < parquet_data.parquet_names.size()) {
 			reader.column_ids.push_back(MultiFileLocalColumnId(col_id));
 			column_indexes.push_back(column_index);
 			continue;
 		}
+		// a virtual column is projected after the columns of this file - or, when our caller reads several files,
+		// under an index of its own that it maps to the virtual column wanted there
+		column_t virtual_id;
+		auto mapped = file_input.virtual_columns ? file_input.virtual_columns->find(col_id)
+		                                         : unordered_map<column_t, column_t>::const_iterator();
+		if (file_input.virtual_columns && mapped != file_input.virtual_columns->end()) {
+			virtual_id = mapped->second;
+		} else {
+			virtual_id = ReadSingleParquetFileVirtualId(parquet_data, col_id);
+		}
 		// the reader produces a virtual column as a column of its own, appended after the ones the file has
-		auto virtual_entry = virtual_column_types.find(virtual_id);
-		if (virtual_entry == virtual_column_types.end()) {
+		optional_ptr<const TableColumn> virtual_entry;
+		for (auto &entry : virtual_column_types) {
+			if (entry.first == virtual_id) {
+				virtual_entry = entry.second;
+			}
+		}
+		if (!virtual_entry) {
 			throw InternalException("Unsupported virtual column id %d for read_single_parquet_file", virtual_id);
 		}
 		const auto local_id = reader.columns.size();
 		reader.column_ids.push_back(MultiFileLocalColumnId(local_id));
 		column_indexes.push_back(column_index.RemapRootIndex(local_id));
-		reader.columns.emplace_back(virtual_entry->second.name.GetIdentifierName(), virtual_entry->second.type);
+		reader.columns.emplace_back(virtual_entry->name.GetIdentifierName(), virtual_entry->type);
 		reader.AddVirtualColumn(virtual_id);
 	}
 	reader.column_indexes = std::move(column_indexes);
@@ -424,21 +452,10 @@ static unique_ptr<NodeStatistics> ReadSingleParquetFileCardinality(ClientContext
 	return result;
 }
 
-//! The virtual columns the parquet reader can produce for a file
-static virtual_column_map_t ReadSingleParquetFileVirtualColumns(ClientContext &context,
-                                                                optional_ptr<FunctionData> bind_data) {
-	virtual_column_map_t result;
-	result.insert(make_pair(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER,
-	                        TableColumn("file_row_number", LogicalType::BIGINT)));
-	result.insert(make_pair(ParquetReader::COLUMN_IDENTIFIER_FILE_ROW_GROUP_NUMBER,
-	                        TableColumn("file_row_group_number", LogicalType::UBIGINT)));
-	return result;
-}
-
-//! The row number within the file identifies a row of a single file
+//! The row number within the file identifies a row of a single file - the first virtual column
 static vector<column_t> ReadSingleParquetFileRowIdColumns(ClientContext &context,
                                                           optional_ptr<const FunctionData> bind_data) {
-	return {MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER};
+	return {bind_data->Cast<ReadSingleParquetFileData>().parquet_names.size()};
 }
 
 //! The statistics of a column of this file, read from its metadata
@@ -449,12 +466,9 @@ static unique_ptr<BaseStatistics> ReadSingleParquetFileStatistics(ClientContext 
 		return nullptr;
 	}
 	const auto column_index = input.column_index.GetPrimaryIndex();
-	if (IsVirtualColumn(column_index)) {
-		return ParquetReader::ReadVirtualColumnStatistics(context, parquet_data.options, parquet_data.metadata,
-		                                                  column_index);
-	}
 	if (column_index >= parquet_data.parquet_names.size()) {
-		return nullptr;
+		return ParquetReader::ReadVirtualColumnStatistics(context, parquet_data.options, parquet_data.metadata,
+		                                                  ReadSingleParquetFileVirtualId(parquet_data, column_index));
 	}
 	return parquet_data.GetMetadataReader(context).ReadStatistics(parquet_data.parquet_names[column_index]);
 }
@@ -584,7 +598,6 @@ TableFunction ParquetScanFunction::GetSingleFileFunction() {
 	read_parquet.table_scan_progress = ReadSingleParquetFileProgress;
 	read_parquet.cardinality = ReadSingleParquetFileCardinality;
 	read_parquet.statistics_extended = ReadSingleParquetFileStatistics;
-	read_parquet.get_virtual_columns = ReadSingleParquetFileVirtualColumns;
 	read_parquet.get_partition_stats = ReadSingleParquetFilePartitionStats;
 	read_parquet.get_metrics = ReadSingleParquetFileGetMetrics;
 	read_parquet.projection_pushdown = true;
@@ -612,6 +625,9 @@ TableFunctionMultiFileSettings ParquetScanFunction::GetMultiFileSettings() {
 	settings.reuses_local_state = true;
 	settings.reports_bytes_scanned = true;
 	settings.supports_deletion_filter = true;
+	for (auto &entry : ReadSingleParquetFileVirtualColumns()) {
+		settings.virtual_columns.insert(entry);
+	}
 	return settings;
 }
 

@@ -289,15 +289,17 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 			table_names = BindContext::AliasColumnNames(ref.Table(), table_names, ref.column_name_alias);
 		}
 
-		virtual_column_map_t virtual_columns;
-		if (scan_function.get_virtual_columns) {
-			virtual_columns = scan_function.get_virtual_columns(context, bind_data.get());
-		} else {
-			virtual_columns = table.GetVirtualColumns();
+		// the virtual columns of the table are scanned after its columns
+		auto virtual_columns = table.GetVirtualColumns();
+		vector<ColumnKind> column_kinds(return_types.size(), ColumnKind::REGULAR);
+		for (auto &virtual_column : virtual_columns) {
+			return_types.push_back(virtual_column.type);
+			return_names.push_back(virtual_column.name);
+			column_kinds.push_back(virtual_column.kind);
 		}
 		auto logical_get =
 		    make_uniq<LogicalGet>(table_index, BoundTableFunction(scan_function), std::move(bind_data),
-		                          std::move(return_types), std::move(return_names), std::move(virtual_columns));
+		                          std::move(return_types), std::move(return_names), std::move(column_kinds));
 		if (entry_at_clause) {
 			logical_get->at_clause = make_uniq<BoundAtClause>(entry_at_clause->Unit(), entry_at_clause->GetValue());
 		}
@@ -306,7 +308,8 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 		if (!table_entry) {
 			bind_context.AddBaseTable(table_index, ref.alias, table_names, table_types, col_ids, ref.Table());
 		} else {
-			bind_context.AddBaseTable(table_index, ref.alias, table_names, table_types, col_ids, *table_entry);
+			bind_context.AddBaseTable(table_index, ref.alias, table_names, table_types, col_ids, *table_entry,
+			                          std::move(virtual_columns));
 		}
 		BoundStatement result;
 		result.types = std::move(table_types);

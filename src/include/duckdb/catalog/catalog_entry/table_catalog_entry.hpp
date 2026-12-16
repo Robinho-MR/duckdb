@@ -152,9 +152,12 @@ public:
 	                                                             const LogicalType &result_type, ColumnBinding binding,
 	                                                             const Expression &constant_value) const;
 
-	//! Returns the virtual columns for this table
-	virtual virtual_column_map_t GetVirtualColumns() const;
-
+	//! Returns the virtual columns of this table. A scan of the table returns them after the columns of the table:
+	//! the column at position GetColumns().LogicalColumnCount() + i is the i-th virtual column
+	virtual vector<TableColumn> GetVirtualColumns() const;
+	//! The kind of the column at the given position of a scan of this table
+	DUCKDB_API ColumnKind GetColumnKind(const ColumnIndex &column_index) const;
+	//! The positions in a scan of this table of the columns that identify a row
 	virtual vector<column_t> GetRowIdColumns() const;
 
 	//! Create a trigger on this table (throws for table types that don't support triggers)

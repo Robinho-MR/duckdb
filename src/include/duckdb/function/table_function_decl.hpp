@@ -149,10 +149,7 @@ typedef TablePartitionInfo (*table_function_get_partition_info_t)(ClientContext 
 typedef vector<PartitionStatistics> (*table_function_get_partition_stats_t)(ClientContext &context,
                                                                             GetPartitionStatsInput &input);
 
-//! Called while binding: the bind data is not shared yet and may be modified
-typedef virtual_column_map_t (*table_function_get_virtual_columns_t)(ClientContext &context,
-                                                                     optional_ptr<FunctionData> bind_data);
-
+//! Returns the positions of the columns that, together, identify a row (e.g. for UPDATE and DELETE)
 typedef vector<column_t> (*table_function_get_row_id_columns)(ClientContext &context,
                                                               optional_ptr<const FunctionData> bind_data);
 
@@ -284,8 +281,6 @@ public:
 	table_function_get_partition_info_t get_partition_info;
 	//! (Optional) get a list of all the partition stats of the table
 	table_function_get_partition_stats_t get_partition_stats;
-	//! (Optional) returns a list of virtual columns emitted by the table function
-	table_function_get_virtual_columns_t get_virtual_columns;
 	//! (Optional) returns a list of row id columns
 	table_function_get_row_id_columns get_row_id_columns;
 	//! (Optional) sets the order to scan the row groups in

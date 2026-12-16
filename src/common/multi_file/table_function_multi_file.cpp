@@ -120,6 +120,13 @@ void TableFunctionFileReader::BindFunction(ClientContext &context, const TableFu
 	names.clear();
 	types.clear();
 	bind_data = function.bind(context, bind_input, types, names);
+	// the virtual columns of the function are trailing columns - they are not columns of the file
+	while (!bind_input.column_kinds.empty() && bind_input.column_kinds.size() == types.size() &&
+	       IsVirtualColumnKind(bind_input.column_kinds.back())) {
+		bind_input.column_kinds.pop_back();
+		types.pop_back();
+		names.pop_back();
+	}
 	// a function can describe what it bound in more detail than its names and types - e.g. with the field ids of its
 	// columns, and options that describe the file, which are exposed as the metadata of the reader of the file
 	optional<BindInfo> bind_info;
@@ -228,7 +235,7 @@ unique_ptr<BaseStatistics> TableFunctionFileReader::GetVirtualColumnStatistics(C
 }
 
 void TableFunctionFileReader::AddVirtualColumn(column_t virtual_column_id) {
-	if (!function.get_virtual_columns) {
+	if (settings.virtual_columns.empty()) {
 		throw NotImplementedException("Table function %s does not support reading virtual columns", function.name);
 	}
 	// our caller has given this virtual column an index of its own, past the columns the function bound - the
@@ -622,12 +629,8 @@ void TableFunctionMultiFileWrapper::CombineSchemas(ClientContext &context,
 
 void TableFunctionMultiFileWrapper::GetVirtualColumns(ClientContext &context, MultiFileBindData &bind_data,
                                                       virtual_column_map_t &result) {
-	if (!function.get_virtual_columns) {
-		return;
-	}
 	// the virtual columns of the scan are those the wrapped function can produce for a file of it
-	auto &data = bind_data.bind_data->Cast<TableFunctionMultiFileData>();
-	for (auto &entry : function.get_virtual_columns(context, data.options.schema_bind_data.get())) {
+	for (auto &entry : settings.virtual_columns) {
 		result.insert(entry);
 	}
 }

@@ -78,10 +78,10 @@ static bool IsPlainScan(const LogicalGet &get) {
 		return false;
 	}
 	for (auto &column_id : get.GetColumnIds()) {
-		if (column_id.IsEmptyColumn()) {
+		if (get.GetColumnKind(column_id) == ColumnKind::EMPTY) {
 			continue;
 		}
-		if (column_id.IsVirtualColumn() || column_id.HasChildren()) {
+		if (get.IsVirtualColumn(column_id) || column_id.HasChildren()) {
 			return false;
 		}
 	}
@@ -133,7 +133,7 @@ static bool IsSameRelation(const LogicalGet &a, const LogicalGet &b) {
 static set<column_t> ReadColumns(const LogicalGet &get) {
 	set<column_t> columns;
 	for (auto &column_id : get.GetColumnIds()) {
-		if (!column_id.IsEmptyColumn()) {
+		if (get.GetColumnKind(column_id) != ColumnKind::EMPTY) {
 			columns.insert(column_id.GetPrimaryIndex());
 		}
 	}
@@ -657,7 +657,7 @@ unique_ptr<LogicalOperator> ScalarAggregateMerger::MergeBranches(vector<Branch> 
 			auto &column_ids = scan.GetColumnIds();
 			for (idx_t i = 0; i < column_ids.size(); i++) {
 				// nothing refers to the empty placeholder
-				if (column_ids[i].IsEmptyColumn()) {
+				if (scan.GetColumnKind(column_ids[i]) == ColumnKind::EMPTY) {
 					continue;
 				}
 				remaps[k][ColumnBinding(scan.table_index, ProjectionIndex(i))] =

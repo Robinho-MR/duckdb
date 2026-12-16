@@ -53,6 +53,8 @@ public:
 	bool projection_pushdown = false;
 	//! Whether the scan can produce the empty virtual column, which stands in for the columns when the query reads none
 	bool empty_column = false;
+	//! Whether the scan can produce the file_row_number virtual column
+	bool file_row_number = false;
 	//! The callback that is offered the filters of the query, and the user data it receives
 	duckdb_v2_table_function_filter_pushdown_callback_fn filter_pushdown_cb = nullptr;
 	shared_ptr<CV2UserData> user_data;
@@ -129,8 +131,8 @@ inline auto Convert(CV2TableFilterPushdownInfo *info) -> duckdb_v2_table_functio
 
 //! The index the function sees for a column of the scan. A virtual column of a function wrapped in a multi-file
 //! function has an index of its own past the declared columns, and the wrapper tells which virtual column that is.
-auto CV2ScanColumnIndex(column_t column, optional_ptr<const unordered_map<column_t, column_t>> virtual_columns)
-    -> column_t;
+auto CV2ScanColumnIndex(column_t column, optional_ptr<const unordered_map<column_t, column_t>> virtual_columns,
+                        idx_t declared_columns, const CV2ScanOptions &scan) -> column_t;
 
 //! The scan hooks of a table function that scans with a data source
 auto CV2DataSourceInitGlobal(ClientContext &context, TableFunctionInitInput &input)

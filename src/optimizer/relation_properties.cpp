@@ -250,7 +250,7 @@ vector<column_binding_set_t> RelationProperties::ComputeScanUniqueSets(LogicalGe
 	unordered_map<idx_t, ColumnBinding> column_bindings;
 	for (auto &binding : get.GetColumnBindings()) {
 		auto &column_index = get.GetColumnIndex(binding);
-		if (!column_index.HasPrimaryIndex() || column_index.HasChildren() || column_index.IsVirtualColumn()) {
+		if (!column_index.HasPrimaryIndex() || column_index.HasChildren() || get.IsVirtualColumn(column_index)) {
 			continue;
 		}
 		column_bindings.emplace(column_index.GetPrimaryIndex(), binding);

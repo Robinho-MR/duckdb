@@ -387,16 +387,13 @@ private:
 				for (idx_t col_idx = 0; col_idx < get.names.size(); col_idx++) {
 					get.GetMutableColumnIds().push_back(ColumnIndex(col_idx));
 				}
-				for (const auto &vc : get.virtual_columns) {
-					get.GetMutableColumnIds().push_back(ColumnIndex(vc.first));
-				}
 
 				// Also temporarily don't project any columns out
 				projection_ids = std::move(get.projection_ids);
 
 				// FIXME: can probably work for nested columns in the future
 				for (const auto &col_id : column_ids) {
-					if (col_id.IsVirtualColumn() || col_id.HasChildren()) {
+					if (get.IsVirtualColumn(col_id) || col_id.HasChildren()) {
 						return false;
 					}
 				}

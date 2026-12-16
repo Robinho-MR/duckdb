@@ -190,6 +190,9 @@ struct TableFunctionMultiFileData : public TableFunctionData {
 struct TableFunctionMultiFileSettings {
 	//! How the file paths passed to the function are globbed
 	FileGlobInput glob_input = FileGlobOptions::DISALLOW_EMPTY;
+	//! The virtual columns the wrapped function can produce, by the reader-level id they are projected under. The
+	//! function emits them after its regular columns when it binds - the wrapper strips them from what it binds to
+	virtual_column_map_t virtual_columns;
 	//! How the files are referred to in error messages (e.g. "Parquet", "JSON") - defaults to the function name
 	string reader_type;
 	//! How many files are sampled by default to determine the schema

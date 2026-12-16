@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "duckdb/common/table_column.hpp"
 #include "duckdb/function/table_function_decl.hpp"
 #include "duckdb/execution/physical_operator_states.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
@@ -78,6 +79,25 @@ struct TableFunctionBindInput {
 	optional_ptr<unique_ptr<LogicalOperator>> input_plan;
 	//! (Optional) Set when a multi-file scan binds this function to read one of its files
 	optional_ptr<const TableFunctionFileBindInput> multi_file_input;
+	//! The kind of each column the bind returned, by position. Columns past the end of the list are regular columns
+	vector<ColumnKind> column_kinds;
+
+public:
+	//! Appends a column that is not part of the schema of the function to the columns the bind returns. A virtual
+	//! column is only read when it is referenced by name (and is not expanded by SELECT *). Functions that return
+	//! virtual columns require projection pushdown. Returns the position of the new column - column ids are
+	//! positions in the returned columns, virtual columns included
+	idx_t AddVirtualColumn(vector<LogicalType> &return_types, vector<Identifier> &names, Identifier name,
+	                       LogicalType type, ColumnKind kind = ColumnKind::VIRTUAL) {
+		D_ASSERT(return_types.size() == names.size());
+		D_ASSERT(IsVirtualColumnKind(kind));
+		const auto column_idx = return_types.size();
+		return_types.push_back(std::move(type));
+		names.push_back(std::move(name));
+		column_kinds.resize(column_idx + 1, ColumnKind::REGULAR);
+		column_kinds[column_idx] = kind;
+		return column_idx;
+	}
 };
 
 struct TableFunctionInitInput {

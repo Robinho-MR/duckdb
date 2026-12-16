@@ -100,9 +100,6 @@ AsyncResult DirectFileReader::Scan(ClientContext &context, GlobalTableFunctionSt
 	for (idx_t col_idx = 0; col_idx < state.column_ids.size(); col_idx++) {
 		// We utilize projection pushdown to avoid potentially expensive fs operations.
 		auto proj_idx = state.column_ids[col_idx];
-		if (proj_idx == COLUMN_IDENTIFIER_ROW_ID) {
-			continue;
-		}
 		try {
 			switch (proj_idx) {
 			case ReadFileBindData::FILE_NAME_COLUMN: {

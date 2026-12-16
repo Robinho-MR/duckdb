@@ -291,7 +291,7 @@ struct FilterGroupTest {
 	                   BoundTableFunction(TableFunction("filter_group", vector<LogicalType> {}, nullptr)), nullptr,
 	                   vector<LogicalType> {type, type}, vector<ColumnIndex> {ColumnIndex(0), ColumnIndex(1)},
 	                   vector<idx_t> {0, 1}, vector<string> {"a", "b"}, nullptr, 100, ExtraOperatorInfo(),
-	                   vector<Value> {}, virtual_column_map_t {})
+	                   vector<Value> {})
 	               .Cast<PhysicalTableScan>()) {
 	}
 

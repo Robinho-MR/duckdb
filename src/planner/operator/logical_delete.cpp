@@ -42,7 +42,7 @@ void LogicalDelete::ResolveTypes() {
 		// Add virtual columns (e.g., rowid)
 		auto virtual_columns = table.GetVirtualColumns();
 		for (auto &entry : virtual_columns) {
-			types.push_back(entry.second.type);
+			types.push_back(entry.type);
 		}
 	} else {
 		types.emplace_back(LogicalType::BIGINT);

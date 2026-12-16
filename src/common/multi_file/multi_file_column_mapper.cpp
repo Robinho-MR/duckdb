@@ -882,7 +882,7 @@ ResultColumnMapping MultiFileColumnMapper::CreateColumnMappingByMapper(const Col
 
 		optional_ptr<const MultiFileColumnDefinition> global_column_p;
 		auto local_idx = MultiFileLocalIndex(reader.column_ids.size());
-		if (IsVirtualColumn(global_column_id)) {
+		if (MultiFileReader::IsVirtualColumnId(global_column_id)) {
 			// virtual column - look it up in the virtual column entry map
 			auto virtual_entry = virtual_columns.find(global_column_id);
 			if (virtual_entry == virtual_columns.end()) {
@@ -917,7 +917,7 @@ ResultColumnMapping MultiFileColumnMapper::CreateColumnMappingByMapper(const Col
 				// add the virtual column to the reader
 				bool seen_virtual_column = false;
 				for (auto &id : column_ids) {
-					if (!IsVirtualColumn(id)) {
+					if (!MultiFileReader::IsVirtualColumnId(id)) {
 						reader.column_ids.push_back(MultiFileLocalColumnId(id));
 						reader.column_indexes.push_back(global_id.RemapRootIndex(id));
 						continue;

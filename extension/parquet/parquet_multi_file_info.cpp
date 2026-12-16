@@ -155,9 +155,10 @@ static bool ParquetScanSupportPushdownExtract(const FunctionData &bind_data_p, c
 }
 
 static vector<column_t> ParquetGetRowIdColumns(ClientContext &context, optional_ptr<const FunctionData> bind_data) {
+	auto &data = bind_data->Cast<MultiFileBindData>();
 	vector<column_t> result;
-	result.emplace_back(MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX);
-	result.emplace_back(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
+	result.emplace_back(data.GetVirtualPosition(MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX));
+	result.emplace_back(data.GetVirtualPosition(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER));
 	return result;
 }
 

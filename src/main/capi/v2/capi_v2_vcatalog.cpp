@@ -191,8 +191,8 @@ public:
 	TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) override;
 
 	//! The scan function produces the columns of the table, and nothing else
-	virtual_column_map_t GetVirtualColumns() const override {
-		return virtual_column_map_t();
+	vector<TableColumn> GetVirtualColumns() const override {
+		return vector<TableColumn>();
 	}
 
 	//! Without a row id, DELETE and UPDATE reach the catalog, which refuses them

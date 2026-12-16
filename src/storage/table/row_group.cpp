@@ -166,10 +166,10 @@ ColumnData &RowGroup::GetColumn(const StorageIndex &c) const {
 
 ColumnData &RowGroup::GetColumn(storage_t c) const {
 	LoadColumn(c);
-	if (c == COLUMN_IDENTIFIER_ROW_ID) {
+	if (c == STORAGE_COLUMN_ROW_ID) {
 		return *row_id_column_data;
 	}
-	if (c == COLUMN_IDENTIFIER_ROW_NUMBER) {
+	if (c == STORAGE_COLUMN_ROW_NUMBER) {
 		return *row_number_column_data;
 	}
 	return *columns[c];
@@ -184,11 +184,11 @@ ColumnData &RowGroup::GetRawColumnData(storage_t c) const {
 }
 
 void RowGroup::LoadColumn(storage_t c) const {
-	if (c == COLUMN_IDENTIFIER_ROW_ID) {
+	if (c == STORAGE_COLUMN_ROW_ID) {
 		LoadRowIdColumnData();
 		return;
 	}
-	if (c == COLUMN_IDENTIFIER_ROW_NUMBER) {
+	if (c == STORAGE_COLUMN_ROW_NUMBER) {
 		LoadRowNumberColumnData();
 		return;
 	}

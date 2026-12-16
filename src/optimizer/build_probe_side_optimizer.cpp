@@ -38,7 +38,7 @@ static void GetRowidBindings(LogicalOperator &op, vector<ColumnBinding> &binding
 		auto &column_ids = get.GetColumnIds();
 		bool has_row_id = false;
 		for (auto &col_id : column_ids) {
-			if (col_id.IsRowIdColumn()) {
+			if (get.GetColumnKind(col_id) == ColumnKind::ROW_ID) {
 				has_row_id = true;
 				break;
 			}

@@ -27,6 +27,10 @@
 
 namespace duckdb {
 
+constexpr column_t MultiFileReader::VIRTUAL_COLUMN_START;
+constexpr column_t MultiFileReader::COLUMN_IDENTIFIER_ROW_ID;
+constexpr column_t MultiFileReader::COLUMN_IDENTIFIER_ROW_NUMBER;
+constexpr column_t MultiFileReader::COLUMN_IDENTIFIER_EMPTY;
 constexpr column_t MultiFileReader::COLUMN_IDENTIFIER_FILENAME;
 constexpr column_t MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER;
 constexpr column_t MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX;
@@ -74,6 +78,8 @@ unique_ptr<FunctionData> MultiFileBindData::Copy() const {
 	result->types = types;
 	result->names = names;
 	result->virtual_columns = virtual_columns;
+	result->virtual_column_start = virtual_column_start;
+	result->virtual_column_ids = virtual_column_ids;
 	result->table_columns = table_columns;
 	return std::move(result);
 }
@@ -834,7 +840,7 @@ void MultiFileReader::GetVirtualColumns(ClientContext &context, MultiFileReaderB
 		result.insert(make_pair(COLUMN_IDENTIFIER_FILENAME, TableColumn("filename", LogicalType::VARCHAR)));
 	}
 	result.insert(make_pair(COLUMN_IDENTIFIER_FILE_INDEX, TableColumn("file_index", LogicalType::UBIGINT)));
-	result.insert(make_pair(COLUMN_IDENTIFIER_EMPTY, TableColumn("", LogicalType::BOOLEAN)));
+	result.insert(make_pair(COLUMN_IDENTIFIER_EMPTY, TableColumn("", LogicalType::BOOLEAN, ColumnKind::EMPTY)));
 }
 
 // Resolves `column_id` to a Value from info known without opening the file: filename, file_index,
@@ -901,7 +907,7 @@ void MultiFileReader::FinalizeBind(MultiFileReaderData &reader_data, const Multi
 			reader_data.constant_map.Add(global_idx, pre_open_constant);
 			continue;
 		}
-		if (IsVirtualColumn(column_id)) {
+		if (MultiFileReader::IsVirtualColumnId(column_id)) {
 			continue;
 		}
 		if (missing_columns_are_null) {

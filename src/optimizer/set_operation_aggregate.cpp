@@ -181,7 +181,7 @@ optional_idx DistinctCountEstimator::EstimateColumn(LogicalOperator &op, const C
 			return optional_idx();
 		}
 		auto &column_index = get.GetColumnIndex(binding);
-		if (column_index.IsVirtualColumn()) {
+		if (get.IsVirtualColumn(column_index)) {
 			return optional_idx();
 		}
 		unique_ptr<BaseStatistics> stats;

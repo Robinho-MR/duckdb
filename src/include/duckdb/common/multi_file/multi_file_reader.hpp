@@ -85,9 +85,18 @@ public:
 //! The MultiFileReader class provides a set of helper methods to handle scanning from multiple files
 struct MultiFileReader {
 public:
+	//! Reader-level ids of the virtual columns a file reader can produce. They are not column ids of the scan:
+	//! the scan binds virtual columns as annotated columns and translates their positions to these ids
+	static constexpr column_t VIRTUAL_COLUMN_START = UINT64_C(9223372036854775808);
+	static constexpr column_t COLUMN_IDENTIFIER_ROW_ID = UINT64_C(18446744073709551615);
+	static constexpr column_t COLUMN_IDENTIFIER_ROW_NUMBER = UINT64_C(18446744073709551613);
+	static constexpr column_t COLUMN_IDENTIFIER_EMPTY = UINT64_C(18446744073709551614);
 	static constexpr column_t COLUMN_IDENTIFIER_FILENAME = UINT64_C(9223372036854775808);
 	static constexpr column_t COLUMN_IDENTIFIER_FILE_ROW_NUMBER = UINT64_C(9223372036854775809);
 	static constexpr column_t COLUMN_IDENTIFIER_FILE_INDEX = UINT64_C(9223372036854775810);
+	static bool IsVirtualColumnId(column_t column_id) {
+		return column_id >= VIRTUAL_COLUMN_START;
+	}
 	// Reserved field id used for the "_file" field according to the iceberg spec (used for file_row_number)
 	static constexpr int32_t ORDINAL_FIELD_ID = 2147483645;
 	// Reserved field id used for the "_pos" field according to the iceberg spec (used for file_row_number)

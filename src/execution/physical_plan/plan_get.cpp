@@ -77,7 +77,10 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalGet &op) {
 					ordinality_idx = output_idx;
 					// the operator produces the ordinality column, not the function:
 					// present the position as an empty column so strict functions do not reject it
-					column_ids[column_idx] = ColumnIndex(COLUMN_IDENTIFIER_EMPTY);
+					auto empty_column = op.FindColumnOfKind(ColumnKind::EMPTY);
+					if (empty_column.IsValid()) {
+						column_ids[column_idx] = ColumnIndex(empty_column.GetIndex());
+					}
 					break;
 				}
 			}
@@ -191,7 +194,7 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalGet &op) {
 		auto &table_scan = Make<PhysicalTableScan>(
 		    op.returned_types, op.function, std::move(op.bind_data), op.returned_types, column_ids, vector<column_t>(),
 		    IdentifiersToStrings(op.names), std::move(table_filters), op.estimated_cardinality,
-		    std::move(op.extra_info), std::move(op.parameters), std::move(op.virtual_columns));
+		    std::move(op.extra_info), std::move(op.parameters));
 		// first check if an additional projection is necessary
 		if (column_ids.size() == op.returned_types.size()) {
 			bool projection_necessary = false;
@@ -215,7 +218,7 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalGet &op) {
 		vector<LogicalType> types;
 		vector<unique_ptr<Expression>> expressions;
 		for (auto &column_id : column_ids) {
-			if (column_id.IsVirtualColumn()) {
+			if (op.IsVirtualColumn(column_id)) {
 				throw NotImplementedException("Virtual columns require projection pushdown");
 			} else {
 				auto col_id = column_id.GetPrimaryIndex();
@@ -238,12 +241,13 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalGet &op) {
 		projection_indices.push_back(proj_id);
 	}
 
-	auto &table_scan = Make<PhysicalTableScan>(
-	    op.types, op.function, std::move(op.bind_data), op.returned_types, column_ids, std::move(projection_indices),
-	    IdentifiersToStrings(op.names), std::move(table_filters), op.estimated_cardinality, std::move(op.extra_info),
-	    std::move(op.parameters), std::move(op.virtual_columns));
+	auto &table_scan =
+	    Make<PhysicalTableScan>(op.types, op.function, std::move(op.bind_data), op.returned_types, column_ids,
+	                            std::move(projection_indices), IdentifiersToStrings(op.names), std::move(table_filters),
+	                            op.estimated_cardinality, std::move(op.extra_info), std::move(op.parameters));
 	auto &cast_table_scan = table_scan.Cast<PhysicalTableScan>();
 	cast_table_scan.dynamic_filters = op.dynamic_filters;
+	cast_table_scan.column_kinds = op.column_kinds;
 	if (!filter) {
 		return table_scan;
 	}

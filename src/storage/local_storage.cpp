@@ -1115,7 +1115,7 @@ void LocalStorage::InitializeIndexesOfNewIndex(ClientContext &context, DataTable
 	}
 	auto flush_key = storage.LockShared();
 	auto scan_ids = storage_ids;
-	scan_ids.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
+	scan_ids.emplace_back(STORAGE_COLUMN_ROW_ID);
 	vector<LogicalType> scan_types;
 	for (auto column_id : column_ids) {
 		scan_types.push_back(table_types[column_id]);

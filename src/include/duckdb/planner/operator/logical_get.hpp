@@ -34,7 +34,7 @@ public:
 public:
 	LogicalGet(TableIndex table_index, BoundTableFunction function, cow_ptr<FunctionData> bind_data,
 	           vector<LogicalType> returned_types, vector<Identifier> returned_names,
-	           virtual_column_map_t virtual_columns = virtual_column_map_t());
+	           vector<ColumnKind> column_kinds = vector<ColumnKind>());
 
 	//! The table index in the current bind context
 	TableIndex table_index;
@@ -44,12 +44,12 @@ public:
 	cow_ptr<FunctionData> bind_data;
 	//! Process-local input that cannot be reconstructed from SQL parameters
 	shared_ptr<TableFunctionInfo> bind_info;
-	//! The types of ALL columns that can be returned by the table function
+	//! The types of ALL columns that can be returned by the table function, virtual columns included
 	vector<LogicalType> returned_types;
-	//! The names of ALL columns that can be returned by the table function
+	//! The names of ALL columns that can be returned by the table function, virtual columns included
 	vector<Identifier> names;
-	//! A mapping of column index -> type/name for all virtual columns
-	virtual_column_map_t virtual_columns;
+	//! The kind of each column, by position. Columns past the end of the list are regular columns
+	vector<ColumnKind> column_kinds;
 	//! Columns that are used outside the scan
 	vector<ProjectionIndex> projection_ids;
 	//! Filters pushed down for table scan
@@ -89,9 +89,22 @@ public:
 	InsertionOrderPreservingMap<string> ParamsToString() const override;
 	//! Returns the underlying table that is being scanned, or nullptr if there is none
 	optional_ptr<TableCatalogEntry> GetTable() const;
-	//! Returns any column to query - preferably the cheapest column
+	//! Returns the position of any column to query - preferably the cheapest column
 	//! This is used when we are running e.g. a COUNT(*) and don't care about the contents of any columns in the table
 	column_t GetAnyColumn() const;
+	//! The kind of the column at the given position
+	ColumnKind GetColumnKind(idx_t column_idx) const;
+	ColumnKind GetColumnKind(const ColumnIndex &column_index) const;
+	//! Whether the column is virtual: not part of the schema of the data source
+	bool IsVirtualColumn(const ColumnIndex &column_index) const;
+	//! The position of the (first) column of the given kind, or an invalid index if the scan has no such column
+	optional_idx FindColumnOfKind(ColumnKind kind) const;
+	//! The number of columns of the schema of the data source, i.e. those that are not virtual
+	idx_t GetRegularColumnCount() const;
+	//! The virtual columns of the scan, in the order they appear in
+	vector<TableColumn> GetVirtualColumns() const;
+	//! The name, type and kind of the column at the given position
+	TableColumn GetColumn(idx_t column_idx) const;
 
 	const LogicalType &GetColumnType(const ColumnIndex &column_index) const;
 	const Identifier &GetColumnName(const ColumnIndex &column_index) const;

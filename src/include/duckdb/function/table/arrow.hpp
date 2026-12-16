@@ -209,7 +209,7 @@ public:
 	//! Actual conversion from Arrow to DuckDB
 	static void ArrowToDuckDB(ArrowScanLocalState &scan_state, const arrow_column_map_t &arrow_convert_data,
 	                          DataChunk &output, bool arrow_scan_is_projected = true,
-	                          idx_t rowid_column_index = COLUMN_IDENTIFIER_ROW_ID);
+	                          optional_idx rowid_column_index = optional_idx());
 
 	//! Get next scan state
 	static bool ArrowScanParallelStateNext(ClientContext &context, const FunctionData *bind_data_p,
