@@ -1751,3 +1751,64 @@ functions:
         description: Optional. On failure, receives an opaque info handle the caller must destroy via
           `[[error_info_destroy]]`.
     return_type: ERROR
+
+  copy_to_add_partition_date_format_option:
+    lifecycle:
+      - ["unstable", "v2.0.0", "2026-12-10"]
+    description: |
+      Declares an option of the `COPY ... TO` side that holds the format of the dates in the names of partitions.
+
+      When a statement with `PARTITION_BY` sets the option to a VARCHAR, the engine formats the partition columns of
+      type DATE with `strftime` and that format before it partitions the rows, so partition directories are named after
+      the formatted values. The callbacks see the formatted column, and the files may be written with a format of their
+      own. May be called for several options (e.g. aliases of one option); the last one a statement sets wins.
+    parameters:
+      function:
+        type: copy_function
+        description: The function to declare the option of.
+      option_name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the option. Borrowed and copied.
+      option_name_length:
+        type: idx
+        description: The length of `option_name` in bytes. `option_name` need not be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  copy_to_add_partition_timestamp_format_option:
+    lifecycle:
+      - ["unstable", "v2.0.0", "2026-12-10"]
+    description: |
+      Declares an option of the `COPY ... TO` side that holds the format of the timestamps in the names of partitions.
+
+      When a statement with `PARTITION_BY` sets the option to a VARCHAR, the engine formats the partition columns of
+      type TIMESTAMP, TIMESTAMP_NS, TIMESTAMP_TZ or TIMESTAMP_TZ_NS with `strftime` and that format before it partitions
+      the rows, so partition directories are named after the formatted values. The callbacks see the formatted column,
+      and the files may be written with a format of their own. May be called for several options (e.g. aliases of one
+      option); the last one a statement sets wins.
+    parameters:
+      function:
+        type: copy_function
+        description: The function to declare the option of.
+      option_name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the option. Borrowed and copied.
+      option_name_length:
+        type: idx
+        description: The length of `option_name` in bytes. `option_name` need not be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
