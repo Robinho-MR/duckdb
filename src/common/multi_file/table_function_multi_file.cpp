@@ -592,32 +592,9 @@ void TableFunctionMultiFileWrapper::CombineSchemas(ClientContext &context,
                                                    bool union_by_name, vector<LogicalType> &return_types,
                                                    vector<Identifier> &names) {
 	schema_combined = true;
-	// combine the types of the files by name - the function can replace or adjust the result
+	// the schemas of the files are combined by name and type - every file is bound on its own and reconciled with
+	// the combined schema by the column mapper
 	MultiFileReaderInterface::CombineSchemas(context, union_data, union_by_name, return_types, names);
-	if (settings.combine_schema) {
-		vector<reference<const FunctionData>> bind_data;
-		bool have_all_bind_data = true;
-		for (auto &data : union_data) {
-			auto &function_data = data->Cast<TableFunctionUnionData>().bind_data;
-			if (!function_data) {
-				have_all_bind_data = false;
-				break;
-			}
-			bind_data.emplace_back(*function_data);
-		}
-		if (have_all_bind_data) {
-			// when the function returns bind data, every file is read using it - otherwise the files are bound
-			// individually and reconciled with the schema below
-			TableFunctionCombineSchemaInput input(bind_data, union_by_name);
-			combined_bind_data = settings.combine_schema(context, input, return_types, names);
-		}
-	}
-	combined_names = names;
-	combined_types = return_types;
-	if (combined_bind_data) {
-		// every file is re-bound against the schema the function combined - what they bound to on their own is stale
-		ReleaseBindData(union_data);
-	}
 }
 
 void TableFunctionMultiFileWrapper::GetVirtualColumns(ClientContext &context, MultiFileBindData &bind_data,
@@ -654,27 +631,6 @@ void TableFunctionMultiFileWrapper::FinalizeBindData(MultiFileBindData &multi_fi
 		// the schema was given up front, so BindReader never ran to find out whether the scan reads several files
 		data.options.multi_file_scan = multi_file_data.file_list->GetExpandResult() == FileExpandResult::MULTIPLE_FILES;
 		return;
-	}
-	if (!schema_combined || !combined_bind_data) {
-		// either the schema comes from a single file, or the schemas were combined by type. In the latter case every
-		// file is bound on its own and the column mapper reconciles it with the combined schema - only a schema the
-		// function combined itself can be used to read every file
-		return;
-	}
-	data.options.expected_names = std::move(combined_names);
-	data.options.expected_types = std::move(combined_types);
-	data.options.schema_bind_data = std::move(combined_bind_data);
-	// the readers that were opened to combine the schemas were bound before the combined schema was known - release
-	// them so that every file is bound against the combined schema instead
-	multi_file_data.union_readers.clear();
-	multi_file_data.initial_reader = nullptr;
-}
-
-//! Drop the per-file bind data of a scan whose schema the function combined itself - every file is re-bound against
-//! that combined schema, so what the files bound to on their own is of no use anymore
-void TableFunctionMultiFileWrapper::ReleaseBindData(const vector<shared_ptr<BaseUnionData>> &union_data) {
-	for (auto &data : union_data) {
-		data->Cast<TableFunctionUnionData>().bind_data.reset();
 	}
 }
 
