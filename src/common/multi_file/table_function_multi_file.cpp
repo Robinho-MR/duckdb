@@ -989,8 +989,7 @@ TableFunction TableFunctionMultiFileWrapper::CreateFunction(TableFunction single
 	// the multi-file reader takes its own options, so a keyword-only parameter of that name would never be passed on
 	for (idx_t i = 0; i < wrapped_signature.GetParameterCount(); i++) {
 		auto &param = wrapped_signature.GetParameter(i);
-		if (param.GetKind() == FunctionParameterKind::KEYWORD_ONLY && MultiFileReader::IsOption(param.GetName()) &&
-		    param.GetName() != settings.sample_files_parameter) {
+		if (param.GetKind() == FunctionParameterKind::KEYWORD_ONLY && MultiFileReader::IsOption(param.GetName())) {
 			throw InvalidInputException("Table function %s cannot be wrapped in multi-file function %s: its named-only "
 			                            "parameter %s clashes with the multi-file option of that name",
 			                            single_file_function.name, result.name, param.GetName());

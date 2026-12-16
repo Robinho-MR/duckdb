@@ -337,10 +337,8 @@ static void WriteText(JSONCopyFile &state, const string &text) {
 static void CopyToInit(CopyFunction::CopyToInitInput &input) {
 	auto &bind = input.GetBindData<JSONCopyBindData>();
 	auto fs = input.GetContext().GetFileSystem();
-	auto open_options = fs.CreateOpenOptions();
-	open_options.SetFlag(FileFlags::WRITE).SetFlag(FileFlags::FILE_CREATE_NEW);
 	auto compressor = input.GetContext().CreateFileCompressor(bind.compression, input.GetFilePath());
-	auto file = fs.OpenFile(input.GetFilePath(), open_options);
+	auto file = fs.OpenFile(input.GetFilePath(), {FileFlags::WRITE, FileFlags::FILE_CREATE_NEW});
 	const string prefix = Prefix(bind);
 	JSONCopyFile state(std::move(file), prefix.size());
 	state.compressor = std::move(compressor);

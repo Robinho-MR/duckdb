@@ -233,6 +233,15 @@ bool JSONScan::ParseOption(Context &context, const string &key, const Value &val
 		}
 		return true;
 	}
+	if (key == "maximum_sample_files") {
+		// the multi-file function samples the files, COPY only has it validated
+		auto arg = ValueToBigInt(context, value);
+		if (arg == -1 || arg > 0) {
+			return true;
+		}
+		throw BinderException("read_json \"maximum_sample_files\" parameter must be positive, or -1 to remove "
+		                      "the limit on the number of files used to sample \"sample_size\" rows.");
+	}
 	if (key == "convert_strings_to_integers") {
 		options.convert_strings_to_integers = ValueToBool(context, value);
 		return true;

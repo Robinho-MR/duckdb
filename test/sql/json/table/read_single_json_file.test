@@ -18,7 +18,7 @@ SELECT * FROM read_single_json_file('data/json/example_n.ndjson')
 statement error
 SELECT * FROM read_single_json_file('data/json/example_*.ndjson')
 ----
-<REGEX>:.*IO Error.*
+<REGEX>:.*(IO|File Not Found) Error.*
 
 statement error
 SELECT * FROM read_single_json_file(['data/json/example_n.ndjson'])

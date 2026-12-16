@@ -400,9 +400,9 @@ JSONReader::JSONReader(const JSONReaderOptions &options_p, string file_name_p, J
 static FileHandle OpenFileHandle(Context &context, const Value &file, const string &file_name,
                                  const JSONReaderOptions &options) {
 	auto fs = context.GetFileSystem();
-	auto open_options = fs.CreateOpenOptions();
-	open_options.SetFlag(cxx::FileFlags::READ).SetFlag(cxx::FileFlags::PARALLEL_ACCESS).SetValues(file);
-	return fs.OpenFile(file_name, open_options);
+	auto metadata = cxx::FileMetadata::Create();
+	metadata.SetValues(file);
+	return fs.OpenFile(file_name, {cxx::FileFlags::READ, cxx::FileFlags::PARALLEL_ACCESS}, metadata.AsView());
 }
 
 static idx_t TryGetFileSize(FileHandle &handle) {

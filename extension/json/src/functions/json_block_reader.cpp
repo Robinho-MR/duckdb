@@ -29,9 +29,9 @@ std::unique_ptr<JSONBlockReader> JSONBlockReader::TryCreate(Context &context, co
 		return nullptr;
 	}
 	auto fs = context.GetFileSystem();
-	auto open_options = fs.CreateOpenOptions();
-	open_options.SetFlag(cxx::FileFlags::READ).SetFlag(cxx::FileFlags::PARALLEL_ACCESS).SetValues(file);
-	auto raw = fs.OpenFile(path, open_options);
+	auto metadata = cxx::FileMetadata::Create();
+	metadata.SetValues(file);
+	auto raw = fs.OpenFile(path, {cxx::FileFlags::READ, cxx::FileFlags::PARALLEL_ACCESS}, metadata.AsView());
 	idx_t size = 0;
 	try {
 		size = raw.Size();
