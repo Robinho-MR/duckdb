@@ -1017,6 +1017,9 @@ static auto CopyTableFunctions(optional_ptr<CatalogEntry> entry) -> unique_ptr<T
 
 class CV2MultiFileFunction {
 public:
+	//! How many files a multi-file function samples by default to determine the schema of a scan
+	static constexpr idx_t DEFAULT_MAXIMUM_SAMPLE_FILES = 32;
+
 	explicit CV2MultiFileFunction(DatabaseInstance &db) : db(db) {
 	}
 
@@ -1051,6 +1054,8 @@ public:
 			}
 			if (single_file_info.combine_schema_cb) {
 				settings.combine_schema = CV2TableCombineSchema;
+				// without a callback the files are bound on their own, so sampling more than one is of no use
+				settings.maximum_sample_files = CV2MultiFileFunction::DEFAULT_MAXIMUM_SAMPLE_FILES;
 			}
 		}
 		auto function = TableFunctionMultiFileWrapper::CreateFunctionSet(std::move(single_file), name, settings);

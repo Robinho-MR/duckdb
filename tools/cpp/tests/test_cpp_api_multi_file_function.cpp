@@ -257,9 +257,16 @@ TEST_CASE("Stable C++API: multi-file function samples the number of files its op
 	RegisterKv(conn, true);
 	KvFiles files;
 
-	// without the option only the first file is sampled: there is nothing to combine
+	// with a combine schema callback, the files are sampled by default
 	ResetObserved();
 	REQUIRE(CollectKvRow(conn.Execute("SELECT * FROM cpp_kv('" + files.Glob() + "')"), 1).size() == 3);
+	REQUIRE(combine_calls == 1);
+	REQUIRE(combine_files == 3);
+
+	// a single sampled file has nothing to combine
+	ResetObserved();
+	REQUIRE(CollectKvRow(conn.Execute("SELECT * FROM cpp_kv('" + files.Glob() + "', maximum_sample_files = 1)"), 1)
+	            .size() == 3);
 	REQUIRE(combine_calls == 0);
 
 	ResetObserved();
