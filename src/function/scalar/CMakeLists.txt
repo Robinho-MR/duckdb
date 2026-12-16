@@ -1,3 +1,8 @@
+add_subdirectory(union)
+add_subdirectory(random)
+add_subdirectory(math)
+add_subdirectory(debug)
+add_subdirectory(blob)
 add_subdirectory(comparison)
 add_subdirectory(compressed_materialization)
 add_subdirectory(date)

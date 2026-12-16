@@ -1,31 +1,30 @@
 add_library_unity(
   duckdb_core_functions_string
   OBJECT
-  starts_with.cpp
-  jaccard.cpp
-  levenshtein.cpp
-  damerau_levenshtein.cpp
-  bar.cpp
-  printf.cpp
-  replace.cpp
-  hamming.cpp
-  instr.cpp
   ascii.cpp
-  reverse.cpp
-  url_encode.cpp
-  parse_path.cpp
-  left_right.cpp
-  to_base.cpp
-  pad.cpp
-  trim.cpp
-  format_bytes.cpp
-  parse_formatted_bytes.cpp
-  hex.cpp
-  repeat.cpp
-  translate.cpp
+  bar.cpp
   chr.cpp
+  damerau_levenshtein.cpp
+  format_bytes.cpp
+  hamming.cpp
+  hex.cpp
+  instr.cpp
+  jaccard.cpp
+  jaro_winkler.cpp
+  left_right.cpp
+  levenshtein.cpp
+  pad.cpp
+  parse_formatted_bytes.cpp
+  parse_path.cpp
+  printf.cpp
+  repeat.cpp
+  replace.cpp
+  reverse.cpp
+  to_base.cpp
+  translate.cpp
+  trim.cpp
   unicode.cpp
-  jaro_winkler.cpp)
+  url_encode.cpp)
 set(CORE_FUNCTION_FILES
     ${CORE_FUNCTION_FILES} $<TARGET_OBJECTS:duckdb_core_functions_string>
     PARENT_SCOPE)

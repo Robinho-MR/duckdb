@@ -37,5 +37,19 @@
         "example": "try_strptime('Wed, 1 January 1992 - 08:38:40 PM', '%a, %-d %B %Y - %I:%M:%S %p')",
         "type": "scalar_function_set",
         "struct": "TryStrpTimeFun"
+    },
+    {
+        "name": "age",
+        "parameters": "timestamp1,timestamp2",
+        "description": "Subtract arguments, resulting in the time difference between the two timestamps",
+        "example": "age(TIMESTAMP '2001-04-10', TIMESTAMP '1992-09-20')",
+        "type": "scalar_function_set"
+    },
+    {
+        "name": "get_current_timestamp",
+        "description": "Returns the current timestamp",
+        "example": "get_current_timestamp()",
+        "type": "scalar_function",
+        "aliases": ["now", "transaction_timestamp"]
     }
 ]

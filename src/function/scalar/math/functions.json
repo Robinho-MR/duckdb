@@ -1,0 +1,48 @@
+[
+    {
+        "name": "@",
+        "parameters": "x",
+        "description": "Absolute value",
+        "example": "abs(-17.4)",
+        "type": "scalar_function_set",
+        "struct": "AbsOperatorFun",
+        "aliases": ["abs"]
+    },
+    {
+        "name": "ceil",
+        "parameters": "x",
+        "description": "Rounds the number up",
+        "example": "ceil(17.4)",
+        "type": "scalar_function_set",
+        "aliases": ["ceiling"]
+    },
+    {
+        "name": "floor",
+        "parameters": "x",
+        "description": "Rounds the number down",
+        "example": "floor(17.4)",
+        "type": "scalar_function_set"
+    },
+    {
+        "name": "round",
+        "parameters": "x,precision",
+        "description": "Rounds x to s decimal places",
+        "example": "round(42.4332, 2)",
+        "type": "scalar_function_set"
+    },
+    {
+        "name": "round_even",
+        "parameters": "x,precision",
+        "description": "Rounds x to s decimal places, rounding halfway cases to the nearest even digit",
+        "example": "round_even(24.5, 0)",
+        "type": "scalar_function_set",
+        "aliases": ["roundbankers"]
+    },
+    {
+        "name": "trunc",
+        "parameters": "x,precision",
+        "description": "Truncates the number",
+        "example": "trunc(17.4)",
+        "type": "scalar_function_set"
+    }
+]

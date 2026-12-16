@@ -177,4 +177,202 @@ struct ArrayExtractFun {
 	static ScalarFunctionSet GetFunctions();
 };
 
+struct ListAggregateFun {
+	static constexpr const char *Name = "list_aggregate";
+	static constexpr const char *Parameters = "list,function_name";
+	static constexpr const char *Description = "Executes the aggregate function `function_name` on the elements of `list`.";
+	static constexpr const char *Example = "list_aggregate([1, 2, NULL], 'min')";
+	static constexpr const char *Categories = "list";
+
+	static ScalarFunction GetFunction();
+};
+
+struct ArrayAggregateFun {
+	using ALIAS = ListAggregateFun;
+
+	static constexpr const char *Name = "array_aggregate";
+};
+
+struct ListAggrFun {
+	using ALIAS = ListAggregateFun;
+
+	static constexpr const char *Name = "list_aggr";
+};
+
+struct ArrayAggrFun {
+	using ALIAS = ListAggregateFun;
+
+	static constexpr const char *Name = "array_aggr";
+};
+
+struct AggregateFun {
+	using ALIAS = ListAggregateFun;
+
+	static constexpr const char *Name = "aggregate";
+};
+
+struct ListDistinctFun {
+	static constexpr const char *Name = "list_distinct";
+	static constexpr const char *Parameters = "list";
+	static constexpr const char *Description = "Removes all duplicates and `NULL` values from a list. Does not preserve the original order.";
+	static constexpr const char *Example = "list_distinct([1, 1, NULL, -3, 1, 5])";
+	static constexpr const char *Categories = "list";
+
+	static ScalarFunction GetFunction();
+};
+
+struct ArrayDistinctFun {
+	using ALIAS = ListDistinctFun;
+
+	static constexpr const char *Name = "array_distinct";
+};
+
+struct ListUniqueFun {
+	static constexpr const char *Name = "list_unique";
+	static constexpr const char *Parameters = "list";
+	static constexpr const char *Description = "Counts the unique elements of a `list`.";
+	static constexpr const char *Example = "list_unique([1, 1, NULL, -3, 1, 5])";
+	static constexpr const char *Categories = "list";
+
+	static ScalarFunction GetFunction();
+};
+
+struct ArrayUniqueFun {
+	using ALIAS = ListUniqueFun;
+
+	static constexpr const char *Name = "array_unique";
+};
+
+struct ListSortFun {
+	static constexpr const char *Name = "list_sort";
+	static constexpr const char *Parameters = "list,sort_order,null_order";
+	static constexpr const char *Description = "Sorts the elements of the list.";
+	static constexpr const char *Example = "list_sort([3, 6, 1, 2])";
+	static constexpr const char *Categories = "list";
+
+	static ScalarFunctionSet GetFunctions();
+};
+
+struct ArraySortFun {
+	using ALIAS = ListSortFun;
+
+	static constexpr const char *Name = "array_sort";
+};
+
+struct ListGradeUpFun {
+	static constexpr const char *Name = "list_grade_up";
+	static constexpr const char *Parameters = "list,sort_order,null_order";
+	static constexpr const char *Description = "Works like list_sort, but the results are the indexes that correspond to the position in the original list instead of the actual values.";
+	static constexpr const char *Example = "list_grade_up([3, 6, 1, 2])";
+	static constexpr const char *Categories = "list";
+
+	static ScalarFunctionSet GetFunctions();
+};
+
+struct ArrayGradeUpFun {
+	using ALIAS = ListGradeUpFun;
+
+	static constexpr const char *Name = "array_grade_up";
+};
+
+struct GradeUpFun {
+	using ALIAS = ListGradeUpFun;
+
+	static constexpr const char *Name = "grade_up";
+};
+
+struct ListReverseSortFun {
+	static constexpr const char *Name = "list_reverse_sort";
+	static constexpr const char *Parameters = "list,null_order";
+	static constexpr const char *Description = "Sorts the elements of the list in reverse order.";
+	static constexpr const char *Example = "list_reverse_sort([3, 6, 1, 2])";
+	static constexpr const char *Categories = "list";
+
+	static ScalarFunctionSet GetFunctions();
+};
+
+struct ArrayReverseSortFun {
+	using ALIAS = ListReverseSortFun;
+
+	static constexpr const char *Name = "array_reverse_sort";
+};
+
+struct ListTransformFun {
+	static constexpr const char *Name = "list_transform";
+	static constexpr const char *Parameters = "list,lambda";
+	static constexpr const char *Description = "Returns a list that is the result of applying the `lambda` function to each element of the input `list`. The return type is defined by the return type of the `lambda` function.";
+	static constexpr const char *Example = "list_transform([1, 2, 3], lambda x : x + 1)";
+	static constexpr const char *Categories = "list,lambda";
+
+	static ScalarFunction GetFunction();
+};
+
+struct ArrayTransformFun {
+	using ALIAS = ListTransformFun;
+
+	static constexpr const char *Name = "array_transform";
+};
+
+struct ListApplyFun {
+	using ALIAS = ListTransformFun;
+
+	static constexpr const char *Name = "list_apply";
+};
+
+struct ArrayApplyFun {
+	using ALIAS = ListTransformFun;
+
+	static constexpr const char *Name = "array_apply";
+};
+
+struct ApplyFun {
+	using ALIAS = ListTransformFun;
+
+	static constexpr const char *Name = "apply";
+};
+
+struct ListFilterFun {
+	static constexpr const char *Name = "list_filter";
+	static constexpr const char *Parameters = "list,lambda";
+	static constexpr const char *Description = "Constructs a list from those elements of the input `list` for which the `lambda` function returns `true`. DuckDB must be able to cast the `lambda` function's return type to `BOOL`. The return type of `list_filter` is the same as the input list's.";
+	static constexpr const char *Example = "list_filter([3, 4, 5], lambda x : x > 4)";
+	static constexpr const char *Categories = "list,lambda";
+
+	static ScalarFunction GetFunction();
+};
+
+struct ArrayFilterFun {
+	using ALIAS = ListFilterFun;
+
+	static constexpr const char *Name = "array_filter";
+};
+
+struct FilterFun {
+	using ALIAS = ListFilterFun;
+
+	static constexpr const char *Name = "filter";
+};
+
+struct ListReduceFun {
+	static constexpr const char *Name = "list_reduce";
+	static constexpr const char *Parameters = "list,lambda,initial_value";
+	static constexpr const char *Description = "Reduces all elements of the input `list` into a single scalar value by executing the `lambda` function on a running result and the next list element. The `lambda` function has an optional `initial_value` argument.";
+	static constexpr const char *Example = "list_reduce([1, 2, 3], lambda x, y : x + y)";
+	static constexpr const char *Categories = "list,lambda";
+
+	static ScalarFunctionSet GetFunctions();
+};
+
+struct ArrayReduceFun {
+	using ALIAS = ListReduceFun;
+
+	static constexpr const char *Name = "array_reduce";
+};
+
+struct ReduceFun {
+	using ALIAS = ListReduceFun;
+
+	static constexpr const char *Name = "reduce";
+};
+
 } // namespace duckdb
