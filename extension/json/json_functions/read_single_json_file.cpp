@@ -248,6 +248,12 @@ static void ReadSingleJSONFileFunction(ClientContext &context, TableFunctionInpu
 	}
 }
 
+static bool ReadSingleJSONFileHasSchema(const FunctionData &bind_data) {
+	// a file without any values has no say in the schema of the scan
+	auto &json_data = bind_data.Cast<ReadSingleJSONFileData>();
+	return !json_data.structure || !json_data.structure->descriptions.empty();
+}
+
 static double ReadSingleJSONFileProgress(ClientContext &context, const FunctionData *bind_data,
                                          const GlobalTableFunctionState *global_state) {
 	if (!global_state) {
@@ -303,6 +309,8 @@ TableFunction JSONFunctions::GetJSONTableFunction(Identifier name, shared_ptr<JS
 	// the schema is determined by combining the schemas of up to 32 files - the keys of the files are unified, so a
 	// file does not need to have every column of the combined schema
 	settings.maximum_sample_files = 32;
+	settings.variant_on_conflict = true;
+	settings.has_file_schema = ReadSingleJSONFileHasSchema;
 	settings.claim_batch = ReadSingleJSONFileClaimBatch;
 	settings.finish_batch = ReadSingleJSONFileFinishBatch;
 	settings.reports_bytes_scanned = true;

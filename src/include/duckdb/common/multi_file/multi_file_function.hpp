@@ -58,9 +58,14 @@ struct MultiFileReaderInterface {
 	virtual void ReadFilesForStatistics(ClientContext &context, MultiFileBindData &bind_data) {
 	}
 	//! Combine the schemas of a set of files that were bound individually into a single schema
-	//! The default implementation combines the return types of the files by name
+	//! The default implementation combines the return types of the files by name. With "expand_columns" the columns
+	//! of all files are part of the result - otherwise the columns are those of the first file, and the types of the
+	//! other files are only widened to fit. With "variant_on_conflict" types without a common type become VARIANT
 	virtual void CombineSchemas(ClientContext &context, const vector<shared_ptr<BaseUnionData>> &union_data,
-	                            bool union_by_name, vector<LogicalType> &return_types, vector<Identifier> &names);
+	                            bool expand_columns, vector<LogicalType> &return_types, vector<Identifier> &names);
+	static void CombineSchemas(const vector<shared_ptr<BaseUnionData>> &union_data, bool expand_columns,
+	                           bool variant_on_conflict, vector<LogicalType> &return_types,
+	                           vector<Identifier> &names);
 	virtual void FinalizeBindData(MultiFileBindData &multi_file_data);
 	virtual void GetBindInfo(const TableFunctionData &bind_data, BindInfo &info);
 	virtual optional_idx MaxThreads(const MultiFileBindData &bind_data_p, const MultiFileGlobalState &global_state,

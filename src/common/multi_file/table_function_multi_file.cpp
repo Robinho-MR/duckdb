@@ -147,6 +147,7 @@ void TableFunctionFileReader::BindFunction(ClientContext &context, const TableFu
 	} else {
 		columns = MultiFileColumnDefinition::ColumnsFromNamesAndTypes(names, types);
 	}
+	has_schema = !settings.has_file_schema || !bind_data || settings.has_file_schema(*bind_data);
 	metadata.clear();
 	if (bind_info) {
 		// the options are kept unordered - sort them, so the same file always has the same metadata
@@ -196,6 +197,7 @@ shared_ptr<BaseUnionData> TableFunctionFileReader::GetUnionData(idx_t file_idx) 
 	result->names = IdentifiersToStrings(names);
 	result->types = types;
 	result->cardinality = cardinality;
+	result->has_schema = has_schema;
 	result->bind_data = bind_data;
 	result->statistics = function.statistics_extended;
 	if (file_idx == 0) {
@@ -519,7 +521,14 @@ bool TableFunctionMultiFileWrapper::ParseNamedParameter(const Identifier &key, c
 
 bool TableFunctionMultiFileWrapper::ParseOption(ClientContext &context, const Identifier &key, const Value &val,
                                                 MultiFileOptions &file_options, BaseFileReaderOptions &options_p) {
-	return ParseNamedParameter(key, val, options_p.Cast<TableFunctionFileReaderOptions>());
+	if (!ParseNamedParameter(key, val, options_p.Cast<TableFunctionFileReaderOptions>())) {
+		return false;
+	}
+	if (!settings.expand_columns_parameter.empty() && key == settings.expand_columns_parameter &&
+	    val.type().id() == LogicalTypeId::BOOLEAN && !val.IsNull() && BooleanValue::Get(val)) {
+		file_options.sampled_schema_is_union = true;
+	}
+	return true;
 }
 
 bool TableFunctionMultiFileWrapper::ParseCopyOption(ClientContext &context, const Identifier &key,
@@ -589,12 +598,13 @@ optional_idx TableFunctionMultiFileWrapper::MaxThreads(ClientContext &context, c
 
 void TableFunctionMultiFileWrapper::CombineSchemas(ClientContext &context,
                                                    const vector<shared_ptr<BaseUnionData>> &union_data,
-                                                   bool union_by_name, vector<LogicalType> &return_types,
+                                                   bool expand_columns, vector<LogicalType> &return_types,
                                                    vector<Identifier> &names) {
 	schema_combined = true;
 	// the schemas of the files are combined by name and type - every file is bound on its own and reconciled with
 	// the combined schema by the column mapper
-	MultiFileReaderInterface::CombineSchemas(context, union_data, union_by_name, return_types, names);
+	MultiFileReaderInterface::CombineSchemas(union_data, expand_columns, settings.variant_on_conflict, return_types,
+	                                         names);
 	for (auto &type : return_types) {
 		if (type.id() == LogicalTypeId::SQLNULL) {
 			// no file could tell the type of this column - default to the highest type, a VARCHAR

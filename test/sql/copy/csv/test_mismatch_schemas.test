@@ -23,7 +23,7 @@ SELECT * FROM read_csv(['{DATA_DIR}/csv/multiple_files/more_columns/file_1.csv',
 '{DATA_DIR}/csv/multiple_files/more_columns/file_3.csv','{DATA_DIR}/csv/multiple_files/more_columns/file_no_header.csv'])
 ORDER BY ALL;
 ----
-Current file: {DATA_DIR}/csv/multiple_files/more_columns/file_no_header.csv
+schema mismatch in glob
 
 # What if we add file 5, has 3 columns but with a name mismatch
 statement error
@@ -31,14 +31,14 @@ SELECT * FROM read_csv(['{DATA_DIR}/csv/multiple_files/more_columns/file_1.csv',
 '{DATA_DIR}/csv/multiple_files/more_columns/file_3.csv','{DATA_DIR}/csv/multiple_files/more_columns/file_5.csv'])
 ORDER BY ALL;
 ----
-Column with name: "c" is missing
+schema mismatch in glob
 
 # file_1 missing column from file_2 that is not ok
 statement error
 SELECT * FROM read_csv(['{DATA_DIR}/csv/multiple_files/more_columns/file_2.csv','{DATA_DIR}/csv/multiple_files/more_columns/file_1.csv',
 '{DATA_DIR}/csv/multiple_files/more_columns/file_3.csv','{DATA_DIR}/csv/multiple_files/more_columns/file_4.csv'])
 ----
-Column with name: "d" is missing
+schema mismatch in glob
 
 # Test files with different order
 query III
@@ -68,7 +68,7 @@ statement error
 SELECT * FROM read_csv(['{DATA_DIR}/csv/multiple_files/more_columns/file_6.csv','{DATA_DIR}/csv/multiple_files/more_columns/file_1.csv'])
 ORDER BY ALL;
 ----
-Column with name: "d" is missing
+schema mismatch in glob
 
 query IIII
 SELECT * FROM read_csv(['{DATA_DIR}/csv/multiple_files/more_columns/file_6.csv','{DATA_DIR}/csv/multiple_files/more_columns/file_6.csv'])

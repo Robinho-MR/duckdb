@@ -126,6 +126,9 @@ typedef optional_idx (*table_function_get_scan_affinity_t)(TableFunctionInput &i
 //! Called on the read-ahead pool once the scan of this function has been initialized, before any batch is claimed.
 //! Lets the function pre-open the resources its scan needs, so that claiming a batch does no I/O
 typedef void (*table_function_prepare_read_ahead_t)(ClientContext &context, TableFunctionInput &input);
+//! Whether the file a function bound determines a schema - a file that does not (e.g. an empty file) is skipped when
+//! the schemas of the files are combined, and reads NULL for the columns of the scan
+typedef bool (*table_function_has_file_schema_t)(const FunctionData &bind_data);
 //! The columns of the file a function reads, with their nested structure and identifiers. The files of a scan are
 //! mapped onto one another with these, so reporting only names and types is not enough
 typedef vector<MultiFileColumnDefinition> (*table_function_get_file_columns_t)(ClientContext &context,
@@ -175,6 +178,11 @@ struct TableFunctionMultiFileSettings {
 	//! Whether the schemas of the sampled files are combined into a union of their columns - files are then allowed
 	//! to be missing columns of the combined schema
 	bool sampled_schema_is_union = true;
+	//! A boolean parameter of the wrapped function that, when set, combines the schemas of the sampled files into a
+	//! union of their columns even if sampled_schema_is_union is not set - files missing a column then read NULL for it
+	string expand_columns_parameter;
+	//! Whether types of the same column that have no common type are combined into a VARIANT, instead of a VARCHAR
+	bool variant_on_conflict = false;
 
 	//! How the wrapped function takes part in the scan - all optional, see the typedefs above
 	table_function_claim_batch_t claim_batch = nullptr;
@@ -186,6 +194,7 @@ struct TableFunctionMultiFileSettings {
 	table_function_get_scan_affinity_t get_scan_affinity = nullptr;
 	table_function_prepare_read_ahead_t prepare_read_ahead = nullptr;
 	table_function_get_file_columns_t get_file_columns = nullptr;
+	table_function_has_file_schema_t has_file_schema = nullptr;
 	//! Whether one local state may be used to scan several files in turn - the scan then keeps the state it created
 	//! rather than making a new one per file, so that what the function learns while reading a file (like the order
 	//! its filters are best applied in) carries over to the next
@@ -406,7 +415,7 @@ public:
 	                        const MultiFileGlobalState &global_state, FileExpandResult expand_result) override;
 	void BindReader(ClientContext &context, vector<LogicalType> &return_types, vector<Identifier> &names,
 	                MultiFileBindData &bind_data) override;
-	void CombineSchemas(ClientContext &context, const vector<shared_ptr<BaseUnionData>> &union_data, bool union_by_name,
+	void CombineSchemas(ClientContext &context, const vector<shared_ptr<BaseUnionData>> &union_data, bool expand_columns,
 	                    vector<LogicalType> &return_types, vector<Identifier> &names) override;
 	void ReadFilesForStatistics(ClientContext &context, MultiFileBindData &bind_data) override;
 	void FinalizeBindData(MultiFileBindData &multi_file_data) override;

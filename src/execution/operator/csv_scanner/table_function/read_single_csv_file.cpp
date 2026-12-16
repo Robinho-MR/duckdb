@@ -246,6 +246,12 @@ static unique_ptr<FunctionData> ReadSingleCSVFileBind(ClientContext &context, Ta
 	return std::move(result);
 }
 
+static bool ReadSingleCSVFileHasSchema(const FunctionData &bind_data) {
+	// a file without any data has no say in the schema of the scan
+	auto &csv_data = bind_data.Cast<ReadSingleCSVFileData>();
+	return csv_data.csv_schema.Empty() || !csv_data.csv_schema.IsEmptyFile();
+}
+
 static unique_ptr<GlobalTableFunctionState> ReadSingleCSVFileInitGlobal(ClientContext &context,
                                                                         TableFunctionInitInput &input) {
 	auto &file_input = TableFunctionFileInitInput::Get(input);
@@ -492,6 +498,9 @@ TableFunction ReadCSVTableFunction::GetMultiFileFunction(Identifier name) {
 	settings.maximum_sample_files = 32;
 	// the schemas of the sampled files are reconciled with one another - every file must have every column
 	settings.sampled_schema_is_union = false;
+	// with null_padding the columns of the other files are added to the schema instead - files missing them read NULL
+	settings.expand_columns_parameter = "null_padding";
+	settings.has_file_schema = ReadSingleCSVFileHasSchema;
 	settings.claim_batch = ReadSingleCSVFileClaimBatch;
 	settings.finish_batch = ReadSingleCSVFileFinishBatch;
 	settings.supports_read_ahead = ReadSingleCSVFileSupportsReadAhead;
