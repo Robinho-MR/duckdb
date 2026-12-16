@@ -1697,6 +1697,10 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_schema_list_callback)
 	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_schema_list_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_cast_function_set_source_kind)
+	(duckdb_v2_cast_function_handle function, DUCKDB_V2_CAST_WILDCARD_KIND kind, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_cast_function_set_target_kind)
+	(duckdb_v2_cast_function_handle function, DUCKDB_V2_CAST_WILDCARD_KIND kind, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_add_virtual_column)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t identifier, const char *name, idx_t name_length,
 	 duckdb_v2_logical_type_handle type, duckdb_v2_error_info_handle *err);
@@ -2359,6 +2363,12 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_set_require_rebind)
 	(duckdb_v2_table_function_bind_info_handle info, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_copy_to_add_partition_date_format_option)
+	(duckdb_v2_copy_function_handle function, const char *option_name, idx_t option_name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_copy_to_add_partition_timestamp_format_option)
+	(duckdb_v2_copy_function_handle function, const char *option_name, idx_t option_name_length,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_index_type)
 	(duckdb_v2_extension_handle extension, duckdb_v2_index_type_handle type, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_index_info_get_index_name)
@@ -4634,6 +4644,12 @@ typedef struct {
 #define duckdb_v2_vcatalog_set_schema_list_callback duckdb_ext_api.duckdb_v2_vcatalog_set_schema_list_callback
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_cast_function_set_source_kind duckdb_ext_api.duckdb_v2_cast_function_set_source_kind
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_cast_function_set_target_kind duckdb_ext_api.duckdb_v2_cast_function_set_target_kind
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_add_virtual_column duckdb_ext_api.duckdb_v2_table_function_bind_add_virtual_column
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -5467,6 +5483,14 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_set_require_rebind duckdb_ext_api.duckdb_v2_table_function_bind_set_require_rebind
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_copy_to_add_partition_date_format_option                                                             \
+	duckdb_ext_api.duckdb_v2_copy_to_add_partition_date_format_option
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_copy_to_add_partition_timestamp_format_option                                                        \
+	duckdb_ext_api.duckdb_v2_copy_to_add_partition_timestamp_format_option
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_extension_register_index_type duckdb_ext_api.duckdb_v2_extension_register_index_type
