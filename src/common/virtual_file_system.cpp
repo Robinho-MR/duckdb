@@ -314,6 +314,10 @@ vector<string> VirtualFileSystem::GetDisabledFileSystems() {
 	return names;
 }
 
+FileCompressionType VirtualFileSystem::CompressionFromPath(const string &path) {
+	return CompressionFromExtension(StringUtil::Lower(path));
+}
+
 unique_ptr<BaseFileSystem> VirtualFileSystem::ExtractSubSystem(const string &name) {
 	lock_guard<mutex> guard(registry_lock);
 	unique_ptr<BaseFileSystem> result;
