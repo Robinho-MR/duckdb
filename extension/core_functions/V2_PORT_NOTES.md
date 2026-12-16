@@ -21,6 +21,8 @@ to `src/function/scalar/math/numeric_rounding.cpp`), `generic/system_functions.c
 
 ### Missing API calls (could be added to the V2 API)
 
+The VARIANT vector reader/writer this port needed is now in the stable C++ API: Robinho-MR/duckdb#484 adds `VariantReader` / `VariantNode` / `VariantWriter` to `tools/cpp`, composed from existing V2 calls (one owned `Value` per row), and this branch is stacked on it. `variant_group_object` stays blocked only by the aggregate state-layout and arena gaps below.
+
 | Missing call / capability | Functions |
 | --- | --- |
 | **Aggregate state layout / export** (`get_state_type`; the V2 builder never sets it, `capi_v2_func_aggregate.cpp`). Without it `EXPORT_STATE`, `finalize()` and `combine_aggr()` throw, and the aggregate drops out of perfect-hash aggregation, state spilling, partial-aggregate pushdown, aggregate reuse, grouping-sets and common-subplan merging. | every aggregate below except `mode`/`entropy`/`histogram`: avg, favg, corr, covar_pop/samp, sem, stddev_pop/samp, var_pop/samp, approx_count_distinct, arg_min/arg_max (+ `_null`, `_nulls_last`), bit_and/or/xor, bitstring_agg, bool_and/or, count_if, kahan_sum, kurtosis(_pop), product, skewness, string_agg, sum, sum_no_overflow, approx_quantile, approx_top_k, lttb, mad, median, quantile_cont/disc, list, regr_*, variant_group_object |
@@ -28,7 +30,6 @@ to `src/function/scalar/math/numeric_rounding.cpp`), `generic/system_functions.c
 | **Window callbacks** (`window_batch`, `init_window_state`) and the `is_holistic` / `allows_window_trees` properties. Without them framed windows fall back to segment trees or naive recompute (big-O loss). | quantile_cont/disc, median, mad, mode |
 | **Aggregate stats callback can't see the input cardinality or change the bound function** | sum, count_if (result min/max, int64 fast path), avg (HUGEINT input), list (list-length bounds) |
 | **Write bind data from the stats callback** (stats are const there, and `CV2FunctionData::Copy` shares one handle across copies) | bitstring_agg (min/max from stats; `domain_optimizer.cpp` also checks `HasStatisticsCallback()`), stats |
-| **VARIANT vector reader/writer** (only per-cell `GetValue`/`SetValue` today) | variant_group_object |
 | **Generic DECIMAL parameter type** (DECIMAL without width/scale; an ANY overload has cast score 5 and captures every non-exact type, which changes overload resolution) | `@`/abs, ceil, floor, trunc, round, round_even |
 | **`integer_rounding` argument property** (`RoundsToInteger`, read by `monotone_preimage.cpp`) | ceil, floor, trunc |
 | **Stats callback can't rewrite the expression** (`expr_ptr`) | abs (dropped for inputs >= 0); isnan stays in the extension but loses its fold-to-false |
