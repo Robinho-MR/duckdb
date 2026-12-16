@@ -69,7 +69,10 @@ to `src/function/scalar/math/numeric_rounding.cpp`), `generic/system_functions.c
   friends) must take ANY, compute the common type (`duckdb_v2_factory_create_common_type`; not wrapped in C++
   yet), and `Vector::Cast` in exec. The optimizer no longer sees those casts. When typed overloads exist next to the
   ANY one, the ANY overload (cast score 5) wins over implicit casts. Adding `resolve_types_set_arg_type` (proposed in
-  fork PR #429) would remove most of this.
+  fork PR #429, now duckdb/duckdb#30446) would remove most of this. It first needs a plan-serialization fix:
+  `FunctionSerializer` writes the resolved argument types and reselects the overload with them on load, so a resolved
+  type that does not implicitly cast to the declared one finds no overload (relassert failure on #30446). The fix is
+  to serialize the pre-resolve argument types for overload selection, or to rerun resolve types on load.
 - **Engine helpers have to be duplicated** (as ICU did): Date/Timestamp/Interval arithmetic, StrfTime, Hugeint and
   Decimal casts, sort keys, string utilities, `VectorOperations::Hash`.
 - **Stats callbacks** can still produce exact min/max (date_part, year, ..., list lengths), but can't swap the
