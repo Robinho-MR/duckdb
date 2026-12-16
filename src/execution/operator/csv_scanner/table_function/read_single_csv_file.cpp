@@ -231,7 +231,8 @@ static unique_ptr<FunctionData> ReadSingleCSVFileBind(ClientContext &context, Ta
 		VerifyForceNotNull(options, names);
 	}
 	ApplyForceNotNull(options, names);
-	if (!file_options.union_by_name) {
+	if (!file_options.union_by_name && !(file_input.multi_file_scan && file_options.maximum_sample_files > 1)) {
+		// when the schemas of several files are combined a column without values is resolved after combining
 		for (auto &type : return_types) {
 			if (type.id() == LogicalTypeId::SQLNULL) {
 				// if we cannot tell the type of a column we default to the highest type, a VARCHAR

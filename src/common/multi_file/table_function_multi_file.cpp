@@ -595,6 +595,12 @@ void TableFunctionMultiFileWrapper::CombineSchemas(ClientContext &context,
 	// the schemas of the files are combined by name and type - every file is bound on its own and reconciled with
 	// the combined schema by the column mapper
 	MultiFileReaderInterface::CombineSchemas(context, union_data, union_by_name, return_types, names);
+	for (auto &type : return_types) {
+		if (type.id() == LogicalTypeId::SQLNULL) {
+			// no file could tell the type of this column - default to the highest type, a VARCHAR
+			type = LogicalType::VARCHAR;
+		}
+	}
 }
 
 void TableFunctionMultiFileWrapper::GetVirtualColumns(ClientContext &context, MultiFileBindData &bind_data,
