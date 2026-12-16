@@ -93,13 +93,6 @@ void DuckTransaction::PushCatalogEntry(CatalogEntry &entry, data_ptr_t extra_dat
 	}
 }
 
-void DuckTransaction::PushAttach(AttachedDatabase &db) {
-	auto undo_entry = undo_buffer.CreateEntry(UndoFlags::ATTACHED_DATABASE, sizeof(AttachedDatabase *));
-	auto ptr = undo_entry.GetDataMutable();
-	// store the pointer to the database
-	Store<CatalogEntry *>(&db, ptr);
-}
-
 void DuckTransaction::PushWrite(UndoFlags type, DuckTableEntry &table_entry, RowVersionManager &info, idx_t vector_idx,
                                 idx_t base_row, const WrittenRows &written) {
 	auto alloc_size = DeleteInfo::GetAllocationSize(written.count, written.is_consecutive, written.previous_id_count);
@@ -117,6 +110,15 @@ void DuckTransaction::PushWrite(UndoFlags type, DuckTableEntry &table_entry, Row
 		std::copy_n(written.rows, written.count, delete_info->GetRows());
 	}
 	std::copy_n(written.previous_ids, written.previous_id_count, delete_info->GetPreviousIds());
+	if (type == UndoFlags::DELETE_TUPLE) {
+		lock_guard<mutex> guard(deleted_tables_lock);
+		deleted_tables.insert(*table_entry.GetStorage().GetDataTableInfo());
+	}
+}
+
+bool DuckTransaction::DeletedFrom(DataTable &table) {
+	lock_guard<mutex> guard(deleted_tables_lock);
+	return deleted_tables.find(*table.GetDataTableInfo()) != deleted_tables.end();
 }
 
 void DuckTransaction::PushAppend(DuckTableEntry &table_entry, idx_t start_row, idx_t row_count) {
@@ -190,14 +192,13 @@ bool DuckTransaction::ShouldWriteToWAL(AttachedDatabase &db) {
 	if (!ChangesMade()) {
 		return false;
 	}
-	if (db.IsSystem()) {
-		return false;
-	}
-	if (db.GetRecoveryMode() == RecoveryMode::NO_WAL_WRITES) {
-		// WAL writes are explicitly disabled
-		return false;
-	}
 	auto &storage_manager = db.GetStorageManager();
+	if (db.GetRecoveryMode() == RecoveryMode::NO_WAL_WRITES && !storage_manager.HasBufferedIndexReplays()) {
+		// WAL writes are explicitly disabled
+		// we must still write the WAL if an unbound index has buffered replays, as the checkpoint of a DETACH or
+		// shutdown may be skipped, and the WAL is then the only place that holds this commit
+		return false;
+	}
 	if (!storage_manager.HasWAL()) {
 		return false;
 	}
@@ -275,14 +276,15 @@ ErrorData DuckTransaction::WriteToWAL(ClientContext &context, AttachedDatabase &
 	return error_data;
 }
 
-ErrorData DuckTransaction::Commit(ClientContext &context, AttachedDatabase &db, CommitInfo &commit_info,
+ErrorData DuckTransaction::Commit(AttachedDatabase &db, CommitInfo &commit_info,
                                   unique_ptr<StorageCommitState> commit_state) noexcept {
 	this->commit_id = commit_info.commit_id;
+	D_ASSERT(!storage->ChangesMade());
 	if (!ChangesMade()) {
 		// no need to flush anything if we made no changes
 		return ErrorData();
 	}
-	D_ASSERT(db.IsSystem() || db.IsTemporary() || !IsReadOnly());
+	D_ASSERT(db.IsTemporary() || !IsReadOnly());
 
 	UndoBuffer::IteratorState iterator_state;
 	optional_ptr<BlockManager> block_manager;
@@ -294,15 +296,14 @@ ErrorData DuckTransaction::Commit(ClientContext &context, AttachedDatabase &db, 
 
 	ErrorData error_data;
 	try {
-		storage->Commit(context.GetContext(), commit_state.get());
 		undo_buffer.Commit(iterator_state, commit_info);
-		if (!db.IsSystem() && !db.IsTemporary() && Settings::Get<DebugForceCommitFailureSetting>(db.GetDatabase())) {
+		if (!db.IsTemporary() && Settings::Get<DebugForceCommitFailureSetting>(db.GetDatabase())) {
 			throw InvalidInputException("Forced commit failure (debug_force_commit_failure)");
 		}
 		if (commit_state) {
-			// if we have written to the WAL - flush after the commit has been successful. With no other
-			// transaction there is nothing to share the sync with, so sync now under the transaction lock;
-			// otherwise only write the marker and sync once the locks are released
+			// flush any WAL writes and commit optimistically written blocks. With no other transaction there
+			// is nothing to share the sync with, so sync now under the transaction lock; otherwise only write
+			// the marker and sync once the locks are released
 			bool sync_now = commit_info.active_transactions == ActiveTransactionState::NO_OTHER_TRANSACTIONS;
 			commit_info.wal_sync_offset = commit_state->FlushCommit(commit_info.commit_id, sync_now);
 		}
@@ -317,12 +318,11 @@ ErrorData DuckTransaction::Commit(ClientContext &context, AttachedDatabase &db, 
 
 	try {
 		undo_buffer.RevertCommit(iterator_state, GetTransactionId());
-		if (!db.IsSystem() && !db.IsTemporary() &&
-		    Settings::Get<DebugForceCommitRevertFailureSetting>(db.GetDatabase())) {
+		if (!db.IsTemporary() && Settings::Get<DebugForceCommitRevertFailureSetting>(db.GetDatabase())) {
 			throw IOException("Forced RevertCommit failure (debug_force_commit_revert_failure)");
 		}
 		if (commit_state) {
-			// if we have written to the WAL - truncate the WAL on failure
+			// truncate any WAL writes and reclaim optimistically written blocks on failure
 			commit_state->RevertCommit();
 		}
 	} catch (std::exception &ex) {
@@ -353,10 +353,10 @@ void DuckTransaction::Cleanup(VisibilityBound lowest_visibility_bound) {
 	undo_buffer.Cleanup(lowest_visibility_bound);
 }
 
-unique_ptr<StorageLockKey> DuckTransaction::GetCheckpointLockForStatement() {
+StorageLockKey DuckTransaction::GetCheckpointLockForStatement() {
 	lock_guard<mutex> guard(lock_keys_lock);
 	if (checkpoint_lock) {
-		return nullptr;
+		return StorageLockKey();
 	}
 	return GetTransactionManager().SharedCheckpointLock();
 }
@@ -388,12 +388,12 @@ void DuckTransaction::SetModifications(DatabaseModificationType type) {
 	}
 }
 
-unique_ptr<StorageLockKey> DuckTransaction::TryGetCheckpointLock() {
+StorageLockKey DuckTransaction::TryGetCheckpointLock() {
 	lock_guard<mutex> guard(lock_keys_lock);
 	if (!checkpoint_lock) {
 		return GetTransactionManager().TryGetCheckpointLock();
 	} else {
-		return GetTransactionManager().TryUpgradeCheckpointLock(*checkpoint_lock);
+		return GetTransactionManager().TryUpgradeCheckpointLock(checkpoint_lock);
 	}
 }
 

@@ -63,9 +63,8 @@ DuckTransactionManager::DuckTransactionManager(AttachedDatabase &db) : Transacti
 	current_transaction_id = TRANSACTION_ID_START;
 	lowest_visibility_bound = VisibilityBound::IncludingUncommitted();
 	active_checkpoint = 0;
-	if (!db.GetCatalog().IsDuckCatalog() && !db.IsSystem()) {
+	if (!db.GetCatalog().IsDuckCatalog()) {
 		// Specifically the StorageManager of the DuckCatalog is relied on, with `db.GetStorageManager`
-		// The system database has no storage: its transactions only roll back ATTACH and DETACH
 		throw InternalException("DuckTransactionManager should only be created together with a DuckCatalog");
 	}
 }
@@ -206,11 +205,8 @@ bool DuckTransactionManager::HasOtherTransactions(DuckTransaction &transaction) 
 }
 
 DuckTransactionManager::CheckpointDecision
-DuckTransactionManager::CanCheckpoint(DuckTransaction &transaction, unique_ptr<StorageLockKey> &lock,
+DuckTransactionManager::CanCheckpoint(DuckTransaction &transaction, StorageLockKey &lock,
                                       const UndoBufferProperties &undo_properties) {
-	if (db.IsSystem()) {
-		return CheckpointDecision("system transaction");
-	}
 	if (transaction.IsReadOnly()) {
 		return CheckpointDecision("transaction is read-only");
 	}
@@ -298,7 +294,7 @@ void DuckTransactionManager::Checkpoint(ClientContext &context, bool force) {
 		}
 	}
 
-	unique_ptr<StorageLockKey> lock;
+	StorageLockKey lock;
 	if (!force) {
 		// not a force checkpoint
 		// try to get the checkpoint lock
@@ -328,23 +324,23 @@ void DuckTransactionManager::Checkpoint(ClientContext &context, bool force) {
 	storage_manager.CreateCheckpoint(context, options, &context);
 }
 
-unique_ptr<StorageLockKey> DuckTransactionManager::SharedCheckpointLock() {
+StorageLockKey DuckTransactionManager::SharedCheckpointLock() {
 	return checkpoint_lock.GetSharedLock();
 }
 
-unique_ptr<StorageLockKey> DuckTransactionManager::TryUpgradeCheckpointLock(StorageLockKey &lock) {
+StorageLockKey DuckTransactionManager::TryUpgradeCheckpointLock(StorageLockKey &lock) {
 	return checkpoint_lock.TryUpgradeCheckpointLock(lock);
 }
 
-unique_ptr<StorageLockKey> DuckTransactionManager::TryGetCheckpointLock() {
+StorageLockKey DuckTransactionManager::TryGetCheckpointLock() {
 	return checkpoint_lock.TryGetExclusiveLock();
 }
 
-unique_ptr<StorageLockKey> DuckTransactionManager::SharedVacuumLock() {
+StorageLockKey DuckTransactionManager::SharedVacuumLock() {
 	return vacuum_lock.GetSharedLock();
 }
 
-unique_ptr<StorageLockKey> DuckTransactionManager::TryGetVacuumLock() {
+StorageLockKey DuckTransactionManager::TryGetVacuumLock() {
 	return vacuum_lock.TryGetExclusiveLock();
 }
 
@@ -425,7 +421,7 @@ ErrorData DuckTransactionManager::CommitTransaction(ClientContext &context, Tran
 	// flush the transaction-local blocks of bulk appends before taking any commit locks (see PreFlushOptimisticBlocks)
 	ErrorData error = transaction.PreFlushOptimisticBlocks(context, db);
 	unique_lock<mutex> t_lock(transaction_lock);
-	if (!db.IsSystem() && !db.IsTemporary()) {
+	if (!db.IsTemporary()) {
 		if (transaction.ChangesMade()) {
 			if (transaction.IsReadOnly()) {
 				throw InternalException("Attempting to commit a transaction that is read-only but has made changes - "
@@ -435,7 +431,7 @@ ErrorData DuckTransactionManager::CommitTransaction(ClientContext &context, Tran
 	}
 
 	// check if we can checkpoint
-	unique_ptr<StorageLockKey> lock;
+	StorageLockKey lock;
 	auto undo_properties = transaction.GetUndoProperties();
 	auto checkpoint_decision = CanCheckpoint(transaction, lock, undo_properties);
 	// orders this commit's append and commit or revert against checkpoints; read-only transactions commit without it
@@ -471,9 +467,9 @@ ErrorData DuckTransactionManager::CommitTransaction(ClientContext &context, Tran
 		// a commit that failed while we waited for the commit lock may have invalidated the database
 		error = db.InvalidationError("commit");
 
-		if (!error.HasError() && !skip_wal_write_due_to_checkpoint) {
+		if (!error.HasError()) {
 			error = transaction.AppendLocalStorage(context, db, commit_state);
-			if (!error.HasError() && should_write_to_wal) {
+			if (!error.HasError() && should_write_to_wal && !skip_wal_write_due_to_checkpoint) {
 				// Commit the changes to the WAL.
 				error = transaction.WriteToWAL(context, db, commit_state);
 				wal_written = true;
@@ -489,25 +485,20 @@ ErrorData DuckTransactionManager::CommitTransaction(ClientContext &context, Tran
 		checkpoint_decision = GetCheckpointType(transaction, undo_properties);
 		if (should_write_to_wal && skip_wal_write_due_to_checkpoint && !checkpoint_decision.can_checkpoint) {
 			// we have not written to the WAL but we have now realized we can't checkpoint after all
-			// in order to commit we need backpeddle and write to the WAL after all
+			// in order to commit we need to backpedal and write to the WAL after all
 			D_ASSERT(held_commit_lock.owns_lock());
 			// unlock the transaction lock while we are writing to the WAL
 			t_lock.unlock();
-			error = transaction.AppendLocalStorage(context, db, commit_state);
-			if (!error.HasError()) {
-				error = transaction.WriteToWAL(context, db, commit_state);
-				wal_written = true;
-			}
+			error = transaction.WriteToWAL(context, db, commit_state);
+			wal_written = true;
 			t_lock.lock();
 			skip_wal_write_due_to_checkpoint = false;
 		}
 	}
 	// in-memory databases don't have a WAL - we estimate how large their changeset is based on the undo properties
-	if (!db.IsSystem()) {
-		auto &storage_manager = db.GetStorageManager();
-		if (storage_manager.InMemory() || db.GetRecoveryMode() == RecoveryMode::NO_WAL_WRITES) {
-			storage_manager.AddWALSize(undo_properties.estimated_size);
-		}
+	auto &storage_manager = db.GetStorageManager();
+	if (storage_manager.InMemory() || db.GetRecoveryMode() == RecoveryMode::NO_WAL_WRITES) {
+		storage_manager.AddWALSize(undo_properties.estimated_size);
 	}
 	// obtain a commit id for the transaction
 	CommitInfo info;
@@ -520,7 +511,7 @@ ErrorData DuckTransactionManager::CommitTransaction(ClientContext &context, Tran
 		} else {
 			info.active_transactions = ActiveTransactionState::NO_OTHER_TRANSACTIONS;
 		}
-		error = transaction.Commit(context, db, info, std::move(commit_state));
+		error = transaction.Commit(db, info, std::move(commit_state));
 	}
 
 	if (error.HasError()) {
@@ -561,7 +552,7 @@ ErrorData DuckTransactionManager::CommitTransaction(ClientContext &context, Tran
 	if (!checkpoint_decision.can_checkpoint && lock) {
 		// we won't checkpoint after all due to an error during commit: unlock the checkpoint lock again
 		skip_wal_write_due_to_checkpoint = false;
-		lock.reset();
+		lock.Reset();
 	}
 
 	// commit successful: remove the transaction id from the list of active transactions
@@ -598,7 +589,7 @@ ErrorData DuckTransactionManager::CommitTransaction(ClientContext &context, Tran
 			db.Invalidate("syncing the WAL after a commit failed", error.RawMessage());
 			// no checkpoint after a failed commit, as on the rollback path above
 			checkpoint_decision = CheckpointDecision(error.Message());
-			lock.reset();
+			lock.Reset();
 		}
 		// durable, or durability has failed: now leave the list of active transactions
 		t_lock.lock();
@@ -629,17 +620,13 @@ ErrorData DuckTransactionManager::CommitTransaction(ClientContext &context, Tran
 		// the sync are bounded below this commit and need that state too, so check again here
 		D_ASSERT(!skip_wal_write_due_to_checkpoint);
 		checkpoint_decision = CheckpointDecision("snapshots bounded below this commit need its pre-commit state");
-		lock.reset();
+		lock.Reset();
 	}
-
-	// A failed commit rolls back inline, queueing teardowns as RollbackTransaction does. Drain here too,
-	// so the call that fills the queue is the one that empties it.
-	DatabaseManager::Get(db.GetDatabase()).DrainPendingTeardowns();
 
 	// now perform a checkpoint if (1) we are able to checkpoint, and (2) the WAL has reached sufficient size to
 	// checkpoint
 	if (checkpoint_decision.can_checkpoint) {
-		if (!lock || lock->GetType() != StorageLockType::EXCLUSIVE) {
+		if (!lock || lock.GetType() != StorageLockType::EXCLUSIVE) {
 			throw InternalException("Checkpointing requires an exclusive lock to be held");
 		}
 		// we can unlock the transaction lock while checkpointing
@@ -679,10 +666,6 @@ void DuckTransactionManager::RollbackTransaction(ClientContext &, Transaction &t
 	}
 
 	CleanupTransactions();
-
-	// Run external-resource teardowns the rollback queued (see RollbackState): they execute SQL, so
-	// they can only run here, after the transaction lock is released.
-	DatabaseManager::Get(db.GetDatabase()).DrainPendingTeardowns();
 
 	if (error.HasError()) {
 		throw FatalException("Failed to rollback transaction. Cannot continue operation.\nError: %s", error.Message());
@@ -834,21 +817,12 @@ idx_t DuckTransactionManager::GetCatalogVersion(Transaction &transaction_p) {
 void DuckTransactionManager::PushCatalogEntry(Transaction &transaction_p, duckdb::CatalogEntry &entry,
                                               duckdb::data_ptr_t extra_data, duckdb::idx_t extra_data_size) {
 	auto &transaction = transaction_p.Cast<DuckTransaction>();
-	if (!db.IsSystem() && !db.IsTemporary() && transaction.IsReadOnly()) {
+	if (!db.IsTemporary() && transaction.IsReadOnly()) {
 		throw InternalException("Attempting to do catalog changes on a transaction that is read-only - "
 		                        "this should not be possible");
 	}
 	transaction.catalog_version = ++last_uncommitted_catalog_version;
 	transaction.PushCatalogEntry(entry, extra_data, extra_data_size);
-}
-
-void DuckTransactionManager::PushAttach(Transaction &transaction_p, AttachedDatabase &attached_db) {
-	auto &transaction = transaction_p.Cast<DuckTransaction>();
-	if (!db.IsSystem()) {
-		throw InternalException("Can only ATTACH in the system catalog");
-	}
-	transaction.catalog_version = ++last_uncommitted_catalog_version;
-	transaction.PushAttach(attached_db);
 }
 
 } // namespace duckdb
