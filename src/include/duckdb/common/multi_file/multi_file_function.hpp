@@ -330,7 +330,7 @@ public:
 			if (kind == ColumnKind::REGULAR) {
 				kind = ColumnKind::VIRTUAL;
 			}
-			input.AddVirtualColumn(return_types, names, column.name, column.type, kind);
+			input.AddColumn(return_types, names, column.name, column.type, kind);
 			bind_data.virtual_column_ids.push_back(id);
 		}
 		bind_data.virtual_columns = std::move(virtual_columns);

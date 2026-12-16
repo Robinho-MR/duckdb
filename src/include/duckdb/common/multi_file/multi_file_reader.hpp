@@ -82,20 +82,39 @@ public:
 	optional_ptr<const MultiFileColumnDefinition> global_column_reference;
 };
 
+//! The virtual columns a file reader can produce, by slot. Readers and extensions define further virtual columns
+//! from CUSTOM_START on
+enum class MultiFileVirtualColumn : idx_t {
+	FILENAME,
+	FILE_ROW_NUMBER,
+	FILE_INDEX,
+	ROW_ID,
+	ROW_NUMBER,
+	EMPTY,
+	CUSTOM_START
+};
+//! Reader-level column ids of virtual columns are tagged with the top bit, which no regular column id has. They
+//! only exist between the multi-file scan and its readers: the scan itself identifies columns by position
+constexpr column_t VIRTUAL_COLUMN_FLAG = ~(DConstants::INVALID_INDEX >> 1);
+constexpr column_t GetVirtualColumnId(idx_t slot) {
+	return VIRTUAL_COLUMN_FLAG | slot;
+}
+constexpr column_t GetVirtualColumnId(MultiFileVirtualColumn column) {
+	return GetVirtualColumnId(static_cast<idx_t>(column));
+}
+
 //! The MultiFileReader class provides a set of helper methods to handle scanning from multiple files
 struct MultiFileReader {
 public:
-	//! Reader-level ids of the virtual columns a file reader can produce. They are not column ids of the scan:
-	//! the scan binds virtual columns as annotated columns and translates their positions to these ids
-	static constexpr column_t VIRTUAL_COLUMN_START = UINT64_C(9223372036854775808);
-	static constexpr column_t COLUMN_IDENTIFIER_ROW_ID = UINT64_C(18446744073709551615);
-	static constexpr column_t COLUMN_IDENTIFIER_ROW_NUMBER = UINT64_C(18446744073709551613);
-	static constexpr column_t COLUMN_IDENTIFIER_EMPTY = UINT64_C(18446744073709551614);
-	static constexpr column_t COLUMN_IDENTIFIER_FILENAME = UINT64_C(9223372036854775808);
-	static constexpr column_t COLUMN_IDENTIFIER_FILE_ROW_NUMBER = UINT64_C(9223372036854775809);
-	static constexpr column_t COLUMN_IDENTIFIER_FILE_INDEX = UINT64_C(9223372036854775810);
+	static constexpr column_t COLUMN_IDENTIFIER_FILENAME = GetVirtualColumnId(MultiFileVirtualColumn::FILENAME);
+	static constexpr column_t COLUMN_IDENTIFIER_FILE_ROW_NUMBER =
+	    GetVirtualColumnId(MultiFileVirtualColumn::FILE_ROW_NUMBER);
+	static constexpr column_t COLUMN_IDENTIFIER_FILE_INDEX = GetVirtualColumnId(MultiFileVirtualColumn::FILE_INDEX);
+	static constexpr column_t COLUMN_IDENTIFIER_ROW_ID = GetVirtualColumnId(MultiFileVirtualColumn::ROW_ID);
+	static constexpr column_t COLUMN_IDENTIFIER_ROW_NUMBER = GetVirtualColumnId(MultiFileVirtualColumn::ROW_NUMBER);
+	static constexpr column_t COLUMN_IDENTIFIER_EMPTY = GetVirtualColumnId(MultiFileVirtualColumn::EMPTY);
 	static bool IsVirtualColumnId(column_t column_id) {
-		return column_id >= VIRTUAL_COLUMN_START;
+		return (column_id & VIRTUAL_COLUMN_FLAG) != 0;
 	}
 	// Reserved field id used for the "_file" field according to the iceberg spec (used for file_row_number)
 	static constexpr int32_t ORDINAL_FIELD_ID = 2147483645;

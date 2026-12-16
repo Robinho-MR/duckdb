@@ -267,14 +267,15 @@ static auto CV2TableBind(ClientContext &context, TableFunctionBindInput &input, 
 
 	result->column_types = args.out_column_types;
 	result->column_names = args.out_column_names;
-	return_types = std::move(args.out_column_types);
-	names = std::move(args.out_column_names);
+	for (idx_t i = 0; i < result->column_types.size(); i++) {
+		input.AddColumn(return_types, names, result->column_names[i], result->column_types[i]);
+	}
 	// the virtual columns the function can produce follow the declared columns
 	if (info.scan.file_row_number) {
-		input.AddVirtualColumn(return_types, names, Identifier("file_row_number"), LogicalType::BIGINT);
+		input.AddColumn(return_types, names, Identifier("file_row_number"), LogicalType::BIGINT, ColumnKind::VIRTUAL);
 	}
 	if (info.scan.empty_column) {
-		input.AddVirtualColumn(return_types, names, Identifier(""), LogicalType::BOOLEAN, ColumnKind::EMPTY);
+		input.AddColumn(return_types, names, Identifier(""), LogicalType::BOOLEAN, ColumnKind::EMPTY);
 	}
 	return std::move(result);
 }

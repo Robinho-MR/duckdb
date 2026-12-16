@@ -27,7 +27,6 @@
 
 namespace duckdb {
 
-constexpr column_t MultiFileReader::VIRTUAL_COLUMN_START;
 constexpr column_t MultiFileReader::COLUMN_IDENTIFIER_ROW_ID;
 constexpr column_t MultiFileReader::COLUMN_IDENTIFIER_ROW_NUMBER;
 constexpr column_t MultiFileReader::COLUMN_IDENTIFIER_EMPTY;

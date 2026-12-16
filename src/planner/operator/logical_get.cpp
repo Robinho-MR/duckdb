@@ -65,10 +65,10 @@ static void MapLegacyTableFilterKeys(const LogicalGet &get, SerializedTableFilte
 	serialized_filters.legacy_column_filters = std::move(remapped);
 }
 
-static constexpr column_t LEGACY_ROW_ID = UINT64_C(18446744073709551615);
-static constexpr column_t LEGACY_EMPTY = UINT64_C(18446744073709551614);
-static constexpr column_t LEGACY_ROW_NUMBER = UINT64_C(18446744073709551613);
-static constexpr column_t LEGACY_VIRTUAL_COLUMN_START = UINT64_C(9223372036854775808);
+static constexpr column_t LEGACY_ROW_ID = DConstants::INVALID_INDEX;
+static constexpr column_t LEGACY_EMPTY = DConstants::INVALID_INDEX - 1;
+static constexpr column_t LEGACY_ROW_NUMBER = DConstants::INVALID_INDEX - 2;
+static constexpr column_t LEGACY_VIRTUAL_COLUMN_START = ~(DConstants::INVALID_INDEX >> 1);
 
 static bool IsLegacyVirtualColumnId(column_t column_id) {
 	return column_id >= LEGACY_VIRTUAL_COLUMN_START;

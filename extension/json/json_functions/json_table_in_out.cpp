@@ -18,17 +18,14 @@ static unique_ptr<FunctionData> JSONTableInOutBind(ClientContext &, TableFunctio
 	};
 
 	// Add all default columns
-	names.reserve(schema.size());
-	return_types.reserve(schema.size());
 	for (const auto &col : schema) {
-		names.emplace_back(col.first);
-		return_types.emplace_back(col.second);
+		input.AddColumn(return_types, names, Identifier(col.first), col.second);
 	}
 	// the virtual columns, in the order of the positions below
-	input.AddVirtualColumn(return_types, names, Identifier("json"), LogicalType::JSON());
-	input.AddVirtualColumn(return_types, names, Identifier("root"), LogicalType::VARCHAR);
-	input.AddVirtualColumn(return_types, names, Identifier(""), LogicalType::BOOLEAN, ColumnKind::EMPTY);
-	input.AddVirtualColumn(return_types, names, Identifier("rowid"), LogicalType::BIGINT, ColumnKind::ROW_ID);
+	input.AddColumn(return_types, names, Identifier("json"), LogicalType::JSON(), ColumnKind::VIRTUAL);
+	input.AddColumn(return_types, names, Identifier("root"), LogicalType::VARCHAR, ColumnKind::VIRTUAL);
+	input.AddColumn(return_types, names, Identifier(""), LogicalType::BOOLEAN, ColumnKind::EMPTY);
+	input.AddColumn(return_types, names, Identifier("rowid"), LogicalType::BIGINT, ColumnKind::ROW_ID);
 
 	return nullptr;
 }

@@ -170,8 +170,7 @@ static unique_ptr<FunctionData> ReadSingleParquetFileBind(ClientContext &context
 	}
 	auto reader = make_shared_ptr<ParquetReader>(context, result->file, result->options, std::move(known_metadata));
 	for (auto &column : reader->GetColumns()) {
-		names.push_back(column.name);
-		return_types.push_back(column.type);
+		input.AddColumn(return_types, names, column.name, column.type);
 	}
 	result->columns = reader->GetColumns();
 	result->metadata = reader->metadata;
@@ -195,7 +194,7 @@ static unique_ptr<FunctionData> ReadSingleParquetFileBind(ClientContext &context
 		result->SetBindReader(std::move(reader));
 	}
 	for (auto &entry : ReadSingleParquetFileVirtualColumns()) {
-		input.AddVirtualColumn(return_types, names, entry.second.name, entry.second.type);
+		input.AddColumn(return_types, names, entry.second.name, entry.second.type, ColumnKind::VIRTUAL);
 	}
 	return std::move(result);
 }

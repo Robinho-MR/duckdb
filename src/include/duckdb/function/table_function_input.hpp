@@ -83,19 +83,21 @@ struct TableFunctionBindInput {
 	vector<ColumnKind> column_kinds;
 
 public:
-	//! Appends a column that is not part of the schema of the function to the columns the bind returns. A virtual
-	//! column is only read when it is referenced by name (and is not expanded by SELECT *). Functions that return
-	//! virtual columns require projection pushdown. Returns the position of the new column - column ids are
-	//! positions in the returned columns, virtual columns included
-	idx_t AddVirtualColumn(vector<LogicalType> &return_types, vector<Identifier> &names, Identifier name,
-	                       LogicalType type, ColumnKind kind = ColumnKind::VIRTUAL) {
+	//! Appends a column to the columns the bind returns, and returns its position - column ids are positions in the
+	//! returned columns, virtual columns included. A virtual column (any kind but REGULAR) is only read when it is
+	//! referenced by name and is not expanded by SELECT *. It must follow all regular columns, and functions that
+	//! return virtual columns require projection pushdown
+	idx_t AddColumn(vector<LogicalType> &return_types, vector<Identifier> &names, Identifier name, LogicalType type,
+	                ColumnKind kind = ColumnKind::REGULAR) {
 		D_ASSERT(return_types.size() == names.size());
-		D_ASSERT(IsVirtualColumnKind(kind));
 		const auto column_idx = return_types.size();
+		D_ASSERT(kind != ColumnKind::REGULAR || column_kinds.empty());
 		return_types.push_back(std::move(type));
 		names.push_back(std::move(name));
-		column_kinds.resize(column_idx + 1, ColumnKind::REGULAR);
-		column_kinds[column_idx] = kind;
+		if (kind != ColumnKind::REGULAR) {
+			column_kinds.resize(column_idx + 1, ColumnKind::REGULAR);
+			column_kinds[column_idx] = kind;
+		}
 		return column_idx;
 	}
 };
