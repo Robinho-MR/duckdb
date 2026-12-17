@@ -7861,6 +7861,11 @@ public:
 	auto IsRemote(const std::string &path) const -> bool;
 	/// `path` expanded as `OpenFile` expands it: a leading `~` becomes the configured home directory.
 	auto Expand(const std::string &path) const -> std::string;
+	/// `path` as a setting that names a file keeps it: `~` expanded and a relative path made absolute.
+	auto Canonicalize(const std::string &path) const -> std::string;
+	/// Whether the configuration lets `path` be accessed: external access is enabled, or the path is in
+	/// `allowed_paths` or under an entry of `allowed_directories`. The path need not exist.
+	auto CanAccess(const std::string &path) const -> bool;
 
 	/// The paths of the files matching a glob pattern, e.g. `data/*.csv`, in the order the file system lists them.
 	/// A pattern without glob characters matches the file it names, if there is one.
