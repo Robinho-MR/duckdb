@@ -113,6 +113,7 @@ class PragmaFunction;
 class LogSink;
 class IndexType;
 class Index;
+class IndexBuildInput;
 class VisitedIndex;
 struct IndexVisitFilter;
 class MacroFunction;
@@ -226,6 +227,10 @@ struct VfsReport;
 /// @internal
 /// The callbacks of an index type made with `IndexType::Create<INDEX>`.
 struct IndexTypeAccess;
+
+/// @internal
+/// The base of `IndexBuilder`, without the type of its local state.
+class IndexBuilderBase;
 
 template <class T>
 struct always_false : std::false_type {};
@@ -7533,12 +7538,15 @@ public:
 
 	/// Creates an index type through `factory` whose indexes are objects of `INDEX`: every `CREATE INDEX` constructs
 	/// one from a `CreateInput &`, and fails when the constructor throws. The index is destroyed when it is dropped,
-	/// when its table is, or when the database closes.
+	/// when its table is, or when the database closes. When `INDEX` derives from `IndexBuilder`, `CREATE INDEX` builds
+	/// it in parallel through the functions of `IndexBuilder`; otherwise it appends the rows of the table through
+	/// `Index::Append`.
 	/// @param name The name `CREATE INDEX ... USING <name>` refers to the index type by, matched case-insensitively.
 	template <class INDEX>
 	static auto Create(Factory &factory, const std::string &name) -> IndexType {
 		static_assert(std::is_base_of<Index, INDEX>::value, "INDEX must derive from Index");
-		return CreateInternal(factory, name, CreateIndex<INDEX>);
+		return CreateInternal(factory, name, CreateIndex<INDEX>,
+		                      std::is_base_of<detail::IndexBuilderBase, INDEX>::value);
 	}
 
 	/// Sets the name `CREATE INDEX ... USING <name>` refers to the index type by, matched case-insensitively.
@@ -7562,7 +7570,8 @@ private:
 	}
 
 	explicit IndexType(void *impl);
-	static auto CreateInternal(Factory &factory, const std::string &name, CreateFunction create) -> IndexType;
+	static auto CreateInternal(Factory &factory, const std::string &name, CreateFunction create, bool builder)
+	    -> IndexType;
 	//! Moves what the callbacks need into the C handle, right before it is registered.
 	auto PrepareRegistration() -> void;
 
@@ -7588,6 +7597,11 @@ public:
 		auto GetOptionNames() const -> std::vector<std::string_view>;
 		/// Whether the database of the index is read-only.
 		auto IsReadOnly() const -> bool;
+		/// The number of rows of the table when an `IndexBuilder` starts building the index, e.g. to reserve room;
+		/// nothing when the index is not built by an `IndexBuilder`.
+		auto GetBuildTableRowCount() const -> std::optional<idx_t>;
+		/// The most workers an `IndexBuilder` building the index can have; nothing when the index is not built by one.
+		auto GetBuildMaxWorkers() const -> std::optional<idx_t>;
 
 		/// The user data set via `IndexType::SetUserData`.
 		/// @throws InvalidInputException When none was set.
@@ -7655,6 +7669,83 @@ public:
 
 protected:
 	Index() = default;
+};
+
+/// What the build functions of an `IndexBuilder` work with. Borrowed, valid only for the call.
+class IndexBuildInput {
+	friend struct detail::IndexTypeAccess;
+	friend class IndexType::CreateInput;
+
+public:
+	/// The worker the call runs for: a number in `[0, GetMaxWorkers())`, unique among the workers of the build and
+	/// the same in every call of one worker, e.g. a thread id.
+	/// @throws InvalidInputException In `IndexBuilder::Finalize`, which runs for no worker.
+	auto GetWorkerIndex() const -> idx_t;
+	/// The most workers the build can have.
+	auto GetMaxWorkers() const -> idx_t;
+	/// The number of rows of the table when the build started. The build may see fewer.
+	auto GetTableRowCount() const -> idx_t;
+
+private:
+	explicit IndexBuildInput(void *build);
+
+	void *build;
+};
+
+namespace detail {
+
+/// @internal
+class IndexBuilderBase : public Index {
+	friend struct IndexTypeAccess;
+
+private:
+	//! The local state of a worker and its destructor, owned by the caller
+	virtual auto InitLocalInternal(IndexBuildInput &input) -> std::pair<void *, void (*)(void *)> = 0;
+	virtual auto SinkInternal(void *local, const DataChunk &keys, const Vector &row_ids, IndexBuildInput &input)
+	    -> void = 0;
+	virtual auto CombineInternal(void *local, IndexBuildInput &input) -> void = 0;
+	virtual auto FinalizeInternal(IndexBuildInput &input) -> void = 0;
+};
+
+} // namespace detail
+
+/// An index that `CREATE INDEX` builds in parallel: derive from it instead of `Index`. Every worker of the build gets
+/// a local state from `InitLocal`, passes the batches of rows it scans to `Sink`, and merges its local state into the
+/// index with `Combine`; `Finalize` then runs once. Sinks of different workers run concurrently: what they change in
+/// the index itself, the index synchronises. Combines never run at the same time as each other or as `Finalize`.
+/// After `Finalize`, the index is maintained through the functions of `Index`. A function reports failure by
+/// throwing, which fails `CREATE INDEX`.
+/// @tparam LOCAL The local state of a worker, destroyed after its `Combine`.
+template <class LOCAL>
+class IndexBuilder : public detail::IndexBuilderBase {
+public:
+	/// Creates the local state of a worker, before its first `Sink`.
+	virtual auto InitLocal(IndexBuildInput &input) -> std::unique_ptr<LOCAL> = 0;
+	/// Adds a batch of rows, scanned by the worker of `local`. Rows with a NULL key are not passed.
+	virtual auto Sink(LOCAL &local, const DataChunk &keys, const Vector &row_ids, IndexBuildInput &input) -> void = 0;
+	/// Merges what the worker of `local` collected into the index, after its last `Sink`.
+	virtual auto Combine(LOCAL &local, IndexBuildInput &input) -> void = 0;
+	/// Completes the index after every `Combine`, e.g. sorts or packs it. Does nothing unless overridden.
+	virtual auto Finalize(IndexBuildInput &input) -> void {
+	}
+
+private:
+	auto InitLocalInternal(IndexBuildInput &input) -> std::pair<void *, void (*)(void *)> final {
+		auto local = InitLocal(input);
+		if (!local) {
+			throw InvalidInputException("IndexBuilder::InitLocal returned no local state");
+		}
+		return {local.release(), detail::TypedDelete<LOCAL>};
+	}
+	auto SinkInternal(void *local, const DataChunk &keys, const Vector &row_ids, IndexBuildInput &input) -> void final {
+		Sink(*static_cast<LOCAL *>(local), keys, row_ids, input);
+	}
+	auto CombineInternal(void *local, IndexBuildInput &input) -> void final {
+		Combine(*static_cast<LOCAL *>(local), input);
+	}
+	auto FinalizeInternal(IndexBuildInput &input) -> void final {
+		Finalize(input);
+	}
 };
 
 /// Narrows `Context::VisitIndexes`. An empty name does not narrow.

@@ -10,6 +10,15 @@ module: index type
 # sees neither expressions nor locks while it maintains an index. `CREATE INDEX` creates an empty index and appends the
 # rows of the table to it.
 #
+# An index type with the build callbacks builds its indexes in bulk instead, from several threads: `CREATE INDEX` runs
+# the create callback, then on every worker thread the build local init callback, the build sink callback for each
+# batch of rows that worker scans, and the build combine callback, and finally the build finalize callback once. Sink
+# callbacks of one build run concurrently with each other, on different workers; each worker keeps what it collects in
+# a local state of its own. They may also write to the state of the index, which the index type then synchronises
+# itself. Combine callbacks never run at the same time as each other or as the finalize callback. The index is not
+# visible to any other callback until the finalize callback returned; from then on, the append and delete callbacks
+# keep it in line with its table as for any index. The build callbacks only build an index for `CREATE INDEX`.
+#
 # An index type with the scan callbacks is also read by queries. It declares filter strategies with
 # `[[index_type_add_strategy]]`: the scalar functions it can scan for when one argument is a key of the index
 # and the others are constants, each with a strategy id of its choosing. When a table scan starts with filters over the
@@ -80,6 +89,13 @@ handles:
       A borrowed opaque handle to a strategy of an index type being built. Obtained from `[[index_type_add_strategy]]`,
       filled in with `[[index_strategy_set_function_name]]` and the other setters, and valid until the index type is
       destroyed with `[[index_type_destroy]]`. It is never destroyed on its own.
+
+  index_build_info:
+    description: |
+      A borrowed opaque handle to the bulk build of an index, received by the build callbacks and valid only for the
+      duration of that call. Gives the number of workers and of rows of the table, and in the local init, sink and
+      combine callbacks the worker and its local state, set by the local init callback via
+      `[[index_build_info_set_local_state]]`. The create callback reaches it through `[[index_info_get_build_info]]`.
 
   index_info:
     description: |
@@ -243,6 +259,74 @@ callbacks:
         type: error_info
         indirection: 1
         description: Borrowed error info handle to report a failure through. A reported error fails the query.
+    return_type: void
+
+  index_type_build_local_init_callback:
+    parameters:
+      info:
+        type: index_info
+        description: Borrowed opaque handle to the index being built.
+      build:
+        type: index_build_info
+        description: Borrowed opaque handle to the build, with the worker, its local state and the size of the build.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to report a failure through. A reported error fails the `CREATE INDEX`. A local
+          state the callback set before reporting is still destroyed.
+    return_type: void
+
+  index_type_build_sink_callback:
+    parameters:
+      info:
+        type: index_info
+        description: Borrowed opaque handle to the index being built.
+      build:
+        type: index_build_info
+        description: Borrowed opaque handle to the build, with the worker, its local state and the size of the build.
+      keys:
+        type: data_chunk
+        description: |
+          The keys of the rows to add: one column per key of the index, in the order and of the types
+          `[[index_info_get_key_type]]` reports, and one row per row to add. Borrowed for the duration of the call.
+      row_ids:
+        type: vector
+        description: |
+          The row ids of the rows to add: a BIGINT vector with one row id per row of `keys`, in the same order. Borrowed
+          for the duration of the call.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to report a failure through. A reported error fails the `CREATE INDEX`.
+    return_type: void
+
+  index_type_build_combine_callback:
+    parameters:
+      info:
+        type: index_info
+        description: Borrowed opaque handle to the index being built.
+      build:
+        type: index_build_info
+        description: Borrowed opaque handle to the build, with the worker, its local state and the size of the build.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to report a failure through. A reported error fails the `CREATE INDEX`.
+    return_type: void
+
+  index_type_build_finalize_callback:
+    parameters:
+      info:
+        type: index_info
+        description: Borrowed opaque handle to the index being built.
+      build:
+        type: index_build_info
+        description: Borrowed opaque handle to the build, with the worker, its local state and the size of the build.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to report a failure through. A reported error fails the `CREATE INDEX`.
     return_type: void
 
   index_type_vacuum_callback:
@@ -513,6 +597,232 @@ functions:
       callback:
         type: index_type_size_callback
         description: The size callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_type_set_build_local_init_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the build local init callback of the index type.
+
+      The build local init callback prepares one worker of the bulk build of an index: it sets the local state the sink
+      callbacks of that worker collect their rows into, with `[[index_build_info_set_local_state]]`. It is invoked once
+      per worker, after the create callback, before any sink callback of that worker. Local init callbacks of different
+      workers may run concurrently with each other and with sink callbacks of other workers.
+
+      The build callbacks are optional, but come as four: registration fails for an index type that has only some of the
+      build local init, sink, combine and finalize callbacks, or that has them without a create callback. Without them,
+      `CREATE INDEX` appends the rows of the table through the append callback.
+    parameters:
+      type:
+        type: index_type
+        description: The index type to set the build local init callback of.
+      callback:
+        type: index_type_build_local_init_callback
+        description: The build local init callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_type_set_build_sink_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the build sink callback of the index type.
+
+      The build sink callback adds a batch of rows of the table to a build. Rows that have a NULL in any key are not
+      passed. Sink callbacks of different workers run concurrently, each with its own local state: what they write to
+      the state of the index, the index type synchronises itself. Sink callbacks of one worker run one after the other.
+
+      The build callbacks are optional, but come as four: registration fails for an index type that has only some of the
+      build local init, sink, combine and finalize callbacks, or that has them without a create callback. Without them,
+      `CREATE INDEX` appends the rows of the table through the append callback.
+    parameters:
+      type:
+        type: index_type
+        description: The index type to set the build sink callback of.
+      callback:
+        type: index_type_build_sink_callback
+        description: The build sink callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_type_set_build_combine_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the build combine callback of the index type.
+
+      The build combine callback is invoked once per worker, after its last sink callback: it merges what the worker
+      collected in its local state into the state of the index. Combine callbacks of one build never run at the same
+      time as each other. The local state is destroyed after its combine callback.
+
+      The build callbacks are optional, but come as four: registration fails for an index type that has only some of the
+      build local init, sink, combine and finalize callbacks, or that has them without a create callback. Without them,
+      `CREATE INDEX` appends the rows of the table through the append callback.
+    parameters:
+      type:
+        type: index_type
+        description: The index type to set the build combine callback of.
+      callback:
+        type: index_type_build_combine_callback
+        description: The build combine callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_type_set_build_finalize_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the build finalize callback of the index type.
+
+      The build finalize callback is invoked once, after every combine callback, to complete the index, e.g. to sort or
+      pack what the workers collected. Then DuckDB vacuums the index and installs it.
+
+      The build callbacks are optional, but come as four: registration fails for an index type that has only some of the
+      build local init, sink, combine and finalize callbacks, or that has them without a create callback. Without them,
+      `CREATE INDEX` appends the rows of the table through the append callback.
+    parameters:
+      type:
+        type: index_type
+        description: The index type to set the build finalize callback of.
+      callback:
+        type: index_type_build_finalize_callback
+        description: The build finalize callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_build_info_set_local_state:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the local state of the worker the build local init callback prepares.
+
+      The sink and combine callbacks of the worker find it via `[[index_build_info_get_local_state]]`. The opaque handle
+      bundles the pointer with an optional destructor, invoked exactly once after the combine callback of the worker,
+      also when the build fails before that, and also when the local init callback reports an error after setting it.
+      The `equals` field is not used. Valid in the local init callback only, and fails in every other one. Calling this
+      again destroys and replaces the previous local state.
+    parameters:
+      build:
+        type: index_build_info
+        description: The build info handle.
+      data:
+        type: opaque
+        indirection: 1
+        description: Opaque handle bundling the local state pointer plus an optional destructor.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_build_info_get_local_state:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves the pointer of the local state of the worker, set by the build local init callback via
+      `[[index_build_info_set_local_state]]`. Valid in the local init, sink and combine callbacks; in the finalize
+      callback, and in the create callback, there is no worker and this yields null.
+    parameters:
+      build:
+        type: index_build_info
+        description: The build info handle.
+      state:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the local state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_build_info_get_worker_index:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Returns the index of the worker the callback runs for: a number in `[0, max)`, with `max` from
+      `[[index_build_info_get_max_workers]]`, unique among the workers of the build and the same in every callback of
+      one worker, e.g. a thread id for a structure that takes one. Valid in the local init, sink and combine callbacks;
+      it fails in the finalize and create callbacks, which run for no worker.
+    parameters:
+      build:
+        type: index_build_info
+        description: The build info handle.
+      worker_index:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the index of the worker.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_build_info_get_max_workers:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Returns the most workers the build can have: an upper bound of the number of local init callbacks, and of the
+      worker indexes. Valid in every build callback and in the create callback.
+    parameters:
+      build:
+        type: index_build_info
+        description: The build info handle.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the most workers the build can have.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_build_info_get_table_row_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Returns the number of rows of the table when the build started, e.g. to reserve room for the index. The build may
+      see fewer rows: those with a NULL key are not passed, and rows deleted meanwhile are not scanned. Valid in every
+      build callback and in the create callback.
+    parameters:
+      build:
+        type: index_build_info
+        description: The build info handle.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of rows of the table.
       err:
         type: error_info
         indirection: 1
@@ -1116,6 +1426,29 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  index_info_get_build_info:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves the build an index is created for, e.g. for the create callback to reserve room for the rows of the
+      table with `[[index_build_info_get_table_row_count]]` before the sink callbacks run. Yields null in every other
+      callback than create, and when the index type has no build callbacks.
+    parameters:
+      info:
+        type: index_info
+        description: The index info handle.
+      build:
+        type: index_build_info
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the borrowed build info, or null. Valid only for the duration of the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   index_info_is_read_only:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-17"]
@@ -1611,11 +1944,11 @@ functions:
       Registration is not transactional and requires a name. With a create callback, it requires the append, delete and
       clear callbacks too; without one, `CREATE INDEX ... USING <name>` fails with an error. The scan init and scan
       callbacks are set both or not at all, and only with a create callback; strategies require them, and each strategy
-      requires a function name. It fails when the name is taken: by an index type DuckDB provides itself, such as `ART`,
-      or by one registered before. A registered index type cannot be unregistered. The index type must have been created
-      through a factory of the same instance. Its user data passes to the registered index type. The caller still owns
-      the handle after registration and must destroy it with `[[index_type_destroy]]`, which does not affect the
-      registered index type.
+      requires a function name. The four build callbacks are set all or none, and only with a create callback. It fails
+      when the name is taken: by an index type DuckDB provides itself, such as `ART`, or by one registered before. A
+      registered index type cannot be unregistered. The index type must have been created through a factory of the same
+      instance. Its user data passes to the registered index type. The caller still owns the handle after registration
+      and must destroy it with `[[index_type_destroy]]`, which does not affect the registered index type.
     role: method
     belongs_to: instance
     parameters:
@@ -1641,10 +1974,11 @@ functions:
       transactional and requires a name. With a create callback, it requires the append, delete and clear callbacks too;
       without one, `CREATE INDEX ... USING <name>` fails with an error. The scan init and scan callbacks are set both or
       not at all, and only with a create callback; strategies require them, and each strategy requires a function name.
-      It fails when the name is taken: by an index type DuckDB provides itself, such as `ART`, or by one registered
-      before. A registered index type cannot be unregistered. The index type must have been created through a factory of
-      the same instance. Its user data passes to the registered index type. The caller still owns the handle after
-      registration and must destroy it with `[[index_type_destroy]]`, which does not affect the registered index type.
+      The four build callbacks are set all or none, and only with a create callback. It fails when the name is taken: by
+      an index type DuckDB provides itself, such as `ART`, or by one registered before. A registered index type cannot
+      be unregistered. The index type must have been created through a factory of the same instance. Its user data
+      passes to the registered index type. The caller still owns the handle after registration and must destroy it with
+      `[[index_type_destroy]]`, which does not affect the registered index type.
     role: method
     belongs_to: extension
     parameters:
