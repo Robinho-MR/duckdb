@@ -506,6 +506,22 @@ int64_t BaseFileSystem::Write(FileHandle &handle, void *buffer, int64_t nr_bytes
 	throw NotImplementedException("%s: Write is not implemented!", GetName());
 }
 
+void BaseFileSystem::Read(Context &context, FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) {
+	Read(handle, buffer, nr_bytes, location);
+}
+
+void BaseFileSystem::Write(Context &context, FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) {
+	Write(handle, buffer, nr_bytes, location);
+}
+
+int64_t BaseFileSystem::Read(Context &context, FileHandle &handle, void *buffer, int64_t nr_bytes) {
+	return Read(handle, buffer, nr_bytes);
+}
+
+int64_t BaseFileSystem::Write(Context &context, FileHandle &handle, void *buffer, int64_t nr_bytes) {
+	return Write(handle, buffer, nr_bytes);
+}
+
 bool BaseFileSystem::Trim(FileHandle &handle, idx_t offset_bytes, idx_t length_bytes) {
 	// This is not a required method. Derived FileSystems may optionally override/implement.
 	return false;
@@ -797,7 +813,7 @@ int64_t FileHandle::Read(Context &context, void *buffer, idx_t nr_bytes) {
 	const auto start = track ? TimePoint::Tick() : TimePoint();
 	// A sequential read can return fewer bytes than requested (e.g. at EOF), so track the bytes
 	// actually read rather than the requested amount.
-	auto bytes_read = file_system.Read(*this, buffer, UnsafeNumericCast<int64_t>(nr_bytes));
+	auto bytes_read = file_system.Read(context, *this, buffer, UnsafeNumericCast<int64_t>(nr_bytes));
 	if (track) {
 		const auto elapsed_us = NumericCast<idx_t>(start.ElapsedMicros());
 		profiler->TrackBytesRead(UnsafeNumericCast<idx_t>(bytes_read), elapsed_us);
@@ -818,7 +834,7 @@ int64_t FileHandle::Write(Context &context, void *buffer, idx_t nr_bytes) {
 	auto profiler = GetTrackingProfiler(track_io, context);
 	const bool track = profiler != nullptr;
 	const auto start = track ? TimePoint::Tick() : TimePoint();
-	auto bytes_written = file_system.Write(*this, buffer, UnsafeNumericCast<int64_t>(nr_bytes));
+	auto bytes_written = file_system.Write(context, *this, buffer, UnsafeNumericCast<int64_t>(nr_bytes));
 	if (bytes_written > 0 && track) {
 		const auto elapsed_us = NumericCast<idx_t>(start.ElapsedMicros());
 		profiler->TrackBytesWritten(UnsafeNumericCast<idx_t>(bytes_written), elapsed_us);
@@ -835,7 +851,7 @@ void FileHandle::Read(Context &context, void *buffer, idx_t nr_bytes, idx_t loca
 	auto profiler = GetTrackingProfiler(track_io, context);
 	const bool track = profiler != nullptr;
 	const auto start = track ? TimePoint::Tick() : TimePoint();
-	file_system.Read(*this, buffer, UnsafeNumericCast<int64_t>(nr_bytes), location);
+	file_system.Read(context, *this, buffer, UnsafeNumericCast<int64_t>(nr_bytes), location);
 	if (track) {
 		const auto elapsed_us = NumericCast<idx_t>(start.ElapsedMicros());
 		profiler->TrackBytesRead(nr_bytes, elapsed_us);
@@ -846,7 +862,7 @@ void FileHandle::Write(Context &context, void *buffer, idx_t nr_bytes, idx_t loc
 	auto profiler = GetTrackingProfiler(track_io, context);
 	const bool track = profiler != nullptr;
 	const auto start = track ? TimePoint::Tick() : TimePoint();
-	file_system.Write(*this, buffer, UnsafeNumericCast<int64_t>(nr_bytes), location);
+	file_system.Write(context, *this, buffer, UnsafeNumericCast<int64_t>(nr_bytes), location);
 	if (track) {
 		const auto elapsed_us = NumericCast<idx_t>(start.ElapsedMicros());
 		profiler->TrackBytesWritten(nr_bytes, elapsed_us);

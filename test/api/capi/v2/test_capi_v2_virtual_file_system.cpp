@@ -42,6 +42,7 @@ struct MemFs {
 	std::atomic<int> aborts {0};
 	std::atomic<int> file_data_destroyed {0};
 	std::atomic<int> read_at_calls {0};
+	std::atomic<int> reads_with_context {0};
 	std::atomic<int> write_at_calls {0};
 	std::atomic<int> sync_calls {0};
 	std::atomic<int> user_data_destroyed {0};
@@ -272,14 +273,17 @@ void MemReadAt(duckdb_v2_vfs_info_handle info, duckdb_v2_vfs_file_read_at_info_h
 	auto &fs = VfsOf(file);
 	auto &handle = VfsFile(file);
 	fs.read_at_calls++;
-	// A file callback's info reaches the file system's user data; only the query context is missing there.
+	// A file callback's info reaches the file system's user data.
 	void *user_data = nullptr;
 	duckdb_v2_vfs_info_get_user_data(info, &user_data, err);
-	duckdb_v2_context_handle context = nullptr;
-	duckdb_v2_vfs_info_try_get_context(info, &context, err);
-	if (user_data != &fs || context) {
+	if (user_data != &fs) {
 		VfsFail(err, DUCKDB_V2_ERROR_IO_GENERAL, "mem: unexpected info in a file callback");
 		return;
+	}
+	duckdb_v2_context_handle context = nullptr;
+	duckdb_v2_vfs_info_try_get_context(info, &context, err);
+	if (context) {
+		fs.reads_with_context++;
 	}
 	std::lock_guard<std::mutex> guard(fs.lock);
 	if (location != handle.read_end) {
@@ -788,6 +792,8 @@ TEST_CASE("V2 virtual file system: read_csv reads a seekable file at offsets", "
 	REQUIRE(mem.opens == mem.file_data_destroyed);
 	// Opened from inside a query, so the open saw a context.
 	REQUIRE(mem.last_open_had_context);
+	// The reads of a query carry its context as well.
+	REQUIRE(mem.reads_with_context > 0);
 }
 
 TEST_CASE("V2 virtual file system: a stream-like file is read from front to back", "[capi_v2][vfs]") {
