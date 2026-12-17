@@ -617,6 +617,11 @@ TEST_CASE("Stable C++API: aggregate state types finalize and combine", "[cpp_api
 	                        "v2_string_agg(s) EXPORT_STATE st FROM t WHERE x < 1) a, (SELECT v2_string_agg(s) "
 	                        "EXPORT_STATE st FROM t WHERE x = 1) b") == "[s0, s1]");
 
+	// a state of no rows exports as NULL, and a NULL state finalizes to NULL
+	REQUIRE(QueryText(conn, "SELECT (v2_string_agg(s) EXPORT_STATE)::VARCHAR IS NULL FROM t WHERE x < 0") == "true");
+	REQUIRE(QueryText(conn, "SELECT finalize(v2_string_agg(s) EXPORT_STATE) IS NULL FROM t WHERE x < 0") == "true");
+	REQUIRE(QueryText(conn, "SELECT v2_avg(x) IS NULL FROM t WHERE x < 0") == "true");
+
 	// exported states survive in a table, and are read back by rebinding the function
 	conn.Execute("CREATE TABLE states AS SELECT g, v2_avg(x) EXPORT_STATE a, v2_sum(i) EXPORT_STATE s, "
 	             "v2_string_agg(s) EXPORT_STATE c FROM t GROUP BY g")
