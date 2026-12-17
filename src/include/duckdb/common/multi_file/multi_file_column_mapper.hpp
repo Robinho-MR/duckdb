@@ -28,6 +28,10 @@ public:
 	ReaderInitializeType CreateMapping(MultiFileColumnMappingMode mapping_mode);
 
 	void ThrowColumnNotFoundError(const string &global_column_name) const;
+	//! Whether the file that is mapped determines a schema - if not, it reads NULL for columns it does not have
+	bool ReaderHasSchema() const {
+		return reader_data.reader->has_schema;
+	}
 
 private:
 	void MapMultiColumnFilters(const ResultColumnMapping &mapping);

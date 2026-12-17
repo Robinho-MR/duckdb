@@ -104,7 +104,7 @@ SELECT a, b LIKE '%a1.csv%' FROM read_csv('{DATA_DIR}/csv/*/a?/a*.csv', filename
 statement error
 SELECT * FROM read_csv('{DATA_DIR}/csv/glob/*/*.csv') ORDER BY 1
 ----
-Schema mismatch between globbed files.
+schema mismatch in glob
 
 # forcing string parsing works
 query I
@@ -281,4 +281,4 @@ SET threads=1;
 statement error
 FROM read_csv('{DATA_DIR}/csv/glob/*/*.csv');
 ----
-Schema mismatch between globbed files.
+schema mismatch in glob
