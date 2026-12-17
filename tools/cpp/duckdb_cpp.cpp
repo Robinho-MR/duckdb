@@ -1387,6 +1387,12 @@ auto Context::InterruptCheck() const -> void {
 	CheckedAPICall(duckdb_v2_context_interrupt_check, handle());
 }
 
+auto Context::IsAutoCommit() const -> bool {
+	bool auto_commit = false;
+	CheckedAPICall(duckdb_v2_context_is_auto_commit, handle(), &auto_commit);
+	return auto_commit;
+}
+
 //----------------------------------------------------------------------------------------------------------------------
 // Extension
 //----------------------------------------------------------------------------------------------------------------------
@@ -5615,6 +5621,31 @@ auto TableFunction::BindInput::SetOrderPreservation(OrderPreservation order) -> 
 	               static_cast<DUCKDB_V2_ORDER_PRESERVATION>(order));
 }
 
+static_assert(static_cast<uint8_t>(StatementResult::QUERY_RESULT) == DUCKDB_V2_TABLE_STATEMENT_RESULT_QUERY_RESULT,
+              "StatementResult::QUERY_RESULT mismatch");
+static_assert(static_cast<uint8_t>(StatementResult::CHANGED_ROWS) == DUCKDB_V2_TABLE_STATEMENT_RESULT_CHANGED_ROWS,
+              "StatementResult::CHANGED_ROWS mismatch");
+static_assert(static_cast<uint8_t>(StatementResult::NOTHING) == DUCKDB_V2_TABLE_STATEMENT_RESULT_NOTHING,
+              "StatementResult::NOTHING mismatch");
+static_assert(static_cast<uint8_t>(DatabaseAccess::READ) == DUCKDB_V2_TABLE_DATABASE_ACCESS_READ,
+              "DatabaseAccess::READ mismatch");
+static_assert(static_cast<uint8_t>(DatabaseAccess::MODIFY_DATA) == DUCKDB_V2_TABLE_DATABASE_ACCESS_MODIFY_DATA,
+              "DatabaseAccess::MODIFY_DATA mismatch");
+static_assert(static_cast<uint8_t>(DatabaseAccess::ALTER_CATALOG) == DUCKDB_V2_TABLE_DATABASE_ACCESS_ALTER_CATALOG,
+              "DatabaseAccess::ALTER_CATALOG mismatch");
+
+auto TableFunction::BindInput::SetStatementResult(StatementResult result_kind) -> void {
+	CheckedAPICall(duckdb_v2_table_function_bind_set_statement_result,
+	               static_cast<duckdb_v2_table_function_bind_info_handle>(result),
+	               static_cast<DUCKDB_V2_TABLE_STATEMENT_RESULT>(result_kind));
+}
+
+auto TableFunction::BindInput::RegisterDatabaseAccess(std::string_view database, DatabaseAccess access) -> void {
+	CheckedAPICall(duckdb_v2_table_function_bind_register_database_access,
+	               static_cast<duckdb_v2_table_function_bind_info_handle>(result), database.data(), database.size(),
+	               static_cast<DUCKDB_V2_TABLE_DATABASE_ACCESS>(access));
+}
+
 void TableFunction::InitGlobalInput::SetGlobalStateInternal(void *data, void (*destructor)(void *)) {
 	duckdb_v2_opaque opaque {data, destructor, nullptr};
 	CheckedAPICall(duckdb_v2_data_source_init_global_set_global_state,
@@ -9776,6 +9807,17 @@ auto VirtualCatalog::CreateInternal(Factory &factory, const std::string &name, A
 	return result;
 }
 
+auto VirtualCatalog::FindDatabase(Context &context, std::string_view type, std::string_view database_name)
+    -> VirtualDatabase * {
+	duckdb_v2_vcatalog_database_handle database = nullptr;
+	CheckedAPICall(duckdb_v2_vcatalog_database_find, context.handle(), type.data(), type.size(), database_name.data(),
+	               database_name.size(), &database);
+	if (!database) {
+		return nullptr;
+	}
+	return &detail::VirtualCatalogAccess::GetDatabase(database);
+}
+
 auto VirtualCatalog::PrepareRegistration() -> void {
 	// The attach function rides the C user_data slot so the attach callback can find it; the user's own data
 	// (SetUserData, moved out here) rides inside it.
@@ -9885,6 +9927,20 @@ VirtualDatabase::VirtualDatabase(VirtualCatalog::AttachInput &input) : database(
 
 auto VirtualDatabase::CreateSchema(SchemaCreateInput &) -> VirtualSchemaEntry & {
 	ThrowNotSupported("Creating schemas");
+}
+
+auto VirtualDatabase::GetTransaction(Context &context, bool modifies) -> VirtualCatalogTransaction & {
+	void *state = nullptr;
+	CheckedAPICall(duckdb_v2_vcatalog_database_get_transaction_state,
+	               static_cast<duckdb_v2_vcatalog_database_handle>(database), context.handle(), modifies, &state);
+	return *static_cast<VirtualCatalogTransaction *>(state);
+}
+
+auto VirtualDatabase::TransactionModifies(Context &context) -> bool {
+	bool modifies = false;
+	CheckedAPICall(duckdb_v2_vcatalog_database_transaction_modifies,
+	               static_cast<duckdb_v2_vcatalog_database_handle>(database), context.handle(), &modifies);
+	return modifies;
 }
 
 auto VirtualDatabase::DropSchema(VirtualSchemaEntry &, SchemaDropInput &) -> void {
