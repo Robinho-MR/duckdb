@@ -131,6 +131,7 @@ class VirtualFile;
 class VirtualFileSystem;
 class Secret;
 class SecretFunction;
+class ForwardingDatabaseType;
 class ContextState;
 class Context;
 class MultiFileFunction;
@@ -1766,6 +1767,11 @@ public:
 	/// @throws InvalidInputException When the name is missing.
 	/// @throws Exception When the name is taken, by an index type DuckDB provides itself or by one registered before.
 	auto Register(IndexType &index_type) -> void;
+	/// Registers the forwarding database type on the extension's database, attributed to the extension; see
+	/// `ForwardingDatabaseType`. Unstable API.
+	/// @throws InvalidInputException When the name or attach callback is missing, or a database type of the name
+	/// exists.
+	auto Register(ForwardingDatabaseType &database_type) -> void;
 
 private:
 	explicit Extension(void *impl);
@@ -8297,6 +8303,105 @@ public:
 		Secret input;
 		Secret output;
 		std::unique_ptr<Context> context;
+		void *user_data;
+
+		void *GetUserDataInternal() const;
+	};
+};
+
+//----------------------------------------------------------------------------------------------------------------------
+// Forwarding Database Type
+//----------------------------------------------------------------------------------------------------------------------
+
+/// A database type that `ATTACH` hands on to another one: `ATTACH '<path>' (TYPE <name>, ...)` runs the attach
+/// callback, which rewrites the path and options and calls `AttachInput::Forward` with the type that really serves the
+/// attach, e.g. `postgres_scanner`. The attached database is that type's. The callback may catch the exception
+/// `Forward` throws and throw one of its own instead. Create one through a `Factory`, configure it, and register it
+/// with `Extension::Register`; the object may be destroyed after registration. Not transactional; the type lives as
+/// long as the database, also after another type takes over its name. Unstable API.
+class ForwardingDatabaseType final : public detail::Handle<ForwardingDatabaseType> {
+	friend detail::HandleFactory;
+	friend class Extension;
+
+public:
+	class AttachInput;
+
+	/// Serves an `ATTACH`: must call `AttachInput::Forward` exactly once, or throw.
+	using AttachCallback = void (*)(AttachInput &input);
+
+	ForwardingDatabaseType(ForwardingDatabaseType &&) noexcept = default;
+	ForwardingDatabaseType &operator=(ForwardingDatabaseType &&) noexcept = default;
+
+	~ForwardingDatabaseType() override;
+
+	/// Creates an empty forwarding database type through `factory`.
+	static auto Create(Factory &factory) -> ForwardingDatabaseType;
+
+	/// Names the type, as `ATTACH ... (TYPE <name>)` names it. Required.
+	auto SetName(std::string_view name) & -> ForwardingDatabaseType &;
+	/// Sets the attach callback. Required.
+	auto SetAttachCallback(AttachCallback callback) & -> ForwardingDatabaseType &;
+
+	/// Constructs user data of type `T`, carried by the registered type and freed when the database closes; read it
+	/// from the callback via `AttachInput::GetUserData<T>`. Consumed by registration.
+	template <class T, class... ARGS>
+	auto SetUserData(ARGS &&...args) & -> ForwardingDatabaseType & {
+		auto ptr = new T(std::forward<ARGS>(args)...);
+		user_data = detail::UserData(ptr, detail::TypedDelete<T>);
+		return *this;
+	}
+
+private:
+	explicit ForwardingDatabaseType(void *impl);
+	//! Moves what the callback needs into the C handle, right before it is registered.
+	auto PrepareRegistration() -> void;
+
+	AttachCallback attach_callback = nullptr;
+	detail::UserData user_data;
+
+public:
+	/// The `ATTACH` the callback serves. Borrowed, valid only for the callback duration.
+	class AttachInput {
+		friend detail::HandleFactory;
+
+	public:
+		/// The name the database is attached under.
+		auto GetName() const -> std::string;
+		/// The path the attach is forwarded with: that of the statement without its `<type>:` prefix, until `SetPath`.
+		auto GetPath() const -> std::string;
+		/// Replaces the path the attach is forwarded with.
+		auto SetPath(std::string_view path) -> void;
+		/// The path exactly as the statement gave it, or nothing for a database attached other than by a statement.
+		auto GetOriginalPath() const -> std::optional<std::string>;
+		/// The names of the options the attach is forwarded with, as the statement spelled them. The options DuckDB
+		/// interprets itself, such as `TYPE` and `READ_ONLY`, are not among them.
+		auto GetOptionNames() const -> std::vector<std::string>;
+		/// The value of an option, by its name in exactly the case the statement spelled it.
+		auto GetOption(std::string_view name) const -> std::optional<Value>;
+		/// Sets an option under exactly this name; one whose name differs only in case is kept.
+		auto SetOption(std::string_view name, const Value &value) -> void;
+		/// Removes an option, by its name in exactly the case the statement spelled it.
+		auto RemoveOption(std::string_view name) -> void;
+		/// Attaches the database through the database type `type_name`, with the path and options as they are now.
+		/// @throws Exception What the target's attach throws.
+		/// @throws InvalidConfigurationException When no type of the name is registered, or it does not attach.
+		auto Forward(std::string_view type_name) -> void;
+		/// The context running the `ATTACH`.
+		auto GetContext() -> Context & {
+			return context;
+		}
+		/// The user data set via `ForwardingDatabaseType::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+
+	private:
+		AttachInput(void *info, void *context, void *user_data);
+
+		void *info;
+		Context context;
 		void *user_data;
 
 		void *GetUserDataInternal() const;

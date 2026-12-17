@@ -4,6 +4,10 @@
 
 #include "duckdb_cpp_extension.hpp"
 
+#include <algorithm>
+#include <string>
+#include <vector>
+
 namespace {
 
 // The three data slots of a scalar function, one struct per slot: user data
@@ -89,6 +93,57 @@ void DiscardFlush(duckdb::cxx::CopyFunction::CopyToFlushInput &) {
 
 } // namespace
 
+// Database types that rewrite an attach and forward it to another type.
+namespace demo_forward {
+
+using namespace duckdb::cxx;
+
+//! Hands the attach on to the type the `target` option names: the path gets a prefix, `drop_me` is removed and `added`
+//! is added. With `twice` it forwards a second time.
+void ForwardAttach(ForwardingDatabaseType::AttachInput &input) {
+	auto &factory = input.GetContext().GetFactory();
+	auto target = input.GetOption("target");
+	if (!target) {
+		// leaves the attach unforwarded
+		return;
+	}
+	auto original = input.GetOriginalPath();
+	input.SetPath("forwarded:" + input.GetPath());
+	input.RemoveOption("target");
+	input.RemoveOption("drop_me");
+	input.SetOption("added", Value::Create(factory, varchar_t(input.GetName() + "|" + original.value_or("<none>"))));
+	auto target_name = target->ToText();
+	auto twice = input.GetOption("twice").has_value();
+	input.Forward(target_name);
+	if (twice) {
+		input.Forward(target_name);
+	}
+}
+
+//! Refuses every attach, describing what it was handed
+void DescribeAttach(ForwardingDatabaseType::AttachInput &input) {
+	auto names = input.GetOptionNames();
+	std::sort(names.begin(), names.end());
+	std::string description = "path=" + input.GetPath() + " options=";
+	for (auto &name : names) {
+		description += name + ":" + input.GetOption(name)->ToText() + ";";
+	}
+	description += " user_data=" + input.GetUserData<std::string>();
+	throw InvalidInputException(description);
+}
+
+void Register(Extension &extension, Factory &factory) {
+	auto forward = ForwardingDatabaseType::Create(factory);
+	forward.SetName("cpp_demo_forward").SetAttachCallback(ForwardAttach);
+	extension.Register(forward);
+
+	auto describe = ForwardingDatabaseType::Create(factory);
+	describe.SetName("cpp_demo_describe").SetAttachCallback(DescribeAttach).SetUserData<std::string>("described");
+	extension.Register(describe);
+}
+
+} // namespace demo_forward
+
 DUCKDB_CPP_EXTENSION_ENTRYPOINT(duckdb::cxx::Extension &extension, duckdb::cxx::Context &context) {
 	const auto type = context.GetFactory().ParseType("DECIMAL(18, 3)");
 	context.Log(duckdb::cxx::LogLevel::LOG_INFO, "cpp_api_static_demo loaded, parsed " + type.ToText(),
@@ -132,4 +187,6 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(duckdb::cxx::Extension &extension, duckdb::cxx::
 	auto copy_from = duckdb::cxx::CopyFunction::Create(context.GetFactory());
 	copy_from.SetName("cpp_demo_copy_from").SetCopyFromTableFunction("cpp_demo_rows");
 	extension.Register(copy_from);
+
+	demo_forward::Register(extension, context.GetFactory());
 }

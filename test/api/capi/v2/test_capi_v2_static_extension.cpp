@@ -1,7 +1,15 @@
 #include "catch.hpp"
 #include "test_helpers.hpp"
 
+#include "duckdb/catalog/duck_catalog.hpp"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/parser/parsed_data/attach_info.hpp"
+#include "duckdb/storage/storage_extension.hpp"
+#include "duckdb/transaction/duck_transaction_manager.hpp"
+
+#include <string>
 
 //! Defined by test/api/capi/v2/static_extension/cpp_api_static_demo.cpp, built as a static V2 C API extension.
 extern "C" void cpp_api_static_demo_init_c_api_v2(struct duckdb_v2_extension_input *input);
@@ -69,4 +77,88 @@ TEST_CASE("Test loading a statically linked V2 C API extension", "[capi_v2]") {
 
 	// Loading it a second time is a no-op rather than an error
 	db.LoadStaticCAPIExtensionV2("cpp_api_static_demo", cpp_api_static_demo_init_c_api_v2);
+}
+namespace {
+
+//! What the backend the demo forwards to was last handed
+struct BackendAttach {
+	string path;
+	string options;
+};
+
+BackendAttach &LastBackendAttach() {
+	static BackendAttach attach;
+	return attach;
+}
+
+//! A database type standing in for a real backend: it records the attach and attaches an in-memory database
+struct RecordingStorageExtension : StorageExtension {
+	RecordingStorageExtension() {
+		attach = [](optional_ptr<StorageExtensionInfo>, ClientContext &, AttachedDatabase &db, const string &,
+		            AttachInfo &info, AttachOptions &options) -> duckdb::unique_ptr<Catalog> {
+			auto &last = LastBackendAttach();
+			last.path = info.path;
+			map<string, string> sorted;
+			for (auto &option : options.options) {
+				sorted[option.first] = option.second.ToString();
+			}
+			last.options.clear();
+			for (auto &option : sorted) {
+				last.options += option.first + "=" + option.second + ";";
+			}
+			info.path = ":memory:";
+			info.options.clear();
+			options.options.clear();
+			return make_uniq_base<Catalog, DuckCatalog>(db);
+		};
+		create_transaction_manager = [](optional_ptr<StorageExtensionInfo>, AttachedDatabase &db,
+		                                Catalog &) -> duckdb::unique_ptr<TransactionManager> {
+			return make_uniq<DuckTransactionManager>(db);
+		};
+	}
+};
+
+} // namespace
+
+TEST_CASE("Test the forwarding database types of a statically linked V2 C API extension", "[capi_v2]") {
+	DBConfig config;
+	StorageExtension::Register(config, "cpp_demo_backend", make_shared_ptr<RecordingStorageExtension>());
+	DuckDB db(nullptr, &config);
+	Connection con(db);
+	db.LoadStaticCAPIExtensionV2("cpp_api_static_demo", cpp_api_static_demo_init_c_api_v2);
+	auto require_error = [&](const string &sql, const string &expected) {
+		auto result = con.Query(sql);
+		REQUIRE(result->HasError());
+		INFO(result->GetError());
+		REQUIRE(StringUtil::Contains(result->GetError(), expected));
+	};
+
+	// the types are attributed to the extension that registered them
+	auto types = con.Query("SELECT name, extension_name FROM duckdb_storage_extensions() WHERE name LIKE 'cpp_demo_%' "
+	                       "ORDER BY name");
+	REQUIRE(CHECK_COLUMN(types, 0, {"cpp_demo_backend", "cpp_demo_describe", "cpp_demo_forward"}));
+	REQUIRE(CHECK_COLUMN(types, 1, {Value(), "cpp_api_static_demo", "cpp_api_static_demo"}));
+
+	REQUIRE_NO_FAIL(con.Query("ATTACH 'p' AS f1 (TYPE cpp_demo_forward, target 'cpp_demo_backend', drop_me 1, "
+	                          "keep 'k')"));
+	REQUIRE(LastBackendAttach().path == "forwarded:p");
+	REQUIRE(LastBackendAttach().options == "added=f1|p;keep=k;");
+	// the database the backend attached is usable, through the transaction manager it created
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE f1.t AS SELECT 42 AS answer"));
+	auto answer = con.Query("SELECT answer FROM f1.t");
+	REQUIRE(CHECK_COLUMN(answer, 0, {42}));
+	REQUIRE_NO_FAIL(con.Query("DETACH f1"));
+
+	// a forwarding type can forward to another forwarding type
+	require_error("ATTACH 'q' AS f2 (TYPE cpp_demo_forward, target 'cpp_demo_describe', keep 'k')",
+	              "path=forwarded:q options=added:f2|q;keep:k; user_data=described");
+	require_error("ATTACH 'q' AS f3 (TYPE cpp_demo_forward)", "did not forward the attach");
+	require_error("ATTACH 'q' AS f4 (TYPE cpp_demo_forward, target 'cpp_demo_nope')",
+	              "the 'cpp_demo_nope' storage type is required");
+	require_error("ATTACH 'q' AS f5 (TYPE cpp_demo_forward, target 'cpp_demo_forward')",
+	              "cannot forward an attach to itself");
+	require_error("ATTACH 'q' AS f6 (TYPE cpp_demo_forward, target 'cpp_demo_backend', twice true)",
+	              "The attach was forwarded already");
+	auto attached = con.Query("SELECT count(*) FROM duckdb_databases() WHERE database_name LIKE 'f_'");
+	REQUIRE(CHECK_COLUMN(attached, 0, {0}));
 }
