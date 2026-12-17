@@ -27,6 +27,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/extension_callback_manager.hpp"
 #include "duckdb/main/extension_helper.hpp"
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parallel/pipeline.hpp"
@@ -2860,8 +2861,8 @@ public:
 	explicit CV2VCatalog(DatabaseInstance &db) : db(db) {
 	}
 
-	//! Validates the configuration and registers the vcatalog on `target`.
-	void Register(DatabaseInstance &target) {
+	//! Validates the configuration and registers the vcatalog on `target`, attributed to `extension_name` if set.
+	void Register(DatabaseInstance &target, const string &extension_name = string()) {
 		CheckRegistrationTarget(db, target, "vcatalog");
 		if (definition.name.empty()) {
 			throw InvalidInputException("A name must be set for the vcatalog.");
@@ -2886,7 +2887,7 @@ public:
 		extension->attach = AttachVCatalog;
 		extension->create_transaction_manager = CreateVCatalogTransactionManager;
 		extension->storage_info = make_shared_ptr<CV2VCatalogStorageInfo>(definition);
-		StorageExtension::Register(config, definition.name, std::move(extension));
+		config.GetCallbackManager().Register(definition.name, std::move(extension), extension_name);
 	}
 
 public:
@@ -4137,8 +4138,11 @@ DUCKDB_V2_ERROR duckdb_v2_extension_register_vcatalog(duckdb_v2_extension_handle
                                                       duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(extension);
 	DUCKDB_CHECK_ARG(vcatalog);
-	return WithErrorHandler(
-	    err, [&]() { Convert(vcatalog)->Register(GetExtensionLoader(extension).GetDatabaseInstance()); });
+	return WithErrorHandler(err, [&]() {
+		auto &loader = GetExtensionLoader(extension);
+		Convert(vcatalog)->Register(loader.GetDatabaseInstance(),
+		                            loader.GetRegisteredExtensionName().GetIdentifierName());
+	});
 }
 
 //----------------------------------------------------------------------------------------------------------------------
