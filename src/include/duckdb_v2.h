@@ -16558,8 +16558,13 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_statement_bind(duckdb_v2_connection_handl
  * Makes the collection visible to the statement as a table named `name`, by adding a common table expression to the
  * parsed statement. The statement can then be bound, prepared or executed as usual; each execution reads the
  * collection's contents at that moment, so a prepared statement can be executed again after the collection was cleared
- * and refilled. Supported statement types are SELECT, INSERT, UPDATE, DELETE and MERGE INTO; any other type is rejected
- * with `ERROR_INPUT_INVALID`.
+ * and refilled. Supported statement types are SELECT, INSERT, UPDATE, DELETE, MERGE INTO and `COPY (query) TO`; any
+ * other type, `COPY table TO` and `COPY ... FROM` included, is rejected with `ERROR_INPUT_INVALID`.
+ *
+ * A `COPY (query) TO` over a collection writes rows the caller holds to a file, e.g. from a callback through a
+ * connection made with `duckdb_v2_connection_create_in_transaction()`. With `RETURN_STATS`, for a format that supports
+ * it, its result describes the file written. Its options may be prepared statement parameters, bound at each execution,
+ * so that values such as keys need not be part of the SQL text.
  *
  * A name the statement already defines as a common table expression, in its SQL text or by a prior call, is rejected
  * with `ERROR_INPUT_INVALID`. The binding shadows any catalog table named `name`, as a common table expression does.

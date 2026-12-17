@@ -221,6 +221,46 @@ TEST_CASE("V2 statement collection: shadows a table and binds into the statement
 	duckdb_v2_column_data_collection_destroy(&cdc);
 }
 
+TEST_CASE("V2 statement collection: COPY (query) TO writes a bound collection", "[capi_v2][statement_collection]") {
+	EnvFixture fx;
+	auto cdc = CollMake(fx.factory, {3, 1, 2});
+	const auto path = duckdb::TestCreatePath("v2_collection_copy.csv");
+
+	// The options can be parameters, bound when the statement executes.
+	auto copy = CollParse(fx.conn,
+	                      "COPY (SELECT col1 * 10 AS v FROM buf ORDER BY v) TO '" + path + "' (FORMAT csv, HEADER $1)");
+	REQUIRE(CollBind(copy, "buf", cdc) == DUCKDB_V2_ERROR_NONE);
+	auto header = MakeValueFromText(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BOOLEAN, "false");
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(duckdb_v2_statement_execute(fx.conn, copy, nullptr, nullptr, &header, 1, &result, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(DrainChangedRows(result) == 3);
+	duckdb_v2_result_destroy(&result);
+	const auto read_back = "SELECT * FROM read_csv('" + path + "', header = false, columns = {'v': 'BIGINT'})";
+	REQUIRE(CollQuery(fx.conn, read_back) == std::vector<int64_t> {10, 20, 30});
+
+	// A prepared COPY writes what the collection holds when it runs.
+	duckdb_v2_prepared_statement_handle prepared = nullptr;
+	REQUIRE(duckdb_v2_prepared_statement_create(fx.conn, copy, false, &prepared, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_column_data_collection_clear(cdc, nullptr) == DUCKDB_V2_ERROR_NONE);
+	CollAppend(fx.factory, cdc, {5});
+	REQUIRE(duckdb_v2_prepared_statement_execute(prepared, nullptr, nullptr, &header, 1, &result, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(DrainChangedRows(result) == 1);
+	duckdb_v2_result_destroy(&result);
+	REQUIRE(CollQuery(fx.conn, read_back) == std::vector<int64_t> {50});
+
+	// The binding is visible to the statement schema, which a COPY reports as its changed rows.
+	duckdb_v2_schema_handle schema = nullptr;
+	REQUIRE(duckdb_v2_statement_bind(fx.conn, copy, &schema, nullptr, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_schema_destroy(&schema);
+
+	duckdb_v2_value_destroy(&header);
+	duckdb_v2_prepared_statement_destroy(&prepared);
+	duckdb_v2_sql_statement_destroy(&copy);
+	duckdb_v2_column_data_collection_destroy(&cdc);
+}
+
 TEST_CASE("V2 statement collection: refusals", "[capi_v2][statement_collection]") {
 	EnvFixture fx;
 	auto cdc = CollMake(fx.factory, {1});
@@ -229,6 +269,12 @@ TEST_CASE("V2 statement collection: refusals", "[capi_v2][statement_collection]"
 	auto create = CollParse(fx.conn, "CREATE TABLE c AS SELECT * FROM buf");
 	REQUIRE(CollBind(create, "buf", cdc) == DUCKDB_V2_ERROR_INPUT_INVALID);
 	duckdb_v2_sql_statement_destroy(&create);
+	// A COPY takes one only when it writes a query.
+	for (auto sql : {"COPY t TO 'out.csv'", "COPY t FROM 'in.csv'", "COPY t (a) TO 'out.csv'"}) {
+		auto copy = CollParse(fx.conn, sql);
+		REQUIRE(CollBind(copy, "buf", cdc) == DUCKDB_V2_ERROR_INPUT_INVALID);
+		duckdb_v2_sql_statement_destroy(&copy);
+	}
 
 	// A name the statement already defines, in its text or by a prior call.
 	auto with = CollParse(fx.conn, "WITH buf AS (SELECT 1) SELECT * FROM buf");
