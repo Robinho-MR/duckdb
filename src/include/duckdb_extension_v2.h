@@ -2400,6 +2400,11 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_database_type_set_user_data)
 	(duckdb_v2_forwarding_database_type_handle type, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_function_signature_add_typed_kwarg)
+	(duckdb_v2_function_signature_handle sig, const char *kwargs_name, idx_t kwargs_name_length, const char *name,
+	 idx_t name_length, duckdb_v2_logical_type_handle type, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_function_signature_add_unnamed_parameter)
+	(duckdb_v2_function_signature_handle sig, duckdb_v2_logical_type_handle type, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_http_request_create)
 	(DUCKDB_V2_HTTP_METHOD method, const char *url, idx_t url_length, duckdb_v2_http_request_handle *request,
 	 duckdb_v2_error_info_handle *err);
@@ -2495,6 +2500,15 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_replace_set_query)
+	(duckdb_v2_table_function_bind_replace_info_handle info, const char *query, idx_t query_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_bind_replace_callback)
+	(duckdb_v2_table_function_handle function, duckdb_v2_table_function_bind_replace_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_value_to_sql_string)
+	(duckdb_v2_value_handle value, char *out_string, idx_t out_capacity, idx_t *out_length,
 	 duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
@@ -5546,6 +5560,13 @@ typedef struct {
 #define duckdb_v2_forwarding_database_type_set_user_data duckdb_ext_api.duckdb_v2_forwarding_database_type_set_user_data
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_function_signature_add_typed_kwarg duckdb_ext_api.duckdb_v2_function_signature_add_typed_kwarg
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_function_signature_add_unnamed_parameter                                                             \
+	duckdb_ext_api.duckdb_v2_function_signature_add_unnamed_parameter
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_http_request_create duckdb_ext_api.duckdb_v2_http_request_create
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -5670,6 +5691,16 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_get_expected_column_type                                                         \
 	duckdb_ext_api.duckdb_v2_table_function_bind_get_expected_column_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_bind_replace_set_query duckdb_ext_api.duckdb_v2_table_function_bind_replace_set_query
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_set_bind_replace_callback                                                             \
+	duckdb_ext_api.duckdb_v2_table_function_set_bind_replace_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_value_to_sql_string duckdb_ext_api.duckdb_v2_value_to_sql_string
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

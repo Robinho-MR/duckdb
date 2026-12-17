@@ -5827,6 +5827,57 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_function_signature_add_parameter(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Adds a positional-only parameter without a name, after the positional-only parameters added so far.
+ *
+ * Like a positional-only parameter, it is passed by position only; it has no name a caller or the function's
+ * documentation could show, as `duckdb_functions()` reports it without one.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param sig The signature to configure.
+ * @param type The parameter type. ANY accepts an argument of any type without casting it. Borrowed and copied.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_function_signature_add_unnamed_parameter(duckdb_v2_function_signature_handle sig,
+                                                                                duckdb_v2_logical_type_handle type,
+                                                                                duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Adds an option to the typed `**kwargs` parameter of a signature, declaring the parameter on the first call.
+ *
+ * A typed `**kwargs` parameter accepts only the options it declares, each cast to its own type, and rejects any other
+ * named argument. An option the caller leaves out is not passed at all, so the function can tell it apart from an
+ * explicit NULL. Unlike named-only parameters, the options take no part in overload resolution. Fails with
+ * `ERROR_INPUT_INVALID` when the signature already has an untyped `**kwargs` parameter, or a typed one of another name.
+ * Registration fails when two options share a name.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param sig The signature to configure.
+ * @param kwargs_name The name of the `**kwargs` parameter. Borrowed and copied.
+ * @param kwargs_name_length The length of `kwargs_name` in bytes. `kwargs_name` must be valid UTF-8, need not be
+ * null-terminated, and may be NULL only when this is 0.
+ * @param name The name of the option. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param type The option type. Borrowed and copied.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_function_signature_add_typed_kwarg(
+    duckdb_v2_function_signature_handle sig, const char *kwargs_name, idx_t kwargs_name_length, const char *name,
+    idx_t name_length, duckdb_v2_logical_type_handle type, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Sets the return type of a signature.
  *
  * Sets the signature's return type. The type is borrowed and copied. Calling this again overwrites the previous return
@@ -19968,6 +20019,33 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_value_to_string(duckdb_v2_value_handle va
                                                        duckdb_v2_error_info_handle *err);
 #endif
 
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Renders the value as a SQL literal that evaluates back to an equal value, e.g. `'it''s'` for a VARCHAR,
+ * `'2024-01-01'::DATE` for a DATE, or `NULL::INTEGER` for a NULL. Numbers are written bare, so they read back as the
+ * type a SQL number literal takes. Meant for building SQL text.
+ *
+ * Writes into a caller-supplied buffer exactly like `duckdb_v2_value_to_string()`: pass `out_string = NULL` to receive
+ * the required length, otherwise out_capacity must be at least `out_length + 1` or the call returns
+ * ERROR_INPUT_OBJECT_SIZE.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param value The value to render.
+ * @param out_string Caller-owned buffer receiving the text plus a null terminator, or NULL to only report the required
+ * length in out_length.
+ * @param out_capacity Bytes available in out_string, terminator included. Ignored when out_string is NULL.
+ * @param out_length Receives the text length excluding the null terminator — written on success and on
+ * ERROR_INPUT_OBJECT_SIZE.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via error_info_destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_value_to_sql_string(duckdb_v2_value_handle value, char *out_string,
+                                                           idx_t out_capacity, idx_t *out_length,
+                                                           duckdb_v2_error_info_handle *err);
+#endif
+
 /* --- Struct definitions for value --- */
 
 /* ============================================================================
@@ -21943,6 +22021,15 @@ typedef struct _duckdb_v2_table_function_bind_info {
 } * duckdb_v2_table_function_bind_info_handle;
 
 /*!
+ * A borrowed opaque handle to the result of a table function's "bind replace" phase. The "bind replace" callback
+ * receives it next to a `duckdb_v2_function_bind_info_handle` with the arguments of the call, and can use it to replace
+ * the call by a query.
+ */
+typedef struct _duckdb_v2_table_function_bind_replace_info {
+	void *internal_ptr;
+} * duckdb_v2_table_function_bind_replace_info_handle;
+
+/*!
  * A borrowed opaque handle to the arguments supplied to a table function during the "filter pushdown" phase of query
  * optimization. The "filter pushdown" callback receives this handle and can use it to inspect the filter predicates the
  * query applies to the function's rows, and to accept the ones it will apply itself.
@@ -22010,6 +22097,10 @@ typedef void (*duckdb_v2_table_function_bind_callback_fn)(duckdb_v2_function_bin
                                                           duckdb_v2_table_function_bind_info_handle result,
                                                           duckdb_v2_context_handle context,
                                                           duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_table_function_bind_replace_callback_fn)(
+    duckdb_v2_function_bind_info_handle info, duckdb_v2_table_function_bind_replace_info_handle result,
+    duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err);
 
 typedef void (*duckdb_v2_table_function_filter_pushdown_callback_fn)(
     duckdb_v2_table_function_filter_pushdown_info_handle info, duckdb_v2_context_handle context,
@@ -22196,6 +22287,53 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_set_user_data(duckdb_v2_ta
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_set_bind_callback(
     duckdb_v2_table_function_handle function, duckdb_v2_table_function_bind_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the bind replace callback of the table function.
+ *
+ * The callback runs before the bind callback, for each call site of the function. It can replace the call by a query
+ * via `duckdb_v2_table_function_bind_replace_set_query()`: the call is then bound as that query, written as a subquery
+ * in its place, and the bind callback does not run for it. When it does not replace the call, the call is bound by the
+ * bind callback as usual, which must still be set.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to set the callback of.
+ * @param callback The bind replace callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_set_bind_replace_callback(
+    duckdb_v2_table_function_handle function, duckdb_v2_table_function_bind_replace_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Replaces the call being bound by a query, from within a bind replace callback.
+ *
+ * The query is one `SELECT` statement; the call site is bound as if the query had been written there as a subquery, so
+ * its columns are the query's. The text is parsed once the callback returns: when it does not parse, or is not a single
+ * `SELECT` statement, binding the call fails. Calling this again replaces the query.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The bind replace info handle.
+ * @param query The text of the query. Borrowed and copied.
+ * @param query_length The length of `query` in bytes. `query` must be valid UTF-8, need not be null-terminated, and may
+ * be NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_bind_replace_set_query(
+    duckdb_v2_table_function_bind_replace_info_handle info, const char *query, idx_t query_length,
     duckdb_v2_error_info_handle *err);
 #endif
 
