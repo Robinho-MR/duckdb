@@ -83,9 +83,9 @@ public:
 	}
 
 	void WithContext(const std::function<void(ClientContext &)> &fn) override {
-		auto &transaction = context.transaction;
+		auto &transaction = client->transaction;
 		if (transaction.HasActiveTransaction() || !transaction.IsAutoCommit()) {
-			fn(context);
+			fn(*client);
 			return;
 		}
 		if (transaction.IsEnding()) {
@@ -95,7 +95,7 @@ public:
 		}
 		transaction.BeginTransaction();
 		try {
-			fn(context);
+			fn(*client);
 		} catch (std::exception &ex) {
 			ErrorData error(ex);
 			transaction.Rollback(error);
@@ -105,8 +105,8 @@ public:
 	}
 };
 
-// What every callback receives about the operation it serves: the context when there is one, and the way back to
-// the file system.
+// What every callback receives about the operation it serves: the context of its client, or of the database when no
+// client performs it, and the way back to the file system.
 class CV2VirtualFileSystemInfo {
 public:
 	optional_ptr<Context> context;
@@ -119,7 +119,7 @@ public:
 	auto ContextHandle() -> duckdb_v2_context_handle {
 		auto client = context ? context->TryGetClientContext() : nullptr;
 		if (!client) {
-			return nullptr;
+			return InstanceContextHandle();
 		}
 		if (!context_handle) {
 			// Only a caller outside the client's queries may take the client's lock: the engine already holds it.
@@ -131,6 +131,8 @@ public:
 		}
 		return Convert(context_handle.get());
 	}
+
+	auto InstanceContextHandle() -> duckdb_v2_context_handle;
 };
 
 // The per-operation handle of every callback but open and glob. Nothing in it yet, so one shared instance serves them
@@ -316,8 +318,7 @@ protected:
 		}
 
 		CV2VirtualFileOpenInfo info;
-		// A handle shared between clients outlives the client opening it, so its open must not see that client.
-		auto system_info = SystemInfo(flags.MultiClientAccess() ? nullptr : &context);
+		auto system_info = SystemInfo(&context);
 		auto flag_list = FlagList(flags);
 		// What a listing knew about the file and the caller's hints, for the callback to read.
 		auto metadata = CV2FileMetadata::FromOptions(file);
@@ -752,10 +753,21 @@ protected:
 public:
 	CV2VirtualFileSystemConfig config;
 
+	//! The context of the database, for an operation no client performs: one for the life of this file system, built
+	//! the first time a callback asks for it.
+	CV2Context &InstanceContext() {
+		lock_guard<mutex> guard(delegate_lock);
+		if (!instance_context) {
+			instance_context = make_uniq<CV2InstanceContext>(db);
+		}
+		return *instance_context;
+	}
+
 private:
 	DatabaseInstance &db;
 	mutex delegate_lock;
 	unique_ptr<CV2FileSystem> delegate;
+	unique_ptr<CV2InstanceContext> instance_context;
 
 	template <class FN>
 	void RequireCallback(FN callback, const char *what) const {
@@ -1003,6 +1015,10 @@ void CV2VirtualFile::Close() {
 	closed = true;
 	DUCKDB_LOG_FILE_SYSTEM_CLOSE((*this));
 	file_system.Cast<CV2VirtualFileSystem>().CloseFile(*this);
+}
+
+auto CV2VirtualFileSystemInfo::InstanceContextHandle() -> duckdb_v2_context_handle {
+	return Convert(&owner->InstanceContext());
 }
 
 // The builder. Holds the configuration until registration copies it into a fresh engine-side file system.

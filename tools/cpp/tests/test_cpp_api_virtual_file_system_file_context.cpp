@@ -33,7 +33,8 @@ auto CtxStat(Info &, VirtualFile &) -> FileMetadata {
 }
 
 idx_t CtxRead(Info &info, VirtualFile &, void *buffer, idx_t count, idx_t location) {
-	if (info.TryGetContext()) {
+	auto context = info.TryGetContext();
+	if (context && context->GetScope() == ContextScope::CONNECTION) {
 		reads_with_context++;
 	} else {
 		reads_without_context++;

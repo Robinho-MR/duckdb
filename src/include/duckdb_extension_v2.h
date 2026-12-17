@@ -2351,6 +2351,8 @@ typedef struct {
 	(duckdb_v2_log_type_handle log_type, DUCKDB_V2_LOG_LEVEL level, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_log_type_set_name)
 	(duckdb_v2_log_type_handle log_type, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_get_scope)
+	(duckdb_v2_context_handle context, DUCKDB_V2_CONTEXT_SCOPE *out_scope, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_copy_from_set_table_function)
 	(duckdb_v2_copy_function_handle function, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_count)
@@ -5355,6 +5357,9 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_log_type_set_name duckdb_ext_api.duckdb_v2_log_type_set_name
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_context_get_scope duckdb_ext_api.duckdb_v2_context_get_scope
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_copy_from_set_table_function duckdb_ext_api.duckdb_v2_copy_from_set_table_function

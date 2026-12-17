@@ -40,6 +40,8 @@ struct MemStore {
 	int open_had_context = 0;
 	int reads_had_context = 0;
 	int writes_had_context = 0;
+	int reads_had_instance_context = 0;
+	int reads_refused_state = 0;
 	std::string last_open_value;
 };
 
@@ -122,7 +124,8 @@ auto MemOpen(VirtualFileSystem::OpenInput &input) -> std::unique_ptr<VirtualFile
 	std::lock_guard<std::mutex> guard(store.lock);
 	// What the open saw, for the test to assert on.
 	store.opens++;
-	if (input.TryGetContext()) {
+	auto context = input.TryGetContext();
+	if (context && context->GetScope() == ContextScope::CONNECTION) {
 		store.open_had_context++;
 	}
 	if (auto hint = input.GetMetadata().GetValue("mem_hint")) {
@@ -148,8 +151,18 @@ auto MemOpen(VirtualFileSystem::OpenInput &input) -> std::unique_ptr<VirtualFile
 auto MemReadAt(Info &info, VirtualFile &file, void *buffer, idx_t size, idx_t location) -> idx_t {
 	auto &mem = FileOf(file);
 	std::lock_guard<std::mutex> guard(mem.store.lock);
-	if (info.TryGetContext()) {
+	auto context = info.TryGetContext();
+	if (context && context->GetScope() == ContextScope::CONNECTION) {
 		mem.store.reads_had_context++;
+	}
+	if (context && context->GetScope() == ContextScope::INSTANCE) {
+		mem.store.reads_had_instance_context++;
+		// A context of the database instance has no connection to hold a state.
+		try {
+			context->RemoveState("mem_probe");
+		} catch (const InvalidInputException &) {
+			mem.store.reads_refused_state++;
+		}
 	}
 	auto &data = mem.store.files[mem.path];
 	if (location >= data.size()) {
@@ -163,7 +176,8 @@ auto MemReadAt(Info &info, VirtualFile &file, void *buffer, idx_t size, idx_t lo
 auto MemWriteAt(Info &info, VirtualFile &file, const void *buffer, idx_t size, idx_t location) -> idx_t {
 	auto &mem = FileOf(file);
 	std::lock_guard<std::mutex> guard(mem.store.lock);
-	if (info.TryGetContext()) {
+	auto context = info.TryGetContext();
+	if (context && context->GetScope() == ContextScope::CONNECTION) {
 		mem.store.writes_had_context++;
 	}
 	auto &data = mem.store.files[mem.path];
@@ -353,10 +367,12 @@ TEST_CASE("Stable C++ API: a virtual file system serves read_csv and glob", "[cp
 	auto rows = CollectBigints(conn.Execute("SELECT i FROM read_csv('mem://data/*.csv') ORDER BY i"));
 	REQUIRE(rows == std::vector<int64_t> {1, 2, 3});
 
-	// Opens from a query carry its context; the reads of a query carry it too; every open closed its file.
+	// Opens and reads from a query carry its context; a read for no client gets that of the database instance,
+	// which has no connection to hold a state; every open closed its file.
 	REQUIRE(store.opens > 0);
 	REQUIRE(store.open_had_context == store.opens);
 	REQUIRE(store.reads_had_context > 0);
+	REQUIRE(store.reads_refused_state == store.reads_had_instance_context);
 	REQUIRE(store.closes == store.opens);
 }
 

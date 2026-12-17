@@ -2277,6 +2277,8 @@ typedef struct {
 	(duckdb_v2_log_type_handle log_type, DUCKDB_V2_LOG_LEVEL level, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_log_type_set_name)
 	(duckdb_v2_log_type_handle log_type, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_get_scope)
+	(duckdb_v2_context_handle context, DUCKDB_V2_CONTEXT_SCOPE *out_scope, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_copy_from_set_table_function)
 	(duckdb_v2_copy_function_handle function, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_count)
@@ -3290,6 +3292,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_log_type_destroy = duckdb_v2_log_type_destroy;
 	result.duckdb_v2_log_type_set_level = duckdb_v2_log_type_set_level;
 	result.duckdb_v2_log_type_set_name = duckdb_v2_log_type_set_name;
+	result.duckdb_v2_context_get_scope = duckdb_v2_context_get_scope;
 	result.duckdb_v2_copy_from_set_table_function = duckdb_v2_copy_from_set_table_function;
 	result.duckdb_v2_table_function_bind_get_expected_column_count =
 	    duckdb_v2_table_function_bind_get_expected_column_count;
