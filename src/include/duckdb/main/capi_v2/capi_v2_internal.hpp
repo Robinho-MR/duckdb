@@ -483,6 +483,11 @@ public:
 	CV2ContextFactory factory;
 	CV2ClientConfig config_handle;
 	CV2FileSystem file_system;
+	//! The value the last environment variable lookup through this handle returned, which the caller borrows
+	string environment_value;
+	//! The last repository context_get_extension_repository found, its strings borrowed by the caller
+	string repository_path;
+	string repository_host;
 };
 
 inline DatabaseInstance &CV2ContextFactory::GetDatabase() {

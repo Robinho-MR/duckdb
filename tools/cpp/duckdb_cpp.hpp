@@ -443,6 +443,12 @@ public:
 	explicit PermissionException(const std::string &message, std::string raw_message = {});
 };
 
+/// An operation needs an extension that is not installed or could not be loaded.
+class MissingExtensionException : public Exception {
+public:
+	explicit MissingExtensionException(const std::string &message, std::string raw_message = {});
+};
+
 //----------------------------------------------------------------------------------------------------------------------
 // Instance Option
 //----------------------------------------------------------------------------------------------------------------------
@@ -562,6 +568,14 @@ enum class LogLevel : uint32_t {
 	LOG_WARNING = 40,
 	LOG_ERROR = 50,
 	LOG_FATAL = 60,
+};
+
+/// An extension repository stored by `CREATE EXTENSION REPOSITORY`.
+struct ExtensionRepository {
+	/// Where extensions are installed from: the prefix the repository was added with, or the one its host resolved to.
+	std::string path;
+	/// The host the repository was resolved from; empty when it was added with a prefix.
+	std::string host;
 };
 
 /// What `CreateSecret` does when a secret of the same name exists. The names stay clear of the `<windows.h>` macros.
@@ -752,6 +766,32 @@ public:
 	/// callback returns: a commit while it is still open rolls the transaction back.
 	/// @throws Exception When the context has no active transaction or the transaction was aborted.
 	auto ConnectInTransaction() const -> Connection;
+	/// Opens a new connection to this context's database, independent of its transaction: statements run in
+	/// transactions of their own (auto-commit), with a new connection's default settings and search path, and do not
+	/// see this context's uncommitted changes or temporary objects. It may outlive the callback, not the database.
+	auto Connect() const -> Connection;
+
+	/// Reads an environment variable of the process, the way DuckDB reads one on behalf of a user.
+	/// @return The value, or nothing when the variable is not set.
+	/// @throws PermissionException When `enable_external_access` is off.
+	auto GetEnvironmentVariable(std::string_view name) const -> std::optional<std::string>;
+
+	/// Loads an extension the way DuckDB autoloads one it needs: nothing when it is loaded already, else installs it
+	/// (when `autoinstall_known_extensions` is on) and loads it.
+	/// @throws Exception When installing or loading fails.
+	auto AutoloadExtension(std::string_view name) const -> void;
+	/// Looks up the extension repository stored under a name by `CREATE EXTENSION REPOSITORY`.
+	/// @return Nothing when no repository is stored under the name.
+	/// @throws PermissionException When `enable_external_access` is off.
+	auto GetExtensionRepository(std::string_view name) const -> std::optional<ExtensionRepository>;
+	/// Whether `INSTALL <extension> FROM <repository>` installed the extension: its file is in the repository's folder.
+	/// @throws PermissionException When `enable_external_access` is off.
+	auto IsExtensionInstalledFrom(std::string_view extension, std::string_view repository) const -> bool;
+	/// Looks up the database type `ATTACH ... (TYPE <name>)` uses, as registered so far, in
+	/// `duckdb_storage_extensions()`, which it queries on a connection of its own.
+	/// @return Nothing when no type of the name is registered; otherwise the name of the extension that registered it,
+	/// or an empty string for a type no extension registered through its loader.
+	auto FindDatabaseType(std::string_view name) const -> std::optional<std::string>;
 	/// A weak reference to the database of this context, for work that outlives the call, e.g. on threads of another
 	/// library. Unstable API.
 	auto GetInstanceRef() const -> InstanceRef;

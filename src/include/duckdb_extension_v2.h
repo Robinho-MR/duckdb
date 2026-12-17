@@ -2321,13 +2321,26 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_index_type_add_strategy)
 	(duckdb_v2_index_type_handle type, DUCKDB_V2_INDEX_STRATEGY_KIND kind, idx_t strategy_id,
 	 duckdb_v2_index_strategy_handle *out_strategy, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_connection_create_from_context)
+	(duckdb_v2_context_handle ctx, duckdb_v2_connection_handle *out_conn, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_connection_list_secrets)
 	(duckdb_v2_connection_handle conn, duckdb_v2_secret_list_handle *list, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_autoload_extension)
+	(duckdb_v2_context_handle ctx, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_get_environment_variable)
+	(duckdb_v2_context_handle ctx, const char *name, idx_t name_length, const char **value, idx_t *value_length,
+	 bool *present, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_get_extension_repository)
+	(duckdb_v2_context_handle ctx, const char *name, idx_t name_length, const char **path, idx_t *path_length,
+	 const char **host, idx_t *host_length, bool *present, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_context_get_instance_ref)
 	(duckdb_v2_context_handle ctx, duckdb_v2_instance_ref_handle *ref, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_context_http_request)
 	(duckdb_v2_context_handle ctx, duckdb_v2_http_request_handle request, duckdb_v2_http_response_handle *response,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_is_extension_installed_from)
+	(duckdb_v2_context_handle ctx, const char *extension, idx_t extension_length, const char *repository,
+	 idx_t repository_length, bool *installed, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_context_list_secrets)
 	(duckdb_v2_context_handle ctx, duckdb_v2_secret_list_handle *list, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_copy_from_set_table_function)
@@ -5437,13 +5450,28 @@ typedef struct {
 #define duckdb_v2_index_type_add_strategy duckdb_ext_api.duckdb_v2_index_type_add_strategy
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_connection_create_from_context duckdb_ext_api.duckdb_v2_connection_create_from_context
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_connection_list_secrets duckdb_ext_api.duckdb_v2_connection_list_secrets
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_context_autoload_extension duckdb_ext_api.duckdb_v2_context_autoload_extension
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_context_get_environment_variable duckdb_ext_api.duckdb_v2_context_get_environment_variable
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_context_get_extension_repository duckdb_ext_api.duckdb_v2_context_get_extension_repository
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_context_get_instance_ref duckdb_ext_api.duckdb_v2_context_get_instance_ref
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_context_http_request duckdb_ext_api.duckdb_v2_context_http_request
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_context_is_extension_installed_from duckdb_ext_api.duckdb_v2_context_is_extension_installed_from
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_context_list_secrets duckdb_ext_api.duckdb_v2_context_list_secrets

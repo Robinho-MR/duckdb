@@ -349,6 +349,10 @@ PermissionException::PermissionException(const std::string &message, std::string
     : Exception(DUCKDB_V2_ERROR_CONFIGURATION_PERMISSION, message, std::move(raw_message)) {
 }
 
+MissingExtensionException::MissingExtensionException(const std::string &message, std::string raw_message)
+    : Exception(DUCKDB_V2_ERROR_RESOURCE_MISSING_EXTENSION, message, std::move(raw_message)) {
+}
+
 //----------------------------------------------------------------------------------------------------------------------
 // Error Handling Helpers
 //----------------------------------------------------------------------------------------------------------------------
@@ -399,6 +403,8 @@ namespace {
 		throw InvalidConfigurationException(message, std::move(raw));
 	case DUCKDB_V2_ERROR_CONFIGURATION_PERMISSION:
 		throw PermissionException(message, std::move(raw));
+	case DUCKDB_V2_ERROR_RESOURCE_MISSING_EXTENSION:
+		throw MissingExtensionException(message, std::move(raw));
 	default:
 		throw Exception(code, message, std::move(raw));
 	}
@@ -1571,6 +1577,49 @@ auto Factory::ParseType(std::string_view text) const -> LogicalType {
 auto Context::ConnectInTransaction() const -> Connection {
 	duckdb_v2_connection_handle conn = nullptr;
 	CheckedAPICall(duckdb_v2_connection_create_in_transaction, handle(), &conn);
+	return detail::HandleFactory::Make<Connection>(conn, true);
+}
+
+auto Context::GetEnvironmentVariable(std::string_view name) const -> std::optional<std::string> {
+	const char *value = nullptr;
+	idx_t length = 0;
+	bool present = false;
+	CheckedAPICall(duckdb_v2_context_get_environment_variable, handle(), name.data(), name.size(), &value, &length,
+	               &present);
+	if (!present) {
+		return std::nullopt;
+	}
+	return std::string(value, length);
+}
+
+auto Context::AutoloadExtension(std::string_view name) const -> void {
+	CheckedAPICall(duckdb_v2_context_autoload_extension, handle(), name.data(), name.size());
+}
+
+auto Context::GetExtensionRepository(std::string_view name) const -> std::optional<ExtensionRepository> {
+	const char *path = nullptr;
+	idx_t path_length = 0;
+	const char *host = nullptr;
+	idx_t host_length = 0;
+	bool present = false;
+	CheckedAPICall(duckdb_v2_context_get_extension_repository, handle(), name.data(), name.size(), &path, &path_length,
+	               &host, &host_length, &present);
+	if (!present) {
+		return std::nullopt;
+	}
+	return ExtensionRepository {std::string(path, path_length), std::string(host, host_length)};
+}
+
+auto Context::IsExtensionInstalledFrom(std::string_view extension, std::string_view repository) const -> bool {
+	bool installed = false;
+	CheckedAPICall(duckdb_v2_context_is_extension_installed_from, handle(), extension.data(), extension.size(),
+	               repository.data(), repository.size(), &installed);
+	return installed;
+}
+
+auto Context::Connect() const -> Connection {
+	duckdb_v2_connection_handle conn = nullptr;
+	CheckedAPICall(duckdb_v2_connection_create_from_context, handle(), &conn);
 	return detail::HandleFactory::Make<Connection>(conn, true);
 }
 
@@ -9359,6 +9408,28 @@ auto ForwardingDatabaseType::AttachInput::RemoveOption(std::string_view name) ->
 
 auto ForwardingDatabaseType::AttachInput::Forward(std::string_view type_name) -> void {
 	CheckedAPICall(duckdb_v2_forwarding_attach_forward, ForwardingInfo(info), type_name.data(), type_name.size());
+}
+
+auto Context::FindDatabaseType(std::string_view name) const -> std::optional<std::string> {
+	std::string literal = "'";
+	for (auto c : name) {
+		if (c == '\'') {
+			literal += '\'';
+		}
+		literal += c;
+	}
+	literal += "'";
+	auto connection = Connect();
+	auto result = connection.Execute("SELECT coalesce(extension_name, '') FROM duckdb_storage_extensions() WHERE "
+	                                 "lower(name) = lower(" +
+	                                 literal + ")");
+	std::optional<std::string> found;
+	while (auto chunk = result.FetchChunk()) {
+		if (chunk.GetRowCount() > 0) {
+			found = chunk.GetVector(0).GetValue(0).ToText();
+		}
+	}
+	return found;
 }
 
 //----------------------------------------------------------------------------------------------------------------------
