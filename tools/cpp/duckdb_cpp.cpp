@@ -9204,6 +9204,37 @@ auto Extension::Register(SecretStorage &secret_storage) -> void {
 	CheckedAPICall(duckdb_v2_extension_register_secret_storage, handle(), secret_storage.handle());
 }
 
+auto Context::ListSecrets() const -> std::vector<Secret> {
+	duckdb_v2_secret_list_handle list = nullptr;
+	CheckedAPICall(duckdb_v2_context_list_secrets, handle(), &list);
+	struct Guard {
+		duckdb_v2_secret_list_handle &handle;
+		~Guard() {
+			duckdb_v2_secret_list_destroy(&handle);
+		}
+	} guard {list};
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_secret_list_get_count, list, &count);
+	std::vector<Secret> result;
+	result.reserve(count);
+	for (idx_t i = 0; i < count; i++) {
+		duckdb_v2_secret_handle secret = nullptr;
+		CheckedAPICall(duckdb_v2_secret_list_get_secret, list, i, &secret);
+		result.push_back(detail::HandleFactory::Make<Secret>(static_cast<void *>(secret), true));
+	}
+	return result;
+}
+
+auto Secret::MatchScore(std::string_view path) const -> std::optional<int64_t> {
+	int64_t score = 0;
+	bool matches = false;
+	CheckedAPICall(duckdb_v2_secret_get_match_score, handle(), path.data(), path.size(), &score, &matches);
+	if (!matches) {
+		return std::nullopt;
+	}
+	return score;
+}
+
 //----------------------------------------------------------------------------------------------------------------------
 // Context State
 //----------------------------------------------------------------------------------------------------------------------

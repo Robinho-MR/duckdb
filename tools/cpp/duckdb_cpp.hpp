@@ -776,6 +776,9 @@ public:
 	/// @return A copy of the secret that exists now, which with `SecretOnConflict::KEEP` is the existing one.
 	/// @throws Exception When the secret cannot be created, e.g. its name is taken and `on_conflict` is `FAIL`.
 	auto CreateSecret(const Secret &secret, SecretOnConflict on_conflict = SecretOnConflict::FAIL) const -> Secret;
+	/// Lists the secrets of every storage, as `duckdb_secrets()` does, with their values unredacted. Each secret's
+	/// `GetStorage` names the storage it lives in.
+	auto ListSecrets() const -> std::vector<Secret>;
 
 	/// Gets the state of your own registered under a key on this context's connection, creating it with `create` first
 	/// when there is none. `T` must derive from `ContextState`. The state lives until `RemoveState` or until the
@@ -8202,6 +8205,11 @@ public:
 	/// Whether a key is marked as redacted.
 	auto IsKeyRedacted(std::string_view key) const -> bool;
 
+	/// Scores how well the scope of the secret matches a path, the way DuckDB ranks secrets for a lookup: the length of
+	/// the longest scope that is a prefix of the path, or 0 for a secret without a scope.
+	/// @return The score, or nothing when no scope matches the path.
+	auto MatchScore(std::string_view path) const -> std::optional<int64_t>;
+
 private:
 	Secret(void *impl, bool owned);
 
@@ -8213,8 +8221,8 @@ private:
 /// describe it (type, provider, named parameters, create callback), then register it with `Extension::Register` or
 /// `Connection::Register`. Registering the first function of a type defines the type; the function marked with
 /// `SetDefault` is the provider used when the statement names none. A type DuckDB or one of its extensions defines
-/// (e.g. `s3`) is never defined here: registering a provider for it loads that extension first. The function object
-/// may be destroyed after registration.
+/// (e.g. `s3`) is never defined here: the provider joins it, and the extension defines it when it loads. The function
+/// object may be destroyed after registration.
 ///
 /// Registration is not transactional: a registered secret function is visible to every connection at once, is not
 /// undone by a rollback, and lives for as long as the database does. Custom secret storages are `SecretStorage`.

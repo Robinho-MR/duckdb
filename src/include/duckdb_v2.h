@@ -8454,6 +8454,14 @@ typedef struct _duckdb_v2_secret {
 	void *internal_ptr;
 } * duckdb_v2_secret_handle;
 
+/*!
+ * An owned list of secrets, returned by `duckdb_v2_context_list_secrets()` and destroyed with
+ * `duckdb_v2_secret_list_destroy()`.
+ */
+typedef struct _duckdb_v2_secret_list {
+	void *internal_ptr;
+} * duckdb_v2_secret_list_handle;
+
 /* --- Constants for secret --- */
 
 /* --- Function pointer typedefs for secret --- */
@@ -8634,10 +8642,10 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_secret_function_set_user_data(duckdb_v2_s
  * Registration is not transactional: it takes effect at once, also inside an explicit transaction, and a rollback does
  * not undo it. Registration requires a type, a provider and a create callback, defines the type if it is new, and fails
  * with `ERROR_INPUT_INVALID` when a function for the same type and provider already exists, or when the function is the
- * default provider of a type that exists already. A type an extension of DuckDB's defines (e.g. `s3` of httpfs) is not
- * defined here: registration loads that extension, autoloading it if enabled, and fails with `ERROR_INPUT_INVALID` (or
- * the autoload error) when it cannot. The secret function must have been created through a factory of the same
- * instance. The caller still owns the handle after registration and must destroy it with
+ * default provider of a type that exists already. A type another extension of DuckDB's defines (e.g. `s3` of httpfs) is
+ * not defined here, nor is that extension loaded: the provider joins the type, which the extension defines when it
+ * loads (`CREATE SECRET` autoloads it), and cannot be its default. The secret function must have been created through a
+ * factory of the same instance. The caller still owns the handle after registration and must destroy it with
  * `duckdb_v2_secret_function_destroy()`, which does not affect the registered function.
  *
  * history:
@@ -9191,6 +9199,117 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_connection_create_secret(duckdb_v2_connec
                                                                 DUCKDB_V2_SECRET_ON_CONFLICT on_conflict,
                                                                 duckdb_v2_secret_handle *created,
                                                                 duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Lists the secrets of every storage, as `duckdb_secrets()` does, with their values unredacted. Each reports the
+ * storage it lives in.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param ctx The context to list the secrets for.
+ * @param list Receives the list. Owned by the caller; destroy it with `duckdb_v2_secret_list_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_list_secrets(duckdb_v2_context_handle ctx,
+                                                            duckdb_v2_secret_list_handle *list,
+                                                            duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Lists the secrets of every storage, like `duckdb_v2_context_list_secrets()`, outside a callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param conn The connection to list the secrets for.
+ * @param list Receives the list. Owned by the caller; destroy it with `duckdb_v2_secret_list_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_connection_list_secrets(duckdb_v2_connection_handle conn,
+                                                               duckdb_v2_secret_list_handle *list,
+                                                               duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads how many secrets a list holds.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param list The list.
+ * @param count Receives the number of secrets.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_secret_list_get_count(duckdb_v2_secret_list_handle list, idx_t *count,
+                                                             duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Copies one secret out of a list. Fails with `ERROR_INPUT_OUT_OF_RANGE` when the index is out of range.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param list The list.
+ * @param index The index of the secret, in `[0, count)`.
+ * @param secret Receives a copy of the secret. Owned by the caller; destroy it with `duckdb_v2_secret_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_secret_list_get_secret(duckdb_v2_secret_list_handle list, idx_t index,
+                                                              duckdb_v2_secret_handle *secret,
+                                                              duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys a secret list and sets it to NULL.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param list The list to destroy. Null-safe.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_secret_list_destroy(duckdb_v2_secret_list_handle *list);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Scores how well the scope of a secret matches a path, the way DuckDB ranks secrets for a lookup: the length of the
+ * longest scope that is a prefix of the path, or 0 for a secret without a scope. A scope naming only a URI authority,
+ * e.g. `s3://bucket`, matches the paths inside it only. When no scope matches, `matches` receives false and `score` is
+ * left untouched.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param secret The secret to score.
+ * @param path The path to match. Borrowed for the duration of the call.
+ * @param path_length The length of `path` in bytes. `path` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param score Receives the score, higher for a better match.
+ * @param matches Receives whether any scope of the secret matches the path.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_secret_get_match_score(duckdb_v2_secret_handle secret, const char *path,
+                                                              idx_t path_length, int64_t *score, bool *matches,
+                                                              duckdb_v2_error_info_handle *err);
 #endif
 
 /* --- Struct definitions for secret --- */
