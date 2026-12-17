@@ -2325,6 +2325,12 @@ typedef struct {
 	(duckdb_v2_context_handle ctx, bool *out_auto_commit, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_copy_from_set_table_function)
 	(duckdb_v2_copy_function_handle function, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_extension_loaded_callback)
+	(duckdb_v2_extension_handle extension, duckdb_v2_extension_loaded_callback_fn callback, duckdb_v2_opaque *user_data,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_register_extension_loaded_callback)
+	(duckdb_v2_instance_handle instance, duckdb_v2_extension_loaded_callback_fn callback, duckdb_v2_opaque *user_data,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_count)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_name)
@@ -5468,6 +5474,14 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_copy_from_set_table_function duckdb_ext_api.duckdb_v2_copy_from_set_table_function
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_extension_register_extension_loaded_callback                                                         \
+	duckdb_ext_api.duckdb_v2_extension_register_extension_loaded_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_instance_register_extension_loaded_callback                                                          \
+	duckdb_ext_api.duckdb_v2_instance_register_extension_loaded_callback
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_get_expected_column_count                                                        \

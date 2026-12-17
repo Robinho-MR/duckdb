@@ -132,4 +132,10 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(duckdb::cxx::Extension &extension, duckdb::cxx::
 	auto copy_from = duckdb::cxx::CopyFunction::Create(context.GetFactory());
 	copy_from.SetName("cpp_demo_copy_from").SetCopyFromTableFunction("cpp_demo_rows");
 	extension.Register(copy_from);
+
+	// Log every extension that loads after this one.
+	extension.OnExtensionLoaded([](duckdb::cxx::Connection &connection, std::string_view name) {
+		connection.Log(duckdb::cxx::LogLevel::LOG_INFO, "cpp_api_static_demo saw " + std::string(name) + " load",
+		               "CppApiStaticDemo");
+	});
 }
