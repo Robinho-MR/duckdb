@@ -374,25 +374,6 @@ public:
 		}
 	}
 
-	//! Only called while the database is being attached: the remote catalog count depends on it
-	void EnableQueryPushdown() {
-		if (!definition.query_pushdown_cb) {
-			throw InvalidInputException("The vcatalog \"%s\" has no query pushdown callback.", definition.name);
-		}
-		query_pushdown = true;
-	}
-
-	bool Supports(RemoteCapability capability) const override {
-		return query_pushdown &&
-		       (capability == RemoteCapability::IS_REMOTE || capability == RemoteCapability::EXECUTE_QUERY_NODE);
-	}
-
-	bool SupportsPushdown(const QueryNode &node) override {
-		return node.type == QueryNodeType::SELECT_NODE || node.type == QueryNodeType::SET_OPERATION_NODE;
-	}
-
-	unique_ptr<TableRef> RemoteExecute(ClientContext &context, unique_ptr<QueryNode> node) override;
-
 public:
 	const shared_ptr<CV2UserData> state;
 
@@ -543,6 +524,25 @@ public:
 	void SetDefaultSchema(Identifier name) {
 		default_schema = std::move(name);
 	}
+
+	//! Only called while the database is being attached: the remote catalog count depends on it
+	void EnableQueryPushdown() {
+		if (!definition.query_pushdown_cb) {
+			throw InvalidInputException("The vcatalog \"%s\" has no query pushdown callback.", definition.name);
+		}
+		query_pushdown = true;
+	}
+
+	bool Supports(RemoteCapability capability) const override {
+		return query_pushdown &&
+		       (capability == RemoteCapability::IS_REMOTE || capability == RemoteCapability::EXECUTE_QUERY_NODE);
+	}
+
+	bool SupportsPushdown(const QueryNode &node) override {
+		return node.type == QueryNodeType::SELECT_NODE || node.type == QueryNodeType::SET_OPERATION_NODE;
+	}
+
+	unique_ptr<TableRef> RemoteExecute(ClientContext &context, unique_ptr<QueryNode> node) override;
 
 	//! The transaction of this database a catalog transaction runs in.
 	CV2VCatalogTransaction &GetTransaction(CatalogTransaction transaction);
