@@ -1,0 +1,511 @@
+diff --git a/src/functions/ducklake_compaction_functions.cpp b/src/functions/ducklake_compaction_functions.cpp
+index ab7d75b..08decdf 100644
+--- a/src/functions/ducklake_compaction_functions.cpp
++++ b/src/functions/ducklake_compaction_functions.cpp
+@@ -573,16 +573,34 @@ unique_ptr<LogicalOperator> DuckLakeCompactor::PlanRewriteScan(
+ 	auto copy_options = DuckLakeInsert::GetCopyOptions(context, copy_input);
+ 	copy = std::move(copy_options.copy);
+ 
+-	auto ducklake_scan =
+-	    make_uniq<LogicalGet>(table_idx, BoundTableFunction(std::move(scan_function)), std::move(bind_data),
+-	                          copy->expected_types, copy->names, table.GetVirtualColumns());
++	auto &scan_virtual_columns = multi_file_bind_data.reader_bind.virtual_columns;
++	auto row_id_position = scan_virtual_columns.GetPosition(MultiFileVirtualColumn::ROW_ID);
++	auto snapshot_id_position = scan_virtual_columns.GetPosition(DuckLakeMultiFileReader::SNAPSHOT_ID);
++
++	// the columns of the scan: the columns of the table followed by its virtual columns
++	vector<LogicalType> scan_types;
++	vector<Identifier> scan_names;
++	vector<ColumnKind> scan_kinds;
++	for (auto &col : table.GetColumns().Logical()) {
++		scan_types.push_back(col.Type());
++		scan_names.push_back(col.Name());
++		scan_kinds.push_back(ColumnKind::REGULAR);
++	}
++	for (auto &virtual_column : table.GetVirtualColumns()) {
++		scan_types.push_back(virtual_column.type);
++		scan_names.push_back(virtual_column.name);
++		scan_kinds.push_back(virtual_column.kind);
++	}
++	auto ducklake_scan = make_uniq<LogicalGet>(table_idx, BoundTableFunction(std::move(scan_function)),
++	                                           std::move(bind_data), std::move(scan_types), std::move(scan_names),
++	                                           std::move(scan_kinds));
+ 	auto &column_ids = ducklake_scan->GetMutableColumnIds();
+ 	for (idx_t i = 0; i < table.GetColumns().PhysicalColumnCount(); i++) {
+ 		column_ids.emplace_back(i);
+ 	}
+-	column_ids.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
++	column_ids.emplace_back(row_id_position);
+ 	if (write_snapshot_id) {
+-		column_ids.emplace_back(DuckLakeMultiFileReader::COLUMN_IDENTIFIER_SNAPSHOT_ID);
++		column_ids.emplace_back(snapshot_id_position);
+ 	}
+ 
+ 	auto root = unique_ptr_cast<LogicalGet, LogicalOperator>(std::move(ducklake_scan));
+diff --git a/src/functions/ducklake_table_insertions.cpp b/src/functions/ducklake_table_insertions.cpp
+index c3d5cdf..685a6c7 100644
+--- a/src/functions/ducklake_table_insertions.cpp
++++ b/src/functions/ducklake_table_insertions.cpp
+@@ -35,15 +35,18 @@ static unique_ptr<FunctionData> DuckLakeTableChangesBind(ClientContext &context,
+ 
+ 	auto &function_info = input.table_function.function_info->Cast<DuckLakeFunctionInfo>();
+ 	// a column of the table named like the snapshot id or row id of the changes would hide them
+-	auto virtual_columns = table.GetVirtualColumns();
+-	vector<Identifier> output_names {virtual_columns.at(DuckLakeMultiFileReader::COLUMN_IDENTIFIER_SNAPSHOT_ID).name,
+-	                                 virtual_columns.at(COLUMN_IDENTIFIER_ROW_ID).name};
++	auto virtual_columns = DuckLakeTableEntry::GetMultiFileVirtualColumns();
++	vector<Identifier> output_names {virtual_columns.at(DuckLakeMultiFileReader::SNAPSHOT_ID).name,
++	                                 virtual_columns.at(MultiFileVirtualColumn::ROW_ID).name};
+ 	for (const auto &column_name : function_info.column_names) {
+ 		output_names.emplace_back(column_name);
+ 	}
+ 	QueryResult::DeduplicateColumns(output_names);
+ 	names.assign(output_names.begin() + 2, output_names.end());
+ 	return_types = function_info.column_types;
++	for (auto &virtual_column : table.GetVirtualColumns()) {
++		input.AddColumn(return_types, names, virtual_column.name, virtual_column.type, virtual_column.kind);
++	}
+ 	function_info.start_snapshot =
+ 	    make_uniq<DuckLakeSnapshot>(transaction.GetSnapshot(start_at_clause, SnapshotBound::LOWER_BOUND));
+ 	function_info.scan_type = scan_type;
+diff --git a/src/include/storage/ducklake_inlined_data_reader.hpp b/src/include/storage/ducklake_inlined_data_reader.hpp
+index 11fc8d2..87172dd 100644
+--- a/src/include/storage/ducklake_inlined_data_reader.hpp
++++ b/src/include/storage/ducklake_inlined_data_reader.hpp
+@@ -38,7 +38,7 @@ public:
+ 
+ 	string GetReaderType() const override;
+ 
+-	void AddVirtualColumn(column_t virtual_column_id) override;
++	void AddVirtualColumn(MultiFileVirtualColumn virtual_column) override;
+ 
+ 	//! Scan rows read before instead of querying the inlined table
+ 	void SetCommittedRows(shared_ptr<DuckLakeCommittedInlinedRows> rows);
+diff --git a/src/include/storage/ducklake_multi_file_list.hpp b/src/include/storage/ducklake_multi_file_list.hpp
+index 6978452..32cd2bf 100644
+--- a/src/include/storage/ducklake_multi_file_list.hpp
++++ b/src/include/storage/ducklake_multi_file_list.hpp
+@@ -46,7 +46,7 @@ public:
+ 	const DuckLakeFileListEntry &GetFileEntry(idx_t file_idx) const;
+ 	//! Set the columns a scan reads, before its file list is read
+ 	void SetScanColumns(const vector<MultiFileColumnDefinition> &global_columns,
+-	                    const vector<ColumnIndex> &column_ids) const;
++	                    const vector<ColumnIndex> &column_ids, const MultiFileVirtualColumns &virtual_columns) const;
+ 	optional_ptr<const FilterPushdownInfo> GetFilterInfo() const {
+ 		return filter_info.get();
+ 	}
+diff --git a/src/include/storage/ducklake_multi_file_reader.hpp b/src/include/storage/ducklake_multi_file_reader.hpp
+index 90655df..7941100 100644
+--- a/src/include/storage/ducklake_multi_file_reader.hpp
++++ b/src/include/storage/ducklake_multi_file_reader.hpp
+@@ -36,7 +36,7 @@ struct DuckLakeMultiFileReaderGlobalState : public MultiFileReaderGlobalState {
+ 
+ struct DuckLakeMultiFileReader : public MultiFileReader {
+ public:
+-	static constexpr column_t COLUMN_IDENTIFIER_SNAPSHOT_ID = UINT64_C(10000000000000000000);
++	static constexpr MultiFileVirtualColumn SNAPSHOT_ID = CustomVirtualColumn(100);
+ 
+ public:
+ 	explicit DuckLakeMultiFileReader(DuckLakeFunctionInfo &read_info);
+@@ -83,19 +83,19 @@ public:
+ 	    ClientContext &context, MultiFileReaderData &reader_data,
+ 	    const vector<MultiFileColumnDefinition> &global_columns, const vector<ColumnIndex> &global_column_ids,
+ 	    optional_ptr<TableFilterSet> filters, MultiFileList &multi_file_list, const MultiFileReaderBindData &bind_data,
+-	    const virtual_column_map_t &virtual_columns, const DuckLakeMultiFileReaderGlobalState &global_state);
++	    const DuckLakeMultiFileReaderGlobalState &global_state);
+ 
+ 	ReaderInitializeType CreateMapping(ClientContext &context, MultiFileReaderData &reader_data,
+ 	                                   const vector<MultiFileColumnDefinition> &global_columns,
+ 	                                   const vector<ColumnIndex> &global_column_ids,
+ 	                                   optional_ptr<TableFilterSet> filters, MultiFileList &multi_file_list,
+-	                                   const MultiFileReaderBindData &bind_data,
+-	                                   const virtual_column_map_t &virtual_columns) override;
++	                                   const MultiFileReaderBindData &bind_data) override;
+ 
+ 	MultiFileReaderVirtualColumnBinding
+ 	GetVirtualColumnExpression(ClientContext &context, MultiFileReaderData &reader_data,
+-	                           const vector<MultiFileColumnDefinition> &local_columns, const idx_t column_id,
+-	                           const LogicalType &type, MultiFileLocalIndex local_index) override;
++	                           const vector<MultiFileColumnDefinition> &local_columns,
++	                           MultiFileVirtualColumn column, const LogicalType &type,
++	                           MultiFileLocalIndex local_index) override;
+ 
+ 	unique_ptr<MultiFileReader> Copy() const override;
+ 
+diff --git a/src/include/storage/ducklake_table_entry.hpp b/src/include/storage/ducklake_table_entry.hpp
+index 056227e..cfe0305 100644
+--- a/src/include/storage/ducklake_table_entry.hpp
++++ b/src/include/storage/ducklake_table_entry.hpp
+@@ -16,6 +16,7 @@
+ #include "storage/ducklake_partition_data.hpp"
+ #include "storage/ducklake_sort_data.hpp"
+ #include "common/index.hpp"
++#include "duckdb/common/multi_file/multi_file_virtual_columns.hpp"
+ #include "duckdb/common/unordered_set.hpp"
+ #include "storage/ducklake_field_data.hpp"
+ #include "common/local_change.hpp"
+@@ -174,7 +175,9 @@ public:
+ 	void RequireNextColumnId(DuckLakeTransaction &transaction);
+ 
+ 	const string &DataPath() const;
+-	virtual_column_map_t GetVirtualColumns() const override;
++	//! The virtual columns of a scan of the table, in the order of their positions
++	static virtual_column_map_t GetMultiFileVirtualColumns();
++	vector<TableColumn> GetVirtualColumns() const override;
+ 	vector<column_t> GetRowIdColumns() const override;
+ 
+ 	//! Validate that every sort-expression column reference exists in the column list.
+diff --git a/src/storage/ducklake_delete.cpp b/src/storage/ducklake_delete.cpp
+index 4668edd..ac02ba8 100644
+--- a/src/storage/ducklake_delete.cpp
++++ b/src/storage/ducklake_delete.cpp
+@@ -677,9 +677,15 @@ static optional_ptr<PhysicalTableScan> FindDeleteSource(PhysicalOperator &plan)
+ 	if (plan.type == PhysicalOperatorType::TABLE_SCAN) {
+ 		// does this emit the virtual columns?
+ 		auto &scan = plan.Cast<PhysicalTableScan>();
+-		bool found = std::any_of(scan.column_ids.begin(), scan.column_ids.end(), [](const ColumnIndex &col) {
+-			return col.GetPrimaryIndex() == MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER;
+-		});
++		if (scan.function.GetName().GetIdentifierName() != "ducklake_scan") {
++			return nullptr;
++		}
++		auto file_row_number = scan.bind_data->Cast<MultiFileBindData>().reader_bind.virtual_columns.FindPosition(
++		    MultiFileVirtualColumn::FILE_ROW_NUMBER);
++		bool found = file_row_number.IsValid() &&
++		             std::any_of(scan.column_ids.begin(), scan.column_ids.end(), [&](const ColumnIndex &col) {
++			             return col.GetPrimaryIndex() == file_row_number.GetIndex();
++		             });
+ 		if (!found) {
+ 			return nullptr;
+ 		}
+diff --git a/src/storage/ducklake_inlined_data_reader.cpp b/src/storage/ducklake_inlined_data_reader.cpp
+index cdb90d5..0692a16 100644
+--- a/src/storage/ducklake_inlined_data_reader.cpp
++++ b/src/storage/ducklake_inlined_data_reader.cpp
+@@ -360,11 +360,12 @@ AsyncResult DuckLakeInlinedDataReader::Scan(ClientContext &context, GlobalTableF
+ 	return AsyncResult(SourceResultType::HAVE_MORE_OUTPUT);
+ }
+ 
+-void DuckLakeInlinedDataReader::AddVirtualColumn(column_t virtual_column_id) {
+-	if (virtual_column_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) {
++void DuckLakeInlinedDataReader::AddVirtualColumn(MultiFileVirtualColumn virtual_column) {
++	if (virtual_column == MultiFileVirtualColumn::FILE_ROW_NUMBER) {
+ 		columns.back().identifier = Value::INTEGER(MultiFileReader::ORDINAL_FIELD_ID);
+ 	} else {
+-		throw InternalException("Unsupported virtual column id %d for inlined data reader", virtual_column_id);
++		throw InternalException("Unsupported virtual column id %d for inlined data reader",
++		                        static_cast<idx_t>(virtual_column));
+ 	}
+ }
+ 
+diff --git a/src/storage/ducklake_multi_file_list.cpp b/src/storage/ducklake_multi_file_list.cpp
+index 02b5b51..c563d63 100644
+--- a/src/storage/ducklake_multi_file_list.cpp
++++ b/src/storage/ducklake_multi_file_list.cpp
+@@ -55,7 +55,7 @@ DuckLakeMultiFileList::DuckLakeMultiFileList(DuckLakeFunctionInfo &read_info,
+ 
+ optional_ptr<const DuckLakeFieldId> DuckLakeMultiFileList::ResolveFilterField(const Expression &subject,
+                                                                               column_t column_id) const {
+-	if (IsVirtualColumn(column_id)) {
++	if (column_id >= read_info.column_types.size()) {
+ 		return nullptr;
+ 	}
+ 	vector<StructExtractPathEntry> path;
+@@ -118,7 +118,7 @@ unique_ptr<DuckLakeFilterNode> DuckLakeMultiFileList::GetColumnFilterNode(column
+ 
+ unique_ptr<DuckLakeFilterNode> DuckLakeMultiFileList::GetFilterNode(column_t column_id,
+                                                                     unique_ptr<TableFilter> filter) const {
+-	if (IsVirtualColumn(column_id)) {
++	if (column_id >= read_info.column_types.size()) {
+ 		return nullptr;
+ 	}
+ 	auto column_index = PhysicalIndex(column_id);
+@@ -670,12 +670,13 @@ void DuckLakeMultiFileList::ApplyLocalChanges(DuckLakeTransaction &transaction)
+ }
+ 
+ void DuckLakeMultiFileList::SetScanColumns(const vector<MultiFileColumnDefinition> &global_columns,
+-                                           const vector<ColumnIndex> &column_ids) const {
++                                           const vector<ColumnIndex> &column_ids,
++                                           const MultiFileVirtualColumns &virtual_columns) const {
+ 	lock_guard<mutex> l(file_lock);
+ 	scan_field_ids = make_uniq<unordered_set<int32_t>>();
+ 	for (auto &column_id : column_ids) {
+ 		auto index = column_id.GetPrimaryIndex();
+-		if (index == DuckLakeMultiFileReader::COLUMN_IDENTIFIER_SNAPSHOT_ID) {
++		if (virtual_columns.IsVirtual(index) && virtual_columns.GetId(index) == DuckLakeMultiFileReader::SNAPSHOT_ID) {
+ 			scan_field_ids->insert(MultiFileReader::LAST_UPDATED_SEQUENCE_NUMBER_ID);
+ 		}
+ 		if (index >= global_columns.size()) {
+diff --git a/src/storage/ducklake_multi_file_reader.cpp b/src/storage/ducklake_multi_file_reader.cpp
+index 2b71d4f..04ad083 100644
+--- a/src/storage/ducklake_multi_file_reader.cpp
++++ b/src/storage/ducklake_multi_file_reader.cpp
+@@ -284,14 +284,16 @@ DuckLakeMultiFileReader::InitializeGlobalState(ClientContext &context, const Mul
+ 	// Materialize the file list here, while we are still single-threaded. It is otherwise first touched from
+ 	// the scan tasks, where every worker piles into DuckLakeMultiFileList::GetFiles() and blocks on its lock
+ 	// while one of them runs the metadata query - which costs far more in scheduler churn than the scan itself.
+-	file_list.Cast<DuckLakeMultiFileList>().SetScanColumns(global_columns, global_column_ids);
++	file_list.Cast<DuckLakeMultiFileList>().SetScanColumns(global_columns, global_column_ids,
++	                                                       bind_data.virtual_columns);
+ 	file_list.Cast<DuckLakeMultiFileList>().GetFiles();
+ 
+ 	optional_idx deletion_scan_snapshot_col;
+ 	optional_idx deletion_scan_file_row_number_col;
+-	if (file_list.Cast<DuckLakeMultiFileList>().IsDeleteScan()) {
++	auto snapshot_id_position = bind_data.virtual_columns.FindPosition(SNAPSHOT_ID);
++	if (snapshot_id_position.IsValid() && file_list.Cast<DuckLakeMultiFileList>().IsDeleteScan()) {
+ 		for (idx_t out_idx = 0; out_idx < global_column_ids.size(); out_idx++) {
+-			if (global_column_ids[out_idx].GetPrimaryIndex() == COLUMN_IDENTIFIER_SNAPSHOT_ID) {
++			if (global_column_ids[out_idx].GetPrimaryIndex() == snapshot_id_position.GetIndex()) {
+ 				deletion_scan_snapshot_col = out_idx;
+ 				deletion_scan_file_row_number_col = global_column_ids.size();
+ 			}
+@@ -378,7 +380,7 @@ ReaderInitializeType DuckLakeMultiFileReader::InitializeReader(MultiFileReaderDa
+ 	             global_state);
+ 	auto result =
+ 	    CreateMappingWithGlobalState(context, reader_data, global_columns, global_column_ids, table_filters,
+-	                                 gstate.file_list, bind_data.reader_bind, bind_data.virtual_columns, global_state);
++	                                 gstate.file_list, bind_data.reader_bind, global_state);
+ 
+ 	// Handle snapshot filters for files with multiple snapshots (partial_max set)
+ 	if (file_entry.snapshot_filter_max.IsValid() || file_entry.snapshot_filter_min.IsValid()) {
+@@ -579,7 +581,7 @@ vector<MultiFileColumnDefinition> CreateNewMapping(ClientContext &context, Multi
+ ReaderInitializeType DuckLakeMultiFileReader::CreateMapping(
+     ClientContext &context, MultiFileReaderData &reader_data, const vector<MultiFileColumnDefinition> &global_columns,
+     const vector<ColumnIndex> &global_column_ids, optional_ptr<TableFilterSet> filters, MultiFileList &multi_file_list,
+-    const MultiFileReaderBindData &bind_data, const virtual_column_map_t &virtual_columns) {
++    const MultiFileReaderBindData &bind_data) {
+ 	// LCOV_EXCL_STOP
+ 	throw InternalException("DuckLakeMultiFileReader::CreateMapping is unreachable");
+ }
+@@ -587,8 +589,7 @@ ReaderInitializeType DuckLakeMultiFileReader::CreateMapping(
+ ReaderInitializeType DuckLakeMultiFileReader::CreateMappingWithGlobalState(
+     ClientContext &context, MultiFileReaderData &reader_data, const vector<MultiFileColumnDefinition> &global_columns,
+     const vector<ColumnIndex> &global_column_ids, optional_ptr<TableFilterSet> filters, MultiFileList &multi_file_list,
+-    const MultiFileReaderBindData &bind_data, const virtual_column_map_t &virtual_columns,
+-    const DuckLakeMultiFileReaderGlobalState &global_state) {
++    const MultiFileReaderBindData &bind_data, const DuckLakeMultiFileReaderGlobalState &global_state) {
+ 	NormalizeListChildNames(reader_data.reader->columns);
+ 
+ 	// a deletion scan reads the file positions to look up the snapshot of each deleted row
+@@ -596,7 +597,8 @@ ReaderInitializeType DuckLakeMultiFileReader::CreateMappingWithGlobalState(
+ 	auto project_file_row_number = global_state.deletion_scan_file_row_number_col.IsValid();
+ 	if (project_file_row_number) {
+ 		extended_column_ids = global_column_ids;
+-		extended_column_ids.emplace_back(COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
++		extended_column_ids.emplace_back(
++		    bind_data.virtual_columns.GetPosition(MultiFileVirtualColumn::FILE_ROW_NUMBER));
+ 	}
+ 
+ 	const auto &column_ids_to_use = project_file_row_number ? extended_column_ids : global_column_ids;
+@@ -609,8 +611,7 @@ ReaderInitializeType DuckLakeMultiFileReader::CreateMappingWithGlobalState(
+ 		// use the mapping to generate a new set of global columns for this file
+ 		auto mapped_columns = CreateNewMapping(context, reader_data, global_columns, *mapping);
+ 		return MultiFileReader::CreateMapping(context, reader_data, mapped_columns, column_ids_to_use, filters,
+-		                                      multi_file_list, bind_data, virtual_columns,
+-		                                      MultiFileColumnMappingMode::BY_NAME);
++		                                      multi_file_list, bind_data, MultiFileColumnMappingMode::BY_NAME);
+ 	}
+ 	// Check if file columns have field_id identifiers
+ 	if (!ColumnsHaveFieldIds(reader_data.reader->columns)) {
+@@ -625,17 +626,16 @@ ReaderInitializeType DuckLakeMultiFileReader::CreateMappingWithGlobalState(
+ 		auto positional_map = DuckLakeNameMap::CreatePositionalMapping(source_names, target_field_ids);
+ 		auto mapped_columns = MapColumns(context, reader_data, global_columns, positional_map);
+ 		return MultiFileReader::CreateMapping(context, reader_data, mapped_columns, column_ids_to_use, filters,
+-		                                      multi_file_list, bind_data, virtual_columns,
+-		                                      MultiFileColumnMappingMode::BY_NAME);
++		                                      multi_file_list, bind_data, MultiFileColumnMappingMode::BY_NAME);
+ 	}
+ 	return MultiFileReader::CreateMapping(context, reader_data, global_columns, column_ids_to_use, filters,
+-	                                      multi_file_list, bind_data, virtual_columns);
++	                                      multi_file_list, bind_data);
+ }
+ 
+ MultiFileReaderVirtualColumnBinding DuckLakeMultiFileReader::GetVirtualColumnExpression(
+     ClientContext &context, MultiFileReaderData &reader_data, const vector<MultiFileColumnDefinition> &local_columns,
+-    const idx_t column_id, const LogicalType &type, MultiFileLocalIndex local_idx) {
+-	if (column_id == COLUMN_IDENTIFIER_ROW_ID) {
++    MultiFileVirtualColumn column, const LogicalType &type, MultiFileLocalIndex local_idx) {
++	if (column == MultiFileVirtualColumn::ROW_ID) {
+ 		// row id column
+ 		// this is computed as row_id_start + file_row_number OR read from the file
+ 		// first check if the row id is explicitly defined in this file
+@@ -663,11 +663,11 @@ MultiFileReaderVirtualColumnBinding DuckLakeMultiFileReader::GetVirtualColumnExp
+ 
+ 		FunctionBinder binder(context);
+ 		auto function_expr = binder.BindScalarFunction(Identifier::DefaultSchema(), "+", std::move(children), true);
+-		vector<column_t> column_ids;
+-		column_ids.push_back(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
+-		return MultiFileReaderVirtualColumnBinding(std::move(function_expr), std::move(column_ids));
++		vector<MultiFileLocalColumn> local_column_ids;
++		local_column_ids.push_back(MultiFileLocalColumn::Virtual(MultiFileVirtualColumn::FILE_ROW_NUMBER));
++		return MultiFileReaderVirtualColumnBinding(std::move(function_expr), std::move(local_column_ids));
+ 	}
+-	if (column_id == COLUMN_IDENTIFIER_SNAPSHOT_ID) {
++	if (column == SNAPSHOT_ID) {
+ 		// a data file embeds the insert snapshot of each row, a deletion scan reports the snapshot of its delete
+ 		bool scans_deleted_rows =
+ 		    read_info.scan_type == DuckLakeScanType::SCAN_DELETIONS && reader_data.reader->deletion_filter;
+@@ -686,7 +686,7 @@ MultiFileReaderVirtualColumnBinding DuckLakeMultiFileReader::GetVirtualColumnExp
+ 		}
+ 		return MultiFileReaderVirtualColumnBinding(entry->second);
+ 	}
+-	return MultiFileReader::GetVirtualColumnExpression(context, reader_data, local_columns, column_id, type, local_idx);
++	return MultiFileReader::GetVirtualColumnExpression(context, reader_data, local_columns, column, type, local_idx);
+ }
+ 
+ // Map a global_column_ids index to its output_chunk position by matching the expression pointer (handles
+diff --git a/src/storage/ducklake_scan.cpp b/src/storage/ducklake_scan.cpp
+index 22498be..a590740 100644
+--- a/src/storage/ducklake_scan.cpp
++++ b/src/storage/ducklake_scan.cpp
+@@ -101,13 +101,13 @@ static void DuckLakeGetMetrics(TableFunctionGetMetricsInput &input) {
+ 
+ unique_ptr<BaseStatistics> DuckLakeStatistics(ClientContext &context, const FunctionData *bind_data,
+                                               column_t column_index) {
+-	if (IsVirtualColumn(column_index)) {
++	auto &multi_file_data = bind_data->Cast<MultiFileBindData>();
++	auto &file_list = multi_file_data.file_list->Cast<DuckLakeMultiFileList>();
++	if (column_index >= multi_file_data.types.size()) {
+ 		// LCOV_EXCL_START
+ 		return nullptr;
+ 		// LCOV_EXCL_STOP
+ 	}
+-	auto &multi_file_data = bind_data->Cast<MultiFileBindData>();
+-	auto &file_list = multi_file_data.file_list->Cast<DuckLakeMultiFileList>();
+ 	if (!file_list.CanUseGlobalStats()) {
+ 		return nullptr;
+ 	}
+@@ -116,9 +116,6 @@ unique_ptr<BaseStatistics> DuckLakeStatistics(ClientContext &context, const Func
+ }
+ 
+ unique_ptr<BaseStatistics> DuckLakeStatisticsExtended(ClientContext &context, TableFunctionGetStatisticsInput &input) {
+-	if (input.column_index.IsVirtualColumn()) {
+-		return nullptr;
+-	}
+ 	return DuckLakeStatistics(context, input.bind_data.get(), input.column_index.GetPrimaryIndex());
+ }
+ 
+@@ -128,18 +125,11 @@ optional_ptr<TableCatalogEntry> DuckLakeGetTableEntry(optional_ptr<const Functio
+ 	return &file_list.GetTable();
+ }
+ 
+-virtual_column_map_t DuckLakeVirtualColumns(ClientContext &context, optional_ptr<FunctionData> bind_data_p) {
+-	auto &bind_data = bind_data_p->Cast<MultiFileBindData>();
+-	auto &file_list = bind_data.file_list->Cast<DuckLakeMultiFileList>();
+-	auto result = file_list.GetTable().GetVirtualColumns();
+-	bind_data.virtual_columns = result;
+-	return result;
+-}
+-
+ vector<column_t> DuckLakeGetRowIdColumn(ClientContext &context, optional_ptr<const FunctionData> bind_data) {
++	auto &virtual_columns = bind_data->Cast<MultiFileBindData>().reader_bind.virtual_columns;
+ 	vector<column_t> result;
+-	result.emplace_back(MultiFileReader::COLUMN_IDENTIFIER_FILENAME);
+-	result.emplace_back(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
++	result.emplace_back(virtual_columns.GetPosition(MultiFileVirtualColumn::FILENAME));
++	result.emplace_back(virtual_columns.GetPosition(MultiFileVirtualColumn::FILE_ROW_NUMBER));
+ 	return result;
+ }
+ 
+@@ -248,7 +238,6 @@ TableFunction DuckLakeFunctions::GetDuckLakeScanFunction(DatabaseInstance &insta
+ 	function.statistics = DuckLakeStatistics;
+ 	function.statistics_extended = DuckLakeStatisticsExtended;
+ 	function.get_table_entry = DuckLakeGetTableEntry;
+-	function.get_virtual_columns = DuckLakeVirtualColumns;
+ 	function.get_row_id_columns = DuckLakeGetRowIdColumn;
+ 	function.get_partition_stats = DuckLakeGetPartitionStats;
+ 
+diff --git a/src/storage/ducklake_table_entry.cpp b/src/storage/ducklake_table_entry.cpp
+index f8e6f0e..5bfc750 100644
+--- a/src/storage/ducklake_table_entry.cpp
++++ b/src/storage/ducklake_table_entry.cpp
+@@ -95,7 +95,7 @@ void VerifyNoNullValues(ClientContext &context, DuckLakeTransaction &transaction
+ 
+ } // namespace
+ 
+-constexpr column_t DuckLakeMultiFileReader::COLUMN_IDENTIFIER_SNAPSHOT_ID;
++constexpr MultiFileVirtualColumn DuckLakeMultiFileReader::SNAPSHOT_ID;
+ 
+ void DuckLakeTableEntry::CheckSupportedTypes() {
+ 	DuckLakeTypes::CheckSupportedTypes(columns, ParentCatalog().Cast<DuckLakeCatalog>().GetDuckLakeVersion());
+@@ -351,7 +351,7 @@ case_insensitive_set_t DuckLakeTableEntry::GetNotNullFields() const {
+ }
+ 
+ unique_ptr<BaseStatistics> DuckLakeTableEntry::GetStatistics(ClientContext &context, column_t column_id) {
+-	if (IsVirtualColumn(column_id)) {
++	if (column_id >= GetColumns().LogicalColumnCount()) {
+ 		// virtual columns (rowid, filename, file_row_number, ...) carry no column statistics
+ 		return nullptr;
+ 	}
+@@ -382,7 +382,10 @@ unique_ptr<FunctionData> DuckLakeFunctions::BindDuckLakeScan(ClientContext &cont
+ 	                                  empty_ref);
+ 
+ 	vector<Identifier> bind_names;
+-	return function.bind(context, bind_input, return_types, bind_names);
++	auto result = function.bind(context, bind_input, return_types, bind_names);
++	auto &bind_data = result->Cast<MultiFileBindData>();
++	bind_data.reader_bind.virtual_columns.Set(bind_data.types.size(), DuckLakeTableEntry::GetMultiFileVirtualColumns());
++	return result;
+ }
+ 
+ //! The same for a function that is not bound yet: the bind sees it as a bound call would, and nothing is read back
+@@ -419,33 +422,41 @@ TableFunction DuckLakeTableEntry::GetScanFunctionById(ClientContext &context, un
+ 	}
+ 
+ 	bind_data = DuckLakeFunctions::BindDuckLakeScan(context, function);
+-	auto &multi_file_bind_data = bind_data->Cast<MultiFileBindData>();
+-	multi_file_bind_data.virtual_columns = GetVirtualColumns();
+ 
+ 	return function;
+ }
+ 
+-virtual_column_map_t DuckLakeTableEntry::GetVirtualColumns() const {
++virtual_column_map_t DuckLakeTableEntry::GetMultiFileVirtualColumns() {
+ 	virtual_column_map_t result;
+-	result.insert(
+-	    make_pair(MultiFileReader::COLUMN_IDENTIFIER_FILENAME, TableColumn("filename", LogicalType::VARCHAR)));
+-	result.insert(make_pair(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER,
+-	                        TableColumn("file_row_number", LogicalType::BIGINT)));
+-	result.insert(
+-	    make_pair(MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX, TableColumn("file_index", LogicalType::UBIGINT)));
+-	result.insert(make_pair(COLUMN_IDENTIFIER_ROW_ID, TableColumn("rowid", LogicalType::BIGINT)));
+-	result.insert(make_pair(DuckLakeMultiFileReader::COLUMN_IDENTIFIER_SNAPSHOT_ID,
+-	                        TableColumn("snapshot_id", LogicalType::BIGINT)));
+-	result.insert(make_pair(COLUMN_IDENTIFIER_EMPTY, TableColumn("", LogicalType::BOOLEAN)));
++	result.emplace(MultiFileVirtualColumn::FILENAME,
++	               TableColumn("filename", LogicalType::VARCHAR, ColumnKind::VIRTUAL));
++	result.emplace(MultiFileVirtualColumn::FILE_ROW_NUMBER,
++	               TableColumn("file_row_number", LogicalType::BIGINT, ColumnKind::VIRTUAL));
++	result.emplace(MultiFileVirtualColumn::FILE_INDEX,
++	               TableColumn("file_index", LogicalType::UBIGINT, ColumnKind::VIRTUAL));
++	result.emplace(MultiFileVirtualColumn::ROW_ID, TableColumn("rowid", LogicalType::BIGINT, ColumnKind::ROW_ID));
++	result.emplace(MultiFileVirtualColumn::EMPTY, TableColumn("", LogicalType::BOOLEAN, ColumnKind::EMPTY));
++	result.emplace(DuckLakeMultiFileReader::SNAPSHOT_ID,
++	               TableColumn("snapshot_id", LogicalType::BIGINT, ColumnKind::VIRTUAL));
++	return result;
++}
++
++vector<TableColumn> DuckLakeTableEntry::GetVirtualColumns() const {
++	vector<TableColumn> result;
++	for (auto &entry : GetMultiFileVirtualColumns()) {
++		result.push_back(entry.second);
++	}
+ 	return result;
+ }
+ 
+ vector<column_t> DuckLakeTableEntry::GetRowIdColumns() const {
++	MultiFileVirtualColumns virtual_columns;
++	virtual_columns.Set(GetColumns().LogicalColumnCount(), GetMultiFileVirtualColumns());
+ 	vector<column_t> result;
+-	result.push_back(COLUMN_IDENTIFIER_ROW_ID);
+-	result.push_back(MultiFileReader::COLUMN_IDENTIFIER_FILENAME);
+-	result.push_back(MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX);
+-	result.push_back(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
++	result.push_back(virtual_columns.GetPosition(MultiFileVirtualColumn::ROW_ID));
++	result.push_back(virtual_columns.GetPosition(MultiFileVirtualColumn::FILENAME));
++	result.push_back(virtual_columns.GetPosition(MultiFileVirtualColumn::FILE_INDEX));
++	result.push_back(virtual_columns.GetPosition(MultiFileVirtualColumn::FILE_ROW_NUMBER));
+ 	return result;
+ }
+ 

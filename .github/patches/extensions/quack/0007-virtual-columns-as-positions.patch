@@ -1,0 +1,190 @@
+diff --git a/src/include/quack_scan.hpp b/src/include/quack_scan.hpp
+--- a/src/include/quack_scan.hpp
++++ b/src/include/quack_scan.hpp
+@@ -12,7 +12,7 @@
+ 		return other.client_connection->ConnectionId() == client_connection->ConnectionId() &&
+ 		       other.client_connection->ServerURI() == client_connection->ServerURI() &&
+ 		       other.qualified_table_name == qualified_table_name && other.column_names == column_names &&
+-		       other.column_types == column_types;
++		       other.column_types == column_types && other.column_count == column_count;
+ 	}
+ 	unique_ptr<FunctionData> Copy() const override {
+ 		auto result = make_uniq<QuackScanBindData>();
+@@ -20,6 +20,7 @@
+ 		result->qualified_table_name = qualified_table_name;
+ 		result->column_names = column_names;
+ 		result->column_types = column_types;
++		result->column_count = column_count;
+ 		return std::move(result);
+ 	}
+ 
+@@ -28,6 +29,8 @@
+ 	QualifiedName qualified_table_name;
+ 	vector<Identifier> column_names;
+ 	vector<LogicalType> column_types;
++	//! The number of regular columns: the virtual columns are scanned after them
++	idx_t column_count = 0;
+ 	vector<unique_ptr<DataChunkWrapper>> results;
+ 	shared_ptr<QuackClientConnection> client_connection;
+ 	optional_ptr<TableCatalogEntry> table_entry;
+diff --git a/src/include/storage/quack_table.hpp b/src/include/storage/quack_table.hpp
+--- a/src/include/storage/quack_table.hpp
++++ b/src/include/storage/quack_table.hpp
+@@ -38,6 +38,7 @@
+ 
+ 	unique_ptr<BaseStatistics> GetStatistics(ClientContext &context, column_t column_id) override;
+ 	TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) override;
++	vector<TableColumn> GetVirtualColumns() const override;
+ 	TableStorageInfo GetStorageInfo(ClientContext &context) override;
+ 
+ protected:
+diff --git a/src/quack_scan.cpp b/src/quack_scan.cpp
+--- a/src/quack_scan.cpp
++++ b/src/quack_scan.cpp
+@@ -82,6 +82,10 @@
+ 	// function binding requires unique names, so rename the repeats (x, x_1, ...). Columns are
+ 	// referenced positionally everywhere below, so this is purely the name we expose to the binder.
+ 	QueryResult::DeduplicateColumns(names);
++	// the virtual columns follow the columns of the query
++	bind_data->column_count = return_types.size();
++	input.AddColumn(return_types, names, Identifier(""), LogicalType::BOOLEAN, ColumnKind::EMPTY);
++	input.AddColumn(return_types, names, Identifier("rowid"), LogicalType::ROW_TYPE, ColumnKind::ROW_ID);
+ 
+ 	bind_data->results = std::move(bind_response->MutableResults());
+ 	bind_data->needs_more_fetch = bind_response->NeedsMoreFetch();
+@@ -136,6 +140,10 @@
+ 		names.push_back(Identifier(col_name));
+ 	}
+ 	QueryResult::DeduplicateColumns(names);
++	// the virtual columns follow the columns of the query
++	bind_data->column_count = return_types.size();
++	input.AddColumn(return_types, names, Identifier(""), LogicalType::BOOLEAN, ColumnKind::EMPTY);
++	input.AddColumn(return_types, names, Identifier("rowid"), LogicalType::ROW_TYPE, ColumnKind::ROW_ID);
+ 
+ 	// new stuff
+ 	bind_data->results = std::move(bind_response->MutableResults());
+@@ -227,6 +235,15 @@
+ 	vector<ChunkResult> results;
+ };
+ 
++//! The virtual columns are scanned after the regular ones: the empty column, then rowid
++static ColumnKind QuackGetColumnKind(const QuackScanBindData &bind_data, const ColumnIndex &index) {
++	auto position = index.GetPrimaryIndex();
++	if (position < bind_data.column_count) {
++		return ColumnKind::REGULAR;
++	}
++	return position == bind_data.column_count ? ColumnKind::EMPTY : ColumnKind::ROW_ID;
++}
++
+ static string BuildPushdownQuery(const QuackScanBindData &bind_data, const TableFunctionInitInput &input) {
+ 	string query;
+ 
+@@ -236,13 +253,13 @@
+ 			if (!query.empty()) {
+ 				query += ", ";
+ 			}
+-			if (col_id.IsVirtualColumn()) {
+-				auto virtual_column = col_id.GetPrimaryIndex();
+-				if (virtual_column == COLUMN_IDENTIFIER_EMPTY) {
++			auto kind = QuackGetColumnKind(bind_data, col_id);
++			if (kind != ColumnKind::REGULAR) {
++				if (kind == ColumnKind::EMPTY) {
+ 					// count(*) marker: the value is never read, so any NULL will do - but it must
+-					// match the type we declared for it in QuackGetVirtualColumns.
++					// match the type we declared for it as a virtual column.
+ 					query += "NULL::BOOLEAN";
+-				} else if (virtual_column == COLUMN_IDENTIFIER_ROW_ID) {
++				} else if (kind == ColumnKind::ROW_ID) {
+ 					throw NotImplementedException("quack does not support rowid on remote tables");
+ 				} else {
+ 					throw InternalException("Unsupported virtual column index");
+@@ -394,16 +411,16 @@
+ 					for (idx_t i = 0; i < output_columns; i++) {
+ 						auto &index = projection_ids.empty() ? global_state.column_ids[i]
+ 						                                     : global_state.column_ids[projection_ids[i]];
+-						if (index.IsVirtualColumn()) {
++						auto kind = QuackGetColumnKind(bind_data, index);
++						if (kind != ColumnKind::REGULAR) {
+ 							// Handled exactly as BuildPushdownQuery does for the server-side path - keep
+ 							// the two in step: the count(*) marker materializes as NULL, rowid is an error.
+ 							// Note `continue`, not `return`: returning here skipped SetCardinality, and a
+ 							// cardinality of 0 reads to DuckDB as end-of-scan, i.e. a silently EMPTY result.
+-							auto virtual_column = index.GetPrimaryIndex();
+-							if (virtual_column == COLUMN_IDENTIFIER_ROW_ID) {
++							if (kind == ColumnKind::ROW_ID) {
+ 								throw NotImplementedException("quack does not support rowid on remote tables");
+ 							}
+-							if (virtual_column != COLUMN_IDENTIFIER_EMPTY) {
++							if (kind != ColumnKind::EMPTY) {
+ 								throw InternalException("Unsupported virtual column index");
+ 							}
+ 							output.data[i].Reference(Value(output.data[i].GetType()), count_t(response_chunk.size()));
+@@ -471,17 +488,6 @@
+ 	throw NotImplementedException("Quack scans cannot be deserialized (yet?)");
+ }
+ 
+-//! Declare the EMPTY virtual column - the "give me any column, I just need the row count" marker
+-//! DuckDB uses for count(*); without it count(*) would pick rowid. rowid is declared too, so a
+-//! query that binds it (one planned locally, not pushed down whole) reaches the scan and gets a
+-//! clean NotImplemented error rather than an INTERNAL "failed to find referenced virtual column".
+-static virtual_column_map_t QuackGetVirtualColumns(ClientContext &, optional_ptr<FunctionData>) {
+-	virtual_column_map_t result;
+-	result.insert(make_pair(COLUMN_IDENTIFIER_EMPTY, TableColumn("", LogicalType::BOOLEAN)));
+-	result.insert(make_pair(COLUMN_IDENTIFIER_ROW_ID, TableColumn("rowid", LogicalType::ROW_TYPE)));
+-	return result;
+-}
+-
+ optional_ptr<TableCatalogEntry> QuackScanGetTableEntry(optional_ptr<const FunctionData> bind_data_p) {
+ 	auto &bind_data = bind_data_p->Cast<QuackScanBindData>();
+ 	return bind_data.table_entry;
+@@ -506,7 +512,6 @@
+ 	fun.to_string = QuackScanToString;
+ 	fun.serialize = QuackScanSerialize;
+ 	fun.deserialize = QuackScanDeserialize;
+-	fun.get_virtual_columns = QuackGetVirtualColumns;
+ 	fun.get_table_entry = QuackScanGetTableEntry;
+ 	// fun.filter_pushdown = true;
+ 	// fun.filter_prune = true;
+@@ -527,7 +532,6 @@
+ 	fun.to_string = QuackScanToString;
+ 	fun.serialize = QuackScanSerialize;
+ 	fun.deserialize = QuackScanDeserialize;
+-	fun.get_virtual_columns = QuackGetVirtualColumns;
+ 	fun.get_table_entry = QuackScanGetTableEntry;
+ 	// fun.filter_pushdown = true;
+ 	// fun.filter_prune = true;
+diff --git a/src/storage/quack_table.cpp b/src/storage/quack_table.cpp
+--- a/src/storage/quack_table.cpp
++++ b/src/storage/quack_table.cpp
+@@ -119,9 +119,19 @@
+ 		bind_data->column_names.emplace_back(col.Name());
+ 		bind_data->column_types.push_back(col.Type());
+ 	}
++	bind_data->column_count = bind_data->column_names.size();
+ 	bind_data->table_entry = this;
+ 	bind_data_p = std::move(bind_data);
+ 	return QuackScanFunction::GetFunction();
++}
++
++vector<TableColumn> QuackTableCatalogEntry::GetVirtualColumns() const {
++	// the empty column is the "any column" marker DuckDB scans for count(*); rowid is declared so that a query
++	// that binds it reaches the scan and gets a clean error
++	vector<TableColumn> result;
++	result.emplace_back("", LogicalType::BOOLEAN, ColumnKind::EMPTY);
++	result.emplace_back("rowid", LogicalType::ROW_TYPE, ColumnKind::ROW_ID);
++	return result;
+ }
+ 
+ unique_ptr<BaseStatistics> QuackTableCatalogEntry::GetStatistics(ClientContext &context, column_t column_id) {
+diff --git a/test/sql/virtual_columns.test b/test/sql/virtual_columns.test
+--- a/test/sql/virtual_columns.test
++++ b/test/sql/virtual_columns.test
+@@ -18,7 +18,7 @@
+ attach {server} as rpc (token 'asdf')
+ 
+ # count(*) needs no real column, so DuckDB asks the scan for "any column" - which resolves to
+-# COLUMN_IDENTIFIER_EMPTY, answered with a NULL whose value is never read. The catalog path
++# the empty virtual column, answered with a NULL whose value is never read. The catalog path
+ # serves it via BuildPushdownQuery (SELECT NULL::BOOLEAN FROM t).
+ query I
+ select count(*) from rpc.t

@@ -1,0 +1,110 @@
+diff --git a/src/hnsw/hnsw_index_scan.cpp b/src/hnsw/hnsw_index_scan.cpp
+index 0b66c71..e486141 100644
+--- a/src/hnsw/hnsw_index_scan.cpp
++++ b/src/hnsw/hnsw_index_scan.cpp
+@@ -56,7 +56,7 @@ static void BuildFilterBitmap(ClientContext &context, TableFunctionInitInput &in
+ 	scan_types.reserve(input.column_indexes.size() + 1);
+ 	for (const auto &column_index : input.column_indexes) {
+ 		scan_column_ids.push_back(bind_data.table.GetStorageIndex(column_index));
+-		if (column_index.IsRowIdColumn()) {
++		if (bind_data.table.GetColumnKind(column_index) == ColumnKind::ROW_ID) {
+ 			scan_types.emplace_back(LogicalType::ROW_TYPE);
+ 		} else if (column_index.HasType()) {
+ 			scan_types.push_back(column_index.GetScanType());
+@@ -80,7 +80,7 @@ static void BuildFilterBitmap(ClientContext &context, TableFunctionInitInput &in
+ 
+ 	// Appending the row ID preserves the table-filter indexes, which refer to the
+ 	// columns selected by the physical scan.
+-	scan_column_ids.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
++	scan_column_ids.emplace_back(STORAGE_COLUMN_ROW_ID);
+ 	scan_types.emplace_back(LogicalType::ROW_TYPE);
+ 
+ 	TableScanState scan_state;
+@@ -123,15 +123,11 @@ static unique_ptr<GlobalTableFunctionState> HNSWIndexScanInitGlobal(ClientContex
+ 
+ 	// Setup the scan state for the local storage
+ 	auto &local_storage = LocalStorage::Get(context, bind_data.table.catalog);
+-	result->column_ids.reserve(input.column_ids.size());
++	result->column_ids.reserve(input.column_indexes.size());
+ 
+ 	// Figure out the storage column ids
+-	for (auto &id : input.column_ids) {
+-		storage_t col_id = id;
+-		if (id != DConstants::INVALID_INDEX) {
+-			col_id = bind_data.table.GetColumn(LogicalIndex(id)).StorageOid();
+-		}
+-		result->column_ids.emplace_back(col_id);
++	for (auto &col_idx : input.column_indexes) {
++		result->column_ids.push_back(bind_data.table.GetStorageIndex(col_idx));
+ 	}
+ 
+ 	// Initialize the storage scan state
+@@ -169,7 +165,7 @@ static unique_ptr<GlobalTableFunctionState> HNSWIndexScanInitGlobal(ClientContex
+ 	const auto &columns = duck_table.GetColumns();
+ 	vector<LogicalType> scanned_types;
+ 	for (const auto &col_idx : input.column_indexes) {
+-		if (col_idx.IsRowIdColumn()) {
++		if (bind_data.table.GetColumnKind(col_idx) == ColumnKind::ROW_ID) {
+ 			scanned_types.emplace_back(LogicalType::ROW_TYPE);
+ 		} else {
+ 			scanned_types.push_back(columns.GetColumn(col_idx.ToLogical()).Type());
+diff --git a/src/hnsw/hnsw_optimize_join.cpp b/src/hnsw/hnsw_optimize_join.cpp
+index ab50b8d..693324d 100644
+--- a/src/hnsw/hnsw_optimize_join.cpp
++++ b/src/hnsw/hnsw_optimize_join.cpp
+@@ -98,11 +98,7 @@ unique_ptr<OperatorState> PhysicalHNSWIndexJoin::GetOperatorState(ExecutionConte
+ 
+ 	// Figure out the storage column ids from the projection expression
+ 	for (auto &id : inner_column_ids) {
+-		storage_t col_id = id;
+-		if (id != DConstants::INVALID_INDEX) {
+-			col_id = table.GetColumn(LogicalIndex(id)).StorageOid();
+-		}
+-		result->physical_column_ids.emplace_back(col_id);
++		result->physical_column_ids.push_back(table.GetStorageIndex(ColumnIndex(id)));
+ 	}
+ 
+ 	// Initialize selection vector
+@@ -234,26 +230,18 @@ string LogicalHNSWIndexJoin::GetName() const {
+ 
+ void LogicalHNSWIndexJoin::ResolveTypes() {
+ 	if (inner_column_ids.empty()) {
+-		inner_column_ids.push_back(COLUMN_IDENTIFIER_ROW_ID);
++		inner_column_ids.push_back(table.GetRowIdColumns()[0]);
+ 	}
+ 	types.clear();
+ 
+ 	if (inner_projection_ids.empty()) {
+ 		for (const auto &index : inner_column_ids) {
+-			if (index == COLUMN_IDENTIFIER_ROW_ID) {
+-				types.emplace_back(LogicalType::ROW_TYPE);
+-			} else {
+-				types.push_back(inner_returned_types[index]);
+-			}
++			types.push_back(inner_returned_types[index]);
+ 		}
+ 	} else {
+ 		for (const auto &proj_index : inner_projection_ids) {
+ 			const auto &index = inner_column_ids[proj_index];
+-			if (index == COLUMN_IDENTIFIER_ROW_ID) {
+-				types.emplace_back(LogicalType::ROW_TYPE);
+-			} else {
+-				types.push_back(inner_returned_types[index]);
+-			}
++			types.push_back(inner_returned_types[index]);
+ 		}
+ 	}
+ 
+diff --git a/src/hnsw/hnsw_optimize_scan.cpp b/src/hnsw/hnsw_optimize_scan.cpp
+index a5adb86..552bb0c 100644
+--- a/src/hnsw/hnsw_optimize_scan.cpp
++++ b/src/hnsw/hnsw_optimize_scan.cpp
+@@ -137,7 +137,7 @@ unique_ptr<HNSWConstantInFilter> HNSWTryExtractConstantInFilter(unique_ptr<Logic
+ 	}
+ 
+ 	auto column_index = get.GetColumnIndex(probe.Binding());
+-	if (!column_index.HasPrimaryIndex() || column_index.HasChildren() || column_index.IsVirtualColumn()) {
++	if (!column_index.HasPrimaryIndex() || column_index.HasChildren() || get.IsVirtualColumn(column_index)) {
+ 		return nullptr;
+ 	}
+ 

@@ -1,0 +1,341 @@
+diff --git a/src/include/lance_table_entry.hpp b/src/include/lance_table_entry.hpp
+index cfd4f74..b7c2def 100644
+--- a/src/include/lance_table_entry.hpp
++++ b/src/include/lance_table_entry.hpp
+@@ -92,6 +92,8 @@ public:
+ 
+   const ColumnList &GetColumns() const override { return columns; }
+ 
++  vector<TableColumn> GetVirtualColumns() const override;
++
+   TableStorageInfo GetStorageInfo(ClientContext &) override { return {}; }
+ 
+   const string &DatasetUri() const { return dataset_uri; }
+diff --git a/src/lance_exec_ir.cpp b/src/lance_exec_ir.cpp
+index 6b5ef3e..299e76b 100644
+--- a/src/lance_exec_ir.cpp
++++ b/src/lance_exec_ir.cpp
+@@ -435,7 +435,7 @@ static bool TryEncodeExecExpr(
+       return false;
+     }
+     auto &col_index = column_ids[colref.Binding().column_index];
+-    if (col_index.IsVirtualColumn()) {
++    if (scan_get.IsVirtualColumn(col_index)) {
+       return false;
+     }
+     auto col_id = col_index.GetPrimaryIndex();
+@@ -471,7 +471,7 @@ static bool TryEncodeExecExpr(
+       return false;
+     }
+     auto &col_index = column_ids[ref.Index()];
+-    if (col_index.IsVirtualColumn()) {
++    if (scan_get.IsVirtualColumn(col_index)) {
+       return false;
+     }
+     auto col_id = col_index.GetPrimaryIndex();
+diff --git a/src/lance_expr_ir.cpp b/src/lance_expr_ir.cpp
+index a478730..bd839a2 100644
+--- a/src/lance_expr_ir.cpp
++++ b/src/lance_expr_ir.cpp
+@@ -851,7 +851,7 @@ static string ResolveBaseColumnName(const LogicalGet &scan_get,
+         "Lance UPDATE expression references invalid column");
+   }
+   auto &col_index = column_ids[column_index];
+-  if (col_index.IsVirtualColumn()) {
++  if (scan_get.IsVirtualColumn(col_index)) {
+     throw NotImplementedException("Lance UPDATE does not support expressions "
+                                   "referencing virtual columns");
+   }
+diff --git a/src/lance_filter_ir.cpp b/src/lance_filter_ir.cpp
+index 1b3d041..d63b850 100644
+--- a/src/lance_filter_ir.cpp
++++ b/src/lance_filter_ir.cpp
+@@ -588,7 +588,7 @@ static bool TryBuildLanceExprColumnRefIR(const LogicalGet &get,
+         return false;
+       }
+       auto &col_index = column_ids[colref.Binding().column_index];
+-      if (col_index.IsVirtualColumn()) {
++      if (get.IsVirtualColumn(col_index)) {
+         return false;
+       }
+       auto col_id = col_index.GetPrimaryIndex();
+@@ -649,7 +649,7 @@ static bool TryBuildLanceExprColumnRefIR(const LogicalGet &get,
+         return false;
+       }
+       auto &col_index = column_ids[ref.Index()];
+-      if (col_index.IsVirtualColumn()) {
++      if (get.IsVirtualColumn(col_index)) {
+         return false;
+       }
+       auto col_id = col_index.GetPrimaryIndex();
+diff --git a/src/lance_scan.cpp b/src/lance_scan.cpp
+index f30b67b..a20da79 100644
+--- a/src/lance_scan.cpp
++++ b/src/lance_scan.cpp
+@@ -121,10 +121,6 @@ static bool TryBuildLanceColumnIndexPath(const vector<string> &names,
+                                          const ColumnIndex &col_index,
+                                          string &out_path) {
+   out_path.clear();
+-  if (col_index.IsVirtualColumn()) {
+-    return false;
+-  }
+-
+   auto col_id = col_index.GetPrimaryIndex();
+   if (col_id >= names.size() || col_id >= types.size()) {
+     return false;
+@@ -144,9 +140,6 @@ static bool TryBuildLanceColumnIndexPath(const vector<string> &names,
+     }
+ 
+     auto &child = children[0];
+-    if (child.IsVirtualColumn()) {
+-      return false;
+-    }
+     auto child_idx = child.GetPrimaryIndex();
+     if (leaf_type.id() != LogicalTypeId::STRUCT ||
+         child_idx >= StructType::GetChildCount(leaf_type)) {
+@@ -299,9 +292,6 @@ LanceScanGetPartitionStats(ClientContext &context,
+ 
+ LanceScanBindData::~LanceScanBindData() {}
+ 
+-static constexpr column_t LANCE_COLUMN_IDENTIFIER_ROW_ID =
+-    UINT64_C(9223372036854775900);
+-
+ static constexpr const char *LANCE_ROW_ID_COLUMN_NAME = "_rowid";
+ static constexpr const char *LANCE_DEFERRED_SETTING =
+     "lance_deferred_materialization";
+@@ -309,8 +299,42 @@ static constexpr const char *LANCE_NAMESPACE_QUERY_TABLE_SETTING =
+     "lance_namespace_query_table";
+ static constexpr uint64_t DEFERRED_AVG_BYTES_THRESHOLD = 1024;
+ 
+-static bool IsLanceVirtualRowIdColumnId(column_t col_id) {
+-  return col_id == LANCE_COLUMN_IDENTIFIER_ROW_ID;
++// The virtual columns follow the regular columns of the scan, in this order.
++static constexpr idx_t LANCE_DUCKDB_ROW_ID_OFFSET = 0;
++static constexpr idx_t LANCE_EMPTY_COLUMN_OFFSET = 1;
++static constexpr idx_t LANCE_ROW_ID_OFFSET = 2;
++
++static vector<TableColumn> LanceVirtualColumns() {
++  vector<TableColumn> result;
++  result.emplace_back("rowid", LogicalType::ROW_TYPE, ColumnKind::ROW_ID);
++  result.emplace_back("", LogicalType::BOOLEAN, ColumnKind::EMPTY);
++  result.emplace_back(LANCE_ROW_ID_COLUMN_NAME, LogicalType::UBIGINT,
++                      ColumnKind::VIRTUAL);
++  return result;
++}
++
++static void LanceAddVirtualColumns(TableFunctionBindInput &input,
++                                   vector<LogicalType> &return_types,
++                                   vector<Identifier> &names) {
++  for (auto &column : LanceVirtualColumns()) {
++    input.AddColumn(return_types, names, column.name, column.type,
++                    column.kind);
++  }
++}
++
++static bool IsLanceDuckDBRowIdColumnId(const LanceScanBindData &scan_bind,
++                                       column_t col_id) {
++  return col_id == scan_bind.types.size() + LANCE_DUCKDB_ROW_ID_OFFSET;
++}
++
++static bool IsLanceEmptyColumnId(const LanceScanBindData &scan_bind,
++                                 column_t col_id) {
++  return col_id == scan_bind.types.size() + LANCE_EMPTY_COLUMN_OFFSET;
++}
++
++static bool IsLanceVirtualRowIdColumnId(const LanceScanBindData &scan_bind,
++                                        column_t col_id) {
++  return col_id == scan_bind.types.size() + LANCE_ROW_ID_OFFSET;
+ }
+ 
+ static bool IsLikelyHeavyColumnType(const LogicalType &type) {
+@@ -370,18 +394,6 @@ static bool LanceNamespaceQueryTableEnabled(ClientContext &context) {
+   return true; // default on
+ }
+ 
+-static virtual_column_map_t LanceGetVirtualColumns(ClientContext &,
+-                                                   optional_ptr<FunctionData>) {
+-  virtual_column_map_t result;
+-  result.emplace(COLUMN_IDENTIFIER_ROW_ID,
+-                 TableColumn("rowid", LogicalType::ROW_TYPE));
+-  result.emplace(COLUMN_IDENTIFIER_EMPTY,
+-                 TableColumn("", LogicalType::BOOLEAN));
+-  result.emplace(LANCE_COLUMN_IDENTIFIER_ROW_ID,
+-                 TableColumn(LANCE_ROW_ID_COLUMN_NAME, LogicalType::UBIGINT));
+-  return result;
+-}
+-
+ static bool TryLanceExplainDatasetScan(void *dataset,
+                                        const vector<string> *columns,
+                                        const string *filter_ir,
+@@ -713,8 +725,8 @@ LancePushdownComplexFilter(ClientContext &context, LogicalGet &get,
+   get_column_names.reserve(col_ids.size());
+   for (idx_t i = 0; i < col_ids.size(); i++) {
+     auto col_id = col_ids[i].GetPrimaryIndex();
+-    if (col_id == COLUMN_IDENTIFIER_ROW_ID ||
+-        col_id == COLUMN_IDENTIFIER_EMPTY) {
++    if (IsLanceDuckDBRowIdColumnId(scan_bind, col_id) ||
++        IsLanceEmptyColumnId(scan_bind, col_id)) {
+       get_column_names.push_back("");
+       continue;
+     }
+@@ -731,8 +743,8 @@ LancePushdownComplexFilter(ClientContext &context, LogicalGet &get,
+       return false;
+     }
+     auto col_id = col_ids[colref.Binding().column_index].GetPrimaryIndex();
+-    return col_id == COLUMN_IDENTIFIER_ROW_ID ||
+-           IsLanceVirtualRowIdColumnId(col_id);
++    return IsLanceDuckDBRowIdColumnId(scan_bind, col_id) ||
++           IsLanceVirtualRowIdColumnId(scan_bind, col_id);
+   };
+ 
+   std::function<bool(const Expression &, vector<uint64_t> &)>
+@@ -981,6 +993,7 @@ static unique_ptr<FunctionData> LanceScanBind(ClientContext &context,
+     names.emplace_back(name);
+   }
+   return_types = result->types;
++  LanceAddVirtualColumns(input, return_types, names);
+   return std::move(result);
+ }
+ 
+@@ -1081,6 +1094,7 @@ LanceNamespaceScanBind(ClientContext &context, TableFunctionBindInput &input,
+     names.emplace_back(name);
+   }
+   return_types = result->types;
++  LanceAddVirtualColumns(input, return_types, names);
+   return std::move(result);
+ }
+ 
+@@ -1119,7 +1133,7 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
+   };
+ 
+   for (auto col_id : input.column_ids) {
+-    if (col_id == COLUMN_IDENTIFIER_EMPTY) {
++    if (IsLanceEmptyColumnId(bind_data, col_id)) {
+       scan_state.scanned_types.push_back(LogicalType::BOOLEAN);
+       scan_state.output_to_scan_converted_idx.push_back(
+           DConstants::INVALID_INDEX);
+@@ -1128,7 +1142,7 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
+       continue;
+     }
+ 
+-    if (col_id == COLUMN_IDENTIFIER_ROW_ID) {
++    if (IsLanceDuckDBRowIdColumnId(bind_data, col_id)) {
+       scan_state.scan_includes_virtual_rowid = true;
+       auto scan_idx = add_scan_column(
+           rowid_internal_index, LANCE_ROW_ID_COLUMN_NAME, LogicalType::UBIGINT);
+@@ -1139,7 +1153,7 @@ LanceScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
+       continue;
+     }
+ 
+-    if (IsLanceVirtualRowIdColumnId(col_id)) {
++    if (IsLanceVirtualRowIdColumnId(bind_data, col_id)) {
+       scan_state.scan_includes_virtual_rowid = true;
+       auto scan_idx = add_scan_column(
+           rowid_internal_index, LANCE_ROW_ID_COLUMN_NAME, LogicalType::UBIGINT);
+@@ -2222,9 +2236,8 @@ static bool IsLanceRowIdColumn(const LogicalGet &get,
+   }
+ 
+   auto col_id = col_ids[colref.Binding().column_index].GetPrimaryIndex();
+-  (void)scan_bind;
+-  return col_id == COLUMN_IDENTIFIER_ROW_ID ||
+-         IsLanceVirtualRowIdColumnId(col_id);
++  return IsLanceDuckDBRowIdColumnId(scan_bind, col_id) ||
++         IsLanceVirtualRowIdColumnId(scan_bind, col_id);
+ }
+ 
+ static bool IsLanceRowIdColumn(const LogicalGet &get,
+@@ -2237,9 +2250,8 @@ static bool IsLanceRowIdColumn(const LogicalGet &get,
+   }
+ 
+   auto col_id = col_ids[idx].GetPrimaryIndex();
+-  (void)scan_bind;
+-  return col_id == COLUMN_IDENTIFIER_ROW_ID ||
+-         IsLanceVirtualRowIdColumnId(col_id);
++  return IsLanceDuckDBRowIdColumnId(scan_bind, col_id) ||
++         IsLanceVirtualRowIdColumnId(scan_bind, col_id);
+ }
+ 
+ static bool TryExtractTakeRowIdsFromExpression(
+@@ -2369,12 +2381,13 @@ LanceRowIdInRewrite(unique_ptr<LogicalOperator> op) {
+ 
+     const auto &col_ids = get.GetColumnIds();
+     ProjectionIndex filter_index;
+-    column_t filter_col_id = COLUMN_IDENTIFIER_ROW_ID;
++    column_t filter_col_id =
++        scan_bind.types.size() + LANCE_DUCKDB_ROW_ID_OFFSET;
+     optional_ptr<const TableFilter> rowid_filter;
+     for (idx_t i = 0; i < col_ids.size(); i++) {
+       auto id = col_ids[i].GetPrimaryIndex();
+-      if (id == LANCE_COLUMN_IDENTIFIER_ROW_ID ||
+-          id == COLUMN_IDENTIFIER_ROW_ID) {
++      if (IsLanceVirtualRowIdColumnId(scan_bind, id) ||
++          IsLanceDuckDBRowIdColumnId(scan_bind, id)) {
+         auto candidate =
+             get.table_filters.TryGetFilterByColumnIndex(ProjectionIndex(i));
+         if (candidate) {
+@@ -2399,7 +2412,7 @@ LanceRowIdInRewrite(unique_ptr<LogicalOperator> op) {
+       return op;
+     }
+ 
+-    auto col_type = filter_col_id == COLUMN_IDENTIFIER_ROW_ID
++    auto col_type = IsLanceDuckDBRowIdColumnId(scan_bind, filter_col_id)
+                         ? LogicalType::ROW_TYPE
+                         : LogicalType::UBIGINT;
+     auto colref = make_uniq<BoundColumnRefExpression>(
+@@ -2626,8 +2639,8 @@ LanceLimitOffsetPushdown(unique_ptr<LogicalOperator> op) {
+       continue;
+     }
+     auto col_id = col_ids[entry.GetIndex()].GetPrimaryIndex();
+-    if (col_id != COLUMN_IDENTIFIER_ROW_ID &&
+-        !IsLanceVirtualRowIdColumnId(col_id)) {
++    if (!IsLanceDuckDBRowIdColumnId(scan_bind, col_id) &&
++        !IsLanceVirtualRowIdColumnId(scan_bind, col_id)) {
+       continue;
+     }
+     if (IsTakeRowIdFilter(entry.Filter())) {
+@@ -2806,8 +2819,8 @@ LanceExecPushdown(ClientContext &context, Optimizer &optimizer,
+               "Lance exec pushdown: table_filters column out of bounds";
+           return;
+         }
+-        if (col_id == COLUMN_IDENTIFIER_ROW_ID ||
+-            IsLanceVirtualRowIdColumnId(col_id)) {
++        if (IsLanceDuckDBRowIdColumnId(scan_bind, col_id) ||
++            IsLanceVirtualRowIdColumnId(scan_bind, col_id)) {
+           invalid_filter_column =
+               "Lance exec pushdown: rowid filters not supported";
+           return;
+@@ -3396,7 +3409,6 @@ static TableFunction LanceTableScanFunction() {
+   function.pushdown_expression = LancePushdownExpression;
+   function.pushdown_complex_filter = LancePushdownComplexFilter;
+   function.pushdown_expression = LancePushdownExpression;
+-  function.get_virtual_columns = LanceGetVirtualColumns;
+   function.to_string = LanceScanToString;
+   function.get_metrics = LanceScanGetMetrics;
+   function.get_table_entry = [](optional_ptr<const FunctionData> bind_data)
+@@ -3443,6 +3455,10 @@ static void PopulateNamespaceQueryScanSchema(ClientContext &context,
+       context, result.scan_arrow_table, result.scan_schema_root.arrow_schema);
+ }
+ 
++vector<TableColumn> LanceTableEntry::GetVirtualColumns() const {
++  return LanceVirtualColumns();
++}
++
+ TableFunction
+ LanceTableEntry::GetScanFunction(ClientContext &context,
+                                  unique_ptr<FunctionData> &bind_data) {
+@@ -3538,7 +3554,6 @@ void RegisterLanceScan(ExtensionLoader &loader) {
+   internal_scan.pushdown_expression = LancePushdownExpression;
+   internal_scan.pushdown_complex_filter = LancePushdownComplexFilter;
+   internal_scan.pushdown_expression = LancePushdownExpression;
+-  internal_scan.get_virtual_columns = LanceGetVirtualColumns;
+   internal_scan.to_string = LanceScanToString;
+   internal_scan.get_metrics = LanceScanGetMetrics;
+ 
+@@ -3570,7 +3585,6 @@ void RegisterLanceScan(ExtensionLoader &loader) {
+   internal_namespace_scan.pushdown_expression = LancePushdownExpression;
+   internal_namespace_scan.pushdown_complex_filter = LancePushdownComplexFilter;
+   internal_namespace_scan.pushdown_expression = LancePushdownExpression;
+-  internal_namespace_scan.get_virtual_columns = LanceGetVirtualColumns;
+   internal_namespace_scan.to_string = LanceScanToString;
+   internal_namespace_scan.get_metrics = LanceScanGetMetrics;
+ 

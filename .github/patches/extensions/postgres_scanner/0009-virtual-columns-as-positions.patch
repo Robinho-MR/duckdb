@@ -1,0 +1,159 @@
+diff --git a/database-connector/src/include/dbconnector/table_scan/filter_pushdown.hpp b/database-connector/src/include/dbconnector/table_scan/filter_pushdown.hpp
+--- a/database-connector/src/include/dbconnector/table_scan/filter_pushdown.hpp
++++ b/database-connector/src/include/dbconnector/table_scan/filter_pushdown.hpp
+@@ -42,7 +42,7 @@
+ 	                           get_constant_range_t get_constant_range = nullptr);
+ 
+ 	static std::string TransformFilter(const Config &config, const std::string &column_name,
+-	                                   const duckdb::TableFilter &filter, duckdb::column_t column_id);
++	                                   const duckdb::TableFilter &filter, bool is_virtual_column);
+ 
+ 	static std::string TransformFilterExpression(const FilterPushdown::Config &config, const std::string &column_name,
+ 	                                             const duckdb::Expression &expr);
+diff --git a/database-connector/src/optimizer/aggregate_optimizer.cpp b/database-connector/src/optimizer/aggregate_optimizer.cpp
+--- a/database-connector/src/optimizer/aggregate_optimizer.cpp
++++ b/database-connector/src/optimizer/aggregate_optimizer.cpp
+@@ -188,13 +188,13 @@
+ 			ProjectionIndex proj_idx = entry.GetIndex();
+ 			ColumnIndex col_idx = get.GetColumnIndex(proj_idx);
+ 			column_t table_col_idx = col_idx.GetPrimaryIndex();
+-			if (table_col_idx >= get.names.size()) {
++			if (table_col_idx >= get.names.size() || get.IsVirtualColumn(col_idx)) {
+ 				return res;
+ 			}
+ 			auto column_name = get.names[table_col_idx];
+ 			auto scan_config = table_scan::FilterPushdown::CreateConfig('`', '\'', config.escape_style);
+ 			auto new_filter = table_scan::FilterPushdown::TransformFilter(scan_config, column_name.GetIdentifierName(),
+-			                                                              entry.Filter(), table_col_idx);
++			                                                              entry.Filter(), false);
+ 			if (new_filter.empty()) {
+ 				return res;
+ 			}
+diff --git a/database-connector/src/optimizer/optimizer_util.cpp b/database-connector/src/optimizer/optimizer_util.cpp
+--- a/database-connector/src/optimizer/optimizer_util.cpp
++++ b/database-connector/src/optimizer/optimizer_util.cpp
+@@ -61,7 +61,7 @@
+ 		return res;
+ 	}
+ 	auto &col_index = column_ids[binding.column_index];
+-	if (col_index.IsRowIdColumn()) {
++	if (get.IsVirtualColumn(col_index)) {
+ 		return res;
+ 	}
+ 	auto actual_col_idx = col_index.GetPrimaryIndex();
+diff --git a/database-connector/src/optimizer/order_by_and_limit_optimizer.cpp b/database-connector/src/optimizer/order_by_and_limit_optimizer.cpp
+--- a/database-connector/src/optimizer/order_by_and_limit_optimizer.cpp
++++ b/database-connector/src/optimizer/order_by_and_limit_optimizer.cpp
+@@ -76,7 +76,7 @@
+ 		return std::string();
+ 	}
+ 	auto &col_index = column_ids[binding.column_index];
+-	if (col_index.IsRowIdColumn()) {
++	if (get.IsVirtualColumn(col_index)) {
+ 		return std::string();
+ 	}
+ 
+diff --git a/database-connector/src/table_scan/filter_pushdown.cpp b/database-connector/src/table_scan/filter_pushdown.cpp
+--- a/database-connector/src/table_scan/filter_pushdown.cpp
++++ b/database-connector/src/table_scan/filter_pushdown.cpp
+@@ -388,8 +388,8 @@
+ }
+ 
+ string FilterPushdown::TransformFilter(const FilterPushdown::Config &config, const string &column_name,
+-                                       const TableFilter &filter, column_t column_id) {
+-	if (IsVirtualColumn(column_id)) {
++                                       const TableFilter &filter, bool is_virtual_column) {
++	if (is_virtual_column) {
+ 		return "FALSE";
+ 	}
+ 	string column_name_quoted = query::QueryWriter::WriteQuotedAndEscaped(config.identifier_config, column_name);
+diff --git a/database-connector/test/extension/test_query.cpp b/database-connector/test/extension/test_query.cpp
+--- a/database-connector/test/extension/test_query.cpp
++++ b/database-connector/test/extension/test_query.cpp
+@@ -35,7 +35,7 @@
+ 	auto config = dbconnector::table_scan::FilterPushdown::CreateConfig('"', '\'', QuoteEscapeStyle::DOUBLE_QUOTE,
+ 	                                                                    "'\\x", "'::BYTEA");
+ 	duckdb::ExpressionFilter filter(std::move(expr));
+-	return dbconnector::table_scan::FilterPushdown::TransformFilter(config, "col", filter, 0);
++	return dbconnector::table_scan::FilterPushdown::TransformFilter(config, "col", filter, false);
+ }
+ 
+ static std::string TransformInFilter(const duckdb::LogicalType &type, duckdb::vector<duckdb::Value> values) {
+diff --git a/src/postgres_binary_parser.cpp b/src/postgres_binary_parser.cpp
+--- a/src/postgres_binary_parser.cpp
++++ b/src/postgres_binary_parser.cpp
+@@ -42,7 +42,7 @@
+ 		for (idx_t output_idx = 0; output_idx < output.ColumnCount(); output_idx++) {
+ 			auto col_idx = column_ids[output_idx];
+ 			auto &out_vec = output.data[output_idx];
+-			if (col_idx == COLUMN_IDENTIFIER_ROW_ID) {
++			if (col_idx >= types.size()) {
+ 				PostgresType ctid_type;
+ 				ctid_type.info = PostgresTypeAnnotation::CTID;
+ 				ReadValue(LogicalType::BIGINT, ctid_type, out_vec, output_offset);
+diff --git a/src/postgres_binary_reader.cpp b/src/postgres_binary_reader.cpp
+--- a/src/postgres_binary_reader.cpp
++++ b/src/postgres_binary_reader.cpp
+@@ -132,7 +132,7 @@
+ 			auto val = result->GetStringRef(row_offset, output_idx);
+ 			parser.SetBuffer(data_ptr_cast(val.GetDataWriteable()), val.GetSize());
+ 
+-			if (col_idx == COLUMN_IDENTIFIER_ROW_ID) {
++			if (col_idx >= bind_data.types.size()) {
+ 				PostgresType ctid_type;
+ 				ctid_type.info = PostgresTypeAnnotation::CTID;
+ 				parser.ParseValue(LogicalType::BIGINT, ctid_type, NumericCast<int32_t>(val.GetSize()), out_vec,
+diff --git a/src/postgres_filter_pushdown.cpp b/src/postgres_filter_pushdown.cpp
+--- a/src/postgres_filter_pushdown.cpp
++++ b/src/postgres_filter_pushdown.cpp
+@@ -57,14 +57,15 @@
+ 	for (auto &entry : filters->ColumnFilters()) {
+ 		string column_name;
+ 		auto column_id = column_ids[entry.GetIndex()];
+-		if (IsVirtualColumn(column_id)) {
++		const bool is_virtual_column = column_id >= names.size();
++		if (is_virtual_column) {
+ 			column_name = "ctid";
+ 		} else {
+ 			column_name = names[column_id];
+ 		}
+ 		auto &filter = entry.Filter();
+ 		auto config = CreatePostgresConfig(instance_type);
+-		auto filter_text = table_scan::FilterPushdown::TransformFilter(config, column_name, filter, column_id);
++		auto filter_text = table_scan::FilterPushdown::TransformFilter(config, column_name, filter, is_virtual_column);
+ 
+ 		if (filter_text.empty()) {
+ 			if (table_scan::FilterUtil::IsInternalFilter(filter)) {
+diff --git a/src/postgres_scanner.cpp b/src/postgres_scanner.cpp
+--- a/src/postgres_scanner.cpp
++++ b/src/postgres_scanner.cpp
+@@ -243,7 +243,7 @@
+ 		if (!col_names.empty()) {
+ 			col_names += ", ";
+ 		}
+-		if (column_id == COLUMN_IDENTIFIER_ROW_ID) {
++		if (column_id >= bind_data.names.size()) {
+ 			if (bind_data.table_name.empty() || !bind_data.emit_ctid) {
+ 				// count(*) over postgres_query
+ 				col_names += "NULL";
+@@ -433,7 +433,7 @@
+ 		// if requires_materialization is enabled we scan and materialize the table in its entirety up-front
+ 		vector<LogicalType> types;
+ 		for (auto column_id : input.column_ids) {
+-			types.push_back(column_id == COLUMN_IDENTIFIER_ROW_ID ? LogicalType::BIGINT : bind_data.types[column_id]);
++			types.push_back(column_id >= bind_data.types.size() ? LogicalType::BIGINT : bind_data.types[column_id]);
+ 		}
+ 		auto materialized = make_uniq<ColumnDataCollection>(Allocator::Get(context), types);
+ 		DataChunk scan_chunk;
+diff --git a/src/postgres_text_reader.cpp b/src/postgres_text_reader.cpp
+--- a/src/postgres_text_reader.cpp
++++ b/src/postgres_text_reader.cpp
+@@ -420,7 +420,7 @@
+ 	scan_chunk.SetChildCardinality(output_offset);
+ 	for (idx_t c = 0; c < output.ColumnCount(); c++) {
+ 		auto col_idx = column_ids[c];
+-		if (col_idx == COLUMN_IDENTIFIER_ROW_ID) {
++		if (col_idx >= bind_data.types.size()) {
+ 			PostgresType ctid_type;
+ 			ctid_type.info = PostgresTypeAnnotation::CTID;
+ 			ConvertVector(scan_chunk.data[c], output.data[c], ctid_type, scan_chunk.size());
