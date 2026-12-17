@@ -53,8 +53,15 @@ void Binder::BindUpdateSet(TableIndex proj_index, unique_ptr<LogicalOperator> &r
 			                      candidates);
 		}
 		auto &column = table.GetColumn(colname);
-		if (column.Generated()) {
+		auto value_source = table.GetColumnValueSource(column.Logical());
+		if (column.Generated() || value_source == ColumnValueSource::REMOTE_GENERATED) {
 			throw BinderException("Cant update column %s because it is a generated column!", column.Name());
+		}
+		if (value_source == ColumnValueSource::REMOTE_DEFAULT &&
+		    expr->GetExpressionType() == ExpressionType::VALUE_DEFAULT) {
+			throw NotImplementedException("Setting the column %s to DEFAULT is not supported: its default is "
+			                              "evaluated by the storage of the table %s",
+			                              column.Name(), table.name);
 		}
 		if (std::find(columns.begin(), columns.end(), column.Physical()) != columns.end()) {
 			throw BinderException("Multiple assignments to same column %s", colname);
@@ -108,10 +115,21 @@ void Binder::BindRowIdColumns(TableCatalogEntry &table, LogicalGet &get, vector<
 	auto virtual_columns = table.GetVirtualColumns();
 	auto &column_ids = get.GetColumnIds();
 	for (auto &row_id_column : row_id_columns) {
-		auto row_id_entry = virtual_columns.find(row_id_column);
-		if (row_id_entry == virtual_columns.end()) {
-			throw InternalException(
-			    "BindRowIdColumns could not find the row id column in the virtual columns list of the table");
+		// A row id column is a virtual column, or a column of the table, e.g. of a primary key
+		TableColumn row_id_entry;
+		if (IsVirtualColumn(row_id_column)) {
+			auto virtual_entry = virtual_columns.find(row_id_column);
+			if (virtual_entry == virtual_columns.end()) {
+				throw InternalException(
+				    "BindRowIdColumns could not find the row id column in the virtual columns list of the table");
+			}
+			row_id_entry = virtual_entry->second;
+		} else {
+			auto &column = table.GetColumn(LogicalIndex(row_id_column));
+			if (column.Generated()) {
+				throw InternalException("BindRowIdColumns found a generated column among the row id columns");
+			}
+			row_id_entry = TableColumn(column.Name(), column.Type());
 		}
 		// check if this column has already been projected
 		idx_t column_idx;
@@ -121,9 +139,8 @@ void Binder::BindRowIdColumns(TableCatalogEntry &table, LogicalGet &get, vector<
 				break;
 			}
 		}
-		auto row_id_expr =
-		    make_uniq<BoundColumnRefExpression>(row_id_entry->second.name, row_id_entry->second.type,
-		                                        ColumnBinding(get.table_index, ProjectionIndex(column_idx)));
+		auto row_id_expr = make_uniq<BoundColumnRefExpression>(
+		    row_id_entry.name, row_id_entry.type, ColumnBinding(get.table_index, ProjectionIndex(column_idx)));
 		expressions.push_back(std::move(row_id_expr));
 		if (column_idx == column_ids.size()) {
 			get.AddColumnId(row_id_column);
@@ -207,9 +224,7 @@ BoundStatement Binder::BindNode(UpdateQueryNode &node) {
 	}
 	update->capture_old_rows = capture_old_rows;
 	// bind the default values
-	auto &catalog_name = table.ParentCatalog().GetName();
-	BindDefaultValues(table.GetColumns(), update->bound_defaults, catalog_name.GetIdentifierName(),
-	                  table.ParentSchema().GetSchemaPath());
+	BindDefaultValues(table, update->bound_defaults);
 	update->bound_constraints = BindConstraints(table);
 
 	// project any additional columns required for the condition/expressions

@@ -131,6 +131,45 @@ void Binder::ExpandDefaultInValuesList(InsertQueryNode &node, TableCatalogEntry 
 	}
 }
 
+void Binder::LeaveOutRemoteDefaults(TableCatalogEntry &table, optional_ptr<ExpressionListRef> values_list,
+                                    const vector<LogicalIndex> &named_column_map,
+                                    IndexVector<idx_t, PhysicalIndex> &column_index_map) {
+	if (!values_list || !table.HasRemoteColumnValues()) {
+		return;
+	}
+	auto &values = values_list->values;
+	for (idx_t col_idx = 0; col_idx < named_column_map.size(); col_idx++) {
+		auto &column = table.GetColumn(named_column_map[col_idx]);
+		if (table.GetColumnValueSource(column.Logical()) != ColumnValueSource::REMOTE_DEFAULT) {
+			continue;
+		}
+		idx_t default_count = 0;
+		for (auto &row : values) {
+			if (col_idx < row.size() && row[col_idx]->GetExpressionType() == ExpressionType::VALUE_DEFAULT) {
+				default_count++;
+			}
+		}
+		if (default_count == 0) {
+			continue;
+		}
+		if (default_count != values.size()) {
+			throw NotImplementedException("Mixing DEFAULT and values for the column %s is not supported: its default "
+			                              "is evaluated by the storage of the table %s",
+			                              column.Name(), table.name);
+		}
+		// every row writes DEFAULT: the column is left out, as if it were not in the column list
+		if (column_index_map.empty()) {
+			for (idx_t i = 0; i < table.GetColumns().PhysicalColumnCount(); i++) {
+				column_index_map.push_back(i);
+			}
+		}
+		column_index_map[column.Physical()] = DConstants::INVALID_INDEX;
+		for (auto &row : values) {
+			row[col_idx] = ConstantExpression::FromValue(Value(column.Type()));
+		}
+	}
+}
+
 unique_ptr<LogicalOperator> Binder::ResolveInputProjection(LogicalInsert &insert,
                                                            const IndexVector<idx_t, PhysicalIndex> &column_index_map,
                                                            unique_ptr<LogicalOperator> root,
@@ -317,6 +356,14 @@ unique_ptr<UpdateSetInfo> CreateSetInfoForReplace(TableCatalogEntry &table, Inse
 void Binder::BindInsertColumnList(TableCatalogEntry &table, vector<Identifier> &columns, bool default_values,
                                   vector<LogicalIndex> &named_column_map, vector<LogicalType> &expected_types,
                                   IndexVector<idx_t, PhysicalIndex> &column_index_map) {
+	if (columns.empty() && !default_values && table.HasRemoteColumnValues()) {
+		// the implicit column list leaves out the columns the storage generates
+		for (auto &col : table.GetColumns().Physical()) {
+			if (table.GetColumnValueSource(col.Logical()) != ColumnValueSource::REMOTE_GENERATED) {
+				columns.push_back(col.Name());
+			}
+		}
+	}
 	if (!columns.empty() || default_values) {
 		// insertion statement specifies column list
 		expected_types.reserve(expected_types.size() + columns.size());
@@ -334,7 +381,7 @@ void Binder::BindInsertColumnList(TableCatalogEntry &table, vector<Identifier> &
 				throw BinderException("Cannot explicitly insert values into rowid column");
 			}
 			auto &col = table.GetColumn(column_index);
-			if (col.Generated()) {
+			if (col.Generated() || table.GetColumnValueSource(column_index) == ColumnValueSource::REMOTE_GENERATED) {
 				throw BinderException("Cannot insert into a generated column");
 			}
 			expected_types.push_back(col.Type());
@@ -579,6 +626,11 @@ unique_ptr<MergeIntoStatement> Binder::GenerateMergeInto(InsertQueryNode &node, 
 				auto &name = column.Name();
 				unique_ptr<ParsedExpression> expr;
 				if (set_columns.find(name) == set_columns.end()) {
+					if (table.GetColumnValueSource(column.Logical()) != ColumnValueSource::DUCKDB_DEFAULT) {
+						throw NotImplementedException("ON CONFLICT that leaves out the column %s is not supported: the "
+						                              "storage of the table %s fills it in",
+						                              name, table.name);
+					}
 					// column is not specified - at the default value
 					if (column.HasDefaultValue()) {
 						expr = column.DefaultValue().Copy();
@@ -780,9 +832,7 @@ BoundStatement Binder::BindNode(InsertQueryNode &node) {
 	                     column_index_map);
 
 	// bind the default values
-	auto &catalog_name = table.ParentCatalog().GetName();
-	BindDefaultValues(table.GetColumns(), insert->bound_defaults, catalog_name.GetIdentifierName(),
-	                  table.ParentSchema().GetSchemaPath());
+	BindDefaultValues(table, insert->bound_defaults);
 	insert->bound_constraints = BindConstraints(table);
 	if (!node.select_statement && !node.default_values) {
 		result.plan = std::move(insert);
@@ -790,7 +840,16 @@ BoundStatement Binder::BindNode(InsertQueryNode &node) {
 	}
 	// Exclude the generated columns from this amount
 	idx_t expected_columns = node.columns.empty() ? table.GetColumns().PhysicalColumnCount() : node.columns.size();
+	LeaveOutRemoteDefaults(table, values_list, named_column_map, column_index_map);
 	ExpandDefaultInValuesList(node, table, values_list, named_column_map);
+	if (!column_index_map.empty()) {
+		for (auto &column : table.GetColumns().Physical()) {
+			if (column_index_map[column.Physical()] == DConstants::INVALID_INDEX &&
+			    table.GetColumnValueSource(column.Logical()) != ColumnValueSource::DUCKDB_DEFAULT) {
+				insert->storage_filled_columns.push_back(column.Physical());
+			}
+		}
+	}
 
 	// parse select statement and add to logical plan
 	unique_ptr<LogicalOperator> root;

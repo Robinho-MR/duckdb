@@ -1333,6 +1333,9 @@ DUCKDB_V2_ERROR AddCreatedColumn(duckdb_v2_vcatalog_table_create_info_handle tab
 	const char *default_sql = nullptr;
 	idx_t default_sql_length = 0;
 	bool has_default = false;
+	const char *generated_sql = nullptr;
+	idx_t generated_sql_length = 0;
+	bool is_generated = false;
 	auto rc = duckdb_v2_vcatalog_table_create_get_column_name(table_info, index, &name, &name_length, err);
 	if (rc == DUCKDB_V2_ERROR_NONE) {
 		rc = duckdb_v2_vcatalog_table_create_get_column_type(table_info, index, &type, err);
@@ -1343,6 +1346,10 @@ DUCKDB_V2_ERROR AddCreatedColumn(duckdb_v2_vcatalog_table_create_info_handle tab
 	if (rc == DUCKDB_V2_ERROR_NONE) {
 		rc = duckdb_v2_vcatalog_table_create_get_column_default(table_info, index, &default_sql, &default_sql_length,
 		                                                        &has_default, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_table_create_get_column_generated(table_info, index, &generated_sql,
+		                                                          &generated_sql_length, &is_generated, err);
 	}
 	if (rc == DUCKDB_V2_ERROR_NONE) {
 		rc = duckdb_v2_vcatalog_table_builder_add_column(builder, name, name_length, type, err);
@@ -1360,6 +1367,9 @@ DUCKDB_V2_ERROR AddCreatedColumn(duckdb_v2_vcatalog_table_create_info_handle tab
 		}
 		if (has_default) {
 			description += " DEFAULT " + std::string(default_sql, default_sql_length);
+		}
+		if (is_generated) {
+			description += " AS (" + std::string(generated_sql, generated_sql_length) + ")";
 		}
 	}
 	duckdb_v2_logical_type_destroy(&type);
@@ -2447,8 +2457,15 @@ TEST_CASE("V2 vcatalog: tables are created and dropped through their callbacks",
 		REQUIRE(recorder.table_drops == 0);
 		REQUIRE(recorder.view_drops == 0);
 	}
+	SECTION("a generated column reports its expression") {
+		REQUIRE(RunSql(conn, "CREATE TABLE v.main.g (i INTEGER, j INTEGER AS (i + 1), k AS (i * 2))") ==
+		        DUCKDB_V2_ERROR_NONE);
+		CAPTURE(recorder.last_table_create);
+		REQUIRE(Contains(recorder.last_table_create, "j INTEGER AS ((i + 1))"));
+		REQUIRE(Contains(recorder.last_table_create, "k INTEGER AS ((i * 2))"));
+		REQUIRE(recorder.table_creates == 2);
+	}
 	SECTION("what the callbacks cannot be given") {
-		REQUIRE(Contains(ErrorText(conn, "CREATE TABLE v.main.g (i INTEGER, j AS (i + 1))"), "Generated columns"));
 		REQUIRE(Contains(ErrorText(conn, "CREATE TABLE v.main.a AS SELECT 42 AS i"), "not supported"));
 		REQUIRE(recorder.table_creates == 1);
 	}

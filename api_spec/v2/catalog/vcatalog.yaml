@@ -1030,8 +1030,10 @@ functions:
 
       The callback creates the table in the backing store, from the name `[[vcatalog_entry_create_get_name]]` gives and
       the columns and constraints `[[vcatalog_table_create_info]]` gives, and reports it with
-      `[[vcatalog_table_create_set_entry]]`. Tables with generated columns, and `CREATE TABLE ... AS`, are not
-      supported. Without a table create callback, `CREATE TABLE` fails as not supported.
+      `[[vcatalog_table_create_set_entry]]`. A generated column comes with its expression, see
+      `[[vcatalog_table_create_get_column_generated]]`. `CREATE TABLE ... AS` creates its table through this callback
+      too, then inserts the rows (see the vcatalog_modify module). Without a table create callback, `CREATE TABLE` fails
+      as not supported.
     parameters:
       vcatalog:
         type: vcatalog
@@ -2144,9 +2146,15 @@ functions:
       Sets the default of a column of the table being built, as the SQL of an expression, e.g. `5` or `now()`.
 
       This is the form the default of a column of a table to create is handed out in, see
-      `[[vcatalog_table_create_get_column_default]]`. DuckDB reports it e.g. in `DESCRIBE`; it never evaluates it, as
-      the scan function produces every row. Fails if the index is out of bounds or the SQL is not a single expression.
-      Calling this again for the same column replaces its default.
+      `[[vcatalog_table_create_get_column_default]]`. DuckDB reports it e.g. in `DESCRIBE`, and evaluates it for an
+      `INSERT` that leaves the column out and for `UPDATE ... SET column = DEFAULT`, handing the value to the sink
+      callback like any other (see the vcatalog_modify module). Reading the table never evaluates it: the scan function
+      produces every row. Fails if the index is out of bounds or the SQL is not a single expression. Calling this again
+      for the same column replaces its default.
+
+      A column whose value the backing store fills in (see `[[vcatalog_table_builder_set_column_value]]`, to be called
+      first) only shows its default: DuckDB never evaluates it, and SQL that is not a single expression of DuckDB's
+      dialect is dropped instead of failing.
     parameters:
       builder:
         type: vcatalog_table_builder
@@ -3226,6 +3234,48 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives whether the column has a default.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_create_get_column_generated:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves the expression of a generated column (`GENERATED ALWAYS AS (...)`) at the given index, as SQL in
+      DuckDB's dialect. Fails if the index is out of bounds. A column that is not generated has none: `present` then
+      receives false and `sql` is left untouched. The type of a generated column declared without one is `ANY`. A
+      generated column has no default. The SQL is borrowed and valid only for the duration of the callback.
+
+      DuckDB does not compute the column: a table built for it typically declares it with
+      `VCATALOG_COLUMN_VALUE_REMOTE_GENERATED`, see `[[vcatalog_table_builder_set_column_value]]`.
+    parameters:
+      info:
+        type: vcatalog_table_create_info
+        description: The table create info handle.
+      index:
+        type: idx
+        description: The index of the column.
+      sql:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the SQL of the expression. Valid only for the duration of the
+          callback.
+      sql_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*sql` in bytes. `*sql` is not guaranteed to be null-terminated.
+      present:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the column is generated.
       err:
         type: error_info
         indirection: 1

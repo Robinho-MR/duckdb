@@ -20276,6 +20276,13 @@ typedef enum DUCKDB_V2_TABLE_VIRTUAL_COLUMN {
 	 * need not read any of the data behind its columns.
 	 */
 	DUCKDB_V2_TABLE_VIRTUAL_COLUMN_EMPTY = 1,
+
+	/*!
+	 * `rowid`, the BIGINT row id of a row of a table of a vcatalog built with one (see
+	 * `duckdb_v2_vcatalog_table_builder_set_row_id()`). The scan function of such a table produces it. A table function
+	 * cannot declare it with `duckdb_v2_table_function_add_virtual_column()`.
+	 */
+	DUCKDB_V2_TABLE_VIRTUAL_COLUMN_ROW_ID = 2,
 	DUCKDB_V2_TABLE_VIRTUAL_COLUMN_MAX_ENUM = 0x7FFFFFFF,
 } DUCKDB_V2_TABLE_VIRTUAL_COLUMN;
 
@@ -24364,8 +24371,10 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_schema_drop_callback(
  *
  * The callback creates the table in the backing store, from the name `duckdb_v2_vcatalog_entry_create_get_name()` gives
  * and the columns and constraints `duckdb_v2_vcatalog_table_create_info_handle` gives, and reports it with
- * `duckdb_v2_vcatalog_table_create_set_entry()`. Tables with generated columns, and `CREATE TABLE ... AS`, are not
- * supported. Without a table create callback, `CREATE TABLE` fails as not supported.
+ * `duckdb_v2_vcatalog_table_create_set_entry()`. A generated column comes with its expression, see
+ * `duckdb_v2_vcatalog_table_create_get_column_generated()`. `CREATE TABLE ... AS` creates its table through this
+ * callback too, then inserts the rows (see the vcatalog_modify module). Without a table create callback, `CREATE TABLE`
+ * fails as not supported.
  *
  * history:
  * - unstable: v2.1.0
@@ -25287,9 +25296,15 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_set_scan(duckdb_v2
  * Sets the default of a column of the table being built, as the SQL of an expression, e.g. `5` or `now()`.
  *
  * This is the form the default of a column of a table to create is handed out in, see
- * `duckdb_v2_vcatalog_table_create_get_column_default()`. DuckDB reports it e.g. in `DESCRIBE`; it never evaluates it,
- * as the scan function produces every row. Fails if the index is out of bounds or the SQL is not a single expression.
- * Calling this again for the same column replaces its default.
+ * `duckdb_v2_vcatalog_table_create_get_column_default()`. DuckDB reports it e.g. in `DESCRIBE`, and evaluates it for an
+ * `INSERT` that leaves the column out and for `UPDATE ... SET column = DEFAULT`, handing the value to the sink callback
+ * like any other (see the vcatalog_modify module). Reading the table never evaluates it: the scan function produces
+ * every row. Fails if the index is out of bounds or the SQL is not a single expression. Calling this again for the same
+ * column replaces its default.
+ *
+ * A column whose value the backing store fills in (see `duckdb_v2_vcatalog_table_builder_set_column_value()`, to be
+ * called first) only shows its default: DuckDB never evaluates it, and SQL that is not a single expression of DuckDB's
+ * dialect is dropped instead of failing.
  *
  * history:
  * - unstable: v2.1.0
@@ -26154,6 +26169,33 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_create_get_column_default(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves the expression of a generated column (`GENERATED ALWAYS AS (...)`) at the given index, as SQL in DuckDB's
+ * dialect. Fails if the index is out of bounds. A column that is not generated has none: `present` then receives false
+ * and `sql` is left untouched. The type of a generated column declared without one is `ANY`. A generated column has no
+ * default. The SQL is borrowed and valid only for the duration of the callback.
+ *
+ * DuckDB does not compute the column: a table built for it typically declares it with
+ * `VCATALOG_COLUMN_VALUE_REMOTE_GENERATED`, see `duckdb_v2_vcatalog_table_builder_set_column_value()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The table create info handle.
+ * @param index The index of the column.
+ * @param sql Receives a borrowed pointer to the SQL of the expression. Valid only for the duration of the callback.
+ * @param sql_length Receives the length of `*sql` in bytes. `*sql` is not guaranteed to be null-terminated.
+ * @param present Receives whether the column is generated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_create_get_column_generated(
+    duckdb_v2_vcatalog_table_create_info_handle info, idx_t index, const char **sql, idx_t *sql_length, bool *present,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves the number of constraints of the table to create, other than the `NOT NULL` of its columns: its `PRIMARY
  * KEY`, `UNIQUE`, `CHECK` and `FOREIGN KEY` constraints, whether the statement declares them on a column or on the
  * table.
@@ -26363,6 +26405,536 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_extension_register_vcatalog(duckdb_v2_ext
 #endif
 
 /* --- Struct definitions for vcatalog --- */
+
+/* ============================================================================
+ * MODULE: vcatalog_modify
+ * ============================================================================ */
+
+/* --- Enums for vcatalog_modify --- */
+
+//! What a modification of a table of a vcatalog does, see `duckdb_v2_vcatalog_table_modify_begin_get_kind()`.
+typedef enum DUCKDB_V2_VCATALOG_TABLE_MODIFICATION {
+	//! `INSERT`, or `CREATE TABLE ... AS` into the table it created: the sink callback receives new rows.
+	DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT = 0,
+
+	//! `DELETE`: the sink callback receives the row identity of the rows to delete.
+	DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_DELETE = 1,
+
+	//! `UPDATE`: the sink callback receives the new values of the updated columns and the row identity of the rows.
+	DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_UPDATE = 2,
+	DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_MAX_ENUM = 0x7FFFFFFF,
+} DUCKDB_V2_VCATALOG_TABLE_MODIFICATION;
+
+/*!
+ * Who fills in the value of a column of a table of a vcatalog that a statement does not write, see
+ * `duckdb_v2_vcatalog_table_builder_set_column_value()`.
+ */
+typedef enum DUCKDB_V2_VCATALOG_COLUMN_VALUE {
+	/*!
+	 * DuckDB: an `INSERT` that leaves the column out writes its default (see
+	 * `duckdb_v2_vcatalog_table_builder_set_column_default()`), or NULL without one. The default.
+	 */
+	DUCKDB_V2_VCATALOG_COLUMN_VALUE_DUCKDB = 0,
+
+	//! The backing store, from a default of its own: an `INSERT` that leaves the column out does not send it.
+	DUCKDB_V2_VCATALOG_COLUMN_VALUE_REMOTE_DEFAULT = 1,
+
+	//! The backing store, always: the column is read like any other but never written, as a generated column.
+	DUCKDB_V2_VCATALOG_COLUMN_VALUE_REMOTE_GENERATED = 2,
+	DUCKDB_V2_VCATALOG_COLUMN_VALUE_MAX_ENUM = 0x7FFFFFFF,
+} DUCKDB_V2_VCATALOG_COLUMN_VALUE;
+
+/* --- Struct forward declarations for vcatalog_modify --- */
+
+/* --- Types for vcatalog_modify --- */
+
+/*!
+ * A borrowed opaque handle to a modification of a table beginning, received by the table modify begin callback and
+ * valid only for the duration of that call. It tells what kind of modification it is and which columns the sink
+ * callback receives, sets the types it receives them in, and sets the state of the modification.
+ */
+typedef struct _duckdb_v2_vcatalog_table_modify_begin_info {
+	void *internal_ptr;
+} * duckdb_v2_vcatalog_table_modify_begin_info_handle;
+
+/*!
+ * A borrowed opaque handle to a batch of rows of a modification of a table, received by the table modify sink callback
+ * and valid only for the duration of that call. It gives access to the state of the modification and the rows.
+ */
+typedef struct _duckdb_v2_vcatalog_table_modify_sink_info {
+	void *internal_ptr;
+} * duckdb_v2_vcatalog_table_modify_sink_info_handle;
+
+/*!
+ * A borrowed opaque handle to a modification of a table completing, received by the table modify finalize callback and
+ * valid only for the duration of that call. It gives access to the state of the modification, and sets the number of
+ * rows the statement reports.
+ */
+typedef struct _duckdb_v2_vcatalog_table_modify_finalize_info {
+	void *internal_ptr;
+} * duckdb_v2_vcatalog_table_modify_finalize_info_handle;
+
+/* --- Constants for vcatalog_modify --- */
+
+/* --- Function pointer typedefs for vcatalog_modify --- */
+
+typedef void (*duckdb_v2_vcatalog_table_modify_begin_callback_fn)(
+    duckdb_v2_vcatalog_table_modify_begin_info_handle info, duckdb_v2_vcatalog_database_handle database,
+    duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_entry_handle table,
+    duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_vcatalog_table_modify_sink_callback_fn)(duckdb_v2_vcatalog_table_modify_sink_info_handle info,
+                                                                 duckdb_v2_vcatalog_database_handle database,
+                                                                 duckdb_v2_vcatalog_transaction_handle transaction,
+                                                                 duckdb_v2_vcatalog_entry_handle table,
+                                                                 duckdb_v2_context_handle context,
+                                                                 duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_vcatalog_table_modify_finalize_callback_fn)(
+    duckdb_v2_vcatalog_table_modify_finalize_info_handle info, duckdb_v2_vcatalog_database_handle database,
+    duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_entry_handle table,
+    duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err);
+
+/* --- Functions for vcatalog_modify --- */
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional table modify begin callback of the vcatalog, invoked when a statement starts to modify the rows of
+ * a table of a database of its type: `INSERT`, `UPDATE`, `DELETE`, each action of a `MERGE INTO`, and `CREATE TABLE ...
+ * AS` once the table is created.
+ *
+ * The callback tells the kind of modification and the columns it receives from
+ * `duckdb_v2_vcatalog_table_modify_begin_info_handle`, may set the types it wants to receive the columns in, and sets
+ * the state the sink and finalize callbacks receive with `duckdb_v2_vcatalog_table_modify_begin_set_state()`. Without
+ * both a begin and a sink callback, modifying the rows of a table fails as not supported.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_modify_begin_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_modify_begin_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional table modify sink callback of the vcatalog, invoked with every batch of rows of a modification the
+ * begin callback began, see `duckdb_v2_vcatalog_table_modify_sink_get_chunk()` for what the batch holds.
+ *
+ * The callback applies the rows to the backing store, or collects them until the finalize callback. A modification of
+ * no rows never invokes it.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_modify_sink_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_modify_sink_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional table modify finalize callback of the vcatalog, invoked once a modification has received all of its
+ * rows, before the statement completes.
+ *
+ * The callback completes the modification, and may report how many rows it changed with
+ * `duckdb_v2_vcatalog_table_modify_finalize_set_row_count()`. Without a finalize callback, or when it reports none, the
+ * statement reports the number of rows the sink callback received. The state of the modification is destroyed after the
+ * statement completes, whether the finalize callback was invoked or the statement failed.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_modify_finalize_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_modify_finalize_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Adds a virtual column to the table being built: a column the scan produces only when a statement asks for it, as the
+ * `rowid` of a table of DuckDB. A statement can select it by name, but `*` does not include it, and neither `INSERT`
+ * nor `UPDATE` writes it. It typically serves as (part of) the row identity, see
+ * `duckdb_v2_vcatalog_table_builder_set_row_identity()`.
+ *
+ * In the column lists of the scan (see `duckdb_v2_data_source_exec_get_column_index()`) the column is identified by the
+ * index this returns, which is at least `2^63 + 2^32` and tells it apart from the columns of the table and the virtual
+ * columns of `DUCKDB_V2_TABLE_VIRTUAL_COLUMN`. A table with a virtual column needs a scan function with projection
+ * pushdown. Fails if the name is that of a column or of another virtual column of the table, or the type is not fully
+ * defined.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param builder The builder of the table.
+ * @param name The name of the virtual column. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param type The type of the virtual column. Borrowed.
+ * @param column_index On success, receives the index identifying the virtual column.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_add_virtual_column(
+    duckdb_v2_vcatalog_table_builder_handle builder, const char *name, idx_t name_length,
+    duckdb_v2_logical_type_handle type, idx_t *column_index, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the row identity of the table being built: the columns whose values tell its rows apart, by which `UPDATE`,
+ * `DELETE` and `MERGE INTO` find the rows to change. Replaces the row identity set before.
+ *
+ * A column of the identity is a column of the table, given by its index in the order the columns were added, or a
+ * virtual column, given by the index `duckdb_v2_vcatalog_table_builder_add_virtual_column()` returned for it, or by
+ * `2^63 + TABLE_VIRTUAL_COLUMN_ROW_ID` for the `rowid` of `duckdb_v2_vcatalog_table_builder_set_row_id()`. The values
+ * of the identity must be unique and not NULL for every row the scan produces: the backing store guarantees it, DuckDB
+ * does not check it. The sink callback receives the identity in the order given here, see
+ * `duckdb_v2_vcatalog_table_modify_sink_get_chunk()`. With a count of 0, the table has no row identity, which is the
+ * default. Fails if a column is out of bounds, is no virtual column of the table, or appears twice.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param builder The builder of the table.
+ * @param columns The columns of the row identity, `count` of them. Borrowed and copied. May be NULL only when `count`
+ * is 0.
+ * @param count The number of columns of the row identity.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_builder_set_row_identity(duckdb_v2_vcatalog_table_builder_handle builder, const idx_t *columns,
+                                                  idx_t count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets who fills in the value of a column of the table being built when a statement does not write it. Defaults to
+ * `VCATALOG_COLUMN_VALUE_DUCKDB`.
+ *
+ * With `VCATALOG_COLUMN_VALUE_REMOTE_DEFAULT`, the backing store applies a default of its own, e.g. an auto-increment
+ * key, a sequence or `CURRENT_TIMESTAMP`. An `INSERT` that leaves the column out of its column list does not send it:
+ * `duckdb_v2_vcatalog_table_modify_begin_get_column_index()` does not list it, and the sink chunk lacks it. A column
+ * the statement lists is sent as given, a NULL included. In a `VALUES` list, `DEFAULT` for the column counts as leaving
+ * it out when every row writes `DEFAULT` there; a statement mixing `DEFAULT` and values for the column fails as not
+ * supported, as does `UPDATE ... SET column = DEFAULT`. An `INSERT ... DEFAULT VALUES` into a table whose columns all
+ * have this kind sends a chunk without columns, with one row.
+ *
+ * With `VCATALOG_COLUMN_VALUE_REMOTE_GENERATED`, the backing store computes the column. The scan reads it like any
+ * other column, but an `INSERT` without a column list leaves it out (the values given are for the other columns), and
+ * naming it in the column list of an `INSERT` or the `SET` of an `UPDATE` fails.
+ *
+ * For both kinds, DuckDB never evaluates the default set with `duckdb_v2_vcatalog_table_builder_set_column_default()`,
+ * which only shows in e.g. `DESCRIBE`. An `INSERT ... ON CONFLICT` or a `MERGE INTO` that leaves out such a column
+ * fails as not supported. Fails if the index is out of bounds.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param builder The builder of the table.
+ * @param index The index of the column, in the order the columns were added.
+ * @param value Who fills in the value of the column.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_set_column_value(
+    duckdb_v2_vcatalog_table_builder_handle builder, idx_t index, DUCKDB_V2_VCATALOG_COLUMN_VALUE value,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Declares whether the table being built has a row id: a `BIGINT` that identifies a row within the table, as the
+ * `rowid` column of a table of DuckDB does. A shorthand for the common case of
+ * `duckdb_v2_vcatalog_table_builder_set_row_identity()`.
+ *
+ * With true, the table has the virtual column `rowid`, and its row identity is that column alone. The scan produces it
+ * when the engine asks for the column `2^63 + TABLE_VIRTUAL_COLUMN_ROW_ID` (see
+ * `duckdb_v2_data_source_exec_get_column_index()`), so the scan function must have projection pushdown. With false, the
+ * table has no `rowid` column, and a row identity naming it is cleared. Defaults to false.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param builder The builder of the table.
+ * @param has_row_id Whether the table has a row id.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_set_row_id(
+    duckdb_v2_vcatalog_table_builder_handle builder, bool has_row_id, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves what the modification does.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param kind Receives the kind of the modification.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_get_kind(
+    duckdb_v2_vcatalog_table_modify_begin_info_handle info, DUCKDB_V2_VCATALOG_TABLE_MODIFICATION *kind,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves whether the statement returns the rows it changes (`RETURNING`). The sink callback of such a modification
+ * then reports every row it inserts, updates or deletes, see
+ * `duckdb_v2_vcatalog_table_modify_sink_get_returning_chunk()`. A `CREATE TABLE ... AS` never returns rows.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param returning Receives whether the statement returns the rows it changes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_is_returning(
+    duckdb_v2_vcatalog_table_modify_begin_info_handle info, bool *returning, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves how many columns of the table the modification writes: for an insert every column of the table except those
+ * the backing store fills in and the statement leaves out (see `duckdb_v2_vcatalog_table_builder_set_column_value()`),
+ * the columns the `SET` clause assigns for an update, and none for a delete. The sink callback receives them first,
+ * then the columns of the row identity, see `duckdb_v2_vcatalog_table_modify_begin_get_identity_count()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param count Receives the number of columns written.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_get_column_count(
+    duckdb_v2_vcatalog_table_modify_begin_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves how many columns of the row identity the sink callback receives after the columns written: those of the row
+ * identity of the table for an update or a delete, none for an insert.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param count Receives the number of identity columns.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_get_identity_count(
+    duckdb_v2_vcatalog_table_modify_begin_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves which column the sink callback receives at the given position. A position below the column count is a
+ * column the modification writes, given as its index in the table; the columns of an insert are those of the table it
+ * sends, in order. A position after those is a column of the row identity, given as in
+ * `duckdb_v2_vcatalog_table_builder_set_row_identity()`. Fails if the position is out of bounds.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param position The position among the columns the sink callback receives, in `[0, column count + identity count)`.
+ * @param index Receives the index of the column.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_begin_get_column_index(duckdb_v2_vcatalog_table_modify_begin_info_handle info,
+                                                       idx_t position, idx_t *index, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the type the sink callback receives the column at the given position in: DuckDB casts the values to it, and
+ * fails the statement when a value cannot be cast.
+ *
+ * Defaults to the type of the column in the table. Useful when the backing store keeps a column in another type, e.g.
+ * dates as text. Applies to the columns of the row identity as well. Fails if the position is out of bounds, or the
+ * type is not fully defined.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param position The position among the columns the sink callback receives, in `[0, column count + identity count)`.
+ * @param type The type to receive the column in. Borrowed.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_set_column_type(
+    duckdb_v2_vcatalog_table_modify_begin_info_handle info, idx_t position, duckdb_v2_logical_type_handle type,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the state of the modification, retrievable from the sink and finalize callbacks.
+ *
+ * The opaque handle bundles the pointer with an optional destructor, invoked once the statement is done with the
+ * modification, whether it completed or failed. Calling this again replaces the previous state, destroying it.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param data Opaque handle bundling the state pointer plus an optional destructor.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_set_state(
+    duckdb_v2_vcatalog_table_modify_begin_info_handle info, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the state of the modification, as set by the begin callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param data Receives the state pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_sink_get_state(
+    duckdb_v2_vcatalog_table_modify_sink_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the batch of rows, one vector per position of `duckdb_v2_vcatalog_table_modify_begin_get_column_index()`,
+ * in the types set with `duckdb_v2_vcatalog_table_modify_begin_set_column_type()`: first the columns the modification
+ * writes, then, for an update or a delete, the row identity of the rows. A delete receives the row identity only. An
+ * update receives the values of the row identity as they were before the update, also when it assigns a column of the
+ * identity.
+ *
+ * The chunk is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param chunk Receives the borrowed chunk.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_sink_get_chunk(duckdb_v2_vcatalog_table_modify_sink_info_handle info,
+                                               duckdb_v2_data_chunk_handle *chunk, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the chunk the sink callback reports the rows of the batch in, when the statement returns them (see
+ * `duckdb_v2_vcatalog_table_modify_begin_is_returning()`). Fails when it does not.
+ *
+ * The chunk has a vector for every column of the table, in the order and the types of the table's columns. For a
+ * delete, the virtual columns of the table follow: the `rowid` first if the table has one (see
+ * `duckdb_v2_vcatalog_table_builder_set_row_id()`), then those of
+ * `duckdb_v2_vcatalog_table_builder_add_virtual_column()`, in the order they were added. The callback writes a row for
+ * every row of the batch it inserted, updated or deleted, as the backing store holds it after an insert or an update,
+ * values it filled in included, and as it was before a delete. It sets the size of the first vector to the number of
+ * rows it wrote, at most the number of rows of the batch. The chunk starts empty for every batch.
+ *
+ * The chunk is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param chunk Receives the borrowed chunk.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_sink_get_returning_chunk(
+    duckdb_v2_vcatalog_table_modify_sink_info_handle info, duckdb_v2_data_chunk_handle *chunk,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the state of the modification, as set by the begin callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param data Receives the state pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_finalize_get_state(
+    duckdb_v2_vcatalog_table_modify_finalize_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the number of rows the statement reports as changed. Defaults to the number of rows the sink callback received.
+ * A `MERGE INTO` reports the rows it acted on instead, whatever its modifications set.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param count The number of rows changed.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_finalize_set_row_count(
+    duckdb_v2_vcatalog_table_modify_finalize_info_handle info, idx_t count, duckdb_v2_error_info_handle *err);
+#endif
+
+/* --- Struct definitions for vcatalog_modify --- */
 
 #ifdef __cplusplus
 }

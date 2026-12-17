@@ -4,6 +4,7 @@
 #include "duckdb/planner/legacy_case.hpp"
 #include "duckdb/planner/constraints/list.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_binder/check_binder.hpp"
 #include "duckdb/planner/expression_binder/constant_binder.hpp"
@@ -418,6 +419,23 @@ void Binder::BindDefaultValues(const ColumnList &columns, vector<unique_ptr<Expr
 			bound_default = make_uniq<BoundConstantExpression>(Value(column.Type()));
 		}
 		bound_defaults.push_back(std::move(bound_default));
+	}
+}
+
+void Binder::BindDefaultValues(TableCatalogEntry &table, vector<unique_ptr<Expression>> &bound_defaults) {
+	auto catalog_name = table.ParentCatalog().GetName().GetIdentifierName();
+	auto schema_path = table.ParentSchema().GetSchemaPath();
+	if (!table.HasRemoteColumnValues()) {
+		BindDefaultValues(table.GetColumns(), bound_defaults, catalog_name, schema_path);
+		return;
+	}
+	// the storage evaluates these defaults, so DuckDB never binds them
+	for (auto &column : table.GetColumns().Physical()) {
+		if (table.GetColumnValueSource(column.Logical()) != ColumnValueSource::DUCKDB_DEFAULT) {
+			bound_defaults.push_back(make_uniq<BoundConstantExpression>(Value(column.Type())));
+			continue;
+		}
+		BindDefaultValue(column, bound_defaults, catalog_name, schema_path);
 	}
 }
 
