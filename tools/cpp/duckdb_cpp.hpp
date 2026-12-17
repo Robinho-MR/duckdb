@@ -31,6 +31,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <type_traits>
 #include <functional>
 #include <memory>
@@ -112,7 +113,10 @@ class CastFunction;
 class PragmaFunction;
 class LogSink;
 class IndexType;
+class IndexStrategy;
 class Index;
+class IndexScanInit;
+class IndexScan;
 class VisitedIndex;
 struct IndexVisitFilter;
 class MacroFunction;
@@ -7544,6 +7548,19 @@ public:
 	/// Sets the name `CREATE INDEX ... USING <name>` refers to the index type by, matched case-insensitively.
 	auto SetName(const std::string &name) & -> IndexType &;
 
+	/// Declares a filter strategy: a call of the scalar function `function_name` whose argument at the key argument
+	/// (0 unless set on the returned strategy) is a key of the index and whose other arguments are constants. A table
+	/// scan with such a filter is offered to `Index::InitScan`, as a scan key with `strategy_id`. Requires an index
+	/// type created for a class.
+	/// @returns The strategy, to narrow it down further. Borrowed, valid as long as this index type.
+	auto AddFilterStrategy(idx_t strategy_id, const std::string &function_name) & -> IndexStrategy;
+	/// Declares an order strategy: the index can produce row ids in the order of a call of the scalar function
+	/// `function_name` with a key of the index and constants, ascending unless set on the returned strategy. A top-k
+	/// query (`ORDER BY f(key, constants) LIMIT k`, or `min_by`/`max_by` with `k` without `GROUP BY`) over the table is
+	/// then offered to `Index::InitScan` as an ordered scan, see `IndexScanInit::GetOrder`.
+	/// @returns The strategy, to narrow it down further. Borrowed, valid as long as this index type.
+	auto AddOrderStrategy(idx_t strategy_id, const std::string &function_name) & -> IndexStrategy;
+
 	/// Constructs user data of type `T`, shared by every index of the type and freed at database teardown; read it via
 	/// `CreateInput::GetUserData<T>`. Consumed by registration: set it again before re-registering.
 	template <class T, class... ARGS>
@@ -7566,8 +7583,11 @@ private:
 	//! Moves what the callbacks need into the C handle, right before it is registered.
 	auto PrepareRegistration() -> void;
 
+	auto AddStrategy(int kind, idx_t strategy_id, const std::string &function_name) -> IndexStrategy;
+
 	CreateFunction create_function = nullptr;
 	detail::UserData user_data;
+	bool has_strategies = false;
 
 public:
 	/// What the constructor of an index works with: the `CREATE INDEX` it is constructed for. Borrowed, valid only for
@@ -7606,6 +7626,102 @@ public:
 	};
 };
 
+/// A strategy of an index type, see `IndexType::AddFilterStrategy` and `IndexType::AddOrderStrategy`. Borrowed from
+/// the index type: valid as long as it, and changes after registration only affect later registrations.
+class IndexStrategy {
+	friend class IndexType;
+
+public:
+	/// Sets the schema of the function. `main` unless set.
+	auto SetFunctionSchema(const std::string &schema) -> IndexStrategy &;
+	/// Sets the position of the key among the arguments of the function. 0 unless set.
+	auto SetKeyArgument(idx_t position) -> IndexStrategy &;
+	/// Adds the type of the next argument, to match only the calls with these argument types; call it once per
+	/// argument of the function, in order. Matches every overload unless called.
+	auto AddArgumentType(const LogicalType &type) -> IndexStrategy &;
+	/// For an order strategy: produces the rows with the largest values first. Ascending unless set.
+	auto SetDescending(bool descending = true) -> IndexStrategy &;
+	/// For an order strategy: the order is approximate, as for an approximate nearest neighbour search. The query then
+	/// ranks the rows it gets, and its result may differ from that of a table scan; the setting
+	/// `enable_approximate_index_scan` turns approximate strategies off. Exact unless set.
+	auto SetApproximate(bool approximate = true) -> IndexStrategy &;
+
+private:
+	explicit IndexStrategy(void *strategy);
+
+	void *strategy;
+};
+
+/// A filter of a table scan, or the order of a top-k query, that matches a strategy of the index type, in key space.
+struct IndexScanKey {
+	/// The strategy id the strategy was declared with.
+	idx_t strategy_id = 0;
+	/// The key of the index the function applies to, in `[0, CreateInput::GetKeyCount())`.
+	idx_t key_index = 0;
+	/// Whether the filter is a hint the table scan may skip; never set for an order.
+	bool optional = false;
+	/// The constant arguments of the function other than the key, in order.
+	std::vector<Value> arguments;
+};
+
+/// A scan of an index that is being started, given to `Index::InitScan`. Borrowed, valid only for that call.
+class IndexScanInit {
+	friend struct detail::IndexTypeAccess;
+
+public:
+	/// The filters of the table scan that match a filter strategy. Empty only for an ordered scan.
+	auto GetScanKeys() const -> std::vector<IndexScanKey>;
+	/// For an ordered scan, the order to produce row ids in: a top-k query whose ORDER BY matches an order strategy.
+	/// Nothing for a scan of filters. DuckDB fetches the rows the scan produces, applies the filters of the table scan,
+	/// and stops once `GetLimit` rows passed; if the scan ends before, it scans the table instead.
+	auto GetOrder() const -> std::optional<IndexScanKey>;
+	/// For an ordered scan, the number of rows the query needs (its `k` plus `OFFSET`). A hint: the scan may be asked
+	/// for more. Nothing for a scan of filters.
+	auto GetLimit() const -> std::optional<idx_t>;
+	/// The number of rows in the table.
+	auto GetTableRowCount() const -> idx_t;
+	/// Abandons the scan for a table scan once it produced more distinct row ids than `limit`.
+	auto SetRowLimit(idx_t limit) -> void;
+
+private:
+	explicit IndexScanInit(void *init);
+
+	void *init;
+};
+
+/// A scan of an index, returned by `Index::InitScan`. Destroyed when the scan ends, is abandoned or fails.
+class IndexScan {
+public:
+	virtual ~IndexScan() = default;
+	/// Writes up to `capacity` row ids to `row_ids` and returns how many; 0 ends the scan. Row ids may repeat, and a
+	/// scan of filters may produce rows that do not pass them, but none that do may be missing. An ordered scan
+	/// produces them in its order, approximately for an approximate strategy.
+	virtual auto Scan(int64_t *row_ids, idx_t capacity) -> idx_t = 0;
+};
+
+/// An ordered scan for an index that searches for its best `k` rows at a time, e.g. a nearest neighbour search. It
+/// searches for `GetLimit` rows first and doubles `k` on every further search, returning each row id once, until a
+/// search returns fewer than `k` rows or `k` reaches the number of rows of the table.
+class GrowingIndexScan : public IndexScan {
+public:
+	/// @param init The scan init of the ordered scan.
+	explicit GrowingIndexScan(const IndexScanInit &init);
+
+	auto Scan(int64_t *row_ids, idx_t capacity) -> idx_t final;
+
+protected:
+	/// Returns up to `k` row ids, best first. A later call with a larger `k` may return the earlier rows again.
+	virtual auto Search(idx_t k) -> std::vector<int64_t> = 0;
+
+private:
+	idx_t k;
+	idx_t max_k;
+	bool exhausted = false;
+	std::vector<int64_t> pending;
+	idx_t pending_offset = 0;
+	std::unordered_set<int64_t> returned;
+};
+
 /// An index of a user-defined index type: derive from it, and name the class in `IndexType::Create<INDEX>`. Never
 /// copied and never moved: DuckDB refers to it by address.
 ///
@@ -7637,6 +7753,13 @@ public:
 	/// Reorganises the index, e.g. compacts it after deletes: at the end of `CREATE INDEX` and for `VACUUM <table>`.
 	/// When it throws, that statement fails, and the index must stay usable. Does nothing unless overridden.
 	virtual auto Vacuum() -> void {
+	}
+	/// Starts a scan for the strategies of the index type: of the filters `init` gives, or in the order it gives.
+	/// Returns nullptr to decline, e.g. when the index cannot use the scan keys: DuckDB then scans the table. Scans may
+	/// run next to each other and to `GetInMemorySize`, never next to a change of the index. Declines unless
+	/// overridden.
+	virtual auto InitScan(IndexScanInit &) const -> std::unique_ptr<IndexScan> {
+		return nullptr;
 	}
 
 	/// This index as the class of the implementation. Not checked: the index must be a `T`.

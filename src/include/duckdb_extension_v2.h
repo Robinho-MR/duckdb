@@ -2335,6 +2335,15 @@ typedef struct {
 	(duckdb_v2_index_info_handle info, const char **name, idx_t *name_length, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_index_info_is_read_only)
 	(duckdb_v2_index_info_handle info, bool *read_only, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_scan_init_info_get_limit)
+	(duckdb_v2_index_scan_init_info_handle init, idx_t *limit, bool *has_limit, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_scan_init_info_get_order)
+	(duckdb_v2_index_scan_init_info_handle init, duckdb_v2_index_scan_keys_handle *order,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_strategy_set_approximate)
+	(duckdb_v2_index_strategy_handle strategy, bool approximate, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_strategy_set_descending)
+	(duckdb_v2_index_strategy_handle strategy, bool descending, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_index_type_set_vacuum_callback)
 	(duckdb_v2_index_type_handle type, duckdb_v2_index_type_vacuum_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
@@ -5316,6 +5325,18 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_index_info_is_read_only duckdb_ext_api.duckdb_v2_index_info_is_read_only
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_scan_init_info_get_limit duckdb_ext_api.duckdb_v2_index_scan_init_info_get_limit
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_scan_init_info_get_order duckdb_ext_api.duckdb_v2_index_scan_init_info_get_order
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_strategy_set_approximate duckdb_ext_api.duckdb_v2_index_strategy_set_approximate
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_strategy_set_descending duckdb_ext_api.duckdb_v2_index_strategy_set_descending
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_index_type_set_vacuum_callback duckdb_ext_api.duckdb_v2_index_type_set_vacuum_callback

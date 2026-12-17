@@ -1532,6 +1532,20 @@ struct DynamicOrFilterThresholdSetting {
 	static constexpr idx_t SettingIndex = NEXT_SETTING_INDEX();
 };
 
+struct EnableApproximateIndexScanSetting {
+	using RETURN_TYPE = bool;
+	static constexpr const char *Name = "enable_approximate_index_scan";
+	static constexpr const char *Description =
+	    "Allow an index whose order is approximate to answer a top-k query (ORDER BY ... LIMIT k), such as a vector "
+	    "similarity search, whose result may then differ from that of a table scan.";
+	static constexpr const char *InputType = "BOOLEAN";
+	static constexpr bool IsDebug = false;
+	static constexpr bool IsDeprecated = false;
+	static constexpr const char *DefaultValue = "true";
+	static constexpr SettingScopeTarget Scope = SettingScopeTarget::GLOBAL_DEFAULT;
+	static constexpr idx_t SettingIndex = NEXT_SETTING_INDEX();
+};
+
 struct EnableBlockAllocatorSetting {
 	using RETURN_TYPE = bool;
 	static constexpr const char *Name = "enable_block_allocator";

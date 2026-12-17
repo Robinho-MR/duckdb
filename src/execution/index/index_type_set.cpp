@@ -14,25 +14,35 @@ void IndexType::AddFilterStrategy(const string &function_name, idx_t key_argumen
 	AddFilterStrategy(std::move(strategy));
 }
 
-void IndexType::AddFilterStrategy(IndexFilterStrategy strategy) {
+namespace {
+
+void CheckStrategy(const IndexFilterStrategy &strategy, const string &index_type, const char *kind) {
 	if (strategy.function_name.empty()) {
-		throw InvalidInputException("A filter strategy of index type \"%s\" has no function name", name);
+		throw InvalidInputException("A %s strategy of index type \"%s\" has no function name", kind, index_type);
 	}
 	if (strategy.function_schema.empty()) {
-		throw InvalidInputException("The filter strategy for function \"%s\" of index type \"%s\" has no schema",
-		                            strategy.function_name, name);
+		throw InvalidInputException("The %s strategy for function \"%s\" of index type \"%s\" has no schema", kind,
+		                            strategy.function_name, index_type);
 	}
 	if (!strategy.argument_types.empty() && strategy.key_argument >= strategy.argument_types.size()) {
-		throw InvalidInputException("The filter strategy for function \"%s\" of index type \"%s\" has its key at "
+		throw InvalidInputException("The %s strategy for function \"%s\" of index type \"%s\" has its key at "
 		                            "argument %llu, but declares %llu argument types",
-		                            strategy.function_name, name, strategy.key_argument,
+		                            kind, strategy.function_name, index_type, strategy.key_argument,
 		                            idx_t(strategy.argument_types.size()));
 	}
+}
+
+bool SameFunction(const IndexFilterStrategy &a, const IndexFilterStrategy &b) {
+	return a.key_argument == b.key_argument && StringUtil::CIEquals(a.function_name, b.function_name) &&
+	       StringUtil::CIEquals(a.function_schema, b.function_schema) && a.argument_types == b.argument_types;
+}
+
+} // namespace
+
+void IndexType::AddFilterStrategy(IndexFilterStrategy strategy) {
+	CheckStrategy(strategy, name, "filter");
 	for (auto &existing : filter_strategies) {
-		if (existing.key_argument != strategy.key_argument ||
-		    !StringUtil::CIEquals(existing.function_name, strategy.function_name) ||
-		    !StringUtil::CIEquals(existing.function_schema, strategy.function_schema) ||
-		    existing.argument_types != strategy.argument_types) {
+		if (!SameFunction(existing, strategy)) {
 			continue;
 		}
 		throw InvalidInputException(
@@ -40,6 +50,19 @@ void IndexType::AddFilterStrategy(IndexFilterStrategy strategy) {
 		    strategy.key_argument, strategy.function_name);
 	}
 	filter_strategies.push_back(std::move(strategy));
+}
+
+void IndexType::AddOrderStrategy(IndexOrderStrategy strategy) {
+	CheckStrategy(strategy, name, "order");
+	for (auto &existing : order_strategies) {
+		if (!SameFunction(existing, strategy) || existing.descending != strategy.descending) {
+			continue;
+		}
+		throw InvalidInputException("Index type \"%s\" already has an order strategy for argument %llu of function "
+		                            "\"%s\" in that direction",
+		                            name, strategy.key_argument, strategy.function_name);
+	}
+	order_strategies.push_back(std::move(strategy));
 }
 
 IndexTypeSet::IndexTypeSet() {

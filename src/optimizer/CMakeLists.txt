@@ -74,6 +74,7 @@ add_library_unity(
   statistics_propagator.cpp
   limit_pushdown.cpp
   topn_optimizer.cpp
+  index_order_scan.cpp
   topn_window_elimination.cpp
   unnest_rewriter.cpp
   window_fusion.cpp

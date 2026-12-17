@@ -12,6 +12,7 @@
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/function/built_in_functions.hpp"
+#include "duckdb/execution/index/index_scan.hpp"
 
 #include "duckdb/storage/table/row_group_order_options.hpp"
 
@@ -19,6 +20,7 @@ namespace duckdb {
 class BoundIndex;
 struct CreateIndexInfo;
 class DuckTableEntry;
+class LogicalGet;
 class TableCatalogEntry;
 
 struct TableScanBindData : public TableFunctionData {
@@ -43,10 +45,15 @@ struct TableScanBindData : public TableFunctionData {
 	unique_ptr<RowGroupOrderOptions> order_options;
 	//! Subset of partition indices to scan, if null, scan all
 	unique_ptr<unordered_set<idx_t>> partitions_to_scan;
+	//! The ORDER BY of a top-k query over the scan that an index may answer, if any
+	unique_ptr<IndexOrderHint> order_hint;
 
 public:
 	bool Equals(const FunctionData &other_p) const override {
 		auto &other = other_p.Cast<TableScanBindData>();
+		if (!order_hint != !other.order_hint || (order_hint && !order_hint->Equals(*other.order_hint))) {
+			return false;
+		}
 		return &other.table == &table;
 	}
 	unique_ptr<FunctionData> Copy() const override {
@@ -59,6 +66,7 @@ public:
 		bind_data->order_options = order_options ? make_uniq<RowGroupOrderOptions>(*order_options) : nullptr;
 		bind_data->partitions_to_scan =
 		    partitions_to_scan ? make_uniq<unordered_set<idx_t>>(*partitions_to_scan) : nullptr;
+		bind_data->order_hint = order_hint ? order_hint->Copy() : nullptr;
 		return std::move(bind_data);
 	}
 };
@@ -67,6 +75,10 @@ public:
 struct TableScanFunction {
 	static void RegisterFunction(BuiltinFunctions &set);
 	static TableFunction GetFunction();
+	//! Whether the get is a scan of a DuckDB table
+	static bool IsTableScan(const LogicalGet &get);
+	//! Whether the get is a table scan an index may answer in the order of a top-k query over it
+	static bool HasIndexOrderHint(const LogicalGet &get);
 };
 
 } // namespace duckdb

@@ -24,6 +24,7 @@ add_library_unity(
   test_capi_v2_identifier.cpp
   test_capi_v2_index_type.cpp
   test_capi_v2_index_type_maintenance.cpp
+  test_capi_v2_index_type_order.cpp
   test_capi_v2_log_sink.cpp
   test_capi_v2_query_metrics.cpp
   test_capi_v2_logging.cpp
