@@ -2379,6 +2379,9 @@ public:
 
 	/// The value rendered the way DuckDB prints it, e.g. in query output.
 	auto ToText() const -> std::string;
+	/// The value rendered as a SQL literal that evaluates back to an equal value, e.g. `'it''s'` or
+	/// `'2024-01-01'::DATE`. Numbers are written bare, so they read back as the type a SQL number literal takes.
+	auto ToSQLString() const -> std::string;
 
 	/// Casts the value to another type, following the same rules as a SQL cast.
 	/// @param factory The factory supplying the casts.
@@ -3914,6 +3917,20 @@ public:
 	/// @param type The type every such named argument is cast to.
 	auto AddKwargs(const std::string &name, const LogicalType &type) -> FunctionSignature &;
 
+	/// Adds a positional-only parameter without a name, after the positional-only parameters added so far.
+	/// @param type The parameter's type.
+	auto AddParameter(const LogicalType &type) -> FunctionSignature &;
+
+	/// Adds an option to the typed `**kwargs` parameter, declaring it on the first call. A typed `**kwargs` accepts
+	/// only the options it declares, each cast to its type; an option the caller leaves out is not passed at all, so
+	/// it can be told apart from an explicit NULL. The options take no part in overload resolution.
+	/// @param kwargs_name The name of the `**kwargs` parameter.
+	/// @param name The name of the option.
+	/// @param type The option's type.
+	/// @throws InvalidInputException When the signature has an untyped `**kwargs`, or a typed one of another name.
+	auto AddTypedKwarg(const std::string &kwargs_name, const std::string &name, const LogicalType &type)
+	    -> FunctionSignature &;
+
 	/// Sets the return type. Overwrites any prior return type.
 	/// @param type The return type.
 	auto SetReturnType(const LogicalType &type) -> FunctionSignature &;
@@ -5161,6 +5178,7 @@ class TableFunction final : public detail::Handle<TableFunction> {
 
 public:
 	class BindInput;
+	class BindReplaceInput;
 	class InitGlobalInput;
 	class InitLocalInput;
 	class ExecInput;
@@ -5188,6 +5206,9 @@ public:
 
 	/// Called once per query while the function call is bound; declares the columns the function returns. Required.
 	using BindCallback = void (*)(BindInput &input);
+	/// Called before the bind callback for each call site; may replace the call by a query, in which case the bind
+	/// callback does not run for it. Optional; unstable API.
+	using BindReplaceCallback = void (*)(BindReplaceInput &input);
 	/// Called once per scan, before the first `ExecCallback`. Optional.
 	using InitGlobalCallback = void (*)(InitGlobalInput &input);
 	/// Called once per scanning thread, before the first `ExecCallback` on it. Optional.
@@ -5305,6 +5326,9 @@ public:
 	}
 
 	auto SetBindCallback(BindCallback callback) & -> TableFunction &;
+	/// Sets the callback that may replace a call by a query before it is bound; see `BindReplaceCallback`. Unstable
+	/// API.
+	auto SetBindReplaceCallback(BindReplaceCallback callback) & -> TableFunction &;
 	auto SetInitGlobalCallback(InitGlobalCallback callback) & -> TableFunction &;
 	auto SetInitLocalCallback(InitLocalCallback callback) & -> TableFunction &;
 	auto SetExecCallback(ExecCallback callback) & -> TableFunction &;
@@ -5371,6 +5395,7 @@ private:
 	auto SetUserDataInternal(void *data, void (*destructor)(void *)) -> void;
 
 	BindCallback bind_callback = nullptr;
+	BindReplaceCallback bind_replace_callback = nullptr;
 	InitGlobalCallback init_global_callback = nullptr;
 	InitLocalCallback init_local_callback = nullptr;
 	ExecCallback exec_callback = nullptr;
@@ -5390,6 +5415,33 @@ private:
 	bool has_operator = false;
 
 public:
+	/// What the bind replace callback works with: the arguments of the call. Borrowed, valid only for the callback
+	/// duration. Setting bind data fails. Unstable API.
+	class BindReplaceInput final : public FunctionBindInput {
+		friend detail::HandleFactory;
+
+	public:
+		/// Replaces the call by a query: a single `SELECT` statement, bound in place of the call as a subquery, whose
+		/// columns become the call's. Calling it again replaces the query.
+		/// @throws Exception When the text does not parse or is not a single `SELECT` statement.
+		auto ReplaceWithQuery(std::string_view query) -> void;
+
+		/// The user data set via `TableFunction::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+
+	private:
+		BindReplaceInput(void *args, void *result, void *context) : FunctionBindInput(args, context), result(result) {
+		}
+
+		void *result;
+
+		void *GetUserDataInternal() const;
+	};
+
 	/// What the bind callback works with. Borrowed, valid only for the callback duration.
 	class BindInput final : public FunctionBindInput {
 		friend detail::HandleFactory;
