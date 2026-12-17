@@ -107,38 +107,38 @@ static unique_ptr<CV2HttpResponse> SendRequest(DatabaseInstance &db, optional_pt
 			    response_body.append(const_char_ptr_cast(data), len);
 			    return true;
 		    });
-		info.try_request = true;
+		info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 		response = http_util.Request(info, client);
 		break;
 	}
 	case RequestType::POST_REQUEST: {
 		PostRequestInfo info(request.url, headers, *params, body, request.body.size());
-		info.try_request = true;
+		info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 		response = http_util.Request(info, client);
 		response_body = std::move(info.buffer_out);
 		break;
 	}
 	case RequestType::PUT_REQUEST: {
 		PutRequestInfo info(request.url, headers, *params, body, request.body.size(), request.content_type);
-		info.try_request = true;
+		info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 		response = http_util.Request(info, client);
 		break;
 	}
 	case RequestType::HEAD_REQUEST: {
 		HeadRequestInfo info(request.url, headers, *params);
-		info.try_request = true;
+		info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 		response = http_util.Request(info, client);
 		break;
 	}
 	case RequestType::DELETE_REQUEST: {
 		DeleteRequestInfo info(request.url, headers, *params);
-		info.try_request = true;
+		info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 		response = http_util.Request(info, client);
 		break;
 	}
 	default: {
 		OptionsRequestInfo info(request.url, headers, *params);
-		info.try_request = true;
+		info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 		response = http_util.Request(info, client);
 		break;
 	}
