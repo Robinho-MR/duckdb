@@ -597,6 +597,27 @@ TEST_CASE("V2: value_to_string null handle / short buffer", "[capi_v2][value][to
 	duckdb_v2_value_destroy(&v);
 }
 
+TEST_CASE("V2: value_to_sql_string renders a literal that reads back", "[capi_v2][value][to_string]") {
+	EnvFixture fx;
+	char buf[64] = {};
+	idx_t len = 0;
+	REQUIRE(duckdb_v2_value_to_sql_string(nullptr, buf, sizeof(buf), &len, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+
+	duckdb_v2_value_handle text = nullptr;
+	REQUIRE(duckdb_v2_value_create_varchar(fx.factory, "it's", 4, &text, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_value_to_sql_string(text, nullptr, 0, &len, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(len == 7);
+	REQUIRE(duckdb_v2_value_to_sql_string(text, buf, len, &len, nullptr) == DUCKDB_V2_ERROR_INPUT_OBJECT_SIZE);
+	REQUIRE(duckdb_v2_value_to_sql_string(text, buf, len + 1, &len, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(std::string(buf) == "'it''s'");
+	duckdb_v2_value_destroy(&text);
+
+	auto number = MakeInt32Value(fx.factory, -7);
+	REQUIRE(duckdb_v2_value_to_sql_string(number, buf, sizeof(buf), &len, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(std::string(buf) == "-7");
+	duckdb_v2_value_destroy(&number);
+}
+
 // ===========================================================================
 // BIGNUM — the codec pair translates between a magnitude + sign and the
 // opaque storage bytes. Neither direction allocates on the caller's behalf.

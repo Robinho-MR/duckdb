@@ -1949,6 +1949,10 @@ auto Value::ToText() const -> std::string {
 	return RenderText(duckdb_v2_value_to_string, handle());
 }
 
+auto Value::ToSQLString() const -> std::string {
+	return RenderText(duckdb_v2_value_to_sql_string, handle());
+}
+
 auto Value::Cast(Factory &factory, const LogicalType &target) const -> Value {
 	duckdb_v2_value_handle value = nullptr;
 	CheckedAPICall(duckdb_v2_value_cast, factory.handle(), handle(), target.handle(), &value);
@@ -3688,6 +3692,20 @@ auto FunctionSignature::AddKwargs(const std::string &name, const LogicalType &ty
 	return AddParameter(name, type, FunctionParameterKind::NAMED_VARIADIC);
 }
 
+auto FunctionSignature::AddParameter(const LogicalType &type) -> FunctionSignature & {
+	CheckedAPICall(duckdb_v2_function_signature_add_unnamed_parameter,
+	               static_cast<duckdb_v2_function_signature_handle>(handle()), type.handle());
+	return *this;
+}
+
+auto FunctionSignature::AddTypedKwarg(const std::string &kwargs_name, const std::string &name, const LogicalType &type)
+    -> FunctionSignature & {
+	CheckedAPICall(duckdb_v2_function_signature_add_typed_kwarg,
+	               static_cast<duckdb_v2_function_signature_handle>(handle()), kwargs_name.data(), kwargs_name.size(),
+	               name.data(), name.size(), type.handle());
+	return *this;
+}
+
 //----------------------------------------------------------------------------------------------------------------------
 // Function Bind Input
 //----------------------------------------------------------------------------------------------------------------------
@@ -4992,6 +5010,7 @@ namespace {
 // inside it. Owned by the registered function, freed at engine teardown.
 struct TableFunctionInfo {
 	TableFunction::BindCallback bind_callback = nullptr;
+	TableFunction::BindReplaceCallback bind_replace_callback = nullptr;
 	TableFunction::InitGlobalCallback init_global_callback = nullptr;
 	TableFunction::InitLocalCallback init_local_callback = nullptr;
 	TableFunction::ExecCallback exec_callback = nullptr;
@@ -5025,9 +5044,9 @@ struct TableFunctionInfo {
 	}
 
 	bool operator==(const TableFunctionInfo &other) const {
-		return bind_callback == other.bind_callback && init_global_callback == other.init_global_callback &&
-		       init_local_callback == other.init_local_callback && exec_callback == other.exec_callback &&
-		       progress_callback == other.progress_callback &&
+		return bind_callback == other.bind_callback && bind_replace_callback == other.bind_replace_callback &&
+		       init_global_callback == other.init_global_callback && init_local_callback == other.init_local_callback &&
+		       exec_callback == other.exec_callback && progress_callback == other.progress_callback &&
 		       filter_pushdown_callback == other.filter_pushdown_callback &&
 		       partition_data_callback == other.partition_data_callback &&
 		       partitioning_callback == other.partitioning_callback &&
@@ -5161,6 +5180,42 @@ auto TableFunction::SetBindCallback(BindCallback callback) & -> TableFunction & 
 	CheckedAPICall(duckdb_v2_table_function_set_bind_callback, handle(), trampoline);
 	bind_callback = callback;
 	return *this;
+}
+
+auto TableFunction::SetBindReplaceCallback(BindReplaceCallback callback) & -> TableFunction & {
+	if (!callback) {
+		CheckedAPICall(duckdb_v2_table_function_set_bind_replace_callback, handle(), nullptr);
+		bind_replace_callback = nullptr;
+		return *this;
+	}
+
+	static auto trampoline = [](duckdb_v2_function_bind_info_handle info,
+	                            duckdb_v2_table_function_bind_replace_info_handle result,
+	                            duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *user_data = nullptr;
+			CheckedAPICall(duckdb_v2_function_bind_get_user_data, info, &user_data);
+			const auto &function = *static_cast<TableFunctionInfo *>(user_data);
+
+			auto input = detail::HandleFactory::Make<BindReplaceInput>(
+			    static_cast<void *>(info), static_cast<void *>(result), static_cast<void *>(context));
+			function.bind_replace_callback(input);
+		});
+	};
+
+	CheckedAPICall(duckdb_v2_table_function_set_bind_replace_callback, handle(), trampoline);
+	bind_replace_callback = callback;
+	return *this;
+}
+
+auto TableFunction::BindReplaceInput::ReplaceWithQuery(std::string_view query) -> void {
+	CheckedAPICall(duckdb_v2_table_function_bind_replace_set_query,
+	               static_cast<duckdb_v2_table_function_bind_replace_info_handle>(result), query.data(), query.size());
+}
+
+void *TableFunction::BindReplaceInput::GetUserDataInternal() const {
+	const auto &function = *static_cast<const TableFunctionInfo *>(GetFunctionInfo());
+	return RequireUserData(function.user_data);
 }
 
 auto TableFunction::SetInitGlobalCallback(InitGlobalCallback callback) & -> TableFunction & {
@@ -5529,6 +5584,7 @@ auto TableFunction::PrepareRegistration() -> void {
 	    bind_callback, init_global_callback, init_local_callback, exec_callback, progress_callback,
 	    filter_pushdown_callback, partition_data_callback, partitioning_callback, claim_batch_callback,
 	    get_bind_info_callback, stats_callback, metrics_callback, to_string_callback, std::move(user_data)));
+	info->bind_replace_callback = bind_replace_callback;
 	duckdb_v2_opaque opaque {info.get(), detail::TypedDelete<TableFunctionInfo>,
 	                         detail::TypedEquals<TableFunctionInfo>};
 	CheckedAPICall(duckdb_v2_table_function_set_user_data, handle(), &opaque);
