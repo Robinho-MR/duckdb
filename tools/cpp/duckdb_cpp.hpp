@@ -8660,6 +8660,7 @@ public:
 class VirtualCatalogTransaction;
 class VirtualDatabase;
 class VirtualCatalogEntry;
+class VirtualIndexEntry;
 class VirtualSchemaEntry;
 class VirtualTableEntry;
 class VirtualViewEntry;
@@ -9032,6 +9033,7 @@ class VirtualCatalogEntry : public detail::VirtualCatalogObject {
 	friend class VirtualSchemaEntry;
 	friend class VirtualTableEntry;
 	friend class VirtualViewEntry;
+	friend class VirtualIndexEntry;
 
 public:
 	~VirtualCatalogEntry() override;
@@ -9040,7 +9042,7 @@ public:
 	auto GetName() const -> std::string_view;
 
 private:
-	enum class Kind : uint8_t { SCHEMA, TABLE, VIEW };
+	enum class Kind : uint8_t { SCHEMA, TABLE, VIEW, INDEX };
 
 	explicit VirtualCatalogEntry(Kind kind) : kind(kind), entry(nullptr) {
 	}
@@ -9061,6 +9063,10 @@ public:
 	class ViewCreateInput;
 	class TableDropInput;
 	class ViewDropInput;
+	class IndexFindInput;
+	class IndexListInput;
+	class IndexCreateInput;
+	class IndexDropInput;
 	class TableAlterInput;
 
 	/// What an `ALTER TABLE` does.
@@ -9104,6 +9110,17 @@ public:
 	/// the table as it is after the alteration from then on, and `table` has to outlive the transactions that still
 	/// use it. Fails as not supported unless overridden.
 	virtual auto AlterTable(VirtualTableEntry &table, TableAlterInput &input) -> void;
+
+	/// The index of the given name, or null when the schema has none. Indexes have a namespace of their own. Finds
+	/// none unless overridden.
+	virtual auto FindIndex(IndexFindInput &input) -> VirtualIndexEntry *;
+	/// Adds every index of the schema to the input, e.g. for `duckdb_indexes()`. Lists none unless overridden.
+	virtual auto ListIndexes(IndexListInput &input) -> void;
+	/// Creates the index `CREATE INDEX` asks for on `table` in the backing store, and may return the entry built for
+	/// it. Only called for a name `FindIndex` does not find. Fails as not supported unless overridden.
+	virtual auto CreateIndex(VirtualTableEntry &table, IndexCreateInput &input) -> VirtualIndexEntry *;
+	/// Drops an index `FindIndex` found: see `DropTable`. Fails as not supported unless overridden.
+	virtual auto DropIndex(VirtualIndexEntry &index, IndexDropInput &input) -> void;
 
 protected:
 	/// Builds a schema of `database` named `name`.
@@ -9250,6 +9267,70 @@ public:
 		}
 
 		void *info;
+	};
+
+	/// What `FindIndex` works with. Borrowed, valid only for the call.
+	class IndexFindInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The name to resolve, as written in the statement. Borrowed, valid only for the call.
+		auto GetName() const -> std::string_view;
+
+	private:
+		IndexFindInput(void *info, void *transaction, void *context)
+		    : VirtualCatalogInput(transaction, context), info(info) {
+		}
+
+		void *info;
+	};
+
+	/// What `ListIndexes` works with. Borrowed, valid only for the call.
+	class IndexListInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// Adds an index of this schema to the listing. An index added twice is listed once.
+		auto Add(VirtualIndexEntry &index) -> void;
+
+	private:
+		IndexListInput(void *info, void *transaction, void *context)
+		    : VirtualCatalogInput(transaction, context), info(info) {
+		}
+
+		void *info;
+	};
+
+	/// What `CreateIndex` works with: the index `CREATE INDEX` describes. Borrowed, valid only for the call.
+	class IndexCreateInput final : public VirtualCatalogCreateInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// Whether the index is a `UNIQUE` index.
+		auto IsUnique() const -> bool;
+		/// How many expressions the index has.
+		auto GetExpressionCount() const -> idx_t;
+		/// An expression as SQL text, in DuckDB's dialect, with unqualified column references, e.g. `lower(b)`.
+		/// Borrowed, valid only for the call.
+		/// @param index Expression index in [0, GetExpressionCount()).
+		auto GetExpression(idx_t index) const -> std::string_view;
+
+	private:
+		IndexCreateInput(void *info, void *index_info, void *transaction, void *context)
+		    : VirtualCatalogCreateInput(info, transaction, context), index_info(index_info) {
+		}
+
+		void *index_info;
+	};
+
+	/// What `DropIndex` works with. Borrowed, valid only for the call.
+	class IndexDropInput final : public VirtualCatalogDropInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	private:
+		IndexDropInput(void *info, void *transaction, void *context)
+		    : VirtualCatalogDropInput(info, transaction, context) {
+		}
 	};
 };
 
@@ -9622,6 +9703,27 @@ public:
 	VirtualViewEntry(VirtualSchemaEntry &schema, const VirtualViewInfo &info);
 
 	/// The schema the view belongs to.
+	auto GetSchema() const -> VirtualSchemaEntry & {
+		return schema;
+	}
+
+private:
+	VirtualSchemaEntry &schema;
+};
+
+/// An index of a table of a virtual catalog, described by a `CREATE INDEX` statement. Derive from it to carry the
+/// state of the index. DuckDB lists and drops it, and never reads or maintains it itself.
+class VirtualIndexEntry : public VirtualCatalogEntry {
+	friend struct detail::VirtualCatalogAccess;
+
+public:
+	/// Builds an index of `table` from a `CREATE INDEX` statement in DuckDB's dialect. The catalog, schema and table
+	/// the statement names are ignored.
+	/// @throws InvalidInputException When the SQL is not a single `CREATE INDEX`, or refers to a column the table
+	/// does not have.
+	VirtualIndexEntry(VirtualTableEntry &table, std::string_view sql);
+
+	/// The schema the index belongs to: the schema of its table.
 	auto GetSchema() const -> VirtualSchemaEntry & {
 		return schema;
 	}
