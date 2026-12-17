@@ -159,10 +159,13 @@ TEST_CASE("V2 extension: the C++ API runs a callback after each extension that l
 	REQUIRE_NO_FAIL(con.Query("CALL enable_logging()"));
 	REQUIRE_NO_FAIL(con.Query("SET logging_level='info'"));
 
-	// The demo registers its callback through Extension::OnExtensionLoaded, which does not see its own load
+	// The demo registers its callback through Extension::OnExtensionLoaded, which also sees the demo's own load finish
 	db.LoadStaticCAPIExtensionV2("cpp_api_static_demo", cpp_api_static_demo_init_c_api_v2);
 	db.LoadStaticCAPIExtensionV2("capi_v2_static_noop", capi_v2_static_noop_init_c_api_v2);
 
-	auto logs = con.Query("SELECT message FROM duckdb_logs WHERE type = 'CppApiStaticDemo' AND message LIKE '%saw%'");
-	REQUIRE(CHECK_COLUMN(logs, 0, {"cpp_api_static_demo saw capi_v2_static_noop load"}));
+	auto logs = con.Query("SELECT message FROM duckdb_logs WHERE type = 'CppApiStaticDemo' AND message LIKE '%saw%' "
+	                      "ORDER BY message");
+	REQUIRE(CHECK_COLUMN(
+	    logs, 0,
+	    {"cpp_api_static_demo saw capi_v2_static_noop load", "cpp_api_static_demo saw cpp_api_static_demo load"}));
 }
