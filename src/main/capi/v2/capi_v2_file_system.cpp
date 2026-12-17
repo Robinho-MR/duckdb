@@ -284,6 +284,37 @@ DUCKDB_V2_ERROR duckdb_v2_file_system_path_expand(duckdb_v2_file_system_handle f
 	});
 }
 
+DUCKDB_V2_ERROR duckdb_v2_file_system_path_canonicalize(duckdb_v2_file_system_handle file_system, const char *path,
+                                                        idx_t path_length, duckdb_v2_text_sink_fn sink, void *user_data,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(file_system);
+	DUCKDB_CHECK_STR_ARG(path, path_length);
+	DUCKDB_CHECK_ARG(sink);
+	return WithErrorHandler(err, [&]() {
+		duckdb::string canonical;
+		{
+			auto &slot = *Convert(file_system);
+			CV2FileSystemOperation operation(slot);
+			canonical = slot.fs.CanonicalizePath(duckdb::string(Convert(path, path_length)));
+		}
+		InvokeTextSink(sink, canonical, user_data);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_file_system_path_can_access(duckdb_v2_file_system_handle file_system, const char *path,
+                                                      idx_t path_length, bool *out_can_access,
+                                                      duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(file_system);
+	DUCKDB_CHECK_STR_ARG(path, path_length);
+	DUCKDB_CHECK_ARG(out_can_access);
+	return WithErrorHandler(err, [&]() {
+		auto &slot = *Convert(file_system);
+		auto &config = duckdb::DBConfig::GetConfig(slot.query.GetDatabase());
+		*out_can_access = config.CanAccessFile(slot.query, duckdb::string(Convert(path, path_length)),
+		                                       duckdb::FileType::FILE_TYPE_REGULAR);
+	});
+}
+
 DUCKDB_V2_ERROR duckdb_v2_file_system_path_glob(duckdb_v2_file_system_handle file_system, const char *pattern,
                                                 idx_t pattern_length,
                                                 duckdb_v2_file_system_path_glob_callback_fn callback, void *user_data,

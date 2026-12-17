@@ -7791,6 +7791,27 @@ auto FileSystem::Expand(const std::string &path) const -> std::string {
 	return out;
 }
 
+auto FileSystem::CanAccess(const std::string &path) const -> bool {
+	auto path_str = ToStr(path);
+	bool can_access = false;
+	CheckedAPICall(duckdb_v2_file_system_path_can_access, handle(), path_str.data(), path_str.size(), &can_access);
+	return can_access;
+}
+
+auto FileSystem::Canonicalize(const std::string &path) const -> std::string {
+	auto sink = [](const char *text, idx_t text_length, void *user_data, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&] {
+			if (text && text_length) {
+				static_cast<std::string *>(user_data)->assign(text, text_length);
+			}
+		});
+	};
+	auto path_str = ToStr(path);
+	std::string out;
+	CheckedAPICall(duckdb_v2_file_system_path_canonicalize, handle(), path_str.data(), path_str.size(), sink, &out);
+	return out;
+}
+
 auto FileSystem::Glob(const std::string &pattern) const -> std::vector<std::string> {
 	auto callback = [](const char *path, idx_t path_length, void *user_data, duckdb_v2_error_info_handle *err) {
 		WithExceptionGuard(
