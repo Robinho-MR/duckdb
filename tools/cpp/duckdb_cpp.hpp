@@ -132,6 +132,9 @@ class VirtualFileSystem;
 class Secret;
 class SecretFunction;
 class SecretStorage;
+class InstanceRef;
+struct HttpRequest;
+struct HttpResponse;
 class ForwardingDatabaseType;
 class ExternalResourceType;
 class ContextState;
@@ -749,6 +752,12 @@ public:
 	/// callback returns: a commit while it is still open rolls the transaction back.
 	/// @throws Exception When the context has no active transaction or the transaction was aborted.
 	auto ConnectInTransaction() const -> Connection;
+	/// A weak reference to the database of this context, for work that outlives the call, e.g. on threads of another
+	/// library. Unstable API.
+	auto GetInstanceRef() const -> InstanceRef;
+	/// Sends an HTTP request through the HTTP layer of the database, once, with the HTTP settings and log of this
+	/// context; see `InstanceRef::SendHttpRequest`. Unstable API.
+	auto SendHttpRequest(const HttpRequest &request) const -> HttpResponse;
 
 	/// Throws `InterruptException` when the query of this context was interrupted, e.g. canceled or past the
 	/// `max_execution_time` setting. A callback that runs long without returning calls it now and then. Cheap.
@@ -8532,6 +8541,76 @@ public:
 
 		void *GetUserDataInternal() const;
 	};
+};
+
+//----------------------------------------------------------------------------------------------------------------------
+// Instance Reference
+//----------------------------------------------------------------------------------------------------------------------
+
+/// The method of an HTTP request. The names stay clear of the `<windows.h>` macros.
+enum class HttpMethod : uint8_t {
+	HTTP_GET = 0,
+	HTTP_POST = 1,
+	HTTP_PUT = 2,
+	HTTP_HEAD = 3,
+	HTTP_DELETE = 4,
+	HTTP_OPTIONS = 5,
+};
+
+/// An HTTP request to send with `InstanceRef::SendHttpRequest`.
+struct HttpRequest {
+	HttpMethod method = HttpMethod::HTTP_GET;
+	std::string url;
+	/// Replace the headers of the same name DuckDB adds to every request, such as `User-Agent`.
+	std::vector<std::pair<std::string, std::string>> headers;
+	/// The body of a POST or PUT request; other methods send none.
+	std::string body;
+	/// The content type of a PUT body.
+	std::string content_type;
+};
+
+/// What an HTTP request got back.
+struct HttpResponse {
+	/// The status code, or 0 when the request got no response.
+	int32_t status = 0;
+	/// Why the request got no response; empty when it got one.
+	std::string error;
+	std::vector<std::pair<std::string, std::string>> headers;
+	std::string body;
+};
+
+/// A weak reference to a database instance: it does not keep the database open, and once the database closes every
+/// call through it throws `InvalidConfigurationException`. Copyable and thread-safe. Unstable API.
+class InstanceRef final : public detail::Handle<InstanceRef> {
+	friend detail::HandleFactory;
+
+public:
+	InstanceRef(const InstanceRef &other);
+	InstanceRef &operator=(const InstanceRef &other);
+	InstanceRef(InstanceRef &&) noexcept = default;
+	InstanceRef &operator=(InstanceRef &&) noexcept = default;
+
+	~InstanceRef() override;
+
+	/// Whether the database is still open. It may close right after.
+	auto IsAlive() const -> bool;
+	/// Whether both refer to the same database, also once it is closed.
+	auto IsSame(const InstanceRef &other) const -> bool;
+	/// The global value of a setting, extension options included, or nothing when it has none.
+	auto GetSetting(std::string_view name) const -> std::optional<Value>;
+	/// Loads an extension of DuckDB's the way autoloading does.
+	/// @return Whether the extension is loaded now.
+	auto TryAutoloadExtension(std::string_view name) const -> bool;
+	/// The name of the HTTP layer requests go through: `Built-In` for DuckDB's own, which sends GET requests only, or
+	/// the name an extension such as httpfs gives its own.
+	auto GetHttpTransportName() const -> std::string;
+	/// Sends an HTTP request through the HTTP layer of the database, once, with its HTTP settings, default headers and
+	/// log, on the calling thread. A response with an error status is a response; a request that got none returns a
+	/// response of status 0 with the reason in `error`.
+	auto SendHttpRequest(const HttpRequest &request) const -> HttpResponse;
+
+private:
+	explicit InstanceRef(void *impl);
 };
 
 //----------------------------------------------------------------------------------------------------------------------
