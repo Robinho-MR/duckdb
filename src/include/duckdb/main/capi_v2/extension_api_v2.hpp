@@ -2247,6 +2247,19 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_index_type_add_strategy)
 	(duckdb_v2_index_type_handle type, DUCKDB_V2_INDEX_STRATEGY_KIND kind, idx_t strategy_id,
 	 duckdb_v2_index_strategy_handle *out_strategy, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_connection_create_from_context)
+	(duckdb_v2_context_handle ctx, duckdb_v2_connection_handle *out_conn, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_autoload_extension)
+	(duckdb_v2_context_handle ctx, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_get_environment_variable)
+	(duckdb_v2_context_handle ctx, const char *name, idx_t name_length, const char **value, idx_t *value_length,
+	 bool *present, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_get_extension_repository)
+	(duckdb_v2_context_handle ctx, const char *name, idx_t name_length, const char **path, idx_t *path_length,
+	 const char **host, idx_t *host_length, bool *present, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_is_extension_installed_from)
+	(duckdb_v2_context_handle ctx, const char *extension, idx_t extension_length, const char *repository,
+	 idx_t repository_length, bool *installed, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_copy_from_set_table_function)
 	(duckdb_v2_copy_function_handle function, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_count)
@@ -3246,6 +3259,11 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_index_strategy_set_function_schema = duckdb_v2_index_strategy_set_function_schema;
 	result.duckdb_v2_index_strategy_set_key_argument = duckdb_v2_index_strategy_set_key_argument;
 	result.duckdb_v2_index_type_add_strategy = duckdb_v2_index_type_add_strategy;
+	result.duckdb_v2_connection_create_from_context = duckdb_v2_connection_create_from_context;
+	result.duckdb_v2_context_autoload_extension = duckdb_v2_context_autoload_extension;
+	result.duckdb_v2_context_get_environment_variable = duckdb_v2_context_get_environment_variable;
+	result.duckdb_v2_context_get_extension_repository = duckdb_v2_context_get_extension_repository;
+	result.duckdb_v2_context_is_extension_installed_from = duckdb_v2_context_is_extension_installed_from;
 	result.duckdb_v2_copy_from_set_table_function = duckdb_v2_copy_from_set_table_function;
 	result.duckdb_v2_table_function_bind_get_expected_column_count =
 	    duckdb_v2_table_function_bind_get_expected_column_count;
