@@ -1712,6 +1712,27 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_interrupt_check(duckdb_v2_context
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves whether the transaction of a context is an auto-commit transaction.
+ *
+ * An auto-commit transaction runs a single statement and commits when it ends; the statements after `BEGIN` run in an
+ * explicit transaction instead. Use it e.g. to read a backing store through other connections, whose snapshots then
+ * cannot differ from one the transaction took in an earlier statement.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param ctx The context. It must have an active transaction.
+ * @param out_auto_commit Receives whether the transaction is an auto-commit transaction.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_is_auto_commit(duckdb_v2_context_handle ctx, bool *out_auto_commit,
+                                                              duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Destroys the connection.
  *
  * Always succeeds. Releases the connection's reference on the underlying database instance, which survives for as long
@@ -20309,6 +20330,44 @@ typedef enum DUCKDB_V2_TABLE_OPERATOR_INPUT {
 	DUCKDB_V2_TABLE_OPERATOR_INPUT_MAX_ENUM = 0x7FFFFFFF,
 } DUCKDB_V2_TABLE_OPERATOR_INPUT;
 
+/*!
+ * What a statement that consists of a call of a table function returns, e.g. `CALL f()` or `FROM f()`. Set with
+ * `duckdb_v2_table_function_bind_set_statement_result()`.
+ */
+typedef enum DUCKDB_V2_TABLE_STATEMENT_RESULT {
+	//! The rows the function produces, like any query.
+	DUCKDB_V2_TABLE_STATEMENT_RESULT_QUERY_RESULT = 0,
+
+	/*!
+	 * The number of rows the statement changed, like `INSERT`, `UPDATE` and `DELETE` report it: the function produces a
+	 * single row with a single `BIGINT` column holding it.
+	 */
+	DUCKDB_V2_TABLE_STATEMENT_RESULT_CHANGED_ROWS = 1,
+
+	//! Nothing, like DDL statements. The rows the function produces are discarded.
+	DUCKDB_V2_TABLE_STATEMENT_RESULT_NOTHING = 2,
+	DUCKDB_V2_TABLE_STATEMENT_RESULT_MAX_ENUM = 0x7FFFFFFF,
+} DUCKDB_V2_TABLE_STATEMENT_RESULT;
+
+/*!
+ * How a call of a table function accesses an attached database, registered with
+ * `duckdb_v2_table_function_bind_register_database_access()`.
+ */
+typedef enum DUCKDB_V2_TABLE_DATABASE_ACCESS {
+	//! The call reads the database.
+	DUCKDB_V2_TABLE_DATABASE_ACCESS_READ = 0,
+
+	//! The call changes the data of the database.
+	DUCKDB_V2_TABLE_DATABASE_ACCESS_MODIFY_DATA = 1,
+
+	/*!
+	 * The call changes the data and the catalog of the database, e.g. creates or alters a table: prepared statements
+	 * that use the database are bound again before they run next.
+	 */
+	DUCKDB_V2_TABLE_DATABASE_ACCESS_ALTER_CATALOG = 2,
+	DUCKDB_V2_TABLE_DATABASE_ACCESS_MAX_ENUM = 0x7FFFFFFF,
+} DUCKDB_V2_TABLE_DATABASE_ACCESS;
+
 /* --- Struct forward declarations for table --- */
 
 /* --- Types for table --- */
@@ -20799,6 +20858,54 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_bind_set_cardinality(
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_bind_set_order_preservation(
     duckdb_v2_table_function_bind_info_handle info, DUCKDB_V2_ORDER_PRESERVATION order,
     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets what a statement consisting of this call of the function returns, e.g. `CALL f()` or `FROM f()`: the rows of the
+ * function, the number of rows it changed, or nothing. A call in any other query, e.g. a join, always produces its
+ * rows. Defaults to `TABLE_STATEMENT_RESULT_QUERY_RESULT`. With `TABLE_STATEMENT_RESULT_CHANGED_ROWS` the function must
+ * produce a single row with a single `BIGINT` column. Fails with `ERROR_INPUT_INVALID` when result is not one of the
+ * enum's declared values.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The bind info handle.
+ * @param result What the statement returns.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_bind_set_statement_result(
+    duckdb_v2_table_function_bind_info_handle info, DUCKDB_V2_TABLE_STATEMENT_RESULT result,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Registers that this call of the function reads or changes the attached database with the given name, as DuckDB
+ * registers the databases a statement uses itself. DuckDB then checks the transaction against it like against any
+ * statement: a change fails in a read-only transaction or database, and a transaction cannot change two databases. A
+ * change of the catalog also binds prepared statements that use the database again before they run next. Fails with
+ * `ERROR_INPUT_INVALID` when access is not one of the enum's declared values, and with `ERROR_CATALOG` when no database
+ * with the name is attached. A bind outside of a statement, e.g. of a function called by another function, registers
+ * nothing.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The bind info handle.
+ * @param database The name of the attached database. Not required to be null-terminated.
+ * @param database_length The length of `database` in bytes.
+ * @param access How the call accesses the database.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_bind_register_database_access(
+    duckdb_v2_table_function_bind_info_handle info, const char *database, idx_t database_length,
+    DUCKDB_V2_TABLE_DATABASE_ACCESS access, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -26587,6 +26694,104 @@ duckdb_v2_vcatalog_table_alter_get_column_default(duckdb_v2_vcatalog_table_alter
 /* --- Struct definitions for vcatalog_alter --- */
 
 /* ============================================================================
+ * MODULE: vcatalog_database
+ * ============================================================================ */
+
+/* --- Enums for vcatalog_database --- */
+
+/* --- Struct forward declarations for vcatalog_database --- */
+
+/* --- Types for vcatalog_database --- */
+
+/* --- Constants for vcatalog_database --- */
+
+/* --- Function pointer typedefs for vcatalog_database --- */
+
+/* --- Functions for vcatalog_database --- */
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Finds the database attached under the given name that was attached with the vcatalog registered under the given name,
+ * as the connection of the context sees it.
+ *
+ * `database` receives null when no database is attached under the name, or when it is a database of another type. The
+ * handle is borrowed and valid while the database stays attached: use it within the call that received the context. Use
+ * it e.g. from the bind callback of a table function that takes the name of a database.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param context The context of the connection to look in.
+ * @param vcatalog_name The name the vcatalog was registered under. Borrowed and copied.
+ * @param vcatalog_name_length The length of `vcatalog_name` in bytes. `vcatalog_name` must be valid UTF-8, need not be
+ * null-terminated, and may be NULL only when this is 0.
+ * @param database_name The name the database is attached under. Borrowed and copied.
+ * @param database_name_length The length of `database_name` in bytes. `database_name` must be valid UTF-8, need not be
+ * null-terminated, and may be NULL only when this is 0.
+ * @param database Receives the borrowed database handle, or null.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_find(duckdb_v2_context_handle context,
+                                                              const char *vcatalog_name, idx_t vcatalog_name_length,
+                                                              const char *database_name, idx_t database_name_length,
+                                                              duckdb_v2_vcatalog_database_handle *database,
+                                                              duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the transaction state of the transaction the connection of the context runs on the database, beginning the
+ * transaction on the database first when the connection's transaction has not used it yet.
+ *
+ * With `modifies` set, the transaction also counts as writing to the database: this fails when the transaction is
+ * read-only, or already writes to another database. Use it e.g. to run a query of the backing store in the transaction
+ * of the statement calling a table function.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param database The database.
+ * @param context The context of the connection whose transaction to use.
+ * @param modifies Whether the caller writes to the database in the transaction.
+ * @param data Receives the transaction state pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_get_transaction_state(
+    duckdb_v2_vcatalog_database_handle database, duckdb_v2_context_handle context, bool modifies, void **data,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves whether the transaction of the connection of the context writes to the database.
+ *
+ * It does when one of its statements wrote to the database, or the statement that runs writes to it: when a statement
+ * runs, its scans are initialized after DuckDB registered what it writes, e.g. the target of an `INSERT ... SELECT`.
+ * Does not begin the transaction on the database. Use it e.g. to read the backing store through other connections only
+ * while the transaction does not write to it.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param database The database.
+ * @param context The context of the connection whose transaction to check.
+ * @param out_modifies Receives whether the transaction writes to the database.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_transaction_modifies(
+    duckdb_v2_vcatalog_database_handle database, duckdb_v2_context_handle context, bool *out_modifies,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+/* --- Struct definitions for vcatalog_database --- */
+
+/* ============================================================================
  * MODULE: vcatalog_index
  * ============================================================================ */
 
@@ -27514,6 +27719,218 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_finalize_set_row_co
 #endif
 
 /* --- Struct definitions for vcatalog_modify --- */
+
+/* ============================================================================
+ * MODULE: vcatalog_pushdown
+ * ============================================================================ */
+
+/* --- Enums for vcatalog_pushdown --- */
+
+/* --- Struct forward declarations for vcatalog_pushdown --- */
+
+/* --- Types for vcatalog_pushdown --- */
+
+/*!
+ * A borrowed opaque handle to a query offered for pushdown, received by the query pushdown callback and valid only for
+ * the duration of that call. It gives access to the query and its columns, and claims it.
+ */
+typedef struct _duckdb_v2_vcatalog_query_pushdown_info {
+	void *internal_ptr;
+} * duckdb_v2_vcatalog_query_pushdown_info_handle;
+
+/* --- Constants for vcatalog_pushdown --- */
+
+/* --- Function pointer typedefs for vcatalog_pushdown --- */
+
+typedef void (*duckdb_v2_vcatalog_query_pushdown_callback_fn)(duckdb_v2_vcatalog_query_pushdown_info_handle info,
+                                                              duckdb_v2_vcatalog_database_handle database,
+                                                              duckdb_v2_vcatalog_transaction_handle transaction,
+                                                              duckdb_v2_context_handle context,
+                                                              duckdb_v2_error_info_handle *err);
+
+/* --- Functions for vcatalog_pushdown --- */
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional query pushdown callback of the vcatalog, invoked with the queries that read only from a database of
+ * its type that enabled pushdown, see `duckdb_v2_vcatalog_attach_enable_query_pushdown()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_query_pushdown_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_query_pushdown_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Enables query pushdown for the database being attached: the queries that read only from it are offered to the query
+ * pushdown callback of its vcatalog. Fails when the vcatalog has no query pushdown callback.
+ *
+ * A database with pushdown enabled counts as a remote database: DuckDB does not resolve a two-part name such as
+ * `<database>.<table>` against the schemas of the database, only against its default schema.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The attach info handle.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_enable_query_pushdown(duckdb_v2_vcatalog_attach_info_handle info,
+                                                                             duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the query, as the JSON `json_serialize_sql` produces for a query node, without the properties that are null
+ * or empty. The tables of the database are referenced by schema and name, without the name of the database. The JSON is
+ * borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param json Receives a borrowed pointer to the JSON. Valid only for the duration of the callback.
+ * @param json_length Receives the length of `*json` in bytes. `*json` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_query_pushdown_get_query(duckdb_v2_vcatalog_query_pushdown_info_handle info, const char **json,
+                                            idx_t *json_length, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the number of columns DuckDB would produce for the query.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param count Receives the number of columns.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_query_pushdown_get_column_count(
+    duckdb_v2_vcatalog_query_pushdown_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the name DuckDB would give a column of the query. Fails for an index out of range. The name is borrowed and
+ * valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param index The position of the column.
+ * @param name Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_query_pushdown_get_column_name(
+    duckdb_v2_vcatalog_query_pushdown_info_handle info, idx_t index, const char **name, idx_t *name_length,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves an owned copy of the type DuckDB would give a column of the query. Fails for an index out of range. The
+ * caller must destroy it with `duckdb_v2_logical_type_destroy()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param index The position of the column.
+ * @param type Receives the type. Owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_query_pushdown_get_column_type(
+    duckdb_v2_vcatalog_query_pushdown_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Claims the query by naming the table function that produces its result, called with the arguments added with
+ * `duckdb_v2_vcatalog_query_pushdown_add_argument()` and `duckdb_v2_vcatalog_query_pushdown_add_named_argument()`. The
+ * function must produce at least as many columns as the query, which DuckDB takes in order and casts to the types of
+ * the columns of the query. The name is borrowed and copied, and resolved when the call is bound. Calling this again
+ * replaces the name and keeps the arguments added so far.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param name The table function to call instead. Borrowed and copied.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_query_pushdown_set_function_name(
+    duckdb_v2_vcatalog_query_pushdown_info_handle info, duckdb_v2_qname_handle name, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Appends a positional argument to the table function that claims the query. Positional arguments are passed in the
+ * order they are added, before any named ones. Requires `duckdb_v2_vcatalog_query_pushdown_set_function_name()` to have
+ * been called first.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param value The argument value. Borrowed and copied.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_query_pushdown_add_argument(
+    duckdb_v2_vcatalog_query_pushdown_info_handle info, duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Appends a named argument to the table function that claims the query, as writing `name := value` at the call site.
+ * Requires `duckdb_v2_vcatalog_query_pushdown_set_function_name()` to have been called first.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param name The name of the parameter to bind the value to. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and must
+ * not be 0.
+ * @param value The argument value. Borrowed and copied.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_query_pushdown_add_named_argument(
+    duckdb_v2_vcatalog_query_pushdown_info_handle info, const char *name, idx_t name_length,
+    duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
+#endif
+
+/* --- Struct definitions for vcatalog_pushdown --- */
 
 #ifdef __cplusplus
 }

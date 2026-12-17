@@ -56,6 +56,12 @@ struct MemObserved {
 	std::string created_view_query;
 	std::vector<std::string> created_view_aliases;
 	int cascade_drops = 0;
+
+	int pushdowns = 0;
+	bool claim_pushdown = false;
+	bool pushdown_in_transaction = false;
+	std::string pushdown_query;
+	std::vector<std::string> pushdown_columns;
 	std::vector<std::string> created_indexes;
 	std::vector<std::string> dropped_indexes;
 
@@ -269,6 +275,10 @@ public:
 		if (snapshot) {
 			input.SetReadOnly();
 		}
+		auto pushdown = input.GetOption("pushdown");
+		if (pushdown && pushdown->ToText() == "true") {
+			input.EnableQueryPushdown();
+		}
 
 		auto main = std::make_unique<MemSchema>(*this, "main");
 
@@ -316,6 +326,21 @@ public:
 		auto function = TableFunction::Create(factory);
 		function.SetInitGlobalCallback(MemScanInitGlobal).SetExecCallback(MemScanExec);
 		return function;
+	}
+
+	void PushdownQuery(QueryPushdownInput &input) override {
+		observed.pushdowns++;
+		observed.pushdown_in_transaction = dynamic_cast<MemTransaction *>(&input.GetTransaction()) != nullptr;
+		observed.pushdown_query = std::string(input.GetQuery());
+		observed.pushdown_columns.clear();
+		for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+			observed.pushdown_columns.push_back(std::string(input.GetColumnName(i)) + " " +
+			                                    input.GetColumnType(i).ToText());
+		}
+		if (observed.claim_pushdown) {
+			input.SetFunctionName("range");
+			input.AddArgument(Value::Create(input.GetContext().GetFactory(), int64_t {7}));
+		}
 	}
 
 	std::unique_ptr<VirtualCatalogTransaction> BeginTransaction(BeginTransactionInput &input) override {
@@ -1937,4 +1962,130 @@ TEST_CASE("Stable C++API: virtual catalog indexes need the schema to create them
 	REQUIRE_THROWS_WITH(conn.Execute("DROP INDEX n.main.missing").Drain(), Catch::Matchers::Contains("does not exist"));
 	REQUIRE_THROWS_WITH(conn.Execute("CREATE INDEX idx ON n.main.numbers (value)").Drain(),
 	                    Catch::Matchers::Contains("Creating indexes is not supported"));
+}
+
+// --- Functions that reach a database of a virtual catalog from outside its callbacks ---
+
+static std::vector<std::string> access_records;
+
+static void AccessInitGlobal(TableFunction::InitGlobalInput &input) {
+	input.SetGlobalState<bool>(false);
+}
+
+static void AccessExec(TableFunction::ExecInput &input) {
+	auto &done = input.GetGlobalState<bool>();
+	auto vec = input.GetOutputChunk().GetVector(0);
+	if (done) {
+		vec.SetSize(0);
+		return;
+	}
+	done = true;
+	vec.GetDataMutable<int64_t>()[0] = 3;
+	vec.SetSize(1);
+}
+
+// mem_probe(database, mode): what the transaction of the database looks like to a table function
+static void MemProbeBind(TableFunction::BindInput &input) {
+	auto name = input.GetConstantArgument(0).ToText();
+	auto mode = input.GetConstantArgument(1).ToText();
+	input.AddResultColumn("n", input.GetContext().GetFactory().ParseType("BIGINT"));
+	auto &context = input.GetContext();
+	auto database = VirtualCatalog::FindDatabase(context, "vmem", name);
+	if (!database) {
+		access_records.push_back(name + ": none");
+		return;
+	}
+	std::string record = name + ":";
+	record += context.IsAutoCommit() ? " auto" : " explicit";
+	record += database->TransactionModifies(context) ? " writing" : " reading";
+	// The transaction arrives as the class of the implementation
+	auto &transaction = database->GetTransaction(context, mode == "write").Cast<MemTransaction>();
+	record += transaction.lookups >= 0 ? " mem" : " other";
+	record += database->TransactionModifies(context) ? " writing" : " reading";
+	access_records.push_back(record);
+	if (mode == "changed") {
+		input.SetStatementResult(StatementResult::CHANGED_ROWS);
+	}
+	if (mode == "touch") {
+		input.RegisterDatabaseAccess(name, DatabaseAccess::MODIFY_DATA);
+	}
+}
+
+static void RegisterMemProbe(Connection &conn) {
+	auto &factory = conn.GetFactory();
+	auto function = TableFunction::Create(factory);
+	function.SetName("mem_probe");
+	function.GetSignature().AddParameter("db", factory.ParseType("VARCHAR"));
+	function.GetSignature().AddParameter("mode", factory.ParseType("VARCHAR"));
+	function.SetBindCallback(MemProbeBind).SetInitGlobalCallback(AccessInitGlobal).SetExecCallback(AccessExec);
+	conn.Register(function);
+}
+
+TEST_CASE("Stable C++API: virtual catalog databases are reached from table functions", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	RegisterMemProbe(conn);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem)").Drain();
+	conn.Execute("ATTACH 'y' AS mem2 (TYPE vmem)").Drain();
+	access_records.clear();
+
+	REQUIRE(QueryBigint(conn, "SELECT n FROM mem_probe('mem', 'read')") == 3);
+	REQUIRE(QueryBigint(conn, "SELECT n FROM mem_probe('memory', 'read')") == 3);
+	conn.Execute("BEGIN").Drain();
+	REQUIRE(QueryBigint(conn, "SELECT n FROM mem_probe('mem', 'write')") == 3);
+	REQUIRE_THROWS_AS(conn.Execute("SELECT n FROM mem_probe('mem2', 'write')").Drain(), Exception);
+	conn.Execute("ROLLBACK").Drain();
+	REQUIRE(access_records == std::vector<std::string> {"mem: auto reading mem reading", "memory: none",
+	                                                    "mem: explicit reading mem writing"});
+
+	// The statement of a call returns what the function says, and DuckDB checks what it registers
+	REQUIRE(QueryBigint(conn, "CALL mem_probe('mem', 'changed')") == 3);
+	conn.Execute("BEGIN TRANSACTION READ ONLY").Drain();
+	REQUIRE_THROWS_AS(conn.Execute("SELECT n FROM mem_probe('mem', 'touch')").Drain(), Exception);
+	conn.Execute("ROLLBACK").Drain();
+}
+
+TEST_CASE("Stable C++API: virtual catalog query pushdown", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	observed.pushdowns = 0;
+	observed.claim_pushdown = false;
+	observed.pushdown_in_transaction = false;
+
+	SECTION("a database without pushdown is not offered queries") {
+		conn.Execute("ATTACH 'somewhere' AS mem (TYPE vmem, rows 5)").Drain();
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.main.numbers") == 5);
+		REQUIRE(observed.pushdowns == 0);
+	}
+
+	SECTION("a query that is not claimed runs in DuckDB") {
+		conn.Execute("ATTACH 'somewhere' AS mem (TYPE vmem, rows 5, pushdown true)").Drain();
+		REQUIRE(QueryBigint(conn, "SELECT sum(value)::BIGINT AS total FROM mem.main.numbers WHERE value > 11") == 39);
+		REQUIRE(observed.pushdowns >= 1);
+		REQUIRE(observed.pushdown_in_transaction);
+		REQUIRE(observed.pushdown_columns == std::vector<std::string> {"total BIGINT"});
+		REQUIRE(observed.pushdown_query.find("\"table_name\":\"numbers\"") != std::string::npos);
+		REQUIRE(observed.pushdown_query.find("\"mem\"") == std::string::npos);
+	}
+
+	SECTION("a claimed query is replaced by the table function") {
+		observed.claim_pushdown = true;
+		conn.Execute("ATTACH 'somewhere' AS mem (TYPE vmem, rows 5, pushdown true)").Drain();
+		conn.Execute("CREATE TABLE local_one AS SELECT 1 AS one").Drain();
+		// range(7) instead of the five rows of the table, for the input of the UNION that reads only from the database
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM (SELECT value FROM mem.main.numbers UNION ALL SELECT one FROM "
+		                          "local_one)") == 8);
+		REQUIRE(QueryBigint(conn, "SELECT max(value) FROM (SELECT value FROM mem.main.numbers UNION ALL SELECT one "
+		                          "FROM local_one)") == 6);
+		REQUIRE(observed.pushdowns >= 2);
+		// the whole query is claimed when it reads only from the database: one row per row of range(7)
+		auto result = conn.Execute("SELECT count(*) FROM mem.main.numbers");
+		idx_t rows = 0;
+		for (auto chunk = result.FetchChunk(); chunk; chunk = result.FetchChunk()) {
+			rows += chunk.GetRowCount();
+		}
+		REQUIRE(rows == 7);
+	}
 }

@@ -17,7 +17,6 @@ set(JSON_EXTENSION_FILES
     json_functions.cpp
     json_scan.cpp
     json_schema_inference.cpp
-    json_serializer.cpp
     json_deserializer.cpp
     serialize_json.cpp
     json_functions/copy_json.cpp
