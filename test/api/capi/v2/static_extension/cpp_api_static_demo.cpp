@@ -4,6 +4,12 @@
 
 #include "duckdb_cpp_extension.hpp"
 
+#include <map>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
 namespace {
 
 // The three data slots of a scalar function, one struct per slot: user data
@@ -89,6 +95,132 @@ void DiscardFlush(duckdb::cxx::CopyFunction::CopyToFlushInput &) {
 
 } // namespace
 
+//! What registering a second storage under the tie-break offset of the first threw
+std::string cpp_api_static_demo_storage_offset_error;
+
+// A secret storage holding its secrets in memory, and a secret type to store in it.
+namespace demo_storage {
+
+using namespace duckdb::cxx;
+
+struct DemoStore {
+	std::mutex lock;
+	std::map<std::string, Secret> secrets;
+};
+
+Secret CopySecret(SecretStorage::Info &info, const Secret &secret) {
+	auto copy = Secret::Create(info.GetFactory());
+	copy.SetType(secret.GetType()).SetProvider(secret.GetProvider()).SetName(secret.GetName());
+	copy.SetStorage(secret.GetStorage()).SetPersistType(secret.GetPersistType());
+	for (auto &scope : secret.GetScopes()) {
+		copy.AddScope(scope);
+	}
+	for (auto &key : secret.GetKeys()) {
+		copy.SetValue(key, *secret.GetValue(key));
+		if (secret.IsKeyRedacted(key)) {
+			copy.AddRedactedKey(key);
+		}
+	}
+	return copy;
+}
+
+std::vector<Secret> StoreLookup(SecretStorage::Info &info, std::string_view, std::string_view type) {
+	auto &store = info.GetUserData<DemoStore>();
+	std::lock_guard<std::mutex> guard(store.lock);
+	std::vector<Secret> result;
+	for (auto &entry : store.secrets) {
+		if (entry.second.GetType() == type) {
+			result.push_back(CopySecret(info, entry.second));
+		}
+	}
+	return result;
+}
+
+std::vector<Secret> StoreList(SecretStorage::Info &info) {
+	auto &store = info.GetUserData<DemoStore>();
+	std::lock_guard<std::mutex> guard(store.lock);
+	std::vector<Secret> result;
+	for (auto &entry : store.secrets) {
+		result.push_back(CopySecret(info, entry.second));
+	}
+	return result;
+}
+
+std::optional<Secret> StoreGet(SecretStorage::Info &info, std::string_view name) {
+	auto &store = info.GetUserData<DemoStore>();
+	std::lock_guard<std::mutex> guard(store.lock);
+	auto entry = store.secrets.find(std::string(name));
+	if (entry == store.secrets.end()) {
+		return std::nullopt;
+	}
+	return CopySecret(info, entry->second);
+}
+
+Secret StoreStore(SecretStorage::Info &info, const Secret &secret, SecretOnConflict on_conflict) {
+	auto &store = info.GetUserData<DemoStore>();
+	std::lock_guard<std::mutex> guard(store.lock);
+	auto name = secret.GetName();
+	auto existing = store.secrets.find(name);
+	if (existing != store.secrets.end()) {
+		if (on_conflict == SecretOnConflict::FAIL) {
+			throw InvalidInputException("cpp_demo_store already holds " + name);
+		}
+		if (on_conflict == SecretOnConflict::KEEP) {
+			return CopySecret(info, existing->second);
+		}
+		store.secrets.erase(existing);
+	}
+	auto stored = CopySecret(info, secret);
+	// stamps what the storage saw, so the test can tell the secret went through here
+	stored.SetValue("stored_persist_type", Value::Create(info.GetFactory(), varchar_t(secret.GetPersistType())));
+	stored.SetValue("stored_with_context", Value::Create(info.GetFactory(), info.TryGetContext() != nullptr));
+	auto result = CopySecret(info, stored);
+	store.secrets.emplace(name, std::move(stored));
+	return result;
+}
+
+bool StoreDrop(SecretStorage::Info &info, std::string_view name) {
+	auto &store = info.GetUserData<DemoStore>();
+	std::lock_guard<std::mutex> guard(store.lock);
+	return store.secrets.erase(std::string(name)) > 0;
+}
+
+void CreateDemoToken(SecretFunction::CreateInput &input) {
+	auto token = input.GetInput().GetValue("token");
+	if (token) {
+		input.GetOutput().SetValue("token", *token).AddRedactedKey("token");
+	}
+}
+
+void Register(Extension &extension, Factory &factory) {
+	auto token = SecretFunction::Create(factory);
+	token.SetType("cpp_demo_token").SetProvider("config").SetDefault();
+	token.AddNamedParameter("token", factory.ParseType("VARCHAR")).SetCreateCallback(CreateDemoToken);
+	extension.Register(token);
+
+	// registered without a tie-break offset, so it gets the lowest free one from 100 on
+	auto storage = SecretStorage::Create(factory);
+	storage.SetName("cpp_demo_store")
+	    .SetLookupCallback(StoreLookup)
+	    .SetListCallback(StoreList)
+	    .SetGetCallback(StoreGet)
+	    .SetStoreCallback(StoreStore)
+	    .SetDropCallback(StoreDrop)
+	    .SetUserData<DemoStore>();
+	extension.Register(storage);
+
+	// a second storage asking for the offset the first one got
+	try {
+		auto clash = SecretStorage::Create(factory);
+		clash.SetName("cpp_demo_store_clash").SetTieBreakOffset(100);
+		extension.Register(clash);
+	} catch (const std::exception &ex) {
+		cpp_api_static_demo_storage_offset_error = ex.what();
+	}
+}
+
+} // namespace demo_storage
+
 DUCKDB_CPP_EXTENSION_ENTRYPOINT(duckdb::cxx::Extension &extension, duckdb::cxx::Context &context) {
 	const auto type = context.GetFactory().ParseType("DECIMAL(18, 3)");
 	context.Log(duckdb::cxx::LogLevel::LOG_INFO, "cpp_api_static_demo loaded, parsed " + type.ToText(),
@@ -132,4 +264,6 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(duckdb::cxx::Extension &extension, duckdb::cxx::
 	auto copy_from = duckdb::cxx::CopyFunction::Create(context.GetFactory());
 	copy_from.SetName("cpp_demo_copy_from").SetCopyFromTableFunction("cpp_demo_rows");
 	extension.Register(copy_from);
+
+	demo_storage::Register(extension, context.GetFactory());
 }
