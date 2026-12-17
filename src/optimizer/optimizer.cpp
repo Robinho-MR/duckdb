@@ -513,9 +513,11 @@ void Optimizer::RunBuiltInOptimizers() {
 	});
 
 	// transform ORDER BY + LIMIT to TopN
+	bool topn_normalized_order_keys = false;
 	RunOptimizer(OptimizerType::TOP_N, [&]() {
 		TopN topn(context);
 		plan = topn.Optimize(std::move(plan));
+		topn_normalized_order_keys = topn.NormalizedOrderKeys();
 	});
 
 	// try to use late materialization
@@ -575,8 +577,8 @@ void Optimizer::RunBuiltInOptimizers() {
 
 	// statistics propagation removes filters, join conditions and aggregate children that it proves redundant.
 	// this can leave columns in a scan that nothing references any more - prune them again. so does a top-N rewrite
-	// with late materialization, which reads the payload in a second scan
-	if (removed_expressions || topn_used_late_materialization) {
+	// with late materialization, which reads the payload in a second scan, and a top-N order key normalisation
+	if (removed_expressions || topn_used_late_materialization || topn_normalized_order_keys) {
 		RunOptimizer(OptimizerType::UNUSED_COLUMNS, [&]() {
 			ClearProjectionMaps(*plan);
 			RemoveUnusedColumns unused(*this);
