@@ -1,0 +1,280 @@
+# name: test/sql/multi_file/multi_file_file_values.test
+# description: Test the column_values, row_count and column_statistics open options of the files of a scan
+# group: [multi_file]
+
+require parquet
+
+statement ok
+COPY (SELECT i, i * 10 AS v FROM range(10) t(i)) TO '{TEST_DIR}/file_values_1.parquet'
+
+statement ok
+COPY (SELECT i + 10 AS i, i * 10 AS v FROM range(10) t(i)) TO '{TEST_DIR}/file_values_2.parquet'
+
+statement ok
+COPY (SELECT i + 20 AS i, i * 10 AS v FROM range(10) t(i)) TO '{TEST_DIR}/file_values_3.parquet'
+
+# the schema of the table the files belong to: "part" is a partition column, which the files do not store
+statement ok
+SET VARIABLE file_values_schema = MAP {
+	'i': {name: 'i', type: 'BIGINT', default_value: NULL},
+	'v': {name: 'v', type: 'BIGINT', default_value: NULL},
+	'part': {name: 'part', type: 'INTEGER', default_value: NULL}
+}
+
+statement ok
+SET VARIABLE file_values_files = [
+	{'filename': '{TEST_DIR}/file_values_1.parquet', 'column_values': {'part': 1, 'snapshot_id': 100}},
+	{'filename': '{TEST_DIR}/file_values_2.parquet', 'column_values': {'part': 2, 'snapshot_id': 200}},
+	{'filename': '{TEST_DIR}/file_values_3.parquet', 'column_values': {'part': 3, 'snapshot_id': 300}}
+]
+
+statement ok
+CREATE MACRO file_values_scan() AS TABLE
+SELECT *, snapshot_id FROM read_parquet(getvariable('file_values_files'), schema = getvariable('file_values_schema'),
+                                        virtual_columns = MAP {'snapshot_id': 'BIGINT'})
+
+# a column the files do not store takes the value they give for it
+query III
+SELECT part, count(*), min(i) FROM file_values_scan() GROUP BY part ORDER BY part
+----
+1	10	0
+2	10	10
+3	10	20
+
+# a declared virtual column is read by name, but is not part of SELECT *
+query I
+SELECT column_name FROM (DESCRIBE SELECT * FROM read_parquet(getvariable('file_values_files'),
+    schema = getvariable('file_values_schema'), virtual_columns = MAP {'snapshot_id': 'BIGINT'}))
+----
+i
+v
+part
+
+query II
+SELECT snapshot_id, count(*) FROM file_values_scan() GROUP BY ALL ORDER BY ALL
+----
+100	10
+200	10
+300	10
+
+query I
+SELECT sum(i) FROM file_values_scan() WHERE part = 2
+----
+145
+
+query I
+SELECT sum(i) FROM file_values_scan() WHERE snapshot_id >= 200 AND part < 3
+----
+145
+
+query I
+SELECT count(*) FROM file_values_scan() WHERE part = 4
+----
+0
+
+# a declared virtual column a file gives no value for is NULL
+query II
+SELECT count(*), count(other) FROM read_parquet(getvariable('file_values_files'), schema = getvariable('file_values_schema'),
+                                                virtual_columns = MAP {'snapshot_id': 'BIGINT', 'other': 'VARCHAR'})
+----
+30	0
+
+# the value of a column the file stores replaces the stored one - also in its statistics
+query III
+SELECT min(v), max(v), count(*) FROM read_parquet([{'filename': '{TEST_DIR}/file_values_1.parquet', 'column_values': {'v': 7}}])
+----
+7	7	10
+
+query I
+SELECT count(*) FROM read_parquet([{'filename': '{TEST_DIR}/file_values_1.parquet', 'column_values': {'v': 7}}]) WHERE v = 90
+----
+0
+
+query I
+SELECT count(*) FROM read_parquet([{'filename': '{TEST_DIR}/file_values_1.parquet', 'column_values': {'v': 7}}]) WHERE v = 7
+----
+10
+
+# the value is cast to the type of the column, and a NULL value is a NULL column
+query II
+SELECT DISTINCT v, typeof(v) FROM read_parquet([{'filename': '{TEST_DIR}/file_values_1.parquet', 'column_values': {'v': '42'}}])
+----
+42	BIGINT
+
+query I
+SELECT count(v) FROM read_parquet([{'filename': '{TEST_DIR}/file_values_1.parquet', 'column_values': {'v': NULL::INTEGER}}])
+----
+0
+
+# a MAP, and a VARIANT holding the values (as a list of files with different values has to)
+query I
+SELECT DISTINCT v FROM read_parquet([{'filename': '{TEST_DIR}/file_values_1.parquet', 'column_values': MAP {'v': 3}}])
+----
+3
+
+query II
+SELECT part, count(*) FROM read_parquet([
+	{'filename': '{TEST_DIR}/file_values_1.parquet', 'column_values': {'part': 1}::VARIANT},
+	{'filename': '{TEST_DIR}/file_values_2.parquet', 'column_values': {'part': 'two', 'v': 0}::VARIANT}
+], schema = MAP {
+	'i': {name: 'i', type: 'BIGINT', default_value: NULL},
+	'v': {name: 'v', type: 'BIGINT', default_value: NULL},
+	'part': {name: 'part', type: 'VARCHAR', default_value: NULL}
+}) GROUP BY ALL ORDER BY ALL
+----
+1	10
+two	10
+
+# only the map of column_values is restored from its VARIANT form - a value that is a list of key/value structs stays one
+query II
+SELECT DISTINCT kv, typeof(kv) FROM read_parquet([
+	{'filename': '{TEST_DIR}/file_values_1.parquet', 'column_values': {'kv': [{'key': 'a', 'value': 1}]}}
+], schema = MAP {
+	'i': {name: 'i', type: 'BIGINT', default_value: NULL},
+	'kv': {name: 'kv', type: 'STRUCT(key VARCHAR, value INTEGER)[]', default_value: NULL}
+})
+----
+[{'key': a, 'value': 1}]	STRUCT("key" VARCHAR, "value" INTEGER)[]
+
+query II
+SELECT DISTINCT kv, typeof(kv) FROM read_parquet([
+	{'filename': '{TEST_DIR}/file_values_1.parquet', 'column_values': MAP {'kv': [{'key': 'a', 'value': 1}]}}
+], schema = MAP {
+	'i': {name: 'i', type: 'BIGINT', default_value: NULL},
+	'kv': {name: 'kv', type: 'STRUCT(key VARCHAR, value INTEGER)[]', default_value: NULL}
+})
+----
+[{'key': a, 'value': 1}]	STRUCT("key" VARCHAR, "value" INTEGER)[]
+
+# column values also apply to files read with union_by_name
+query II
+SELECT DISTINCT i < 10, v FROM read_parquet([
+	{'filename': '{TEST_DIR}/file_values_1.parquet', 'column_values': {'v': 1}},
+	{'filename': '{TEST_DIR}/file_values_2.parquet', 'column_values': {'v': 2}}
+], union_by_name = true) ORDER BY ALL
+----
+false	2
+true	1
+
+# errors
+statement error
+SELECT * FROM read_parquet([{'filename': '{TEST_DIR}/file_values_1.parquet', 'column_values': {'nope': 1}}])
+----
+<REGEX>:Invalid Input Error:.*value for "nope", which is not a column of the scan.*
+
+statement error
+SELECT * FROM read_parquet([{'filename': '{TEST_DIR}/file_values_1.parquet', 'column_values': {'i': 'abc'}}])
+----
+<REGEX>:Invalid Input Error:.*give the value 'abc' for column "i", which cannot be cast to its type BIGINT.*
+
+statement error
+SELECT * FROM read_parquet([{'filename': '{TEST_DIR}/file_values_1.parquet', 'column_values': 42}])
+----
+<REGEX>:Invalid Input Error:.*must be a STRUCT or a MAP of column name to value, not INTEGER.*
+
+statement error
+SELECT * FROM read_parquet([{'filename': '{TEST_DIR}/file_values_1.parquet', 'column_values': MAP {NULL::VARCHAR: 1}}])
+----
+<REGEX>:Invalid Input Error:.*Map keys can not be NULL.*
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/file_values_1.parquet', virtual_columns = 42)
+----
+<REGEX>:Invalid Input Error:.*virtual_columns must be a MAP of column name to type name.*
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/file_values_1.parquet', virtual_columns = MAP {'x': 'NOT_A_TYPE'})
+----
+<REGEX>:.*Type with name NOT_A_TYPE does not exist.*
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/file_values_1.parquet', virtual_columns = MAP {'i': 'INTEGER'})
+----
+<REGEX>:Binder Error:.*virtual_columns declares column "i", but the scan has a column of that name.*
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/file_values_1.parquet', virtual_columns = MAP {'filename': 'VARCHAR'})
+----
+<REGEX>:Binder Error:.*reader already has a virtual column of that name.*
+
+# row_count: the rows the scan reads from the file. The scan still reads the rows it counts
+query I
+SELECT count(i) FROM read_parquet([
+	{'filename': '{TEST_DIR}/file_values_1.parquet', 'row_count': 10},
+	{'filename': '{TEST_DIR}/file_values_2.parquet', 'row_count': 10}
+])
+----
+20
+
+# with a filter query, the row count counts the rows it keeps
+query I
+SELECT count(i) FROM read_parquet([{'filename': '{TEST_DIR}/file_values_1.parquet', 'row_count': 3,
+                                    'filter_query': 'SELECT 2::BIGINT, 5::BIGINT, NULL::BIT'}])
+----
+3
+
+# cast_mode: a value that does not convert to the type of the scan becomes NULL with 'try'
+statement ok
+COPY (SELECT * FROM (VALUES ('1'), ('x'), ('3')) t(s)) TO '{TEST_DIR}/file_values_strings.parquet'
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/file_values_strings.parquet', schema = MAP {'s': {name: 's', type: 'INTEGER', default_value: NULL}})
+----
+Could not convert string 'x' to INT32
+
+query I
+SELECT s FROM read_parquet('{TEST_DIR}/file_values_strings.parquet', schema = MAP {'s': {name: 's', type: 'INTEGER', default_value: NULL}}, cast_mode = 'try')
+----
+1
+NULL
+3
+
+# the filter applies to the converted values
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/file_values_strings.parquet', schema = MAP {'s': {name: 's', type: 'INTEGER', default_value: NULL}}, cast_mode = 'try') WHERE s IS NULL
+----
+1
+
+query I
+SELECT s FROM read_parquet('{TEST_DIR}/file_values_strings.parquet', schema = MAP {'s': {name: 's', type: 'INTEGER', default_value: NULL}}, cast_mode = 'TRY') WHERE s > 2
+----
+3
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/file_values_strings.parquet', cast_mode = 'lenient')
+----
+<REGEX>:Invalid Input Error:.*cast_mode must be 'strict' or 'try', not 'lenient'.*
+
+# CSV: the options apply to every multi-file reader
+statement ok
+COPY (SELECT i, i * 10 AS v FROM range(10) t(i)) TO '{TEST_DIR}/file_values_1.csv'
+
+statement ok
+COPY (SELECT i + 10 AS i, i * 10 AS v FROM range(10) t(i)) TO '{TEST_DIR}/file_values_2.csv'
+
+statement ok
+SET VARIABLE file_values_csv_files = [
+	{'filename': '{TEST_DIR}/file_values_1.csv', 'column_values': {'part': 1}},
+	{'filename': '{TEST_DIR}/file_values_2.csv', 'column_values': {'part': 2}}
+]
+
+query II
+SELECT part, sum(i) FROM read_csv(getvariable('file_values_csv_files'), schema = getvariable('file_values_schema')) GROUP BY ALL ORDER BY ALL
+----
+1	45
+2	145
+
+query I
+SELECT sum(i) FROM read_csv(getvariable('file_values_csv_files'), schema = getvariable('file_values_schema')) WHERE part = 2
+----
+145
+
+statement ok
+COPY (SELECT * FROM (VALUES ('1'), ('x'), ('3')) t(s)) TO '{TEST_DIR}/file_values_strings.csv' (HEADER)
+
+query I
+SELECT s FROM read_csv('{TEST_DIR}/file_values_strings.csv', schema = MAP {'s': {name: 's', type: 'INTEGER', default_value: NULL}}, cast_mode = 'try')
+----
+1
+NULL
+3

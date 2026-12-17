@@ -1,0 +1,99 @@
+//===----------------------------------------------------------------------===//
+//                         DuckDB
+//
+// duckdb/common/multi_file/multi_file_file_values.hpp
+//
+//
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "duckdb/common/case_insensitive_map.hpp"
+#include "duckdb/common/column_index.hpp"
+#include "duckdb/common/open_file_info.hpp"
+#include "duckdb/common/optional_idx.hpp"
+#include "duckdb/common/optional_ptr.hpp"
+#include "duckdb/common/types/value.hpp"
+
+namespace duckdb {
+class BaseStatistics;
+class ClientContext;
+class Expression;
+class MultiFileList;
+class NodeStatistics;
+class TableFilterSet;
+struct MultiFileColumnDefinition;
+struct MultiFileOptions;
+struct MultiFilePushdownInfo;
+struct MultiFileReaderData;
+struct PartitionStatistics;
+
+//! What the open options of a file in a file list say about the rows a scan reads from it, as a catalog that lists the
+//! files knows it without opening them:
+//!  column_values      a STRUCT or a MAP (or a VARIANT holding either) of column name to value: the column has that
+//!                     value in every row of the file (e.g. a partition value). It names a column of the scan or a
+//!                     column declared by the "virtual_columns" option. A NULL value is a NULL column
+//!  row_count          the number of rows the scan reads from the file - after its filter_query, if it has one
+//!  column_statistics  statistics of the columns of the file, in the shape of the "column_statistics" option
+//! The scan reads the values instead of the columns of the file, and skips the files they prove a filter false for
+class MultiFileFileValues {
+public:
+	static constexpr const char *COLUMN_VALUES_OPTION = "column_values";
+	static constexpr const char *ROW_COUNT_OPTION = "row_count";
+	static constexpr const char *COLUMN_STATISTICS_OPTION = "column_statistics";
+
+public:
+	//! Whether the open options of the file have a (non-NULL) option of the given name
+	static bool HasOption(const OpenFileInfo &file, const char *name) {
+		if (!file.extended_info) {
+			return false;
+		}
+		auto entry = file.extended_info->options.find(name);
+		return entry != file.extended_info->options.end() && !entry->second.IsNull();
+	}
+	//! Whether the file has column values or column statistics that can prove a filter false for it
+	static bool HasPruningOptions(const OpenFileInfo &file) {
+		return HasOption(file, COLUMN_VALUES_OPTION) || HasOption(file, COLUMN_STATISTICS_OPTION);
+	}
+
+	//! The column values of the file, by column name
+	DUCKDB_API static case_insensitive_map_t<Value> GetColumnValues(const OpenFileInfo &file);
+	//! Whether the file gives a value for the column
+	DUCKDB_API static bool HasColumnValue(const OpenFileInfo &file, const Identifier &column);
+	//! The value the file gives for a column, cast to the type of the column - throws if it does not cast
+	DUCKDB_API static Value CastColumnValue(ClientContext &context, const OpenFileInfo &file, const string &column,
+	                                        const Value &value, const LogicalType &type);
+	//! The row count of the file, if its options give one
+	DUCKDB_API static optional_idx GetRowCount(const OpenFileInfo &file);
+	//! The statistics the file gives for a column, or nullptr
+	DUCKDB_API static unique_ptr<BaseStatistics> GetColumnStatistics(ClientContext &context, const OpenFileInfo &file,
+	                                                                 const Identifier &column, const LogicalType &type);
+	//! The column a (global) column id of the scan refers to - a column of the scan or a declared virtual column
+	DUCKDB_API static optional_ptr<const MultiFileColumnDefinition>
+	GetColumn(const MultiFileOptions &options, const vector<MultiFileColumnDefinition> &columns, column_t column_id);
+
+	//! Add the column values of the file of a reader to its constant map - for the columns the scan reads, and NULL
+	//! for the declared virtual columns the file gives no value for
+	DUCKDB_API static void AddConstants(ClientContext &context, MultiFileReaderData &reader_data,
+	                                    const MultiFileOptions &options,
+	                                    const vector<MultiFileColumnDefinition> &global_columns,
+	                                    const vector<ColumnIndex> &global_column_ids);
+	//! Whether the column values or statistics of the file prove that one of the filters is false for all its rows
+	DUCKDB_API static bool CanSkipFile(ClientContext &context, const OpenFileInfo &file,
+	                                   const MultiFileOptions &options,
+	                                   const vector<MultiFileColumnDefinition> &global_columns,
+	                                   const vector<ColumnIndex> &global_column_ids, const TableFilterSet &filters);
+	//! Remove the files whose column values or statistics prove one of the filters false - returns true if any were
+	//! removed. The filters are kept: they still apply to the rows of the remaining files
+	DUCKDB_API static bool PruneFiles(ClientContext &context, const MultiFileOptions &options,
+	                                  MultiFilePushdownInfo &info, const vector<unique_ptr<Expression>> &filters,
+	                                  vector<OpenFileInfo> &files);
+	//! One exact partition per file of the list, from their row counts - false if a file has no row count
+	DUCKDB_API static bool TryGetRowCountPartitionStats(const MultiFileList &files,
+	                                                    vector<PartitionStatistics> &result);
+	//! The exact cardinality of the list from the row counts of its files, if they all have one and the list is
+	//! expanded up to max_files
+	DUCKDB_API static unique_ptr<NodeStatistics> TryGetRowCountCardinality(const MultiFileList &files, idx_t max_files);
+};
+
+} // namespace duckdb
