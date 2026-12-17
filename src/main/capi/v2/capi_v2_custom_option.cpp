@@ -96,6 +96,8 @@ public:
 		option.default_scope = scope;
 		option.supports_global = supports_global;
 		option.supports_session = supports_session;
+		option.is_debug = is_debug;
+		option.is_deprecated = is_deprecated;
 		auto option_info = make_shared_ptr<CV2CustomOptionInfo>();
 		option_info->update_cb = update_cb;
 		option_info->user_data = user_data;
@@ -115,6 +117,8 @@ public:
 	SetScope default_scope = SetScope::AUTOMATIC;
 	bool supports_global = true;
 	bool supports_session = true;
+	bool is_debug = false;
+	bool is_deprecated = false;
 	duckdb_v2_custom_option_update_callback_fn update_cb = nullptr;
 	shared_ptr<CV2UserData> user_data = nullptr;
 };
@@ -195,6 +199,18 @@ DUCKDB_V2_ERROR duckdb_v2_custom_option_set_default_scope(duckdb_v2_custom_optio
                                                           duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(option);
 	return WithErrorHandler(err, [&]() { Convert(option)->default_scope = ConvertWriteScope(scope); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_custom_option_set_debug(duckdb_v2_custom_option_handle option, bool debug,
+                                                  duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(option);
+	return WithErrorHandler(err, [&]() { Convert(option)->is_debug = debug; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_custom_option_set_deprecated(duckdb_v2_custom_option_handle option, bool deprecated,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(option);
+	return WithErrorHandler(err, [&]() { Convert(option)->is_deprecated = deprecated; });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_custom_option_set_supports_scope(duckdb_v2_custom_option_handle option,

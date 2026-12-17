@@ -840,6 +840,16 @@ auto CustomOption::SetSupportsScope(SettingScope scope, bool supported) & -> Cus
 	return *this;
 }
 
+auto CustomOption::SetDebug(bool debug) & -> CustomOption & {
+	CheckedAPICall(duckdb_v2_custom_option_set_debug, handle(), debug);
+	return *this;
+}
+
+auto CustomOption::SetDeprecated(bool deprecated) & -> CustomOption & {
+	CheckedAPICall(duckdb_v2_custom_option_set_deprecated, handle(), deprecated);
+	return *this;
+}
+
 auto CustomOption::SetUserDataInternal(void *data, void (*destructor)(void *)) -> void {
 	user_data = detail::UserData(data, destructor);
 }
