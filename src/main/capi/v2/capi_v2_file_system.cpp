@@ -420,7 +420,7 @@ DUCKDB_V2_ERROR duckdb_v2_file_read_at(duckdb_v2_file_handle file, void *buffer,
 		// Reading a file that cannot seek would move its position.
 		RequireSeekable(f, "read");
 		// A registered file system reads like pread, and says where the file ends without being asked its size.
-		if (auto read = TryReadVirtualFileAt(f.Handle(), buffer, buffer_size, location)) {
+		if (auto read = TryReadVirtualFileAt(f.query, f.Handle(), buffer, buffer_size, location)) {
 			*bytes_read = *read;
 			return;
 		}
