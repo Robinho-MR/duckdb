@@ -1,4 +1,5 @@
 #include "duckdb/main/capi_v2/capi_v2_internal.hpp"
+#include "duckdb/main/capi_v2/capi_v2_data_source_internal.hpp"
 #include "duckdb/main/capi_v2/capi_v2_function_internal.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -8,6 +9,11 @@
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/reference_map.hpp"
 #include "duckdb/common/sql_identifier.hpp"
+#include "duckdb/common/vector_operations/vector_operations.hpp"
+#include "duckdb/execution/execution_context.hpp"
+#include "duckdb/execution/operator/persistent/physical_merge_into.hpp"
+#include "duckdb/execution/physical_operator.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
@@ -24,7 +30,13 @@
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/logical_operator.hpp"
+#include "duckdb/planner/operator/logical_create_table.hpp"
+#include "duckdb/planner/operator/logical_delete.hpp"
+#include "duckdb/planner/operator/logical_insert.hpp"
+#include "duckdb/planner/operator/logical_merge_into.hpp"
+#include "duckdb/planner/operator/logical_update.hpp"
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
 #include "duckdb/storage/database_size.hpp"
 #include "duckdb/storage/storage_extension.hpp"
@@ -52,6 +64,9 @@ struct CV2VCatalogDefinition {
 	duckdb_v2_vcatalog_table_drop_callback_fn table_drop_cb = nullptr;
 	duckdb_v2_vcatalog_view_create_callback_fn view_create_cb = nullptr;
 	duckdb_v2_vcatalog_view_drop_callback_fn view_drop_cb = nullptr;
+	duckdb_v2_vcatalog_table_modify_begin_callback_fn modify_begin_cb = nullptr;
+	duckdb_v2_vcatalog_table_modify_sink_callback_fn modify_sink_cb = nullptr;
+	duckdb_v2_vcatalog_table_modify_finalize_callback_fn modify_finalize_cb = nullptr;
 	shared_ptr<CV2UserData> user_data;
 
 	void *GetUserData() const {
@@ -153,12 +168,28 @@ static auto Convert(CV2VCatalogScan *scan) -> duckdb_v2_vcatalog_scan_handle {
 	return reinterpret_cast<duckdb_v2_vcatalog_scan_handle>(scan);
 }
 
+//! The index a scan sees for the `rowid` of a table built with one
+static constexpr column_t CV2_VCATALOG_ROW_ID_INDEX =
+    UINT64_C(9223372036854775808) + DUCKDB_V2_TABLE_VIRTUAL_COLUMN_ROW_ID;
+
+//! The engine's id of a column of the row identity given as the API numbers it
+static auto CV2RowIdentityEngineId(idx_t column) -> column_t {
+	return column == CV2_VCATALOG_ROW_ID_INDEX ? COLUMN_IDENTIFIER_ROW_ID : column;
+}
+
+//! The API's index of a column of the row identity given by its engine id
+static auto CV2RowIdentityIndex(column_t column) -> idx_t {
+	return column == COLUMN_IDENTIFIER_ROW_ID ? CV2_VCATALOG_ROW_ID_INDEX : column;
+}
+
 //! A table of a vcatalog schema. Built and owned by the implementation, like its schema.
 class CV2VCatalogTable final : public TableCatalogEntry {
 public:
 	CV2VCatalogTable(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info,
-	                 shared_ptr<CV2UserData> state_p, shared_ptr<const CV2VCatalogScan> scan_p)
+	                 shared_ptr<CV2UserData> state_p, shared_ptr<const CV2VCatalogScan> scan_p,
+	                 virtual_column_map_t virtual_columns_p, vector<column_t> row_identity_p)
 	    : TableCatalogEntry(catalog, schema, info), state(std::move(state_p)), scan(std::move(scan_p)),
+	      virtual_columns(std::move(virtual_columns_p)), row_identity(std::move(row_identity_p)),
 	      columns(std::move(info.columns)) {
 	}
 
@@ -190,18 +221,44 @@ public:
 
 	TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) override;
 
-	//! The scan function produces the columns of the table, and nothing else
+	//! The scan function produces the columns of the table, and the virtual columns the table was built with
 	virtual_column_map_t GetVirtualColumns() const override {
-		return virtual_column_map_t();
+		return virtual_columns;
 	}
 
-	//! Without a row id, DELETE and UPDATE reach the catalog, which refuses them
+	//! UPDATE, DELETE and MERGE INTO find their rows by the row identity. Without one, they reach the catalog, which
+	//! refuses them.
 	vector<column_t> GetRowIdColumns() const override {
-		return vector<column_t>();
+		return row_identity;
 	}
 
+	bool HasRowIdentity() const {
+		return !row_identity.empty();
+	}
+
+	//! The backing store checks its own constraints: an update writes the columns it assigns, and nothing else
+	void BindUpdateConstraints(Binder &binder, LogicalGet &get, LogicalProjection &proj, LogicalUpdate &update,
+	                           ClientContext &context) override {
+	}
+
+	//! The primary key and the UNIQUE constraints, which ON CONFLICT and MERGE INTO match rows by
 	TableStorageInfo GetStorageInfo(ClientContext &context) override {
-		return TableStorageInfo();
+		TableStorageInfo result;
+		for (auto &constraint : GetConstraints()) {
+			if (constraint->type != ConstraintType::UNIQUE) {
+				continue;
+			}
+			auto &unique = constraint->Cast<UniqueConstraint>();
+			IndexInfo index_info;
+			index_info.is_unique = true;
+			index_info.is_primary = unique.IsPrimaryKey();
+			index_info.is_foreign = false;
+			for (auto &index : unique.GetLogicalIndexes(columns)) {
+				index_info.column_set.insert(columns.GetColumn(index).Physical().index);
+			}
+			result.index_info.push_back(std::move(index_info));
+		}
+		return result;
 	}
 
 	//! Throws unless the table can be handed to DuckDB as a table of `schema`.
@@ -216,6 +273,10 @@ public:
 	const shared_ptr<const CV2VCatalogScan> scan;
 
 private:
+	//! Keyed by the engine's ids: the rowid by COLUMN_IDENTIFIER_ROW_ID, the others by their index in the API
+	const virtual_column_map_t virtual_columns;
+	//! The engine's ids of the columns of the row identity, in order
+	const vector<column_t> row_identity;
 	const ColumnList columns;
 };
 
@@ -316,29 +377,15 @@ public:
 	void DropTableOrView(ClientContext &context, CV2VCatalogSchema &schema, DropInfo &info);
 
 	PhysicalOperator &PlanCreateTableAs(ClientContext &context, PhysicalPlanGenerator &planner, LogicalCreateTable &op,
-	                                    PhysicalOperator &plan) override {
-		throw NotImplementedException("CREATE TABLE AS is not supported in %s databases", definition.name);
-	}
-
+	                                    PhysicalOperator &plan) override;
 	PhysicalOperator &PlanInsert(ClientContext &context, PhysicalPlanGenerator &planner, LogicalInsert &op,
-	                             optional_ptr<PhysicalOperator> plan) override {
-		throw NotImplementedException("INSERT is not supported in %s databases", definition.name);
-	}
-
+	                             optional_ptr<PhysicalOperator> plan) override;
 	PhysicalOperator &PlanDelete(ClientContext &context, PhysicalPlanGenerator &planner, LogicalDelete &op,
-	                             PhysicalOperator &plan) override {
-		throw NotImplementedException("DELETE is not supported in %s databases", definition.name);
-	}
-
+	                             PhysicalOperator &plan) override;
 	PhysicalOperator &PlanUpdate(ClientContext &context, PhysicalPlanGenerator &planner, LogicalUpdate &op,
-	                             PhysicalOperator &plan) override {
-		throw NotImplementedException("UPDATE is not supported in %s databases", definition.name);
-	}
-
+	                             PhysicalOperator &plan) override;
 	PhysicalOperator &PlanMergeInto(ClientContext &context, PhysicalPlanGenerator &planner, LogicalMergeInto &op,
-	                                PhysicalOperator &plan) override {
-		throw NotImplementedException("MERGE INTO is not supported in %s databases", definition.name);
-	}
+	                                PhysicalOperator &plan) override;
 
 	unique_ptr<LogicalOperator> BindCreateIndex(Binder &binder, CreateStatement &stmt, TableCatalogEntry &table,
 	                                            unique_ptr<LogicalOperator> plan) override {
@@ -373,6 +420,9 @@ public:
 		default_schema = std::move(name);
 	}
 
+	//! The transaction of this database a catalog transaction runs in.
+	CV2VCatalogTransaction &GetTransaction(CatalogTransaction transaction);
+
 public:
 	const CV2VCatalogDefinition definition;
 	const string path;
@@ -388,8 +438,9 @@ private:
 	                     OnCreateConflict on_conflict);
 
 	optional_ptr<CatalogEntry> ResolveSchema(CatalogTransaction transaction, const string &name);
-	//! The transaction of this database a catalog transaction runs in.
-	CV2VCatalogTransaction &GetTransaction(CatalogTransaction transaction);
+
+	//! Throws unless the vcatalog can modify the rows of its tables, naming the statement
+	void CheckModifiable(const char *statement) const;
 
 private:
 	//! Destroyed after every transaction state: the attached database destroys its transaction manager first
@@ -443,11 +494,47 @@ public:
 	}
 
 	void AddColumn(ColumnDefinition column) {
-		if (info.columns.ColumnExists(column.Name())) {
+		if (info.columns.ColumnExists(column.Name()) || HasVirtualColumn(column.Name())) {
 			throw InvalidInputException("The table %s already has a column named %s.", info.GetTableName(),
 			                            column.Name());
 		}
 		info.columns.AddColumn(std::move(column));
+	}
+
+	//! Declares a virtual column, returning the index the scan sees it under
+	idx_t AddVirtualColumn(const Identifier &name, const LogicalType &type) {
+		if (info.columns.ColumnExists(name) || HasVirtualColumn(name)) {
+			throw InvalidInputException("The table %s already has a column named %s.", info.GetTableName(), name);
+		}
+		auto index = CV2_VCATALOG_VIRTUAL_COLUMN_START + added_virtual_columns.size();
+		added_virtual_columns.push_back(TableColumn(name, type));
+		return index;
+	}
+
+	void SetRowIdentity(vector<idx_t> identity) {
+		for (idx_t i = 0; i < identity.size(); i++) {
+			VerifyIdentityColumn(identity[i]);
+			for (idx_t j = 0; j < i; j++) {
+				if (identity[i] == identity[j]) {
+					throw InvalidInputException("The column %llu appears twice in the row identity.", identity[i]);
+				}
+			}
+		}
+		row_identity = std::move(identity);
+	}
+
+	void SetRowId(bool has_row_id_p) {
+		has_row_id = has_row_id_p;
+		if (has_row_id) {
+			row_identity = {CV2_VCATALOG_ROW_ID_INDEX};
+			return;
+		}
+		for (auto column : row_identity) {
+			if (column == CV2_VCATALOG_ROW_ID_INDEX) {
+				row_identity.clear();
+				return;
+			}
+		}
 	}
 
 	void SetColumnNotNull(idx_t index) {
@@ -557,10 +644,27 @@ public:
 		if (info.columns.empty()) {
 			throw InvalidInputException("The table %s has no columns.", info.GetTableName());
 		}
+		virtual_column_map_t virtual_columns;
+		if (has_row_id) {
+			virtual_columns.insert(make_pair(COLUMN_IDENTIFIER_ROW_ID, TableColumn("rowid", LogicalType::ROW_TYPE)));
+		}
+		for (idx_t i = 0; i < added_virtual_columns.size(); i++) {
+			virtual_columns.insert(make_pair(CV2_VCATALOG_VIRTUAL_COLUMN_START + i, added_virtual_columns[i]));
+		}
+		// Virtual columns are told apart from the declared ones by their place among the columns the scan is asked for
+		if (!virtual_columns.empty() && scan && scan->function && !scan->function->projection_pushdown) {
+			throw InvalidInputException("The table %s has virtual columns, so its scan function requires projection "
+			                            "pushdown.",
+			                            info.GetTableName());
+		}
+		vector<column_t> identity;
+		for (auto column : row_identity) {
+			identity.push_back(CV2RowIdentityEngineId(column));
+		}
 		// The table takes the columns of the info it is created from
 		auto table_info = unique_ptr_cast<CreateInfo, CreateTableInfo>(info.Copy());
 		return make_uniq<CV2VCatalogTable>(schema.ParentCatalog(), schema, *table_info, std::move(state),
-		                                   std::move(scan));
+		                                   std::move(scan), std::move(virtual_columns), std::move(identity));
 	}
 
 public:
@@ -568,6 +672,31 @@ public:
 	shared_ptr<const CV2VCatalogScan> scan;
 
 private:
+	bool HasVirtualColumn(const Identifier &name) const {
+		for (auto &column : added_virtual_columns) {
+			if (column.name == name) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void VerifyIdentityColumn(idx_t column) const {
+		if (column < info.columns.LogicalColumnCount()) {
+			return;
+		}
+		if (column == CV2_VCATALOG_ROW_ID_INDEX && has_row_id) {
+			return;
+		}
+		if (column >= CV2_VCATALOG_VIRTUAL_COLUMN_START &&
+		    column - CV2_VCATALOG_VIRTUAL_COLUMN_START < added_virtual_columns.size()) {
+			return;
+		}
+		throw InvalidInputException("The column %llu of the row identity is neither a column nor a virtual column of "
+		                            "the table %s.",
+		                            column, info.GetTableName());
+	}
+
 	bool HasPrimaryKey() const {
 		for (auto &constraint : info.constraints) {
 			if (constraint->type == ConstraintType::UNIQUE && constraint->Cast<UniqueConstraint>().IsPrimaryKey()) {
@@ -604,6 +733,11 @@ private:
 private:
 	CV2VCatalogSchema &schema;
 	CreateTableInfo info;
+	//! The virtual columns added, in order
+	vector<TableColumn> added_virtual_columns;
+	bool has_row_id = false;
+	//! The row identity as the API numbers its columns
+	vector<idx_t> row_identity;
 };
 
 static auto Convert(duckdb_v2_vcatalog_table_builder_handle builder) -> CV2VCatalogTableBuilder * {
@@ -1304,6 +1438,16 @@ static auto Convert(CV2VCatalogTableScanBindInfo *info) -> duckdb_v2_vcatalog_ta
 	return reinterpret_cast<duckdb_v2_vcatalog_table_scan_bind_info_handle>(info);
 }
 
+//! A scan of a table is bound through the table, which a serialized plan cannot reach: copying it fails, and e.g. CTE
+//! inlining keeps the CTE materialized instead
+static void CV2VCatalogScanSerialize(Serializer &, const optional_ptr<const FunctionData>, const BoundTableFunction &) {
+	throw NotImplementedException("Scans of virtual catalog tables cannot be serialized");
+}
+
+static unique_ptr<FunctionData> CV2VCatalogScanDeserialize(Deserializer &, BoundTableFunction &) {
+	throw NotImplementedException("Scans of virtual catalog tables cannot be deserialized");
+}
+
 TableFunction CV2VCatalogTable::GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) {
 	if (!scan || !scan->function) {
 		throw NotImplementedException("The table %s cannot be read: it has no scan.", name);
@@ -1319,6 +1463,9 @@ TableFunction CV2VCatalogTable::GetScanFunction(ClientContext &context, unique_p
 		                      });
 	}
 	auto function = *scan->function;
+	function.SetSerializeCallback(CV2VCatalogScanSerialize);
+	function.SetDeserializeCallback(CV2VCatalogScanDeserialize);
+	function.verify_serialization = false;
 	bind_data = CV2BindTableScan(function, *this, std::move(info.result));
 	return function;
 }
@@ -1412,6 +1559,374 @@ private:
 	mutex transaction_lock;
 	reference_map_t<Transaction, unique_ptr<CV2VCatalogTransaction>> transactions;
 };
+
+//----------------------------------------------------------------------------------------------------------------------
+// Modifying Rows
+//----------------------------------------------------------------------------------------------------------------------
+//! Backs the table modify begin info handle.
+class CV2VCatalogModifyBeginInfo {
+public:
+	CV2VCatalogModifyBeginInfo(CV2VCatalogTable &table, DUCKDB_V2_VCATALOG_TABLE_MODIFICATION kind,
+	                           vector<idx_t> columns_p, vector<idx_t> identity_p, vector<LogicalType> column_types_p)
+	    : table(table), kind(kind), columns(std::move(columns_p)), identity(std::move(identity_p)),
+	      column_types(std::move(column_types_p)) {
+		D_ASSERT(column_types.size() == columns.size() + identity.size());
+	}
+
+	//! The column at a position of the sink chunk, as the API numbers it
+	idx_t GetColumnIndex(idx_t position) const {
+		CheckPosition(position);
+		return position < columns.size() ? columns[position] : identity[position - columns.size()];
+	}
+
+	void CheckPosition(idx_t position) const {
+		if (position >= column_types.size()) {
+			throw InvalidInputException("Column position out of bounds.");
+		}
+	}
+
+	CV2VCatalogTable &table;
+	const DUCKDB_V2_VCATALOG_TABLE_MODIFICATION kind;
+	//! The columns of the table the modification writes, in the order the sink callback receives them
+	const vector<idx_t> columns;
+	//! The columns of the row identity the sink callback receives after them
+	const vector<idx_t> identity;
+	//! The types the sink callback receives the columns in
+	vector<LogicalType> column_types;
+	unique_ptr<CV2UserData> state;
+};
+
+static auto Convert(duckdb_v2_vcatalog_table_modify_begin_info_handle info) -> CV2VCatalogModifyBeginInfo * {
+	return reinterpret_cast<CV2VCatalogModifyBeginInfo *>(info);
+}
+static auto Convert(CV2VCatalogModifyBeginInfo *info) -> duckdb_v2_vcatalog_table_modify_begin_info_handle {
+	return reinterpret_cast<duckdb_v2_vcatalog_table_modify_begin_info_handle>(info);
+}
+
+//! Backs the table modify sink and finalize info handles.
+class CV2VCatalogModifyInfo {
+public:
+	explicit CV2VCatalogModifyInfo(void *state) : state(state) {
+	}
+
+	void *state;
+	optional_ptr<DataChunk> chunk;
+	optional_idx row_count;
+};
+
+static auto Convert(duckdb_v2_vcatalog_table_modify_sink_info_handle info) -> CV2VCatalogModifyInfo * {
+	return reinterpret_cast<CV2VCatalogModifyInfo *>(info);
+}
+static auto ConvertToSinkInfo(CV2VCatalogModifyInfo *info) -> duckdb_v2_vcatalog_table_modify_sink_info_handle {
+	return reinterpret_cast<duckdb_v2_vcatalog_table_modify_sink_info_handle>(info);
+}
+static auto Convert(duckdb_v2_vcatalog_table_modify_finalize_info_handle info) -> CV2VCatalogModifyInfo * {
+	return reinterpret_cast<CV2VCatalogModifyInfo *>(info);
+}
+static auto ConvertToFinalizeInfo(CV2VCatalogModifyInfo *info) -> duckdb_v2_vcatalog_table_modify_finalize_info_handle {
+	return reinterpret_cast<duckdb_v2_vcatalog_table_modify_finalize_info_handle>(info);
+}
+
+class CV2VCatalogModifyGlobalState final : public GlobalSinkState {
+public:
+	//! The table modified: the one created, for a CREATE TABLE AS, and none when it created nothing
+	optional_ptr<CV2VCatalogTable> table;
+	unique_ptr<CV2UserData> state;
+	vector<LogicalType> sink_types;
+	DataChunk chunk;
+	idx_t row_count = 0;
+	optional_idx reported_row_count;
+};
+
+//! Runs a modification of a table of a vcatalog through its begin, sink and finalize callbacks. Not a parallel sink:
+//! the callbacks of one modification never run concurrently.
+class PhysicalVCatalogModify final : public PhysicalOperator {
+public:
+	PhysicalVCatalogModify(PhysicalPlan &physical_plan, vector<LogicalType> types, idx_t estimated_cardinality,
+	                       CV2VirtualCatalog &catalog, DUCKDB_V2_VCATALOG_TABLE_MODIFICATION kind)
+	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, std::move(types), estimated_cardinality),
+	      catalog(catalog), kind(kind) {
+	}
+
+	CV2VirtualCatalog &catalog;
+	const DUCKDB_V2_VCATALOG_TABLE_MODIFICATION kind;
+	//! The table modified; null for a CREATE TABLE AS, which creates it first
+	optional_ptr<CV2VCatalogTable> table;
+	//! The schema a CREATE TABLE AS creates its table in, and how
+	mutable optional_ptr<CV2VCatalogSchema> create_schema;
+	unique_ptr<BoundCreateTableInfo> create_info;
+	//! The columns of the table written, and where the input holds their values
+	vector<idx_t> columns;
+	vector<idx_t> source_columns;
+	//! Where the input holds the columns of the row identity, for an update or a delete
+	vector<idx_t> identity_columns;
+
+public:
+	bool IsSink() const override {
+		return true;
+	}
+
+	bool ParallelSink() const override {
+		return false;
+	}
+
+	bool IsSource() const override {
+		return true;
+	}
+
+	string GetName() const override {
+		switch (kind) {
+		case DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT:
+			return create_info ? "CREATE_TABLE_AS" : "INSERT";
+		case DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_DELETE:
+			return "DELETE";
+		default:
+			return "UPDATE";
+		}
+	}
+
+	InsertionOrderPreservingMap<string> ParamsToString() const override {
+		InsertionOrderPreservingMap<string> result;
+		result["Table"] =
+		    table ? table->name.GetIdentifierName() : create_info->Base().GetTableName().GetIdentifierName();
+		return result;
+	}
+
+	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override {
+		auto result = make_uniq<CV2VCatalogModifyGlobalState>();
+		auto catalog_transaction = catalog.GetCatalogTransaction(context);
+		auto modified = table;
+		auto table_columns = columns;
+		if (!modified) {
+			auto created = create_schema->CreateTable(catalog_transaction, *create_info);
+			if (!created) {
+				// CREATE TABLE IF NOT EXISTS AS found the table: nothing is inserted
+				return std::move(result);
+			}
+			modified = created->Cast<CV2VCatalogTable>();
+			for (idx_t i = 0; i < modified->GetColumns().LogicalColumnCount(); i++) {
+				table_columns.push_back(i);
+			}
+			if (table_columns.size() != source_columns.size()) {
+				throw InvalidInputException("The table %s created for CREATE TABLE AS has %llu columns, but the query "
+				                            "produces %llu.",
+				                            modified->name, table_columns.size(), source_columns.size());
+			}
+		}
+		vector<LogicalType> column_types;
+		for (auto column : table_columns) {
+			column_types.push_back(modified->GetColumn(LogicalIndex(column)).Type());
+		}
+		vector<idx_t> identity;
+		for (idx_t i = 0; i < identity_columns.size(); i++) {
+			identity.push_back(CV2RowIdentityIndex(modified->GetRowIdColumns()[i]));
+			column_types.push_back(children[0].get().GetTypes()[identity_columns[i]]);
+		}
+		CV2VCatalogModifyBeginInfo info(*modified, kind, std::move(table_columns), std::move(identity),
+		                                std::move(column_types));
+		auto &transaction = catalog.GetTransaction(catalog_transaction);
+		auto begin_cb = catalog.definition.modify_begin_cb;
+		InvokeCatalogCallback(context,
+		                      [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
+			                      begin_cb(Convert(&info), Convert(&catalog), Convert(&transaction),
+			                               Convert(static_cast<CatalogEntry *>(modified.get())), callback_context, err);
+		                      });
+		result->table = modified;
+		result->state = std::move(info.state);
+		result->sink_types = std::move(info.column_types);
+		result->chunk.Initialize(Allocator::Get(context), result->sink_types);
+		return std::move(result);
+	}
+
+	SinkResultType Sink(ExecutionContext &context, DataChunk &input_chunk, OperatorSinkInput &input) const override {
+		auto &gstate = input.global_state.Cast<CV2VCatalogModifyGlobalState>();
+		auto count = input_chunk.size();
+		if (count == 0 || !gstate.table) {
+			return SinkResultType::NEED_MORE_INPUT;
+		}
+		auto &chunk = gstate.chunk;
+		chunk.Reset();
+		for (idx_t i = 0; i < chunk.ColumnCount(); i++) {
+			auto source = i < source_columns.size() ? source_columns[i] : identity_columns[i - source_columns.size()];
+			auto &source_vector = input_chunk.data[source];
+			if (source_vector.GetType() == gstate.sink_types[i]) {
+				chunk.data[i].Reference(source_vector);
+			} else {
+				VectorOperations::Cast(context.client, source_vector, chunk.data[i], count);
+			}
+		}
+		chunk.SetCardinalityUnsafe(count);
+		CV2VCatalogModifyInfo info(GetState(gstate.state));
+		info.chunk = chunk;
+		auto &transaction = catalog.GetTransaction(catalog.GetCatalogTransaction(context.client));
+		auto sink_cb = catalog.definition.modify_sink_cb;
+		InvokeCatalogCallback(
+		    context.client, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
+			    sink_cb(ConvertToSinkInfo(&info), Convert(&catalog), Convert(&transaction),
+			            Convert(static_cast<CatalogEntry *>(gstate.table.get())), callback_context, err);
+		    });
+		gstate.row_count += count;
+		return SinkResultType::NEED_MORE_INPUT;
+	}
+
+	SinkFinalizeType Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
+	                          OperatorSinkFinalizeInput &input) const override {
+		auto &gstate = input.global_state.Cast<CV2VCatalogModifyGlobalState>();
+		auto finalize_cb = catalog.definition.modify_finalize_cb;
+		if (finalize_cb && gstate.table) {
+			CV2VCatalogModifyInfo info(GetState(gstate.state));
+			auto &transaction = catalog.GetTransaction(catalog.GetCatalogTransaction(context));
+			InvokeCatalogCallback(
+			    context, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
+				    finalize_cb(ConvertToFinalizeInfo(&info), Convert(&catalog), Convert(&transaction),
+				                Convert(static_cast<CatalogEntry *>(gstate.table.get())), callback_context, err);
+			    });
+			gstate.reported_row_count = info.row_count;
+		}
+		return SinkFinalizeType::READY;
+	}
+
+	SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &chunk,
+	                                 OperatorSourceInput &input) const override {
+		auto &gstate = sink_state->Cast<CV2VCatalogModifyGlobalState>();
+		auto count = gstate.reported_row_count.IsValid() ? gstate.reported_row_count.GetIndex() : gstate.row_count;
+		chunk.data[0].Append(Value::BIGINT(NumericCast<int64_t>(count)));
+		return SourceResultType::FINISHED;
+	}
+};
+
+void CV2VirtualCatalog::CheckModifiable(const char *statement) const {
+	if (!definition.modify_begin_cb || !definition.modify_sink_cb) {
+		throw NotImplementedException("%s is not supported in %s databases", statement, definition.name);
+	}
+}
+
+//! Throws unless an UPDATE or a DELETE can find the rows of `table` to change
+static void CheckRowIdentity(const CV2VCatalogTable &table, const char *statement) {
+	if (!table.HasRowIdentity()) {
+		throw NotImplementedException("%s is not supported for the table %s, which has no row identity", statement,
+		                              table.name);
+	}
+}
+
+//! Where the input of an UPDATE, a DELETE or an action of a MERGE INTO holds the row identity: the last columns
+static vector<idx_t> TrailingColumns(const PhysicalOperator &plan, idx_t count) {
+	auto column_count = plan.GetTypes().size();
+	if (column_count < count) {
+		throw InternalException("The input of a vcatalog modification lacks the row identity");
+	}
+	vector<idx_t> result;
+	for (idx_t i = column_count - count; i < column_count; i++) {
+		result.push_back(i);
+	}
+	return result;
+}
+
+PhysicalOperator &CV2VirtualCatalog::PlanInsert(ClientContext &context, PhysicalPlanGenerator &planner,
+                                                LogicalInsert &op, optional_ptr<PhysicalOperator> plan) {
+	CheckModifiable("INSERT");
+	if (op.return_chunk) {
+		throw NotImplementedException("RETURNING is not yet supported for INSERT in %s databases", definition.name);
+	}
+	if (op.on_conflict_info.action_type != OnConflictAction::THROW) {
+		throw NotImplementedException("ON CONFLICT is not yet supported for INSERT in %s databases", definition.name);
+	}
+	if (!plan) {
+		throw InternalException("INSERT into a vcatalog table without a child plan");
+	}
+	auto &result = planner
+	                   .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
+	                                                 DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT)
+	                   .Cast<PhysicalVCatalogModify>();
+	result.table = op.table.Cast<CV2VCatalogTable>();
+	for (idx_t i = 0; i < op.table.GetColumns().LogicalColumnCount(); i++) {
+		result.columns.push_back(i);
+		result.source_columns.push_back(i);
+	}
+	result.children.push_back(*plan);
+	return result;
+}
+
+PhysicalOperator &CV2VirtualCatalog::PlanCreateTableAs(ClientContext &context, PhysicalPlanGenerator &planner,
+                                                       LogicalCreateTable &op, PhysicalOperator &plan) {
+	CheckModifiable("CREATE TABLE AS");
+	auto &result = planner
+	                   .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
+	                                                 DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT)
+	                   .Cast<PhysicalVCatalogModify>();
+	result.create_schema = op.schema.Cast<CV2VCatalogSchema>();
+	result.create_info = std::move(op.info);
+	for (idx_t i = 0; i < plan.GetTypes().size(); i++) {
+		result.source_columns.push_back(i);
+	}
+	result.children.push_back(plan);
+	return result;
+}
+
+PhysicalOperator &CV2VirtualCatalog::PlanDelete(ClientContext &context, PhysicalPlanGenerator &planner,
+                                                LogicalDelete &op, PhysicalOperator &plan) {
+	CheckModifiable("DELETE");
+	auto &table = op.table.Cast<CV2VCatalogTable>();
+	CheckRowIdentity(table, "DELETE");
+	if (op.return_chunk) {
+		throw NotImplementedException("RETURNING is not yet supported for DELETE in %s databases", definition.name);
+	}
+	auto &result = planner
+	                   .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
+	                                                 DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_DELETE)
+	                   .Cast<PhysicalVCatalogModify>();
+	result.table = table;
+	if (op.expressions.size() != table.GetRowIdColumns().size()) {
+		throw InternalException("DELETE from a vcatalog table does not reference its row identity");
+	}
+	for (auto &expr : op.expressions) {
+		result.identity_columns.push_back(expr->Cast<BoundReferenceExpression>().Index());
+	}
+	result.children.push_back(plan);
+	return result;
+}
+
+PhysicalOperator &CV2VirtualCatalog::PlanUpdate(ClientContext &context, PhysicalPlanGenerator &planner,
+                                                LogicalUpdate &op, PhysicalOperator &plan) {
+	CheckModifiable("UPDATE");
+	auto &table = op.table.Cast<CV2VCatalogTable>();
+	CheckRowIdentity(table, "UPDATE");
+	if (op.return_chunk) {
+		throw NotImplementedException("RETURNING is not yet supported for UPDATE in %s databases", definition.name);
+	}
+	if (op.update_is_del_and_insert) {
+		throw NotImplementedException("UPDATE as a delete and an insert is not supported in %s databases",
+		                              definition.name);
+	}
+	auto &result = planner
+	                   .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
+	                                                 DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_UPDATE)
+	                   .Cast<PhysicalVCatalogModify>();
+	result.table = table;
+	for (idx_t i = 0; i < op.expressions.size(); i++) {
+		auto &expr = *op.expressions[i];
+		// The binder projects every assigned value, defaults included
+		if (expr.GetExpressionType() != ExpressionType::BOUND_REF) {
+			throw InternalException("UPDATE of a vcatalog table assigns an expression that is not a reference");
+		}
+		result.columns.push_back(table.GetColumns().GetColumn(op.columns[i]).Logical().index);
+		result.source_columns.push_back(expr.Cast<BoundReferenceExpression>().Index());
+	}
+	// The binder appends the row identity as the last columns, with the values the scan read
+	result.identity_columns = TrailingColumns(plan, table.GetRowIdColumns().size());
+	result.children.push_back(plan);
+	return result;
+}
+
+PhysicalOperator &CV2VirtualCatalog::PlanMergeInto(ClientContext &context, PhysicalPlanGenerator &planner,
+                                                   LogicalMergeInto &op, PhysicalOperator &plan) {
+	CheckModifiable("MERGE INTO");
+	// Each action is planned as the INSERT, UPDATE or DELETE it is
+	auto &result = Catalog::PlanMergeInto(context, planner, op, plan).Cast<PhysicalMergeInto>();
+	// The actions are modifications of their own: they run one after the other, as the statement's other callbacks do
+	result.serialize_actions = true;
+	return result;
+}
 
 //----------------------------------------------------------------------------------------------------------------------
 // Storage Extension
@@ -2479,4 +2994,161 @@ DUCKDB_V2_ERROR duckdb_v2_extension_register_vcatalog(duckdb_v2_extension_handle
 	DUCKDB_CHECK_ARG(vcatalog);
 	return WithErrorHandler(
 	    err, [&]() { Convert(vcatalog)->Register(GetExtensionLoader(extension).GetDatabaseInstance()); });
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Modifying Rows
+//----------------------------------------------------------------------------------------------------------------------
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_set_table_modify_begin_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                   duckdb_v2_vcatalog_table_modify_begin_callback_fn callback,
+                                                   duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.modify_begin_cb = callback; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_set_table_modify_sink_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                  duckdb_v2_vcatalog_table_modify_sink_callback_fn callback,
+                                                  duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.modify_sink_cb = callback; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_set_table_modify_finalize_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                      duckdb_v2_vcatalog_table_modify_finalize_callback_fn callback,
+                                                      duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.modify_finalize_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_add_virtual_column(duckdb_v2_vcatalog_table_builder_handle builder,
+                                                                    const char *name, idx_t name_length,
+                                                                    duckdb_v2_logical_type_handle type,
+                                                                    idx_t *column_index,
+                                                                    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(builder);
+	DUCKDB_CHECK_STR_ARG(name, name_length);
+	DUCKDB_CHECK_ARG(type);
+	DUCKDB_CHECK_ARG(column_index);
+	return WithErrorHandler(err, [&]() {
+		auto column_type_ref = Convert(type);
+		const auto &column_type = *column_type_ref;
+		if (!column_type.IsComplete()) {
+			throw duckdb::InvalidInputException("The type of a column must be a fully defined concrete type.");
+		}
+		*column_index = Convert(builder)->AddVirtualColumn(duckdb::Identifier(ConvertIdentifierName(name, name_length)),
+		                                                   column_type);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_set_row_identity(duckdb_v2_vcatalog_table_builder_handle builder,
+                                                                  const idx_t *columns, idx_t count,
+                                                                  duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(builder);
+	if (count > 0) {
+		DUCKDB_CHECK_ARG(columns);
+	}
+	return WithErrorHandler(err, [&]() {
+		duckdb::vector<idx_t> identity;
+		for (idx_t i = 0; i < count; i++) {
+			identity.push_back(columns[i]);
+		}
+		Convert(builder)->SetRowIdentity(std::move(identity));
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_set_row_id(duckdb_v2_vcatalog_table_builder_handle builder,
+                                                            bool has_row_id, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(builder);
+	return WithErrorHandler(err, [&]() { Convert(builder)->SetRowId(has_row_id); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_get_kind(duckdb_v2_vcatalog_table_modify_begin_info_handle info,
+                                                               DUCKDB_V2_VCATALOG_TABLE_MODIFICATION *kind,
+                                                               duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(kind);
+	return WithErrorHandler(err, [&]() { *kind = Convert(info)->kind; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_begin_get_column_count(duckdb_v2_vcatalog_table_modify_begin_info_handle info,
+                                                       idx_t *count, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(info)->columns.size(); });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_begin_get_identity_count(duckdb_v2_vcatalog_table_modify_begin_info_handle info,
+                                                         idx_t *count, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(info)->identity.size(); });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_begin_get_column_index(duckdb_v2_vcatalog_table_modify_begin_info_handle info,
+                                                       idx_t position, idx_t *index, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(index);
+	return WithErrorHandler(err, [&]() { *index = Convert(info)->GetColumnIndex(position); });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_begin_set_column_type(duckdb_v2_vcatalog_table_modify_begin_info_handle info,
+                                                      idx_t position, duckdb_v2_logical_type_handle type,
+                                                      duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(type);
+	return WithErrorHandler(err, [&]() {
+		auto &begin = *Convert(info);
+		begin.CheckPosition(position);
+		auto column_type_ref = Convert(type);
+		const auto &column_type = *column_type_ref;
+		if (!column_type.IsComplete()) {
+			throw duckdb::InvalidInputException("The type of a column must be a fully defined concrete type.");
+		}
+		begin.column_types[position] = column_type;
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_set_state(duckdb_v2_vcatalog_table_modify_begin_info_handle info,
+                                                                duckdb_v2_opaque *data,
+                                                                duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { SetState(Convert(info)->state, *data); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_sink_get_state(duckdb_v2_vcatalog_table_modify_sink_info_handle info,
+                                                               void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->state; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_sink_get_chunk(duckdb_v2_vcatalog_table_modify_sink_info_handle info,
+                                                               duckdb_v2_data_chunk_handle *chunk,
+                                                               duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(chunk);
+	return WithErrorHandler(err, [&]() { *chunk = Convert(Convert(info)->chunk.get()); });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_finalize_get_state(duckdb_v2_vcatalog_table_modify_finalize_info_handle info,
+                                                   void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->state; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_finalize_set_row_count(duckdb_v2_vcatalog_table_modify_finalize_info_handle info,
+                                                       idx_t count, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() { Convert(info)->row_count = count; });
 }
