@@ -329,6 +329,57 @@ IOException::IOException(const std::string &message, std::string raw_message)
     : Exception(DUCKDB_V2_ERROR_IO_GENERAL, message, std::move(raw_message)) {
 }
 
+HTTPException::HTTPException(const std::string &message, std::string raw_message)
+    : Exception(DUCKDB_V2_ERROR_IO_HTTP, message, std::move(raw_message)) {
+}
+
+HTTPException::HTTPException(const std::string &message, std::map<std::string, std::string> extra_info,
+                             std::string raw_message)
+    : Exception(DUCKDB_V2_ERROR_IO_HTTP, message, std::move(raw_message), std::move(extra_info)) {
+}
+
+auto HTTPException::FromResponse(const std::string &message, int status_code, const std::string &reason,
+                                 const std::string &response_body,
+                                 const std::vector<std::pair<std::string, std::string>> &headers) -> HTTPException {
+	std::map<std::string, std::string> extra_info;
+	extra_info["status_code"] = std::to_string(status_code);
+	extra_info["reason"] = reason;
+	extra_info["response_body"] = response_body;
+	for (auto &header : headers) {
+		extra_info.emplace("header_" + header.first, header.second);
+	}
+	return HTTPException(message, std::move(extra_info));
+}
+
+auto HTTPException::GetStatusCode() const -> std::optional<int> {
+	auto entry = GetExtraInfo().find("status_code");
+	if (entry == GetExtraInfo().end()) {
+		return std::nullopt;
+	}
+	return std::stoi(entry->second);
+}
+
+auto HTTPException::GetReason() const -> std::string {
+	auto entry = GetExtraInfo().find("reason");
+	return entry == GetExtraInfo().end() ? std::string() : entry->second;
+}
+
+auto HTTPException::GetResponseBody() const -> std::string {
+	auto entry = GetExtraInfo().find("response_body");
+	return entry == GetExtraInfo().end() ? std::string() : entry->second;
+}
+
+auto HTTPException::GetResponseHeaders() const -> std::vector<std::pair<std::string, std::string>> {
+	std::vector<std::pair<std::string, std::string>> headers;
+	const std::string prefix = "header_";
+	for (auto &entry : GetExtraInfo()) {
+		if (entry.first.compare(0, prefix.size(), prefix) == 0) {
+			headers.emplace_back(entry.first.substr(prefix.size()), entry.second);
+		}
+	}
+	return headers;
+}
+
 InvalidConfigurationException::InvalidConfigurationException(const std::string &message, std::string raw_message)
     : Exception(DUCKDB_V2_ERROR_CONFIGURATION_INVALID, message, std::move(raw_message)) {
 }
@@ -356,6 +407,21 @@ namespace {
 	}
 	std::string message = message_view ? std::string(message_view, message_view_length) : "unknown error";
 	std::string raw = raw_view ? std::string(raw_view, raw_view_length) : "";
+	std::map<std::string, std::string> extra_info;
+	if (err) {
+		idx_t extra_count = 0;
+		duckdb_v2_error_info_get_extra_info_count(err, &extra_count);
+		for (idx_t i = 0; i < extra_count; i++) {
+			const char *key = nullptr;
+			const char *value = nullptr;
+			idx_t key_length = 0;
+			idx_t value_length = 0;
+			if (duckdb_v2_error_info_get_extra_info_at(err, i, &key, &key_length, &value, &value_length) ==
+			    DUCKDB_V2_ERROR_NONE) {
+				extra_info.emplace(std::string(key, key_length), std::string(value, value_length));
+			}
+		}
+	}
 	duckdb_v2_error_info_destroy(&err);
 	// Map error codes with a dedicated exception type to that type so callers can catch it directly.
 	switch (code) {
@@ -383,12 +449,14 @@ namespace {
 		throw FileExistsException(message, std::move(raw));
 	case DUCKDB_V2_ERROR_IO_GENERAL:
 		throw IOException(message, std::move(raw));
+	case DUCKDB_V2_ERROR_IO_HTTP:
+		throw HTTPException(message, std::move(extra_info), std::move(raw));
 	case DUCKDB_V2_ERROR_CONFIGURATION_INVALID:
 		throw InvalidConfigurationException(message, std::move(raw));
 	case DUCKDB_V2_ERROR_CONFIGURATION_PERMISSION:
 		throw PermissionException(message, std::move(raw));
 	default:
-		throw Exception(code, message, std::move(raw));
+		throw Exception(code, message, std::move(raw), std::move(extra_info));
 	}
 }
 
@@ -582,6 +650,7 @@ template <class T>
 auto WithExceptionGuard(duckdb_v2_error_info_handle *err, T callback) -> DUCKDB_V2_ERROR {
 	auto code = static_cast<DUCKDB_V2_ERROR>(DUCKDB_V2_ERROR_NONE);
 	auto text = std::string();
+	std::map<std::string, std::string> extra_info;
 
 	try {
 		// Invoke the callback
@@ -591,6 +660,7 @@ auto WithExceptionGuard(duckdb_v2_error_info_handle *err, T callback) -> DUCKDB_
 		// An error raised by the engine carries its error-type prefix in what(); the engine adds that prefix again when
 		// it reports the error, so pass on the message without it.
 		text = ex.GetRawMessage().empty() ? ex.what() : ex.GetRawMessage();
+		extra_info = ex.GetExtraInfo();
 	} catch (const std::bad_alloc &) {
 		// as the engine reports it: an allocation failure is an out-of-memory error, not a misuse of the API
 		code = DUCKDB_V2_ERROR_RESOURCE_OUT_OF_MEMORY;
@@ -608,6 +678,10 @@ auto WithExceptionGuard(duckdb_v2_error_info_handle *err, T callback) -> DUCKDB_
 		duckdb_v2_error_info_set_code(*err, code);
 		auto text_str = ToStr(text);
 		duckdb_v2_error_info_set_text(*err, text_str.data(), text_str.size());
+		for (auto &entry : extra_info) {
+			duckdb_v2_error_info_set_extra_info(*err, entry.first.data(), entry.first.size(), entry.second.data(),
+			                                    entry.second.size());
+		}
 	}
 
 	return code;
