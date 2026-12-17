@@ -9685,6 +9685,16 @@ struct VirtualCatalogAccess {
 		});
 	}
 
+	static void QueryPushdown(duckdb_v2_vcatalog_query_pushdown_info_handle info,
+	                          duckdb_v2_vcatalog_database_handle database,
+	                          duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_context_handle context,
+	                          duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			VirtualDatabase::QueryPushdownInput input(info, transaction, context);
+			GetDatabase(database).PushdownQuery(input);
+		});
+	}
+
 	static void TableList(duckdb_v2_vcatalog_table_list_info_handle info, duckdb_v2_vcatalog_database_handle,
 	                      duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_schema_handle schema,
 	                      duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
@@ -9804,6 +9814,7 @@ auto VirtualCatalog::CreateInternal(Factory &factory, const std::string &name, A
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_drop_callback, _h, VirtualCatalogAccess::TableDrop);
 	CheckedAPICall(duckdb_v2_vcatalog_set_view_create_callback, _h, VirtualCatalogAccess::ViewCreate);
 	CheckedAPICall(duckdb_v2_vcatalog_set_view_drop_callback, _h, VirtualCatalogAccess::ViewDrop);
+	CheckedAPICall(duckdb_v2_vcatalog_set_query_pushdown_callback, _h, VirtualCatalogAccess::QueryPushdown);
 	return result;
 }
 
@@ -9875,6 +9886,11 @@ auto VirtualCatalog::AttachInput::SetDefaultSchema(std::string_view name) -> voi
 	               static_cast<duckdb_v2_vcatalog_attach_info_handle>(info), name.data(), name.size());
 }
 
+auto VirtualCatalog::AttachInput::EnableQueryPushdown() -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_attach_enable_query_pushdown,
+	               static_cast<duckdb_v2_vcatalog_attach_info_handle>(info));
+}
+
 void *VirtualCatalog::AttachInput::GetUserDataInternal() const {
 	if (!user_data) {
 		throw InvalidInputException("no user data was set; call VirtualCatalog::SetUserData before Register");
@@ -9934,6 +9950,57 @@ auto VirtualDatabase::GetTransaction(Context &context, bool modifies) -> Virtual
 	CheckedAPICall(duckdb_v2_vcatalog_database_get_transaction_state,
 	               static_cast<duckdb_v2_vcatalog_database_handle>(database), context.handle(), modifies, &state);
 	return *static_cast<VirtualCatalogTransaction *>(state);
+}
+
+auto VirtualDatabase::PushdownQuery(QueryPushdownInput &) -> void {
+}
+
+VirtualDatabase::QueryPushdownInput::QueryPushdownInput(void *info, void *transaction, void *context)
+    : VirtualCatalogInput(transaction, context), info(info) {
+}
+
+auto VirtualDatabase::QueryPushdownInput::GetQuery() const -> std::string_view {
+	return BorrowString(duckdb_v2_vcatalog_query_pushdown_get_query,
+	                    static_cast<duckdb_v2_vcatalog_query_pushdown_info_handle>(info));
+}
+
+auto VirtualDatabase::QueryPushdownInput::GetColumnCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_vcatalog_query_pushdown_get_column_count,
+	               static_cast<duckdb_v2_vcatalog_query_pushdown_info_handle>(info), &count);
+	return count;
+}
+
+auto VirtualDatabase::QueryPushdownInput::GetColumnName(idx_t index) const -> std::string_view {
+	return BorrowString(duckdb_v2_vcatalog_query_pushdown_get_column_name,
+	                    static_cast<duckdb_v2_vcatalog_query_pushdown_info_handle>(info), index);
+}
+
+auto VirtualDatabase::QueryPushdownInput::GetColumnType(idx_t index) const -> LogicalType {
+	duckdb_v2_logical_type_handle type = nullptr;
+	CheckedAPICall(duckdb_v2_vcatalog_query_pushdown_get_column_type,
+	               static_cast<duckdb_v2_vcatalog_query_pushdown_info_handle>(info), index, &type);
+	return detail::HandleFactory::Make<LogicalType>(type);
+}
+
+auto VirtualDatabase::QueryPushdownInput::SetFunctionName(const QualifiedName &name) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_query_pushdown_set_function_name,
+	               static_cast<duckdb_v2_vcatalog_query_pushdown_info_handle>(info), name.handle());
+}
+
+auto VirtualDatabase::QueryPushdownInput::SetFunctionName(std::string_view name) -> void {
+	SetFunctionName(QualifiedName::Create({std::string(name)}));
+}
+
+auto VirtualDatabase::QueryPushdownInput::AddArgument(const Value &value) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_query_pushdown_add_argument,
+	               static_cast<duckdb_v2_vcatalog_query_pushdown_info_handle>(info), value.handle());
+}
+
+auto VirtualDatabase::QueryPushdownInput::AddNamedArgument(std::string_view name, const Value &value) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_query_pushdown_add_named_argument,
+	               static_cast<duckdb_v2_vcatalog_query_pushdown_info_handle>(info), name.data(), name.size(),
+	               value.handle());
 }
 
 auto VirtualDatabase::TransactionModifies(Context &context) -> bool {

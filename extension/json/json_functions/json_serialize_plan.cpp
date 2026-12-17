@@ -11,7 +11,7 @@
 #include "json_common.hpp"
 #include "json_deserializer.hpp"
 #include "json_functions.hpp"
-#include "json_serializer.hpp"
+#include "duckdb/common/serializer/json_serializer.hpp"
 
 namespace duckdb {
 
