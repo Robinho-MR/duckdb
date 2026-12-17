@@ -3370,6 +3370,143 @@ struct duckdb_v2_extension_input {
 };
 
 /* ============================================================================
+ * MODULE: external resource type
+ * ============================================================================ */
+
+/* --- Enums for external resource type --- */
+
+//! A string property of an external resource type. Set with `duckdb_v2_external_resource_type_set_property()`.
+typedef enum DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY {
+	//! The name of the type, e.g. `aws.s3.bucket`. Required.
+	DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY_NAME = 0,
+
+	/*!
+	 * What kind of resource the type is, a free-form classification such as `catalog` (attached by `ATTACH EXTERNAL
+	 * RESOURCE`) or `storage`. Required.
+	 */
+	DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY_KIND = 1,
+
+	//! The table function that provisions a resource and returns its handle. Required.
+	DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY_CREATE_FUNCTION = 2,
+
+	//! The table function that reports whether a resource is ready. Optional.
+	DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY_STATUS_FUNCTION = 3,
+
+	//! The table function that tears a resource down. Optional.
+	DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY_DESTROY_FUNCTION = 4,
+
+	//! The table function that reconnects to an existing resource by its name. Optional.
+	DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY_RESOLVE_FUNCTION = 5,
+
+	//! The table function that lists the resources of the type that exist externally. Optional.
+	DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY_LIST_FUNCTION = 6,
+	DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY_MAX_ENUM = 0x7FFFFFFF,
+} DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY;
+
+/* --- Struct forward declarations for external resource type --- */
+
+/* --- Types for external resource type --- */
+
+/*!
+ * An owned opaque handle to an external resource type being built. Created with
+ * `duckdb_v2_external_resource_type_create()`, configured with `duckdb_v2_external_resource_type_set_property()`, made
+ * available with `duckdb_v2_extension_register_external_resource_type()`, and destroyed with
+ * `duckdb_v2_external_resource_type_destroy()`.
+ */
+typedef struct _duckdb_v2_external_resource_type {
+	void *internal_ptr;
+} * duckdb_v2_external_resource_type_handle;
+
+/* --- Constants for external resource type --- */
+
+/* --- Function pointer typedefs for external resource type --- */
+
+/* --- Functions for external resource type --- */
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates a new, empty external resource type through a factory.
+ *
+ * The caller owns the returned handle and must destroy it with `duckdb_v2_external_resource_type_destroy()`, also after
+ * registration. The type can only be registered on the instance the factory belongs to.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param factory The factory to create the type through.
+ * @param type On success, receives the newly created type. Owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_external_resource_type_create(duckdb_v2_factory_handle factory,
+                                                                     duckdb_v2_external_resource_type_handle *type,
+                                                                     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets a string property of an external resource type, see `DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY`.
+ *
+ * The value is borrowed and copied. Calling this again replaces the previous value; an empty value unsets an optional
+ * function.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param type The type to configure.
+ * @param property The property to set.
+ * @param value The value to set.
+ * @param value_length The length of `value` in bytes. `value` must be valid UTF-8, need not be null-terminated, and may
+ * be NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_external_resource_type_set_property(
+    duckdb_v2_external_resource_type_handle type, DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY property, const char *value,
+    idx_t value_length, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Registers the external resource type on the loading extension's instance, attributed to the extension.
+ *
+ * The type's origin reads `extension` in `external_resource_types()`. Its functions are resolved by name when the type
+ * is used, against the default search path. Fails with `ERROR_INPUT_INVALID` when the name, the kind or the create
+ * function is missing, a function name is malformed, or a type of the same name is registered already. The caller still
+ * owns the handle after registration and must destroy it with `duckdb_v2_external_resource_type_destroy()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param extension The extension being loaded.
+ * @param type The type to register.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_extension_register_external_resource_type(
+    duckdb_v2_extension_handle extension, duckdb_v2_external_resource_type_handle type,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys an external resource type handle and sets it to NULL. A registered type is not affected.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param type The type handle to destroy. Null-safe.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_external_resource_type_destroy(duckdb_v2_external_resource_type_handle *type);
+#endif
+
+/* --- Struct definitions for external resource type --- */
+
+/* ============================================================================
  * MODULE: factory
  * ============================================================================ */
 

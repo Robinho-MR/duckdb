@@ -267,6 +267,10 @@ struct HandleTraits<SecretFunction> {
 	using handle = duckdb_v2_secret_function_handle;
 };
 template <>
+struct HandleTraits<ExternalResourceType> {
+	using handle = duckdb_v2_external_resource_type_handle;
+};
+template <>
 struct HandleTraits<SecretStorage> {
 	using handle = duckdb_v2_secret_storage_handle;
 };
@@ -9382,6 +9386,71 @@ auto Secret::MatchScore(std::string_view path) const -> std::optional<int64_t> {
 		return std::nullopt;
 	}
 	return score;
+}
+
+auto Extension::Register(ExternalResourceType &external_resource_type) -> void {
+	CheckedAPICall(duckdb_v2_extension_register_external_resource_type, handle(), external_resource_type.handle());
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// External Resource Type
+//----------------------------------------------------------------------------------------------------------------------
+
+ExternalResourceType::ExternalResourceType(void *impl) : detail::Handle<ExternalResourceType>(impl) {
+}
+
+ExternalResourceType::~ExternalResourceType() {
+	auto _h = handle();
+	duckdb_v2_external_resource_type_destroy(&_h);
+}
+
+auto ExternalResourceType::Create(Factory &factory) -> ExternalResourceType {
+	duckdb_v2_external_resource_type_handle _h = nullptr;
+	CheckedAPICall(duckdb_v2_external_resource_type_create, factory.handle(), &_h);
+	return detail::HandleFactory::Make<ExternalResourceType>(static_cast<void *>(_h));
+}
+
+namespace {
+auto SetExternalResourceTypeProperty(duckdb_v2_external_resource_type_handle type,
+                                     DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY property, std::string_view value)
+    -> void {
+	CheckedAPICall(duckdb_v2_external_resource_type_set_property, type, property, value.data(), value.size());
+}
+} // namespace
+
+auto ExternalResourceType::SetName(std::string_view name) -> ExternalResourceType & {
+	SetExternalResourceTypeProperty(handle(), DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY_NAME, name);
+	return *this;
+}
+
+auto ExternalResourceType::SetKind(std::string_view kind) -> ExternalResourceType & {
+	SetExternalResourceTypeProperty(handle(), DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY_KIND, kind);
+	return *this;
+}
+
+auto ExternalResourceType::SetCreateFunction(std::string_view function) -> ExternalResourceType & {
+	SetExternalResourceTypeProperty(handle(), DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY_CREATE_FUNCTION, function);
+	return *this;
+}
+
+auto ExternalResourceType::SetStatusFunction(std::string_view function) -> ExternalResourceType & {
+	SetExternalResourceTypeProperty(handle(), DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY_STATUS_FUNCTION, function);
+	return *this;
+}
+
+auto ExternalResourceType::SetDestroyFunction(std::string_view function) -> ExternalResourceType & {
+	SetExternalResourceTypeProperty(handle(), DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY_DESTROY_FUNCTION, function);
+	return *this;
+}
+
+auto ExternalResourceType::SetResolveFunction(std::string_view function) -> ExternalResourceType & {
+	SetExternalResourceTypeProperty(handle(), DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY_RESOLVE_FUNCTION, function);
+	return *this;
+}
+
+auto ExternalResourceType::SetListFunction(std::string_view function) -> ExternalResourceType & {
+	SetExternalResourceTypeProperty(handle(), DUCKDB_V2_EXTERNAL_RESOURCE_TYPE_PROPERTY_LIST_FUNCTION, function);
+	return *this;
 }
 
 //----------------------------------------------------------------------------------------------------------------------

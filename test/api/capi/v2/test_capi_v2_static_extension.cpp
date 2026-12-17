@@ -224,3 +224,19 @@ TEST_CASE("Test the forwarding database types of a statically linked V2 C API ex
 	REQUIRE(CHECK_COLUMN(attached, 0, {0}));
 }
 
+TEST_CASE("Test the external resource type of a statically linked V2 C API extension", "[capi_v2]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	db.LoadStaticCAPIExtensionV2("cpp_api_static_demo", cpp_api_static_demo_init_c_api_v2);
+
+	auto types = con.Query("SELECT kind, create_function, status_function, destroy_function, resolve_function, "
+	                       "list_function, origin FROM duckdb_external_resource_types() WHERE name = "
+	                       "'cpp_demo.thing'");
+	REQUIRE(CHECK_COLUMN(types, 0, {"storage"}));
+	REQUIRE(CHECK_COLUMN(types, 1, {"cpp_demo_thing_create"}));
+	REQUIRE(CHECK_COLUMN(types, 2, {"cpp_demo_thing_status"}));
+	REQUIRE(CHECK_COLUMN(types, 3, {Value()}));
+	REQUIRE(CHECK_COLUMN(types, 4, {Value()}));
+	REQUIRE(CHECK_COLUMN(types, 5, {"cpp_demo_thing_list"}));
+	REQUIRE(CHECK_COLUMN(types, 6, {"extension"}));
+}

@@ -273,6 +273,20 @@ void Register(Extension &extension, Factory &factory) {
 
 } // namespace demo_forward
 
+// An external resource type, described by the names of its lifecycle functions.
+namespace demo_resource {
+
+using namespace duckdb::cxx;
+
+void Register(Extension &extension, Factory &factory) {
+	auto resource = ExternalResourceType::Create(factory);
+	resource.SetName("cpp_demo.thing").SetKind("storage").SetCreateFunction("cpp_demo_thing_create");
+	resource.SetStatusFunction("cpp_demo_thing_status").SetListFunction("cpp_demo_thing_list");
+	extension.Register(resource);
+}
+
+} // namespace demo_resource
+
 DUCKDB_CPP_EXTENSION_ENTRYPOINT(duckdb::cxx::Extension &extension, duckdb::cxx::Context &context) {
 	const auto type = context.GetFactory().ParseType("DECIMAL(18, 3)");
 	context.Log(duckdb::cxx::LogLevel::LOG_INFO, "cpp_api_static_demo loaded, parsed " + type.ToText(),
@@ -319,4 +333,5 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(duckdb::cxx::Extension &extension, duckdb::cxx::
 
 	demo_storage::Register(extension, context.GetFactory());
 	demo_forward::Register(extension, context.GetFactory());
+	demo_resource::Register(extension, context.GetFactory());
 }
