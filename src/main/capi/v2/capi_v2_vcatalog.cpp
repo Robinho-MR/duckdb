@@ -52,6 +52,9 @@ struct CV2VCatalogDefinition {
 	duckdb_v2_vcatalog_table_drop_callback_fn table_drop_cb = nullptr;
 	duckdb_v2_vcatalog_view_create_callback_fn view_create_cb = nullptr;
 	duckdb_v2_vcatalog_view_drop_callback_fn view_drop_cb = nullptr;
+	duckdb_v2_vcatalog_detach_callback_fn detach_cb = nullptr;
+	duckdb_v2_vcatalog_checkpoint_callback_fn checkpoint_cb = nullptr;
+	duckdb_v2_vcatalog_database_size_callback_fn database_size_cb = nullptr;
 	shared_ptr<CV2UserData> user_data;
 
 	void *GetUserData() const {
@@ -345,9 +348,9 @@ public:
 		throw NotImplementedException("Creating indexes is not supported in %s databases", definition.name);
 	}
 
-	DatabaseSize GetDatabaseSize(ClientContext &context) override {
-		return DatabaseSize();
-	}
+	DatabaseSize GetDatabaseSize(ClientContext &context) override;
+
+	void OnDetach(ClientContext &context) override;
 
 	bool InMemory() override {
 		return false;
@@ -713,6 +716,8 @@ public:
 	const string &name;
 	const string &path;
 	const bool read_only;
+	//! Whether the attach callback marked the database read-only
+	bool set_read_only = false;
 
 private:
 	const unordered_map<string, Value> &options;
@@ -747,13 +752,14 @@ static auto Convert(CV2VCatalogTransaction *transaction) -> duckdb_v2_vcatalog_t
 //! Backs the begin info handle.
 class CV2VCatalogBeginInfo {
 public:
-	CV2VCatalogBeginInfo(CV2VCatalogTransaction &transaction, bool read_only, bool auto_commit)
-	    : transaction(transaction), read_only(read_only), auto_commit(auto_commit) {
+	CV2VCatalogBeginInfo(CV2VCatalogTransaction &transaction, bool read_only, bool auto_commit, timestamp_t start_time)
+	    : transaction(transaction), read_only(read_only), auto_commit(auto_commit), start_time(start_time) {
 	}
 
 	CV2VCatalogTransaction &transaction;
 	const bool read_only;
 	const bool auto_commit;
+	const timestamp_t start_time;
 };
 
 static auto Convert(duckdb_v2_vcatalog_transaction_begin_info_handle info) -> CV2VCatalogBeginInfo * {
@@ -831,6 +837,47 @@ CV2VCatalogTransaction &CV2VirtualCatalog::GetTransaction(CatalogTransaction tra
 	}
 	// Only DuckDB's own catalogs are used without a connection
 	return Transaction::Get(transaction.GetContext(), *this).Cast<CV2VCatalogTransaction>();
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Detach and Database Size
+//----------------------------------------------------------------------------------------------------------------------
+void CV2VirtualCatalog::OnDetach(ClientContext &context) {
+	auto detach_cb = definition.detach_cb;
+	if (!detach_cb) {
+		return;
+	}
+	InvokeCatalogCallback(context, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
+		detach_cb(Convert(this), callback_context, err);
+	});
+}
+
+//! Backs the database size info handle.
+class CV2VCatalogDatabaseSizeInfo {
+public:
+	idx_t bytes = 0;
+};
+
+static auto Convert(duckdb_v2_vcatalog_database_size_info_handle info) -> CV2VCatalogDatabaseSizeInfo * {
+	return reinterpret_cast<CV2VCatalogDatabaseSizeInfo *>(info);
+}
+static auto Convert(CV2VCatalogDatabaseSizeInfo *info) -> duckdb_v2_vcatalog_database_size_info_handle {
+	return reinterpret_cast<duckdb_v2_vcatalog_database_size_info_handle>(info);
+}
+
+DatabaseSize CV2VirtualCatalog::GetDatabaseSize(ClientContext &context) {
+	DatabaseSize result;
+	auto size_cb = definition.database_size_cb;
+	if (!size_cb) {
+		return result;
+	}
+	auto &transaction = Transaction::Get(context, *this).Cast<CV2VCatalogTransaction>();
+	CV2VCatalogDatabaseSizeInfo info;
+	InvokeCatalogCallback(context, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
+		size_cb(Convert(&info), Convert(this), Convert(&transaction), callback_context, err);
+	});
+	result.bytes = info.bytes;
+	return result;
 }
 
 optional_ptr<CatalogEntry> CV2VirtualCatalog::ResolveSchema(CatalogTransaction transaction, const string &name) {
@@ -1338,9 +1385,15 @@ public:
 			auto client = context.TryGetClientContext();
 			// Without a connection nothing began the transaction explicitly
 			auto auto_commit = !client || client->transaction.IsAutoCommit();
-			CV2VCatalogBeginInfo info(*transaction, read_only, auto_commit);
-			InvokeWithErrorSlot(
-			    [&](duckdb_v2_error_info_handle *err) { begin_cb(Convert(&info), Convert(&catalog), err); });
+			CV2VCatalogBeginInfo info(*transaction, read_only, auto_commit,
+			                          meta_transaction.GetCurrentTransactionStartTimestamp());
+			unique_ptr<CV2CallbackContext> callback_context;
+			if (client) {
+				callback_context = make_uniq<CV2CallbackContext>(*client);
+			}
+			InvokeWithErrorSlot([&](duckdb_v2_error_info_handle *err) {
+				begin_cb(Convert(&info), Convert(&catalog), Convert(callback_context.get()), err);
+			});
 		}
 		auto &result = *transaction;
 		lock_guard<mutex> guard(transaction_lock);
@@ -1354,41 +1407,53 @@ public:
 		auto commit_cb = catalog.definition.commit_cb;
 		if (commit_cb) {
 			try {
-				InvokeWithErrorSlot([&](duckdb_v2_error_info_handle *err) {
-					commit_cb(Convert(&vcatalog_transaction), Convert(&catalog), err);
-				});
+				InvokeCatalogCallback(
+				    context, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
+					    commit_cb(Convert(&vcatalog_transaction), Convert(&catalog), callback_context, err);
+				    });
 			} catch (std::exception &ex) {
 				error = ErrorData(ex);
 			}
 		}
 		if (error.HasError()) {
 			// DuckDB does not roll back a transaction whose commit failed; the commit error is the one reported
-			TryRollback(vcatalog_transaction);
+			TryRollback(context, vcatalog_transaction);
 		}
 		RemoveTransaction(transaction);
 		return error;
 	}
 
 	void RollbackTransaction(ClientContext &context, Transaction &transaction) override {
-		auto error = TryRollback(transaction.Cast<CV2VCatalogTransaction>());
+		auto error = TryRollback(context, transaction.Cast<CV2VCatalogTransaction>());
 		RemoveTransaction(transaction);
 		if (error.HasError()) {
 			error.Throw();
 		}
 	}
 
+	//! Runs in no transaction of the database
 	void Checkpoint(ClientContext &context, bool force) override {
+		auto checkpoint_cb = catalog.definition.checkpoint_cb;
+		if (!checkpoint_cb) {
+			return;
+		}
+		InvokeCatalogCallback(context,
+		                      [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
+			                      checkpoint_cb(Convert(&catalog), force, callback_context, err);
+		                      });
 	}
 
 private:
-	ErrorData TryRollback(CV2VCatalogTransaction &transaction) {
+	ErrorData TryRollback(ClientContext &context, CV2VCatalogTransaction &transaction) {
 		auto rollback_cb = catalog.definition.rollback_cb;
 		if (!rollback_cb) {
 			return ErrorData();
 		}
 		try {
-			InvokeWithErrorSlot(
-			    [&](duckdb_v2_error_info_handle *err) { rollback_cb(Convert(&transaction), Convert(&catalog), err); });
+			InvokeCatalogCallback(context,
+			                      [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
+				                      rollback_cb(Convert(&transaction), Convert(&catalog), callback_context, err);
+			                      });
 		} catch (std::exception &ex) {
 			return ErrorData(ex);
 		}
@@ -1437,6 +1502,9 @@ static unique_ptr<Catalog> AttachVCatalog(optional_ptr<StorageExtensionInfo> sto
 		definition.attach_cb(Convert(&attach_info), Convert(catalog.get()), Convert(&callback_context), err);
 	});
 	attach_info.CheckOptionsRecognized();
+	if (attach_info.set_read_only) {
+		db.SetReadOnlyDatabase();
+	}
 	return std::move(catalog);
 }
 
@@ -1579,6 +1647,33 @@ duckdb_v2_vcatalog_set_transaction_rollback_callback(duckdb_v2_vcatalog_handle v
 	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.rollback_cb = callback; });
 }
 
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_detach_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                       duckdb_v2_vcatalog_detach_callback_fn callback,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.detach_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_checkpoint_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                           duckdb_v2_vcatalog_checkpoint_callback_fn callback,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.checkpoint_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_database_size_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                              duckdb_v2_vcatalog_database_size_callback_fn callback,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.database_size_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_size_set_bytes(duckdb_v2_vcatalog_database_size_info_handle info,
+                                                           uint64_t bytes, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() { Convert(info)->bytes = bytes; });
+}
+
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_get_name(duckdb_v2_vcatalog_attach_info_handle info, const char **name,
                                                    idx_t *name_length, duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(info);
@@ -1648,6 +1743,20 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_set_default_schema(duckdb_v2_vcatalog_
 		}
 		Convert(info)->catalog.SetDefaultSchema(duckdb::Identifier(ConvertIdentifierName(name, name_length)));
 	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_set_read_only(duckdb_v2_vcatalog_attach_info_handle info,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() { Convert(info)->set_read_only = true; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_transaction_begin_get_start_time(duckdb_v2_vcatalog_transaction_begin_info_handle info,
+                                                    int64_t *micros, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(micros);
+	return WithErrorHandler(err, [&]() { *micros = Convert(info)->start_time.value; });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_transaction_begin_is_read_only(duckdb_v2_vcatalog_transaction_begin_info_handle info,
