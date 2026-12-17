@@ -2261,6 +2261,15 @@ typedef struct {
 	(duckdb_v2_index_info_handle info, const char **name, idx_t *name_length, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_index_info_is_read_only)
 	(duckdb_v2_index_info_handle info, bool *read_only, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_scan_init_info_get_limit)
+	(duckdb_v2_index_scan_init_info_handle init, idx_t *limit, bool *has_limit, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_scan_init_info_get_order)
+	(duckdb_v2_index_scan_init_info_handle init, duckdb_v2_index_scan_keys_handle *order,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_strategy_set_approximate)
+	(duckdb_v2_index_strategy_handle strategy, bool approximate, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_strategy_set_descending)
+	(duckdb_v2_index_strategy_handle strategy, bool descending, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_index_type_set_vacuum_callback)
 	(duckdb_v2_index_type_handle type, duckdb_v2_index_type_vacuum_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
@@ -3267,6 +3276,10 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_index_info_get_schema_name = duckdb_v2_index_info_get_schema_name;
 	result.duckdb_v2_index_info_get_table_name = duckdb_v2_index_info_get_table_name;
 	result.duckdb_v2_index_info_is_read_only = duckdb_v2_index_info_is_read_only;
+	result.duckdb_v2_index_scan_init_info_get_limit = duckdb_v2_index_scan_init_info_get_limit;
+	result.duckdb_v2_index_scan_init_info_get_order = duckdb_v2_index_scan_init_info_get_order;
+	result.duckdb_v2_index_strategy_set_approximate = duckdb_v2_index_strategy_set_approximate;
+	result.duckdb_v2_index_strategy_set_descending = duckdb_v2_index_strategy_set_descending;
 	result.duckdb_v2_index_type_set_vacuum_callback = duckdb_v2_index_type_set_vacuum_callback;
 	result.duckdb_v2_table_function_bind_get_expected_column_count =
 	    duckdb_v2_table_function_bind_get_expected_column_count;
