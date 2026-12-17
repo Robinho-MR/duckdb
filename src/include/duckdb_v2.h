@@ -13108,6 +13108,45 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_custom_option_set_supports_scope(duckdb_v
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Sets whether the option is a debug option.
+ *
+ * A debug option is left out of `duckdb_settings()` unless it is asked for with `debug := true`. Defaults to false.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param option The option to configure.
+ * @param debug Whether the option is a debug option.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_custom_option_set_debug(duckdb_v2_custom_option_handle option, bool debug,
+                                                               duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets whether the option is deprecated.
+ *
+ * A deprecated option is left out of `duckdb_settings()` unless it is asked for with `deprecated := true`. Defaults to
+ * false.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param option The option to configure.
+ * @param deprecated Whether the option is deprecated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_custom_option_set_deprecated(duckdb_v2_custom_option_handle option,
+                                                                    bool deprecated, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Sets arbitrary user data on the custom option.
  *
  * Associates an opaque pointer with the option, retrievable from the update callback via

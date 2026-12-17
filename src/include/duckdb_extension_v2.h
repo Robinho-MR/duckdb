@@ -2324,6 +2324,10 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vfs_glob_set_lazy_listing)
 	(duckdb_v2_vfs_glob_info_handle op_info, duckdb_v2_vfs_glob_next_callback_fn next, duckdb_v2_opaque *data,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_custom_option_set_debug)
+	(duckdb_v2_custom_option_handle option, bool debug, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_custom_option_set_deprecated)
+	(duckdb_v2_custom_option_handle option, bool deprecated, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_log_type)
 	(duckdb_v2_extension_handle extension, duckdb_v2_log_type_handle log_type, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_instance_register_log_type)
@@ -5300,6 +5304,12 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vfs_glob_set_lazy_listing duckdb_ext_api.duckdb_v2_vfs_glob_set_lazy_listing
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_custom_option_set_debug duckdb_ext_api.duckdb_v2_custom_option_set_debug
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_custom_option_set_deprecated duckdb_ext_api.duckdb_v2_custom_option_set_deprecated
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_extension_register_log_type duckdb_ext_api.duckdb_v2_extension_register_log_type
