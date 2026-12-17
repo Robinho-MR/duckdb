@@ -9498,6 +9498,13 @@ struct ViewBuilderGuard {
 	}
 };
 
+struct IndexBuilderGuard {
+	duckdb_v2_vcatalog_index_builder_handle handle = nullptr;
+	~IndexBuilderGuard() {
+		duckdb_v2_vcatalog_index_builder_destroy(&handle);
+	}
+};
+
 [[noreturn]] void ThrowNotSupported(const char *what) {
 	throw Exception(DUCKDB_V2_ERROR_QUERY_NOT_IMPLEMENTED, std::string(what) + " is not supported in this database");
 }
@@ -9550,6 +9557,59 @@ struct VirtualCatalogAccess {
 	}
 	static auto ViewHandle(const VirtualViewEntry &view) -> duckdb_v2_vcatalog_entry_handle {
 		return static_cast<duckdb_v2_vcatalog_entry_handle>(view.entry);
+	}
+	static auto GetIndex(duckdb_v2_vcatalog_entry_handle index) -> VirtualIndexEntry & {
+		void *state = nullptr;
+		CheckedAPICall(duckdb_v2_vcatalog_entry_get_state, index, &state);
+		return *static_cast<VirtualIndexEntry *>(state);
+	}
+	static auto IndexHandle(const VirtualIndexEntry &index) -> duckdb_v2_vcatalog_entry_handle {
+		return static_cast<duckdb_v2_vcatalog_entry_handle>(index.entry);
+	}
+
+	static void IndexFind(duckdb_v2_vcatalog_index_find_info_handle info, duckdb_v2_vcatalog_database_handle,
+	                      duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_schema_handle schema,
+	                      duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			VirtualSchemaEntry::IndexFindInput input(info, transaction, context);
+			auto index = GetSchema(schema).FindIndex(input);
+			if (index) {
+				CheckedAPICall(duckdb_v2_vcatalog_index_find_set_entry, info, IndexHandle(*index));
+			}
+		});
+	}
+
+	static void IndexList(duckdb_v2_vcatalog_index_list_info_handle info, duckdb_v2_vcatalog_database_handle,
+	                      duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_schema_handle schema,
+	                      duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			VirtualSchemaEntry::IndexListInput input(info, transaction, context);
+			GetSchema(schema).ListIndexes(input);
+		});
+	}
+
+	static void IndexCreate(duckdb_v2_vcatalog_entry_create_info_handle info,
+	                        duckdb_v2_vcatalog_index_create_info_handle index_info, duckdb_v2_vcatalog_database_handle,
+	                        duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_entry_handle table,
+	                        duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			VirtualSchemaEntry::IndexCreateInput input(info, index_info, transaction, context);
+			auto &entry = GetTable(table);
+			auto index = entry.GetSchema().CreateIndex(entry, input);
+			if (index) {
+				CheckedAPICall(duckdb_v2_vcatalog_index_create_set_entry, index_info, IndexHandle(*index));
+			}
+		});
+	}
+
+	static void IndexDrop(duckdb_v2_vcatalog_entry_drop_info_handle info, duckdb_v2_vcatalog_database_handle,
+	                      duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_entry_handle index,
+	                      duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			VirtualSchemaEntry::IndexDropInput input(info, transaction, context);
+			auto &entry = GetIndex(index);
+			entry.GetSchema().DropIndex(entry, input);
+		});
 	}
 
 	// Reports the table or view a schema found.
@@ -9773,6 +9833,10 @@ auto VirtualCatalog::CreateInternal(Factory &factory, const std::string &name, A
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_drop_callback, _h, VirtualCatalogAccess::TableDrop);
 	CheckedAPICall(duckdb_v2_vcatalog_set_view_create_callback, _h, VirtualCatalogAccess::ViewCreate);
 	CheckedAPICall(duckdb_v2_vcatalog_set_view_drop_callback, _h, VirtualCatalogAccess::ViewDrop);
+	CheckedAPICall(duckdb_v2_vcatalog_set_index_find_callback, _h, VirtualCatalogAccess::IndexFind);
+	CheckedAPICall(duckdb_v2_vcatalog_set_index_list_callback, _h, VirtualCatalogAccess::IndexList);
+	CheckedAPICall(duckdb_v2_vcatalog_set_index_create_callback, _h, VirtualCatalogAccess::IndexCreate);
+	CheckedAPICall(duckdb_v2_vcatalog_set_index_drop_callback, _h, VirtualCatalogAccess::IndexDrop);
 	return result;
 }
 
@@ -9934,7 +9998,8 @@ VirtualCatalogEntry::~VirtualCatalogEntry() {
 		break;
 	}
 	case Kind::TABLE:
-	case Kind::VIEW: {
+	case Kind::VIEW:
+	case Kind::INDEX: {
 		auto _h = static_cast<duckdb_v2_vcatalog_entry_handle>(entry);
 		duckdb_v2_vcatalog_entry_destroy(&_h);
 		break;
@@ -9981,6 +10046,54 @@ auto VirtualSchemaEntry::DropTable(VirtualTableEntry &, TableDropInput &) -> voi
 
 auto VirtualSchemaEntry::DropView(VirtualViewEntry &, ViewDropInput &) -> void {
 	ThrowNotSupported("Dropping views");
+}
+
+auto VirtualSchemaEntry::FindIndex(IndexFindInput &) -> VirtualIndexEntry * {
+	return nullptr;
+}
+
+auto VirtualSchemaEntry::ListIndexes(IndexListInput &) -> void {
+}
+
+auto VirtualSchemaEntry::CreateIndex(VirtualTableEntry &, IndexCreateInput &) -> VirtualIndexEntry * {
+	ThrowNotSupported("Creating indexes");
+}
+
+auto VirtualSchemaEntry::DropIndex(VirtualIndexEntry &, IndexDropInput &) -> void {
+	ThrowNotSupported("Dropping indexes");
+}
+
+auto VirtualSchemaEntry::IndexFindInput::GetName() const -> std::string_view {
+	return BorrowString(duckdb_v2_vcatalog_index_find_get_name,
+	                    static_cast<duckdb_v2_vcatalog_index_find_info_handle>(info));
+}
+
+auto VirtualSchemaEntry::IndexListInput::Add(VirtualIndexEntry &index) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_index_list_add_entry,
+	               static_cast<duckdb_v2_vcatalog_index_list_info_handle>(info),
+	               detail::VirtualCatalogAccess::IndexHandle(index));
+}
+
+auto VirtualSchemaEntry::IndexCreateInput::IsUnique() const -> bool {
+	bool unique = false;
+	CheckedAPICall(duckdb_v2_vcatalog_index_create_is_unique,
+	               static_cast<duckdb_v2_vcatalog_index_create_info_handle>(index_info), &unique);
+	return unique;
+}
+
+auto VirtualSchemaEntry::IndexCreateInput::GetExpressionCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_vcatalog_index_create_get_expression_count,
+	               static_cast<duckdb_v2_vcatalog_index_create_info_handle>(index_info), &count);
+	return count;
+}
+
+auto VirtualSchemaEntry::IndexCreateInput::GetExpression(idx_t index) const -> std::string_view {
+	const char *sql = nullptr;
+	idx_t sql_length = 0;
+	CheckedAPICall(duckdb_v2_vcatalog_index_create_get_expression,
+	               static_cast<duckdb_v2_vcatalog_index_create_info_handle>(index_info), index, &sql, &sql_length);
+	return std::string_view(sql, sql_length);
 }
 
 VirtualSchemaEntry::TableFindInput::TableFindInput(void *info, void *transaction, void *context)
@@ -10223,6 +10336,23 @@ VirtualViewEntry::VirtualViewEntry(VirtualSchemaEntry &schema_p, const VirtualVi
 	// Consumes the builder, also when it fails.
 	CheckedAPICall(duckdb_v2_vcatalog_view_builder_build, &builder.handle, &view);
 	entry = view;
+}
+
+// --- Indexes ---
+
+VirtualIndexEntry::VirtualIndexEntry(VirtualTableEntry &table, std::string_view sql)
+    : VirtualCatalogEntry(Kind::INDEX), schema(table.GetSchema()) {
+	IndexBuilderGuard builder;
+	auto sql_str = ToStr(sql);
+	CheckedAPICall(duckdb_v2_vcatalog_index_builder_create, detail::VirtualCatalogAccess::TableHandle(table),
+	               sql_str.data(), sql_str.size(), &builder.handle);
+	// The entry refers back to this object, which outlives it: no destructor.
+	duckdb_v2_opaque state {this, nullptr, nullptr};
+	CheckedAPICall(duckdb_v2_vcatalog_index_builder_set_state, builder.handle, &state);
+	duckdb_v2_vcatalog_entry_handle index = nullptr;
+	// Consumes the builder, also when it fails.
+	CheckedAPICall(duckdb_v2_vcatalog_index_builder_build, &builder.handle, &index);
+	entry = index;
 }
 
 //----------------------------------------------------------------------------------------------------------------------
