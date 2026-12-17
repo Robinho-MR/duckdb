@@ -71,6 +71,7 @@ struct MemObserved {
 	int size_requests = 0;
 	//! Size requests that ran in a transaction the database began
 	int sizes_in_transaction = 0;
+	std::vector<std::string> alterations;
 };
 MemObserved observed;
 
@@ -218,6 +219,7 @@ public:
 	VirtualViewEntry &CreateView(ViewCreateInput &input) override;
 	void DropTable(VirtualTableEntry &table, TableDropInput &input) override;
 	void DropView(VirtualViewEntry &view, ViewDropInput &input) override;
+	void AlterTable(VirtualTableEntry &table, TableAlterInput &input) override;
 
 	MemDatabase &mem;
 	std::map<std::string, std::unique_ptr<MemTable>> tables;
@@ -447,6 +449,61 @@ void MemSchema::DropView(VirtualViewEntry &view, ViewDropInput &) {
 	auto entry = views.find(std::string(view.GetName()));
 	mem.dropped_entries.push_back(std::move(entry->second));
 	views.erase(entry);
+}
+
+//! Builds the table anew as it is after the alteration; the old entry lives on for the transactions using it
+void MemSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
+	auto &old_table = static_cast<MemTable &>(table);
+	auto table_name = std::string(table.GetName());
+	std::string column_name;
+	std::string new_name;
+	auto kind = input.GetKind();
+	if (kind == Alteration::RENAME_COLUMN || kind == Alteration::DROP_COLUMN) {
+		column_name = std::string(input.GetColumnName());
+	}
+	if (kind != Alteration::DROP_COLUMN) {
+		new_name = std::string(input.GetNewName());
+	}
+	std::string record;
+	switch (kind) {
+	case Alteration::RENAME_TABLE:
+		record = "rename " + table_name + " to " + new_name;
+		break;
+	case Alteration::RENAME_COLUMN:
+		record = "rename column " + column_name + " to " + new_name;
+		break;
+	case Alteration::ADD_COLUMN: {
+		record = "add " + new_name + " " + input.GetColumnType().ToText();
+		auto column_default = input.GetColumnDefault();
+		if (column_default) {
+			record += " default " + std::string(*column_default);
+		}
+		break;
+	}
+	case Alteration::DROP_COLUMN:
+		record = "drop " + column_name;
+		break;
+	}
+	observed.alterations.push_back(record);
+
+	VirtualTableInfo info(kind == Alteration::RENAME_TABLE ? new_name : table_name);
+	for (idx_t i = 0; i < table.GetColumnCount(); i++) {
+		auto name = std::string(table.GetColumnName(i));
+		if (kind == Alteration::DROP_COLUMN && name == column_name) {
+			continue;
+		}
+		info.AddColumn(kind == Alteration::RENAME_COLUMN && name == column_name ? new_name : name,
+		               table.GetColumnType(i));
+	}
+	if (kind == Alteration::ADD_COLUMN) {
+		info.AddColumn(new_name, input.GetColumnType());
+	}
+	info.SetScanFunction(mem.scan);
+	auto altered = std::make_unique<MemTable>(*this, info, old_table.base, old_table.rows);
+	auto entry = tables.find(table_name);
+	mem.dropped_entries.push_back(std::move(entry->second));
+	tables.erase(entry);
+	tables[std::string(altered->GetName())] = std::move(altered);
 }
 
 void RegisterMem(Connection &conn) {
@@ -863,6 +920,73 @@ TEST_CASE("Stable C++API: virtual catalog DDL", "[cpp_api][cpp_api_vcatalog]") {
 		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM mem.main.tripled").Drain(),
 		                    Catch::Matchers::Contains("does not exist"));
 	}
+}
+
+TEST_CASE("Stable C++API: virtual catalog alters tables", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem)").Drain();
+
+	conn.Execute("CREATE TABLE mem.main.made (id BIGINT, other BIGINT)").Drain();
+	conn.Execute("ALTER TABLE mem.main.made RENAME COLUMN other TO second").Drain();
+	conn.Execute("ALTER TABLE mem.main.made ADD COLUMN third BIGINT DEFAULT 4").Drain();
+	conn.Execute("ALTER TABLE mem.main.made ADD COLUMN fourth BIGINT").Drain();
+	conn.Execute("ALTER TABLE mem.main.made DROP COLUMN id").Drain();
+	conn.Execute("ALTER TABLE mem.main.made RENAME TO moved").Drain();
+	REQUIRE(observed.alterations == std::vector<std::string> {"rename column other to second",
+	                                                          "add third BIGINT default 4", "add fourth BIGINT",
+	                                                          "drop id", "rename made to moved"});
+	// The find function hands out the table as it is after the alterations
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.main.moved") == 0);
+	{
+		auto result = conn.Execute("SELECT string_agg(column_name, ',' ORDER BY column_index) FROM duckdb_columns() "
+		                           "WHERE database_name = 'mem' AND table_name = 'moved'");
+		auto chunk = result.FetchChunk();
+		REQUIRE(chunk.GetVector(0).GetValue(0).ToText() == "second,third,fourth");
+	}
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM mem.main.made").Drain(),
+	                    Catch::Matchers::Contains("does not exist"));
+
+	// DuckDB resolves IF EXISTS and IF NOT EXISTS, and checks the columns, before the schema is asked
+	observed.alterations.clear();
+	conn.Execute("ALTER TABLE mem.main.moved ADD COLUMN IF NOT EXISTS third BIGINT").Drain();
+	conn.Execute("ALTER TABLE mem.main.moved DROP COLUMN IF EXISTS gone").Drain();
+	conn.Execute("ALTER TABLE IF EXISTS mem.main.gone RENAME TO other").Drain();
+	REQUIRE_THROWS_WITH(conn.Execute("ALTER TABLE mem.main.moved ADD COLUMN third BIGINT").Drain(),
+	                    Catch::Matchers::Contains("already exists"));
+	REQUIRE_THROWS_WITH(conn.Execute("ALTER TABLE mem.main.moved RENAME COLUMN gone TO other").Drain(),
+	                    Catch::Matchers::Contains("does not have a column"));
+	REQUIRE_THROWS_WITH(conn.Execute("ALTER TABLE mem.main.moved RENAME TO numbers").Drain(),
+	                    Catch::Matchers::Contains("already exists"));
+	REQUIRE_THROWS_WITH(conn.Execute("ALTER TABLE mem.main.numbers DROP COLUMN value").Drain(),
+	                    Catch::Matchers::Contains("only has one column"));
+	REQUIRE_THROWS_WITH(conn.Execute("ALTER VIEW mem.main.renamed RENAME TO other").Drain(),
+	                    Catch::Matchers::Contains("not supported"));
+	REQUIRE_THROWS_AS(conn.Execute("ALTER TABLE mem.main.renamed RENAME TO other").Drain(), Exception);
+	REQUIRE(observed.alterations.empty());
+
+	// What a table alteration cannot express is not supported
+	const char *statements[] = {"ALTER TABLE mem.main.moved ALTER COLUMN third TYPE INTEGER",
+	                            "ALTER TABLE mem.main.moved ALTER COLUMN third SET DEFAULT 5",
+	                            "ALTER TABLE mem.main.moved ALTER COLUMN third SET NOT NULL",
+	                            "ALTER TABLE mem.main.moved ADD COLUMN doubled BIGINT AS (third * 2)"};
+	for (auto statement : statements) {
+		INFO(statement);
+		REQUIRE_THROWS_WITH(conn.Execute(statement).Drain(), Catch::Matchers::Contains("not supported"));
+	}
+	REQUIRE(observed.alterations.empty());
+}
+
+TEST_CASE("Stable C++API: virtual catalog tables are not altered unless the schema does",
+          "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto catalog = VirtualCatalog::Create<BareDatabase>(conn.GetFactory(), "vbare_alter");
+	conn.Register(catalog);
+	conn.Execute("ATTACH 'x' AS bare (TYPE vbare_alter)").Drain();
+	REQUIRE_THROWS_WITH(conn.Execute("ALTER TABLE bare.main.plain RENAME TO other").Drain(),
+	                    Catch::Matchers::Contains("Altering tables is not supported"));
 }
 
 TEST_CASE("Stable C++API: virtual catalog main schema is not dropped or replaced", "[cpp_api][cpp_api_vcatalog]") {
