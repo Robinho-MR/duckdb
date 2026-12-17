@@ -262,7 +262,8 @@ auto TryGetExceptionTypeFromErrorCode(DUCKDB_V2_ERROR code) -> optional<Exceptio
 	}
 }
 
-auto RenderCaughtError(DUCKDB_V2_ERROR &code, string &text, optional<string> &raw_message) noexcept -> void {
+auto RenderCaughtError(DUCKDB_V2_ERROR &code, string &text, optional<string> &raw_message,
+                       unordered_map<string, string> *extra_info) noexcept -> void {
 	// Set the fallback code first (non-throwing), then render the detail.
 	code = DUCKDB_V2_ERROR_API;
 	try {
@@ -290,6 +291,9 @@ auto RenderCaughtError(DUCKDB_V2_ERROR &code, string &text, optional<string> &ra
 			}
 			text = error_data.Message();
 			raw_message = error_data.RawMessage();
+			if (extra_info) {
+				*extra_info = error_data.ExtraInfo();
+			}
 		} catch (const std::bad_alloc &) {
 			code = DUCKDB_V2_ERROR_RESOURCE_OUT_OF_MEMORY;
 			text = "Out of memory.";
@@ -303,10 +307,16 @@ auto RenderCaughtError(DUCKDB_V2_ERROR &code, string &text, optional<string> &ra
 		code = DUCKDB_V2_ERROR_RESOURCE_OUT_OF_MEMORY;
 		text.clear();
 		raw_message.reset();
+		if (extra_info) {
+			extra_info->clear();
+		}
 	} catch (...) {
 		// Rendering the detail failed: keep the code produced so far with no detail.
 		text.clear();
 		raw_message.reset();
+		if (extra_info) {
+			extra_info->clear();
+		}
 	}
 }
 
