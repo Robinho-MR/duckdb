@@ -56,6 +56,8 @@ struct MemObserved {
 	std::string created_view_query;
 	std::vector<std::string> created_view_aliases;
 	int cascade_drops = 0;
+	std::vector<std::string> created_indexes;
+	std::vector<std::string> dropped_indexes;
 };
 MemObserved observed;
 
@@ -202,9 +204,22 @@ public:
 	void DropTable(VirtualTableEntry &table, TableDropInput &input) override;
 	void DropView(VirtualViewEntry &view, ViewDropInput &input) override;
 
+	VirtualIndexEntry *FindIndex(IndexFindInput &input) override {
+		auto index = indexes.find(std::string(input.GetName()));
+		return index == indexes.end() ? nullptr : index->second.get();
+	}
+	void ListIndexes(IndexListInput &input) override {
+		for (auto &index : indexes) {
+			input.Add(*index.second);
+		}
+	}
+	VirtualIndexEntry *CreateIndex(VirtualTableEntry &table, IndexCreateInput &input) override;
+	void DropIndex(VirtualIndexEntry &index, IndexDropInput &input) override;
+
 	MemDatabase &mem;
 	std::map<std::string, std::unique_ptr<MemTable>> tables;
 	std::map<std::string, std::unique_ptr<VirtualViewEntry>> views;
+	std::map<std::string, std::unique_ptr<VirtualIndexEntry>> indexes;
 };
 
 class MemDatabase final : public VirtualDatabase {
@@ -393,6 +408,28 @@ void MemSchema::DropView(VirtualViewEntry &view, ViewDropInput &) {
 	auto entry = views.find(std::string(view.GetName()));
 	mem.dropped_entries.push_back(std::move(entry->second));
 	views.erase(entry);
+}
+
+//! Records the index and builds its entry from the CREATE INDEX statement the store would run
+VirtualIndexEntry *MemSchema::CreateIndex(VirtualTableEntry &table, IndexCreateInput &input) {
+	auto name = std::string(input.GetName());
+	std::string expressions;
+	for (idx_t i = 0; i < input.GetExpressionCount(); i++) {
+		expressions += (i ? ", " : "") + std::string(input.GetExpression(i));
+	}
+	auto sql = std::string("CREATE ") + (input.IsUnique() ? "UNIQUE " : "") + "INDEX " + name + " ON " +
+	           std::string(table.GetName()) + "(" + expressions + ")";
+	observed.created_indexes.push_back(sql);
+	auto &slot = indexes[name];
+	slot = std::make_unique<VirtualIndexEntry>(table, sql);
+	return slot.get();
+}
+
+void MemSchema::DropIndex(VirtualIndexEntry &index, IndexDropInput &) {
+	observed.dropped_indexes.emplace_back(index.GetName());
+	auto entry = indexes.find(std::string(index.GetName()));
+	mem.dropped_entries.push_back(std::move(entry->second));
+	indexes.erase(entry);
 }
 
 void RegisterMem(Connection &conn) {
@@ -953,8 +990,6 @@ TEST_CASE("Stable C++API: virtual catalog refuses DML and indexes", "[cpp_api][c
 	    "TRUNCATE mem.main.numbers",
 	    "MERGE INTO mem.main.numbers USING (SELECT 10 AS v) s ON value = v WHEN MATCHED THEN DELETE",
 	    "MERGE INTO mem.main.numbers USING (SELECT 1 AS v) s ON value = v WHEN NOT MATCHED THEN INSERT VALUES (v)",
-	    "CREATE INDEX idx ON mem.main.numbers (value)",
-	    "CREATE UNIQUE INDEX idx ON mem.main.pairs (a, b)",
 	    "ALTER TABLE mem.main.pairs ADD PRIMARY KEY (a)"};
 	for (auto statement : statements) {
 		INFO(statement);
@@ -964,8 +999,45 @@ TEST_CASE("Stable C++API: virtual catalog refuses DML and indexes", "[cpp_api][c
 		REQUIRE(QueryBigint(conn, "SELECT sum(value)::BIGINT FROM mem.main.numbers") == 33);
 		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_indexes() WHERE database_name = 'mem'") == 0);
 	}
-	REQUIRE_THROWS_WITH(conn.Execute("CREATE INDEX idx ON mem.main.numbers (value)").Drain(),
-	                    Catch::Matchers::Contains("Creating indexes is not supported in vmem databases"));
+}
+
+TEST_CASE("Stable C++API: virtual catalog indexes", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem)").Drain();
+
+	conn.Execute("CREATE INDEX by_sum ON mem.main.pairs (a, (pairs.b + 1))").Drain();
+	conn.Execute("CREATE UNIQUE INDEX by_value ON mem.numbers (value)").Drain();
+	REQUIRE(observed.created_indexes ==
+	        std::vector<std::string> {"CREATE INDEX by_sum ON pairs(a, (b + 1))",
+	                                  "CREATE UNIQUE INDEX by_value ON numbers(\"value\")"});
+	// The schema lists the indexes it built, with the SQL they were built from
+	{
+		auto result = conn.Execute("SELECT string_agg(index_name || ':' || table_name || ':' || is_unique, ',' "
+		                           "ORDER BY index_name) FROM duckdb_indexes() WHERE database_name = 'mem'");
+		auto chunk = result.FetchChunk();
+		REQUIRE(chunk.GetVector(0).GetValue(0).ToText() == "by_sum:pairs:false,by_value:numbers:true");
+	}
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_indexes() WHERE database_name = 'mem' AND "
+	                          "sql = 'CREATE INDEX by_sum ON pairs(a, (b + 1))'") == 1);
+
+	// DuckDB resolves IF NOT EXISTS and IF EXISTS through FindIndex
+	conn.Execute("CREATE INDEX IF NOT EXISTS by_sum ON mem.main.pairs (b)").Drain();
+	REQUIRE(observed.created_indexes.size() == 2);
+	REQUIRE_THROWS_WITH(conn.Execute("CREATE INDEX by_sum ON mem.main.pairs (b)").Drain(),
+	                    Catch::Matchers::Contains("already exists"));
+	REQUIRE_THROWS_AS(conn.Execute("CREATE INDEX bad ON mem.main.pairs (missing)").Drain(), Exception);
+	REQUIRE(observed.created_indexes.size() == 2);
+
+	conn.Execute("DROP INDEX mem.main.by_sum").Drain();
+	conn.Execute("DROP INDEX IF EXISTS mem.main.by_sum").Drain();
+	REQUIRE(observed.dropped_indexes == std::vector<std::string> {"by_sum"});
+	REQUIRE_THROWS_WITH(conn.Execute("DROP INDEX mem.main.by_sum").Drain(),
+	                    Catch::Matchers::Contains("does not exist"));
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_indexes() WHERE database_name = 'mem'") == 1);
+	// An index is not a table
+	REQUIRE_THROWS_AS(conn.Execute("SELECT * FROM mem.main.by_value").Drain(), Exception);
 }
 
 TEST_CASE("Stable C++API: virtual catalog refuses DML on tables with constraints", "[cpp_api][cpp_api_vcatalog]") {
@@ -994,7 +1066,7 @@ TEST_CASE("Stable C++API: virtual catalog refuses DML on tables with constraints
 	    {"MERGE INTO v.main.t USING (SELECT 1 AS id) s ON value = id WHEN MATCHED THEN DELETE "
 	     "WHEN NOT MATCHED THEN INSERT VALUES (id)",
 	     "MERGE INTO is not supported in vconstrained databases"},
-	    {"CREATE INDEX idx ON v.main.t (value)", "Creating indexes is not supported in vconstrained databases"}};
+	    {"CREATE INDEX idx ON v.main.t (value)", "Creating indexes is not supported"}};
 	for (auto constraint : constraints) {
 		conn.Execute(std::string("ATTACH 'x' AS v (TYPE vconstrained, constraint '") + constraint + "')").Drain();
 		// The table is readable, so each statement reaches the catalog that refuses it.
@@ -1463,4 +1535,16 @@ TEST_CASE("Stable C++API: virtual catalog scans in parallel, with NULLs and an a
 	nullable_rows_produced = 0;
 	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM n.main.numbers WHERE value > 4900") == 66);
 	REQUIRE(nullable_rows_produced == 5000);
+}
+
+TEST_CASE("Stable C++API: virtual catalog indexes need the schema to create them", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto catalog = VirtualCatalog::Create<NullableDatabase>(conn.GetFactory(), "vnullable_index");
+	conn.Register(catalog);
+	conn.Execute("ATTACH 'x' AS n (TYPE vnullable_index)").Drain();
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_indexes() WHERE database_name = 'n'") == 0);
+	REQUIRE_THROWS_WITH(conn.Execute("DROP INDEX n.main.missing").Drain(), Catch::Matchers::Contains("does not exist"));
+	REQUIRE_THROWS_WITH(conn.Execute("CREATE INDEX idx ON n.main.numbers (value)").Drain(),
+	                    Catch::Matchers::Contains("Creating indexes is not supported"));
 }

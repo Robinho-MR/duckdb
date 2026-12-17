@@ -71,6 +71,9 @@ enums:
       VCATALOG_ENTRY_KIND_VIEW:
         value: 1
         description: A view, a query DuckDB runs in place of the reference to it.
+      VCATALOG_ENTRY_KIND_INDEX:
+        value: 3
+        description: An index of a table, see the notes of the vcatalog_index module. Never the kind of a listing.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Handles
@@ -1980,7 +1983,7 @@ functions:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-08"]
     description: |
-      Retrieves the kind of the entry: a table or a view.
+      Retrieves the kind of the entry: a table, a view or an index.
     parameters:
       entry:
         type: vcatalog_entry
