@@ -59,6 +59,16 @@ class LogicalGet;
 class LogicalProjection;
 class LogicalUpdate;
 
+//! Who fills in the value of a column that a statement does not write
+enum class ColumnValueSource : uint8_t {
+	//! DuckDB, from the default of the column
+	DUCKDB_DEFAULT,
+	//! The storage, from a default DuckDB does not evaluate: a column left out of an INSERT is not written
+	REMOTE_DEFAULT,
+	//! The storage, always: the column is read like any other, but never written
+	REMOTE_GENERATED
+};
+
 //! A table catalog entry
 class TableCatalogEntry : public StandardEntry {
 public:
@@ -156,6 +166,11 @@ public:
 	virtual virtual_column_map_t GetVirtualColumns() const;
 
 	virtual vector<column_t> GetRowIdColumns() const;
+
+	//! Who fills in the value of a physical column that a statement does not write
+	virtual ColumnValueSource GetColumnValueSource(LogicalIndex column) const;
+	//! Whether any column has another value source than DUCKDB
+	bool HasRemoteColumnValues() const;
 
 	//! Create a trigger on this table (throws for table types that don't support triggers)
 	virtual optional_ptr<CatalogEntry> CreateTrigger(CatalogTransaction transaction, CreateTriggerInfo &info);
