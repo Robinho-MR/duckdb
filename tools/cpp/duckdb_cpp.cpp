@@ -271,6 +271,10 @@ struct HandleTraits<SecretStorage> {
 	using handle = duckdb_v2_secret_storage_handle;
 };
 template <>
+struct HandleTraits<ForwardingDatabaseType> {
+	using handle = duckdb_v2_forwarding_database_type_handle;
+};
+template <>
 struct HandleTraits<VirtualCatalog> {
 	using handle = duckdb_v2_vcatalog_handle;
 };
@@ -9202,6 +9206,151 @@ auto SecretStorage::PrepareRegistration() -> void {
 auto Extension::Register(SecretStorage &secret_storage) -> void {
 	secret_storage.PrepareRegistration();
 	CheckedAPICall(duckdb_v2_extension_register_secret_storage, handle(), secret_storage.handle());
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Forwarding Database Type
+//----------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+struct ForwardingDatabaseTypeInfo {
+	ForwardingDatabaseType::AttachCallback attach_callback;
+	detail::UserData user_data;
+};
+
+void ForwardingAttachTrampoline(duckdb_v2_forwarding_attach_info_handle info, duckdb_v2_context_handle context,
+                                void *user_data, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() {
+		const auto &table = *static_cast<const ForwardingDatabaseTypeInfo *>(user_data);
+		auto input = detail::HandleFactory::Make<ForwardingDatabaseType::AttachInput>(
+		    static_cast<void *>(info), static_cast<void *>(context), user_data);
+		table.attach_callback(input);
+	});
+}
+
+auto ForwardingInfo(void *info) -> duckdb_v2_forwarding_attach_info_handle {
+	return static_cast<duckdb_v2_forwarding_attach_info_handle>(info);
+}
+
+} // namespace
+
+ForwardingDatabaseType::ForwardingDatabaseType(void *impl) : detail::Handle<ForwardingDatabaseType>(impl) {
+}
+
+ForwardingDatabaseType::~ForwardingDatabaseType() {
+	auto _h = handle();
+	duckdb_v2_forwarding_database_type_destroy(&_h);
+}
+
+auto ForwardingDatabaseType::Create(Factory &factory) -> ForwardingDatabaseType {
+	duckdb_v2_forwarding_database_type_handle _h = nullptr;
+	CheckedAPICall(duckdb_v2_forwarding_database_type_create, factory.handle(), &_h);
+	return detail::HandleFactory::Make<ForwardingDatabaseType>(static_cast<void *>(_h));
+}
+
+auto ForwardingDatabaseType::SetName(std::string_view name) & -> ForwardingDatabaseType & {
+	CheckedAPICall(duckdb_v2_forwarding_database_type_set_name, handle(), name.data(), name.size());
+	return *this;
+}
+
+auto ForwardingDatabaseType::SetAttachCallback(AttachCallback callback) & -> ForwardingDatabaseType & {
+	CheckedAPICall(duckdb_v2_forwarding_database_type_set_attach_callback, handle(),
+	               callback ? ForwardingAttachTrampoline : nullptr);
+	attach_callback = callback;
+	return *this;
+}
+
+auto ForwardingDatabaseType::PrepareRegistration() -> void {
+	auto info = std::unique_ptr<ForwardingDatabaseTypeInfo>(
+	    new ForwardingDatabaseTypeInfo {attach_callback, std::move(user_data)});
+	duckdb_v2_opaque opaque {info.get(), detail::TypedDelete<ForwardingDatabaseTypeInfo>, nullptr};
+	CheckedAPICall(duckdb_v2_forwarding_database_type_set_user_data, handle(), &opaque);
+	info.release(); // NOLINT(bugprone-unused-return-value)
+}
+
+auto Extension::Register(ForwardingDatabaseType &database_type) -> void {
+	database_type.PrepareRegistration();
+	CheckedAPICall(duckdb_v2_extension_register_forwarding_database_type, handle(), database_type.handle());
+}
+
+ForwardingDatabaseType::AttachInput::AttachInput(void *info, void *context_p, void *user_data)
+    : info(info), context(detail::HandleFactory::Make<Context>(context_p)), user_data(user_data) {
+}
+
+void *ForwardingDatabaseType::AttachInput::GetUserDataInternal() const {
+	auto ptr = static_cast<const ForwardingDatabaseTypeInfo *>(user_data)->user_data.get();
+	if (!ptr) {
+		throw InvalidInputException("no user data was set; call ForwardingDatabaseType::SetUserData before Register");
+	}
+	return ptr;
+}
+
+auto ForwardingDatabaseType::AttachInput::GetName() const -> std::string {
+	const char *value = nullptr;
+	idx_t length = 0;
+	CheckedAPICall(duckdb_v2_forwarding_attach_get_name, ForwardingInfo(info), &value, &length);
+	return std::string(value, length);
+}
+
+auto ForwardingDatabaseType::AttachInput::GetPath() const -> std::string {
+	const char *value = nullptr;
+	idx_t length = 0;
+	CheckedAPICall(duckdb_v2_forwarding_attach_get_path, ForwardingInfo(info), &value, &length);
+	return std::string(value, length);
+}
+
+auto ForwardingDatabaseType::AttachInput::SetPath(std::string_view path) -> void {
+	CheckedAPICall(duckdb_v2_forwarding_attach_set_path, ForwardingInfo(info), path.data(), path.size());
+}
+
+auto ForwardingDatabaseType::AttachInput::GetOriginalPath() const -> std::optional<std::string> {
+	const char *value = nullptr;
+	idx_t length = 0;
+	bool present = false;
+	CheckedAPICall(duckdb_v2_forwarding_attach_get_original_path, ForwardingInfo(info), &value, &length, &present);
+	if (!present) {
+		return std::nullopt;
+	}
+	return std::string(value, length);
+}
+
+auto ForwardingDatabaseType::AttachInput::GetOptionNames() const -> std::vector<std::string> {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_forwarding_attach_get_option_count, ForwardingInfo(info), &count);
+	std::vector<std::string> result;
+	result.reserve(count);
+	for (idx_t i = 0; i < count; i++) {
+		const char *value = nullptr;
+		idx_t length = 0;
+		CheckedAPICall(duckdb_v2_forwarding_attach_get_option_name, ForwardingInfo(info), i, &value, &length);
+		result.emplace_back(value, length);
+	}
+	return result;
+}
+
+auto ForwardingDatabaseType::AttachInput::GetOption(std::string_view name) const -> std::optional<Value> {
+	duckdb_v2_value_handle value = nullptr;
+	bool present = false;
+	CheckedAPICall(duckdb_v2_forwarding_attach_get_option, ForwardingInfo(info), name.data(), name.size(), &value,
+	               &present);
+	if (!present) {
+		return std::nullopt;
+	}
+	return detail::HandleFactory::Make<Value>(value);
+}
+
+auto ForwardingDatabaseType::AttachInput::SetOption(std::string_view name, const Value &value) -> void {
+	CheckedAPICall(duckdb_v2_forwarding_attach_set_option, ForwardingInfo(info), name.data(), name.size(),
+	               value.handle());
+}
+
+auto ForwardingDatabaseType::AttachInput::RemoveOption(std::string_view name) -> void {
+	CheckedAPICall(duckdb_v2_forwarding_attach_remove_option, ForwardingInfo(info), name.data(), name.size());
+}
+
+auto ForwardingDatabaseType::AttachInput::Forward(std::string_view type_name) -> void {
+	CheckedAPICall(duckdb_v2_forwarding_attach_forward, ForwardingInfo(info), type_name.data(), type_name.size());
 }
 
 auto Context::ListSecrets() const -> std::vector<Secret> {

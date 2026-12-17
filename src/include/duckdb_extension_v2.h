@@ -2327,8 +2327,52 @@ typedef struct {
 	(duckdb_v2_context_handle ctx, duckdb_v2_secret_list_handle *list, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_copy_from_set_table_function)
 	(duckdb_v2_copy_function_handle function, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_forwarding_database_type)
+	(duckdb_v2_extension_handle extension, duckdb_v2_forwarding_database_type_handle type,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_secret_storage)
 	(duckdb_v2_extension_handle extension, duckdb_v2_secret_storage_handle storage, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_attach_forward)
+	(duckdb_v2_forwarding_attach_info_handle info, const char *type_name, idx_t type_name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_attach_get_name)
+	(duckdb_v2_forwarding_attach_info_handle info, const char **name, idx_t *name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_attach_get_option)
+	(duckdb_v2_forwarding_attach_info_handle info, const char *name, idx_t name_length, duckdb_v2_value_handle *value,
+	 bool *present, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_attach_get_option_count)
+	(duckdb_v2_forwarding_attach_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_attach_get_option_name)
+	(duckdb_v2_forwarding_attach_info_handle info, idx_t index, const char **name, idx_t *name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_attach_get_original_path)
+	(duckdb_v2_forwarding_attach_info_handle info, const char **path, idx_t *path_length, bool *present,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_attach_get_path)
+	(duckdb_v2_forwarding_attach_info_handle info, const char **path, idx_t *path_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_attach_remove_option)
+	(duckdb_v2_forwarding_attach_info_handle info, const char *name, idx_t name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_attach_set_option)
+	(duckdb_v2_forwarding_attach_info_handle info, const char *name, idx_t name_length, duckdb_v2_value_handle value,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_attach_set_path)
+	(duckdb_v2_forwarding_attach_info_handle info, const char *path, idx_t path_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_database_type_create)
+	(duckdb_v2_factory_handle factory, duckdb_v2_forwarding_database_type_handle *type,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_forwarding_database_type_destroy)(duckdb_v2_forwarding_database_type_handle *type);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_database_type_set_attach_callback)
+	(duckdb_v2_forwarding_database_type_handle type, duckdb_v2_forwarding_attach_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_database_type_set_name)
+	(duckdb_v2_forwarding_database_type_handle type, const char *name, idx_t name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_forwarding_database_type_set_user_data)
+	(duckdb_v2_forwarding_database_type_handle type, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_secret_get_match_score)
 	(duckdb_v2_secret_handle secret, const char *path, idx_t path_length, int64_t *score, bool *matches,
 	 duckdb_v2_error_info_handle *err);
@@ -5346,7 +5390,57 @@ typedef struct {
 #define duckdb_v2_copy_from_set_table_function duckdb_ext_api.duckdb_v2_copy_from_set_table_function
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_extension_register_forwarding_database_type                                                          \
+	duckdb_ext_api.duckdb_v2_extension_register_forwarding_database_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_extension_register_secret_storage duckdb_ext_api.duckdb_v2_extension_register_secret_storage
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_forwarding_attach_forward duckdb_ext_api.duckdb_v2_forwarding_attach_forward
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_forwarding_attach_get_name duckdb_ext_api.duckdb_v2_forwarding_attach_get_name
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_forwarding_attach_get_option duckdb_ext_api.duckdb_v2_forwarding_attach_get_option
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_forwarding_attach_get_option_count duckdb_ext_api.duckdb_v2_forwarding_attach_get_option_count
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_forwarding_attach_get_option_name duckdb_ext_api.duckdb_v2_forwarding_attach_get_option_name
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_forwarding_attach_get_original_path duckdb_ext_api.duckdb_v2_forwarding_attach_get_original_path
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_forwarding_attach_get_path duckdb_ext_api.duckdb_v2_forwarding_attach_get_path
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_forwarding_attach_remove_option duckdb_ext_api.duckdb_v2_forwarding_attach_remove_option
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_forwarding_attach_set_option duckdb_ext_api.duckdb_v2_forwarding_attach_set_option
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_forwarding_attach_set_path duckdb_ext_api.duckdb_v2_forwarding_attach_set_path
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_forwarding_database_type_create duckdb_ext_api.duckdb_v2_forwarding_database_type_create
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_forwarding_database_type_destroy duckdb_ext_api.duckdb_v2_forwarding_database_type_destroy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_forwarding_database_type_set_attach_callback                                                         \
+	duckdb_ext_api.duckdb_v2_forwarding_database_type_set_attach_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_forwarding_database_type_set_name duckdb_ext_api.duckdb_v2_forwarding_database_type_set_name
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_forwarding_database_type_set_user_data duckdb_ext_api.duckdb_v2_forwarding_database_type_set_user_data
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_secret_get_match_score duckdb_ext_api.duckdb_v2_secret_get_match_score
