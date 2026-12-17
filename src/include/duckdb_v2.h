@@ -20654,6 +20654,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_add_virtual_column(duckdb_
  * the query can never use but does not have to understand them, and accepting one has no effect. The scan keeps the
  * columns the predicates are applied to.
  *
+ * A function that lists the files of a reader (see `duckdb_v2_table_function_set_file_reader()`) is offered the
+ * predicates of the reader's scan, on the reader's columns, and its data source then starts over.
+ *
  * history:
  * - unstable: v2.0.0
  *
@@ -21575,6 +21578,89 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_set_operator(duckdb_v2_tab
                                                                    duckdb_v2_operator_handle op,
                                                                    DUCKDB_V2_TABLE_OPERATOR_INPUT input,
                                                                    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Makes the table function list the files a registered multi-file reader reads, e.g. `read_parquet`, `read_csv`,
+ * `read_json` or a function registered via `duckdb_v2_connection_register_multi_file_function()`.
+ *
+ * The rows the data source of the function produces are then the files to read, one per row, in a single column of type
+ * `file_type`: either VARCHAR, the path of the file, or a STRUCT with a VARCHAR `filename` field holding the path,
+ * whose other fields are the options to open the file with. A NULL field is an option that is not given. Next to the
+ * options of the file system (see `duckdb_v2_multi_file_function_set_single_file_function()`) and `filter_query`, every
+ * multi-file reader reads three options of a file without opening it: `column_values`, a STRUCT or a MAP (or a VARIANT
+ * holding one) of column name to the value the column has in every row of the file; `row_count`, the number of rows the
+ * scan reads from the file; and `column_statistics`, the statistics of the columns of the file, in the shape of the
+ * reader's `column_statistics` option. The scan skips the files they prove a filter false for, reads the values instead
+ * of the file's columns, and answers `count(*)` from the row counts when every file has one.
+ *
+ * A call of the function is a scan of those files by the reader: its columns, virtual columns, statistics, progress and
+ * parallelism are the reader's. The bind callback declares no result columns, as the reader does. It can set the named
+ * parameters of the reader via `duckdb_v2_table_function_bind_set_reader_option()`, e.g. its `schema`, and the
+ * cardinality via `duckdb_v2_table_function_bind_set_cardinality()`, which takes the place of the reader's estimate.
+ * The function's own parameters are not forwarded to the reader.
+ *
+ * The data source runs lazily, as the scan asks for files: on one thread, outside of a pipeline, with one global and
+ * one local state. The reader binds its schema on the first file the data source produces, unless a `schema` option
+ * gives it. A filter pushdown callback is invoked before the scan asks for any further file, with the filters of the
+ * scan: its column indexes (see `duckdb_v2_table_function_filter_pushdown_get_column_index()`) are those of the
+ * reader's columns, and its virtual columns are `2^63` and above. Accepting a filter promises that every row of every
+ * file the data source then produces satisfies it. Not accepting it still lets the callback skip files with it, and the
+ * reader applies it as usual. Once the callback ran, the data source starts over with a new global state, and the
+ * reader asks for the files again.
+ *
+ * A function in reader mode cannot have an operator, projection pushdown, virtual columns, or a progress, stats,
+ * partitioning, partition data, claim batch, metrics, get bind info or to string callback: the reader provides those.
+ * Registration fails when the reader is not registered or is not a multi-file reader. The reader is looked up when the
+ * function is registered, or when the table of a `duckdb_v2_vcatalog_scan_create()` is scanned. Calling this again
+ * replaces the reader. The name and the type are borrowed and copied.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to make a file list of.
+ * @param reader_name The name of the registered multi-file reader. Borrowed and copied.
+ * @param reader_name_length The length of `reader_name` in bytes. `reader_name` need not be null-terminated and may be
+ * NULL only when this is 0.
+ * @param file_type The type of the column the data source produces the files in, VARCHAR or a STRUCT with a VARCHAR
+ * `filename` field. Borrowed and copied.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_set_file_reader(duckdb_v2_table_function_handle function,
+                                                                      const char *reader_name, idx_t reader_name_length,
+                                                                      duckdb_v2_logical_type_handle file_type,
+                                                                      duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets a named parameter of the reader of a function in reader mode (see `duckdb_v2_table_function_set_file_reader()`),
+ * as a call of the reader would pass it: e.g. `schema`, `hive_partitioning`, `union_by_name`, `file_row_number`,
+ * `virtual_columns`, `cast_mode`, or an option of the file format. The value is cast to the type the reader declares
+ * for it. Setting an option again replaces its value. The reader validates the options when it binds, right after the
+ * bind callback, and an invalid option fails the bind.
+ *
+ * Fails with `ERROR_INPUT_INVALID` when the function is not in reader mode, or the reader has no parameter of that
+ * name. The name and the value are borrowed and copied.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The bind info handle.
+ * @param name The name of the reader's parameter. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` need not be null-terminated and may be NULL only when this
+ * is 0.
+ * @param value The value of the parameter. Borrowed and copied.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_bind_set_reader_option(
+    duckdb_v2_table_function_bind_info_handle info, const char *name, idx_t name_length, duckdb_v2_value_handle value,
+    duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -25601,7 +25687,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_view_builder_build(duckdb_v2_vca
  * table as the declared columns. Its bind callback is not invoked, and need not be set: a scan is bound by the callback
  * set via `duckdb_v2_vcatalog_scan_set_bind_callback()` instead, whose bind data the callbacks of the function receive.
  * Its "get bind info" callback is not invoked either. A scan produces the columns of the table only: the table has no
- * `rowid`.
+ * `rowid`. A function that lists the files of a reader (see `duckdb_v2_table_function_set_file_reader()`) scans the
+ * table with the reader, which must produce the columns of the table; the scan bind callback sets the reader's options
+ * via `duckdb_v2_vcatalog_table_scan_bind_set_reader_option()`.
  *
  * DuckDB assumes that scanning the table again within one query produces the same rows, as it does for its own tables,
  * and may then scan it once where a query refers to it twice, or not at all where its rows are not needed.
@@ -25730,6 +25818,34 @@ duckdb_v2_vcatalog_table_scan_bind_set_cardinality(duckdb_v2_vcatalog_table_scan
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_scan_bind_set_order_preservation(
     duckdb_v2_vcatalog_table_scan_bind_info_handle info, DUCKDB_V2_ORDER_PRESERVATION order,
     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets a named parameter of the reader of a scan function in reader mode (see
+ * `duckdb_v2_table_function_set_file_reader()`), as `duckdb_v2_table_function_bind_set_reader_option()` does for a call
+ * of the function.
+ *
+ * The columns the reader produces must be the columns of the table, in order, by name and type. Without a `schema`
+ * option, the reader reads the table's columns from the files by name, and a column a file does not have is NULL. Fails
+ * with `ERROR_INPUT_INVALID` when the scan function is not in reader mode, or the reader has no parameter of that name.
+ * The name and the value are borrowed and copied.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The scan bind info handle.
+ * @param name The name of the reader's parameter. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` need not be null-terminated and may be NULL only when this
+ * is 0.
+ * @param value The value of the parameter. Borrowed and copied.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_scan_bind_set_reader_option(
+    duckdb_v2_vcatalog_table_scan_bind_info_handle info, const char *name, idx_t name_length,
+    duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE

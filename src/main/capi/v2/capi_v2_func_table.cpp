@@ -12,6 +12,8 @@
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/common/multi_file/table_function_multi_file.hpp"
+#include "duckdb/common/multi_file/table_function_multi_file_list.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
 
@@ -78,6 +80,10 @@ public:
 	bool out_cardinality_is_exact = false;
 	bool out_cardinality_set = false;
 	OrderPreservationType out_order_preservation = OrderPreservationType::INSERTION_ORDER;
+
+	//! For a function in reader mode: the reader, and the options the callback sets for it
+	optional_ptr<const TableFunction> in_reader;
+	named_argument_map_t out_reader_options;
 };
 
 static auto Convert(duckdb_v2_table_function_bind_info_handle info) -> CV2TableBindInfo * {
@@ -138,6 +144,10 @@ public:
 	shared_ptr<const CV2OperatorInfo> op;
 	//! Whether the operator's input is a table argument, rather than the positional arguments
 	bool table_input = false;
+	//! For a function in reader mode: the multi-file reader it lists the files of, and the type of the column the
+	//! data source produces the files in
+	Identifier reader_name;
+	LogicalType file_type;
 
 	Identifier name;
 };
@@ -226,15 +236,13 @@ static auto CV2TableToString(TableFunctionToStringInput &input) -> InsertionOrde
 	return std::move(args.out_entries);
 }
 
-static auto CV2TableBind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &return_types,
-                         vector<Identifier> &names) -> unique_ptr<FunctionData> {
-	const auto &info = input.info->Cast<CV2TableFunctionInfo>();
-
+//! Runs the bind callback for a call site, and takes over what it set. In reader mode, args.in_reader is the reader
+static auto CV2RunTableBind(ClientContext &context, TableFunctionBindInput &input, const CV2TableFunctionInfo &info,
+                            CV2TableBindInfo &args) -> unique_ptr<CV2TableFunctionData> {
 	// the binder places every argument in its signature slot, defaults included, so the call reads them as-is
 	CV2ConstantBindInfo bind_info(input.table_function, input.table_function.GetSignature(),
 	                              info.user_data ? info.user_data->GetData() : nullptr, input.inputs,
 	                              input.named_parameters);
-	CV2TableBindInfo args = {};
 	args.in_input_types = &input.input_table_types;
 	args.in_input_names = &input.input_table_names;
 	args.in_expected_types = input.expected_types.get();
@@ -262,6 +270,14 @@ static auto CV2TableBind(ClientContext &context, TableFunctionBindInput &input, 
 	if (err.HasError()) {
 		err.ThrowAsException();
 	}
+	return result;
+}
+
+static auto CV2TableBind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &return_types,
+                         vector<Identifier> &names) -> unique_ptr<FunctionData> {
+	const auto &info = input.info->Cast<CV2TableFunctionInfo>();
+	CV2TableBindInfo args = {};
+	auto result = CV2RunTableBind(context, input, info, args);
 
 	if (args.out_column_types.empty()) {
 		throw InvalidInputException("The bind callback of table function %s did not declare any result columns.",
@@ -608,8 +624,11 @@ static auto CV2TableFilterPushdown(ClientContext &context, LogicalGet &get,
 	args.in_user_data = info.user_data ? info.user_data->GetData() : nullptr;
 	args.in_bind_data = bind_data.handle ? bind_data.handle->GetData() : nullptr;
 	args.in_filters = &filters;
+	// a function that lists the files of a reader sees the columns of the reader's scan, virtual columns as they are
+	const bool lists_files = get.bind_data.get() != bind_data_p.get();
 	for (auto &column : get.GetColumnIds()) {
-		args.in_column_ids.push_back(CV2ScanColumnIndex(column.GetPrimaryIndex(), nullptr));
+		auto index = column.GetPrimaryIndex();
+		args.in_column_ids.push_back(lists_files ? index : CV2ScanColumnIndex(index, nullptr));
 	}
 	args.out_handled.resize(filters.size(), false);
 
@@ -628,7 +647,7 @@ static auto CV2TableFilterPushdown(ClientContext &context, LogicalGet &get,
 			remaining.push_back(std::move(filters[i]));
 		}
 	}
-	if (remaining.size() < filters.size()) {
+	if (remaining.size() < filters.size() && !lists_files) {
 		get.bind_data.write().Cast<CV2TableFunctionData>().accepted_filters = true;
 	}
 	filters = std::move(remaining);
@@ -670,6 +689,156 @@ static auto CV2TableGetVirtualColumns(ClientContext &, optional_ptr<FunctionData
 	return result;
 }
 
+//----------------------------------------------------------------------------------------------------------------------
+// Reader mode
+//----------------------------------------------------------------------------------------------------------------------
+//! The function info of a function in reader mode: the function listing the files, and the reader reading them
+class CV2ReaderInfo final : public TableFunctionInfo {
+public:
+	//! Runs the callbacks of the C API function, which produces the files in its only column
+	TableFunction list_function;
+	LogicalType file_type;
+	//! The reader as it is registered, with its own bind and function info
+	TableFunction reader;
+};
+
+//! The overload of a multi-file reader that binds a scan of the files it is given
+static auto CV2SelectReader(unique_ptr<TableFunctionSet> overloads, const Identifier &name) -> TableFunction {
+	if (!overloads) {
+		throw InvalidInputException("Table function %s to read the files with does not exist.", name);
+	}
+	for (auto &function : overloads->functions) {
+		if (function->binds_file_list && function->bind) {
+			return *function;
+		}
+	}
+	throw InvalidInputException("Table function %s is not a multi-file reader: it cannot read a list of files.", name);
+}
+
+auto CV2SetReaderOption(const TableFunction &reader, named_argument_map_t &options, const string &name,
+                        const Value &value) -> void {
+	auto &signature = reader.GetSignature();
+	Identifier option_name(name);
+	LogicalType type = LogicalType::ANY;
+	auto index = signature.GetParameterIndexByName(option_name);
+	auto typed_kwargs = signature.GetTypedKwargs();
+	if (index.IsValid() && signature.GetParameter(index.GetIndex()).GetKind() == FunctionParameterKind::KEYWORD_ONLY) {
+		type = signature.GetParameter(index.GetIndex()).GetType();
+	} else if (typed_kwargs && typed_kwargs->Find(option_name)) {
+		auto &option = *typed_kwargs->Find(option_name);
+		option_name = option.name;
+		type = option.type;
+	} else if (signature.GetKwargs()) {
+		type = signature.GetKwargs()->GetType();
+	} else {
+		throw InvalidInputException("Multi-file reader %s has no option %s.", reader.name, name);
+	}
+	options[option_name] = type.id() == LogicalTypeId::ANY ? value : value.DefaultCastAs(type);
+}
+
+static auto CV2ReaderBind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &return_types,
+                          vector<Identifier> &names) -> unique_ptr<FunctionData>;
+
+//! The function a call of a function in reader mode binds: the reader, taking the C API function's parameters and
+//! reading the files the C API function lists
+static auto CV2MakeReaderFunction(const TableFunction &reader, TableFunction list_function,
+                                  const LogicalType &file_type) -> TableFunction {
+	TableFunction result = reader;
+	result.name = list_function.name;
+	result.GetSignature() = list_function.GetSignature();
+	result.bind = CV2ReaderBind;
+	// a plan is restored by binding the call again, which lists the files anew
+	result.serialize = nullptr;
+	result.deserialize = nullptr;
+	result.stability = list_function.stability;
+	auto info = make_shared_ptr<CV2ReaderInfo>();
+	info->file_type = file_type;
+	info->reader = reader;
+	info->list_function = std::move(list_function);
+	result.function_info = std::move(info);
+	return result;
+}
+
+//! What the reader is bound with, next to the files
+struct CV2ReaderBindInput {
+	named_argument_map_t options;
+	optional_ptr<Binder> binder;
+	optional_ptr<const vector<Identifier>> expected_names;
+	optional_ptr<const vector<LogicalType>> expected_types;
+};
+
+//! Binds the reader over the files the list function produces, as the reader binds a call of it
+static auto CV2BindReader(ClientContext &context, BoundTableFunction &function,
+                          unique_ptr<CV2TableFunctionData> list_data, CV2ReaderBindInput input,
+                          const TableFunctionRef &ref, vector<LogicalType> &return_types, vector<Identifier> &names)
+    -> unique_ptr<FunctionData> {
+	// keeps the info alive while the function carries the reader's
+	auto own_info = function.function_info;
+	auto &info = own_info->Cast<CV2ReaderInfo>();
+	list_data->column_types = {info.file_type};
+	list_data->column_names = {Identifier("file")};
+	auto file_list = make_shared_ptr<TableFunctionMultiFileList>(context, info.list_function, std::move(list_data),
+	                                                             vector<LogicalType> {info.file_type});
+
+	vector<Value> inputs;
+	vector<LogicalType> input_table_types;
+	vector<Identifier> input_table_names;
+	TableFunctionBindInput reader_input(inputs, input.options, input_table_types, input_table_names,
+	                                    info.reader.function_info.get(), input.binder, function, ref);
+	reader_input.file_list = std::move(file_list);
+	reader_input.expected_names = input.expected_names;
+	reader_input.expected_types = input.expected_types;
+	// the reader reaches its own function info through the function it binds
+	function.function_info = info.reader.function_info;
+	unique_ptr<FunctionData> result;
+	try {
+		result = info.reader.bind(context, reader_input, return_types, names);
+	} catch (...) {
+		function.function_info = std::move(own_info);
+		throw;
+	}
+	function.function_info = std::move(own_info);
+	return result;
+}
+
+static auto CV2ReaderBind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &return_types,
+                          vector<Identifier> &names) -> unique_ptr<FunctionData> {
+	const auto &info = input.info->Cast<CV2ReaderInfo>();
+	const auto &list_info = info.list_function.function_info->Cast<CV2TableFunctionInfo>();
+	CV2TableBindInfo args = {};
+	args.in_reader = &info.reader;
+	auto list_data = CV2RunTableBind(context, input, list_info, args);
+	if (!args.out_column_types.empty()) {
+		throw InvalidInputException("The bind callback of table function %s declared result columns, but the function "
+		                            "lists the files of %s, which declares the columns.",
+		                            input.table_function.GetName(), info.reader.name);
+	}
+	CV2ReaderBindInput reader_input;
+	reader_input.options = std::move(args.out_reader_options);
+	reader_input.binder = input.binder;
+	reader_input.expected_names = input.expected_names;
+	reader_input.expected_types = input.expected_types;
+	return CV2BindReader(context, input.table_function, std::move(list_data), std::move(reader_input), input.ref,
+	                     return_types, names);
+}
+
+//! The `schema` option that reads the columns of a table from the files by name
+static auto CV2TableSchemaOption(TableCatalogEntry &table) -> Value {
+	vector<Value> keys;
+	vector<Value> definitions;
+	for (auto &column : table.GetColumns().Logical()) {
+		auto &name = column.Name().GetIdentifierName();
+		keys.emplace_back(name);
+		child_list_t<Value> definition;
+		definition.emplace_back("name", Value(name));
+		definition.emplace_back("type", Value(column.Type().ToString()));
+		definition.emplace_back("default_value", Value(LogicalType::VARCHAR));
+		definitions.push_back(Value::STRUCT(std::move(definition)));
+	}
+	auto definition_type = definitions[0].type();
+	return Value::MAP(LogicalType::VARCHAR, definition_type, std::move(keys), std::move(definitions));
+}
+
 static auto CV2TableScanGetTableEntry(optional_ptr<const FunctionData> bind_data) -> optional_ptr<TableCatalogEntry>;
 
 class CV2TableFunction {
@@ -677,8 +846,9 @@ public:
 	explicit CV2TableFunction(DatabaseInstance &db) : db(db) {
 	}
 
-	//! Validates the configuration and builds the table function to register on `target`.
-	TableFunction Build(DatabaseInstance &target) {
+	//! Validates the configuration and builds the table function to register on `target`. In reader mode, the
+	//! function is built from the overloads of the reader registered there.
+	TableFunction Build(DatabaseInstance &target, unique_ptr<TableFunctionSet> reader_overloads = nullptr) {
 		CheckRegistrationTarget(db, target, "table function");
 		if (name.empty()) {
 			throw InvalidInputException("Function name cannot be empty.");
@@ -688,11 +858,46 @@ public:
 		}
 		VerifyConfiguration();
 		auto function = CreateFunction(BuildSignature());
+		unique_ptr<TableFunction> reader;
+		if (IsReaderMode()) {
+			reader = make_uniq<TableFunction>(CV2SelectReader(std::move(reader_overloads), info.reader_name));
+		}
 		// Only once nothing can refuse the registration: a refused one leaves the configuration as it was.
 		FinishInfo(info, name);
 		info.name = name;
+		auto file_type = info.file_type;
 		function.function_info = make_shared_ptr<CV2TableFunctionInfo>(std::move(info));
+		if (reader) {
+			return CV2MakeReaderFunction(*reader, std::move(function), file_type);
+		}
 		return function;
+	}
+
+	//! Whether the function lists the files of a multi-file reader
+	bool IsReaderMode() const {
+		return !info.reader_name.empty();
+	}
+
+	//! Makes the function list the files of a multi-file reader, in a column of `file_type`
+	void SetFileReader(Identifier reader_name, LogicalType file_type) {
+		if (reader_name.empty()) {
+			throw InvalidInputException("The name of the reader cannot be empty.");
+		}
+		bool is_file_type = file_type.id() == LogicalTypeId::VARCHAR;
+		if (file_type.id() == LogicalTypeId::STRUCT) {
+			for (auto &field : StructType::GetChildTypes(file_type)) {
+				if (field.first == "filename" && field.second.id() == LogicalTypeId::VARCHAR) {
+					is_file_type = true;
+				}
+			}
+		}
+		if (!is_file_type) {
+			throw InvalidInputException(
+			    "The files of a reader are VARCHAR paths, or a STRUCT with a VARCHAR filename field, not %s.",
+			    file_type.ToString());
+		}
+		info.reader_name = std::move(reader_name);
+		info.file_type = std::move(file_type);
 	}
 
 	//! Validates the configuration and builds the function the tables of `target` are scanned with. It has no bind
@@ -725,6 +930,9 @@ private:
 			throw InvalidInputException("A table function signature cannot set a return type.");
 		}
 
+		if (IsReaderMode()) {
+			CheckReaderMode();
+		}
 		if (info.op) {
 			CheckOperator();
 		} else {
@@ -822,6 +1030,26 @@ private:
 		return result;
 	}
 
+	//! A function in reader mode lists files: the reader provides what scans them
+	void CheckReaderMode() const {
+		auto reject = [](bool set, const char *what) {
+			if (set) {
+				throw InvalidInputException("A table function that lists the files of a reader cannot have %s.", what);
+			}
+		};
+		reject(info.op != nullptr, "an operator");
+		reject(info.scan.projection_pushdown, "projection pushdown");
+		reject(info.file_row_number || info.scan.empty_column, "virtual columns");
+		reject(info.source.progress_cb, "a progress callback");
+		reject(info.stats_cb, "a stats callback");
+		reject(info.partitioning_cb, "a partitioning callback");
+		reject(info.source.partition_data_cb, "a partition data callback");
+		reject(info.source.claim_batch_cb, "a claim batch callback");
+		reject(info.source.metrics_cb, "a metrics callback");
+		reject(info.get_bind_info_cb, "a get bind info callback");
+		reject(info.to_string_cb, "a to string callback");
+	}
+
 	//! A function with an operator transforms an input instead of scanning: the scanning callbacks do not apply
 	void CheckOperator() const {
 		auto reject = [](bool set, const char *what) {
@@ -884,8 +1112,55 @@ auto CV2BuildTableScanFunction(duckdb_v2_table_function_handle function, Databas
 	return Convert(function)->BuildTableScan(target, default_name);
 }
 
-auto CV2BindTableScan(TableFunction &function, TableCatalogEntry &table, CV2TableScanBindResult bind)
+auto CV2LookupTableScanReader(ClientContext &context, const TableFunction &function)
+    -> shared_ptr<const TableFunction> {
+	auto &info = function.function_info->Cast<CV2TableFunctionInfo>();
+	if (info.reader_name.empty()) {
+		return nullptr;
+	}
+	auto &catalog = Catalog::GetSystemCatalog(context);
+	auto entry = catalog.GetEntry(context, CatalogType::TABLE_FUNCTION_ENTRY, Identifier::DefaultSchema(),
+	                              info.reader_name, OnEntryNotFound::RETURN_NULL);
+	return make_shared_ptr<const TableFunction>(CV2SelectReader(CopyTableFunctions(entry), info.reader_name));
+}
+
+//! Binds the reader of a scan function in reader mode over the files of `table`, which has the columns the reader
+//! produces
+static auto CV2BindTableScanReader(ClientContext &context, TableFunction &function, TableCatalogEntry &table,
+                                   unique_ptr<CV2TableFunctionData> list_data, CV2TableScanBindResult bind)
     -> unique_ptr<FunctionData> {
+	auto &info = function.function_info->Cast<CV2TableFunctionInfo>();
+	CV2ReaderBindInput input;
+	input.options = std::move(bind.reader_options);
+	if (input.options.find(Identifier("schema")) == input.options.end()) {
+		input.options[Identifier("schema")] = CV2TableSchemaOption(table);
+	}
+	auto reader_function = CV2MakeReaderFunction(*bind.reader, function, info.file_type);
+	BoundTableFunction bound(reader_function);
+	TableFunctionRef ref;
+	vector<LogicalType> types;
+	vector<Identifier> names;
+	auto result = CV2BindReader(context, bound, std::move(list_data), std::move(input), ref, types, names);
+	auto &columns = table.GetColumns();
+	bool matches = types.size() == columns.LogicalColumnCount();
+	for (idx_t i = 0; matches && i < types.size(); i++) {
+		auto &column = columns.GetColumn(LogicalIndex(i));
+		matches = column.Name() == names[i] && column.Type() == types[i];
+	}
+	if (!matches) {
+		string reader_columns;
+		for (idx_t i = 0; i < types.size(); i++) {
+			reader_columns += (i == 0 ? "" : ", ") + names[i].GetIdentifierName() + " " + types[i].ToString();
+		}
+		throw InvalidInputException("The reader of table %s produces the columns (%s), not the columns of the table.",
+		                            table.name, reader_columns);
+	}
+	function = std::move(reader_function);
+	return result;
+}
+
+auto CV2BindTableScan(ClientContext &context, TableFunction &function, TableCatalogEntry &table,
+                      CV2TableScanBindResult bind) -> unique_ptr<FunctionData> {
 	auto &info = function.function_info->Cast<CV2TableFunctionInfo>();
 	auto result = make_uniq<CV2TableFunctionData>();
 	result->info = &info;
@@ -895,6 +1170,9 @@ auto CV2BindTableScan(TableFunction &function, TableCatalogEntry &table, CV2Tabl
 	result->cardinality = bind.cardinality;
 	result->cardinality_is_exact = bind.cardinality_is_exact;
 	result->cardinality_set = bind.cardinality_set;
+	if (bind.reader) {
+		return CV2BindTableScanReader(context, function, table, std::move(result), std::move(bind));
+	}
 	result->table = table;
 	for (auto &column : table.GetColumns().Logical()) {
 		result->column_types.push_back(column.Type());
@@ -1155,6 +1433,39 @@ DUCKDB_V2_ERROR duckdb_v2_table_function_bind_set_cardinality(duckdb_v2_table_fu
 		bind_info.out_cardinality = cardinality;
 		bind_info.out_cardinality_is_exact = is_exact;
 		bind_info.out_cardinality_set = true;
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_set_file_reader(duckdb_v2_table_function_handle function,
+                                                         const char *reader_name, idx_t reader_name_length,
+                                                         duckdb_v2_logical_type_handle file_type,
+                                                         duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	DUCKDB_CHECK_STR_ARG(reader_name, reader_name_length);
+	DUCKDB_CHECK_ARG(file_type);
+	return WithErrorHandler(err, [&]() {
+		auto type = Convert(file_type);
+		Convert(function)->SetFileReader(duckdb::Identifier(ConvertIdentifierName(reader_name, reader_name_length)),
+		                                 *type);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_bind_set_reader_option(duckdb_v2_table_function_bind_info_handle info,
+                                                                const char *name, idx_t name_length,
+                                                                duckdb_v2_value_handle value,
+                                                                duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_STR_ARG(name, name_length);
+	DUCKDB_CHECK_ARG(value);
+	return WithErrorHandler(err, [&]() {
+		auto &bind_info = *Convert(info);
+		if (!bind_info.in_reader) {
+			throw duckdb::InvalidInputException(
+			    "Only a table function that lists the files of a reader has reader options: see "
+			    "duckdb_v2_table_function_set_file_reader.");
+		}
+		CV2SetReaderOption(*bind_info.in_reader, bind_info.out_reader_options,
+		                   duckdb::string(Convert(name, name_length)), *Convert(value));
 	});
 }
 
@@ -1433,12 +1744,18 @@ DUCKDB_V2_ERROR duckdb_v2_connection_register_table_function(duckdb_v2_connectio
 		auto &context = *Convert(conn)->context;
 		context.RunFunctionInTransaction([&]() {
 			auto &self = *Convert(function);
-			auto function = self.Build(*context.db);
+			auto &catalog = duckdb::Catalog::GetSystemCatalog(context);
+			duckdb::unique_ptr<duckdb::TableFunctionSet> reader;
+			if (self.IsReaderMode()) {
+				reader = CopyTableFunctions(catalog.GetEntry(context, duckdb::CatalogType::TABLE_FUNCTION_ENTRY,
+				                                             duckdb::Identifier::DefaultSchema(), self.info.reader_name,
+				                                             duckdb::OnEntryNotFound::RETURN_NULL));
+			}
+			auto function = self.Build(*context.db, std::move(reader));
 			auto signature = function.GetSignature();
 			auto info = duckdb::CreateTableFunctionInfo(std::move(function));
 			self.docs.AddTo(signature, info);
 			info.on_conflict = duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
-			auto &catalog = duckdb::Catalog::GetSystemCatalog(context);
 			// CreateFunction, unlike CreateTableFunction, adds the overloads to an existing function.
 			catalog.CreateFunction(context, info);
 		});
@@ -1453,7 +1770,11 @@ DUCKDB_V2_ERROR duckdb_v2_extension_register_table_function(duckdb_v2_extension_
 	return WithErrorHandler(err, [&]() {
 		auto &self = *Convert(function);
 		auto &loader = GetExtensionLoader(extension);
-		auto function = self.Build(loader.GetDatabaseInstance());
+		duckdb::unique_ptr<duckdb::TableFunctionSet> reader;
+		if (self.IsReaderMode()) {
+			reader = CopyTableFunctions(loader.TryGetTableFunction(self.info.reader_name));
+		}
+		auto function = self.Build(loader.GetDatabaseInstance(), std::move(reader));
 		auto signature = function.GetSignature();
 		duckdb::CreateTableFunctionInfo info(std::move(function));
 		self.docs.AddTo(signature, info);
