@@ -127,3 +127,38 @@ TEST_CASE("Stable C++API: custom option registration errors", "[cpp_api]") {
 		                       HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
 	}
 }
+
+TEST_CASE("Stable C++API: debug and deprecated options are listed on request", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	auto make = [&](const char *name, bool debug, bool deprecated) {
+		auto option = CustomOption::Create(factory);
+		option.SetName(name)
+		    .SetType(factory.ParseType("BIGINT"))
+		    .SetDefaultValue(Value::Create(factory, int64_t {1}))
+		    .SetDebug(debug)
+		    .SetDeprecated(deprecated);
+		conn.Register(option);
+	};
+	make("cpp_plain", false, false);
+	make("cpp_debug", true, false);
+	make("cpp_deprecated", false, true);
+
+	auto count = [&](const char *filter, const char *name) {
+		auto result = conn.Execute(std::string("SELECT count(*) FROM duckdb_settings(") + filter + ") WHERE name = '" +
+		                           name + "'");
+		int64_t value = -1;
+		while (auto chunk = result.FetchChunk()) {
+			auto view = chunk.GetVector(0).GetView();
+			value = view.Data<int64_t>()[view.SelAt(0)];
+		}
+		return value;
+	};
+	REQUIRE(count("", "cpp_plain") == 1);
+	REQUIRE(count("", "cpp_debug") == 0);
+	REQUIRE(count("", "cpp_deprecated") == 0);
+	REQUIRE(count("debug := true", "cpp_debug") == 1);
+	REQUIRE(count("deprecated := true", "cpp_deprecated") == 1);
+}
