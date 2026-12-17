@@ -189,12 +189,31 @@ unique_ptr<BaseStatistics> TableFunctionUnionData::GetStatistics(ClientContext &
 	return nullptr;
 }
 
+//! The position the wrapped function gives a virtual column: they follow its regular columns in the order it emits them
+static idx_t InnerVirtualPosition(idx_t regular_column_count, const vector<MultiFileVirtualColumn> &order,
+                                  MultiFileVirtualColumn virtual_column) {
+	auto entry = std::find(order.begin(), order.end(), virtual_column);
+	if (entry == order.end()) {
+		throw InternalException("The wrapped function does not emit this virtual column");
+	}
+	return regular_column_count + NumericCast<idx_t>(entry - order.begin());
+}
+
+static vector<MultiFileVirtualColumn> VirtualColumnOrder(const virtual_column_map_t &virtual_columns) {
+	vector<MultiFileVirtualColumn> result;
+	for (auto &entry : virtual_columns) {
+		result.push_back(entry.first);
+	}
+	return result;
+}
+
 unique_ptr<BaseStatistics> TableFunctionUnionData::GetVirtualColumnStatistics(ClientContext &context,
-                                                                              column_t virtual_column_id) {
+                                                                              MultiFileVirtualColumn virtual_column) {
 	if (!statistics || !bind_data) {
 		return nullptr;
 	}
-	TableFunctionGetStatisticsInput input(bind_data.get(), ColumnIndex(virtual_column_id));
+	TableFunctionGetStatisticsInput input(
+	    bind_data.get(), ColumnIndex(InnerVirtualPosition(names.size(), virtual_column_order, virtual_column)));
 	return statistics(context, input);
 }
 
@@ -205,6 +224,7 @@ shared_ptr<BaseUnionData> TableFunctionFileReader::GetUnionData(idx_t file_idx) 
 	result->cardinality = cardinality;
 	result->bind_data = bind_data;
 	result->statistics = function.statistics_extended;
+	result->virtual_column_order = VirtualColumnOrder(settings.virtual_columns);
 	if (file_idx == 0) {
 		// keep the first reader around so we don't need to bind it again
 		result->reader = shared_from_this();
@@ -226,22 +246,24 @@ unique_ptr<BaseStatistics> TableFunctionFileReader::GetStatistics(ClientContext 
 }
 
 unique_ptr<BaseStatistics> TableFunctionFileReader::GetVirtualColumnStatistics(ClientContext &context,
-                                                                               column_t virtual_column_id) {
+                                                                               MultiFileVirtualColumn virtual_column) {
 	if (!function.statistics_extended || !bind_data) {
 		return nullptr;
 	}
-	TableFunctionGetStatisticsInput input(bind_data.get(), ColumnIndex(virtual_column_id));
+	TableFunctionGetStatisticsInput input(
+	    bind_data.get(),
+	    ColumnIndex(InnerVirtualPosition(names.size(), VirtualColumnOrder(settings.virtual_columns), virtual_column)));
 	return function.statistics_extended(context, input);
 }
 
-void TableFunctionFileReader::AddVirtualColumn(column_t virtual_column_id) {
+void TableFunctionFileReader::AddVirtualColumn(MultiFileVirtualColumn virtual_column) {
 	if (settings.virtual_columns.empty()) {
 		throw NotImplementedException("Table function %s does not support reading virtual columns", function.name);
 	}
 	// our caller has given this virtual column an index of its own, past the columns the function bound - the
 	// function is told which virtual column that index stands for when it is initialized
 	D_ASSERT(!columns.empty());
-	virtual_columns[columns.size() - 1] = virtual_column_id;
+	virtual_columns[columns.size() - 1] = virtual_column;
 }
 
 void TableFunctionFileReader::CollectMetrics(ClientContext &context, GlobalTableFunctionState &gstate_p) {

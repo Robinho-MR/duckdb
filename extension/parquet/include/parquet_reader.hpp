@@ -402,8 +402,7 @@ struct ParquetReaderProjectionExpression {
 class ParquetReader : public BaseFileReader {
 public:
 	//! Virtual column identifier for the "file_row_group_number" column (the file-relative row group index of each row)
-	static constexpr column_t COLUMN_IDENTIFIER_FILE_ROW_GROUP_NUMBER =
-	    GetVirtualColumnId(MultiFileVirtualColumn::CUSTOM_START);
+	static constexpr MultiFileVirtualColumn FILE_ROW_GROUP_NUMBER = CustomVirtualColumn(0);
 
 public:
 	ParquetReader(ClientContext &context, OpenFileInfo file, ParquetOptions parquet_options,
@@ -487,14 +486,15 @@ public:
 	static unique_ptr<BaseStatistics> ReadVirtualColumnStatistics(ClientContext &context,
 	                                                              const ParquetOptions &parquet_options,
 	                                                              const shared_ptr<ParquetFileMetadataCache> &metadata,
-	                                                              column_t virtual_column_id);
-	unique_ptr<BaseStatistics> GetVirtualColumnStatistics(ClientContext &context, column_t virtual_column_id) override;
+	                                                              MultiFileVirtualColumn virtual_column);
+	unique_ptr<BaseStatistics> GetVirtualColumnStatistics(ClientContext &context,
+	                                                      MultiFileVirtualColumn virtual_column) override;
 
 	LogicalType DeriveLogicalType(const SchemaElement &s_ele, ParquetColumnSchema &schema) const;
 	static LogicalType DeriveLogicalType(const SchemaElement &s_ele, const ParquetOptions &options,
 	                                     ParquetColumnSchema &schema);
 
-	void AddVirtualColumn(column_t virtual_column_id) override;
+	void AddVirtualColumn(MultiFileVirtualColumn virtual_column) override;
 
 	void GetPartitionStats(vector<PartitionStatistics> &result);
 	//! Construct a reader over the metadata of a file without opening the file - it can describe the schema and the

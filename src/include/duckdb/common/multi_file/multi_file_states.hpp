@@ -17,6 +17,7 @@
 #include "duckdb/common/windows_undefs.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/execution/scan_filter_executor.hpp"
+#include "duckdb/common/multi_file/multi_file_virtual_columns.hpp"
 #include "duckdb/common/table_column.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/parallel/scan_read_ahead.hpp"
@@ -31,6 +32,8 @@ struct MultiFileReaderBindData {
 	optional_idx filename_idx;
 	//! The (global) column id of the file_row_number column (if any) - it is read from the row number virtual column
 	optional_idx file_row_number_idx;
+	//! The virtual columns of the scan, which follow its regular columns
+	MultiFileVirtualColumns virtual_columns;
 	//! The set of hive partitioning indexes (if any)
 	vector<HivePartitioningIndex> hive_partitioning_indexes;
 	//! (optional) The schema set by the multi file reader
@@ -86,42 +89,12 @@ struct MultiFileBindData : public TableFunctionData {
 	MultiFileOptions file_options;
 	vector<LogicalType> types;
 	vector<Identifier> names;
-	//! The virtual columns of the reader, by reader-level id
-	virtual_column_map_t virtual_columns;
-	//! Position of the first virtual column in the scan's columns, and the reader-level id of each virtual column
-	idx_t virtual_column_start = 0;
-	vector<column_t> virtual_column_ids;
 	//! Table column names - set when using COPY tbl FROM file.parquet
 	vector<string> table_columns;
 	shared_ptr<BaseFileReader> initial_reader;
 	//! Bound file descriptions, retained independently of consumable readers.
 	//! Contains the first file or all files opened for schema discovery.
 	vector<shared_ptr<BaseUnionData>> union_readers;
-
-	//! Translates a column of the scan (regular column or virtual column position) to a reader-level column index
-	ColumnIndex ToReaderIndex(const ColumnIndex &index) const {
-		if (virtual_column_ids.empty() || !index.HasPrimaryIndex() || index.GetPrimaryIndex() < virtual_column_start) {
-			return index;
-		}
-		return index.RemapRootIndex(virtual_column_ids[index.GetPrimaryIndex() - virtual_column_start]);
-	}
-	//! The position in the scan's columns of the virtual column with the given reader-level id
-	column_t GetVirtualPosition(column_t reader_id) const {
-		for (idx_t i = 0; i < virtual_column_ids.size(); i++) {
-			if (virtual_column_ids[i] == reader_id) {
-				return virtual_column_start + i;
-			}
-		}
-		throw InternalException("Virtual column %llu is not a column of this scan", reader_id);
-	}
-	vector<ColumnIndex> ToReaderIndexes(const vector<ColumnIndex> &indexes) const {
-		vector<ColumnIndex> result;
-		result.reserve(indexes.size());
-		for (auto &index : indexes) {
-			result.push_back(ToReaderIndex(index));
-		}
-		return result;
-	}
 
 	void Initialize(shared_ptr<BaseFileReader> reader) {
 		initial_reader = std::move(reader);

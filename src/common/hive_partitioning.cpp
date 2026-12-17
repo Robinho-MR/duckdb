@@ -394,7 +394,7 @@ void HivePartitioning::ApplyFiltersToFileList(ClientContext &context, vector<Ope
 				    return nullptr;
 			    }
 			    auto &index = info.column_indexes[binding.column_index.GetIndex()];
-			    if (MultiFileReader::IsVirtualColumnId(index.GetPrimaryIndex()) || index.IsPushdownExtract() ||
+			    if (index.GetPrimaryIndex() >= info.column_names.size() || index.IsPushdownExtract() ||
 			        index.HasType()) {
 				    representable = false;
 				    return nullptr;

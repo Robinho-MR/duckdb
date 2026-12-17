@@ -11,6 +11,7 @@
 #include "duckdb/main/capi_v2/capi_v2_internal.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/planner/expression.hpp"
+#include "duckdb/common/multi_file/multi_file_virtual_columns.hpp"
 
 namespace duckdb::capiv2 {
 
@@ -131,7 +132,8 @@ inline auto Convert(CV2TableFilterPushdownInfo *info) -> duckdb_v2_table_functio
 
 //! The index the function sees for a column of the scan. A virtual column of a function wrapped in a multi-file
 //! function has an index of its own past the declared columns, and the wrapper tells which virtual column that is.
-auto CV2ScanColumnIndex(column_t column, optional_ptr<const unordered_map<column_t, column_t>> virtual_columns,
+auto CV2ScanColumnIndex(column_t column,
+                        optional_ptr<const unordered_map<column_t, MultiFileVirtualColumn>> virtual_columns,
                         idx_t declared_columns, const CV2ScanOptions &scan) -> column_t;
 
 //! The scan hooks of a table function that scans with a data source

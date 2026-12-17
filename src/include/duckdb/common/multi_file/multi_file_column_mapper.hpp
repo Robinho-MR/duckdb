@@ -22,7 +22,7 @@ public:
 	MultiFileColumnMapper(ClientContext &context, MultiFileReader &multi_file_reader, MultiFileReaderData &reader_data,
 	                      const vector<MultiFileColumnDefinition> &global_columns,
 	                      const vector<ColumnIndex> &global_column_ids, optional_ptr<TableFilterSet> filters,
-	                      MultiFileList &multi_file_list, const virtual_column_map_t &virtual_columns);
+	                      MultiFileList &multi_file_list, const MultiFileVirtualColumns &virtual_columns);
 
 public:
 	ReaderInitializeType CreateMapping(MultiFileColumnMappingMode mapping_mode);
@@ -49,7 +49,7 @@ private:
 	const vector<MultiFileColumnDefinition> &global_columns;
 	const vector<ColumnIndex> &global_column_ids;
 	optional_ptr<TableFilterSet> global_filters;
-	const virtual_column_map_t &virtual_columns;
+	const MultiFileVirtualColumns &virtual_columns;
 };
 
 } // namespace duckdb

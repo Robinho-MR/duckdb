@@ -84,7 +84,7 @@ struct TableFunctionFileInitInput {
 	mutable optional_ptr<DeleteFilter> deletion_filter;
 	//! (Optional) The virtual columns among the column indexes, as a map of the index they are projected in to the
 	//! virtual column id wanted there. A virtual column gets an index of its own, past the columns the function bound
-	optional_ptr<const unordered_map<column_t, column_t>> virtual_columns;
+	optional_ptr<const unordered_map<column_t, MultiFileVirtualColumn>> virtual_columns;
 	//! The index of the file this function reads within the scan.
 	//! TableFunctionInitInput::op is the operator all those files are read for
 	optional_idx file_index;
@@ -248,12 +248,15 @@ public:
 	shared_ptr<FunctionData> bind_data;
 	//! The statistics callback of the wrapped function, which reads the statistics of this file from its bind data
 	table_statistics_extended_t statistics = nullptr;
+	//! The virtual columns the wrapped function emits after its columns, in order
+	vector<MultiFileVirtualColumn> virtual_column_order;
 
 	optional_idx TryGetCardinalityEstimate() const override {
 		return cardinality;
 	}
 	unique_ptr<BaseStatistics> GetStatistics(ClientContext &context, const Identifier &name) override;
-	unique_ptr<BaseStatistics> GetVirtualColumnStatistics(ClientContext &context, column_t virtual_column_id) override;
+	unique_ptr<BaseStatistics> GetVirtualColumnStatistics(ClientContext &context,
+	                                                      MultiFileVirtualColumn virtual_column) override;
 };
 
 //! Reads a single file by binding and executing the wrapped table function over that file
@@ -269,8 +272,9 @@ public:
 	bool SupportsDeletionFilter() const override;
 	shared_ptr<BaseUnionData> GetUnionData(idx_t file_idx) override;
 	unique_ptr<BaseStatistics> GetStatistics(ClientContext &context, const Identifier &name) override;
-	unique_ptr<BaseStatistics> GetVirtualColumnStatistics(ClientContext &context, column_t virtual_column_id) override;
-	void AddVirtualColumn(column_t virtual_column_id) override;
+	unique_ptr<BaseStatistics> GetVirtualColumnStatistics(ClientContext &context,
+	                                                      MultiFileVirtualColumn virtual_column) override;
+	void AddVirtualColumn(MultiFileVirtualColumn virtual_column) override;
 	void PrepareReader(ClientContext &context, GlobalTableFunctionState &gstate) override;
 	void PrepareReadAhead(ClientContext &context, GlobalTableFunctionState &gstate) override;
 	void FinishFile(ClientContext &context, GlobalTableFunctionState &gstate) override;
@@ -317,7 +321,7 @@ public:
 	//! The cardinality estimate of the wrapped function for this file (if it has one)
 	optional_idx cardinality;
 	//! The virtual columns that are read, as a map of the index they are projected in to their virtual column id
-	unordered_map<column_t, column_t> virtual_columns;
+	unordered_map<column_t, MultiFileVirtualColumn> virtual_columns;
 	//! The key-value metadata the wrapped function reported for this file
 	InsertionOrderPreservingMap<Value> metadata;
 	//! The operator and file list of the scan this file is read for

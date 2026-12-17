@@ -928,12 +928,12 @@ public:
 			// the wrapper reads the virtual columns the single-file function can produce
 			auto &scan = single_file.function_info->Cast<CV2TableFunctionInfo>().scan;
 			if (scan.file_row_number) {
-				settings.virtual_columns.insert(make_pair(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER,
+				settings.virtual_columns.insert(make_pair(MultiFileVirtualColumn::FILE_ROW_NUMBER,
 				                                          TableColumn("file_row_number", LogicalType::BIGINT)));
 			}
 			if (scan.empty_column) {
-				settings.virtual_columns.insert(make_pair(MultiFileReader::COLUMN_IDENTIFIER_EMPTY,
-				                                          TableColumn("", LogicalType::BOOLEAN, ColumnKind::EMPTY)));
+				settings.virtual_columns.insert(
+				    make_pair(MultiFileVirtualColumn::EMPTY, TableColumn("", LogicalType::BOOLEAN, ColumnKind::EMPTY)));
 			}
 		}
 		auto function = TableFunctionMultiFileWrapper::CreateFunctionSet(std::move(single_file), name, settings);

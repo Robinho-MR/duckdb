@@ -52,7 +52,4 @@ struct TableColumn {
 	static TableColumn Deserialize(Deserializer &deserializer);
 };
 
-//! The virtual columns of a multi-file reader, keyed by reader-defined virtual column id (not by column position)
-using virtual_column_map_t = unordered_map<column_t, TableColumn>;
-
 } // namespace duckdb
