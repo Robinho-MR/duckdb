@@ -113,6 +113,10 @@ public:
 	DUCKDB_API void Initialize(DatabaseInstance &db);
 	//! Load a secret storage
 	DUCKDB_API void LoadSecretStorage(unique_ptr<SecretStorage> storage);
+	//! Load a secret storage created with the lowest tie-break offset of at least min_offset that no loaded storage
+	//! uses
+	DUCKDB_API void LoadSecretStorage(const std::function<unique_ptr<SecretStorage>(int64_t)> &create,
+	                                  int64_t min_offset);
 
 	//! Deserialize a secret by automatically selecting the correct deserializer, secret_path can be set to improve
 	//! error hints

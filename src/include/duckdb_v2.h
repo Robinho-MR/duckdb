@@ -16387,6 +16387,398 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_destroy(duckdb_v2_scalar_
 /* --- Struct definitions for scalar --- */
 
 /* ============================================================================
+ * MODULE: secret storage
+ * ============================================================================ */
+
+/* --- Enums for secret storage --- */
+
+//! A string argument of a secret storage request, read with `duckdb_v2_secret_storage_info_get_argument()`.
+typedef enum DUCKDB_V2_SECRET_STORAGE_ARGUMENT {
+	//! The path a lookup is made for, e.g. `s3://bucket/file.parquet`. Empty when it names none.
+	DUCKDB_V2_SECRET_STORAGE_ARGUMENT_PATH = 0,
+
+	//! The secret type a lookup is made for, e.g. `s3`.
+	DUCKDB_V2_SECRET_STORAGE_ARGUMENT_TYPE = 1,
+
+	//! The name of the secret to get or drop.
+	DUCKDB_V2_SECRET_STORAGE_ARGUMENT_NAME = 2,
+	DUCKDB_V2_SECRET_STORAGE_ARGUMENT_MAX_ENUM = 0x7FFFFFFF,
+} DUCKDB_V2_SECRET_STORAGE_ARGUMENT;
+
+/* --- Struct forward declarations for secret storage --- */
+
+/* --- Types for secret storage --- */
+
+/*!
+ * An owned opaque handle to a secret storage being built. Created with `duckdb_v2_secret_storage_create()`, configured
+ * with the setters, made available with `duckdb_v2_extension_register_secret_storage()`, and destroyed with
+ * `duckdb_v2_secret_storage_destroy()`.
+ */
+typedef struct _duckdb_v2_secret_storage {
+	void *internal_ptr;
+} * duckdb_v2_secret_storage_handle;
+
+/*!
+ * A borrowed opaque handle to one request of the secret manager to a secret storage: its arguments, and the secrets the
+ * callback answers with. Valid only for the duration of the callback.
+ */
+typedef struct _duckdb_v2_secret_storage_info {
+	void *internal_ptr;
+} * duckdb_v2_secret_storage_info_handle;
+
+/* --- Constants for secret storage --- */
+
+/* --- Function pointer typedefs for secret storage --- */
+
+typedef void (*duckdb_v2_secret_storage_callback_fn)(duckdb_v2_secret_storage_info_handle info,
+                                                     duckdb_v2_context_handle context, void *user_data,
+                                                     duckdb_v2_error_info_handle *err);
+
+/* --- Functions for secret storage --- */
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates a new secret storage through a factory.
+ *
+ * The storage starts out empty: it holds no secrets and refuses to store any until callbacks are set. The caller owns
+ * the returned handle and must destroy it with `duckdb_v2_secret_storage_destroy()`, also after registration. The
+ * storage can only be registered on the instance the factory belongs to.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param factory The factory to create the storage through.
+ * @param storage On success, receives the newly created storage. Owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_secret_storage_create(duckdb_v2_factory_handle factory,
+                                                             duckdb_v2_secret_storage_handle *storage,
+                                                             duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the name of the storage, as `CREATE SECRET ... IN <name>` and the `storage` column of `duckdb_secrets()` name
+ * it. Required, and unique among the storages of the instance.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param storage The storage to configure.
+ * @param name The name. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_secret_storage_set_name(duckdb_v2_secret_storage_handle storage,
+                                                               const char *name, idx_t name_length,
+                                                               duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the tie-break offset of the storage: between equally good matches of several storages, the one with the lower
+ * offset wins. It must differ from the offset of every other storage of the instance; DuckDB's own storages use offsets
+ * below 100. Optional: without one, registration assigns the lowest offset of at least 100 that no storage uses.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param storage The storage to configure.
+ * @param offset The tie-break offset.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_secret_storage_set_tie_break_offset(duckdb_v2_secret_storage_handle storage,
+                                                                           int64_t offset,
+                                                                           duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets arbitrary user data on the storage, handed to its callbacks.
+ *
+ * The opaque handle bundles the pointer with an optional destructor, invoked when the data is no longer needed: when
+ * the storage handle is destroyed without being registered, or when the instance it is registered on closes.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param storage The storage to set the user data of.
+ * @param data Opaque handle bundling the user data pointer plus an optional destructor.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_secret_storage_set_user_data(duckdb_v2_secret_storage_handle storage,
+                                                                    duckdb_v2_opaque *data,
+                                                                    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the callback answering a lookup by path and type, which DuckDB makes to find the secret a path uses.
+ *
+ * The callback reads the path and the type with `duckdb_v2_secret_storage_info_get_argument()`, and adds every secret
+ * of that type it holds that could apply with `duckdb_v2_secret_storage_info_add_secret()`. DuckDB picks the one whose
+ * scope matches the path best; a secret whose scope does not match is skipped. Without the callback, the storage takes
+ * part in no lookup.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param storage The storage to configure.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_secret_storage_set_lookup_callback(duckdb_v2_secret_storage_handle storage,
+                                                                          duckdb_v2_secret_storage_callback_fn callback,
+                                                                          duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the callback listing every secret of the storage, e.g. for `duckdb_secrets()`: it adds each with
+ * `duckdb_v2_secret_storage_info_add_secret()`. Without the callback, the storage lists no secrets.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param storage The storage to configure.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_secret_storage_set_list_callback(duckdb_v2_secret_storage_handle storage,
+                                                                        duckdb_v2_secret_storage_callback_fn callback,
+                                                                        duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the callback getting a secret by name: it reads the name with `duckdb_v2_secret_storage_info_get_argument()` and
+ * adds the secret of that name, if it holds one, with `duckdb_v2_secret_storage_info_add_secret()`. Without the
+ * callback, the storage holds no secret of any name.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param storage The storage to configure.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_secret_storage_set_get_callback(duckdb_v2_secret_storage_handle storage,
+                                                                       duckdb_v2_secret_storage_callback_fn callback,
+                                                                       duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the callback storing a secret, e.g. for `CREATE SECRET ... IN <storage>`.
+ *
+ * The callback reads the secret with `duckdb_v2_secret_storage_info_get_secret()` and what to do when one of its name
+ * exists with `duckdb_v2_secret_storage_info_get_on_conflict()`, stores it, and adds the secret as stored with
+ * `duckdb_v2_secret_storage_info_add_secret()`. Reporting an error refuses it. Without the callback, the storage
+ * refuses every secret.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param storage The storage to configure.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_secret_storage_set_store_callback(duckdb_v2_secret_storage_handle storage,
+                                                                         duckdb_v2_secret_storage_callback_fn callback,
+                                                                         duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the callback dropping a secret by name, e.g. for `DROP SECRET`: it reads the name with
+ * `duckdb_v2_secret_storage_info_get_argument()`, drops the secret and reports whether it held one with
+ * `duckdb_v2_secret_storage_info_set_found()`. When it held none, `DROP SECRET` fails unless it says `IF EXISTS`.
+ * Without the callback, the storage holds no secret to drop.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param storage The storage to configure.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_secret_storage_set_drop_callback(duckdb_v2_secret_storage_handle storage,
+                                                                        duckdb_v2_secret_storage_callback_fn callback,
+                                                                        duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Registers the secret storage on the loading extension's instance.
+ *
+ * Fails with `ERROR_INPUT_INVALID` when the storage has no name, and with `ERROR_CONFIGURATION_INVALID` when a storage
+ * of the name, or of the tie-break offset set with `duckdb_v2_secret_storage_set_tie_break_offset()`, exists already.
+ * The caller still owns the handle after registration and must destroy it with `duckdb_v2_secret_storage_destroy()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param extension The extension being loaded.
+ * @param storage The storage to register.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_extension_register_secret_storage(duckdb_v2_extension_handle extension,
+                                                                         duckdb_v2_secret_storage_handle storage,
+                                                                         duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys a secret storage handle and sets it to NULL. A registered storage is not affected.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param storage The storage handle to destroy. Null-safe.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_secret_storage_destroy(duckdb_v2_secret_storage_handle *storage);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads a string argument of the request, see `DUCKDB_V2_SECRET_STORAGE_ARGUMENT`. An argument the request does not
+ * have, e.g. the name of a lookup, reads back empty.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The request.
+ * @param argument The argument to read.
+ * @param value Receives a pointer to the value. Borrowed, valid for the duration of the callback.
+ * @param value_length Receives the length of `*value` in bytes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_secret_storage_info_get_argument(duckdb_v2_secret_storage_info_handle info,
+                                                                        DUCKDB_V2_SECRET_STORAGE_ARGUMENT argument,
+                                                                        const char **value, idx_t *value_length,
+                                                                        duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Borrows a factory of the storage's instance, to create the secrets that answer the request with, also when the
+ * request has no context. It knows the built-in types only. Valid for as long as the instance is.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The request.
+ * @param factory Receives the borrowed factory.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_secret_storage_info_get_factory(duckdb_v2_secret_storage_info_handle info,
+                                                                       duckdb_v2_factory_handle *factory,
+                                                                       duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads the secret a store request stores. Fails with `ERROR_INPUT_INVALID` for any other request.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The request.
+ * @param secret Receives a borrowed, read-only secret, valid for the duration of the callback.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_secret_storage_info_get_secret(duckdb_v2_secret_storage_info_handle info,
+                                                                      duckdb_v2_secret_handle *secret,
+                                                                      duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads what a store request does when the storage holds a secret of the same name already. Reads
+ * `SECRET_ON_CONFLICT_ERROR` for any other request.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The request.
+ * @param on_conflict Receives the conflict behavior.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_secret_storage_info_get_on_conflict(duckdb_v2_secret_storage_info_handle info,
+                                                                           DUCKDB_V2_SECRET_ON_CONFLICT *on_conflict,
+                                                                           duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Adds a secret to the answer of a lookup, list, get or store request. The secret is copied; its storage is set to this
+ * storage, and a `default` persist type reads back as `temporary`. Fails with `ERROR_INPUT_INVALID` for a drop request,
+ * when the secret has no type or name, or when a get or store request is answered with more than one secret.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The request.
+ * @param secret The secret to add. Borrowed and copied.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_secret_storage_info_add_secret(duckdb_v2_secret_storage_info_handle info,
+                                                                      duckdb_v2_secret_handle secret,
+                                                                      duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reports whether a drop request found the secret to drop. Defaults to false.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The request.
+ * @param found Whether the storage held the secret.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_secret_storage_info_set_found(duckdb_v2_secret_storage_info_handle info,
+                                                                     bool found, duckdb_v2_error_info_handle *err);
+#endif
+
+/* --- Struct definitions for secret storage --- */
+
+/* ============================================================================
  * MODULE: sql_statement
  * ============================================================================ */
 
