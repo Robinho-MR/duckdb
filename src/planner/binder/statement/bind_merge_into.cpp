@@ -146,6 +146,11 @@ Binder::BindMergeAction(LogicalMergeInto &merge_into, TableCatalogEntry &table, 
 			auto storage_idx = col.StorageOid();
 			auto mapped_index = column_index_map.empty() ? storage_idx : column_index_map[col.Physical()];
 			if (mapped_index == DConstants::INVALID_INDEX) {
+				if (table.GetColumnValueSource(col.Logical()) != ColumnValueSource::DUCKDB_DEFAULT) {
+					throw NotImplementedException("MERGE INTO that leaves out the column %s is not supported: the "
+					                              "storage of the table %s fills it in",
+					                              col.Name(), table.name);
+				}
 				result->expressions.push_back(merge_into.bound_defaults[storage_idx]->Copy());
 			} else {
 				result->expressions.push_back(table.GetDefaultExpressionForColumn(
@@ -293,9 +298,7 @@ BoundStatement Binder::BindNode(MergeQueryNode &node) {
 	vector<unique_ptr<Expression>> projection_expressions;
 
 	// bind table constraints/default values in case these are referenced
-	auto &catalog_name = table.ParentCatalog().GetName();
-	BindDefaultValues(table.GetColumns(), merge_into->bound_defaults, catalog_name.GetIdentifierName(),
-	                  table.ParentSchema().GetSchemaPath());
+	BindDefaultValues(table, merge_into->bound_defaults);
 
 	merge_into->bound_constraints = BindConstraints(table);
 

@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,10 @@ struct StoreObserved {
 	std::vector<std::string> sunk_columns;
 	//! The identity values the sink callback received, one entry per row
 	std::vector<std::string> sunk_identities;
+	//! Whether the last modification returned its rows
+	bool returning = false;
+	//! The generated columns of the last table created, as "name: expression"
+	std::vector<std::string> generated;
 };
 StoreObserved store_observed;
 
@@ -69,8 +74,29 @@ struct StoreData {
 	std::vector<std::optional<std::string>> defaults;
 	std::vector<std::string> constraints;
 	StoreIdentity identity = StoreIdentity::ROW_ID;
+	//! Who fills in each column; empty when DuckDB fills in all of them
+	std::vector<VirtualTableInfo::ColumnValue> value_kinds;
 	std::vector<StoreRow> rows;
 	int64_t next_rowid = 0;
+	//! The next value of a column the store fills in
+	int64_t next_serial = 1000;
+
+	VirtualTableInfo::ColumnValue Kind(idx_t column) const {
+		return column < value_kinds.size() ? value_kinds[column] : VirtualTableInfo::ColumnValue::DUCKDB_DEFAULT;
+	}
+
+	//! Fills in what the store computes: a generated column is twice the column before it
+	void Fill(StoreRow &row, const std::vector<bool> &written) {
+		for (idx_t i = 0; i < columns.size(); i++) {
+			if (Kind(i) == VirtualTableInfo::ColumnValue::REMOTE_DEFAULT && !written[i]) {
+				row.values[i] = next_serial++;
+			}
+			if (Kind(i) == VirtualTableInfo::ColumnValue::REMOTE_GENERATED) {
+				auto &before = row.values[i - 1];
+				row.values[i] = before ? std::optional<int64_t>(*before * 2) : std::nullopt;
+			}
+		}
+	}
 
 	//! The value a row holds in a column of the table, its row id or its shard
 	std::optional<int64_t> Get(const StoreRow &row, idx_t column) const {
@@ -174,8 +200,8 @@ std::string RenderIdentity(const std::vector<std::optional<int64_t>> &values) {
 class StoreModification final : public VirtualTableModification {
 public:
 	StoreModification(StoreData &data, VirtualTableEntry::Modification kind, std::vector<idx_t> columns,
-	                  std::vector<idx_t> identity)
-	    : data(data), kind(kind), columns(std::move(columns)), identity(std::move(identity)) {
+	                  std::vector<idx_t> identity, bool returning)
+	    : data(data), kind(kind), columns(std::move(columns)), identity(std::move(identity)), returning(returning) {
 		store_observed.live_modifications++;
 	}
 	~StoreModification() override {
@@ -199,17 +225,22 @@ public:
 			}
 			return view.Data<int64_t>()[view.SelAt(row)];
 		};
+		std::vector<StoreRow> changed;
 		for (idx_t r = 0; r < chunk.GetRowCount(); r++) {
 			if (kind == VirtualTableEntry::Modification::INSERT_ROWS) {
 				StoreRow row {data.next_rowid++, 0, std::vector<std::optional<int64_t>>(data.columns.size())};
+				std::vector<bool> written(data.columns.size(), false);
 				for (idx_t p = 0; p < columns.size(); p++) {
 					row.values[columns[p]] = read(p, r);
+					written[columns[p]] = true;
 				}
+				data.Fill(row, written);
 				// The store refuses negative keys silently; Finalize reports what it kept.
 				if (row.values[0] && *row.values[0] < 0) {
 					continue;
 				}
 				row.shard = row.values[0] ? *row.values[0] % 2 : 0;
+				changed.push_back(row);
 				data.rows.push_back(std::move(row));
 				affected++;
 				continue;
@@ -228,7 +259,9 @@ public:
 				return true;
 			};
 			if (kind == VirtualTableEntry::Modification::DELETE_ROWS) {
-				auto erased = std::remove_if(data.rows.begin(), data.rows.end(), matches);
+				auto erased = std::stable_partition(data.rows.begin(), data.rows.end(),
+				                                    [&](const StoreRow &row) { return !matches(row); });
+				changed.insert(changed.end(), erased, data.rows.end());
 				affected += static_cast<idx_t>(data.rows.end() - erased);
 				data.rows.erase(erased, data.rows.end());
 				continue;
@@ -238,8 +271,46 @@ public:
 					for (idx_t p = 0; p < columns.size(); p++) {
 						row.values[columns[p]] = read(p, r);
 					}
+					data.Fill(row, std::vector<bool>(data.columns.size(), true));
+					changed.push_back(row);
 					affected++;
 				}
+			}
+		}
+		if (returning) {
+			Return(input, changed);
+		}
+	}
+
+	//! Reports the changed rows as stored: the columns, then for a delete the virtual column of the table
+	void Return(SinkInput &input, const std::vector<StoreRow> &changed) {
+		auto returned = input.GetReturningChunk();
+		std::vector<idx_t> returned_columns;
+		for (idx_t i = 0; i < data.columns.size(); i++) {
+			returned_columns.push_back(i);
+		}
+		if (kind == VirtualTableEntry::Modification::DELETE_ROWS && data.identity == StoreIdentity::ROW_ID) {
+			returned_columns.push_back(VirtualTableInfo::ROW_ID_COLUMN);
+		}
+		if (kind == VirtualTableEntry::Modification::DELETE_ROWS && data.identity == StoreIdentity::SHARD_AND_KEY) {
+			returned_columns.push_back(SHARD_COLUMN);
+		}
+		if (returned.GetVectorCount() != returned_columns.size()) {
+			throw std::runtime_error("the returning chunk has an unexpected layout");
+		}
+		for (idx_t c = 0; c < returned_columns.size(); c++) {
+			auto vec = returned.GetVector(c);
+			auto *out = vec.GetDataMutable<int64_t>();
+			for (idx_t r = 0; r < changed.size(); r++) {
+				auto value = data.Get(changed[r], returned_columns[c]);
+				if (!value) {
+					vec.SetNull(r);
+					continue;
+				}
+				out[r] = *value;
+			}
+			if (c == 0) {
+				vec.SetSize(changed.size());
 			}
 		}
 	}
@@ -253,6 +324,7 @@ public:
 	VirtualTableEntry::Modification kind;
 	std::vector<idx_t> columns;
 	std::vector<idx_t> identity;
+	bool returning;
 	idx_t affected = 0;
 };
 
@@ -289,7 +361,9 @@ public:
 				}
 			}
 		}
-		return std::make_unique<StoreModification>(data, input.GetKind(), std::move(columns), std::move(identity));
+		store_observed.returning = input.IsReturning();
+		return std::make_unique<StoreModification>(data, input.GetKind(), std::move(columns), std::move(identity),
+		                                           input.IsReturning());
 	}
 
 	StoreData &data;
@@ -315,10 +389,17 @@ public:
 	VirtualTableEntry &CreateTable(TableCreateInput &input) override {
 		auto name = std::string(input.GetName());
 		auto stored = std::make_unique<StoreData>();
+		store_observed.generated.clear();
 		for (idx_t i = 0; i < input.GetColumnCount(); i++) {
 			stored->columns.emplace_back(input.GetColumnName(i));
 			auto column_default = input.GetColumnDefault(i);
 			stored->defaults.push_back(column_default ? std::optional<std::string>(*column_default) : std::nullopt);
+			auto generated = input.GetColumnGenerated(i);
+			stored->value_kinds.push_back(generated ? VirtualTableInfo::ColumnValue::REMOTE_GENERATED
+			                                        : VirtualTableInfo::ColumnValue::DUCKDB_DEFAULT);
+			if (generated) {
+				store_observed.generated.push_back(stored->columns.back() + ": " + std::string(*generated));
+			}
 		}
 		for (idx_t i = 0; i < input.GetConstraintCount(); i++) {
 			stored->constraints.emplace_back(input.GetConstraint(i));
@@ -392,6 +473,17 @@ public:
 		}
 		main.data["shards"] = std::move(shards);
 		main.Rebuild("shards", factory);
+
+		// The store assigns the id, and computes doubled as twice qty
+		auto serials = std::make_unique<StoreData>();
+		serials->columns = {"id", "qty", "doubled"};
+		serials->defaults = {std::string("nextval('serials_id_seq'::regclass)"), std::string("5"), std::nullopt};
+		serials->value_kinds = {VirtualTableInfo::ColumnValue::REMOTE_DEFAULT,
+		                        VirtualTableInfo::ColumnValue::DUCKDB_DEFAULT,
+		                        VirtualTableInfo::ColumnValue::REMOTE_GENERATED};
+		serials->rows.push_back(StoreRow {serials->next_rowid++, 0, {1, 10, 20}});
+		main.data["serials"] = std::move(serials);
+		main.Rebuild("serials", factory);
 	}
 
 	static TableFunction MakeScan(Factory &factory) {
@@ -426,6 +518,9 @@ StoreTable &StoreSchema::Rebuild(const std::string &name, Factory &factory) {
 	VirtualTableInfo info(name);
 	for (idx_t i = 0; i < stored.columns.size(); i++) {
 		info.AddColumn(stored.columns[i], factory.ParseType("BIGINT"));
+		if (stored.Kind(i) != VirtualTableInfo::ColumnValue::DUCKDB_DEFAULT) {
+			info.SetColumnValue(i, stored.Kind(i));
+		}
 		if (stored.defaults[i]) {
 			info.SetColumnDefault(i, *stored.defaults[i]);
 		}
@@ -576,14 +671,23 @@ TEST_CASE("Stable C++API: virtual catalog modifies rows", "[cpp_api][cpp_api_vca
 		REQUIRE(StoreQueryBigint(conn, "SELECT count(*) FROM store.pairs") == 4);
 	}
 
-	SECTION("what the store cannot do fails") {
-		REQUIRE_THROWS_WITH(conn.Execute("INSERT INTO store.items VALUES (9, 9) RETURNING id").Drain(),
-		                    Catch::Matchers::Contains("RETURNING is not yet supported"));
-		REQUIRE_THROWS_WITH(conn.Execute("DELETE FROM store.items RETURNING id").Drain(),
-		                    Catch::Matchers::Contains("RETURNING is not yet supported"));
-		REQUIRE_THROWS_WITH(conn.Execute("UPDATE store.items SET qty = 1 RETURNING id").Drain(),
-		                    Catch::Matchers::Contains("RETURNING is not yet supported"));
-		REQUIRE(StoreQueryBigint(conn, "SELECT count(*) FROM store.items") == 3);
+	SECTION("returning gives the rows the store reports") {
+		REQUIRE(StoreQueryBigint(conn, "INSERT INTO store.items VALUES (9, 90) RETURNING qty + id") == 99);
+		REQUIRE(store_observed.returning);
+		REQUIRE(StoreQueryBigint(conn, "UPDATE store.items SET qty = 1 WHERE id = 2 RETURNING qty * 100 + id") == 102);
+		REQUIRE(StoreQueryBigint(conn, "DELETE FROM store.items WHERE id = 3 RETURNING rowid * 1000 + qty") == 2030);
+		auto result = conn.Execute("DELETE FROM store.items RETURNING *");
+		auto chunk = result.FetchChunk();
+		REQUIRE(chunk.GetVectorCount() == 2);
+		REQUIRE(chunk.GetRowCount() == 3);
+		result.Drain();
+		REQUIRE(StoreQueryBigint(conn, "SELECT count(*) FROM store.items") == 0);
+		// A virtual column that is part of the identity comes back from a delete, a key column from an update
+		REQUIRE(StoreQueryBigint(conn, "DELETE FROM store.shards WHERE k = 3 RETURNING shard * 10 + k") == 13);
+		REQUIRE(StoreQueryBigint(conn, "UPDATE store.pairs SET a = 7 WHERE b = 2 RETURNING a * 10 + b") == 72);
+		// Without RETURNING the store is not asked for rows
+		REQUIRE(StoreQueryBigint(conn, "DELETE FROM store.pairs WHERE a = 7") == 1);
+		REQUIRE_FALSE(store_observed.returning);
 	}
 
 	SECTION("a table without a row identity is only inserted into") {
@@ -672,10 +776,46 @@ TEST_CASE("Stable C++API: virtual catalog tables report defaults and keys", "[cp
 	conn.Execute("ATTACH 'x' AS store (TYPE vstore)").Drain();
 
 	REQUIRE(StoreQueryText(conn, "SELECT column_default FROM duckdb_columns() WHERE database_name = 'store' AND "
-	                             "column_name = 'qty'") == "5");
+	                             "table_name = 'items' AND column_name = 'qty'") == "5");
 	REQUIRE(StoreQueryText(conn, "SELECT constraint_type FROM duckdb_constraints() WHERE database_name = 'store' AND "
 	                             "table_name = 'items' AND constraint_type <> 'NOT NULL'") == "PRIMARY KEY");
 	// The store does not enforce the key, and DuckDB does not either.
 	conn.Execute("INSERT INTO store.items VALUES (3, 1)").Drain();
 	REQUIRE(StoreQueryBigint(conn, "SELECT count(*) FROM store.items WHERE id = 3") == 2);
+}
+
+TEST_CASE("Stable C++API: virtual catalog columns the store fills in", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterStore(conn);
+	conn.Execute("ATTACH 'x' AS store (TYPE vstore)").Drain();
+
+	// The id is not sent, and doubled never is; RETURNING shows what the store filled in
+	REQUIRE(StoreQueryBigint(conn, "INSERT INTO store.serials (qty) VALUES (7) RETURNING id") == 1000);
+	REQUIRE(store_observed.sunk_columns == std::vector<std::string> {"qty"});
+	REQUIRE(StoreQueryBigint(conn, "INSERT INTO store.serials VALUES (DEFAULT, 8) RETURNING doubled") == 16);
+	REQUIRE(store_observed.sunk_columns == std::vector<std::string> {"qty"});
+	REQUIRE(StoreQueryBigint(conn, "INSERT INTO store.serials VALUES (5, 9)") == 1);
+	REQUIRE(store_observed.sunk_columns == std::vector<std::string> {"id", "qty"});
+	REQUIRE(StoreQueryBigint(conn, "INSERT INTO store.serials DEFAULT VALUES RETURNING id * 100 + qty") == 100205);
+	REQUIRE(StoreQueryBigint(conn, "SELECT sum(doubled)::BIGINT FROM store.serials") == 20 + 14 + 16 + 18 + 10);
+	REQUIRE(StoreQueryBigint(conn, "UPDATE store.serials SET qty = 50 WHERE id = 1 RETURNING doubled") == 100);
+	REQUIRE_THROWS_WITH(conn.Execute("INSERT INTO store.serials (doubled) VALUES (1)").Drain(),
+	                    Catch::Matchers::Contains("generated column"));
+	REQUIRE_THROWS_WITH(conn.Execute("UPDATE store.serials SET doubled = 1").Drain(),
+	                    Catch::Matchers::Contains("generated column"));
+	REQUIRE_THROWS_WITH(conn.Execute("UPDATE store.serials SET id = DEFAULT").Drain(),
+	                    Catch::Matchers::Contains("to DEFAULT is not supported"));
+	REQUIRE_THROWS_WITH(conn.Execute("INSERT INTO store.serials VALUES (DEFAULT, 1), (3, 1)").Drain(),
+	                    Catch::Matchers::Contains("Mixing DEFAULT and values"));
+	REQUIRE(StoreQueryText(conn, "SELECT column_default FROM duckdb_columns() WHERE database_name = 'store' AND "
+	                             "table_name = 'serials' AND column_name = 'id'")
+	            .find("nextval") != std::string::npos);
+
+	// A generated column of CREATE TABLE is handed out, and the store computes it
+	conn.Execute("CREATE TABLE store.gen (a BIGINT, b BIGINT GENERATED ALWAYS AS (a * 2))").Drain();
+	REQUIRE(store_observed.generated == std::vector<std::string> {"b: (a * 2)"});
+	REQUIRE(StoreQueryBigint(conn, "INSERT INTO store.gen VALUES (4)") == 1);
+	REQUIRE(store_observed.sunk_columns == std::vector<std::string> {"a"});
+	REQUIRE(StoreQueryBigint(conn, "SELECT b FROM store.gen") == 8);
 }

@@ -5446,6 +5446,15 @@ static_assert(static_cast<uint8_t>(VirtualTableEntry::Modification::DELETE_ROWS)
 static_assert(static_cast<uint8_t>(VirtualTableEntry::Modification::UPDATE_ROWS) ==
                   DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_UPDATE,
               "VirtualTableEntry::Modification::UPDATE_ROWS mismatch");
+static_assert(static_cast<uint8_t>(VirtualTableInfo::ColumnValue::DUCKDB_DEFAULT) ==
+                  DUCKDB_V2_VCATALOG_COLUMN_VALUE_DUCKDB,
+              "VirtualTableInfo::ColumnValue::DUCKDB_DEFAULT mismatch");
+static_assert(static_cast<uint8_t>(VirtualTableInfo::ColumnValue::REMOTE_DEFAULT) ==
+                  DUCKDB_V2_VCATALOG_COLUMN_VALUE_REMOTE_DEFAULT,
+              "VirtualTableInfo::ColumnValue::REMOTE_DEFAULT mismatch");
+static_assert(static_cast<uint8_t>(VirtualTableInfo::ColumnValue::REMOTE_GENERATED) ==
+                  DUCKDB_V2_VCATALOG_COLUMN_VALUE_REMOTE_GENERATED,
+              "VirtualTableInfo::ColumnValue::REMOTE_GENERATED mismatch");
 
 auto TableFunction::GetVirtualColumn(idx_t column_index) -> VirtualColumn {
 	if (!IsVirtualColumn(column_index)) {
@@ -10088,6 +10097,19 @@ auto VirtualSchemaEntry::TableCreateInput::IsColumnNotNull(idx_t index) const ->
 	return not_null;
 }
 
+auto VirtualSchemaEntry::TableCreateInput::GetColumnGenerated(idx_t index) const -> std::optional<std::string_view> {
+	const char *sql = nullptr;
+	idx_t sql_length = 0;
+	bool present = false;
+	CheckedAPICall(duckdb_v2_vcatalog_table_create_get_column_generated,
+	               static_cast<duckdb_v2_vcatalog_table_create_info_handle>(table_info), index, &sql, &sql_length,
+	               &present);
+	if (!present) {
+		return std::nullopt;
+	}
+	return std::string_view(sql, sql_length);
+}
+
 auto VirtualSchemaEntry::TableCreateInput::GetColumnDefault(idx_t index) const -> std::optional<std::string_view> {
 	const char *sql = nullptr;
 	idx_t sql_length = 0;
@@ -10168,6 +10190,11 @@ VirtualTableEntry::VirtualTableEntry(VirtualSchemaEntry &schema_p, const Virtual
 	// The entry refers back to this object, which outlives it: no destructor.
 	duckdb_v2_opaque state {this, nullptr, nullptr};
 	CheckedAPICall(duckdb_v2_vcatalog_table_builder_set_state, builder.handle, &state);
+	// Before the defaults: a default the backing store evaluates may be SQL DuckDB cannot parse
+	for (auto &column_value : info.column_values) {
+		CheckedAPICall(duckdb_v2_vcatalog_table_builder_set_column_value, builder.handle, column_value.first,
+		               static_cast<DUCKDB_V2_VCATALOG_COLUMN_VALUE>(column_value.second));
+	}
 	for (auto &column_default : info.column_defaults) {
 		CheckedAPICall(duckdb_v2_vcatalog_table_builder_set_column_default, builder.handle, column_default.first,
 		               column_default.second.data(), column_default.second.size());
@@ -10288,6 +10315,13 @@ auto VirtualTableEntry::ModifyBeginInput::SetColumnType(idx_t position, const Lo
 	               static_cast<duckdb_v2_vcatalog_table_modify_begin_info_handle>(info), position, type.handle());
 }
 
+auto VirtualTableEntry::ModifyBeginInput::IsReturning() const -> bool {
+	bool returning = false;
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_begin_is_returning,
+	               static_cast<duckdb_v2_vcatalog_table_modify_begin_info_handle>(info), &returning);
+	return returning;
+}
+
 auto VirtualTableModification::Finalize(FinalizeInput &) -> void {
 }
 
@@ -10298,6 +10332,14 @@ VirtualTableModification::SinkInput::SinkInput(void *info, void *transaction, vo
 auto VirtualTableModification::SinkInput::GetChunk() const -> DataChunk {
 	duckdb_v2_data_chunk_handle chunk = nullptr;
 	CheckedAPICall(duckdb_v2_vcatalog_table_modify_sink_get_chunk,
+	               static_cast<duckdb_v2_vcatalog_table_modify_sink_info_handle>(info), &chunk);
+	// Borrowed: the engine owns the chunk.
+	return detail::HandleFactory::Make<DataChunk>(chunk, false);
+}
+
+auto VirtualTableModification::SinkInput::GetReturningChunk() const -> DataChunk {
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_sink_get_returning_chunk,
 	               static_cast<duckdb_v2_vcatalog_table_modify_sink_info_handle>(info), &chunk);
 	// Borrowed: the engine owns the chunk.
 	return detail::HandleFactory::Make<DataChunk>(chunk, false);
