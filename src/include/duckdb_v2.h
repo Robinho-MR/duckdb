@@ -6747,6 +6747,461 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_library_version(const char **out_version,
 /* --- Struct definitions for instance --- */
 
 /* ============================================================================
+ * MODULE: instance reference
+ * ============================================================================ */
+
+/* --- Enums for instance reference --- */
+
+//! The method of an HTTP request.
+typedef enum DUCKDB_V2_HTTP_METHOD {
+	//! GET.
+	DUCKDB_V2_HTTP_METHOD_GET = 0,
+
+	//! POST.
+	DUCKDB_V2_HTTP_METHOD_POST = 1,
+
+	//! PUT.
+	DUCKDB_V2_HTTP_METHOD_PUT = 2,
+
+	//! HEAD.
+	DUCKDB_V2_HTTP_METHOD_HEAD = 3,
+
+	//! DELETE.
+	DUCKDB_V2_HTTP_METHOD_DELETE = 4,
+
+	//! OPTIONS.
+	DUCKDB_V2_HTTP_METHOD_OPTIONS = 5,
+	DUCKDB_V2_HTTP_METHOD_MAX_ENUM = 0x7FFFFFFF,
+} DUCKDB_V2_HTTP_METHOD;
+
+/* --- Struct forward declarations for instance reference --- */
+
+/* --- Types for instance reference --- */
+
+//! An owned weak reference to a database instance. Thread-safe. Destroyed with `duckdb_v2_instance_ref_destroy()`.
+typedef struct _duckdb_v2_instance_ref {
+	void *internal_ptr;
+} * duckdb_v2_instance_ref_handle;
+
+/*!
+ * An owned HTTP request being built. Created with `duckdb_v2_http_request_create()` and destroyed with
+ * `duckdb_v2_http_request_destroy()`.
+ */
+typedef struct _duckdb_v2_http_request {
+	void *internal_ptr;
+} * duckdb_v2_http_request_handle;
+
+/*!
+ * An owned HTTP response, as `duckdb_v2_instance_ref_http_request()` returns it. Destroyed with
+ * `duckdb_v2_http_response_destroy()`.
+ */
+typedef struct _duckdb_v2_http_response {
+	void *internal_ptr;
+} * duckdb_v2_http_response_handle;
+
+/* --- Constants for instance reference --- */
+
+/* --- Function pointer typedefs for instance reference --- */
+
+/* --- Functions for instance reference --- */
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Takes a weak reference to the instance of a context.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param ctx The context.
+ * @param ref Receives the reference. Owned by the caller; destroy it with `duckdb_v2_instance_ref_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_get_instance_ref(duckdb_v2_context_handle ctx,
+                                                                duckdb_v2_instance_ref_handle *ref,
+                                                                duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Copies a reference. Copying the reference to a closed instance succeeds.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param ref The reference to copy.
+ * @param copy Receives the copy. Owned by the caller; destroy it with `duckdb_v2_instance_ref_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_instance_ref_copy(duckdb_v2_instance_ref_handle ref,
+                                                         duckdb_v2_instance_ref_handle *copy,
+                                                         duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys a reference and sets it to NULL. The instance is not affected.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param ref The reference to destroy. Null-safe.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_instance_ref_destroy(duckdb_v2_instance_ref_handle *ref);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads whether the instance is still open. It may close right after.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param ref The reference.
+ * @param alive Receives whether the instance is open.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_instance_ref_is_alive(duckdb_v2_instance_ref_handle ref, bool *alive,
+                                                             duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads whether two references refer to the same instance, also once it is closed.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param ref The reference.
+ * @param other The other reference.
+ * @param same Receives whether both refer to one instance.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_instance_ref_is_same(duckdb_v2_instance_ref_handle ref,
+                                                            duckdb_v2_instance_ref_handle other, bool *same,
+                                                            duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads the global value of a setting of the instance, as `SET GLOBAL` sets it, extension options included. A setting
+ * of no such name, or one without a value, has none: `present` then receives false.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param ref The reference.
+ * @param name The name of the setting. Borrowed for the duration of the call.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param value Receives the value, if present. Owned by the caller; destroy via `duckdb_v2_value_destroy()`.
+ * @param present Receives whether the setting has a value.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_instance_ref_get_setting(duckdb_v2_instance_ref_handle ref, const char *name,
+                                                                idx_t name_length, duckdb_v2_value_handle *value,
+                                                                bool *present, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Loads an extension of DuckDB's into the instance the way autoloading does, installing it first when
+ * `autoinstall_known_extensions` is set. Fails only when the instance is closed: whether the extension could be loaded,
+ * which needs `autoload_known_extensions`, is reported in `loaded`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param ref The reference.
+ * @param name The name of the extension. Borrowed for the duration of the call.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param loaded Receives whether the extension is loaded now.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_instance_ref_try_autoload_extension(duckdb_v2_instance_ref_handle ref,
+                                                                           const char *name, idx_t name_length,
+                                                                           bool *loaded,
+                                                                           duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads the name of the HTTP layer requests go through: `Built-In` for DuckDB's own, which sends GET requests only, or
+ * the name an extension such as httpfs gives its own.
+ *
+ * Writes into a caller-supplied buffer exactly like `duckdb_v2_value_to_string()`: pass `out_name = NULL` to receive
+ * the required length, otherwise out_capacity must be at least `out_length + 1` or the call returns
+ * ERROR_INPUT_OBJECT_SIZE.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param ref The reference.
+ * @param out_name Caller-owned buffer receiving the name plus a null terminator, or NULL to only report the required
+ * length in out_length.
+ * @param out_capacity Bytes available in out_name, terminator included. Ignored when out_name is NULL.
+ * @param out_length Receives the name length excluding the null terminator — written on success and on
+ * ERROR_INPUT_OBJECT_SIZE.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_instance_ref_get_http_transport_name(duckdb_v2_instance_ref_handle ref,
+                                                                            char *out_name, idx_t out_capacity,
+                                                                            idx_t *out_length,
+                                                                            duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates an HTTP request of a method to a URL, without headers or body.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param method The method.
+ * @param url The URL. Borrowed and copied.
+ * @param url_length The length of `url` in bytes. `url` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param request Receives the request. Owned by the caller; destroy it with `duckdb_v2_http_request_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_http_request_create(DUCKDB_V2_HTTP_METHOD method, const char *url,
+                                                           idx_t url_length, duckdb_v2_http_request_handle *request,
+                                                           duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets a header of the request, replacing one of the same name set before. It also replaces a header of the same name
+ * that DuckDB adds to every request of the instance, such as `User-Agent`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param request The request.
+ * @param name The name. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param value The value. Borrowed and copied.
+ * @param value_length The length of `value` in bytes. `value` need not be null-terminated, and may be NULL only when
+ * this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_http_request_set_header(duckdb_v2_http_request_handle request, const char *name,
+                                                               idx_t name_length, const char *value, idx_t value_length,
+                                                               duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the body of a POST or PUT request, and for a PUT its content type. Other methods send no body.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param request The request.
+ * @param data The body. Borrowed and copied.
+ * @param data_length The length of `data` in bytes. `data` may be NULL only when this is 0.
+ * @param content_type The content type of a PUT body; ignored for POST. Borrowed and copied.
+ * @param content_type_length The length of `content_type` in bytes. `content_type` may be NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_http_request_set_body(duckdb_v2_http_request_handle request, const void *data,
+                                                             idx_t data_length, const char *content_type,
+                                                             idx_t content_type_length,
+                                                             duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys an HTTP request and sets it to NULL.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param request The request to destroy. Null-safe.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_http_request_destroy(duckdb_v2_http_request_handle *request);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sends an HTTP request through the HTTP layer of the instance, once: with the HTTP settings of the instance, its
+ * default headers under the request's, and its log. A response with an error status is a response, not an error; a
+ * request that got no response at all, e.g. because the connection failed, returns a response of status 0 with the
+ * reason as its error text. Runs on the calling thread, which need not be one of DuckDB's.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param ref The reference.
+ * @param request The request. Borrowed.
+ * @param response Receives the response. Owned by the caller; destroy it with `duckdb_v2_http_response_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_instance_ref_http_request(duckdb_v2_instance_ref_handle ref,
+                                                                 duckdb_v2_http_request_handle request,
+                                                                 duckdb_v2_http_response_handle *response,
+                                                                 duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sends an HTTP request through the HTTP layer of the context's instance, once, like
+ * `duckdb_v2_instance_ref_http_request()` but with the HTTP settings of the context, as its connection set them with
+ * `SET`, and its log. Meant for requests a callback sends on the context's behalf, so they behave like the requests
+ * DuckDB sends for that connection.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param ctx The context to send the request for.
+ * @param request The request. Borrowed.
+ * @param response Receives the response. Owned by the caller; destroy it with `duckdb_v2_http_response_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_http_request(duckdb_v2_context_handle ctx,
+                                                            duckdb_v2_http_request_handle request,
+                                                            duckdb_v2_http_response_handle *response,
+                                                            duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads the status code of the response, or 0 when the request got no response.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param response The response.
+ * @param status Receives the status code.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_http_response_get_status(duckdb_v2_http_response_handle response,
+                                                                int32_t *status, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads why a request got no response, or an empty text when it got one.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param response The response.
+ * @param text Receives a pointer to the text. Borrowed, valid as long as the response.
+ * @param text_length Receives the length of `*text` in bytes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_http_response_get_error(duckdb_v2_http_response_handle response,
+                                                               const char **text, idx_t *text_length,
+                                                               duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads how many headers the response has.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param response The response.
+ * @param count Receives the number of headers.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_http_response_get_header_count(duckdb_v2_http_response_handle response,
+                                                                      idx_t *count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads a header of the response by index. Fails with `ERROR_INPUT_OUT_OF_RANGE` when the index is out of range.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param response The response.
+ * @param index The index of the header, in `[0, count)`.
+ * @param name Receives a pointer to the name. Borrowed, valid as long as the response.
+ * @param name_length Receives the length of `*name` in bytes.
+ * @param value Receives a pointer to the value. Borrowed, valid as long as the response.
+ * @param value_length Receives the length of `*value` in bytes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_http_response_get_header(duckdb_v2_http_response_handle response, idx_t index,
+                                                                const char **name, idx_t *name_length,
+                                                                const char **value, idx_t *value_length,
+                                                                duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads the body of the response.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param response The response.
+ * @param data Receives a pointer to the body. Borrowed, valid as long as the response.
+ * @param data_length Receives the length of the body in bytes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_http_response_get_body(duckdb_v2_http_response_handle response,
+                                                              const void **data, idx_t *data_length,
+                                                              duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys an HTTP response and sets it to NULL.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param response The response to destroy. Null-safe.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_http_response_destroy(duckdb_v2_http_response_handle *response);
+#endif
+
+/* --- Struct definitions for instance reference --- */
+
+/* ============================================================================
  * MODULE: logging
  * ============================================================================ */
 
