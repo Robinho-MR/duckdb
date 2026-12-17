@@ -173,7 +173,7 @@ public:
 	FileMetadata metadata;
 	//! Whether the file was written or truncated since, which makes that metadata stale.
 	std::atomic<bool> written {false};
-	//! What the file callbacks receive. Without a per-call context from the engine it is fixed for the file's life.
+	//! What the file callbacks that are given no context receive: close, abort, sync, truncate and stat.
 	CV2VirtualFileSystemInfo op_info;
 };
 
@@ -383,11 +383,37 @@ public:
 	//===--------------------------------------------------------------------===//
 	// I/O
 	//===--------------------------------------------------------------------===//
-	void Read(FileHandle &handle_p, void *buffer, int64_t nr_bytes, idx_t location) override {
+	void Read(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override {
+		ReadFully(nullptr, handle, buffer, nr_bytes, location);
+	}
+	void Read(Context &context, FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override {
+		ReadFully(&context, handle, buffer, nr_bytes, location);
+	}
+	void Write(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override {
+		WriteFully(nullptr, handle, buffer, nr_bytes, location);
+	}
+	void Write(Context &context, FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override {
+		WriteFully(&context, handle, buffer, nr_bytes, location);
+	}
+	int64_t Read(FileHandle &handle, void *buffer, int64_t nr_bytes) override {
+		return ReadSequential(nullptr, handle, buffer, nr_bytes);
+	}
+	int64_t Read(Context &context, FileHandle &handle, void *buffer, int64_t nr_bytes) override {
+		return ReadSequential(&context, handle, buffer, nr_bytes);
+	}
+	int64_t Write(FileHandle &handle, void *buffer, int64_t nr_bytes) override {
+		return WriteSequential(nullptr, handle, buffer, nr_bytes);
+	}
+	int64_t Write(Context &context, FileHandle &handle, void *buffer, int64_t nr_bytes) override {
+		return WriteSequential(&context, handle, buffer, nr_bytes);
+	}
+
+	void ReadFully(optional_ptr<Context> context, FileHandle &handle_p, void *buffer, int64_t nr_bytes,
+	               idx_t location) {
 		auto &handle = handle_p.Cast<CV2VirtualFile>();
 		auto total = NumericCast<idx_t>(nr_bytes);
 		// The engine's contract here is all or nothing.
-		auto done = ReadUpTo(handle, buffer, total, location);
+		auto done = ReadUpTo(context, handle, buffer, total, location);
 		if (done < total) {
 			throw IOException("Could not read all bytes from file \"%s\": wanted %llu bytes at offset %llu, but "
 			                  "the file ended after %llu",
@@ -396,12 +422,12 @@ public:
 	}
 
 	//! Reads at an offset until the buffer is full or the file ends, which is what `file_read_at` promises.
-	idx_t ReadUpTo(CV2VirtualFile &handle, void *buffer, idx_t total, idx_t location) {
+	idx_t ReadUpTo(optional_ptr<Context> context, CV2VirtualFile &handle, void *buffer, idx_t total, idx_t location) {
 		auto *out = static_cast<data_ptr_t>(buffer);
 		// The callback may come up short anywhere, and only a zero says that the file ended.
 		idx_t done = 0;
 		while (done < total) {
-			auto read = ReadAt(handle, out + done, total - done, location + done);
+			auto read = ReadAt(context, handle, out + done, total - done, location + done);
 			if (read == 0) {
 				break;
 			}
@@ -410,14 +436,15 @@ public:
 		return done;
 	}
 
-	void Write(FileHandle &handle_p, void *buffer, int64_t nr_bytes, idx_t location) override {
+	void WriteFully(optional_ptr<Context> context, FileHandle &handle_p, void *buffer, int64_t nr_bytes,
+	                idx_t location) {
 		auto &handle = handle_p.Cast<CV2VirtualFile>();
 		auto total = NumericCast<idx_t>(nr_bytes);
 		auto *data = static_cast<const_data_ptr_t>(buffer);
 		// The callback may come up short; the engine's contract here is all or nothing.
 		idx_t done = 0;
 		while (done < total) {
-			auto written = WriteAt(handle, data + done, total - done, location + done);
+			auto written = WriteAt(context, handle, data + done, total - done, location + done);
 			if (written == 0) {
 				throw IOException("Could not write all bytes to file \"%s\": wanted %llu bytes, but only %llu could "
 				                  "be written",
@@ -428,21 +455,21 @@ public:
 	}
 
 	// The file system keeps no cursor: the engine's sequential reads and writes are served at a position kept here.
-	int64_t Read(FileHandle &handle_p, void *buffer, int64_t nr_bytes) override {
+	int64_t ReadSequential(optional_ptr<Context> context, FileHandle &handle_p, void *buffer, int64_t nr_bytes) {
 		auto &handle = handle_p.Cast<CV2VirtualFile>();
 		// One offset read at the position: short reads and a zero at the end are what the engine wants.
-		auto bytes_read = ReadAt(handle, buffer, NumericCast<idx_t>(nr_bytes), handle.position);
+		auto bytes_read = ReadAt(context, handle, buffer, NumericCast<idx_t>(nr_bytes), handle.position);
 		if (handle.is_seekable) {
 			handle.position += bytes_read;
 		}
 		return NumericCast<int64_t>(bytes_read);
 	}
 
-	int64_t Write(FileHandle &handle_p, void *buffer, int64_t nr_bytes) override {
+	int64_t WriteSequential(optional_ptr<Context> context, FileHandle &handle_p, void *buffer, int64_t nr_bytes) {
 		auto &handle = handle_p.Cast<CV2VirtualFile>();
 		// Every sequential write to a file opened for appending lands at its end.
 		auto location = handle.flags.OpenForAppending() ? handle.end.load() : handle.position;
-		Write(handle, buffer, nr_bytes, location);
+		WriteFully(context, handle, buffer, nr_bytes, location);
 		if (handle.is_seekable) {
 			handle.position = location + NumericCast<idx_t>(nr_bytes);
 		}
@@ -746,15 +773,16 @@ private:
 		}
 	}
 
-	idx_t ReadAt(CV2VirtualFile &handle, void *buffer, idx_t count, idx_t location) {
+	idx_t ReadAt(optional_ptr<Context> context, CV2VirtualFile &handle, void *buffer, idx_t count, idx_t location) {
 		auto &cb = config.callbacks;
 		RequireOpen(handle, "read");
 		RequireCallback(cb.read_at, "read at");
 		RequireSequential(handle, "read", location);
 		idx_t bytes_read = 0;
 		VfsInvokeCallback([&](duckdb_v2_error_info_handle err) {
-			cb.read_at(Convert(&handle.op_info), EmptyOperationInfo<duckdb_v2_vfs_file_read_at_info_handle>(),
-			           handle.Data(), buffer, count, location, &bytes_read, &err);
+			auto info = SystemInfo(context);
+			cb.read_at(Convert(&info), EmptyOperationInfo<duckdb_v2_vfs_file_read_at_info_handle>(), handle.Data(),
+			           buffer, count, location, &bytes_read, &err);
 		});
 		if (bytes_read > count) {
 			throw IOException("The read at callback of file system \"%s\" reported %llu bytes read into a buffer "
@@ -768,7 +796,8 @@ private:
 		return bytes_read;
 	}
 
-	idx_t WriteAt(CV2VirtualFile &handle, const_data_ptr_t buffer, idx_t count, idx_t location) {
+	idx_t WriteAt(optional_ptr<Context> context, CV2VirtualFile &handle, const_data_ptr_t buffer, idx_t count,
+	              idx_t location) {
 		auto &cb = config.callbacks;
 		RequireOpen(handle, "write");
 		RequireCallback(cb.write_at, "write at");
@@ -776,8 +805,9 @@ private:
 		handle.written = true;
 		idx_t written = 0;
 		VfsInvokeCallback([&](duckdb_v2_error_info_handle err) {
-			cb.write_at(Convert(&handle.op_info), EmptyOperationInfo<duckdb_v2_vfs_file_write_at_info_handle>(),
-			            handle.Data(), buffer, count, location, &written, &err);
+			auto info = SystemInfo(context);
+			cb.write_at(Convert(&info), EmptyOperationInfo<duckdb_v2_vfs_file_write_at_info_handle>(), handle.Data(),
+			            buffer, count, location, &written, &err);
 		});
 		if (written > count) {
 			throw IOException("The write at callback of file system \"%s\" reported %llu bytes written from a "
@@ -1015,13 +1045,13 @@ static vector<DUCKDB_V2_FILE_FLAG> FlagList(const FileOpenFlags &flags) {
 	return result;
 }
 
-optional<idx_t> TryReadVirtualFileAt(FileHandle &handle, void *buffer, idx_t count, idx_t location) {
+optional<idx_t> TryReadVirtualFileAt(Context &context, FileHandle &handle, void *buffer, idx_t count, idx_t location) {
 	// Every handle this file system opens is a CV2VirtualFile.
 	if (!handle.file_system.IsCAPIFileSystem()) {
 		return nullopt;
 	}
 	auto &file = handle.Cast<CV2VirtualFile>();
-	return file.file_system.Cast<CV2VirtualFileSystem>().ReadUpTo(file, buffer, count, location);
+	return file.file_system.Cast<CV2VirtualFileSystem>().ReadUpTo(&context, file, buffer, count, location);
 }
 
 } // namespace duckdb::capiv2
