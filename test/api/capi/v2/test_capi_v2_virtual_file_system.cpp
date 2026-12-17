@@ -892,6 +892,85 @@ TEST_CASE("V2 virtual file system: the glob callback decides what a pattern expa
 	REQUIRE(rows == std::vector<std::string> {"three"});
 }
 
+namespace {
+
+// The state of a lazy glob: the batches still to report, and whether it was freed.
+struct LazyGlobState {
+	idx_t next_batch = 0;
+	bool *destroyed = nullptr;
+};
+
+void DestroyLazyGlobState(void *ptr) {
+	auto state = static_cast<LazyGlobState *>(ptr);
+	*state->destroyed = true;
+	delete state;
+}
+
+void LazyGlobNext(duckdb_v2_vfs_info_handle, duckdb_v2_vfs_glob_info_handle, void *data,
+                  duckdb_v2_file_listing_handle *listing, bool *has_more, duckdb_v2_error_info_handle *err) {
+	auto &state = *static_cast<LazyGlobState *>(data);
+	auto batch = state.next_batch++;
+	// The first batch is empty: an empty batch does not end the glob.
+	if (batch == 1) {
+		auto path = std::string_view("mem://data/b.csv");
+		duckdb_v2_file_listing_create(listing, err);
+		duckdb_v2_file_listing_add_entry(*listing, path.data(), path.size(), DUCKDB_V2_FILE_TYPE_REGULAR, nullptr, err);
+	}
+	*has_more = batch < 1;
+}
+
+bool lazy_glob_destroyed = false;
+
+} // namespace
+
+TEST_CASE("V2 virtual file system: a lazy glob reports its matches batch by batch", "[capi_v2][vfs]") {
+	MemFs mem;
+	EnvFixture fx;
+	mem.files["mem://data/a.csv"] = CSV_A;
+	mem.files["mem://data/b.csv"] = CSV_B;
+
+	duckdb_v2_vfs_handle vfs = nullptr;
+	REQUIRE(duckdb_v2_vfs_create_with_connection(fx.conn, &vfs, nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto mem_str = std::string_view("mem");
+	REQUIRE(duckdb_v2_vfs_set_name(vfs, mem_str.data(), mem_str.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_opaque user_data {&mem, nullptr, nullptr};
+	REQUIRE(duckdb_v2_vfs_set_user_data(vfs, &user_data, nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto scheme_str = std::string_view(SCHEME);
+	REQUIRE(duckdb_v2_vfs_add_prefix(vfs, scheme_str.data(), scheme_str.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vfs_set_file_open_callback(vfs, MemOpen, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vfs_set_file_read_at_callback(vfs, MemReadAt, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vfs_set_file_stat_callback(vfs, MemStat, nullptr) == DUCKDB_V2_ERROR_NONE);
+	// The glob reports a.csv right away and b.csv lazily, after an empty batch.
+	REQUIRE(duckdb_v2_vfs_set_glob_callback(
+	            vfs,
+	            [](duckdb_v2_vfs_info_handle, duckdb_v2_vfs_glob_info_handle op_info, const char *, idx_t,
+	               duckdb_v2_file_listing_handle *list, duckdb_v2_error_info_handle *err) {
+		            auto path = std::string_view("mem://data/a.csv");
+		            duckdb_v2_file_listing_create(list, err);
+		            duckdb_v2_file_listing_add_entry(*list, path.data(), path.size(), DUCKDB_V2_FILE_TYPE_REGULAR,
+		                                             nullptr, err);
+		            auto state = new LazyGlobState();
+		            state->destroyed = &lazy_glob_destroyed;
+		            duckdb_v2_opaque data {state, DestroyLazyGlobState, nullptr};
+		            duckdb_v2_vfs_glob_set_lazy_listing(op_info, LazyGlobNext, &data, err);
+	            },
+	            nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vfs_register(vfs, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_vfs_destroy(&vfs);
+
+	lazy_glob_destroyed = false;
+	auto files = VfsQueryStrings(fx.conn, "SELECT file FROM glob('mem://data/*.csv')");
+	REQUIRE(files == std::vector<std::string> {"mem://data/a.csv", "mem://data/b.csv"});
+	REQUIRE(lazy_glob_destroyed);
+	auto rows = VfsQueryStrings(fx.conn, "SELECT count(*)::VARCHAR FROM read_csv('mem://data/*.csv')");
+	REQUIRE(rows == std::vector<std::string> {"3"});
+
+	// Invalid arguments
+	duckdb_v2_opaque data {nullptr, nullptr, nullptr};
+	REQUIRE(duckdb_v2_vfs_glob_set_lazy_listing(nullptr, LazyGlobNext, &data, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+}
+
 TEST_CASE("V2 virtual file system: without a glob callback every path names one file", "[capi_v2][vfs]") {
 	MemFs mem;
 	EnvFixture fx;
