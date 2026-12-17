@@ -1464,3 +1464,85 @@ TEST_CASE("Stable C++API: virtual catalog scans in parallel, with NULLs and an a
 	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM n.main.numbers WHERE value > 4900") == 66);
 	REQUIRE(nullable_rows_produced == 5000);
 }
+
+// --- Functions that reach a database of a virtual catalog from outside its callbacks ---
+
+static std::vector<std::string> access_records;
+
+static void AccessInitGlobal(TableFunction::InitGlobalInput &input) {
+	input.SetGlobalState<bool>(false);
+}
+
+static void AccessExec(TableFunction::ExecInput &input) {
+	auto &done = input.GetGlobalState<bool>();
+	auto vec = input.GetOutputChunk().GetVector(0);
+	if (done) {
+		vec.SetSize(0);
+		return;
+	}
+	done = true;
+	vec.GetDataMutable<int64_t>()[0] = 3;
+	vec.SetSize(1);
+}
+
+// mem_probe(database, mode): what the transaction of the database looks like to a table function
+static void MemProbeBind(TableFunction::BindInput &input) {
+	auto name = input.GetConstantArgument(0).ToText();
+	auto mode = input.GetConstantArgument(1).ToText();
+	input.AddResultColumn("n", input.GetContext().GetFactory().ParseType("BIGINT"));
+	auto &context = input.GetContext();
+	auto database = VirtualCatalog::FindDatabase(context, "vmem", name);
+	if (!database) {
+		access_records.push_back(name + ": none");
+		return;
+	}
+	std::string record = name + ":";
+	record += context.IsAutoCommit() ? " auto" : " explicit";
+	record += database->TransactionModifies(context) ? " writing" : " reading";
+	// The transaction arrives as the class of the implementation
+	auto &transaction = database->GetTransaction(context, mode == "write").Cast<MemTransaction>();
+	record += transaction.lookups >= 0 ? " mem" : " other";
+	record += database->TransactionModifies(context) ? " writing" : " reading";
+	access_records.push_back(record);
+	if (mode == "changed") {
+		input.SetStatementResult(StatementResult::CHANGED_ROWS);
+	}
+	if (mode == "touch") {
+		input.RegisterDatabaseAccess(name, DatabaseAccess::MODIFY_DATA);
+	}
+}
+
+static void RegisterMemProbe(Connection &conn) {
+	auto &factory = conn.GetFactory();
+	auto function = TableFunction::Create(factory);
+	function.SetName("mem_probe");
+	function.GetSignature().AddParameter("db", factory.ParseType("VARCHAR"));
+	function.GetSignature().AddParameter("mode", factory.ParseType("VARCHAR"));
+	function.SetBindCallback(MemProbeBind).SetInitGlobalCallback(AccessInitGlobal).SetExecCallback(AccessExec);
+	conn.Register(function);
+}
+
+TEST_CASE("Stable C++API: virtual catalog databases are reached from table functions", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	RegisterMemProbe(conn);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem)").Drain();
+	conn.Execute("ATTACH 'y' AS mem2 (TYPE vmem)").Drain();
+	access_records.clear();
+
+	REQUIRE(QueryBigint(conn, "SELECT n FROM mem_probe('mem', 'read')") == 3);
+	REQUIRE(QueryBigint(conn, "SELECT n FROM mem_probe('memory', 'read')") == 3);
+	conn.Execute("BEGIN").Drain();
+	REQUIRE(QueryBigint(conn, "SELECT n FROM mem_probe('mem', 'write')") == 3);
+	REQUIRE_THROWS_AS(conn.Execute("SELECT n FROM mem_probe('mem2', 'write')").Drain(), Exception);
+	conn.Execute("ROLLBACK").Drain();
+	REQUIRE(access_records == std::vector<std::string> {"mem: auto reading mem reading", "memory: none",
+	                                                    "mem: explicit reading mem writing"});
+
+	// The statement of a call returns what the function says, and DuckDB checks what it registers
+	REQUIRE(QueryBigint(conn, "CALL mem_probe('mem', 'changed')") == 3);
+	conn.Execute("BEGIN TRANSACTION READ ONLY").Drain();
+	REQUIRE_THROWS_AS(conn.Execute("SELECT n FROM mem_probe('mem', 'touch')").Drain(), Exception);
+	conn.Execute("ROLLBACK").Drain();
+}
