@@ -61,8 +61,8 @@ functions:
     description: |
       Sets the name of the log type, which `enable_logging` and the logging functions refer to it by.
 
-      Names are matched case-sensitively. The name is borrowed and copied. Calling this again replaces the previous name.
-      A name must be set before registration.
+      Names are matched case-sensitively. The name is borrowed and copied. Calling this again replaces the previous
+      name. A name must be set before registration.
     parameters:
       log_type:
         type: log_type
@@ -139,8 +139,8 @@ functions:
     lifecycle:
       - ["unstable", "v2.0.0", "2026-12-14"]
     description: |
-      Registers the log type on the loading extension's instance, making it known to the logging configuration under
-      its name.
+      Registers the log type on the loading extension's instance, making it known to the logging configuration under its
+      name.
 
       Use this from the extension's load callback. Registration follows the rules of `[[instance_register_log_type]]`,
       and the log type is attributed to the extension.

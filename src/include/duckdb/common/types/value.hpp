@@ -284,6 +284,9 @@ public:
 	DUCKDB_API optional<Value> DefaultTryCastAs(const LogicalType &target_type, string *error_message = nullptr,
 	                                            bool strict = false) const;
 
+	//! Returns whether this integral value fits within the range of the given integral target type
+	DUCKDB_API bool FitsInIntegralType(const LogicalType &target) const;
+
 	//! Returns a copy of this value with its type replaced - the underlying value is reinterpreted, not cast
 	DUCKDB_API Value WithType(LogicalType new_type) const;
 
@@ -512,6 +515,8 @@ struct UnionValue {
 
 struct TypeValue {
 	DUCKDB_API static LogicalType GetType(const Value &value);
+	//! The type in the binary format that a vector and the statistics hold it in
+	DUCKDB_API static string GetSerialized(const Value &value);
 };
 
 struct VariantValue {
