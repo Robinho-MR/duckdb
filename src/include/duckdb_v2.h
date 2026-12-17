@@ -3386,8 +3386,8 @@ struct duckdb_v2_extension_input {
 /*!
  * Called after an extension finished loading on the instance the callback is registered on.
  *
- * Called for every extension loaded after the registration. To act on the extensions that were loaded before, query
- * `duckdb_extensions()`.
+ * Called for every extension that finishes loading after the registration, including the extension that registers the
+ * callback from its own load. To act on the extensions that were loaded before, query `duckdb_extensions()`.
  *
  * `err` is a live error slot, never NULL. An error reported through it does not fail the load: DuckDB logs it as a
  * warning. The callback must not throw or unwind across the boundary.

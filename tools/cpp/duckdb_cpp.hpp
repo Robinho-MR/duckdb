@@ -1772,7 +1772,8 @@ public:
 	/// Registers a callback DuckDB calls after each extension that loads on the database from now on, e.g. to
 	/// register with an extension loaded after this one. The connection is borrowed for the call. A callback that
 	/// throws does not fail the load: DuckDB logs the error as a warning. Not transactional; the callback lives as
-	/// long as the database. Query `duckdb_extensions()` for the extensions loaded before. Unstable API.
+	/// long as the database. It also runs for this extension, once its load finishes. Query `duckdb_extensions()` for
+	/// the extensions loaded before. Unstable API.
 	auto OnExtensionLoaded(ExtensionLoadedCallback callback) -> void;
 
 private:
