@@ -307,11 +307,22 @@ static auto CV2AggregateCombine(Vector &state, Vector &combined, AggregateInputD
 	}
 }
 
+//! Callers such as the ungrouped aggregate size the result only after the finalize, but the callback writes rows
+//! [offset, offset + count) through functions that check them against the vector's size
+static auto SizeFinalizeResult(Vector &result, idx_t size) -> void {
+	if (result.GetVectorType() != VectorType::FLAT_VECTOR || result.size() >= size ||
+	    FlatVector::GetCapacity(result) < size) {
+		return;
+	}
+	FlatVector::SetSize(result, size);
+}
+
 static auto CV2AggregateFinalize(Vector &state, AggregateFinalizeInputData &finalize_input_data, Vector &result,
                                  idx_t count, idx_t offset) -> void {
 	const auto &info = finalize_input_data.function.GetExtraFunctionInfo().Cast<CV2AggregateFunctionInfo>();
 
 	state.Flatten();
+	SizeFinalizeResult(result, offset + count);
 
 	CV2AggregateFinalizeInfo args = {};
 	args.in_user_data = info.user_data ? info.user_data->GetData() : nullptr;
