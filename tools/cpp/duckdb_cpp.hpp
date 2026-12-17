@@ -8746,6 +8746,25 @@ private:
 /// A transaction on a database of a virtual catalog. Created by `VirtualDatabase::BeginTransaction`, owned by
 /// DuckDB from then on, and destroyed once it has committed or rolled back. Every other function of the virtual
 /// catalog receives the transaction it runs in.
+/// The AT clause of a reference to a table, e.g. `t AT (VERSION => 3)`, as `FindSchema` and `FindTable` receive it
+/// in a virtual catalog with time travel. Borrowed, valid only for the call.
+class AtClause {
+	friend struct detail::VirtualCatalogAccess;
+
+public:
+	/// The unit: `VERSION` or `TIMESTAMP` for what DuckDB's SQL dialect accepts today. Match it case-insensitively.
+	/// Borrowed, valid only for the call.
+	auto GetUnit() const -> std::string_view;
+	/// The value DuckDB evaluated, of the type it was written with, e.g. INTEGER for `VERSION => 3`.
+	auto GetValue() const -> Value;
+
+private:
+	explicit AtClause(void *at_clause) : at_clause(at_clause) {
+	}
+
+	void *at_clause;
+};
+
 class VirtualCatalogTransaction : public detail::VirtualCatalogObject {
 public:
 	/// Commits the transaction. When it throws, DuckDB calls `Rollback` and reports the error of the commit.
@@ -8792,6 +8811,11 @@ public:
 		user_data = detail::UserData(ptr, detail::TypedDelete<T>);
 		return *this;
 	}
+
+	/// Sets whether the databases can be read at another version with an AT clause, e.g. `FROM t AT (VERSION => 3)`.
+	/// Off by default, in which case DuckDB refuses the clause. When on, `FindSchema` and `FindTable` receive it, and
+	/// hand out the entry of the version it resolves to: a table at another version is another object.
+	auto SetTimeTravel(bool supported) & -> VirtualCatalog &;
 
 private:
 	using AttachFunction = std::unique_ptr<VirtualDatabase> (*)(AttachInput &input);
@@ -8942,11 +8966,14 @@ public:
 	public:
 		/// The name to resolve, as written in the statement. Borrowed, valid only for the call.
 		auto GetName() const -> std::string_view;
+		/// The AT clause of the reference, or null when it has none. Borrowed, valid only for the call.
+		auto GetAtClause() const -> const AtClause *;
 
 	private:
 		SchemaFindInput(void *info, void *transaction, void *context);
 
 		void *info;
+		std::optional<AtClause> at_clause;
 	};
 
 	/// What `ListSchemas` works with. Borrowed, valid only for the call.
@@ -9071,11 +9098,15 @@ public:
 	public:
 		/// The name to resolve, as written in the statement. Borrowed, valid only for the call.
 		auto GetName() const -> std::string_view;
+		/// The AT clause of the reference, or of the reference to the view the table is referred to by, or null when
+		/// there is none. Borrowed, valid only for the call.
+		auto GetAtClause() const -> const AtClause *;
 
 	private:
 		TableFindInput(void *info, void *transaction, void *context);
 
 		void *info;
+		std::optional<AtClause> at_clause;
 	};
 
 	/// What `ListTables` works with. Borrowed, valid only for the call.

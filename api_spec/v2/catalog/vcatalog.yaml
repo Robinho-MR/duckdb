@@ -36,7 +36,10 @@ module: vcatalog
 #     or of the catalog state, is always late enough.
 #   - DuckDB recognizes an entry by its handle. Hand out the same handle for the same entry, at least within a
 #     transaction: two handles are two entries to DuckDB, e.g. two scans of one table are then not recognized as
-#     scanning the same table.
+#     scanning the same table. Conversely, an entry found at a version whose columns or rows differ from those of
+#     another entry is a different entry: hand out a handle per name and resolved version, see
+#     `[[vcatalog_set_time_travel]]`. Otherwise `t JOIN t AT (VERSION => 1)` looks to DuckDB like a join of one table
+#     with itself. Keeping the entries of each version in the transaction state satisfies the rule above.
 # An entry may be in use by several connections at once, so the implementation must synchronize its own access to the
 # state of an entry it shares.
 #
@@ -149,7 +152,7 @@ handles:
   vcatalog_schema_find_info:
     description: |
       A borrowed opaque handle to a request to find a schema by name, received by the schema find callback and valid
-      only for the duration of that call. It gives access to the name, and reports the schema found.
+      only for the duration of that call. It gives access to the name and the AT clause, and reports the schema found.
 
   vcatalog_schema_list_info:
     description: |
@@ -204,8 +207,14 @@ handles:
   vcatalog_table_find_info:
     description: |
       A borrowed opaque handle to a request to find a table or view of a schema by name, received by the table find
-      callback and valid only for the duration of that call. It gives access to the name, and reports the table or view
-      found.
+      callback and valid only for the duration of that call. It gives access to the name and the AT clause, and reports
+      the table or view found.
+
+  vcatalog_at_clause:
+    description: |
+      A borrowed opaque handle to the AT clause of a reference to a table, e.g. `t AT (VERSION => 3)`, received from a
+      find info and valid only for the duration of the find callback. It gives access to the unit and the value of the
+      clause, see `[[vcatalog_set_time_travel]]`.
 
   vcatalog_table_list_info:
     description: |
@@ -1186,6 +1195,36 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_set_time_travel:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets whether the databases of the vcatalog can be read at a version other than the current one, with an AT clause
+      such as `FROM t AT (VERSION => 3)` or `FROM t AT (TIMESTAMP => TIMESTAMP '2026-01-01')`.
+
+      Without time travel, which is the default, DuckDB refuses a reference with an AT clause: "Catalog type does not
+      support time travel". With it, the schema and table find callbacks receive the AT clause of the reference, via
+      `[[vcatalog_schema_find_get_at_clause]]` and `[[vcatalog_table_find_get_at_clause]]`. The clause comes from the
+      reference itself or, for the tables a view refers to, from the reference to the view, as in `FROM v AT (...)`.
+      Listing callbacks never receive one.
+
+      The find callbacks resolve the version and hand out the entry of the table at that version: see the module notes
+      for when that is a different entry. The scan of the table receives no AT clause, so the entry carries what the
+      scan needs in its state.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set time travel for.
+      supported:
+        type: bool
+        description: Whether an AT clause is passed on to the find callbacks.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Attach Info
   #---------------------------------------------------------------------------------------------------------------------
@@ -1581,6 +1620,62 @@ functions:
     return_type: ERROR
 
   #---------------------------------------------------------------------------------------------------------------------
+  # AT Clause
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_at_clause_get_unit:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves the unit of the AT clause: `VERSION` or `TIMESTAMP` for what DuckDB's SQL dialect accepts today. Match
+      it case-insensitively, and report an error from the find callback for a unit the vcatalog does not support, so
+      that a unit DuckDB accepts later fails cleanly. The unit is borrowed and valid only for the duration of the
+      callback.
+    parameters:
+      at_clause:
+        type: vcatalog_at_clause
+        description: The AT clause.
+      unit:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the unit. Valid only for the duration of the callback.
+      unit_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*unit` in bytes. `*unit` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_at_clause_get_value:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves the value of the AT clause: a constant DuckDB evaluated, of the type it was written with, e.g. an
+      INTEGER for `VERSION => 3`, a VARCHAR for `VERSION => 'tag'` and a TIMESTAMP for
+      `TIMESTAMP => TIMESTAMP '2026-01-01'`. Cast it to the type the unit needs.
+    parameters:
+      at_clause:
+        type: vcatalog_at_clause
+        description: The AT clause.
+      value:
+        type: value
+        indirection: 1
+        kind: OUT
+        description: Receives the value. Owned by the caller; destroy via `[[value_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
   # Schema Builder
   #---------------------------------------------------------------------------------------------------------------------
   vcatalog_schema_builder_create:
@@ -1806,6 +1901,28 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_schema_find_get_at_clause:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves the AT clause of the reference the schema is found for, e.g. of `FROM v.s.t AT (VERSION => 3)`, or null
+      when the reference has none. Only a vcatalog with time travel receives one, see `[[vcatalog_set_time_travel]]`.
+    parameters:
+      info:
+        type: vcatalog_schema_find_info
+        description: The find info handle.
+      at_clause:
+        type: vcatalog_at_clause
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the borrowed AT clause, or null. Valid only for the duration of the callback.
       err:
         type: error_info
         indirection: 1
@@ -2416,6 +2533,29 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_find_get_at_clause:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves the AT clause of the reference the table or view is found for, e.g. of `FROM t AT (VERSION => 3)`, or of
+      the reference to the view the table is referred to by, or null when there is none. Only a vcatalog with time
+      travel receives one, see `[[vcatalog_set_time_travel]]`.
+    parameters:
+      info:
+        type: vcatalog_table_find_info
+        description: The find info handle.
+      at_clause:
+        type: vcatalog_at_clause
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the borrowed AT clause, or null. Valid only for the duration of the callback.
       err:
         type: error_info
         indirection: 1
