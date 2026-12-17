@@ -25,10 +25,16 @@ module: index type
 # of a scan key never satisfies it, which is why an index does not need the rows the append callback leaves out.
 #
 # Concurrency: DuckDB runs callbacks on any thread, and callbacks on different indexes of the index type concurrently.
-# On one index, the create, append, delete, clear and destroy callbacks never run at the same time as any other
+# On one index, the create, append, delete, clear, vacuum and destroy callbacks never run at the same time as any other
 # callback. The scan callbacks (init and scan) of one index may run at the same time as each other, for any
-# number of scans, and as the size callback, but never while an append, delete or clear callback runs. The state of an
-# index must therefore tolerate concurrent readers, and a scan must keep what it changes in its own scan state.
+# number of scans, as the size callback and as the visit callbacks of `[[context_visit_indexes]]`, but never while an
+# append, delete, clear or vacuum callback runs. The state of an index must therefore tolerate concurrent readers, and
+# a scan must keep what it changes in its own scan state.
+#
+# Maintenance: the vacuum callback lets an index reorganise itself, e.g. to release what deleted rows left behind. It
+# runs after `CREATE INDEX` and for `VACUUM <table>`. A function of the extension, such as a table function that
+# reports statistics, reaches the indexes of its type through `[[context_visit_indexes]]`, which hands each matching
+# index to a callback for the duration of that call.
 #
 # What an index type cannot do yet:
 # - Be stored: `CREATE INDEX` fails on a table of a database that is stored in a file.
@@ -237,6 +243,43 @@ callbacks:
         type: error_info
         indirection: 1
         description: Borrowed error info handle to report a failure through. A reported error fails the query.
+    return_type: void
+
+  index_type_vacuum_callback:
+    parameters:
+      info:
+        type: index_info
+        description: Borrowed opaque handle to the index the callback is invoked for.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to report a failure through. A reported error fails the statement that vacuums the
+          index, `CREATE INDEX` or `VACUUM`, and the callback must leave the index usable.
+    return_type: void
+
+  index_visit_callback:
+    parameters:
+      info:
+        type: index_info
+        description: |
+          Borrowed opaque handle to the visited index, valid only for the duration of the call. Its state is read with
+          `[[index_info_get_state]]`, and its table with `[[index_info_get_table_name]]` and the related getters.
+      user_data:
+        type: void
+        indirection: 1
+        description: The pointer handed to `[[context_visit_indexes]]`, passed through untouched.
+      stop:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Set to false before the call. Set it to true to end the visit after this index.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to report a failure through. A reported error ends the visit, and
+          `[[context_visit_indexes]]` fails with it.
     return_type: void
 
 #-----------------------------------------------------------------------------------------------------------------------
@@ -470,6 +513,30 @@ functions:
       callback:
         type: index_type_size_callback
         description: The size callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_type_set_vacuum_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the vacuum callback of the index type.
+
+      The vacuum callback reorganises an index, e.g. to compact it or to release the space of the rows the delete
+      callback removed. DuckDB invokes it once at the end of `CREATE INDEX`, after the rows of the table were added, and
+      for every index of a table that `VACUUM <table>` names. It never runs at the same time as another callback on the
+      same index. Optional: without one, vacuuming an index does nothing.
+    parameters:
+      type:
+        type: index_type
+        description: The index type to set the vacuum callback of.
+      callback:
+        type: index_type_vacuum_callback
+        description: The vacuum callback to set.
       err:
         type: error_info
         indirection: 1
@@ -959,6 +1026,118 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  index_info_get_table_name:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves the name of the table of the index. Valid in the visit callback of `[[context_visit_indexes]]` only: in
+      every other callback it fails with `ERROR_INPUT_INVALID`.
+
+      The name is borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: index_info
+        description: The index info handle.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_info_get_schema_name:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves the name of the schema of the table of the index. Valid in the visit callback of
+      `[[context_visit_indexes]]` only: in every other callback it fails with `ERROR_INPUT_INVALID`.
+
+      The name is borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: index_info
+        description: The index info handle.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_info_get_catalog_name:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves the name of the database (catalog) of the table of the index. Valid in the visit callback of
+      `[[context_visit_indexes]]` only: in every other callback it fails with `ERROR_INPUT_INVALID`.
+
+      The name is borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: index_info
+        description: The index info handle.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_info_is_read_only:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Reports whether the database of the index is read-only, e.g. attached with `READ_ONLY`. An index of a read-only
+      database receives no append, delete, clear or vacuum calls for changes of its table. Valid in every callback.
+    parameters:
+      info:
+        type: index_info
+        description: The index info handle.
+      read_only:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the database of the index is read-only.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Scan Key Functions
   #---------------------------------------------------------------------------------------------------------------------
@@ -1328,6 +1507,91 @@ functions:
       count:
         type: idx
         description: The number of row ids written.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Visit
+  #---------------------------------------------------------------------------------------------------------------------
+  context_visit_indexes:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Visits the indexes of an index type that the transaction of a context sees, handing each to a callback.
+
+      For a function of the extension that reports on or works with its indexes, e.g. a table function that lists their
+      statistics. The visited indexes are those of `type_name` on DuckDB tables in every attached database the context
+      sees, including temporary tables and those created in the context's transaction, optionally narrowed to one
+      catalog, schema or index name. Names are matched case-insensitively, and an empty name (or null with length 0)
+      does not narrow. An index that is still being built by another statement is not visited. A name that matches
+      nothing is not an error: the callback is just not invoked, and the caller decides what that means.
+
+      An index that is not bound yet is bound first, as a scan of its table would bind it. While the callback runs,
+      DuckDB holds the index for reading: the callback may run at the same time as scans of the index and as the size
+      callback, never with an append, delete, clear, vacuum or destroy callback of the index. It reads the state of the
+      index through `[[index_info_get_state]]` and must copy out what it needs: the index info handle is borrowed for
+      that call only. A change to an index goes through its callbacks, e.g. `VACUUM <table>` for the vacuum callback,
+      never through a visit. The callback must not run SQL or visit indexes itself.
+
+      The visit ends after the last index, when the callback sets `stop`, or when it reports an error, which this
+      function then fails with.
+    role: method
+    belongs_to: context
+    parameters:
+      ctx:
+        type: context
+        description: The context whose transaction decides which indexes exist.
+      type_name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the index type to visit the indexes of. Borrowed.
+      type_name_length:
+        type: idx
+        description: The length of `type_name` in bytes. `type_name` must be valid UTF-8, need not be null-terminated,
+          and must not be empty.
+      catalog:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the database (catalog) to visit the indexes of, or empty for all. Borrowed.
+      catalog_length:
+        type: idx
+        description: The length of `catalog` in bytes. `catalog` must be valid UTF-8, need not be null-terminated, and
+          may be NULL only when this is 0.
+      schema:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the schema to visit the indexes of, or empty for all. Borrowed.
+      schema_length:
+        type: idx
+        description: The length of `schema` in bytes. `schema` must be valid UTF-8, need not be null-terminated, and may
+          be NULL only when this is 0.
+      index_name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the index to visit, or empty for all. Borrowed.
+      index_name_length:
+        type: idx
+        description: The length of `index_name` in bytes. `index_name` must be valid UTF-8, need not be null-terminated,
+          and may be NULL only when this is 0.
+      callback:
+        type: index_visit_callback
+        description: The callback invoked for every visited index.
+      user_data:
+        type: void
+        indirection: 1
+        description: Passed to every invocation of `callback` untouched. May be null.
       err:
         type: error_info
         indirection: 1

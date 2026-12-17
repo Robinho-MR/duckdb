@@ -1,4 +1,7 @@
 #include "duckdb/main/capi_v2/capi_v2_internal.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/duck_index_entry.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/index/bound_index.hpp"
 #include "duckdb/execution/index/index_lock.hpp"
@@ -8,7 +11,10 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/storage/storage_manager.hpp"
+#include "duckdb/storage/table/data_table_info.hpp"
+#include "duckdb/storage/table/index_entry.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
+#include "duckdb/storage/table/table_index_list.hpp"
 
 namespace duckdb::capiv2 {
 
@@ -27,6 +33,7 @@ public:
 	duckdb_v2_index_type_delete_callback_fn delete_cb = nullptr;
 	duckdb_v2_index_type_clear_callback_fn clear_cb = nullptr;
 	duckdb_v2_index_type_size_callback_fn size_cb = nullptr;
+	duckdb_v2_index_type_vacuum_callback_fn vacuum_cb = nullptr;
 	duckdb_v2_index_type_scan_init_callback_fn scan_init_cb = nullptr;
 	duckdb_v2_index_type_scan_callback_fn scan_cb = nullptr;
 	shared_ptr<CV2UserData> user_data;
@@ -40,11 +47,19 @@ struct CV2IndexStrategy {
 
 using CV2IndexOptions = vector<std::pair<string, Value>>;
 
+//! The table of a visited index
+struct CV2IndexTableNames {
+	Identifier catalog;
+	Identifier schema;
+	Identifier table;
+};
+
 //! One index as its callbacks see it
 struct CV2IndexInfo {
 	CV2IndexInfo(const CV2IndexTypeInfo &type_info, const Identifier &name, const vector<LogicalType> &key_types,
-	             const CV2IndexOptions &options, void *state)
-	    : user_data(type_info.GetUserData()), name(name), key_types(key_types), options(options), state(state) {
+	             const CV2IndexOptions &options, void *state, bool read_only)
+	    : user_data(type_info.GetUserData()), name(name), key_types(key_types), options(options), state(state),
+	      read_only(read_only) {
 	}
 
 	void *user_data;
@@ -53,6 +68,9 @@ struct CV2IndexInfo {
 	//! The WITH options, ordered by name
 	const CV2IndexOptions &options;
 	void *state;
+	bool read_only;
+	//! Only known while the index is visited
+	optional_ptr<const CV2IndexTableNames> table_names;
 	//! Only the create callback sets the state
 	bool can_set_state = false;
 	//! Whether the create callback set the state
@@ -184,10 +202,21 @@ public:
 		throw NotImplementedException("Index type \"%s\" does not support constraints", index_type);
 	}
 
-	// Nothing of the index lives in DuckDB: there is nothing to vacuum or verify
 	void Vacuum(IndexLock &l) override {
 		l.AssertHeld(*this);
+		if (!info.vacuum_cb) {
+			return;
+		}
+		auto index_info = GetInfo();
+		CV2ErrorInfo err = {};
+		auto err_ptr = Convert(&err);
+		info.vacuum_cb(Convert(&index_info), &err_ptr);
+		if (err.HasError()) {
+			err.ThrowAsException();
+		}
 	}
+
+	// Nothing of the index lives in DuckDB: there is nothing to verify
 	void Verify(IndexLock &l) override {
 		l.AssertHeld(*this);
 	}
@@ -203,7 +232,7 @@ public:
 	}
 
 	CV2IndexInfo GetInfo() const {
-		return CV2IndexInfo(info, name, logical_types, options, state);
+		return CV2IndexInfo(info, name, logical_types, options, state, db.IsReadOnly());
 	}
 
 private:
@@ -449,7 +478,8 @@ public:
 			result.AddFilterStrategy(strategy->filter);
 		}
 		if (!info.create_cb) {
-			if (info.destroy_cb || info.append_cb || info.delete_cb || info.clear_cb || info.size_cb || any_scan_cb) {
+			if (info.destroy_cb || info.append_cb || info.delete_cb || info.clear_cb || info.size_cb ||
+			    info.vacuum_cb || any_scan_cb) {
 				throw InvalidInputException(
 				    "A create callback must be set for an index type that has other callbacks.");
 			}
@@ -491,6 +521,89 @@ static auto Convert(duckdb_v2_index_strategy_handle strategy) -> CV2IndexStrateg
 }
 static auto Convert(CV2IndexStrategy *strategy) -> duckdb_v2_index_strategy_handle {
 	return reinterpret_cast<duckdb_v2_index_strategy_handle>(strategy);
+}
+
+static void VisitIndexes(ClientContext &context, const string &type_name, const Identifier &catalog_name,
+                         const Identifier &schema_name, const Identifier &index_name,
+                         duckdb_v2_index_visit_callback_fn callback, void *user_data) {
+	auto index_type = DBConfig::GetConfig(context).GetIndexTypes().FindByName(type_name);
+	if (!index_type) {
+		return;
+	}
+	if (!index_type->index_info || !dynamic_cast<CV2IndexTypeInfo *>(index_type->index_info.get())) {
+		throw InvalidInputException("Index type \"%s\" was not registered through the C API", index_type->name);
+	}
+	// Collect the catalog entries first: the callback runs outside the catalog scan
+	vector<reference<DuckIndexEntry>> entries;
+	for (auto &schema_ref : Catalog::GetAllSchemas(context)) {
+		auto &schema = schema_ref.get();
+		auto &catalog = schema.ParentCatalog();
+		if (!catalog.IsDuckCatalog()) {
+			continue;
+		}
+		if (!catalog_name.empty() && !(catalog.GetName() == catalog_name)) {
+			continue;
+		}
+		if (!schema_name.empty() && !(schema.name == schema_name)) {
+			continue;
+		}
+		schema.Scan(context, CatalogType::INDEX_ENTRY, [&](CatalogEntry &entry) {
+			auto &index_entry = entry.Cast<DuckIndexEntry>();
+			if (!StringUtil::CIEquals(index_entry.index_type, index_type->name)) {
+				return;
+			}
+			if (!index_name.empty() && !(index_entry.name == index_name)) {
+				return;
+			}
+			entries.push_back(index_entry);
+		});
+	}
+
+	for (auto &entry_ref : entries) {
+		auto &index_entry = entry_ref.get();
+		auto &table_info = index_entry.GetDataTableInfo();
+		table_info.BindIndexes(context, index_type->name);
+		shared_ptr<IndexEntry> found;
+		for (auto entry : table_info.GetIndexes().IndexEntries()) {
+			if (entry->IsBuilding() || entry->GetBindState() != IndexBindState::BOUND) {
+				continue;
+			}
+			if (entry->GetName() == index_entry.name && StringUtil::CIEquals(entry->GetIndexType(), index_type->name)) {
+				found = entry;
+				break;
+			}
+		}
+		if (!found) {
+			continue;
+		}
+		auto handle = found->GetReadHandle<BoundIndex>();
+		if (found->GetBindState() != IndexBindState::BOUND) {
+			continue;
+		}
+		CV2IndexTableNames table_names {index_entry.ParentCatalog().GetName(), index_entry.GetSchemaName(),
+		                                index_entry.GetTableName()};
+		auto index_info = handle->Cast<CV2BoundIndex>().GetInfo();
+		index_info.table_names = &table_names;
+		bool stop = false;
+		CV2ErrorInfo err = {};
+		auto err_ptr = Convert(&err);
+		callback(Convert(&index_info), user_data, &stop, &err_ptr);
+		if (err.HasError()) {
+			err.ThrowAsException();
+		}
+		if (stop) {
+			return;
+		}
+	}
+}
+
+static const CV2IndexTableNames &GetTableNames(duckdb_v2_index_info_handle info, const char *function_name) {
+	auto &table_names = Convert(info)->table_names;
+	if (!table_names) {
+		throw InvalidInputException("%s is only valid in the visit callback of duckdb_v2_context_visit_indexes",
+		                            function_name);
+	}
+	return *table_names;
 }
 
 } // namespace duckdb::capiv2
@@ -569,6 +682,13 @@ DUCKDB_V2_ERROR duckdb_v2_index_type_set_size_callback(duckdb_v2_index_type_hand
                                                        duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(type);
 	return WithErrorHandler(err, [&]() { Convert(type)->info.size_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_index_type_set_vacuum_callback(duckdb_v2_index_type_handle type,
+                                                         duckdb_v2_index_type_vacuum_callback_fn callback,
+                                                         duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(type);
+	return WithErrorHandler(err, [&]() { Convert(type)->info.vacuum_cb = callback; });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_index_type_add_strategy(duckdb_v2_index_type_handle type, DUCKDB_V2_INDEX_STRATEGY_KIND kind,
@@ -742,6 +862,43 @@ DUCKDB_V2_ERROR duckdb_v2_index_info_get_option_value(duckdb_v2_index_info_handl
 	});
 }
 
+DUCKDB_V2_ERROR duckdb_v2_index_info_get_table_name(duckdb_v2_index_info_handle info, const char **name,
+                                                    idx_t *name_length, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(name);
+	DUCKDB_CHECK_ARG(name_length);
+	return WithErrorHandler(err, [&]() {
+		SetStringOut(name, name_length, GetTableNames(info, "duckdb_v2_index_info_get_table_name").table);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_index_info_get_schema_name(duckdb_v2_index_info_handle info, const char **name,
+                                                     idx_t *name_length, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(name);
+	DUCKDB_CHECK_ARG(name_length);
+	return WithErrorHandler(err, [&]() {
+		SetStringOut(name, name_length, GetTableNames(info, "duckdb_v2_index_info_get_schema_name").schema);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_index_info_get_catalog_name(duckdb_v2_index_info_handle info, const char **name,
+                                                      idx_t *name_length, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(name);
+	DUCKDB_CHECK_ARG(name_length);
+	return WithErrorHandler(err, [&]() {
+		SetStringOut(name, name_length, GetTableNames(info, "duckdb_v2_index_info_get_catalog_name").catalog);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_index_info_is_read_only(duckdb_v2_index_info_handle info, bool *read_only,
+                                                  duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(read_only);
+	return WithErrorHandler(err, [&]() { *read_only = Convert(info)->read_only; });
+}
+
 //----------------------------------------------------------------------------------------------------------------------
 // Scan keys
 //----------------------------------------------------------------------------------------------------------------------
@@ -875,6 +1032,35 @@ DUCKDB_V2_ERROR duckdb_v2_index_scan_info_set_count(duckdb_v2_index_scan_info_ha
                                                     duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(scan);
 	return WithErrorHandler(err, [&]() { Convert(scan)->count = count; });
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Visit
+//----------------------------------------------------------------------------------------------------------------------
+
+DUCKDB_V2_ERROR duckdb_v2_context_visit_indexes(duckdb_v2_context_handle ctx, const char *type_name,
+                                                idx_t type_name_length, const char *catalog, idx_t catalog_length,
+                                                const char *schema, idx_t schema_length, const char *index_name,
+                                                idx_t index_name_length, duckdb_v2_index_visit_callback_fn callback,
+                                                void *user_data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(ctx);
+	DUCKDB_CHECK_STR_ARG(type_name, type_name_length);
+	DUCKDB_CHECK_STR_ARG(catalog, catalog_length);
+	DUCKDB_CHECK_STR_ARG(schema, schema_length);
+	DUCKDB_CHECK_STR_ARG(index_name, index_name_length);
+	DUCKDB_CHECK_ARG(callback);
+	return WithErrorHandler(err, [&]() {
+		auto type = duckdb::string(ConvertIdentifierName(type_name, type_name_length));
+		if (type.empty()) {
+			throw duckdb::InvalidInputException("The index type name to visit cannot be empty.");
+		}
+		duckdb::Identifier catalog_name(duckdb::string(ConvertIdentifierName(catalog, catalog_length)));
+		duckdb::Identifier schema_name(duckdb::string(ConvertIdentifierName(schema, schema_length)));
+		duckdb::Identifier name(duckdb::string(ConvertIdentifierName(index_name, index_name_length)));
+		Convert(ctx)->WithContext([&](duckdb::ClientContext &context) {
+			VisitIndexes(context, type, catalog_name, schema_name, name, callback, user_data);
+		});
+	});
 }
 
 //----------------------------------------------------------------------------------------------------------------------
