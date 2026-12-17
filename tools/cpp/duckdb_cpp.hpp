@@ -1008,7 +1008,8 @@ public:
 
 	/// Makes a collection visible to the statement as a table named `name`, as a common table expression. Each
 	/// execution reads the collection's contents at that moment, so a prepared statement can run again after the
-	/// collection was cleared and refilled. Only SELECT, INSERT, UPDATE, DELETE and MERGE INTO statements accept one.
+	/// collection was cleared and refilled. Only SELECT, INSERT, UPDATE, DELETE, MERGE INTO and `COPY (query) TO`
+	/// statements accept one: a COPY over a collection writes rows the caller holds to a file.
 	/// @param name The name the statement refers to the collection by; it shadows a catalog table of that name.
 	/// @param collection Borrowed: it must outlive this statement, every statement copied or prepared from it, and
 	/// every result executing it, and must not be cleared or reset while such a result is live.

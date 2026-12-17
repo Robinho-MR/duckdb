@@ -7,6 +7,7 @@
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_node/update_query_node.hpp"
 #include "duckdb/parser/sql_statement.hpp"
+#include "duckdb/parser/statement/copy_statement.hpp"
 #include "duckdb/parser/statement/delete_statement.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/merge_into_statement.hpp"
@@ -63,9 +64,18 @@ auto GetCollectionCTEMap(duckdb::SQLStatement &statement) -> CommonTableExpressi
 		return statement.Cast<UpdateStatement>().node->cte_map;
 	case StatementType::MERGE_INTO_STATEMENT:
 		return statement.Cast<MergeIntoStatement>().node->cte_map;
+	case StatementType::COPY_STATEMENT: {
+		auto &info = *statement.Cast<CopyStatement>().info;
+		if (info.is_from || !info.select_statement) {
+			throw InvalidInputException(
+			    "A collection can only be bound to a COPY (query) TO statement, not to a COPY %s.",
+			    info.is_from ? "FROM" : "of a table");
+		}
+		return info.select_statement->cte_map;
+	}
 	default:
-		throw InvalidInputException("A collection can only be bound to a SELECT, INSERT, UPDATE, DELETE or MERGE INTO "
-		                            "statement, not to a %s statement.",
+		throw InvalidInputException("A collection can only be bound to a SELECT, INSERT, UPDATE, DELETE, MERGE INTO or "
+		                            "COPY (query) TO statement, not to a %s statement.",
 		                            StatementTypeToString(statement.type));
 	}
 }

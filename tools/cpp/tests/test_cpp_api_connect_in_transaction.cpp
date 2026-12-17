@@ -2,6 +2,7 @@
 #include "duckdb_cpp.hpp"
 #include "duckdb_v2.h"
 #include "test_cpp_api.hpp"
+#include "test_helpers.hpp"
 
 #include <string>
 #include <vector>
@@ -132,4 +133,94 @@ TEST_CASE("Stable C++API: transaction statements in a connection in the transact
 		REQUIRE_THROWS_MATCHES(conn.Execute(std::string("SELECT * FROM tx_in_bind('") + statement + "')").Drain(),
 		                       Exception, HasErrorCode(DUCKDB_V2_ERROR_DATABASE_TRANSACTION));
 	}
+}
+
+namespace {
+
+// copy_in_finalize((table)): collects the BIGINT rows of its input, and its finalize writes them to a file with a COPY
+// over a bound collection, run in the transaction of the statement. Returns the row count the COPY reports.
+std::string copy_in_finalize_sql;
+
+struct CopyInFinalizeLocal {
+	explicit CopyInFinalizeLocal(Factory &factory) : rows(factory, BigintTypes(factory)) {
+	}
+	static std::vector<LogicalType> BigintTypes(Factory &factory) {
+		std::vector<LogicalType> types;
+		types.push_back(factory.ParseType("BIGINT"));
+		return types;
+	}
+	ColumnDataCollection rows;
+};
+
+void CopyInFinalizeBind(TableFunction::BindInput &input) {
+	input.AddResultColumn("written", input.GetContext().GetFactory().ParseType("BIGINT"));
+}
+
+void CopyInFinalizeInitGlobal(Operator::InitGlobalInput &input) {
+	input.SetMaxThreads(1);
+}
+
+void CopyInFinalizeInitLocal(Operator::InitLocalInput &input) {
+	input.SetLocalState<CopyInFinalizeLocal>(input.GetContext().GetFactory());
+}
+
+void CopyInFinalizeExec(Operator::ExecInput &input) {
+	input.GetLocalState<CopyInFinalizeLocal>().rows.Append(input.GetInputChunk());
+}
+
+void CopyInFinalizeFinalize(Operator::FinalizeInput &input) {
+	auto &local = input.GetLocalState<CopyInFinalizeLocal>();
+	auto &context = input.GetContext();
+	auto conn = context.ConnectInTransaction();
+	auto statements = conn.ParseSQL(copy_in_finalize_sql);
+	auto copy = statements.Next();
+	copy.AddCollection("__rows", local.rows, {"v"});
+	// the values, also those of the options, are parameters, so they do not appear in the text of the query
+	std::vector<Value> parameters;
+	parameters.push_back(Value::Create(context.GetFactory(), varchar_t("secret")));
+	parameters.push_back(Value::Create(context.GetFactory(), varchar_t("|")));
+	auto rows = CollectBigints(conn.Execute(copy, parameters));
+	REQUIRE(rows.size() == 1);
+	auto out = input.GetOutputChunk();
+	auto written = out.GetVector(0);
+	written.GetDataMutable<int64_t>()[0] = rows[0];
+	written.SetSize(1);
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a COPY over a bound collection in the transaction of a finalize callback", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	auto op = Operator::Create(factory);
+	op.SetInitGlobalCallback(CopyInFinalizeInitGlobal)
+	    .SetInitLocalCallback(CopyInFinalizeInitLocal)
+	    .SetExecCallback(CopyInFinalizeExec)
+	    .SetFinalizeCallback(CopyInFinalizeFinalize);
+	auto function = TableFunction::Create(factory);
+	function.SetName("copy_in_finalize");
+	function.SetBindCallback(CopyInFinalizeBind);
+	function.SetOperator(op, TableFunction::OperatorInput::TABLE);
+	conn.Register(function);
+
+	const auto path = duckdb::TestCreatePath("cpp_copy_in_finalize.csv");
+	copy_in_finalize_sql =
+	    "COPY (SELECT v, $1 AS tag FROM __rows ORDER BY v) TO '" + path + "' (FORMAT csv, HEADER, DELIMITER $2)";
+	REQUIRE(CollectBigints(conn.Execute("SELECT * FROM copy_in_finalize((SELECT i::BIGINT FROM range(3000) t(i)))")) ==
+	        std::vector<int64_t> {3000});
+	REQUIRE(CollectBigints(conn.Execute("SELECT count(*)::BIGINT FROM read_csv('" + path +
+	                                    "', delim = '|') WHERE tag = 'secret'")) == std::vector<int64_t> {3000});
+	REQUIRE(CollectBigints(conn.Execute("SELECT sum(v)::BIGINT FROM read_csv('" + path + "', delim = '|')")) ==
+	        std::vector<int64_t> {2999 * 3000 / 2});
+
+	// in an explicit transaction, the COPY sees the uncommitted rows the statement reads
+	conn.Execute("CREATE TABLE src AS SELECT 1::BIGINT AS i").Drain();
+	conn.Execute("BEGIN TRANSACTION").Drain();
+	conn.Execute("INSERT INTO src VALUES (2), (3)").Drain();
+	REQUIRE(CollectBigints(conn.Execute("SELECT * FROM copy_in_finalize((SELECT i FROM src))")) ==
+	        std::vector<int64_t> {3});
+	conn.Execute("ROLLBACK").Drain();
+	REQUIRE(CollectBigints(conn.Execute("SELECT sum(v)::BIGINT FROM read_csv('" + path + "', delim = '|')")) ==
+	        std::vector<int64_t> {6});
 }
