@@ -2256,6 +2256,12 @@ typedef struct {
 	(duckdb_v2_custom_option_handle option, bool deprecated, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_log_type)
 	(duckdb_v2_extension_handle extension, duckdb_v2_log_type_handle log_type, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_file_system_path_can_access)
+	(duckdb_v2_file_system_handle file_system, const char *path, idx_t path_length, bool *out_can_access,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_file_system_path_canonicalize)
+	(duckdb_v2_file_system_handle file_system, const char *path, idx_t path_length, duckdb_v2_text_sink_fn sink,
+	 void *user_data, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_instance_register_log_type)
 	(duckdb_v2_instance_handle instance, duckdb_v2_log_type_handle log_type, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_log_type_create)
@@ -3268,6 +3274,8 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_custom_option_set_debug = duckdb_v2_custom_option_set_debug;
 	result.duckdb_v2_custom_option_set_deprecated = duckdb_v2_custom_option_set_deprecated;
 	result.duckdb_v2_extension_register_log_type = duckdb_v2_extension_register_log_type;
+	result.duckdb_v2_file_system_path_can_access = duckdb_v2_file_system_path_can_access;
+	result.duckdb_v2_file_system_path_canonicalize = duckdb_v2_file_system_path_canonicalize;
 	result.duckdb_v2_instance_register_log_type = duckdb_v2_instance_register_log_type;
 	result.duckdb_v2_log_type_create = duckdb_v2_log_type_create;
 	result.duckdb_v2_log_type_destroy = duckdb_v2_log_type_destroy;
