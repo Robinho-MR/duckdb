@@ -36,11 +36,19 @@ public:
 	                                                                ColumnBinding binding, const LogicalType &type,
 	                                                                bool nulls_first, ExpressionType comparison_type);
 
+	//! Whether a Top-N got an order key of its own, which can leave a projection column unused
+	bool NormalizedOrderKeys() const {
+		return normalized_order_keys;
+	}
+
 private:
 	void PushdownDynamicFilters(LogicalTopN &op);
+	//! Orders by "x" instead of "x + c", "c + x" or "x - c" for a FLOAT or DOUBLE last order key
+	bool NormalizeOrderKey(LogicalTopN &op);
 
 private:
 	ClientContext &context;
+	bool normalized_order_keys = false;
 };
 
 } // namespace duckdb
