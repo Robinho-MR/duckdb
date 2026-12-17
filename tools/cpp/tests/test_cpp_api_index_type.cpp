@@ -4,6 +4,8 @@
 #include "test_cpp_api.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -272,4 +274,148 @@ TEST_CASE("Stable C++API: an index type with a class", "[cpp_api]") {
 	conn.Execute("DROP INDEX sorted_expr_idx").Drain();
 	REQUIRE(shared.destroys == 1);
 	REQUIRE(VisitSorted(conn, probe) == std::vector<std::string> {"memory.main.tbl.sorted_idx rows=3 sorted=1"});
+}
+
+// ---------------------------------------------------------------------------
+// An index type built in parallel: every worker collects the rows it scans,
+// Combine merges them, and Finalize sorts the array.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct BuiltShared {
+	std::atomic<idx_t> local_inits {0};
+	std::atomic<idx_t> local_destroys {0};
+	std::atomic<idx_t> combines {0};
+	std::atomic<idx_t> finalizes {0};
+	std::atomic<idx_t> appends {0};
+	std::atomic<idx_t> bad_workers {0};
+	std::optional<idx_t> table_rows_in_create;
+	std::optional<idx_t> max_workers_in_create;
+	bool fail_sink = false;
+	std::vector<std::pair<int32_t, int64_t>> finalized_rows;
+	bool finalize_worker_threw = false;
+};
+
+struct BuiltLocal {
+	explicit BuiltLocal(BuiltShared &shared, idx_t worker) : shared(shared), worker(worker) {
+	}
+	~BuiltLocal() {
+		shared.local_destroys++;
+	}
+	BuiltShared &shared;
+	idx_t worker;
+	std::vector<std::pair<int32_t, int64_t>> rows;
+};
+
+class SortedBuiltIndex : public IndexBuilder<BuiltLocal> {
+public:
+	explicit SortedBuiltIndex(IndexType::CreateInput &input) : shared(input.GetUserData<BuiltShared>()) {
+		shared.table_rows_in_create = input.GetBuildTableRowCount();
+		shared.max_workers_in_create = input.GetBuildMaxWorkers();
+	}
+
+	auto InitLocal(IndexBuildInput &input) -> std::unique_ptr<BuiltLocal> override {
+		shared.local_inits++;
+		if (input.GetWorkerIndex() >= input.GetMaxWorkers()) {
+			shared.bad_workers++;
+		}
+		return std::make_unique<BuiltLocal>(shared, input.GetWorkerIndex());
+	}
+	auto Sink(BuiltLocal &local, const DataChunk &keys, const Vector &row_ids, IndexBuildInput &input)
+	    -> void override {
+		if (shared.fail_sink) {
+			throw InvalidInputException("the sink refuses the rows");
+		}
+		if (input.GetWorkerIndex() != local.worker) {
+			shared.bad_workers++;
+		}
+		auto key_view = keys.GetVector(0).GetView();
+		auto row_id_view = row_ids.GetView();
+		for (idx_t i = 0; i < keys.GetRowCount(); i++) {
+			local.rows.emplace_back(key_view.Data<int32_t>()[key_view.SelAt(i)],
+			                        row_id_view.Data<int64_t>()[row_id_view.SelAt(i)]);
+		}
+	}
+	auto Combine(BuiltLocal &local, IndexBuildInput &) -> void override {
+		shared.combines++;
+		rows.insert(rows.end(), local.rows.begin(), local.rows.end());
+	}
+	auto Finalize(IndexBuildInput &input) -> void override {
+		shared.finalizes++;
+		try {
+			input.GetWorkerIndex();
+		} catch (InvalidInputException &) {
+			shared.finalize_worker_threw = true;
+		}
+		std::sort(rows.begin(), rows.end());
+		shared.finalized_rows = rows;
+	}
+
+	auto Append(const DataChunk &keys, const Vector &) -> void override {
+		shared.appends += keys.GetRowCount();
+	}
+	auto Delete(const DataChunk &, const Vector &) -> void override {
+	}
+	auto Clear() -> void override {
+		rows.clear();
+	}
+
+	BuiltShared &shared;
+	std::vector<std::pair<int32_t, int64_t>> rows;
+};
+
+BuiltShared *built_shared = nullptr;
+
+void FindBuiltShared(PragmaFunction::ExecInput &input) {
+	input.GetContext().VisitIndexes("cpp_built", [&](VisitedIndex &visited) {
+		built_shared = &visited.GetIndex<SortedBuiltIndex>().shared;
+		visited.Stop();
+	});
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: an index built in parallel", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	{
+		auto index_type = IndexType::Create<SortedBuiltIndex>(db.GetFactory(), "cpp_built");
+		index_type.SetUserData<BuiltShared>();
+		db.Register(index_type);
+		auto function = PragmaFunction::Create(conn.GetFactory());
+		function.SetName("cpp_find_built").SetExecCallback(FindBuiltShared);
+		conn.Register(function);
+	}
+	conn.Execute("SET threads = 4").Drain();
+	conn.Execute("CREATE TABLE tbl AS SELECT CASE WHEN r % 10 = 0 THEN NULL ELSE (r % 1000)::INTEGER END AS i "
+	             "FROM range(1000000) t(r)")
+	    .Drain();
+	conn.Execute("CREATE INDEX built_idx ON tbl USING cpp_built (i)").Drain();
+	conn.Execute("PRAGMA cpp_find_built").Drain();
+	REQUIRE(built_shared);
+	auto &shared = *built_shared;
+
+	REQUIRE(shared.table_rows_in_create == idx_t(1000000));
+	REQUIRE(shared.max_workers_in_create == idx_t(4));
+	REQUIRE(shared.local_inits > 1);
+	REQUIRE(shared.combines == shared.local_inits);
+	REQUIRE(shared.local_destroys == shared.local_inits);
+	REQUIRE(shared.bad_workers == 0);
+	REQUIRE(shared.finalizes == 1);
+	REQUIRE(shared.finalize_worker_threw);
+	REQUIRE(shared.finalized_rows.size() == 900000);
+	REQUIRE(std::is_sorted(shared.finalized_rows.begin(), shared.finalized_rows.end()));
+	REQUIRE(shared.appends == 0);
+
+	// Later rows arrive through Append.
+	conn.Execute("INSERT INTO tbl VALUES (1), (NULL)").Drain();
+	REQUIRE(shared.appends == 1);
+
+	// A throwing Sink fails CREATE INDEX and destroys every local state.
+	shared.fail_sink = true;
+	REQUIRE_THROWS_MATCHES(conn.Execute("CREATE INDEX failed_idx ON tbl USING cpp_built (i)").Drain(), Exception,
+	                       HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
+	REQUIRE(shared.local_destroys == shared.local_inits);
+	shared.fail_sink = false;
 }

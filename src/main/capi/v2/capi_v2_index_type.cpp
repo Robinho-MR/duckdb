@@ -1,6 +1,7 @@
 #include "duckdb/main/capi_v2/capi_v2_internal.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_index_entry.hpp"
+#include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/index/bound_index.hpp"
@@ -10,6 +11,11 @@
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
+#include "duckdb/parser/parsed_data/create_index_info.hpp"
+#include "duckdb/storage/data_table.hpp"
+#include "duckdb/storage/index_storage_info.hpp"
+#include "duckdb/storage/table_io_manager.hpp"
 #include "duckdb/storage/storage_manager.hpp"
 #include "duckdb/storage/table/data_table_info.hpp"
 #include "duckdb/storage/table/index_entry.hpp"
@@ -34,6 +40,10 @@ public:
 	duckdb_v2_index_type_clear_callback_fn clear_cb = nullptr;
 	duckdb_v2_index_type_size_callback_fn size_cb = nullptr;
 	duckdb_v2_index_type_vacuum_callback_fn vacuum_cb = nullptr;
+	duckdb_v2_index_type_build_local_init_callback_fn build_local_init_cb = nullptr;
+	duckdb_v2_index_type_build_sink_callback_fn build_sink_cb = nullptr;
+	duckdb_v2_index_type_build_combine_callback_fn build_combine_cb = nullptr;
+	duckdb_v2_index_type_build_finalize_callback_fn build_finalize_cb = nullptr;
 	duckdb_v2_index_type_scan_init_callback_fn scan_init_cb = nullptr;
 	duckdb_v2_index_type_scan_callback_fn scan_cb = nullptr;
 	shared_ptr<CV2UserData> user_data;
@@ -54,6 +64,28 @@ struct CV2IndexTableNames {
 	Identifier table;
 };
 
+//! The bulk build of an index as its callbacks see it
+struct CV2IndexBuildInfo {
+	CV2IndexBuildInfo(idx_t max_workers, idx_t table_rows) : max_workers(max_workers), table_rows(table_rows) {
+	}
+
+	idx_t max_workers;
+	idx_t table_rows;
+	//! The worker the callback runs for, unset in the create and finalize callbacks
+	optional_idx worker_index;
+	//! The local state of the worker, if any
+	optional_ptr<CV2UserData> local_state;
+	//! Only the local init callback sets the local state
+	bool can_set_local_state = false;
+};
+
+static auto Convert(duckdb_v2_index_build_info_handle build) -> CV2IndexBuildInfo * {
+	return reinterpret_cast<CV2IndexBuildInfo *>(build);
+}
+static auto Convert(CV2IndexBuildInfo *build) -> duckdb_v2_index_build_info_handle {
+	return reinterpret_cast<duckdb_v2_index_build_info_handle>(build);
+}
+
 //! One index as its callbacks see it
 struct CV2IndexInfo {
 	CV2IndexInfo(const CV2IndexTypeInfo &type_info, const Identifier &name, const vector<LogicalType> &key_types,
@@ -71,6 +103,8 @@ struct CV2IndexInfo {
 	bool read_only;
 	//! Only known while the index is visited
 	optional_ptr<const CV2IndexTableNames> table_names;
+	//! The build the create callback creates the index for, if any
+	optional_ptr<CV2IndexBuildInfo> build_info;
 	//! Only the create callback sets the state
 	bool can_set_state = false;
 	//! Whether the create callback set the state
@@ -111,9 +145,10 @@ public:
 	}
 
 	//! Runs the create callback. The state it set is destroyed with the index, also when the callback fails.
-	void Create() {
+	void Create(optional_ptr<CV2IndexBuildInfo> build_info = nullptr) {
 		auto index_info = GetInfo();
 		index_info.can_set_state = true;
+		index_info.build_info = build_info;
 		CV2ErrorInfo err = {};
 		auto err_ptr = Convert(&err);
 		info.create_cb(Convert(&index_info), &err_ptr);
@@ -304,7 +339,8 @@ private:
 	bool created = false;
 };
 
-static unique_ptr<BoundIndex> CV2CreateIndex(CreateIndexInput &input) {
+static unique_ptr<CV2BoundIndex> CV2CreateBoundIndex(CreateIndexInput &input,
+                                                     optional_ptr<CV2IndexBuildInfo> build_info) {
 	if (!input.index_info) {
 		throw InternalException("an index type of the C API is created without its index type info");
 	}
@@ -328,8 +364,155 @@ static unique_ptr<BoundIndex> CV2CreateIndex(CreateIndexInput &input) {
 		          return StringUtil::CILessThan(a.first, b.first);
 	          });
 	auto index = make_uniq<CV2BoundIndex>(input, input.index_info, std::move(options));
-	index->Create();
-	return std::move(index);
+	index->Create(build_info);
+	return index;
+}
+
+static unique_ptr<BoundIndex> CV2CreateIndex(CreateIndexInput &input) {
+	return CV2CreateBoundIndex(input, nullptr);
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Bulk build
+//----------------------------------------------------------------------------------------------------------------------
+
+struct CV2IndexBuildBindData : public IndexBuildBindData {
+	explicit CV2IndexBuildBindData(shared_ptr<IndexTypeInfo> index_info_p) : index_info(std::move(index_info_p)) {
+	}
+
+	shared_ptr<IndexTypeInfo> index_info;
+	//! The next worker index, reset by every execution of the build
+	atomic<idx_t> next_worker {0};
+	idx_t max_workers = 0;
+	idx_t table_rows = 0;
+	//! The index being built, which local init finds here as it is not given the global state
+	optional_ptr<CV2BoundIndex> building_index;
+};
+
+struct CV2IndexBuildGlobalState : public IndexBuildGlobalState {
+	unique_ptr<CV2BoundIndex> index;
+	//! Finalize is not given the bind data: find it here
+	optional_ptr<IndexBuildBindData> bind_data;
+	//! Serializes the combine callbacks
+	mutex combine_lock;
+};
+
+struct CV2IndexBuildLocalState : public IndexBuildLocalState {
+	explicit CV2IndexBuildLocalState(idx_t worker_index) : worker_index(worker_index) {
+	}
+
+	idx_t worker_index;
+	CV2UserData local_state;
+};
+
+static unique_ptr<IndexBuildBindData> CV2BuildBind(IndexBuildBindInput &input) {
+	// The bound index keeps the index type info alive, so take the registered one rather than the borrowed pointer
+	auto index_type = DBConfig::GetConfig(input.context).GetIndexTypes().FindByName(input.info.index_type);
+	if (!index_type || index_type->index_info.get() != input.index_info.get()) {
+		throw InternalException("the index type of the C API being built is not registered");
+	}
+	return make_uniq<CV2IndexBuildBindData>(index_type->index_info);
+}
+
+static CV2IndexBuildInfo GetBuildInfo(optional_ptr<IndexBuildBindData> bind_data) {
+	auto &data = bind_data->Cast<CV2IndexBuildBindData>();
+	return CV2IndexBuildInfo(data.max_workers, data.table_rows);
+}
+
+static unique_ptr<IndexBuildGlobalState> CV2BuildGlobalInit(IndexBuildInitGlobalStateInput &input) {
+	auto &bind_data = input.bind_data->Cast<CV2IndexBuildBindData>();
+	auto &storage = input.table.GetStorage();
+	bind_data.next_worker = 0;
+	bind_data.max_workers = MaxValue<idx_t>(TaskScheduler::GetScheduler(input.context).NumberOfThreads(), 1);
+	bind_data.table_rows = storage.GetTotalRows();
+
+	IndexStorageInfo storage_info;
+	CreateIndexInput create_input(input.context, TableIOManager::Get(storage), storage.db, input.info.constraint_type,
+	                              input.info.GetIndexName(), input.storage_ids, input.expressions, storage_info,
+	                              input.info.options, bind_data.index_info);
+	auto build_info = GetBuildInfo(input.bind_data);
+	auto state = make_uniq<CV2IndexBuildGlobalState>();
+	state->index = CV2CreateBoundIndex(create_input, &build_info);
+	state->bind_data = input.bind_data;
+	bind_data.building_index = state->index.get();
+	return std::move(state);
+}
+
+//! Runs a build callback of a worker, or of no worker when `local` is null
+template <class FUN>
+static void InvokeBuildCallback(CV2BoundIndex &index, optional_ptr<IndexBuildBindData> bind_data,
+                                optional_ptr<CV2IndexBuildLocalState> local, FUN &&invoke) {
+	auto build_info = GetBuildInfo(bind_data);
+	if (local) {
+		build_info.worker_index = local->worker_index;
+		build_info.local_state = &local->local_state;
+	}
+	auto index_info = index.GetInfo();
+	CV2ErrorInfo err = {};
+	auto err_ptr = Convert(&err);
+	invoke(Convert(&index_info), Convert(&build_info), &err_ptr);
+	if (err.HasError()) {
+		err.ThrowAsException();
+	}
+}
+
+static unique_ptr<IndexBuildLocalState> CV2BuildLocalInit(IndexBuildInitLocalStateInput &input) {
+	auto &bind_data = input.bind_data->Cast<CV2IndexBuildBindData>();
+	auto &type_info = input.index_info->Cast<CV2IndexTypeInfo>();
+	auto worker_index = bind_data.next_worker++;
+	if (worker_index >= bind_data.max_workers) {
+		throw InternalException("the build of index type \"%s\" has more workers than it announced", type_info.name);
+	}
+	auto local = make_uniq<CV2IndexBuildLocalState>(worker_index);
+	// The global state is not passed to local init: find the index through the bind data
+	auto &index = *bind_data.building_index;
+	auto build_info = GetBuildInfo(input.bind_data);
+	build_info.worker_index = worker_index;
+	build_info.local_state = &local->local_state;
+	build_info.can_set_local_state = true;
+	auto index_info = index.GetInfo();
+	CV2ErrorInfo err = {};
+	auto err_ptr = Convert(&err);
+	type_info.build_local_init_cb(Convert(&index_info), Convert(&build_info), &err_ptr);
+	if (err.HasError()) {
+		err.ThrowAsException();
+	}
+	return std::move(local);
+}
+
+static void CV2BuildSink(IndexBuildSinkInput &input, DataChunk &key_chunk, DataChunk &row_chunk) {
+	auto &type_info = input.index_info->Cast<CV2IndexTypeInfo>();
+	auto &index = *input.global_state.Cast<CV2IndexBuildGlobalState>().index;
+	auto &local = input.local_state.Cast<CV2IndexBuildLocalState>();
+	auto &row_ids = row_chunk.data[0];
+	InvokeBuildCallback(index, input.bind_data, &local,
+	                    [&](duckdb_v2_index_info_handle info, duckdb_v2_index_build_info_handle build,
+	                        duckdb_v2_error_info_handle *err) {
+		                    type_info.build_sink_cb(info, build, Convert(&key_chunk), Convert(&row_ids), err);
+	                    });
+}
+
+static void CV2BuildCombine(IndexBuildCombineInput &input) {
+	auto &type_info = input.index_info->Cast<CV2IndexTypeInfo>();
+	auto &global = input.global_state.Cast<CV2IndexBuildGlobalState>();
+	auto &local = input.local_state.Cast<CV2IndexBuildLocalState>();
+	{
+		lock_guard<mutex> guard(global.combine_lock);
+		InvokeBuildCallback(*global.index, input.bind_data, &local,
+		                    [&](duckdb_v2_index_info_handle info, duckdb_v2_index_build_info_handle build,
+		                        duckdb_v2_error_info_handle *err) { type_info.build_combine_cb(info, build, err); });
+	}
+	// The local state of a worker is destroyed after its combine callback
+	local.local_state = CV2UserData();
+}
+
+static unique_ptr<BoundIndex> CV2BuildFinalize(IndexBuildFinalizeInput &input) {
+	auto &type_info = input.index_info->Cast<CV2IndexTypeInfo>();
+	auto &global = input.global_state.Cast<CV2IndexBuildGlobalState>();
+	InvokeBuildCallback(*global.index, global.bind_data, nullptr,
+	                    [&](duckdb_v2_index_info_handle info, duckdb_v2_index_build_info_handle build,
+	                        duckdb_v2_error_info_handle *err) { type_info.build_finalize_cb(info, build, err); });
+	return std::move(global.index);
 }
 
 //! The scan state the scan init callback set
@@ -468,6 +651,14 @@ public:
 			throw InvalidInputException(
 			    "The scan init and scan callbacks of an index type must be set both or not at all.");
 		}
+		const bool has_build_cbs =
+		    info.build_local_init_cb && info.build_sink_cb && info.build_combine_cb && info.build_finalize_cb;
+		const bool any_build_cb =
+		    info.build_local_init_cb || info.build_sink_cb || info.build_combine_cb || info.build_finalize_cb;
+		if (any_build_cb && !has_build_cbs) {
+			throw InvalidInputException("The build local init, sink, combine and finalize callbacks of an index type "
+			                            "must be set all or not at all.");
+		}
 		if (!has_scan_cbs && !strategies.empty()) {
 			throw InvalidInputException("Filter strategies require the scan init and scan callbacks of an index type.");
 		}
@@ -479,7 +670,7 @@ public:
 		}
 		if (!info.create_cb) {
 			if (info.destroy_cb || info.append_cb || info.delete_cb || info.clear_cb || info.size_cb ||
-			    info.vacuum_cb || any_scan_cb) {
+			    info.vacuum_cb || any_scan_cb || any_build_cb) {
 				throw InvalidInputException(
 				    "A create callback must be set for an index type that has other callbacks.");
 			}
@@ -494,6 +685,16 @@ public:
 			    "The append, delete and clear callbacks must be set for an index type that has a create callback.");
 		}
 		result.create_instance = CV2CreateIndex;
+		// An index of the C API keeps no deltas, so CREATE INDEX needs no template instance
+		result.may_support_delta_indexes = false;
+		if (has_build_cbs) {
+			result.build_bind = CV2BuildBind;
+			result.build_global_init = CV2BuildGlobalInit;
+			result.build_local_init = CV2BuildLocalInit;
+			result.build_sink = CV2BuildSink;
+			result.build_combine = CV2BuildCombine;
+			result.build_finalize = CV2BuildFinalize;
+		}
 		if (has_scan_cbs) {
 			result.scan_init = CV2IndexScanInit;
 			result.scan = CV2IndexScan;
@@ -682,6 +883,36 @@ DUCKDB_V2_ERROR duckdb_v2_index_type_set_size_callback(duckdb_v2_index_type_hand
                                                        duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(type);
 	return WithErrorHandler(err, [&]() { Convert(type)->info.size_cb = callback; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_index_type_set_build_local_init_callback(duckdb_v2_index_type_handle type,
+                                                   duckdb_v2_index_type_build_local_init_callback_fn callback,
+                                                   duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(type);
+	return WithErrorHandler(err, [&]() { Convert(type)->info.build_local_init_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_index_type_set_build_sink_callback(duckdb_v2_index_type_handle type,
+                                                             duckdb_v2_index_type_build_sink_callback_fn callback,
+                                                             duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(type);
+	return WithErrorHandler(err, [&]() { Convert(type)->info.build_sink_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_index_type_set_build_combine_callback(duckdb_v2_index_type_handle type,
+                                                                duckdb_v2_index_type_build_combine_callback_fn callback,
+                                                                duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(type);
+	return WithErrorHandler(err, [&]() { Convert(type)->info.build_combine_cb = callback; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_index_type_set_build_finalize_callback(duckdb_v2_index_type_handle type,
+                                                 duckdb_v2_index_type_build_finalize_callback_fn callback,
+                                                 duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(type);
+	return WithErrorHandler(err, [&]() { Convert(type)->info.build_finalize_cb = callback; });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_index_type_set_vacuum_callback(duckdb_v2_index_type_handle type,
@@ -892,11 +1123,78 @@ DUCKDB_V2_ERROR duckdb_v2_index_info_get_catalog_name(duckdb_v2_index_info_handl
 	});
 }
 
+DUCKDB_V2_ERROR duckdb_v2_index_info_get_build_info(duckdb_v2_index_info_handle info,
+                                                    duckdb_v2_index_build_info_handle *build,
+                                                    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(build);
+	*build = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto build_info = Convert(info)->build_info;
+		*build = build_info ? Convert(build_info.get()) : nullptr;
+	});
+}
+
 DUCKDB_V2_ERROR duckdb_v2_index_info_is_read_only(duckdb_v2_index_info_handle info, bool *read_only,
                                                   duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(read_only);
 	return WithErrorHandler(err, [&]() { *read_only = Convert(info)->read_only; });
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Build info
+//----------------------------------------------------------------------------------------------------------------------
+
+DUCKDB_V2_ERROR duckdb_v2_index_build_info_set_local_state(duckdb_v2_index_build_info_handle build,
+                                                           duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(build);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() {
+		auto &build_info = *Convert(build);
+		if (!build_info.can_set_local_state) {
+			throw duckdb::InvalidInputException(
+			    "The local state of a build can only be set by the build local init callback");
+		}
+		*build_info.local_state = CV2UserData(data->ptr, data->destroy);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_index_build_info_get_local_state(duckdb_v2_index_build_info_handle build, void **state,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(build);
+	DUCKDB_CHECK_ARG(state);
+	return WithErrorHandler(err, [&]() {
+		auto &local_state = Convert(build)->local_state;
+		*state = local_state ? local_state->GetData() : nullptr;
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_index_build_info_get_worker_index(duckdb_v2_index_build_info_handle build,
+                                                            idx_t *worker_index, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(build);
+	DUCKDB_CHECK_ARG(worker_index);
+	return WithErrorHandler(err, [&]() {
+		auto &worker = Convert(build)->worker_index;
+		if (!worker.IsValid()) {
+			throw duckdb::InvalidInputException("The create and build finalize callbacks run for no worker");
+		}
+		*worker_index = worker.GetIndex();
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_index_build_info_get_max_workers(duckdb_v2_index_build_info_handle build, idx_t *count,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(build);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(build)->max_workers; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_index_build_info_get_table_row_count(duckdb_v2_index_build_info_handle build, idx_t *count,
+                                                               duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(build);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(build)->table_rows; });
 }
 
 //----------------------------------------------------------------------------------------------------------------------

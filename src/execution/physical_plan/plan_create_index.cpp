@@ -42,7 +42,8 @@ static vector<column_t> GetStorageIds(LogicalCreateIndex &op) {
 //! Returns an empty index to build in place, or nullptr if the index type does not support delta indexes
 static shared_ptr<const BoundIndex> CreateIndexTemplate(ClientContext &context, LogicalCreateIndex &op,
                                                         const IndexType &index_type) {
-	if (!index_type.create_instance || !DefaultIndexBuild::HasBuildCallbacks(index_type)) {
+	if (!index_type.create_instance || !index_type.may_support_delta_indexes ||
+	    !DefaultIndexBuild::HasBuildCallbacks(index_type)) {
 		return nullptr;
 	}
 	auto &storage = op.table.Cast<DuckTableEntry>().GetStorage();

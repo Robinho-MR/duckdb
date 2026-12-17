@@ -286,6 +286,8 @@ public:
 
 	index_build_plan_t create_plan = nullptr;          // escape hatch for creating the physical plan
 	index_create_function_t create_instance = nullptr; // function to create an instance of the index
+	//! False if no index of the type supports delta indexes: CREATE INDEX then never creates a template instance
+	bool may_support_delta_indexes = true;
 
 	//! The filters the index type can scan for. An index is only scanned for filters matching one of them.
 	vector<IndexFilterStrategy> filter_strategies;

@@ -2327,6 +2327,18 @@ typedef struct {
 	 duckdb_v2_index_visit_callback_fn callback, void *user_data, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_copy_from_set_table_function)
 	(duckdb_v2_copy_function_handle function, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_build_info_get_local_state)
+	(duckdb_v2_index_build_info_handle build, void **state, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_build_info_get_max_workers)
+	(duckdb_v2_index_build_info_handle build, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_build_info_get_table_row_count)
+	(duckdb_v2_index_build_info_handle build, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_build_info_get_worker_index)
+	(duckdb_v2_index_build_info_handle build, idx_t *worker_index, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_build_info_set_local_state)
+	(duckdb_v2_index_build_info_handle build, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_info_get_build_info)
+	(duckdb_v2_index_info_handle info, duckdb_v2_index_build_info_handle *build, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_index_info_get_catalog_name)
 	(duckdb_v2_index_info_handle info, const char **name, idx_t *name_length, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_index_info_get_schema_name)
@@ -2335,6 +2347,18 @@ typedef struct {
 	(duckdb_v2_index_info_handle info, const char **name, idx_t *name_length, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_index_info_is_read_only)
 	(duckdb_v2_index_info_handle info, bool *read_only, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_type_set_build_combine_callback)
+	(duckdb_v2_index_type_handle type, duckdb_v2_index_type_build_combine_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_type_set_build_finalize_callback)
+	(duckdb_v2_index_type_handle type, duckdb_v2_index_type_build_finalize_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_type_set_build_local_init_callback)
+	(duckdb_v2_index_type_handle type, duckdb_v2_index_type_build_local_init_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_type_set_build_sink_callback)
+	(duckdb_v2_index_type_handle type, duckdb_v2_index_type_build_sink_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_index_type_set_vacuum_callback)
 	(duckdb_v2_index_type_handle type, duckdb_v2_index_type_vacuum_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
@@ -5306,6 +5330,24 @@ typedef struct {
 #define duckdb_v2_copy_from_set_table_function duckdb_ext_api.duckdb_v2_copy_from_set_table_function
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_build_info_get_local_state duckdb_ext_api.duckdb_v2_index_build_info_get_local_state
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_build_info_get_max_workers duckdb_ext_api.duckdb_v2_index_build_info_get_max_workers
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_build_info_get_table_row_count duckdb_ext_api.duckdb_v2_index_build_info_get_table_row_count
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_build_info_get_worker_index duckdb_ext_api.duckdb_v2_index_build_info_get_worker_index
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_build_info_set_local_state duckdb_ext_api.duckdb_v2_index_build_info_set_local_state
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_info_get_build_info duckdb_ext_api.duckdb_v2_index_info_get_build_info
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_index_info_get_catalog_name duckdb_ext_api.duckdb_v2_index_info_get_catalog_name
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -5316,6 +5358,19 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_index_info_is_read_only duckdb_ext_api.duckdb_v2_index_info_is_read_only
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_type_set_build_combine_callback duckdb_ext_api.duckdb_v2_index_type_set_build_combine_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_type_set_build_finalize_callback duckdb_ext_api.duckdb_v2_index_type_set_build_finalize_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_type_set_build_local_init_callback                                                             \
+	duckdb_ext_api.duckdb_v2_index_type_set_build_local_init_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_type_set_build_sink_callback duckdb_ext_api.duckdb_v2_index_type_set_build_sink_callback
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_index_type_set_vacuum_callback duckdb_ext_api.duckdb_v2_index_type_set_vacuum_callback

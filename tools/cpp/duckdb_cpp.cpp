@@ -7806,6 +7806,57 @@ struct IndexTypeAccess {
 		WithExceptionGuard(err, [&]() { RequireIndex(info).Vacuum(); });
 	}
 
+	static auto RequireBuilder(duckdb_v2_index_info_handle info) -> IndexBuilderBase & {
+		return static_cast<IndexBuilderBase &>(RequireIndex(info));
+	}
+
+	static void BuildLocalInit(duckdb_v2_index_info_handle info, duckdb_v2_index_build_info_handle build,
+	                           duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			IndexBuildInput input(build);
+			auto local = RequireBuilder(info).InitLocalInternal(input);
+			duckdb_v2_opaque opaque {local.first, local.second, nullptr};
+			auto rc = duckdb_v2_index_build_info_set_local_state(build, &opaque, nullptr);
+			if (rc != DUCKDB_V2_ERROR_NONE) {
+				local.second(local.first);
+				throw InternalException("the local state of an index build could not be set");
+			}
+		});
+	}
+
+	static auto GetLocal(duckdb_v2_index_build_info_handle build) -> void * {
+		void *local = nullptr;
+		CheckedAPICall(duckdb_v2_index_build_info_get_local_state, build, &local);
+		return local;
+	}
+
+	static void BuildSink(duckdb_v2_index_info_handle info, duckdb_v2_index_build_info_handle build,
+	                      duckdb_v2_data_chunk_handle keys, duckdb_v2_vector_handle row_ids,
+	                      duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			IndexBuildInput input(build);
+			auto key_chunk = HandleFactory::Make<DataChunk>(keys, false);
+			auto row_id_vector = HandleFactory::Make<Vector>(row_ids);
+			RequireBuilder(info).SinkInternal(GetLocal(build), key_chunk, row_id_vector, input);
+		});
+	}
+
+	static void BuildCombine(duckdb_v2_index_info_handle info, duckdb_v2_index_build_info_handle build,
+	                         duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			IndexBuildInput input(build);
+			RequireBuilder(info).CombineInternal(GetLocal(build), input);
+		});
+	}
+
+	static void BuildFinalize(duckdb_v2_index_info_handle info, duckdb_v2_index_build_info_handle build,
+	                          duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			IndexBuildInput input(build);
+			RequireBuilder(info).FinalizeInternal(input);
+		});
+	}
+
 	static void Visit(duckdb_v2_index_info_handle info, void *user_data, bool *stop, duckdb_v2_error_info_handle *err) {
 		WithExceptionGuard(err, [&]() {
 			auto &visit = *static_cast<const std::function<void(VisitedIndex &)> *>(user_data);
@@ -7831,7 +7882,8 @@ auto IndexType::Create(Factory &factory) -> IndexType {
 	return detail::HandleFactory::Make<IndexType>(_h);
 }
 
-auto IndexType::CreateInternal(Factory &factory, const std::string &name, CreateFunction create) -> IndexType {
+auto IndexType::CreateInternal(Factory &factory, const std::string &name, CreateFunction create, bool builder)
+    -> IndexType {
 	using detail::IndexTypeAccess;
 
 	auto result = Create(factory);
@@ -7845,6 +7897,12 @@ auto IndexType::CreateInternal(Factory &factory, const std::string &name, Create
 	CheckedAPICall(duckdb_v2_index_type_set_clear_callback, _h, IndexTypeAccess::Clear);
 	CheckedAPICall(duckdb_v2_index_type_set_size_callback, _h, IndexTypeAccess::Size);
 	CheckedAPICall(duckdb_v2_index_type_set_vacuum_callback, _h, IndexTypeAccess::Vacuum);
+	if (builder) {
+		CheckedAPICall(duckdb_v2_index_type_set_build_local_init_callback, _h, IndexTypeAccess::BuildLocalInit);
+		CheckedAPICall(duckdb_v2_index_type_set_build_sink_callback, _h, IndexTypeAccess::BuildSink);
+		CheckedAPICall(duckdb_v2_index_type_set_build_combine_callback, _h, IndexTypeAccess::BuildCombine);
+		CheckedAPICall(duckdb_v2_index_type_set_build_finalize_callback, _h, IndexTypeAccess::BuildFinalize);
+	}
 	return result;
 }
 
@@ -7929,6 +7987,52 @@ auto IndexType::CreateInput::IsReadOnly() const -> bool {
 	bool read_only = false;
 	CheckedAPICall(duckdb_v2_index_info_is_read_only, static_cast<duckdb_v2_index_info_handle>(info), &read_only);
 	return read_only;
+}
+
+static auto CreateInputBuild(void *info) -> duckdb_v2_index_build_info_handle {
+	duckdb_v2_index_build_info_handle build = nullptr;
+	CheckedAPICall(duckdb_v2_index_info_get_build_info, static_cast<duckdb_v2_index_info_handle>(info), &build);
+	return build;
+}
+
+auto IndexType::CreateInput::GetBuildTableRowCount() const -> std::optional<idx_t> {
+	auto build = CreateInputBuild(info);
+	if (!build) {
+		return std::nullopt;
+	}
+	return IndexBuildInput(build).GetTableRowCount();
+}
+
+auto IndexType::CreateInput::GetBuildMaxWorkers() const -> std::optional<idx_t> {
+	auto build = CreateInputBuild(info);
+	if (!build) {
+		return std::nullopt;
+	}
+	return IndexBuildInput(build).GetMaxWorkers();
+}
+
+IndexBuildInput::IndexBuildInput(void *build) : build(build) {
+}
+
+auto IndexBuildInput::GetWorkerIndex() const -> idx_t {
+	idx_t worker = 0;
+	CheckedAPICall(duckdb_v2_index_build_info_get_worker_index, static_cast<duckdb_v2_index_build_info_handle>(build),
+	               &worker);
+	return worker;
+}
+
+auto IndexBuildInput::GetMaxWorkers() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_index_build_info_get_max_workers, static_cast<duckdb_v2_index_build_info_handle>(build),
+	               &count);
+	return count;
+}
+
+auto IndexBuildInput::GetTableRowCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_index_build_info_get_table_row_count,
+	               static_cast<duckdb_v2_index_build_info_handle>(build), &count);
+	return count;
 }
 
 auto IndexType::CreateInput::GetUserDataInternal() const -> void * {
