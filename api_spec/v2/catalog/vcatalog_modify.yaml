@@ -23,8 +23,9 @@ module: vcatalog_modify
 # with `[[vcatalog_table_builder_set_column_value]]`: DuckDB then leaves them out of the rows instead of evaluating a
 # default.
 #
-# The callbacks of one modification never run concurrently, and run in the transaction of the statement, which rolls
-# back with it. A statement with `RETURNING` returns the rows the sink callback reports, see
+# The callbacks of one modification never run concurrently, and the modifications of the actions of a `MERGE INTO` run
+# one after the other: an action begins once the one before it finished. The callbacks run in the transaction of the
+# statement, which rolls back with it. A statement with `RETURNING` returns the rows the sink callback reports, see
 # `[[vcatalog_table_modify_sink_get_returning_chunk]]`.
 
 #-----------------------------------------------------------------------------------------------------------------------
