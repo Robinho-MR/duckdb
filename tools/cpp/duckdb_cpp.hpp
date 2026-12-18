@@ -113,6 +113,7 @@ class CustomType;
 class CastFunction;
 class PragmaFunction;
 class LogSink;
+class CoordinateSystemProvider;
 class IndexType;
 class IndexStrategy;
 class Index;
@@ -1688,6 +1689,9 @@ public:
 	/// @throws InvalidInputException When the name or write callback is missing, or the name is taken, by a sink
 	/// DuckDB provides itself or by one registered before.
 	auto Register(LogSink &log_sink) -> void;
+	/// Registers the coordinate system provider, after any provider registered before: see `CoordinateSystemProvider`.
+	/// Not transactional; the provider lives as long as the database. Unstable API.
+	auto Register(std::unique_ptr<CoordinateSystemProvider> provider) -> void;
 	/// Registers the index type, making it known under its name to every connection. Not transactional; the index
 	/// type lives as long as the database. An index type made with `IndexType::Create<INDEX>` builds indexes of
 	/// `INDEX`; one without a class is only listed by `duckdb_index_types()`, and `CREATE INDEX ... USING <name>`
@@ -1795,6 +1799,9 @@ public:
 	/// @throws InvalidInputException When the name or write callback is missing, or the name is taken, by a sink
 	/// DuckDB provides itself or by one registered before.
 	auto Register(LogSink &log_sink) -> void;
+	/// Registers the coordinate system provider, after any provider registered before: see `CoordinateSystemProvider`.
+	/// Not transactional; the provider lives as long as the database. Unstable API.
+	auto Register(std::unique_ptr<CoordinateSystemProvider> provider) -> void;
 	/// Registers the secret function, defining its secret type when it is the type's first provider. Not
 	/// transactional; the function lives as long as the database. The function object remains valid; user data set via
 	/// `SetUserData` is consumed by the first registration.
@@ -7796,6 +7803,45 @@ public:
 
 private:
 	explicit MacroFunction(void *impl);
+};
+
+//----------------------------------------------------------------------------------------------------------------------
+// Coordinate System Provider
+//----------------------------------------------------------------------------------------------------------------------
+
+/// The definition a `CoordinateSystemProvider` resolves a name to. Any part may be empty. `auth_name` and `code`
+/// identify the coordinate system as `AUTH:CODE`, e.g. `EPSG` and `4326`; `projjson` and `wkt2` are its full definition
+/// in PROJJSON and WKT2:2019. Give at least one full definition: without one, DuckDB can only refer to the coordinate
+/// system by its name. Unstable API.
+struct CoordinateSystemDefinition {
+	std::string auth_name;
+	std::string code;
+	std::string projjson;
+	std::string wkt2;
+};
+
+/// Code of your own that resolves the names of coordinate systems, such as `EPSG:4326`, to their definitions: it makes
+/// `GEOMETRY('EPSG:4326')` bind and `duckdb_coordinate_systems()` list it. Register one with `Instance::Register` or
+/// `Extension::Register`.
+///
+/// A name is looked up in the coordinate systems DuckDB provides itself first, then in those resolved before, then in
+/// the registered providers in registration order. A resolved definition is kept for as long as the database lives, so
+/// a provider is asked for a name at most once. The methods are never called concurrently for one database. An
+/// exception a method throws fails the statement that looked the coordinate system up or listed them. Unstable API.
+class CoordinateSystemProvider {
+public:
+	virtual ~CoordinateSystemProvider() = default;
+
+	/// Resolves `name`, as written in the query. Called under the catalog lock: must not run queries.
+	/// @return The definition, or `std::nullopt` when the provider does not know the name.
+	virtual std::optional<CoordinateSystemDefinition> Lookup(std::string_view name) = 0;
+
+	/// The names of the coordinate systems the provider knows, for `duckdb_coordinate_systems()`. Each must resolve
+	/// through `Lookup`. Called under the catalog lock, like `Lookup`. Defaults to none: the coordinate systems of the
+	/// provider are then listed once they were looked up.
+	virtual std::vector<std::string> List() {
+		return {};
+	}
 };
 
 //----------------------------------------------------------------------------------------------------------------------

@@ -87,6 +87,21 @@ void DiscardBatch(duckdb::cxx::CopyFunction::CopyToBatchInput &) {
 void DiscardFlush(duckdb::cxx::CopyFunction::CopyToFlushInput &) {
 }
 
+// Resolves the one coordinate system DEMO:1.
+class DemoCoordinateSystems final : public duckdb::cxx::CoordinateSystemProvider {
+public:
+	std::optional<duckdb::cxx::CoordinateSystemDefinition> Lookup(std::string_view name) override {
+		if (name != "DEMO:1") {
+			return std::nullopt;
+		}
+		duckdb::cxx::CoordinateSystemDefinition definition;
+		definition.auth_name = "DEMO";
+		definition.code = "1";
+		definition.wkt2 = R"(GEOGCRS["Demo"])";
+		return definition;
+	}
+};
+
 } // namespace
 
 //! The default value of the option cpp_demo_budget, which a test changes to register another definition
@@ -142,4 +157,7 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(duckdb::cxx::Extension &extension, duckdb::cxx::
 	    .SetType(context.GetFactory().ParseType("BIGINT"))
 	    .SetDefaultValue(duckdb::cxx::Value::Create(context.GetFactory(), cpp_api_static_demo_budget_default));
 	extension.Register(budget);
+
+	// Register a coordinate system provider through the extension.
+	extension.Register(std::unique_ptr<duckdb::cxx::CoordinateSystemProvider>(new DemoCoordinateSystems()));
 }

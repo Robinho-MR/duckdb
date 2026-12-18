@@ -2451,11 +2451,36 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_set_local_state)
 	(duckdb_v2_aggregate_function_window_info_handle info, duckdb_v2_opaque *state, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_coordinate_system_info_set)
+	(duckdb_v2_coordinate_system_info_handle info, const char *auth_name, idx_t auth_name_length, const char *code,
+	 idx_t code_length, const char *projjson, idx_t projjson_length, const char *wkt2, idx_t wkt2_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_coordinate_system_list_add_name)
+	(duckdb_v2_coordinate_system_list_handle list, const char *name, idx_t name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_coordinate_system_provider_create)
+	(duckdb_v2_coordinate_system_provider_handle *provider, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_coordinate_system_provider_destroy)
+	(duckdb_v2_coordinate_system_provider_handle *provider);
+	DUCKDB_V2_ERROR(*duckdb_v2_coordinate_system_provider_set_list_callback)
+	(duckdb_v2_coordinate_system_provider_handle provider,
+	 duckdb_v2_coordinate_system_provider_list_callback_fn callback, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_coordinate_system_provider_set_lookup_callback)
+	(duckdb_v2_coordinate_system_provider_handle provider,
+	 duckdb_v2_coordinate_system_provider_lookup_callback_fn callback, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_coordinate_system_provider_set_user_data)
+	(duckdb_v2_coordinate_system_provider_handle provider, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_coordinate_system_provider)
+	(duckdb_v2_extension_handle extension, duckdb_v2_coordinate_system_provider_handle provider,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_index_scan_info_get_row_filter)
 	(duckdb_v2_index_scan_info_handle scan, const int64_t **row_ids, idx_t *count, bool *present,
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_index_scan_init_info_request_row_filter)
 	(duckdb_v2_index_scan_init_info_handle init, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_register_coordinate_system_provider)
+	(duckdb_v2_instance_handle instance, duckdb_v2_coordinate_system_provider_handle provider,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_filter_prune_get_arg_count)
 	(duckdb_v2_scalar_function_filter_prune_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_filter_prune_get_arg_stats)
@@ -5605,11 +5630,43 @@ typedef struct {
 	duckdb_ext_api.duckdb_v2_aggregate_function_window_set_local_state
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_coordinate_system_info_set duckdb_ext_api.duckdb_v2_coordinate_system_info_set
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_coordinate_system_list_add_name duckdb_ext_api.duckdb_v2_coordinate_system_list_add_name
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_coordinate_system_provider_create duckdb_ext_api.duckdb_v2_coordinate_system_provider_create
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_coordinate_system_provider_destroy duckdb_ext_api.duckdb_v2_coordinate_system_provider_destroy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_coordinate_system_provider_set_list_callback                                                         \
+	duckdb_ext_api.duckdb_v2_coordinate_system_provider_set_list_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_coordinate_system_provider_set_lookup_callback                                                       \
+	duckdb_ext_api.duckdb_v2_coordinate_system_provider_set_lookup_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_coordinate_system_provider_set_user_data                                                             \
+	duckdb_ext_api.duckdb_v2_coordinate_system_provider_set_user_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_extension_register_coordinate_system_provider                                                        \
+	duckdb_ext_api.duckdb_v2_extension_register_coordinate_system_provider
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_index_scan_info_get_row_filter duckdb_ext_api.duckdb_v2_index_scan_info_get_row_filter
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_index_scan_init_info_request_row_filter                                                              \
 	duckdb_ext_api.duckdb_v2_index_scan_init_info_request_row_filter
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_instance_register_coordinate_system_provider                                                         \
+	duckdb_ext_api.duckdb_v2_instance_register_coordinate_system_provider
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_scalar_function_filter_prune_get_arg_count                                                           \

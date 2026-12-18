@@ -82,6 +82,10 @@ TEST_CASE("Test loading a statically linked V2 C API extension", "[capi_v2]") {
 	auto copied_rows = con.Query("SELECT sum(i) FROM cpp_demo_target");
 	REQUIRE(CHECK_COLUMN(copied_rows, 0, {3}));
 
+	// It registered a coordinate system provider, which resolves DEMO:1
+	auto crs = con.Query("SELECT st_crs('POINT(1 2)'::GEOMETRY('DEMO:1'))");
+	REQUIRE(CHECK_COLUMN(crs, 0, {"DEMO:1"}));
+
 	// Loading it a second time is a no-op rather than an error
 	db.LoadStaticCAPIExtensionV2("cpp_api_static_demo", cpp_api_static_demo_init_c_api_v2);
 }
