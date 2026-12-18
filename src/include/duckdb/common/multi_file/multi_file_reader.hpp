@@ -88,6 +88,8 @@ public:
 	static constexpr column_t COLUMN_IDENTIFIER_FILENAME = UINT64_C(9223372036854775808);
 	static constexpr column_t COLUMN_IDENTIFIER_FILE_ROW_NUMBER = UINT64_C(9223372036854775809);
 	static constexpr column_t COLUMN_IDENTIFIER_FILE_INDEX = UINT64_C(9223372036854775810);
+	//! The virtual column ids of the columns the "virtual_columns" option declares start here (2^63 + 2^32)
+	static constexpr column_t COLUMN_IDENTIFIER_DECLARED_VIRTUAL_START = UINT64_C(9223372041149743104);
 	// Reserved field id used for the "_file" field according to the iceberg spec (used for file_row_number)
 	static constexpr int32_t ORDINAL_FIELD_ID = 2147483645;
 	// Reserved field id used for the "_pos" field according to the iceberg spec (used for file_row_number)

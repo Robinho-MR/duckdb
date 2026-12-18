@@ -2268,9 +2268,15 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_register_database_access)
 	(duckdb_v2_table_function_bind_info_handle info, const char *database, idx_t database_length,
 	 DUCKDB_V2_TABLE_DATABASE_ACCESS access, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_set_reader_option)
+	(duckdb_v2_table_function_bind_info_handle info, const char *name, idx_t name_length, duckdb_v2_value_handle value,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_set_statement_result)
 	(duckdb_v2_table_function_bind_info_handle info, DUCKDB_V2_TABLE_STATEMENT_RESULT result,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_file_reader)
+	(duckdb_v2_table_function_handle function, const char *reader_name, idx_t reader_name_length,
+	 duckdb_v2_logical_type_handle file_type, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_at_clause_get_unit)
 	(duckdb_v2_vcatalog_at_clause_handle at_clause, const char **unit, idx_t *unit_length,
 	 duckdb_v2_error_info_handle *err);
@@ -2403,6 +2409,9 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_sink_get_state)
 	(duckdb_v2_vcatalog_table_modify_sink_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_scan_bind_set_reader_option)
+	(duckdb_v2_vcatalog_table_scan_bind_info_handle info, const char *name, idx_t name_length,
+	 duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_transaction_begin_get_start_time)
 	(duckdb_v2_vcatalog_transaction_begin_info_handle info, int64_t *micros, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_modify_plan_callback)
@@ -3428,7 +3437,9 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	    duckdb_v2_table_function_bind_get_expected_column_type;
 	result.duckdb_v2_table_function_bind_register_database_access =
 	    duckdb_v2_table_function_bind_register_database_access;
+	result.duckdb_v2_table_function_bind_set_reader_option = duckdb_v2_table_function_bind_set_reader_option;
 	result.duckdb_v2_table_function_bind_set_statement_result = duckdb_v2_table_function_bind_set_statement_result;
+	result.duckdb_v2_table_function_set_file_reader = duckdb_v2_table_function_set_file_reader;
 	result.duckdb_v2_vcatalog_at_clause_get_unit = duckdb_v2_vcatalog_at_clause_get_unit;
 	result.duckdb_v2_vcatalog_at_clause_get_value = duckdb_v2_vcatalog_at_clause_get_value;
 	result.duckdb_v2_vcatalog_attach_set_read_only = duckdb_v2_vcatalog_attach_set_read_only;
@@ -3491,6 +3502,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_vcatalog_table_modify_sink_get_returning_chunk =
 	    duckdb_v2_vcatalog_table_modify_sink_get_returning_chunk;
 	result.duckdb_v2_vcatalog_table_modify_sink_get_state = duckdb_v2_vcatalog_table_modify_sink_get_state;
+	result.duckdb_v2_vcatalog_table_scan_bind_set_reader_option = duckdb_v2_vcatalog_table_scan_bind_set_reader_option;
 	result.duckdb_v2_vcatalog_transaction_begin_get_start_time = duckdb_v2_vcatalog_transaction_begin_get_start_time;
 	result.duckdb_v2_vcatalog_set_table_modify_plan_callback = duckdb_v2_vcatalog_set_table_modify_plan_callback;
 	result.duckdb_v2_vcatalog_table_modify_begin_writes_files = duckdb_v2_vcatalog_table_modify_begin_writes_files;

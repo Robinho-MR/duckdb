@@ -5376,6 +5376,21 @@ public:
 	/// Lets the function describe a bound call in query plans: see `ToStringCallback`. Unstable API.
 	auto SetToStringCallback(ToStringCallback callback) & -> TableFunction &;
 
+	/// Makes the function list the files a registered multi-file reader reads, e.g. `read_parquet` or `read_csv`. The
+	/// exec callback produces one file per row, in a single column of `file_type`: a VARCHAR path, or a STRUCT with a
+	/// VARCHAR `filename` field whose other fields are the options to open the file with - next to the options of the
+	/// file system and `filter_query`, `column_values`, `row_count` and `column_statistics` describe the file without
+	/// opening it. A call of the function is then a scan of the files by the reader, which declares the columns: the
+	/// bind callback declares none, and may set the reader's options via `BindInput::SetReaderOption`. The data
+	/// source runs lazily on one thread, as the scan asks for files. A filter pushdown callback is called with the
+	/// filters of the scan, on the reader's columns, before the scan asks for further files. Registration rejects an
+	/// operator, projection pushdown, virtual columns, and the progress, stats, partitioning, partition data, claim
+	/// batch, metrics, get bind info and to string callbacks, and fails when no multi-file reader of that name is
+	/// registered. Unstable API.
+	/// @param reader The name of the registered multi-file reader.
+	/// @param file_type VARCHAR, or a STRUCT with a VARCHAR `filename` field.
+	auto SetFileReader(const std::string &reader, const LogicalType &file_type) & -> TableFunction &;
+
 	/// Where the input of the function's operator comes from; see `SetOperator`.
 	enum class OperatorInput : uint8_t {
 		/// The positional arguments of a call are the columns of the input, one row per set of arguments.
@@ -5497,6 +5512,11 @@ public:
 		/// Unstable API.
 		/// @throws Exception When no database of that name is attached.
 		auto RegisterDatabaseAccess(std::string_view database, DatabaseAccess access) -> void;
+		/// Sets a named parameter of the reader of a function that lists the files of a reader (see
+		/// `TableFunction::SetFileReader`), e.g. `schema`, `union_by_name` or `cast_mode`. Cast to the type the reader
+		/// declares for it, and validated when the reader binds, right after the bind callback. Unstable API.
+		/// @throws InvalidInputException When the function lists no files, or the reader has no such parameter.
+		auto SetReaderOption(const std::string &name, const Value &value) -> void;
 
 	private:
 		BindInput(void *args, void *result, void *context) : FunctionBindInput(args, context), result(result) {
@@ -9547,6 +9567,12 @@ public:
 		/// `OrderPreservation::INSERTION_ORDER`.
 		/// @throws InvalidInputException When order is not a declared enum value.
 		auto SetOrderPreservation(OrderPreservation order) -> void;
+
+		/// Sets a named parameter of the reader of a scan function that lists the files of a reader (see
+		/// `TableFunction::SetFileReader`). The reader must produce the columns of the table: without a `schema`
+		/// option, it reads them from the files by name. Unstable API.
+		/// @throws InvalidInputException When the scan function lists no files, or the reader has no such parameter.
+		auto SetReaderOption(const std::string &name, const Value &value) -> void;
 
 	private:
 		ScanBindInput(void *info, void *transaction, void *context);

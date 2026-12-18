@@ -57,7 +57,6 @@ TEST_CASE("TableFunctionMultiFileList lists the files a table function produces"
 	SECTION("The first column must hold files") {
 		REQUIRE_THROWS_WITH(TableFunctionMultiFileList(context, Identifier("test_all_types"), {}),
 		                    Catch::Contains("its first column must be a VARCHAR path or a file struct"));
-		// a function with a local state cannot be run outside of a pipeline
 		REQUIRE_THROWS_WITH(TableFunctionMultiFileList(context, Identifier("range"), {Value::BIGINT(3)}),
 		                    Catch::Contains("cannot provide a file list"));
 		REQUIRE_THROWS_WITH(TableFunctionMultiFileList(context, Identifier("no_such_function"), {Value(glob)}),

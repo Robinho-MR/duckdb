@@ -668,7 +668,8 @@ static ColumnMapResult MapColumnToLocal(ClientContext &context, const MultiFileC
 
 static unique_ptr<Expression> ConstructMapExpression(ClientContext &context, MultiFileLocalIndex local_idx,
                                                      ColumnMapResult &mapping, const LogicalType &global_column_type,
-                                                     const LogicalType &local_column_type, bool is_trivially_mappable) {
+                                                     const LogicalType &local_column_type, bool is_trivially_mappable,
+                                                     bool try_cast) {
 	unique_ptr<Expression> expr = make_uniq<BoundReferenceExpression>(local_column_type, local_idx.GetIndex());
 	if (mapping.column_map.type().id() == LogicalTypeId::TUPLE) {
 		// A pushed-down extract already selects the source column; retain only its child mapping.
@@ -686,7 +687,7 @@ static unique_ptr<Expression> ConstructMapExpression(ClientContext &context, Mul
 			expr = BoundCastExpression::Create(std::move(expr), global_column_type,
 			                                   BoundCastInfo(DefaultCasts::ReinterpretCast));
 		} else if (local_column_type != global_column_type) {
-			expr = BoundCastExpression::AddCastToType(context, std::move(expr), global_column_type);
+			expr = BoundCastExpression::AddCastToType(context, std::move(expr), global_column_type, try_cast);
 		}
 		return expr;
 	}
@@ -954,7 +955,7 @@ ResultColumnMapping MultiFileColumnMapper::CreateColumnMappingByMapper(const Col
 		}
 
 		const auto &global_column = *global_column_p;
-		if (reader.UseCastMap()) {
+		if (reader.UseCastMap() && !reader_data.try_cast) {
 			// reader is responsible for converting types - perform a top-level match only
 			auto entry = mapper.Find(global_column);
 			if (!entry.IsValid()) {
@@ -1002,8 +1003,8 @@ ResultColumnMapping MultiFileColumnMapper::CreateColumnMappingByMapper(const Col
 			auto local_index = std::move(root_map.column_index);
 			auto local_id = local_index->GetPrimaryIndex();
 			auto &local_type = local_columns[local_id].type;
-			auto expr =
-			    ConstructMapExpression(context, local_idx, root_map, global_column.type, local_type, trivial_map);
+			auto expr = ConstructMapExpression(context, local_idx, root_map, global_column.type, local_type,
+			                                   trivial_map, reader_data.try_cast);
 			reader_data.expressions.push_back(ApplyPushdownExtract(context, std::move(expr), global_id));
 			MultiFileColumnMap index_mapping(std::move(*root_map.mapping), local_type, global_id.GetScanType(),
 			                                 FilterConversionType::CANNOT_CONVERT);
@@ -1029,14 +1030,16 @@ ResultColumnMapping MultiFileColumnMapper::CreateColumnMappingByMapper(const Col
 			// a nested field is read with its type in the file, so map it to its global type before a pushed cast
 			map_type = GetExtractedFieldType(global_column.type, global_id);
 		}
-		auto expr = ConstructMapExpression(context, local_idx, column_map, map_type, local_column_type, trivial_map);
+		auto expr = ConstructMapExpression(context, local_idx, column_map, map_type, local_column_type, trivial_map,
+		                                   reader_data.try_cast);
 		if (map_type != global_column_type) {
-			expr = BoundCastExpression::AddCastToType(context, std::move(expr), global_column_type);
+			expr =
+			    BoundCastExpression::AddCastToType(context, std::move(expr), global_column_type, reader_data.try_cast);
 		}
 		reader_data.expressions.push_back(std::move(expr));
 		auto filter_conversion = trivial_map ? FilterConversionType::COPY_DIRECTLY : FilterConversionType::CAST_FILTER;
-		if (map_type != global_column_type) {
-			// the filter is on the cast value, so it is evaluated after the mapping and the cast
+		if (map_type != global_column_type || (reader_data.try_cast && local_column_type != map_type)) {
+			// the filter is on the cast value (a TRY_CAST turns values into NULL), so it is evaluated after the cast
 			filter_conversion = FilterConversionType::CANNOT_CONVERT;
 		}
 

@@ -73,7 +73,7 @@ void Attach(duckdb_v2_vcatalog_attach_info_handle info, duckdb_v2_vcatalog_datab
 
 // The transaction state is the store itself, so that the probe recognizes it
 void Begin(duckdb_v2_vcatalog_transaction_begin_info_handle info, duckdb_v2_vcatalog_database_handle database,
-           duckdb_v2_error_info_handle *err) {
+           duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
 	auto state = GetState(database, err);
 	if (!state) {
 		return;

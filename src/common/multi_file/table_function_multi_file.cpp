@@ -924,6 +924,9 @@ vector<PartitionStatistics> TableFunctionMultiFileWrapper::GetPartitionStats(Cli
                                                                              GetPartitionStatsInput &input) {
 	vector<PartitionStatistics> result;
 	auto &bind_data = input.bind_data->Cast<MultiFileBindData>();
+	if (MultiFileFileValues::TryGetRowCountPartitionStats(*bind_data.file_list, result)) {
+		return result;
+	}
 	if (bind_data.file_list->GetExpandResult() != FileExpandResult::SINGLE_FILE ||
 	    bind_data.union_readers.size() != 1) {
 		return result;

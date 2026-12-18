@@ -2897,7 +2897,9 @@ functions:
       table as the declared columns. Its bind callback is not invoked, and need not be set: a scan is bound by the
       callback set via `[[vcatalog_scan_set_bind_callback]]` instead, whose bind data the callbacks of the function
       receive. Its "get bind info" callback is not invoked either. A scan produces the columns of the table only: the
-      table has no `rowid`.
+      table has no `rowid`. A function that lists the files of a reader (see `[[table_function_set_file_reader]]`) scans
+      the table with the reader, which must produce the columns of the table; the scan bind callback sets the reader's
+      options via `[[vcatalog_table_scan_bind_set_reader_option]]`.
 
       DuckDB assumes that scanning the table again within one query produces the same rows, as it does for its own
       tables, and may then scan it once where a query refers to it twice, or not at all where its rows are not needed.
@@ -3035,6 +3037,41 @@ functions:
       order:
         type: ORDER_PRESERVATION
         description: The order guarantee of the produced rows.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_scan_bind_set_reader_option:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets a named parameter of the reader of a scan function in reader mode (see `[[table_function_set_file_reader]]`),
+      as `[[table_function_bind_set_reader_option]]` does for a call of the function.
+
+      The columns the reader produces must be the columns of the table, in order, by name and type. Without a `schema`
+      option, the reader reads the table's columns from the files by name, and a column a file does not have is NULL.
+      Fails with `ERROR_INPUT_INVALID` when the scan function is not in reader mode, or the reader has no parameter of
+      that name. The name and the value are borrowed and copied.
+    parameters:
+      info:
+        type: vcatalog_table_scan_bind_info
+        description: The scan bind info handle.
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the reader's parameter. Borrowed and copied.
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` need not be null-terminated and may be NULL only when this is
+          0.
+      value:
+        type: value
+        description: The value of the parameter. Borrowed and copied.
       err:
         type: error_info
         indirection: 1
