@@ -117,3 +117,27 @@ TEST_CASE("Stable C++API: log sink errors", "[cpp_api]") {
 		REQUIRE_THROWS_MATCHES(db.Register(sink), Exception, HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
 	}
 }
+
+TEST_CASE("Stable C++API: a registered log type can be enabled", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+
+	REQUIRE_THROWS(conn.Execute("CALL enable_logging('CppRegisteredLogType')").Drain());
+
+	auto log_type = LogType::Create(db.GetFactory());
+	log_type.SetName("CppRegisteredLogType").SetLevel(LogLevel::LOG_WARNING);
+	db.Register(log_type);
+	conn.Execute("CALL enable_logging('CppRegisteredLogType')").Drain();
+	conn.Log(LogLevel::LOG_WARNING, "typed entry", "CppRegisteredLogType");
+	auto result = conn.Execute("SELECT count(*) FROM duckdb_logs WHERE type = 'CppRegisteredLogType'");
+	auto chunk = result.FetchChunk();
+	auto view = chunk.GetVector(0).GetView();
+	REQUIRE(view.Data<int64_t>()[view.SelAt(0)] == 1);
+
+	// The name is taken, and a log type needs one
+	auto duplicate = LogType::Create(db.GetFactory());
+	duplicate.SetName("CppRegisteredLogType");
+	REQUIRE_THROWS(db.Register(duplicate));
+	auto unnamed = LogType::Create(db.GetFactory());
+	REQUIRE_THROWS(db.Register(unnamed));
+}

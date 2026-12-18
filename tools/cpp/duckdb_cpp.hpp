@@ -112,6 +112,7 @@ class CustomType;
 class CastFunction;
 class PragmaFunction;
 class LogSink;
+class LogType;
 class IndexType;
 class MacroFunction;
 class ReplacementScan;
@@ -1659,6 +1660,11 @@ public:
 	/// @throws InvalidInputException When the name or write callback is missing, or the name is taken, by a sink
 	/// DuckDB provides itself or by one registered before.
 	auto Register(LogSink &log_sink) -> void;
+	/// Registers the log type, making its name known to the logging configuration. Not transactional; the log type
+	/// lives as long as the database.
+	/// @throws InvalidInputException When the name is missing, or taken by a log type DuckDB provides itself or by
+	/// one registered before.
+	auto Register(LogType &log_type) -> void;
 	/// Registers the index type, making it known under its name to every connection. Not transactional; the index
 	/// type lives as long as the database. It has no behaviour yet: `duckdb_index_types()` lists it, and
 	/// `CREATE INDEX ... USING <name>` fails.
@@ -1765,6 +1771,11 @@ public:
 	/// @throws InvalidInputException When the name or write callback is missing, or the name is taken, by a sink
 	/// DuckDB provides itself or by one registered before.
 	auto Register(LogSink &log_sink) -> void;
+	/// Registers the log type, making its name known to the logging configuration. Not transactional; the log type
+	/// lives as long as the database.
+	/// @throws InvalidInputException When the name is missing, or taken by a log type DuckDB provides itself or by
+	/// one registered before.
+	auto Register(LogType &log_type) -> void;
 	/// Registers the secret function, defining its secret type when it is the type's first provider. Not
 	/// transactional; the function lives as long as the database. The function object remains valid; user data set via
 	/// `SetUserData` is consumed by the first registration.
@@ -7472,6 +7483,32 @@ enum class LogScope : uint8_t {
 	CONNECTION = 20,
 	/// Written by a thread executing a query, carrying the thread id next to the connection's ids.
 	THREAD = 30,
+};
+
+/// A log type of your own: a name `CALL enable_logging('<name>')` accepts and the `log_type` of the `Log` functions
+/// write entries under, with a level its entries are written at. Create one through a `Factory` of the database it
+/// will be registered in, give it a name, then register it with `Instance::Register` or `Extension::Register`. Its
+/// entries are plain text.
+class LogType final : public detail::Handle<LogType> {
+	friend detail::HandleFactory;
+
+public:
+	LogType(LogType &&) noexcept = default;
+	LogType &operator=(LogType &&) noexcept = default;
+
+	~LogType() override;
+
+	/// Creates an empty LogType through `factory`, at level `LogLevel::LOG_INFO`. Register it through an `Instance` or
+	/// an `Extension` of the factory's database.
+	static auto Create(Factory &factory) -> LogType;
+
+	/// Sets the name of the log type, matched case-sensitively. Required.
+	auto SetName(const std::string &name) & -> LogType &;
+	/// Sets the level the entries of the log type are written at.
+	auto SetLevel(LogLevel level) & -> LogType &;
+
+private:
+	explicit LogType(void *impl);
 };
 
 /// Code of your own that receives DuckDB's log entries. Create one through a `Factory` of the database it will be
