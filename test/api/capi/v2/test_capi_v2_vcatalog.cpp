@@ -4174,10 +4174,11 @@ TEST_CASE("V2 vcatalog: statements are offered to the query pushdown callback", 
 		recorder.claim_pushdown = false;
 		REQUIRE(Contains(ErrorText(conn, "SELECT only_remote_function(name) FROM v.main.t1"), "only_remote_function"));
 	}
-	SECTION("a modification is offered, and fails when not claimed") {
+	SECTION("a modification is offered, and runs as without pushdown when not claimed") {
 		recorder.pushdowns = 0;
+		// the vcatalog has no modify callbacks
 		auto error = ErrorText(conn, "DELETE FROM v.main.t1 WHERE id = 1");
-		REQUIRE(Contains(error, "did not take the statement"));
+		REQUIRE(Contains(error, "DELETE is not supported"));
 		REQUIRE(recorder.pushdowns >= 1);
 		REQUIRE(recorder.last_pushdown_kind == DUCKDB_V2_VCATALOG_PUSHDOWN_KIND_QUERY);
 		REQUIRE(Contains(recorder.last_pushdown_sql, "DELETE FROM main.t1"));
@@ -4197,8 +4198,19 @@ TEST_CASE("V2 vcatalog: statements are offered to the query pushdown callback", 
 		REQUIRE(Contains(recorder.last_pushdown_sql, "DROP TABLE"));
 		REQUIRE(RunSql(conn, "ALTER TABLE v.main.t1 ADD COLUMN k INTEGER") == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(Contains(recorder.last_pushdown_sql, "ALTER TABLE"));
+		// a statement that is not claimed goes through the callbacks, as without pushdown
 		recorder.claim_pushdown = false;
-		REQUIRE(Contains(ErrorText(conn, "DROP TABLE v.main.t1"), "did not take the statement"));
+		REQUIRE(RunSql(conn, "CREATE TABLE v.main.made_here(i INTEGER)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.table_creates == 1);
+		REQUIRE(recorder.last_create == "made_here");
+		REQUIRE(Contains(recorder.last_pushdown_sql, "CREATE TABLE"));
+		auto drops = recorder.table_drops;
+		REQUIRE(RunSql(conn, "DROP TABLE v.main.made_here") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.table_drops == drops + 1);
+		REQUIRE(Contains(ErrorText(conn, "DROP TABLE v.main.t1"), "the table is built in"));
+		// the vcatalog has no alter callback
+		REQUIRE(Contains(ErrorText(conn, "ALTER TABLE v.main.t2 ADD COLUMN k INTEGER"), "not supported"));
+		REQUIRE(Contains(recorder.last_pushdown_sql, "ALTER TABLE"));
 	}
 	SECTION("CONNECT needs to be enabled") {
 		REQUIRE(Contains(ErrorText(conn, "CONNECT v"), "does not support CONNECT"));

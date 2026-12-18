@@ -190,7 +190,8 @@ private:
 	void TrackLocalTable(const TableFunctionRef &ref);
 	void TrackLocalTable(const SubqueryRef &ref);
 
-	void FinishPushdown(unique_ptr<SQLStatement> &statement, CatalogPushdownResult result);
+	//! Returns whether the statement was replaced by its remote execution, rather than declined by the catalog
+	bool FinishPushdown(unique_ptr<SQLStatement> &statement, CatalogPushdownResult result);
 	void FinishPushdown(unique_ptr<QueryNode> &node, CatalogPushdownResult result);
 	unique_ptr<TableRef> CreateRemoteFunctionRef(CatalogPushdownResult &result, unique_ptr<QueryNode> node);
 	bool RefersToLocalTable(const ColumnRefExpression &col_ref) const;

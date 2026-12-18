@@ -9318,7 +9318,9 @@ public:
 		auto EnableQueryPushdown() -> void;
 		/// Enables query pushdown, and declares that the backing store runs DuckDB's SQL: DuckDB also offers
 		/// recursive CTEs, modifications of the database, queries it cannot bind itself and the `CREATE`, `DROP` and
-		/// `ALTER` statements on the database. Read them with `QueryPushdownInput::GetSQL`.
+		/// `ALTER` statements on the database. Read them with `QueryPushdownInput::GetSQL`. A statement or modification
+		/// that is not claimed is bound by DuckDB as without pushdown, e.g. through `VirtualSchemaEntry::CreateTable`
+		/// or `VirtualTableEntry::BeginModification`.
 		auto EnableStatementPushdown() -> void;
 		/// Allows `CONNECT` to the database: every statement of a connected connection is offered to
 		/// `VirtualDatabase::PushdownQuery` as the SQL text the user wrote, and fails when not claimed.
