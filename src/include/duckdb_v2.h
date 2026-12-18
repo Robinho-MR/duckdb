@@ -1691,6 +1691,45 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_connection_create_in_transaction(duckdb_v
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Draws a seed from the random engine of the context's client, the engine `random()` and `SAMPLE` draw from.
+ *
+ * A function that produces random values seeds a generator of its own with it, e.g. once per thread, rather than
+ * drawing every value from the shared engine. After `setseed()` or `duckdb_v2_context_random_set_seed()` the seeds, and
+ * so the values generated from them, repeat; without a seed they also mix in entropy. Thread-safe.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param context The context whose random engine to draw from.
+ * @param seed Receives the seed.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_random_next_seed(duckdb_v2_context_handle context, uint64_t *seed,
+                                                                duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Seeds the random engine of the context's client, as `setseed()` does: the values `random()`, `SAMPLE` and
+ * `duckdb_v2_context_random_next_seed()` draw afterwards repeat for the same seed. Thread-safe.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param context The context whose random engine to seed.
+ * @param seed The seed.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_random_set_seed(duckdb_v2_context_handle context, uint64_t seed,
+                                                               duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Checks whether the query of a context was interrupted, e.g. by `duckdb_v2_connection_interrupt()` or because it ran
  * past the `max_execution_time` setting.
  *

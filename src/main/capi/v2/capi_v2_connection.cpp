@@ -1,4 +1,5 @@
 #include "duckdb/main/capi_v2/capi_v2_internal.hpp"
+#include "duckdb/common/random_engine.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 
 using namespace duckdb::capiv2;
@@ -25,6 +26,27 @@ DUCKDB_V2_ERROR duckdb_v2_connection_create_in_transaction(duckdb_v2_context_han
 		auto &context = Convert(ctx)->context;
 		auto connection = duckdb::make_uniq<CV2Connection>(duckdb::Connection::CreateInTransaction(context));
 		*out_conn = Convert(connection.release());
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_context_random_next_seed(duckdb_v2_context_handle context, uint64_t *seed,
+                                                   duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(context);
+	DUCKDB_CHECK_ARG(seed);
+	return WithErrorHandler(err, [&]() {
+		auto &random_engine = duckdb::RandomEngine::Get(Convert(context)->context);
+		duckdb::lock_guard<duckdb::mutex> guard(random_engine.lock);
+		*seed = random_engine.NextSeed();
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_context_random_set_seed(duckdb_v2_context_handle context, uint64_t seed,
+                                                  duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(context);
+	return WithErrorHandler(err, [&]() {
+		auto &random_engine = duckdb::RandomEngine::Get(Convert(context)->context);
+		duckdb::lock_guard<duckdb::mutex> guard(random_engine.lock);
+		random_engine.SetSeed(seed);
 	});
 }
 

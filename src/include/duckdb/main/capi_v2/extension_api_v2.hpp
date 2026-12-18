@@ -2288,6 +2288,10 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_context_get_transaction_start_time)
 	(duckdb_v2_context_handle context, int64_t *micros, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_random_next_seed)
+	(duckdb_v2_context_handle context, uint64_t *seed, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_random_set_seed)
+	(duckdb_v2_context_handle context, uint64_t seed, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3298,6 +3302,8 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_aggregate_function_combine_get_arena = duckdb_v2_aggregate_function_combine_get_arena;
 	result.duckdb_v2_aggregate_function_update_get_arena = duckdb_v2_aggregate_function_update_get_arena;
 	result.duckdb_v2_context_get_transaction_start_time = duckdb_v2_context_get_transaction_start_time;
+	result.duckdb_v2_context_random_next_seed = duckdb_v2_context_random_next_seed;
+	result.duckdb_v2_context_random_set_seed = duckdb_v2_context_random_set_seed;
 	return result;
 }
 

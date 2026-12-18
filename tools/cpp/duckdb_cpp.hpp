@@ -734,6 +734,12 @@ public:
 	/// The file system this context reads and writes through. Borrowed, and valid only while the context is.
 	auto GetFileSystem() const -> FileSystem;
 
+	/// Draws a seed from the client's random engine, the one `random()` and `SAMPLE` use, to seed a generator of your
+	/// own. The seeds repeat after `setseed()` or `SetRandomSeed`. Thread-safe. Unstable API.
+	auto NextRandomSeed() const -> uint64_t;
+	/// Seeds the client's random engine, as `setseed()` does. Thread-safe. Unstable API.
+	auto SetRandomSeed(uint64_t seed) const -> void;
+
 	/// The factory values, types and data chunks are created through in this context.
 	auto GetFactory() -> Factory & {
 		return factory;
