@@ -164,13 +164,17 @@ void SumPlusOneFinalize(duckdb_v2_aggregate_function_finalize_info_handle info, 
 // Registers a sum aggregate `name`(INTEGER) -> BIGINT with the given finalize callback, and destroys the builder
 // handle.
 void RegisterSumAggregate(EnvFixture &fx, std::string_view name,
-                          duckdb_v2_aggregate_function_finalize_callback_fn finalize = SumFinalize) {
+                          duckdb_v2_aggregate_function_finalize_callback_fn finalize = SumFinalize,
+                          idx_t ignored_params = 0) {
 	auto integer = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
 	auto bigint = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
 
 	auto function = MakeAggregate(fx.conn, name);
 	auto sig = AggSigOf(function);
 	AggSigParam(sig, "x", integer);
+	for (idx_t i = 0; i < ignored_params; i++) {
+		AggSigParam(sig, "y" + std::to_string(i), integer);
+	}
 	REQUIRE(duckdb_v2_function_signature_set_return_type(sig, bigint, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_aggregate_function_set_size_callback(function, SumSize, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_aggregate_function_set_init_callback(function, SumInit, nullptr) == DUCKDB_V2_ERROR_NONE);
@@ -458,6 +462,21 @@ TEST_CASE("V2 aggregate: register on connection and execute", "[capi_v2][aggrega
 	        5000LL * 4999 / 2);
 	REQUIRE(AggQueryI64(fx.conn, "SELECT my_sum(r::INTEGER ORDER BY r DESC) FROM range(5000) t(r)") ==
 	        5000LL * 4999 / 2);
+}
+
+TEST_CASE("V2 aggregate: registering a name again adds overloads", "[capi_v2][aggregate_function]") {
+	EnvFixture fx;
+	RegisterSumAggregate(fx, "ov_sum");
+	// ov_sum(x, y) ignores y and adds one
+	RegisterSumAggregate(fx, "ov_sum", SumPlusOneFinalize, 1);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT ov_sum(r::INTEGER) FROM range(10) t(r)") == 45);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT ov_sum(r::INTEGER, 7) FROM range(10) t(r)") == 46);
+
+	// The same signature again replaces that overload only.
+	RegisterSumAggregate(fx, "ov_sum", SumPlusOneFinalize);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT ov_sum(r::INTEGER) FROM range(10) t(r)") == 46);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT ov_sum(r::INTEGER, 7) FROM range(10) t(r)") == 46);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'ov_sum'") == 2);
 }
 
 // ===========================================================================
