@@ -2,8 +2,10 @@
 #include "duckdb_cpp.hpp"
 #include "duckdb_v2.h"
 #include "test_cpp_api.hpp"
+#include "test_helpers.hpp"
 
 #include <string>
+#include <thread>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -191,4 +193,74 @@ TEST_CASE("Stable C++API: connection states are looked up and removed by key", "
 	conn.Execute("PRAGMA cpp_state('remove')").Drain();
 
 	REQUIRE_THROWS_AS(conn.Execute("PRAGMA cpp_state('refuse')").Drain(), InvalidInputException);
+}
+
+// ---------------------------------------------------------------------------
+// A state that keeps the file system of the context it was created in.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string ReadWhole(const FileSystem &fs, const std::string &path) {
+	auto file = fs.OpenFile(path, {FileFlags::READ});
+	char buffer[64];
+	const auto read = file.Read(buffer, sizeof(buffer));
+	return std::string(buffer, read);
+}
+
+struct KeeperResult {
+	bool destroyed = false;
+	std::string read_on_destroy;
+};
+KeeperResult keeper_result;
+
+class FileSystemKeeper : public ContextState {
+public:
+	FileSystemKeeper(FileSystem fs_p, std::string path_p) : fs(std::move(fs_p)), path(std::move(path_p)) {
+	}
+	~FileSystemKeeper() override {
+		keeper_result.read_on_destroy = ReadWhole(fs, path);
+		keeper_result.destroyed = true;
+	}
+
+	FileSystem fs;
+	std::string path;
+};
+
+FileSystemKeeper *kept = nullptr;
+std::string keeper_path;
+
+void KeeperPragma(PragmaFunction::ExecInput &input) {
+	kept = &input.GetContext().GetOrCreateState<FileSystemKeeper>(
+	    "cpp_fs_keeper", [](Context &context) { return new FileSystemKeeper(context.GetFileSystem(), keeper_path); });
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a connection state keeps the file system it was created with", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	keeper_path = duckdb::TestCreatePath("cpp_state_fs.csv");
+	keeper_result = {};
+	kept = nullptr;
+	{
+		auto conn = db.Connect();
+		conn.Execute("COPY (SELECT 'kept' AS a) TO '" + keeper_path + "' (HEADER false)").Drain();
+		auto &factory = conn.GetFactory();
+		auto function = PragmaFunction::Create(factory);
+		function.SetName("cpp_fs_keeper").SetExecCallback(KeeperPragma);
+		function.GetSignature().AddArgs("action", factory.ParseType("VARCHAR"));
+		conn.Register(function);
+		conn.Execute("PRAGMA cpp_fs_keeper('touch')").Drain();
+		REQUIRE(kept != nullptr);
+
+		// from a thread of our own, after the callback returned
+		std::string read_by_thread;
+		std::thread reader([&]() { read_by_thread = ReadWhole(kept->fs, keeper_path); });
+		reader.join();
+		REQUIRE(read_by_thread == "kept\n");
+		REQUIRE_FALSE(keeper_result.destroyed);
+	}
+	// destroyed with the connection, and the file system still worked in its destructor
+	REQUIRE(keeper_result.destroyed);
+	REQUIRE(keeper_result.read_on_destroy == "kept\n");
 }

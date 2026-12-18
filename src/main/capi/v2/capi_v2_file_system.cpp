@@ -98,7 +98,7 @@ DUCKDB_V2_ERROR duckdb_v2_context_get_file_system(duckdb_v2_context_handle conte
 	DUCKDB_CHECK_ARG(context);
 	DUCKDB_CHECK_ARG(out_file_system);
 	*out_file_system = nullptr;
-	return WithErrorHandler(err, [&]() { *out_file_system = Convert(&Convert(context)->file_system); });
+	return WithErrorHandler(err, [&]() { *out_file_system = Convert(&Convert(context)->BorrowFileSystem()); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_instance_get_file_system(duckdb_v2_instance_handle instance,

@@ -50,7 +50,10 @@ static const char CV2_CONTEXT_STATE_TAG = 0;
 //! Connection state set up through the C API: forwards ClientContextState's hooks to the callbacks the init set.
 class CV2ContextState final : public ClientContextState {
 public:
-	CV2ContextState(CV2Context &context, duckdb_v2_context_state_init_callback_fn init, void *init_user_data) {
+	CV2ContextState(CV2Context &context, duckdb_v2_context_state_init_callback_fn init, void *init_user_data)
+	    : file_system(context.file_system) {
+		// the file system the init borrows from the context is the state's own, so it lives as long as the state
+		CV2StateFileSystemScope scope(context, file_system);
 		CV2ContextStateBuilder builder;
 		InvokeWithErrorSlot(
 		    [&](duckdb_v2_error_info_handle *err) { init(Convert(&context), init_user_data, Convert(&builder), err); });
@@ -127,6 +130,26 @@ public:
 	}
 
 private:
+	//! While alive, makes `context` lend `file_system` to the callbacks
+	class CV2StateFileSystemScope {
+	public:
+		CV2StateFileSystemScope(CV2Context &context, CV2FileSystem &file_system)
+		    : context(context), previous(context.state_file_system) {
+			context.state_file_system = &file_system;
+		}
+		~CV2StateFileSystemScope() {
+			context.state_file_system = previous;
+		}
+		CV2StateFileSystemScope(const CV2StateFileSystemScope &) = delete;
+		CV2StateFileSystemScope &operator=(const CV2StateFileSystemScope &) = delete;
+
+	private:
+		CV2Context &context;
+		optional_ptr<CV2FileSystem> previous;
+	};
+
+	//! Declared before the callbacks: the user data, which may hold files opened through it, is destroyed first
+	CV2FileSystem file_system;
 	CV2ContextStateBuilder callbacks;
 };
 
