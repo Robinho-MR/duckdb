@@ -918,8 +918,6 @@ TEST_CASE("V2 aggregate: named-only arguments reach update", "[capi_v2][aggregat
 	duckdb_v2_result_destroy(&result);
 }
 
-} // namespace test_capi_v2
-
 // ===========================================================================
 // Holistic aggregates: framed windows do not build segment trees for them.
 // ===========================================================================
@@ -999,3 +997,5 @@ TEST_CASE("V2 aggregate: holistic property", "[capi_v2][aggregate_function]") {
 	                                                  nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 	duckdb_v2_aggregate_function_destroy(&function);
 }
+
+} // namespace test_capi_v2
