@@ -728,7 +728,8 @@ auto CV2SetReaderOption(const TableFunction &reader, named_argument_map_t &optio
 		auto &option = *typed_kwargs->Find(option_name);
 		option_name = option.name;
 		type = option.type;
-	} else if (signature.GetKwargs()) {
+	} else if (signature.GetKwargs() && !typed_kwargs) {
+		// untyped **kwargs take any option; typed ones only those they declare
 		type = signature.GetKwargs()->GetType();
 	} else {
 		throw InvalidInputException("Multi-file reader %s has no option %s.", reader.name, name);

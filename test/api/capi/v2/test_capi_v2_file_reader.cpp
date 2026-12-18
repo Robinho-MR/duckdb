@@ -283,6 +283,8 @@ struct FileListFixture {
 		REQUIRE(TestCreateTable(fx.factory, &result, nullptr) == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(duckdb_v2_table_function_set_name(result, name.data(), name.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(duckdb_v2_table_function_set_bind_callback(result, FileListBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_table_function_set_filter_pushdown_callback(result, FileListPushdownCb, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
 		REQUIRE(duckdb_v2_data_source_set_init_global_callback(TestSourceOf(result), FileListInitGlobalCb, nullptr) ==
 		        DUCKDB_V2_ERROR_NONE);
 		REQUIRE(duckdb_v2_data_source_set_init_local_callback(TestSourceOf(result), FileListInitLocalCb, nullptr) ==
