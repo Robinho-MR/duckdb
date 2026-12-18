@@ -1,5 +1,8 @@
 #include "core_functions/function_list.hpp"
+#include "core_functions/aggregate/algebraic_functions.hpp"
+#include "core_functions/aggregate/distributive_functions.hpp"
 #include "core_functions/aggregate/holistic_functions.hpp"
+#include "core_functions/aggregate/regression_functions.hpp"
 #include "core_functions/scalar/bit_functions.hpp"
 #include "core_functions/scalar/blob_functions.hpp"
 #include "core_functions/scalar/date_functions.hpp"
