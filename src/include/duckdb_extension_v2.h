@@ -2349,6 +2349,21 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_new_name)
 	(duckdb_v2_vcatalog_table_alter_info_handle info, const char **name, idx_t *name_length,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_comment_get_column_name)
+	(duckdb_v2_vcatalog_comment_info_handle info, const char **name, idx_t *name_length, bool *present,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_comment_get_text)
+	(duckdb_v2_vcatalog_comment_info_handle info, const char **text, idx_t *text_length, bool *present,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_entry_get_column_comment)
+	(duckdb_v2_vcatalog_entry_handle entry, idx_t index, const char **comment, idx_t *comment_length, bool *present,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_entry_get_comment)
+	(duckdb_v2_vcatalog_entry_handle entry, const char **comment, idx_t *comment_length, bool *present,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_comment_callback)
+	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_comment_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_column_path_element)
 	(duckdb_v2_vcatalog_table_alter_info_handle info, idx_t index, const char **name, idx_t *name_length,
 	 duckdb_v2_error_info_handle *err);
@@ -2362,6 +2377,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_using_expression)
 	(duckdb_v2_vcatalog_table_alter_info_handle info, const char **sql, idx_t *sql_length, bool *present,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_view_builder_set_column_comment)
+	(duckdb_v2_vcatalog_view_builder_handle builder, const char *name, idx_t name_length, const char *comment,
+	 idx_t comment_length, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5350,6 +5368,21 @@ typedef struct {
 #define duckdb_v2_vcatalog_table_alter_get_new_name duckdb_ext_api.duckdb_v2_vcatalog_table_alter_get_new_name
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_comment_get_column_name duckdb_ext_api.duckdb_v2_vcatalog_comment_get_column_name
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_comment_get_text duckdb_ext_api.duckdb_v2_vcatalog_comment_get_text
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_entry_get_column_comment duckdb_ext_api.duckdb_v2_vcatalog_entry_get_column_comment
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_entry_get_comment duckdb_ext_api.duckdb_v2_vcatalog_entry_get_comment
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_set_comment_callback duckdb_ext_api.duckdb_v2_vcatalog_set_comment_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_table_alter_get_column_path_element                                                         \
 	duckdb_ext_api.duckdb_v2_vcatalog_table_alter_get_column_path_element
 #endif
@@ -5366,6 +5399,10 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_table_alter_get_using_expression                                                            \
 	duckdb_ext_api.duckdb_v2_vcatalog_table_alter_get_using_expression
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_view_builder_set_column_comment                                                             \
+	duckdb_ext_api.duckdb_v2_vcatalog_view_builder_set_column_comment
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

@@ -21,6 +21,7 @@
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_data/attach_info.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/parser/parsed_data/comment_on_column_info.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
@@ -54,6 +55,7 @@ struct CV2VCatalogDefinition {
 	duckdb_v2_vcatalog_table_create_callback_fn table_create_cb = nullptr;
 	duckdb_v2_vcatalog_table_drop_callback_fn table_drop_cb = nullptr;
 	duckdb_v2_vcatalog_table_alter_callback_fn table_alter_cb = nullptr;
+	duckdb_v2_vcatalog_comment_callback_fn comment_cb = nullptr;
 	duckdb_v2_vcatalog_view_create_callback_fn view_create_cb = nullptr;
 	duckdb_v2_vcatalog_view_drop_callback_fn view_drop_cb = nullptr;
 	shared_ptr<CV2UserData> user_data;
@@ -317,6 +319,7 @@ public:
 	                                      CreateViewInfo &info);
 	void DropTableOrView(ClientContext &context, CV2VCatalogSchema &schema, DropInfo &info);
 	void AlterTable(CatalogTransaction transaction, CV2VCatalogSchema &schema, AlterTableInfo &info);
+	void SetComment(CatalogTransaction transaction, CV2VCatalogSchema &schema, AlterInfo &info);
 
 	PhysicalOperator &PlanCreateTableAs(ClientContext &context, PhysicalPlanGenerator &planner, LogicalCreateTable &op,
 	                                    PhysicalOperator &plan) override {
@@ -655,6 +658,13 @@ public:
 
 	void SetComment(const string &comment) {
 		info->comment = Value(comment);
+	}
+
+	void SetColumnComment(const string &name, const string &comment) {
+		if (name.empty()) {
+			throw InvalidInputException("The name of a column must not be empty.");
+		}
+		info->column_comments_map[Identifier(name)] = Value(comment);
 	}
 
 	//! Takes the view over from the builder, which is destroyed afterwards
@@ -1730,11 +1740,90 @@ void CV2VirtualCatalog::AlterTable(CatalogTransaction transaction, CV2VCatalogSc
 	                      });
 }
 
+//! Backs the comment info handle.
+class CV2VCatalogCommentInfo {
+public:
+	//! The column commented on, empty for the entry itself
+	string column_name;
+	bool on_column = false;
+	string text;
+	bool has_text = false;
+};
+
+static auto Convert(duckdb_v2_vcatalog_comment_info_handle info) -> CV2VCatalogCommentInfo * {
+	return reinterpret_cast<CV2VCatalogCommentInfo *>(info);
+}
+static auto Convert(CV2VCatalogCommentInfo *info) -> duckdb_v2_vcatalog_comment_info_handle {
+	return reinterpret_cast<duckdb_v2_vcatalog_comment_info_handle>(info);
+}
+
+void CV2VirtualCatalog::SetComment(CatalogTransaction transaction, CV2VCatalogSchema &schema, AlterInfo &info) {
+	auto comment_cb = definition.comment_cb;
+	if (!comment_cb) {
+		throw NotImplementedException("Setting comments is not supported in %s databases", definition.name);
+	}
+	auto on_column = info.type == AlterType::SET_COLUMN_COMMENT;
+	auto expected_type = on_column ? info.Cast<SetColumnCommentInfo>().catalog_entry_type
+	                               : info.Cast<SetCommentInfo>().entry_catalog_type;
+	auto &comment_value =
+	    on_column ? info.Cast<SetColumnCommentInfo>().comment_value : info.Cast<SetCommentInfo>().comment_value;
+	auto &name = info.GetQualifiedName().Name();
+	auto entry = ResolveTable(transaction, schema, name.GetIdentifierName());
+	if (!entry) {
+		if (info.if_not_found == OnEntryNotFound::RETURN_NULL) {
+			return;
+		}
+		throw CatalogException::MissingEntry(expected_type, name, string());
+	}
+	if (expected_type != CatalogType::TABLE_ENTRY && expected_type != CatalogType::VIEW_ENTRY) {
+		throw NotImplementedException("Setting comments on entries other than tables and views is not supported in %s "
+		                              "databases",
+		                              definition.name);
+	}
+	if (entry->type != expected_type) {
+		throw CatalogException("Existing object %s is of type %s, trying to comment on type %s", name,
+		                       CatalogTypeToString(entry->type), CatalogTypeToString(expected_type));
+	}
+	CV2VCatalogCommentInfo comment_info;
+	if (on_column) {
+		auto &column = info.Cast<SetColumnCommentInfo>().column_name;
+		comment_info.on_column = true;
+		if (IsTableEntry(*entry)) {
+			auto &table = entry->Cast<CV2VCatalogTable>();
+			if (!table.ColumnExists(column)) {
+				throw BinderException("Table %s does not have a column with name %s", table.name, column);
+			}
+			comment_info.column_name = table.GetColumn(column).Name().GetIdentifierName();
+		} else {
+			// a column of a view is named by the name its query gives it, also when it has an alias
+			comment_info.column_name = entry->Cast<CV2VCatalogView>().ResolveColumnName(column).GetIdentifierName();
+		}
+	}
+	if (!comment_value.IsNull()) {
+		comment_info.text = comment_value.ToString();
+		comment_info.has_text = true;
+	}
+	auto &vcatalog_transaction = GetTransaction(transaction);
+	InvokeCatalogCallback(transaction.GetContext(),
+	                      [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		                      comment_cb(Convert(&comment_info), Convert(this), Convert(&vcatalog_transaction),
+		                                 Convert(entry.get()), context, err);
+	                      });
+}
+
 void CV2VCatalogSchema::Alter(CatalogTransaction transaction, AlterInfo &info) {
-	if (info.type != AlterType::ALTER_TABLE) {
+	auto &catalog = ParentCatalog().Cast<CV2VirtualCatalog>();
+	switch (info.type) {
+	case AlterType::ALTER_TABLE:
+		catalog.AlterTable(transaction, *this, info.Cast<AlterTableInfo>());
+		break;
+	case AlterType::SET_COMMENT:
+	case AlterType::SET_COLUMN_COMMENT:
+		catalog.SetComment(transaction, *this, info);
+		break;
+	default:
 		ThrowNotSupported("Altering entries other than tables");
 	}
-	ParentCatalog().Cast<CV2VirtualCatalog>().AlterTable(transaction, *this, info.Cast<AlterTableInfo>());
 }
 
 //----------------------------------------------------------------------------------------------------------------------
@@ -2868,6 +2957,91 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_key(duckdb_v2_vcatalog_table_
 			throw InvalidInputException("Key index out of bounds.");
 		}
 		SetStringOut(sql, sql_length, keys[index]);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_comment_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                        duckdb_v2_vcatalog_comment_callback_fn callback,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.comment_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_comment_get_column_name(duckdb_v2_vcatalog_comment_info_handle info,
+                                                           const char **name, idx_t *name_length, bool *present,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(name);
+	DUCKDB_CHECK_ARG(name_length);
+	DUCKDB_CHECK_ARG(present);
+	return WithErrorHandler(err, [&]() {
+		auto &comment = *Convert(info);
+		*present = comment.on_column;
+		if (comment.on_column) {
+			SetStringOut(name, name_length, comment.column_name);
+		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_comment_get_text(duckdb_v2_vcatalog_comment_info_handle info, const char **text,
+                                                    idx_t *text_length, bool *present,
+                                                    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(text);
+	DUCKDB_CHECK_ARG(text_length);
+	DUCKDB_CHECK_ARG(present);
+	return WithErrorHandler(err, [&]() {
+		auto &comment = *Convert(info);
+		*present = comment.has_text;
+		if (comment.has_text) {
+			SetStringOut(text, text_length, comment.text);
+		}
+	});
+}
+
+//! Hands out a comment, a VARCHAR or NULL Value, as borrowed text
+static void SetCommentOut(const Value &comment, const char **text, idx_t *text_length, bool *present) {
+	*present = !comment.IsNull();
+	if (*present) {
+		if (comment.type().id() != duckdb::LogicalTypeId::VARCHAR) {
+			throw InvalidInputException("The comment is not text.");
+		}
+		SetStringOut(text, text_length, duckdb::StringValue::Get(comment));
+	}
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_get_comment(duckdb_v2_vcatalog_entry_handle entry, const char **comment,
+                                                     idx_t *comment_length, bool *present,
+                                                     duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(entry);
+	DUCKDB_CHECK_ARG(comment);
+	DUCKDB_CHECK_ARG(comment_length);
+	DUCKDB_CHECK_ARG(present);
+	return WithErrorHandler(err, [&]() { SetCommentOut(Convert(entry)->comment, comment, comment_length, present); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_get_column_comment(duckdb_v2_vcatalog_entry_handle entry, idx_t index,
+                                                            const char **comment, idx_t *comment_length, bool *present,
+                                                            duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(entry);
+	DUCKDB_CHECK_ARG(comment);
+	DUCKDB_CHECK_ARG(comment_length);
+	DUCKDB_CHECK_ARG(present);
+	return WithErrorHandler(err, [&]() {
+		SetCommentOut(GetTable(*Convert(entry)).GetColumnChecked(index).Comment(), comment, comment_length, present);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_view_builder_set_column_comment(duckdb_v2_vcatalog_view_builder_handle builder,
+                                                                   const char *name, idx_t name_length,
+                                                                   const char *comment, idx_t comment_length,
+                                                                   duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(builder);
+	DUCKDB_CHECK_STR_ARG(name, name_length);
+	DUCKDB_CHECK_STR_ARG(comment, comment_length);
+	return WithErrorHandler(err, [&]() {
+		Convert(builder)->SetColumnComment(duckdb::string(Convert(name, name_length)),
+		                                   duckdb::string(Convert(comment, comment_length)));
 	});
 }
 
