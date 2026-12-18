@@ -22,6 +22,7 @@ add_library_unity(
   test_capi_v2_file_compression.cpp
   test_capi_v2_file_reader.cpp
   test_capi_v2_file_system.cpp
+  test_capi_v2_grammar_extension.cpp
   test_capi_v2_identifier.cpp
   test_capi_v2_index_type.cpp
   test_capi_v2_instance_ref.cpp

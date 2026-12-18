@@ -2599,6 +2599,46 @@ typedef struct {
 	 duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_transaction_begin_get_start_time)
 	(duckdb_v2_vcatalog_transaction_begin_info_handle info, int64_t *micros, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_grammar_extension)
+	(duckdb_v2_extension_handle extension, duckdb_v2_grammar_extension_handle grammar_extension,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_grammar_extension_add_rule)
+	(duckdb_v2_grammar_extension_handle grammar_extension, const char *definition, idx_t definition_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_grammar_extension_add_statement)
+	(duckdb_v2_grammar_extension_handle grammar_extension, const char *definition, idx_t definition_length,
+	 duckdb_v2_grammar_statement_callback_fn callback, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_grammar_extension_create)
+	(duckdb_v2_factory_handle factory, duckdb_v2_grammar_extension_handle *grammar_extension,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_grammar_extension_destroy)(duckdb_v2_grammar_extension_handle *grammar_extension);
+	DUCKDB_V2_ERROR(*duckdb_v2_grammar_extension_set_description)
+	(duckdb_v2_grammar_extension_handle grammar_extension, const char *description, idx_t description_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_grammar_extension_set_name)
+	(duckdb_v2_grammar_extension_handle grammar_extension, const char *name, idx_t name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_grammar_extension_set_user_data)
+	(duckdb_v2_grammar_extension_handle grammar_extension, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_grammar_match_get_child)
+	(duckdb_v2_grammar_match_handle match, idx_t index, duckdb_v2_grammar_match_handle *child,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_grammar_match_get_child_count)
+	(duckdb_v2_grammar_match_handle match, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_grammar_match_get_rule_name)
+	(duckdb_v2_grammar_match_handle match, const char **name, idx_t *name_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_grammar_match_get_text)
+	(duckdb_v2_grammar_match_handle match, const char **text, idx_t *text_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_grammar_statement_get_match)
+	(duckdb_v2_grammar_statement_info_handle info, duckdb_v2_grammar_match_handle *match,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_grammar_statement_get_user_data)
+	(duckdb_v2_grammar_statement_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_grammar_statement_set_sql)
+	(duckdb_v2_grammar_statement_info_handle info, const char *sql, idx_t sql_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_register_grammar_extension)
+	(duckdb_v2_instance_handle instance, duckdb_v2_grammar_extension_handle grammar_extension,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_clause_supported)
 	(duckdb_v2_vcatalog_handle vcatalog, DUCKDB_V2_VCATALOG_TABLE_CLAUSE clause, bool supported,
 	 duckdb_v2_error_info_handle *err);
@@ -3808,6 +3848,22 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_vcatalog_table_modify_sink_get_state = duckdb_v2_vcatalog_table_modify_sink_get_state;
 	result.duckdb_v2_vcatalog_table_scan_bind_set_reader_option = duckdb_v2_vcatalog_table_scan_bind_set_reader_option;
 	result.duckdb_v2_vcatalog_transaction_begin_get_start_time = duckdb_v2_vcatalog_transaction_begin_get_start_time;
+	result.duckdb_v2_extension_register_grammar_extension = duckdb_v2_extension_register_grammar_extension;
+	result.duckdb_v2_grammar_extension_add_rule = duckdb_v2_grammar_extension_add_rule;
+	result.duckdb_v2_grammar_extension_add_statement = duckdb_v2_grammar_extension_add_statement;
+	result.duckdb_v2_grammar_extension_create = duckdb_v2_grammar_extension_create;
+	result.duckdb_v2_grammar_extension_destroy = duckdb_v2_grammar_extension_destroy;
+	result.duckdb_v2_grammar_extension_set_description = duckdb_v2_grammar_extension_set_description;
+	result.duckdb_v2_grammar_extension_set_name = duckdb_v2_grammar_extension_set_name;
+	result.duckdb_v2_grammar_extension_set_user_data = duckdb_v2_grammar_extension_set_user_data;
+	result.duckdb_v2_grammar_match_get_child = duckdb_v2_grammar_match_get_child;
+	result.duckdb_v2_grammar_match_get_child_count = duckdb_v2_grammar_match_get_child_count;
+	result.duckdb_v2_grammar_match_get_rule_name = duckdb_v2_grammar_match_get_rule_name;
+	result.duckdb_v2_grammar_match_get_text = duckdb_v2_grammar_match_get_text;
+	result.duckdb_v2_grammar_statement_get_match = duckdb_v2_grammar_statement_get_match;
+	result.duckdb_v2_grammar_statement_get_user_data = duckdb_v2_grammar_statement_get_user_data;
+	result.duckdb_v2_grammar_statement_set_sql = duckdb_v2_grammar_statement_set_sql;
+	result.duckdb_v2_instance_register_grammar_extension = duckdb_v2_instance_register_grammar_extension;
 	result.duckdb_v2_vcatalog_set_table_clause_supported = duckdb_v2_vcatalog_set_table_clause_supported;
 	result.duckdb_v2_vcatalog_set_table_modify_plan_callback = duckdb_v2_vcatalog_set_table_modify_plan_callback;
 	result.duckdb_v2_vcatalog_table_alter_get_column_path_element =

@@ -116,6 +116,7 @@ class LogType;
 class IndexType;
 class MacroFunction;
 class ReplacementScan;
+class GrammarExtension;
 class VirtualCatalog;
 class VirtualScanFunction;
 class QualifiedName;
@@ -1719,6 +1720,12 @@ public:
 	/// @throws InvalidInputException When the name is missing, or taken by a log type DuckDB provides itself or by
 	/// one registered before.
 	auto Register(LogType &log_type) -> void;
+	/// Registers the grammar extension, making `SET active_grammar_extensions = ['<name>']` activate its syntax. Not
+	/// transactional; the grammar extension lives as long as the database. User data set via `SetUserData` is consumed
+	/// by registration. Unstable API.
+	/// @throws InvalidInputException When the name or every statement rule is missing, the name is taken, or the
+	/// grammar extension is already registered.
+	auto Register(GrammarExtension &grammar_extension) -> void;
 	/// Registers the index type, making it known under its name to every connection. Not transactional; the index
 	/// type lives as long as the database. It has no behaviour yet: `duckdb_index_types()` lists it, and
 	/// `CREATE INDEX ... USING <name>` fails.
@@ -1830,6 +1837,12 @@ public:
 	/// @throws InvalidInputException When the name is missing, or taken by a log type DuckDB provides itself or by
 	/// one registered before.
 	auto Register(LogType &log_type) -> void;
+	/// Registers the grammar extension, making `SET active_grammar_extensions = ['<name>']` activate its syntax. Not
+	/// transactional; the grammar extension lives as long as the database. User data set via `SetUserData` is consumed
+	/// by registration. Unstable API.
+	/// @throws InvalidInputException When the name or every statement rule is missing, the name is taken, or the
+	/// grammar extension is already registered.
+	auto Register(GrammarExtension &grammar_extension) -> void;
 	/// Registers the secret function, defining its secret type when it is the type's first provider. Not
 	/// transactional; the function lives as long as the database. The function object remains valid; user data set via
 	/// `SetUserData` is consumed by the first registration.
@@ -9139,6 +9152,141 @@ public:
 		Context context;
 
 		void *GetUserDataInternal() const;
+	};
+};
+
+//----------------------------------------------------------------------------------------------------------------------
+// Grammar Extension
+//----------------------------------------------------------------------------------------------------------------------
+
+/// Statements of your own, added to DuckDB's SQL grammar. Unstable API. Build one with `Create`, add PEG rules in the
+/// notation of DuckDB's grammar files with `AddRule` and statement rules with `AddStatement`, then register it with
+/// `Instance::Register` or `Extension::Register`. Its syntax is active once its name is listed in the
+/// `active_grammar_extensions` setting.
+///
+/// A statement is not transformed into DuckDB's syntax tree: its callback reads the `Match` of its rule, a tree of
+/// nodes carrying rule names and the source text they matched, and sets the SQL text the statement stands for, which
+/// DuckDB then parses. A callback reports failure by throwing; the exception fails the parse.
+///
+/// ```cpp
+/// auto grammar = GrammarExtension::Create(factory);
+/// grammar.SetName("greet")
+///     .AddRule("GreetName <- StringLiteral")
+///     .AddStatement("GreetStatement <- 'GREET' GreetName", [](GrammarExtension::StatementInput &input) {
+/// 	    auto name = input.GetMatch().Find("GreetName")->GetText();
+/// 	    input.SetSql("SELECT 'hello ' || " + std::string(name));
+///     });
+/// extension.Register(grammar);
+/// ```
+class GrammarExtension final : public detail::Handle<GrammarExtension> {
+	friend detail::HandleFactory;
+	friend class Extension;
+	friend class Instance;
+
+public:
+	class Match;
+	class StatementInput;
+
+	/// Turns a match of a statement rule into the SQL text it stands for, via `StatementInput::SetSql`. Runs during
+	/// parsing, possibly on several connections at once; it must not run queries.
+	using StatementCallback = void (*)(StatementInput &input);
+
+	GrammarExtension(GrammarExtension &&) noexcept = default;
+	GrammarExtension &operator=(GrammarExtension &&) noexcept = default;
+
+	~GrammarExtension() override;
+
+	/// Creates an empty GrammarExtension through `factory`. Register it through an `Instance` or an `Extension` of the
+	/// factory's database.
+	static auto Create(Factory &factory) -> GrammarExtension;
+
+	/// Sets the name `active_grammar_extensions` refers to the grammar extension by, matched case-insensitively.
+	/// Required.
+	auto SetName(const std::string &name) & -> GrammarExtension &;
+	/// Sets the description of the syntax the grammar extension adds.
+	auto SetDescription(const std::string &description) & -> GrammarExtension &;
+	/// Adds a rule `Name <- Expression`. It may refer to DuckDB's rules and to the other rules of the extension, and
+	/// takes part in parsing when a statement rule refers to it.
+	/// @throws InvalidInputException When the definition does not start with a rule name and `<-`.
+	auto AddRule(const std::string &definition) & -> GrammarExtension &;
+	/// Adds a statement rule `Name <- Expression`, tried before DuckDB's own statements and before the statement rules
+	/// added earlier. `callback` runs for every statement that matches it.
+	/// @throws InvalidInputException When the definition does not start with a rule name and `<-`, or the callback is
+	/// missing.
+	auto AddStatement(const std::string &definition, StatementCallback callback) & -> GrammarExtension &;
+
+	/// Constructs user data of type `T`, carried by the registered grammar extension and freed with the database; read
+	/// it from a statement callback via `StatementInput::GetUserData<T>`. Consumed by registration.
+	template <class T, class... ARGS>
+	auto SetUserData(ARGS &&...args) & -> GrammarExtension & {
+		auto ptr = new T(std::forward<ARGS>(args)...);
+		SetUserDataInternal(ptr, detail::TypedDelete<T>);
+		return *this;
+	}
+
+private:
+	explicit GrammarExtension(void *impl);
+	//! Moves what the callbacks need into the C handle, right before it is registered.
+	auto PrepareRegistration() -> void;
+
+	auto SetUserDataInternal(void *data, void (*destructor)(void *)) -> void;
+
+	std::vector<std::pair<std::string, StatementCallback>> statements;
+	detail::UserData user_data;
+
+public:
+	/// A node of the match of a statement rule: the match of a rule, a sequence, a repetition, an optional, a choice or
+	/// a single token. Borrowed, valid only for the callback duration, as are the views it hands out.
+	class Match {
+		friend detail::HandleFactory;
+
+	public:
+		/// The rule the node matched, e.g. `GreetName`; empty for an unnamed node such as a parenthesized sequence or a
+		/// literal keyword. An optional, a choice or a repetition of a single rule reference carries that rule's name.
+		auto GetRuleName() const -> std::string_view;
+		/// The source text the node matched, exactly as written; empty when it matched no tokens.
+		auto GetText() const -> std::string_view;
+		/// The number of children: one per element of a sequence or repetition, one for a choice or a present
+		/// optional, none for an absent optional or a token.
+		auto GetChildCount() const -> idx_t;
+		/// A child, in source order.
+		/// @throws InvalidInputException When `index` is out of range.
+		auto GetChild(idx_t index) const -> Match;
+		/// The descendants named `rule_name`, in source order, without looking inside the nodes found.
+		auto FindAll(std::string_view rule_name) const -> std::vector<Match>;
+		/// The first descendant named `rule_name`, or nothing.
+		auto Find(std::string_view rule_name) const -> std::optional<Match>;
+
+	private:
+		explicit Match(void *match) : match(match) {
+		}
+
+		void *match;
+	};
+
+	/// What a statement callback works with. Borrowed, valid only for the callback duration.
+	class StatementInput {
+		friend detail::HandleFactory;
+
+	public:
+		/// The user data set via `GrammarExtension::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+		/// The match of the statement rule, named after it.
+		auto GetMatch() const -> Match;
+		/// Sets the SQL text, in DuckDB's dialect, the statement stands for; it must hold exactly one statement.
+		auto SetSql(std::string_view sql) -> void;
+
+	private:
+		explicit StatementInput(void *info) : info(info) {
+		}
+
+		void *GetUserDataInternal() const;
+
+		void *info;
 	};
 };
 

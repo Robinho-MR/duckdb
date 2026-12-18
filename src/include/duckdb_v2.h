@@ -5863,6 +5863,398 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_function_signature_set_return_type(duckdb
 /* --- Struct definitions for function signature --- */
 
 /* ============================================================================
+ * MODULE: grammar extension
+ * ============================================================================ */
+
+/* --- Enums for grammar extension --- */
+
+/* --- Struct forward declarations for grammar extension --- */
+
+/* --- Types for grammar extension --- */
+
+/*!
+ * An owned opaque handle to a grammar extension being built. Created with `duckdb_v2_grammar_extension_create()`,
+ * configured with the `grammar_extension_set_*` and `grammar_extension_add_*` functions, made available with
+ * `duckdb_v2_instance_register_grammar_extension()` or `duckdb_v2_extension_register_grammar_extension()`, and
+ * destroyed with `duckdb_v2_grammar_extension_destroy()`.
+ */
+typedef struct _duckdb_v2_grammar_extension {
+	void *internal_ptr;
+} * duckdb_v2_grammar_extension_handle;
+
+/*!
+ * A borrowed opaque handle to a statement being transformed, passed to the statement callback. Valid only for the
+ * duration of the callback.
+ */
+typedef struct _duckdb_v2_grammar_statement_info {
+	void *internal_ptr;
+} * duckdb_v2_grammar_statement_info_handle;
+
+/*!
+ * A borrowed opaque handle to one node of the match of a statement rule: the match of a rule, of a sequence, of a
+ * repetition, of an optional or a choice, or of a single token. Valid only for the duration of the statement callback
+ * it was obtained in, as is everything it hands out.
+ */
+typedef struct _duckdb_v2_grammar_match {
+	void *internal_ptr;
+} * duckdb_v2_grammar_match_handle;
+
+/* --- Constants for grammar extension --- */
+
+/* --- Function pointer typedefs for grammar extension --- */
+
+typedef void (*duckdb_v2_grammar_statement_callback_fn)(duckdb_v2_grammar_statement_info_handle info,
+                                                        duckdb_v2_error_info_handle *err);
+
+/* --- Functions for grammar extension --- */
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates a new grammar extension through a factory.
+ *
+ * The grammar extension starts out with no name, no description and no rules: configure it, then make it available with
+ * `duckdb_v2_instance_register_grammar_extension()` or `duckdb_v2_extension_register_grammar_extension()`. The caller
+ * owns the returned handle and must destroy it with `duckdb_v2_grammar_extension_destroy()`, also after registration.
+ *
+ * The grammar extension can only be registered on the instance the factory belongs to.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param factory The factory to create the grammar extension through.
+ * @param grammar_extension On success, receives the newly created grammar extension. Owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_grammar_extension_create(duckdb_v2_factory_handle factory,
+                                                                duckdb_v2_grammar_extension_handle *grammar_extension,
+                                                                duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the name of the grammar extension, which the `active_grammar_extensions` setting refers to it by.
+ *
+ * Names are matched case-insensitively. The name is borrowed and copied. Calling this again replaces the previous name.
+ * A name must be set before registration.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param grammar_extension The grammar extension to set the name of.
+ * @param name The name to set. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_grammar_extension_set_name(duckdb_v2_grammar_extension_handle grammar_extension,
+                                                                  const char *name, idx_t name_length,
+                                                                  duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the description of the grammar extension: what the syntax it adds does.
+ *
+ * The description is borrowed and copied. Calling this again replaces the previous description. Optional.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param grammar_extension The grammar extension to set the description of.
+ * @param description The description to set. Borrowed and copied.
+ * @param description_length The length of `description` in bytes. `description` must be valid UTF-8, need not be
+ * null-terminated, and may be NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_grammar_extension_set_description(
+    duckdb_v2_grammar_extension_handle grammar_extension, const char *description, idx_t description_length,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets arbitrary user data on the grammar extension.
+ *
+ * Associates an opaque pointer with the grammar extension, retrievable from its statement callbacks via
+ * `duckdb_v2_grammar_statement_get_user_data()`. The opaque handle bundles the pointer with an optional destructor,
+ * invoked when the data is no longer needed, at the latest when the instance is destroyed. Statements can be parsed on
+ * several connections at once, so the data must be safe to read concurrently.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param grammar_extension The grammar extension to set the user data of.
+ * @param data Opaque handle bundling the user data pointer plus an optional destructor.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_grammar_extension_set_user_data(
+    duckdb_v2_grammar_extension_handle grammar_extension, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Adds a rule to the grammar extension.
+ *
+ * The definition is a PEG rule in the notation of DuckDB's grammar files, `Name <- Expression`, e.g. `MyLocation <-
+ * 'LOCATION' StringLiteral`. It may refer to the rules of DuckDB's grammar and to the other rules of the extension. A
+ * rule added here only takes part in parsing when a statement rule refers to it, directly or through other rules. The
+ * definition is borrowed and copied; it is checked when the grammar is built, at the first parse with the extension
+ * active, and a malformed definition or one that clashes with an existing rule fails that parse.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param grammar_extension The grammar extension to add the rule to.
+ * @param definition The rule definition. Borrowed and copied.
+ * @param definition_length The length of `definition` in bytes. `definition` must be valid UTF-8, need not be
+ * null-terminated, and may be NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_grammar_extension_add_rule(duckdb_v2_grammar_extension_handle grammar_extension,
+                                                                  const char *definition, idx_t definition_length,
+                                                                  duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Adds a statement rule to the grammar extension.
+ *
+ * The definition follows the rules of `duckdb_v2_grammar_extension_add_rule()`. The rule becomes an alternative of
+ * `Statement`, tried before DuckDB's own statements and before the statement rules of the extension added earlier. When
+ * a statement matches it, the callback is invoked with the match and sets the SQL text the statement stands for via
+ * `duckdb_v2_grammar_statement_set_sql()`. The callback runs during parsing: it must not run queries, and it may run
+ * several times for one statement, e.g. when a prepared statement is parsed again.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param grammar_extension The grammar extension to add the statement rule to.
+ * @param definition The rule definition. Borrowed and copied.
+ * @param definition_length The length of `definition` in bytes. `definition` must be valid UTF-8, need not be
+ * null-terminated, and may be NULL only when this is 0.
+ * @param callback The callback that turns a match of the rule into SQL text. Required.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_grammar_extension_add_statement(
+    duckdb_v2_grammar_extension_handle grammar_extension, const char *definition, idx_t definition_length,
+    duckdb_v2_grammar_statement_callback_fn callback, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the user data set via `duckdb_v2_grammar_extension_set_user_data()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The statement info handle.
+ * @param data Receives the user data pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_grammar_statement_get_user_data(duckdb_v2_grammar_statement_info_handle info,
+                                                                       void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the match of the statement rule: the root of the match tree, named after the rule.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The statement info handle.
+ * @param match Receives the borrowed root match. Valid only for the duration of the callback.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_grammar_statement_get_match(duckdb_v2_grammar_statement_info_handle info,
+                                                                   duckdb_v2_grammar_match_handle *match,
+                                                                   duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the SQL text the statement stands for.
+ *
+ * The text is in DuckDB's dialect and must contain exactly one statement; it is parsed with the grammar the statement
+ * was matched with, so it may use the syntax of active grammar extensions too. The text is borrowed and copied. Calling
+ * this again replaces the previous text. A callback that returns without setting the text, or sets text that does not
+ * parse as exactly one statement, fails the parse of the statement.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The statement info handle.
+ * @param sql The SQL text. Borrowed and copied.
+ * @param sql_length The length of `sql` in bytes. `sql` need not be null-terminated and may be NULL only when this is
+ * 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_grammar_statement_set_sql(duckdb_v2_grammar_statement_info_handle info,
+                                                                 const char *sql, idx_t sql_length,
+                                                                 duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the name of the rule the node matched, e.g. `MyLocation` or `StringLiteral`; empty for an unnamed node,
+ * such as a parenthesized sequence or a literal keyword. An optional, a choice or a repetition of a single rule
+ * reference carries the name of that rule.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param match The match node.
+ * @param name Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_grammar_match_get_rule_name(duckdb_v2_grammar_match_handle match,
+                                                                   const char **name, idx_t *name_length,
+                                                                   duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the source text the node matched, exactly as written in the statement: from the start of its first token to
+ * the end of its last, comments and whitespace in between included. Empty for a node that matched no tokens, such as an
+ * absent optional.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param match The match node.
+ * @param text Receives a borrowed pointer to the text. Valid only for the duration of the callback.
+ * @param text_length Receives the length of `*text` in bytes. `*text` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_grammar_match_get_text(duckdb_v2_grammar_match_handle match, const char **text,
+                                                              idx_t *text_length, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the number of children of the node: one per element of a sequence or per repetition, one for a choice (the
+ * alternative that matched) or a present optional, and none for an absent optional or a single token.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param match The match node.
+ * @param count Receives the number of children.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_grammar_match_get_child_count(duckdb_v2_grammar_match_handle match, idx_t *count,
+                                                                     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves a child of the node, in source order. Fails with `ERROR_INPUT_INVALID` when `index` is out of range.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param match The match node.
+ * @param index The child index in [0, child count).
+ * @param child Receives the borrowed child. Valid only for the duration of the callback.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_grammar_match_get_child(duckdb_v2_grammar_match_handle match, idx_t index,
+                                                               duckdb_v2_grammar_match_handle *child,
+                                                               duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Registers the grammar extension on the instance, making it available to the `active_grammar_extensions` setting under
+ * its name.
+ *
+ * Registering does not activate the syntax by itself. Registration is not transactional, requires a name and at least
+ * one statement rule, and fails when the name is taken. The grammar extension must have been created through a factory
+ * of the same instance, and can be registered only once. The caller still owns the handle after registration and must
+ * destroy it with `duckdb_v2_grammar_extension_destroy()`, which does not affect the registered grammar extension.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param instance The instance to register on.
+ * @param grammar_extension The grammar extension to register.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_instance_register_grammar_extension(
+    duckdb_v2_instance_handle instance, duckdb_v2_grammar_extension_handle grammar_extension,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Registers the grammar extension on the loading extension's instance, making it available to the
+ * `active_grammar_extensions` setting under its name.
+ *
+ * Use this from the extension's load callback. Registration follows the rules of
+ * `duckdb_v2_instance_register_grammar_extension()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param extension The loading extension.
+ * @param grammar_extension The grammar extension to register.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_extension_register_grammar_extension(
+    duckdb_v2_extension_handle extension, duckdb_v2_grammar_extension_handle grammar_extension,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys the grammar extension, releasing its resources.
+ *
+ * Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
+ * double-destruction. Destroying the handle after registration does not affect the registered grammar extension.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param grammar_extension The grammar extension to destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_grammar_extension_destroy(duckdb_v2_grammar_extension_handle *grammar_extension);
+#endif
+
+/* --- Struct definitions for grammar extension --- */
+
+/* ============================================================================
  * MODULE: identifier
  * ============================================================================ */
 

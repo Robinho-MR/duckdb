@@ -26,6 +26,7 @@ add_library(
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_file_reader.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_file_system.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_function_binding.cpp
+  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_grammar_extension.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_index_type.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_instance_ref.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_log_sink.cpp
