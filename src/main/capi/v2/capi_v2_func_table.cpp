@@ -704,13 +704,17 @@ static auto CV2TableFilterPushdown(ClientContext &context, LogicalGet &get,
 		err.ThrowAsException();
 	}
 
+	if (lists_files) {
+		// the files the callback leaves may still hold rows a filter rejects: the reader applies every filter
+		return;
+	}
 	vector<unique_ptr<Expression>> remaining;
 	for (idx_t i = 0; i < filters.size(); i++) {
 		if (!args.out_handled[i]) {
 			remaining.push_back(std::move(filters[i]));
 		}
 	}
-	if (remaining.size() < filters.size() && !lists_files) {
+	if (remaining.size() < filters.size()) {
 		get.bind_data.write().Cast<CV2TableFunctionData>().accepted_filters = true;
 	}
 	filters = std::move(remaining);
@@ -791,7 +795,8 @@ auto CV2SetReaderOption(const TableFunction &reader, named_argument_map_t &optio
 		auto &option = *typed_kwargs->Find(option_name);
 		option_name = option.name;
 		type = option.type;
-	} else if (signature.GetKwargs()) {
+	} else if (signature.GetKwargs() && !typed_kwargs) {
+		// untyped **kwargs take any option; typed ones only those they declare
 		type = signature.GetKwargs()->GetType();
 	} else {
 		throw InvalidInputException("Multi-file reader %s has no option %s.", reader.name, name);

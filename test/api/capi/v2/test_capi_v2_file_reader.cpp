@@ -283,6 +283,8 @@ struct FileListFixture {
 		REQUIRE(TestCreateTable(fx.factory, &result, nullptr) == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(duckdb_v2_table_function_set_name(result, name.data(), name.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(duckdb_v2_table_function_set_bind_callback(result, FileListBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_table_function_set_filter_pushdown_callback(result, FileListPushdownCb, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
 		REQUIRE(duckdb_v2_data_source_set_init_global_callback(TestSourceOf(result), FileListInitGlobalCb, nullptr) ==
 		        DUCKDB_V2_ERROR_NONE);
 		REQUIRE(duckdb_v2_data_source_set_init_local_callback(TestSourceOf(result), FileListInitLocalCb, nullptr) ==
@@ -336,6 +338,9 @@ TEST_CASE("V2 file reader: a table function lists the files a reader reads", "[c
 	file_list_probe.accept_filters = true;
 	REQUIRE(FileListQueryI64(conn, "SELECT sum(i)::BIGINT FROM list_files() WHERE part = 2") == 30);
 	REQUIRE(file_list_probe.files_of_last_scan == 1);
+	// the reader still applies an accepted filter to the rows of the files that are left
+	REQUIRE(FileListQueryI64(conn, "SELECT sum(i)::BIGINT FROM list_files() WHERE i > 10") == 20);
+	REQUIRE(FileListQueryI64(conn, "SELECT count(*) FROM list_files() WHERE i > 10") == 1);
 	// the filters of a subquery reach the scan in more than one pushdown, and the reader still applies them
 	auto calls = file_list_probe.pushdown_calls;
 	REQUIRE(FileListQueryI64(
