@@ -9604,9 +9604,10 @@ struct VirtualCatalogAccess {
 	}
 
 	static void Begin(duckdb_v2_vcatalog_transaction_begin_info_handle info,
-	                  duckdb_v2_vcatalog_database_handle database, duckdb_v2_error_info_handle *err) {
+	                  duckdb_v2_vcatalog_database_handle database, duckdb_v2_context_handle context,
+	                  duckdb_v2_error_info_handle *err) {
 		WithExceptionGuard(err, [&]() {
-			VirtualDatabase::BeginTransactionInput input(info);
+			VirtualDatabase::BeginTransactionInput input(info, context);
 			auto transaction = GetDatabase(database).BeginTransaction(input);
 			if (!transaction) {
 				throw InvalidInputException("BeginTransaction returned no transaction");
@@ -9619,22 +9620,51 @@ struct VirtualCatalogAccess {
 	}
 
 	static void Commit(duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_database_handle,
-	                   duckdb_v2_error_info_handle *err) {
+	                   duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
 		WithExceptionGuard(err, [&]() {
 			auto state = GetTransactionObject(transaction);
 			if (state) {
-				static_cast<VirtualCatalogTransaction *>(state)->Commit();
+				auto wrapped = HandleFactory::Make<Context>(context);
+				static_cast<VirtualCatalogTransaction *>(state)->Commit(wrapped);
 			}
 		});
 	}
 
 	static void Rollback(duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_database_handle,
-	                     duckdb_v2_error_info_handle *err) {
+	                     duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
 		WithExceptionGuard(err, [&]() {
 			auto state = GetTransactionObject(transaction);
 			if (state) {
-				static_cast<VirtualCatalogTransaction *>(state)->Rollback();
+				auto wrapped = HandleFactory::Make<Context>(context);
+				static_cast<VirtualCatalogTransaction *>(state)->Rollback(wrapped);
 			}
+		});
+	}
+
+	static void Detach(duckdb_v2_vcatalog_database_handle database, duckdb_v2_context_handle context,
+	                   duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			auto wrapped = HandleFactory::Make<Context>(context);
+			GetDatabase(database).OnDetach(wrapped);
+		});
+	}
+
+	static void Checkpoint(duckdb_v2_vcatalog_database_handle database, bool force, duckdb_v2_context_handle context,
+	                       duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			auto wrapped = HandleFactory::Make<Context>(context);
+			GetDatabase(database).Checkpoint(wrapped, force);
+		});
+	}
+
+	static void DatabaseSize(duckdb_v2_vcatalog_database_size_info_handle info,
+	                         duckdb_v2_vcatalog_database_handle database,
+	                         duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_context_handle context,
+	                         duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			VirtualDatabase::DatabaseSizeInput input(transaction, context);
+			auto bytes = GetDatabase(database).GetDatabaseSize(input);
+			CheckedAPICall(duckdb_v2_vcatalog_database_size_set_bytes, info, bytes);
 		});
 	}
 
@@ -9832,6 +9862,9 @@ auto VirtualCatalog::CreateInternal(Factory &factory, const std::string &name, A
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_modify_begin_callback, _h, VirtualCatalogAccess::ModifyBegin);
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_modify_sink_callback, _h, VirtualCatalogAccess::ModifySink);
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_modify_finalize_callback, _h, VirtualCatalogAccess::ModifyFinalize);
+	CheckedAPICall(duckdb_v2_vcatalog_set_detach_callback, _h, VirtualCatalogAccess::Detach);
+	CheckedAPICall(duckdb_v2_vcatalog_set_checkpoint_callback, _h, VirtualCatalogAccess::Checkpoint);
+	CheckedAPICall(duckdb_v2_vcatalog_set_database_size_callback, _h, VirtualCatalogAccess::DatabaseSize);
 	return result;
 }
 
@@ -9897,6 +9930,10 @@ auto VirtualCatalog::AttachInput::SetDefaultSchema(std::string_view name) -> voi
 	               static_cast<duckdb_v2_vcatalog_attach_info_handle>(info), name.data(), name.size());
 }
 
+auto VirtualCatalog::AttachInput::SetReadOnly() -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_attach_set_read_only, static_cast<duckdb_v2_vcatalog_attach_info_handle>(info));
+}
+
 void *VirtualCatalog::AttachInput::GetUserDataInternal() const {
 	if (!user_data) {
 		throw InvalidInputException("no user data was set; call VirtualCatalog::SetUserData before Register");
@@ -9953,6 +9990,33 @@ auto VirtualDatabase::CreateSchema(SchemaCreateInput &) -> VirtualSchemaEntry & 
 
 auto VirtualDatabase::DropSchema(VirtualSchemaEntry &, SchemaDropInput &) -> void {
 	ThrowNotSupported("Dropping schemas");
+}
+
+auto VirtualDatabase::OnDetach(Context &) -> void {
+}
+
+auto VirtualDatabase::Checkpoint(Context &, bool) -> void {
+}
+
+auto VirtualDatabase::GetDatabaseSize(DatabaseSizeInput &) -> uint64_t {
+	return 0;
+}
+
+VirtualDatabase::BeginTransactionInput::BeginTransactionInput(void *info, void *context_handle) : info(info) {
+	if (context_handle) {
+		context.emplace(detail::HandleFactory::Make<Context>(context_handle));
+	}
+}
+
+auto VirtualDatabase::BeginTransactionInput::GetStartTime() const -> timestamp_tz_t {
+	timestamp_tz_t result;
+	CheckedAPICall(duckdb_v2_vcatalog_transaction_begin_get_start_time,
+	               static_cast<duckdb_v2_vcatalog_transaction_begin_info_handle>(info), &result.micros);
+	return result;
+}
+
+auto VirtualDatabase::BeginTransactionInput::GetContext() -> Context * {
+	return context ? &*context : nullptr;
 }
 
 auto VirtualDatabase::BeginTransactionInput::IsAutoCommit() const -> bool {

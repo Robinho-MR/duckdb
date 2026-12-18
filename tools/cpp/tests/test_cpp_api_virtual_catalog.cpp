@@ -56,6 +56,21 @@ struct MemObserved {
 	std::string created_view_query;
 	std::vector<std::string> created_view_aliases;
 	int cascade_drops = 0;
+
+	//! Begins that received the context of a connection, and what they read through it
+	int begins_with_context = 0;
+	std::string begin_setting;
+	int64_t begin_start_time = 0;
+	std::string commit_setting;
+	std::string rollback_setting;
+	int detaches = 0;
+	bool fail_detach = false;
+	int checkpoints = 0;
+	int forced_checkpoints = 0;
+	bool fail_checkpoint = false;
+	int size_requests = 0;
+	//! Size requests that ran in a transaction the database began
+	int sizes_in_transaction = 0;
 };
 MemObserved observed;
 
@@ -127,11 +142,13 @@ public:
 		observed.live_transactions--;
 	}
 
-	void Commit() override {
+	void Commit(Context &context) override {
 		observed.commits++;
+		observed.commit_setting = context.GetConfig().GetOption("max_execution_time").value.ToText();
 	}
-	void Rollback() override {
+	void Rollback(Context &context) override {
 		observed.rollbacks++;
+		observed.rollback_setting = context.GetConfig().GetOption("max_execution_time").value.ToText();
 	}
 
 	int lookups = 0;
@@ -230,6 +247,11 @@ public:
 		if (default_schema) {
 			input.SetDefaultSchema(default_schema->ToText());
 		}
+		// A database attached at a snapshot cannot be written to
+		auto snapshot = input.GetOption("snapshot");
+		if (snapshot) {
+			input.SetReadOnly();
+		}
 
 		auto main = std::make_unique<MemSchema>(*this, "main");
 
@@ -287,7 +309,39 @@ public:
 		if (input.IsAutoCommit()) {
 			observed.auto_commit_begins++;
 		}
+		auto context = input.GetContext();
+		if (context) {
+			observed.begins_with_context++;
+			observed.begin_setting = context->GetConfig().GetOption("max_execution_time").value.ToText();
+		}
+		observed.begin_start_time = input.GetStartTime().micros;
 		return std::make_unique<MemTransaction>();
+	}
+
+	void OnDetach(Context &) override {
+		observed.detaches++;
+		if (observed.fail_detach) {
+			throw InvalidInputException("the mem database refused to detach");
+		}
+	}
+
+	void Checkpoint(Context &, bool force) override {
+		observed.checkpoints++;
+		if (force) {
+			observed.forced_checkpoints++;
+		}
+		if (observed.fail_checkpoint) {
+			throw InvalidInputException("the mem database refused to checkpoint");
+		}
+	}
+
+	uint64_t GetDatabaseSize(DatabaseSizeInput &input) override {
+		observed.size_requests++;
+		// The transaction arrives as the class of the implementation.
+		if (input.GetTransaction().Cast<MemTransaction>().lookups >= 0) {
+			observed.sizes_in_transaction++;
+		}
+		return 1536;
 	}
 
 	VirtualSchemaEntry *FindSchema(SchemaFindInput &input) override {
@@ -424,9 +478,9 @@ public:
 
 class BareTransaction final : public VirtualCatalogTransaction {
 public:
-	void Commit() override {
+	void Commit(Context &) override {
 	}
-	void Rollback() override {
+	void Rollback(Context &) override {
 	}
 };
 
@@ -865,6 +919,106 @@ TEST_CASE("Stable C++API: virtual catalog defaults", "[cpp_api][cpp_api_vcatalog
 	                    Catch::Matchers::Contains("Dropping tables is not supported"));
 	REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM bare.main.plain").Drain(),
 	                    Catch::Matchers::Contains("has no scan"));
+}
+
+TEST_CASE("Stable C++API: virtual catalog transactions receive the context and start time",
+          "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem)").Drain();
+	conn.Execute("SET max_execution_time = 123456").Drain();
+
+	conn.Execute("BEGIN").Drain();
+	auto begins = observed.begins_with_context;
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.numbers") == 3);
+	REQUIRE(observed.begins_with_context == begins + 1);
+	REQUIRE(observed.begin_setting == "123456");
+	// The start time is the one get_current_timestamp() has in the transaction
+	REQUIRE(QueryBigint(conn, "SELECT epoch_us(get_current_timestamp())") == observed.begin_start_time);
+	conn.Execute("COMMIT").Drain();
+	REQUIRE(observed.commit_setting == "123456");
+
+	conn.Execute("SET max_execution_time = 654321").Drain();
+	conn.Execute("BEGIN").Drain();
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.numbers") == 3);
+	conn.Execute("ROLLBACK").Drain();
+	REQUIRE(observed.rollback_setting == "654321");
+	conn.Execute("SET max_execution_time = 0").Drain();
+}
+
+TEST_CASE("Stable C++API: virtual catalog detach, checkpoint and size", "[cpp_api][cpp_api_vcatalog]") {
+	int detaches = 0;
+	{
+		auto db = Instance(":memory:");
+		auto conn = db.Connect();
+		RegisterMem(conn);
+		conn.Execute("ATTACH 'x' AS mem (TYPE vmem)").Drain();
+
+		SECTION("CHECKPOINT") {
+			conn.Execute("CHECKPOINT mem").Drain();
+			REQUIRE(observed.checkpoints == 1);
+			REQUIRE(observed.forced_checkpoints == 0);
+			conn.Execute("FORCE CHECKPOINT mem").Drain();
+			REQUIRE(observed.checkpoints == 2);
+			REQUIRE(observed.forced_checkpoints == 1);
+			observed.fail_checkpoint = true;
+			REQUIRE_THROWS_WITH(conn.Execute("CHECKPOINT mem").Drain(),
+			                    Catch::Matchers::Contains("the mem database refused to checkpoint"));
+			observed.fail_checkpoint = false;
+		}
+		SECTION("database size") {
+			REQUIRE(QueryBigint(conn, "SELECT count(*) FROM pragma_database_size() WHERE database_name = 'mem' AND "
+			                          "database_size = '1.5 KiB' AND total_blocks = 0 AND block_size = 0") == 1);
+			REQUIRE(observed.size_requests == 1);
+			REQUIRE(observed.sizes_in_transaction == 1);
+		}
+		SECTION("DETACH") {
+			conn.Execute("DETACH mem").Drain();
+			REQUIRE(observed.detaches == 1);
+			REQUIRE(observed.live_databases == 0);
+		}
+		SECTION("a failing detach still detaches") {
+			observed.fail_detach = true;
+			REQUIRE_THROWS_WITH(conn.Execute("DETACH mem").Drain(),
+			                    Catch::Matchers::Contains("the mem database refused to detach"));
+			REQUIRE(observed.detaches == 1);
+			REQUIRE(observed.live_databases == 0);
+			REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_databases() WHERE database_name = 'mem'") == 0);
+			observed.fail_detach = false;
+		}
+		SECTION("ATTACH OR REPLACE detaches the replaced database") {
+			observed.fail_detach = true;
+			conn.Execute("ATTACH OR REPLACE 'y' AS mem (TYPE vmem)").Drain();
+			REQUIRE(observed.detaches == 1);
+			REQUIRE(observed.live_databases == 1);
+			observed.fail_detach = false;
+		}
+		detaches = observed.detaches;
+	}
+	// The instance closing detaches nothing, and destroys the databases
+	REQUIRE(observed.detaches == detaches);
+	REQUIRE(observed.live_databases == 0);
+}
+
+TEST_CASE("Stable C++API: virtual catalog databases marked read-only refuse writes", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	conn.Execute("ATTACH 'x' AS snap (TYPE vmem, snapshot true)").Drain();
+	// The ATTACH did not ask for it
+	REQUIRE_FALSE(observed.attached_read_only);
+
+	auto read_only = observed.read_only_begins;
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM snap.numbers") == 3);
+	REQUIRE(observed.read_only_begins == read_only + 1);
+	for (auto statement :
+	     {"CREATE TABLE snap.main.t (i BIGINT)", "CREATE SCHEMA snap.s", "DROP TABLE snap.main.pairs"}) {
+		INFO(statement);
+		REQUIRE_THROWS_WITH(conn.Execute(statement).Drain(), Catch::Matchers::Contains("read-only"));
+	}
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_databases() WHERE database_name = 'snap' AND readonly") ==
+	        1);
 }
 
 TEST_CASE("Stable C++API: virtual catalog objects cast to the class of the implementation",

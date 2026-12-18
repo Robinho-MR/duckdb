@@ -8772,9 +8772,12 @@ private:
 class VirtualCatalogTransaction : public detail::VirtualCatalogObject {
 public:
 	/// Commits the transaction. When it throws, DuckDB calls `Rollback` and reports the error of the commit.
-	virtual auto Commit() -> void = 0;
+	/// @param context The context of the connection, e.g. to read its settings. Its transaction has already ended, so
+	/// it must not run a statement. Borrowed, valid only for the call.
+	virtual auto Commit(Context &context) -> void = 0;
 	/// Rolls the transaction back. The transaction ends also when this throws.
-	virtual auto Rollback() -> void = 0;
+	/// @param context The context of the connection, as for `Commit`.
+	virtual auto Rollback(Context &context) -> void = 0;
 };
 
 /// A kind of database, attached with `ATTACH ... (TYPE <name>)`. Create one for the class that implements its
@@ -8858,6 +8861,10 @@ public:
 		/// @throws InvalidInputException When the name is empty.
 		auto SetDefaultSchema(std::string_view name) -> void;
 
+		/// Marks the database read-only, as the `READ_ONLY` option does, once the constructor returns. Cannot be
+		/// undone.
+		auto SetReadOnly() -> void;
+
 		/// The user data set via `VirtualCatalog::SetUserData`.
 		/// @throws InvalidInputException When none was set.
 		template <class T>
@@ -8894,6 +8901,7 @@ public:
 	class SchemaListInput;
 	class SchemaCreateInput;
 	class SchemaDropInput;
+	class DatabaseSizeInput;
 
 	/// Begins a transaction on the database. Called under a lock of the connection, before the transaction is
 	/// first used: keep it cheap, and defer the work of beginning to the first use where possible.
@@ -8912,6 +8920,18 @@ public:
 	/// transactions that still use it. Fails as not supported unless overridden.
 	virtual auto DropSchema(VirtualSchemaEntry &schema, SchemaDropInput &input) -> void;
 
+	/// Called once when `DETACH`, or `ATTACH OR REPLACE` of its name, detaches the database. Transactions of other
+	/// connections may still use it: the object is destroyed after they ended. Not called when the instance closes.
+	/// Throwing fails the `DETACH`, which detaches the database all the same. Does nothing unless overridden.
+	/// @param context The context of the connection detaching the database. Borrowed, valid only for the call.
+	virtual auto OnDetach(Context &context) -> void;
+	/// Called for `CHECKPOINT <database>`, and for `FORCE CHECKPOINT <database>` with `force` set. Runs in no
+	/// transaction of the database. Does nothing unless overridden.
+	/// @param context The context of the connection running the checkpoint. Borrowed, valid only for the call.
+	virtual auto Checkpoint(Context &context, bool force) -> void;
+	/// The size of the database in bytes, as `pragma_database_size()` reports it. Returns 0 unless overridden.
+	virtual auto GetDatabaseSize(DatabaseSizeInput &input) -> uint64_t;
+
 protected:
 	explicit VirtualDatabase(VirtualCatalog::AttachInput &input);
 
@@ -8929,12 +8949,18 @@ public:
 		/// Whether the transaction commits right after the statement that began it, rather than one the user began
 		/// explicitly.
 		auto IsAutoCommit() const -> bool;
+		/// When the transaction of the connection began: the value of `get_current_timestamp()` in it.
+		auto GetStartTime() const -> timestamp_tz_t;
+		/// The context of the connection whose transaction begins, or null when no connection begins it. It must
+		/// not run a statement on that connection: the transaction is still beginning. Borrowed, valid only for the
+		/// call.
+		auto GetContext() -> Context *;
 
 	private:
-		explicit BeginTransactionInput(void *info) : info(info) {
-		}
+		BeginTransactionInput(void *info, void *context);
 
 		void *info;
+		std::optional<Context> context;
 	};
 
 	/// What `FindSchema` works with. Borrowed, valid only for the call.
@@ -8985,6 +9011,15 @@ public:
 	private:
 		SchemaDropInput(void *info, void *transaction, void *context)
 		    : VirtualCatalogDropInput(info, transaction, context) {
+		}
+	};
+
+	/// What `GetDatabaseSize` works with: the transaction of the connection asking. Borrowed, valid only for the call.
+	class DatabaseSizeInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	private:
+		DatabaseSizeInput(void *transaction, void *context) : VirtualCatalogInput(transaction, context) {
 		}
 	};
 };
