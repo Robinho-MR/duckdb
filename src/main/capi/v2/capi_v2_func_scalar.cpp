@@ -5,9 +5,11 @@
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/function/function_binder.hpp"
+#include "duckdb/function/scalar_function_input.hpp"
 #include "duckdb/optimizer/statistics_propagator.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 
 namespace duckdb::capiv2 {
@@ -197,6 +199,33 @@ static auto Convert(CV2ScalarStatsInfo *info) -> duckdb_v2_scalar_function_stats
 	return reinterpret_cast<duckdb_v2_scalar_function_stats_info_handle>(info);
 }
 
+class CV2ScalarFilterPruneInfo {
+public:
+	explicit CV2ScalarFilterPruneInfo(const FunctionStatisticsPruneInput &input) : input(input) {
+	}
+
+	void *in_user_data = nullptr;
+	void *in_bind_data = nullptr;
+	const FunctionStatisticsPruneInput &input;
+	//! Null where the statistics of the argument are unknown
+	vector<unique_ptr<CV2Stats>> arg_stats;
+
+	auto GetArgument(idx_t index, const char *function_name) const -> const Expression & {
+		const auto &children = input.function.GetChildren();
+		if (index >= children.size()) {
+			throw duckdb::InvalidInputException("Index out of bounds in %s", function_name);
+		}
+		return *children[index];
+	}
+};
+
+static auto Convert(duckdb_v2_scalar_function_filter_prune_info_handle info) -> CV2ScalarFilterPruneInfo * {
+	return reinterpret_cast<CV2ScalarFilterPruneInfo *>(info);
+}
+static auto Convert(CV2ScalarFilterPruneInfo *info) -> duckdb_v2_scalar_function_filter_prune_info_handle {
+	return reinterpret_cast<duckdb_v2_scalar_function_filter_prune_info_handle>(info);
+}
+
 class CV2ScalarFunctionInfo : public ScalarFunctionInfo {
 public:
 	duckdb_v2_scalar_function_resolve_types_callback_fn resolve_types_cb = nullptr;
@@ -204,6 +233,7 @@ public:
 	duckdb_v2_scalar_function_init_callback_fn init_cb = nullptr;
 	duckdb_v2_scalar_function_exec_callback_fn exec_cb = nullptr;
 	duckdb_v2_scalar_function_stats_callback_fn stats_cb = nullptr;
+	duckdb_v2_scalar_function_filter_prune_callback_fn filter_prune_cb = nullptr;
 	shared_ptr<CV2UserData> user_data = nullptr;
 	//! The schema the function is registered in, where a replacement call is looked up
 	Identifier schema = Identifier::DefaultSchema();
@@ -461,6 +491,49 @@ static auto CV2ScalarStats(ClientContext &context, FunctionStatisticsInput &inpu
 	return result.ToUnique();
 }
 
+static auto ConvertFilterPropagateResult(DUCKDB_V2_FILTER_PROPAGATE_RESULT result) -> FilterPropagateResult {
+	switch (result) {
+	case DUCKDB_V2_FILTER_PROPAGATE_RESULT_ALWAYS_TRUE:
+		return FilterPropagateResult::FILTER_ALWAYS_TRUE;
+	case DUCKDB_V2_FILTER_PROPAGATE_RESULT_ALWAYS_FALSE:
+		return FilterPropagateResult::FILTER_ALWAYS_FALSE;
+	case DUCKDB_V2_FILTER_PROPAGATE_RESULT_TRUE_OR_NULL:
+		return FilterPropagateResult::FILTER_TRUE_OR_NULL;
+	case DUCKDB_V2_FILTER_PROPAGATE_RESULT_FALSE_OR_NULL:
+		return FilterPropagateResult::FILTER_FALSE_OR_NULL;
+	default:
+		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	}
+}
+
+//! Pruning is only an optimization: a failing callback gives up pruning instead of failing the query
+static auto CV2ScalarFilterPrune(const FunctionStatisticsPruneInput &input) -> FilterPropagateResult {
+	const auto &info = input.function.Function().GetExtraFunctionInfo().Cast<CV2ScalarFunctionInfo>();
+	if (!info.filter_prune_cb) {
+		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	}
+	try {
+		CV2ScalarFilterPruneInfo args(input);
+		args.in_user_data = info.user_data ? info.user_data->GetData() : nullptr;
+		args.in_bind_data = CV2BindDataPointer(input.bind_data);
+		args.arg_stats.reserve(input.child_stats.size());
+		for (const auto &child_stats : input.child_stats) {
+			args.arg_stats.push_back(child_stats ? make_uniq<CV2Stats>(*child_stats) : nullptr);
+		}
+
+		auto result = DUCKDB_V2_FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE;
+		CV2ErrorInfo err = {};
+		auto err_ptr = Convert(&err);
+		info.filter_prune_cb(Convert(&args), &result, &err_ptr);
+		if (err.HasError()) {
+			return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+		}
+		return ConvertFilterPropagateResult(result);
+	} catch (...) {
+		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	}
+}
+
 class CV2ScalarFunction {
 public:
 	explicit CV2ScalarFunction(DatabaseInstance &db) : db(db) {
@@ -560,6 +633,9 @@ private:
 		}
 		if (function_info.stats_cb) {
 			function.SetStatisticsCallback(CV2ScalarStats);
+		}
+		if (function_info.filter_prune_cb) {
+			function.SetFilterPruneCallback(CV2ScalarFilterPrune);
 		}
 		function_info.schema = schema;
 		function.SetExtraFunctionInfo<CV2ScalarFunctionInfo>(std::move(function_info));
@@ -742,6 +818,14 @@ DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_stats_callback(duckdb_v2_scalar_fu
                                                              duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(function);
 	return WithErrorHandler(err, [&]() { Convert(function)->info.stats_cb = callback; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_scalar_function_set_filter_prune_callback(duckdb_v2_scalar_function_handle function,
+                                                    duckdb_v2_scalar_function_filter_prune_callback_fn callback,
+                                                    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() { Convert(function)->info.filter_prune_cb = callback; });
 }
 
 DUCKDB_V2_ERROR
@@ -992,6 +1076,67 @@ DUCKDB_V2_ERROR duckdb_v2_scalar_function_stats_get_result_stats(duckdb_v2_scala
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(stats);
 	return WithErrorHandler(err, [&]() { *stats = Convert(&Convert(info)->result_stats); });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_scalar_function_filter_prune_get_user_data(duckdb_v2_scalar_function_filter_prune_info_handle info,
+                                                     void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_user_data; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_scalar_function_filter_prune_get_bind_data(duckdb_v2_scalar_function_filter_prune_info_handle info,
+                                                     void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_bind_data; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_scalar_function_filter_prune_get_arg_count(duckdb_v2_scalar_function_filter_prune_info_handle info,
+                                                     idx_t *count, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(info)->input.function.GetChildren().size(); });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_scalar_function_filter_prune_get_arg_stats(duckdb_v2_scalar_function_filter_prune_info_handle info,
+                                                     idx_t index, duckdb_v2_stats_handle *stats,
+                                                     duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(stats);
+	*stats = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &prune_info = *Convert(info);
+		if (index >= prune_info.arg_stats.size()) {
+			throw duckdb::InvalidInputException(
+			    "Index out of bounds in duckdb_v2_scalar_function_filter_prune_get_arg_stats");
+		}
+		*stats = Convert(prune_info.arg_stats[index].get());
+	});
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_scalar_function_filter_prune_get_arg_value(duckdb_v2_scalar_function_filter_prune_info_handle info,
+                                                     idx_t index, duckdb_v2_value_handle *value, bool *is_constant,
+                                                     duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(value);
+	DUCKDB_CHECK_ARG(is_constant);
+	*value = nullptr;
+	*is_constant = false;
+	return WithErrorHandler(err, [&]() {
+		auto &argument = Convert(info)->GetArgument(index, "duckdb_v2_scalar_function_filter_prune_get_arg_value");
+		if (argument.GetExpressionClass() != duckdb::ExpressionClass::BOUND_CONSTANT) {
+			return;
+		}
+		auto copy = duckdb::make_uniq<duckdb::Value>(argument.Cast<duckdb::BoundConstantExpression>().GetValue());
+		*value = Convert(copy.release());
+		*is_constant = true;
+	});
 }
 
 DUCKDB_V2_ERROR

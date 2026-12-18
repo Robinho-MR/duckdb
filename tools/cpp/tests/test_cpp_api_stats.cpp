@@ -2,6 +2,10 @@
 #include "duckdb_cpp.hpp"
 #include "duckdb_v2.h"
 
+#include <atomic>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
 #include <string>
 
 // ---------------------------------------------------------------------------
@@ -331,4 +335,164 @@ TEST_CASE("Stable C++API: table stats callback sets min and max from a value", "
 	REQUIRE(CountOf(conn, "SELECT count(*) FROM cpp_stats_pair_value() WHERE b > 100") == 0);
 	// "a" is unknown, so its filter is evaluated
 	REQUIRE(CountOf(conn, "SELECT count(*) FROM cpp_stats_pair_value() WHERE a < 10") == 3);
+}
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// cpp_prune_gt(x BIGINT, c BIGINT) -> BOOLEAN: x > c, with a filter prune callback deciding it from the bounds of x.
+// The exec callback counts the rows it evaluates: a pruned row group is never evaluated.
+// ---------------------------------------------------------------------------
+
+struct PruneMode {
+	bool fail = false;
+};
+
+struct PruneProbe {
+	std::mutex lock;
+	int calls = 0;
+	idx_t arg_count = 0;
+	bool has_bind_data = true;
+	bool column_is_constant = true;
+	bool constant_is_constant = false;
+	int64_t constant = 0;
+	bool saw_bounds = false;
+};
+PruneProbe prune_probe;
+std::atomic<idx_t> prune_rows_evaluated {0};
+
+void ResetPruneProbe() {
+	std::lock_guard<std::mutex> guard(prune_probe.lock);
+	prune_probe.calls = 0;
+	prune_probe.arg_count = 0;
+	prune_probe.has_bind_data = true;
+	prune_probe.column_is_constant = true;
+	prune_probe.constant_is_constant = false;
+	prune_probe.constant = 0;
+	prune_probe.saw_bounds = false;
+	prune_rows_evaluated = 0;
+}
+
+void PruneGtExec(ScalarFunction::ExecInput &input) {
+	const auto x_vector = input.GetArg(0);
+	const auto c_vector = input.GetArg(1);
+	auto result = input.GetResult();
+	const auto x = x_vector.GetView();
+	const auto c = c_vector.GetView();
+	auto *out = result.GetDataMutable<bool>();
+	const auto count = input.GetRowCount();
+	for (idx_t i = 0; i < count; i++) {
+		out[i] = x.Data<int64_t>()[x.SelAt(i)] > c.Data<int64_t>()[c.SelAt(i)];
+	}
+	prune_rows_evaluated += count;
+}
+
+// The value of one field of statistics as returned by `Stats::GetValue`, found by name
+std::optional<Value> StatsFieldOf(const Value &stats, const std::string &name) {
+	const auto type = stats.GetLogicalType();
+	for (idx_t i = 0; i < type.GetParamCount(); i++) {
+		if (type.GetParam(i).GetName() == name) {
+			return stats.GetChild(i);
+		}
+	}
+	return std::nullopt;
+}
+
+FilterPropagateResult PruneGtFilter(ScalarFunction::FilterPruneInput &input) {
+	std::lock_guard<std::mutex> guard(prune_probe.lock);
+	prune_probe.calls++;
+	prune_probe.arg_count = input.GetArgCount();
+	prune_probe.has_bind_data = input.HasBindData();
+	if (input.GetUserData<PruneMode>().fail) {
+		throw std::runtime_error("filter prune callback failed on purpose");
+	}
+	prune_probe.column_is_constant = input.GetArgConstant(0).has_value();
+	const auto constant = input.GetArgConstant(1);
+	const auto column_stats = input.GetArgStats(0);
+	if (!constant || constant->IsNull() || !column_stats) {
+		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	}
+	prune_probe.constant_is_constant = true;
+	const auto c = constant->Get<int64_t>();
+	prune_probe.constant = c;
+	const auto stats = column_stats->GetValue();
+	const auto min = StatsFieldOf(stats, "min");
+	const auto max = StatsFieldOf(stats, "max");
+	if (!min || !max || min->IsNull() || max->IsNull()) {
+		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	}
+	prune_probe.saw_bounds = true;
+	if (max->Get<int64_t>() <= c) {
+		return FilterPropagateResult::FILTER_ALWAYS_FALSE;
+	}
+	if (min->Get<int64_t>() > c) {
+		return FilterPropagateResult::FILTER_ALWAYS_TRUE;
+	}
+	return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+}
+
+void RegisterPruneGt(Connection &conn, const std::string &name, const PruneMode &mode) {
+	const auto bigint = conn.GetFactory().ParseType("BIGINT");
+	const auto boolean = conn.GetFactory().ParseType("BOOLEAN");
+	auto function = ScalarFunction::Create(conn.GetFactory());
+	function.SetName(name)
+	    .WithSignature([&](FunctionSignature &sig) {
+		    sig.AddParameter("x", bigint);
+		    sig.AddParameter("c", bigint);
+		    sig.SetReturnType(boolean);
+	    })
+	    .SetFallibility(FunctionFallibility::INFALLIBLE)
+	    .SetExecCallback(PruneGtExec)
+	    .SetFilterPruneCallback(PruneGtFilter)
+	    .SetUserData<PruneMode>(mode);
+	conn.Register(function);
+}
+
+// Three row groups: [0, 122879], [122880, 245759] and [245760, 299999]
+constexpr idx_t PRUNE_ROWS = 300000;
+
+} // namespace
+
+TEST_CASE("Stable C++API: filter prune callback skips row groups", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	conn.Execute("CREATE TABLE prune_t AS SELECT range::BIGINT AS x FROM range(300000)").Drain();
+	RegisterPruneGt(conn, "cpp_prune_gt", PruneMode {});
+
+	ResetPruneProbe();
+	REQUIRE(CountOf(conn, "SELECT count(*) FROM prune_t WHERE cpp_prune_gt(x, 200000)") == 99999);
+	{
+		std::lock_guard<std::mutex> guard(prune_probe.lock);
+		REQUIRE(prune_probe.calls > 0);
+		REQUIRE(prune_probe.arg_count == 2);
+		REQUIRE(!prune_probe.has_bind_data);
+		REQUIRE(!prune_probe.column_is_constant);
+		REQUIRE(prune_probe.constant_is_constant);
+		REQUIRE(prune_probe.constant == 200000);
+		REQUIRE(prune_probe.saw_bounds);
+	}
+	// The first row group cannot pass and is never evaluated
+	REQUIRE(prune_rows_evaluated > 0);
+	REQUIRE(prune_rows_evaluated < PRUNE_ROWS);
+
+	ResetPruneProbe();
+	REQUIRE(CountOf(conn, "SELECT count(*) FROM prune_t WHERE cpp_prune_gt(x, 1000000)") == 0);
+	REQUIRE(prune_rows_evaluated == 0);
+}
+
+TEST_CASE("Stable C++API: a throwing filter prune callback only gives up pruning", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	conn.Execute("CREATE TABLE prune_t AS SELECT range::BIGINT AS x FROM range(300000)").Drain();
+	PruneMode failing;
+	failing.fail = true;
+	RegisterPruneGt(conn, "cpp_prune_gt_failing", failing);
+
+	ResetPruneProbe();
+	REQUIRE(CountOf(conn, "SELECT count(*) FROM prune_t WHERE cpp_prune_gt_failing(x, 200000)") == 99999);
+	{
+		std::lock_guard<std::mutex> guard(prune_probe.lock);
+		REQUIRE(prune_probe.calls > 0);
+	}
+	REQUIRE(prune_rows_evaluated >= PRUNE_ROWS);
 }

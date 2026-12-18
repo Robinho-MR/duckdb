@@ -3905,20 +3905,23 @@ struct ScalarFunctionInfo {
 	ScalarFunction::InitCallback init_callback = nullptr;
 	ScalarFunction::ExecCallback exec_callback = nullptr;
 	ScalarFunction::StatsCallback stats_callback = nullptr;
+	ScalarFunction::FilterPruneCallback filter_prune_callback = nullptr;
 	detail::UserData user_data;
 
 	ScalarFunctionInfo(ScalarFunction::ResolveTypesCallback resolve_types_callback,
 	                   ScalarFunction::BindCallback bind_callback, ScalarFunction::InitCallback init_callback,
 	                   ScalarFunction::ExecCallback exec_callback, ScalarFunction::StatsCallback stats_callback,
-	                   detail::UserData user_data)
+	                   ScalarFunction::FilterPruneCallback filter_prune_callback, detail::UserData user_data)
 	    : resolve_types_callback(resolve_types_callback), bind_callback(bind_callback), init_callback(init_callback),
-	      exec_callback(exec_callback), stats_callback(stats_callback), user_data(std::move(user_data)) {
+	      exec_callback(exec_callback), stats_callback(stats_callback), filter_prune_callback(filter_prune_callback),
+	      user_data(std::move(user_data)) {
 	}
 
 	bool operator==(const ScalarFunctionInfo &other) const {
 		return resolve_types_callback == other.resolve_types_callback && bind_callback == other.bind_callback &&
 		       init_callback == other.init_callback && exec_callback == other.exec_callback &&
-		       stats_callback == other.stats_callback && user_data.get() == other.user_data.get();
+		       stats_callback == other.stats_callback && filter_prune_callback == other.filter_prune_callback &&
+		       user_data.get() == other.user_data.get();
 	}
 };
 
@@ -4122,6 +4125,40 @@ auto ScalarFunction::SetStatsCallback(StatsCallback callback) & -> ScalarFunctio
 	return *this;
 }
 
+#define DUCKDB_CPP_FILTER_PROPAGATE_RESULT(NAME, C_NAME)                                                               \
+	static_assert(static_cast<int>(FilterPropagateResult::NAME) == DUCKDB_V2_FILTER_PROPAGATE_RESULT_##C_NAME,         \
+	              "FilterPropagateResult::" #NAME " must match the C API");
+DUCKDB_CPP_FILTER_PROPAGATE_RESULT(NO_PRUNING_POSSIBLE, NO_PRUNING_POSSIBLE)
+DUCKDB_CPP_FILTER_PROPAGATE_RESULT(FILTER_ALWAYS_TRUE, ALWAYS_TRUE)
+DUCKDB_CPP_FILTER_PROPAGATE_RESULT(FILTER_ALWAYS_FALSE, ALWAYS_FALSE)
+DUCKDB_CPP_FILTER_PROPAGATE_RESULT(FILTER_TRUE_OR_NULL, TRUE_OR_NULL)
+DUCKDB_CPP_FILTER_PROPAGATE_RESULT(FILTER_FALSE_OR_NULL, FALSE_OR_NULL)
+#undef DUCKDB_CPP_FILTER_PROPAGATE_RESULT
+
+auto ScalarFunction::SetFilterPruneCallback(FilterPruneCallback callback) & -> ScalarFunction & {
+	if (!callback) {
+		CheckedAPICall(duckdb_v2_scalar_function_set_filter_prune_callback, handle(), nullptr);
+		filter_prune_callback = nullptr;
+		return *this;
+	}
+
+	static auto trampoline = [](duckdb_v2_scalar_function_filter_prune_info_handle info,
+	                            DUCKDB_V2_FILTER_PROPAGATE_RESULT *result, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *user_data = nullptr;
+			CheckedAPICall(duckdb_v2_scalar_function_filter_prune_get_user_data, info, &user_data);
+			const auto &function = *static_cast<ScalarFunctionInfo *>(user_data);
+
+			auto input = detail::HandleFactory::Make<FilterPruneInput>(static_cast<void *>(info));
+			*result = static_cast<DUCKDB_V2_FILTER_PROPAGATE_RESULT>(function.filter_prune_callback(input));
+		});
+	};
+
+	CheckedAPICall(duckdb_v2_scalar_function_set_filter_prune_callback, handle(), trampoline);
+	filter_prune_callback = callback;
+	return *this;
+}
+
 static_assert(static_cast<int>(FunctionMonotonicity::UNKNOWN) == DUCKDB_V2_FUNCTION_MONOTONICITY_UNKNOWN &&
                   static_cast<int>(FunctionMonotonicity::CONSTANT) == DUCKDB_V2_FUNCTION_MONOTONICITY_CONSTANT &&
                   static_cast<int>(FunctionMonotonicity::NON_DECREASING) ==
@@ -4189,8 +4226,9 @@ auto ScalarFunction::SetCollationHandling(FunctionCollationHandling value) & -> 
 auto ScalarFunction::PrepareRegistration() -> void {
 	// The callback table rides the C user_data slot so the trampolines can find
 	// it; the user's own data (SetUserData, moved out here) rides inside it.
-	auto info = std::unique_ptr<ScalarFunctionInfo>(new ScalarFunctionInfo(
-	    resolve_types_callback, bind_callback, init_callback, exec_callback, stats_callback, std::move(user_data)));
+	auto info = std::unique_ptr<ScalarFunctionInfo>(
+	    new ScalarFunctionInfo(resolve_types_callback, bind_callback, init_callback, exec_callback, stats_callback,
+	                           filter_prune_callback, std::move(user_data)));
 	duckdb_v2_opaque opaque {info.get(), detail::TypedDelete<ScalarFunctionInfo>,
 	                         detail::TypedEquals<ScalarFunctionInfo>};
 	CheckedAPICall(duckdb_v2_scalar_function_set_user_data, handle(), &opaque);
@@ -4378,6 +4416,57 @@ auto ScalarFunction::StatsInput::PropagateMonotoneBounds() -> bool {
 
 auto ScalarFunction::StatsInput::GetContext() -> Context & {
 	return context;
+}
+
+void *ScalarFunction::FilterPruneInput::GetRawBindData() const {
+	void *bind_data = nullptr;
+	CheckedAPICall(duckdb_v2_scalar_function_filter_prune_get_bind_data,
+	               static_cast<duckdb_v2_scalar_function_filter_prune_info_handle>(args), &bind_data);
+	return bind_data;
+}
+
+void *ScalarFunction::FilterPruneInput::GetBindDataInternal() const {
+	return RequireBindData(GetRawBindData());
+}
+
+auto ScalarFunction::FilterPruneInput::HasBindData() const -> bool {
+	return GetRawBindData() != nullptr;
+}
+
+void *ScalarFunction::FilterPruneInput::GetUserDataInternal() const {
+	void *user_data = nullptr;
+	CheckedAPICall(duckdb_v2_scalar_function_filter_prune_get_user_data,
+	               static_cast<duckdb_v2_scalar_function_filter_prune_info_handle>(args), &user_data);
+	const auto &function = *static_cast<const ScalarFunctionInfo *>(user_data);
+	return RequireUserData(function.user_data);
+}
+
+auto ScalarFunction::FilterPruneInput::GetArgCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_scalar_function_filter_prune_get_arg_count,
+	               static_cast<duckdb_v2_scalar_function_filter_prune_info_handle>(args), &count);
+	return count;
+}
+
+auto ScalarFunction::FilterPruneInput::GetArgStats(idx_t index) const -> std::optional<Stats> {
+	duckdb_v2_stats_handle stats = nullptr;
+	CheckedAPICall(duckdb_v2_scalar_function_filter_prune_get_arg_stats,
+	               static_cast<duckdb_v2_scalar_function_filter_prune_info_handle>(args), index, &stats);
+	if (!stats) {
+		return std::nullopt;
+	}
+	return detail::HandleFactory::Make<Stats>(stats);
+}
+
+auto ScalarFunction::FilterPruneInput::GetArgConstant(idx_t index) const -> std::optional<Value> {
+	duckdb_v2_value_handle value = nullptr;
+	bool is_constant = false;
+	CheckedAPICall(duckdb_v2_scalar_function_filter_prune_get_arg_value,
+	               static_cast<duckdb_v2_scalar_function_filter_prune_info_handle>(args), index, &value, &is_constant);
+	if (!is_constant || !value) {
+		return std::nullopt;
+	}
+	return detail::HandleFactory::Make<Value>(value);
 }
 
 //----------------------------------------------------------------------------------------------------------------------

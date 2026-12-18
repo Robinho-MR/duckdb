@@ -1,7 +1,9 @@
 #include "test_capi_v2.hpp"
 
+#include <atomic>
 #include <cstring>
 #include <initializer_list>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1967,6 +1969,256 @@ TEST_CASE("V2 stats: the output of stats() sets the statistics it shows", "[capi
 		duckdb_v2_stats_destroy(&stats);
 		duckdb_v2_value_destroy(&shown);
 	}
+}
+
+// ---------------------------------------------------------------------------
+// prune_gt(x BIGINT, c BIGINT) -> BOOLEAN: x > c, with a filter prune callback deciding it from the bounds of x.
+// The exec callback counts the rows it evaluates: a pruned row group is never evaluated.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct PruneMode {
+	bool fail = false;
+};
+
+struct PruneObserved {
+	std::mutex lock;
+	idx_t calls = 0;
+	void *user_data = nullptr;
+	void *bind_data = nullptr;
+	idx_t arg_count = 0;
+	bool column_is_constant = true;
+	bool column_value_is_null = false;
+	bool constant_is_constant = false;
+	int64_t constant = 0;
+	bool saw_bounds = false;
+	DUCKDB_V2_ERROR out_of_bounds_stats_rc = DUCKDB_V2_ERROR_NONE;
+	DUCKDB_V2_ERROR out_of_bounds_value_rc = DUCKDB_V2_ERROR_NONE;
+};
+
+PruneObserved g_prune;
+std::atomic<idx_t> g_prune_rows_evaluated {0};
+
+bool PruneBound(duckdb_v2_stats_handle stats, const char *name, int64_t &out) {
+	auto field = StatsField(stats, name);
+	bool is_null = true;
+	const bool ok = field && duckdb_v2_value_is_null(field, &is_null, nullptr) == DUCKDB_V2_ERROR_NONE && !is_null &&
+	                duckdb_v2_value_get_bigint(field, &out, nullptr) == DUCKDB_V2_ERROR_NONE;
+	duckdb_v2_value_destroy(&field);
+	return ok;
+}
+
+void PruneGtExecCb(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_context_handle,
+                   duckdb_v2_error_info_handle *err) {
+	duckdb_v2_vector_handle lhs = nullptr;
+	duckdb_v2_vector_handle rhs = nullptr;
+	duckdb_v2_vector_handle out = nullptr;
+	idx_t count = 0;
+	if (duckdb_v2_scalar_function_exec_get_arg(info, 0, &lhs, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_exec_get_arg(info, 1, &rhs, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_exec_get_result(info, &out, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_exec_get_row_count(info, &count, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_vector_view lhs_view {};
+	duckdb_v2_vector_view rhs_view {};
+	void *raw = nullptr;
+	if (duckdb_v2_vector_get_view(lhs, &lhs_view, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_view(rhs, &rhs_view, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_data_mutable(out, &raw, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	const auto *x = static_cast<const int64_t *>(lhs_view.data);
+	const auto *c = static_cast<const int64_t *>(rhs_view.data);
+	auto *result = static_cast<bool *>(raw);
+	for (idx_t i = 0; i < count; i++) {
+		result[i] = x[SelAt(lhs_view.sel, i)] > c[SelAt(rhs_view.sel, i)];
+	}
+	g_prune_rows_evaluated += count;
+}
+
+void PruneGtFilterCb(duckdb_v2_scalar_function_filter_prune_info_handle info, DUCKDB_V2_FILTER_PROPAGATE_RESULT *result,
+                     duckdb_v2_error_info_handle *err) {
+	std::lock_guard<std::mutex> guard(g_prune.lock);
+	g_prune.calls++;
+	void *user_data = nullptr;
+	if (duckdb_v2_scalar_function_filter_prune_get_user_data(info, &user_data, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_filter_prune_get_bind_data(info, &g_prune.bind_data, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_filter_prune_get_arg_count(info, &g_prune.arg_count, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	g_prune.user_data = user_data;
+	if (static_cast<PruneMode *>(user_data)->fail) {
+		// Claims every row passes, then fails: the claim must be ignored
+		*result = DUCKDB_V2_FILTER_PROPAGATE_RESULT_ALWAYS_FALSE;
+		StatsFail(err, "filter prune callback failed on purpose");
+		return;
+	}
+
+	duckdb_v2_stats_handle past_the_end = nullptr;
+	g_prune.out_of_bounds_stats_rc =
+	    duckdb_v2_scalar_function_filter_prune_get_arg_stats(info, g_prune.arg_count, &past_the_end, nullptr);
+	duckdb_v2_value_handle unused = nullptr;
+	bool unused_constant = false;
+	g_prune.out_of_bounds_value_rc = duckdb_v2_scalar_function_filter_prune_get_arg_value(
+	    info, g_prune.arg_count, &unused, &unused_constant, nullptr);
+	duckdb_v2_value_destroy(&unused);
+
+	// The column is not a constant
+	duckdb_v2_value_handle column_value = nullptr;
+	if (duckdb_v2_scalar_function_filter_prune_get_arg_value(info, 0, &column_value, &g_prune.column_is_constant,
+	                                                         err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	g_prune.column_value_is_null = column_value == nullptr;
+	duckdb_v2_value_destroy(&column_value);
+
+	duckdb_v2_value_handle constant = nullptr;
+	if (duckdb_v2_scalar_function_filter_prune_get_arg_value(info, 1, &constant, &g_prune.constant_is_constant, err) !=
+	        DUCKDB_V2_ERROR_NONE ||
+	    !constant) {
+		return;
+	}
+	int64_t c = 0;
+	const auto got_constant = duckdb_v2_value_get_bigint(constant, &c, err) == DUCKDB_V2_ERROR_NONE;
+	duckdb_v2_value_destroy(&constant);
+	if (!got_constant) {
+		return;
+	}
+	g_prune.constant = c;
+
+	duckdb_v2_stats_handle column_stats = nullptr;
+	if (duckdb_v2_scalar_function_filter_prune_get_arg_stats(info, 0, &column_stats, err) != DUCKDB_V2_ERROR_NONE ||
+	    !column_stats) {
+		return;
+	}
+	int64_t min = 0;
+	int64_t max = 0;
+	if (!PruneBound(column_stats, "min", min) || !PruneBound(column_stats, "max", max)) {
+		return;
+	}
+	g_prune.saw_bounds = true;
+	if (max <= c) {
+		*result = DUCKDB_V2_FILTER_PROPAGATE_RESULT_ALWAYS_FALSE;
+	} else if (min > c) {
+		*result = DUCKDB_V2_FILTER_PROPAGATE_RESULT_ALWAYS_TRUE;
+	}
+}
+
+void RegisterPruneGt(duckdb_v2_connection_handle conn, std::string_view name, PruneMode *mode) {
+	auto bigint = MakeType(FactoryOf(conn), DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
+	auto boolean = MakeType(FactoryOf(conn), DUCKDB_V2_LOGICAL_TYPE_ID_BOOLEAN);
+	duckdb_v2_scalar_function_handle function = nullptr;
+	REQUIRE(duckdb_v2_scalar_function_create(FactoryOf(conn), &function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_name(function, name.data(), name.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
+
+	duckdb_v2_function_signature_handle sig = nullptr;
+	REQUIRE(duckdb_v2_scalar_function_get_signature(function, &sig, nullptr) == DUCKDB_V2_ERROR_NONE);
+	for (std::string_view param : {"x", "c"}) {
+		REQUIRE(duckdb_v2_function_signature_add_parameter(sig, param.data(), param.size(), bigint, nullptr,
+		                                                   DUCKDB_V2_FUNCTION_PARAMETER_KIND_STANDARD,
+		                                                   nullptr) == DUCKDB_V2_ERROR_NONE);
+	}
+	REQUIRE(duckdb_v2_function_signature_set_return_type(sig, boolean, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_property(function, DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY,
+	                                               DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY_INFALLIBLE,
+	                                               nullptr) == DUCKDB_V2_ERROR_NONE);
+
+	duckdb_v2_opaque user_data = {mode, nullptr, nullptr};
+	REQUIRE(duckdb_v2_scalar_function_set_user_data(function, &user_data, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_exec_callback(function, PruneGtExecCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_filter_prune_callback(function, PruneGtFilterCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_scalar_function(conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_scalar_function_destroy(&function);
+	duckdb_v2_logical_type_destroy(&boolean);
+	duckdb_v2_logical_type_destroy(&bigint);
+}
+
+void ResetPrune() {
+	std::lock_guard<std::mutex> guard(g_prune.lock);
+	g_prune.calls = 0;
+	g_prune.user_data = nullptr;
+	g_prune.bind_data = nullptr;
+	g_prune.arg_count = 0;
+	g_prune.column_is_constant = true;
+	g_prune.column_value_is_null = false;
+	g_prune.constant_is_constant = false;
+	g_prune.constant = 0;
+	g_prune.saw_bounds = false;
+	g_prune.out_of_bounds_stats_rc = DUCKDB_V2_ERROR_NONE;
+	g_prune.out_of_bounds_value_rc = DUCKDB_V2_ERROR_NONE;
+	g_prune_rows_evaluated = 0;
+}
+
+// Three row groups: [0, 122879], [122880, 245759] and [245760, 299999]
+constexpr int64_t PRUNE_ROWS = 300000;
+
+} // namespace
+
+TEST_CASE("V2 stats: a filter prune callback skips row groups", "[capi_v2][stats]") {
+	EnvFixture fx;
+	StatsExec(fx.conn, "CREATE TABLE prune_t AS SELECT range::BIGINT AS x FROM range(300000)");
+	static PruneMode pruning;
+	RegisterPruneGt(fx.conn, "prune_gt", &pruning);
+
+	ResetPrune();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM prune_t WHERE prune_gt(x, 200000)") == 99999);
+	{
+		std::lock_guard<std::mutex> guard(g_prune.lock);
+		REQUIRE(g_prune.calls > 0);
+		REQUIRE(g_prune.user_data == &pruning);
+		REQUIRE(g_prune.bind_data == nullptr);
+		REQUIRE(g_prune.arg_count == 2);
+		REQUIRE(!g_prune.column_is_constant);
+		REQUIRE(g_prune.column_value_is_null);
+		REQUIRE(g_prune.constant_is_constant);
+		REQUIRE(g_prune.constant == 200000);
+		REQUIRE(g_prune.saw_bounds);
+		REQUIRE(g_prune.out_of_bounds_stats_rc != DUCKDB_V2_ERROR_NONE);
+		REQUIRE(g_prune.out_of_bounds_value_rc != DUCKDB_V2_ERROR_NONE);
+	}
+	// The first row group cannot pass and is never evaluated
+	REQUIRE(g_prune_rows_evaluated > 0);
+	REQUIRE(g_prune_rows_evaluated < idx_t(PRUNE_ROWS));
+
+	// No row can pass: nothing is evaluated
+	ResetPrune();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM prune_t WHERE prune_gt(x, 1000000)") == 0);
+	REQUIRE(g_prune_rows_evaluated == 0);
+}
+
+TEST_CASE("V2 stats: a failing filter prune callback only gives up pruning", "[capi_v2][stats]") {
+	EnvFixture fx;
+	StatsExec(fx.conn, "CREATE TABLE prune_t AS SELECT range::BIGINT AS x FROM range(300000)");
+	static PruneMode failing;
+	failing.fail = true;
+	RegisterPruneGt(fx.conn, "prune_gt_failing", &failing);
+
+	ResetPrune();
+	// The callback's claim that no row passes is ignored, and the query does not fail
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM prune_t WHERE prune_gt_failing(x, 200000)") == 99999);
+	{
+		std::lock_guard<std::mutex> guard(g_prune.lock);
+		REQUIRE(g_prune.calls > 0);
+	}
+	REQUIRE(g_prune_rows_evaluated >= idx_t(PRUNE_ROWS));
+}
+
+TEST_CASE("V2 stats: filter prune callback argument checks", "[capi_v2][stats]") {
+	REQUIRE(duckdb_v2_scalar_function_set_filter_prune_callback(nullptr, nullptr, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	idx_t count = 0;
+	REQUIRE(duckdb_v2_scalar_function_filter_prune_get_arg_count(nullptr, &count, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_stats_handle stats = nullptr;
+	REQUIRE(duckdb_v2_scalar_function_filter_prune_get_arg_stats(nullptr, 0, &stats, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_value_handle value = nullptr;
+	bool is_constant = false;
+	REQUIRE(duckdb_v2_scalar_function_filter_prune_get_arg_value(nullptr, 0, &value, &is_constant, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
 }
 
 } // namespace test_capi_v2
