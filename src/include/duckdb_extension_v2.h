@@ -2456,6 +2456,21 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_index_scan_init_info_request_row_filter)
 	(duckdb_v2_index_scan_init_info_handle init, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_filter_prune_get_arg_count)
+	(duckdb_v2_scalar_function_filter_prune_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_filter_prune_get_arg_stats)
+	(duckdb_v2_scalar_function_filter_prune_info_handle info, idx_t index, duckdb_v2_stats_handle *stats,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_filter_prune_get_arg_value)
+	(duckdb_v2_scalar_function_filter_prune_info_handle info, idx_t index, duckdb_v2_value_handle *value,
+	 bool *is_constant, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_filter_prune_get_bind_data)
+	(duckdb_v2_scalar_function_filter_prune_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_filter_prune_get_user_data)
+	(duckdb_v2_scalar_function_filter_prune_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_set_filter_prune_callback)
+	(duckdb_v2_scalar_function_handle function, duckdb_v2_scalar_function_filter_prune_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_window_partition_get_info)
 	(duckdb_v2_window_partition_handle partition, duckdb_v2_window_partition_info *out_info,
 	 duckdb_v2_error_info_handle *err);
@@ -5595,6 +5610,30 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_index_scan_init_info_request_row_filter                                                              \
 	duckdb_ext_api.duckdb_v2_index_scan_init_info_request_row_filter
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_scalar_function_filter_prune_get_arg_count                                                           \
+	duckdb_ext_api.duckdb_v2_scalar_function_filter_prune_get_arg_count
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_scalar_function_filter_prune_get_arg_stats                                                           \
+	duckdb_ext_api.duckdb_v2_scalar_function_filter_prune_get_arg_stats
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_scalar_function_filter_prune_get_arg_value                                                           \
+	duckdb_ext_api.duckdb_v2_scalar_function_filter_prune_get_arg_value
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_scalar_function_filter_prune_get_bind_data                                                           \
+	duckdb_ext_api.duckdb_v2_scalar_function_filter_prune_get_bind_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_scalar_function_filter_prune_get_user_data                                                           \
+	duckdb_ext_api.duckdb_v2_scalar_function_filter_prune_get_user_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_scalar_function_set_filter_prune_callback                                                            \
+	duckdb_ext_api.duckdb_v2_scalar_function_set_filter_prune_callback
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_window_partition_get_info duckdb_ext_api.duckdb_v2_window_partition_get_info
