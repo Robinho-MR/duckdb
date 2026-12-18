@@ -41,6 +41,12 @@ handles:
       optimization. The "stats" callback receives this handle and can use it to read the statistics of the arguments of
       the call site and narrow the statistics of its result.
 
+  scalar_function_filter_prune_info:
+    description: |
+      A borrowed opaque handle to a call of a scalar function that is checked as a filter against statistics, e.g. to
+      skip a row group by its zonemaps. The "filter prune" callback receives this handle and can use it to read the
+      statistics and the constant values of the arguments of the call. Valid only for the duration of the callback.
+
 #-----------------------------------------------------------------------------------------------------------------------
 # Callbacks
 #-----------------------------------------------------------------------------------------------------------------------
@@ -125,6 +131,33 @@ callbacks:
         type: error_info
         indirection: 1
         description: Borrowed error info handle to use to report errors that occur during the callback.
+    return_type: void
+  scalar_function_filter_prune_callback:
+    description: |
+      Decides a filter that calls the function from the statistics of its arguments.
+
+      Called when a call of the function is a filter checked against statistics: the zonemaps of a table's row groups,
+      the statistics a table function checks with `[[expression_check_statistics]]`, and the like. The engine may call
+      it from several threads at once, while a scan is planned or a row group is opened: it must not run queries.
+
+      Report `FILTER_PROPAGATE_RESULT_ALWAYS_FALSE` only when no row the statistics describe can pass the filter, and
+      `FILTER_PROPAGATE_RESULT_ALWAYS_TRUE` only when every row passes it; a wrong answer drops or keeps rows wrongly.
+      Unless the callback sets it, `result` stays `FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE`. An error reported
+      through `err` never fails the query: it counts as `FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE`.
+    parameters:
+      info:
+        type: scalar_function_filter_prune_info
+        description: Borrowed opaque handle to the arguments of the call. Valid only for the duration of the callback.
+      result:
+        type: FILTER_PROPAGATE_RESULT
+        indirection: 1
+        kind: OUT
+        description: Receives what the statistics decide about the filter. Starts out as
+          `FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to report a failure through, which only gives up pruning.
     return_type: void
 #-----------------------------------------------------------------------------------------------------------------------
 # Functions
@@ -540,6 +573,28 @@ functions:
       callback:
         type: scalar_function_stats_callback
         description: The stats callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  scalar_function_set_filter_prune_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Sets the optional filter prune callback of the scalar function.
+
+      With it, a filter that calls the function, such as `WHERE my_intersects(geom, 'POINT(1 2)')`, can skip a row group
+      or a file whose statistics show that no row passes, as comparisons do. Passing null removes the callback.
+    parameters:
+      function:
+        type: scalar_function
+        description: The function to set the filter prune callback of.
+      callback:
+        type: scalar_function_filter_prune_callback
+        description: The filter prune callback to set, or null.
       err:
         type: error_info
         indirection: 1
@@ -1080,6 +1135,137 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Filter Prune Callback Functions
+  #---------------------------------------------------------------------------------------------------------------------
+  scalar_function_filter_prune_get_user_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: Retrieves the user data set via `[[scalar_function_set_user_data]]`.
+    parameters:
+      info:
+        type: scalar_function_filter_prune_info
+        description: The filter prune info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the user data pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  scalar_function_filter_prune_get_bind_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: Retrieves the bind data set by the function's bind callback for the call.
+    parameters:
+      info:
+        type: scalar_function_filter_prune_info
+        description: The filter prune info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the bind data pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  scalar_function_filter_prune_get_arg_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Returns how many arguments the call has, in all four parts of the argument list.
+
+      The arguments are at the indices the bind callback used for them. Valid indices for
+      `[[scalar_function_filter_prune_get_arg_stats]]` and `[[scalar_function_filter_prune_get_arg_value]]` are
+      `[0, count)`.
+    parameters:
+      info:
+        type: scalar_function_filter_prune_info
+        description: The filter prune info handle.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of arguments.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  scalar_function_filter_prune_get_arg_stats:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves the statistics of the argument at the given index, over the rows the filter is checked for.
+
+      For a column argument these are the statistics of the column, e.g. of the row group; for a constant argument they
+      describe the constant. `stats` is set to null when the statistics of the argument cannot be derived. The
+      statistics are read-only. Fails if the index is out of bounds. Borrowed; valid only for the duration of the
+      callback.
+    parameters:
+      info:
+        type: scalar_function_filter_prune_info
+        description: The filter prune info handle.
+      index:
+        type: idx
+        description: The index of the argument.
+      stats:
+        type: stats
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the borrowed, read-only statistics of the argument, or null when they are unknown.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  scalar_function_filter_prune_get_arg_value:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves the value of the argument at the given index, when the argument is a constant.
+
+      Constant arguments are folded by the time a filter is checked, so a constant expression such as
+      `'POINT(1 2)'::GEOMETRY` counts as a constant. `is_constant` is set to whether the argument is one; `value` is set
+      to an owned copy of it, or to null when it is not. Fails if the index is out of bounds.
+    parameters:
+      info:
+        type: scalar_function_filter_prune_info
+        description: The filter prune info handle.
+      index:
+        type: idx
+        description: The index of the argument.
+      value:
+        type: value
+        indirection: 1
+        kind: OUT
+        description: Receives the owned value of the argument, or null when it is not a constant. Destroy it via
+          `[[value_destroy]]`.
+      is_constant:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the argument is a constant.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
 
   scalar_function_stats_propagate_monotone_bounds:
     lifecycle:

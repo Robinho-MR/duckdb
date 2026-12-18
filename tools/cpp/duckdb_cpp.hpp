@@ -4195,6 +4195,21 @@ private:
 	explicit Stats(void *impl);
 };
 
+/// What the statistics of the rows a filter is checked for, e.g. those of a row group, decide about the filter.
+/// Unstable API.
+enum class FilterPropagateResult : uint8_t {
+	/// The statistics decide nothing: the filter runs on the rows.
+	NO_PRUNING_POSSIBLE = 0,
+	/// Every row passes the filter.
+	FILTER_ALWAYS_TRUE = 1,
+	/// No row passes the filter: the rows can be skipped.
+	FILTER_ALWAYS_FALSE = 2,
+	/// Every row passes the filter or makes it NULL.
+	FILTER_TRUE_OR_NULL = 3,
+	/// No row passes the filter: each makes it false or NULL.
+	FILTER_FALSE_OR_NULL = 4
+};
+
 //----------------------------------------------------------------------------------------------------------------------
 // Scalar Function
 //----------------------------------------------------------------------------------------------------------------------
@@ -4220,6 +4235,7 @@ public:
 	class InitInput;
 	class ExecInput;
 	class StatsInput;
+	class FilterPruneInput;
 
 	/// Called once per query while the function call is bound, before the arguments are cast to the parameter types.
 	/// Optional; required when the return type is ANY.
@@ -4234,6 +4250,11 @@ public:
 	/// Called while the query is optimized, possibly more than once, to narrow the statistics of the result from
 	/// those of the arguments. Optional; without it the engine knows nothing about the result. Unstable API.
 	using StatsCallback = void (*)(StatsInput &input);
+	/// Called when a call of the function is a filter checked against statistics, such as the zonemaps of a row group,
+	/// possibly from several threads at once: decides the filter from the statistics of the arguments, without running
+	/// queries. Report `FILTER_ALWAYS_FALSE` only when no row can pass, and `FILTER_ALWAYS_TRUE` only when every row
+	/// does. Throwing gives up pruning, as does `NO_PRUNING_POSSIBLE`. Optional. Unstable API.
+	using FilterPruneCallback = FilterPropagateResult (*)(FilterPruneInput &input);
 
 	ScalarFunction(ScalarFunction &&) noexcept = default;
 	ScalarFunction &operator=(ScalarFunction &&) noexcept = default;
@@ -4289,6 +4310,9 @@ public:
 	auto SetInitCallback(InitCallback callback) & -> ScalarFunction &;
 	auto SetExecCallback(ExecCallback callback) & -> ScalarFunction &;
 	auto SetStatsCallback(StatsCallback callback) & -> ScalarFunction &;
+	/// Lets a filter that calls the function skip rows by their statistics: see `FilterPruneCallback`. Passing null
+	/// removes the callback. Unstable API.
+	auto SetFilterPruneCallback(FilterPruneCallback callback) & -> ScalarFunction &;
 
 	/// How stable the function's result is across rows and queries. Defaults to `CONSISTENT`.
 	auto SetStability(FunctionStability value) & -> ScalarFunction &;
@@ -4317,6 +4341,7 @@ private:
 	InitCallback init_callback = nullptr;
 	ExecCallback exec_callback = nullptr;
 	StatsCallback stats_callback = nullptr;
+	FilterPruneCallback filter_prune_callback = nullptr;
 	detail::UserData user_data;
 	//! The callback table the last registration attempt handed the C handle, which owns it
 	void *prepared_info = nullptr;
@@ -4558,6 +4583,51 @@ public:
 		void *args;
 		Context context;
 
+		void *GetBindDataInternal() const;
+		void *GetUserDataInternal() const;
+	};
+
+	/// What the filter prune callback works with. Borrowed, valid only for the callback duration. Unstable API.
+	class FilterPruneInput {
+		friend detail::HandleFactory;
+
+	public:
+		/// The bind data set via `BindInput::SetBindData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetBindData() const -> const T & {
+			return *static_cast<const T *>(GetBindDataInternal());
+		}
+
+		/// Whether the bind callback set bind data for the call.
+		auto HasBindData() const -> bool;
+
+		/// The user data set via `ScalarFunction::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+
+		/// How many arguments the call has, in all four parts. Valid indices are [0, GetArgCount()).
+		auto GetArgCount() const -> idx_t;
+
+		/// The statistics of one argument over the rows the filter is checked for, at the index the bind callback
+		/// used for it. Read-only.
+		/// @return The statistics, or `std::nullopt` when they are unknown.
+		auto GetArgStats(idx_t index) const -> std::optional<Stats>;
+
+		/// The value of one argument, when it is a constant: constant expressions are folded by then.
+		/// @return An owned copy of the value, or `std::nullopt` when the argument is not a constant.
+		auto GetArgConstant(idx_t index) const -> std::optional<Value>;
+
+	private:
+		explicit FilterPruneInput(void *args) : args(args) {
+		}
+
+		void *args;
+
+		void *GetRawBindData() const;
 		void *GetBindDataInternal() const;
 		void *GetUserDataInternal() const;
 	};
