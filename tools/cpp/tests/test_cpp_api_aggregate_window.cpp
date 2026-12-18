@@ -283,11 +283,12 @@ TEST_CASE("Stable C++API: aggregate window callbacks fall back and fail cleanly"
 	REQUIRE(CollectBigInts(conn.Execute("SELECT count(*) FROM (SELECT p, cpp_median(v) AS a, median(v) AS b "
 	                                    "FROM median_t GROUP BY p) WHERE a IS DISTINCT FROM b")) ==
 	        std::vector<int64_t> {0});
-	// So does a window with an argument ORDER BY
+	// So does a window with an argument ORDER BY (one that differs from the window's, which the planner drops).
 	median_window_runs = 0;
-	REQUIRE(CollectBigInts(conn.Execute("SELECT count(*) FROM (SELECT cpp_median(v ORDER BY i) OVER w AS a, "
-	                                    "median(v) OVER w AS b FROM median_t WINDOW w AS (PARTITION BY p ORDER BY i "
-	                                    "ROWS 3 PRECEDING)) WHERE a IS DISTINCT FROM b")) == std::vector<int64_t> {0});
+	REQUIRE(CollectBigInts(conn.Execute(
+	            "SELECT count(*) FROM (SELECT cpp_median(v ORDER BY i DESC) OVER w AS a, median(v) OVER w AS b FROM "
+	            "(FROM median_t WHERE v IS NOT NULL) WINDOW w AS (PARTITION BY p ORDER BY i ROWS 3 PRECEDING)) "
+	            "WHERE a IS DISTINCT FROM b")) == std::vector<int64_t> {0});
 	REQUIRE(median_window_runs == 0);
 
 	// An exception thrown by the window callback fails the query; GROUP BY does not run it
