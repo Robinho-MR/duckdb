@@ -708,6 +708,19 @@ void CombineAggrStateCombine(Vector &source, Vector &target, AggregateInputData 
 	bind_data.aggr.GetStateCombineCallback()(source, target, combine_input, count);
 }
 
+// sizes and initializes combine_aggr's accumulator states with the underlying aggregate and its own bind data
+idx_t CombineAggrStateSize(AggregateStateInput &input) {
+	auto &bind_data = input.bind_data->Cast<ExportAggregateBindData>();
+	AggregateStateInput state_input(bind_data.aggr, bind_data.bind_data.get());
+	return bind_data.aggr.GetStateSizeCallback()(state_input);
+}
+
+void CombineAggrStateInit(AggregateStateInput &input, data_ptr_t *states, idx_t count) {
+	auto &bind_data = input.bind_data->Cast<ExportAggregateBindData>();
+	AggregateStateInput state_input(bind_data.aggr, bind_data.bind_data.get());
+	bind_data.aggr.GetStateInitCallback()(state_input, states, count);
+}
+
 // destroys combine_aggr's accumulator states by forwarding to the underlying aggregate's destructor (with its own bind
 // data) - otherwise states that own heap (e.g. approx_top_k's hash map, approx_quantile's t-digest) would leak
 void CombineAggrStateDestroy(Vector &state, AggregateInputData &aggr_input_data, idx_t count) {
@@ -725,8 +738,8 @@ unique_ptr<FunctionData> CombineAggrBind(BindAggregateFunctionInput &input) {
 	auto bind_data = BindAggregateStateInternal(function_binder, function, arguments);
 
 	// Copy underlying aggregate's callbacks into this function (same pattern as `ExportAggregateFunction::Bind`)
-	function.SetStateSizeCallback(bind_data->aggr.GetStateSizeCallback());
-	function.SetStateInitCallback(bind_data->aggr.GetStateInitCallback());
+	function.SetStateSizeCallback(CombineAggrStateSize);
+	function.SetStateInitCallback(CombineAggrStateInit);
 	function.SetStateCombineCallback(CombineAggrStateCombine);
 	if (bind_data->aggr.HasStateDestructorCallback()) {
 		function.SetStateDestructorCallback(CombineAggrStateDestroy);
