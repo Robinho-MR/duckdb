@@ -1725,11 +1725,6 @@ public:
 	/// @throws InvalidInputException When the name is missing.
 	/// @throws Exception When the name is taken, by an index type DuckDB provides itself or by one registered before.
 	auto Register(IndexType &index_type) -> void;
-	/// Registers the forwarding database type on the extension's database, attributed to the extension; see
-	/// `ForwardingDatabaseType`. Unstable API.
-	/// @throws InvalidInputException When the name or attach callback is missing, or a database type of the name
-	/// exists.
-	auto Register(ForwardingDatabaseType &database_type) -> void;
 
 	/// The file system of this database, with its GLOBAL settings and secrets. Borrowed, and valid only while the
 	/// instance is.
@@ -1847,6 +1842,11 @@ public:
 	/// @throws InvalidInputException When the name is missing.
 	/// @throws Exception When the name is taken, by an index type DuckDB provides itself or by one registered before.
 	auto Register(IndexType &index_type) -> void;
+	/// Registers the forwarding database type on the extension's database, attributed to the extension; see
+	/// `ForwardingDatabaseType`. Unstable API.
+	/// @throws InvalidInputException When the name or attach callback is missing, or a database type of the name
+	/// exists.
+	auto Register(ForwardingDatabaseType &database_type) -> void;
 	/// Registers the secret storage on the extension's database; see `SecretStorage`. Unstable API.
 	/// @throws InvalidInputException When the storage has no name.
 	/// @throws InvalidConfigurationException When a storage of the name, or of the tie-break offset it set, exists
