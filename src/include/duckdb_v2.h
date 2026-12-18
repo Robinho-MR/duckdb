@@ -23795,7 +23795,7 @@ typedef struct _duckdb_v2_vcatalog_scan {
 
 /*!
  * A borrowed opaque handle to a request to find a schema by name, received by the schema find callback and valid only
- * for the duration of that call. It gives access to the name, and reports the schema found.
+ * for the duration of that call. It gives access to the name and the AT clause, and reports the schema found.
  */
 typedef struct _duckdb_v2_vcatalog_schema_find_info {
 	void *internal_ptr;
@@ -23880,12 +23880,21 @@ typedef struct _duckdb_v2_vcatalog_table_scan_bind_info {
 
 /*!
  * A borrowed opaque handle to a request to find a table or view of a schema by name, received by the table find
- * callback and valid only for the duration of that call. It gives access to the name, and reports the table or view
- * found.
+ * callback and valid only for the duration of that call. It gives access to the name and the AT clause, and reports the
+ * table or view found.
  */
 typedef struct _duckdb_v2_vcatalog_table_find_info {
 	void *internal_ptr;
 } * duckdb_v2_vcatalog_table_find_info_handle;
+
+/*!
+ * A borrowed opaque handle to the AT clause of a reference to a table, e.g. `t AT (VERSION => 3)`, received from a find
+ * info and valid only for the duration of the find callback. It gives access to the unit and the value of the clause,
+ * see `duckdb_v2_vcatalog_set_time_travel()`.
+ */
+typedef struct _duckdb_v2_vcatalog_at_clause {
+	void *internal_ptr;
+} * duckdb_v2_vcatalog_at_clause_handle;
 
 /*!
  * A borrowed opaque handle to the listing of the tables and views of a schema, received by the table list callback and
@@ -24453,6 +24462,34 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_view_drop_callback(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Sets whether the databases of the vcatalog can be read at a version other than the current one, with an AT clause
+ * such as `FROM t AT (VERSION => 3)` or `FROM t AT (TIMESTAMP => TIMESTAMP '2026-01-01')`.
+ *
+ * Without time travel, which is the default, DuckDB refuses a reference with an AT clause: "Catalog type does not
+ * support time travel". With it, the schema and table find callbacks receive the AT clause of the reference, via
+ * `duckdb_v2_vcatalog_schema_find_get_at_clause()` and `duckdb_v2_vcatalog_table_find_get_at_clause()`. The clause
+ * comes from the reference itself or, for the tables a view refers to, from the reference to the view, as in `FROM v AT
+ * (...)`. Listing callbacks never receive one.
+ *
+ * The find callbacks resolve the version and hand out the entry of the table at that version: see the module notes for
+ * when that is a different entry. The scan of the table receives no AT clause, so the entry carries what the scan needs
+ * in its state.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set time travel for.
+ * @param supported Whether an AT clause is passed on to the find callbacks.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_time_travel(duckdb_v2_vcatalog_handle vcatalog, bool supported,
+                                                                duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Sets the optional detach callback of the vcatalog, invoked once when `DETACH`, or `ATTACH OR REPLACE` of its name,
  * detaches a database of its type, with the context of the connection doing so.
  *
@@ -24815,6 +24852,47 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_get_catalog_state(duckd
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves the unit of the AT clause: `VERSION` or `TIMESTAMP` for what DuckDB's SQL dialect accepts today. Match it
+ * case-insensitively, and report an error from the find callback for a unit the vcatalog does not support, so that a
+ * unit DuckDB accepts later fails cleanly. The unit is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param at_clause The AT clause.
+ * @param unit Receives a borrowed pointer to the unit. Valid only for the duration of the callback.
+ * @param unit_length Receives the length of `*unit` in bytes. `*unit` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_at_clause_get_unit(duckdb_v2_vcatalog_at_clause_handle at_clause,
+                                                                   const char **unit, idx_t *unit_length,
+                                                                   duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the value of the AT clause: a constant DuckDB evaluated, of the type it was written with, e.g. an INTEGER
+ * for `VERSION => 3`, a VARCHAR for `VERSION => 'tag'` and a TIMESTAMP for `TIMESTAMP => TIMESTAMP '2026-01-01'`. Cast
+ * it to the type the unit needs.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param at_clause The AT clause.
+ * @param value Receives the value. Owned by the caller; destroy via `duckdb_v2_value_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_at_clause_get_value(duckdb_v2_vcatalog_at_clause_handle at_clause,
+                                                                    duckdb_v2_value_handle *value,
+                                                                    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Sets the size of the database in bytes, reported as the `database_size` of `pragma_database_size()`. Calling this
  * again replaces the size.
  *
@@ -25015,6 +25093,26 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_get_state(duckdb_v2_vcata
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_find_get_name(duckdb_v2_vcatalog_schema_find_info_handle info,
                                                                      const char **name, idx_t *name_length,
                                                                      duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the AT clause of the reference the schema is found for, e.g. of `FROM v.s.t AT (VERSION => 3)`, or null
+ * when the reference has none. Only a vcatalog with time travel receives one, see
+ * `duckdb_v2_vcatalog_set_time_travel()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The find info handle.
+ * @param at_clause Receives the borrowed AT clause, or null. Valid only for the duration of the callback.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_find_get_at_clause(
+    duckdb_v2_vcatalog_schema_find_info_handle info, duckdb_v2_vcatalog_at_clause_handle *at_clause,
+    duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -25514,6 +25612,26 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_is_column_not_null(duckdb_
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_find_get_name(duckdb_v2_vcatalog_table_find_info_handle info,
                                                                     const char **name, idx_t *name_length,
                                                                     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the AT clause of the reference the table or view is found for, e.g. of `FROM t AT (VERSION => 3)`, or of
+ * the reference to the view the table is referred to by, or null when there is none. Only a vcatalog with time travel
+ * receives one, see `duckdb_v2_vcatalog_set_time_travel()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The find info handle.
+ * @param at_clause Receives the borrowed AT clause, or null. Valid only for the duration of the callback.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_find_get_at_clause(duckdb_v2_vcatalog_table_find_info_handle info,
+                                                                         duckdb_v2_vcatalog_at_clause_handle *at_clause,
+                                                                         duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE

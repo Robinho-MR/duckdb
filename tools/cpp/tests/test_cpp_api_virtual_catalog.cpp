@@ -592,6 +592,85 @@ public:
 	ConstrainedSchema s2;
 };
 
+// --- A database whose table events exists at the versions 1 to 3: version n has n rows, starting at 100 * n ---
+
+struct VersionedObserved {
+	std::string schema_unit;
+	std::string table_unit;
+	std::string table_value;
+	int finds_without_at_clause = 0;
+};
+VersionedObserved versioned_observed;
+
+class VersionedSchema final : public VirtualSchemaEntry {
+public:
+	VersionedSchema(VirtualDatabase &database, Factory &factory, VirtualScanFunction &scan)
+	    : VirtualSchemaEntry(database, "main") {
+		for (int64_t version = 1; version <= 3; version++) {
+			VirtualTableInfo info("events");
+			info.AddColumn("value", factory.ParseType("BIGINT")).SetScanFunction(scan);
+			versions[version] = std::make_unique<MemTable>(*this, info, 100 * version, version);
+		}
+	}
+
+	VirtualCatalogEntry *FindTable(TableFindInput &input) override {
+		if (input.GetName() != "events") {
+			return nullptr;
+		}
+		auto at_clause = input.GetAtClause();
+		if (!at_clause) {
+			versioned_observed.finds_without_at_clause++;
+			return versions[3].get();
+		}
+		auto unit = std::string(at_clause->GetUnit());
+		versioned_observed.table_unit = unit;
+		versioned_observed.table_value = at_clause->GetValue().ToText();
+		// Each version is an object of its own
+		if (unit == "VERSION") {
+			auto version = std::stoll(versioned_observed.table_value);
+			auto entry = versions.find(version);
+			if (entry == versions.end()) {
+				throw InvalidInputException("events has no version " + versioned_observed.table_value);
+			}
+			return entry->second.get();
+		}
+		if (unit == "TIMESTAMP") {
+			return versions[2].get();
+		}
+		throw InvalidInputException("unsupported unit " + unit);
+	}
+	void ListTables(TableListInput &input) override {
+		input.Add(*versions[3]);
+	}
+
+	std::map<int64_t, std::unique_ptr<MemTable>> versions;
+};
+
+class VersionedDatabase final : public VirtualDatabase {
+public:
+	explicit VersionedDatabase(VirtualCatalog::AttachInput &input)
+	    : VirtualDatabase(input), scan(*this, MemDatabase::MakeScan(input.GetContext().GetFactory())),
+	      main(*this, input.GetContext().GetFactory(), scan) {
+	}
+
+	std::unique_ptr<VirtualCatalogTransaction> BeginTransaction(BeginTransactionInput &) override {
+		return std::make_unique<MemTransaction>();
+	}
+	VirtualSchemaEntry *FindSchema(SchemaFindInput &input) override {
+		auto at_clause = input.GetAtClause();
+		if (at_clause) {
+			versioned_observed.schema_unit = std::string(at_clause->GetUnit());
+		}
+		return input.GetName() == "main" ? &main : nullptr;
+	}
+	void ListSchemas(SchemaListInput &input) override {
+		input.Add(main);
+	}
+
+	VirtualScanFunction scan;
+	VersionedSchema main;
+};
+
 } // namespace
 
 TEST_CASE("Stable C++API: virtual catalog attaches and scans", "[cpp_api][cpp_api_vcatalog]") {
@@ -1618,4 +1697,36 @@ TEST_CASE("Stable C++API: virtual catalog scans in parallel, with NULLs and an a
 	nullable_rows_produced = 0;
 	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM n.main.numbers WHERE value > 4900") == 66);
 	REQUIRE(nullable_rows_produced == 5000);
+}
+
+TEST_CASE("Stable C++API: virtual catalog time travel", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	versioned_observed = VersionedObserved();
+	auto catalog = VirtualCatalog::Create<VersionedDatabase>(conn.GetFactory(), "vversioned");
+	catalog.SetTimeTravel(true);
+	conn.Register(catalog);
+	auto without = VirtualCatalog::Create<VersionedDatabase>(conn.GetFactory(), "vcurrent");
+	conn.Register(without);
+	conn.Execute("ATTACH 'x' AS ver (TYPE vversioned)").Drain();
+	conn.Execute("ATTACH 'x' AS cur (TYPE vcurrent)").Drain();
+
+	// Without time travel, DuckDB refuses the AT clause
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM cur.main.events") == 3);
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM cur.main.events AT (VERSION => 1)").Drain(),
+	                    Catch::Matchers::Contains("does not support time travel"));
+
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM ver.main.events") == 3);
+	REQUIRE(QueryBigint(conn, "SELECT min(value) FROM ver.main.events AT (VERSION => 1)") == 100);
+	REQUIRE(versioned_observed.table_unit == "VERSION");
+	REQUIRE(versioned_observed.table_value == "1");
+	REQUIRE(versioned_observed.schema_unit == "VERSION");
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM ver.main.events AT (TIMESTAMP => TIMESTAMP '2026-01-01')") == 2);
+	REQUIRE(versioned_observed.table_value == "2026-01-01 00:00:00");
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM ver.main.events AT (VERSION => 9)").Drain(),
+	                    Catch::Matchers::Contains("events has no version 9"));
+	// Two versions of the table are two tables
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM ver.main.events a, ver.main.events b AT (VERSION => 2)") == 6);
+	REQUIRE(QueryBigint(conn, "SELECT max(a.value) - min(b.value) FROM ver.main.events a, ver.main.events b AT "
+	                          "(VERSION => 1)") == 202);
 }

@@ -1,5 +1,6 @@
 #include "test_capi_v2.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <mutex>
 #include <string>
@@ -2859,6 +2860,499 @@ TEST_CASE("V2 vcatalog: a prepared scan binds for every execution", "[capi_v2][v
 	REQUIRE(CountRows(conn, "EXECUTE scan_t1") == TABLE_ROWS);
 	// Each execution runs in a transaction of its own, which the bind data may refer to
 	REQUIRE(recorder.scan_binds >= binds + 2);
+}
+
+// ---------------------------------------------------------------------------
+// Time travel: a toy versioned database type, "vtt". Its table t exists in the
+// schemas main and s at the versions 1 to 3, with one row per version: row r
+// holds r in column i and the version in column ver. A version resolves from
+// `VERSION => <n>`, `VERSION => 'first'` or `TIMESTAMP => <ts>` (version 2);
+// without an AT clause, t is at version 3. The view main.v selects from t.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr std::string_view TT_TYPE_NAME = "vtt";
+constexpr int64_t TT_CURRENT_VERSION = 3;
+
+// What a find callback received: the unit, type and text of the AT clause, or an empty unit without one.
+struct TTSeen {
+	std::string name;
+	std::string unit;
+	DUCKDB_V2_LOGICAL_TYPE_ID type = DUCKDB_V2_LOGICAL_TYPE_ID_INVALID;
+	std::string value;
+};
+
+struct TTRecorder {
+	std::recursive_mutex lock;
+	std::vector<TTSeen> schema_finds;
+	std::vector<TTSeen> table_finds;
+	//! Whether a find received something it could not read
+	bool at_clauses_readable = true;
+	idx_t catalog_states_destroyed = 0;
+};
+
+struct TTCatalogState {
+	TTRecorder *recorder;
+	duckdb_v2_vcatalog_scan_handle scan = nullptr;
+	duckdb_v2_vcatalog_schema_handle main = nullptr;
+	duckdb_v2_vcatalog_schema_handle s = nullptr;
+	//! t of a schema at a version: one entry per version, kept until DETACH
+	std::vector<std::pair<std::pair<duckdb_v2_vcatalog_schema_handle, int64_t>, duckdb_v2_vcatalog_entry_handle>>
+	    versions;
+	duckdb_v2_vcatalog_entry_handle view = nullptr;
+};
+
+void TTDestroyCatalogState(void *ptr) {
+	auto state = static_cast<TTCatalogState *>(ptr);
+	auto guard = RecorderLock(state->recorder->lock);
+	state->recorder->catalog_states_destroyed++;
+	for (auto &version : state->versions) {
+		duckdb_v2_vcatalog_entry_destroy(&version.second);
+	}
+	duckdb_v2_vcatalog_entry_destroy(&state->view);
+	duckdb_v2_vcatalog_schema_destroy(&state->main);
+	duckdb_v2_vcatalog_schema_destroy(&state->s);
+	duckdb_v2_vcatalog_scan_destroy(&state->scan);
+	delete state;
+}
+
+void TTDestroyVersion(void *ptr) {
+	delete static_cast<int64_t *>(ptr);
+}
+
+void TTAttach(duckdb_v2_vcatalog_attach_info_handle info, duckdb_v2_vcatalog_database_handle database,
+              duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
+	void *user_data = nullptr;
+	if (duckdb_v2_vcatalog_database_get_user_data(database, &user_data, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_opaque state = {new TTCatalogState {static_cast<TTRecorder *>(user_data)}, TTDestroyCatalogState,
+	                          nullptr};
+	if (duckdb_v2_vcatalog_attach_set_catalog_state(info, &state, err) != DUCKDB_V2_ERROR_NONE) {
+		TTDestroyCatalogState(state.ptr);
+	}
+}
+
+bool TTGetState(duckdb_v2_vcatalog_database_handle database, TTCatalogState *&state, RecorderLock &guard,
+                duckdb_v2_error_info_handle *err) {
+	void *catalog_state = nullptr;
+	if (duckdb_v2_vcatalog_database_get_catalog_state(database, &catalog_state, err) != DUCKDB_V2_ERROR_NONE) {
+		return false;
+	}
+	state = static_cast<TTCatalogState *>(catalog_state);
+	guard = RecorderLock(state->recorder->lock);
+	return true;
+}
+
+// Reads the AT clause into `seen`.
+bool TTRead(duckdb_v2_vcatalog_at_clause_handle at_clause, TTSeen &seen, duckdb_v2_error_info_handle *err) {
+	if (!at_clause) {
+		return true;
+	}
+	const char *unit = nullptr;
+	idx_t unit_length = 0;
+	duckdb_v2_value_handle value = nullptr;
+	duckdb_v2_logical_type_handle type = nullptr;
+	if (duckdb_v2_vcatalog_at_clause_get_unit(at_clause, &unit, &unit_length, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_at_clause_get_value(at_clause, &value, err) != DUCKDB_V2_ERROR_NONE) {
+		return false;
+	}
+	seen.unit.assign(unit, unit_length);
+	auto ok = duckdb_v2_value_get_logical_type(value, &type, err) == DUCKDB_V2_ERROR_NONE &&
+	          duckdb_v2_logical_type_get_id(type, &seen.type, err) == DUCKDB_V2_ERROR_NONE;
+	idx_t length = 0;
+	ok = ok && duckdb_v2_value_to_string(value, nullptr, 0, &length, err) == DUCKDB_V2_ERROR_NONE;
+	if (ok) {
+		std::vector<char> text(length + 1);
+		ok = duckdb_v2_value_to_string(value, text.data(), text.size(), &length, err) == DUCKDB_V2_ERROR_NONE;
+		seen.value.assign(text.data(), length);
+	}
+	duckdb_v2_logical_type_destroy(&type);
+	duckdb_v2_value_destroy(&value);
+	return ok;
+}
+
+bool TTEnsureSchemas(duckdb_v2_vcatalog_database_handle database, TTCatalogState &state,
+                     duckdb_v2_error_info_handle *err) {
+	if (state.main) {
+		return true;
+	}
+	for (auto entry :
+	     {std::make_pair(std::string_view("main"), &state.main), std::make_pair(std::string_view("s"), &state.s)}) {
+		duckdb_v2_vcatalog_schema_builder_handle builder = nullptr;
+		if (duckdb_v2_vcatalog_schema_builder_create(database, entry.first.data(), entry.first.size(), &builder, err) !=
+		        DUCKDB_V2_ERROR_NONE ||
+		    duckdb_v2_vcatalog_schema_builder_build(&builder, entry.second, err) != DUCKDB_V2_ERROR_NONE) {
+			duckdb_v2_vcatalog_schema_builder_destroy(&builder);
+			return false;
+		}
+	}
+	return true;
+}
+
+void TTSchemaFind(duckdb_v2_vcatalog_schema_find_info_handle info, duckdb_v2_vcatalog_database_handle database,
+                  duckdb_v2_vcatalog_transaction_handle, duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
+	TTCatalogState *state = nullptr;
+	RecorderLock guard;
+	const char *name = nullptr;
+	idx_t name_length = 0;
+	duckdb_v2_vcatalog_at_clause_handle at_clause = nullptr;
+	if (!TTGetState(database, state, guard, err) ||
+	    duckdb_v2_vcatalog_schema_find_get_name(info, &name, &name_length, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_schema_find_get_at_clause(info, &at_clause, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	TTSeen seen;
+	seen.name.assign(name, name_length);
+	if (!TTRead(at_clause, seen, err)) {
+		state->recorder->at_clauses_readable = false;
+		return;
+	}
+	state->recorder->schema_finds.push_back(seen);
+	if (!TTEnsureSchemas(database, *state, err)) {
+		return;
+	}
+	if (EqualsIgnoreCase(seen.name, "main")) {
+		duckdb_v2_vcatalog_schema_find_set_schema(info, state->main, err);
+	} else if (EqualsIgnoreCase(seen.name, "s")) {
+		duckdb_v2_vcatalog_schema_find_set_schema(info, state->s, err);
+	}
+}
+
+// The version an AT clause resolves to, or -1 after reporting an error.
+int64_t TTResolveVersion(const TTSeen &seen, duckdb_v2_error_info_handle *err) {
+	if (seen.unit.empty()) {
+		return TT_CURRENT_VERSION;
+	}
+	if (EqualsIgnoreCase(seen.unit, "timestamp")) {
+		return 2;
+	}
+	if (!EqualsIgnoreCase(seen.unit, "version")) {
+		VCatalogFail(err, "unsupported unit " + seen.unit);
+		return -1;
+	}
+	if (seen.type == DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR) {
+		if (seen.value == "first") {
+			return 1;
+		}
+		VCatalogFail(err, "unknown tag " + seen.value);
+		return -1;
+	}
+	auto version = std::stoll(seen.value);
+	if (version < 1 || version > TT_CURRENT_VERSION) {
+		VCatalogFail(err, "no version " + seen.value);
+		return -1;
+	}
+	return version;
+}
+
+void TTScanBind(duckdb_v2_vcatalog_table_scan_bind_info_handle info, duckdb_v2_vcatalog_database_handle,
+                duckdb_v2_vcatalog_transaction_handle, duckdb_v2_vcatalog_entry_handle table, duckdb_v2_context_handle,
+                duckdb_v2_error_info_handle *err) {
+	void *version = nullptr;
+	if (duckdb_v2_vcatalog_entry_get_state(table, &version, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_opaque bind_data = {new int64_t(*static_cast<int64_t *>(version)), TTDestroyVersion, nullptr};
+	if (duckdb_v2_vcatalog_table_scan_bind_set_bind_data(info, &bind_data, err) != DUCKDB_V2_ERROR_NONE) {
+		TTDestroyVersion(bind_data.ptr);
+	}
+}
+
+void TTScanExec(duckdb_v2_data_source_exec_info_handle info, duckdb_v2_context_handle,
+                duckdb_v2_error_info_handle *err) {
+	void *bind_ptr = nullptr;
+	void *global_ptr = nullptr;
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	idx_t column_count = 0;
+	if (duckdb_v2_data_source_exec_get_bind_data(info, &bind_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_exec_get_global_state(info, &global_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_exec_get_output_chunk(info, &chunk, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_exec_get_column_count(info, &column_count, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto version = *static_cast<int64_t *>(bind_ptr);
+	auto &global = *static_cast<ScanGlobal *>(global_ptr);
+	auto rows = static_cast<idx_t>(version) - global.position;
+	for (idx_t i = 0; i < column_count; i++) {
+		idx_t column = 0;
+		duckdb_v2_vector_handle vec = nullptr;
+		void *raw = nullptr;
+		if (duckdb_v2_data_source_exec_get_column_index(info, i, &column, err) != DUCKDB_V2_ERROR_NONE ||
+		    duckdb_v2_data_chunk_get_vector(chunk, i, &vec, err) != DUCKDB_V2_ERROR_NONE ||
+		    duckdb_v2_vector_get_data_mutable(vec, &raw, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		for (idx_t row = 0; row < rows; row++) {
+			static_cast<int32_t *>(raw)[row] =
+			    static_cast<int32_t>(column == 0 ? global.position + row : static_cast<idx_t>(version));
+		}
+		if (i == 0 && duckdb_v2_vector_set_size(vec, rows, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+	}
+	global.position += rows;
+}
+
+bool TTEnsureScan(duckdb_v2_vcatalog_database_handle database, duckdb_v2_factory_handle factory, TTCatalogState &state,
+                  duckdb_v2_error_info_handle *err) {
+	if (state.scan) {
+		return true;
+	}
+	duckdb_v2_table_function_handle function = nullptr;
+	duckdb_v2_data_source_handle source = nullptr;
+	auto rc = duckdb_v2_table_function_create(factory, &function, err);
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_data_source_create(factory, &source, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_data_source_set_init_global_callback(source, ScanInitGlobal, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_data_source_set_exec_callback(source, TTScanExec, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_table_function_set_data_source(function, source, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_table_function_set_projection_pushdown(function, true, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_scan_create(database, function, &state.scan, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_scan_set_bind_callback(state.scan, TTScanBind, err);
+	}
+	duckdb_v2_data_source_destroy(&source);
+	duckdb_v2_table_function_destroy(&function);
+	return rc == DUCKDB_V2_ERROR_NONE;
+}
+
+// t of `schema` at `version`, built on first use.
+duckdb_v2_vcatalog_entry_handle TTGetVersion(duckdb_v2_vcatalog_database_handle database,
+                                             duckdb_v2_context_handle context, TTCatalogState &state,
+                                             duckdb_v2_vcatalog_schema_handle schema, int64_t version,
+                                             duckdb_v2_error_info_handle *err) {
+	for (auto &entry : state.versions) {
+		if (entry.first.first == schema && entry.first.second == version) {
+			return entry.second;
+		}
+	}
+	duckdb_v2_factory_handle factory = nullptr;
+	if (duckdb_v2_context_get_factory(context, &factory, err) != DUCKDB_V2_ERROR_NONE ||
+	    !TTEnsureScan(database, factory, state, err)) {
+		return nullptr;
+	}
+	std::string_view name = "t";
+	duckdb_v2_vcatalog_table_builder_handle builder = nullptr;
+	if (duckdb_v2_vcatalog_table_builder_create(schema, name.data(), name.size(), &builder, err) !=
+	    DUCKDB_V2_ERROR_NONE) {
+		return nullptr;
+	}
+	duckdb_v2_opaque table_state = {new int64_t(version), TTDestroyVersion, nullptr};
+	duckdb_v2_vcatalog_entry_handle table = nullptr;
+	auto rc = AddColumn(builder, factory, {"i", DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER}, err);
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = AddColumn(builder, factory, {"ver", DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER}, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_table_builder_set_scan(builder, state.scan, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_table_builder_set_state(builder, &table_state, err);
+	} else {
+		TTDestroyVersion(table_state.ptr);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		duckdb_v2_vcatalog_table_builder_build(&builder, &table, err);
+	}
+	duckdb_v2_vcatalog_table_builder_destroy(&builder);
+	if (table) {
+		state.versions.push_back({{schema, version}, table});
+	}
+	return table;
+}
+
+void TTTableFind(duckdb_v2_vcatalog_table_find_info_handle info, duckdb_v2_vcatalog_database_handle database,
+                 duckdb_v2_vcatalog_transaction_handle, duckdb_v2_vcatalog_schema_handle schema,
+                 duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	TTCatalogState *state = nullptr;
+	RecorderLock guard;
+	const char *name = nullptr;
+	idx_t name_length = 0;
+	duckdb_v2_vcatalog_at_clause_handle at_clause = nullptr;
+	if (!TTGetState(database, state, guard, err) ||
+	    duckdb_v2_vcatalog_table_find_get_name(info, &name, &name_length, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_table_find_get_at_clause(info, &at_clause, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	TTSeen seen;
+	seen.name.assign(name, name_length);
+	if (!TTRead(at_clause, seen, err)) {
+		state->recorder->at_clauses_readable = false;
+		return;
+	}
+	state->recorder->table_finds.push_back(seen);
+	if (EqualsIgnoreCase(seen.name, "v") && schema == state->main) {
+		if (!state->view) {
+			std::string_view view_name = "v";
+			std::string_view query = "SELECT i, ver FROM t";
+			duckdb_v2_vcatalog_view_builder_handle builder = nullptr;
+			if (duckdb_v2_vcatalog_view_builder_create(schema, view_name.data(), view_name.size(), &builder, err) ==
+			        DUCKDB_V2_ERROR_NONE &&
+			    duckdb_v2_vcatalog_view_builder_set_query(builder, query.data(), query.size(), err) ==
+			        DUCKDB_V2_ERROR_NONE) {
+				duckdb_v2_vcatalog_view_builder_build(&builder, &state->view, err);
+			}
+			duckdb_v2_vcatalog_view_builder_destroy(&builder);
+		}
+		if (state->view) {
+			duckdb_v2_vcatalog_table_find_set_entry(info, state->view, err);
+		}
+		return;
+	}
+	if (!EqualsIgnoreCase(seen.name, "t")) {
+		return;
+	}
+	auto version = TTResolveVersion(seen, err);
+	if (version < 0) {
+		return;
+	}
+	auto table = TTGetVersion(database, context, *state, schema, version, err);
+	if (table) {
+		duckdb_v2_vcatalog_table_find_set_entry(info, table, err);
+	}
+}
+
+DUCKDB_V2_ERROR RegisterTTCatalog(duckdb_v2_connection_handle conn, duckdb_v2_factory_handle factory,
+                                  TTRecorder &recorder, bool time_travel) {
+	duckdb_v2_vcatalog_handle vcatalog = nullptr;
+	duckdb_v2_opaque data = {&recorder, nullptr, nullptr};
+	auto rc = duckdb_v2_vcatalog_create(factory, &vcatalog, nullptr);
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_set_name(vcatalog, TT_TYPE_NAME.data(), TT_TYPE_NAME.size(), nullptr);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_set_attach_callback(vcatalog, TTAttach, nullptr);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_set_schema_find_callback(vcatalog, TTSchemaFind, nullptr);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_set_table_find_callback(vcatalog, TTTableFind, nullptr);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_set_user_data(vcatalog, &data, nullptr);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_set_time_travel(vcatalog, time_travel, nullptr);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_connection_register_vcatalog(conn, vcatalog, nullptr);
+	}
+	duckdb_v2_vcatalog_destroy(&vcatalog);
+	return rc;
+}
+
+// The number of rows of a query whose single column holds `expected` in every row, or -1 if a row differs.
+int64_t CountRowsWith(duckdb_v2_connection_handle conn, std::string_view sql, std::string_view expected) {
+	return CountRows(conn, "SELECT * FROM (" + std::string(sql) + ") q(x) WHERE x::VARCHAR = '" +
+	                           std::string(expected) + "'") == CountRows(conn, sql)
+	           ? static_cast<int64_t>(CountRows(conn, sql))
+	           : -1;
+}
+
+} // namespace
+
+TEST_CASE("V2 vcatalog: an AT clause needs time travel", "[capi_v2][vcatalog]") {
+	TTRecorder recorder;
+	EnvFixture fx;
+	REQUIRE(RegisterTTCatalog(fx.conn, fx.factory, recorder, false) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(fx.conn, "ATTACH 'p' AS tt (TYPE vtt)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(CountRows(fx.conn, "FROM tt.main.t") == static_cast<idx_t>(TT_CURRENT_VERSION));
+	REQUIRE(Contains(ErrorText(fx.conn, "FROM tt.main.t AT (VERSION => 1)"), "does not support time travel"));
+	// The find callbacks are never asked with an AT clause
+	for (auto &seen : recorder.table_finds) {
+		REQUIRE(seen.unit.empty());
+	}
+}
+
+TEST_CASE("V2 vcatalog: the find callbacks receive the AT clause", "[capi_v2][vcatalog]") {
+	TTRecorder recorder;
+	EnvFixture fx;
+	REQUIRE(RegisterTTCatalog(fx.conn, fx.factory, recorder, true) == DUCKDB_V2_ERROR_NONE);
+	auto conn = fx.conn;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS tt (TYPE vtt)") == DUCKDB_V2_ERROR_NONE);
+
+	SECTION("without an AT clause, the table is at the current version") {
+		REQUIRE(CountRowsWith(conn, "SELECT ver FROM tt.main.t", "3") == TT_CURRENT_VERSION);
+		REQUIRE_FALSE(recorder.table_finds.empty());
+		REQUIRE(recorder.table_finds.back().unit.empty());
+	}
+	SECTION("VERSION with an integer") {
+		REQUIRE(CountRowsWith(conn, "SELECT ver FROM tt.main.t AT (VERSION => 1)", "1") == 1);
+		auto &seen = recorder.table_finds.back();
+		REQUIRE(seen.name == "t");
+		REQUIRE(seen.unit == "VERSION");
+		REQUIRE(seen.type == DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
+		REQUIRE(seen.value == "1");
+	}
+	SECTION("a VARCHAR value") {
+		REQUIRE(CountRowsWith(conn, "SELECT ver FROM tt.main.t AT (version => 'first')", "1") == 1);
+		auto &seen = recorder.table_finds.back();
+		REQUIRE(seen.unit == "VERSION");
+		REQUIRE(seen.type == DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+		REQUIRE(seen.value == "first");
+	}
+	SECTION("TIMESTAMP") {
+		REQUIRE(CountRowsWith(conn, "SELECT ver FROM tt.main.t AT (TIMESTAMP => TIMESTAMP '2026-01-01')", "2") == 2);
+		auto &seen = recorder.table_finds.back();
+		REQUIRE(seen.unit == "TIMESTAMP");
+		REQUIRE(seen.type == DUCKDB_V2_LOGICAL_TYPE_ID_TIMESTAMP);
+		REQUIRE(seen.value == "2026-01-01 00:00:00");
+	}
+	SECTION("the error of the find callback for a version it does not have") {
+		REQUIRE(Contains(ErrorText(conn, "FROM tt.main.t AT (VERSION => 'nope')"), "unknown tag nope"));
+		REQUIRE(Contains(ErrorText(conn, "FROM tt.main.t AT (VERSION => 7)"), "no version 7"));
+	}
+	SECTION("the schema find receives the AT clause too") {
+		REQUIRE(CountRowsWith(conn, "SELECT ver FROM tt.s.t AT (VERSION => 2)", "2") == 2);
+		auto with_clause = std::count_if(recorder.schema_finds.begin(), recorder.schema_finds.end(),
+		                                 [](const TTSeen &seen) { return seen.name == "s" && seen.value == "2"; });
+		REQUIRE(with_clause > 0);
+	}
+	SECTION("each version is an entry of its own") {
+		REQUIRE(CountRows(conn, "SELECT * FROM tt.main.t a JOIN tt.main.t b AT (VERSION => 1) ON a.i = b.i WHERE "
+		                        "a.ver = 3 AND b.ver = 1") == 1);
+		REQUIRE(CountRows(conn, "SELECT * FROM tt.main.t a, tt.main.t b AT (VERSION => 2)") == 6);
+	}
+	SECTION("the AT clause of a view applies to the tables of its query") {
+		recorder.table_finds.clear();
+		REQUIRE(CountRowsWith(conn, "SELECT ver FROM tt.main.v AT (VERSION => 1)", "1") == 1);
+		auto of_t = std::count_if(recorder.table_finds.begin(), recorder.table_finds.end(),
+		                          [](const TTSeen &seen) { return seen.name == "t" && seen.value == "1"; });
+		REQUIRE(of_t > 0);
+		REQUIRE(CountRowsWith(conn, "SELECT ver FROM tt.main.v", "3") == TT_CURRENT_VERSION);
+	}
+	SECTION("a CTE cannot have an AT clause") {
+		REQUIRE_FALSE(ErrorText(conn, "WITH c AS (FROM tt.main.t) FROM c AT (VERSION => 1)").empty());
+	}
+	REQUIRE(recorder.at_clauses_readable);
+	REQUIRE(RunSql(conn, "DETACH tt") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(recorder.catalog_states_destroyed == 1);
+}
+
+TEST_CASE("V2 vcatalog: AT clause arguments are checked", "[capi_v2][vcatalog]") {
+	const char *unit = nullptr;
+	idx_t unit_length = 0;
+	duckdb_v2_value_handle value = nullptr;
+	duckdb_v2_vcatalog_at_clause_handle at_clause = nullptr;
+	REQUIRE(duckdb_v2_vcatalog_set_time_travel(nullptr, true, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_at_clause_get_unit(nullptr, &unit, &unit_length, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_at_clause_get_value(nullptr, &value, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_schema_find_get_at_clause(nullptr, &at_clause, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_table_find_get_at_clause(nullptr, &at_clause, nullptr) != DUCKDB_V2_ERROR_NONE);
 }
 
 } // namespace test_capi_v2
