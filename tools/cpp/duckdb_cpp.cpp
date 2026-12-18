@@ -9856,6 +9856,12 @@ auto VirtualCatalog::PrepareRegistration() -> void {
 	info.release(); // NOLINT(bugprone-unused-return-value)
 }
 
+auto VirtualCatalog::SetTableClauseSupported(TableClause clause, bool supported) & -> VirtualCatalog & {
+	CheckedAPICall(duckdb_v2_vcatalog_set_table_clause_supported, handle(),
+	               static_cast<DUCKDB_V2_VCATALOG_TABLE_CLAUSE>(clause), supported);
+	return *this;
+}
+
 auto Connection::Register(VirtualCatalog &virtual_catalog) -> void {
 	virtual_catalog.PrepareRegistration();
 	CheckedAPICall(duckdb_v2_connection_register_vcatalog, handle(), virtual_catalog.handle());
@@ -10131,6 +10137,44 @@ auto VirtualSchemaEntry::TableCreateInput::GetConstraint(idx_t index) const -> s
 	                    static_cast<duckdb_v2_vcatalog_table_create_info_handle>(table_info), index);
 }
 
+static auto GetCreateKeys(duckdb_v2_vcatalog_table_create_info_handle info, TableClause clause)
+    -> std::vector<std::string> {
+	auto c_clause = static_cast<DUCKDB_V2_VCATALOG_TABLE_CLAUSE>(clause);
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_vcatalog_table_create_get_key_count, info, c_clause, &count);
+	std::vector<std::string> result;
+	for (idx_t i = 0; i < count; i++) {
+		const char *sql = nullptr;
+		idx_t sql_length = 0;
+		CheckedAPICall(duckdb_v2_vcatalog_table_create_get_key, info, c_clause, i, &sql, &sql_length);
+		result.emplace_back(sql, sql_length);
+	}
+	return result;
+}
+
+static auto GetCreateOptions(duckdb_v2_vcatalog_table_create_info_handle info)
+    -> std::vector<std::pair<std::string, Value>> {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_vcatalog_table_create_get_option_count, info, &count);
+	std::vector<std::pair<std::string, Value>> result;
+	for (idx_t i = 0; i < count; i++) {
+		const char *name = nullptr;
+		idx_t name_length = 0;
+		duckdb_v2_value_handle value = nullptr;
+		CheckedAPICall(duckdb_v2_vcatalog_table_create_get_option, info, i, &name, &name_length, &value);
+		result.emplace_back(std::string(name, name_length), detail::HandleFactory::Make<Value>(value));
+	}
+	return result;
+}
+
+auto VirtualSchemaEntry::TableCreateInput::GetKeys(TableClause clause) const -> std::vector<std::string> {
+	return GetCreateKeys(static_cast<duckdb_v2_vcatalog_table_create_info_handle>(table_info), clause);
+}
+
+auto VirtualSchemaEntry::TableCreateInput::GetOptions() const -> std::vector<std::pair<std::string, Value>> {
+	return GetCreateOptions(static_cast<duckdb_v2_vcatalog_table_create_info_handle>(table_info));
+}
+
 auto VirtualSchemaEntry::ViewCreateInput::GetQuery() const -> std::string_view {
 	return BorrowString(duckdb_v2_vcatalog_view_create_get_query,
 	                    static_cast<duckdb_v2_vcatalog_view_create_info_handle>(view_info));
@@ -10337,6 +10381,14 @@ static auto GetRequiredPlanCreateInfo(void *info) -> duckdb_v2_vcatalog_table_cr
 
 auto ModifyPlanInput::IsCreateTableAs() const -> bool {
 	return GetPlanCreateInfo(info) != nullptr;
+}
+
+auto ModifyPlanInput::GetKeys(TableClause clause) const -> std::vector<std::string> {
+	return GetCreateKeys(GetRequiredPlanCreateInfo(info), clause);
+}
+
+auto ModifyPlanInput::GetOptions() const -> std::vector<std::pair<std::string, Value>> {
+	return GetCreateOptions(GetRequiredPlanCreateInfo(info));
 }
 
 auto ModifyPlanInput::GetColumnCount() const -> idx_t {
