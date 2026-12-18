@@ -1527,6 +1527,19 @@ auto Extension::Register(IndexType &index_type) -> void {
 	CheckedAPICall(duckdb_v2_extension_register_index_type, handle(), index_type.handle());
 }
 
+auto Extension::OnExtensionLoaded(ExtensionLoadedCallback callback) -> void {
+	auto trampoline = [](duckdb_v2_connection_handle conn, const char *name, idx_t name_length, void *user_data,
+	                     duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			auto connection = detail::HandleFactory::Make<Connection>(conn, false);
+			(*static_cast<ExtensionLoadedCallback *>(user_data))(connection, std::string_view(name, name_length));
+		});
+	};
+	auto *data = new ExtensionLoadedCallback(std::move(callback));
+	duckdb_v2_opaque user_data = {data, [](void *ptr) { delete static_cast<ExtensionLoadedCallback *>(ptr); }, nullptr};
+	CheckedAPICall(duckdb_v2_extension_register_extension_loaded_callback, handle(), trampoline, &user_data);
+}
+
 Extension::~Extension() {
 	// The loader is owned by DuckDB for the duration of the load, so we don't destroy the handle here
 }
