@@ -884,6 +884,16 @@ auto CV2BuildTableScanFunction(duckdb_v2_table_function_handle function, Databas
 	return Convert(function)->BuildTableScan(target, default_name);
 }
 
+auto CV2BuildTableFunctionInfo(duckdb_v2_table_function_handle function, DatabaseInstance &target)
+    -> unique_ptr<CreateTableFunctionInfo> {
+	auto &self = *Convert(function);
+	auto built = self.Build(target);
+	auto signature = built.GetSignature();
+	auto info = make_uniq<CreateTableFunctionInfo>(std::move(built));
+	self.docs.AddTo(signature, *info);
+	return info;
+}
+
 auto CV2BindTableScan(TableFunction &function, TableCatalogEntry &table, CV2TableScanBindResult bind)
     -> unique_ptr<FunctionData> {
 	auto &info = function.function_info->Cast<CV2TableFunctionInfo>();

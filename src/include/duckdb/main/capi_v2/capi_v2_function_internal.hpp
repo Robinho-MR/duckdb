@@ -15,6 +15,8 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/parser/parsed_data/create_function_info.hpp"
+#include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
+#include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 
 namespace duckdb::capiv2 {
@@ -216,6 +218,13 @@ auto CV2BuildTableScanFunction(duckdb_v2_table_function_handle function, Databas
 //! Binds a scan of `table` with a function built by CV2BuildTableScanFunction
 auto CV2BindTableScan(TableFunction &function, TableCatalogEntry &table, CV2TableScanBindResult result)
     -> unique_ptr<FunctionData>;
+
+//! What registering `function` in `target` would create: a table function, with its documentation
+auto CV2BuildTableFunctionInfo(duckdb_v2_table_function_handle function, DatabaseInstance &target)
+    -> unique_ptr<CreateTableFunctionInfo>;
+//! What registering `function` in `target` would create: a scalar function, with its documentation
+auto CV2BuildScalarFunctionInfo(duckdb_v2_scalar_function_handle function, DatabaseInstance &target)
+    -> unique_ptr<CreateScalarFunctionInfo>;
 //----------------------------------------------------------------------------------------------------------------------
 // Operators
 //----------------------------------------------------------------------------------------------------------------------

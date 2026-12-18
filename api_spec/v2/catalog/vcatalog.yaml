@@ -71,6 +71,21 @@ enums:
       VCATALOG_ENTRY_KIND_VIEW:
         value: 1
         description: A view, a query DuckDB runs in place of the reference to it.
+      VCATALOG_ENTRY_KIND_SCALAR_FUNCTION:
+        value: 4
+        description: |
+          A scalar function, see the notes of the vcatalog_function module. As the kind of a function lookup or listing,
+          the scalar functions and the macros.
+      VCATALOG_ENTRY_KIND_TABLE_FUNCTION:
+        value: 5
+        description: |
+          A table function. As the kind of a function lookup or listing, the table functions and the table macros.
+      VCATALOG_ENTRY_KIND_MACRO:
+        value: 6
+        description: A macro, created with `CREATE MACRO ... AS <expression>`.
+      VCATALOG_ENTRY_KIND_TABLE_MACRO:
+        value: 7
+        description: A table macro, created with `CREATE MACRO ... AS TABLE <query>`.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Handles
@@ -126,8 +141,8 @@ handles:
       kind, see `[[vcatalog_entry_get_kind]]`. Tables and views share a namespace, so they share a handle. Built with
       `[[vcatalog_table_builder_build]]` or `[[vcatalog_view_builder_build]]`, handed to DuckDB by the table find and
       list callbacks, and destroyed with `[[vcatalog_entry_destroy]]` within the rules of the module notes. It carries a
-      name and the implementation's own state, and is immutable. Entry kinds added later, e.g. macros or sequences, are
-      handed out through the same handle.
+      name and the implementation's own state, and is immutable. The functions and macros of a schema are handed out
+      through the same handle, see the vcatalog_function module.
 
       A table also carries its columns and the scan its rows are read with. A view carries a query, which DuckDB runs in
       place of a statement's reference to the view: it binds the query every time, resolving unqualified names in the
@@ -836,8 +851,8 @@ functions:
 
       The callback resolves the name with `[[vcatalog_table_find_set_entry]]`, or leaves it unresolved when the schema
       has no such table or view. As for schemas, DuckDB keeps nothing between calls, so keep the callback fast. DuckDB
-      finds no other kinds of entries, such as functions or types, in the schemas of a vcatalog. Without a table find
-      callback, no table or view of a database of the type can be resolved by name.
+      finds functions and macros through the callbacks of the vcatalog_function module. Without a table find callback,
+      no table or view of a database of the type can be resolved by name.
     parameters:
       vcatalog:
         type: vcatalog
@@ -1980,7 +1995,7 @@ functions:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-08"]
     description: |
-      Retrieves the kind of the entry: a table or a view.
+      Retrieves the kind of the entry: a table, a view, or a function or macro of the vcatalog_function module.
     parameters:
       entry:
         type: vcatalog_entry
