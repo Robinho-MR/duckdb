@@ -95,13 +95,17 @@ struct ColumnMapper {
 	virtual MultiFileLocalIndex FindListChild(const MultiFileColumnDefinition &column) const {
 		return Find(column);
 	}
+	//! Find the key (0) or value (1) of a MAP among the children of its key_value group
+	virtual MultiFileLocalIndex FindMapComponent(const MultiFileColumnDefinition &column, idx_t component_idx) const {
+		return Find(column);
+	}
 	virtual unique_ptr<Expression> GetDefaultExpression(ClientContext &context, const MultiFileColumnDefinition &column,
 	                                                    bool is_root) const = 0;
 	virtual idx_t MapCount() const = 0;
 };
 
 struct FieldIdMapper : public ColumnMapper {
-	explicit FieldIdMapper(const vector<MultiFileColumnDefinition> &columns) {
+	explicit FieldIdMapper(const vector<MultiFileColumnDefinition> &columns) : column_count(columns.size()) {
 		for (idx_t col_idx = 0; col_idx < columns.size(); col_idx++) {
 			auto &column = columns[col_idx];
 			if (column.identifier.IsNull()) {
@@ -123,6 +127,21 @@ struct FieldIdMapper : public ColumnMapper {
 			return MultiFileLocalIndex();
 		}
 		return entry->second;
+	}
+	//! A file may name no field id below a LIST or MAP (e.g. Spark's): its element, key and value are then positional
+	MultiFileLocalIndex FindListChild(const MultiFileColumnDefinition &column) const override {
+		auto entry = Find(column);
+		if (!entry.IsValid() && field_id_map.empty() && column_count == 1) {
+			return MultiFileLocalIndex(0);
+		}
+		return entry;
+	}
+	MultiFileLocalIndex FindMapComponent(const MultiFileColumnDefinition &column, idx_t component_idx) const override {
+		auto entry = Find(column);
+		if (!entry.IsValid() && field_id_map.empty() && column_count == 2) {
+			return MultiFileLocalIndex(component_idx);
+		}
+		return entry;
 	}
 	static unique_ptr<Expression> GetDefault(ClientContext &context, const MultiFileColumnDefinition &column) {
 		auto &default_val = column.default_expression;
@@ -152,6 +171,7 @@ struct FieldIdMapper : public ColumnMapper {
 	}
 
 private:
+	idx_t column_count;
 	unordered_map<int32_t, MultiFileLocalIndex> field_id_map;
 };
 
@@ -374,7 +394,8 @@ MapColumnMapComponent(ClientContext &context,
 
 	ColumnMapResult child_map;
 	if (is_selected) {
-		child_map = MapColumn(context, component, child_index.get(), local_map_column.children, nested_mapper);
+		child_map = MapColumnToLocal(context, component, child_index.get(), local_map_column.children, nested_mapper,
+		                             nested_mapper.FindMapComponent(component, component_idx));
 	} else {
 		// column is not relevant for the query - push a NULL value
 		child_map.default_value = make_uniq<BoundConstantExpression>(Value(component.type));
