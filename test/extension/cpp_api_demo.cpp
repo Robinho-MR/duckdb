@@ -380,6 +380,12 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	sink.SetName("cpp_api_demo_sink").SetWriteCallback(DropEntry);
 	extension.Register(sink);
 
+	// An option of the extension. Loading it again into a database that reuses this one's configuration, as a restart
+	// does, registers it again.
+	auto level = CustomOption::Create(factory);
+	level.SetName("cpp_demo_level").SetDefaultValue(Value::Create(factory, int64_t {7}));
+	extension.Register(level);
+
 	// A file system of empty files, registered under the extension's name.
 	VirtualFileSystem vfs;
 	vfs.SetName("cpp_demo_fs")

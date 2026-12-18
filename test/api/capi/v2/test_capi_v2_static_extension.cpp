@@ -6,7 +6,22 @@
 //! Defined by test/api/capi/v2/static_extension/cpp_api_static_demo.cpp, built as a static V2 C API extension.
 extern "C" void cpp_api_static_demo_init_c_api_v2(struct duckdb_v2_extension_input *input);
 
+//! The default value the extension registers its option cpp_demo_budget with.
+extern int64_t cpp_api_static_demo_budget_default;
+
 using namespace duckdb;
+
+namespace {
+
+//! The configuration of a database that reuses the one of `db`, as the sqllogictest runner's restart does
+duckdb::unique_ptr<DBConfig> ReuseConfig(DuckDB &db) {
+	auto config = duckdb::make_uniq<DBConfig>();
+	config->options = db.instance->config.options;
+	config->user_settings = db.instance->config.user_settings;
+	return config;
+}
+
+} // namespace
 
 TEST_CASE("Test loading a statically linked V2 C API extension", "[capi_v2]") {
 	DuckDB db(nullptr);
@@ -69,4 +84,37 @@ TEST_CASE("Test loading a statically linked V2 C API extension", "[capi_v2]") {
 
 	// Loading it a second time is a no-op rather than an error
 	db.LoadStaticCAPIExtensionV2("cpp_api_static_demo", cpp_api_static_demo_init_c_api_v2);
+}
+
+TEST_CASE("A V2 C API extension registers its options again in a database that reuses a configuration", "[capi_v2]") {
+	DuckDB db(nullptr);
+	db.LoadStaticCAPIExtensionV2("cpp_api_static_demo", cpp_api_static_demo_init_c_api_v2);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("SET GLOBAL cpp_demo_budget = 3"));
+
+	// The same extension with the same definition: the option keeps its value
+	auto config = ReuseConfig(db);
+	DuckDB reused(nullptr, config.get());
+	reused.LoadStaticCAPIExtensionV2("cpp_api_static_demo", cpp_api_static_demo_init_c_api_v2);
+	Connection reused_con(reused);
+	auto kept = reused_con.Query("SELECT current_setting('cpp_demo_budget')");
+	REQUIRE(CHECK_COLUMN(kept, 0, {3}));
+	REQUIRE_NO_FAIL(reused_con.Query("RESET GLOBAL cpp_demo_budget"));
+	auto reset = reused_con.Query("SELECT current_setting('cpp_demo_budget')");
+	REQUIRE(CHECK_COLUMN(reset, 0, {7}));
+
+	// Another default value is another definition
+	cpp_api_static_demo_budget_default = 8;
+	auto changed_config = ReuseConfig(db);
+	DuckDB changed(nullptr, changed_config.get());
+	REQUIRE_THROWS_WITH(changed.LoadStaticCAPIExtensionV2("cpp_api_static_demo", cpp_api_static_demo_init_c_api_v2),
+	                    Catch::Contains("cpp_demo_budget") && Catch::Contains("already exists"));
+	cpp_api_static_demo_budget_default = 7;
+
+	// An option of the same name and definition that something other than the extension registered
+	DBConfig other_config;
+	other_config.AddExtensionOption("cpp_demo_budget", "not the extension's", LogicalType::BIGINT, Value::BIGINT(7));
+	DuckDB other(nullptr, &other_config);
+	REQUIRE_THROWS_WITH(other.LoadStaticCAPIExtensionV2("cpp_api_static_demo", cpp_api_static_demo_init_c_api_v2),
+	                    Catch::Contains("cpp_demo_budget") && Catch::Contains("already exists"));
 }

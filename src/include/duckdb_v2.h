@@ -14005,9 +14005,16 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_connection_register_custom_option(duckdb_
  *
  * Use this from the extension's load callback. Registration is not transactional, requires a name and a type, or a
  * default value to take the type from, and fails when an option of the same name already exists. A value given for the
- * option at startup is picked up. The custom option must have been created through a factory of the same instance. The
- * caller still owns the handle after registration and must destroy it with `duckdb_v2_custom_option_destroy()`, which
- * does not affect the registered option.
+ * option at startup is picked up. The custom option must have been created through a factory of the same instance.
+ *
+ * The one exception is an option this extension registered before with the same type, default value, default scope and
+ * supported scopes, as when the extension loads into a database that reuses the configuration of an earlier one.
+ * Registration then succeeds and keeps the option's value; the new description, update callback and user data replace
+ * the old ones. An option registered by another extension, or through `duckdb_v2_connection_register_custom_option()`,
+ * still fails.
+ *
+ * The caller still owns the handle after registration and must destroy it with `duckdb_v2_custom_option_destroy()`,
+ * which does not affect the registered option.
  *
  * history:
  * - unstable: v2.0.0

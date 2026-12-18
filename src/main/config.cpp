@@ -685,6 +685,10 @@ void DBConfig::AddExtensionOption(const Identifier &name, ExtensionOption extens
 	}
 }
 
+void DBConfig::ReplaceExtensionOption(const Identifier &name, ExtensionOption extension_option) {
+	user_settings.ReplaceExtensionOption(name, std::move(extension_option));
+}
+
 identifier_map_t<ExtensionOption> DBConfig::GetExtensionSettings() const {
 	return user_settings.GetExtensionSettings();
 }
