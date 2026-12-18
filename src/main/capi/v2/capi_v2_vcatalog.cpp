@@ -1631,6 +1631,8 @@ class CV2VCatalogModifyGlobalState final : public GlobalSinkState {
 public:
 	//! The table modified: the one created, for a CREATE TABLE AS, and none when it created nothing
 	optional_ptr<CV2VCatalogTable> table;
+	//! Whether the modification began: the table of a CREATE TABLE AS created and the begin callback run
+	bool begun = false;
 	unique_ptr<CV2UserData> state;
 	vector<LogicalType> sink_types;
 	DataChunk chunk;
@@ -1692,8 +1694,15 @@ public:
 		return result;
 	}
 
+	//! Begins nothing: sink states are made on any thread, concurrently with other pipelines of the statement, e.g. the
+	//! other actions of a MERGE INTO. The first Sink or the Finalize begins the modification.
 	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override {
-		auto result = make_uniq<CV2VCatalogModifyGlobalState>();
+		return make_uniq<CV2VCatalogModifyGlobalState>();
+	}
+
+	//! Creates the table of a CREATE TABLE AS and runs the begin callback
+	void Begin(ClientContext &context, CV2VCatalogModifyGlobalState &result) const {
+		result.begun = true;
 		auto catalog_transaction = catalog.GetCatalogTransaction(context);
 		auto modified = table;
 		auto table_columns = columns;
@@ -1701,7 +1710,7 @@ public:
 			auto created = create_schema->CreateTable(catalog_transaction, *create_info);
 			if (!created) {
 				// CREATE TABLE IF NOT EXISTS AS found the table: nothing is inserted
-				return std::move(result);
+				return;
 			}
 			modified = created->Cast<CV2VCatalogTable>();
 			for (idx_t i = 0; i < modified->GetColumns().LogicalColumnCount(); i++) {
@@ -1731,15 +1740,17 @@ public:
 			                      begin_cb(Convert(&info), Convert(&catalog), Convert(&transaction),
 			                               Convert(static_cast<CatalogEntry *>(modified.get())), callback_context, err);
 		                      });
-		result->table = modified;
-		result->state = std::move(info.state);
-		result->sink_types = std::move(info.column_types);
-		result->chunk.Initialize(Allocator::Get(context), result->sink_types);
-		return std::move(result);
+		result.table = modified;
+		result.state = std::move(info.state);
+		result.sink_types = std::move(info.column_types);
+		result.chunk.Initialize(Allocator::Get(context), result.sink_types);
 	}
 
 	SinkResultType Sink(ExecutionContext &context, DataChunk &input_chunk, OperatorSinkInput &input) const override {
 		auto &gstate = input.global_state.Cast<CV2VCatalogModifyGlobalState>();
+		if (!gstate.begun) {
+			Begin(context.client, gstate);
+		}
 		auto count = input_chunk.size();
 		if (count == 0 || !gstate.table) {
 			return SinkResultType::NEED_MORE_INPUT;
@@ -1772,6 +1783,9 @@ public:
 	SinkFinalizeType Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
 	                          OperatorSinkFinalizeInput &input) const override {
 		auto &gstate = input.global_state.Cast<CV2VCatalogModifyGlobalState>();
+		if (!gstate.begun) {
+			Begin(context, gstate);
+		}
 		auto finalize_cb = catalog.definition.modify_finalize_cb;
 		if (finalize_cb && gstate.table) {
 			CV2VCatalogModifyInfo info(GetState(gstate.state));

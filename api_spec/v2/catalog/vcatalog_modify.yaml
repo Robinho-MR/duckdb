@@ -19,8 +19,9 @@ module: vcatalog_modify
 # `[[vcatalog_table_builder_add_constraint]]`); DuckDB checks neither these nor the other constraints itself, the
 # backing store does.
 #
-# The callbacks of one modification never run concurrently, and run in the transaction of the statement, which rolls
-# back with it. `RETURNING` is not supported.
+# The callbacks of one modification never run concurrently, and the modifications of the actions of a `MERGE INTO` run
+# one after the other: an action begins once the one before it finished. The callbacks run in the transaction of the
+# statement, which rolls back with it. `RETURNING` is not supported.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Handles
