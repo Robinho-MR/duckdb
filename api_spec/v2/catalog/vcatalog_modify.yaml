@@ -22,6 +22,12 @@ module: vcatalog_modify
 # The callbacks of one modification never run concurrently, and the modifications of the actions of a `MERGE INTO` run
 # one after the other: an action begins once the one before it finished. The callbacks run in the transaction of the
 # statement, which rolls back with it. `RETURNING` is not supported.
+#
+# An insert can write its rows to files instead of handing them to the sink callback: the table modify plan callback
+# (see `[[vcatalog_set_table_modify_plan_callback]]`) declares a write stage with
+# `[[vcatalog_table_modify_plan_write_files]]`. DuckDB then writes the rows with a copy function, as
+# `COPY ... TO ... (RETURN_STATS)` does, in parallel, partitioned and rotated as the write options say, and the sink
+# callback receives one row of statistics per file written, see `[[vcatalog_table_modify_begin_writes_files]]`.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Handles
@@ -44,6 +50,11 @@ handles:
       A borrowed opaque handle to a modification of a table completing, received by the table modify finalize callback
       and valid only for the duration of that call. It gives access to the state of the modification, and sets the
       number of rows the statement reports.
+
+  vcatalog_table_modify_plan_info:
+    description: |
+      A borrowed opaque handle to an insert being planned, received by the table modify plan callback and valid only for
+      the duration of that call. It declares whether and how the rows are written to files.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Enums
@@ -144,6 +155,36 @@ callbacks:
           the statement modifying the table.
     return_type: void
 
+  vcatalog_table_modify_plan_callback:
+    parameters:
+      info:
+        type: vcatalog_table_modify_plan_info
+        description: Borrowed opaque handle to the insert being planned.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      transaction:
+        type: vcatalog_transaction
+        description: Borrowed handle to the transaction the callback runs in.
+      schema:
+        type: vcatalog_schema
+        description: Borrowed handle to the schema of the table, or the schema `CREATE TABLE ... AS` creates it in.
+      table:
+        type: vcatalog_entry
+        description: |
+          Borrowed handle to the table inserted into, an entry of the table kind. Null for `CREATE TABLE ... AS`, which
+          creates the table only when it runs: `[[vcatalog_table_modify_plan_get_create_info]]` describes it.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection planning the statement. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement.
+    return_type: void
+
 #-----------------------------------------------------------------------------------------------------------------------
 # Functions
 #-----------------------------------------------------------------------------------------------------------------------
@@ -217,6 +258,33 @@ functions:
         description: The vcatalog to set the callback of.
       callback:
         type: vcatalog_table_modify_finalize_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_table_modify_plan_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Sets the optional table modify plan callback of the vcatalog, invoked when DuckDB plans an `INSERT` into a table
+      of a database of its type, a `CREATE TABLE ... AS`, or an insert action of a `MERGE INTO`: once per statement,
+      before it runs, and not again when a prepared statement runs again.
+
+      The callback may declare that the rows are written to files, with `[[vcatalog_table_modify_plan_write_files]]`,
+      `[[vcatalog_table_modify_plan_set_write_option]]`, `[[vcatalog_table_modify_plan_add_write_column]]` and
+      `[[vcatalog_table_modify_plan_set_order_by]]`. A callback that does not call
+      `[[vcatalog_table_modify_plan_write_files]]`, or no callback, leaves the insert as it is: the sink callback
+      receives the rows.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_table_modify_plan_callback
         description: The callback to set.
       err:
         type: error_info
@@ -477,6 +545,37 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_table_modify_begin_writes_files:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves whether the modification writes its rows to files, as the plan callback declared with
+      `[[vcatalog_table_modify_plan_write_files]]`.
+
+      If it does, the sink callback receives one row per file written instead of the rows, with the columns
+      `COPY ... TO ... (RETURN_STATS)` returns: `filename` `VARCHAR`, `count` `UBIGINT`, `file_size_bytes` `UBIGINT`,
+      `footer_size_bytes` `UBIGINT`, `column_statistics` `MAP(VARCHAR, MAP(VARCHAR, VARCHAR))`, `partition_keys`
+      `MAP(VARCHAR, VARCHAR)` and `extra_info` `MAP(VARCHAR, VARIANT)`. The column count is then 7 and the identity
+      count 0, `[[vcatalog_table_modify_begin_set_column_type]]` applies to these positions, e.g. to receive
+      `extra_info` as `MAP(VARCHAR, VARCHAR)`, and `[[vcatalog_table_modify_begin_get_column_index]]` fails for them.
+      The statement reports the sum of the `count` of the files, unless the finalize callback sets another row count. A
+      partitioned write can report files of 0 rows, which the implementation may remove.
+    parameters:
+      info:
+        type: vcatalog_table_modify_begin_info
+        description: The info handle.
+      writes_files:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the modification writes files.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Table Modify Sink Info
   #---------------------------------------------------------------------------------------------------------------------
@@ -563,6 +662,193 @@ functions:
       count:
         type: idx
         description: The number of rows changed.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Table Modify Plan Info
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_table_modify_plan_get_create_info:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves the table a `CREATE TABLE ... AS` creates, to read its columns with
+      `[[vcatalog_table_create_get_column_count]]` and the other functions of the table create info. Sets null for an
+      `INSERT` or an action of a `MERGE INTO`, whose table the callback receives.
+    parameters:
+      info:
+        type: vcatalog_table_modify_plan_info
+        description: The info handle.
+      create_info:
+        type: vcatalog_table_create_info
+        indirection: 1
+        kind: OUT
+        description: Receives the borrowed table create info, valid only for the duration of the callback, or null.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_plan_write_files:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Declares that the insert writes its rows to files with a copy function, as `COPY ... TO path (FORMAT format)`
+      does, and that the sink callback receives one row of statistics per file written (see
+      `[[vcatalog_table_modify_begin_writes_files]]`). Calling it again replaces the format and the path.
+
+      `path` is a file, or a directory when the write is partitioned or rotated, see
+      `[[vcatalog_table_modify_plan_set_write_option]]`. By default the files hold the columns of the table, under their
+      names, in the types of the table; `[[vcatalog_table_modify_plan_add_write_column]]` chooses others. Fails if no
+      copy function of the name is registered, e.g. because the extension that provides it is not loaded, or if it
+      cannot write files.
+    parameters:
+      info:
+        type: vcatalog_table_modify_plan_info
+        description: The info handle.
+      format:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the copy function, e.g. `parquet`. Borrowed and copied.
+      format_length:
+        type: idx
+        description: The length of `format` in bytes. `format` must be valid UTF-8, need not be null-terminated, and may
+          be NULL only when this is 0.
+      path:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The file or directory to write. Borrowed and copied.
+      path_length:
+        type: idx
+        description: The length of `path` in bytes. `path` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_plan_set_write_option:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Adds an option of the write, by the name of an option of `COPY ... TO`, compared case-insensitively. Calling it
+      again with the same name appends the value, as `PARTITION_BY (a, b)` gives two.
+
+      The options are those `COPY ... TO` takes: the generic ones, such as `PARTITION_BY`, `ORDER_BY`,
+      `FILE_SIZE_BYTES`, `FILENAME_PATTERN`, `PER_THREAD_OUTPUT`, `WRITE_PARTITION_COLUMNS`, `WRITE_EMPTY_FILE`,
+      `HIVE_FILE_PATTERN`, `ROW_GROUP_SIZE` or `OVERWRITE_OR_IGNORE`, and those of the copy function, such as
+      `FIELD_IDS`, `COMPRESSION` or `ENCRYPTION_CONFIG` of parquet. Options that name columns name write columns.
+      Because the value is a value rather than SQL text, a secret such as an encryption key appears in no query text.
+      DuckDB checks the options once the plan callback returns, and fails the statement on an unknown option or a value
+      of the wrong type. `RETURN_STATS` is implied; fails for `RETURN_FILES`, `RETURN_STATS`, `RETURN_COLUMN_TYPES`,
+      `PARTITION_PATH` and `FORMAT`.
+    parameters:
+      info:
+        type: vcatalog_table_modify_plan_info
+        description: The info handle.
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the option. Borrowed and copied.
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      option:
+        type: value
+        description: The value of the option. Borrowed and copied.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_plan_add_write_column:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Adds a column to the files written. Once a column is added, the files hold exactly the columns added, in the order
+      they were added, in place of the columns of the table.
+
+      The expression is SQL over the columns of the table by name, as a column default is, e.g. `year(ts)`,
+      `CAST(c AS VARCHAR)` or `CASE WHEN c IS NULL THEN error('c is NULL') ELSE c END`: DuckDB evaluates it for every
+      row inserted. A column computed only to partition by, and not written, is named in `PARTITION_BY` with
+      `WRITE_PARTITION_COLUMNS` false. Fails if the expression does not parse; DuckDB binds the expressions once the
+      plan callback returns, and fails the statement when one names an unknown column or function, or holds a parameter,
+      an aggregate or a subquery.
+    parameters:
+      info:
+        type: vcatalog_table_modify_plan_info
+        description: The info handle.
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the column in the files. Borrowed and copied.
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      expression:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The SQL expression computing the column. Borrowed and copied.
+      expression_length:
+        type: idx
+        description: The length of `expression` in bytes. `expression` must be valid UTF-8, need not be null-terminated,
+          and may be NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_plan_set_order_by:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Sorts all rows of the insert before they are written, by an `ORDER BY` list over the columns of the table, e.g.
+      `ts, id DESC`, and writes them in that order. Replaces the order set before; an empty list sorts nothing, which is
+      the default.
+
+      Unlike the `ORDER_BY` write option, which sorts the rows within each batch the writer flushes and starts a file
+      per sorted batch, this sorts the insert as a whole, so that consecutive files of a rotated write hold consecutive
+      ranges of rows: the clustering that min/max statistics prune files by. The rows of each partition of a partitioned
+      write stay in order. Applies only to a write declared with `[[vcatalog_table_modify_plan_write_files]]`. Fails if
+      the list does not parse; DuckDB binds it once the plan callback returns.
+    parameters:
+      info:
+        type: vcatalog_table_modify_plan_info
+        description: The info handle.
+      order_by:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The `ORDER BY` list, without the keywords. Borrowed and copied.
+      order_by_length:
+        type: idx
+        description: The length of `order_by` in bytes. `order_by` must be valid UTF-8, need not be null-terminated, and
+          may be NULL only when this is 0.
       err:
         type: error_info
         indirection: 1

@@ -9775,6 +9775,20 @@ struct VirtualCatalogAccess {
 		});
 	}
 
+	static void ModifyPlan(duckdb_v2_vcatalog_table_modify_plan_info_handle info, duckdb_v2_vcatalog_database_handle,
+	                       duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_schema_handle schema,
+	                       duckdb_v2_vcatalog_entry_handle table, duckdb_v2_context_handle context,
+	                       duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			ModifyPlanInput input(info, transaction, context);
+			if (table) {
+				GetTable(table).PlanModification(input);
+			} else {
+				GetSchema(schema).PlanCreateTableAs(input);
+			}
+		});
+	}
+
 	static void ModifyFinalize(duckdb_v2_vcatalog_table_modify_finalize_info_handle info,
 	                           duckdb_v2_vcatalog_database_handle, duckdb_v2_vcatalog_transaction_handle transaction,
 	                           duckdb_v2_vcatalog_entry_handle, duckdb_v2_context_handle context,
@@ -9828,6 +9842,7 @@ auto VirtualCatalog::CreateInternal(Factory &factory, const std::string &name, A
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_modify_begin_callback, _h, VirtualCatalogAccess::ModifyBegin);
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_modify_sink_callback, _h, VirtualCatalogAccess::ModifySink);
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_modify_finalize_callback, _h, VirtualCatalogAccess::ModifyFinalize);
+	CheckedAPICall(duckdb_v2_vcatalog_set_table_modify_plan_callback, _h, VirtualCatalogAccess::ModifyPlan);
 	return result;
 }
 
@@ -10036,6 +10051,9 @@ auto VirtualSchemaEntry::DropTable(VirtualTableEntry &, TableDropInput &) -> voi
 
 auto VirtualSchemaEntry::DropView(VirtualViewEntry &, ViewDropInput &) -> void {
 	ThrowNotSupported("Dropping views");
+}
+
+auto VirtualSchemaEntry::PlanCreateTableAs(ModifyPlanInput &) -> void {
 }
 
 VirtualSchemaEntry::TableFindInput::TableFindInput(void *info, void *transaction, void *context)
@@ -10288,7 +10306,124 @@ auto VirtualTableEntry::ModifyBeginInput::SetColumnType(idx_t position, const Lo
 	               static_cast<duckdb_v2_vcatalog_table_modify_begin_info_handle>(info), position, type.handle());
 }
 
+auto VirtualTableEntry::PlanModification(ModifyPlanInput &) -> void {
+}
+
+auto VirtualTableEntry::ModifyBeginInput::WritesFiles() const -> bool {
+	bool writes_files = false;
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_begin_writes_files,
+	               static_cast<duckdb_v2_vcatalog_table_modify_begin_info_handle>(info), &writes_files);
+	return writes_files;
+}
+
+ModifyPlanInput::ModifyPlanInput(void *info, void *transaction, void *context)
+    : VirtualCatalogInput(transaction, context), info(info) {
+}
+
+static auto GetPlanCreateInfo(void *info) -> duckdb_v2_vcatalog_table_create_info_handle {
+	duckdb_v2_vcatalog_table_create_info_handle create_info = nullptr;
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_plan_get_create_info,
+	               static_cast<duckdb_v2_vcatalog_table_modify_plan_info_handle>(info), &create_info);
+	return create_info;
+}
+
+static auto GetRequiredPlanCreateInfo(void *info) -> duckdb_v2_vcatalog_table_create_info_handle {
+	auto create_info = GetPlanCreateInfo(info);
+	if (!create_info) {
+		throw InvalidInputException("The statement is no CREATE TABLE AS: the table describes its columns");
+	}
+	return create_info;
+}
+
+auto ModifyPlanInput::IsCreateTableAs() const -> bool {
+	return GetPlanCreateInfo(info) != nullptr;
+}
+
+auto ModifyPlanInput::GetColumnCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_vcatalog_table_create_get_column_count, GetRequiredPlanCreateInfo(info), &count);
+	return count;
+}
+
+auto ModifyPlanInput::GetColumnName(idx_t index) const -> std::string_view {
+	return BorrowString(duckdb_v2_vcatalog_table_create_get_column_name, GetRequiredPlanCreateInfo(info), index);
+}
+
+auto ModifyPlanInput::GetColumnType(idx_t index) const -> LogicalType {
+	duckdb_v2_logical_type_handle type = nullptr;
+	CheckedAPICall(duckdb_v2_vcatalog_table_create_get_column_type, GetRequiredPlanCreateInfo(info), index, &type);
+	return detail::HandleFactory::Make<LogicalType>(type);
+}
+
+auto ModifyPlanInput::WriteFiles(std::string_view format, std::string_view path) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_plan_write_files,
+	               static_cast<duckdb_v2_vcatalog_table_modify_plan_info_handle>(info), format.data(), format.size(),
+	               path.data(), path.size());
+}
+
+auto ModifyPlanInput::SetWriteOption(std::string_view name, const Value &value) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_plan_set_write_option,
+	               static_cast<duckdb_v2_vcatalog_table_modify_plan_info_handle>(info), name.data(), name.size(),
+	               value.handle());
+}
+
+auto ModifyPlanInput::AddWriteColumn(std::string_view name, std::string_view expression) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_plan_add_write_column,
+	               static_cast<duckdb_v2_vcatalog_table_modify_plan_info_handle>(info), name.data(), name.size(),
+	               expression.data(), expression.size());
+}
+
+auto ModifyPlanInput::SetOrderBy(std::string_view order_by) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_plan_set_order_by,
+	               static_cast<duckdb_v2_vcatalog_table_modify_plan_info_handle>(info), order_by.data(),
+	               order_by.size());
+}
+
 auto VirtualTableModification::Finalize(FinalizeInput &) -> void {
+}
+
+//! The entries of a MAP value as text, the values in turn read by `read_value`
+template <class T, class READ>
+static auto ReadMapValue(const Value &map, READ read_value) -> std::map<std::string, T> {
+	std::map<std::string, T> result;
+	for (idx_t i = 0; i + 1 < map.GetChildCount(); i += 2) {
+		result.emplace(map.GetChild(i).ToText(), read_value(map.GetChild(i + 1)));
+	}
+	return result;
+}
+
+auto VirtualTableModification::SinkInput::GetWrittenFiles() const -> std::vector<WrittenFile> {
+	static constexpr idx_t WRITTEN_FILE_COLUMNS = 7;
+	auto chunk = GetChunk();
+	if (chunk.GetVectorCount() != WRITTEN_FILE_COLUMNS) {
+		throw InvalidInputException("The batch does not hold the files an insert wrote");
+	}
+	std::vector<Vector> vectors;
+	for (idx_t i = 0; i < WRITTEN_FILE_COLUMNS; i++) {
+		vectors.push_back(chunk.GetVector(i));
+	}
+	auto read_text = [](const Value &value) {
+		return value.ToText();
+	};
+	std::vector<WrittenFile> result;
+	for (idx_t row = 0; row < chunk.GetRowCount(); row++) {
+		WrittenFile file;
+		file.path = vectors[0].GetValue(row).ToText();
+		file.row_count = vectors[1].GetValue(row).Get<uint64_t>();
+		file.file_size = vectors[2].GetValue(row).Get<uint64_t>();
+		file.footer_size = vectors[3].GetValue(row).Get<uint64_t>();
+		file.column_statistics = ReadMapValue<std::map<std::string, std::string>>(
+		    vectors[4].GetValue(row), [&](const Value &stats) { return ReadMapValue<std::string>(stats, read_text); });
+		file.partition_keys = ReadMapValue<std::string>(vectors[5].GetValue(row), read_text);
+		file.extra_info = ReadMapValue<Value>(vectors[6].GetValue(row), [](Value value) {
+			if (value.GetLogicalType().GetTypeId() == LogicalTypeId::VARIANT) {
+				return value.VariantToValue();
+			}
+			return value;
+		});
+		result.push_back(std::move(file));
+	}
+	return result;
 }
 
 VirtualTableModification::SinkInput::SinkInput(void *info, void *transaction, void *context)

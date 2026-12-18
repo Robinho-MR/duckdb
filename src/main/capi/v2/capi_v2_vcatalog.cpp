@@ -3,14 +3,22 @@
 #include "duckdb/main/capi_v2/capi_v2_function_internal.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/copy_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
+#include "duckdb/common/bind_helpers.hpp"
 #include "duckdb/common/reference_map.hpp"
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
+#include "duckdb/execution/column_binding_resolver.hpp"
 #include "duckdb/execution/execution_context.hpp"
+#include "duckdb/execution/operator/join/physical_join.hpp"
+#include "duckdb/execution/operator/order/physical_order.hpp"
+#include "duckdb/execution/operator/persistent/physical_batch_copy_to_file.hpp"
+#include "duckdb/execution/operator/persistent/physical_copy_to_file.hpp"
+#include "duckdb/execution/operator/projection/physical_projection.hpp"
 #include "duckdb/execution/operator/persistent/physical_merge_into.hpp"
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
@@ -23,6 +31,7 @@
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/parser/constraints/unique_constraint.hpp"
 #include "duckdb/parser/parsed_data/attach_info.hpp"
+#include "duckdb/parser/parsed_data/copy_info.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
@@ -30,12 +39,17 @@
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_binder/relation_binder.hpp"
 #include "duckdb/planner/logical_operator.hpp"
+#include "duckdb/planner/operator/logical_copy_to_file.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/operator/logical_delete.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_merge_into.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
 #include "duckdb/storage/database_size.hpp"
@@ -67,6 +81,7 @@ struct CV2VCatalogDefinition {
 	duckdb_v2_vcatalog_table_modify_begin_callback_fn modify_begin_cb = nullptr;
 	duckdb_v2_vcatalog_table_modify_sink_callback_fn modify_sink_cb = nullptr;
 	duckdb_v2_vcatalog_table_modify_finalize_callback_fn modify_finalize_cb = nullptr;
+	duckdb_v2_vcatalog_table_modify_plan_callback_fn modify_plan_cb = nullptr;
 	shared_ptr<CV2UserData> user_data;
 
 	void *GetUserData() const {
@@ -336,6 +351,8 @@ static void VerifyEntry(CatalogEntry &entry, const CV2VCatalogSchema &schema) {
 }
 
 class CV2VCatalogTransaction;
+class CV2VCatalogModifyPlanInfo;
+class CV2VCatalogTableCreateInfo;
 
 //----------------------------------------------------------------------------------------------------------------------
 // Catalog
@@ -378,6 +395,10 @@ public:
 
 	PhysicalOperator &PlanCreateTableAs(ClientContext &context, PhysicalPlanGenerator &planner, LogicalCreateTable &op,
 	                                    PhysicalOperator &plan) override;
+	//! Invokes the plan callback of an insert, and returns the write stage it declared, if any
+	unique_ptr<CV2VCatalogModifyPlanInfo> PlanWriteFiles(ClientContext &context, CV2VCatalogSchema &schema,
+	                                                     optional_ptr<CV2VCatalogTable> table,
+	                                                     optional_ptr<CV2VCatalogTableCreateInfo> create_info);
 	PhysicalOperator &PlanInsert(ClientContext &context, PhysicalPlanGenerator &planner, LogicalInsert &op,
 	                             optional_ptr<PhysicalOperator> plan) override;
 	PhysicalOperator &PlanDelete(ClientContext &context, PhysicalPlanGenerator &planner, LogicalDelete &op,
@@ -1567,15 +1588,20 @@ private:
 class CV2VCatalogModifyBeginInfo {
 public:
 	CV2VCatalogModifyBeginInfo(CV2VCatalogTable &table, DUCKDB_V2_VCATALOG_TABLE_MODIFICATION kind,
-	                           vector<idx_t> columns_p, vector<idx_t> identity_p, vector<LogicalType> column_types_p)
+	                           vector<idx_t> columns_p, vector<idx_t> identity_p, vector<LogicalType> column_types_p,
+	                           bool writes_files)
 	    : table(table), kind(kind), columns(std::move(columns_p)), identity(std::move(identity_p)),
-	      column_types(std::move(column_types_p)) {
+	      column_types(std::move(column_types_p)), writes_files(writes_files) {
 		D_ASSERT(column_types.size() == columns.size() + identity.size());
 	}
 
 	//! The column at a position of the sink chunk, as the API numbers it
 	idx_t GetColumnIndex(idx_t position) const {
 		CheckPosition(position);
+		if (writes_files) {
+			throw InvalidInputException("The modification writes files: the sink receives the statistics of the files "
+			                            "written, not columns of the table.");
+		}
 		return position < columns.size() ? columns[position] : identity[position - columns.size()];
 	}
 
@@ -1593,6 +1619,8 @@ public:
 	const vector<idx_t> identity;
 	//! The types the sink callback receives the columns in
 	vector<LogicalType> column_types;
+	//! Whether the sink receives one row of statistics per file written instead of the rows
+	const bool writes_files;
 	unique_ptr<CV2UserData> state;
 };
 
@@ -1625,6 +1653,182 @@ static auto Convert(duckdb_v2_vcatalog_table_modify_finalize_info_handle info) -
 }
 static auto ConvertToFinalizeInfo(CV2VCatalogModifyInfo *info) -> duckdb_v2_vcatalog_table_modify_finalize_info_handle {
 	return reinterpret_cast<duckdb_v2_vcatalog_table_modify_finalize_info_handle>(info);
+}
+
+//! Backs the table modify plan info handle: the write stage an insert declares.
+class CV2VCatalogModifyPlanInfo {
+public:
+	CV2VCatalogModifyPlanInfo(ClientContext &context, optional_ptr<CV2VCatalogTableCreateInfo> create_info)
+	    : context(context), create_info(create_info) {
+	}
+
+	void WriteFiles(const string &format, string path_p) {
+		auto &system_catalog = Catalog::GetSystemCatalog(context);
+		auto entry = system_catalog.GetEntry<CopyFunctionCatalogEntry>(
+		    context, QualifiedName(system_catalog.GetName(), Identifier::DefaultSchema(), Identifier(format)),
+		    OnEntryNotFound::RETURN_NULL);
+		if (!entry) {
+			throw MissingExtensionException("No copy function \"%s\" is registered. Try loading the extension that "
+			                                "provides it",
+			                                format);
+		}
+		if (!entry->function.copy_to_bind) {
+			throw InvalidInputException("The copy function \"%s\" cannot write files", format);
+		}
+		function = entry;
+		path = std::move(path_p);
+	}
+
+	void SetWriteOption(const string &name_p, Value value) {
+		auto name = StringUtil::Lower(name_p);
+		if (name == "return_files" || name == "return_stats" || name == "return_column_types" ||
+		    name == "partition_path" || name == "format") {
+			throw InvalidInputException("The write option %s is not supported for the files of a modification", name_p);
+		}
+		options[Identifier(name)].push_back(std::move(value));
+	}
+
+	void AddWriteColumn(string name, const string &sql) {
+		auto expressions = Parser(context).ParseExpressionList(sql);
+		if (expressions.size() != 1) {
+			throw ParserException("A write column is computed by exactly one expression: %s", sql);
+		}
+		write_columns.emplace_back(Identifier(std::move(name)), std::move(expressions[0]));
+	}
+
+	void SetOrderBy(const string &sql) {
+		order_by.clear();
+		if (!sql.empty()) {
+			order_by = Parser(context).ParseOrderList(sql);
+		}
+	}
+
+	ClientContext &context;
+	//! The table a CREATE TABLE AS creates
+	optional_ptr<CV2VCatalogTableCreateInfo> create_info;
+	//! The copy function the rows are written with; none without a write stage
+	optional_ptr<CopyFunctionCatalogEntry> function;
+	string path;
+	identifier_map_t<vector<Value>> options;
+	vector<pair<Identifier, unique_ptr<ParsedExpression>>> write_columns;
+	vector<OrderByNode> order_by;
+};
+
+static auto Convert(duckdb_v2_vcatalog_table_modify_plan_info_handle info) -> CV2VCatalogModifyPlanInfo * {
+	return reinterpret_cast<CV2VCatalogModifyPlanInfo *>(info);
+}
+static auto Convert(CV2VCatalogModifyPlanInfo *info) -> duckdb_v2_vcatalog_table_modify_plan_info_handle {
+	return reinterpret_cast<duckdb_v2_vcatalog_table_modify_plan_info_handle>(info);
+}
+
+//! Turns the column references of expressions bound against the generic binding `index` into references by position
+static void ResolveInputReferences(TableIndex index, const vector<LogicalType> &types, unique_ptr<Expression> &expr) {
+	if (expr->HasParameter()) {
+		throw BinderException("The write stage of a modification cannot use parameters: %s", expr->ToString());
+	}
+	ColumnBindingResolver resolver(LogicalOperator::GenerateColumnBindings(index, types.size()), types);
+	resolver.VisitExpression(&expr);
+}
+
+//! Plans the files an insert writes, below the modification: sorting the rows, computing the write columns, and the
+//! copy with RETURN_STATS, which emits one row per file written
+static PhysicalOperator &PlanWriteStage(ClientContext &context, PhysicalPlanGenerator &planner,
+                                        CV2VCatalogModifyPlanInfo &info, const Identifier &table_name,
+                                        const vector<Identifier> &input_names, PhysicalOperator &input) {
+	D_ASSERT(info.function);
+	auto &function = info.function->function;
+	auto binder = Binder::CreateBinder(context);
+	auto input_types = input.GetTypes();
+	reference<PhysicalOperator> plan = input;
+	if (!info.order_by.empty()) {
+		vector<OrderByNode> orders;
+		auto &config = DBConfig::GetConfig(context);
+		for (auto &order : info.order_by) {
+			auto type = config.ResolveOrder(context, order.type);
+			orders.emplace_back(type, config.ResolveNullOrder(context, type, order.null_order),
+			                    order.expression->Copy());
+		}
+		auto index = binder->GenerateTableIndex();
+		auto bound_orders = BindOrderByNodes(*binder, index, table_name, input_names, input_types, orders);
+		for (auto &order : bound_orders) {
+			ResolveInputReferences(index, input_types, order.expression);
+		}
+		auto projections = PhysicalJoin::FillProjectionMap(plan.get(), {});
+		auto &order = planner.Make<PhysicalOrder>(plan.get().GetTypes(), std::move(bound_orders),
+		                                          std::move(projections), plan.get().estimated_cardinality);
+		order.children.push_back(plan);
+		plan = order;
+	}
+	auto names = input_names;
+	auto types = input_types;
+	if (!info.write_columns.empty()) {
+		auto index = binder->GenerateTableIndex();
+		auto column_binder = Binder::CreateBinder(context, binder.get());
+		column_binder->bind_context.AddGenericBinding(index, table_name, input_names, input_types);
+		RelationBinder expression_binder(*column_binder, context, "a write column");
+		vector<unique_ptr<Expression>> expressions;
+		names.clear();
+		types.clear();
+		for (auto &column : info.write_columns) {
+			auto expr = expression_binder.Bind(*column.second);
+			ResolveInputReferences(index, input_types, expr);
+			names.push_back(column.first);
+			types.push_back(expr->GetReturnType());
+			expressions.push_back(std::move(expr));
+		}
+		auto &projection =
+		    planner.Make<PhysicalProjection>(types, std::move(expressions), plan.get().estimated_cardinality);
+		projection.children.push_back(plan);
+		plan = projection;
+	}
+
+	// The copy is bound as COPY binds it, over a stand-in for the rows
+	auto copy_info = make_uniq<CopyInfo>();
+	copy_info->is_from = false;
+	copy_info->format = info.function->name.GetIdentifierName();
+	copy_info->file_path = info.path;
+	copy_info->options = info.options;
+	copy_info->options[Identifier("return_stats")] = {Value::BOOLEAN(true)};
+	binder->CastCopyOptions(*copy_info, function);
+	auto stand_in_index = binder->GenerateTableIndex();
+	vector<unique_ptr<Expression>> stand_in_columns;
+	for (auto &type : types) {
+		stand_in_columns.push_back(make_uniq<BoundConstantExpression>(Value(type)));
+	}
+	auto stand_in = make_uniq<LogicalProjection>(stand_in_index, std::move(stand_in_columns));
+	auto stand_in_ptr = stand_in.get();
+	BoundStatement query;
+	query.names = names;
+	query.types = types;
+	query.plan = std::move(stand_in);
+	auto copy = binder->BindCopyToFile(function, std::move(copy_info), std::move(query), CopyToType::COPY_TO_FILE);
+	if (copy->children[0].get() != stand_in_ptr) {
+		// The copy function projects the rows, e.g. to cast the types it cannot write
+		auto &projection = copy->children[0]->Cast<LogicalProjection>();
+		vector<LogicalType> projected_types;
+		for (auto &expr : projection.expressions) {
+			ResolveInputReferences(stand_in_index, types, expr);
+			projected_types.push_back(expr->GetReturnType());
+		}
+		auto &physical_projection = planner.Make<PhysicalProjection>(
+		    std::move(projected_types), std::move(projection.expressions), plan.get().estimated_cardinality);
+		physical_projection.children.push_back(plan);
+		plan = physical_projection;
+	}
+	copy->children.clear();
+	copy->SetEstimatedCardinality(plan.get().estimated_cardinality);
+	copy->ResolveOperatorTypes();
+	copy->file_path = FileSystem::GetFileSystem(context).ExpandPath(copy->file_path);
+	auto &result = planner.CreatePlan(*copy, plan);
+	if (!info.order_by.empty() && result.type == PhysicalOperatorType::COPY_TO_FILE) {
+		// The rows arrive sorted: a partitioned or per-thread write would interleave them
+		auto &physical_copy = result.Cast<PhysicalCopyToFile>();
+		if (physical_copy.function.execution_mode) {
+			physical_copy.parallel =
+			    physical_copy.function.execution_mode(true, false) == CopyFunctionExecutionMode::PARALLEL_COPY_TO_FILE;
+		}
+	}
+	return result;
 }
 
 class CV2VCatalogModifyGlobalState final : public GlobalSinkState {
@@ -1662,8 +1866,20 @@ public:
 	vector<idx_t> source_columns;
 	//! Where the input holds the columns of the row identity, for an update or a delete
 	vector<idx_t> identity_columns;
+	//! Whether the input is the statistics of the files a write stage below wrote, one row per file
+	bool writes_files = false;
 
 public:
+	//! Makes the copy of a write stage the input: the sink receives the statistics of the files it writes
+	void AttachWriteStage(PhysicalOperator &copy) {
+		writes_files = true;
+		for (idx_t i = 0; i < copy.GetTypes().size(); i++) {
+			columns.push_back(i);
+			source_columns.push_back(i);
+		}
+		children.push_back(copy);
+	}
+
 	bool IsSink() const override {
 		return true;
 	}
@@ -1713,18 +1929,24 @@ public:
 				return;
 			}
 			modified = created->Cast<CV2VCatalogTable>();
-			for (idx_t i = 0; i < modified->GetColumns().LogicalColumnCount(); i++) {
-				table_columns.push_back(i);
-			}
-			if (table_columns.size() != source_columns.size()) {
-				throw InvalidInputException("The table %s created for CREATE TABLE AS has %llu columns, but the query "
-				                            "produces %llu.",
-				                            modified->name, table_columns.size(), source_columns.size());
+			if (!writes_files) {
+				for (idx_t i = 0; i < modified->GetColumns().LogicalColumnCount(); i++) {
+					table_columns.push_back(i);
+				}
+				if (table_columns.size() != source_columns.size()) {
+					throw InvalidInputException("The table %s created for CREATE TABLE AS has %llu columns, but the "
+					                            "query produces %llu.",
+					                            modified->name, table_columns.size(), source_columns.size());
+				}
 			}
 		}
 		vector<LogicalType> column_types;
-		for (auto column : table_columns) {
-			column_types.push_back(modified->GetColumn(LogicalIndex(column)).Type());
+		if (writes_files) {
+			column_types = children[0].get().GetTypes();
+		} else {
+			for (auto column : table_columns) {
+				column_types.push_back(modified->GetColumn(LogicalIndex(column)).Type());
+			}
 		}
 		vector<idx_t> identity;
 		for (idx_t i = 0; i < identity_columns.size(); i++) {
@@ -1732,7 +1954,7 @@ public:
 			column_types.push_back(children[0].get().GetTypes()[identity_columns[i]]);
 		}
 		CV2VCatalogModifyBeginInfo info(*modified, kind, std::move(table_columns), std::move(identity),
-		                                std::move(column_types));
+		                                std::move(column_types), writes_files);
 		auto &transaction = catalog.GetTransaction(catalog_transaction);
 		auto begin_cb = catalog.definition.modify_begin_cb;
 		InvokeCatalogCallback(context,
@@ -1776,7 +1998,16 @@ public:
 			    sink_cb(ConvertToSinkInfo(&info), Convert(&catalog), Convert(&transaction),
 			            Convert(static_cast<CatalogEntry *>(gstate.table.get())), callback_context, err);
 		    });
-		gstate.row_count += count;
+		if (writes_files) {
+			// Each row is a file written: the statement reports the rows the files hold
+			for (auto entry : input_chunk.data[1].Values<uint64_t>()) {
+				if (entry.IsValid()) {
+					gstate.row_count += entry.GetValue();
+				}
+			}
+		} else {
+			gstate.row_count += count;
+		}
 		return SinkResultType::NEED_MORE_INPUT;
 	}
 
@@ -1815,6 +2046,26 @@ void CV2VirtualCatalog::CheckModifiable(const char *statement) const {
 	}
 }
 
+unique_ptr<CV2VCatalogModifyPlanInfo>
+CV2VirtualCatalog::PlanWriteFiles(ClientContext &context, CV2VCatalogSchema &schema,
+                                  optional_ptr<CV2VCatalogTable> table,
+                                  optional_ptr<CV2VCatalogTableCreateInfo> create_info) {
+	auto plan_cb = definition.modify_plan_cb;
+	if (!plan_cb) {
+		return nullptr;
+	}
+	auto info = make_uniq<CV2VCatalogModifyPlanInfo>(context, create_info);
+	auto &transaction = GetTransaction(GetCatalogTransaction(context));
+	InvokeCatalogCallback(context, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
+		plan_cb(Convert(info.get()), Convert(this), Convert(&transaction), Convert(&schema),
+		        table ? Convert(static_cast<CatalogEntry *>(table.get())) : nullptr, callback_context, err);
+	});
+	if (!info->function) {
+		return nullptr;
+	}
+	return info;
+}
+
 //! Throws unless an UPDATE or a DELETE can find the rows of `table` to change
 static void CheckRowIdentity(const CV2VCatalogTable &table, const char *statement) {
 	if (!table.HasRowIdentity()) {
@@ -1848,12 +2099,19 @@ PhysicalOperator &CV2VirtualCatalog::PlanInsert(ClientContext &context, Physical
 	if (!plan) {
 		throw InternalException("INSERT into a vcatalog table without a child plan");
 	}
+	auto &table = op.table.Cast<CV2VCatalogTable>();
+	auto write_stage = PlanWriteFiles(context, table.schema.Cast<CV2VCatalogSchema>(), table, nullptr);
 	auto &result = planner
 	                   .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
 	                                                 DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT)
 	                   .Cast<PhysicalVCatalogModify>();
-	result.table = op.table.Cast<CV2VCatalogTable>();
-	for (idx_t i = 0; i < op.table.GetColumns().LogicalColumnCount(); i++) {
+	result.table = table;
+	if (write_stage) {
+		auto names = StringsToIdentifiers(table.GetColumns().GetColumnNames());
+		result.AttachWriteStage(PlanWriteStage(context, planner, *write_stage, table.name, names, *plan));
+		return result;
+	}
+	for (idx_t i = 0; i < table.GetColumns().LogicalColumnCount(); i++) {
 		result.columns.push_back(i);
 		result.source_columns.push_back(i);
 	}
@@ -1864,11 +2122,22 @@ PhysicalOperator &CV2VirtualCatalog::PlanInsert(ClientContext &context, Physical
 PhysicalOperator &CV2VirtualCatalog::PlanCreateTableAs(ClientContext &context, PhysicalPlanGenerator &planner,
                                                        LogicalCreateTable &op, PhysicalOperator &plan) {
 	CheckModifiable("CREATE TABLE AS");
+	auto &schema = op.schema.Cast<CV2VCatalogSchema>();
+	auto &create_table = op.info->Base();
+	CV2VCatalogTableCreateInfo create_info(schema, create_table);
+	auto write_stage = PlanWriteFiles(context, schema, nullptr, &create_info);
 	auto &result = planner
 	                   .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
 	                                                 DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT)
 	                   .Cast<PhysicalVCatalogModify>();
-	result.create_schema = op.schema.Cast<CV2VCatalogSchema>();
+	result.create_schema = schema;
+	if (write_stage) {
+		auto names = StringsToIdentifiers(create_table.columns.GetColumnNames());
+		result.AttachWriteStage(
+		    PlanWriteStage(context, planner, *write_stage, create_table.GetTableName(), names, plan));
+		result.create_info = std::move(op.info);
+		return result;
+	}
 	result.create_info = std::move(op.info);
 	for (idx_t i = 0; i < plan.GetTypes().size(); i++) {
 		result.source_columns.push_back(i);
@@ -3167,4 +3436,81 @@ duckdb_v2_vcatalog_table_modify_finalize_set_row_count(duckdb_v2_vcatalog_table_
                                                        idx_t count, duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(info);
 	return WithErrorHandler(err, [&]() { Convert(info)->row_count = count; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_set_table_modify_plan_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                  duckdb_v2_vcatalog_table_modify_plan_callback_fn callback,
+                                                  duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.modify_plan_cb = callback; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_begin_writes_files(duckdb_v2_vcatalog_table_modify_begin_info_handle info,
+                                                   bool *writes_files, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(writes_files);
+	return WithErrorHandler(err, [&]() { *writes_files = Convert(info)->writes_files; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_plan_get_create_info(duckdb_v2_vcatalog_table_modify_plan_info_handle info,
+                                                     duckdb_v2_vcatalog_table_create_info_handle *create_info,
+                                                     duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(create_info);
+	*create_info = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &plan = *Convert(info);
+		*create_info = plan.create_info ? Convert(plan.create_info.get()) : nullptr;
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_write_files(duckdb_v2_vcatalog_table_modify_plan_info_handle info,
+                                                                 const char *format, idx_t format_length,
+                                                                 const char *path, idx_t path_length,
+                                                                 duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_STR_ARG(format, format_length);
+	DUCKDB_CHECK_STR_ARG(path, path_length);
+	return WithErrorHandler(err, [&]() {
+		Convert(info)->WriteFiles(duckdb::string(ConvertIdentifierName(format, format_length)),
+		                          duckdb::string(ConvertIdentifierName(path, path_length)));
+	});
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_plan_set_write_option(duckdb_v2_vcatalog_table_modify_plan_info_handle info,
+                                                      const char *name, idx_t name_length,
+                                                      duckdb_v2_value_handle option, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_STR_ARG(name, name_length);
+	DUCKDB_CHECK_ARG(option);
+	return WithErrorHandler(err, [&]() {
+		Convert(info)->SetWriteOption(duckdb::string(ConvertIdentifierName(name, name_length)), *Convert(option));
+	});
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_plan_add_write_column(duckdb_v2_vcatalog_table_modify_plan_info_handle info,
+                                                      const char *name, idx_t name_length, const char *expression,
+                                                      idx_t expression_length, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_STR_ARG(name, name_length);
+	DUCKDB_CHECK_STR_ARG(expression, expression_length);
+	return WithErrorHandler(err, [&]() {
+		Convert(info)->AddWriteColumn(duckdb::string(ConvertIdentifierName(name, name_length)),
+		                              duckdb::string(ConvertIdentifierName(expression, expression_length)));
+	});
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_plan_set_order_by(duckdb_v2_vcatalog_table_modify_plan_info_handle info,
+                                                  const char *order_by, idx_t order_by_length,
+                                                  duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_STR_ARG(order_by, order_by_length);
+	return WithErrorHandler(
+	    err, [&]() { Convert(info)->SetOrderBy(duckdb::string(ConvertIdentifierName(order_by, order_by_length))); });
 }
