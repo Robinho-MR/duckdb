@@ -1935,6 +1935,8 @@ PhysicalOperator &CV2VirtualCatalog::PlanUpdate(ClientContext &context, Physical
 PhysicalOperator &CV2VirtualCatalog::PlanMergeInto(ClientContext &context, PhysicalPlanGenerator &planner,
                                                    LogicalMergeInto &op, PhysicalOperator &plan) {
 	CheckModifiable("MERGE INTO");
+	// A MERGE INTO tells the rows that match by their row identity, also when it only inserts
+	CheckRowIdentity(op.table.Cast<CV2VCatalogTable>(), "MERGE INTO");
 	// Each action is planned as the INSERT, UPDATE or DELETE it is
 	auto &result = Catalog::PlanMergeInto(context, planner, op, plan).Cast<PhysicalMergeInto>();
 	// The actions are modifications of their own: they run one after the other, as the statement's other callbacks do
