@@ -23,9 +23,12 @@ static LogicalType TransformStringToUnboundType(const string &str, ClientContext
 	if (StringUtil::CIEquals(str, "null")) {
 		return LogicalType::SQLNULL;
 	}
+	// a type is spelled as DuckDB spells it, also while CONNECT-ed to a database that parses statements itself
+	bool connected = ClientConfig::GetConfig(context).connected_grammar != nullptr;
 	ColumnList column_list;
 	try {
-		column_list = Parser(context).ParseColumnList("dummy " + str);
+		auto parser = connected ? Parser::GetBuiltinParser() : Parser(context);
+		column_list = parser.ParseColumnList("dummy " + str);
 	} catch (const std::runtime_error &e) {
 		if (ErrorData(e).Type() == ExceptionType::OUT_OF_MEMORY) {
 			throw;
