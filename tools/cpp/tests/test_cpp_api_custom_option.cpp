@@ -127,3 +127,20 @@ TEST_CASE("Stable C++API: custom option registration errors", "[cpp_api]") {
 		                       HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
 	}
 }
+
+TEST_CASE("Stable C++API: a connection cannot register a custom option twice", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	auto make_option = [&]() {
+		auto option = CustomOption::Create(factory);
+		option.SetName("cpp_twice").SetDefaultValue(Value::Create(factory, int64_t {1}));
+		return option;
+	};
+	auto first = make_option();
+	conn.Register(first);
+	// Only an extension registers an option of its own again, on a load that reuses the configuration.
+	auto second = make_option();
+	REQUIRE_THROWS_MATCHES(conn.Register(second), Exception, HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
+	REQUIRE(ReadBudget(db.GetConfig(), "cpp_twice") == 1);
+}

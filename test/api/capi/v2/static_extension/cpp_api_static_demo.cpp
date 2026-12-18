@@ -89,6 +89,9 @@ void DiscardFlush(duckdb::cxx::CopyFunction::CopyToFlushInput &) {
 
 } // namespace
 
+//! The default value of the option cpp_demo_budget, which a test changes to register another definition
+int64_t cpp_api_static_demo_budget_default = 7;
+
 DUCKDB_CPP_EXTENSION_ENTRYPOINT(duckdb::cxx::Extension &extension, duckdb::cxx::Context &context) {
 	const auto type = context.GetFactory().ParseType("DECIMAL(18, 3)");
 	context.Log(duckdb::cxx::LogLevel::LOG_INFO, "cpp_api_static_demo loaded, parsed " + type.ToText(),
@@ -132,4 +135,11 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(duckdb::cxx::Extension &extension, duckdb::cxx::
 	auto copy_from = duckdb::cxx::CopyFunction::Create(context.GetFactory());
 	copy_from.SetName("cpp_demo_copy_from").SetCopyFromTableFunction("cpp_demo_rows");
 	extension.Register(copy_from);
+
+	// Register an option, again on a database that reuses the configuration of one that loaded the extension.
+	auto budget = duckdb::cxx::CustomOption::Create(context.GetFactory());
+	budget.SetName("cpp_demo_budget")
+	    .SetType(context.GetFactory().ParseType("BIGINT"))
+	    .SetDefaultValue(duckdb::cxx::Value::Create(context.GetFactory(), cpp_api_static_demo_budget_default));
+	extension.Register(budget);
 }
