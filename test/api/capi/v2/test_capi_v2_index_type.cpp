@@ -701,7 +701,7 @@ TEST_CASE("V2 index type: what an index type with callbacks refuses", "[capi_v2]
 	std::string error_text;
 	const char *create_stored = "CREATE INDEX stored_idx ON stored.tbl USING recording (i)";
 	REQUIRE(RunIndexSql(fx.conn, create_stored, error_text) == DUCKDB_V2_ERROR_QUERY_NOT_IMPLEMENTED);
-	REQUIRE(error_text.find("cannot be stored yet") != std::string::npos);
+	REQUIRE(error_text.find("cannot be stored") != std::string::npos);
 	ExecSQL(fx.conn, "DETACH stored");
 	REQUIRE(record.creates == 0);
 
