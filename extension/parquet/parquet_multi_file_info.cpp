@@ -345,7 +345,8 @@ void ParquetScanFunction::AddNamedParameters(TableFunction &table_function) {
 		    .Add("prefetch_strategy", LogicalType::VARCHAR)
 		    .Add("utf8_validation", LogicalType::VARCHAR)
 		    .Add("int96_as", LogicalType::VARCHAR)
-		    .Add("maximum_files_for_stats", LogicalType::UBIGINT);
+		    .Add("maximum_files_for_stats", LogicalType::UBIGINT)
+		    .Add("variant_legacy_encoding", LogicalType::BOOLEAN);
 	};
 	// the multi-file function already declares options of its own - the single-file function declares none
 	auto &signature = table_function.GetSignature();
@@ -462,6 +463,10 @@ bool ParquetMultiFileInfo::ParseOption(ClientContext &context, const Identifier 
 	}
 	if (key == "can_have_nan") {
 		options.can_have_nan = BooleanValue::Get(val);
+		return true;
+	}
+	if (key == "variant_legacy_encoding") {
+		options.variant_legacy_encoding = BooleanValue::Get(val);
 		return true;
 	}
 	if (key == "explicit_cardinality") {
