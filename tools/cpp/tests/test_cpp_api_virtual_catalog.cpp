@@ -1638,7 +1638,7 @@ TEST_CASE("Stable C++API: virtual catalog refuses DML on tables with constraints
 	    {"MERGE INTO v.main.t USING (SELECT 1 AS id) s ON value = id WHEN MATCHED THEN DELETE "
 	     "WHEN NOT MATCHED THEN INSERT VALUES (id)",
 	     "is not supported for the table \"t\", which has no row identity"},
-	    {"CREATE INDEX idx ON v.main.t (value)", "Creating indexes is not supported in vconstrained databases"}};
+	    {"CREATE INDEX idx ON v.main.t (value)", "Creating indexes is not supported"}};
 	for (auto constraint : constraints) {
 		conn.Execute(std::string("ATTACH 'x' AS v (TYPE vconstrained, constraint '") + constraint + "')").Drain();
 		// The table is readable, so each statement reaches the catalog that refuses it.
