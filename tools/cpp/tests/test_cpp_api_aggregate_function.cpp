@@ -635,7 +635,8 @@ TEST_CASE("Stable C++API: aggregate states keep their strings in the state arena
 
 	// Strings longer than the inline length, so every state owns a copy of its bytes.
 	conn.Execute("CREATE TABLE strs AS SELECT r, r % 1000 AS g, "
-	             "repeat('y', (r % 41)::INTEGER) || ((r * 7919) % 10007)::VARCHAR AS s FROM range(100000) t(r)");
+	             "repeat('y', (r % 41)::INTEGER) || ((r * 7919) % 10007)::VARCHAR AS s FROM range(100000) t(r)")
+	    .Drain();
 	// Ungrouped, grouped (combined across threads), grouping sets and window frames, against the built-in max.
 	REQUIRE(CollectBigInts(conn.Execute("SELECT (cpp_arena_max(s) = max(s))::BIGINT FROM strs")) ==
 	        std::vector<int64_t> {1});
