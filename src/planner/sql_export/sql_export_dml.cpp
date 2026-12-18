@@ -58,6 +58,11 @@ static LogicalPlanVerificationResult<ExportedRowId> ExportedRowIdName(const Tabl
 			}
 		}
 	}
+	if (selected && !IsVirtualColumn(*selected)) {
+		// A column of the table keys the statement by its own name
+		auto &key = table.GetColumn(LogicalIndex(*selected));
+		return LogicalPlanVerificationResult<ExportedRowId>::Success({key.Name(), ordinal, row_id_columns.size()});
+	}
 	optional_ptr<const TableColumn> column;
 	if (selected) {
 		auto entry = virtual_columns.find(*selected);

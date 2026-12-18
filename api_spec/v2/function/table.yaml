@@ -41,6 +41,12 @@ enums:
           scan still has to produce rows. Without it, the scan produces its first declared column instead. Its vector in
           the output chunk carries only the number of rows: the scan sets the size of the chunk and writes no values, so
           it need not read any of the data behind its columns.
+      TABLE_VIRTUAL_COLUMN_ROW_ID:
+        value: 2
+        description: |
+          `rowid`, the BIGINT row id of a row of a table of a vcatalog built with one (see
+          `[[vcatalog_table_builder_set_row_id]]`). The scan function of such a table produces it. A table function
+          cannot declare it with `[[table_function_add_virtual_column]]`.
 
   TABLE_OPERATOR_INPUT:
     description: |

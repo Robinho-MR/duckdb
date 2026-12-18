@@ -1800,9 +1800,11 @@ functions:
       Sets the default of a column of the table being built, as the SQL of an expression, e.g. `5` or `now()`.
 
       This is the form the default of a column of a table to create is handed out in, see
-      `[[vcatalog_table_create_get_column_default]]`. DuckDB reports it e.g. in `DESCRIBE`; it never evaluates it, as
-      the scan function produces every row. Fails if the index is out of bounds or the SQL is not a single expression.
-      Calling this again for the same column replaces its default.
+      `[[vcatalog_table_create_get_column_default]]`. DuckDB reports it e.g. in `DESCRIBE`, and evaluates it for an
+      `INSERT` that leaves the column out and for `UPDATE ... SET column = DEFAULT`, handing the value to the sink
+      callback like any other (see the vcatalog_modify module). Reading the table never evaluates it: the scan function
+      produces every row. Fails if the index is out of bounds or the SQL is not a single expression. Calling this again
+      for the same column replaces its default.
     parameters:
       builder:
         type: vcatalog_table_builder
