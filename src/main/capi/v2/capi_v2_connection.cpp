@@ -32,6 +32,20 @@ DUCKDB_V2_ERROR duckdb_v2_context_interrupt_check(duckdb_v2_context_handle conte
 	return WithErrorHandler(err, [&]() { Convert(context)->context.FastInterruptCheck(); });
 }
 
+DUCKDB_V2_ERROR duckdb_v2_context_is_auto_commit(duckdb_v2_context_handle ctx, bool *out_auto_commit,
+                                                 duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(ctx);
+	DUCKDB_CHECK_ARG(out_auto_commit);
+	*out_auto_commit = false;
+	return WithErrorHandler(err, [&]() {
+		auto &context = Convert(ctx)->context;
+		if (!context.transaction.HasActiveTransaction()) {
+			throw duckdb::InvalidInputException("The context has no active transaction.");
+		}
+		*out_auto_commit = context.transaction.IsAutoCommit();
+	});
+}
+
 DUCKDB_V2_ERROR duckdb_v2_connection_destroy(duckdb_v2_connection_handle *conn) {
 	return WithErrorHandler(nullptr, [&]() {
 		if (!conn) {

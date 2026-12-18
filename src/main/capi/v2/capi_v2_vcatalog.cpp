@@ -25,6 +25,7 @@
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension_helper.hpp"
 #include "duckdb/parallel/async_result.hpp"
@@ -3159,6 +3160,71 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_schema_list_callback(duckdb_v2_vcatalog_h
                                                             duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(vcatalog);
 	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.schema_list_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_find(duckdb_v2_context_handle context, const char *vcatalog_name,
+                                                 idx_t vcatalog_name_length, const char *database_name,
+                                                 idx_t database_name_length,
+                                                 duckdb_v2_vcatalog_database_handle *database,
+                                                 duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(context);
+	DUCKDB_CHECK_STR_ARG(vcatalog_name, vcatalog_name_length);
+	DUCKDB_CHECK_STR_ARG(database_name, database_name_length);
+	DUCKDB_CHECK_ARG(database);
+	*database = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &client = Convert(context)->context;
+		auto extension = duckdb::StorageExtension::Find(duckdb::DBConfig::GetConfig(client),
+		                                                duckdb::string(Convert(vcatalog_name, vcatalog_name_length)));
+		if (!extension || extension->attach != AttachVCatalog) {
+			return;
+		}
+		auto attached = duckdb::DatabaseManager::Get(client).GetDatabase(
+		    client, duckdb::Identifier(ConvertIdentifierName(database_name, database_name_length)));
+		if (!attached || attached->GetStorageExtension().get() != extension.get()) {
+			return;
+		}
+		*database = Convert(&attached->GetCatalog().Cast<CV2VirtualCatalog>());
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_transaction_modifies(duckdb_v2_vcatalog_database_handle database,
+                                                                 duckdb_v2_context_handle context, bool *out_modifies,
+                                                                 duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(database);
+	DUCKDB_CHECK_ARG(context);
+	DUCKDB_CHECK_ARG(out_modifies);
+	*out_modifies = false;
+	return WithErrorHandler(err, [&]() {
+		auto &client = Convert(context)->context;
+		auto &attached = Convert(database)->GetAttached();
+		auto transaction = duckdb::MetaTransaction::Get(client).TryGetTransaction(attached);
+		*out_modifies = transaction && !transaction->IsReadOnly();
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_get_transaction_state(duckdb_v2_vcatalog_database_handle database,
+                                                                  duckdb_v2_context_handle context, bool modifies,
+                                                                  void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(database);
+	DUCKDB_CHECK_ARG(context);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() {
+		auto &client = Convert(context)->context;
+		auto &attached = Convert(database)->GetAttached();
+		auto &meta_transaction = duckdb::MetaTransaction::Get(client);
+		if (modifies) {
+			if (attached.IsReadOnly()) {
+				throw duckdb::InvalidInputException("Cannot write to the read-only database %s.", attached.GetName());
+			}
+			meta_transaction.ModifyDatabase(client, attached,
+			                                duckdb::DatabaseModificationType::INSERT_DATA |
+			                                    duckdb::DatabaseModificationType::UPDATE_DATA |
+			                                    duckdb::DatabaseModificationType::DELETE_DATA);
+		}
+		auto &transaction = meta_transaction.GetTransaction(client, attached).Cast<CV2VCatalogTransaction>();
+		*data = GetTransactionState(transaction);
+	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_get_user_data(duckdb_v2_vcatalog_database_handle database, void **data,

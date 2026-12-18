@@ -752,6 +752,11 @@ public:
 	/// `max_execution_time` setting. A callback that runs long without returning calls it now and then. Cheap.
 	auto InterruptCheck() const -> void;
 
+	/// Whether the transaction of this context is an auto-commit transaction, which runs a single statement, rather
+	/// than one started with `BEGIN`. Unstable API.
+	/// @throws Exception When the context has no active transaction.
+	auto IsAutoCommit() const -> bool;
+
 	/// Writes a message to DuckDB's log, readable through `SELECT * FROM duckdb_logs`.
 	/// Whether the entry is recorded is up to the database's log configuration; a message it filters out is dropped
 	/// without error.
@@ -4112,6 +4117,26 @@ enum class FunctionMonotonicity : uint8_t {
 	STRICTLY_DECREASING = 5,
 };
 
+/// What a statement that consists of a call of a table function returns, e.g. `CALL f()`. Unstable API.
+enum class StatementResult : uint8_t {
+	/// The rows the function produces, like any query.
+	QUERY_RESULT = 0,
+	/// The number of rows the statement changed, like `INSERT` reports it: the function produces a single `BIGINT`.
+	CHANGED_ROWS = 1,
+	/// Nothing, like DDL statements.
+	NOTHING = 2,
+};
+
+/// How a call of a table function accesses an attached database. Unstable API.
+enum class DatabaseAccess : uint8_t {
+	/// The call reads the database.
+	READ = 0,
+	/// The call changes the data of the database.
+	MODIFY_DATA = 1,
+	/// The call changes the data and the catalog of the database: prepared statements are bound again.
+	ALTER_CATALOG = 2,
+};
+
 /// The order guarantee a producer of rows makes about its output.
 enum class OrderPreservation : uint8_t {
 	/// The rows have no meaningful order and may be reordered freely.
@@ -5453,6 +5478,16 @@ public:
 		/// @param order The order guarantee of the produced rows.
 		/// @throws InvalidInputException When order is not a declared enum value.
 		auto SetOrderPreservation(OrderPreservation order) -> void;
+
+		/// Sets what a statement consisting of this call returns, e.g. `CALL f()`: its rows (the default), the
+		/// number of rows it changed, which the function produces as a single `BIGINT`, or nothing. Unstable API.
+		auto SetStatementResult(StatementResult result) -> void;
+
+		/// Registers that this call reads or changes the attached database `database`, so that DuckDB checks the
+		/// transaction against it as against any statement, e.g. that a read-only transaction does not change it.
+		/// Unstable API.
+		/// @throws Exception When no database of that name is attached.
+		auto RegisterDatabaseAccess(std::string_view database, DatabaseAccess access) -> void;
 
 	private:
 		BindInput(void *args, void *result, void *context) : FunctionBindInput(args, context), result(result) {
@@ -8822,6 +8857,12 @@ public:
 	/// Off by default, in which case DuckDB refuses the clause. When on, `FindSchema` and `FindTable` receive it, and
 	/// hand out the entry of the version it resolves to: a table at another version is another object.
 	auto SetTimeTravel(bool supported) & -> VirtualCatalog &;
+	/// The database attached under `database_name` with the virtual catalog registered as `type`, as the connection
+	/// of `context` sees it; null when there is none, or it is a database of another type. Valid while the database
+	/// stays attached: use it within the call that received the context, e.g. the bind of a table function that
+	/// takes the name of a database.
+	static auto FindDatabase(Context &context, std::string_view type, std::string_view database_name)
+	    -> VirtualDatabase *;
 
 private:
 	using AttachFunction = std::unique_ptr<VirtualDatabase> (*)(AttachInput &input);
@@ -8933,6 +8974,16 @@ public:
 	virtual auto Checkpoint(Context &context, bool force) -> void;
 	/// The size of the database in bytes, as `pragma_database_size()` reports it. Returns 0 unless overridden.
 	virtual auto GetDatabaseSize(DatabaseSizeInput &input) -> uint64_t;
+	/// The transaction the connection of `context` runs on this database, begun first when the connection's
+	/// transaction has not used the database yet. With `modifies`, the transaction also counts as writing to the
+	/// database: this fails when it is read-only, or already writes to another database. Use it from a function that
+	/// is not a callback of the database, e.g. a table function reading from the backing store.
+	auto GetTransaction(Context &context, bool modifies) -> VirtualCatalogTransaction &;
+
+	/// Whether the transaction the connection of `context` runs writes to this database: one of its statements wrote,
+	/// or the running statement writes to it (registered before its scans are initialized). Does not begin the
+	/// transaction on the database.
+	auto TransactionModifies(Context &context) -> bool;
 
 protected:
 	explicit VirtualDatabase(VirtualCatalog::AttachInput &input);
