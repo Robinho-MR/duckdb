@@ -545,3 +545,107 @@ TEST_CASE("Stable C++API: aggregate function description and examples", "[cpp_ap
 	REQUIRE(chunk.GetVector(0).GetValue(0).ToText() == "Sums a.");
 	REQUIRE(chunk.GetVector(1).GetValue(0).ToText() == "cpp_documented_sum(x)");
 }
+
+// ---------------------------------------------------------------------------
+// cpp_arena_max(VARCHAR) -> VARCHAR: the greatest string, its bytes copied into
+// the state arena, so the function needs no destroy callback.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct ArenaMaxState {
+	varchar_t value;
+	bool is_set;
+};
+
+void ArenaMaxSize(AggregateFunction::SizeInput &input) {
+	input.SetStateSize(sizeof(ArenaMaxState));
+}
+
+void ArenaMaxInit(AggregateFunction::InitInput &input) {
+	auto states = input.GetStates();
+	for (idx_t i = 0; i < input.GetStateCount(); i++) {
+		new (states[i]) ArenaMaxState {varchar_t(), false};
+	}
+}
+
+void ArenaMaxAssign(ArenaMaxState &state, std::string_view value, Arena &arena) {
+	state.value = arena.AddStringUnsafe(value);
+	state.is_set = true;
+}
+
+void ArenaMaxUpdate(AggregateFunction::UpdateInput &input) {
+	const auto view = input.GetArg(0).GetView();
+	auto states = input.GetStates();
+	auto arena = input.GetArena();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		if (!view.IsValid(i)) {
+			continue;
+		}
+		auto &state = *static_cast<ArenaMaxState *>(states[i]);
+		const auto value = view.Data<varchar_t>()[view.SelAt(i)].view();
+		if (!state.is_set || value.compare(state.value.view()) > 0) {
+			ArenaMaxAssign(state, value, arena);
+		}
+	}
+}
+
+void ArenaMaxCombine(AggregateFunction::CombineInput &input) {
+	auto sources = input.GetSources();
+	auto targets = input.GetTargets();
+	auto arena = input.GetArena();
+	for (idx_t i = 0; i < input.GetStateCount(); i++) {
+		const auto &source = *static_cast<const ArenaMaxState *>(sources[i]);
+		auto &target = *static_cast<ArenaMaxState *>(targets[i]);
+		// the source's memory may be freed after the call: the target keeps a copy in its own arena
+		if (source.is_set && (!target.is_set || source.value.view().compare(target.value.view()) > 0)) {
+			ArenaMaxAssign(target, source.value.view(), arena);
+		}
+	}
+}
+
+void ArenaMaxFinalize(AggregateFunction::FinalizeInput &input) {
+	auto states = input.GetStates();
+	auto result = input.GetResult();
+	const auto offset = input.GetResultOffset();
+	for (idx_t i = 0; i < input.GetStateCount(); i++) {
+		// the queries below only finalize states that saw a value
+		result.AssignStringUnsafe(offset + i, static_cast<const ArenaMaxState *>(states[i])->value.view());
+	}
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: aggregate states keep their strings in the state arena", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	auto function = AggregateFunction::Create(factory);
+	function.SetName("cpp_arena_max")
+	    .WithSignature([&](FunctionSignature &sig) {
+		    sig.AddParameter("x", factory.ParseType("VARCHAR")).SetReturnType(factory.ParseType("VARCHAR"));
+	    })
+	    .SetSizeCallback(ArenaMaxSize)
+	    .SetInitCallback(ArenaMaxInit)
+	    .SetUpdateCallback(ArenaMaxUpdate)
+	    .SetCombineCallback(ArenaMaxCombine)
+	    .SetFinalizeCallback(ArenaMaxFinalize);
+	conn.Register(function);
+
+	// Strings longer than the inline length, so every state owns a copy of its bytes.
+	conn.Execute("CREATE TABLE strs AS SELECT r, r % 1000 AS g, "
+	             "repeat('y', (r % 41)::INTEGER) || ((r * 7919) % 10007)::VARCHAR AS s FROM range(100000) t(r)");
+	// Ungrouped, grouped (combined across threads), grouping sets and window frames, against the built-in max.
+	REQUIRE(CollectBigInts(conn.Execute("SELECT (cpp_arena_max(s) = max(s))::BIGINT FROM strs")) ==
+	        std::vector<int64_t> {1});
+	REQUIRE(CollectBigInts(conn.Execute("SELECT count(*) FROM (SELECT g, cpp_arena_max(s) AS a, max(s) AS m "
+	                                    "FROM strs GROUP BY GROUPING SETS ((g), (g % 7), ())) "
+	                                    "WHERE a IS DISTINCT FROM m")) == std::vector<int64_t> {0});
+	REQUIRE(CollectBigInts(conn.Execute("SELECT count(*) FROM (SELECT cpp_arena_max(s) OVER w AS a, max(s) OVER w AS m "
+	                                    "FROM strs WINDOW w AS (PARTITION BY g ORDER BY r ROWS BETWEEN 3 PRECEDING "
+	                                    "AND 2 FOLLOWING)) WHERE a IS DISTINCT FROM m")) == std::vector<int64_t> {0});
+	REQUIRE(CollectBigInts(conn.Execute("SELECT count(*) FROM (SELECT cpp_arena_max(s) OVER w AS a, max(s) OVER w AS m "
+	                                    "FROM strs WINDOW w AS (ORDER BY r ROWS UNBOUNDED PRECEDING)) "
+	                                    "WHERE a IS DISTINCT FROM m")) == std::vector<int64_t> {0});
+}
