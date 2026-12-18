@@ -353,6 +353,9 @@ public:
 	//! so that cached prepared statement plans are invalidated when the catalog changes
 	static void RegisterEntryRead(optional_ptr<Binder> binder, ClientContext &context, CatalogEntry &entry);
 	QualifiedName BindTableName(const QualifiedName &name);
+	//! The table a statement that reads or writes `table` binds to: the target of a forwarding table, else `table`
+	TableCatalogEntry &ResolveForwardedTable(TableCatalogEntry &table, optional_ptr<BoundAtClause> at_clause,
+	                                         QueryErrorContext error_context);
 	//! Resolve the (possibly nested) name of a CREATE SCHEMA statement into a canonical [catalog, parents..., schema]
 	void BindCreateSchema(CreateSchemaInfo &info);
 	SchemaCatalogEntry &BindSchema(CreateInfo &info);

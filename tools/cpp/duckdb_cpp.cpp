@@ -11383,6 +11383,10 @@ VirtualTableEntry::VirtualTableEntry(VirtualSchemaEntry &schema_p, const Virtual
 		CheckedAPICall(duckdb_v2_vcatalog_table_builder_set_row_identity, builder.handle, info.row_identity->data(),
 		               info.row_identity->size());
 	}
+	if (!info.forward_target.empty()) {
+		auto target = QualifiedName::Create(info.forward_target);
+		CheckedAPICall(duckdb_v2_vcatalog_table_builder_set_forward, builder.handle, target.handle());
+	}
 
 	duckdb_v2_vcatalog_entry_handle table = nullptr;
 	// Consumes the builder, also when it fails.

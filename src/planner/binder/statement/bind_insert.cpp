@@ -783,7 +783,8 @@ BoundStatement Binder::BindNode(InsertQueryNode &node) {
 		throw CatalogException("%s is not an %s", node.qualified_name.Name().GetIdentifierName(),
 		                       TableCatalogEntry::Name);
 	}
-	auto &table = table_entry.Cast<TableCatalogEntry>();
+	auto &referenced_table = table_entry.Cast<TableCatalogEntry>();
+	auto &table = ResolveForwardedTable(referenced_table, entry_retriever.GetAtClause(), QueryErrorContext());
 
 	if (auto expanded = TryExpandTriggers(node, table, TriggerEventType::INSERT_EVENT)) {
 		return std::move(*expanded);
@@ -888,8 +889,11 @@ BoundStatement Binder::BindNode(InsertQueryNode &node) {
 		insert->table_index = insert_table_index;
 		unique_ptr<LogicalOperator> index_as_logicaloperator = std::move(insert);
 
-		return BindReturning(std::move(node.returning_list), table,
-		                     node.table_ref ? node.table_ref->alias : Identifier(), insert_table_index,
+		auto returning_alias = node.table_ref ? node.table_ref->alias : Identifier();
+		if (returning_alias.empty() && &table != &referenced_table) {
+			returning_alias = Identifier(referenced_table.name);
+		}
+		return BindReturning(std::move(node.returning_list), table, returning_alias, insert_table_index,
 		                     std::move(index_as_logicaloperator));
 	}
 

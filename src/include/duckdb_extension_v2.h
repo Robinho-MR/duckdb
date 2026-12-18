@@ -2700,6 +2700,8 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_using_expression)
 	(duckdb_v2_vcatalog_table_alter_info_handle info, const char **sql, idx_t *sql_length, bool *present,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_builder_set_forward)
+	(duckdb_v2_vcatalog_table_builder_handle builder, duckdb_v2_qname_handle target, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_builder_set_update_all_columns)
 	(duckdb_v2_vcatalog_table_builder_handle builder, bool update_all_columns, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_create_get_key)
@@ -6182,6 +6184,9 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_table_alter_get_using_expression                                                            \
 	duckdb_ext_api.duckdb_v2_vcatalog_table_alter_get_using_expression
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_builder_set_forward duckdb_ext_api.duckdb_v2_vcatalog_table_builder_set_forward
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_table_builder_set_update_all_columns                                                        \

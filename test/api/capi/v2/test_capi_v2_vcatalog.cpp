@@ -52,6 +52,9 @@ struct VCatRecorder {
 	//! A schema of the first database whose schemas were created, while it is attached
 	duckdb_v2_vcatalog_schema_handle first_schema = nullptr;
 
+	//! When set, the table "fwd" of the schema "main" forwards to this name
+	std::string forward_target;
+
 	bool fail_attach = false;
 	bool fail_begin = false;
 	bool fail_commit = false;
@@ -1130,6 +1133,39 @@ bool FindCreated(CatalogState &state, duckdb_v2_vcatalog_schema_handle schema, s
 	return false;
 }
 
+// Builds the table "fwd", one INTEGER column `i`, forwarding to `target`, as a created table of `schema`.
+void FindForwarding(duckdb_v2_vcatalog_table_find_info_handle info, CatalogState &state,
+                    duckdb_v2_vcatalog_schema_handle schema, duckdb_v2_context_handle context,
+                    const std::string &target, duckdb_v2_error_info_handle *err) {
+	std::string_view name = "fwd";
+	duckdb_v2_factory_handle factory = nullptr;
+	duckdb_v2_vcatalog_table_builder_handle builder = nullptr;
+	duckdb_v2_qname_handle qname = nullptr;
+	duckdb_v2_vcatalog_entry_handle table = nullptr;
+	auto rc = duckdb_v2_context_get_factory(context, &factory, err);
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_table_builder_create(schema, name.data(), name.size(), &builder, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = AddColumn(builder, factory, {"i", DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER}, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_qname_parse(target.data(), target.size(), &qname, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_table_builder_set_forward(builder, qname, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_table_builder_build(&builder, &table, err);
+	}
+	duckdb_v2_qname_destroy(&qname);
+	duckdb_v2_vcatalog_table_builder_destroy(&builder);
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		state.created_tables.push_back({std::string(name), schema, table});
+		duckdb_v2_vcatalog_table_find_set_entry(info, table, err);
+	}
+}
+
 void TableFind(duckdb_v2_vcatalog_table_find_info_handle info, duckdb_v2_vcatalog_database_handle database,
                duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_schema_handle schema,
                duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
@@ -1158,6 +1194,10 @@ void TableFind(duckdb_v2_vcatalog_table_find_info_handle info, duckdb_v2_vcatalo
 	// The schema was handed out by the schema find callback, which built them
 	if (state->schemas.empty() || (schema != state->schemas[0] && !recorder->resolve_in_any_schema) ||
 	    !EnsureTables(database, context, *state, err)) {
+		return;
+	}
+	if (!recorder->forward_target.empty() && EqualsIgnoreCase(recorder->last_table_find, "fwd")) {
+		FindForwarding(info, *state, schema, context, recorder->forward_target, err);
 		return;
 	}
 	auto &specs = MainTables();
@@ -1791,6 +1831,70 @@ struct VCatalogFixture {
 };
 
 } // namespace
+
+TEST_CASE("V2 vcatalog: statements on a forwarding table bind to its target", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	REQUIRE(RunSql(conn, "CREATE TABLE target (i INTEGER)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "INSERT INTO target VALUES (1), (2), (3)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "CREATE VIEW target_view AS SELECT 1 AS i") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+
+	SECTION("reads, under the name of the forwarding table") {
+		recorder.forward_target = "memory.main.target";
+		REQUIRE(CountRows(conn, "SELECT * FROM v.main.fwd") == 3);
+		REQUIRE(CountRows(conn, "SELECT v.main.fwd.i FROM v.main.fwd WHERE fwd.i > 1") == 2);
+		REQUIRE(CountRows(conn, "SELECT f.i FROM v.main.fwd f WHERE f.i = 3") == 1);
+		// Listed as a table of the vcatalog, with its own columns
+		REQUIRE(CountRows(conn, "SELECT * FROM duckdb_columns() WHERE database_name = 'v' AND table_name = 'fwd'") ==
+		        1);
+	}
+	SECTION("writes") {
+		recorder.forward_target = "memory.main.target";
+		REQUIRE(RunSql(conn, "INSERT INTO v.main.fwd VALUES (4)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(CountRows(conn, "SELECT * FROM target") == 4);
+		REQUIRE(CountRows(conn, "INSERT INTO v.main.fwd VALUES (5) RETURNING fwd.i") == 1);
+		REQUIRE(RunSql(conn, "UPDATE v.main.fwd SET i = i + 10 WHERE i = 1") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(CountRows(conn, "SELECT * FROM target WHERE i = 11") == 1);
+		REQUIRE(RunSql(conn, "DELETE FROM v.main.fwd WHERE fwd.i = 2") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(CountRows(conn, "SELECT * FROM target") == 4);
+		REQUIRE(RunSql(conn, "MERGE INTO v.main.fwd USING (SELECT 3 AS i) s ON fwd.i = s.i WHEN MATCHED THEN DELETE") ==
+		        DUCKDB_V2_ERROR_NONE);
+		REQUIRE(CountRows(conn, "SELECT * FROM target") == 3);
+	}
+	SECTION("DROP stays with the forwarding table") {
+		recorder.forward_target = "memory.main.target";
+		REQUIRE(CountRows(conn, "SELECT * FROM v.main.fwd") == 3);
+		REQUIRE(RunSql(conn, "DROP TABLE v.main.fwd") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(CountRows(conn, "SELECT * FROM target") == 3);
+	}
+	SECTION("a target that does not exist") {
+		recorder.forward_target = "memory.main.missing";
+		REQUIRE(Contains(ErrorText(conn, "SELECT * FROM v.main.fwd"), "missing"));
+		REQUIRE(Contains(ErrorText(conn, "INSERT INTO v.main.fwd VALUES (1)"), "missing"));
+	}
+	SECTION("a target that is a view") {
+		recorder.forward_target = "memory.main.target_view";
+		REQUIRE(Contains(ErrorText(conn, "SELECT * FROM v.main.fwd"), "which is not a table"));
+	}
+	SECTION("a target that is not fully qualified") {
+		recorder.forward_target = "main.target";
+		REQUIRE(Contains(ErrorText(conn, "SELECT * FROM v.main.fwd"), "a database, a schema and a table"));
+	}
+	SECTION("a target in the database of the forwarding table") {
+		recorder.forward_target = "v.main.t1";
+		REQUIRE(Contains(ErrorText(conn, "SELECT * FROM v.main.fwd"), "a table of another database"));
+	}
+}
+
+TEST_CASE("V2 vcatalog: the forward setter checks its arguments", "[capi_v2][vcatalog]") {
+	duckdb_v2_qname_handle qname = nullptr;
+	std::string_view text = "a.b.c";
+	REQUIRE(duckdb_v2_qname_parse(text.data(), text.size(), &qname, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_table_builder_set_forward(nullptr, qname, nullptr) != DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_qname_destroy(&qname);
+}
 
 TEST_CASE("V2 vcatalog: ATTACH invokes the attach callback", "[capi_v2][vcatalog]") {
 	VCatalogFixture vfx;
