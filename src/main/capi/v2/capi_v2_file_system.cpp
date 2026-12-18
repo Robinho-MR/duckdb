@@ -57,6 +57,9 @@ static void ApplyFileFlag(FileOpenFlags &flags, DUCKDB_V2_FILE_FLAG flag) {
 	case DUCKDB_V2_FILE_FLAG_DISABLE_LOGGING:
 		flags |= FileOpenFlags::FILE_FLAGS_DISABLE_LOGGING;
 		break;
+	case DUCKDB_V2_FILE_FLAG_NULL_IF_NOT_EXISTS:
+		flags |= FileOpenFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS;
+		break;
 	default:
 		// Includes FILE_FLAG_INVALID, which names no behaviour.
 		throw InvalidInputException("'%d' is not a file flag.", static_cast<int>(flag));
@@ -154,6 +157,9 @@ DUCKDB_V2_ERROR duckdb_v2_file_system_open(duckdb_v2_file_system_handle file_sys
 		// The context's own FileSystem passes its context itself, which is how a remote file system reaches
 		// settings and secrets.
 		auto handle = slot.fs.OpenFile(info, open_flags);
+		if (!handle && open_flags.ReturnNullIfNotExists()) {
+			throw duckdb::FileNotFoundException("File \"%s\" does not exist", info.path);
+		}
 		if (!handle) {
 			throw duckdb::IOException("Failed to open file: %s", info.path);
 		}
