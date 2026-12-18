@@ -1645,7 +1645,8 @@ void ArrowToDuckDBConversion::ColumnArrowToDuckDBDictionary(Vector &vector, Arro
 }
 
 void ArrowTableFunction::ArrowToDuckDB(ArrowScanLocalState &scan_state, const arrow_column_map_t &arrow_convert_data,
-                                       DataChunk &output, bool arrow_scan_is_projected, idx_t rowid_column_index) {
+                                       DataChunk &output, bool arrow_scan_is_projected,
+                                       optional_idx rowid_column_index) {
 	for (idx_t idx = 0; idx < output.ColumnCount(); idx++) {
 		auto col_idx = scan_state.column_ids.empty() ? idx : scan_state.column_ids[idx];
 
@@ -1653,10 +1654,12 @@ void ArrowTableFunction::ArrowToDuckDB(ArrowScanLocalState &scan_state, const ar
 		// table function, we need to use original column ids here.
 		auto arrow_array_idx = arrow_scan_is_projected ? idx : col_idx;
 
-		if (rowid_column_index != COLUMN_IDENTIFIER_ROW_ID) {
-			if (col_idx == COLUMN_IDENTIFIER_ROW_ID) {
-				arrow_array_idx = rowid_column_index;
-			} else if (col_idx >= rowid_column_index) {
+		// a column past the columns of the arrow table is the virtual rowid column
+		const bool is_rowid_column = col_idx >= arrow_convert_data.size();
+		if (rowid_column_index.IsValid()) {
+			if (is_rowid_column) {
+				arrow_array_idx = rowid_column_index.GetIndex();
+			} else if (col_idx >= rowid_column_index.GetIndex()) {
 				// Since the rowid column is skipped when the table is bound (its not a named column),
 				// we need to shift references forward in the Arrow array by one to match the alignment
 				// that DuckDB believes the Arrow array is in.
@@ -1666,7 +1669,7 @@ void ArrowTableFunction::ArrowToDuckDB(ArrowScanLocalState &scan_state, const ar
 		} else {
 			// If there isn't any defined row_id_index, and we're asked for it, skip the column.
 			// This is the incumbent behavior.
-			if (col_idx == COLUMN_IDENTIFIER_ROW_ID) {
+			if (is_rowid_column) {
 				continue;
 			}
 		}

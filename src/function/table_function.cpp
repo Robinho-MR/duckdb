@@ -28,10 +28,9 @@ BaseTableFunction::BaseTableFunction(table_function_t function_, table_function_
       table_in_out_progress(nullptr), get_partition_data(nullptr), get_bind_info(nullptr), get_table_entry(nullptr),
       projection_expression_pushdown(nullptr), get_multi_file_reader(nullptr), supports_pushdown_type(nullptr),
       supports_pushdown_extract(nullptr), get_partition_info(nullptr), get_partition_stats(nullptr),
-      get_virtual_columns(nullptr), get_row_id_columns(nullptr), set_scan_order(nullptr), serialize(nullptr),
-      deserialize(nullptr), projection_pushdown(false), filter_pushdown(false), filter_prune(false),
-      sampling_pushdown(false), late_materialization(false),
-      return_type(TableFunctionReturnType::TABLE_RETURNING_FUNCTION) {
+      get_row_id_columns(nullptr), set_scan_order(nullptr), serialize(nullptr), deserialize(nullptr),
+      projection_pushdown(false), filter_pushdown(false), filter_prune(false), sampling_pushdown(false),
+      late_materialization(false), return_type(TableFunctionReturnType::TABLE_RETURNING_FUNCTION) {
 }
 
 TableFunction::TableFunction(Identifier name, const vector<LogicalType> &arguments, table_function_t function_,
@@ -111,7 +110,6 @@ BoundTableFunction::BoundTableFunction(shared_ptr<const TableFunction> function_
 	stability = function.stability;
 	get_partition_info = function.get_partition_info;
 	get_partition_stats = function.get_partition_stats;
-	get_virtual_columns = function.get_virtual_columns;
 	get_row_id_columns = function.get_row_id_columns;
 	set_scan_order = function.set_scan_order;
 	set_partitions_to_scan = function.set_partitions_to_scan;
@@ -179,13 +177,13 @@ bool BaseTableFunction::operator==(const BaseTableFunction &rhs) const {
 	       projection_expression_pushdown == rhs.projection_expression_pushdown &&
 	       get_multi_file_reader == rhs.get_multi_file_reader && supports_pushdown_type == rhs.supports_pushdown_type &&
 	       stability == rhs.stability && get_partition_info == rhs.get_partition_info &&
-	       get_partition_stats == rhs.get_partition_stats && get_virtual_columns == rhs.get_virtual_columns &&
-	       get_row_id_columns == rhs.get_row_id_columns && serialize == rhs.serialize &&
-	       deserialize == rhs.deserialize && verify_serialization == rhs.verify_serialization &&
-	       projection_pushdown == rhs.projection_pushdown && filter_pushdown == rhs.filter_pushdown &&
-	       filter_prune == rhs.filter_prune && sampling_pushdown == rhs.sampling_pushdown &&
-	       late_materialization == rhs.late_materialization && return_type == rhs.return_type &&
-	       global_initialization == rhs.global_initialization && unique_column == rhs.unique_column;
+	       get_partition_stats == rhs.get_partition_stats && get_row_id_columns == rhs.get_row_id_columns &&
+	       serialize == rhs.serialize && deserialize == rhs.deserialize &&
+	       verify_serialization == rhs.verify_serialization && projection_pushdown == rhs.projection_pushdown &&
+	       filter_pushdown == rhs.filter_pushdown && filter_prune == rhs.filter_prune &&
+	       sampling_pushdown == rhs.sampling_pushdown && late_materialization == rhs.late_materialization &&
+	       return_type == rhs.return_type && global_initialization == rhs.global_initialization &&
+	       unique_column == rhs.unique_column;
 }
 
 bool TableFunction::operator==(const TableFunction &rhs) const {

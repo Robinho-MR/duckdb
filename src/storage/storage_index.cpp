@@ -2,8 +2,7 @@
 
 namespace duckdb {
 
-StorageIndex::StorageIndex()
-    : has_index(true), index(COLUMN_IDENTIFIER_ROW_ID), index_type(StorageIndexType::FULL_READ) {
+StorageIndex::StorageIndex() : has_index(true), index(STORAGE_COLUMN_ROW_ID), index_type(StorageIndexType::FULL_READ) {
 }
 StorageIndex::StorageIndex(idx_t index) : has_index(true), index(index), index_type(StorageIndexType::FULL_READ) {
 }
@@ -103,14 +102,14 @@ bool StorageIndex::IsRowIdColumn() const {
 	if (!has_index) {
 		return false;
 	}
-	return index == DConstants::INVALID_INDEX;
+	return index == STORAGE_COLUMN_ROW_ID;
 }
 
 bool StorageIndex::IsRowNumberColumn() const {
 	if (!has_index) {
 		return false;
 	}
-	return index == COLUMN_IDENTIFIER_ROW_NUMBER;
+	return index == STORAGE_COLUMN_ROW_NUMBER;
 }
 
 } // namespace duckdb

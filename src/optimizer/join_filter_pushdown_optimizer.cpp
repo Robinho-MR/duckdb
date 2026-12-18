@@ -1172,7 +1172,7 @@ static bool IsScanKeyConstraint(const LogicalGet &get, ProjectionIndex column_in
 		return false;
 	}
 	auto &column = get.GetColumnIds()[column_index];
-	if (column.IsVirtualColumn() || column.HasChildren() || column.IsPushdownExtract()) {
+	if (get.IsVirtualColumn(column) || column.HasChildren() || column.IsPushdownExtract()) {
 		return false;
 	}
 	auto &type = get.GetColumnType(column);

@@ -19,6 +19,10 @@ public:
 	class ColumnListIterator;
 
 public:
+	//! The index the "rowid" alias of the table resolves to, if the table has no column with that name
+	static constexpr idx_t ROW_ID_INDEX = DConstants::INVALID_INDEX;
+
+public:
 	DUCKDB_API explicit ColumnList(bool allow_duplicate_names = false);
 	DUCKDB_API explicit ColumnList(vector<ColumnDefinition> columns, bool allow_duplicate_names = false);
 

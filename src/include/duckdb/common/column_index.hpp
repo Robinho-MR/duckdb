@@ -24,7 +24,7 @@ enum class ColumnIndexType : uint8_t {
 
 struct ColumnIndex {
 public:
-	//! FIXME: this initializes the index to COLUMN_IDENTIFIER_ROW_ID (same numeric representation as INVALID_INDEX)
+	//! Initializes the index to INVALID_INDEX
 	ColumnIndex() : has_index(true), index(DConstants::INVALID_INDEX), index_type(ColumnIndexType::FULL_READ) {
 	}
 	explicit ColumnIndex(idx_t index)
@@ -159,10 +159,6 @@ public:
 	const LogicalType &GetScanType() const;
 	const LogicalType &GetType() const;
 	void AddChildIndex(ColumnIndex new_index);
-	bool IsRowIdColumn() const;
-	bool IsRowNumberColumn() const;
-	bool IsEmptyColumn() const;
-	bool IsVirtualColumn() const;
 	void VerifySinglePath() const;
 	bool IsChildPathOf(const ColumnIndex &path) const;
 

@@ -42,11 +42,15 @@ bool TableCatalogEntry::HasGeneratedColumns() const {
 }
 
 StorageIndex TableCatalogEntry::GetStorageIndex(const ColumnIndex &column_id) const {
-	if (column_id.IsRowIdColumn()) {
-		return StorageIndex(COLUMN_IDENTIFIER_ROW_ID);
-	}
-	if (column_id.IsRowNumberColumn()) {
-		return StorageIndex(COLUMN_IDENTIFIER_ROW_NUMBER);
+	switch (GetColumnKind(column_id)) {
+	case ColumnKind::REGULAR:
+		break;
+	case ColumnKind::ROW_ID:
+		return StorageIndex(STORAGE_COLUMN_ROW_ID);
+	case ColumnKind::ROW_NUMBER:
+		return StorageIndex(STORAGE_COLUMN_ROW_NUMBER);
+	default:
+		throw InternalException("Column %llu of table \"%s\" has no storage index", column_id.GetPrimaryIndex(), name);
 	}
 
 	// The index of the base ColumnIndex is equal to the physical column index in the table
@@ -405,16 +409,36 @@ unique_ptr<Expression> TableCatalogEntry::GetDefaultExpressionForColumn(ClientCo
 	                                          result_type);
 }
 
-virtual_column_map_t TableCatalogEntry::GetVirtualColumns() const {
-	virtual_column_map_t virtual_columns;
-	virtual_columns.insert(make_pair(COLUMN_IDENTIFIER_ROW_ID, TableColumn("rowid", LogicalType::ROW_TYPE)));
+vector<TableColumn> TableCatalogEntry::GetVirtualColumns() const {
+	vector<TableColumn> virtual_columns;
+	virtual_columns.emplace_back("rowid", LogicalType::ROW_TYPE, ColumnKind::ROW_ID);
 	return virtual_columns;
 }
 
+ColumnKind TableCatalogEntry::GetColumnKind(const ColumnIndex &column_index) const {
+	if (!column_index.HasPrimaryIndex()) {
+		return ColumnKind::REGULAR;
+	}
+	const auto first_virtual_column = GetColumns().LogicalColumnCount();
+	if (column_index.GetPrimaryIndex() < first_virtual_column) {
+		return ColumnKind::REGULAR;
+	}
+	auto virtual_columns = GetVirtualColumns();
+	const auto virtual_idx = column_index.GetPrimaryIndex() - first_virtual_column;
+	if (virtual_idx >= virtual_columns.size()) {
+		throw InternalException("Column %llu does not exist in table \"%s\"", column_index.GetPrimaryIndex(), name);
+	}
+	return virtual_columns[virtual_idx].kind;
+}
+
 vector<column_t> TableCatalogEntry::GetRowIdColumns() const {
-	vector<column_t> result;
-	result.push_back(COLUMN_IDENTIFIER_ROW_ID);
-	return result;
+	auto virtual_columns = GetVirtualColumns();
+	for (idx_t i = 0; i < virtual_columns.size(); i++) {
+		if (virtual_columns[i].kind == ColumnKind::ROW_ID) {
+			return {GetColumns().LogicalColumnCount() + i};
+		}
+	}
+	throw InternalException("Table \"%s\" has no row id column", name);
 }
 
 optional_ptr<CatalogEntry> TableCatalogEntry::CreateTrigger(CatalogTransaction transaction, CreateTriggerInfo &info) {

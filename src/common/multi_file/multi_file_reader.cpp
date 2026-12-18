@@ -27,9 +27,6 @@
 
 namespace duckdb {
 
-constexpr column_t MultiFileReader::COLUMN_IDENTIFIER_FILENAME;
-constexpr column_t MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER;
-constexpr column_t MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX;
 constexpr int32_t MultiFileReader::ORDINAL_FIELD_ID;
 constexpr int32_t MultiFileReader::FILENAME_FIELD_ID;
 constexpr int32_t MultiFileReader::ROW_ID_FIELD_ID;
@@ -73,7 +70,6 @@ unique_ptr<FunctionData> MultiFileBindData::Copy() const {
 	result->file_options = file_options;
 	result->types = types;
 	result->names = names;
-	result->virtual_columns = virtual_columns;
 	result->table_columns = table_columns;
 	return std::move(result);
 }
@@ -829,12 +825,11 @@ void MultiFileReader::BindOptions(MultiFileOptions &options, MultiFileList &file
 
 void MultiFileReader::GetVirtualColumns(ClientContext &context, MultiFileReaderBindData &bind_data,
                                         virtual_column_map_t &result) {
-	if (!bind_data.filename_idx.IsValid() || bind_data.filename_idx == COLUMN_IDENTIFIER_FILENAME) {
-		bind_data.filename_idx = COLUMN_IDENTIFIER_FILENAME;
-		result.insert(make_pair(COLUMN_IDENTIFIER_FILENAME, TableColumn("filename", LogicalType::VARCHAR)));
+	if (!bind_data.filename_idx.IsValid()) {
+		result.insert(make_pair(MultiFileVirtualColumn::FILENAME, TableColumn("filename", LogicalType::VARCHAR)));
 	}
-	result.insert(make_pair(COLUMN_IDENTIFIER_FILE_INDEX, TableColumn("file_index", LogicalType::UBIGINT)));
-	result.insert(make_pair(COLUMN_IDENTIFIER_EMPTY, TableColumn("", LogicalType::BOOLEAN)));
+	result.insert(make_pair(MultiFileVirtualColumn::FILE_INDEX, TableColumn("file_index", LogicalType::UBIGINT)));
+	result.insert(make_pair(MultiFileVirtualColumn::EMPTY, TableColumn("", LogicalType::BOOLEAN, ColumnKind::EMPTY)));
 }
 
 // Resolves `column_id` to a Value from info known without opening the file: filename, file_index,
@@ -843,12 +838,14 @@ static bool TryResolvePreOpenConstant(column_t column_id, const string &file_pat
                                       const MultiFileReaderBindData &reader_bind, const MultiFileOptions &file_options,
                                       ClientContext &context, std::map<string, string> &hive_partitions,
                                       bool &hive_partitions_parsed, Value &out_constant) {
+	auto &virtual_columns = reader_bind.virtual_columns;
+	const bool is_virtual = virtual_columns.IsVirtual(column_id);
 	if ((reader_bind.filename_idx.IsValid() && column_id == reader_bind.filename_idx.GetIndex()) ||
-	    column_id == MultiFileReader::COLUMN_IDENTIFIER_FILENAME) {
+	    (is_virtual && virtual_columns.GetId(column_id) == MultiFileVirtualColumn::FILENAME)) {
 		out_constant = Value(file_path);
 		return true;
 	}
-	if (column_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX) {
+	if (is_virtual && virtual_columns.GetId(column_id) == MultiFileVirtualColumn::FILE_INDEX) {
 		out_constant = Value::UBIGINT(file_list_idx);
 		return true;
 	}
@@ -901,7 +898,7 @@ void MultiFileReader::FinalizeBind(MultiFileReaderData &reader_data, const Multi
 			reader_data.constant_map.Add(global_idx, pre_open_constant);
 			continue;
 		}
-		if (IsVirtualColumn(column_id)) {
+		if (options.virtual_columns.IsVirtual(column_id)) {
 			continue;
 		}
 		if (missing_columns_are_null) {
@@ -931,23 +928,23 @@ MultiFileReader::InitializeGlobalState(ClientContext &context, const MultiFileOp
 	return nullptr;
 }
 
-ReaderInitializeType
-MultiFileReader::CreateMapping(ClientContext &context, MultiFileReaderData &reader_data,
-                               const vector<MultiFileColumnDefinition> &global_columns,
-                               const vector<ColumnIndex> &global_column_ids, optional_ptr<TableFilterSet> filters,
-                               MultiFileList &multi_file_list, const MultiFileReaderBindData &bind_data,
-                               const virtual_column_map_t &virtual_columns, MultiFileColumnMappingMode mapping_mode) {
-	MultiFileColumnMapper column_mapper(context, *this, reader_data, global_columns, global_column_ids, filters,
-	                                    multi_file_list, virtual_columns);
-	return column_mapper.CreateMapping(mapping_mode);
-}
-
 ReaderInitializeType MultiFileReader::CreateMapping(
     ClientContext &context, MultiFileReaderData &reader_data, const vector<MultiFileColumnDefinition> &global_columns,
     const vector<ColumnIndex> &global_column_ids, optional_ptr<TableFilterSet> filters, MultiFileList &multi_file_list,
-    const MultiFileReaderBindData &bind_data, const virtual_column_map_t &virtual_columns) {
+    const MultiFileReaderBindData &bind_data, MultiFileColumnMappingMode mapping_mode) {
+	MultiFileColumnMapper column_mapper(context, *this, reader_data, global_columns, global_column_ids, filters,
+	                                    multi_file_list, bind_data.virtual_columns);
+	return column_mapper.CreateMapping(mapping_mode);
+}
+
+ReaderInitializeType MultiFileReader::CreateMapping(ClientContext &context, MultiFileReaderData &reader_data,
+                                                    const vector<MultiFileColumnDefinition> &global_columns,
+                                                    const vector<ColumnIndex> &global_column_ids,
+                                                    optional_ptr<TableFilterSet> filters,
+                                                    MultiFileList &multi_file_list,
+                                                    const MultiFileReaderBindData &bind_data) {
 	return CreateMapping(context, reader_data, global_columns, global_column_ids, filters, multi_file_list, bind_data,
-	                     virtual_columns, bind_data.mapping);
+	                     bind_data.mapping);
 }
 
 static string GetExtendedMultiFileError(const MultiFileBindData &bind_data, const Expression &expr,
@@ -1087,9 +1084,10 @@ TableFunctionSet MultiFileReader::CreateFunctionSet(TableFunction table_function
 	return function_set;
 }
 
-unique_ptr<Expression> MultiFileReader::GetConstantVirtualColumn(MultiFileReaderData &reader_data, idx_t column_id,
+unique_ptr<Expression> MultiFileReader::GetConstantVirtualColumn(MultiFileReaderData &reader_data,
+                                                                 MultiFileVirtualColumn column,
                                                                  const LogicalType &type) {
-	if (column_id == COLUMN_IDENTIFIER_EMPTY || column_id == COLUMN_IDENTIFIER_FILENAME) {
+	if (column == MultiFileVirtualColumn::EMPTY || column == MultiFileVirtualColumn::FILENAME) {
 		return make_uniq<BoundConstantExpression>(Value(type));
 	}
 	return nullptr;
@@ -1097,10 +1095,12 @@ unique_ptr<Expression> MultiFileReader::GetConstantVirtualColumn(MultiFileReader
 
 MultiFileReaderVirtualColumnBinding
 MultiFileReader::GetVirtualColumnExpression(ClientContext &, MultiFileReaderData &,
-                                            const vector<MultiFileColumnDefinition> &, idx_t column_id,
+                                            const vector<MultiFileColumnDefinition> &, MultiFileVirtualColumn column,
                                             const LogicalType &type, MultiFileLocalIndex local_idx) {
+	vector<MultiFileLocalColumn> local_columns;
+	local_columns.push_back(MultiFileLocalColumn::Virtual(column));
 	return MultiFileReaderVirtualColumnBinding(make_uniq<BoundReferenceExpression>(type, local_idx.GetIndex()),
-	                                           {column_id});
+	                                           std::move(local_columns));
 }
 
 MultiFileReaderBindData MultiFileReader::BindUnionReader(ClientContext &context, vector<LogicalType> &return_types,
@@ -1247,14 +1247,15 @@ ReaderInitializeType MultiFileReader::InitializeReader(MultiFileReaderData &read
 	if (file_row_number_idx.IsValid()) {
 		for (auto &column_id : column_ids) {
 			if (column_id.GetPrimaryIndex() == file_row_number_idx.GetIndex()) {
-				column_id = ColumnIndex(COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
+				column_id = ColumnIndex(
+				    bind_data.reader_bind.virtual_columns.GetPosition(MultiFileVirtualColumn::FILE_ROW_NUMBER));
 			}
 		}
 	}
 	FinalizeBind(reader_data, bind_data.file_options, bind_data.reader_bind, global_columns, column_ids, context,
 	             gstate.multi_file_reader_state.get());
 	return CreateMapping(context, reader_data, global_columns, column_ids, table_filters, gstate.file_list,
-	                     bind_data.reader_bind, bind_data.virtual_columns);
+	                     bind_data.reader_bind);
 }
 
 shared_ptr<BaseFileReader> MultiFileReader::CreateReader(ClientContext &context, GlobalTableFunctionState &gstate,

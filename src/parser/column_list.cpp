@@ -37,7 +37,7 @@ void ColumnList::AddColumn(ColumnDefinition column) {
 
 void ColumnList::Finalize() {
 	// add the "rowid" alias, if there is no rowid column specified in the table
-	name_map.emplace("rowid", COLUMN_IDENTIFIER_ROW_ID);
+	name_map.emplace("rowid", ColumnList::ROW_ID_INDEX);
 }
 
 void ColumnList::AddToNameMap(ColumnDefinition &col) {
@@ -147,9 +147,9 @@ LogicalIndex ColumnList::GetColumnIndex(Identifier &column_name) const {
 	if (entry == name_map.end()) {
 		return LogicalIndex(DConstants::INVALID_INDEX);
 	}
-	if (entry->second == COLUMN_IDENTIFIER_ROW_ID) {
+	if (entry->second == ColumnList::ROW_ID_INDEX) {
 		column_name = "rowid";
-		return LogicalIndex(COLUMN_IDENTIFIER_ROW_ID);
+		return LogicalIndex(ColumnList::ROW_ID_INDEX);
 	}
 	column_name = columns[entry->second].Name();
 	return LogicalIndex(entry->second);

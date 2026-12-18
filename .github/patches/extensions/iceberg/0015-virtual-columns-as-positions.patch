@@ -1,0 +1,505 @@
+diff --git a/src/catalog/rest/catalog_entry/table/iceberg_table_schema_version.cpp b/src/catalog/rest/catalog_entry/table/iceberg_table_schema_version.cpp
+index 1b52e55..7ec4e5e 100644
+--- a/src/catalog/rest/catalog_entry/table/iceberg_table_schema_version.cpp
++++ b/src/catalog/rest/catalog_entry/table/iceberg_table_schema_version.cpp
+@@ -28,7 +28,6 @@
+ 
+ namespace duckdb {
+ class OAuth2Authorization;
+-constexpr column_t IcebergMultiFileReader::COLUMN_IDENTIFIER_LAST_SEQUENCE_NUMBER;
+ 
+ IcebergTableSchemaVersion::IcebergTableSchemaVersion(IcebergTable &table_info, Catalog &catalog,
+                                                      SchemaCatalogEntry &schema, CreateTableInfo &info,
+@@ -105,7 +104,6 @@ TableFunction IcebergTableSchemaVersion::GetScanFunction(ClientContext &context,
+ 	auto result = iceberg_scan_function.bind(context, bind_input, return_types, names);
+ 	bind_data = std::move(result);
+ 	auto &file_bind_data = bind_data->Cast<MultiFileBindData>();
+-	file_bind_data.virtual_columns = GetVirtualColumns();
+ 	D_ASSERT(file_bind_data.file_list);
+ 	auto &ic_file_list = file_bind_data.file_list->Cast<IcebergMultiFileList>();
+ 	ic_file_list.SetTable(*this);
+@@ -116,34 +114,45 @@ TableFunction IcebergTableSchemaVersion::GetScanFunction(ClientContext &context,
+ 	throw InternalException("IcebergTableSchemaVersion::GetScanFunction called without entry lookup info");
+ }
+ 
+-virtual_column_map_t IcebergTableSchemaVersion::GetVirtualColumns() const {
+-	return VirtualColumns(table_info.table_metadata.iceberg_version);
++vector<TableColumn> IcebergTableSchemaVersion::GetVirtualColumns() const {
++	vector<TableColumn> result;
++	for (auto &entry : VirtualColumns(table_info.table_metadata.iceberg_version)) {
++		result.push_back(entry.second);
++	}
++	return result;
+ }
+ 
+ virtual_column_map_t IcebergTableSchemaVersion::VirtualColumns(int32_t iceberg_version) {
+ 	virtual_column_map_t result;
+-	result.emplace(MultiFileReader::COLUMN_IDENTIFIER_FILENAME, TableColumn("filename", LogicalType::VARCHAR));
+-	result.emplace(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER,
+-	               TableColumn("file_row_number", LogicalType::BIGINT));
++	result.emplace(MultiFileVirtualColumn::FILENAME,
++	               TableColumn("filename", LogicalType::VARCHAR, ColumnKind::VIRTUAL));
++	result.emplace(MultiFileVirtualColumn::FILE_ROW_NUMBER,
++	               TableColumn("file_row_number", LogicalType::BIGINT, ColumnKind::VIRTUAL));
+ 	//! Row lineage columns only exist for format version >= 3
+ 	if (iceberg_version >= 3) {
+-		result.emplace(COLUMN_IDENTIFIER_ROW_ID, TableColumn("_row_id", LogicalType::BIGINT));
+-		result.emplace(IcebergMultiFileReader::COLUMN_IDENTIFIER_LAST_SEQUENCE_NUMBER,
+-		               TableColumn("_last_updated_sequence_number", LogicalType::BIGINT));
++		result.emplace(MultiFileVirtualColumn::ROW_ID,
++		               TableColumn("_row_id", LogicalType::BIGINT, ColumnKind::VIRTUAL));
++		result.emplace(IcebergMultiFileReader::LAST_SEQUENCE_NUMBER,
++		               TableColumn("_last_updated_sequence_number", LogicalType::BIGINT, ColumnKind::VIRTUAL));
+ 	}
+ 	return result;
+ }
+ 
+ //! NOTE: IcebergDelete::FindIcebergScan needs to change in tandem with this method
+ vector<column_t> IcebergTableSchemaVersion::GetRowIdColumns() const {
++	auto virtual_columns = VirtualColumns(table_info.table_metadata.iceberg_version);
++	const auto first_virtual_column = GetColumns().LogicalColumnCount();
++	auto position_of = [&](MultiFileVirtualColumn column) {
++		auto entry = virtual_columns.find(column);
++		return first_virtual_column + NumericCast<idx_t>(std::distance(virtual_columns.begin(), entry));
++	};
+ 	vector<column_t> result;
+ 	//! MERGE interprets a NULL first row-ID column as an absent target, so physical identity comes first.
+-	result.push_back(MultiFileReader::COLUMN_IDENTIFIER_FILENAME);
+-	result.push_back(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
+-	auto &table_metadata = table_info.table_metadata;
+-	if (table_metadata.iceberg_version >= 3) {
++	result.push_back(position_of(MultiFileVirtualColumn::FILENAME));
++	result.push_back(position_of(MultiFileVirtualColumn::FILE_ROW_NUMBER));
++	if (table_info.table_metadata.iceberg_version >= 3) {
+ 		//! Preserve assigned lineage on UPDATE; pending rows may have no assigned ID.
+-		result.push_back(COLUMN_IDENTIFIER_ROW_ID);
++		result.push_back(position_of(MultiFileVirtualColumn::ROW_ID));
+ 	}
+ 	return result;
+ }
+diff --git a/src/execution/helpers/equality_delete_helpers.cpp b/src/execution/helpers/equality_delete_helpers.cpp
+index eee5762..11b1ea3 100644
+--- a/src/execution/helpers/equality_delete_helpers.cpp
++++ b/src/execution/helpers/equality_delete_helpers.cpp
+@@ -277,9 +277,6 @@ bool TryGetEqualityDeletePredicate(const PhysicalTableScan &scan, const IcebergT
+ 		return false;
+ 	}
+ 	auto &column_index = scan.column_ids[column_key];
+-	if (column_index.IsVirtualColumn()) {
+-		return false;
+-	}
+ 	auto primary_index = column_index.GetPrimaryIndex();
+ 	if (primary_index >= columns.size()) {
+ 		return false;
+diff --git a/src/execution/operator/iceberg_delete.cpp b/src/execution/operator/iceberg_delete.cpp
+index 571df25..af79b07 100644
+--- a/src/execution/operator/iceberg_delete.cpp
++++ b/src/execution/operator/iceberg_delete.cpp
+@@ -41,6 +41,16 @@ static bool IsScanCreatedByDelete(const PhysicalTableScan &scan) {
+ 		return false;
+ 	}
+ 
++	if (scan.function.get_multi_file_reader != IcebergMultiFileReader::CreateInstance || !scan.bind_data) {
++		return false;
++	}
++	auto &virtual_columns = scan.bind_data->Cast<MultiFileBindData>().reader_bind.virtual_columns;
++	auto file_name_position = virtual_columns.FindPosition(MultiFileVirtualColumn::FILENAME);
++	auto file_row_number_position = virtual_columns.FindPosition(MultiFileVirtualColumn::FILE_ROW_NUMBER);
++	if (!file_name_position.IsValid() || !file_row_number_position.IsValid()) {
++		return false;
++	}
++
+ 	bool has_file_name = false;
+ 	bool has_file_row_number = false;
+ 	for (auto &column : scan.column_ids) {
+@@ -48,9 +58,9 @@ static bool IsScanCreatedByDelete(const PhysicalTableScan &scan) {
+ 			continue;
+ 		}
+ 		auto index = column.GetPrimaryIndex();
+-		if (index == MultiFileReader::COLUMN_IDENTIFIER_FILENAME) {
++		if (index == file_name_position.GetIndex()) {
+ 			has_file_name = true;
+-		} else if (index == MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) {
++		} else if (index == file_row_number_position.GetIndex()) {
+ 			has_file_row_number = true;
+ 		}
+ 		if (has_file_name && has_file_row_number) {
+diff --git a/src/execution/scan/iceberg_task_executor.cpp b/src/execution/scan/iceberg_task_executor.cpp
+index d2b2168..aa28217 100644
+--- a/src/execution/scan/iceberg_task_executor.cpp
++++ b/src/execution/scan/iceberg_task_executor.cpp
+@@ -109,12 +109,24 @@ IcebergTaskExecutor::IcebergTaskExecutor(ClientContext &context, shared_ptr<Iceb
+ 	vector<LogicalType> types;
+ 	vector<Identifier> names;
+ 	bind = function.bind(context, bind_input, types, names);
+-	//! The reader resolves a virtual column id through the bind data's map, as iceberg_scan's reader does
+-	//! (IcebergTableSchemaVersion::GetScanFunction fills it the same way).
++	//! The bind returns the virtual columns of the reader after the schema columns
+ 	auto &multi_file_bind = bind->Cast<MultiFileBindData>();
+-	MultiFileReader::GetVirtualColumns(context, multi_file_bind.reader_bind, multi_file_bind.virtual_columns);
+-	multi_file_bind.virtual_columns.emplace(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER,
+-	                                        TableColumn("file_row_number", LogicalType::BIGINT));
++	auto &virtual_columns = multi_file_bind.reader_bind.virtual_columns;
++	const auto schema_column_count = virtual_columns.first_position;
++	types.resize(schema_column_count);
++	names.erase(names.begin() + NumericCast<int64_t>(schema_column_count), names.end());
++	//! iceberg_scan_tasks emits (filename, file_row_number) after the schema columns, translate them to the reader
++	static constexpr MultiFileVirtualColumn TASK_VIRTUAL_COLUMNS[] = {MultiFileVirtualColumn::FILENAME,
++	                                                                   MultiFileVirtualColumn::FILE_ROW_NUMBER};
++	for (auto &column : column_indexes) {
++		auto position = column.GetPrimaryIndex();
++		if (position < schema_column_count) {
++			continue;
++		}
++		D_ASSERT(position - schema_column_count < 2);
++		column = column.RemapRootIndex(
++		    virtual_columns.GetPosition(TASK_VIRTUAL_COLUMNS[position - schema_column_count]));
++	}
+ 	for (idx_t i = 0; i < column_indexes.size(); i++) {
+ 		output_columns.push_back(i);
+ 	}
+@@ -156,13 +168,8 @@ IcebergTaskExecutor::IcebergTaskExecutor(ClientContext &context, shared_ptr<Iceb
+ 		filters = std::move(schema_filters);
+ 	}
+ 	for (auto &column : column_indexes) {
+-		if (column.IsVirtualColumn()) {
+-			auto entry = multi_file_bind.virtual_columns.find(column.GetPrimaryIndex());
+-			if (entry == multi_file_bind.virtual_columns.end()) {
+-				throw InternalException("iceberg_scan_tasks: virtual column %llu is not one the reader produces",
+-				                        column.GetPrimaryIndex());
+-			}
+-			scan_types.push_back(entry->second.type);
++		if (virtual_columns.IsVirtual(column.GetPrimaryIndex())) {
++			scan_types.push_back(virtual_columns.GetColumn(column.GetPrimaryIndex()).type);
+ 			continue;
+ 		}
+ 		scan_types.push_back(types[column.GetPrimaryIndex()]);
+diff --git a/src/function/scan/iceberg_scan.cpp b/src/function/scan/iceberg_scan.cpp
+index ed10628..ec4288c 100644
+--- a/src/function/scan/iceberg_scan.cpp
++++ b/src/function/scan/iceberg_scan.cpp
+@@ -50,11 +50,29 @@ static void AddNamedParameters(TableFunction &fun) {
+ 	});
+ }
+ 
+-virtual_column_map_t IcebergVirtualColumns(ClientContext &context, optional_ptr<FunctionData> bind_data_p) {
+-	auto &bind_data = bind_data_p->Cast<MultiFileBindData>();
++//! The bind of the parquet scan that iceberg_scan is built from
++static table_function_bind_t parquet_scan_bind = nullptr;
++
++//! iceberg_scan emits its own virtual columns after the schema columns instead of the ones of the parquet scan
++static unique_ptr<FunctionData> IcebergScanBind(ClientContext &context, TableFunctionBindInput &input,
++                                                vector<LogicalType> &return_types, vector<Identifier> &names) {
++	auto result = parquet_scan_bind(context, input, return_types, names);
++	auto &bind_data = result->Cast<MultiFileBindData>();
++	auto &virtual_columns = bind_data.reader_bind.virtual_columns;
++	if (virtual_columns.ids.empty()) {
++		return result;
++	}
++	const auto schema_column_count = virtual_columns.first_position;
++	return_types.resize(schema_column_count);
++	names.erase(names.begin() + NumericCast<int64_t>(schema_column_count), names.end());
++	input.column_kinds.clear();
++
+ 	auto &file_list = bind_data.file_list->Cast<IcebergMultiFileList>();
+-	auto result = IcebergTableSchemaVersion::VirtualColumns(file_list.GetScanPlanner().GetMetadata().iceberg_version);
+-	bind_data.virtual_columns = result;
++	virtual_columns.Set(schema_column_count, IcebergTableSchemaVersion::VirtualColumns(
++	                                             file_list.GetScanPlanner().GetMetadata().iceberg_version));
++	for (auto &column : virtual_columns.columns) {
++		input.AddColumn(return_types, names, column.name, column.type, column.kind);
++	}
+ 	return result;
+ }
+ 
+@@ -103,7 +121,7 @@ static void IcebergSetScanOrder(unique_ptr<RowGroupOrderOptions> order_options,
+ //! FIXME: needs v1.5.1, causes a crash on v1.5.0
+ // static bool IcebergScanSupportsPushdownType(const FunctionData &bind_data_p, idx_t column_id) {
+ //	// Don't push down filters on the _row_id virtual column
+-//	if (column_id == COLUMN_IDENTIFIER_ROW_ID) {
++//	if (column_id is the _row_id column) {
+ //		return false;
+ //	}
+ 
+@@ -122,6 +140,9 @@ TableFunctionSet IcebergFunctions::GetIcebergScanFunction(ExtensionLoader &loade
+ 		// Register the MultiFileReader as the driver for reads
+ 		function.get_multi_file_reader = IcebergMultiFileReader::CreateInstance;
+ 		function.late_materialization = false;
++		D_ASSERT(!parquet_scan_bind || parquet_scan_bind == function.bind);
++		parquet_scan_bind = function.bind;
++		function.bind = IcebergScanBind;
+ 
+ 		// Unset all of these: they are either broken, very inefficient.
+ 		// TODO: implement/fix these
+@@ -132,7 +153,6 @@ TableFunctionSet IcebergFunctions::GetIcebergScanFunction(ExtensionLoader &loade
+ 		function.table_scan_progress = nullptr;
+ 		function.get_bind_info = IcebergBindInfo;
+ 		function.get_table_entry = IcebergGetTableEntry;
+-		function.get_virtual_columns = IcebergVirtualColumns;
+ 		function.get_partition_stats = IcebergMultiFileReader::IcebergGetPartitionStats;
+ 		function.set_scan_order = IcebergSetScanOrder;
+ 		// function.supports_pushdown_type = IcebergScanSupportsPushdownType;
+diff --git a/src/function/scan_planning/iceberg_scan_tasks.cpp b/src/function/scan_planning/iceberg_scan_tasks.cpp
+index a91eca3..b8ae455 100644
+--- a/src/function/scan_planning/iceberg_scan_tasks.cpp
++++ b/src/function/scan_planning/iceberg_scan_tasks.cpp
+@@ -107,6 +107,10 @@ static unique_ptr<FunctionData> IcebergScanTasksBind(ClientContext &, TableFunct
+ 	auto result = make_uniq<IcebergScanTasksBindData>();
+ 	result->layout = TaskCodec::BindInput(ListType::GetChildType(tasks.type()), types, names);
+ 	result->tasks = tasks;
++	//! The file virtual columns the reader can produce for any task: the data file's path as the task names it, and
++	//! the row's position in that file -- the row id an Iceberg positional delete refers to.
++	input.AddColumn(types, names, Identifier("filename"), LogicalType::VARCHAR, ColumnKind::VIRTUAL);
++	input.AddColumn(types, names, Identifier("file_row_number"), LogicalType::BIGINT, ColumnKind::VIRTUAL);
+ 	return std::move(result);
+ }
+ 
+@@ -144,19 +148,8 @@ static void IcebergScanTasksFunction(ClientContext &context, TableFunctionInput
+ 	}
+ }
+ 
+-//! The file virtual columns the reader can produce for any task: the data file's path as the task
+-//! names it, and the row's position in that file -- the row id an Iceberg positional delete refers to.
+-static virtual_column_map_t IcebergScanTasksVirtualColumns(ClientContext &, optional_ptr<FunctionData>) {
+-	virtual_column_map_t result;
+-	result.emplace(MultiFileReader::COLUMN_IDENTIFIER_FILENAME, TableColumn("filename", LogicalType::VARCHAR));
+-	result.emplace(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER,
+-	               TableColumn("file_row_number", LogicalType::BIGINT));
+-	return result;
+-}
+-
+ TableFunctionSet IcebergFunctions::GetIcebergScanTasksFunction() {
+ 	TableFunction function("iceberg_scan_tasks", {LogicalType::ANY}, IcebergScanTasksFunction, IcebergScanTasksBind);
+-	function.get_virtual_columns = IcebergScanTasksVirtualColumns;
+ 	function.init_global = [](ClientContext &, TableFunctionInitInput &input) -> unique_ptr<GlobalTableFunctionState> {
+ 		return make_uniq<IcebergScanTasksGlobalState>(input.column_indexes);
+ 	};
+diff --git a/src/include/catalog/rest/catalog_entry/table/iceberg_table_schema_version.hpp b/src/include/catalog/rest/catalog_entry/table/iceberg_table_schema_version.hpp
+index 06be7b8..05dd1e2 100644
+--- a/src/include/catalog/rest/catalog_entry/table/iceberg_table_schema_version.hpp
++++ b/src/include/catalog/rest/catalog_entry/table/iceberg_table_schema_version.hpp
+@@ -3,6 +3,7 @@
+ 
+ #include "catalog/rest/api/catalog_api.hpp"
+ #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
++#include "duckdb/common/multi_file/multi_file_virtual_columns.hpp"
+ #include "duckdb/parser/parsed_data/create_table_info.hpp"
+ 
+ namespace duckdb {
+@@ -15,7 +16,7 @@ public:
+ 	                          CreateTableInfo &info, optional_idx schema_id);
+ 
+ 	static virtual_column_map_t VirtualColumns(int32_t iceberg_version);
+-	virtual_column_map_t GetVirtualColumns() const override;
++	vector<TableColumn> GetVirtualColumns() const override;
+ 	vector<column_t> GetRowIdColumns() const override;
+ 
+ public:
+diff --git a/src/include/planning/iceberg_multi_file_reader.hpp b/src/include/planning/iceberg_multi_file_reader.hpp
+index 0035c76..7bea944 100644
+--- a/src/include/planning/iceberg_multi_file_reader.hpp
++++ b/src/include/planning/iceberg_multi_file_reader.hpp
+@@ -88,7 +88,7 @@ private:
+ 
+ struct IcebergMultiFileReader : public MultiFileReader {
+ public:
+-	static constexpr column_t COLUMN_IDENTIFIER_LAST_SEQUENCE_NUMBER = UINT64_C(10000000000000000000);
++	static constexpr MultiFileVirtualColumn LAST_SEQUENCE_NUMBER = CustomVirtualColumn(1);
+ 
+ public:
+ 	IcebergMultiFileReader(shared_ptr<TableFunctionInfo> function_info);
+@@ -127,7 +127,7 @@ public:
+ 
+ 	MultiFileReaderVirtualColumnBinding
+ 	GetVirtualColumnExpression(ClientContext &context, MultiFileReaderData &reader_data,
+-	                           const vector<MultiFileColumnDefinition> &local_columns, const idx_t column_id,
++	                           const vector<MultiFileColumnDefinition> &local_columns, MultiFileVirtualColumn column,
+ 	                           const LogicalType &type, MultiFileLocalIndex local_idx) override;
+ 
+ protected:
+diff --git a/src/planning/deletes/iceberg_delete_file_scanner.cpp b/src/planning/deletes/iceberg_delete_file_scanner.cpp
+index 7605f45..d8bbad7 100644
+--- a/src/planning/deletes/iceberg_delete_file_scanner.cpp
++++ b/src/planning/deletes/iceberg_delete_file_scanner.cpp
+@@ -310,6 +310,12 @@ static void ScanParquetDeleteFiles(const IcebergDeleteExecutionContext &context,
+ 	vector<Identifier> return_names;
+ 	auto bind_data = delete_scan_function.bind(context.context, bind_input, return_types, return_names);
+ 	auto &multi_file_bind_data = bind_data->Cast<MultiFileBindData>();
++	//! Only the columns of the delete file are scanned, not the virtual columns that follow them
++	if (!multi_file_bind_data.reader_bind.virtual_columns.ids.empty()) {
++		const auto column_count = multi_file_bind_data.reader_bind.virtual_columns.first_position;
++		return_types.resize(column_count);
++		return_names.erase(return_names.begin() + NumericCast<int64_t>(column_count), return_names.end());
++	}
+ 
+ 	DataChunk result;
+ 	result.Initialize(context.context, return_types, STANDARD_VECTOR_SIZE);
+diff --git a/src/planning/iceberg_multi_file_reader.cpp b/src/planning/iceberg_multi_file_reader.cpp
+index 46c9a3d..575a984 100644
+--- a/src/planning/iceberg_multi_file_reader.cpp
++++ b/src/planning/iceberg_multi_file_reader.cpp
+@@ -286,7 +286,7 @@ void IcebergMultiFileReader::ApplyPartitionConstants(const unordered_map<int32_t
+ 	}
+ 	for (idx_t i = 0; i < global_column_ids.size(); i++) {
+ 		auto &id = global_column_ids[i];
+-		if (id.IsVirtualColumn()) {
++		if (id.GetPrimaryIndex() >= global_columns.size()) {
+ 			continue;
+ 		}
+ 		auto &column = global_columns[id.GetPrimaryIndex()];
+@@ -332,11 +332,31 @@ ReaderInitializeType IcebergMultiFileReader::InitializeTaskReader(
+ 	//! and sets up local_column_ids+expressions for these columns.
+ 	auto scan_columns = global_columns;
+ 	auto scan_column_ids = global_column_ids;
++	//! The columns added below take the positions after the schema columns - move the virtual columns behind them
++	idx_t extra_column_capacity = 0;
++	{
++		set<int32_t> equality_field_ids;
++		for (auto &delete_file : delete_plan.equality_deletes) {
++			for (auto field_id : delete_file.get().equality_ids) {
++				equality_field_ids.insert(field_id);
++			}
++		}
++		extra_column_capacity = equality_field_ids.size();
++	}
++	auto reader_bind = bind_data.reader_bind;
++	if (!reader_bind.virtual_columns.ids.empty()) {
++		for (auto &id : scan_column_ids) {
++			if (reader_bind.virtual_columns.IsVirtual(id.GetPrimaryIndex())) {
++				id = id.RemapRootIndex(id.GetPrimaryIndex() + extra_column_capacity);
++			}
++		}
++		reader_bind.virtual_columns.first_position += extra_column_capacity;
++	}
+ 	auto read_columns = AddEqualityDeleteColumns(schemas, delete_plan.equality_deletes, scan_columns, scan_column_ids,
+ 	                                             reader_data, context);
+ 	auto equality_delete_state = make_uniq<IcebergEqualityDeleteReadState>(std::move(read_columns));
+ 
+-	MultiFileReader::FinalizeBind(reader_data, bind_data.file_options, bind_data.reader_bind, scan_columns,
++	MultiFileReader::FinalizeBind(reader_data, bind_data.file_options, reader_bind, scan_columns,
+ 	                              scan_column_ids, context, gstate.multi_file_reader_state.get());
+ 
+ 	auto &reader = *reader_data.reader;
+@@ -378,7 +398,7 @@ ReaderInitializeType IcebergMultiFileReader::InitializeTaskReader(
+ 	iceberg_state.CacheEqualityDeleteReadState(file_id, std::move(equality_delete_state));
+ 
+ 	return CreateMapping(context, reader_data, scan_columns, scan_column_ids, table_filters, gstate.file_list,
+-	                     bind_data.reader_bind, bind_data.virtual_columns);
++	                     reader_bind);
+ }
+ 
+ void IcebergMultiFileReader::FinalizeBind(MultiFileReaderData &reader_data, const MultiFileOptions &file_options,
+@@ -589,8 +609,8 @@ static unique_ptr<Expression> ConstructVirtualRowIdExpression(ClientContext &con
+ 
+ MultiFileReaderVirtualColumnBinding IcebergMultiFileReader::GetVirtualColumnExpression(
+     ClientContext &context, MultiFileReaderData &reader_data, const vector<MultiFileColumnDefinition> &local_columns,
+-    const idx_t column_id, const LogicalType &type, MultiFileLocalIndex local_idx) {
+-	if (column_id == COLUMN_IDENTIFIER_ROW_ID || column_id == COLUMN_IDENTIFIER_LAST_SEQUENCE_NUMBER) {
++    MultiFileVirtualColumn column, const LogicalType &type, MultiFileLocalIndex local_idx) {
++	if (column == MultiFileVirtualColumn::ROW_ID || column == LAST_SEQUENCE_NUMBER) {
+ 		if (!reader_data.file_to_be_opened.extended_info) {
+ 			throw InternalException("Missing extended info for row lineage");
+ 		}
+@@ -605,14 +625,15 @@ MultiFileReaderVirtualColumnBinding IcebergMultiFileReader::GetVirtualColumnExpr
+ 			return MultiFileReaderVirtualColumnBinding(Value(type));
+ 		case IcebergRowLineageMode::STORED_ONLY: {
+ 			//! A pending rewrite may store an assigned ID, but missing lineage stays unknown until commit.
+-			auto field_id = column_id == COLUMN_IDENTIFIER_ROW_ID ? MultiFileReader::ROW_ID_FIELD_ID
++			auto field_id = column == MultiFileVirtualColumn::ROW_ID ? MultiFileReader::ROW_ID_FIELD_ID
+ 			                                                      : MultiFileReader::LAST_UPDATED_SEQUENCE_NUMBER_ID;
+ 			for (idx_t i = 0; i < local_columns.size(); i++) {
+ 				auto &column = local_columns[i];
+ 				if (!column.identifier.IsNull() && column.identifier.GetValue<int32_t>() == field_id) {
+-					vector<idx_t> column_ids {i};
++					vector<MultiFileLocalColumn> local_columns_to_read {MultiFileLocalColumn::Regular(i)};
+ 					return MultiFileReaderVirtualColumnBinding(
+-					    make_uniq<BoundReferenceExpression>(type, local_idx.GetIndex()), std::move(column_ids));
++					    make_uniq<BoundReferenceExpression>(type, local_idx.GetIndex()),
++					    std::move(local_columns_to_read));
+ 				}
+ 			}
+ 			return MultiFileReaderVirtualColumnBinding(Value(type));
+@@ -623,7 +644,7 @@ MultiFileReaderVirtualColumnBinding IcebergMultiFileReader::GetVirtualColumnExpr
+ 			throw InternalException("Invalid row lineage mode");
+ 		}
+ 	}
+-	if (column_id == COLUMN_IDENTIFIER_ROW_ID) {
++	if (column == MultiFileVirtualColumn::ROW_ID) {
+ 		// row id column
+ 		// this is computed as row_id_start + file_row_number OR read from the file
+ 		// first check if the row id is explicitly defined in this file
+@@ -651,19 +672,20 @@ MultiFileReaderVirtualColumnBinding IcebergMultiFileReader::GetVirtualColumnExpr
+ 				coalesce_expr->GetChildrenMutable().push_back(std::move(file_row_id));
+ 				coalesce_expr->GetChildrenMutable().push_back(std::move(computed_row_id));
+ 
+-				vector<idx_t> column_ids;
+-				column_ids.push_back(i);
+-				column_ids.push_back(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
+-				return MultiFileReaderVirtualColumnBinding(std::move(coalesce_expr), std::move(column_ids));
++				vector<MultiFileLocalColumn> local_columns_to_read;
++				local_columns_to_read.push_back(MultiFileLocalColumn::Regular(i));
++				local_columns_to_read.push_back(MultiFileLocalColumn::Virtual(MultiFileVirtualColumn::FILE_ROW_NUMBER));
++				return MultiFileReaderVirtualColumnBinding(std::move(coalesce_expr), std::move(local_columns_to_read));
+ 			}
+ 		}
+ 
+-		vector<idx_t> column_ids;
+-		column_ids.push_back(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
++		vector<MultiFileLocalColumn> local_columns_to_read;
++		local_columns_to_read.push_back(MultiFileLocalColumn::Virtual(MultiFileVirtualColumn::FILE_ROW_NUMBER));
+ 		return MultiFileReaderVirtualColumnBinding(
+-		    ConstructVirtualRowIdExpression(context, type, entry->second, local_idx.GetIndex()), std::move(column_ids));
++		    ConstructVirtualRowIdExpression(context, type, entry->second, local_idx.GetIndex()),
++		    std::move(local_columns_to_read));
+ 	}
+-	if (column_id == COLUMN_IDENTIFIER_LAST_SEQUENCE_NUMBER) {
++	if (column == LAST_SEQUENCE_NUMBER) {
+ 		// get the row id start for this file
+ 		if (!reader_data.file_to_be_opened.extended_info) {
+ 			throw InternalException("Missing extended info for data file");
+@@ -696,10 +718,10 @@ MultiFileReaderVirtualColumnBinding IcebergMultiFileReader::GetVirtualColumnExpr
+ 				coalesce_expr->GetChildrenMutable().push_back(std::move(sequence_number));
+ 				coalesce_expr->GetChildrenMutable().push_back(std::move(computed_sequence_number));
+ 
+-				vector<idx_t> column_ids;
+-				column_ids.push_back(i);
+-				column_ids.push_back(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
+-				return MultiFileReaderVirtualColumnBinding(std::move(coalesce_expr), std::move(column_ids));
++				vector<MultiFileLocalColumn> local_columns_to_read;
++				local_columns_to_read.push_back(MultiFileLocalColumn::Regular(i));
++				local_columns_to_read.push_back(MultiFileLocalColumn::Virtual(MultiFileVirtualColumn::FILE_ROW_NUMBER));
++				return MultiFileReaderVirtualColumnBinding(std::move(coalesce_expr), std::move(local_columns_to_read));
+ 			}
+ 		}
+ 		if (entry == options.end()) {
+@@ -707,7 +729,7 @@ MultiFileReaderVirtualColumnBinding IcebergMultiFileReader::GetVirtualColumnExpr
+ 		}
+ 		return MultiFileReaderVirtualColumnBinding(entry->second);
+ 	}
+-	return MultiFileReader::GetVirtualColumnExpression(context, reader_data, local_columns, column_id, type, local_idx);
++	return MultiFileReader::GetVirtualColumnExpression(context, reader_data, local_columns, column, type, local_idx);
+ }
+ 
+ vector<PartitionStatistics> IcebergMultiFileReader::IcebergGetPartitionStats(ClientContext &context,
+diff --git a/src/planning/iceberg_planner.cpp b/src/planning/iceberg_planner.cpp
+index 9d7629f..d9968e6 100644
+--- a/src/planning/iceberg_planner.cpp
++++ b/src/planning/iceberg_planner.cpp
+@@ -59,12 +59,14 @@ void IcebergPlannerRoutine::VisitScan(LogicalOperator &op) {
+ 	auto &iceberg_list = mfbd.file_list->Cast<IcebergMultiFileList>();
+ 	// Server scan tasks provide the partition and delete-file metadata needed by writes.
+ 	// Real inherited sequence numbers still require manifest-based planning.
++	auto &virtual_columns = mfbd.reader_bind.virtual_columns;
++	auto row_id_position = virtual_columns.FindPosition(MultiFileVirtualColumn::ROW_ID);
++	auto sequence_number_position = virtual_columns.FindPosition(IcebergMultiFileReader::LAST_SEQUENCE_NUMBER);
+ 	for (auto &column_id : get.GetColumnIds()) {
+-		if (column_id.IsVirtualColumn() && column_id.GetPrimaryIndex() == COLUMN_IDENTIFIER_ROW_ID) {
++		if (row_id_position.IsValid() && column_id.GetPrimaryIndex() == row_id_position.GetIndex()) {
+ 			iceberg_list.GetScanPlanner().RequireRowIds();
+ 		}
+-		if (column_id.IsVirtualColumn() &&
+-		    column_id.GetPrimaryIndex() == IcebergMultiFileReader::COLUMN_IDENTIFIER_LAST_SEQUENCE_NUMBER) {
++		if (sequence_number_position.IsValid() && column_id.GetPrimaryIndex() == sequence_number_position.GetIndex()) {
+ 			iceberg_list.GetScanPlanner().DisableServerSidePlanning();
+ 			break;
+ 		}

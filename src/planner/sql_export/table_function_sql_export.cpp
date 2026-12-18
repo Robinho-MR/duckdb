@@ -145,37 +145,45 @@ static unique_ptr<ParsedExpression> TableScanColumnToSQL(const ColumnIndex &inde
 	return TableScanColumnToSQL(child, child_type, std::move(extract));
 }
 
+//! The position of a column of the function in the column aliases of its reference, which skip the virtual columns
+static idx_t TableFunctionAliasIndex(const LogicalGet &get, idx_t column_idx) {
+	idx_t result = 0;
+	for (idx_t i = 0; i < column_idx; i++) {
+		result += get.GetColumnKind(i) == ColumnKind::REGULAR ? 1 : 0;
+	}
+	return result;
+}
+
 static unique_ptr<ParsedExpression> TableFunctionColumn(const LogicalGet &get, const TableRef &function_ref,
                                                         const ColumnIndex &index) {
+	const auto kind = get.GetColumnKind(index);
 	if (get.GetTable()) {
-		if (index.IsRowNumberColumn()) {
+		if (kind == ColumnKind::ROW_NUMBER) {
 			auto row_number = make_uniq<WindowExpression>("system", "main", "row_number");
 			row_number->WindowStartMutable() = WindowBoundary::UNBOUNDED_PRECEDING;
 			row_number->WindowEndMutable() = WindowBoundary::CURRENT_ROW_RANGE;
 			return std::move(row_number);
 		}
-		if (!index.IsVirtualColumn()) {
+		if (kind == ColumnKind::REGULAR) {
 			auto &column = get.GetTable()->GetColumn(index.ToLogical());
-			auto expression = make_uniq<ColumnRefExpression>(function_ref.column_name_alias[index.GetPrimaryIndex()],
-			                                                 function_ref.alias);
+			auto expression = make_uniq<ColumnRefExpression>(
+			    function_ref.column_name_alias[TableFunctionAliasIndex(get, index.GetPrimaryIndex())],
+			    function_ref.alias);
 			return TableScanColumnToSQL(index, column.Type(), std::move(expression));
 		}
 	}
-	if (index.IsVirtualColumn()) {
-		if (index.IsEmptyColumn()) {
+	if (kind != ColumnKind::REGULAR) {
+		if (kind == ColumnKind::EMPTY) {
 			return ConstantExpression::FromValue(Value::INTEGER(1));
 		}
-		auto entry = get.virtual_columns.find(index.GetPrimaryIndex());
-		if (entry == get.virtual_columns.end()) {
-			return nullptr;
-		}
-		return make_uniq<ColumnRefExpression>(entry->second.name, function_ref.alias);
+		return make_uniq<ColumnRefExpression>(get.GetColumnName(index), function_ref.alias);
 	}
 	auto primary_index = index.GetPrimaryIndex();
-	if (primary_index >= function_ref.column_name_alias.size() || primary_index >= get.returned_types.size()) {
+	const auto alias_index = TableFunctionAliasIndex(get, primary_index);
+	if (alias_index >= function_ref.column_name_alias.size() || primary_index >= get.returned_types.size()) {
 		return nullptr;
 	}
-	vector<Identifier> path {function_ref.alias, function_ref.column_name_alias[primary_index]};
+	vector<Identifier> path {function_ref.alias, function_ref.column_name_alias[alias_index]};
 	if (!index.IsPushdownExtract()) {
 		auto column = make_uniq<ColumnRefExpression>(std::move(path));
 		if (index.HasType() && !get.returned_types[primary_index].EqualsIncludingCollation(index.GetScanType())) {
@@ -306,7 +314,9 @@ SQLSourceQueryResult LogicalPlanSQLExportHelpers::ReconstructSQLSource(ClientCon
 	function_ref.alias = relation_alias;
 	function_ref.column_name_alias.clear();
 	for (idx_t i = 0; i < get.returned_types.size(); i++) {
-		function_ref.column_name_alias.emplace_back("column" + std::to_string(i));
+		if (get.GetColumnKind(i) == ColumnKind::REGULAR) {
+			function_ref.column_name_alias.emplace_back("column" + std::to_string(i));
+		}
 	}
 	if (source_ordinality) {
 		function_ref.column_name_alias.emplace_back("column" + std::to_string(get.returned_types.size()));
@@ -332,11 +342,12 @@ SQLSourceQueryResult LogicalPlanSQLExportHelpers::ReconstructSQLSource(ClientCon
 		export_context.resolve_binding = [&](const ColumnBinding &binding) -> optional<ResolvedSQLColumnReference> {
 			auto index = binding.column_index.GetIndex();
 			if (binding.table_index != TableIndex(ExtraOperatorInfo::FILE_FILTER_TABLE_INDEX) ||
-			    index >= get.returned_types.size()) {
+			    index >= get.returned_types.size() || get.GetColumnKind(index) != ColumnKind::REGULAR) {
 				return {};
 			}
-			return ResolvedSQLColumnReference {{function_ref.alias, function_ref.column_name_alias[index]},
-			                                   get.returned_types[index]};
+			return ResolvedSQLColumnReference {
+			    {function_ref.alias, function_ref.column_name_alias[TableFunctionAliasIndex(get, index)]},
+			    get.returned_types[index]};
 		};
 		for (auto &predicate : *get.extra_info.file_filter_expressions) {
 			auto exported = BoundExpressionSQLExporter::Export(*predicate, export_context);

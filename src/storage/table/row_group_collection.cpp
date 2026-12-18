@@ -1396,7 +1396,7 @@ public:
 
 	//! Initialize the merge scan chunk with the table columns plus a trailing rowid column.
 	void InitializeMergeScan(DataChunk &scan_chunk, vector<StorageIndex> &column_ids) const {
-		column_ids.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
+		column_ids.emplace_back(STORAGE_COLUMN_ROW_ID);
 		auto scan_types = table_types;
 		scan_types.push_back(LogicalType::ROW_TYPE);
 		scan_chunk.Initialize(Allocator::DefaultAllocator(), scan_types);
@@ -2631,7 +2631,7 @@ unique_ptr<BlockingSample> RowGroupCollection::GetSample() {
 }
 
 void RowGroupCollection::SetDistinct(column_t column_id, unique_ptr<DistinctStatistics> distinct_stats) {
-	D_ASSERT(column_id != COLUMN_IDENTIFIER_ROW_ID);
+	D_ASSERT(column_id != STORAGE_COLUMN_ROW_ID);
 	auto stats_lock = stats.GetLock();
 	stats.GetStats(*stats_lock, column_id).SetDistinct(std::move(distinct_stats));
 }

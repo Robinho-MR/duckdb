@@ -9,7 +9,7 @@ unique_ptr<BaseStatistics> BaseFileReader::GetStatistics(ClientContext &context,
 }
 
 unique_ptr<BaseStatistics> BaseFileReader::GetVirtualColumnStatistics(ClientContext &context,
-                                                                      column_t virtual_column_id) {
+                                                                      MultiFileVirtualColumn virtual_column) {
 	return nullptr;
 }
 
@@ -54,7 +54,7 @@ unique_ptr<BaseStatistics> BaseUnionData::GetStatistics(ClientContext &context, 
 	return nullptr;
 }
 
-unique_ptr<BaseStatistics> BaseUnionData::GetVirtualColumnStatistics(ClientContext &, column_t) {
+unique_ptr<BaseStatistics> BaseUnionData::GetVirtualColumnStatistics(ClientContext &, MultiFileVirtualColumn) {
 	return nullptr;
 }
 

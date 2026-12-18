@@ -18,12 +18,14 @@ static unique_ptr<FunctionData> JSONTableInOutBind(ClientContext &, TableFunctio
 	};
 
 	// Add all default columns
-	names.reserve(schema.size());
-	return_types.reserve(schema.size());
 	for (const auto &col : schema) {
-		names.emplace_back(col.first);
-		return_types.emplace_back(col.second);
+		input.AddColumn(return_types, names, Identifier(col.first), col.second);
 	}
+	// the virtual columns, in the order of the positions below
+	input.AddColumn(return_types, names, Identifier("json"), LogicalType::JSON(), ColumnKind::VIRTUAL);
+	input.AddColumn(return_types, names, Identifier("root"), LogicalType::VARCHAR, ColumnKind::VIRTUAL);
+	input.AddColumn(return_types, names, Identifier(""), LogicalType::BOOLEAN, ColumnKind::EMPTY);
+	input.AddColumn(return_types, names, Identifier("rowid"), LogicalType::BIGINT, ColumnKind::ROW_ID);
 
 	return nullptr;
 }
@@ -48,8 +50,12 @@ struct JSONTableInOutGlobalState : GlobalTableFunctionState {
 	optional_idx empty_column_idex;
 	optional_idx rowid_column_index;
 
-	static constexpr idx_t JSON_COLUMN_OFFSET = 0;
-	static constexpr idx_t ROOT_COLUMN_OFFSET = 1;
+	//! The positions of the columns that are bound
+	static constexpr idx_t REGULAR_COLUMN_COUNT = 8;
+	static constexpr idx_t JSON_COLUMN = REGULAR_COLUMN_COUNT;
+	static constexpr idx_t ROOT_COLUMN = REGULAR_COLUMN_COUNT + 1;
+	static constexpr idx_t EMPTY_COLUMN = REGULAR_COLUMN_COUNT + 2;
+	static constexpr idx_t ROWID_COLUMN = REGULAR_COLUMN_COUNT + 3;
 
 	//! Progress when used as a source (i.e. with a single input row) - the rows that will be produced, and the rows
 	//! that were produced
@@ -66,7 +72,7 @@ static unique_ptr<GlobalTableFunctionState> JSONTableInOutInitGlobal(ClientConte
 	auto result = make_uniq<JSONTableInOutGlobalState>();
 	for (idx_t i = 0; i < input.column_indexes.size(); i++) {
 		const auto &col_idx = input.column_indexes[i];
-		if (!col_idx.IsVirtualColumn()) {
+		if (col_idx.GetPrimaryIndex() < JSONTableInOutGlobalState::REGULAR_COLUMN_COUNT) {
 			switch (col_idx.GetPrimaryIndex()) {
 			case 0:
 				result->key_column_index = i;
@@ -96,16 +102,20 @@ static unique_ptr<GlobalTableFunctionState> JSONTableInOutInitGlobal(ClientConte
 				throw NotImplementedException("Column %llu for json_each/json_tree", col_idx.GetPrimaryIndex());
 			}
 		} else {
-			if (col_idx.GetPrimaryIndex() == VIRTUAL_COLUMN_START + JSONTableInOutGlobalState::JSON_COLUMN_OFFSET) {
+			switch (col_idx.GetPrimaryIndex()) {
+			case JSONTableInOutGlobalState::JSON_COLUMN:
 				result->json_column_index = i;
-			} else if (col_idx.GetPrimaryIndex() ==
-			           VIRTUAL_COLUMN_START + JSONTableInOutGlobalState::ROOT_COLUMN_OFFSET) {
+				break;
+			case JSONTableInOutGlobalState::ROOT_COLUMN:
 				result->root_column_index = i;
-			} else if (col_idx.IsEmptyColumn()) {
+				break;
+			case JSONTableInOutGlobalState::EMPTY_COLUMN:
 				result->empty_column_idex = i;
-			} else if (col_idx.IsRowIdColumn()) {
+				break;
+			case JSONTableInOutGlobalState::ROWID_COLUMN:
 				result->rowid_column_index = i;
-			} else {
+				break;
+			default:
 				throw NotImplementedException("Virtual column %llu for json_each/json_tree", col_idx.GetPrimaryIndex());
 			}
 		}
@@ -475,17 +485,6 @@ static OperatorResultType JSONTableInOutFunction(ExecutionContext &context, Tabl
 	return OperatorResultType::HAVE_MORE_OUTPUT;
 }
 
-virtual_column_map_t GetJSONTableInOutVirtualColumns(ClientContext &, optional_ptr<FunctionData>) {
-	virtual_column_map_t result;
-	result.insert(make_pair(VIRTUAL_COLUMN_START + JSONTableInOutGlobalState::JSON_COLUMN_OFFSET,
-	                        TableColumn("json", LogicalType::JSON())));
-	result.insert(make_pair(VIRTUAL_COLUMN_START + JSONTableInOutGlobalState::ROOT_COLUMN_OFFSET,
-	                        TableColumn("root", LogicalType::VARCHAR)));
-	result.insert(make_pair(COLUMN_IDENTIFIER_EMPTY, TableColumn("", LogicalType::BOOLEAN)));
-	result.insert(make_pair(COLUMN_IDENTIFIER_ROW_ID, TableColumn("rowid", LogicalType::BIGINT)));
-	return result;
-}
-
 template <JSONTableInOutType TYPE>
 TableFunction GetJSONTableInOutFunction(const LogicalType &input_type, const bool &has_path_param) {
 	FunctionSignature signature;
@@ -497,7 +496,6 @@ TableFunction GetJSONTableInOutFunction(const LogicalType &input_type, const boo
 	                       JSONTableInOutInitLocal);
 	function.in_out_function = JSONTableInOutFunction<TYPE>;
 	function.table_scan_progress = JSONTableInOutProgress;
-	function.get_virtual_columns = GetJSONTableInOutVirtualColumns;
 	function.projection_pushdown = true;
 	return function;
 }

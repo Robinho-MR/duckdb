@@ -1,0 +1,138 @@
+diff --git a/src/catalog/glue_table.cpp b/src/catalog/glue_table.cpp
+index 761eccd..02bc6b1 100644
+--- a/src/catalog/glue_table.cpp
++++ b/src/catalog/glue_table.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+ #include "duckdb/common/exception.hpp"
++#include "duckdb/common/multi_file/multi_file_states.hpp"
+ #include "duckdb/storage/statistics/base_statistics.hpp"
+ #include "duckdb/storage/table_storage_info.hpp"
+ 
+@@ -41,10 +42,23 @@ TableStorageInfo GlueTable::GetStorageInfo(ClientContext &context) {
+ 	return result;
+ }
+ 
+-virtual_column_map_t GlueTable::GetVirtualColumns() const {
+-	virtual_column_map_t result;
+-	result.insert(
+-	    make_pair(MultiFileReader::COLUMN_IDENTIFIER_FILENAME, TableColumn("filename", LogicalType::VARCHAR)));
++vector<TableColumn> GlueTable::GetVirtualColumns() const {
++	// the virtual columns of the scan of the table's file format, in the order the scan emits them
++	auto format = HiveFileFormat::PARQUET;
++	if (table_info.GetFormat().format == GlueFormat::HIVE) {
++		format = table_info.GetFileFormat();
++	}
++	const auto is_parquet = format == HiveFileFormat::PARQUET;
++	vector<TableColumn> result;
++	result.emplace_back("filename", LogicalType::VARCHAR, ColumnKind::VIRTUAL);
++	if (is_parquet) {
++		result.emplace_back("file_row_number", LogicalType::BIGINT, ColumnKind::VIRTUAL);
++	}
++	result.emplace_back("file_index", LogicalType::UBIGINT, ColumnKind::VIRTUAL);
++	result.emplace_back("", LogicalType::BOOLEAN, ColumnKind::EMPTY);
++	if (is_parquet) {
++		result.emplace_back("file_row_group_number", LogicalType::UBIGINT, ColumnKind::VIRTUAL);
++	}
+ 	return result;
+ }
+ 
+@@ -131,7 +145,20 @@ TableFunction GlueTable::GetHiveScanFunction(ClientContext &context, unique_ptr<
+ 		scan_info->partition_keys.push_back(key.name);
+ 	}
+ 	// the partitions are fetched from Glue on first use (HiveScanInfo::Partitions), not at bind
+-	return BindHiveScan(context, std::move(scan_info), bind_data);
++	auto scan_function = BindHiveScan(context, std::move(scan_info), bind_data);
++	// the scan reads the virtual columns the table advertises, by their position after the columns of the table
++	auto &virtual_columns = bind_data->Cast<MultiFileBindData>().reader_bind.virtual_columns;
++	auto expected = GetVirtualColumns();
++	bool matches = virtual_columns.first_position == GetColumns().LogicalColumnCount() &&
++	               virtual_columns.columns.size() == expected.size();
++	for (idx_t i = 0; matches && i < expected.size(); i++) {
++		matches = virtual_columns.columns[i].name == expected[i].name;
++	}
++	if (!matches) {
++		throw InternalException("Glue table '%s.%s': the virtual columns of the scan are not those of the table",
++		                        table_info.database_name, table_info.name);
++	}
++	return scan_function;
+ }
+ 
+ } // namespace duckdb
+diff --git a/src/functions/hive_scan_function.cpp b/src/functions/hive_scan_function.cpp
+index a9cf490..b029446 100644
+--- a/src/functions/hive_scan_function.cpp
++++ b/src/functions/hive_scan_function.cpp
+@@ -4,6 +4,7 @@
+ #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
+ #include "duckdb/common/exception.hpp"
+ #include "duckdb/common/hive_partitioning.hpp"
++#include "duckdb/common/multi_file/multi_file_states.hpp"
+ #include "duckdb/common/string_util.hpp"
+ #include "duckdb/main/client_context.hpp"
+ #include "duckdb/main/database.hpp"
+@@ -186,6 +187,14 @@ unique_ptr<FunctionData> HiveScanBind(ClientContext &context, TableFunctionBindI
+ 	// the scan runs as its format's reader, like the scan of a Glue table: hive_scan itself is read_parquet, whose
+ 	// pushdown capabilities are not those of the other formats
+ 	input.table_function = BoundTableFunction(BindHiveScan(context, std::move(scan_info), bind_data));
++	// the virtual columns of the scan follow the columns of the schema
++	auto &virtual_columns = bind_data->Cast<MultiFileBindData>().reader_bind.virtual_columns;
++	if (!virtual_columns.ids.empty() && virtual_columns.first_position == return_types.size()) {
++		for (auto &column : virtual_columns.columns) {
++			input.AddColumn(return_types, names, column.name, column.type,
++			                column.kind == ColumnKind::REGULAR ? ColumnKind::VIRTUAL : column.kind);
++		}
++	}
+ 	return bind_data;
+ }
+ 
+diff --git a/src/include/catalog/glue_table.hpp b/src/include/catalog/glue_table.hpp
+index f8cb04d..ded8804 100644
+--- a/src/include/catalog/glue_table.hpp
++++ b/src/include/catalog/glue_table.hpp
+@@ -20,8 +20,9 @@ public:
+ 	unique_ptr<BaseStatistics> GetStatistics(ClientContext &context, column_t column_id) override;
+ 	TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) override;
+ 	TableStorageInfo GetStorageInfo(ClientContext &context) override;
+-	//! filename: the location of the data file a row was read from, as for read_parquet and hive_scan
+-	virtual_column_map_t GetVirtualColumns() const override;
++	//! The virtual columns of the scan of the table's file format, as for read_parquet and hive_scan: filename is the
++	//! location of the data file a row was read from
++	vector<TableColumn> GetVirtualColumns() const override;
+ 	//! None: the files of a Hive table have no row identifier
+ 	vector<column_t> GetRowIdColumns() const override;
+ 
+diff --git a/src/planning/hive_multi_file_reader.cpp b/src/planning/hive_multi_file_reader.cpp
+index c2d146a..f73c33c 100644
+--- a/src/planning/hive_multi_file_reader.cpp
++++ b/src/planning/hive_multi_file_reader.cpp
+@@ -838,7 +838,8 @@ static vector<PartitionKeyProjection> PartitionKeyProjections(const HiveScanInfo
+                                                               const vector<Identifier> &column_names) {
+ 	vector<PartitionKeyProjection> projections;
+ 	for (idx_t i = 0; i < column_ids.size(); i++) {
+-		if (IsVirtualColumn(column_ids[i])) {
++		if (column_ids[i] >= column_names.size()) {
++			// a virtual column follows the columns of the table
+ 			continue;
+ 		}
+ 		auto key_index = info.GetPartitionKeyIndex(column_names[column_ids[i]].GetIdentifierName());
+@@ -916,7 +917,8 @@ unique_ptr<MultiFileList> HiveMultiFileList::DynamicFilterPushdown(MultiFileDyna
+ 	vector<PartitionKeyFilter> key_filters;
+ 	for (auto &entry : info.filters.ColumnFilters()) {
+ 		auto primary_index = info.column_indexes[entry.GetIndex()].GetPrimaryIndex();
+-		if (IsVirtualColumn(primary_index)) {
++		if (primary_index >= info.column_names.size()) {
++			// a virtual column follows the columns of the table
+ 			continue;
+ 		}
+ 		auto key_index = scan.GetPartitionKeyIndex(info.column_names[primary_index].GetIdentifierName());
+@@ -978,7 +980,7 @@ void HiveMultiFileReader::FinalizeBind(MultiFileReaderData &reader_data, const M
+ 	}
+ 	for (idx_t i = 0; i < global_column_ids.size(); i++) {
+ 		auto &column_id = global_column_ids[i];
+-		if (column_id.IsVirtualColumn()) {
++		if (options.virtual_columns.IsVirtual(column_id.GetPrimaryIndex())) {
+ 			continue;
+ 		}
+ 		auto &global_column = global_columns[column_id.GetPrimaryIndex()];

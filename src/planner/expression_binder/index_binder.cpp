@@ -540,7 +540,7 @@ void IndexBinder::InitCreateIndexInfo(LogicalGet &get, CreateIndexInfo &info) {
 	info.column_ids.reserve(info.column_ids.size() + column_ids.size());
 	info.scan_types.reserve(info.scan_types.size() + column_ids.size() + 1);
 	for (auto &column_id : column_ids) {
-		if (column_id.IsRowIdColumn()) {
+		if (get.IsVirtualColumn(column_id)) {
 			throw BinderException("cannot create an index on the rowid");
 		}
 		auto col_id = column_id.GetPrimaryIndex();
@@ -549,10 +549,18 @@ void IndexBinder::InitCreateIndexInfo(LogicalGet &get, CreateIndexInfo &info) {
 	}
 
 	info.scan_types.emplace_back(LogicalType::ROW_TYPE);
-	info.names = get.names;
+	for (idx_t i = 0; i < get.names.size(); i++) {
+		if (!get.IsVirtualColumn(ColumnIndex(i))) {
+			info.names.push_back(get.names[i]);
+		}
+	}
 	// the index lives in the same (possibly nested) schema as the table it is created on
 	info.SetQualifiedName(get.GetTable()->schema.GetQualifiedName(info.GetQualifiedName().Name()));
-	get.AddColumnId(COLUMN_IDENTIFIER_ROW_ID);
+	auto row_id_column = get.FindColumnOfKind(ColumnKind::ROW_ID);
+	if (!row_id_column.IsValid()) {
+		throw InternalException("cannot create an index on a scan without a row id column");
+	}
+	get.AddColumnId(row_id_column.GetIndex());
 }
 
 unique_ptr<LogicalOperator> IndexBinder::BindCreateIndex(ClientContext &context,

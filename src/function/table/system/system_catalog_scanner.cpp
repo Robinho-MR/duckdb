@@ -96,7 +96,7 @@ static bool PushdownExpression(ClientContext &context, const LogicalGet &get, Ex
 	auto &data = get.bind_data->Cast<SystemCatalogScannerData>();
 	auto &column_ids = get.GetColumnIds();
 	auto pos = column.GetIndex();
-	if (pos >= column_ids.size() || !column_ids[pos].HasPrimaryIndex() || column_ids[pos].IsVirtualColumn()) {
+	if (pos >= column_ids.size() || !column_ids[pos].HasPrimaryIndex() || get.IsVirtualColumn(column_ids[pos])) {
 		return false;
 	}
 	return data.IsIdentityColumn(column_ids[pos].GetPrimaryIndex());

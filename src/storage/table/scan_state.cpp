@@ -620,7 +620,7 @@ bool CollectionScanState::SupportsAssignmentBlockDiscovery(const vector<StorageI
                                                            const vector<LogicalType> &types) {
 	// Assignment discovery currently supports only flat, non-virtual columns.
 	for (const auto &column : column_ids) {
-		if (IsVirtualColumn(column.GetPrimaryIndex())) {
+		if (column.IsRowIdColumn() || column.IsRowNumberColumn()) {
 			return false;
 		}
 		const auto &type = types[column.GetPrimaryIndex()];

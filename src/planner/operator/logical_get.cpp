@@ -65,15 +65,61 @@ static void MapLegacyTableFilterKeys(const LogicalGet &get, SerializedTableFilte
 	serialized_filters.legacy_column_filters = std::move(remapped);
 }
 
+static constexpr column_t LEGACY_ROW_ID = DConstants::INVALID_INDEX;
+static constexpr column_t LEGACY_EMPTY = DConstants::INVALID_INDEX - 1;
+static constexpr column_t LEGACY_ROW_NUMBER = DConstants::INVALID_INDEX - 2;
+static constexpr column_t LEGACY_VIRTUAL_COLUMN_START = ~(DConstants::INVALID_INDEX >> 1);
+
+static bool IsLegacyVirtualColumnId(column_t column_id) {
+	return column_id >= LEGACY_VIRTUAL_COLUMN_START;
+}
+
+//! Older versions identify the virtual columns of a scan by magic column ids instead of by position, and do not
+//! serialize the virtual columns. Append the columns that the engine itself defines, and map the ids onto them.
+static void MapLegacyVirtualColumns(LogicalGet &get) {
+	unordered_map<column_t, idx_t> mapped;
+	for (auto &column_id : get.GetMutableColumnIds()) {
+		if (!column_id.HasPrimaryIndex() || !IsLegacyVirtualColumnId(column_id.GetPrimaryIndex())) {
+			continue;
+		}
+		auto legacy_id = column_id.GetPrimaryIndex();
+		auto entry = mapped.find(legacy_id);
+		if (entry == mapped.end()) {
+			TableColumn column;
+			switch (legacy_id) {
+			case LEGACY_ROW_ID:
+				column = TableColumn("rowid", LogicalType::ROW_TYPE, ColumnKind::ROW_ID);
+				break;
+			case LEGACY_EMPTY:
+				column = TableColumn("", LogicalType::BOOLEAN, ColumnKind::EMPTY);
+				break;
+			case LEGACY_ROW_NUMBER:
+				column = TableColumn("row_number", LogicalType::BIGINT, ColumnKind::ROW_NUMBER);
+				break;
+			default:
+				throw SerializationException("LogicalGet::Deserialize - plan scans virtual column %llu of function "
+				                             "%s, which was serialized by an older version",
+				                             legacy_id, get.function.GetName());
+			}
+			get.column_kinds.resize(get.returned_types.size(), ColumnKind::REGULAR);
+			get.column_kinds.push_back(column.kind);
+			get.returned_types.push_back(std::move(column.type));
+			get.names.push_back(std::move(column.name));
+			entry = mapped.emplace(legacy_id, get.returned_types.size() - 1).first;
+		}
+		column_id = column_id.RemapRootIndex(entry->second);
+	}
+}
+
 LogicalGet::LogicalGet() : LogicalOperator(LogicalOperatorType::LOGICAL_GET) {
 }
 
 LogicalGet::LogicalGet(TableIndex table_index, BoundTableFunction function, cow_ptr<FunctionData> bind_data,
                        vector<LogicalType> returned_types, vector<Identifier> returned_names,
-                       virtual_column_map_t virtual_columns_p)
+                       vector<ColumnKind> column_kinds_p)
     : LogicalOperator(LogicalOperatorType::LOGICAL_GET), table_index(table_index), function(std::move(function)),
       bind_data(std::move(bind_data)), returned_types(std::move(returned_types)), names(std::move(returned_names)),
-      virtual_columns(std::move(virtual_columns_p)), extra_info() {
+      column_kinds(std::move(column_kinds_p)), extra_info() {
 }
 
 optional_ptr<TableCatalogEntry> LogicalGet::GetTable() const {
@@ -93,16 +139,7 @@ InsertionOrderPreservingMap<string> LogicalGet::ParamsToString() const {
 		auto &filter = kv.Filter().Cast<ExpressionFilter>();
 		auto &col_id_entry = column_ids[filter_idx];
 		const auto col_id = col_id_entry.GetPrimaryIndex();
-		if (col_id_entry.IsVirtualColumn()) {
-			auto entry = virtual_columns.find(col_id);
-			if (entry != virtual_columns.end()) {
-				if (!first_item) {
-					filters_info += "\n";
-				}
-				first_item = false;
-				filters_info += filter.ToString(entry->second.name.GetIdentifierName());
-			}
-		} else if (col_id < names.size()) {
+		if (col_id < names.size()) {
 			if (!first_item) {
 				filters_info += "\n";
 			}
@@ -225,27 +262,13 @@ vector<ColumnBinding> LogicalGet::GetColumnBindings() {
 }
 
 const LogicalType &LogicalGet::GetColumnType(const ColumnIndex &index) const {
-	if (index.IsVirtualColumn()) {
-		auto entry = virtual_columns.find(index.GetPrimaryIndex());
-		if (entry == virtual_columns.end()) {
-			throw InternalException("Failed to find referenced virtual column %d", index.GetPrimaryIndex());
-		}
-		return entry->second.type;
-	} else if (index.HasType()) {
+	if (index.HasType()) {
 		return index.GetScanType();
-	} else {
-		return returned_types[index.GetPrimaryIndex()];
 	}
+	return returned_types[index.GetPrimaryIndex()];
 }
 
 const Identifier &LogicalGet::GetColumnName(const ColumnIndex &index) const {
-	if (index.IsVirtualColumn()) {
-		auto entry = virtual_columns.find(index.GetPrimaryIndex());
-		if (entry == virtual_columns.end()) {
-			throw InternalException("Failed to find referenced virtual column %d", index.GetPrimaryIndex());
-		}
-		return entry->second.name;
-	}
 	return names[index.GetPrimaryIndex()];
 }
 
@@ -354,18 +377,64 @@ bool LogicalGet::CanReorderFilters() const {
 }
 
 column_t LogicalGet::GetAnyColumn() const {
-	auto entry = virtual_columns.find(COLUMN_IDENTIFIER_EMPTY);
-	if (entry != virtual_columns.end()) {
-		// return the empty column if the projection supports it
-		return COLUMN_IDENTIFIER_EMPTY;
+	// return the empty column if the scan supports it
+	auto empty_column = FindColumnOfKind(ColumnKind::EMPTY);
+	if (empty_column.IsValid()) {
+		return empty_column.GetIndex();
 	}
-	entry = virtual_columns.find(COLUMN_IDENTIFIER_ROW_ID);
-	if (entry != virtual_columns.end()) {
-		// return the rowid column if the projection supports it
-		return COLUMN_IDENTIFIER_ROW_ID;
+	// otherwise the rowid column, if the scan supports it
+	auto row_id_column = FindColumnOfKind(ColumnKind::ROW_ID);
+	if (row_id_column.IsValid()) {
+		return row_id_column.GetIndex();
 	}
 	// otherwise return the first column
 	return 0;
+}
+
+vector<TableColumn> LogicalGet::GetVirtualColumns() const {
+	vector<TableColumn> result;
+	for (idx_t i = 0; i < column_kinds.size() && i < returned_types.size(); i++) {
+		if (IsVirtualColumnKind(column_kinds[i])) {
+			result.emplace_back(names[i], returned_types[i], column_kinds[i]);
+		}
+	}
+	return result;
+}
+
+TableColumn LogicalGet::GetColumn(idx_t column_idx) const {
+	return TableColumn(names[column_idx], returned_types[column_idx], GetColumnKind(column_idx));
+}
+
+ColumnKind LogicalGet::GetColumnKind(idx_t column_idx) const {
+	return column_idx < column_kinds.size() ? column_kinds[column_idx] : ColumnKind::REGULAR;
+}
+
+ColumnKind LogicalGet::GetColumnKind(const ColumnIndex &column_index) const {
+	if (!column_index.HasPrimaryIndex()) {
+		return ColumnKind::REGULAR;
+	}
+	return GetColumnKind(column_index.GetPrimaryIndex());
+}
+
+bool LogicalGet::IsVirtualColumn(const ColumnIndex &column_index) const {
+	return IsVirtualColumnKind(GetColumnKind(column_index));
+}
+
+optional_idx LogicalGet::FindColumnOfKind(ColumnKind kind) const {
+	for (idx_t i = 0; i < column_kinds.size(); i++) {
+		if (column_kinds[i] == kind) {
+			return i;
+		}
+	}
+	return optional_idx();
+}
+
+idx_t LogicalGet::GetRegularColumnCount() const {
+	idx_t count = 0;
+	for (idx_t i = 0; i < returned_types.size(); i++) {
+		count += GetColumnKind(i) == ColumnKind::REGULAR ? 1 : 0;
+	}
+	return count;
 }
 
 void LogicalGet::ResolveTypes() {
@@ -396,10 +465,7 @@ void LogicalGet::ResolveTypes() {
 }
 
 bool LogicalGet::TryGetStorageIndex(const ColumnIndex &column_index, StorageIndex &out_index) const {
-	if (column_index.IsRowIdColumn()) {
-		return false;
-	}
-	if (column_index.IsVirtualColumn()) {
+	if (IsVirtualColumn(column_index)) {
 		return false;
 	}
 
@@ -502,6 +568,7 @@ void LogicalGet::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(217, "table_filters_by_projection", true);
 	serializer.WritePropertyWithDefault(218, "has_pushed_projection", has_pushed_projection, false);
 	serializer.WritePropertyWithDefault(219, "at_clause", at_clause);
+	serializer.WritePropertyWithDefault(220, "column_kinds", column_kinds, vector<ColumnKind>());
 }
 
 unique_ptr<LogicalOperator> LogicalGet::Deserialize(Deserializer &deserializer) {
@@ -543,6 +610,7 @@ unique_ptr<LogicalOperator> LogicalGet::Deserialize(Deserializer &deserializer) 
 	result->has_pushed_projection =
 	    deserializer.ReadPropertyWithExplicitDefault<bool>(218, "has_pushed_projection", false);
 	result->at_clause = deserializer.ReadPropertyWithDefault<unique_ptr<BoundAtClause>>(219, "at_clause");
+	deserializer.ReadPropertyWithDefault(220, "column_kinds", result->column_kinds);
 	if (!legacy_column_ids.empty()) {
 		if (!result->column_ids.empty()) {
 			throw SerializationException(
@@ -557,7 +625,6 @@ unique_ptr<LogicalOperator> LogicalGet::Deserialize(Deserializer &deserializer) 
 	}
 	result->table_filters = filters.TakeFilters();
 	auto &context = deserializer.Get<ClientContext &>();
-	virtual_column_map_t virtual_columns;
 	if (!has_serialize) {
 		TableFunctionRef empty_ref;
 		TableFunctionBindInput input(result->parameters, result->named_parameters, result->input_table_types,
@@ -574,33 +641,32 @@ unique_ptr<LogicalOperator> LogicalGet::Deserialize(Deserializer &deserializer) 
 			auto ordinality_pos = bind_return_types.begin() + NumericCast<int64_t>(result->ordinality_idx.GetIndex());
 			bind_return_types.emplace(ordinality_pos, LogicalType::BIGINT);
 		}
-		if (function.get_virtual_columns) {
-			virtual_columns = function.get_virtual_columns(context, bind_data.get());
-		}
 		for (auto &col_id : result->column_ids) {
-			if (col_id.IsVirtualColumn()) {
-				auto idx = col_id.GetPrimaryIndex();
-				auto ventry = virtual_columns.find(idx);
-				if (ventry == virtual_columns.end()) {
-					throw SerializationException(
-					    "Table function deserialization failure - could not find virtual column with id %d", idx);
-				}
-			} else {
-				auto idx = col_id.GetPrimaryIndex();
-				auto &ret_type = result->returned_types[idx];
-				auto &col_name = result->names[idx];
-				if (bind_return_types[idx] != ret_type) {
-					throw SerializationException("Table function deserialization failure in function %s - column with "
-					                             "name %s was serialized with type %s, but now has type %s",
-					                             function.GetName(), col_name, ret_type, bind_return_types[idx]);
-				}
+			if (!col_id.HasPrimaryIndex() || IsLegacyVirtualColumnId(col_id.GetPrimaryIndex())) {
+				continue;
+			}
+			auto idx = col_id.GetPrimaryIndex();
+			if (idx >= result->returned_types.size() || idx >= bind_return_types.size()) {
+				throw SerializationException(
+				    "Table function deserialization failure in function %s - could not find column with index %d",
+				    function.GetName(), idx);
+			}
+			auto &ret_type = result->returned_types[idx];
+			auto &col_name = result->names[idx];
+			if (bind_return_types[idx] != ret_type) {
+				throw SerializationException("Table function deserialization failure in function %s - column with "
+				                             "name %s was serialized with type %s, but now has type %s",
+				                             function.GetName(), col_name, ret_type, bind_return_types[idx]);
 			}
 		}
+		// a plan written by an older version does not contain the virtual columns
+		for (idx_t i = result->names.size(); i < bind_names.size(); i++) {
+			result->names.push_back(bind_names[i]);
+		}
 		result->returned_types = std::move(bind_return_types);
-	} else if (function.get_virtual_columns) {
-		virtual_columns = function.get_virtual_columns(context, bind_data.get());
+		result->column_kinds = std::move(input.column_kinds);
 	}
-	result->virtual_columns = std::move(virtual_columns);
+	MapLegacyVirtualColumns(*result);
 	result->bind_data = std::move(bind_data);
 	ConvertLegacyTableFilters(*result);
 	if (row_group_order_options) {

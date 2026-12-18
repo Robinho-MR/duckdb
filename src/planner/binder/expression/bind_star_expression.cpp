@@ -394,17 +394,21 @@ static unique_ptr<ParsedExpression> GetRowIdColumn(Binding &binding) {
 	if (binding.GetBindingType() != BindingType::TABLE) {
 		return nullptr;
 	}
-	auto &virtual_columns = binding.Cast<TableBinding>().virtual_columns;
-	auto entry = virtual_columns.find(COLUMN_IDENTIFIER_ROW_ID);
-	if (entry == virtual_columns.end()) {
-		return nullptr;
+	auto &table_binding = binding.Cast<TableBinding>();
+	auto &virtual_columns = table_binding.virtual_columns;
+	for (idx_t i = 0; i < virtual_columns.size(); i++) {
+		auto &column = virtual_columns[i];
+		if (column.kind != ColumnKind::ROW_ID) {
+			continue;
+		}
+		column_t column_index;
+		if (!binding.TryGetBindingIndex(column.name, column_index) || column_index != binding.GetColumnCount() + i) {
+			// the row id is shadowed by a regular column
+			return nullptr;
+		}
+		return make_uniq<ColumnRefExpression>(column.name, binding.GetBindingAlias());
 	}
-	column_t column_index;
-	if (!binding.TryGetBindingIndex(entry->second.name, column_index) || column_index != COLUMN_IDENTIFIER_ROW_ID) {
-		// the row id is shadowed by a regular column
-		return nullptr;
-	}
-	return make_uniq<ColumnRefExpression>(entry->second.name, binding.GetBindingAlias());
+	return nullptr;
 }
 
 //! Resolve an existing COUNT argument, or identify the join input that needs a row-presence column.

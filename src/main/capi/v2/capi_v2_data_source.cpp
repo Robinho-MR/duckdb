@@ -302,33 +302,48 @@ static auto Convert(CV2TablePartitionDataInfo *info) -> duckdb_v2_data_source_pa
 	return reinterpret_cast<duckdb_v2_data_source_partition_data_info_handle>(info);
 }
 
-//! Virtual columns are told apart from declared ones in the column lists of the scan by this plus their value in the
-//! public enum
+//! Virtual columns are told apart from declared ones in the column lists the function sees by this plus their value in
+//! the public enum
 static constexpr column_t CV2_VIRTUAL_COLUMN_START = UINT64_C(9223372036854775808);
 
-//! The index the scan's column lists hold for a virtual column of the engine, which is invalid if there is no such
-//! virtual column
-static auto CV2VirtualColumnIndex(column_t engine_id) -> column_t {
-	if (engine_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) {
+//! The index the function sees for the virtual column with the given reader-level id
+static auto CV2VirtualColumnIndex(MultiFileVirtualColumn reader_id) -> column_t {
+	if (reader_id == MultiFileVirtualColumn::FILE_ROW_NUMBER) {
 		return CV2_VIRTUAL_COLUMN_START + DUCKDB_V2_TABLE_VIRTUAL_COLUMN_FILE_ROW_NUMBER;
 	}
-	if (engine_id == COLUMN_IDENTIFIER_EMPTY) {
+	if (reader_id == MultiFileVirtualColumn::EMPTY) {
 		return CV2_VIRTUAL_COLUMN_START + DUCKDB_V2_TABLE_VIRTUAL_COLUMN_EMPTY;
 	}
-	throw InternalException("Unsupported virtual column %llu in a table function scan", engine_id);
+	throw InternalException("Unsupported virtual column in a table function scan");
 }
 
 //! The index the function sees for a column of the scan. A virtual column of a function wrapped in a multi-file
 //! function has an index of its own past the declared columns, and the wrapper tells which virtual column that is.
-auto CV2ScanColumnIndex(column_t column, optional_ptr<const unordered_map<column_t, column_t>> virtual_columns)
-    -> column_t {
+//! Otherwise the virtual columns follow the declared columns, in the order the function bound them
+auto CV2ScanColumnIndex(column_t column,
+                        optional_ptr<const unordered_map<column_t, MultiFileVirtualColumn>> virtual_columns,
+                        idx_t declared_columns, const CV2ScanOptions &scan) -> column_t {
 	if (virtual_columns) {
 		auto entry = virtual_columns->find(column);
 		if (entry != virtual_columns->end()) {
 			return CV2VirtualColumnIndex(entry->second);
 		}
 	}
-	return IsVirtualColumn(column) ? CV2VirtualColumnIndex(column) : column;
+	if (column < declared_columns) {
+		return column;
+	}
+	vector<MultiFileVirtualColumn> bound_virtual_columns;
+	if (scan.file_row_number) {
+		bound_virtual_columns.push_back(MultiFileVirtualColumn::FILE_ROW_NUMBER);
+	}
+	if (scan.empty_column) {
+		bound_virtual_columns.push_back(MultiFileVirtualColumn::EMPTY);
+	}
+	const auto virtual_idx = column - declared_columns;
+	if (virtual_idx >= bound_virtual_columns.size()) {
+		throw InternalException("Column %llu is out of range in a table function scan", column);
+	}
+	return CV2VirtualColumnIndex(bound_virtual_columns[virtual_idx]);
 }
 
 //! The declared column behind each vector of the output chunk. With projection pushdown the engine sizes the chunk
@@ -340,7 +355,7 @@ static auto CV2TableScanColumns(const CV2DataSourceBindData &bind_data, const Ta
 			// the scan only produces rows (e.g. for count(*)), which the function produces through the empty column if
 			// it has one, and through its first column otherwise
 			if (bind_data.scan->empty_column) {
-				return {CV2VirtualColumnIndex(COLUMN_IDENTIFIER_EMPTY)};
+				return {CV2VirtualColumnIndex(MultiFileVirtualColumn::EMPTY)};
 			}
 			return {0};
 		}
@@ -348,7 +363,8 @@ static auto CV2TableScanColumns(const CV2DataSourceBindData &bind_data, const Ta
 		vector<column_t> columns;
 		columns.reserve(input.column_ids.size());
 		for (auto column : input.column_ids) {
-			columns.push_back(CV2ScanColumnIndex(column, virtual_columns));
+			columns.push_back(
+			    CV2ScanColumnIndex(column, virtual_columns, bind_data.column_types.size(), *bind_data.scan));
 		}
 		return columns;
 	}
@@ -434,7 +450,8 @@ static auto CV2TableOfferFilters(ClientContext &context, const CV2DataSourceBind
 	args.in_bind_data = bind_data.handle ? bind_data.handle->GetData() : nullptr;
 	args.in_filters = &predicates;
 	for (auto column : input.column_ids) {
-		args.in_column_ids.push_back(CV2ScanColumnIndex(column, file_input.virtual_columns));
+		args.in_column_ids.push_back(
+		    CV2ScanColumnIndex(column, file_input.virtual_columns, bind_data.column_types.size(), scan));
 	}
 	args.out_handled.resize(predicates.size(), false);
 
@@ -497,11 +514,11 @@ static auto CV2TableInitConvertedColumns(ClientContext &context, const CV2DataSo
 	}
 	vector<LogicalType> file_types;
 	for (auto column : scan_columns) {
-		if (!IsVirtualColumn(column)) {
+		if (column < CV2_VIRTUAL_COLUMN_START) {
 			file_types.push_back(bind_data.column_types[column]);
 		} else {
-			file_types.push_back(column == CV2VirtualColumnIndex(COLUMN_IDENTIFIER_EMPTY) ? LogicalType::BOOLEAN
-			                                                                              : LogicalType::BIGINT);
+			file_types.push_back(column == CV2VirtualColumnIndex(MultiFileVirtualColumn::EMPTY) ? LogicalType::BOOLEAN
+			                                                                                    : LogicalType::BIGINT);
 		}
 	}
 	for (auto &entry : *expression_map) {

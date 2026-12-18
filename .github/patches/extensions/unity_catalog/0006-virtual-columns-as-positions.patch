@@ -1,0 +1,146 @@
+diff --git a/src/include/storage/uc_table_entry.hpp b/src/include/storage/uc_table_entry.hpp
+index d573f8b..4e0d258 100644
+--- a/src/include/storage/uc_table_entry.hpp
++++ b/src/include/storage/uc_table_entry.hpp
+@@ -50,7 +50,7 @@ public:
+ 
+ 	TableStorageInfo GetStorageInfo(ClientContext &context) override;
+ 
+-	virtual_column_map_t GetVirtualColumns() const override;
++	vector<TableColumn> GetVirtualColumns() const override;
+ 	vector<column_t> GetRowIdColumns() const override;
+ 
+ 	void BindUpdateConstraints(Binder &binder, LogicalGet &get, LogicalProjection &proj, LogicalUpdate &update,
+diff --git a/src/storage/uc_table_entry.cpp b/src/storage/uc_table_entry.cpp
+index 967ecc9..bb292e7 100644
+--- a/src/storage/uc_table_entry.cpp
++++ b/src/storage/uc_table_entry.cpp
+@@ -16,6 +16,7 @@
+ #include "duckdb/planner/operator/logical_get.hpp"
+ #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
+ #include "duckdb/common/multi_file/multi_file_reader.hpp"
++#include "duckdb/common/multi_file/multi_file_states.hpp"
+ #include "duckdb/common/table_column.hpp"
+ #include "duckdb/parser/tableref/table_function_ref.hpp"
+ #include "duckdb/main/secret/secret_manager.hpp"
+@@ -80,13 +81,32 @@ struct UCScanPlanGlobalState : public GlobalTableFunctionState {
+ 	}
+ };
+ 
++// The virtual columns of a UC table: those both the parquet scan and the Delta scan read, in the order they follow the
++// columns of the table. Parquet and Delta both understand EMPTY (not ROW_ID), which DuckDB uses for count(*).
++static virtual_column_map_t UCVirtualColumnMap() {
++	virtual_column_map_t result;
++	result.insert(make_pair(MultiFileVirtualColumn::FILENAME, TableColumn("filename", LogicalType::VARCHAR)));
++	result.insert(
++	    make_pair(MultiFileVirtualColumn::FILE_ROW_NUMBER, TableColumn("file_row_number", LogicalType::BIGINT)));
++	result.insert(make_pair(MultiFileVirtualColumn::FILE_INDEX, TableColumn("file_index", LogicalType::UBIGINT)));
++	result.insert(make_pair(MultiFileVirtualColumn::EMPTY, TableColumn("", LogicalType::BOOLEAN, ColumnKind::EMPTY)));
++	return result;
++}
++
++// Make the inner scan read exactly the virtual columns of the table, at the positions the table declares them.
++static void UseTableVirtualColumns(FunctionData &inner_bind_data) {
++	auto &virtual_columns = inner_bind_data.Cast<MultiFileBindData>().reader_bind.virtual_columns;
++	if (virtual_columns.first_position == DConstants::INVALID_INDEX) {
++		return;
++	}
++	virtual_columns.Set(virtual_columns.first_position, UCVirtualColumnMap());
++}
++
+ // Adopt `fn` (already bound into gstate.inner_bind_data) as the inner scan. Both the scan-plan and
+ // Delta-fallback paths go through here so neither can forget one of the pointers.
+ static void AdoptInnerScan(ClientContext &context, UCScanPlanGlobalState &gstate, const TableFunction &fn,
+                            TableFunctionInitInput &input) {
+-	if (fn.get_virtual_columns) {
+-		fn.get_virtual_columns(context, gstate.inner_bind_data.get());
+-	}
++	UseTableVirtualColumns(*gstate.inner_bind_data);
+ 	gstate.inner_init_local = fn.init_local;
+ 	gstate.inner_scan = fn.function;
+ 	gstate.inner_progress = fn.table_scan_progress;
+@@ -108,7 +128,9 @@ static TableFunction BuildDeltaScan(ClientContext &context, TableInformation &ta
+ 		table.ThrowNoDeltaTable();
+ 	}
+ 	auto &delta_table = table_entry->Cast<TableCatalogEntry>();
+-	return delta_table.GetScanFunction(context, bind_data, lookup_info);
++	auto scan_function = delta_table.GetScanFunction(context, bind_data, lookup_info);
++	UseTableVirtualColumns(*bind_data);
++	return scan_function;
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -252,18 +274,6 @@ static unique_ptr<GlobalTableFunctionState> UCScanPlanInitGlobal(ClientContext &
+ 	return std::move(gstate);
+ }
+ 
+-// Advertise virtual columns so DuckDB uses COLUMN_IDENTIFIER_EMPTY (not ROW_ID) for
+-// count(*).  Parquet and delta both understand EMPTY; neither handles ROW_ID.
+-static virtual_column_map_t UCScanPlanGetVirtualColumns(ClientContext &, optional_ptr<FunctionData>) {
+-	virtual_column_map_t result;
+-	result.insert(
+-	    make_pair(MultiFileReader::COLUMN_IDENTIFIER_FILENAME, TableColumn("filename", LogicalType::VARCHAR)));
+-	result.insert(
+-	    make_pair(MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX, TableColumn("file_index", LogicalType::UBIGINT)));
+-	result.insert(make_pair(COLUMN_IDENTIFIER_EMPTY, TableColumn("", LogicalType::BOOLEAN)));
+-	return result;
+-}
+-
+ static unique_ptr<LocalTableFunctionState> UCScanPlanInitLocal(ExecutionContext &context, TableFunctionInitInput &input,
+                                                                GlobalTableFunctionState *global_state) {
+ 	auto &gstate = global_state->Cast<UCScanPlanGlobalState>();
+@@ -298,7 +308,6 @@ static TableFunction MakeUCScanPlanTableFunction() {
+ 	func.init_global = UCScanPlanInitGlobal;
+ 	func.init_local = UCScanPlanInitLocal;
+ 	func.function = UCScanPlanScan;
+-	func.get_virtual_columns = UCScanPlanGetVirtualColumns;
+ 	func.table_scan_progress = UCScanPlanProgress;
+ 	func.filter_pushdown = true;
+ 	func.projection_pushdown = true;
+@@ -363,14 +372,16 @@ TableFunction UCTableEntry::GetScanFunction(ClientContext &context, unique_ptr<F
+ 	return BuildDeltaScan(context, table, lookup_info, bind_data);
+ }
+ 
+-virtual_column_map_t UCTableEntry::GetVirtualColumns() const {
+-	//! FIXME: requires changes in core to be able to delegate this
+-	return TableCatalogEntry::GetVirtualColumns();
++vector<TableColumn> UCTableEntry::GetVirtualColumns() const {
++	vector<TableColumn> result;
++	for (auto &entry : UCVirtualColumnMap()) {
++		result.push_back(entry.second);
++	}
++	return result;
+ }
+ 
+ vector<column_t> UCTableEntry::GetRowIdColumns() const {
+-	//! FIXME: requires changes in core to be able to delegate this
+-	return TableCatalogEntry::GetRowIdColumns();
++	return vector<column_t>();
+ }
+ 
+ TableStorageInfo UCTableEntry::GetStorageInfo(ClientContext &context) {
+diff --git a/src/uc_multi_file_list.cpp b/src/uc_multi_file_list.cpp
+index 3a4c8f4..4dba814 100644
+--- a/src/uc_multi_file_list.cpp
++++ b/src/uc_multi_file_list.cpp
+@@ -6,6 +6,7 @@
+ #include "duckdb/catalog/catalog.hpp"
+ #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
+ #include "duckdb/common/file_system.hpp"
++#include "duckdb/common/multi_file/multi_file_states.hpp"
+ #include "duckdb/common/numeric_utils.hpp"
+ #include "duckdb/execution/execution_context.hpp"
+ #include "duckdb/main/database.hpp"
+@@ -128,6 +129,12 @@ static void ScanParquetFile(ClientContext &context, const string &path,
+ 	TableFunctionBindInput bind_input(inputs, named_params, input_table_types, input_table_names, nullptr, nullptr,
+ 	                                  bound_parquet_fn, dummy_ref);
+ 	auto bind_data = parquet_fn.bind(context, bind_input, return_types, return_names);
++	// only the columns of the file are read, not the virtual columns that follow them
++	auto &virtual_columns = bind_data->Cast<MultiFileBindData>().reader_bind.virtual_columns;
++	if (!virtual_columns.ids.empty() && virtual_columns.first_position < return_types.size()) {
++		return_types.erase(return_types.begin() + NumericCast<ptrdiff_t>(virtual_columns.first_position),
++		                   return_types.end());
++	}
+ 
+ 	vector<column_t> column_ids;
+ 	for (idx_t i = 0; i < return_types.size(); i++) {

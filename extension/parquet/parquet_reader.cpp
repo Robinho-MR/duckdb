@@ -746,8 +746,8 @@ unique_ptr<BaseStatistics> ParquetReader::ReadStatistics(ClientContext &context,
 unique_ptr<BaseStatistics>
 ParquetReader::ReadVirtualColumnStatistics(ClientContext &context, const ParquetOptions &parquet_options,
                                            const shared_ptr<ParquetFileMetadataCache> &metadata,
-                                           column_t virtual_column_id) {
-	if (virtual_column_id != MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER || !metadata ||
+                                           MultiFileVirtualColumn virtual_column) {
+	if (virtual_column != MultiFileVirtualColumn::FILE_ROW_NUMBER || !metadata ||
 	    !CanUseParquetMetadataStatistics(context, metadata, parquet_options)) {
 		return nullptr;
 	}
@@ -757,8 +757,8 @@ ParquetReader::ReadVirtualColumnStatistics(ClientContext &context, const Parquet
 }
 
 unique_ptr<BaseStatistics> ParquetReader::GetVirtualColumnStatistics(ClientContext &context,
-                                                                     column_t virtual_column_id) {
-	return ReadVirtualColumnStatistics(context, parquet_options, metadata, virtual_column_id);
+                                                                     MultiFileVirtualColumn virtual_column) {
+	return ReadVirtualColumnStatistics(context, parquet_options, metadata, virtual_column);
 }
 
 unique_ptr<BaseStatistics> ParquetReader::ReadStatistics(ClientContext &context, const ParquetUnionData &union_data,
@@ -1497,13 +1497,15 @@ void ParquetReader::InitializeSchema(ClientContext &context) {
 	}
 }
 
-void ParquetReader::AddVirtualColumn(column_t virtual_column_id) {
-	if (virtual_column_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) {
+constexpr MultiFileVirtualColumn ParquetReader::FILE_ROW_GROUP_NUMBER;
+
+void ParquetReader::AddVirtualColumn(MultiFileVirtualColumn virtual_column) {
+	if (virtual_column == MultiFileVirtualColumn::FILE_ROW_NUMBER) {
 		root_schema->children.push_back(FileRowNumberSchema());
-	} else if (virtual_column_id == ParquetReader::COLUMN_IDENTIFIER_FILE_ROW_GROUP_NUMBER) {
+	} else if (virtual_column == ParquetReader::FILE_ROW_GROUP_NUMBER) {
 		root_schema->children.push_back(FileRowGroupNumberSchema());
 	} else {
-		throw InternalException("Unsupported virtual column id %d for parquet reader", virtual_column_id);
+		throw InternalException("Unsupported virtual column for parquet reader");
 	}
 }
 

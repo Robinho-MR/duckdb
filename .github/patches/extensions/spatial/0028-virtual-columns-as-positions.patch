@@ -1,0 +1,57 @@
+diff --git a/src/spatial/index/rtree/rtree_index_plan_scan.cpp b/src/spatial/index/rtree/rtree_index_plan_scan.cpp
+index 9b19ace..e5c9a1a 100644
+--- a/src/spatial/index/rtree/rtree_index_plan_scan.cpp
++++ b/src/spatial/index/rtree/rtree_index_plan_scan.cpp
+@@ -230,7 +230,7 @@ public:
+ 			return false;
+ 		}
+ 		for (auto &col : get.GetColumnIds()) {
+-			if (col.IsRowNumberColumn()) {
++			if (get.GetColumnKind(col) == ColumnKind::ROW_NUMBER) {
+ 				// The index scan does not produce rows in table order
+ 				return false;
+ 			}
+diff --git a/src/spatial/index/rtree/rtree_index_scan.cpp b/src/spatial/index/rtree/rtree_index_scan.cpp
+index a2a62b8..e621a37 100644
+--- a/src/spatial/index/rtree/rtree_index_scan.cpp
++++ b/src/spatial/index/rtree/rtree_index_scan.cpp
+@@ -255,7 +255,7 @@ static unique_ptr<GlobalTableFunctionState> RTreeIndexScanInitGlobal(ClientConte
+ 	auto &duck_table = bind_data.table.Cast<DuckTableEntry>();
+ 	const auto &columns = duck_table.GetColumns();
+ 	for (const auto &col_idx : input.column_indexes) {
+-		if (col_idx.IsRowIdColumn()) {
++		if (bind_data.table.GetColumnKind(col_idx) == ColumnKind::ROW_ID) {
+ 			result->scanned_types.emplace_back(LogicalType::ROW_TYPE);
+ 		} else if (col_idx.HasType()) {
+ 			// The column may have a pushed down struct field extract, in which case we scan the extracted type
+@@ -463,20 +463,10 @@ unique_ptr<NodeStatistics> RTreeIndexScanCardinality(ClientContext &context, con
+ }
+ 
+ //-------------------------------------------------------------------------
+-// Virtual Columns
++// Row Id Columns
+ //-------------------------------------------------------------------------
+-static virtual_column_map_t RTreeIndexScanGetVirtualColumns(ClientContext &context,
+-                                                            optional_ptr<FunctionData> bind_data_p) {
+-	// Only the row id is supported (not the row number, which requires scanning the table in order)
+-	virtual_column_map_t result;
+-	result.insert(make_pair(COLUMN_IDENTIFIER_ROW_ID, TableColumn("rowid", LogicalType::ROW_TYPE)));
+-	return result;
+-}
+-
+ static vector<column_t> RTreeIndexScanGetRowIdColumns(ClientContext &context, optional_ptr<const FunctionData> bind_data) {
+-	vector<column_t> result;
+-	result.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
+-	return result;
++	return bind_data->Cast<RTreeIndexScanBindData>().table.GetRowIdColumns();
+ }
+ 
+ //-------------------------------------------------------------------------
+@@ -580,7 +570,6 @@ TableFunction RTreeIndexScanFunction::GetFunction() {
+ 	func.get_table_entry = RTreeIndexScanGetTableEntry;
+ 	func.serialize = RTreeScanSerialize;
+ 	func.deserialize = RTreeScanDeserialize;
+-	func.get_virtual_columns = RTreeIndexScanGetVirtualColumns;
+ 	func.get_row_id_columns = RTreeIndexScanGetRowIdColumns;
+ 
+ 	return func;

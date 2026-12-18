@@ -166,7 +166,7 @@ SinkResultType PhysicalDelete::Sink(ExecutionContext &context, DataChunk &chunk,
 			column_types.push_back(types[i]);
 		}
 		// Also fetch the row ids, since Fetch skips rows that are no longer visible.
-		column_ids.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
+		column_ids.emplace_back(STORAGE_COLUMN_ROW_ID);
 		column_types.push_back(LogicalType::ROW_TYPE);
 
 		delete_row_ids.Flatten();

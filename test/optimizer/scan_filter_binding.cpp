@@ -598,7 +598,11 @@ TEST_CASE("Historical rowid filter keys resolve before scan binding validation",
 	Planner planner(*con.context);
 	planner.CreatePlan(std::move(parser.statements[0]));
 	auto &get = planner.plan->children[0]->Cast<LogicalGet>();
-	get.SetColumnIds({ColumnIndex(0), ColumnIndex(COLUMN_IDENTIFIER_ROW_ID)});
+	// the plans of older versions identify the row id by the maximum column id, and only hold the regular columns
+	constexpr column_t LEGACY_ROW_ID = UINT64_MAX;
+	const vector<LogicalType> legacy_types {get.returned_types[0]};
+	const vector<Identifier> legacy_names {get.names[0]};
+	get.SetColumnIds({ColumnIndex(0), ColumnIndex(1)});
 
 	struct HistoricalFilters {
 		map<column_t, unique_ptr<TableFilter>> filters;
@@ -609,13 +613,15 @@ TEST_CASE("Historical rowid filter keys resolve before scan binding validation",
 	struct HistoricalGet {
 		const LogicalGet &get;
 		const HistoricalFilters &filters;
+		const vector<LogicalType> &legacy_types;
+		const vector<Identifier> &legacy_names;
 		bool legacy_column_ids;
 		void Serialize(Serializer &serializer) const {
 			serializer.WriteProperty(200, "table_index", get.table_index);
-			serializer.WriteProperty(201, "returned_types", get.returned_types);
-			serializer.WriteProperty(202, "names", get.names);
+			serializer.WriteProperty(201, "returned_types", legacy_types);
+			serializer.WriteProperty(202, "names", legacy_names);
 			if (legacy_column_ids) {
-				serializer.WriteProperty(203, "column_ids", vector<column_t> {0, COLUMN_IDENTIFIER_ROW_ID});
+				serializer.WriteProperty(203, "column_ids", vector<column_t> {0, LEGACY_ROW_ID});
 			}
 			serializer.WriteProperty(204, "projection_ids", get.projection_ids);
 			serializer.WriteProperty(205, "table_filters", filters);
@@ -626,18 +632,20 @@ TEST_CASE("Historical rowid filter keys resolve before scan binding validation",
 			serializer.WriteProperty(209, "input_table_names", get.input_table_names);
 			serializer.WriteProperty(210, "projected_input", get.projected_input);
 			if (!legacy_column_ids) {
-				serializer.WriteProperty(211, "column_indexes", get.GetColumnIds());
+				serializer.WriteProperty(211, "column_indexes",
+				                         vector<ColumnIndex> {ColumnIndex(0), ColumnIndex(LEGACY_ROW_ID)});
 			}
 			// Without property 217, keys are table column IDs, including UINT64_MAX for rowid.
 		}
 	};
 	HistoricalFilters filters;
-	filters.filters.emplace(COLUMN_IDENTIFIER_ROW_ID,
+	filters.filters.emplace(LEGACY_ROW_ID,
 	                        make_uniq<LegacyConstantFilter>(ExpressionType::COMPARE_EQUAL, Value::BIGINT(42)));
 	MemoryStream stream;
 	SerializationOptions options;
 	options.storage_compatibility = StorageCompatibility::Latest();
-	BinarySerializer::Serialize(HistoricalGet {get, filters, legacy_column_ids}, stream, options);
+	BinarySerializer::Serialize(HistoricalGet {get, filters, legacy_types, legacy_names, legacy_column_ids}, stream,
+	                            options);
 	stream.Rewind();
 	BinaryDeserializer deserializer(stream);
 	bound_parameter_map_t parameters;
@@ -647,7 +655,9 @@ TEST_CASE("Historical rowid filter keys resolve before scan binding validation",
 	auto restored = LogicalGet::Deserialize(deserializer);
 	deserializer.End();
 	const auto &scan = restored->Cast<LogicalGet>();
-	REQUIRE(scan.GetColumnIds()[1].GetPrimaryIndex() == COLUMN_IDENTIFIER_ROW_ID);
+	// the row id is the first virtual column after the regular one
+	REQUIRE(scan.GetColumnIds()[1].GetPrimaryIndex() == 1);
+	REQUIRE(scan.GetColumnKind(1) == ColumnKind::ROW_ID);
 	REQUIRE(scan.table_filters.ColumnFilterCount() == 1);
 	const auto &filter = scan.table_filters.GetFilterByColumnIndex(ProjectionIndex(1)).Cast<ExpressionFilter>();
 	REQUIRE(filter.GetColumnIndexes() == vector<ProjectionIndex> {ProjectionIndex(1)});

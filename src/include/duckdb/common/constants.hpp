@@ -38,16 +38,11 @@ using std::move;
 DUCKDB_API bool IsInvalidSchema(const string &str);
 DUCKDB_API bool IsInvalidCatalog(const string &str);
 
-//! Special value used to signify the ROW ID of a table
-DUCKDB_API extern const column_t COLUMN_IDENTIFIER_ROW_ID;
-//! Special value used to signify an empty column (used for e.g. COUNT(*))
-DUCKDB_API extern const column_t COLUMN_IDENTIFIER_EMPTY;
-//! Special value used to signify the ROW_NUMBER of a table
-DUCKDB_API extern const column_t COLUMN_IDENTIFIER_ROW_NUMBER;
-DUCKDB_API extern const column_t VIRTUAL_COLUMN_START;
-DUCKDB_API bool IsRowIdColumnId(column_t column_id);
-DUCKDB_API bool IsRowNumberColumnId(column_t column_id);
-DUCKDB_API bool IsVirtualColumn(column_t column_id);
+//! Storage-level identifier of the row id column of a table. Only meaningful in a StorageIndex: the columns of a scan
+//! are plain positions, and the catalog maps its virtual columns onto the storage identifiers
+DUCKDB_API extern const column_t STORAGE_COLUMN_ROW_ID;
+//! Storage-level identifier of the dense row number column of a table, see STORAGE_COLUMN_ROW_ID
+DUCKDB_API extern const column_t STORAGE_COLUMN_ROW_NUMBER;
 
 //! The maximum row identifier used in tables
 extern const row_t MAX_ROW_ID;

@@ -1,0 +1,106 @@
+# name: test/sql/binder/test_virtual_columns.test
+# description: Virtual columns are emitted at bind time as annotated columns
+# group: [binder]
+
+require json
+
+require parquet
+
+statement ok
+CREATE TABLE t(a INTEGER, b VARCHAR);
+
+statement ok
+INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'z');
+
+# virtual columns are not part of the star expansion
+query II
+SELECT * FROM t ORDER BY a;
+----
+1	x
+2	y
+3	z
+
+# but can be selected by name
+query II
+SELECT rowid, a FROM t ORDER BY a;
+----
+0	1
+1	2
+2	3
+
+# a regular column of the same name hides the virtual column
+statement ok
+CREATE TABLE shadow(rowid INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO shadow VALUES (10, 1), (20, 2);
+
+query I
+SELECT rowid FROM shadow ORDER BY v;
+----
+10
+20
+
+# virtual columns can be filtered on
+query I
+SELECT b FROM t WHERE rowid = 1;
+----
+y
+
+# count(*) does not require reading any column
+query I
+SELECT count(*) FROM t;
+----
+3
+
+# DML RETURNING
+query II
+DELETE FROM t WHERE rowid = 0 RETURNING rowid, a;
+----
+0	1
+
+# table functions emit virtual columns at bind time
+query II
+SELECT rowid, key FROM json_each('["a","b"]') ORDER BY rowid;
+----
+0	0
+1	1
+
+query I
+SELECT count(*) FROM json_each('["a","b"]');
+----
+2
+
+# json_each exposes the "json" and "root" virtual columns, which are not part of the star expansion
+query II
+SELECT json, root FROM json_each('[1]');
+----
+[1]	$
+
+query I
+SELECT count(*) FROM (SELECT * FROM json_each('[1]')) LIMIT 1;
+----
+1
+
+# file readers expose their virtual columns by name
+statement ok
+COPY (SELECT range AS i FROM range(5)) TO '__TEST_DIR__/virtual_columns.parquet';
+
+query II
+SELECT file_row_number, i FROM read_parquet('__TEST_DIR__/virtual_columns.parquet') ORDER BY i;
+----
+0	0
+1	1
+2	2
+3	3
+4	4
+
+query I
+SELECT count(DISTINCT file_index) FROM read_parquet('__TEST_DIR__/virtual_columns.parquet');
+----
+1
+
+query I
+SELECT filename = '__TEST_DIR__/virtual_columns.parquet' FROM read_parquet('__TEST_DIR__/virtual_columns.parquet') LIMIT 1;
+----
+true

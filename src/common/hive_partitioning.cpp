@@ -10,6 +10,7 @@
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/table_filter.hpp"
 #include "duckdb/common/multi_file/multi_file_list.hpp"
+#include "duckdb/common/multi_file/multi_file_reader.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/vector_writer.hpp"
 #include "duckdb/main/error_manager.hpp"
@@ -393,7 +394,8 @@ void HivePartitioning::ApplyFiltersToFileList(ClientContext &context, vector<Ope
 				    return nullptr;
 			    }
 			    auto &index = info.column_indexes[binding.column_index.GetIndex()];
-			    if (index.IsVirtualColumn() || index.IsPushdownExtract() || index.HasType()) {
+			    if (index.GetPrimaryIndex() >= info.column_names.size() || index.IsPushdownExtract() ||
+			        index.HasType()) {
 				    representable = false;
 				    return nullptr;
 			    }

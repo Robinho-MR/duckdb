@@ -122,10 +122,10 @@ static void SetAlterDependencies(ClientContext &context, BoundCreateTableInfo &i
 	alter_info.new_dependencies = make_uniq<LogicalDependencyList>(info.Base().dependencies);
 }
 
-virtual_column_map_t DuckTableEntry::GetVirtualColumns() const {
-	virtual_column_map_t virtual_columns;
-	virtual_columns.insert(make_pair(COLUMN_IDENTIFIER_ROW_ID, TableColumn("rowid", LogicalType::ROW_TYPE)));
-	virtual_columns.insert(make_pair(COLUMN_IDENTIFIER_ROW_NUMBER, TableColumn("row_number", LogicalType::BIGINT)));
+vector<TableColumn> DuckTableEntry::GetVirtualColumns() const {
+	vector<TableColumn> virtual_columns;
+	virtual_columns.emplace_back("rowid", LogicalType::ROW_TYPE, ColumnKind::ROW_ID);
+	virtual_columns.emplace_back("row_number", LogicalType::BIGINT, ColumnKind::ROW_NUMBER);
 	return virtual_columns;
 }
 
@@ -284,7 +284,7 @@ unique_ptr<BaseStatistics> DuckTableEntry::GetStatistics(ClientContext &context,
 }
 
 unique_ptr<BaseStatistics> DuckTableEntry::GetStatistics(ClientContext &context, column_t column_id) {
-	if (IsVirtualColumn(column_id)) {
+	if (column_id >= columns.LogicalColumnCount()) {
 		// no stats for virtual columns (yet?)
 		return nullptr;
 	}
@@ -472,7 +472,7 @@ static unique_ptr<ParsedExpression> RemapStructDefault(unique_ptr<ParsedExpressi
 
 unique_ptr<CatalogEntry> DuckTableEntry::RenameColumn(ClientContext &context, RenameColumnInfo &info) {
 	auto rename_idx = GetColumnIndex(info.old_name);
-	if (rename_idx.index == COLUMN_IDENTIFIER_ROW_ID) {
+	if (rename_idx.index == ColumnList::ROW_ID_INDEX) {
 		throw CatalogException("Cannot rename rowid column");
 	}
 	auto create_info = make_uniq<CreateTableInfo>(schema, name);
@@ -1148,7 +1148,7 @@ unique_ptr<CatalogEntry> DuckTableEntry::SetDefault(ClientContext &context, SetD
 		throw NotImplementedException("Setting a default value on a nested field is not yet supported");
 	}
 	auto default_idx = GetColumnIndex(info.column_path[0]);
-	if (default_idx.index == COLUMN_IDENTIFIER_ROW_ID) {
+	if (default_idx.index == ColumnList::ROW_ID_INDEX) {
 		throw CatalogException("Cannot SET DEFAULT for rowid column");
 	}
 
@@ -1353,7 +1353,7 @@ unique_ptr<CatalogEntry> DuckTableEntry::ChangeColumnType(ClientContext &context
 		storage_oids.emplace_back(columns.LogicalToPhysical(bound_columns[i]).index);
 	}
 	if (storage_oids.empty()) {
-		storage_oids.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
+		storage_oids.emplace_back(STORAGE_COLUMN_ROW_ID);
 	}
 
 	auto new_storage = make_shared_ptr<DataTable>(
@@ -1365,7 +1365,7 @@ unique_ptr<CatalogEntry> DuckTableEntry::ChangeColumnType(ClientContext &context
 
 unique_ptr<CatalogEntry> DuckTableEntry::SetColumnComment(ClientContext &context, SetColumnCommentInfo &info) {
 	auto col_idx = GetColumnIndex(info.column_name);
-	if (col_idx.index == COLUMN_IDENTIFIER_ROW_ID) {
+	if (col_idx.index == ColumnList::ROW_ID_INDEX) {
 		throw CatalogException("Cannot SET COMMENT for rowid column");
 	}
 

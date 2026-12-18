@@ -104,7 +104,7 @@ public:
 };
 
 struct TableFunctionData : public FunctionData {
-	// used to pass on projections to table functions that support them. NB, can contain COLUMN_IDENTIFIER_ROW_ID
+	// used to pass on projections to table functions that support them. NB, can contain the positions of virtual columns
 	vector<idx_t> column_ids;
 
 	DUCKDB_API ~TableFunctionData() override;
