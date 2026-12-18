@@ -94,7 +94,7 @@ void RegisterProvider(duckdb_v2_instance_handle instance, duckdb_v2_coordinate_s
 }
 
 // Runs a query producing a single VARCHAR cell.
-std::string QueryText(duckdb_v2_connection_handle conn, std::string_view sql) {
+std::string CrsQueryText(duckdb_v2_connection_handle conn, std::string_view sql) {
 	duckdb_v2_result_handle result = nullptr;
 	REQUIRE(Query(conn, sql, &result) == DUCKDB_V2_ERROR_NONE);
 	auto chunk = StepChunk(result);
@@ -148,19 +148,19 @@ TEST_CASE("V2 coordinate system provider: names resolve", "[capi_v2]") {
 	auto *state = new ProviderState();
 	RegisterProvider(fx.instance, MakeProvider(state));
 
-	REQUIRE(QueryText(fx.conn, "SELECT st_crs('POINT(1 2)'::GEOMETRY('TEST:1'))") == "TEST:1");
-	REQUIRE(QueryText(fx.conn, "SELECT st_crs(st_setcrs('POINT(1 2)'::GEOMETRY, 'TEST:2'))") == "TEST:2");
+	REQUIRE(CrsQueryText(fx.conn, "SELECT st_crs('POINT(1 2)'::GEOMETRY('TEST:1'))") == "TEST:1");
+	REQUIRE(CrsQueryText(fx.conn, "SELECT st_crs(st_setcrs('POINT(1 2)'::GEOMETRY, 'TEST:2'))") == "TEST:2");
 	// A resolved name is kept: the provider is not asked again
-	REQUIRE(QueryText(fx.conn, "SELECT st_crs('POINT(3 4)'::GEOMETRY('TEST:1'))") == "TEST:1");
+	REQUIRE(CrsQueryText(fx.conn, "SELECT st_crs('POINT(3 4)'::GEOMETRY('TEST:1'))") == "TEST:1");
 	REQUIRE(Count(state->lookups, "TEST:1") == 1);
 	// DuckDB's own coordinate systems are resolved without asking the provider
-	REQUIRE(QueryText(fx.conn, "SELECT st_crs('POINT(1 2)'::GEOMETRY('OGC:CRS84'))") == "OGC:CRS84");
+	REQUIRE(CrsQueryText(fx.conn, "SELECT st_crs('POINT(1 2)'::GEOMETRY('OGC:CRS84'))") == "OGC:CRS84");
 	REQUIRE(Count(state->lookups, "OGC:CRS84") == 0);
 
 	// A table column keeps the coordinate system
 	ExecSQL(fx.conn, "CREATE TABLE t (g GEOMETRY('TEST:1'))");
 	ExecSQL(fx.conn, "INSERT INTO t VALUES ('POINT(1 2)')");
-	REQUIRE(QueryText(fx.conn, "SELECT st_crs(g) FROM t") == "TEST:1");
+	REQUIRE(CrsQueryText(fx.conn, "SELECT st_crs(g) FROM t") == "TEST:1");
 }
 
 TEST_CASE("V2 coordinate system provider: unknown names and failing lookups", "[capi_v2]") {
@@ -174,7 +174,7 @@ TEST_CASE("V2 coordinate system provider: unknown names and failing lookups", "[
 	REQUIRE_THAT(BindError(fx.conn, "SELECT 'POINT(1 2)'::GEOMETRY('TEST:9')"),
 	             Catch::Contains("the provider cannot resolve TEST:9"));
 	// The failed lookups leave the provider usable
-	REQUIRE(QueryText(fx.conn, "SELECT st_crs('POINT(1 2)'::GEOMETRY('TEST:1'))") == "TEST:1");
+	REQUIRE(CrsQueryText(fx.conn, "SELECT st_crs('POINT(1 2)'::GEOMETRY('TEST:1'))") == "TEST:1");
 }
 
 TEST_CASE("V2 coordinate system provider: duckdb_coordinate_systems lists the provider", "[capi_v2]") {
@@ -182,17 +182,17 @@ TEST_CASE("V2 coordinate system provider: duckdb_coordinate_systems lists the pr
 	auto *state = new ProviderState();
 	RegisterProvider(fx.instance, MakeProvider(state));
 
-	REQUIRE(QueryText(fx.conn,
+	REQUIRE(CrsQueryText(fx.conn,
 	                  "SELECT string_agg(crs_name || '=' || auth_name || '/' || auth_code || '/' || wkt2_2019, "
 	                  "',' ORDER BY crs_name) FROM duckdb_coordinate_systems() WHERE crs_name LIKE 'TEST:%'") ==
 	        R"(TEST:1=TEST/1/GEOGCRS["TEST:1"],TEST:2=TEST/2/GEOGCRS["TEST:2"])");
 	REQUIRE(state->lists >= 1);
 	// DuckDB's own coordinate systems are still listed
-	REQUIRE(QueryText(fx.conn, "SELECT string_agg(crs_name, ',' ORDER BY crs_name) FROM duckdb_coordinate_systems() "
+	REQUIRE(CrsQueryText(fx.conn, "SELECT string_agg(crs_name, ',' ORDER BY crs_name) FROM duckdb_coordinate_systems() "
 	                           "WHERE crs_name LIKE 'OGC:%'") == "OGC:CRS83,OGC:CRS84");
 	// A name the provider resolves without listing it still resolves once everything listed was created
-	REQUIRE(QueryText(fx.conn, "SELECT st_crs('POINT(1 2)'::GEOMETRY('TEST:3'))") == "TEST:3");
-	REQUIRE(QueryText(fx.conn, "SELECT string_agg(crs_name, ',' ORDER BY crs_name) FROM duckdb_coordinate_systems() "
+	REQUIRE(CrsQueryText(fx.conn, "SELECT st_crs('POINT(1 2)'::GEOMETRY('TEST:3'))") == "TEST:3");
+	REQUIRE(CrsQueryText(fx.conn, "SELECT string_agg(crs_name, ',' ORDER BY crs_name) FROM duckdb_coordinate_systems() "
 	                           "WHERE crs_name LIKE 'TEST:%'") == "TEST:1,TEST:2,TEST:3");
 }
 
@@ -209,11 +209,11 @@ TEST_CASE("V2 coordinate system provider: providers are asked in registration or
 	RegisterProvider(fx.instance, MakeProvider(first, false));
 	RegisterProvider(fx.instance, MakeProvider(second, false));
 
-	REQUIRE(QueryText(fx.conn, "SELECT st_crs('POINT(1 2)'::GEOMETRY('SECOND:1'))") == "SECOND:1");
+	REQUIRE(CrsQueryText(fx.conn, "SELECT st_crs('POINT(1 2)'::GEOMETRY('SECOND:1'))") == "SECOND:1");
 	REQUIRE(Count(first->lookups, "SECOND:1") >= 1);
 	// The first provider that resolves a name wins: the type refers to the coordinate system by its AUTH:CODE
-	REQUIRE(QueryText(fx.conn, "SELECT st_crs('POINT(1 2)'::GEOMETRY('BOTH:1'))") == "FIRST:1");
-	REQUIRE(QueryText(fx.conn, "SELECT auth_name FROM duckdb_coordinate_systems() WHERE crs_name = 'BOTH:1'") ==
+	REQUIRE(CrsQueryText(fx.conn, "SELECT st_crs('POINT(1 2)'::GEOMETRY('BOTH:1'))") == "FIRST:1");
+	REQUIRE(CrsQueryText(fx.conn, "SELECT auth_name FROM duckdb_coordinate_systems() WHERE crs_name = 'BOTH:1'") ==
 	        "FIRST");
 	REQUIRE(Count(second->lookups, "BOTH:1") == 0);
 }
