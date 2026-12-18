@@ -63,6 +63,7 @@ class LogicalGet;
 class LogicalUpdate;
 class CopyQueryNode;
 class LogicalVacuum;
+class LogicalCopyToFile;
 
 class ColumnList;
 class ExternalDependency;
@@ -515,6 +516,12 @@ public:
 	                      const string &catalog = "", const vector<Identifier> &schema_path = {});
 	unique_ptr<ParsedExpression> GetSQLValueFunction(const Identifier &column_name);
 	Identifier GetExpressionName(const ParsedExpression &expr);
+
+	//! Checks the bound options against the options of the copy function, and casts them to their types
+	void CastCopyOptions(CopyInfo &info, const CopyFunction &function);
+	//! Resolves the options of a COPY TO against the bound query, and creates the copy with the query as its child
+	unique_ptr<LogicalCopyToFile> BindCopyToFile(const CopyFunction &function, unique_ptr<CopyInfo> info,
+	                                             BoundStatement query, CopyToType copy_to_type);
 
 private:
 	//! The parent binder (if any)
