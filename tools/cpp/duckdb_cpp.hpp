@@ -2799,7 +2799,8 @@ struct NamedParam {
 // heap directly when the bytes and their placement are decided separately, e.g. to write one copy of a value that
 // several rows point at.
 
-/// A borrowed handle to a vector's string heap, valid until that vector is destroyed or reshaped, e.g. by a `Flatten`.
+/// A borrowed handle to an arena: a vector's string heap, valid until that vector is destroyed or reshaped, e.g. by a
+/// `Flatten`, or the arena owning the memory of aggregate states, see `AggregateFunction::UpdateInput::GetArena`.
 class Arena final : public detail::Handle<Arena> {
 	friend detail::HandleFactory;
 
@@ -4847,6 +4848,11 @@ public:
 		/// state i. Different rows may point to the same state.
 		auto GetStates() const -> void **;
 
+		/// The arena owning the memory of the states, for the variable-size parts of a state (e.g. string bytes).
+		/// Its memory lives as long as the states, so a state keeping only arena memory needs no destroy callback.
+		/// Unstable API.
+		auto GetArena() const -> Arena;
+
 	private:
 		explicit UpdateInput(void *args) : args(args) {
 		}
@@ -4886,6 +4892,10 @@ public:
 
 		/// The target states, one pointer per pair. Source i must be combined into target i.
 		auto GetTargets() const -> void **;
+
+		/// The arena owning the memory of the target states; see `UpdateInput::GetArena`. A source's memory can be
+		/// freed after the callback, so a target copies what it keeps of a source into this arena. Unstable API.
+		auto GetArena() const -> Arena;
 
 	private:
 		explicit CombineInput(void *args) : args(args) {

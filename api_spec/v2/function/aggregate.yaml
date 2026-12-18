@@ -917,6 +917,33 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  aggregate_function_update_get_arena:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Borrows the arena that owns the memory of the states being updated, to allocate the variable-size parts of a
+      state, e.g. the bytes of a string it keeps.
+
+      Memory allocated with `[[arena_allocate]]` stays valid as long as the states do and is freed with them, so a state
+      that keeps only arena memory needs no destroy callback, and an aggregate without one can use more plans, e.g.
+      perfect hash aggregation and the streaming window. Different calls may hand out different arenas.
+    parameters:
+      info:
+        type: aggregate_function_update_info
+        description: The update info handle.
+      arena:
+        type: arena
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the arena. Borrowed; valid only for the duration of the callback, the memory allocated
+          from it as long as the states.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Combine Callback Functions
   #---------------------------------------------------------------------------------------------------------------------
@@ -1020,6 +1047,31 @@ functions:
         kind: OUT
         description: Receives the array of target aggregate state pointers. Borrowed; valid only for the duration of the
           callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  aggregate_function_combine_get_arena:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Borrows the arena that owns the memory of the target states, see `[[aggregate_function_update_get_arena]]`.
+
+      The memory of a source state can be freed once the callback returns: a target copies into this arena whatever it
+      keeps of a source, rather than pointing into the source.
+    parameters:
+      info:
+        type: aggregate_function_combine_info
+        description: The combine info handle.
+      arena:
+        type: arena
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the arena. Borrowed; valid only for the duration of the callback, the memory allocated
+          from it as long as the target states.
       err:
         type: error_info
         indirection: 1

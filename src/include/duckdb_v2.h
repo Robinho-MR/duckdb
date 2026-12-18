@@ -11045,6 +11045,30 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_update_get_states(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Borrows the arena that owns the memory of the states being updated, to allocate the variable-size parts of a state,
+ * e.g. the bytes of a string it keeps.
+ *
+ * Memory allocated with `duckdb_v2_arena_allocate()` stays valid as long as the states do and is freed with them, so a
+ * state that keeps only arena memory needs no destroy callback, and an aggregate without one can use more plans, e.g.
+ * perfect hash aggregation and the streaming window. Different calls may hand out different arenas.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The update info handle.
+ * @param arena Receives the arena. Borrowed; valid only for the duration of the callback, the memory allocated from it
+ * as long as the states.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_update_get_arena(duckdb_v2_aggregate_function_update_info_handle info,
+                                              duckdb_v2_arena_handle *arena, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves the user data set via `duckdb_v2_aggregate_function_set_user_data()`.
  *
  * history:
@@ -11130,6 +11154,28 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_combine_get_sources(
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_combine_get_targets(
     duckdb_v2_aggregate_function_combine_info_handle info, void ***states, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Borrows the arena that owns the memory of the target states, see `duckdb_v2_aggregate_function_update_get_arena()`.
+ *
+ * The memory of a source state can be freed once the callback returns: a target copies into this arena whatever it
+ * keeps of a source, rather than pointing into the source.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The combine info handle.
+ * @param arena Receives the arena. Borrowed; valid only for the duration of the callback, the memory allocated from it
+ * as long as the target states.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_combine_get_arena(duckdb_v2_aggregate_function_combine_info_handle info,
+                                               duckdb_v2_arena_handle *arena, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
