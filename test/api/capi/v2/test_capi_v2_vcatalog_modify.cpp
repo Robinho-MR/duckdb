@@ -777,6 +777,14 @@ TEST_CASE("V2 vcatalog modify: a modification left to DuckDB by pushdown runs th
 	REQUIRE(store.begins == std::vector<std::string> {"INSERT k v", "UPDATE v|shard k", "DELETE|shard k"});
 	REQUIRE(Rows(store) == "2:20 3:31 4:41");
 
+	// The query of a declined INSERT ... SELECT is still offered on its own
+	store.offered.clear();
+	REQUIRE(Changed(fx.conn, "INSERT INTO db.keyed SELECT k + 10, v FROM db.keyed WHERE k = 2") == 1);
+	CAPTURE(store.offered);
+	REQUIRE(store.offered.rfind("INSERT INTO keyed", 0) == 0);
+	REQUIRE(store.offered.find("\nSELECT") != std::string::npos);
+	REQUIRE(Rows(store) == "2:20 3:31 4:41 12:20");
+
 	// Without the modify callbacks, it fails as it does without pushdown
 	ModStore read_only;
 	read_only.statement_pushdown = true;
