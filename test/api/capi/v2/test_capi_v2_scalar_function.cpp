@@ -1735,7 +1735,8 @@ TEST_CASE("V2 scalar: debug builds verify the WKB of GEOMETRY results", "[capi_v
 #ifdef DEBUG
 	REQUIRE(rc != DUCKDB_V2_ERROR_NONE);
 #else
-	REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
+	// Release builds do not check the result, so the outcome of using such a value is undefined
+	(void)rc;
 #endif
 }
 

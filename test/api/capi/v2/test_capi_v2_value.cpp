@@ -1883,13 +1883,13 @@ TEST_CASE("V2: GEOMETRY values cast to and from WKB BLOBs", "[capi_v2][value][ca
 	auto blob_type = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BLOB);
 	const std::string expected_wkb(reinterpret_cast<const char *>(POINT_WKB), sizeof(POINT_WKB));
 
-	// The byte-string getter does not read GEOMETRY directly; cast to BLOB to get the WKB
+	// The byte-string getter reads the WKB of a GEOMETRY, as a cast to BLOB does
 	auto geom = MakeValueFromText(fx.factory, geom_type, "POINT(42 1337)");
 	const char *str = nullptr;
 	idx_t str_length = 0;
+	REQUIRE(duckdb_v2_value_get_blob(geom, &str, &str_length, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(std::string(str, str_length) == expected_wkb);
 	duckdb_v2_error_info_handle err = nullptr;
-	REQUIRE(duckdb_v2_value_get_blob(geom, &str, &str_length, &err) != DUCKDB_V2_ERROR_NONE);
-	duckdb_v2_error_info_destroy(&err);
 
 	duckdb_v2_value_handle wkb = nullptr;
 	REQUIRE(duckdb_v2_value_cast(fx.factory, geom, blob_type, &wkb, nullptr) == DUCKDB_V2_ERROR_NONE);
