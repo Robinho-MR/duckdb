@@ -9063,6 +9063,19 @@ public:
 	class ViewCreateInput;
 	class TableDropInput;
 	class ViewDropInput;
+	class TableAlterInput;
+
+	/// What an `ALTER TABLE` does.
+	enum class Alteration : uint8_t {
+		/// `RENAME TO`: the new name is `TableAlterInput::GetNewName`.
+		RENAME_TABLE = 0,
+		/// `RENAME COLUMN`: `TableAlterInput::GetColumnName` gets the name `TableAlterInput::GetNewName`.
+		RENAME_COLUMN = 1,
+		/// `ADD COLUMN`: named `TableAlterInput::GetNewName`, of type `TableAlterInput::GetColumnType`.
+		ADD_COLUMN = 2,
+		/// `DROP COLUMN`: the column is `TableAlterInput::GetColumnName`.
+		DROP_COLUMN = 3,
+	};
 
 	/// The database the schema belongs to.
 	auto GetDatabase() const -> VirtualDatabase & {
@@ -9092,6 +9105,11 @@ public:
 	/// rows are written to files, see `ModifyPlanInput`. Runs once when DuckDB plans the statement. Does nothing
 	/// unless overridden: the rows reach the `Sink` of the modification of the table created.
 	virtual auto PlanCreateTableAs(ModifyPlanInput &input) -> void;
+	/// Alters a table `FindTable` found in the backing store: renames it or a column, adds a column or drops one.
+	/// DuckDB checks the columns and handles `IF [NOT] EXISTS` itself. `table` is not changed: `FindTable` hands out
+	/// the table as it is after the alteration from then on, and `table` has to outlive the transactions that still
+	/// use it. Fails as not supported unless overridden.
+	virtual auto AlterTable(VirtualTableEntry &table, TableAlterInput &input) -> void;
 
 protected:
 	/// Builds a schema of `database` named `name`.
@@ -9213,6 +9231,31 @@ public:
 		ViewDropInput(void *info, void *transaction, void *context)
 		    : VirtualCatalogDropInput(info, transaction, context) {
 		}
+	};
+
+	/// What `AlterTable` works with. Borrowed, valid only for the call.
+	class TableAlterInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// What the statement does.
+		auto GetKind() const -> Alteration;
+		/// The existing column renamed or dropped. Borrowed, valid only for the call.
+		auto GetColumnName() const -> std::string_view;
+		/// The new name of the table or the column, or the name of the column added. Borrowed, valid only for the
+		/// call.
+		auto GetNewName() const -> std::string_view;
+		/// An owned copy of the type of the column added.
+		auto GetColumnType() const -> LogicalType;
+		/// The default of the column added as SQL text, in DuckDB's dialect; nothing when it has none.
+		auto GetColumnDefault() const -> std::optional<std::string_view>;
+
+	private:
+		TableAlterInput(void *info, void *transaction, void *context)
+		    : VirtualCatalogInput(transaction, context), info(info) {
+		}
+
+		void *info;
 	};
 };
 
