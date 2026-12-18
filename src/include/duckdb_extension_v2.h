@@ -2673,9 +2673,23 @@ typedef struct {
 	 duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_transaction_begin_get_start_time)
 	(duckdb_v2_vcatalog_transaction_begin_info_handle info, int64_t *micros, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_clause_supported)
+	(duckdb_v2_vcatalog_handle vcatalog, DUCKDB_V2_VCATALOG_TABLE_CLAUSE clause, bool supported,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_modify_plan_callback)
 	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_modify_plan_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_create_get_key)
+	(duckdb_v2_vcatalog_table_create_info_handle info, DUCKDB_V2_VCATALOG_TABLE_CLAUSE clause, idx_t index,
+	 const char **sql, idx_t *sql_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_create_get_key_count)
+	(duckdb_v2_vcatalog_table_create_info_handle info, DUCKDB_V2_VCATALOG_TABLE_CLAUSE clause, idx_t *count,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_create_get_option)
+	(duckdb_v2_vcatalog_table_create_info_handle info, idx_t index, const char **name, idx_t *name_length,
+	 duckdb_v2_value_handle *value, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_create_get_option_count)
+	(duckdb_v2_vcatalog_table_create_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_begin_set_write_option)
 	(duckdb_v2_vcatalog_table_modify_begin_info_handle info, const char *name, idx_t name_length,
 	 duckdb_v2_value_handle option, duckdb_v2_error_info_handle *err);
@@ -6113,8 +6127,23 @@ typedef struct {
 	duckdb_ext_api.duckdb_v2_vcatalog_transaction_begin_get_start_time
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_set_table_clause_supported duckdb_ext_api.duckdb_v2_vcatalog_set_table_clause_supported
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_set_table_modify_plan_callback                                                              \
 	duckdb_ext_api.duckdb_v2_vcatalog_set_table_modify_plan_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_create_get_key duckdb_ext_api.duckdb_v2_vcatalog_table_create_get_key
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_create_get_key_count duckdb_ext_api.duckdb_v2_vcatalog_table_create_get_key_count
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_create_get_option duckdb_ext_api.duckdb_v2_vcatalog_table_create_get_option
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_create_get_option_count duckdb_ext_api.duckdb_v2_vcatalog_table_create_get_option_count
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_table_modify_begin_set_write_option                                                         \

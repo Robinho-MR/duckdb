@@ -24,6 +24,8 @@ struct LakeObserved {
 	int plans = 0;
 	int create_table_as_plans = 0;
 	std::string create_table_as_columns;
+	std::vector<std::string> create_table_as_partition_keys;
+	std::vector<std::string> create_table_as_options;
 	bool writes_files = false;
 	std::vector<VirtualTableModification::WrittenFile> files;
 	int live_modifications = 0;
@@ -140,6 +142,11 @@ public:
 			lake_observed.create_table_as_columns += std::string(i ? " " : "") + std::string(input.GetColumnName(i)) +
 			                                         ":" + std::string(input.GetColumnType(i).GetName());
 		}
+		lake_observed.create_table_as_partition_keys = input.GetKeys(TableClause::PARTITIONED_BY);
+		lake_observed.create_table_as_options.clear();
+		for (auto &option : input.GetOptions()) {
+			lake_observed.create_table_as_options.push_back(option.first + "=" + option.second.ToText());
+		}
 		// One file of the rows, and a column computed from them
 		input.WriteFiles("parquet", root + "/created.parquet");
 		input.AddWriteColumn("a", "a");
@@ -233,6 +240,7 @@ TEST_CASE("Stable C++API: virtual catalog inserts write files", "[cpp_api][cpp_a
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
 	auto catalog = VirtualCatalog::Create<LakeDatabase>(conn.GetFactory(), "vlake");
+	catalog.SetTableClauseSupported(TableClause::PARTITIONED_BY).SetTableClauseSupported(TableClause::WITH_OPTIONS);
 	conn.Register(catalog);
 	conn.Execute("ATTACH 'x' AS lake (TYPE vlake)").Drain();
 
@@ -326,6 +334,17 @@ TEST_CASE("Stable C++API: virtual catalog inserts write files", "[cpp_api][cpp_a
 			REQUIRE(LakeQueryBigint(conn, "SELECT max(field_id)::BIGINT FROM parquet_schema('" +
 			                                  lake_observed.files[0].path + "')") == 100 + n);
 		}
+	}
+
+	SECTION("CREATE TABLE AS plans with the clauses of the table") {
+		REQUIRE(LakeQueryBigint(conn,
+		                        "CREATE TABLE lake.created PARTITIONED BY (a) WITH (k = 'v') AS SELECT range AS a "
+		                        "FROM range(4)") == 4);
+		REQUIRE(lake_observed.create_table_as_partition_keys == std::vector<std::string> {"a"});
+		REQUIRE(lake_observed.create_table_as_options == std::vector<std::string> {"k=v"});
+		REQUIRE_THROWS_WITH(conn.Execute("CREATE TABLE lake.sorted SORTED BY (a) AS SELECT 1 AS a").Drain(),
+		                    Catch::Contains("SORTED BY is not supported"));
+		REQUIRE(lake_observed.create_table_as_plans == 1);
 	}
 
 	SECTION("the write stage fails the statement") {
