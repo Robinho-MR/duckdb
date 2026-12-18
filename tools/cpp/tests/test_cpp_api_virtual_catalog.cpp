@@ -497,7 +497,8 @@ void MemSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 	default: {
 		// Recorded only: the table stays as it is
 		std::string path;
-		if (kind != Alteration::SET_PARTITIONED_BY && kind != Alteration::SET_SORTED_BY) {
+		if (kind != Alteration::SET_PARTITIONED_BY && kind != Alteration::SET_SORTED_BY &&
+		    kind != Alteration::SET_OPTIONS && kind != Alteration::RESET_OPTIONS) {
 			for (auto name : input.GetColumnPath()) {
 				path += (path.empty() ? "" : ".") + std::string(name);
 			}
@@ -530,6 +531,24 @@ void MemSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 			break;
 		case Alteration::RENAME_FIELD:
 			record = "rename field " + path + " to " + new_name;
+			break;
+		case Alteration::SET_OPTIONS:
+			record = "set";
+			for (auto &option : input.GetOptions()) {
+				record +=
+				    " " + option.first + "=" + option.second.ToText() + ":" + option.second.GetLogicalType().ToText();
+			}
+			break;
+		case Alteration::RESET_OPTIONS:
+			record = "reset";
+			for (auto &name : input.GetOptionNames()) {
+				record += " " + name;
+			}
+			try {
+				input.GetOptions();
+				record += " with values";
+			} catch (std::exception &) {
+			}
 			break;
 		default: {
 			record = kind == Alteration::SET_PARTITIONED_BY ? "partition by" : "sort by";
@@ -1061,16 +1080,19 @@ TEST_CASE("Stable C++API: virtual catalog alters columns, fields, partitioning a
 	                            "ALTER TABLE mem.main.made RENAME COLUMN s.x TO w",
 	                            "ALTER TABLE mem.main.made SET PARTITIONED BY (id)",
 	                            "ALTER TABLE mem.main.made SET SORTED BY (id DESC)",
-	                            "ALTER TABLE mem.main.made RESET SORTED BY"};
+	                            "ALTER TABLE mem.main.made RESET SORTED BY",
+	                            "ALTER TABLE mem.main.made SET ('format-version' = 3, mode = fast, 'b.c' = 1 + 1)",
+	                            "ALTER TABLE mem.main.made RESET ('mode', other)"};
 	for (auto statement : statements) {
 		INFO(statement);
 		conn.Execute(statement).Drain();
 	}
 	REQUIRE(observed.alterations ==
-	        std::vector<std::string> {"set type id INTEGER", "set type id VARCHAR using (id || '!')",
-	                                  "set default id 5", "set default id none", "set not null id", "drop not null id",
-	                                  "add field s z VARCHAR", "drop field s.y", "rename field s.x to w",
-	                                  "partition by id", "sort by id DESC", "sort by"});
+	        std::vector<std::string> {
+	            "set type id INTEGER", "set type id VARCHAR using (id || '!')", "set default id 5",
+	            "set default id none", "set not null id", "drop not null id", "add field s z VARCHAR", "drop field s.y",
+	            "rename field s.x to w", "partition by id", "sort by id DESC", "sort by",
+	            "set b.c=2:INTEGER format-version=3:INTEGER mode=fast:VARCHAR", "reset mode other"});
 	REQUIRE_THROWS_WITH(conn.Execute("ALTER TABLE mem.main.made DROP COLUMN s.q").Drain(),
 	                    Catch::Matchers::Contains("does not have a field"));
 }

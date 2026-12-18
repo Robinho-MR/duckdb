@@ -4,7 +4,8 @@ module: vcatalog_alter
 #
 # `ALTER TABLE` statements on a table of a vcatalog go to the callback set with `[[vcatalog_set_table_alter_callback]]`,
 # which alters the table in the backing store: renaming the table or a column, adding, dropping or changing a column,
-# adding, dropping or renaming a field of a struct column, and setting the partitioning or the sort order of the table.
+# adding, dropping or renaming a field of a struct column, setting the partitioning or the sort order of the table, and
+# setting or resetting its options.
 # DuckDB resolves the table, and `IF EXISTS` / `IF NOT EXISTS` of the table, the column and the field, against what the
 # find callback hands out, so the callback only sees alterations that apply. The table entry is not changed: from then
 # on, the find callbacks hand out the table as it is after the alteration, which the implementation builds anew. The
@@ -92,6 +93,16 @@ enums:
         description: |
           `ALTER TABLE ... SET SORTED BY (...)` or `RESET SORTED BY`: the table is sorted by the keys
           `[[vcatalog_table_alter_get_key]]` gives, or no longer sorted without keys.
+      VCATALOG_TABLE_ALTERATION_SET_OPTIONS:
+        value: 13
+        description: |
+          `ALTER TABLE ... SET (name = value, ...)`: the table gets the options `[[vcatalog_table_alter_get_option]]`
+          gives. What an option means, and which options exist, is up to the implementation.
+      VCATALOG_TABLE_ALTERATION_RESET_OPTIONS:
+        value: 14
+        description: |
+          `ALTER TABLE ... RESET (name, ...)`: the options `[[vcatalog_table_alter_get_option]]` names go back to their
+          defaults.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Callbacks
@@ -292,8 +303,8 @@ functions:
     description: |
       Retrieves how many names the path of the column or the field the alteration works on has: 1 for a column, more for
       a field of a struct column. For `VCATALOG_TABLE_ALTERATION_ADD_FIELD` the path leads to the struct that gets the
-      field. Fails for the alterations of the table itself: renaming it, adding a column, and setting its partitioning
-      or sort order.
+      field. Fails for the alterations of the table itself: renaming it, adding a column, and setting its partitioning,
+      its sort order or its options.
     parameters:
       info:
         type: vcatalog_table_alter_info
@@ -428,6 +439,71 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives the length of `*sql` in bytes. `*sql` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_alter_get_option_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves how many options an alteration that sets or resets options of the table gives. Fails for the other kinds
+      of alterations.
+    parameters:
+      info:
+        type: vcatalog_table_alter_info
+        description: The info handle.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of options.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_alter_get_option:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves an option of an alteration that sets or resets options of the table, in the order of the names. For
+      `VCATALOG_TABLE_ALTERATION_SET_OPTIONS` the value is a constant DuckDB evaluated as it evaluates the named
+      parameters of a table function: `'format-version' = 2` gives an INTEGER, and a bare name such as `mode = fast`
+      gives its text as a VARCHAR. An option without a value, or with `NULL`, gives a NULL value. Cast it to the type
+      the option needs. For `VCATALOG_TABLE_ALTERATION_RESET_OPTIONS` there are only names, and `value` receives null.
+      Fails if the index is out of bounds, and for the other kinds of alterations. The name is borrowed and valid only
+      for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_table_alter_info
+        description: The info handle.
+      index:
+        type: idx
+        description: The index of the option, in `[0, count)`.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the name of the option, as the statement spells it. Valid only for
+          the duration of the callback.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      value:
+        type: value
+        indirection: 1
+        kind: OUT
+        description: Receives the value of the option, owned by the caller, who must destroy it via `[[value_destroy]]`.
+          Receives null for `VCATALOG_TABLE_ALTERATION_RESET_OPTIONS`.
       err:
         type: error_info
         indirection: 1

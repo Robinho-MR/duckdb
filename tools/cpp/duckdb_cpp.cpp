@@ -11030,6 +11030,12 @@ static_assert(static_cast<uint8_t>(VirtualSchemaEntry::Alteration::SET_PARTITION
 static_assert(static_cast<uint8_t>(VirtualSchemaEntry::Alteration::SET_SORTED_BY) ==
                   DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_SORTED_BY,
               "VirtualSchemaEntry::Alteration::SET_SORTED_BY mismatch");
+static_assert(static_cast<uint8_t>(VirtualSchemaEntry::Alteration::SET_OPTIONS) ==
+                  DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_OPTIONS,
+              "VirtualSchemaEntry::Alteration::SET_OPTIONS mismatch");
+static_assert(static_cast<uint8_t>(VirtualSchemaEntry::Alteration::RESET_OPTIONS) ==
+                  DUCKDB_V2_VCATALOG_TABLE_ALTERATION_RESET_OPTIONS,
+              "VirtualSchemaEntry::Alteration::RESET_OPTIONS mismatch");
 
 auto VirtualSchemaEntry::TableAlterInput::GetKind() const -> Alteration {
 	DUCKDB_V2_VCATALOG_TABLE_ALTERATION kind = DUCKDB_V2_VCATALOG_TABLE_ALTERATION_RENAME_TABLE;
@@ -11075,6 +11081,40 @@ auto VirtualSchemaEntry::TableAlterInput::GetKeys() const -> std::vector<std::st
 		keys.push_back(BorrowString(duckdb_v2_vcatalog_table_alter_get_key, handle, i));
 	}
 	return keys;
+}
+
+auto VirtualSchemaEntry::TableAlterInput::GetOptions() const -> std::vector<std::pair<std::string, Value>> {
+	auto handle = static_cast<duckdb_v2_vcatalog_table_alter_info_handle>(info);
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_vcatalog_table_alter_get_option_count, handle, &count);
+	std::vector<std::pair<std::string, Value>> options;
+	for (idx_t i = 0; i < count; i++) {
+		const char *name = nullptr;
+		idx_t name_length = 0;
+		duckdb_v2_value_handle value = nullptr;
+		CheckedAPICall(duckdb_v2_vcatalog_table_alter_get_option, handle, i, &name, &name_length, &value);
+		if (!value) {
+			throw InvalidInputException("RESET gives the names of options, not their values");
+		}
+		options.emplace_back(std::string(name, name_length), detail::HandleFactory::Make<Value>(value));
+	}
+	return options;
+}
+
+auto VirtualSchemaEntry::TableAlterInput::GetOptionNames() const -> std::vector<std::string> {
+	auto handle = static_cast<duckdb_v2_vcatalog_table_alter_info_handle>(info);
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_vcatalog_table_alter_get_option_count, handle, &count);
+	std::vector<std::string> names;
+	for (idx_t i = 0; i < count; i++) {
+		const char *name = nullptr;
+		idx_t name_length = 0;
+		duckdb_v2_value_handle value = nullptr;
+		CheckedAPICall(duckdb_v2_vcatalog_table_alter_get_option, handle, i, &name, &name_length, &value);
+		duckdb_v2_value_destroy(&value);
+		names.emplace_back(name, name_length);
+	}
+	return names;
 }
 
 auto VirtualSchemaEntry::TableAlterInput::GetNewName() const -> std::string_view {
