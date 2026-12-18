@@ -7833,7 +7833,17 @@ struct IndexTypeAccess {
 			CheckedAPICall(duckdb_v2_index_scan_info_get_capacity, scan, &capacity);
 			void *data = nullptr;
 			CheckedAPICall(duckdb_v2_vector_get_data_mutable, row_ids, &data);
-			auto count = static_cast<IndexScan *>(state)->Scan(static_cast<int64_t *>(data), capacity);
+			auto &index_scan = *static_cast<IndexScan *>(state);
+			const int64_t *filter_row_ids = nullptr;
+			idx_t filter_count = 0;
+			bool has_filter = false;
+			CheckedAPICall(duckdb_v2_index_scan_info_get_row_filter, scan, &filter_row_ids, &filter_count, &has_filter);
+			if (has_filter) {
+				index_scan.row_filter.emplace(filter_row_ids, filter_count);
+			} else {
+				index_scan.row_filter.reset();
+			}
+			auto count = index_scan.Scan(static_cast<int64_t *>(data), capacity);
 			if (count > capacity) {
 				throw InvalidInputException("an index scan produced more row ids than it has room for");
 			}
@@ -8103,25 +8113,34 @@ auto IndexScanInit::SetRowLimit(idx_t limit) -> void {
 	               static_cast<duckdb_v2_index_scan_init_info_handle>(init), limit);
 }
 
+auto IndexScanInit::RequestRowFilter() -> void {
+	CheckedAPICall(duckdb_v2_index_scan_init_info_request_row_filter,
+	               static_cast<duckdb_v2_index_scan_init_info_handle>(init));
+}
+
 GrowingIndexScan::GrowingIndexScan(const IndexScanInit &init)
     : k(std::max<idx_t>(init.GetLimit().value_or(1), 1)), max_k(std::max<idx_t>(init.GetTableRowCount(), 1)) {
 }
 
 auto GrowingIndexScan::Scan(int64_t *row_ids, idx_t capacity) -> idx_t {
+	// no search finds more rows than the row filter holds
+	auto &row_filter = GetRowFilter();
+	const auto search_max = row_filter ? std::max<idx_t>(std::min(max_k, row_filter->Size()), 1) : max_k;
 	while (pending_offset == pending.size()) {
 		if (exhausted) {
 			return 0;
 		}
 		pending.clear();
 		pending_offset = 0;
+		k = std::min(k, search_max);
 		auto found = Search(k);
 		for (auto row_id : found) {
 			if (returned.insert(row_id).second) {
 				pending.push_back(row_id);
 			}
 		}
-		exhausted = found.size() < k || k >= max_k;
-		k = k > max_k / 2 ? max_k : k * 2;
+		exhausted = found.size() < k || k >= search_max;
+		k = k > search_max / 2 ? search_max : k * 2;
 	}
 	idx_t count = 0;
 	while (count < capacity && pending_offset < pending.size()) {

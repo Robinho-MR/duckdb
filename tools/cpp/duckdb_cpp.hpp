@@ -27,6 +27,7 @@
 /// The usual path through the API: open an `Instance`, which hands out `Connection`s, and a `Connection` parses and
 /// executes SQL into a streaming `QueryResult` that yields `DataChunk`s of `Vector`s.
 
+#include <algorithm>
 #include <utility>
 #include <string>
 #include <string_view>
@@ -7682,6 +7683,10 @@ public:
 	auto GetTableRowCount() const -> idx_t;
 	/// Abandons the scan for a table scan once it produced more distinct row ids than `limit`.
 	auto SetRowLimit(idx_t limit) -> void;
+	/// For an ordered scan: asks DuckDB to scan the table with its filters first, and to give the scan the rows that
+	/// pass as `IndexScan::GetRowFilter`. If no more than `GetLimit` rows pass, those rows are the result and the scan
+	/// does not run. Ignored for a scan of filters, and when the table scan has no filters.
+	auto RequestRowFilter() -> void;
 	/// The context of the query, e.g. to read its settings. Borrowed, valid only for the `InitScan` call.
 	auto GetContext() -> Context &;
 
@@ -7692,19 +7697,57 @@ private:
 	Context context;
 };
 
+/// The rows that pass the filters of a table scan, for an ordered scan that requested them with
+/// `IndexScanInit::RequestRowFilter`: their row ids, sorted ascending and distinct. Every row of the index that passes
+/// the filters is in it. Borrowed: valid until the scan ends.
+class IndexRowFilter {
+public:
+	IndexRowFilter(const int64_t *row_ids, idx_t count) : row_ids(row_ids), count(count) {
+	}
+
+	/// Whether the row passes the filters.
+	auto Contains(int64_t row_id) const -> bool {
+		return std::binary_search(begin(), end(), row_id);
+	}
+	auto Size() const -> idx_t {
+		return count;
+	}
+	auto begin() const -> const int64_t * { // NOLINT: range-based for
+		return row_ids;
+	}
+	auto end() const -> const int64_t * { // NOLINT: range-based for
+		return row_ids + count;
+	}
+
+private:
+	const int64_t *row_ids;
+	idx_t count;
+};
+
 /// A scan of an index, returned by `Index::InitScan`. Destroyed when the scan ends, is abandoned or fails.
 class IndexScan {
+	friend struct detail::IndexTypeAccess;
+
 public:
 	virtual ~IndexScan() = default;
 	/// Writes up to `capacity` row ids to `row_ids` and returns how many; 0 ends the scan. Row ids may repeat, and a
 	/// scan of filters may produce rows that do not pass them, but none that do may be missing. An ordered scan
 	/// produces them in its order, approximately for an approximate strategy.
 	virtual auto Scan(int64_t *row_ids, idx_t capacity) -> idx_t = 0;
+	/// The row filter `IndexScanInit::RequestRowFilter` asked for, during `Scan`. Nothing if the scan did not ask for
+	/// one, or DuckDB ignored the request. A scan may produce only rows of it.
+	auto GetRowFilter() const -> const std::optional<IndexRowFilter> & {
+		return row_filter;
+	}
+
+private:
+	std::optional<IndexRowFilter> row_filter;
 };
 
 /// An ordered scan for an index that searches for its best `k` rows at a time, e.g. a nearest neighbour search. It
 /// searches for `GetLimit` rows first and doubles `k` on every further search, returning each row id once, until a
-/// search returns fewer than `k` rows or `k` reaches the number of rows of the table.
+/// search returns fewer than `k` rows or `k` reaches the number of rows of the table, or of the row filter. With a row
+/// filter, `Search` is expected to return only rows of it.
 class GrowingIndexScan : public IndexScan {
 public:
 	/// @param init The scan init of the ordered scan.
