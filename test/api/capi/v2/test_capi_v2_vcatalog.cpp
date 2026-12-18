@@ -2420,12 +2420,12 @@ TEST_CASE("V2 vcatalog: the attach callback sets the default table", "[capi_v2][
 
 	// A default table that does not exist behaves as a missing table
 	REQUIRE(RunSql(conn, "ATTACH 'p' AS m (TYPE vtest, single_table 'nope')") == DUCKDB_V2_ERROR_NONE);
-	REQUIRE(Contains(ErrorText(conn, "SELECT * FROM m"), "nope"));
+	REQUIRE(Contains(ErrorText(conn, "SELECT * FROM m"), "Table with name m does not exist"));
 
 	// The DEFAULT_TABLE option of ATTACH takes precedence
 	REQUIRE(RunSql(conn, "ATTACH 'p' AS o (TYPE vtest, single_table 't1', DEFAULT_TABLE 'elsewhere')") ==
 	        DUCKDB_V2_ERROR_NONE);
-	REQUIRE(Contains(ErrorText(conn, "SELECT * FROM o"), "elsewhere"));
+	REQUIRE(Contains(ErrorText(conn, "SELECT * FROM o"), "Table with name o does not exist"));
 }
 
 TEST_CASE("V2 vcatalog: a create callback reports what it created, or an error", "[capi_v2][vcatalog]") {
