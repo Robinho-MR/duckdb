@@ -706,3 +706,115 @@ TEST_CASE("Stable C++API: aggregate state type validation", "[cpp_api]") {
 		REQUIRE_THROWS(conn.Execute("SELECT v2_no_state_type(true) EXPORT_STATE").Drain());
 	}
 }
+
+// ---------------------------------------------------------------------------
+// ANY parameters: v2_any_sum(ANY) shares the callbacks of v2_sum, whose bind
+// picks the state type from the argument type. v2_any_count(ANY) counts the
+// non-NULL values of any type into a BIGINT state.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+void CountSize(AggregateFunction::SizeInput &input) {
+	input.SetStateSize(sizeof(int64_t));
+}
+
+void CountInit(AggregateFunction::InitInput &input) {
+	auto states = input.GetStates();
+	for (idx_t i = 0; i < input.GetStateCount(); i++) {
+		*static_cast<int64_t *>(states[i]) = 0;
+	}
+}
+
+void CountUpdate(AggregateFunction::UpdateInput &input) {
+	auto arg = input.GetArg(0);
+	EnsureViewable(arg);
+	const auto view = arg.GetView();
+	auto states = input.GetStates();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		if (view.IsValid(i)) {
+			(*static_cast<int64_t *>(states[i]))++;
+		}
+	}
+}
+
+void CountCombine(AggregateFunction::CombineInput &input) {
+	auto sources = input.GetSources();
+	auto targets = input.GetTargets();
+	for (idx_t i = 0; i < input.GetStateCount(); i++) {
+		*static_cast<int64_t *>(targets[i]) += *static_cast<const int64_t *>(sources[i]);
+	}
+}
+
+void CountFinalize(AggregateFunction::FinalizeInput &input) {
+	auto states = input.GetStates();
+	auto result = input.GetResult();
+	const auto offset = input.GetResultOffset();
+	for (idx_t i = 0; i < input.GetStateCount(); i++) {
+		result.GetDataMutable<int64_t>()[offset + i] = *static_cast<const int64_t *>(states[i]);
+	}
+}
+
+void RegisterAnyAggregates(Connection &conn) {
+	auto &factory = conn.GetFactory();
+	auto sum = AggregateFunction::Create(factory);
+	sum.SetName("v2_any_sum")
+	    .SetBindCallback(SumBind)
+	    .SetSizeCallback(SumSize)
+	    .SetInitCallback(SumInit)
+	    .SetUpdateCallback(SumUpdate)
+	    .SetCombineCallback(SumCombine)
+	    .SetFinalizeCallback(SumFinalize);
+	sum.GetSignature()
+	    .AddParameter("x", factory.CreateType(LogicalTypeId::ANY))
+	    .SetReturnType(factory.CreateType(LogicalTypeId::ANY));
+	conn.Register(sum);
+
+	auto count = AggregateFunction::Create(factory);
+	count.SetName("v2_any_count")
+	    .SetSizeCallback(CountSize)
+	    .SetInitCallback(CountInit)
+	    .SetUpdateCallback(CountUpdate)
+	    .SetCombineCallback(CountCombine)
+	    .SetFinalizeCallback(CountFinalize)
+	    .SetStateType(factory.ParseType("BIGINT"), AggregateFunction::StateLayout::VALUE);
+	count.GetSignature()
+	    .AddParameter("x", factory.CreateType(LogicalTypeId::ANY))
+	    .SetReturnType(factory.ParseType("BIGINT"));
+	conn.Register(count);
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: aggregate states of ANY parameters record the argument type", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterAll(conn);
+	RegisterAnyAggregates(conn);
+
+	// The state type depends on the argument type, which the rebind of finalize and combine_aggr sees again
+	REQUIRE(QueryText(conn, "SELECT typeof(v2_any_sum(i) EXPORT_STATE) FROM t").find("v2_any_sum(BIGINT)") !=
+	        std::string::npos);
+	REQUIRE(QueryText(conn, "SELECT finalize(v2_any_sum(i) EXPORT_STATE) = sum(i) FROM t") == "true");
+	REQUIRE(QueryText(conn, "SELECT finalize(v2_any_sum(x) EXPORT_STATE) = sum(x) FROM t") == "true");
+	REQUIRE(QueryText(conn, "SELECT finalize(combine_aggr(st)) = (SELECT sum(i) FROM t) FROM (SELECT g, "
+	                        "v2_any_sum(i) EXPORT_STATE st FROM t GROUP BY g)") == "true");
+	REQUIRE(QueryText(conn, "SELECT finalize(combine_aggr(st)) = (SELECT sum(x) FROM t) FROM (SELECT g, "
+	                        "v2_any_sum(x) EXPORT_STATE st FROM t GROUP BY g)") == "true");
+	conn.Execute("CREATE TABLE any_states AS SELECT g, v2_any_sum(i) EXPORT_STATE s FROM t GROUP BY g").Drain();
+	REQUIRE(QueryText(conn, "SELECT finalize(combine_aggr(s)) = (SELECT sum(i) FROM t) FROM any_states") == "true");
+	// The bind still sees the type it rejects
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT v2_any_sum(s) FROM t").Drain(), Catch::Contains("takes BIGINT or DOUBLE"));
+
+	// Integer, string and nested arguments
+	for (auto arg : {std::make_pair("g", "INTEGER"), std::make_pair("s", "VARCHAR"),
+	                 std::make_pair("{'a': g, 'b': s}", "STRUCT(a INTEGER, b VARCHAR)")}) {
+		INFO(arg.first);
+		const std::string call = std::string("v2_any_count(") + arg.first + ")";
+		REQUIRE(QueryText(conn, "SELECT typeof(" + call + " EXPORT_STATE) FROM t")
+		            .find(std::string("v2_any_count(") + arg.second + ")") != std::string::npos);
+		REQUIRE(QueryText(conn, "SELECT finalize(" + call + " EXPORT_STATE) FROM t") == "5000");
+		REQUIRE(QueryText(conn, "SELECT finalize(combine_aggr(st)) FROM (SELECT g, " + call +
+		                            " EXPORT_STATE st FROM t GROUP BY g)") == "5000");
+	}
+}

@@ -361,6 +361,29 @@ static auto GetUserBindData(const FunctionData *bind_data) -> void * {
 	return handle ? handle->GetData() : nullptr;
 }
 
+//! Resolves every canonical ANY parameter to the type of its argument, as the binds of core aggregates do. No cast is
+//! added, and an exported state then records `f(T)`, which rebinds the ANY overload with a NULL of type T.
+static auto ResolveAnyArguments(BindAggregateFunctionInput &input) -> void {
+	auto &argument_types = input.GetBoundFunction().GetArguments();
+	const auto &arguments = input.GetArguments();
+	for (idx_t i = 0; i < argument_types.size() && i < arguments.size(); i++) {
+		auto &type = argument_types[i];
+		if (type.id() != LogicalTypeId::ANY || AnyType::GetTargetType(type) != LogicalType::ANY) {
+			continue;
+		}
+		const auto &argument_type = arguments[i]->GetReturnType();
+		switch (argument_type.id()) {
+		case LogicalTypeId::ANY:
+		case LogicalTypeId::UNKNOWN:
+		case LogicalTypeId::LAMBDA:
+			// an unresolved prepared parameter still fails in the argument casts, as before
+			continue;
+		default:
+			type = argument_type;
+		}
+	}
+}
+
 static auto CV2AggregateBind(BindAggregateFunctionInput &input) -> unique_ptr<FunctionData> {
 	const auto &info = input.GetBoundFunction().GetExtraFunctionInfo().Cast<CV2AggregateFunctionInfo>();
 
@@ -370,6 +393,7 @@ static auto CV2AggregateBind(BindAggregateFunctionInput &input) -> unique_ptr<Fu
 	result->state_layout = info.state_layout;
 	auto &bound_function = input.GetBoundFunction();
 	if (!info.bind_cb) {
+		ResolveAnyArguments(input);
 		ApplyStateType(bound_function, info, *result);
 		return std::move(result);
 	}
@@ -392,6 +416,7 @@ static auto CV2AggregateBind(BindAggregateFunctionInput &input) -> unique_ptr<Fu
 		err.ThrowAsException();
 	}
 
+	ResolveAnyArguments(input);
 	ApplyStateType(bound_function, info, *result);
 	return std::move(result);
 }

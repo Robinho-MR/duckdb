@@ -1158,4 +1158,66 @@ TEST_CASE("V2 aggregate: finalize can write NULL in every kind of aggregate", "[
 	                             "t(r)") == 1);
 }
 
+// ===========================================================================
+// ANY parameters record the type of their argument in exported states.
+// ===========================================================================
+
+namespace {
+
+// Accepts INTEGER arguments only, as a bind that dispatches on the argument type does.
+void IntegerOnlyBind(duckdb_v2_function_bind_info_handle info, duckdb_v2_aggregate_function_bind_info_handle,
+                     duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_logical_type_handle type = nullptr;
+	if (duckdb_v2_function_bind_get_arg_type(info, 0, &type, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	DUCKDB_V2_LOGICAL_TYPE_ID id = DUCKDB_V2_LOGICAL_TYPE_ID_INVALID;
+	auto rc = duckdb_v2_logical_type_get_id(type, &id, err);
+	duckdb_v2_logical_type_destroy(&type);
+	if (rc == DUCKDB_V2_ERROR_NONE && id != DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER) {
+		duckdb_v2_error_info_set_code(*err, DUCKDB_V2_ERROR_INPUT_INVALID);
+		std::string_view text = "any_int_sum takes INTEGER";
+		duckdb_v2_error_info_set_text(*err, text.data(), text.size());
+	}
+}
+
+} // namespace
+
+TEST_CASE("V2 aggregate: ANY parameters record the argument type of an exported state",
+          "[capi_v2][aggregate_function]") {
+	EnvFixture fx;
+	auto any = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_ANY);
+	auto bigint = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
+	auto function = MakeAggregate(fx.conn, "any_int_sum");
+	auto sig = AggSigOf(function);
+	AggSigParam(sig, "x", any);
+	REQUIRE(duckdb_v2_function_signature_set_return_type(sig, bigint, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_bind_callback(function, IntegerOnlyBind, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_size_callback(function, SumSize, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_init_callback(function, SumInit, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_update_callback(function, SumUpdate, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_combine_callback(function, SumCombine, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_finalize_callback(function, SumFinalize, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_state_type(function, bigint, DUCKDB_V2_AGGREGATE_STATE_LAYOUT_VALUE,
+	                                                    nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_aggregate_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_aggregate_function_destroy(&function);
+	duckdb_v2_logical_type_destroy(&any);
+	duckdb_v2_logical_type_destroy(&bigint);
+
+	// finalize, combine_aggr and combine rebind with a NULL of the recorded INTEGER type, which the bind accepts
+	const int64_t total = 5000LL * 4999 / 2;
+	REQUIRE(AggQueryI64(fx.conn, "SELECT finalize(any_int_sum(r::INTEGER) EXPORT_STATE) FROM range(5000) t(r)") ==
+	        total);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT finalize(combine_aggr(s)) FROM (SELECT any_int_sum(r::INTEGER) EXPORT_STATE "
+	                             "s FROM range(5000) t(r) GROUP BY r % 7)") == total);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT finalize(combine(a, b)) FROM (SELECT any_int_sum(1::INTEGER) EXPORT_STATE a, "
+	                             "any_int_sum(2::INTEGER) EXPORT_STATE b FROM range(10))") == 30);
+	// The exported type names the argument type
+	REQUIRE(AggQueryI64(fx.conn, "SELECT contains(typeof(any_int_sum(1::INTEGER) EXPORT_STATE), "
+	                             "'any_int_sum(INTEGER)')::BIGINT") == 1);
+	// Other types are still refused by the bind
+	REQUIRE(RunSql(fx.conn, "SELECT any_int_sum(1::BIGINT)") == DUCKDB_V2_ERROR_INPUT_INVALID);
+}
+
 } // namespace test_capi_v2
