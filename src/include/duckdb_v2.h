@@ -1712,6 +1712,28 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_interrupt_check(duckdb_v2_context
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves when the transaction of a context began: the value of `get_current_timestamp()` in that transaction.
+ *
+ * Every statement of a transaction sees the same start time, e.g. for functions that return the current time of the
+ * transaction, or to read data as of that time. Fails with `ERROR_INPUT_INVALID` when the context has no active
+ * transaction.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param context The context whose transaction to read.
+ * @param micros Receives the start time, as a TIMESTAMP WITH TIME ZONE - microseconds since the epoch.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_get_transaction_start_time(duckdb_v2_context_handle context,
+                                                                          int64_t *micros,
+                                                                          duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Destroys the connection.
  *
  * Always succeeds. Releases the connection's reference on the underlying database instance, which survives for as long

@@ -151,6 +151,12 @@ void NowishExec(ScalarFunction::ExecInput &input) {
 	ScalarExecutor::Execute<int64_t>(input, [&]() { return now[0]; });
 }
 
+// The transaction start time, read from the context
+void TxnStartExec(ScalarFunction::ExecInput &input) {
+	const auto start = input.GetContext().GetTransactionStartTime();
+	ScalarExecutor::Execute<int64_t>(input, [&]() { return start.micros; });
+}
+
 void StableBind(ScalarFunction::BindInput &input) {
 	input.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
 	input.SetArgumentMonotonicity(0, FunctionMonotonicity::UNKNOWN);
@@ -301,6 +307,32 @@ TEST_CASE("Stable C++API: the stability and monotonicity of a call", "[cpp_api]"
 	REQUIRE(first == second);
 	REQUIRE(first == CollectBigints(conn.Execute("SELECT epoch_us(get_current_timestamp())")));
 	conn.Execute("COMMIT").Drain();
+}
+
+TEST_CASE("Stable C++API: the context reports the transaction start time", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	auto txn_start = ScalarFunction::Create(factory);
+	txn_start.SetName("txn_start").SetExecCallback(TxnStartExec);
+	txn_start.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
+	txn_start.GetSignature().SetReturnType(factory.ParseType("BIGINT"));
+	conn.Register(txn_start);
+
+	// The same in every statement of a transaction, and equal to get_current_timestamp()
+	conn.Execute("BEGIN").Drain();
+	auto first = CollectBigints(conn.Execute("SELECT txn_start()"));
+	conn.Execute("CREATE TABLE ts AS SELECT txn_start() AS t FROM range(3000)").Drain();
+	REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM ts WHERE t <> " + std::to_string(first[0]))) ==
+	        std::vector<int64_t> {0});
+	REQUIRE(first == CollectBigints(conn.Execute("SELECT epoch_us(get_current_timestamp())")));
+	conn.Execute("COMMIT").Drain();
+	// A later transaction starts later
+	REQUIRE(CollectBigints(conn.Execute("SELECT (txn_start() >= " + std::to_string(first[0]) + ")::BIGINT")) ==
+	        std::vector<int64_t> {1});
+	REQUIRE(CollectBigints(conn.Execute("SELECT (txn_start() = epoch_us(get_current_timestamp()))::BIGINT")) ==
+	        std::vector<int64_t> {1});
 }
 
 TEST_CASE("Stable C++API: a long callback can be interrupted", "[cpp_api]") {

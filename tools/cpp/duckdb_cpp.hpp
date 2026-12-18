@@ -101,6 +101,7 @@ class ArrowExporter;
 struct TypeParam;
 struct NamedParam;
 struct ArrowFormat;
+struct timestamp_tz_t;
 
 enum class LogicalTypeId : uint32_t;
 enum class CastMode : uint8_t;
@@ -750,6 +751,11 @@ public:
 	/// Throws `InterruptException` when the query of this context was interrupted, e.g. canceled or past the
 	/// `max_execution_time` setting. A callback that runs long without returning calls it now and then. Cheap.
 	auto InterruptCheck() const -> void;
+
+	/// When the transaction of this context began: the value of `get_current_timestamp()` in it, the same for every
+	/// statement of the transaction. Unstable API.
+	/// @throws Exception When the context has no active transaction.
+	auto GetTransactionStartTime() const -> timestamp_tz_t;
 
 	/// Writes a message to DuckDB's log, readable through `SELECT * FROM duckdb_logs`.
 	/// Whether the entry is recorded is up to the database's log configuration; a message it filters out is dropped
