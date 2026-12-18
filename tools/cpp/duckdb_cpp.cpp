@@ -10010,6 +10010,33 @@ static_assert(static_cast<uint8_t>(VirtualSchemaEntry::Alteration::ADD_COLUMN) =
 static_assert(static_cast<uint8_t>(VirtualSchemaEntry::Alteration::DROP_COLUMN) ==
                   DUCKDB_V2_VCATALOG_TABLE_ALTERATION_DROP_COLUMN,
               "VirtualSchemaEntry::Alteration::DROP_COLUMN mismatch");
+static_assert(static_cast<uint8_t>(VirtualSchemaEntry::Alteration::SET_COLUMN_TYPE) ==
+                  DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_COLUMN_TYPE,
+              "VirtualSchemaEntry::Alteration::SET_COLUMN_TYPE mismatch");
+static_assert(static_cast<uint8_t>(VirtualSchemaEntry::Alteration::SET_COLUMN_DEFAULT) ==
+                  DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_COLUMN_DEFAULT,
+              "VirtualSchemaEntry::Alteration::SET_COLUMN_DEFAULT mismatch");
+static_assert(static_cast<uint8_t>(VirtualSchemaEntry::Alteration::SET_COLUMN_NOT_NULL) ==
+                  DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_COLUMN_NOT_NULL,
+              "VirtualSchemaEntry::Alteration::SET_COLUMN_NOT_NULL mismatch");
+static_assert(static_cast<uint8_t>(VirtualSchemaEntry::Alteration::DROP_COLUMN_NOT_NULL) ==
+                  DUCKDB_V2_VCATALOG_TABLE_ALTERATION_DROP_COLUMN_NOT_NULL,
+              "VirtualSchemaEntry::Alteration::DROP_COLUMN_NOT_NULL mismatch");
+static_assert(static_cast<uint8_t>(VirtualSchemaEntry::Alteration::ADD_FIELD) ==
+                  DUCKDB_V2_VCATALOG_TABLE_ALTERATION_ADD_FIELD,
+              "VirtualSchemaEntry::Alteration::ADD_FIELD mismatch");
+static_assert(static_cast<uint8_t>(VirtualSchemaEntry::Alteration::DROP_FIELD) ==
+                  DUCKDB_V2_VCATALOG_TABLE_ALTERATION_DROP_FIELD,
+              "VirtualSchemaEntry::Alteration::DROP_FIELD mismatch");
+static_assert(static_cast<uint8_t>(VirtualSchemaEntry::Alteration::RENAME_FIELD) ==
+                  DUCKDB_V2_VCATALOG_TABLE_ALTERATION_RENAME_FIELD,
+              "VirtualSchemaEntry::Alteration::RENAME_FIELD mismatch");
+static_assert(static_cast<uint8_t>(VirtualSchemaEntry::Alteration::SET_PARTITIONED_BY) ==
+                  DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_PARTITIONED_BY,
+              "VirtualSchemaEntry::Alteration::SET_PARTITIONED_BY mismatch");
+static_assert(static_cast<uint8_t>(VirtualSchemaEntry::Alteration::SET_SORTED_BY) ==
+                  DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_SORTED_BY,
+              "VirtualSchemaEntry::Alteration::SET_SORTED_BY mismatch");
 
 auto VirtualSchemaEntry::TableAlterInput::GetKind() const -> Alteration {
 	DUCKDB_V2_VCATALOG_TABLE_ALTERATION kind = DUCKDB_V2_VCATALOG_TABLE_ALTERATION_RENAME_TABLE;
@@ -10021,6 +10048,40 @@ auto VirtualSchemaEntry::TableAlterInput::GetKind() const -> Alteration {
 auto VirtualSchemaEntry::TableAlterInput::GetColumnName() const -> std::string_view {
 	return BorrowString(duckdb_v2_vcatalog_table_alter_get_column_name,
 	                    static_cast<duckdb_v2_vcatalog_table_alter_info_handle>(info));
+}
+
+auto VirtualSchemaEntry::TableAlterInput::GetColumnPath() const -> std::vector<std::string_view> {
+	auto handle = static_cast<duckdb_v2_vcatalog_table_alter_info_handle>(info);
+	idx_t length = 0;
+	CheckedAPICall(duckdb_v2_vcatalog_table_alter_get_column_path_length, handle, &length);
+	std::vector<std::string_view> path;
+	for (idx_t i = 0; i < length; i++) {
+		path.push_back(BorrowString(duckdb_v2_vcatalog_table_alter_get_column_path_element, handle, i));
+	}
+	return path;
+}
+
+auto VirtualSchemaEntry::TableAlterInput::GetUsingExpression() const -> std::optional<std::string_view> {
+	const char *sql = nullptr;
+	idx_t sql_length = 0;
+	bool present = false;
+	CheckedAPICall(duckdb_v2_vcatalog_table_alter_get_using_expression,
+	               static_cast<duckdb_v2_vcatalog_table_alter_info_handle>(info), &sql, &sql_length, &present);
+	if (!present) {
+		return std::nullopt;
+	}
+	return std::string_view(sql, sql_length);
+}
+
+auto VirtualSchemaEntry::TableAlterInput::GetKeys() const -> std::vector<std::string_view> {
+	auto handle = static_cast<duckdb_v2_vcatalog_table_alter_info_handle>(info);
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_vcatalog_table_alter_get_key_count, handle, &count);
+	std::vector<std::string_view> keys;
+	for (idx_t i = 0; i < count; i++) {
+		keys.push_back(BorrowString(duckdb_v2_vcatalog_table_alter_get_key, handle, i));
+	}
+	return keys;
 }
 
 auto VirtualSchemaEntry::TableAlterInput::GetNewName() const -> std::string_view {

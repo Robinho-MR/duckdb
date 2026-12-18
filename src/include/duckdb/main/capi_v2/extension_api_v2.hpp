@@ -2275,6 +2275,19 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_new_name)
 	(duckdb_v2_vcatalog_table_alter_info_handle info, const char **name, idx_t *name_length,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_column_path_element)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, idx_t index, const char **name, idx_t *name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_column_path_length)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, idx_t *length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_key)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, idx_t index, const char **sql, idx_t *sql_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_key_count)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_using_expression)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, const char **sql, idx_t *sql_length, bool *present,
+	 duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3277,6 +3290,13 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_vcatalog_table_alter_get_column_type = duckdb_v2_vcatalog_table_alter_get_column_type;
 	result.duckdb_v2_vcatalog_table_alter_get_kind = duckdb_v2_vcatalog_table_alter_get_kind;
 	result.duckdb_v2_vcatalog_table_alter_get_new_name = duckdb_v2_vcatalog_table_alter_get_new_name;
+	result.duckdb_v2_vcatalog_table_alter_get_column_path_element =
+	    duckdb_v2_vcatalog_table_alter_get_column_path_element;
+	result.duckdb_v2_vcatalog_table_alter_get_column_path_length =
+	    duckdb_v2_vcatalog_table_alter_get_column_path_length;
+	result.duckdb_v2_vcatalog_table_alter_get_key = duckdb_v2_vcatalog_table_alter_get_key;
+	result.duckdb_v2_vcatalog_table_alter_get_key_count = duckdb_v2_vcatalog_table_alter_get_key_count;
+	result.duckdb_v2_vcatalog_table_alter_get_using_expression = duckdb_v2_vcatalog_table_alter_get_using_expression;
 	return result;
 }
 

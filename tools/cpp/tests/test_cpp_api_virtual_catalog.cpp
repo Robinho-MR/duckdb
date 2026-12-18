@@ -407,7 +407,8 @@ void MemSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 	if (kind == Alteration::RENAME_COLUMN || kind == Alteration::DROP_COLUMN) {
 		column_name = std::string(input.GetColumnName());
 	}
-	if (kind != Alteration::DROP_COLUMN) {
+	if (kind == Alteration::RENAME_TABLE || kind == Alteration::RENAME_COLUMN || kind == Alteration::ADD_COLUMN ||
+	    kind == Alteration::ADD_FIELD || kind == Alteration::RENAME_FIELD) {
 		new_name = std::string(input.GetNewName());
 	}
 	std::string record;
@@ -429,6 +430,54 @@ void MemSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 	case Alteration::DROP_COLUMN:
 		record = "drop " + column_name;
 		break;
+	default: {
+		// Recorded only: the table stays as it is
+		std::string path;
+		if (kind != Alteration::SET_PARTITIONED_BY && kind != Alteration::SET_SORTED_BY) {
+			for (auto name : input.GetColumnPath()) {
+				path += (path.empty() ? "" : ".") + std::string(name);
+			}
+		}
+		switch (kind) {
+		case Alteration::SET_COLUMN_TYPE: {
+			record = "set type " + path + " " + input.GetColumnType().ToText();
+			auto using_expression = input.GetUsingExpression();
+			if (using_expression) {
+				record += " using " + std::string(*using_expression);
+			}
+			break;
+		}
+		case Alteration::SET_COLUMN_DEFAULT: {
+			auto column_default = input.GetColumnDefault();
+			record = "set default " + path + " " + (column_default ? std::string(*column_default) : "none");
+			break;
+		}
+		case Alteration::SET_COLUMN_NOT_NULL:
+			record = "set not null " + path;
+			break;
+		case Alteration::DROP_COLUMN_NOT_NULL:
+			record = "drop not null " + path;
+			break;
+		case Alteration::ADD_FIELD:
+			record = "add field " + path + " " + new_name + " " + input.GetColumnType().ToText();
+			break;
+		case Alteration::DROP_FIELD:
+			record = "drop field " + path;
+			break;
+		case Alteration::RENAME_FIELD:
+			record = "rename field " + path + " to " + new_name;
+			break;
+		default: {
+			record = kind == Alteration::SET_PARTITIONED_BY ? "partition by" : "sort by";
+			for (auto key : input.GetKeys()) {
+				record += " " + std::string(key);
+			}
+			break;
+		}
+		}
+		observed.alterations.push_back(record);
+		return;
+	}
 	}
 	observed.alterations.push_back(record);
 
@@ -834,15 +883,45 @@ TEST_CASE("Stable C++API: virtual catalog alters tables", "[cpp_api][cpp_api_vca
 	REQUIRE(observed.alterations.empty());
 
 	// What a table alteration cannot express is not supported
-	const char *statements[] = {"ALTER TABLE mem.main.moved ALTER COLUMN third TYPE INTEGER",
-	                            "ALTER TABLE mem.main.moved ALTER COLUMN third SET DEFAULT 5",
-	                            "ALTER TABLE mem.main.moved ALTER COLUMN third SET NOT NULL",
+	const char *statements[] = {"ALTER TABLE mem.main.moved ADD CONSTRAINT u UNIQUE (third)",
 	                            "ALTER TABLE mem.main.moved ADD COLUMN doubled BIGINT AS (third * 2)"};
 	for (auto statement : statements) {
 		INFO(statement);
 		REQUIRE_THROWS_WITH(conn.Execute(statement).Drain(), Catch::Matchers::Contains("not supported"));
 	}
 	REQUIRE(observed.alterations.empty());
+}
+
+TEST_CASE("Stable C++API: virtual catalog alters columns, fields, partitioning and sort order",
+          "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem)").Drain();
+	conn.Execute("CREATE TABLE mem.main.made (id BIGINT, s STRUCT(x BIGINT, y BIGINT))").Drain();
+	const char *statements[] = {"ALTER TABLE mem.main.made ALTER COLUMN id TYPE INTEGER",
+	                            "ALTER TABLE mem.main.made ALTER COLUMN id TYPE VARCHAR USING id || '!'",
+	                            "ALTER TABLE mem.main.made ALTER COLUMN id SET DEFAULT 5",
+	                            "ALTER TABLE mem.main.made ALTER COLUMN id DROP DEFAULT",
+	                            "ALTER TABLE mem.main.made ALTER COLUMN id SET NOT NULL",
+	                            "ALTER TABLE mem.main.made ALTER COLUMN id DROP NOT NULL",
+	                            "ALTER TABLE mem.main.made ADD COLUMN s.z VARCHAR",
+	                            "ALTER TABLE mem.main.made DROP COLUMN s.y",
+	                            "ALTER TABLE mem.main.made RENAME COLUMN s.x TO w",
+	                            "ALTER TABLE mem.main.made SET PARTITIONED BY (id)",
+	                            "ALTER TABLE mem.main.made SET SORTED BY (id DESC)",
+	                            "ALTER TABLE mem.main.made RESET SORTED BY"};
+	for (auto statement : statements) {
+		INFO(statement);
+		conn.Execute(statement).Drain();
+	}
+	REQUIRE(observed.alterations ==
+	        std::vector<std::string> {"set type id INTEGER", "set type id VARCHAR using (id || '!')",
+	                                  "set default id 5", "set default id none", "set not null id", "drop not null id",
+	                                  "add field s z VARCHAR", "drop field s.y", "rename field s.x to w",
+	                                  "partition by id", "sort by id DESC", "sort by"});
+	REQUIRE_THROWS_WITH(conn.Execute("ALTER TABLE mem.main.made DROP COLUMN s.q").Drain(),
+	                    Catch::Matchers::Contains("does not have a field"));
 }
 
 TEST_CASE("Stable C++API: virtual catalog tables are not altered unless the schema does",
