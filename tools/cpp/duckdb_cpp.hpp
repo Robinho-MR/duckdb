@@ -9085,6 +9085,9 @@ public:
 		auto IsColumnNotNull(idx_t index) const -> bool;
 		/// The default of a column as SQL text, in DuckDB's dialect; nothing when the column has none.
 		auto GetColumnDefault(idx_t index) const -> std::optional<std::string_view>;
+		/// The expression of a generated column as SQL text, in DuckDB's dialect; nothing for other columns. DuckDB
+		/// does not compute it: declare the column `ColumnValue::REMOTE_GENERATED` in the table built for it.
+		auto GetColumnGenerated(idx_t index) const -> std::optional<std::string_view>;
 		/// How many constraints the table has besides `NOT NULL`.
 		auto GetConstraintCount() const -> idx_t;
 		/// A constraint as SQL text, in DuckDB's dialect, e.g. `PRIMARY KEY(id)`. Borrowed, valid only for the call.
@@ -9168,6 +9171,16 @@ class VirtualTableInfo {
 	friend class VirtualTableEntry;
 
 public:
+	/// Who fills in the value of a column a statement does not write.
+	enum class ColumnValue : uint8_t {
+		/// DuckDB, from the column's default (`SetColumnDefault`), or NULL without one.
+		DUCKDB_DEFAULT = 0,
+		/// The backing store, from a default of its own: an `INSERT` leaving the column out does not send it.
+		REMOTE_DEFAULT = 1,
+		/// The backing store, always: read like any other column, never written.
+		REMOTE_GENERATED = 2,
+	};
+
 	explicit VirtualTableInfo(std::string name_p) : name(std::move(name_p)) {
 	}
 
@@ -9189,6 +9202,15 @@ public:
 	/// `TableCreateInput::GetColumnDefault` hands out.
 	auto SetColumnDefault(idx_t index, std::string sql) & -> VirtualTableInfo & {
 		column_defaults.emplace_back(index, std::move(sql));
+		return *this;
+	}
+
+	/// Sets who fills in the column at `index` when a statement does not write it. With a remote kind, DuckDB never
+	/// evaluates the column's default, which then only shows e.g. in `DESCRIBE`, and may be SQL DuckDB cannot parse.
+	/// An `INSERT` leaving out a `REMOTE_DEFAULT` column does not send it; a `REMOTE_GENERATED` column is never sent,
+	/// and naming it in an `INSERT` or `UPDATE` fails.
+	auto SetColumnValue(idx_t index, ColumnValue value) & -> VirtualTableInfo & {
+		column_values.emplace_back(index, value);
 		return *this;
 	}
 
@@ -9257,6 +9279,7 @@ private:
 	std::vector<LogicalType> column_types;
 	std::vector<idx_t> not_null_columns;
 	std::vector<std::pair<idx_t, std::string>> column_defaults;
+	std::vector<std::pair<idx_t, ColumnValue>> column_values;
 	std::vector<std::string> constraints;
 	std::optional<std::string> comment;
 	std::vector<std::pair<idx_t, std::string>> column_comments;
@@ -9358,7 +9381,7 @@ public:
 	public:
 		/// What the statement does.
 		auto GetKind() const -> Modification;
-		/// How many columns of the table the batches hold first: every column for an insert, the columns assigned
+		/// How many columns of the table the batches hold first: every column sent for an insert, the columns assigned
 		/// for an update, none for a delete.
 		auto GetColumnCount() const -> idx_t;
 		/// How many columns of the row identity the batches hold after those: the row identity for an update or a
@@ -9371,6 +9394,9 @@ public:
 		/// Sets the type the column at a position arrives in: DuckDB casts the values to it. Defaults to the type
 		/// of the column.
 		auto SetColumnType(idx_t position, const LogicalType &type) -> void;
+		/// Whether the statement returns the rows it changes (`RETURNING`): `Sink` then reports them with
+		/// `SinkInput::GetReturningChunk`.
+		auto IsReturning() const -> bool;
 
 	private:
 		ModifyBeginInput(void *info, void *transaction, void *context);
@@ -9406,6 +9432,11 @@ public:
 	public:
 		/// The batch to write. Borrowed, valid only for the call.
 		auto GetChunk() const -> DataChunk;
+		/// For a statement with `RETURNING`, the chunk to report the rows of the batch in: every column of the table,
+		/// then for a delete the virtual columns (the `rowid` first, then those of `AddVirtualColumn` in order). Write
+		/// each row as stored after an insert or update, or as it was before a delete, and size the first vector to
+		/// the number of rows written. Borrowed, valid only for the call. Fails without `RETURNING`.
+		auto GetReturningChunk() const -> DataChunk;
 
 	private:
 		SinkInput(void *info, void *transaction, void *context);

@@ -19,9 +19,14 @@ module: vcatalog_modify
 # `[[vcatalog_table_builder_add_constraint]]`); DuckDB checks neither these nor the other constraints itself, the
 # backing store does.
 #
+# Columns whose values the backing store fills in, such as an auto-increment key or a column it computes, are declared
+# with `[[vcatalog_table_builder_set_column_value]]`: DuckDB then leaves them out of the rows instead of evaluating a
+# default.
+#
 # The callbacks of one modification never run concurrently, and the modifications of the actions of a `MERGE INTO` run
 # one after the other: an action begins once the one before it finished. The callbacks run in the transaction of the
-# statement, which rolls back with it. `RETURNING` is not supported.
+# statement, which rolls back with it. A statement with `RETURNING` returns the rows the sink callback reports, see
+# `[[vcatalog_table_modify_sink_get_returning_chunk]]`.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Handles
@@ -64,6 +69,25 @@ enums:
         value: 2
         description: |
           `UPDATE`: the sink callback receives the new values of the updated columns and the row identity of the rows.
+
+  VCATALOG_COLUMN_VALUE:
+    description: |
+      Who fills in the value of a column of a table of a vcatalog that a statement does not write, see
+      `[[vcatalog_table_builder_set_column_value]]`.
+    values:
+      VCATALOG_COLUMN_VALUE_DUCKDB:
+        value: 0
+        description: |
+          DuckDB: an `INSERT` that leaves the column out writes its default (see
+          `[[vcatalog_table_builder_set_column_default]]`), or NULL without one. The default.
+      VCATALOG_COLUMN_VALUE_REMOTE_DEFAULT:
+        value: 1
+        description: |
+          The backing store, from a default of its own: an `INSERT` that leaves the column out does not send it.
+      VCATALOG_COLUMN_VALUE_REMOTE_GENERATED:
+        value: 2
+        description: |
+          The backing store, always: the column is read like any other but never written, as a generated column.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Callbacks
@@ -306,6 +330,45 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_table_builder_set_column_value:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets who fills in the value of a column of the table being built when a statement does not write it. Defaults to
+      `VCATALOG_COLUMN_VALUE_DUCKDB`.
+
+      With `VCATALOG_COLUMN_VALUE_REMOTE_DEFAULT`, the backing store applies a default of its own, e.g. an
+      auto-increment key, a sequence or `CURRENT_TIMESTAMP`. An `INSERT` that leaves the column out of its column list
+      does not send it: `[[vcatalog_table_modify_begin_get_column_index]]` does not list it, and the sink chunk lacks
+      it. A column the statement lists is sent as given, a NULL included. In a `VALUES` list, `DEFAULT` for the column
+      counts as leaving it out when every row writes `DEFAULT` there; a statement mixing `DEFAULT` and values for the
+      column fails as not supported, as does `UPDATE ... SET column = DEFAULT`. An `INSERT ... DEFAULT VALUES` into a
+      table whose columns all have this kind sends a chunk without columns, with one row.
+
+      With `VCATALOG_COLUMN_VALUE_REMOTE_GENERATED`, the backing store computes the column. The scan reads it like any
+      other column, but an `INSERT` without a column list leaves it out (the values given are for the other columns),
+      and naming it in the column list of an `INSERT` or the `SET` of an `UPDATE` fails.
+
+      For both kinds, DuckDB never evaluates the default set with `[[vcatalog_table_builder_set_column_default]]`, which
+      only shows in e.g. `DESCRIBE`. An `INSERT ... ON CONFLICT` or a `MERGE INTO` that leaves out such a column fails
+      as not supported. Fails if the index is out of bounds.
+    parameters:
+      builder:
+        type: vcatalog_table_builder
+        description: The builder of the table.
+      index:
+        type: idx
+        description: The index of the column, in the order the columns were added.
+      value:
+        type: VCATALOG_COLUMN_VALUE
+        description: Who fills in the value of the column.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_table_builder_set_row_id:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-17"]
@@ -355,13 +418,37 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_table_modify_begin_is_returning:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves whether the statement returns the rows it changes (`RETURNING`). The sink callback of such a
+      modification then reports every row it inserts, updates or deletes, see
+      `[[vcatalog_table_modify_sink_get_returning_chunk]]`. A `CREATE TABLE ... AS` never returns rows.
+    parameters:
+      info:
+        type: vcatalog_table_modify_begin_info
+        description: The info handle.
+      returning:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the statement returns the rows it changes.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_table_modify_begin_get_column_count:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-17"]
     description: |
-      Retrieves how many columns of the table the modification writes: every column of the table for an insert, the
-      columns the `SET` clause assigns for an update, and none for a delete. The sink callback receives them first, then
-      the columns of the row identity, see `[[vcatalog_table_modify_begin_get_identity_count]]`.
+      Retrieves how many columns of the table the modification writes: for an insert every column of the table except
+      those the backing store fills in and the statement leaves out (see `[[vcatalog_table_builder_set_column_value]]`),
+      the columns the `SET` clause assigns for an update, and none for a delete. The sink callback receives them first,
+      then the columns of the row identity, see `[[vcatalog_table_modify_begin_get_identity_count]]`.
     parameters:
       info:
         type: vcatalog_table_modify_begin_info
@@ -405,8 +492,8 @@ functions:
       - ["unstable", "v2.1.0", "2026-12-17"]
     description: |
       Retrieves which column the sink callback receives at the given position. A position below the column count is a
-      column the modification writes, given as its index in the table; the columns of an insert are those of the table,
-      in order. A position after those is a column of the row identity, given as in
+      column the modification writes, given as its index in the table; the columns of an insert are those of the table
+      it sends, in order. A position after those is a column of the row identity, given as in
       `[[vcatalog_table_builder_set_row_identity]]`. Fails if the position is out of bounds.
     parameters:
       info:
@@ -509,6 +596,38 @@ functions:
       for an update or a delete, the row identity of the rows. A delete receives the row identity only. An update
       receives the values of the row identity as they were before the update, also when it assigns a column of the
       identity.
+
+      The chunk is borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_table_modify_sink_info
+        description: The info handle.
+      chunk:
+        type: data_chunk
+        indirection: 1
+        kind: OUT
+        description: Receives the borrowed chunk.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_sink_get_returning_chunk:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves the chunk the sink callback reports the rows of the batch in, when the statement returns them (see
+      `[[vcatalog_table_modify_begin_is_returning]]`). Fails when it does not.
+
+      The chunk has a vector for every column of the table, in the order and the types of the table's columns. For a
+      delete, the virtual columns of the table follow: the `rowid` first if the table has one (see
+      `[[vcatalog_table_builder_set_row_id]]`), then those of `[[vcatalog_table_builder_add_virtual_column]]`, in the
+      order they were added. The callback writes a row for every row of the batch it inserted, updated or deleted, as
+      the backing store holds it after an insert or an update, values it filled in included, and as it was before a
+      delete. It sets the size of the first vector to the number of rows it wrote, at most the number of rows of the
+      batch. The chunk starts empty for every batch.
 
       The chunk is borrowed and valid only for the duration of the callback.
     parameters:

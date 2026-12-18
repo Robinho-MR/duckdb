@@ -57,6 +57,8 @@ public:
 	vector<vector<unique_ptr<Expression>>> insert_values;
 	//! Deprecated: The insertion map ([table_index -> index in result, or DConstants::INVALID_INDEX if not specified])
 	physical_index_vector_t<idx_t> column_index_map;
+	//! The columns the statement leaves out that the storage fills in (see TableCatalogEntry::GetColumnValueSource)
+	vector<PhysicalIndex> storage_filled_columns;
 	//! The expected types for the INSERT statement (obtained from the column types)
 	vector<LogicalType> expected_types;
 	//! The base table to insert into
