@@ -549,6 +549,11 @@ void SetTableFunctionProperty(FunctionStability &stability, TableFunctionReturnT
                               DUCKDB_V2_FUNCTION_PROPERTY_KEY key, DUCKDB_V2_FUNCTION_PROPERTY_VALUE value);
 void SetAggregateFunctionProperty(AggregateFunctionProperties &props, DUCKDB_V2_FUNCTION_PROPERTY_KEY key,
                                   DUCKDB_V2_FUNCTION_PROPERTY_VALUE value);
+//! The setting of FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS that `value` stands for
+auto ConvertKeepArgumentTypeParameters(DUCKDB_V2_FUNCTION_PROPERTY_KEY key, DUCKDB_V2_FUNCTION_PROPERTY_VALUE value)
+    -> bool;
+//! Binds the parameters declared as GEOMETRY or GEOGRAPHY without a CRS as the type of their argument
+void KeepArgumentTypeParameters(vector<LogicalType> &parameter_types, const vector<unique_ptr<Expression>> &arguments);
 //! Set / get a generic, named function property; shared by the scalar and aggregate entry points
 void SetGenericFunctionProperty(FunctionProperties &props, const char *name, idx_t name_length, const Value &value);
 //! Returns an owned copy of the property value, or nullptr if the property is not set

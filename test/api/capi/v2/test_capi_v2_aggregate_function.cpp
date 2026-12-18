@@ -761,6 +761,10 @@ TEST_CASE("V2 aggregate: function properties", "[capi_v2][aggregate_function]") 
 	REQUIRE(duckdb_v2_aggregate_function_set_property(function, DUCKDB_V2_FUNCTION_PROPERTY_AGG_DISTINCT_DEPENDENT,
 	                                                  DUCKDB_V2_FUNCTION_PROPERTY_AGG_DISTINCT_DEPENDENT_NO,
 	                                                  nullptr) == DUCKDB_V2_ERROR_NONE);
+	// An INTEGER parameter has no type parameters to keep: the property leaves it as declared.
+	REQUIRE(duckdb_v2_aggregate_function_set_property(
+	            function, DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS,
+	            DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS_YES, nullptr) == DUCKDB_V2_ERROR_NONE);
 
 	// A value that does not belong to the key is rejected.
 	REQUIRE(duckdb_v2_aggregate_function_set_property(function, DUCKDB_V2_FUNCTION_PROPERTY_AGG_ORDER_DEPENDENT,

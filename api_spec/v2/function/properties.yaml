@@ -51,6 +51,11 @@ enums:
         value: 0x010300
         description: "How the function interacts with collations on its arguments. Accepts the `FUNCTION_PROPERTY_COLLATION_HANDLING_*`
           values. Defaults to `PROPAGATE`."
+      FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS:
+        value: 0x010400
+        description: "Scalar and aggregate only. Whether a parameter declared as a parametric type without parameters binds
+          as the type of its argument, parameters included, instead of casting the argument to the declared type. Accepts
+          the `FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS_*` values. Defaults to `NO`."
       # AGGREGATE group (0x03xxxx)
       FUNCTION_PROPERTY_AGG_ORDER_DEPENDENT:
         value: 0x030000
@@ -108,6 +113,18 @@ enums:
       FUNCTION_PROPERTY_COLLATION_HANDLING_IGNORE:
         value: 0x010302
         description: "Collations are ignored by the function."
+      # FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS (0x010400)
+      FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS_NO:
+        value: 0x010400
+        description: "Arguments are cast to the declared parameter types (default). A `GEOMETRY('OGC:CRS84')` argument of
+          a `GEOMETRY` parameter is cast to `GEOMETRY`, which drops its coordinate reference system."
+      FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS_YES:
+        value: 0x010401
+        description: "After the overload is chosen, a parameter declared as `GEOMETRY` or `GEOGRAPHY` without a coordinate
+          reference system takes the type of its argument when the argument has the same type id, so no cast is inserted and
+          the callbacks see the argument's coordinate reference system in its type. Other parameters are cast as usual. The
+          rule covers only types whose parameters do not change the physical layout, and may be extended to more such types.
+          The return type is still the declared one, or the one the resolve types callback sets."
       # FUNCTION_PROPERTY_AGG_ORDER_DEPENDENT (0x030000)
       FUNCTION_PROPERTY_AGG_ORDER_DEPENDENT_YES:
         value: 0x030000
