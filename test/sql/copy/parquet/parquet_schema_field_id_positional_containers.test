@@ -1,0 +1,43 @@
+# name: test/sql/copy/parquet/parquet_schema_field_id_positional_containers.test
+# description: A field-id schema reads a list element or map entries the file gives no field id by position
+# group: [parquet]
+
+require parquet
+
+# field ids on the columns only, as Spark writes them
+statement ok
+COPY (
+	SELECT 1 AS id, [10, 11] AS l, MAP {'k': 100} AS m, [{'a': 1}] AS ls
+) TO '{TEST_DIR}/top_level_ids.parquet' (FIELD_IDS {id: 1, l: 2, m: 3, ls: 4});
+
+query IIII
+SELECT id, l, m, ls FROM read_parquet('{TEST_DIR}/top_level_ids.parquet', schema = MAP {
+	1: {name: 'id', type: 'INTEGER', default_value: NULL, children: NULL},
+	2: {name: 'l', type: 'BIGINT[]', default_value: NULL, children: MAP {
+		20: {name: 'element', type: 'BIGINT', default_value: NULL, children: NULL}}},
+	3: {name: 'm', type: 'MAP(VARCHAR, BIGINT)', default_value: NULL, children: MAP {
+		30: {name: 'key', type: 'VARCHAR', default_value: NULL, children: NULL},
+		31: {name: 'value', type: 'BIGINT', default_value: NULL, children: NULL}}},
+	4: {name: 'ls', type: 'STRUCT(a INTEGER)[]', default_value: NULL, children: MAP {
+		40: {name: 'element', type: 'STRUCT(a INTEGER)', default_value: NULL, children: MAP {
+			41: {name: 'a', type: 'INTEGER', default_value: 7, children: NULL}}}}}
+});
+----
+1	[10, 11]	{k=100}	[{'a': 7}]
+
+# a file that does name ids below the containers is still matched by them
+statement ok
+COPY (
+	SELECT [10, 11] AS l, MAP {'k': 100} AS m
+) TO '{TEST_DIR}/nested_ids.parquet' (FIELD_IDS {l: {__duckdb_field_id: 2, element: 5}, m: {__duckdb_field_id: 3, key: 6, value: 7}});
+
+query II
+SELECT l, m FROM read_parquet('{TEST_DIR}/nested_ids.parquet', schema = MAP {
+	2: {name: 'l', type: 'BIGINT[]', default_value: NULL, children: MAP {
+		20: {name: 'element', type: 'BIGINT', default_value: NULL, children: NULL}}},
+	3: {name: 'm', type: 'MAP(VARCHAR, BIGINT)', default_value: NULL, children: MAP {
+		6: {name: 'key', type: 'VARCHAR', default_value: NULL, children: NULL},
+		31: {name: 'value', type: 'BIGINT', default_value: 0, children: NULL}}}
+});
+----
+[NULL, NULL]	{k=0}
