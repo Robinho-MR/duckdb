@@ -5063,6 +5063,10 @@ public:
 		/// The exported states to read, of the state type. Read-only.
 		auto GetInput() const -> Vector;
 
+		/// The arena owning the memory of the states, to copy the input's variable-size data into; see
+		/// `UpdateInput::GetArena`. Unstable API.
+		auto GetArena() const -> Arena;
+
 	private:
 		explicit ImportInput(void *args) : args(args) {
 		}

@@ -1568,6 +1568,29 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  aggregate_function_import_get_arena:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Borrows the arena that owns the memory of the states being imported into, see
+      `[[aggregate_function_update_get_arena]]`: the states copy the variable-size data of the input into it.
+    parameters:
+      info:
+        type: aggregate_function_import_info
+        description: The import info handle.
+      arena:
+        type: arena
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the arena. Borrowed; valid only for the duration of the callback, the memory allocated
+          from it as long as the states.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Stats Callback Functions
   #---------------------------------------------------------------------------------------------------------------------

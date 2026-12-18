@@ -11658,6 +11658,26 @@ duckdb_v2_aggregate_function_import_get_input(duckdb_v2_aggregate_function_impor
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Borrows the arena that owns the memory of the states being imported into, see
+ * `duckdb_v2_aggregate_function_update_get_arena()`: the states copy the variable-size data of the input into it.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The import info handle.
+ * @param arena Receives the arena. Borrowed; valid only for the duration of the callback, the memory allocated from it
+ * as long as the states.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_import_get_arena(duckdb_v2_aggregate_function_import_info_handle info,
+                                              duckdb_v2_arena_handle *arena, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves the user data set via `duckdb_v2_aggregate_function_set_user_data()`.
  *
  * history:

@@ -706,3 +706,115 @@ TEST_CASE("Stable C++API: aggregate state type validation", "[cpp_api]") {
 		REQUIRE_THROWS(conn.Execute("SELECT v2_no_state_type(true) EXPORT_STATE").Drain());
 	}
 }
+
+// ---------------------------------------------------------------------------
+// v2_arena_max(VARCHAR) -> VARCHAR: the greatest string, a CUSTOM VARCHAR state
+// whose bytes live in the state arena (also when imported), so there is no
+// destroy callback.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct ArenaMaxState {
+	varchar_t value;
+	bool is_set;
+};
+
+void ArenaMaxSize(AggregateFunction::SizeInput &input) {
+	input.SetStateSize(sizeof(ArenaMaxState));
+}
+
+void ArenaMaxInit(AggregateFunction::InitInput &input) {
+	auto states = input.GetStates();
+	for (idx_t i = 0; i < input.GetStateCount(); i++) {
+		new (states[i]) ArenaMaxState {varchar_t(), false};
+	}
+}
+
+// Keeps `value` in the state when it is greater, copying its bytes into `arena`
+void ArenaMaxAdd(ArenaMaxState &state, std::string_view value, Arena &arena) {
+	if (!state.is_set || value.compare(state.value.view()) > 0) {
+		state.value = arena.AddStringUnsafe(value);
+		state.is_set = true;
+	}
+}
+
+// Adds the valid rows of `vector` to state i, for row i
+void ArenaMaxAddRows(const Vector &vector, void **states, idx_t count, Arena &arena) {
+	EnsureViewable(vector);
+	const auto view = vector.GetView();
+	for (idx_t i = 0; i < count; i++) {
+		if (view.IsValid(i)) {
+			ArenaMaxAdd(*static_cast<ArenaMaxState *>(states[i]), view.Data<varchar_t>()[view.SelAt(i)].view(), arena);
+		}
+	}
+}
+
+void ArenaMaxUpdate(AggregateFunction::UpdateInput &input) {
+	auto arena = input.GetArena();
+	ArenaMaxAddRows(input.GetArg(0), input.GetStates(), input.GetRowCount(), arena);
+}
+
+void ArenaMaxCombine(AggregateFunction::CombineInput &input) {
+	auto sources = input.GetSources();
+	auto targets = input.GetTargets();
+	auto arena = input.GetArena();
+	for (idx_t i = 0; i < input.GetStateCount(); i++) {
+		const auto &source = *static_cast<const ArenaMaxState *>(sources[i]);
+		if (source.is_set) {
+			ArenaMaxAdd(*static_cast<ArenaMaxState *>(targets[i]), source.value.view(), arena);
+		}
+	}
+}
+
+// The finalize and the export write the same VARCHAR, NULL for an empty state
+void ArenaMaxFinalize(AggregateFunction::FinalizeInput &input) {
+	auto states = input.GetStates();
+	auto result = input.GetResult();
+	const auto offset = input.GetResultOffset();
+	for (idx_t i = 0; i < input.GetStateCount(); i++) {
+		const auto &state = *static_cast<const ArenaMaxState *>(states[i]);
+		if (!state.is_set) {
+			result.SetNull(offset + i);
+			continue;
+		}
+		result.AssignStringUnsafe(offset + i, state.value.view());
+	}
+}
+
+// The input is only valid during the callback: the state copies the bytes into its arena
+void ArenaMaxImport(AggregateFunction::ImportInput &input) {
+	auto arena = input.GetArena();
+	ArenaMaxAddRows(input.GetInput(), input.GetStates(), input.GetStateCount(), arena);
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: imported aggregate states keep their strings in the state arena", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	auto function = AggregateFunction::Create(factory);
+	function.SetName("v2_arena_max")
+	    .SetSizeCallback(ArenaMaxSize)
+	    .SetInitCallback(ArenaMaxInit)
+	    .SetUpdateCallback(ArenaMaxUpdate)
+	    .SetCombineCallback(ArenaMaxCombine)
+	    .SetFinalizeCallback(ArenaMaxFinalize)
+	    .SetStateExportCallback(ArenaMaxFinalize)
+	    .SetStateImportCallback(ArenaMaxImport)
+	    .SetStateType(factory.ParseType("VARCHAR"), AggregateFunction::StateLayout::CUSTOM);
+	function.GetSignature().AddParameter("x", factory.ParseType("VARCHAR")).SetReturnType(factory.ParseType("VARCHAR"));
+	conn.Register(function);
+	conn.Execute("CREATE TABLE strs AS SELECT r % 100 AS g, repeat('z', (r % 29)::INTEGER) || "
+	             "((r * 7919) % 10007)::VARCHAR AS s FROM range(20000) t(r)")
+	    .Drain();
+
+	// finalize and combine_aggr import the exported states
+	REQUIRE(QueryText(conn, "SELECT finalize(v2_arena_max(s) EXPORT_STATE) = max(s) FROM strs") == "true");
+	REQUIRE(QueryText(conn, "SELECT finalize(combine_aggr(st)) = (SELECT max(s) FROM strs) FROM "
+	                        "(SELECT g, v2_arena_max(s) EXPORT_STATE st FROM strs GROUP BY g)") == "true");
+	REQUIRE(QueryText(conn, "SELECT bool_and(a = m) FROM (SELECT g % 10 AS h, finalize(combine_aggr(st)) AS a, "
+	                        "max(m) AS m FROM (SELECT g, v2_arena_max(s) EXPORT_STATE st, max(s) m FROM strs "
+	                        "GROUP BY g) GROUP BY h)") == "true");
+}

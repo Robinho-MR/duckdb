@@ -5090,6 +5090,13 @@ auto AggregateFunction::ImportInput::GetInput() const -> Vector {
 	return detail::HandleFactory::Make<Vector>(vector);
 }
 
+auto AggregateFunction::ImportInput::GetArena() const -> Arena {
+	duckdb_v2_arena_handle arena = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_import_get_arena,
+	               static_cast<duckdb_v2_aggregate_function_import_info_handle>(args), &arena);
+	return detail::HandleFactory::Make<Arena>(arena);
+}
+
 void *AggregateFunction::StatsInput::GetBindDataInternal() const {
 	void *bind_data = nullptr;
 	CheckedAPICall(duckdb_v2_aggregate_function_stats_get_bind_data,

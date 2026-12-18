@@ -1337,6 +1337,7 @@ TEST_CASE("V2 aggregate: states keep their strings in the state arena", "[capi_v
 	duckdb_v2_arena_handle arena = nullptr;
 	REQUIRE(duckdb_v2_aggregate_function_update_get_arena(nullptr, &arena, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 	REQUIRE(duckdb_v2_aggregate_function_combine_get_arena(nullptr, &arena, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_aggregate_function_import_get_arena(nullptr, &arena, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 }
 
 } // namespace test_capi_v2
