@@ -11330,6 +11330,9 @@ VirtualTableEntry::VirtualTableEntry(VirtualSchemaEntry &schema_p, const Virtual
 	if (info.has_row_id) {
 		CheckedAPICall(duckdb_v2_vcatalog_table_builder_set_row_id, builder.handle, true);
 	}
+	if (info.update_all_columns) {
+		CheckedAPICall(duckdb_v2_vcatalog_table_builder_set_update_all_columns, builder.handle, true);
+	}
 	if (info.row_identity) {
 		CheckedAPICall(duckdb_v2_vcatalog_table_builder_set_row_identity, builder.handle, info.row_identity->data(),
 		               info.row_identity->size());

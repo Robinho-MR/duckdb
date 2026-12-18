@@ -283,11 +283,12 @@ public:
 	CV2VCatalogTable(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info,
 	                 shared_ptr<CV2UserData> state_p, shared_ptr<const CV2VCatalogScan> scan_p,
 	                 virtual_column_map_t virtual_columns_p, CV2VirtualColumnIds virtual_column_ids_p,
-	                 vector<column_t> row_identity_p, vector<ColumnValueSource> value_sources_p)
+	                 vector<column_t> row_identity_p, vector<ColumnValueSource> value_sources_p,
+	                 bool update_all_columns_p)
 	    : TableCatalogEntry(catalog, schema, info), state(std::move(state_p)), scan(std::move(scan_p)),
 	      virtual_columns(std::move(virtual_columns_p)), virtual_column_ids(std::move(virtual_column_ids_p)),
 	      row_identity(std::move(row_identity_p)), value_sources(std::move(value_sources_p)),
-	      columns(std::move(info.columns)) {
+	      update_all_columns(update_all_columns_p), columns(std::move(info.columns)) {
 		D_ASSERT(value_sources.size() == columns.LogicalColumnCount());
 	}
 
@@ -343,9 +344,12 @@ public:
 		return value_sources[column.index];
 	}
 
-	//! The backing store checks its own constraints: an update writes the columns it assigns, and nothing else
+	//! The backing store checks its own constraints: an update writes the columns it assigns, or all of them
 	void BindUpdateConstraints(Binder &binder, LogicalGet &get, LogicalProjection &proj, LogicalUpdate &update,
 	                           ClientContext &context) override {
+		if (update_all_columns) {
+			LogicalUpdate::BindAllColumns(*this, get, proj, update);
+		}
 	}
 
 	//! The primary key and the UNIQUE constraints, which ON CONFLICT and MERGE INTO match rows by
@@ -389,6 +393,8 @@ private:
 	const vector<column_t> row_identity;
 	//! Who fills in each column a statement does not write
 	const vector<ColumnValueSource> value_sources;
+	//! An update writes every column, not only the ones it assigns
+	const bool update_all_columns;
 	const ColumnList columns;
 };
 
@@ -659,6 +665,10 @@ public:
 		row_identity = std::move(identity);
 	}
 
+	void SetUpdateAllColumns(bool update_all_columns_p) {
+		update_all_columns = update_all_columns_p;
+	}
+
 	void SetRowId(bool has_row_id_p) {
 		has_row_id = has_row_id_p;
 		if (has_row_id) {
@@ -830,7 +840,7 @@ public:
 		auto table_info = unique_ptr_cast<CreateInfo, CreateTableInfo>(info.Copy());
 		return make_uniq<CV2VCatalogTable>(schema.ParentCatalog(), schema, *table_info, std::move(state),
 		                                   std::move(scan), std::move(virtual_columns), std::move(virtual_column_ids),
-		                                   std::move(identity), value_sources);
+		                                   std::move(identity), value_sources, update_all_columns);
 	}
 
 public:
@@ -902,6 +912,7 @@ private:
 	//! The virtual columns added, in order
 	vector<TableColumn> added_virtual_columns;
 	bool has_row_id = false;
+	bool update_all_columns = false;
 	//! The row identity as the API numbers its columns
 	vector<idx_t> row_identity;
 	//! Who fills in each column a statement does not write
@@ -4931,6 +4942,13 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_set_column_value(duckdb_v2_vcat
 		}
 		Convert(builder)->SetColumnValue(index, source);
 	});
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_builder_set_update_all_columns(duckdb_v2_vcatalog_table_builder_handle builder,
+                                                        bool update_all_columns, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(builder);
+	return WithErrorHandler(err, [&]() { Convert(builder)->SetUpdateAllColumns(update_all_columns); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_set_row_id(duckdb_v2_vcatalog_table_builder_handle builder,

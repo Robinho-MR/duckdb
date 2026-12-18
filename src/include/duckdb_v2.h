@@ -29496,6 +29496,28 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_set_row_id(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Declares whether an `UPDATE` of the table writes every column of the row, for a backing store that rewrites whole
+ * rows (e.g. one that deletes the old row and writes the new one).
+ *
+ * With true, the sink callback of an update receives every column of the table, in order, as the columns the update
+ * assigns: the new value of each assigned column, and the current value of every other one. With false, it receives
+ * only the columns the `SET` clause assigns. Defaults to false.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param builder The builder of the table.
+ * @param update_all_columns Whether an update of the table writes every column.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_set_update_all_columns(
+    duckdb_v2_vcatalog_table_builder_handle builder, bool update_all_columns, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves what the modification does.
  *
  * history:

@@ -2618,6 +2618,8 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_using_expression)
 	(duckdb_v2_vcatalog_table_alter_info_handle info, const char **sql, idx_t *sql_length, bool *present,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_builder_set_update_all_columns)
+	(duckdb_v2_vcatalog_table_builder_handle builder, bool update_all_columns, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_create_get_key)
 	(duckdb_v2_vcatalog_table_create_info_handle info, DUCKDB_V2_VCATALOG_TABLE_CLAUSE clause, idx_t index,
 	 const char **sql, idx_t *sql_length, duckdb_v2_error_info_handle *err);
@@ -3810,6 +3812,8 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_vcatalog_table_alter_get_key = duckdb_v2_vcatalog_table_alter_get_key;
 	result.duckdb_v2_vcatalog_table_alter_get_key_count = duckdb_v2_vcatalog_table_alter_get_key_count;
 	result.duckdb_v2_vcatalog_table_alter_get_using_expression = duckdb_v2_vcatalog_table_alter_get_using_expression;
+	result.duckdb_v2_vcatalog_table_builder_set_update_all_columns =
+	    duckdb_v2_vcatalog_table_builder_set_update_all_columns;
 	result.duckdb_v2_vcatalog_table_create_get_key = duckdb_v2_vcatalog_table_create_get_key;
 	result.duckdb_v2_vcatalog_table_create_get_key_count = duckdb_v2_vcatalog_table_create_get_key_count;
 	result.duckdb_v2_vcatalog_table_create_get_option = duckdb_v2_vcatalog_table_create_get_option;

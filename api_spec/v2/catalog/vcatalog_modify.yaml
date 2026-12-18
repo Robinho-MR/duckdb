@@ -612,6 +612,30 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_table_builder_set_update_all_columns:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Declares whether an `UPDATE` of the table writes every column of the row, for a backing store that rewrites whole
+      rows (e.g. one that deletes the old row and writes the new one).
+
+      With true, the sink callback of an update receives every column of the table, in order, as the columns the update
+      assigns: the new value of each assigned column, and the current value of every other one. With false, it receives
+      only the columns the `SET` clause assigns. Defaults to false.
+    parameters:
+      builder:
+        type: vcatalog_table_builder
+        description: The builder of the table.
+      update_all_columns:
+        type: bool
+        description: Whether an update of the table writes every column.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Table Modify Begin Info
   #---------------------------------------------------------------------------------------------------------------------
