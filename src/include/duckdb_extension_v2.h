@@ -2682,6 +2682,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_modify_plan_callback)
 	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_modify_plan_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_transaction_precommit_callback)
+	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_transaction_precommit_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_column_path_element)
 	(duckdb_v2_vcatalog_table_alter_info_handle info, idx_t index, const char **name, idx_t *name_length,
 	 duckdb_v2_error_info_handle *err);
@@ -6160,6 +6163,10 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_set_table_modify_plan_callback                                                              \
 	duckdb_ext_api.duckdb_v2_vcatalog_set_table_modify_plan_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_set_transaction_precommit_callback                                                          \
+	duckdb_ext_api.duckdb_v2_vcatalog_set_transaction_precommit_callback
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_table_alter_get_column_path_element                                                         \

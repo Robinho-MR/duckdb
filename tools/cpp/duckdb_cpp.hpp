@@ -9287,6 +9287,13 @@ private:
 
 class VirtualCatalogTransaction : public detail::VirtualCatalogObject {
 public:
+	/// Called before a transaction that wrote to the database commits, while it is still open: statements may run in
+	/// it through `Context::ConnectInTransaction`, and may write to this database only. Called once per transaction,
+	/// before any database of it commits; not for a read-only transaction, nor at `ROLLBACK`. When it throws, the
+	/// transaction is rolled back (`Rollback` is called instead of `Commit`) and the error is reported. Does nothing
+	/// unless overridden.
+	/// @param context The context of the connection whose transaction commits. Borrowed, valid only for the call.
+	virtual auto PreCommit(Context &context) -> void;
 	/// Commits the transaction. When it throws, DuckDB calls `Rollback` and reports the error of the commit.
 	/// @param context The context of the connection, e.g. to read its settings. Its transaction has already ended, so
 	/// it must not run a statement. Borrowed, valid only for the call.

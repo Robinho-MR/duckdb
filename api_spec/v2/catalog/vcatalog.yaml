@@ -327,6 +327,27 @@ callbacks:
           on, but does not stop the transaction from ending.
     return_type: void
 
+  vcatalog_transaction_precommit_callback:
+    parameters:
+      transaction:
+        type: vcatalog_transaction
+        description: Borrowed handle to the transaction about to commit.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      context:
+        type: context
+        description: |
+          Borrowed handle to the context of the connection whose transaction commits. Never null. Its transaction is
+          still open: statements may run in it through a connection from `[[connection_create_in_transaction]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error aborts
+          the commit, after which the transaction is rolled back.
+    return_type: void
+
   vcatalog_schema_find_callback:
     parameters:
       info:
@@ -836,9 +857,11 @@ functions:
 
       The callback receives the context of the connection, e.g. to read its settings or to log. The connection's
       transaction has already ended when its databases commit, so the callback must not run a statement on that
-      connection. Reporting an error fails the commit. The rollback callback is then invoked for the same transaction,
-      and the error is reported to the client. A transaction spanning several attached databases commits them one after
-      the other; once one of them fails, the remaining ones are rolled back instead of committed.
+      connection: statements that belong to the commit run in the pre-commit callback, see
+      `[[vcatalog_set_transaction_precommit_callback]]`. Reporting an error fails the commit. The rollback callback is
+      then invoked for the same transaction, and the error is reported to the client. A transaction spanning several
+      attached databases commits them one after the other; once one of them fails, the remaining ones are rolled back
+      instead of committed.
 
       The transaction state is destroyed after the transaction ends, whether it committed or not.
     parameters:
@@ -880,6 +903,41 @@ functions:
       callback:
         type: vcatalog_transaction_rollback_callback
         description: The rollback callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_transaction_precommit_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Sets the optional pre-commit callback of the vcatalog, invoked before a transaction that wrote to a database of
+      its type commits: at `COMMIT`, or at the end of a statement in auto-commit mode.
+
+      It is the last point at which the transaction is still open. The callback may run statements in the transaction
+      through a connection from `[[connection_create_in_transaction]]`, e.g. to read state the transaction wrote, to
+      call a function of another attached database, or to write the rest of what the commit needs to this database. It
+      must destroy that connection before it returns. Statements it runs may write to this database only: a transaction
+      writes to at most one attached database.
+
+      The callback runs before any database of the transaction commits, for each database the transaction wrote to, in
+      the reverse order of the databases' first use, as the commits do. A transaction that wrote to no database of the
+      type does not invoke it, nor does `ROLLBACK`, nor a `COMMIT` of a transaction a failed statement invalidated. In a
+      transaction several connections share, it is invoked once, by the last connection to commit; in one a connection
+      from `[[connection_create_in_transaction]]` takes part in, by the connection that owns it.
+
+      Reporting an error aborts the commit: no database of the transaction commits, the rollback callbacks are invoked
+      instead of the commit callbacks, and the error is reported to the client.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the pre-commit callback of.
+      callback:
+        type: vcatalog_transaction_precommit_callback
+        description: The pre-commit callback to set.
       err:
         type: error_info
         indirection: 1

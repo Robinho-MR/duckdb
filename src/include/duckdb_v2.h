@@ -26038,6 +26038,11 @@ typedef void (*duckdb_v2_vcatalog_transaction_rollback_callback_fn)(duckdb_v2_vc
                                                                     duckdb_v2_context_handle context,
                                                                     duckdb_v2_error_info_handle *err);
 
+typedef void (*duckdb_v2_vcatalog_transaction_precommit_callback_fn)(duckdb_v2_vcatalog_transaction_handle transaction,
+                                                                     duckdb_v2_vcatalog_database_handle database,
+                                                                     duckdb_v2_context_handle context,
+                                                                     duckdb_v2_error_info_handle *err);
+
 typedef void (*duckdb_v2_vcatalog_schema_find_callback_fn)(duckdb_v2_vcatalog_schema_find_info_handle info,
                                                            duckdb_v2_vcatalog_database_handle database,
                                                            duckdb_v2_vcatalog_transaction_handle transaction,
@@ -26273,10 +26278,12 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_transaction_begin_callback(
  * commits: at `COMMIT`, or at the end of a statement in auto-commit mode.
  *
  * The callback receives the context of the connection, e.g. to read its settings or to log. The connection's
- * transaction has already ended when its databases commit, so the callback must not run a statement on that connection.
- * Reporting an error fails the commit. The rollback callback is then invoked for the same transaction, and the error is
- * reported to the client. A transaction spanning several attached databases commits them one after the other; once one
- * of them fails, the remaining ones are rolled back instead of committed.
+ * transaction has already ended when its databases commit, so the callback must not run a statement on that connection:
+ * statements that belong to the commit run in the pre-commit callback, see
+ * `duckdb_v2_vcatalog_set_transaction_precommit_callback()`. Reporting an error fails the commit. The rollback callback
+ * is then invoked for the same transaction, and the error is reported to the client. A transaction spanning several
+ * attached databases commits them one after the other; once one of them fails, the remaining ones are rolled back
+ * instead of committed.
  *
  * The transaction state is destroyed after the transaction ends, whether it committed or not.
  *
@@ -26322,6 +26329,40 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_transaction_commit_callback(
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_transaction_rollback_callback(
     duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_transaction_rollback_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional pre-commit callback of the vcatalog, invoked before a transaction that wrote to a database of its
+ * type commits: at `COMMIT`, or at the end of a statement in auto-commit mode.
+ *
+ * It is the last point at which the transaction is still open. The callback may run statements in the transaction
+ * through a connection from `duckdb_v2_connection_create_in_transaction()`, e.g. to read state the transaction wrote,
+ * to call a function of another attached database, or to write the rest of what the commit needs to this database. It
+ * must destroy that connection before it returns. Statements it runs may write to this database only: a transaction
+ * writes to at most one attached database.
+ *
+ * The callback runs before any database of the transaction commits, for each database the transaction wrote to, in the
+ * reverse order of the databases' first use, as the commits do. A transaction that wrote to no database of the type
+ * does not invoke it, nor does `ROLLBACK`, nor a `COMMIT` of a transaction a failed statement invalidated. In a
+ * transaction several connections share, it is invoked once, by the last connection to commit; in one a connection from
+ * `duckdb_v2_connection_create_in_transaction()` takes part in, by the connection that owns it.
+ *
+ * Reporting an error aborts the commit: no database of the transaction commits, the rollback callbacks are invoked
+ * instead of the commit callbacks, and the error is reported to the client.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the pre-commit callback of.
+ * @param callback The pre-commit callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_transaction_precommit_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_transaction_precommit_callback_fn callback,
     duckdb_v2_error_info_handle *err);
 #endif
 

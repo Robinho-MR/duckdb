@@ -140,6 +140,13 @@ struct VCatRecorder {
 	//! A statement the detach callback runs on a connection of its own, and whether it succeeded
 	std::string detach_sql;
 	bool detach_sql_ok = false;
+	idx_t precommits = 0;
+	//! The commits that had run when the last pre-commit ran
+	idx_t commits_at_precommit = 0;
+	bool fail_precommit = false;
+	//! A query the pre-commit runs in the transaction, and the rows it returned (-1 when it failed)
+	std::string precommit_sql;
+	int64_t precommit_sql_rows = 0;
 	//! The number of catalog states destroyed when the last detach callback ran
 	idx_t catalog_states_destroyed_at_detach = 0;
 	idx_t checkpoints = 0;
@@ -1735,6 +1742,41 @@ void DatabaseSize(duckdb_v2_vcatalog_database_size_info_handle info, duckdb_v2_v
 }
 
 // A vcatalog with every callback set, recording into `recorder`.
+void PreCommit(duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_database_handle database,
+               duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	void *user_data = nullptr;
+	void *catalog_state = nullptr;
+	void *transaction_state = nullptr;
+	if (duckdb_v2_vcatalog_database_get_user_data(database, &user_data, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_database_get_catalog_state(database, &catalog_state, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_transaction_get_state(transaction, &transaction_state, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &recorder = *static_cast<VCatRecorder *>(user_data);
+	auto guard = LockRecorder(recorder);
+	recorder.precommits++;
+	recorder.commits_at_precommit = recorder.commits;
+	if (!context) {
+		recorder.contexts_seen = false;
+	}
+	CheckStates(recorder, catalog_state, transaction_state);
+	if (!recorder.precommit_sql.empty()) {
+		// The transaction is still open: a connection in it sees what it wrote
+		duckdb_v2_connection_handle conn = nullptr;
+		duckdb_v2_result_handle result = nullptr;
+		recorder.precommit_sql_rows = -1;
+		if (duckdb_v2_connection_create_in_transaction(context, &conn, nullptr) == DUCKDB_V2_ERROR_NONE &&
+		    Query(conn, recorder.precommit_sql, &result) == DUCKDB_V2_ERROR_NONE) {
+			recorder.precommit_sql_rows = static_cast<int64_t>(DrainRowCount(result));
+		}
+		duckdb_v2_result_destroy(&result);
+		duckdb_v2_connection_destroy(&conn);
+	}
+	if (recorder.fail_precommit) {
+		VCatalogFail(err, "pre-commit refused");
+	}
+}
+
 duckdb_v2_vcatalog_handle MakeVCatalog(duckdb_v2_factory_handle factory, std::string_view name,
                                        VCatRecorder *recorder) {
 	duckdb_v2_vcatalog_handle vcatalog = nullptr;
@@ -1744,6 +1786,8 @@ duckdb_v2_vcatalog_handle MakeVCatalog(duckdb_v2_factory_handle factory, std::st
 	}
 	REQUIRE(duckdb_v2_vcatalog_set_attach_callback(vcatalog, Attach, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_transaction_begin_callback(vcatalog, Begin, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_set_transaction_precommit_callback(vcatalog, PreCommit, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_transaction_commit_callback(vcatalog, Commit, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_transaction_rollback_callback(vcatalog, Rollback, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_schema_find_callback(vcatalog, SchemaFind, nullptr) == DUCKDB_V2_ERROR_NONE);
@@ -3077,6 +3121,86 @@ TEST_CASE("V2 vcatalog: begin, commit and rollback receive the context", "[capi_
 	REQUIRE(recorder.begin_contexts == recorder.begins);
 	REQUIRE(recorder.commit_contexts == recorder.commits);
 	REQUIRE(recorder.rollback_contexts == recorder.rollbacks);
+}
+
+TEST_CASE("V2 vcatalog: a transaction that wrote runs the pre-commit callback before it commits",
+          "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "CREATE TEMP TABLE log (i INTEGER)") == DUCKDB_V2_ERROR_NONE);
+	vfx.ResetCounts();
+
+	SECTION("a read-only transaction runs none") {
+		REQUIRE(CountRows(conn, "SELECT * FROM v.main.t1") == TABLE_ROWS);
+		REQUIRE(RunSql(conn, "BEGIN") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(CountRows(conn, "SELECT * FROM v.main.t1") == TABLE_ROWS);
+		REQUIRE(RunSql(conn, "COMMIT") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.precommits == 0);
+	}
+	SECTION("auto-commit, before the commit") {
+		REQUIRE(RunSql(conn, "CREATE TABLE v.main.created (i INTEGER)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.precommits == 1);
+		REQUIRE(recorder.commits_at_precommit == 0);
+		REQUIRE(recorder.commits == 1);
+	}
+	SECTION("COMMIT, in the open transaction") {
+		recorder.precommit_sql = "SELECT * FROM log";
+		REQUIRE(RunSql(conn, "BEGIN") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(conn, "INSERT INTO log VALUES (1), (2)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(conn, "CREATE TABLE v.main.created (i INTEGER)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.precommits == 0);
+		REQUIRE(RunSql(conn, "COMMIT") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.precommits == 1);
+		// The uncommitted rows of the transaction; the statement's own commit runs no pre-commit
+		REQUIRE(recorder.precommit_sql_rows == 2);
+		REQUIRE(recorder.commits == 1);
+		REQUIRE(recorder.rollbacks == 0);
+	}
+	SECTION("ROLLBACK runs none") {
+		REQUIRE(RunSql(conn, "BEGIN") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(conn, "CREATE TABLE v.main.created (i INTEGER)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(conn, "ROLLBACK") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.precommits == 0);
+		REQUIRE(recorder.rollbacks == 1);
+	}
+	SECTION("an invalidated transaction runs none") {
+		REQUIRE(RunSql(conn, "BEGIN") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(conn, "CREATE TABLE v.main.created (i INTEGER)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(conn, "SELECT * FROM no_such_table") != DUCKDB_V2_ERROR_NONE);
+		// Whether the COMMIT reports the failure is not the point: the transaction rolls back
+		RunSql(conn, "COMMIT");
+		REQUIRE(recorder.precommits == 0);
+		REQUIRE(recorder.commits == 0);
+		REQUIRE(recorder.rollbacks == 1);
+	}
+	SECTION("a failed pre-commit rolls everything back") {
+		recorder.fail_precommit = true;
+		REQUIRE(RunSql(conn, "BEGIN") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(conn, "INSERT INTO log VALUES (1)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(conn, "CREATE TABLE v.main.created (i INTEGER)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(Contains(ErrorText(conn, "COMMIT"), "pre-commit refused"));
+		REQUIRE(recorder.precommits == 1);
+		REQUIRE(recorder.commits == 0);
+		REQUIRE(recorder.rollbacks == 1);
+		recorder.fail_precommit = false;
+		// The connection has no transaction left, and the temporary rows went with it
+		REQUIRE(CountRows(conn, "SELECT * FROM log") == 0);
+		SECTION("auto-commit") {
+			recorder.fail_precommit = true;
+			REQUIRE(Contains(ErrorText(conn, "CREATE TABLE v.main.again (i INTEGER)"), "pre-commit refused"));
+			REQUIRE(recorder.precommits == 2);
+			REQUIRE(recorder.commits == 0);
+			recorder.fail_precommit = false;
+		}
+	}
+	REQUIRE(recorder.contexts_seen);
+	REQUIRE(recorder.states_seen);
+}
+
+TEST_CASE("V2 vcatalog: the pre-commit setter checks its arguments", "[capi_v2][vcatalog]") {
+	REQUIRE(duckdb_v2_vcatalog_set_transaction_precommit_callback(nullptr, PreCommit, nullptr) != DUCKDB_V2_ERROR_NONE);
 }
 
 TEST_CASE("V2 vcatalog: the begin callback receives the start time of the transaction", "[capi_v2][vcatalog]") {

@@ -2608,6 +2608,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_modify_plan_callback)
 	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_modify_plan_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_transaction_precommit_callback)
+	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_transaction_precommit_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_column_path_element)
 	(duckdb_v2_vcatalog_table_alter_info_handle info, idx_t index, const char **name, idx_t *name_length,
 	 duckdb_v2_error_info_handle *err);
@@ -3816,6 +3819,8 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_vcatalog_attach_set_default_table = duckdb_v2_vcatalog_attach_set_default_table;
 	result.duckdb_v2_vcatalog_set_table_clause_supported = duckdb_v2_vcatalog_set_table_clause_supported;
 	result.duckdb_v2_vcatalog_set_table_modify_plan_callback = duckdb_v2_vcatalog_set_table_modify_plan_callback;
+	result.duckdb_v2_vcatalog_set_transaction_precommit_callback =
+	    duckdb_v2_vcatalog_set_transaction_precommit_callback;
 	result.duckdb_v2_vcatalog_table_alter_get_column_path_element =
 	    duckdb_v2_vcatalog_table_alter_get_column_path_element;
 	result.duckdb_v2_vcatalog_table_alter_get_column_path_length =
