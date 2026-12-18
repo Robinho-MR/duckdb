@@ -6370,6 +6370,30 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_enable_connect(duckdb_v2_vcatalog_atta
 	return WithErrorHandler(err, [&]() { Convert(info)->catalog.EnableConnect(); });
 }
 
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_find_connected(duckdb_v2_context_handle context, const char *vcatalog_name,
+                                                           idx_t vcatalog_name_length,
+                                                           duckdb_v2_vcatalog_database_handle *database,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(context);
+	DUCKDB_CHECK_STR_ARG(vcatalog_name, vcatalog_name_length);
+	DUCKDB_CHECK_ARG(database);
+	*database = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &client = Convert(context)->context;
+		auto connected = client.TryGetConnectedCatalog();
+		if (!connected) {
+			return;
+		}
+		auto extension = duckdb::StorageExtension::Find(duckdb::DBConfig::GetConfig(client),
+		                                                duckdb::string(Convert(vcatalog_name, vcatalog_name_length)));
+		if (!extension || extension->attach != AttachVCatalog ||
+		    connected->GetStorageExtension().get() != extension.get()) {
+			return;
+		}
+		*database = Convert(&connected->GetCatalog().Cast<CV2VirtualCatalog>());
+	});
+}
+
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_query_pushdown_get_kind(duckdb_v2_vcatalog_query_pushdown_info_handle info,
                                                            DUCKDB_V2_VCATALOG_PUSHDOWN_KIND *kind,
                                                            duckdb_v2_error_info_handle *err) {
