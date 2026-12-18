@@ -1,5 +1,6 @@
 #include "test_capi_v2.hpp"
 
+#include <atomic>
 #include <cstring>
 
 // ---------------------------------------------------------------------------
@@ -918,3 +919,83 @@ TEST_CASE("V2 aggregate: named-only arguments reach update", "[capi_v2][aggregat
 }
 
 } // namespace test_capi_v2
+
+// ===========================================================================
+// Holistic aggregates: framed windows do not build segment trees for them.
+// ===========================================================================
+
+namespace {
+
+std::atomic<int> holistic_combine_runs {0};
+
+void CountingSumCombine(duckdb_v2_aggregate_function_combine_info_handle info, duckdb_v2_error_info_handle *err) {
+	holistic_combine_runs++;
+	SumCombine(info, err);
+}
+
+// Registers a sum `name`(INTEGER) -> BIGINT that counts its combines, with the given holistic property value.
+void RegisterHolisticSum(EnvFixture &fx, std::string_view name, DUCKDB_V2_FUNCTION_PROPERTY_VALUE holistic) {
+	auto integer = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
+	auto bigint = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
+	auto function = MakeAggregate(fx.conn, name);
+	auto sig = AggSigOf(function);
+	AggSigParam(sig, "x", integer);
+	REQUIRE(duckdb_v2_function_signature_set_return_type(sig, bigint, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_size_callback(function, SumSize, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_init_callback(function, SumInit, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_update_callback(function, SumUpdate, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_combine_callback(function, CountingSumCombine, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_finalize_callback(function, SumFinalize, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_property(function, DUCKDB_V2_FUNCTION_PROPERTY_AGG_HOLISTIC, holistic,
+	                                                  nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_aggregate_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_aggregate_function_destroy(&function);
+	duckdb_v2_logical_type_destroy(&integer);
+	duckdb_v2_logical_type_destroy(&bigint);
+}
+
+// Runs a framed window sum over 3000 rows and returns how often combine ran.
+int FramedWindowCombines(duckdb_v2_connection_handle conn, std::string_view name) {
+	holistic_combine_runs = 0;
+	auto sql = "SELECT sum(s)::BIGINT FROM (SELECT " + std::string(name) +
+	           "(r::INTEGER) OVER (ORDER BY r ROWS BETWEEN 100 PRECEDING AND CURRENT ROW) AS s FROM range(3000) t(r))";
+	// sum over rows of the sum of the (up to) 101 preceding values
+	int64_t expected = 0;
+	for (int64_t r = 0; r < 3000; r++) {
+		for (int64_t p = r < 100 ? 0 : r - 100; p <= r; p++) {
+			expected += p;
+		}
+	}
+	REQUIRE(AggQueryI64(conn, sql) == expected);
+	return holistic_combine_runs.load();
+}
+
+} // namespace
+
+TEST_CASE("V2 aggregate: holistic property", "[capi_v2][aggregate_function]") {
+	EnvFixture fx;
+	RegisterHolisticSum(fx, "sum_default", DUCKDB_V2_FUNCTION_PROPERTY_AGG_HOLISTIC_NO);
+	RegisterHolisticSum(fx, "sum_holistic", DUCKDB_V2_FUNCTION_PROPERTY_AGG_HOLISTIC_YES);
+	RegisterHolisticSum(fx, "sum_holistic_trees", DUCKDB_V2_FUNCTION_PROPERTY_AGG_HOLISTIC_YES_WINDOW_TREES);
+
+	// The segment tree combines its nodes; a holistic aggregate aggregates each frame from its rows instead.
+	REQUIRE(FramedWindowCombines(fx.conn, "sum_default") > 0);
+	REQUIRE(FramedWindowCombines(fx.conn, "sum_holistic") == 0);
+	REQUIRE(FramedWindowCombines(fx.conn, "sum_holistic_trees") > 0);
+
+	// Grouped and ungrouped aggregation is unchanged.
+	REQUIRE(AggQueryI64(fx.conn, "SELECT sum_holistic(r::INTEGER) FROM range(5000) t(r)") == 5000LL * 4999 / 2);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT sum(s)::BIGINT FROM (SELECT sum_holistic(r::INTEGER) AS s "
+	                             "FROM range(5000) t(r) GROUP BY ROLLUP (r % 7, r % 3))") == 3 * 5000LL * 4999 / 2);
+
+	// A value of another key is refused.
+	auto function = MakeAggregate(fx.conn, "sum_refused");
+	REQUIRE(duckdb_v2_aggregate_function_set_property(function, DUCKDB_V2_FUNCTION_PROPERTY_AGG_HOLISTIC,
+	                                                  DUCKDB_V2_FUNCTION_PROPERTY_AGG_DISTINCT_DEPENDENT_NO,
+	                                                  nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_aggregate_function_set_property(function, DUCKDB_V2_FUNCTION_PROPERTY_AGG_HOLISTIC,
+	                                                  static_cast<DUCKDB_V2_FUNCTION_PROPERTY_VALUE>(0x030203),
+	                                                  nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_aggregate_function_destroy(&function);
+}

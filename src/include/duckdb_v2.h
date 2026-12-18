@@ -696,6 +696,15 @@ typedef enum DUCKDB_V2_FUNCTION_PROPERTY_KEY {
 	DUCKDB_V2_FUNCTION_PROPERTY_AGG_DISTINCT_DEPENDENT = 196864,
 
 	/*!
+	 * Aggregate only. Whether a state keeps every input value, as a median does, so that combining states costs as much
+	 * as reading the input again. Accepts the `FUNCTION_PROPERTY_AGG_HOLISTIC_*` values. Defaults to `NO`. The engine
+	 * then avoids plans that combine many states: a framed window aggregates each frame on its own instead of combining
+	 * the nodes of a segment tree, grouping sets aggregate each set from the input, and a running window does not
+	 * stream.
+	 */
+	DUCKDB_V2_FUNCTION_PROPERTY_AGG_HOLISTIC = 197120,
+
+	/*!
 	 * Table only. How the rows of the function are named in a query. Accepts the
 	 * `FUNCTION_PROPERTY_TABLE_RETURN_TYPE_*` values. Defaults to `TABLE`.
 	 */
@@ -754,6 +763,19 @@ typedef enum DUCKDB_V2_FUNCTION_PROPERTY_VALUE {
 
 	//! The aggregate's result is not affected by a DISTINCT modifier.
 	DUCKDB_V2_FUNCTION_PROPERTY_AGG_DISTINCT_DEPENDENT_NO = 196865,
+
+	//! States stay small, so combining them is cheap (default).
+	DUCKDB_V2_FUNCTION_PROPERTY_AGG_HOLISTIC_NO = 197120,
+
+	//! States keep every input value. A framed window does not build a segment tree for the aggregate.
+	DUCKDB_V2_FUNCTION_PROPERTY_AGG_HOLISTIC_YES = 197121,
+
+	/*!
+	 * States keep every input value, but a framed window may still combine them in a segment tree, which beats
+	 * aggregating each frame on its own when frames grow with the row, as running frames do. Otherwise the same as
+	 * `YES`.
+	 */
+	DUCKDB_V2_FUNCTION_PROPERTY_AGG_HOLISTIC_YES_WINDOW_TREES = 197122,
 
 	//! The function returns a table: an alias names the table, as in `FROM f() t` (default).
 	DUCKDB_V2_FUNCTION_PROPERTY_TABLE_RETURN_TYPE_TABLE = 327680,
