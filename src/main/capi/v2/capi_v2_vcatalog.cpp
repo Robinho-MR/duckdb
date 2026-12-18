@@ -19,6 +19,7 @@
 #include "duckdb/execution/operator/join/physical_join.hpp"
 #include "duckdb/execution/operator/order/physical_order.hpp"
 #include "duckdb/execution/operator/persistent/physical_batch_copy_to_file.hpp"
+#include "duckdb/execution/operator/persistent/copy_to_file_initializer.hpp"
 #include "duckdb/execution/operator/persistent/physical_copy_to_file.hpp"
 #include "duckdb/execution/operator/projection/physical_projection.hpp"
 #include "duckdb/execution/operator/persistent/physical_merge_into.hpp"
@@ -1009,6 +1010,8 @@ public:
 	}
 
 	unique_ptr<CV2UserData> transaction_state;
+	//! Held while a modification of the statement begins: the copy of a write stage begins it on any thread
+	mutex modify_begin_lock;
 };
 
 static auto Convert(duckdb_v2_vcatalog_transaction_handle transaction) -> CV2VCatalogTransaction * {
@@ -2006,6 +2009,45 @@ public:
 	//! Whether the sink receives one row of statistics per file written instead of the rows
 	const bool writes_files;
 	unique_ptr<CV2UserData> state;
+	optional_ptr<ClientContext> context;
+	//! The copy function of the write stage, and the path and options of its copy this execution chooses
+	optional_ptr<const CopyFunction> write_function;
+	string write_path;
+	identifier_map_t<vector<Value>> write_options;
+
+	void SetWritePath(string path) {
+		CheckWritesFiles();
+		if (path.empty()) {
+			throw InvalidInputException("The path of the files written cannot be empty");
+		}
+		write_path = std::move(path);
+	}
+
+	void SetWriteOption(const string &name_p, Value value) {
+		CheckWritesFiles();
+		auto name = Identifier(StringUtil::Lower(name_p));
+		if (write_function->copy_options) {
+			// the generic options of a copy shape its plan: only the plan callback sets them
+			identifier_map_t<CopyOption> function_options;
+			CopyOptionsInput input(function_options);
+			write_function->copy_options(*context, input);
+			if (function_options.find(name) == function_options.end()) {
+				throw InvalidInputException("%s is no option of the copy function \"%s\": the begin callback sets only "
+				                            "the options of the copy function, the plan callback all others",
+				                            name_p, write_function->name.GetIdentifierName());
+			}
+		}
+		write_options[name].push_back(std::move(value));
+	}
+
+private:
+	void CheckWritesFiles() const {
+		if (!writes_files) {
+			throw InvalidInputException("The modification writes no files: the plan callback declares a write stage "
+			                            "with vcatalog_table_modify_plan_write_files");
+		}
+		D_ASSERT(write_function);
+	}
 };
 
 static auto Convert(duckdb_v2_vcatalog_table_modify_begin_info_handle info) -> CV2VCatalogModifyBeginInfo * {
@@ -2122,11 +2164,43 @@ static void ResolveInputReferences(TableIndex index, const vector<LogicalType> &
 	resolver.VisitExpression(&expr);
 }
 
+class PhysicalVCatalogModify;
+
+//! Chooses the target of the copy of a write stage for each execution: the begin callback of the modification may set
+//! the path and the options of the copy function, e.g. once the table of a CREATE TABLE AS exists. Begins the
+//! modification, because the pipeline of the copy starts before the one of the modification.
+class CV2VCatalogWriteStage final : public CopyToFileInitializer {
+public:
+	CV2VCatalogWriteStage(CopyFunction function, const CopyInfo &info, vector<Identifier> names,
+	                      vector<LogicalType> types, string file_extension)
+	    : function(std::move(function)), info(info.Copy()), names(std::move(names)), types(std::move(types)),
+	      file_extension(std::move(file_extension)) {
+	}
+
+	void InitializeCopy(ClientContext &context, CopyToFileTarget &target) override;
+
+	//! The modification the files are written for
+	optional_ptr<PhysicalVCatalogModify> modify;
+	CopyFunction function;
+	//! The options of the copy function as the plan bound them
+	unique_ptr<CopyInfo> info;
+	//! The columns the files hold
+	vector<Identifier> names;
+	vector<LogicalType> types;
+	string file_extension;
+};
+
+//! The copy of a write stage, and what rebinds it for each execution
+struct CV2VCatalogPlannedWriteStage {
+	PhysicalOperator &copy;
+	unique_ptr<CV2VCatalogWriteStage> stage;
+};
+
 //! Plans the files an insert writes, below the modification: sorting the rows, computing the write columns, and the
 //! copy with RETURN_STATS, which emits one row per file written
-static PhysicalOperator &PlanWriteStage(ClientContext &context, PhysicalPlanGenerator &planner,
-                                        CV2VCatalogModifyPlanInfo &info, const Identifier &table_name,
-                                        const vector<Identifier> &input_names, PhysicalOperator &input) {
+static CV2VCatalogPlannedWriteStage PlanWriteStage(ClientContext &context, PhysicalPlanGenerator &planner,
+                                                   CV2VCatalogModifyPlanInfo &info, const Identifier &table_name,
+                                                   const vector<Identifier> &input_names, PhysicalOperator &input) {
 	D_ASSERT(info.function);
 	auto &function = info.function->function;
 	auto binder = Binder::CreateBinder(context);
@@ -2211,6 +2285,13 @@ static PhysicalOperator &PlanWriteStage(ClientContext &context, PhysicalPlanGene
 	copy->SetEstimatedCardinality(plan.get().estimated_cardinality);
 	copy->ResolveOperatorTypes();
 	copy->file_path = FileSystem::GetFileSystem(context).ExpandPath(copy->file_path);
+	auto stage = make_uniq<CV2VCatalogWriteStage>(
+	    function, *copy->copy_info,
+	    LogicalCopyToFile::GetNamesWithoutPartitions(copy->names, copy->partition_columns,
+	                                                 copy->write_partition_columns),
+	    LogicalCopyToFile::GetTypesWithoutPartitions(copy->expected_types, copy->partition_columns,
+	                                                 copy->write_partition_columns),
+	    copy->file_extension);
 	auto &result = planner.CreatePlan(*copy, plan);
 	if (!info.order_by.empty() && result.type == PhysicalOperatorType::COPY_TO_FILE) {
 		// The rows arrive sorted: a partitioned or per-thread write would interleave them
@@ -2220,7 +2301,14 @@ static PhysicalOperator &PlanWriteStage(ClientContext &context, PhysicalPlanGene
 			    physical_copy.function.execution_mode(true, false) == CopyFunctionExecutionMode::PARALLEL_COPY_TO_FILE;
 		}
 	}
-	return result;
+	if (result.type == PhysicalOperatorType::COPY_TO_FILE) {
+		result.Cast<PhysicalCopyToFile>().SetInitializer(context, *stage);
+	} else if (result.type == PhysicalOperatorType::BATCH_COPY_TO_FILE) {
+		result.Cast<PhysicalBatchCopyToFile>().SetInitializer(context, *stage);
+	} else {
+		throw InternalException("The write stage of a modification planned no copy");
+	}
+	return {result, std::move(stage)};
 }
 
 //! Backs the table modify init local info handle.
@@ -2304,6 +2392,9 @@ public:
 	//! The rows the sink callback reported, for a statement with RETURNING
 	DataChunk returning_chunk;
 	unique_ptr<ColumnDataCollection> returned;
+	//! The path and the options of the copy function the begin callback chose for the files written
+	string write_path;
+	identifier_map_t<vector<Value>> write_options;
 };
 
 class CV2VCatalogModifySourceState final : public GlobalSourceState {
@@ -2352,16 +2443,37 @@ public:
 	vector<idx_t> returning_positions;
 	//! Whether the input is the statistics of the files a write stage below wrote, one row per file
 	bool writes_files = false;
+	//! Chooses the path and options of the copy of the write stage for each execution
+	unique_ptr<CV2VCatalogWriteStage> write_stage;
 
 public:
 	//! Makes the copy of a write stage the input: the sink receives the statistics of the files it writes
-	void AttachWriteStage(PhysicalOperator &copy) {
+	void AttachWriteStage(CV2VCatalogPlannedWriteStage planned) {
 		writes_files = true;
+		auto &copy = planned.copy;
 		for (idx_t i = 0; i < copy.GetTypes().size(); i++) {
 			columns.push_back(i);
 			source_columns.push_back(i);
 		}
 		children.push_back(copy);
+		write_stage = std::move(planned.stage);
+		write_stage->modify = *this;
+	}
+
+	//! Begins the modification of this execution, whose sink state it makes if the pipeline has not yet: the copy of
+	//! the write stage calls it before it writes, which can be before the pipeline of the modification starts
+	CV2VCatalogModifyGlobalState &EnsureBegun(ClientContext &context) {
+		optional_ptr<GlobalSinkState> state;
+		{
+			lock_guard<mutex> guard(lock);
+			if (!sink_state) {
+				sink_state = GetGlobalSinkState(context);
+			}
+			state = sink_state.get();
+		}
+		auto &gstate = state->Cast<CV2VCatalogModifyGlobalState>();
+		Begin(gstate);
+		return gstate;
 	}
 
 	bool IsSink() const override {
@@ -2426,6 +2538,9 @@ public:
 		result.begun = true;
 		auto &context = result.context;
 		auto catalog_transaction = catalog.GetCatalogTransaction(context);
+		auto &transaction = catalog.GetTransaction(catalog_transaction);
+		// begins of the actions of a MERGE INTO run one at a time, also when a write stage begins one on another thread
+		lock_guard<mutex> transaction_guard(transaction.modify_begin_lock);
 		auto modified = table;
 		auto table_columns = columns;
 		if (!modified) {
@@ -2462,7 +2577,10 @@ public:
 		CV2VCatalogModifyBeginInfo info(*modified, kind, std::move(table_columns), std::move(identity),
 		                                std::move(column_types), preserve_order, writes_files);
 		info.returning = return_chunk;
-		auto &transaction = catalog.GetTransaction(catalog_transaction);
+		info.context = context;
+		if (write_stage) {
+			info.write_function = write_stage->function;
+		}
 		auto begin_cb = catalog.definition.modify_begin_cb;
 		InvokeCatalogCallback(context,
 		                      [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
@@ -2483,6 +2601,8 @@ public:
 		// an ordered modification without batch indexes keeps its rows in order by running on one thread, and one that
 		// returns rows reports them into the one chunk of the global state
 		result.max_threads = (preserve_order && !HasBatchIndex()) || return_chunk ? 1 : info.max_threads;
+		result.write_path = std::move(info.write_path);
+		result.write_options = std::move(info.write_options);
 	}
 
 	unique_ptr<LocalSinkState> GetLocalSinkState(ExecutionContext &context) const override {
@@ -2663,6 +2783,27 @@ private:
 idx_t CV2VCatalogModifyGlobalState::MaxThreads(idx_t source_max_threads) {
 	op.Begin(*this);
 	return MinValue<idx_t>(source_max_threads, max_threads);
+}
+
+void CV2VCatalogWriteStage::InitializeCopy(ClientContext &context, CopyToFileTarget &target) {
+	auto &gstate = modify->EnsureBegun(context);
+	if (!gstate.write_path.empty()) {
+		target.file_path = gstate.write_path;
+	}
+	if (gstate.write_options.empty()) {
+		return;
+	}
+	// the options the begin callback set replace those of the plan of the same name
+	auto copy_info = info->Copy();
+	copy_info->file_path = target.file_path;
+	for (auto &option : gstate.write_options) {
+		copy_info->options[option.first] = option.second;
+	}
+	auto binder = Binder::CreateBinder(context);
+	binder->CastCopyOptions(*copy_info, function);
+	CopyFunctionBindInput input(*copy_info, function.function_info);
+	input.file_extension = file_extension;
+	target.bind_data = function.copy_to_bind(context, input, names, types);
 }
 
 void CV2VirtualCatalog::CheckModifiable(const char *statement) const {
@@ -4535,6 +4676,29 @@ duckdb_v2_vcatalog_table_modify_begin_writes_files(duckdb_v2_vcatalog_table_modi
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(writes_files);
 	return WithErrorHandler(err, [&]() { *writes_files = Convert(info)->writes_files; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_begin_set_write_path(duckdb_v2_vcatalog_table_modify_begin_info_handle info,
+                                                     const char *path, idx_t path_length,
+                                                     duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_STR_ARG(path, path_length);
+	return WithErrorHandler(
+	    err, [&]() { Convert(info)->SetWritePath(duckdb::string(ConvertIdentifierName(path, path_length))); });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_begin_set_write_option(duckdb_v2_vcatalog_table_modify_begin_info_handle info,
+                                                       const char *name, idx_t name_length,
+                                                       duckdb_v2_value_handle option,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_STR_ARG(name, name_length);
+	DUCKDB_CHECK_ARG(option);
+	return WithErrorHandler(err, [&]() {
+		Convert(info)->SetWriteOption(duckdb::string(ConvertIdentifierName(name, name_length)), *Convert(option));
+	});
 }
 
 DUCKDB_V2_ERROR

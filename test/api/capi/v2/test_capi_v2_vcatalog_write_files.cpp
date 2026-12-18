@@ -48,6 +48,14 @@ struct FileStore {
 	std::vector<WrittenFile> files;
 	idx_t finalizes = 0;
 	idx_t states_destroyed = 0;
+	//! Whether the begin callback chooses the path and the field id of `begin_field` of each execution
+	bool begin_chooses_path = false;
+	std::string begin_dir;
+	std::string begin_field;
+	idx_t begin_paths = 0;
+	//! What the begin callback saw when it set a generic option, or a path without a write stage
+	std::string begin_generic_option_error;
+	bool begin_path_without_stage_failed = false;
 };
 
 struct CatalogState {
@@ -450,6 +458,53 @@ void DestroyModifyState(void *ptr) {
 	delete state;
 }
 
+std::string ErrorMessage(duckdb_v2_error_info_handle err) {
+	const char *text = nullptr;
+	idx_t text_length = 0;
+	if (!err || duckdb_v2_error_info_get_text(err, &text, &text_length) != DUCKDB_V2_ERROR_NONE) {
+		return std::string();
+	}
+	return std::string(text, text_length);
+}
+
+// Writes each execution to a file of its own, with a field id of its own
+void ChooseWritePath(duckdb_v2_vcatalog_table_modify_begin_info_handle info, duckdb_v2_factory_handle factory,
+                     FileStore &store, bool writes_files) {
+	std::lock_guard<std::mutex> guard(store.lock);
+	if (!writes_files) {
+		std::string_view path = "unused.parquet";
+		duckdb_v2_error_info_handle path_err = nullptr;
+		store.begin_path_without_stage_failed =
+		    duckdb_v2_vcatalog_table_modify_begin_set_write_path(info, path.data(), path.size(), &path_err) ==
+		        DUCKDB_V2_ERROR_INPUT_INVALID &&
+		    ErrorMessage(path_err).find("writes no files") != std::string::npos;
+		duckdb_v2_error_info_destroy(&path_err);
+		return;
+	}
+	auto n = ++store.begin_paths;
+	auto path = store.begin_dir + "/begin_" + std::to_string(n) + ".parquet";
+	auto field_ids = ValueFromText(factory, "STRUCT(" + store.begin_field + " INTEGER)",
+	                               "{'" + store.begin_field + "': " + std::to_string(100 + n) + "}");
+	std::string_view field_ids_name = "FIELD_IDS";
+	if (duckdb_v2_vcatalog_table_modify_begin_set_write_path(info, path.data(), path.size(), nullptr) !=
+	        DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_table_modify_begin_set_write_option(info, field_ids_name.data(), field_ids_name.size(),
+	                                                           field_ids, nullptr) != DUCKDB_V2_ERROR_NONE) {
+		store.begin_checked = false;
+	}
+	duckdb_v2_value_destroy(&field_ids);
+	// A generic option shapes the plan: only the plan callback sets it
+	auto bucket = VarcharValue(factory, "id");
+	std::string_view partition_by = "partition_by";
+	duckdb_v2_error_info_handle option_err = nullptr;
+	if (duckdb_v2_vcatalog_table_modify_begin_set_write_option(info, partition_by.data(), partition_by.size(), bucket,
+	                                                           &option_err) == DUCKDB_V2_ERROR_INPUT_INVALID) {
+		store.begin_generic_option_error = ErrorMessage(option_err);
+	}
+	duckdb_v2_error_info_destroy(&option_err);
+	duckdb_v2_value_destroy(&bucket);
+}
+
 void ModifyBegin(duckdb_v2_vcatalog_table_modify_begin_info_handle info, duckdb_v2_vcatalog_database_handle database,
                  duckdb_v2_vcatalog_transaction_handle, duckdb_v2_vcatalog_entry_handle,
                  duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
@@ -466,6 +521,9 @@ void ModifyBegin(duckdb_v2_vcatalog_table_modify_begin_info_handle info, duckdb_
 		return;
 	}
 	auto &store = *state->store;
+	if (store.begin_chooses_path) {
+		ChooseWritePath(info, factory, store, writes_files);
+	}
 	if (writes_files) {
 		// The statistics are no columns of the table; the maps arrive as text
 		idx_t index = 0;
@@ -788,6 +846,89 @@ TEST_CASE("V2 vcatalog write files: encryption keys, CREATE TABLE AS and MERGE I
 		REQUIRE(f.store.begins_writing_files == 0);
 	}
 	REQUIRE(f.store.states_destroyed == f.store.finalizes);
+}
+
+//! Prepares a statement, which the caller destroys
+duckdb_v2_prepared_statement_handle Prepare(duckdb_v2_connection_handle conn, std::string_view sql) {
+	duckdb_v2_statement_iterator_handle iter = nullptr;
+	REQUIRE(duckdb_v2_parse_sql(conn, sql.data(), sql.size(), true, &iter, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_sql_statement_handle stmt = nullptr;
+	auto rc = duckdb_v2_statement_iterator_next(iter, &stmt, nullptr);
+	duckdb_v2_statement_iterator_destroy(&iter);
+	REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_prepared_statement_handle prepared = nullptr;
+	rc = duckdb_v2_prepared_statement_create(conn, stmt, false, &prepared, nullptr);
+	duckdb_v2_sql_statement_destroy(&stmt);
+	REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
+	return prepared;
+}
+
+int64_t ExecutePrepared(duckdb_v2_prepared_statement_handle prepared) {
+	duckdb_v2_result_handle result = nullptr;
+	duckdb_v2_error_info_handle err = nullptr;
+	auto rc = duckdb_v2_prepared_statement_execute(prepared, nullptr, nullptr, nullptr, 0, &result, &err);
+	INFO(ErrorMessage(err));
+	duckdb_v2_error_info_destroy(&err);
+	REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
+	auto count = DrainChangedRows(result);
+	duckdb_v2_result_destroy(&result);
+	return count;
+}
+
+//! The field id of a column of a parquet file
+int64_t FieldId(duckdb_v2_connection_handle conn, const std::string &path, const std::string &column) {
+	return QueryBigint(conn,
+	                   "SELECT field_id::BIGINT FROM parquet_schema('" + path + "') WHERE name = '" + column + "'");
+}
+
+TEST_CASE("V2 vcatalog write files: the begin callback chooses the path of each execution", "[capi_v2][vcatalog]") {
+	FilesFixture f;
+	auto placeholder = f.Path("vcatalog_write_begin_placeholder.parquet");
+	f.Use(PlanMode::SINGLE_FILE, placeholder);
+	f.store.begin_chooses_path = true;
+	f.store.begin_dir = f.Path("vcatalog_write_begin");
+	duckdb::TestCreateDirectory(f.store.begin_dir);
+
+	// A prepared CREATE TABLE AS: the plan names the placeholder, each execution writes the file its begin chose
+	f.store.begin_field = "a";
+	auto ctas = Prepare(f.fx.conn, "CREATE TABLE db.staged AS SELECT range AS a, range * 2 AS b FROM range(5)");
+	for (idx_t n = 1; n <= 2; n++) {
+		f.store.files.clear();
+		REQUIRE(ExecutePrepared(ctas) == 5);
+		REQUIRE(f.store.begin_paths == n);
+		REQUIRE(f.store.files.size() == 1);
+		auto path = f.store.begin_dir + "/begin_" + std::to_string(n) + ".parquet";
+		REQUIRE(f.store.files[0].path == path);
+		REQUIRE(QueryBigint(f.fx.conn, "SELECT sum(b)::BIGINT FROM read_parquet('" + path + "')") == 20);
+		REQUIRE(FieldId(f.fx.conn, path, "a") == int64_t(100 + n));
+	}
+	duckdb_v2_prepared_statement_destroy(&ctas);
+
+	// A prepared INSERT does the same
+	f.store.begin_field = "id";
+	auto insert = Prepare(f.fx.conn, "INSERT INTO db.events VALUES (1, 'a', 10), (2, 'b', 20)");
+	for (idx_t n = 3; n <= 4; n++) {
+		f.store.files.clear();
+		REQUIRE(ExecutePrepared(insert) == 2);
+		REQUIRE(f.store.files.size() == 1);
+		auto path = f.store.begin_dir + "/begin_" + std::to_string(n) + ".parquet";
+		REQUIRE(f.store.files[0].path == path);
+		REQUIRE(QueryBigint(f.fx.conn, "SELECT sum(val)::BIGINT FROM read_parquet('" + path + "')") == 30);
+		REQUIRE(FieldId(f.fx.conn, path, "id") == int64_t(100 + n));
+	}
+	duckdb_v2_prepared_statement_destroy(&insert);
+	REQUIRE(f.store.begin_checked);
+	REQUIRE(f.store.begin_generic_option_error.find("no option of the copy function") != std::string::npos);
+	REQUIRE(QueryBigint(f.fx.conn, "SELECT count(*) FROM glob('" + placeholder + "')") == 0);
+
+	// Without a write stage there is no path to choose
+	f.Use(PlanMode::ROWS, std::string());
+	REQUIRE(Changed(f.fx.conn, "INSERT INTO db.events VALUES (1, 'a', 10)") == 1);
+	REQUIRE(f.store.begin_path_without_stage_failed);
+
+	REQUIRE(duckdb_v2_vcatalog_table_modify_begin_set_write_path(nullptr, "x", 1, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_table_modify_begin_set_write_option(nullptr, "a", 1, nullptr, nullptr) !=
+	        DUCKDB_V2_ERROR_NONE);
 }
 
 TEST_CASE("V2 vcatalog write files: errors of the write stage fail the statement", "[capi_v2][vcatalog]") {

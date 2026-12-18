@@ -10060,6 +10060,16 @@ public:
 		/// per file written, the 7 columns of `COPY ... (RETURN_STATS)`, read with `SinkInput::GetWrittenFiles`.
 		/// `GetColumnIndex` fails for these positions.
 		auto WritesFiles() const -> bool;
+		/// Writes the files of this execution to `path`, in place of the path `ModifyPlanInput::WriteFiles` gave: a
+		/// file, or a directory when the write is partitioned or rotated, as planned. E.g. the location of the table a
+		/// `CREATE TABLE ... AS` creates, or a fresh directory for every execution of a prepared statement.
+		/// @throws InvalidInputException When the modification writes no files, or the path is empty.
+		auto SetWritePath(std::string_view path) -> void;
+		/// Sets an option of the copy function for this execution, e.g. `FIELD_IDS` of parquet: replaces the values
+		/// the plan gave the option; again with the same name appends a value.
+		/// @throws InvalidInputException When the modification writes no files, or for a generic option of
+		/// `COPY ... TO` such as `PARTITION_BY`, which only `ModifyPlanInput::SetWriteOption` sets.
+		auto SetWriteOption(std::string_view name, const Value &value) -> void;
 
 	private:
 		ModifyBeginInput(void *info, void *transaction, void *context);
