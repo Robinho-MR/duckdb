@@ -10,7 +10,7 @@
 
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/enums/quantile_enum.hpp"
-#include "duckdb/function/aggregate/holistic_functions.hpp"
+#include "core_functions/aggregate/holistic_functions.hpp"
 
 namespace duckdb {
 

@@ -242,28 +242,6 @@ struct EntropyFun {
 	static AggregateFunctionSet GetFunctions();
 };
 
-struct StringAggFun {
-	static constexpr const char *Name = "string_agg";
-	static constexpr const char *Parameters = "str,arg";
-	static constexpr const char *Description = "Concatenates the column string values with an optional separator.";
-	static constexpr const char *Example = "string_agg(A, '-')";
-	static constexpr const char *Categories = "";
-
-	static AggregateFunctionSet GetFunctions();
-};
-
-struct GroupConcatFun {
-	using ALIAS = StringAggFun;
-
-	static constexpr const char *Name = "group_concat";
-};
-
-struct ListaggFun {
-	using ALIAS = StringAggFun;
-
-	static constexpr const char *Name = "listagg";
-};
-
 struct SumFun {
 	static constexpr const char *Name = "sum";
 	static constexpr const char *Parameters = "arg";

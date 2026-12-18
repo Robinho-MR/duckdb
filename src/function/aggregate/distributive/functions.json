@@ -139,14 +139,6 @@
         "type": "aggregate_function_set"
     },
     {
-        "name": "string_agg",
-        "parameters": "str,arg",
-        "description": "Concatenates the column string values with an optional separator.",
-        "example": "string_agg(A, '-')",
-        "type": "aggregate_function_set",
-        "aliases": ["group_concat","listagg"]
-    },
-    {
         "name": "sum",
         "parameters": "arg",
         "description": "Calculates the sum value for all tuples in arg.",

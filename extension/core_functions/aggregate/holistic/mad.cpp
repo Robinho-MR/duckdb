@@ -1,5 +1,5 @@
-#include "duckdb/function/aggregate/holistic_functions.hpp"
-#include "duckdb/function/aggregate/quantile_state.hpp"
+#include "core_functions/aggregate/holistic_functions.hpp"
+#include "core_functions/aggregate/quantile_state.hpp"
 #include "duckdb/common/bignum.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/operator/abs.hpp"

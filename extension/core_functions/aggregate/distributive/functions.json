@@ -69,5 +69,13 @@
         "description": "Returns the skewness of all input values.",
         "example": "skewness(A)",
         "type": "aggregate_function"
+    },
+    {
+        "name": "string_agg",
+        "parameters": "str,arg",
+        "description": "Concatenates the column string values with an optional separator.",
+        "example": "string_agg(A, '-')",
+        "type": "aggregate_function_set",
+        "aliases": ["group_concat","listagg"]
     }
 ]

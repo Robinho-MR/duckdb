@@ -7,9 +7,9 @@ This change moves every function that **cannot** be ported with the API into cor
 left in `extension/core_functions` can be ported with the API of the integration branch `core-functions-v2-deps`. The
 port itself is a follow-up, one directory at a time.
 
-Audit: 299 `functions.json` entries. The first pass (API as of main `bef405e32c2`) moved 99 into core. 35 of them are
-back in the extension, unblocked by the component PRs below, so **64 stay in core**: 51 blocked by missing API calls, 9
-by structural issues, and 4 portable ones that share a source file with a blocked function. 235 are in the extension.
+Audit: 299 `functions.json` entries. The first pass (API as of main `bef405e32c2`) moved 99 into core. 42 of them are
+back in the extension, unblocked by the component PRs below, so **57 stay in core**: 44 blocked by missing API calls, 9
+by structural issues, and 4 portable ones that share a source file with a blocked function. 242 are in the extension.
 
 ## API this port builds on
 
@@ -22,6 +22,10 @@ by structural issues, and 4 portable ones that share a source file with a blocke
 | commit on `core-functions-v2-deps` | `aggregate_function_import_get_arena` (needs #492 and #529; joins whichever lands second) | imported BIT states |
 | Robinho-MR/duckdb#530 | `context_get_transaction_start_time` (C++ `Context::GetTransactionStartTime`) | get_current_timestamp, age |
 | Robinho-MR/duckdb#531 | `context_random_next_seed` / `context_random_set_seed` (C++ `Context::NextRandomSeed` / `SetRandomSeed`): the client's engine that `random()` and `SAMPLE` use | random, setseed, uuid, uuidv4, uuidv7 |
+| Robinho-MR/duckdb#540 | `FUNCTION_PROPERTY_AGG_HOLISTIC` (C++ `SetHolistic`): no segment trees for framed windows, holistic in grouping sets | with #541: median, mad, quantile_cont, quantile_disc |
+| Robinho-MR/duckdb#541 | Window callbacks (`aggregate_function_set_window{,_init}_callback`, C++ `SetWindowCallback` / `SetWindowInitCallback`): the partition, its frames, shared and local states, as core's `window_init` / `window_batch` | with #540: median, mad, quantile_cont, quantile_disc |
+| Robinho-MR/duckdb#542 (on #492) | No API: `ANY` parameters resolve to the argument type at bind, so exported states record `f(T)` | quantile_disc, median (any orderable type) |
+| Robinho-MR/duckdb#543 (on #492) | `aggregate_function_bind_set_state_constant` (C++ `BindInput::SetStateConstant`): constant arguments carried by exported states | string_agg (+ listagg, group_concat), approx_quantile, lttb, quantile_cont, quantile_disc (+ quantile) |
 
 Splits: `favg` moved out of `avg.cpp` into `aggregate/algebraic/favg.cpp`, and `kahan_sum` out of `sum.cpp` into
 `aggregate/distributive/kahan_sum.cpp` (`avg` and `sum` stay in core). Files split by the first pass so that portable
@@ -39,10 +43,8 @@ Each row lists the blocker that is left; a function can have several.
 
 | Missing call / capability | Functions |
 | --- | --- |
-| **ANY-typed aggregate arguments** (`set_arg_type` was removed from duckdb/duckdb#30446 on review, and is not coming back). A V2 aggregate keeps `ANY` as its bound argument, so an exported state records `f(ANY)`. Per-type overloads (the chosen workaround) cannot cover nested inputs, which these accept. | approx_count_distinct (also needs a vector hash: V2 has none), arg_min/arg_max (+ `_null`, `_nulls_last`), approx_top_k, list |
-| **Constant parameters carried by states** (`finalize`/`combine_aggr` rebind an exported state with NULL constants, so a separator, quantile or N is lost) | string_agg, arg_min/arg_max with N, approx_quantile, quantile_cont/disc, approx_top_k, lttb |
-| **Window callbacks** (`window_batch`, `init_window_state`) and the `is_holistic` / `allows_window_trees` properties. Without them framed windows fall back to segment trees or naive recompute (big-O loss). | quantile_cont/disc, median, mad, mode |
-| **Engine list-segment state machinery** (`ListSegmentFunctions`, list combine; V2 aggregates get raw state bytes only) | list, lttb, variant_group_object |
+| **Sort keys and the engine's vector hash for values of any type** (composable from vector reads: the C++ `SortKey` / `Hash` helpers of the planned PR E in `tools/cpp`; until then each port duplicates `CreateSortKeyHelpers`) | arg_min/arg_max (+ `_null`, `_nulls_last`, N variants), approx_top_k, approx_count_distinct (hash), list |
+| **Engine list-segment state machinery** for values of any type (composable with the arena #529, but `ANY` values need the sort keys above) | list, variant_group_object |
 | **Aggregate stats callback can't see the input cardinality or change the bound function** | sum, count_if (result min/max, int64 fast path), avg (HUGEINT input), list (list-length bounds) |
 | **Write bind data from the stats callback** (stats are const there, and `CV2FunctionData::Copy` shares one handle across copies) | bitstring_agg (min/max from stats; `domain_optimizer.cpp` also checks `HasStatisticsCallback()`), stats |
 | **Generic DECIMAL parameter type** (DECIMAL without width/scale; an ANY overload has cast score 5 and captures every non-exact type, which changes overload resolution) | `@`/abs, ceil, floor, trunc, round, round_even, sum/avg/sum_no_overflow (DECIMAL overloads) |
@@ -94,6 +96,11 @@ nothing back. The window callbacks and the client-state `Context` getters are ge
   generator is the same), UUIDv4/v7 formatting.
 - **Aggregates with a state type** need the state layout to match core's, or old exported states (and plans that
   store them) no longer read back: `VALUE` layouts must declare the same STRUCT fields as `StructStateType`.
+- **Quantiles and lttb** (back with the window, holistic, ANY and state-constant PRs): quantile_disc and median on
+  non-numeric types use the sort-key fallback, which the port duplicates until the `SortKey` helpers (PR E) exist; the
+  quantile tree vendors `MergeSortTree`. lttb keeps its points in an arena-backed list (#529) instead of
+  `ListSegmentFunctions`. Exported states must record the same constants as core's (the quantile list, the separator,
+  `n`), or old states no longer read back.
 - **Stats callbacks** can still produce exact min/max (date_part, year, ..., list lengths), but can't swap the
   implementation (e.g. instr loses its ASCII fast path).
 - **Aliases** have to be registered as separate functions (no `alias_of`). V2 functions default to fallible, and
