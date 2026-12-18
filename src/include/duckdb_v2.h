@@ -6421,6 +6421,34 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_scan_init_info_set_scan_state(duckd
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Asks DuckDB for the rows that pass the filters of the table scan, before the first scan callback of an ordered scan.
+ * An index whose search can test a row for membership, as a filtered nearest neighbour search can, then finds the best
+ * rows that pass a selective filter without producing the many better rows that do not.
+ *
+ * DuckDB then scans the table with its filters once and gives the scan callback the sorted, distinct row ids of the
+ * rows that pass, via `duckdb_v2_index_scan_info_get_row_filter()`: the same row filter for the scans of the index and
+ * of all its deltas. The row filter may hold rows the index does not, and every row of the index that passes the
+ * filters is in it. DuckDB still applies the filters to the rows the scan produces.
+ *
+ * DuckDB ignores the request for a scan of filters, see `duckdb_v2_index_scan_init_info_get_order()`, and when the
+ * table scan has no filters: the scan callback then finds no row filter. A scan that declines makes no request.
+ * Scanning the table costs as much as a table scan of the query: an index type requests a row filter only where the
+ * filters are expected to be selective, e.g. behind an option of its own.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param init The scan init info handle.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_scan_init_info_request_row_filter(
+    duckdb_v2_index_scan_init_info_handle init, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Declines the scan: the index cannot use the scan keys, or does not expect the scan to pay off.
  *
  * DuckDB then does not scan the index for this table scan: it scans the table, or asks another index. A scan state that
@@ -6496,6 +6524,32 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_scan_info_get_row_ids(duckdb_v2_ind
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_scan_info_get_capacity(duckdb_v2_index_scan_info_handle scan,
                                                                     idx_t *capacity, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the row filter the scan init callback asked for with `duckdb_v2_index_scan_init_info_request_row_filter()`:
+ * the row ids of the rows that pass the filters of the table scan, sorted ascending and distinct.
+ *
+ * An ordered scan that requested a row filter finds it in every scan callback; any other scan finds none. A scan may
+ * limit its search to the rows of the row filter, e.g. with a binary search per candidate. The array is borrowed and
+ * stays valid until the scan ends.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param scan The scan info handle.
+ * @param row_ids Receives a borrowed pointer to the row ids, or null if there is no row filter. Valid until the scan
+ * ends.
+ * @param count Receives the number of row ids, 0 if there is no row filter.
+ * @param present Receives whether there is a row filter. An empty row filter is present, and no row passes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_scan_info_get_row_filter(duckdb_v2_index_scan_info_handle scan,
+                                                                      const int64_t **row_ids, idx_t *count,
+                                                                      bool *present, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE

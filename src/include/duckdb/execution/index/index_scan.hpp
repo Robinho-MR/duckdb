@@ -57,6 +57,8 @@ struct IndexOrderMatch {
 
 //! Fetches candidate rows and appends the row ids of those that pass the filters of the table scan to `survivors`
 typedef std::function<void(const unsafe_vector<row_t> &candidates, unsafe_vector<row_t> &survivors)> index_row_filter_t;
+//! Appends the row ids of the committed rows that pass the filters of the table scan, in ascending order
+typedef std::function<void(unsafe_vector<row_t> &row_ids)> index_prefilter_t;
 
 //! The table scan an index scan answers
 struct IndexScanTableInput {
@@ -91,9 +93,11 @@ public:
 	//! the deltas of the index that pass it. The order is that of the index. Returns false if the index is not used: no
 	//! order strategy matches, it declines, produces more row ids than its row limit, or runs out of rows before
 	//! `hint.limit` of them pass, e.g. as rows with a NULL key are not in it.
+	//! `prefilter` is empty if the table scan has no filters. A scan that requests a row filter gets the rows it
+	//! produces; if no more than `hint.limit` rows pass, those rows are the result and the index is not scanned.
 	static bool TryOrderedScan(const IndexScanTableInput &input, const IndexType &index_type, IndexEntry &entry,
 	                           const IndexOrderHint &hint, bool allow_approximate, const index_row_filter_t &filter,
-	                           unsafe_vector<row_t> &row_ids);
+	                           const index_prefilter_t &prefilter, unsafe_vector<row_t> &row_ids);
 };
 
 } // namespace duckdb

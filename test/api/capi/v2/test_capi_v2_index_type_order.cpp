@@ -42,6 +42,11 @@ struct NearestRecord {
 	bool fail_scan = false;
 	// Set as the row limit of every scan, if not 0.
 	idx_t row_limit = 0;
+	// Request the row filter in every scan init, and produce only rows of it.
+	bool request_row_filter = false;
+	// The scan callbacks that found a row filter, and the last one they found.
+	idx_t row_filter_scans = 0;
+	std::vector<int64_t> row_filter;
 	idx_t ordered_inits = 0;
 	idx_t filter_inits = 0;
 	idx_t scan_calls = 0;
@@ -138,6 +143,9 @@ void DestroyNearestCursor(void *data) {
 void NearestScanInit(duckdb_v2_index_info_handle info, duckdb_v2_index_scan_init_info_handle init,
                      duckdb_v2_context_handle, duckdb_v2_error_info_handle *) {
 	auto &record = NearestRecordOf(info);
+	if (record.request_row_filter) {
+		duckdb_v2_index_scan_init_info_request_row_filter(init, nullptr);
+	}
 	duckdb_v2_index_scan_keys_handle order = nullptr;
 	duckdb_v2_index_scan_init_info_get_order(init, &order, nullptr);
 	idx_t limit = 0;
@@ -214,9 +222,21 @@ void NearestScan(duckdb_v2_index_info_handle info, duckdb_v2_index_scan_info_han
 	void *data = nullptr;
 	duckdb_v2_vector_get_data_mutable(row_ids, &data, nullptr);
 	auto row_id_data = static_cast<int64_t *>(data);
+	const int64_t *filter = nullptr;
+	idx_t filter_count = 0;
+	bool has_filter = false;
+	duckdb_v2_index_scan_info_get_row_filter(scan, &filter, &filter_count, &has_filter, nullptr);
+	if (has_filter) {
+		record.row_filter_scans++;
+		record.row_filter.assign(filter, filter + filter_count);
+	}
 	idx_t written = 0;
 	while (written < record.batch_size && cursor.offset < cursor.row_ids.size()) {
-		row_id_data[written++] = cursor.row_ids[cursor.offset++];
+		auto row_id = cursor.row_ids[cursor.offset++];
+		if (has_filter && !std::binary_search(filter, filter + filter_count, row_id)) {
+			continue;
+		}
+		row_id_data[written++] = row_id;
 	}
 	record.produced_rows += written;
 	duckdb_v2_index_scan_info_set_count(scan, written, nullptr);
@@ -592,6 +612,64 @@ TEST_CASE("V2 index type: an ordered scan that declines, fails or exceeds its ro
 	n.record.fail_scan = true;
 	REQUIRE(RunSql(conn, sql) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(n.record.scan_destroys == 2);
+}
+
+TEST_CASE("V2 index type: an ordered scan with the row filter of the table scan", "[capi_v2][index_type]") {
+	NearestFixture n;
+	auto &conn = n.fx.conn;
+	n.record.request_row_filter = true;
+	const std::string filtered = "SELECT v FROM tbl WHERE v % 40 = 0 ORDER BY test_dist(k, 42) LIMIT 3";
+	// 25 rows pass: the scan produces only those, and one batch holds the result.
+	REQUIRE(QueryBoth(conn, filtered) == std::vector<int32_t> {400, 440, 360});
+	REQUIRE(n.record.ordered_inits == 1);
+	REQUIRE(n.record.scan_calls == 1);
+	REQUIRE(n.record.row_filter_scans == 1);
+	REQUIRE(n.record.row_filter.size() == 25);
+	REQUIRE(std::is_sorted(n.record.row_filter.begin(), n.record.row_filter.end()));
+	REQUIRE(std::adjacent_find(n.record.row_filter.begin(), n.record.row_filter.end()) == n.record.row_filter.end());
+	REQUIRE(QueryBoth(conn, "SELECT unnest(min_by(v, test_dist(k, 42), 3)) FROM tbl WHERE v % 40 = 0") ==
+	        std::vector<int32_t> {400, 440, 360});
+	REQUIRE(n.record.row_filter_scans == 2);
+
+	// Without filters there is no row filter.
+	REQUIRE(QueryBoth(conn, "SELECT v FROM tbl ORDER BY test_dist(k, 42) LIMIT 3") ==
+	        std::vector<int32_t> {420, 410, 430});
+	REQUIRE(n.record.ordered_inits == 3);
+	REQUIRE(n.record.row_filter_scans == 2);
+
+	// No more rows pass than the query needs: they are the result, and the index is not scanned.
+	const auto scan_calls = n.record.scan_calls;
+	REQUIRE(QueryBoth(conn, "SELECT v FROM tbl WHERE v > 950 ORDER BY test_dist(k, 0) LIMIT 10") ==
+	        std::vector<int32_t> {960, 970, 980, 990});
+	REQUIRE(QueryBoth(conn, "SELECT v FROM tbl WHERE v % 1000 = 999 ORDER BY test_dist(k, 0) LIMIT 10").empty());
+	REQUIRE(n.record.ordered_inits == 5);
+	REQUIRE(n.record.scan_calls == scan_calls);
+
+	// A deleted row is not in the row filter; a row the transaction added is scanned with the table.
+	ExecSQL(conn, "DELETE FROM tbl WHERE k = 40");
+	ExecSQL(conn, "DELETE FROM plain WHERE k = 40");
+	ExecSQL(conn, "BEGIN");
+	ExecSQL(conn, "INSERT INTO tbl VALUES (41, 400)");
+	ExecSQL(conn, "INSERT INTO plain VALUES (41, 400)");
+	REQUIRE(QueryBoth(conn, filtered) == std::vector<int32_t> {400, 440, 360});
+	REQUIRE(n.record.row_filter.size() == 24);
+	ExecSQL(conn, "ROLLBACK");
+	REQUIRE(QueryBoth(conn, filtered) == std::vector<int32_t> {440, 360, 480});
+
+	// Without the request, the scan runs as before.
+	n.record.request_row_filter = false;
+	const auto row_filter_scans = n.record.row_filter_scans;
+	REQUIRE(QueryBoth(conn, filtered) == std::vector<int32_t> {440, 360, 480});
+	REQUIRE(n.record.row_filter_scans == row_filter_scans);
+}
+
+TEST_CASE("V2 index type: what the row filter refuses", "[capi_v2][index_type]") {
+	REQUIRE(duckdb_v2_index_scan_init_info_request_row_filter(nullptr, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	const int64_t *row_ids = nullptr;
+	idx_t count = 0;
+	bool present = false;
+	REQUIRE(duckdb_v2_index_scan_info_get_row_filter(nullptr, &row_ids, &count, &present, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
 }
 
 TEST_CASE("V2 index type: an approximate order strategy", "[capi_v2][index_type]") {

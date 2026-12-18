@@ -677,7 +677,28 @@ unique_ptr<Expression> ReplaceParameters(unique_ptr<Expression> expr) {
 	    });
 }
 
-enum class OrderedScanResult : uint8_t { FILLED, EXHAUSTED, DECLINED, ROW_LIMIT_EXCEEDED };
+enum class OrderedScanResult : uint8_t { FILLED, EXHAUSTED, DECLINED, ROW_LIMIT_EXCEEDED, ROW_FILTER_IS_RESULT };
+
+//! The rows that pass the filters of the table scan, computed once for an ordered scan that requests them
+struct OrderedScanRowFilter {
+	explicit OrderedScanRowFilter(const index_prefilter_t &prefilter) : prefilter(prefilter) {
+	}
+
+	//! The row filter if the table scan has filters, else nullptr
+	optional_ptr<const unsafe_vector<row_t>> Get() {
+		if (!prefilter) {
+			return nullptr;
+		}
+		if (!row_ids) {
+			row_ids = make_uniq<unsafe_vector<row_t>>();
+			prefilter(*row_ids);
+		}
+		return row_ids.get();
+	}
+
+	const index_prefilter_t &prefilter;
+	unique_ptr<unsafe_vector<row_t>> row_ids;
+};
 
 //! Scans one index instance in order, passing the row ids not seen before to the filter. Stops once `survivors` holds
 //! `stop_at` rows, if set. The row limit is the one scan init sets if it is unset.
@@ -685,7 +706,8 @@ OrderedScanResult ScanIndexOrdered(const IndexScanTableInput &input, const Index
                                    const BoundIndex &index, const vector<IndexScanKey> &scan_keys,
                                    const IndexScanKey &order, idx_t limit, optional_idx stop_at, Vector &scan_row_ids,
                                    unordered_set<row_t> &seen, const index_row_filter_t &filter,
-                                   unsafe_vector<row_t> &survivors, optional_idx &row_limit) {
+                                   OrderedScanRowFilter &row_filter, unsafe_vector<row_t> &survivors,
+                                   optional_idx &row_limit) {
 	IndexScanInitInput init_input {
 	    input.context, index, index_type.index_info.get(), scan_keys, input.table_rows, optional_idx(), &order, limit};
 	auto state = index_type.scan_init(init_input);
@@ -697,7 +719,15 @@ OrderedScanResult ScanIndexOrdered(const IndexScanTableInput &input, const Index
 	}
 	const auto max_rows = row_limit.IsValid() ? row_limit.GetIndex() : NumericLimits<idx_t>::Maximum();
 
-	IndexScanInput scan_input {input.context, index, index_type.index_info.get(), *state};
+	optional_ptr<const unsafe_vector<row_t>> scan_row_filter;
+	if (init_input.request_row_filter) {
+		scan_row_filter = row_filter.Get();
+		if (scan_row_filter && stop_at.IsValid() && scan_row_filter->size() <= stop_at.GetIndex()) {
+			// every row that passes is part of the result: there is nothing to order
+			return OrderedScanResult::ROW_FILTER_IS_RESULT;
+		}
+	}
+	IndexScanInput scan_input {input.context, index, index_type.index_info.get(), *state, scan_row_filter};
 	unsafe_vector<row_t> candidates;
 	while (!stop_at.IsValid() || survivors.size() < stop_at.GetIndex()) {
 		const auto count = index_type.scan(scan_input, scan_row_ids);
@@ -823,7 +853,7 @@ bool IndexScan::MatchOrder(ClientContext &context, const ColumnList &columns, co
 
 bool IndexScan::TryOrderedScan(const IndexScanTableInput &input, const IndexType &index_type, IndexEntry &entry,
                                const IndexOrderHint &hint, bool allow_approximate, const index_row_filter_t &filter,
-                               unsafe_vector<row_t> &row_ids) {
+                               const index_prefilter_t &prefilter, unsafe_vector<row_t> &row_ids) {
 	row_ids.clear();
 	if (hint.limit == 0) {
 		return false;
@@ -844,8 +874,15 @@ bool IndexScan::TryOrderedScan(const IndexScanTableInput &input, const IndexType
 	Vector scan_row_ids(LogicalType::ROW_TYPE);
 	unordered_set<row_t> seen;
 	optional_idx row_limit;
-	if (ScanIndexOrdered(input, index_type, index, scan_keys, match.order, hint.limit, hint.limit, scan_row_ids, seen,
-	                     filter, row_ids, row_limit) != OrderedScanResult::FILLED) {
+	OrderedScanRowFilter row_filter(prefilter);
+	const auto result = ScanIndexOrdered(input, index_type, index, scan_keys, match.order, hint.limit, hint.limit,
+	                                     scan_row_ids, seen, filter, row_filter, row_ids, row_limit);
+	if (result == OrderedScanResult::ROW_FILTER_IS_RESULT) {
+		// the committed rows that pass, which the deltas of the index cannot add to
+		row_ids.assign(row_filter.row_ids->begin(), row_filter.row_ids->end());
+		return true;
+	}
+	if (result != OrderedScanResult::FILLED) {
 		// fewer rows pass than the query needs: only a scan of the table finds the rest, e.g. those with NULL keys
 		row_ids.clear();
 		return false;
@@ -860,7 +897,8 @@ bool IndexScan::TryOrderedScan(const IndexScanTableInput &input, const IndexType
 			continue;
 		}
 		if (ScanIndexOrdered(input, index_type, *delta, scan_keys, match.order, hint.limit, optional_idx(),
-		                     scan_row_ids, seen, filter, row_ids, row_limit) != OrderedScanResult::EXHAUSTED) {
+		                     scan_row_ids, seen, filter, row_filter, row_ids,
+		                     row_limit) != OrderedScanResult::EXHAUSTED) {
 			row_ids.clear();
 			return false;
 		}
