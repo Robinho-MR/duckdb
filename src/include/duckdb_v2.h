@@ -10300,6 +10300,10 @@ struct duckdb_v2_interval_t {
 
 /* --- Struct forward declarations for aggregate --- */
 
+typedef struct duckdb_v2_window_frame duckdb_v2_window_frame;
+
+typedef struct duckdb_v2_window_partition_info duckdb_v2_window_partition_info;
+
 /* --- Types for aggregate --- */
 
 /*!
@@ -10384,6 +10388,35 @@ typedef struct _duckdb_v2_aggregate_function_destroy_info {
 	void *internal_ptr;
 } * duckdb_v2_aggregate_function_destroy_info_handle;
 
+/*!
+ * A borrowed opaque handle to the arguments supplied to an aggregate function's window init callback, which runs once
+ * per window partition before any window callback of that partition. The callback can use it to read the partition and
+ * to set the shared state that every window callback of the partition reads.
+ */
+typedef struct _duckdb_v2_aggregate_function_window_init_info {
+	void *internal_ptr;
+} * duckdb_v2_aggregate_function_window_init_info_handle;
+
+/*!
+ * A borrowed opaque handle to the arguments supplied to an aggregate function's window callback, which computes the
+ * aggregate over the frames of a batch of rows of a window partition. The callback can use it to read the partition,
+ * the frames and the shared state, to keep a local state, and to write the result.
+ */
+typedef struct _duckdb_v2_aggregate_function_window_info {
+	void *internal_ptr;
+} * duckdb_v2_aggregate_function_window_info_handle;
+
+/*!
+ * A borrowed opaque handle to the rows of a window partition, as an aggregate's window callbacks see them: the argument
+ * values, the FILTER of the call and bounds on the frames. Borrowed from an
+ * `duckdb_v2_aggregate_function_window_init_info_handle` or an `duckdb_v2_aggregate_function_window_info_handle`, valid
+ * only for the duration of the callback. Its rows are numbered from 0, and can hold several partitions of the
+ * `PARTITION BY` clause: the frames never cross from one to another.
+ */
+typedef struct _duckdb_v2_window_partition {
+	void *internal_ptr;
+} * duckdb_v2_window_partition_handle;
+
 /* --- Constants for aggregate --- */
 
 /* --- Function pointer typedefs for aggregate --- */
@@ -10414,6 +10447,14 @@ typedef void (*duckdb_v2_aggregate_function_finalize_callback_fn)(
 
 typedef void (*duckdb_v2_aggregate_function_destroy_callback_fn)(duckdb_v2_aggregate_function_destroy_info_handle info,
                                                                  duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_aggregate_function_window_init_callback_fn)(
+    duckdb_v2_aggregate_function_window_init_info_handle info, duckdb_v2_context_handle context,
+    duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_aggregate_function_window_callback_fn)(duckdb_v2_aggregate_function_window_info_handle info,
+                                                                duckdb_v2_context_handle context,
+                                                                duckdb_v2_error_info_handle *err);
 
 /* --- Functions for aggregate --- */
 
@@ -10776,6 +10817,61 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_set_destroy_callback(
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_set_stats_callback(
     duckdb_v2_aggregate_function_handle function, duckdb_v2_aggregate_function_stats_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional window callback of the aggregate function.
+ *
+ * Without it, a window aggregate over frames runs the update and finalize callbacks, either per frame or over the nodes
+ * of a segment tree that it combines. With it, the engine instead hands the callback the whole partition and the frames
+ * of a batch of rows, so that it can compute each frame from an index of the partition, or from the previous frame, as
+ * a median or a mode can. The engine still uses update and finalize for the calls it cannot run this way: with an
+ * argument `ORDER BY` or `DISTINCT`, in the window modes `combine` and `separate`, and for every `GROUP BY`. The
+ * callback must give the same results as those.
+ *
+ * FILTER, NULL arguments and the EXCLUDE clause are left to the callback: it skips the rows the partition's `filter`
+ * excludes and handles NULL arguments itself, while the frames already leave out the excluded rows.
+ *
+ * Threads: the window callback can run concurrently for different local states (see
+ * `duckdb_v2_aggregate_function_window_set_local_state()`), but never twice at once for the same one, and every call of
+ * a local state sees the same partition. Each call writes the result rows of its own batch.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to set the window callback of.
+ * @param callback The window callback to set, or null to remove it.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_set_window_callback(
+    duckdb_v2_aggregate_function_handle function, duckdb_v2_aggregate_function_window_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional window init callback of the aggregate function.
+ *
+ * The callback runs once per window partition, on one thread, before any window callback of the partition. It can set a
+ * shared state with `duckdb_v2_aggregate_function_window_init_set_shared_state()`, e.g. an index of the partition,
+ * which every window callback of the partition then reads. Registration fails when the window init callback is set
+ * without a window callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to set the window init callback of.
+ * @param callback The window init callback to set, or null to remove it.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_set_window_init_callback(
+    duckdb_v2_aggregate_function_handle function, duckdb_v2_aggregate_function_window_init_callback_fn callback,
     duckdb_v2_error_info_handle *err);
 #endif
 
@@ -11416,6 +11512,343 @@ duckdb_v2_aggregate_function_stats_get_result_stats(duckdb_v2_aggregate_function
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves the user data set via `duckdb_v2_aggregate_function_set_user_data()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The window init info handle.
+ * @param data Receives the user data pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_window_init_get_user_data(
+    duckdb_v2_aggregate_function_window_init_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the bind data set by the bind callback via `duckdb_v2_function_bind_set_bind_data()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The window init info handle.
+ * @param data Receives the bind data pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_window_init_get_bind_data(
+    duckdb_v2_aggregate_function_window_init_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Borrows the window partition the callback initializes.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The window init info handle.
+ * @param partition Receives the partition. Borrowed; valid only for the duration of the callback.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_window_init_get_partition(
+    duckdb_v2_aggregate_function_window_init_info_handle info, duckdb_v2_window_partition_handle *partition,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Borrows an arena that lives as long as the shared state, to allocate the shared state's memory, e.g. an index of the
+ * partition, so that it needs no destructor of its own.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The window init info handle.
+ * @param arena Receives the arena. Borrowed; valid only for the duration of the callback, the memory allocated from it
+ * as long as the shared state.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_window_init_get_arena(duckdb_v2_aggregate_function_window_init_info_handle info,
+                                                   duckdb_v2_arena_handle *arena, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the shared state of the partition, which every window callback of the partition reads through
+ * `duckdb_v2_aggregate_function_window_get_shared_state()`.
+ *
+ * The engine owns the state from then on: it calls the state's destroy callback, if any, once the partition is done,
+ * and before that when the state is replaced. Window callbacks run concurrently, so they must only read the shared
+ * state. The destroy callback must not fail.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The window init info handle.
+ * @param state Opaque handle bundling the state pointer plus an optional destructor. Copied.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_window_init_set_shared_state(duckdb_v2_aggregate_function_window_init_info_handle info,
+                                                          duckdb_v2_opaque *state, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the user data set via `duckdb_v2_aggregate_function_set_user_data()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The window info handle.
+ * @param data Receives the user data pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_window_get_user_data(
+    duckdb_v2_aggregate_function_window_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the bind data set by the bind callback via `duckdb_v2_function_bind_set_bind_data()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The window info handle.
+ * @param data Receives the bind data pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_window_get_bind_data(
+    duckdb_v2_aggregate_function_window_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Borrows the window partition whose rows the callback computes.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The window info handle.
+ * @param partition Receives the partition. Borrowed; valid only for the duration of the callback.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_window_get_partition(
+    duckdb_v2_aggregate_function_window_info_handle info, duckdb_v2_window_partition_handle *partition,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the shared state the window init callback set for the partition with
+ * `duckdb_v2_aggregate_function_window_init_set_shared_state()`. Window callbacks run concurrently: only read it.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The window info handle.
+ * @param state Receives the shared state pointer, or null when there is no window init callback or it set none.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_window_get_shared_state(
+    duckdb_v2_aggregate_function_window_info_handle info, const void **state, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the local state set with `duckdb_v2_aggregate_function_window_set_local_state()`.
+ *
+ * A local state belongs to one thread and one partition, and carries over from one window callback to the next, e.g.
+ * the frame the previous row computed and a structure to update incrementally. It starts out null.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The window info handle.
+ * @param state Receives the local state pointer, or null if none was set yet.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_window_get_local_state(
+    duckdb_v2_aggregate_function_window_info_handle info, void **state, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the local state that the following window callbacks of this thread and partition read through
+ * `duckdb_v2_aggregate_function_window_get_local_state()`.
+ *
+ * The engine owns the state from then on: it calls the state's destroy callback, if any, once the thread is done with
+ * the partition, and before that when the state is replaced. The destroy callback must not fail.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The window info handle.
+ * @param state Opaque handle bundling the state pointer plus an optional destructor. Copied.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_window_set_local_state(
+    duckdb_v2_aggregate_function_window_info_handle info, duckdb_v2_opaque *state, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Borrows an arena that lives as long as the local state, to allocate the local state's memory.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The window info handle.
+ * @param arena Receives the arena. Borrowed; valid only for the duration of the callback, the memory allocated from it
+ * as long as the local state.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_window_get_arena(duckdb_v2_aggregate_function_window_info_handle info,
+                                              duckdb_v2_arena_handle *arena, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns which rows the callback computes: the partition rows `[first_row, first_row + row_count)`, written to the
+ * result rows `[0, row_count)`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The window info handle.
+ * @param first_row Optional. Receives the partition row of result row 0.
+ * @param row_count Optional. Receives how many rows the callback computes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_window_get_rows(duckdb_v2_aggregate_function_window_info_handle info, idx_t *first_row,
+                                             idx_t *row_count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the frames of the rows the callback computes.
+ *
+ * Each row has `frames_per_row` frames: result row `i` aggregates the partition rows of the frames `frames[i *
+ * frames_per_row]` to `frames[(i + 1) * frames_per_row - 1]`. There is one frame per row without an EXCLUDE clause, two
+ * for `EXCLUDE CURRENT ROW` and `EXCLUDE GROUP`, and three for `EXCLUDE TIES`. The frames of a row are ascending, do
+ * not overlap, and may be empty.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The window info handle.
+ * @param frames Receives the frames. Borrowed; valid only for the duration of the callback.
+ * @param frames_per_row Receives how many frames each row has.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_window_get_frames(
+    duckdb_v2_aggregate_function_window_info_handle info, const duckdb_v2_window_frame **frames, idx_t *frames_per_row,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the result vector the callback must write: row `i` gets the aggregate of the frames of row `i`, for every
+ * row in `[0, row_count)` (see `duckdb_v2_aggregate_function_window_get_rows()`). Borrowed; valid only for the duration
+ * of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The window info handle.
+ * @param vector Receives the borrowed result vector to write into.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_window_get_result(duckdb_v2_aggregate_function_window_info_handle info,
+                                               duckdb_v2_vector_handle *vector, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reports the row count, the frame bounds and the FILTER of the partition.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param partition The partition handle.
+ * @param out_info Receives the information. Its `filter` is borrowed, valid only for the duration of the callback.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_partition_get_info(duckdb_v2_window_partition_handle partition,
+                                                                 duckdb_v2_window_partition_info *out_info,
+                                                                 duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Borrows a vector of one argument's values that holds the partition row `row`, together with the partition rows that
+ * vector covers: its row `j` is the partition row `chunk_start + j`, for `j` in `[0, chunk_count)`.
+ *
+ * The vector is part of a cursor that the engine keeps per argument and per state (the shared state for the window init
+ * callback, the local state for the window callback), so reading the rows of one vector in turn does not rescan the
+ * partition. The vector stays valid until the next call for the same argument from the same callback state, and at most
+ * until the callback returns. Its NULLs are the NULL arguments, and it may be a constant or dictionary vector: read it
+ * through `duckdb_v2_vector_get_view()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param partition The partition handle.
+ * @param arg_index The index of the argument, in `[0, argument count)`, as the bind callback numbers them.
+ * @param row A partition row, in `[0, row_count)`.
+ * @param vector Receives the borrowed vector.
+ * @param chunk_start Optional. Receives the partition row of the vector's row 0.
+ * @param chunk_count Optional. Receives how many rows of the vector belong to the partition.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_partition_get_input(duckdb_v2_window_partition_handle partition,
+                                                                  idx_t arg_index, idx_t row,
+                                                                  duckdb_v2_vector_handle *vector, idx_t *chunk_start,
+                                                                  idx_t *chunk_count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Registers the aggregate function, making it available for use in SQL queries.
  *
  * The function is registered on the connection's database, visible to every connection, in the connection's
@@ -11481,6 +11914,52 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_destroy(duckdb_v2_aggr
 #endif
 
 /* --- Struct definitions for aggregate --- */
+
+/*!
+ * One frame of a row of a window aggregate: the partition rows `[start, end)`. Empty when `start == end`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ */
+struct duckdb_v2_window_frame {
+	//! The first row of the frame.
+	idx_t start;
+
+	//! One past the last row of the frame.
+	idx_t end;
+};
+
+/*!
+ * What `duckdb_v2_window_partition_get_info()` reports about a window partition. The frame bounds are relative to the
+ * row the frame belongs to, negative before it, and estimated from the frame clause: they bound every frame, but need
+ * not be tight. They let the window init callback choose a strategy before it sees a frame, e.g. to build an index of
+ * the partition only when the frames do not overlap much.
+ *
+ * history:
+ * - unstable: v2.1.0
+ */
+struct duckdb_v2_window_partition_info {
+	//! How many rows the partition has.
+	idx_t row_count;
+
+	//! A lower bound on where a frame begins, relative to its row.
+	int64_t frame_begin_min;
+
+	//! An upper bound on where a frame begins, relative to its row.
+	int64_t frame_begin_max;
+
+	//! A lower bound on where a frame ends, relative to its row.
+	int64_t frame_end_min;
+
+	//! An upper bound on where a frame ends, relative to its row.
+	int64_t frame_end_max;
+
+	/*!
+	 * The FILTER of the call, one bit per partition row: bit `row % 64` of word `row / 64` is set when the row passes.
+	 * Null when every row passes. Valid only for the duration of the callback.
+	 */
+	const uint64_t *filter;
+};
 
 /* ============================================================================
  * MODULE: catalog
