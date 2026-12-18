@@ -1766,7 +1766,7 @@ TEST_CASE("V2 scalar: GEOMETRY parameters keep the CRS of their argument", "[cap
 	                                               nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 	duckdb_v2_scalar_function_destroy(&function);
 	duckdb_v2_table_function_handle table = nullptr;
-	REQUIRE(TestCreateTable(fx.factory, &table) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(TestCreateTable(fx.factory, &table, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_table_function_set_property(table, DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS,
 	                                              DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS_YES,
 	                                              nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
