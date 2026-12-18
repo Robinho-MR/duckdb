@@ -11,6 +11,7 @@ add_library(
   test_cpp_api OBJECT
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_aggregate_function.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_aggregate_state.cpp
+  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_aggregate_window.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_appender.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_arrow.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_arrow_result.cpp

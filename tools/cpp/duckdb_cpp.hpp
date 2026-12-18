@@ -4233,7 +4233,6 @@ public:
 	class InitInput;
 	class ExecInput;
 	class StatsInput;
-
 	/// Called once per query while the function call is bound, before the arguments are cast to the parameter types.
 	/// Optional; required when the return type is ANY.
 	using ResolveTypesCallback = void (*)(ResolveTypesInput &input);
@@ -4630,6 +4629,16 @@ public:
 		CUSTOM = 3,
 	};
 
+	/// Whether a state keeps every input value, as a median does. Unstable API.
+	enum class Holistic : uint8_t {
+		/// States stay small, so combining them is cheap (default).
+		NO = 0,
+		/// States keep every input value: framed windows aggregate each frame instead of building a segment tree.
+		YES = 1,
+		/// As `YES`, but framed windows may still build a segment tree.
+		YES_WINDOW_TREES = 2,
+	};
+
 	class BindInput;
 	class SizeInput;
 	class InitInput;
@@ -4639,6 +4648,44 @@ public:
 	class DestroyInput;
 	class StatsInput;
 	class ImportInput;
+	class WindowPartition;
+	class WindowInitInput;
+	class WindowInput;
+
+	/// One frame of a window row: the partition rows [start, end). Unstable API.
+	struct FrameBounds {
+		idx_t start;
+		idx_t end;
+	};
+
+	/// The frames of one window row, ascending and disjoint: one without EXCLUDE, two for EXCLUDE CURRENT ROW and
+	/// EXCLUDE GROUP, three for EXCLUDE TIES. Unstable API.
+	struct FrameSpan {
+		const FrameBounds *frames;
+		idx_t count;
+
+		auto begin() const -> const FrameBounds * {
+			return frames;
+		}
+		auto end() const -> const FrameBounds * {
+			return frames + count;
+		}
+		auto size() const -> idx_t {
+			return count;
+		}
+		auto operator[](idx_t index) const -> const FrameBounds & {
+			return frames[index];
+		}
+	};
+
+	/// Bounds on the frames of a window partition, relative to the row a frame belongs to and negative before it. They
+	/// bound every frame but need not be tight. Unstable API.
+	struct FrameStats {
+		int64_t begin_min;
+		int64_t begin_max;
+		int64_t end_min;
+		int64_t end_max;
+	};
 
 	/// Called once per query while the function call is bound. Optional; required when the return type is ANY.
 	using BindCallback = void (*)(BindInput &input);
@@ -4659,6 +4706,12 @@ public:
 	using StatsCallback = void (*)(StatsInput &input);
 	/// Called to read a batch of exported states back into states, for the `CUSTOM` state layout. Unstable API.
 	using ImportCallback = void (*)(ImportInput &input);
+	/// Called once per window partition, on one thread, before any window callback of it, e.g. to build an index of
+	/// the partition as the shared state. Optional; requires a window callback. Unstable API.
+	using WindowInitCallback = void (*)(WindowInitInput &input);
+	/// Called to compute the aggregate over the frames of a batch of rows of a window partition. Optional; without it
+	/// windows run update and finalize. Unstable API.
+	using WindowCallback = void (*)(WindowInput &input);
 
 	AggregateFunction(AggregateFunction &&) noexcept = default;
 	AggregateFunction &operator=(AggregateFunction &&) noexcept = default;
@@ -4713,6 +4766,14 @@ public:
 	auto SetFinalizeCallback(FinalizeCallback callback) & -> AggregateFunction &;
 	auto SetDestroyCallback(DestroyCallback callback) & -> AggregateFunction &;
 	auto SetStatsCallback(StatsCallback callback) & -> AggregateFunction &;
+	/// Lets framed windows compute the aggregate from the whole partition, as a median does from an index of it.
+	/// Arguments with ORDER BY or DISTINCT, the window modes `combine` and `separate`, and GROUP BY still run update
+	/// and finalize, which must give the same results. FILTER, NULLs and EXCLUDE are left to the callback: it skips
+	/// rows that do not pass `WindowPartition::RowPassesFilter` and handles NULL arguments itself, while the frames
+	/// already leave out the excluded rows. Unstable API.
+	auto SetWindowCallback(WindowCallback callback) & -> AggregateFunction &;
+	/// Sets the window init callback, see `WindowInitCallback`. Unstable API.
+	auto SetWindowInitCallback(WindowInitCallback callback) & -> AggregateFunction &;
 
 	/// Sets the state type of every call site, and how the states relate to it; the bind callback can replace it.
 	/// The `CUSTOM` layout requires the state export and import callbacks. Unstable API.
@@ -4738,6 +4799,9 @@ public:
 	auto SetOrderDependence(OrderDependence value) & -> AggregateFunction &;
 	/// Whether the result is affected by a DISTINCT modifier. Defaults to `DEPENDENT`.
 	auto SetDistinctDependence(DistinctDependence value) & -> AggregateFunction &;
+	/// Whether a state keeps every input value, so the engine avoids plans that combine many states. Defaults to `NO`.
+	/// Unstable API.
+	auto SetHolistic(Holistic value) & -> AggregateFunction &;
 
 private:
 	explicit AggregateFunction(void *impl);
@@ -4756,6 +4820,8 @@ private:
 	StatsCallback stats_callback = nullptr;
 	FinalizeCallback export_callback = nullptr;
 	ImportCallback import_callback = nullptr;
+	WindowCallback window_callback = nullptr;
+	WindowInitCallback window_init_callback = nullptr;
 	detail::UserData user_data;
 
 public:
@@ -4782,6 +4848,12 @@ public:
 
 		/// Removes the state type of this bound call: its states cannot be exported. Unstable API.
 		auto ClearStateType() -> void;
+
+		/// Records the value argument `index` is rebound with when an exported state of this call site is read back
+		/// by `finalize`, `combine` or `combine_aggr`, which otherwise pass NULL: for an argument the bind reads as a
+		/// constant, e.g. a separator. Requires a state type. Unstable API.
+		/// @param index Argument index in [0, GetArgCount()).
+		auto SetStateConstant(idx_t index, const Value &value) -> void;
 
 	private:
 		BindInput(void *args, void *result, void *context) : FunctionBindInput(args, context), result(result) {
@@ -5126,6 +5198,236 @@ public:
 
 		void *GetBindDataInternal() const;
 		void *GetUserDataInternal() const;
+	};
+
+	/// The rows of a window partition, as the window callbacks see them. Borrowed, valid only for the callback
+	/// duration. Rows are numbered from 0; they can hold several partitions of the PARTITION BY clause, but no frame
+	/// crosses from one to another. Unstable API.
+	class WindowPartition {
+		friend class WindowInitInput;
+		friend class WindowInput;
+
+	public:
+		/// Reads one argument row by row. The engine keeps one cursor per argument and callback state, so use one
+		/// `Cursor` per argument at a time: a second one over the same argument moves the first.
+		template <class T>
+		class Cursor {
+			friend class WindowPartition;
+
+		public:
+			/// The value of a row, which must not be NULL.
+			/// @param row A partition row in [0, RowCount()).
+			auto operator[](idx_t row) -> const T & {
+				const auto index = Seek(row);
+				return view.Data<T>()[view.SelAt(index)];
+			}
+
+			/// Whether a row holds a value rather than NULL.
+			/// @param row A partition row in [0, RowCount()).
+			auto RowIsValid(idx_t row) -> bool {
+				return view.IsValid(Seek(row));
+			}
+
+		private:
+			Cursor(const WindowPartition &partition, idx_t arg_index) : partition(&partition), arg_index(arg_index) {
+			}
+
+			auto Seek(idx_t row) -> idx_t {
+				if (row < start || row - start >= count) {
+					view = partition->ReadInput(arg_index, row, start, count);
+				}
+				return row - start;
+			}
+
+			const WindowPartition *partition;
+			idx_t arg_index;
+			idx_t start = 0;
+			idx_t count = 0;
+			VectorView view {};
+		};
+
+		/// How many rows the partition has.
+		auto RowCount() const -> idx_t {
+			return row_count;
+		}
+
+		/// Bounds on where the frames begin and end, to choose a strategy before any frame is seen.
+		auto GetFrameStats() const -> FrameStats {
+			return stats;
+		}
+
+		/// Whether the call has a FILTER that can exclude rows.
+		auto HasFilter() const -> bool {
+			return filter != nullptr;
+		}
+
+		/// Whether a row passes the FILTER of the call. The window callbacks skip the rows that do not.
+		/// @param row A partition row in [0, RowCount()).
+		auto RowPassesFilter(idx_t row) const -> bool {
+			return !filter || ((filter[row >> 6] >> (row & 63)) & 1) != 0;
+		}
+
+		/// A cursor over one argument, see `Cursor`.
+		/// @param arg_index The argument's index, as the bind callback numbers them.
+		template <class T>
+		auto GetCursor(idx_t arg_index) const -> Cursor<T> {
+			return Cursor<T>(*this, arg_index);
+		}
+
+		/// The vector of an argument's values that holds `row`, for reads a `Cursor` does not cover: its row j is the
+		/// partition row `chunk_start + j`, for j in [0, chunk_count). Valid until the next read of the argument.
+		auto GetInput(idx_t arg_index, idx_t row, idx_t &chunk_start, idx_t &chunk_count) const -> Vector;
+
+	private:
+		explicit WindowPartition(void *handle);
+
+		auto ReadInput(idx_t arg_index, idx_t row, idx_t &chunk_start, idx_t &chunk_count) const -> VectorView;
+
+		void *handle;
+		idx_t row_count = 0;
+		FrameStats stats {};
+		const uint64_t *filter = nullptr;
+	};
+
+	/// What the window init callback works with. Borrowed, valid only for the callback duration. Unstable API.
+	class WindowInitInput {
+		friend detail::HandleFactory;
+
+	public:
+		/// The bind data set via `BindInput::SetBindData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetBindData() const -> const T & {
+			return *static_cast<const T *>(GetBindDataInternal());
+		}
+
+		/// The user data set via `AggregateFunction::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+
+		/// The partition to initialize.
+		auto GetPartition() -> WindowPartition & {
+			return partition;
+		}
+
+		/// An arena living as long as the shared state, for the shared state's memory.
+		auto GetArena() const -> Arena;
+
+		/// Constructs the shared state of the partition, which every window callback of it reads with
+		/// `WindowInput::GetSharedState<T>`. The engine destroys it once the partition is done.
+		template <class T, class... ARGS>
+		auto EmplaceSharedState(ARGS &&...args) -> T & {
+			std::unique_ptr<T> state(new T(std::forward<ARGS>(args)...));
+			SetSharedStateInternal(state.get(), detail::TypedDelete<T>);
+			return *state.release();
+		}
+
+		/// The query's context. Borrowed, valid only for the callback duration.
+		auto GetContext() -> Context & {
+			return context;
+		}
+
+	private:
+		WindowInitInput(void *args, void *context);
+
+		void *args;
+		Context context;
+		WindowPartition partition;
+
+		void *GetBindDataInternal() const;
+		void *GetUserDataInternal() const;
+		auto SetSharedStateInternal(void *state, void (*destructor)(void *)) -> void;
+	};
+
+	/// What the window callback works with. Borrowed, valid only for the callback duration. Unstable API.
+	class WindowInput {
+		friend detail::HandleFactory;
+
+	public:
+		/// The bind data set via `BindInput::SetBindData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetBindData() const -> const T & {
+			return *static_cast<const T *>(GetBindDataInternal());
+		}
+
+		/// The user data set via `AggregateFunction::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+
+		/// The partition whose rows the callback computes.
+		auto GetPartition() -> WindowPartition & {
+			return partition;
+		}
+
+		/// The shared state `WindowInitInput::EmplaceSharedState<T>` constructed, or null when there is none. Window
+		/// callbacks run concurrently: only read it.
+		template <class T>
+		auto GetSharedState() const -> const T * {
+			return static_cast<const T *>(GetSharedStateInternal());
+		}
+
+		/// The local state of this thread and partition, constructed from `args` on the first call. It carries over
+		/// from one window callback to the next, e.g. the previous frame. The engine destroys it with the thread's
+		/// window state.
+		template <class T, class... ARGS>
+		auto GetOrCreateLocalState(ARGS &&...args) -> T & {
+			if (auto existing = GetLocalStateInternal()) {
+				return *static_cast<T *>(existing);
+			}
+			std::unique_ptr<T> state(new T(std::forward<ARGS>(args)...));
+			SetLocalStateInternal(state.get(), detail::TypedDelete<T>);
+			return *state.release();
+		}
+
+		/// An arena living as long as the local state, for the local state's memory.
+		auto GetArena() const -> Arena;
+
+		/// The partition row of result row 0.
+		auto FirstRow() const -> idx_t {
+			return first_row;
+		}
+
+		/// How many rows to compute: result row i is the aggregate of `Frames(i)`, for i in [0, RowCount()).
+		auto RowCount() const -> idx_t {
+			return row_count;
+		}
+
+		/// The frames of result row `row`.
+		auto Frames(idx_t row) const -> FrameSpan {
+			return FrameSpan {frames + row * frames_per_row, frames_per_row};
+		}
+
+		/// The result vector to fill, rows [0, RowCount()).
+		auto GetResult() const -> Vector;
+
+		/// The query's context. Borrowed, valid only for the callback duration.
+		auto GetContext() -> Context & {
+			return context;
+		}
+
+	private:
+		WindowInput(void *args, void *context);
+
+		void *args;
+		Context context;
+		WindowPartition partition;
+		idx_t first_row = 0;
+		idx_t row_count = 0;
+		const FrameBounds *frames = nullptr;
+		idx_t frames_per_row = 0;
+
+		void *GetBindDataInternal() const;
+		void *GetUserDataInternal() const;
+		auto GetSharedStateInternal() const -> const void *;
+		auto GetLocalStateInternal() const -> void *;
+		auto SetLocalStateInternal(void *state, void (*destructor)(void *)) -> void;
 	};
 };
 

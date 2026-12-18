@@ -818,3 +818,242 @@ TEST_CASE("Stable C++API: imported aggregate states keep their strings in the st
 	                        "max(m) AS m FROM (SELECT g, v2_arena_max(s) EXPORT_STATE st, max(s) m FROM strs "
 	                        "GROUP BY g) GROUP BY h)") == "true");
 }
+
+// ---------------------------------------------------------------------------
+// ANY parameters: v2_any_sum(ANY) shares the callbacks of v2_sum, whose bind
+// picks the state type from the argument type. v2_any_count(ANY) counts the
+// non-NULL values of any type into a BIGINT state.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+void CountSize(AggregateFunction::SizeInput &input) {
+	input.SetStateSize(sizeof(int64_t));
+}
+
+void CountInit(AggregateFunction::InitInput &input) {
+	auto states = input.GetStates();
+	for (idx_t i = 0; i < input.GetStateCount(); i++) {
+		*static_cast<int64_t *>(states[i]) = 0;
+	}
+}
+
+void CountUpdate(AggregateFunction::UpdateInput &input) {
+	auto arg = input.GetArg(0);
+	EnsureViewable(arg);
+	const auto view = arg.GetView();
+	auto states = input.GetStates();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		if (view.IsValid(i)) {
+			(*static_cast<int64_t *>(states[i]))++;
+		}
+	}
+}
+
+void CountCombine(AggregateFunction::CombineInput &input) {
+	auto sources = input.GetSources();
+	auto targets = input.GetTargets();
+	for (idx_t i = 0; i < input.GetStateCount(); i++) {
+		*static_cast<int64_t *>(targets[i]) += *static_cast<const int64_t *>(sources[i]);
+	}
+}
+
+void CountFinalize(AggregateFunction::FinalizeInput &input) {
+	auto states = input.GetStates();
+	auto result = input.GetResult();
+	const auto offset = input.GetResultOffset();
+	for (idx_t i = 0; i < input.GetStateCount(); i++) {
+		result.GetDataMutable<int64_t>()[offset + i] = *static_cast<const int64_t *>(states[i]);
+	}
+}
+
+void RegisterAnyAggregates(Connection &conn) {
+	auto &factory = conn.GetFactory();
+	auto sum = AggregateFunction::Create(factory);
+	sum.SetName("v2_any_sum")
+	    .SetBindCallback(SumBind)
+	    .SetSizeCallback(SumSize)
+	    .SetInitCallback(SumInit)
+	    .SetUpdateCallback(SumUpdate)
+	    .SetCombineCallback(SumCombine)
+	    .SetFinalizeCallback(SumFinalize);
+	sum.GetSignature()
+	    .AddParameter("x", factory.CreateType(LogicalTypeId::ANY))
+	    .SetReturnType(factory.CreateType(LogicalTypeId::ANY));
+	conn.Register(sum);
+
+	auto count = AggregateFunction::Create(factory);
+	count.SetName("v2_any_count")
+	    .SetSizeCallback(CountSize)
+	    .SetInitCallback(CountInit)
+	    .SetUpdateCallback(CountUpdate)
+	    .SetCombineCallback(CountCombine)
+	    .SetFinalizeCallback(CountFinalize)
+	    .SetStateType(factory.ParseType("BIGINT"), AggregateFunction::StateLayout::VALUE);
+	count.GetSignature()
+	    .AddParameter("x", factory.CreateType(LogicalTypeId::ANY))
+	    .SetReturnType(factory.ParseType("BIGINT"));
+	conn.Register(count);
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: aggregate states of ANY parameters record the argument type", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterAll(conn);
+	RegisterAnyAggregates(conn);
+
+	// The bind accepts BIGINT and DOUBLE only, so the rebind of finalize and combine_aggr must see the argument type
+	REQUIRE(QueryText(conn, "SELECT finalize(v2_any_sum(i) EXPORT_STATE) = sum(i) FROM t") == "true");
+	REQUIRE(QueryText(conn, "SELECT finalize(v2_any_sum(x) EXPORT_STATE) = sum(x) FROM t") == "true");
+	REQUIRE(QueryText(conn, "SELECT finalize(combine_aggr(st)) = (SELECT sum(i) FROM t) FROM (SELECT g, "
+	                        "v2_any_sum(i) EXPORT_STATE st FROM t GROUP BY g)") == "true");
+	REQUIRE(QueryText(conn, "SELECT finalize(combine_aggr(st)) = (SELECT sum(x) FROM t) FROM (SELECT g, "
+	                        "v2_any_sum(x) EXPORT_STATE st FROM t GROUP BY g)") == "true");
+	conn.Execute("CREATE TABLE any_states AS SELECT g, v2_any_sum(i) EXPORT_STATE s FROM t GROUP BY g").Drain();
+	REQUIRE(QueryText(conn, "SELECT finalize(combine_aggr(s)) = (SELECT sum(i) FROM t) FROM any_states") == "true");
+	// The bind still sees the type it rejects
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT v2_any_sum(s) FROM t").Drain(), Catch::Contains("takes BIGINT or DOUBLE"));
+
+	// Integer, string and nested arguments
+	for (const char *arg : {"g", "s", "{'a': g, 'b': s}"}) {
+		INFO(arg);
+		const std::string call = std::string("v2_any_count(") + arg + ")";
+		REQUIRE(QueryText(conn, "SELECT finalize(" + call + " EXPORT_STATE) FROM t") == "5000");
+		REQUIRE(QueryText(conn, "SELECT finalize(combine_aggr(st)) FROM (SELECT g, " + call +
+		                            " EXPORT_STATE st FROM t GROUP BY g)") == "5000");
+	}
+}
+
+// ---------------------------------------------------------------------------
+// State constants: v2_join(VARCHAR, VARCHAR) is string_agg with a separator
+// the bind reads as a constant. It records the separator, so that finalize and
+// combine_aggr rebind with it rather than with NULL.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct JoinBindData {
+	std::string separator;
+	bool operator==(const JoinBindData &other) const {
+		return separator == other.separator;
+	}
+};
+
+void JoinBind(AggregateFunction::BindInput &input) {
+	auto separator = input.GetConstantArgument(1);
+	if (separator.IsNull()) {
+		throw InvalidInputException("v2_join needs a separator");
+	}
+	input.SetBindData<JoinBindData>(JoinBindData {separator.ToText()});
+	input.SetStateConstant(1, separator);
+}
+
+void JoinAppend(StringAggState &state, std::string_view value, const std::string &separator) {
+	if (!state.value) {
+		state.value = new std::string(value);
+		return;
+	}
+	state.value->append(separator);
+	state.value->append(value);
+}
+
+void JoinUpdate(AggregateFunction::UpdateInput &input) {
+	const auto &separator = input.GetBindData<JoinBindData>().separator;
+	auto arg = input.GetArg(0);
+	EnsureViewable(arg);
+	const auto view = arg.GetView();
+	auto states = input.GetStates();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		if (view.IsValid(i)) {
+			JoinAppend(*static_cast<StringAggState *>(states[i]), view.Data<varchar_t>()[view.SelAt(i)].view(),
+			           separator);
+		}
+	}
+}
+
+void JoinCombine(AggregateFunction::CombineInput &input) {
+	const auto &separator = input.GetBindData<JoinBindData>().separator;
+	auto sources = input.GetSources();
+	auto targets = input.GetTargets();
+	for (idx_t i = 0; i < input.GetStateCount(); i++) {
+		const auto &source = *static_cast<const StringAggState *>(sources[i]);
+		if (source.value) {
+			JoinAppend(*static_cast<StringAggState *>(targets[i]), *source.value, separator);
+		}
+	}
+}
+
+void JoinImport(AggregateFunction::ImportInput &input) {
+	auto vector = input.GetInput();
+	EnsureViewable(vector);
+	const auto view = vector.GetView();
+	auto states = input.GetStates();
+	for (idx_t i = 0; i < input.GetStateCount(); i++) {
+		if (view.IsValid(i)) {
+			StringAggAppend(*static_cast<StringAggState *>(states[i]), view.Data<varchar_t>()[view.SelAt(i)].view());
+		}
+	}
+}
+
+// Sets a state constant without a state type, which the bind refuses
+void JoinNoStateTypeBind(AggregateFunction::BindInput &input) {
+	input.ClearStateType();
+	input.SetStateConstant(1, input.GetConstantArgument(1));
+}
+
+// Sets a state constant past the last argument
+void JoinOutOfRangeBind(AggregateFunction::BindInput &input) {
+	input.SetStateConstant(2, input.GetConstantArgument(1));
+}
+
+void RegisterJoin(Connection &conn, const std::string &name, AggregateFunction::BindCallback bind) {
+	auto &factory = conn.GetFactory();
+	auto function = AggregateFunction::Create(factory);
+	function.SetName(name)
+	    .SetBindCallback(bind)
+	    .SetSizeCallback(StringAggSize)
+	    .SetInitCallback(StringAggInit)
+	    .SetUpdateCallback(JoinUpdate)
+	    .SetCombineCallback(JoinCombine)
+	    .SetFinalizeCallback(StringAggFinalize)
+	    .SetDestroyCallback(StringAggDestroy)
+	    .SetStateExportCallback(StringAggFinalize)
+	    .SetStateImportCallback(JoinImport)
+	    .SetStateType(factory.ParseType("VARCHAR"), AggregateFunction::StateLayout::CUSTOM);
+	function.GetSignature()
+	    .AddParameter("x", factory.ParseType("VARCHAR"))
+	    .AddParameter("sep", factory.ParseType("VARCHAR"))
+	    .SetReturnType(factory.ParseType("VARCHAR"));
+	conn.Register(function);
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: aggregate state constants survive finalize and combine", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterAll(conn);
+	RegisterJoin(conn, "v2_join", JoinBind);
+	RegisterJoin(conn, "v2_join_no_state_type", JoinNoStateTypeBind);
+	RegisterJoin(conn, "v2_join_out_of_range", JoinOutOfRangeBind);
+
+	REQUIRE(QueryText(conn, "SELECT finalize(v2_join(s, '-') EXPORT_STATE) FROM t WHERE x < 3") ==
+	        QueryText(conn, "SELECT string_agg(s, '-') FROM t WHERE x < 3"));
+	// combine_aggr joins the states of the groups with the separator
+	REQUIRE(QueryText(conn, "SELECT length(finalize(combine_aggr(st))) FROM (SELECT g, v2_join(s, '; ') "
+	                        "EXPORT_STATE st FROM t WHERE x < 20 GROUP BY g)") ==
+	        QueryText(conn, "SELECT length(string_agg(s, '; ')) FROM t WHERE x < 20"));
+	REQUIRE(QueryText(conn,
+	                  "SELECT count(*) FROM (SELECT unnest(string_split(finalize(combine_aggr(st)), '; ')) "
+	                  "FROM (SELECT g, v2_join(s, '; ') EXPORT_STATE st FROM t WHERE x < 20 GROUP BY g))") == "20");
+	// Different separators are different states
+	REQUIRE(QueryText(conn, "SELECT finalize(v2_join(s, '+') EXPORT_STATE) || finalize(v2_join(s, '*') "
+	                        "EXPORT_STATE) FROM t WHERE x < 2") == "s0+s1s0*s1");
+
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT v2_join_no_state_type(s, ',') FROM t").Drain(),
+	                    Catch::Contains("require a state type"));
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT v2_join_out_of_range(s, ',') FROM t").Drain(),
+	                    Catch::Contains("out of range"));
+}
