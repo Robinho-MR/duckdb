@@ -930,7 +930,7 @@ TEST_CASE("Stable C++API: virtual catalog alters columns, fields, partitioning a
 	                            "ALTER TABLE mem.main.made SET PARTITIONED BY (id)",
 	                            "ALTER TABLE mem.main.made SET SORTED BY (id DESC)",
 	                            "ALTER TABLE mem.main.made RESET SORTED BY",
-	                            "ALTER TABLE mem.main.made SET ('format-version' = 3, mode = fast, 'b.c' = 1 + 1)",
+	                            "ALTER TABLE mem.main.made SET ('format-version' = 3, mode = fast, 'b.c' = (1 + 1))",
 	                            "ALTER TABLE mem.main.made RESET ('mode', other)"};
 	for (auto statement : statements) {
 		INFO(statement);
