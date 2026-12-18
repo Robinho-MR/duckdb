@@ -9251,6 +9251,14 @@ public:
 		return *this;
 	}
 
+	/// Makes an `UPDATE` of the table pass every column of the row to the sink, as assigned columns: the new values
+	/// of the columns the `SET` clause assigns, then the current values of the others (see
+	/// `ModifyBeginInput::GetColumnIndex`). For a backing store that rewrites whole rows.
+	auto SetUpdateAllColumns(bool update_all_columns_p = true) & -> VirtualTableInfo & {
+		update_all_columns = update_all_columns_p;
+		return *this;
+	}
+
 private:
 	std::string name;
 	std::vector<std::string> column_names;
@@ -9264,6 +9272,7 @@ private:
 	std::vector<LogicalType> virtual_column_types;
 	std::optional<std::vector<idx_t>> row_identity;
 	bool has_row_id = false;
+	bool update_all_columns = false;
 	const VirtualScanFunction *scan_function = nullptr;
 };
 

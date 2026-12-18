@@ -48,6 +48,8 @@ struct ModStore {
 	//! Whether the begin info refused positions out of range
 	bool positions_checked = true;
 	bool fail_sink = false;
+	//! Whether an update of "by_rowid" writes every column
+	bool update_all_columns = false;
 	//! The row count finalize reports for a delete, if not zero
 	idx_t delete_row_count = 0;
 };
@@ -276,6 +278,9 @@ duckdb_v2_vcatalog_entry_handle BuildTable(duckdb_v2_factory_handle factory, Cat
 	}
 	if (rc == DUCKDB_V2_ERROR_NONE && identity == Identity::ROW_ID) {
 		rc = duckdb_v2_vcatalog_table_builder_set_row_id(builder, true, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE && identity == Identity::ROW_ID) {
+		rc = duckdb_v2_vcatalog_table_builder_set_update_all_columns(builder, state.store->update_all_columns, err);
 	}
 	if (rc == DUCKDB_V2_ERROR_NONE) {
 		rc = duckdb_v2_vcatalog_table_builder_set_scan(builder, state.scan, err);
@@ -720,6 +725,15 @@ TEST_CASE("V2 vcatalog modify: updates and deletes receive the row identity", "[
 		REQUIRE(f.store.begins.back() == "DELETE|rowid");
 		REQUIRE(SortedIdentities(f.store) == std::vector<std::string> {"0", "2"});
 		REQUIRE(Rows(f.store) == "2:0");
+	}
+	SECTION("an update writes every column") {
+		f.store.update_all_columns = true;
+		REQUIRE(Changed(f.fx.conn, "UPDATE db.by_rowid SET v = k + 100 WHERE rowid = 1") == 1);
+		// the assigned columns first, then the others
+		REQUIRE(f.store.begins == std::vector<std::string> {"UPDATE v k|rowid"});
+		REQUIRE(Rows(f.store) == "1:10 2:102 3:30");
+		REQUIRE(duckdb_v2_vcatalog_table_builder_set_update_all_columns(nullptr, true, nullptr) !=
+		        DUCKDB_V2_ERROR_NONE);
 	}
 	SECTION("an update assigns a default") {
 		REQUIRE(Changed(f.fx.conn, "UPDATE db.by_rowid SET v = DEFAULT WHERE k = 1") == 1);
