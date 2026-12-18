@@ -10956,6 +10956,31 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_bind_set_state_type(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Records the value that argument `index` is rebound with when an exported state of this call site is read back.
+ *
+ * `finalize`, `combine` and `combine_aggr` rebind the function of an exported state with a NULL for every argument, of
+ * the argument's type. Use this for the arguments the bind reads as constants, e.g. a separator or a quantile: the
+ * rebind passes the recorded value instead, so the bind sees it again. The value is stored in the exported state's
+ * type. Record it in the form core aggregates do, so that their exported states and those of the call site read back
+ * alike. The bind fails when the call site ends up without a state type. The value is borrowed and copied.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The bind info handle.
+ * @param index The index of the argument, in `[0, argument count)`, as the bind callback numbers them.
+ * @param value The value to rebind the argument with. Borrowed for the call only.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_bind_set_state_constant(duckdb_v2_aggregate_function_bind_info_handle info, idx_t index,
+                                                     duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves the user data set via `duckdb_v2_aggregate_function_set_user_data()`.
  *
  * history:

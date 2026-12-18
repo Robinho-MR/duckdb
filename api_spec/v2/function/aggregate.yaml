@@ -772,6 +772,34 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  aggregate_function_bind_set_state_constant:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Records the value that argument `index` is rebound with when an exported state of this call site is read back.
+
+      `finalize`, `combine` and `combine_aggr` rebind the function of an exported state with a NULL for every argument,
+      of the argument's type. Use this for the arguments the bind reads as constants, e.g. a separator or a quantile:
+      the rebind passes the recorded value instead, so the bind sees it again. The value is stored in the exported
+      state's type. Record it in the form core aggregates do, so that their exported states and those of the call site
+      read back alike. The bind fails when the call site ends up without a state type. The value is borrowed and copied.
+    parameters:
+      info:
+        type: aggregate_function_bind_info
+        description: The bind info handle.
+      index:
+        type: idx
+        description: The index of the argument, in `[0, argument count)`, as the bind callback numbers them.
+      value:
+        type: value
+        description: The value to rebind the argument with. Borrowed for the call only.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Size Callback Functions
   #---------------------------------------------------------------------------------------------------------------------
