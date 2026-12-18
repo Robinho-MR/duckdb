@@ -8,6 +8,7 @@
 #include "duckdb/common/multi_file/base_file_reader.hpp"
 #include "duckdb/common/multi_file/multi_file_data.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
+#include "duckdb/common/multi_file/multi_file_states.hpp"
 #include "duckdb/main/capi/capi_function_signature.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -1178,6 +1179,10 @@ auto CV2BuildTableScanFunction(duckdb_v2_table_function_handle function, Databas
 	return Convert(function)->BuildTableScan(target, default_name);
 }
 
+auto CV2IsReaderScanFunction(const TableFunction &function) -> bool {
+	return function.function_info && !function.function_info->Cast<CV2TableFunctionInfo>().reader_name.empty();
+}
+
 auto CV2LookupTableScanReader(ClientContext &context, const TableFunction &function)
     -> shared_ptr<const TableFunction> {
 	auto &info = function.function_info->Cast<CV2TableFunctionInfo>();
@@ -1188,6 +1193,22 @@ auto CV2LookupTableScanReader(ClientContext &context, const TableFunction &funct
 	auto entry = catalog.GetEntry(context, CatalogType::TABLE_FUNCTION_ENTRY, Identifier::DefaultSchema(),
 	                              info.reader_name, OnEntryNotFound::RETURN_NULL);
 	return make_shared_ptr<const TableFunction>(CV2SelectReader(CopyTableFunctions(entry), info.reader_name));
+}
+
+//! The table a reader scans in reader mode: the table of the list function, whose bind data the file list owns
+static auto CV2ReaderScanGetTableEntry(optional_ptr<const FunctionData> bind_data) -> optional_ptr<TableCatalogEntry> {
+	if (!bind_data) {
+		return nullptr;
+	}
+	auto *data = dynamic_cast<const MultiFileBindData *>(bind_data.get());
+	if (!data) {
+		return nullptr;
+	}
+	auto *list = dynamic_cast<const TableFunctionMultiFileList *>(data->file_list.get());
+	if (!list || !list->GetBindData()) {
+		return nullptr;
+	}
+	return list->GetBindData()->Cast<CV2TableFunctionData>().table;
 }
 
 //! Binds the reader of a scan function in reader mode over the files of `table`, which has the columns the reader
@@ -1202,6 +1223,9 @@ static auto CV2BindTableScanReader(ClientContext &context, TableFunction &functi
 		input.options[Identifier("schema")] = CV2TableSchemaOption(table);
 	}
 	auto reader_function = CV2MakeReaderFunction(*bind.reader, function, info.file_type);
+	// statements that modify the table find it through the scan, e.g. a DELETE
+	list_data->table = table;
+	reader_function.get_table_entry = CV2ReaderScanGetTableEntry;
 	BoundTableFunction bound(reader_function);
 	TableFunctionRef ref;
 	vector<LogicalType> types;
