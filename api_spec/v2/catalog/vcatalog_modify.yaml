@@ -19,8 +19,9 @@ module: vcatalog_modify
 # `[[vcatalog_table_builder_add_constraint]]`); DuckDB checks neither these nor the other constraints itself, the
 # backing store does.
 #
-# The callbacks of one modification run in the transaction of the statement, which rolls back with it, and never
-# concurrently, unless the vcatalog makes its modifications parallel with an init local callback (see
+# The modifications of the actions of a `MERGE INTO` run one after the other: an action begins once the one before it
+# finished. The callbacks of one modification run in the transaction of the statement, which rolls back with it, and
+# never concurrently, unless the vcatalog makes its modifications parallel with an init local callback (see
 # `[[vcatalog_set_table_modify_init_local_callback]]`): then the sink callbacks of several threads run concurrently,
 # each thread with a local state of its own. A sink callback can block its thread on tasks instead of taking a batch of
 # rows, see `[[vcatalog_table_modify_sink_add_task]]`. `RETURNING` is not supported.

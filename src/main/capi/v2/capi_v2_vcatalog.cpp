@@ -1697,12 +1697,22 @@ private:
 	CV2UserData data;
 };
 
+class PhysicalVCatalogModify;
+
 class CV2VCatalogModifyGlobalState final : public GlobalSinkState {
 public:
-	idx_t MaxThreads(idx_t source_max_threads) override {
-		return MinValue<idx_t>(source_max_threads, max_threads);
+	CV2VCatalogModifyGlobalState(ClientContext &context, const PhysicalVCatalogModify &op) : context(context), op(op) {
 	}
 
+	//! Asked when the pipeline is scheduled, which begins the modification
+	idx_t MaxThreads(idx_t source_max_threads) override;
+
+	ClientContext &context;
+	const PhysicalVCatalogModify &op;
+	//! Held while the modification begins
+	mutex begin_lock;
+	//! Whether the modification began: the table of a CREATE TABLE AS created and the begin callback run
+	bool begun = false;
 	//! The table modified: the one created, for a CREATE TABLE AS, and none when it created nothing
 	optional_ptr<CV2VCatalogTable> table;
 	unique_ptr<CV2UserData> state;
@@ -1794,8 +1804,21 @@ public:
 		return result;
 	}
 
+	//! Begins nothing: sink states are made on any thread, concurrently with other pipelines of the statement, e.g. the
+	//! other actions of a MERGE INTO. Scheduling the pipeline, its first thread or the Finalize begins the
+	//! modification.
 	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override {
-		auto result = make_uniq<CV2VCatalogModifyGlobalState>();
+		return make_uniq<CV2VCatalogModifyGlobalState>(context, *this);
+	}
+
+	//! Creates the table of a CREATE TABLE AS and runs the begin callback, once
+	void Begin(CV2VCatalogModifyGlobalState &result) const {
+		lock_guard<mutex> guard(result.begin_lock);
+		if (result.begun) {
+			return;
+		}
+		result.begun = true;
+		auto &context = result.context;
 		auto catalog_transaction = catalog.GetCatalogTransaction(context);
 		auto modified = table;
 		auto table_columns = columns;
@@ -1803,7 +1826,7 @@ public:
 			auto created = create_schema->CreateTable(catalog_transaction, *create_info);
 			if (!created) {
 				// CREATE TABLE IF NOT EXISTS AS found the table: nothing is inserted
-				return std::move(result);
+				return;
 			}
 			modified = created->Cast<CV2VCatalogTable>();
 			for (idx_t i = 0; i < modified->GetColumns().LogicalColumnCount(); i++) {
@@ -1833,16 +1856,16 @@ public:
 			                      begin_cb(Convert(&info), Convert(&catalog), Convert(&transaction),
 			                               Convert(static_cast<CatalogEntry *>(modified.get())), callback_context, err);
 		                      });
-		result->table = modified;
-		result->state = std::move(info.state);
-		result->sink_types = std::move(info.column_types);
+		result.table = modified;
+		result.state = std::move(info.state);
+		result.sink_types = std::move(info.column_types);
 		// an ordered modification without batch indexes keeps its rows in order by running on one thread
-		result->max_threads = preserve_order && !HasBatchIndex() ? 1 : info.max_threads;
-		return std::move(result);
+		result.max_threads = preserve_order && !HasBatchIndex() ? 1 : info.max_threads;
 	}
 
 	unique_ptr<LocalSinkState> GetLocalSinkState(ExecutionContext &context) const override {
 		auto &gstate = sink_state->Cast<CV2VCatalogModifyGlobalState>();
+		Begin(gstate);
 		auto result = make_uniq<CV2VCatalogModifyLocalState>();
 		if (!gstate.table) {
 			return std::move(result);
@@ -1935,6 +1958,7 @@ public:
 	SinkFinalizeType Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
 	                          OperatorSinkFinalizeInput &input) const override {
 		auto &gstate = input.global_state.Cast<CV2VCatalogModifyGlobalState>();
+		Begin(gstate);
 		auto finalize_cb = catalog.definition.modify_finalize_cb;
 		if (finalize_cb && gstate.table) {
 			CV2VCatalogModifyInfo info(GetState(gstate.state));
@@ -1958,6 +1982,11 @@ public:
 		return SourceResultType::FINISHED;
 	}
 };
+
+idx_t CV2VCatalogModifyGlobalState::MaxThreads(idx_t source_max_threads) {
+	op.Begin(*this);
+	return MinValue<idx_t>(source_max_threads, max_threads);
+}
 
 void CV2VirtualCatalog::CheckModifiable(const char *statement) const {
 	if (!definition.modify_begin_cb || !definition.modify_sink_cb) {
