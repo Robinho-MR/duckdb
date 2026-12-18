@@ -169,6 +169,8 @@ struct ExtensionOption {
 	bool supports_session = true;
 	//! Optional extra state and behavior, invoked after set_function
 	shared_ptr<ExtensionOptionInfo> info;
+	//! The extension that registered the option through the C API, empty otherwise
+	Identifier extension_name;
 
 public:
 	//! Resolves AUTOMATIC to the default scope, and throws when the option cannot be set at the resulting scope
