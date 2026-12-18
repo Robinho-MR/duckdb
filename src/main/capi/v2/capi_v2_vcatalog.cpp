@@ -19,6 +19,8 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension_helper.hpp"
+#include "duckdb/parallel/async_result.hpp"
+#include "duckdb/parallel/pipeline.hpp"
 #include "duckdb/parser/constraints/check_constraint.hpp"
 #include "duckdb/parser/constraints/foreign_key_constraint.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
@@ -69,6 +71,8 @@ struct CV2VCatalogDefinition {
 	duckdb_v2_vcatalog_table_modify_begin_callback_fn modify_begin_cb = nullptr;
 	duckdb_v2_vcatalog_table_modify_sink_callback_fn modify_sink_cb = nullptr;
 	duckdb_v2_vcatalog_table_modify_finalize_callback_fn modify_finalize_cb = nullptr;
+	duckdb_v2_vcatalog_table_modify_init_local_callback_fn modify_init_local_cb = nullptr;
+	duckdb_v2_vcatalog_table_modify_combine_callback_fn modify_combine_cb = nullptr;
 	shared_ptr<CV2UserData> user_data;
 
 	void *GetUserData() const {
@@ -1611,9 +1615,10 @@ private:
 class CV2VCatalogModifyBeginInfo {
 public:
 	CV2VCatalogModifyBeginInfo(CV2VCatalogTable &table, DUCKDB_V2_VCATALOG_TABLE_MODIFICATION kind,
-	                           vector<idx_t> columns_p, vector<idx_t> identity_p, vector<LogicalType> column_types_p)
+	                           vector<idx_t> columns_p, vector<idx_t> identity_p, vector<LogicalType> column_types_p,
+	                           bool preserves_order)
 	    : table(table), kind(kind), columns(std::move(columns_p)), identity(std::move(identity_p)),
-	      column_types(std::move(column_types_p)) {
+	      column_types(std::move(column_types_p)), preserves_order(preserves_order) {
 		D_ASSERT(column_types.size() == columns.size() + identity.size());
 	}
 
@@ -1639,6 +1644,10 @@ public:
 	vector<LogicalType> column_types;
 	//! Whether the statement returns the rows the modification changes
 	bool returning = false;
+	//! Whether the modification preserves the order of its rows
+	const bool preserves_order;
+	//! The number of threads the modification asks for
+	idx_t max_threads = 1;
 	unique_ptr<CV2UserData> state;
 };
 
@@ -1652,13 +1661,19 @@ static auto Convert(CV2VCatalogModifyBeginInfo *info) -> duckdb_v2_vcatalog_tabl
 //! Backs the table modify sink and finalize info handles.
 class CV2VCatalogModifyInfo {
 public:
-	explicit CV2VCatalogModifyInfo(void *state) : state(state) {
+	explicit CV2VCatalogModifyInfo(void *state, void *local_state = nullptr) : state(state), local_state(local_state) {
 	}
 
 	void *state;
+	void *local_state;
 	optional_ptr<DataChunk> chunk;
 	//! The chunk the sink callback reports the changed rows in, for a statement with RETURNING
 	optional_ptr<DataChunk> returning_chunk;
+	//! The batch index of the rows and the lowest one not complete, in a modification that has batch indexes
+	optional_idx batch_index;
+	optional_idx min_batch_index;
+	//! The tasks the sink callback added: the batch is not taken until they ran
+	vector<unique_ptr<AsyncTask>> tasks;
 	optional_idx row_count;
 };
 
@@ -1675,16 +1690,83 @@ static auto ConvertToFinalizeInfo(CV2VCatalogModifyInfo *info) -> duckdb_v2_vcat
 	return reinterpret_cast<duckdb_v2_vcatalog_table_modify_finalize_info_handle>(info);
 }
 
+//! Backs the table modify init local info handle.
+class CV2VCatalogModifyInitLocalInfo {
+public:
+	explicit CV2VCatalogModifyInitLocalInfo(void *state) : state(state) {
+	}
+
+	void *state;
+	unique_ptr<CV2UserData> local_state;
+};
+
+static auto Convert(duckdb_v2_vcatalog_table_modify_init_local_info_handle info) -> CV2VCatalogModifyInitLocalInfo * {
+	return reinterpret_cast<CV2VCatalogModifyInitLocalInfo *>(info);
+}
+static auto Convert(CV2VCatalogModifyInitLocalInfo *info) -> duckdb_v2_vcatalog_table_modify_init_local_info_handle {
+	return reinterpret_cast<duckdb_v2_vcatalog_table_modify_init_local_info_handle>(info);
+}
+
+//! Backs the table modify combine info handle.
+class CV2VCatalogModifyCombineInfo {
+public:
+	CV2VCatalogModifyCombineInfo(void *state, void *local_state) : state(state), local_state(local_state) {
+	}
+
+	void *state;
+	void *local_state;
+};
+
+static auto Convert(duckdb_v2_vcatalog_table_modify_combine_info_handle info) -> CV2VCatalogModifyCombineInfo * {
+	return reinterpret_cast<CV2VCatalogModifyCombineInfo *>(info);
+}
+static auto Convert(CV2VCatalogModifyCombineInfo *info) -> duckdb_v2_vcatalog_table_modify_combine_info_handle {
+	return reinterpret_cast<duckdb_v2_vcatalog_table_modify_combine_info_handle>(info);
+}
+
+//! A task the sink callback added: the batch is taken once it has run.
+class CV2VCatalogModifyTask final : public AsyncTask {
+public:
+	CV2VCatalogModifyTask(duckdb_v2_vcatalog_table_modify_task_callback_fn task_cb, CV2UserData data)
+	    : task_cb(task_cb), data(std::move(data)) {
+	}
+
+	void Execute() override {
+		CV2ErrorInfo err = {};
+		auto err_ptr = Convert(&err);
+		task_cb(data.GetData(), &err_ptr);
+		if (err.HasError()) {
+			err.ThrowAsException();
+		}
+	}
+
+private:
+	duckdb_v2_vcatalog_table_modify_task_callback_fn task_cb;
+	CV2UserData data;
+};
+
+class PhysicalVCatalogModify;
+
 class CV2VCatalogModifyGlobalState final : public GlobalSinkState {
 public:
-	//! The table modified: the one created, for a CREATE TABLE AS, and none when it created nothing
-	optional_ptr<CV2VCatalogTable> table;
+	CV2VCatalogModifyGlobalState(ClientContext &context, const PhysicalVCatalogModify &op) : context(context), op(op) {
+	}
+
+	//! Asked when the pipeline is scheduled, which begins the modification
+	idx_t MaxThreads(idx_t source_max_threads) override;
+
+	ClientContext &context;
+	const PhysicalVCatalogModify &op;
+	//! Held while the modification begins
+	mutex begin_lock;
 	//! Whether the modification began: the table of a CREATE TABLE AS created and the begin callback run
 	bool begun = false;
+	//! The table modified: the one created, for a CREATE TABLE AS, and none when it created nothing
+	optional_ptr<CV2VCatalogTable> table;
 	unique_ptr<CV2UserData> state;
 	vector<LogicalType> sink_types;
-	DataChunk chunk;
-	idx_t row_count = 0;
+	idx_t max_threads = 1;
+	atomic<idx_t> row_count {0};
 	optional_idx reported_row_count;
 	//! The rows the sink callback reported, for a statement with RETURNING
 	DataChunk returning_chunk;
@@ -1697,18 +1779,30 @@ public:
 	bool initialized = false;
 };
 
-//! Runs a modification of a table of a vcatalog through its begin, sink and finalize callbacks. Not a parallel sink:
-//! the callbacks of one modification never run concurrently.
+class CV2VCatalogModifyLocalState final : public LocalSinkState {
+public:
+	unique_ptr<CV2UserData> state;
+	//! The batch in the types the sink callback receives
+	DataChunk chunk;
+};
+
+//! Runs a modification of a table of a vcatalog through its begin, sink and finalize callbacks. A parallel sink when
+//! the vcatalog has an init local callback; otherwise the callbacks of one modification never run concurrently.
 class PhysicalVCatalogModify final : public PhysicalOperator {
 public:
 	PhysicalVCatalogModify(PhysicalPlan &physical_plan, vector<LogicalType> types, idx_t estimated_cardinality,
 	                       CV2VirtualCatalog &catalog, DUCKDB_V2_VCATALOG_TABLE_MODIFICATION kind)
 	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, std::move(types), estimated_cardinality),
-	      catalog(catalog), kind(kind) {
+	      catalog(catalog), kind(kind), parallel(catalog.definition.modify_init_local_cb != nullptr) {
 	}
 
 	CV2VirtualCatalog &catalog;
 	const DUCKDB_V2_VCATALOG_TABLE_MODIFICATION kind;
+	//! Whether the threads of the modification sink concurrently
+	const bool parallel;
+	//! Whether the modification preserves the order of its rows, and whether they carry a batch index for it
+	bool preserve_order = false;
+	bool use_batch_index = false;
 	//! The table modified; null for a CREATE TABLE AS, which creates it first
 	optional_ptr<CV2VCatalogTable> table;
 	//! The schema a CREATE TABLE AS creates its table in, and how
@@ -1730,7 +1824,23 @@ public:
 	}
 
 	bool ParallelSink() const override {
-		return false;
+		return parallel;
+	}
+
+	bool SinkOrderDependent() const override {
+		return preserve_order;
+	}
+
+	OperatorPartitionInfo RequiredPartitionInfo() const override {
+		if (HasBatchIndex()) {
+			return OperatorPartitionInfo::BatchIndex();
+		}
+		return OperatorPartitionInfo::NoPartitionInfo();
+	}
+
+	//! Whether the batches of the modification carry a batch index
+	bool HasBatchIndex() const {
+		return parallel && preserve_order && use_batch_index;
 	}
 
 	bool IsSource() const override {
@@ -1756,14 +1866,20 @@ public:
 	}
 
 	//! Begins nothing: sink states are made on any thread, concurrently with other pipelines of the statement, e.g. the
-	//! other actions of a MERGE INTO. The first Sink or the Finalize begins the modification.
+	//! other actions of a MERGE INTO. Scheduling the pipeline, its first thread or the Finalize begins the
+	//! modification.
 	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override {
-		return make_uniq<CV2VCatalogModifyGlobalState>();
+		return make_uniq<CV2VCatalogModifyGlobalState>(context, *this);
 	}
 
-	//! Creates the table of a CREATE TABLE AS and runs the begin callback
-	void Begin(ClientContext &context, CV2VCatalogModifyGlobalState &result) const {
+	//! Creates the table of a CREATE TABLE AS and runs the begin callback, once
+	void Begin(CV2VCatalogModifyGlobalState &result) const {
+		lock_guard<mutex> guard(result.begin_lock);
+		if (result.begun) {
+			return;
+		}
 		result.begun = true;
+		auto &context = result.context;
 		auto catalog_transaction = catalog.GetCatalogTransaction(context);
 		auto modified = table;
 		auto table_columns = columns;
@@ -1793,7 +1909,7 @@ public:
 			column_types.push_back(children[0].get().GetTypes()[identity_columns[i]]);
 		}
 		CV2VCatalogModifyBeginInfo info(*modified, kind, std::move(table_columns), std::move(identity),
-		                                std::move(column_types));
+		                                std::move(column_types), preserve_order);
 		info.returning = return_chunk;
 		auto &transaction = catalog.GetTransaction(catalog_transaction);
 		auto begin_cb = catalog.definition.modify_begin_cb;
@@ -1805,7 +1921,6 @@ public:
 		result.table = modified;
 		result.state = std::move(info.state);
 		result.sink_types = std::move(info.column_types);
-		result.chunk.Initialize(Allocator::Get(context), result.sink_types);
 		if (return_chunk) {
 			vector<LogicalType> returning_types(types.size());
 			for (idx_t i = 0; i < types.size(); i++) {
@@ -1814,18 +1929,41 @@ public:
 			result.returning_chunk.Initialize(Allocator::Get(context), returning_types);
 			result.returned = make_uniq<ColumnDataCollection>(context, types);
 		}
+		// an ordered modification without batch indexes keeps its rows in order by running on one thread, and one that
+		// returns rows reports them into the one chunk of the global state
+		result.max_threads = (preserve_order && !HasBatchIndex()) || return_chunk ? 1 : info.max_threads;
+	}
+
+	unique_ptr<LocalSinkState> GetLocalSinkState(ExecutionContext &context) const override {
+		auto &gstate = sink_state->Cast<CV2VCatalogModifyGlobalState>();
+		Begin(gstate);
+		auto result = make_uniq<CV2VCatalogModifyLocalState>();
+		if (!gstate.table) {
+			return std::move(result);
+		}
+		result->chunk.Initialize(Allocator::Get(context.client), gstate.sink_types);
+		auto init_local_cb = catalog.definition.modify_init_local_cb;
+		if (parallel && init_local_cb) {
+			CV2VCatalogModifyInitLocalInfo info(GetState(gstate.state));
+			auto &transaction = catalog.GetTransaction(catalog.GetCatalogTransaction(context.client));
+			InvokeCatalogCallback(
+			    context.client, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
+				    init_local_cb(Convert(&info), Convert(&catalog), Convert(&transaction),
+				                  Convert(static_cast<CatalogEntry *>(gstate.table.get())), callback_context, err);
+			    });
+			result->state = std::move(info.local_state);
+		}
+		return std::move(result);
 	}
 
 	SinkResultType Sink(ExecutionContext &context, DataChunk &input_chunk, OperatorSinkInput &input) const override {
 		auto &gstate = input.global_state.Cast<CV2VCatalogModifyGlobalState>();
-		if (!gstate.begun) {
-			Begin(context.client, gstate);
-		}
+		auto &lstate = input.local_state.Cast<CV2VCatalogModifyLocalState>();
 		auto count = input_chunk.size();
 		if (count == 0 || !gstate.table) {
 			return SinkResultType::NEED_MORE_INPUT;
 		}
-		auto &chunk = gstate.chunk;
+		auto &chunk = lstate.chunk;
 		chunk.Reset();
 		for (idx_t i = 0; i < chunk.ColumnCount(); i++) {
 			auto source = i < source_columns.size() ? source_columns[i] : identity_columns[i - source_columns.size()];
@@ -1837,19 +1975,39 @@ public:
 			}
 		}
 		chunk.SetCardinalityUnsafe(count);
-		CV2VCatalogModifyInfo info(GetState(gstate.state));
-		info.chunk = chunk;
-		if (return_chunk) {
-			gstate.returning_chunk.Reset();
-			info.returning_chunk = gstate.returning_chunk;
-		}
 		auto &transaction = catalog.GetTransaction(catalog.GetCatalogTransaction(context.client));
 		auto sink_cb = catalog.definition.modify_sink_cb;
-		InvokeCatalogCallback(
-		    context.client, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
-			    sink_cb(ConvertToSinkInfo(&info), Convert(&catalog), Convert(&transaction),
-			            Convert(static_cast<CatalogEntry *>(gstate.table.get())), callback_context, err);
-		    });
+		while (true) {
+			CV2VCatalogModifyInfo info(GetState(gstate.state), GetState(lstate.state));
+			info.chunk = chunk;
+			if (return_chunk) {
+				gstate.returning_chunk.Reset();
+				info.returning_chunk = gstate.returning_chunk;
+			}
+			if (HasBatchIndex()) {
+				info.batch_index = lstate.partition_info.batch_index;
+				info.min_batch_index = lstate.partition_info.min_batch_index;
+			}
+			InvokeCatalogCallback(
+			    context.client, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
+				    sink_cb(ConvertToSinkInfo(&info), Convert(&catalog), Convert(&transaction),
+				            Convert(static_cast<CatalogEntry *>(gstate.table.get())), callback_context, err);
+			    });
+			if (info.tasks.empty()) {
+				break;
+			}
+			// the batch is not taken: block until the tasks have run, after which it is sunk again
+			AsyncResult blocked(std::move(info.tasks));
+			if (input.interrupt_state.CanCallback() && context.pipeline) {
+				annotated_lock_guard<annotated_mutex> guard(gstate.lock);
+				if (gstate.CanBlock()) {
+					blocked.ScheduleTasks(input.interrupt_state, context.pipeline->executor);
+					return SinkResultType::BLOCKED;
+				}
+			}
+			blocked.ExecuteTasksSynchronously();
+			context.client.FastInterruptCheck();
+		}
 		if (return_chunk) {
 			AppendReturnedRows(gstate, count);
 		}
@@ -1857,12 +2015,28 @@ public:
 		return SinkResultType::NEED_MORE_INPUT;
 	}
 
+	SinkCombineResultType Combine(ExecutionContext &context, OperatorSinkCombineInput &input) const override {
+		auto &gstate = input.global_state.Cast<CV2VCatalogModifyGlobalState>();
+		auto &lstate = input.local_state.Cast<CV2VCatalogModifyLocalState>();
+		auto combine_cb = catalog.definition.modify_combine_cb;
+		if (parallel && combine_cb && gstate.table) {
+			CV2VCatalogModifyCombineInfo info(GetState(gstate.state), GetState(lstate.state));
+			auto &transaction = catalog.GetTransaction(catalog.GetCatalogTransaction(context.client));
+			InvokeCatalogCallback(
+			    context.client, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
+				    combine_cb(Convert(&info), Convert(&catalog), Convert(&transaction),
+				               Convert(static_cast<CatalogEntry *>(gstate.table.get())), callback_context, err);
+			    });
+		}
+		// the thread is done with its local state
+		lstate.state.reset();
+		return SinkCombineResultType::FINISHED;
+	}
+
 	SinkFinalizeType Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
 	                          OperatorSinkFinalizeInput &input) const override {
 		auto &gstate = input.global_state.Cast<CV2VCatalogModifyGlobalState>();
-		if (!gstate.begun) {
-			Begin(context, gstate);
-		}
+		Begin(gstate);
 		auto finalize_cb = catalog.definition.modify_finalize_cb;
 		if (finalize_cb && gstate.table) {
 			CV2VCatalogModifyInfo info(GetState(gstate.state));
@@ -1896,7 +2070,8 @@ public:
 			gstate.returned->Scan(state.scan_state, chunk);
 			return chunk.size() == 0 ? SourceResultType::FINISHED : SourceResultType::HAVE_MORE_OUTPUT;
 		}
-		auto count = gstate.reported_row_count.IsValid() ? gstate.reported_row_count.GetIndex() : gstate.row_count;
+		auto count =
+		    gstate.reported_row_count.IsValid() ? gstate.reported_row_count.GetIndex() : gstate.row_count.load();
 		chunk.data[0].Append(Value::BIGINT(NumericCast<int64_t>(count)));
 		return SourceResultType::FINISHED;
 	}
@@ -1924,6 +2099,11 @@ private:
 		gstate.returned->Append(output);
 	}
 };
+
+idx_t CV2VCatalogModifyGlobalState::MaxThreads(idx_t source_max_threads) {
+	op.Begin(*this);
+	return MinValue<idx_t>(source_max_threads, max_threads);
+}
 
 void CV2VirtualCatalog::CheckModifiable(const char *statement) const {
 	if (!definition.modify_begin_cb || !definition.modify_sink_cb) {
@@ -1988,6 +2168,8 @@ PhysicalOperator &CV2VirtualCatalog::PlanInsert(ClientContext &context, Physical
 		result.columns.push_back(column.Logical().index);
 		result.source_columns.push_back(column.Physical().index);
 	}
+	result.preserve_order = PhysicalPlanGenerator::PreserveInsertionOrder(context, *plan);
+	result.use_batch_index = PhysicalPlanGenerator::UseBatchIndex(context, *plan);
 	result.children.push_back(*plan);
 	return result;
 }
@@ -2004,6 +2186,8 @@ PhysicalOperator &CV2VirtualCatalog::PlanCreateTableAs(ClientContext &context, P
 	for (idx_t i = 0; i < plan.GetTypes().size(); i++) {
 		result.source_columns.push_back(i);
 	}
+	result.preserve_order = PhysicalPlanGenerator::PreserveInsertionOrder(context, plan);
+	result.use_batch_index = PhysicalPlanGenerator::UseBatchIndex(context, plan);
 	result.children.push_back(plan);
 	return result;
 }
@@ -3200,6 +3384,22 @@ duckdb_v2_vcatalog_set_table_modify_finalize_callback(duckdb_v2_vcatalog_handle 
 	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.modify_finalize_cb = callback; });
 }
 
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_set_table_modify_init_local_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                        duckdb_v2_vcatalog_table_modify_init_local_callback_fn callback,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.modify_init_local_cb = callback; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_set_table_modify_combine_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                     duckdb_v2_vcatalog_table_modify_combine_callback_fn callback,
+                                                     duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.modify_combine_cb = callback; });
+}
+
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_add_virtual_column(duckdb_v2_vcatalog_table_builder_handle builder,
                                                                     const char *name, idx_t name_length,
                                                                     duckdb_v2_logical_type_handle type,
@@ -3329,6 +3529,99 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_set_state(duckdb_v2_vcatal
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(data);
 	return WithErrorHandler(err, [&]() { SetState(Convert(info)->state, *data); });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_begin_set_max_threads(duckdb_v2_vcatalog_table_modify_begin_info_handle info,
+                                                      idx_t max_threads, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() {
+		if (max_threads == 0) {
+			throw duckdb::InvalidInputException("A modification runs on at least one thread.");
+		}
+		Convert(info)->max_threads = max_threads;
+	});
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_begin_preserves_order(duckdb_v2_vcatalog_table_modify_begin_info_handle info,
+                                                      bool *preserves_order, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(preserves_order);
+	return WithErrorHandler(err, [&]() { *preserves_order = Convert(info)->preserves_order; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_init_local_get_state(duckdb_v2_vcatalog_table_modify_init_local_info_handle info,
+                                                     void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->state; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_init_local_set_local_state(duckdb_v2_vcatalog_table_modify_init_local_info_handle info,
+                                                           duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { SetState(Convert(info)->local_state, *data); });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_sink_get_local_state(duckdb_v2_vcatalog_table_modify_sink_info_handle info, void **data,
+                                                     duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->local_state; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_sink_get_batch_index(duckdb_v2_vcatalog_table_modify_sink_info_handle info,
+                                                     idx_t *batch_index, idx_t *min_batch_index,
+                                                     duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(batch_index);
+	DUCKDB_CHECK_ARG(min_batch_index);
+	return WithErrorHandler(err, [&]() {
+		auto &sink = *Convert(info);
+		if (!sink.batch_index.IsValid() || !sink.min_batch_index.IsValid()) {
+			throw duckdb::InvalidInputException("The rows of this modification have no batch index.");
+		}
+		*batch_index = sink.batch_index.GetIndex();
+		*min_batch_index = sink.min_batch_index.GetIndex();
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_sink_add_task(duckdb_v2_vcatalog_table_modify_sink_info_handle info,
+                                                              duckdb_v2_vcatalog_table_modify_task_callback_fn task,
+                                                              duckdb_v2_opaque *data,
+                                                              duckdb_v2_error_info_handle *err) {
+	// the data is taken over, also when the call fails
+	CV2UserData task_data;
+	if (data) {
+		task_data = CV2UserData(data->ptr, data->destroy);
+	}
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(task);
+	return WithErrorHandler(err, [&]() {
+		Convert(info)->tasks.push_back(duckdb::make_uniq<CV2VCatalogModifyTask>(task, std::move(task_data)));
+	});
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_combine_get_state(duckdb_v2_vcatalog_table_modify_combine_info_handle info, void **data,
+                                                  duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->state; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_combine_get_local_state(duckdb_v2_vcatalog_table_modify_combine_info_handle info,
+                                                        void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->local_state; });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_sink_get_state(duckdb_v2_vcatalog_table_modify_sink_info_handle info,

@@ -26194,6 +26194,24 @@ typedef struct _duckdb_v2_vcatalog_table_modify_finalize_info {
 	void *internal_ptr;
 } * duckdb_v2_vcatalog_table_modify_finalize_info_handle;
 
+/*!
+ * A borrowed opaque handle to a thread joining a parallel modification of a table, received by the table modify init
+ * local callback and valid only for the duration of that call. It gives access to the state of the modification, and
+ * sets the local state of the thread.
+ */
+typedef struct _duckdb_v2_vcatalog_table_modify_init_local_info {
+	void *internal_ptr;
+} * duckdb_v2_vcatalog_table_modify_init_local_info_handle;
+
+/*!
+ * A borrowed opaque handle to a thread finishing its part of a parallel modification of a table, received by the table
+ * modify combine callback and valid only for the duration of that call. It gives access to the state of the
+ * modification and the local state of the thread.
+ */
+typedef struct _duckdb_v2_vcatalog_table_modify_combine_info {
+	void *internal_ptr;
+} * duckdb_v2_vcatalog_table_modify_combine_info_handle;
+
 /* --- Constants for vcatalog_modify --- */
 
 /* --- Function pointer typedefs for vcatalog_modify --- */
@@ -26214,6 +26232,18 @@ typedef void (*duckdb_v2_vcatalog_table_modify_finalize_callback_fn)(
     duckdb_v2_vcatalog_table_modify_finalize_info_handle info, duckdb_v2_vcatalog_database_handle database,
     duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_entry_handle table,
     duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_vcatalog_table_modify_init_local_callback_fn)(
+    duckdb_v2_vcatalog_table_modify_init_local_info_handle info, duckdb_v2_vcatalog_database_handle database,
+    duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_entry_handle table,
+    duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_vcatalog_table_modify_combine_callback_fn)(
+    duckdb_v2_vcatalog_table_modify_combine_info_handle info, duckdb_v2_vcatalog_database_handle database,
+    duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_entry_handle table,
+    duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_vcatalog_table_modify_task_callback_fn)(void *data, duckdb_v2_error_info_handle *err);
 
 /* --- Functions for vcatalog_modify --- */
 
@@ -26285,6 +26315,58 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_modify_sink_callback(
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_modify_finalize_callback(
     duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_modify_finalize_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional table modify init local callback of the vcatalog, which makes the modifications of the tables of a
+ * database of its type parallel: a modification whose begin callback raised the number of threads with
+ * `duckdb_v2_vcatalog_table_modify_begin_set_max_threads()` then runs on up to that many threads.
+ *
+ * The callback is invoked once for every thread that joins a modification, after the begin callback and before the
+ * first batch of rows of that thread, and sets the local state of the thread with
+ * `duckdb_v2_vcatalog_table_modify_init_local_set_local_state()`. In a parallel modification, the sink callbacks of
+ * different threads run concurrently, each with the local state of its thread; the sink callbacks of one thread never
+ * do. The combine callback (see `duckdb_v2_vcatalog_set_table_modify_combine_callback()`) runs once per thread after
+ * its last batch, possibly while other threads still receive rows, and the finalize callback runs alone, after every
+ * combine callback. The engine may use fewer threads than asked, e.g. when the rows come from a source that is read by
+ * one thread. Without an init local callback, the callbacks of a modification never run concurrently.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_modify_init_local_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_modify_init_local_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional table modify combine callback of the vcatalog, invoked once for every thread of a modification
+ * after that thread received its last batch of rows, e.g. to merge the local state of the thread into the state of the
+ * modification. It runs before the finalize callback, and possibly while other threads still receive rows, so it
+ * synchronizes its access to the state of the modification. A thread that received no rows is combined as well.
+ * Requires an init local callback, see `duckdb_v2_vcatalog_set_table_modify_init_local_callback()`: without one, a
+ * modification has no threads to combine, and the combine callback is not invoked.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_modify_combine_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_modify_combine_callback_fn callback,
     duckdb_v2_error_info_handle *err);
 #endif
 
@@ -26551,6 +26633,86 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_set_state(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Sets on how many threads at most the modification runs, which defaults to 1. It takes effect only when the vcatalog
+ * has an init local callback, see `duckdb_v2_vcatalog_set_table_modify_init_local_callback()`, and the engine may use
+ * fewer threads, e.g. for an insert that preserves the order of its rows but whose rows have no batch index (see
+ * `duckdb_v2_vcatalog_table_modify_begin_preserves_order()`), which runs on one thread. Fails if `max_threads` is 0.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param max_threads The highest number of threads, at least 1.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_set_max_threads(
+    duckdb_v2_vcatalog_table_modify_begin_info_handle info, idx_t max_threads, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves whether the modification preserves the order of its rows. DuckDB decides it when it plans the statement, as
+ * for its own tables: an insert, including `CREATE TABLE ... AS`, preserves the order of the rows of its query unless
+ * the setting `preserve_insertion_order` is off or the query has no order, and an update or a delete never does. A
+ * parallel modification that preserves the order receives a batch index with every batch of rows, see
+ * `duckdb_v2_vcatalog_table_modify_sink_get_batch_index()`, or runs on one thread when the rows have none.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param preserves_order Receives whether the modification preserves the order of its rows.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_preserves_order(
+    duckdb_v2_vcatalog_table_modify_begin_info_handle info, bool *preserves_order, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the state of the modification, as set by the begin callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param data Receives the state pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_init_local_get_state(
+    duckdb_v2_vcatalog_table_modify_init_local_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the local state of the thread, retrievable from the sink callbacks of the thread and from its combine callback.
+ *
+ * The opaque handle bundles the pointer with an optional destructor, invoked once the thread is done with the
+ * modification: after its combine callback, or when the statement fails. Calling this again replaces the previous local
+ * state, destroying it.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param data Opaque handle bundling the local state pointer plus an optional destructor.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_init_local_set_local_state(duckdb_v2_vcatalog_table_modify_init_local_info_handle info,
+                                                           duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves the state of the modification, as set by the begin callback.
  *
  * history:
@@ -26617,6 +26779,112 @@ duckdb_v2_vcatalog_table_modify_sink_get_chunk(duckdb_v2_vcatalog_table_modify_s
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_sink_get_returning_chunk(
     duckdb_v2_vcatalog_table_modify_sink_info_handle info, duckdb_v2_data_chunk_handle *chunk,
     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the local state of the thread, as set by the init local callback. Null in a modification that is not
+ * parallel, see `duckdb_v2_vcatalog_set_table_modify_init_local_callback()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param data Receives the local state pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_sink_get_local_state(
+    duckdb_v2_vcatalog_table_modify_sink_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the batch index of the rows of a parallel modification that preserves their order, see
+ * `duckdb_v2_vcatalog_table_modify_begin_preserves_order()`. The rows of a lower batch index come first.
+ *
+ * A thread receives the rows of one batch index in order, and may receive several batches of rows with the same index;
+ * a new index on a thread means that it is done with the previous one. `min_batch_index` is the lowest batch index that
+ * threads still work on: every batch index below it is complete, so its rows can be written out in order. Fails with
+ * `ERROR_INPUT_INVALID` in a modification that has no batch indexes: one that does not preserve the order of its rows,
+ * or that runs on one thread because it is not parallel or its rows have none.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param batch_index Receives the batch index of the rows.
+ * @param min_batch_index Receives the lowest batch index that is not complete yet.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_sink_get_batch_index(
+    duckdb_v2_vcatalog_table_modify_sink_info_handle info, idx_t *batch_index, idx_t *min_batch_index,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Adds a task to run before the modification takes the batch of rows, e.g. to wait until a backing store that is busy
+ * can take more rows.
+ *
+ * Once the sink callback returns, the batch counts as not taken: the thread is blocked until every task the callback
+ * added has run, after which the sink callback is invoked again with the same batch, possibly on another thread of the
+ * engine but with the same local state. The engine runs the tasks on its scheduler, where they do not hold up the
+ * thread the modification ran on, or runs them on the calling thread, one after the other, when the statement runs
+ * synchronously. A task runs once, without access to the sink info, and must not touch the state of the modification
+ * that other threads write unsynchronized. A task that fails fails the statement.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param task The task to run.
+ * @param data Opaque handle bundling the data the task is called with plus an optional destructor, invoked once the
+ * task has run or when it is discarded. The pointer may be null. Taken over by the call, also when it fails.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_sink_add_task(
+    duckdb_v2_vcatalog_table_modify_sink_info_handle info, duckdb_v2_vcatalog_table_modify_task_callback_fn task,
+    duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the state of the modification, as set by the begin callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param data Receives the state pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_combine_get_state(
+    duckdb_v2_vcatalog_table_modify_combine_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the local state of the thread, as set by the init local callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param data Receives the local state pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_combine_get_local_state(
+    duckdb_v2_vcatalog_table_modify_combine_info_handle info, void **data, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
