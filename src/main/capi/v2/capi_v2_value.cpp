@@ -298,15 +298,17 @@ DUCKDB_V2_ERROR duckdb_v2_value_get_blob(duckdb_v2_value_handle value, const cha
 	DUCKDB_CHECK_ARG(out_length);
 	return WithErrorHandler(err, [&]() {
 		auto &v = *Convert(value);
-		// The byte-string reader: BLOB plus the kinds whose payload is opaque
-		// storage bytes (BIT's padding header + data, BIGNUM's bignum_decode
-		// input). VARCHAR is text, and has its own getter.
+		// The byte-string reader: BLOB, the WKB of GEOMETRY and GEOGRAPHY, plus
+		// the kinds whose payload is opaque storage bytes (BIT's padding header
+		// + data, BIGNUM's bignum_decode input). VARCHAR is text, and has its
+		// own getter.
 		// a DECIMAL wider than 38 digits also stores its exact unscaled value as BIGNUM bytes
 		auto id = v.type().id();
 		const bool wide_decimal =
 		    id == duckdb::LogicalTypeId::DECIMAL && v.type().InternalType() == duckdb::PhysicalType::VARCHAR;
+		const bool geo = id == duckdb::LogicalTypeId::GEOMETRY || id == duckdb::LogicalTypeId::GEOGRAPHY;
 		if (id != duckdb::LogicalTypeId::BLOB && id != duckdb::LogicalTypeId::BIT &&
-		    id != duckdb::LogicalTypeId::BIGNUM && !wide_decimal) {
+		    id != duckdb::LogicalTypeId::BIGNUM && !wide_decimal && !geo) {
 			throw duckdb::InvalidInputException("duckdb_v2_value_get_blob: value is not of the expected type");
 		}
 		if (v.IsNull()) {
