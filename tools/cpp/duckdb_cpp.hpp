@@ -4233,45 +4233,6 @@ public:
 	class InitInput;
 	class ExecInput;
 	class StatsInput;
-	class WindowPartition;
-	class WindowInitInput;
-	class WindowInput;
-
-	/// One frame of a window row: the partition rows [start, end). Unstable API.
-	struct FrameBounds {
-		idx_t start;
-		idx_t end;
-	};
-
-	/// The frames of one window row, ascending and disjoint: one without EXCLUDE, two for EXCLUDE CURRENT ROW and
-	/// EXCLUDE GROUP, three for EXCLUDE TIES. Unstable API.
-	struct FrameSpan {
-		const FrameBounds *frames;
-		idx_t count;
-
-		auto begin() const -> const FrameBounds * {
-			return frames;
-		}
-		auto end() const -> const FrameBounds * {
-			return frames + count;
-		}
-		auto size() const -> idx_t {
-			return count;
-		}
-		auto operator[](idx_t index) const -> const FrameBounds & {
-			return frames[index];
-		}
-	};
-
-	/// Bounds on the frames of a window partition, relative to the row a frame belongs to and negative before it. They
-	/// bound every frame but need not be tight. Unstable API.
-	struct FrameStats {
-		int64_t begin_min;
-		int64_t begin_max;
-		int64_t end_min;
-		int64_t end_max;
-	};
-
 	/// Called once per query while the function call is bound, before the arguments are cast to the parameter types.
 	/// Optional; required when the return type is ANY.
 	using ResolveTypesCallback = void (*)(ResolveTypesInput &input);
@@ -4285,12 +4246,6 @@ public:
 	/// Called while the query is optimized, possibly more than once, to narrow the statistics of the result from
 	/// those of the arguments. Optional; without it the engine knows nothing about the result. Unstable API.
 	using StatsCallback = void (*)(StatsInput &input);
-	/// Called once per window partition, on one thread, before any window callback of it, e.g. to build an index of
-	/// the partition as the shared state. Optional; requires a window callback. Unstable API.
-	using WindowInitCallback = void (*)(WindowInitInput &input);
-	/// Called to compute the aggregate over the frames of a batch of rows of a window partition. Optional; without it
-	/// windows run update and finalize. Unstable API.
-	using WindowCallback = void (*)(WindowInput &input);
 
 	ScalarFunction(ScalarFunction &&) noexcept = default;
 	ScalarFunction &operator=(ScalarFunction &&) noexcept = default;
@@ -4693,6 +4648,44 @@ public:
 	class DestroyInput;
 	class StatsInput;
 	class ImportInput;
+	class WindowPartition;
+	class WindowInitInput;
+	class WindowInput;
+
+	/// One frame of a window row: the partition rows [start, end). Unstable API.
+	struct FrameBounds {
+		idx_t start;
+		idx_t end;
+	};
+
+	/// The frames of one window row, ascending and disjoint: one without EXCLUDE, two for EXCLUDE CURRENT ROW and
+	/// EXCLUDE GROUP, three for EXCLUDE TIES. Unstable API.
+	struct FrameSpan {
+		const FrameBounds *frames;
+		idx_t count;
+
+		auto begin() const -> const FrameBounds * {
+			return frames;
+		}
+		auto end() const -> const FrameBounds * {
+			return frames + count;
+		}
+		auto size() const -> idx_t {
+			return count;
+		}
+		auto operator[](idx_t index) const -> const FrameBounds & {
+			return frames[index];
+		}
+	};
+
+	/// Bounds on the frames of a window partition, relative to the row a frame belongs to and negative before it. They
+	/// bound every frame but need not be tight. Unstable API.
+	struct FrameStats {
+		int64_t begin_min;
+		int64_t begin_max;
+		int64_t end_min;
+		int64_t end_max;
+	};
 
 	/// Called once per query while the function call is bound. Optional; required when the return type is ANY.
 	using BindCallback = void (*)(BindInput &input);
@@ -4713,6 +4706,12 @@ public:
 	using StatsCallback = void (*)(StatsInput &input);
 	/// Called to read a batch of exported states back into states, for the `CUSTOM` state layout. Unstable API.
 	using ImportCallback = void (*)(ImportInput &input);
+	/// Called once per window partition, on one thread, before any window callback of it, e.g. to build an index of
+	/// the partition as the shared state. Optional; requires a window callback. Unstable API.
+	using WindowInitCallback = void (*)(WindowInitInput &input);
+	/// Called to compute the aggregate over the frames of a batch of rows of a window partition. Optional; without it
+	/// windows run update and finalize. Unstable API.
+	using WindowCallback = void (*)(WindowInput &input);
 
 	AggregateFunction(AggregateFunction &&) noexcept = default;
 	AggregateFunction &operator=(AggregateFunction &&) noexcept = default;
