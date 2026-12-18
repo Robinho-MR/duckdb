@@ -24,6 +24,7 @@ add_library(
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_context_support.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_custom_option.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_file_reader.cpp
+  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_http_exception.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_file_system.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_function_binding.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_grammar_extension.cpp
