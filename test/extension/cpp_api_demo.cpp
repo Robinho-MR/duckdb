@@ -2,11 +2,14 @@
 // end-to-end: the entrypoint, the vtable handed out by get_api, and the context DuckDB lends for the duration of the
 // load. It reads through the context, logs, and registers macro functions, which only an extension can register, a
 // custom type with a cast function, and a log sink, which the listing attributes to the name it was loaded under.
+// It also registers an index type whose indexes are stored in the database file.
 
 #include "duckdb_cpp_extension.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <string>
+#include <vector>
 
 static constexpr const char *LOG_TYPE = "CppApiDemo";
 
@@ -162,6 +165,159 @@ static void RegisterCelsius(Extension &extension, Factory &factory) {
 	register_cast("cpp_demo_celsius_to_variant", celsius, factory.ParseType("VARIANT"), nullptr, CelsiusToVariant);
 }
 
+// The index type cpp_demo_sorted: a multiset of (key, row id) pairs over an INTEGER key, stored in the database file.
+class DemoSortedIndex : public Index {
+public:
+	static constexpr uint32_t FORMAT_VERSION = 1;
+
+	explicit DemoSortedIndex(IndexType::CreateInput &input) {
+		if (input.GetKeyCount() != 1 || input.GetKeyType(0).GetTypeId() != LogicalTypeId::INTEGER) {
+			throw InvalidInputException("cpp_demo_sorted takes one INTEGER key");
+		}
+		auto fail = input.GetOption("fail_restore");
+		auto reader = input.GetReader();
+		if (!reader) {
+			return;
+		}
+		restored = true;
+		if (fail && fail->Get<bool>()) {
+			throw InvalidInputException("cpp_demo_sorted refuses to restore the index");
+		}
+		if (reader->ReadHeader() != FORMAT_VERSION) {
+			throw InvalidInputException("cpp_demo_sorted cannot read this version of its format");
+		}
+		auto count = reader->Read<uint64_t>();
+		rows.reserve(count);
+		for (uint64_t i = 0; i < count; i++) {
+			auto key = reader->Read<int32_t>();
+			auto row_id = reader->Read<int64_t>();
+			rows.emplace_back(key, row_id);
+		}
+		uint8_t extra;
+		if (reader->Read(&extra, 1) != 0) {
+			throw InvalidInputException("cpp_demo_sorted found bytes after its rows");
+		}
+	}
+
+	auto Append(const DataChunk &keys, const Vector &row_ids) -> void override {
+		auto key_view = keys.GetVector(0).GetView();
+		auto row_id_view = row_ids.GetView();
+		for (idx_t i = 0; i < keys.GetRowCount(); i++) {
+			rows.emplace_back(key_view.Data<int32_t>()[key_view.SelAt(i)],
+			                  row_id_view.Data<int64_t>()[row_id_view.SelAt(i)]);
+		}
+	}
+	auto Delete(const DataChunk &keys, const Vector &row_ids) -> void override {
+		auto key_view = keys.GetVector(0).GetView();
+		auto row_id_view = row_ids.GetView();
+		for (idx_t i = 0; i < keys.GetRowCount(); i++) {
+			auto row = std::make_pair(key_view.Data<int32_t>()[key_view.SelAt(i)],
+			                          row_id_view.Data<int64_t>()[row_id_view.SelAt(i)]);
+			for (auto &entry : rows) {
+				if (entry == row) {
+					entry = rows.back();
+					rows.pop_back();
+					break;
+				}
+			}
+		}
+	}
+	auto Clear() -> void override {
+		rows.clear();
+	}
+	auto Serialize(IndexWriter &writer) const -> void override {
+		serializes++;
+		writer.WriteHeader(FORMAT_VERSION);
+		writer.Write(static_cast<uint64_t>(rows.size()));
+		for (auto &row : rows) {
+			writer.Write(row.first);
+			writer.Write(row.second);
+		}
+	}
+
+	std::vector<std::pair<int32_t, int64_t>> rows;
+	//! Whether the index was restored from the database file
+	bool restored = false;
+	//! How often the index was written since it was created or restored
+	mutable int64_t serializes = 0;
+};
+
+// One row of cpp_demo_sorted_info()
+struct DemoSortedInfoRow {
+	std::string index_name;
+	int64_t row_count;
+	int64_t key_sum;
+	bool restored;
+	int64_t serializes;
+};
+
+struct DemoSortedInfo {
+	std::vector<DemoSortedInfoRow> rows;
+	bool operator==(const DemoSortedInfo &) const {
+		return false;
+	}
+};
+
+struct DemoSortedInfoPosition {
+	idx_t position = 0;
+};
+
+static void DemoSortedInfoBind(TableFunction::BindInput &input) {
+	auto &factory = input.GetContext().GetFactory();
+	input.AddResultColumn("index_name", factory.ParseType("VARCHAR"));
+	input.AddResultColumn("row_count", factory.ParseType("BIGINT"));
+	input.AddResultColumn("key_sum", factory.ParseType("BIGINT"));
+	input.AddResultColumn("restored", factory.ParseType("BOOLEAN"));
+	input.AddResultColumn("serializes", factory.ParseType("BIGINT"));
+	DemoSortedInfo info;
+	input.GetContext().VisitIndexes("cpp_demo_sorted", [&](VisitedIndex &visited) {
+		auto &index = visited.GetIndex<DemoSortedIndex>();
+		int64_t key_sum = 0;
+		for (auto &row : index.rows) {
+			key_sum += row.first;
+		}
+		info.rows.push_back({std::string(visited.GetIndexName()), static_cast<int64_t>(index.rows.size()), key_sum,
+		                     index.restored, index.serializes});
+	});
+	input.SetBindData<DemoSortedInfo>(std::move(info));
+}
+
+static void DemoSortedInfoInit(TableFunction::InitGlobalInput &input) {
+	input.SetGlobalState<DemoSortedInfoPosition>();
+}
+
+static void DemoSortedInfoExec(TableFunction::ExecInput &input) {
+	auto &info = input.GetBindData<DemoSortedInfo>();
+	auto &position = input.GetGlobalState<DemoSortedInfoPosition>();
+	auto &factory = input.GetContext().GetFactory();
+	auto chunk = input.GetOutputChunk();
+	// A few rows at a time: within the smallest vector size the engine can be built with
+	auto count = std::min<idx_t>(2, info.rows.size() - position.position);
+	for (idx_t col = 0; col < 5; col++) {
+		chunk.GetVector(col).SetSize(count);
+	}
+	for (idx_t i = 0; i < count; i++) {
+		auto &row = info.rows[position.position++];
+		chunk.GetVector(0).SetValue(i, Value::Create(factory, varchar_t(row.index_name)));
+		chunk.GetVector(1).SetValue(i, Value::Create(factory, row.row_count));
+		chunk.GetVector(2).SetValue(i, Value::Create(factory, row.key_sum));
+		chunk.GetVector(3).SetValue(i, Value::Create(factory, row.restored));
+		chunk.GetVector(4).SetValue(i, Value::Create(factory, row.serializes));
+	}
+}
+
+static void RegisterSortedIndexType(Extension &extension, Factory &factory) {
+	auto index_type = IndexType::Create<DemoSortedIndex>(factory, "cpp_demo_sorted");
+	extension.Register(index_type);
+
+	auto info = TableFunction::Create(factory);
+	info.SetName("cpp_demo_sorted_info");
+	info.SetBindCallback(DemoSortedInfoBind)
+	    .SetInitGlobalCallback(DemoSortedInfoInit)
+	    .SetExecCallback(DemoSortedInfoExec);
+	extension.Register(info);
+}
+
 // The write callback of the demo log sink: the sink exists to be listed, not to store anything.
 static void DropEntry(LogSink::Entry &) {
 }
@@ -216,6 +372,7 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	                     [&](MacroFunction &macro) { macro.SetBody("1"); });
 
 	RegisterCelsius(extension, factory);
+	RegisterSortedIndexType(extension, factory);
 
 	// A log sink registered through the extension: duckdb_log_sink_types() attributes it to the extension by the
 	// name it was loaded under, an alias included, the same name duckdb_extensions() reports.

@@ -2,6 +2,7 @@
 #include "duckdb_cpp.hpp"
 #include "duckdb_v2.h"
 #include "test_cpp_api.hpp"
+#include "test_helpers.hpp"
 
 #include <algorithm>
 #include <string>
@@ -272,4 +273,160 @@ TEST_CASE("Stable C++API: an index type with a class", "[cpp_api]") {
 	conn.Execute("DROP INDEX sorted_expr_idx").Drain();
 	REQUIRE(shared.destroys == 1);
 	REQUIRE(VisitSorted(conn, probe) == std::vector<std::string> {"memory.main.tbl.sorted_idx rows=3 sorted=1"});
+}
+
+// ---------------------------------------------------------------------------
+// A stored index type: its class overrides Serialize, and its constructor
+// restores the index from the reader of a stored index.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct StoredShared {
+	idx_t creates = 0;
+	idx_t restores = 0;
+	idx_t serializes = 0;
+	uint32_t write_version = 1;
+	std::string last_error;
+};
+
+StoredShared *stored_shared = nullptr;
+
+class StoredArrayIndex : public Index {
+public:
+	explicit StoredArrayIndex(IndexType::CreateInput &input) : shared(*stored_shared) {
+		shared.creates++;
+		// The context of the statement is there, e.g. to read a setting.
+		REQUIRE_NOTHROW(input.GetContext().GetConfig());
+		REQUIRE(input.IsStored());
+		// Asking twice gives the same stream.
+		auto reader = input.GetReader();
+		REQUIRE(input.GetReader() == reader);
+		if (!reader) {
+			return;
+		}
+		shared.restores++;
+		if (reader->ReadHeader() != 1) {
+			throw InvalidInputException("the stored index has an unknown version");
+		}
+		auto count = reader->Read<uint64_t>();
+		for (uint64_t i = 0; i < count; i++) {
+			keys.push_back(reader->Read<int32_t>());
+		}
+		// Reading past the end is an error for exact reads only.
+		char byte;
+		REQUIRE(reader->Read(&byte, 1) == 0);
+		try {
+			reader->Read<int32_t>();
+		} catch (std::exception &ex) {
+			shared.last_error = ex.what();
+		}
+	}
+
+	auto Append(const DataChunk &keys_chunk, const Vector &) -> void override {
+		auto view = keys_chunk.GetVector(0).GetView();
+		for (idx_t i = 0; i < keys_chunk.GetRowCount(); i++) {
+			keys.push_back(view.Data<int32_t>()[view.SelAt(i)]);
+		}
+	}
+	auto Delete(const DataChunk &keys_chunk, const Vector &) -> void override {
+		auto view = keys_chunk.GetVector(0).GetView();
+		for (idx_t i = 0; i < keys_chunk.GetRowCount(); i++) {
+			auto entry = std::find(keys.begin(), keys.end(), view.Data<int32_t>()[view.SelAt(i)]);
+			if (entry != keys.end()) {
+				keys.erase(entry);
+			}
+		}
+	}
+	auto Clear() -> void override {
+		keys.clear();
+	}
+	auto Serialize(IndexWriter &writer) const -> void override {
+		shared.serializes++;
+		writer.WriteHeader(shared.write_version);
+		writer.Write(static_cast<uint64_t>(keys.size()));
+		writer.Write(keys.data(), keys.size() * sizeof(int32_t));
+	}
+
+	StoredShared &shared;
+	std::vector<int32_t> keys;
+};
+
+std::vector<int32_t> *stored_keys = nullptr;
+
+void StoredKeysExec(PragmaFunction::ExecInput &input) {
+	input.GetContext().VisitIndexes("cpp_stored", [&](VisitedIndex &visited) {
+		auto &index = visited.GetIndex<StoredArrayIndex>();
+		stored_keys->insert(stored_keys->end(), index.keys.begin(), index.keys.end());
+	});
+}
+
+// Opens a database file with the stored index type and a pragma that reports the keys of its indexes.
+struct StoredDatabase {
+	explicit StoredDatabase(const std::string &path, bool register_type = true) : db(path), conn(db.Connect()) {
+		if (register_type) {
+			auto index_type = IndexType::Create<StoredArrayIndex>(db.GetFactory(), "cpp_stored");
+			db.Register(index_type);
+		}
+		auto function = PragmaFunction::Create(conn.GetFactory());
+		function.SetName("cpp_stored_keys").SetExecCallback(StoredKeysExec);
+		conn.Register(function);
+	}
+
+	auto Keys() -> std::vector<int32_t> {
+		std::vector<int32_t> result;
+		stored_keys = &result;
+		conn.Execute("PRAGMA cpp_stored_keys").Drain();
+		stored_keys = nullptr;
+		std::sort(result.begin(), result.end());
+		return result;
+	}
+
+	Instance db;
+	Connection conn;
+};
+
+} // namespace
+
+TEST_CASE("Stable C++API: a stored index type", "[cpp_api]") {
+	StoredShared shared;
+	stored_shared = &shared;
+	auto path = duckdb::TestCreatePath("cpp_api_stored_index.db");
+	duckdb::DeleteDatabase(path);
+
+	{
+		// An index type whose class does not override Serialize cannot be stored.
+		StoredDatabase database(path, false);
+		auto index_type = IndexType::Create<SortedArrayIndex>(database.db.GetFactory(), "cpp_sorted");
+		index_type.SetUserData<SortedShared>();
+		database.db.Register(index_type);
+		database.conn.Execute("CREATE TABLE tbl (i INTEGER)").Drain();
+		REQUIRE_THROWS_MATCHES(database.conn.Execute("CREATE INDEX idx ON tbl USING cpp_sorted (i)").Drain(), Exception,
+		                       HasErrorCode(DUCKDB_V2_ERROR_QUERY_NOT_IMPLEMENTED));
+	}
+	{
+		StoredDatabase database(path);
+		database.conn.Execute("INSERT INTO tbl VALUES (3), (1), (NULL), (2)").Drain();
+		database.conn.Execute("CREATE INDEX idx ON tbl USING cpp_stored (i)").Drain();
+		REQUIRE(shared.creates == 1);
+		REQUIRE(shared.restores == 0);
+		REQUIRE(shared.serializes == 1);
+		database.conn.Execute("CHECKPOINT").Drain();
+		REQUIRE(shared.serializes == 1);
+	}
+	{
+		StoredDatabase database(path);
+		REQUIRE(database.Keys() == std::vector<int32_t> {1, 2, 3});
+		REQUIRE(shared.restores == 1);
+		REQUIRE(shared.last_error.find("ended early") != std::string::npos);
+		database.conn.Execute("DELETE FROM tbl WHERE i = 2").Drain();
+		// The next write uses a version the constructor does not know.
+		shared.write_version = 2;
+	}
+	{
+		StoredDatabase database(path);
+		REQUIRE_THROWS_MATCHES(database.Keys(), Exception, HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
+		shared.write_version = 1;
+		database.conn.Execute("DROP INDEX idx").Drain();
+	}
 }
