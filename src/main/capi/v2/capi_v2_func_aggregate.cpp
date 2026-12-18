@@ -192,7 +192,7 @@ public:
 
 	auto GetCursor(const WindowPartitionInput &partition, idx_t arg_index) -> Cursor & {
 		D_ASSERT(partition.inputs);
-		if (partition.inputs != collection) {
+		if (partition.inputs != collection.get()) {
 			cursors.clear();
 			collection = partition.inputs;
 		}
