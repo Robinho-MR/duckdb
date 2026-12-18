@@ -27,7 +27,9 @@ module: vcatalog_modify
 # (see `[[vcatalog_set_table_modify_plan_callback]]`) declares a write stage with
 # `[[vcatalog_table_modify_plan_write_files]]`. DuckDB then writes the rows with a copy function, as
 # `COPY ... TO ... (RETURN_STATS)` does, in parallel, partitioned and rotated as the write options say, and the sink
-# callback receives one row of statistics per file written, see `[[vcatalog_table_modify_begin_writes_files]]`.
+# callback receives one row of statistics per file written, see `[[vcatalog_table_modify_begin_writes_files]]`. The
+# begin callback may choose the path and the options of the copy function for each execution, see
+# `[[vcatalog_table_modify_begin_set_write_path]]`.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Handles
@@ -569,6 +571,76 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives whether the modification writes files.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_begin_set_write_path:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Sets the file or directory the modification writes its files to, in place of the path the plan callback gave
+      `[[vcatalog_table_modify_plan_write_files]]`, for this execution of the statement only.
+
+      The begin callback runs once per execution, before any file is written, so this is where a path is chosen that is
+      only known once the statement runs, e.g. the location of the table a `CREATE TABLE ... AS` creates, or a fresh
+      directory for every execution of a prepared statement. A directory must stay a directory, and a file a file: the
+      write options of the plan callback decided which. Fails with `ERROR_INPUT_INVALID` if the modification writes no
+      files (see `[[vcatalog_table_modify_begin_writes_files]]`) or the path is empty.
+    parameters:
+      info:
+        type: vcatalog_table_modify_begin_info
+        description: The info handle.
+      path:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The file or directory to write. Borrowed and copied.
+      path_length:
+        type: idx
+        description: The length of `path` in bytes. `path` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_begin_set_write_option:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Sets an option of the copy function that writes the files of the modification, for this execution of the statement
+      only, e.g. the `FIELD_IDS` of parquet once the table a `CREATE TABLE ... AS` creates has its ids.
+
+      The name is compared case-insensitively. The values set here for a name replace the values the plan callback set
+      for it with `[[vcatalog_table_modify_plan_set_write_option]]`; calling this again with the same name appends a
+      value. Only the options of the copy function itself are accepted: the generic options of `COPY ... TO`, such as
+      `PARTITION_BY` or `FILE_SIZE_BYTES`, shape the plan, and only the plan callback sets them. Fails with
+      `ERROR_INPUT_INVALID` for a generic option, or if the modification writes no files. DuckDB binds the options
+      before the first file is written, and fails the statement on an unknown option or a value of the wrong type.
+    parameters:
+      info:
+        type: vcatalog_table_modify_begin_info
+        description: The info handle.
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the option. Borrowed and copied.
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      option:
+        type: value
+        description: The value of the option. Borrowed and copied.
       err:
         type: error_info
         indirection: 1

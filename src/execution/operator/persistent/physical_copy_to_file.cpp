@@ -4890,6 +4890,32 @@ InsertionOrderPreservingMap<string> PhysicalCopyToFile::ParamsToString() const {
 	return result;
 }
 
+CopyToFileInitialization::CopyToFileInitialization(CopyToFileInitializer &initializer, const string &planned_path,
+                                                   bool use_tmp_file, cow_ptr<FunctionData> planned_bind_data)
+    : initializer(initializer), planned_path(planned_path), use_tmp_file(use_tmp_file),
+      planned_bind_data(std::move(planned_bind_data)) {
+}
+
+void CopyToFileInitialization::Initialize(ClientContext &context, string &file_path,
+                                          cow_ptr<FunctionData> &bind_data) const {
+	CopyToFileTarget target {planned_path, planned_bind_data};
+	initializer.InitializeCopy(context, target);
+	if (!target.bind_data) {
+		throw InternalException("The initializer of a copy left it without bind data");
+	}
+	auto path = FileSystem::GetFileSystem(context).ExpandPath(target.file_path);
+	if (use_tmp_file) {
+		path = StringUtil::ReplaceFileName(path, "tmp_" + StringUtil::GetFileName(path));
+	}
+	file_path = std::move(path);
+	bind_data = std::move(target.bind_data);
+}
+
+void PhysicalCopyToFile::SetInitializer(ClientContext &context, CopyToFileInitializer &initializer) {
+	auto planned_path = use_tmp_file ? GetNonTmpFile(context, file_path) : file_path;
+	initialization = make_uniq<CopyToFileInitialization>(initializer, planned_path, use_tmp_file, bind_data);
+}
+
 string PhysicalCopyToFile::GetTrimmedPath(ClientContext &context, const string &file_path) {
 	auto &fs = FileSystem::GetFileSystem(context);
 	string trimmed_path = file_path;
@@ -5002,6 +5028,9 @@ static bool PhysicalCopyRotateNow(const PhysicalCopyToFile &op, GlobalFileState 
 // Sink Interface
 //===--------------------------------------------------------------------===//
 unique_ptr<GlobalSinkState> PhysicalCopyToFile::GetGlobalSinkState(ClientContext &context) const {
+	if (initialization) {
+		initialization->Initialize(context, file_path, bind_data);
+	}
 	if (partition_output || per_thread_output || Rotate()) {
 		auto state = make_uniq<CopyToFileGlobalState>(*this, context);
 		state->ScheduleOutputDirectorySetup();

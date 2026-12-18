@@ -11,6 +11,7 @@
 #include "duckdb/common/enums/copy_overwrite_mode.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/filename_pattern.hpp"
+#include "duckdb/execution/operator/persistent/copy_to_file_initializer.hpp"
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/function/copy_function.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
@@ -61,6 +62,8 @@ public:
 	                              const vector<LogicalType> &query_types);
 
 	bool Rotate() const;
+	//! Lets `initializer` choose the target of each execution
+	void SetInitializer(ClientContext &context, CopyToFileInitializer &initializer);
 
 	void PrepareAndFlushBatch(ClientContext &context, GlobalSinkState &gstate_p, FileStateHandle &file_state,
 	                          const std::function<void(FileStateHandle &)> &create_file_state_fun,
@@ -113,16 +116,16 @@ public:
 	}
 
 public:
-	//! Function and associated bind data
+	//! Function and associated bind data. Replaced at the start of every execution when an initializer is set
 	CopyFunction function;
-	cow_ptr<FunctionData> bind_data;
+	mutable cow_ptr<FunctionData> bind_data;
 
 	//! Names and types going into the file(s)
 	vector<Identifier> names;
 	vector<LogicalType> expected_types;
 
-	//! Where to write the file
-	string file_path;
+	//! Where to write the file. Replaced at the start of every execution when an initializer is set
+	mutable string file_path;
 	//! Pattern to use for the file names
 	FilenamePattern filename_pattern;
 	//! File extension, e.g., "parquet"
@@ -164,6 +167,9 @@ public:
 
 	//! If the data should be sorted
 	vector<BoundOrderByNode> order_columns;
+
+	//! Chooses the target of each execution, if set
+	unique_ptr<CopyToFileInitialization> initialization;
 };
 
 } // namespace duckdb

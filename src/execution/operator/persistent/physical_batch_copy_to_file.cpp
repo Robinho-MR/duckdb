@@ -612,7 +612,15 @@ unique_ptr<LocalSinkState> PhysicalBatchCopyToFile::GetLocalSinkState(ExecutionC
 	return make_uniq<FixedBatchCopyLocalState>(function.copy_to_initialize_local(context, *bind_data));
 }
 
+void PhysicalBatchCopyToFile::SetInitializer(ClientContext &context, CopyToFileInitializer &initializer) {
+	auto planned_path = use_tmp_file ? PhysicalCopyToFile::GetNonTmpFile(context, file_path) : file_path;
+	initialization = make_uniq<CopyToFileInitialization>(initializer, planned_path, use_tmp_file, bind_data);
+}
+
 unique_ptr<GlobalSinkState> PhysicalBatchCopyToFile::GetGlobalSinkState(ClientContext &context) const {
+	if (initialization) {
+		initialization->Initialize(context, file_path, bind_data);
+	}
 	// request memory based on the minimum amount of memory per column
 	auto minimum_memory_per_thread =
 	    FixedBatchCopyGlobalState::MINIMUM_MEMORY_PER_COLUMN_PER_THREAD * children[0].get().GetTypes().size();
