@@ -2504,8 +2504,41 @@ typedef struct {
 	 duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_transaction_begin_get_start_time)
 	(duckdb_v2_vcatalog_transaction_begin_info_handle info, int64_t *micros, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_attach_get_option_count)
+	(duckdb_v2_vcatalog_attach_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_attach_get_option_name)
+	(duckdb_v2_vcatalog_attach_info_handle info, idx_t index, const char **name, idx_t *name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_comment_get_column_name)
+	(duckdb_v2_vcatalog_comment_info_handle info, const char **name, idx_t *name_length, bool *present,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_comment_get_text)
+	(duckdb_v2_vcatalog_comment_info_handle info, const char **text, idx_t *text_length, bool *present,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_entry_get_column_comment)
+	(duckdb_v2_vcatalog_entry_handle entry, idx_t index, const char **comment, idx_t *comment_length, bool *present,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_entry_get_comment)
+	(duckdb_v2_vcatalog_entry_handle entry, const char **comment, idx_t *comment_length, bool *present,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_comment_callback)
+	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_comment_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_modify_plan_callback)
 	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_modify_plan_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_column_path_element)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, idx_t index, const char **name, idx_t *name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_column_path_length)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, idx_t *length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_key)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, idx_t index, const char **sql, idx_t *sql_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_key_count)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_using_expression)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, const char **sql, idx_t *sql_length, bool *present,
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_begin_writes_files)
 	(duckdb_v2_vcatalog_table_modify_begin_info_handle info, bool *writes_files, duckdb_v2_error_info_handle *err);
@@ -2524,6 +2557,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_plan_write_files)
 	(duckdb_v2_vcatalog_table_modify_plan_info_handle info, const char *format, idx_t format_length, const char *path,
 	 idx_t path_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_view_builder_set_column_comment)
+	(duckdb_v2_vcatalog_view_builder_handle builder, const char *name, idx_t name_length, const char *comment,
+	 idx_t comment_length, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3633,7 +3669,21 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_vcatalog_table_modify_sink_get_state = duckdb_v2_vcatalog_table_modify_sink_get_state;
 	result.duckdb_v2_vcatalog_table_scan_bind_set_reader_option = duckdb_v2_vcatalog_table_scan_bind_set_reader_option;
 	result.duckdb_v2_vcatalog_transaction_begin_get_start_time = duckdb_v2_vcatalog_transaction_begin_get_start_time;
+	result.duckdb_v2_vcatalog_attach_get_option_count = duckdb_v2_vcatalog_attach_get_option_count;
+	result.duckdb_v2_vcatalog_attach_get_option_name = duckdb_v2_vcatalog_attach_get_option_name;
+	result.duckdb_v2_vcatalog_comment_get_column_name = duckdb_v2_vcatalog_comment_get_column_name;
+	result.duckdb_v2_vcatalog_comment_get_text = duckdb_v2_vcatalog_comment_get_text;
+	result.duckdb_v2_vcatalog_entry_get_column_comment = duckdb_v2_vcatalog_entry_get_column_comment;
+	result.duckdb_v2_vcatalog_entry_get_comment = duckdb_v2_vcatalog_entry_get_comment;
+	result.duckdb_v2_vcatalog_set_comment_callback = duckdb_v2_vcatalog_set_comment_callback;
 	result.duckdb_v2_vcatalog_set_table_modify_plan_callback = duckdb_v2_vcatalog_set_table_modify_plan_callback;
+	result.duckdb_v2_vcatalog_table_alter_get_column_path_element =
+	    duckdb_v2_vcatalog_table_alter_get_column_path_element;
+	result.duckdb_v2_vcatalog_table_alter_get_column_path_length =
+	    duckdb_v2_vcatalog_table_alter_get_column_path_length;
+	result.duckdb_v2_vcatalog_table_alter_get_key = duckdb_v2_vcatalog_table_alter_get_key;
+	result.duckdb_v2_vcatalog_table_alter_get_key_count = duckdb_v2_vcatalog_table_alter_get_key_count;
+	result.duckdb_v2_vcatalog_table_alter_get_using_expression = duckdb_v2_vcatalog_table_alter_get_using_expression;
 	result.duckdb_v2_vcatalog_table_modify_begin_writes_files = duckdb_v2_vcatalog_table_modify_begin_writes_files;
 	result.duckdb_v2_vcatalog_table_modify_plan_add_write_column =
 	    duckdb_v2_vcatalog_table_modify_plan_add_write_column;
@@ -3642,6 +3692,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_vcatalog_table_modify_plan_set_write_option =
 	    duckdb_v2_vcatalog_table_modify_plan_set_write_option;
 	result.duckdb_v2_vcatalog_table_modify_plan_write_files = duckdb_v2_vcatalog_table_modify_plan_write_files;
+	result.duckdb_v2_vcatalog_view_builder_set_column_comment = duckdb_v2_vcatalog_view_builder_set_column_comment;
 	return result;
 }
 

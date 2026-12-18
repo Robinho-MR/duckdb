@@ -72,6 +72,8 @@ struct MemObserved {
 	//! Size requests that ran in a transaction the database began
 	int sizes_in_transaction = 0;
 	std::vector<std::string> alterations;
+	std::vector<std::string> comments;
+	std::vector<std::string> option_names;
 };
 MemObserved observed;
 
@@ -220,6 +222,7 @@ public:
 	void DropTable(VirtualTableEntry &table, TableDropInput &input) override;
 	void DropView(VirtualViewEntry &view, ViewDropInput &input) override;
 	void AlterTable(VirtualTableEntry &table, TableAlterInput &input) override;
+	void SetComment(VirtualCatalogEntry &entry, CommentInput &input) override;
 
 	MemDatabase &mem;
 	std::map<std::string, std::unique_ptr<MemTable>> tables;
@@ -234,6 +237,10 @@ public:
 		observed.attached_path = std::string(input.GetPath());
 		observed.attached_read_only = input.IsReadOnly();
 		observed.user_data_tag = input.GetUserData<MemUserData>().tag;
+		observed.option_names.clear();
+		for (auto option_name : input.GetOptionNames()) {
+			observed.option_names.emplace_back(option_name);
+		}
 
 		auto &factory = input.GetContext().GetFactory();
 		int64_t rows = 3;
@@ -461,7 +468,8 @@ void MemSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 	if (kind == Alteration::RENAME_COLUMN || kind == Alteration::DROP_COLUMN) {
 		column_name = std::string(input.GetColumnName());
 	}
-	if (kind != Alteration::DROP_COLUMN) {
+	if (kind == Alteration::RENAME_TABLE || kind == Alteration::RENAME_COLUMN || kind == Alteration::ADD_COLUMN ||
+	    kind == Alteration::ADD_FIELD || kind == Alteration::RENAME_FIELD) {
 		new_name = std::string(input.GetNewName());
 	}
 	std::string record;
@@ -483,6 +491,54 @@ void MemSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 	case Alteration::DROP_COLUMN:
 		record = "drop " + column_name;
 		break;
+	default: {
+		// Recorded only: the table stays as it is
+		std::string path;
+		if (kind != Alteration::SET_PARTITIONED_BY && kind != Alteration::SET_SORTED_BY) {
+			for (auto name : input.GetColumnPath()) {
+				path += (path.empty() ? "" : ".") + std::string(name);
+			}
+		}
+		switch (kind) {
+		case Alteration::SET_COLUMN_TYPE: {
+			record = "set type " + path + " " + input.GetColumnType().ToText();
+			auto using_expression = input.GetUsingExpression();
+			if (using_expression) {
+				record += " using " + std::string(*using_expression);
+			}
+			break;
+		}
+		case Alteration::SET_COLUMN_DEFAULT: {
+			auto column_default = input.GetColumnDefault();
+			record = "set default " + path + " " + (column_default ? std::string(*column_default) : "none");
+			break;
+		}
+		case Alteration::SET_COLUMN_NOT_NULL:
+			record = "set not null " + path;
+			break;
+		case Alteration::DROP_COLUMN_NOT_NULL:
+			record = "drop not null " + path;
+			break;
+		case Alteration::ADD_FIELD:
+			record = "add field " + path + " " + new_name + " " + input.GetColumnType().ToText();
+			break;
+		case Alteration::DROP_FIELD:
+			record = "drop field " + path;
+			break;
+		case Alteration::RENAME_FIELD:
+			record = "rename field " + path + " to " + new_name;
+			break;
+		default: {
+			record = kind == Alteration::SET_PARTITIONED_BY ? "partition by" : "sort by";
+			for (auto key : input.GetKeys()) {
+				record += " " + std::string(key);
+			}
+			break;
+		}
+		}
+		observed.alterations.push_back(record);
+		return;
+	}
 	}
 	observed.alterations.push_back(record);
 
@@ -504,6 +560,42 @@ void MemSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 	mem.dropped_entries.push_back(std::move(entry->second));
 	tables.erase(entry);
 	tables[std::string(altered->GetName())] = std::move(altered);
+}
+
+//! Records the comment with the one the entry had; the view `renamed` is rebuilt with it
+void MemSchema::SetComment(VirtualCatalogEntry &entry, CommentInput &input) {
+	auto column = input.GetColumnName();
+	auto comment = input.GetComment();
+	std::optional<std::string_view> old;
+	auto table = tables.find(std::string(entry.GetName()));
+	if (table != tables.end() && table->second.get() == &entry) {
+		if (column) {
+			for (idx_t i = 0; i < table->second->GetColumnCount(); i++) {
+				if (table->second->GetColumnName(i) == *column) {
+					old = table->second->GetColumnComment(i);
+				}
+			}
+		} else {
+			old = table->second->GetComment();
+		}
+	} else if (!column) {
+		old = static_cast<VirtualViewEntry &>(entry).GetComment();
+	}
+	observed.comments.push_back(std::string(entry.GetName()) + "." + (column ? std::string(*column) : "") + ": " +
+	                            (old ? std::string(*old) : "none") + " -> " +
+	                            (comment ? std::string(*comment) : "none"));
+	if (entry.GetName() != "renamed") {
+		return;
+	}
+	auto info = VirtualViewInfo::FromSQL("CREATE VIEW renamed (first) AS SELECT a FROM pairs");
+	if (column && comment) {
+		info.SetColumnComment(std::string(*column), std::string(*comment));
+	} else if (comment) {
+		info.SetComment(std::string(*comment));
+	}
+	auto &slot = views["renamed"];
+	mem.dropped_entries.push_back(std::move(slot));
+	slot = std::make_unique<VirtualViewEntry>(*this, info);
 }
 
 void RegisterMem(Connection &conn) {
@@ -967,15 +1059,77 @@ TEST_CASE("Stable C++API: virtual catalog alters tables", "[cpp_api][cpp_api_vca
 	REQUIRE(observed.alterations.empty());
 
 	// What a table alteration cannot express is not supported
-	const char *statements[] = {"ALTER TABLE mem.main.moved ALTER COLUMN third TYPE INTEGER",
-	                            "ALTER TABLE mem.main.moved ALTER COLUMN third SET DEFAULT 5",
-	                            "ALTER TABLE mem.main.moved ALTER COLUMN third SET NOT NULL",
+	const char *statements[] = {"ALTER TABLE mem.main.moved ADD CONSTRAINT u UNIQUE (third)",
 	                            "ALTER TABLE mem.main.moved ADD COLUMN doubled BIGINT AS (third * 2)"};
 	for (auto statement : statements) {
 		INFO(statement);
 		REQUIRE_THROWS_WITH(conn.Execute(statement).Drain(), Catch::Matchers::Contains("not supported"));
 	}
 	REQUIRE(observed.alterations.empty());
+}
+
+TEST_CASE("Stable C++API: virtual catalog sets comments", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem)").Drain();
+	conn.Execute("CREATE TABLE mem.main.made (id BIGINT)").Drain();
+	conn.Execute("COMMENT ON TABLE mem.main.made IS 'a table'").Drain();
+	conn.Execute("COMMENT ON COLUMN mem.main.made.ID IS 'an id'").Drain();
+	conn.Execute("COMMENT ON VIEW mem.main.renamed IS 'a view'").Drain();
+	{
+		auto result = conn.Execute("SELECT comment FROM duckdb_views() WHERE database_name = 'mem' AND "
+		                           "view_name = 'renamed'");
+		REQUIRE(result.FetchChunk().GetVector(0).GetValue(0).ToText() == "a view");
+	}
+	// A column of a view is named as its query names it, not by its alias
+	conn.Execute("COMMENT ON COLUMN mem.main.renamed.first IS 'first column'").Drain();
+	{
+		auto result = conn.Execute("SELECT comment FROM duckdb_columns() WHERE database_name = 'mem' AND "
+		                           "table_name = 'renamed'");
+		REQUIRE(result.FetchChunk().GetVector(0).GetValue(0).ToText() == "first column");
+	}
+	conn.Execute("COMMENT ON VIEW mem.main.renamed IS NULL").Drain();
+	REQUIRE(observed.comments ==
+	        std::vector<std::string> {"made.: none -> a table", "made.id: none -> an id", "renamed.: none -> a view",
+	                                  "renamed.a: none -> first column", "renamed.: none -> none"});
+	REQUIRE_THROWS_WITH(conn.Execute("COMMENT ON TABLE mem.main.renamed IS 'x'").Drain(),
+	                    Catch::Matchers::Contains("is of type"));
+	REQUIRE_THROWS_WITH(conn.Execute("COMMENT ON COLUMN mem.main.made.missing IS 'x'").Drain(),
+	                    Catch::Matchers::Contains("missing"));
+	REQUIRE(observed.comments.size() == 5);
+}
+
+TEST_CASE("Stable C++API: virtual catalog alters columns, fields, partitioning and sort order",
+          "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem)").Drain();
+	conn.Execute("CREATE TABLE mem.main.made (id BIGINT, s STRUCT(x BIGINT, y BIGINT))").Drain();
+	const char *statements[] = {"ALTER TABLE mem.main.made ALTER COLUMN id TYPE INTEGER",
+	                            "ALTER TABLE mem.main.made ALTER COLUMN id TYPE VARCHAR USING id || '!'",
+	                            "ALTER TABLE mem.main.made ALTER COLUMN id SET DEFAULT 5",
+	                            "ALTER TABLE mem.main.made ALTER COLUMN id DROP DEFAULT",
+	                            "ALTER TABLE mem.main.made ALTER COLUMN id SET NOT NULL",
+	                            "ALTER TABLE mem.main.made ALTER COLUMN id DROP NOT NULL",
+	                            "ALTER TABLE mem.main.made ADD COLUMN s.z VARCHAR",
+	                            "ALTER TABLE mem.main.made DROP COLUMN s.y",
+	                            "ALTER TABLE mem.main.made RENAME COLUMN s.x TO w",
+	                            "ALTER TABLE mem.main.made SET PARTITIONED BY (id)",
+	                            "ALTER TABLE mem.main.made SET SORTED BY (id DESC)",
+	                            "ALTER TABLE mem.main.made RESET SORTED BY"};
+	for (auto statement : statements) {
+		INFO(statement);
+		conn.Execute(statement).Drain();
+	}
+	REQUIRE(observed.alterations ==
+	        std::vector<std::string> {"set type id INTEGER", "set type id VARCHAR using (id || '!')",
+	                                  "set default id 5", "set default id none", "set not null id", "drop not null id",
+	                                  "add field s z VARCHAR", "drop field s.y", "rename field s.x to w",
+	                                  "partition by id", "sort by id DESC", "sort by"});
+	REQUIRE_THROWS_WITH(conn.Execute("ALTER TABLE mem.main.made DROP COLUMN s.q").Drain(),
+	                    Catch::Matchers::Contains("does not have a field"));
 }
 
 TEST_CASE("Stable C++API: virtual catalog tables are not altered unless the schema does",
@@ -1935,4 +2089,91 @@ TEST_CASE("Stable C++API: virtual catalog databases are reached from table funct
 	conn.Execute("BEGIN TRANSACTION READ ONLY").Drain();
 	REQUIRE_THROWS_AS(conn.Execute("SELECT n FROM mem_probe('mem', 'touch')").Drain(), Exception);
 	conn.Execute("ROLLBACK").Drain();
+}
+
+TEST_CASE("Stable C++API: virtual catalog lists the attach options", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem, ROWS 4, default_schema main)").Drain();
+	REQUIRE(observed.option_names == std::vector<std::string> {"default_schema", "rows"});
+	conn.Execute("ATTACH 'y' AS mem2 (TYPE vmem)").Drain();
+	REQUIRE(observed.option_names.empty());
+	// Listing an option does not recognize it
+	REQUIRE_THROWS_WITH(conn.Execute("ATTACH 'z' AS mem3 (TYPE vmem, unknown 1)").Drain(),
+	                    Catch::Matchers::Contains("Unrecognized option"));
+	REQUIRE(observed.option_names == std::vector<std::string> {"unknown"});
+}
+
+namespace {
+
+// --- A database that looks itself up through SQL, on connections of its own ---
+
+struct LookupObserved {
+	Instance *instance = nullptr;
+	int nesting = 0;
+	int max_nesting = 0;
+	int failed_lookups = 0;
+};
+LookupObserved lookup_observed;
+
+class SelfLookupDatabase final : public VirtualDatabase {
+public:
+	explicit SelfLookupDatabase(VirtualCatalog::AttachInput &input)
+	    : VirtualDatabase(input), main(*this, input.GetContext().GetFactory()) {
+	}
+
+	std::unique_ptr<VirtualCatalogTransaction> BeginTransaction(BeginTransactionInput &) override {
+		return std::make_unique<BareTransaction>();
+	}
+	VirtualSchemaEntry *FindSchema(SchemaFindInput &input) override {
+		LookUpMetadata();
+		return input.GetName() == "main" ? &main : nullptr;
+	}
+	void ListSchemas(SchemaListInput &input) override {
+		LookUpMetadata();
+		input.Add(main);
+	}
+
+	//! A metadata query that fails to find its table, on a connection independent of the statement
+	void LookUpMetadata() {
+		lookup_observed.nesting++;
+		lookup_observed.max_nesting = std::max(lookup_observed.max_nesting, lookup_observed.nesting);
+		// Bounded, so that a regression fails the test instead of overflowing the stack
+		if (lookup_observed.nesting <= 3) {
+			auto conn = lookup_observed.instance->Connect();
+			try {
+				conn.Execute("SELECT * FROM missing_metadata_table").Drain();
+			} catch (std::exception &) {
+				lookup_observed.failed_lookups++;
+			}
+		}
+		lookup_observed.nesting--;
+	}
+
+	BareSchema main;
+};
+
+} // namespace
+
+TEST_CASE("Stable C++API: a failed lookup on a connection of a virtual catalog does not re-enter it",
+          "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	lookup_observed = LookupObserved();
+	lookup_observed.instance = &db;
+	auto conn = db.Connect();
+	auto catalog = VirtualCatalog::Create<SelfLookupDatabase>(conn.GetFactory(), "vselflookup");
+	conn.Register(catalog);
+	conn.Execute("ATTACH 'x' AS lake (TYPE vselflookup)").Drain();
+
+	// The error of the inner lookup lists the schemas of the catalogs its own statement used, not those of the lake
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'lake'") == 1);
+	REQUIRE(lookup_observed.max_nesting == 1);
+	REQUIRE(lookup_observed.failed_lookups > 0);
+
+	// A statement that used the lake does list its schemas for the hint of its own missing table
+	lookup_observed.max_nesting = 0;
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM lake.main.missing").Drain(), Catch::Matchers::Contains("missing"));
+	REQUIRE(lookup_observed.max_nesting == 1);
+	conn.Execute("DETACH lake").Drain();
 }

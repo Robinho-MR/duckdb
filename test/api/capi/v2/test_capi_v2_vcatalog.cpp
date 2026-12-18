@@ -32,6 +32,10 @@ struct VCatRecorder {
 	std::string path;
 	bool attach_read_only = false;
 	std::string secret;
+	//! The options given to ATTACH, and the values of those whose name starts with `pass_`
+	std::vector<std::string> option_names;
+	std::vector<std::string> passed_options;
+	bool option_index_checked = true;
 	idx_t begins = 0;
 	bool begin_read_only = false;
 	bool begin_auto_commit = false;
@@ -284,6 +288,32 @@ void Attach(duckdb_v2_vcatalog_attach_info_handle info, duckdb_v2_vcatalog_datab
 			return;
 		}
 	}
+	// Options are enumerated by name; those with the prefix `pass_` are recognized by retrieving them
+	idx_t option_count = 0;
+	if (duckdb_v2_vcatalog_attach_get_option_count(info, &option_count, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	recorder.option_names.clear();
+	recorder.passed_options.clear();
+	for (idx_t i = 0; i < option_count; i++) {
+		if (duckdb_v2_vcatalog_attach_get_option_name(info, i, &text, &text_length, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		std::string name(text, text_length);
+		recorder.option_names.push_back(name);
+		if (name.rfind("pass_", 0) != 0) {
+			continue;
+		}
+		duckdb_v2_value_handle value = nullptr;
+		if (duckdb_v2_vcatalog_attach_get_option(info, name.data(), name.size(), &value, &present, err) !=
+		    DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		recorder.passed_options.push_back(name + (present ? "" : "?"));
+		duckdb_v2_value_destroy(&value);
+	}
+	recorder.option_index_checked = duckdb_v2_vcatalog_attach_get_option_name(info, option_count, &text, &text_length,
+	                                                                          nullptr) != DUCKDB_V2_ERROR_NONE;
 	option_name = "DEFAULT_SCHEMA";
 	duckdb_v2_value_handle default_schema = nullptr;
 	if (duckdb_v2_vcatalog_attach_get_option(info, option_name.data(), option_name.size(), &default_schema, &present,
@@ -1758,6 +1788,23 @@ TEST_CASE("V2 vcatalog: ATTACH invokes the attach callback", "[capi_v2][vcatalog
 		REQUIRE(RunSql(conn, "DETACH v") == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(recorder.catalog_states_destroyed == 1);
 	}
+}
+
+TEST_CASE("V2 vcatalog: the attach callback enumerates the options", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest, pass_b 'two', SECRET 's', pass_a 1)") == DUCKDB_V2_ERROR_NONE);
+	// Ordered by name; TYPE is DuckDB's own
+	REQUIRE(recorder.option_names == std::vector<std::string> {"pass_a", "pass_b", "secret"});
+	REQUIRE(recorder.passed_options == std::vector<std::string> {"pass_a", "pass_b"});
+	REQUIRE(recorder.option_index_checked);
+	REQUIRE(RunSql(conn, "ATTACH 'q' AS w (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(recorder.option_names.empty());
+	// Listing an option does not recognize it
+	REQUIRE(Contains(ErrorText(conn, "ATTACH 'r' AS x (TYPE vtest, other 1)"), "Unrecognized option"));
+	REQUIRE(recorder.option_names == std::vector<std::string> {"other"});
+	REQUIRE(duckdb_v2_vcatalog_attach_get_option_count(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
 }
 
 TEST_CASE("V2 vcatalog: a failing ATTACH destroys the catalog state", "[capi_v2][vcatalog]") {

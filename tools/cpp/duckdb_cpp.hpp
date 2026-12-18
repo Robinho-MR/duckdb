@@ -9179,6 +9179,9 @@ public:
 		/// option the constructor never asks for fails the `ATTACH`. The options DuckDB interprets itself, such as
 		/// `TYPE` and `READ_ONLY`, are not visible here.
 		auto GetOption(std::string_view name) -> std::optional<Value>;
+		/// The names of the options given to `ATTACH`, ordered by name, e.g. to pass on every option with a prefix.
+		/// Listing an option does not recognize it: only `GetOption` does. Borrowed, valid only for the call.
+		auto GetOptionNames() const -> std::vector<std::string_view>;
 
 		/// Sets the default schema of the database: the one a statement refers to when it names the database but no
 		/// schema, as in `<database>.<table>`. Defaults to `main`. The schema need not exist yet.
@@ -9396,6 +9399,7 @@ public:
 	class TableDropInput;
 	class ViewDropInput;
 	class TableAlterInput;
+	class CommentInput;
 
 	/// What an `ALTER TABLE` does.
 	enum class Alteration : uint8_t {
@@ -9407,6 +9411,27 @@ public:
 		ADD_COLUMN = 2,
 		/// `DROP COLUMN`: the column is `TableAlterInput::GetColumnName`.
 		DROP_COLUMN = 3,
+		/// `ALTER COLUMN ... SET DATA TYPE`: the column or field at `TableAlterInput::GetColumnPath` gets the type
+		/// `TableAlterInput::GetColumnType`, with the values `TableAlterInput::GetUsingExpression` computes.
+		SET_COLUMN_TYPE = 4,
+		/// `ALTER COLUMN ... SET DEFAULT` / `DROP DEFAULT`: the new default is `TableAlterInput::GetColumnDefault`.
+		SET_COLUMN_DEFAULT = 5,
+		/// `ALTER COLUMN ... SET NOT NULL`: the schema checks the rows of the table.
+		SET_COLUMN_NOT_NULL = 6,
+		/// `ALTER COLUMN ... DROP NOT NULL`.
+		DROP_COLUMN_NOT_NULL = 7,
+		/// `ADD COLUMN <column>.<field>`: the struct at `TableAlterInput::GetColumnPath` gets the field
+		/// `TableAlterInput::GetNewName` of type `TableAlterInput::GetColumnType`.
+		ADD_FIELD = 8,
+		/// `DROP COLUMN <column>.<field>`: the field at `TableAlterInput::GetColumnPath` is dropped.
+		DROP_FIELD = 9,
+		/// `RENAME COLUMN <column>.<field>`: the field at `TableAlterInput::GetColumnPath` gets the name
+		/// `TableAlterInput::GetNewName`.
+		RENAME_FIELD = 10,
+		/// `SET PARTITIONED BY` / `RESET PARTITIONED BY`: the keys are `TableAlterInput::GetKeys`.
+		SET_PARTITIONED_BY = 11,
+		/// `SET SORTED BY` / `RESET SORTED BY`: the keys are `TableAlterInput::GetKeys`.
+		SET_SORTED_BY = 12,
 	};
 
 	/// The database the schema belongs to.
@@ -9437,11 +9462,15 @@ public:
 	/// rows are written to files, see `ModifyPlanInput`. Runs once when DuckDB plans the statement. Does nothing
 	/// unless overridden: the rows reach the `Sink` of the modification of the table created.
 	virtual auto PlanCreateTableAs(ModifyPlanInput &input) -> void;
-	/// Alters a table `FindTable` found in the backing store: renames it or a column, adds a column or drops one.
-	/// DuckDB checks the columns and handles `IF [NOT] EXISTS` itself. `table` is not changed: `FindTable` hands out
+	/// Alters a table `FindTable` found in the backing store, as `Alteration` lists. DuckDB checks the columns and
+	/// fields and handles `IF [NOT] EXISTS` itself. `table` is not changed: `FindTable` hands out
 	/// the table as it is after the alteration from then on, and `table` has to outlive the transactions that still
 	/// use it. Fails as not supported unless overridden.
 	virtual auto AlterTable(VirtualTableEntry &table, TableAlterInput &input) -> void;
+	/// Sets the comment of a table or a view `FindTable` found, or of one of its columns, in the backing store
+	/// (`COMMENT ON`). DuckDB checks the kind of the entry and the column. `entry` is not changed: `FindTable` hands
+	/// out the entry with its new comment from then on. Fails as not supported unless overridden.
+	virtual auto SetComment(VirtualCatalogEntry &entry, CommentInput &input) -> void;
 
 protected:
 	/// Builds a schema of `database` named `name`.
@@ -9572,18 +9601,48 @@ public:
 	public:
 		/// What the statement does.
 		auto GetKind() const -> Alteration;
-		/// The existing column renamed or dropped. Borrowed, valid only for the call.
+		/// The existing column the statement works on, the first name of `GetColumnPath`. Borrowed, valid only for
+		/// the call.
 		auto GetColumnName() const -> std::string_view;
-		/// The new name of the table or the column, or the name of the column added. Borrowed, valid only for the
-		/// call.
+		/// The path of the column or field the statement works on: the column, then the fields leading to the field
+		/// (`element` for a list element, `key` / `value` for a map). For `ADD_FIELD` it leads to the struct. Borrowed,
+		/// valid only for the call.
+		auto GetColumnPath() const -> std::vector<std::string_view>;
+		/// The new name of the table, column or field, or the name of the column or field added. Borrowed, valid only
+		/// for the call.
 		auto GetNewName() const -> std::string_view;
-		/// An owned copy of the type of the column added.
+		/// An owned copy of the type of the column or field added, or the new type of `SET_COLUMN_TYPE`.
 		auto GetColumnType() const -> LogicalType;
-		/// The default of the column added as SQL text, in DuckDB's dialect; nothing when it has none.
+		/// The default of the column or field added, or the new default of `SET_COLUMN_DEFAULT`, as SQL text in
+		/// DuckDB's dialect; nothing when it has none.
 		auto GetColumnDefault() const -> std::optional<std::string_view>;
+		/// The `USING` expression of `SET_COLUMN_TYPE` as SQL text; nothing without one, when the values are cast.
+		auto GetUsingExpression() const -> std::optional<std::string_view>;
+		/// The partition keys or sort keys (`ORDER BY` items) as SQL text; empty for a `RESET`. Borrowed, valid only
+		/// for the call.
+		auto GetKeys() const -> std::vector<std::string_view>;
 
 	private:
 		TableAlterInput(void *info, void *transaction, void *context)
+		    : VirtualCatalogInput(transaction, context), info(info) {
+		}
+
+		void *info;
+	};
+
+	/// What `SetComment` works with. Borrowed, valid only for the call.
+	class CommentInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The column the comment is set on, as the table names it (for a view: as its query names it); nothing for
+		/// a comment on the entry itself. Borrowed, valid only for the call.
+		auto GetColumnName() const -> std::optional<std::string_view>;
+		/// The comment; nothing for `IS NULL`, which removes it. Borrowed, valid only for the call.
+		auto GetComment() const -> std::optional<std::string_view>;
+
+	private:
+		CommentInput(void *info, void *transaction, void *context)
 		    : VirtualCatalogInput(transaction, context), info(info) {
 		}
 
@@ -9774,6 +9833,10 @@ public:
 	auto GetColumnType(idx_t index) const -> LogicalType;
 	/// Whether a column was declared `NOT NULL`.
 	auto IsColumnNotNull(idx_t index) const -> bool;
+	/// The comment of the table; nothing without one. Borrowed, valid while the table is.
+	auto GetComment() const -> std::optional<std::string_view>;
+	/// The comment of a column; nothing without one. Borrowed, valid while the table is.
+	auto GetColumnComment(idx_t index) const -> std::optional<std::string_view>;
 
 	/// Binds a scan of the table: called once per reference to the table in a query, in place of the bind callback
 	/// of the scan function. Sets what the scan needs as bind data. Does nothing unless overridden.
@@ -10074,6 +10137,12 @@ public:
 		return *this;
 	}
 
+	/// Sets the comment of a column, named as the query of the view names it (not by its alias).
+	auto SetColumnComment(std::string column_name, std::string text) & -> VirtualViewInfo & {
+		column_comments.emplace_back(std::move(column_name), std::move(text));
+		return *this;
+	}
+
 private:
 	VirtualViewInfo() : is_create_statement(false) {
 	}
@@ -10083,6 +10152,7 @@ private:
 	bool is_create_statement;
 	std::vector<std::string> column_aliases;
 	std::optional<std::string> comment;
+	std::vector<std::pair<std::string, std::string>> column_comments;
 };
 
 /// A view of a schema of a virtual catalog. DuckDB binds its query when the view is used, resolving unqualified
@@ -10099,6 +10169,9 @@ public:
 	auto GetSchema() const -> VirtualSchemaEntry & {
 		return schema;
 	}
+
+	/// The comment of the view; nothing without one. Borrowed, valid while the view is.
+	auto GetComment() const -> std::optional<std::string_view>;
 
 private:
 	VirtualSchemaEntry &schema;

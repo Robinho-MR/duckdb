@@ -36,10 +36,12 @@
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/parser/constraints/unique_constraint.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_data/attach_info.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/parser/parsed_data/comment_on_column_info.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
@@ -85,6 +87,7 @@ struct CV2VCatalogDefinition {
 	duckdb_v2_vcatalog_table_create_callback_fn table_create_cb = nullptr;
 	duckdb_v2_vcatalog_table_drop_callback_fn table_drop_cb = nullptr;
 	duckdb_v2_vcatalog_table_alter_callback_fn table_alter_cb = nullptr;
+	duckdb_v2_vcatalog_comment_callback_fn comment_cb = nullptr;
 	duckdb_v2_vcatalog_view_create_callback_fn view_create_cb = nullptr;
 	duckdb_v2_vcatalog_view_drop_callback_fn view_drop_cb = nullptr;
 	duckdb_v2_vcatalog_table_modify_begin_callback_fn modify_begin_cb = nullptr;
@@ -419,6 +422,7 @@ public:
 	                                      CreateViewInfo &info);
 	void DropTableOrView(ClientContext &context, CV2VCatalogSchema &schema, DropInfo &info);
 	void AlterTable(CatalogTransaction transaction, CV2VCatalogSchema &schema, AlterTableInfo &info);
+	void SetComment(CatalogTransaction transaction, CV2VCatalogSchema &schema, AlterInfo &info);
 
 	PhysicalOperator &PlanCreateTableAs(ClientContext &context, PhysicalPlanGenerator &planner, LogicalCreateTable &op,
 	                                    PhysicalOperator &plan) override;
@@ -865,6 +869,13 @@ public:
 		info->comment = Value(comment);
 	}
 
+	void SetColumnComment(const string &name, const string &comment) {
+		if (name.empty()) {
+			throw InvalidInputException("The name of a column must not be empty.");
+		}
+		info->column_comments_map[Identifier(name)] = Value(comment);
+	}
+
 	//! Takes the view over from the builder, which is destroyed afterwards
 	unique_ptr<CV2VCatalogView> Build() {
 		if (!info->query) {
@@ -898,6 +909,17 @@ public:
 	CV2VCatalogAttachInfo(CV2VirtualCatalog &catalog, const string &name, const string &path, bool read_only,
 	                      const unordered_map<string, Value> &options)
 	    : catalog(catalog), name(name), path(path), read_only(read_only), options(options) {
+		for (auto &entry : options) {
+			option_names.push_back(entry.first);
+		}
+		std::sort(option_names.begin(), option_names.end());
+	}
+
+	const string &GetOptionName(idx_t index) const {
+		if (index >= option_names.size()) {
+			throw InvalidInputException("Option index out of bounds.");
+		}
+		return option_names[index];
 	}
 
 	//! Finds the option named `option_name`, marking it as recognized.
@@ -927,8 +949,14 @@ public:
 	//! Whether the attach callback marked the database read-only
 	bool set_read_only = false;
 
+	idx_t GetOptionCount() const {
+		return option_names.size();
+	}
+
 private:
 	const unordered_map<string, Value> &options;
+	//! The names of the options, in order
+	vector<string> option_names;
 	unordered_set<string> recognized_options;
 };
 
@@ -1568,11 +1596,68 @@ void CV2VCatalogSchema::DropEntry(ClientContext &context, DropInfo &info) {
 class CV2VCatalogAlterInfo {
 public:
 	explicit CV2VCatalogAlterInfo(AlterTableInfo &info) : info(info) {
-		if (info.alter_table_type == AlterTableType::ADD_COLUMN) {
+		switch (info.alter_table_type) {
+		case AlterTableType::RENAME_COLUMN:
+			column_path.push_back(info.Cast<RenameColumnInfo>().old_name);
+			break;
+		case AlterTableType::REMOVE_COLUMN:
+			column_path.push_back(info.Cast<RemoveColumnInfo>().removed_column);
+			break;
+		case AlterTableType::ADD_COLUMN: {
 			auto &column = info.Cast<AddColumnInfo>().new_column;
 			if (column.HasDefaultValue()) {
 				default_sql = column.DefaultValue().ToString();
 			}
+			break;
+		}
+		case AlterTableType::ALTER_COLUMN_TYPE: {
+			auto &change = info.Cast<ChangeColumnTypeInfo>();
+			column_path = change.column_path;
+			if (change.expression && !IsCastOfColumn(*change.expression, change.column_path, change.target_type)) {
+				using_sql = change.expression->ToString();
+			}
+			break;
+		}
+		case AlterTableType::SET_DEFAULT: {
+			auto &set_default = info.Cast<SetDefaultInfo>();
+			column_path = set_default.column_path;
+			if (set_default.expression) {
+				default_sql = set_default.expression->ToString();
+			}
+			break;
+		}
+		case AlterTableType::SET_NOT_NULL:
+			column_path = info.Cast<SetNotNullInfo>().column_path;
+			break;
+		case AlterTableType::DROP_NOT_NULL:
+			column_path = info.Cast<DropNotNullInfo>().column_path;
+			break;
+		case AlterTableType::ADD_FIELD: {
+			auto &add = info.Cast<AddFieldInfo>();
+			column_path = add.column_path;
+			if (add.new_field.HasDefaultValue()) {
+				default_sql = add.new_field.DefaultValue().ToString();
+			}
+			break;
+		}
+		case AlterTableType::REMOVE_FIELD:
+			column_path = info.Cast<RemoveFieldInfo>().column_path;
+			break;
+		case AlterTableType::RENAME_FIELD:
+			column_path = info.Cast<RenameFieldInfo>().column_path;
+			break;
+		case AlterTableType::SET_PARTITIONED_BY:
+			for (auto &key : info.Cast<SetPartitionedByInfo>().partition_keys) {
+				keys.push_back(key->ToString());
+			}
+			break;
+		case AlterTableType::SET_SORTED_BY:
+			for (auto &order : info.Cast<SetSortedByInfo>().orders) {
+				keys.push_back(order.ToString());
+			}
+			break;
+		default:
+			break;
 		}
 	}
 
@@ -1586,20 +1671,38 @@ public:
 			return DUCKDB_V2_VCATALOG_TABLE_ALTERATION_ADD_COLUMN;
 		case AlterTableType::REMOVE_COLUMN:
 			return DUCKDB_V2_VCATALOG_TABLE_ALTERATION_DROP_COLUMN;
+		case AlterTableType::ALTER_COLUMN_TYPE:
+			return DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_COLUMN_TYPE;
+		case AlterTableType::SET_DEFAULT:
+			return DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_COLUMN_DEFAULT;
+		case AlterTableType::SET_NOT_NULL:
+			return DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_COLUMN_NOT_NULL;
+		case AlterTableType::DROP_NOT_NULL:
+			return DUCKDB_V2_VCATALOG_TABLE_ALTERATION_DROP_COLUMN_NOT_NULL;
+		case AlterTableType::ADD_FIELD:
+			return DUCKDB_V2_VCATALOG_TABLE_ALTERATION_ADD_FIELD;
+		case AlterTableType::REMOVE_FIELD:
+			return DUCKDB_V2_VCATALOG_TABLE_ALTERATION_DROP_FIELD;
+		case AlterTableType::RENAME_FIELD:
+			return DUCKDB_V2_VCATALOG_TABLE_ALTERATION_RENAME_FIELD;
+		case AlterTableType::SET_PARTITIONED_BY:
+			return DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_PARTITIONED_BY;
+		case AlterTableType::SET_SORTED_BY:
+			return DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_SORTED_BY;
 		default:
 			throw InternalException("Unsupported alteration of a vcatalog table");
 		}
 	}
 
-	const string &GetColumnName() const {
-		switch (info.alter_table_type) {
-		case AlterTableType::RENAME_COLUMN:
-			return info.Cast<RenameColumnInfo>().old_name.GetIdentifierName();
-		case AlterTableType::REMOVE_COLUMN:
-			return info.Cast<RemoveColumnInfo>().removed_column.GetIdentifierName();
-		default:
+	const vector<Identifier> &GetColumnPath() const {
+		if (column_path.empty()) {
 			throw InvalidInputException("The alteration has no existing column.");
 		}
+		return column_path;
+	}
+
+	const string &GetColumnName() const {
+		return GetColumnPath()[0].GetIdentifierName();
 	}
 
 	const string &GetNewName() const {
@@ -1610,21 +1713,73 @@ public:
 			return info.Cast<RenameColumnInfo>().new_name.GetIdentifierName();
 		case AlterTableType::ADD_COLUMN:
 			return info.Cast<AddColumnInfo>().new_column.Name().GetIdentifierName();
+		case AlterTableType::ADD_FIELD:
+			return info.Cast<AddFieldInfo>().new_field.Name().GetIdentifierName();
+		case AlterTableType::RENAME_FIELD:
+			return info.Cast<RenameFieldInfo>().new_name.GetIdentifierName();
 		default:
 			throw InvalidInputException("The alteration has no new name.");
 		}
 	}
 
-	const ColumnDefinition &GetNewColumn() const {
-		if (info.alter_table_type != AlterTableType::ADD_COLUMN) {
-			throw InvalidInputException("The alteration adds no column.");
+	const LogicalType &GetColumnType() const {
+		switch (info.alter_table_type) {
+		case AlterTableType::ADD_COLUMN:
+			return info.Cast<AddColumnInfo>().new_column.Type();
+		case AlterTableType::ADD_FIELD:
+			return info.Cast<AddFieldInfo>().new_field.Type();
+		case AlterTableType::ALTER_COLUMN_TYPE:
+			return info.Cast<ChangeColumnTypeInfo>().target_type;
+		default:
+			throw InvalidInputException("The alteration has no column type.");
 		}
-		return info.Cast<AddColumnInfo>().new_column;
+	}
+
+	//! The default of an added column or field, or the new default of a column; null without one
+	optional_ptr<const string> GetColumnDefault() const {
+		switch (info.alter_table_type) {
+		case AlterTableType::ADD_COLUMN:
+		case AlterTableType::ADD_FIELD:
+		case AlterTableType::SET_DEFAULT:
+			break;
+		default:
+			throw InvalidInputException("The alteration has no column default.");
+		}
+		return default_sql.empty() ? nullptr : &default_sql;
+	}
+
+	//! The USING expression of a type change, null when the values are the column cast to the new type
+	optional_ptr<const string> GetUsingExpression() const {
+		if (info.alter_table_type != AlterTableType::ALTER_COLUMN_TYPE) {
+			throw InvalidInputException("The alteration does not set the type of a column.");
+		}
+		return using_sql.empty() ? nullptr : &using_sql;
+	}
+
+	const vector<string> &GetKeys() const {
+		if (info.alter_table_type != AlterTableType::SET_PARTITIONED_BY &&
+		    info.alter_table_type != AlterTableType::SET_SORTED_BY) {
+			throw InvalidInputException("The alteration sets no partitioning or sort order.");
+		}
+		return keys;
 	}
 
 	AlterTableInfo &info;
-	//! The default of an added column as SQL, empty without one
+
+private:
+	//! Whether `expression` is the cast of the column to the new type the binder puts in place of a missing USING
+	static bool IsCastOfColumn(const ParsedExpression &expression, const vector<Identifier> &path,
+	                           const LogicalType &type) {
+		CastExpression cast(type, make_uniq<ColumnRefExpression>(path));
+		return expression.Equals(cast);
+	}
+
+	vector<Identifier> column_path;
+	//! The default of the column or field as SQL, empty without one
 	string default_sql;
+	//! The USING expression as SQL, empty without one
+	string using_sql;
+	vector<string> keys;
 };
 
 static auto Convert(duckdb_v2_vcatalog_table_alter_info_handle info) -> CV2VCatalogAlterInfo * {
@@ -1634,17 +1789,76 @@ static auto Convert(CV2VCatalogAlterInfo *info) -> duckdb_v2_vcatalog_table_alte
 	return reinterpret_cast<duckdb_v2_vcatalog_table_alter_info_handle>(info);
 }
 
+//! The children of a nested type, by the names a column path uses for them
+static child_list_t<LogicalType> GetFieldsOf(const LogicalType &type) {
+	child_list_t<LogicalType> result;
+	switch (type.id()) {
+	case LogicalTypeId::STRUCT:
+		return StructType::GetChildTypes(type);
+	case LogicalTypeId::LIST:
+		result.emplace_back("element", ListType::GetChildType(type));
+		break;
+	case LogicalTypeId::ARRAY:
+		result.emplace_back("element", ArrayType::GetChildType(type));
+		break;
+	case LogicalTypeId::MAP:
+		result.emplace_back("key", MapType::KeyType(type));
+		result.emplace_back("value", MapType::ValueType(type));
+		break;
+	default:
+		break;
+	}
+	return result;
+}
+
+//! The type of the field at `path` of `table`, or nothing when the table has no such column or field
+static optional<LogicalType> GetFieldType(CV2VCatalogTable &table, const vector<Identifier> &path) {
+	if (path.empty() || !table.ColumnExists(path[0])) {
+		return nullopt;
+	}
+	LogicalType type = table.GetColumn(path[0]).Type();
+	for (idx_t depth = 1; depth < path.size(); depth++) {
+		bool found = false;
+		for (auto &field : GetFieldsOf(type)) {
+			if (field.first == path[depth]) {
+				type = field.second;
+				found = true;
+				break;
+			}
+		}
+		if (!found) {
+			return nullopt;
+		}
+	}
+	return type;
+}
+
+static string PathToString(const vector<Identifier> &path) {
+	vector<string> names;
+	for (auto &name : path) {
+		names.push_back(name.GetIdentifierName());
+	}
+	return StringUtil::Join(names, ".");
+}
+
 void CV2VirtualCatalog::AlterTable(CatalogTransaction transaction, CV2VCatalogSchema &schema, AlterTableInfo &info) {
 	switch (info.alter_table_type) {
 	case AlterTableType::RENAME_TABLE:
 	case AlterTableType::RENAME_COLUMN:
 	case AlterTableType::ADD_COLUMN:
 	case AlterTableType::REMOVE_COLUMN:
+	case AlterTableType::ALTER_COLUMN_TYPE:
+	case AlterTableType::SET_DEFAULT:
+	case AlterTableType::SET_NOT_NULL:
+	case AlterTableType::DROP_NOT_NULL:
+	case AlterTableType::ADD_FIELD:
+	case AlterTableType::REMOVE_FIELD:
+	case AlterTableType::RENAME_FIELD:
+	case AlterTableType::SET_PARTITIONED_BY:
+	case AlterTableType::SET_SORTED_BY:
 		break;
 	default:
-		throw NotImplementedException("This ALTER TABLE is not supported in %s databases: only renaming a table or a "
-		                              "column, adding a column and dropping one are",
-		                              definition.name);
+		throw NotImplementedException("This ALTER TABLE is not supported in %s databases", definition.name);
 	}
 	auto alter_cb = definition.table_alter_cb;
 	if (!alter_cb) {
@@ -1663,12 +1877,22 @@ void CV2VirtualCatalog::AlterTable(CatalogTransaction transaction, CV2VCatalogSc
 		                       CatalogTypeToString(entry->type), CatalogTypeToString(CatalogType::TABLE_ENTRY));
 	}
 	auto &table = entry->Cast<CV2VCatalogTable>();
-	// IF EXISTS and IF NOT EXISTS of a column are resolved against the columns of the table
+	auto require_column = [&](const vector<Identifier> &path) {
+		if (path.empty() || !table.ColumnExists(path[0])) {
+			throw BinderException("Table %s does not have a column with name %s", table.name,
+			                      path.empty() ? string() : path[0].GetIdentifierName());
+		}
+		if (!GetFieldType(table, path)) {
+			throw BinderException("Column %s does not have a field %s", path[0], PathToString(path));
+		}
+	};
+	// IF EXISTS and IF NOT EXISTS of a column or a field are resolved against the columns of the table
 	switch (info.alter_table_type) {
 	case AlterTableType::RENAME_TABLE: {
 		auto &rename = info.Cast<RenameTableInfo>();
 		auto existing = ResolveTable(transaction, schema, rename.new_table_name.GetIdentifierName());
-		if (existing) {
+		// a rename that only changes the case of the name finds the table itself
+		if (existing && existing.get() != entry.get() && existing->name != entry->name) {
 			throw CatalogException("Could not rename %s to %s: another entry with this name already exists!", name,
 			                       rename.new_table_name);
 		}
@@ -1715,6 +1939,89 @@ void CV2VirtualCatalog::AlterTable(CatalogTransaction transaction, CV2VCatalogSc
 		}
 		break;
 	}
+	case AlterTableType::ALTER_COLUMN_TYPE: {
+		auto &change = info.Cast<ChangeColumnTypeInfo>();
+		require_column(change.column_path);
+		if (change.target_type.id() == LogicalTypeId::UNKNOWN) {
+			throw NotImplementedException("Changing the type of a column without naming the type is not supported in "
+			                              "%s databases",
+			                              definition.name);
+		}
+		break;
+	}
+	case AlterTableType::SET_DEFAULT:
+		require_column(info.Cast<SetDefaultInfo>().column_path);
+		break;
+	case AlterTableType::SET_NOT_NULL:
+		require_column(info.Cast<SetNotNullInfo>().column_path);
+		break;
+	case AlterTableType::DROP_NOT_NULL:
+		require_column(info.Cast<DropNotNullInfo>().column_path);
+		break;
+	case AlterTableType::ADD_FIELD: {
+		auto &add = info.Cast<AddFieldInfo>();
+		require_column(add.column_path);
+		auto parent = GetFieldType(table, add.column_path);
+		if (parent->id() != LogicalTypeId::STRUCT) {
+			throw BinderException("Column %s is not a struct - ALTER TABLE can only add fields to structs",
+			                      PathToString(add.column_path));
+		}
+		auto field_path = add.column_path;
+		field_path.push_back(add.new_field.Name());
+		if (GetFieldType(table, field_path)) {
+			if (add.if_field_not_exists) {
+				return;
+			}
+			throw CatalogException("Duplicate field %s - field already exists in struct %s", add.new_field.Name(),
+			                       PathToString(add.column_path));
+		}
+		break;
+	}
+	case AlterTableType::REMOVE_FIELD: {
+		auto &remove = info.Cast<RemoveFieldInfo>();
+		if (remove.column_path.size() < 2) {
+			throw InternalException("Dropping a field needs the path of the field");
+		}
+		if (!GetFieldType(table, remove.column_path)) {
+			if (remove.if_column_exists) {
+				return;
+			}
+			require_column(remove.column_path);
+		}
+		auto parent_path = remove.column_path;
+		parent_path.pop_back();
+		auto parent = GetFieldType(table, parent_path);
+		if (parent->id() != LogicalTypeId::STRUCT) {
+			throw CatalogException("Cannot drop field %s from column %s - it's not a struct", remove.column_path.back(),
+			                       remove.column_path.front());
+		}
+		if (StructType::GetChildCount(*parent) == 1) {
+			throw CatalogException("Cannot drop field %s from column %s - it is the last field of the struct",
+			                       remove.column_path.back().GetIdentifierName(),
+			                       remove.column_path.front().GetIdentifierName());
+		}
+		break;
+	}
+	case AlterTableType::RENAME_FIELD: {
+		auto &rename = info.Cast<RenameFieldInfo>();
+		if (rename.column_path.size() < 2) {
+			throw InternalException("Renaming a field needs the path of the field");
+		}
+		require_column(rename.column_path);
+		auto parent_path = rename.column_path;
+		parent_path.pop_back();
+		if (GetFieldType(table, parent_path)->id() != LogicalTypeId::STRUCT) {
+			throw BinderException("Column %s is not a struct - ALTER TABLE can only rename fields of structs",
+			                      PathToString(parent_path));
+		}
+		auto new_path = parent_path;
+		new_path.push_back(rename.new_name);
+		if (GetFieldType(table, new_path)) {
+			throw CatalogException("Duplicate field %s - field already exists in struct %s", rename.new_name,
+			                       PathToString(parent_path));
+		}
+		break;
+	}
 	default:
 		break;
 	}
@@ -1727,11 +2034,90 @@ void CV2VirtualCatalog::AlterTable(CatalogTransaction transaction, CV2VCatalogSc
 	                      });
 }
 
+//! Backs the comment info handle.
+class CV2VCatalogCommentInfo {
+public:
+	//! The column commented on, empty for the entry itself
+	string column_name;
+	bool on_column = false;
+	string text;
+	bool has_text = false;
+};
+
+static auto Convert(duckdb_v2_vcatalog_comment_info_handle info) -> CV2VCatalogCommentInfo * {
+	return reinterpret_cast<CV2VCatalogCommentInfo *>(info);
+}
+static auto Convert(CV2VCatalogCommentInfo *info) -> duckdb_v2_vcatalog_comment_info_handle {
+	return reinterpret_cast<duckdb_v2_vcatalog_comment_info_handle>(info);
+}
+
+void CV2VirtualCatalog::SetComment(CatalogTransaction transaction, CV2VCatalogSchema &schema, AlterInfo &info) {
+	auto comment_cb = definition.comment_cb;
+	if (!comment_cb) {
+		throw NotImplementedException("Setting comments is not supported in %s databases", definition.name);
+	}
+	auto on_column = info.type == AlterType::SET_COLUMN_COMMENT;
+	auto expected_type = on_column ? info.Cast<SetColumnCommentInfo>().catalog_entry_type
+	                               : info.Cast<SetCommentInfo>().entry_catalog_type;
+	auto &comment_value =
+	    on_column ? info.Cast<SetColumnCommentInfo>().comment_value : info.Cast<SetCommentInfo>().comment_value;
+	auto &name = info.GetQualifiedName().Name();
+	auto entry = ResolveTable(transaction, schema, name.GetIdentifierName());
+	if (!entry) {
+		if (info.if_not_found == OnEntryNotFound::RETURN_NULL) {
+			return;
+		}
+		throw CatalogException::MissingEntry(expected_type, name, string());
+	}
+	if (expected_type != CatalogType::TABLE_ENTRY && expected_type != CatalogType::VIEW_ENTRY) {
+		throw NotImplementedException("Setting comments on entries other than tables and views is not supported in %s "
+		                              "databases",
+		                              definition.name);
+	}
+	if (entry->type != expected_type) {
+		throw CatalogException("Existing object %s is of type %s, trying to comment on type %s", name,
+		                       CatalogTypeToString(entry->type), CatalogTypeToString(expected_type));
+	}
+	CV2VCatalogCommentInfo comment_info;
+	if (on_column) {
+		auto &column = info.Cast<SetColumnCommentInfo>().column_name;
+		comment_info.on_column = true;
+		if (IsTableEntry(*entry)) {
+			auto &table = entry->Cast<CV2VCatalogTable>();
+			if (!table.ColumnExists(column)) {
+				throw BinderException("Table %s does not have a column with name %s", table.name, column);
+			}
+			comment_info.column_name = table.GetColumn(column).Name().GetIdentifierName();
+		} else {
+			// a column of a view is named by the name its query gives it, also when it has an alias
+			comment_info.column_name = entry->Cast<CV2VCatalogView>().ResolveColumnName(column).GetIdentifierName();
+		}
+	}
+	if (!comment_value.IsNull()) {
+		comment_info.text = comment_value.ToString();
+		comment_info.has_text = true;
+	}
+	auto &vcatalog_transaction = GetTransaction(transaction);
+	InvokeCatalogCallback(transaction.GetContext(),
+	                      [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		                      comment_cb(Convert(&comment_info), Convert(this), Convert(&vcatalog_transaction),
+		                                 Convert(entry.get()), context, err);
+	                      });
+}
+
 void CV2VCatalogSchema::Alter(CatalogTransaction transaction, AlterInfo &info) {
-	if (info.type != AlterType::ALTER_TABLE) {
+	auto &catalog = ParentCatalog().Cast<CV2VirtualCatalog>();
+	switch (info.type) {
+	case AlterType::ALTER_TABLE:
+		catalog.AlterTable(transaction, *this, info.Cast<AlterTableInfo>());
+		break;
+	case AlterType::SET_COMMENT:
+	case AlterType::SET_COLUMN_COMMENT:
+		catalog.SetComment(transaction, *this, info);
+		break;
+	default:
 		ThrowNotSupported("Altering entries other than tables");
 	}
-	ParentCatalog().Cast<CV2VirtualCatalog>().AlterTable(transaction, *this, info.Cast<AlterTableInfo>());
 }
 
 //----------------------------------------------------------------------------------------------------------------------
@@ -3074,6 +3460,22 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_is_read_only(duckdb_v2_vcatalog_attach
 	return WithErrorHandler(err, [&]() { *read_only = Convert(info)->read_only; });
 }
 
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_get_option_count(duckdb_v2_vcatalog_attach_info_handle info, idx_t *count,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(info)->GetOptionCount(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_get_option_name(duckdb_v2_vcatalog_attach_info_handle info, idx_t index,
+                                                          const char **name, idx_t *name_length,
+                                                          duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(name);
+	DUCKDB_CHECK_ARG(name_length);
+	return WithErrorHandler(err, [&]() { SetStringOut(name, name_length, Convert(info)->GetOptionName(index)); });
+}
+
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_get_option(duckdb_v2_vcatalog_attach_info_handle info, const char *name,
                                                      idx_t name_length, duckdb_v2_value_handle *value, bool *present,
                                                      duckdb_v2_error_info_handle *err) {
@@ -3916,7 +4318,7 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_column_type(duckdb_v2_vcatalo
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(type);
 	*type = nullptr;
-	return WithErrorHandler(err, [&]() { *type = Convert(Convert(info)->GetNewColumn().Type()); });
+	return WithErrorHandler(err, [&]() { *type = Convert(Convert(info)->GetColumnType()); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_column_default(duckdb_v2_vcatalog_table_alter_info_handle info,
@@ -3927,12 +4329,157 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_column_default(duckdb_v2_vcat
 	DUCKDB_CHECK_ARG(sql_length);
 	DUCKDB_CHECK_ARG(present);
 	return WithErrorHandler(err, [&]() {
-		auto &alter = *Convert(info);
-		*present = alter.GetNewColumn().HasDefaultValue();
-		if (*present) {
-			*sql = alter.default_sql.data();
-			*sql_length = alter.default_sql.size();
+		auto column_default = Convert(info)->GetColumnDefault();
+		*present = column_default != nullptr;
+		if (column_default) {
+			SetStringOut(sql, sql_length, *column_default);
 		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_column_path_length(duckdb_v2_vcatalog_table_alter_info_handle info,
+                                                                      idx_t *length, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(length);
+	return WithErrorHandler(err, [&]() { *length = Convert(info)->GetColumnPath().size(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_column_path_element(duckdb_v2_vcatalog_table_alter_info_handle info,
+                                                                       idx_t index, const char **name,
+                                                                       idx_t *name_length,
+                                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(name);
+	DUCKDB_CHECK_ARG(name_length);
+	return WithErrorHandler(err, [&]() {
+		auto &path = Convert(info)->GetColumnPath();
+		if (index >= path.size()) {
+			throw InvalidInputException("Column path index out of bounds.");
+		}
+		SetStringOut(name, name_length, path[index]);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_using_expression(duckdb_v2_vcatalog_table_alter_info_handle info,
+                                                                    const char **sql, idx_t *sql_length, bool *present,
+                                                                    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(sql);
+	DUCKDB_CHECK_ARG(sql_length);
+	DUCKDB_CHECK_ARG(present);
+	return WithErrorHandler(err, [&]() {
+		auto expression = Convert(info)->GetUsingExpression();
+		*present = expression != nullptr;
+		if (expression) {
+			SetStringOut(sql, sql_length, *expression);
+		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_key_count(duckdb_v2_vcatalog_table_alter_info_handle info,
+                                                             idx_t *count, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(info)->GetKeys().size(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_key(duckdb_v2_vcatalog_table_alter_info_handle info, idx_t index,
+                                                       const char **sql, idx_t *sql_length,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(sql);
+	DUCKDB_CHECK_ARG(sql_length);
+	return WithErrorHandler(err, [&]() {
+		auto &keys = Convert(info)->GetKeys();
+		if (index >= keys.size()) {
+			throw InvalidInputException("Key index out of bounds.");
+		}
+		SetStringOut(sql, sql_length, keys[index]);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_comment_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                        duckdb_v2_vcatalog_comment_callback_fn callback,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.comment_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_comment_get_column_name(duckdb_v2_vcatalog_comment_info_handle info,
+                                                           const char **name, idx_t *name_length, bool *present,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(name);
+	DUCKDB_CHECK_ARG(name_length);
+	DUCKDB_CHECK_ARG(present);
+	return WithErrorHandler(err, [&]() {
+		auto &comment = *Convert(info);
+		*present = comment.on_column;
+		if (comment.on_column) {
+			SetStringOut(name, name_length, comment.column_name);
+		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_comment_get_text(duckdb_v2_vcatalog_comment_info_handle info, const char **text,
+                                                    idx_t *text_length, bool *present,
+                                                    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(text);
+	DUCKDB_CHECK_ARG(text_length);
+	DUCKDB_CHECK_ARG(present);
+	return WithErrorHandler(err, [&]() {
+		auto &comment = *Convert(info);
+		*present = comment.has_text;
+		if (comment.has_text) {
+			SetStringOut(text, text_length, comment.text);
+		}
+	});
+}
+
+//! Hands out a comment, a VARCHAR or NULL Value, as borrowed text
+static void SetCommentOut(const Value &comment, const char **text, idx_t *text_length, bool *present) {
+	*present = !comment.IsNull();
+	if (*present) {
+		if (comment.type().id() != duckdb::LogicalTypeId::VARCHAR) {
+			throw InvalidInputException("The comment is not text.");
+		}
+		SetStringOut(text, text_length, duckdb::StringValue::Get(comment));
+	}
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_get_comment(duckdb_v2_vcatalog_entry_handle entry, const char **comment,
+                                                     idx_t *comment_length, bool *present,
+                                                     duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(entry);
+	DUCKDB_CHECK_ARG(comment);
+	DUCKDB_CHECK_ARG(comment_length);
+	DUCKDB_CHECK_ARG(present);
+	return WithErrorHandler(err, [&]() { SetCommentOut(Convert(entry)->comment, comment, comment_length, present); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_get_column_comment(duckdb_v2_vcatalog_entry_handle entry, idx_t index,
+                                                            const char **comment, idx_t *comment_length, bool *present,
+                                                            duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(entry);
+	DUCKDB_CHECK_ARG(comment);
+	DUCKDB_CHECK_ARG(comment_length);
+	DUCKDB_CHECK_ARG(present);
+	return WithErrorHandler(err, [&]() {
+		SetCommentOut(GetTable(*Convert(entry)).GetColumnChecked(index).Comment(), comment, comment_length, present);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_view_builder_set_column_comment(duckdb_v2_vcatalog_view_builder_handle builder,
+                                                                   const char *name, idx_t name_length,
+                                                                   const char *comment, idx_t comment_length,
+                                                                   duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(builder);
+	DUCKDB_CHECK_STR_ARG(name, name_length);
+	DUCKDB_CHECK_STR_ARG(comment, comment_length);
+	return WithErrorHandler(err, [&]() {
+		Convert(builder)->SetColumnComment(duckdb::string(Convert(name, name_length)),
+		                                   duckdb::string(Convert(comment, comment_length)));
 	});
 }
 
