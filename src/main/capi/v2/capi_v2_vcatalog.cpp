@@ -487,7 +487,6 @@ private:
 	optional_ptr<CatalogEntry> ResolveSchema(CatalogTransaction transaction, const string &name,
 	                                         optional_ptr<BoundAtClause> at_clause = nullptr);
 
-
 	//! Throws unless the vcatalog can modify the rows of its tables, naming the statement
 	void CheckModifiable(const char *statement) const;
 
@@ -2159,7 +2158,6 @@ static PhysicalOperator &PlanWriteStage(ClientContext &context, PhysicalPlanGene
 	}
 	return result;
 }
-
 
 //! Backs the table modify init local info handle.
 class CV2VCatalogModifyInitLocalInfo {
