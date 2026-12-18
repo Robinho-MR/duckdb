@@ -2331,6 +2331,37 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_alter_callback)
+	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_alter_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_column_default)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, const char **sql, idx_t *sql_length, bool *present,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_column_name)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, const char **name, idx_t *name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_column_type)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, duckdb_v2_logical_type_handle *type,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_kind)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, DUCKDB_V2_VCATALOG_TABLE_ALTERATION *kind,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_new_name)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, const char **name, idx_t *name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_column_path_element)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, idx_t index, const char **name, idx_t *name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_column_path_length)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, idx_t *length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_key)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, idx_t index, const char **sql, idx_t *sql_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_key_count)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_using_expression)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, const char **sql, idx_t *sql_length, bool *present,
+	 duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5298,6 +5329,43 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_get_expected_column_type                                                         \
 	duckdb_ext_api.duckdb_v2_table_function_bind_get_expected_column_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_set_table_alter_callback duckdb_ext_api.duckdb_v2_vcatalog_set_table_alter_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_alter_get_column_default                                                              \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_alter_get_column_default
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_alter_get_column_name duckdb_ext_api.duckdb_v2_vcatalog_table_alter_get_column_name
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_alter_get_column_type duckdb_ext_api.duckdb_v2_vcatalog_table_alter_get_column_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_alter_get_kind duckdb_ext_api.duckdb_v2_vcatalog_table_alter_get_kind
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_alter_get_new_name duckdb_ext_api.duckdb_v2_vcatalog_table_alter_get_new_name
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_alter_get_column_path_element                                                         \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_alter_get_column_path_element
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_alter_get_column_path_length                                                          \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_alter_get_column_path_length
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_alter_get_key duckdb_ext_api.duckdb_v2_vcatalog_table_alter_get_key
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_alter_get_key_count duckdb_ext_api.duckdb_v2_vcatalog_table_alter_get_key_count
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_alter_get_using_expression                                                            \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_alter_get_using_expression
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

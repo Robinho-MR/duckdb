@@ -8995,6 +8995,40 @@ public:
 	class ViewCreateInput;
 	class TableDropInput;
 	class ViewDropInput;
+	class TableAlterInput;
+
+	/// What an `ALTER TABLE` does.
+	enum class Alteration : uint8_t {
+		/// `RENAME TO`: the new name is `TableAlterInput::GetNewName`.
+		RENAME_TABLE = 0,
+		/// `RENAME COLUMN`: `TableAlterInput::GetColumnName` gets the name `TableAlterInput::GetNewName`.
+		RENAME_COLUMN = 1,
+		/// `ADD COLUMN`: named `TableAlterInput::GetNewName`, of type `TableAlterInput::GetColumnType`.
+		ADD_COLUMN = 2,
+		/// `DROP COLUMN`: the column is `TableAlterInput::GetColumnName`.
+		DROP_COLUMN = 3,
+		/// `ALTER COLUMN ... SET DATA TYPE`: the column or field at `TableAlterInput::GetColumnPath` gets the type
+		/// `TableAlterInput::GetColumnType`, with the values `TableAlterInput::GetUsingExpression` computes.
+		SET_COLUMN_TYPE = 4,
+		/// `ALTER COLUMN ... SET DEFAULT` / `DROP DEFAULT`: the new default is `TableAlterInput::GetColumnDefault`.
+		SET_COLUMN_DEFAULT = 5,
+		/// `ALTER COLUMN ... SET NOT NULL`: the schema checks the rows of the table.
+		SET_COLUMN_NOT_NULL = 6,
+		/// `ALTER COLUMN ... DROP NOT NULL`.
+		DROP_COLUMN_NOT_NULL = 7,
+		/// `ADD COLUMN <column>.<field>`: the struct at `TableAlterInput::GetColumnPath` gets the field
+		/// `TableAlterInput::GetNewName` of type `TableAlterInput::GetColumnType`.
+		ADD_FIELD = 8,
+		/// `DROP COLUMN <column>.<field>`: the field at `TableAlterInput::GetColumnPath` is dropped.
+		DROP_FIELD = 9,
+		/// `RENAME COLUMN <column>.<field>`: the field at `TableAlterInput::GetColumnPath` gets the name
+		/// `TableAlterInput::GetNewName`.
+		RENAME_FIELD = 10,
+		/// `SET PARTITIONED BY` / `RESET PARTITIONED BY`: the keys are `TableAlterInput::GetKeys`.
+		SET_PARTITIONED_BY = 11,
+		/// `SET SORTED BY` / `RESET SORTED BY`: the keys are `TableAlterInput::GetKeys`.
+		SET_SORTED_BY = 12,
+	};
 
 	/// The database the schema belongs to.
 	auto GetDatabase() const -> VirtualDatabase & {
@@ -9020,6 +9054,11 @@ public:
 	virtual auto DropTable(VirtualTableEntry &table, TableDropInput &input) -> void;
 	/// Drops a view `FindTable` found: see `DropTable`.
 	virtual auto DropView(VirtualViewEntry &view, ViewDropInput &input) -> void;
+	/// Alters a table `FindTable` found in the backing store, as `Alteration` lists. DuckDB checks the columns and
+	/// fields and handles `IF [NOT] EXISTS` itself. `table` is not changed: `FindTable` hands out
+	/// the table as it is after the alteration from then on, and `table` has to outlive the transactions that still
+	/// use it. Fails as not supported unless overridden.
+	virtual auto AlterTable(VirtualTableEntry &table, TableAlterInput &input) -> void;
 
 protected:
 	/// Builds a schema of `database` named `name`.
@@ -9134,6 +9173,42 @@ public:
 		ViewDropInput(void *info, void *transaction, void *context)
 		    : VirtualCatalogDropInput(info, transaction, context) {
 		}
+	};
+
+	/// What `AlterTable` works with. Borrowed, valid only for the call.
+	class TableAlterInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// What the statement does.
+		auto GetKind() const -> Alteration;
+		/// The existing column the statement works on, the first name of `GetColumnPath`. Borrowed, valid only for
+		/// the call.
+		auto GetColumnName() const -> std::string_view;
+		/// The path of the column or field the statement works on: the column, then the fields leading to the field
+		/// (`element` for a list element, `key` / `value` for a map). For `ADD_FIELD` it leads to the struct. Borrowed,
+		/// valid only for the call.
+		auto GetColumnPath() const -> std::vector<std::string_view>;
+		/// The new name of the table, column or field, or the name of the column or field added. Borrowed, valid only
+		/// for the call.
+		auto GetNewName() const -> std::string_view;
+		/// An owned copy of the type of the column or field added, or the new type of `SET_COLUMN_TYPE`.
+		auto GetColumnType() const -> LogicalType;
+		/// The default of the column or field added, or the new default of `SET_COLUMN_DEFAULT`, as SQL text in
+		/// DuckDB's dialect; nothing when it has none.
+		auto GetColumnDefault() const -> std::optional<std::string_view>;
+		/// The `USING` expression of `SET_COLUMN_TYPE` as SQL text; nothing without one, when the values are cast.
+		auto GetUsingExpression() const -> std::optional<std::string_view>;
+		/// The partition keys or sort keys (`ORDER BY` items) as SQL text; empty for a `RESET`. Borrowed, valid only
+		/// for the call.
+		auto GetKeys() const -> std::vector<std::string_view>;
+
+	private:
+		TableAlterInput(void *info, void *transaction, void *context)
+		    : VirtualCatalogInput(transaction, context), info(info) {
+		}
+
+		void *info;
 	};
 };
 

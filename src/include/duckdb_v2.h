@@ -26084,6 +26084,344 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_extension_register_vcatalog(duckdb_v2_ext
 
 /* --- Struct definitions for vcatalog --- */
 
+/* ============================================================================
+ * MODULE: vcatalog_alter
+ * ============================================================================ */
+
+/* --- Enums for vcatalog_alter --- */
+
+//! What an alteration of a table of a vcatalog does, see `duckdb_v2_vcatalog_table_alter_get_kind()`.
+typedef enum DUCKDB_V2_VCATALOG_TABLE_ALTERATION {
+	//! `ALTER TABLE ... RENAME TO`: the new name is `duckdb_v2_vcatalog_table_alter_get_new_name()`.
+	DUCKDB_V2_VCATALOG_TABLE_ALTERATION_RENAME_TABLE = 0,
+
+	/*!
+	 * `ALTER TABLE ... RENAME COLUMN`: the column `duckdb_v2_vcatalog_table_alter_get_column_name()` gets the name
+	 * `duckdb_v2_vcatalog_table_alter_get_new_name()`.
+	 */
+	DUCKDB_V2_VCATALOG_TABLE_ALTERATION_RENAME_COLUMN = 1,
+
+	/*!
+	 * `ALTER TABLE ... ADD COLUMN`: the new column is named `duckdb_v2_vcatalog_table_alter_get_new_name()`, with the
+	 * type and default the alter info gives.
+	 */
+	DUCKDB_V2_VCATALOG_TABLE_ALTERATION_ADD_COLUMN = 2,
+
+	//! `ALTER TABLE ... DROP COLUMN`: the column to drop is `duckdb_v2_vcatalog_table_alter_get_column_name()`.
+	DUCKDB_V2_VCATALOG_TABLE_ALTERATION_DROP_COLUMN = 3,
+
+	/*!
+	 * `ALTER TABLE ... ALTER COLUMN ... SET DATA TYPE`: the column or field at the path gets the type
+	 * `duckdb_v2_vcatalog_table_alter_get_column_type()`, with the values
+	 * `duckdb_v2_vcatalog_table_alter_get_using_expression()` computes.
+	 */
+	DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_COLUMN_TYPE = 4,
+
+	/*!
+	 * `ALTER TABLE ... ALTER COLUMN ... SET DEFAULT` or `DROP DEFAULT`: the column at the path gets the default
+	 * `duckdb_v2_vcatalog_table_alter_get_column_default()`, or none.
+	 */
+	DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_COLUMN_DEFAULT = 5,
+
+	/*!
+	 * `ALTER TABLE ... ALTER COLUMN ... SET NOT NULL`: the column at the path becomes `NOT NULL`. DuckDB does not check
+	 * the rows of the table: the callback fails the statement when a row holds NULL in the column.
+	 */
+	DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_COLUMN_NOT_NULL = 6,
+
+	//! `ALTER TABLE ... ALTER COLUMN ... DROP NOT NULL`: the column at the path may hold NULL again.
+	DUCKDB_V2_VCATALOG_TABLE_ALTERATION_DROP_COLUMN_NOT_NULL = 7,
+
+	/*!
+	 * `ALTER TABLE ... ADD COLUMN <column>.<field>`: the struct at the path gets a field named
+	 * `duckdb_v2_vcatalog_table_alter_get_new_name()`, with the type and default the alter info gives.
+	 */
+	DUCKDB_V2_VCATALOG_TABLE_ALTERATION_ADD_FIELD = 8,
+
+	//! `ALTER TABLE ... DROP COLUMN <column>.<field>`: the field at the path is dropped from its struct.
+	DUCKDB_V2_VCATALOG_TABLE_ALTERATION_DROP_FIELD = 9,
+
+	/*!
+	 * `ALTER TABLE ... RENAME COLUMN <column>.<field>`: the field at the path gets the name
+	 * `duckdb_v2_vcatalog_table_alter_get_new_name()`.
+	 */
+	DUCKDB_V2_VCATALOG_TABLE_ALTERATION_RENAME_FIELD = 10,
+
+	/*!
+	 * `ALTER TABLE ... SET PARTITIONED BY (...)` or `RESET PARTITIONED BY`: the table is partitioned by the keys
+	 * `duckdb_v2_vcatalog_table_alter_get_key()` gives, or no longer partitioned without keys.
+	 */
+	DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_PARTITIONED_BY = 11,
+
+	/*!
+	 * `ALTER TABLE ... SET SORTED BY (...)` or `RESET SORTED BY`: the table is sorted by the keys
+	 * `duckdb_v2_vcatalog_table_alter_get_key()` gives, or no longer sorted without keys.
+	 */
+	DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_SORTED_BY = 12,
+	DUCKDB_V2_VCATALOG_TABLE_ALTERATION_MAX_ENUM = 0x7FFFFFFF,
+} DUCKDB_V2_VCATALOG_TABLE_ALTERATION;
+
+/* --- Struct forward declarations for vcatalog_alter --- */
+
+/* --- Types for vcatalog_alter --- */
+
+/*!
+ * A borrowed opaque handle to an alteration of a table, received by the table alter callback and valid only for the
+ * duration of that call. It tells what the alteration does, and to which column.
+ */
+typedef struct _duckdb_v2_vcatalog_table_alter_info {
+	void *internal_ptr;
+} * duckdb_v2_vcatalog_table_alter_info_handle;
+
+/* --- Constants for vcatalog_alter --- */
+
+/* --- Function pointer typedefs for vcatalog_alter --- */
+
+typedef void (*duckdb_v2_vcatalog_table_alter_callback_fn)(duckdb_v2_vcatalog_table_alter_info_handle info,
+                                                           duckdb_v2_vcatalog_database_handle database,
+                                                           duckdb_v2_vcatalog_transaction_handle transaction,
+                                                           duckdb_v2_vcatalog_entry_handle table,
+                                                           duckdb_v2_context_handle context,
+                                                           duckdb_v2_error_info_handle *err);
+
+/* --- Functions for vcatalog_alter --- */
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional table alter callback of the vcatalog, invoked for the `ALTER TABLE` statements on a table of a
+ * database of its type that `VCATALOG_TABLE_ALTERATION` lists.
+ *
+ * The callback alters the table in the backing store. The table stays owned by the implementation, which must keep it
+ * alive as the notes of the vcatalog module describe: the find callbacks hand out the table as it is after the
+ * alteration from then on. Without a table alter callback, altering a table fails as not supported.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_alter_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_alter_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves what the alteration does.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param kind Receives the kind of the alteration.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_kind(duckdb_v2_vcatalog_table_alter_info_handle info,
+                                                                     DUCKDB_V2_VCATALOG_TABLE_ALTERATION *kind,
+                                                                     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the name of the existing column the alteration renames, drops or changes, or whose field it adds, drops,
+ * renames or changes, as the table names it: the first name of the path. Fails for the other kinds of alterations. The
+ * name is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param name Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_alter_get_column_name(duckdb_v2_vcatalog_table_alter_info_handle info, const char **name,
+                                               idx_t *name_length, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the new name of the table, the column or the field the alteration renames, or the name of the column or the
+ * field it adds. Fails for the other kinds of alterations. The name is borrowed and valid only for the duration of the
+ * callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param name Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_alter_get_new_name(duckdb_v2_vcatalog_table_alter_info_handle info, const char **name,
+                                            idx_t *name_length, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves an owned copy of the type of the column or the field the alteration adds, or the new type of the column or
+ * the field whose type it sets. Fails for the other kinds of alterations. The caller must destroy it with
+ * `duckdb_v2_logical_type_destroy()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param type Receives the type. Owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_alter_get_column_type(duckdb_v2_vcatalog_table_alter_info_handle info,
+                                               duckdb_v2_logical_type_handle *type, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the default of the column or the field the alteration adds, or the new default of the column whose default
+ * it sets, as the SQL of its expression in DuckDB's dialect. Fails for the other kinds of alterations. A column without
+ * a default has none, as has `DROP DEFAULT`: `present` then receives false and `sql` is left untouched. The SQL is
+ * borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param sql Receives a borrowed pointer to the SQL of the default. Valid only for the duration of the callback.
+ * @param sql_length Receives the length of `*sql` in bytes. `*sql` is not guaranteed to be null-terminated.
+ * @param present Receives whether the column has a default.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_alter_get_column_default(duckdb_v2_vcatalog_table_alter_info_handle info, const char **sql,
+                                                  idx_t *sql_length, bool *present, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves how many names the path of the column or the field the alteration works on has: 1 for a column, more for a
+ * field of a struct column. For `VCATALOG_TABLE_ALTERATION_ADD_FIELD` the path leads to the struct that gets the field.
+ * Fails for the alterations of the table itself: renaming it, adding a column, and setting its partitioning or sort
+ * order.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param length Receives the number of names in the path.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_column_path_length(
+    duckdb_v2_vcatalog_table_alter_info_handle info, idx_t *length, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves a name of the path of the column or the field the alteration works on, see
+ * `duckdb_v2_vcatalog_table_alter_get_column_path_length()`. The name at index 0 is the column. Fails if the index is
+ * out of bounds, and for the alterations without a path. The name is borrowed and valid only for the duration of the
+ * callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param index The index of the name, in `[0, length)`.
+ * @param name Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_column_path_element(
+    duckdb_v2_vcatalog_table_alter_info_handle info, idx_t index, const char **name, idx_t *name_length,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the `USING` expression of an alteration that sets the type of a column, which computes the new values from
+ * the row, as SQL in DuckDB's dialect. Fails for the other kinds of alterations. Without `USING`, the new values are
+ * the old ones cast to the new type: `present` then receives false and `sql` is left untouched. The SQL is borrowed and
+ * valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param sql Receives a borrowed pointer to the SQL of the expression. Valid only for the duration of the callback.
+ * @param sql_length Receives the length of `*sql` in bytes. `*sql` is not guaranteed to be null-terminated.
+ * @param present Receives whether the statement has a `USING` expression.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_alter_get_using_expression(duckdb_v2_vcatalog_table_alter_info_handle info, const char **sql,
+                                                    idx_t *sql_length, bool *present, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves how many keys an alteration that sets the partitioning or the sort order of the table gives. 0 resets the
+ * partitioning or the sort order. Fails for the other kinds of alterations.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param count Receives the number of keys.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_key_count(
+    duckdb_v2_vcatalog_table_alter_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves a key of an alteration that sets the partitioning or the sort order of the table, as SQL in DuckDB's
+ * dialect: an expression over the columns for a partition key, e.g. `year(ts)`, and an item of an `ORDER BY` list for a
+ * sort key, e.g. `ts DESC NULLS LAST`, which names the direction and the order of NULLs only when the statement does.
+ * DuckDB does not bind the keys. Fails if the index is out of bounds, and for the other kinds of alterations. The SQL
+ * is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param index The index of the key, in `[0, count)`.
+ * @param sql Receives a borrowed pointer to the SQL of the key. Valid only for the duration of the callback.
+ * @param sql_length Receives the length of `*sql` in bytes. `*sql` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_key(duckdb_v2_vcatalog_table_alter_info_handle info,
+                                                                    idx_t index, const char **sql, idx_t *sql_length,
+                                                                    duckdb_v2_error_info_handle *err);
+#endif
+
+/* --- Struct definitions for vcatalog_alter --- */
+
 #ifdef __cplusplus
 }
 #endif
