@@ -3851,6 +3851,18 @@ auto ToCValue(AggregateFunction::DistinctDependence value) -> DUCKDB_V2_FUNCTION
 	return DUCKDB_V2_FUNCTION_PROPERTY_AGG_DISTINCT_DEPENDENT_YES;
 }
 
+auto ToCValue(AggregateFunction::Holistic value) -> DUCKDB_V2_FUNCTION_PROPERTY_VALUE {
+	switch (value) {
+	case AggregateFunction::Holistic::NO:
+		return DUCKDB_V2_FUNCTION_PROPERTY_AGG_HOLISTIC_NO;
+	case AggregateFunction::Holistic::YES:
+		return DUCKDB_V2_FUNCTION_PROPERTY_AGG_HOLISTIC_YES;
+	case AggregateFunction::Holistic::YES_WINDOW_TREES:
+		return DUCKDB_V2_FUNCTION_PROPERTY_AGG_HOLISTIC_YES_WINDOW_TREES;
+	}
+	return DUCKDB_V2_FUNCTION_PROPERTY_AGG_HOLISTIC_NO;
+}
+
 } // namespace
 
 //----------------------------------------------------------------------------------------------------------------------
@@ -4705,6 +4717,12 @@ auto AggregateFunction::SetOrderDependence(OrderDependence value) & -> Aggregate
 auto AggregateFunction::SetDistinctDependence(DistinctDependence value) & -> AggregateFunction & {
 	CheckedAPICall(duckdb_v2_aggregate_function_set_property, handle(),
 	               DUCKDB_V2_FUNCTION_PROPERTY_AGG_DISTINCT_DEPENDENT, ToCValue(value));
+	return *this;
+}
+
+auto AggregateFunction::SetHolistic(Holistic value) & -> AggregateFunction & {
+	CheckedAPICall(duckdb_v2_aggregate_function_set_property, handle(), DUCKDB_V2_FUNCTION_PROPERTY_AGG_HOLISTIC,
+	               ToCValue(value));
 	return *this;
 }
 

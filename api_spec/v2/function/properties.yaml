@@ -60,6 +60,13 @@ enums:
         value: 0x030100
         description: "Aggregate only. Whether the aggregate's result is affected by a DISTINCT modifier. Accepts the `FUNCTION_PROPERTY_AGG_DISTINCT_DEPENDENT_*`
           values. Defaults to `YES`."
+      FUNCTION_PROPERTY_AGG_HOLISTIC:
+        value: 0x030200
+        description: "Aggregate only. Whether a state keeps every input value, as a median does, so that combining states
+          costs as much as reading the input again. Accepts the `FUNCTION_PROPERTY_AGG_HOLISTIC_*` values. Defaults to `NO`.
+          The engine then avoids plans that combine many states: a framed window aggregates each frame on its own instead
+          of combining the nodes of a segment tree, grouping sets aggregate each set from the input, and a running window
+          does not stream."
       # TABLE group (0x05xxxx)
       FUNCTION_PROPERTY_TABLE_RETURN_TYPE:
         value: 0x050000
@@ -122,6 +129,17 @@ enums:
       FUNCTION_PROPERTY_AGG_DISTINCT_DEPENDENT_NO:
         value: 0x030101
         description: "The aggregate's result is not affected by a DISTINCT modifier."
+      # FUNCTION_PROPERTY_AGG_HOLISTIC (0x030200)
+      FUNCTION_PROPERTY_AGG_HOLISTIC_NO:
+        value: 0x030200
+        description: "States stay small, so combining them is cheap (default)."
+      FUNCTION_PROPERTY_AGG_HOLISTIC_YES:
+        value: 0x030201
+        description: "States keep every input value. A framed window does not build a segment tree for the aggregate."
+      FUNCTION_PROPERTY_AGG_HOLISTIC_YES_WINDOW_TREES:
+        value: 0x030202
+        description: "States keep every input value, but a framed window may still combine them in a segment tree, which beats
+          aggregating each frame on its own when frames grow with the row, as running frames do. Otherwise the same as `YES`."
       # FUNCTION_PROPERTY_TABLE_RETURN_TYPE (0x050000)
       FUNCTION_PROPERTY_TABLE_RETURN_TYPE_TABLE:
         value: 0x050000
