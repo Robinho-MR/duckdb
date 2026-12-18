@@ -704,13 +704,17 @@ static auto CV2TableFilterPushdown(ClientContext &context, LogicalGet &get,
 		err.ThrowAsException();
 	}
 
+	if (lists_files) {
+		// the files the callback leaves may still hold rows a filter rejects: the reader applies every filter
+		return;
+	}
 	vector<unique_ptr<Expression>> remaining;
 	for (idx_t i = 0; i < filters.size(); i++) {
 		if (!args.out_handled[i]) {
 			remaining.push_back(std::move(filters[i]));
 		}
 	}
-	if (remaining.size() < filters.size() && !lists_files) {
+	if (remaining.size() < filters.size()) {
 		get.bind_data.write().Cast<CV2TableFunctionData>().accepted_filters = true;
 	}
 	filters = std::move(remaining);
