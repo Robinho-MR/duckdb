@@ -4399,6 +4399,8 @@ struct AggregateFunctionInfo {
 	AggregateFunction::FinalizeCallback finalize_callback = nullptr;
 	AggregateFunction::DestroyCallback destroy_callback = nullptr;
 	AggregateFunction::StatsCallback stats_callback = nullptr;
+	AggregateFunction::WindowCallback window_callback = nullptr;
+	AggregateFunction::WindowInitCallback window_init_callback = nullptr;
 	detail::UserData user_data;
 
 	AggregateFunctionInfo(AggregateFunction::BindCallback bind_callback, AggregateFunction::SizeCallback size_callback,
@@ -4407,10 +4409,13 @@ struct AggregateFunctionInfo {
 	                      AggregateFunction::CombineCallback combine_callback,
 	                      AggregateFunction::FinalizeCallback finalize_callback,
 	                      AggregateFunction::DestroyCallback destroy_callback,
-	                      AggregateFunction::StatsCallback stats_callback, detail::UserData user_data)
+	                      AggregateFunction::StatsCallback stats_callback,
+	                      AggregateFunction::WindowCallback window_callback,
+	                      AggregateFunction::WindowInitCallback window_init_callback, detail::UserData user_data)
 	    : bind_callback(bind_callback), size_callback(size_callback), init_callback(init_callback),
 	      update_callback(update_callback), combine_callback(combine_callback), finalize_callback(finalize_callback),
-	      destroy_callback(destroy_callback), stats_callback(stats_callback), user_data(std::move(user_data)) {
+	      destroy_callback(destroy_callback), stats_callback(stats_callback), window_callback(window_callback),
+	      window_init_callback(window_init_callback), user_data(std::move(user_data)) {
 	}
 
 	bool operator==(const AggregateFunctionInfo &other) const {
@@ -4418,6 +4423,7 @@ struct AggregateFunctionInfo {
 		       init_callback == other.init_callback && update_callback == other.update_callback &&
 		       combine_callback == other.combine_callback && finalize_callback == other.finalize_callback &&
 		       destroy_callback == other.destroy_callback && stats_callback == other.stats_callback &&
+		       window_callback == other.window_callback && window_init_callback == other.window_init_callback &&
 		       user_data.get() == other.user_data.get();
 	}
 };
@@ -4672,6 +4678,56 @@ auto AggregateFunction::SetStatsCallback(StatsCallback callback) & -> AggregateF
 	return *this;
 }
 
+auto AggregateFunction::SetWindowCallback(WindowCallback callback) & -> AggregateFunction & {
+	if (!callback) {
+		CheckedAPICall(duckdb_v2_aggregate_function_set_window_callback, handle(), nullptr);
+		window_callback = nullptr;
+		return *this;
+	}
+
+	static auto trampoline = [](duckdb_v2_aggregate_function_window_info_handle info, duckdb_v2_context_handle context,
+	                            duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *user_data = nullptr;
+			CheckedAPICall(duckdb_v2_aggregate_function_window_get_user_data, info, &user_data);
+			const auto &function = *static_cast<AggregateFunctionInfo *>(user_data);
+
+			auto input =
+			    detail::HandleFactory::Make<WindowInput>(static_cast<void *>(info), static_cast<void *>(context));
+			function.window_callback(input);
+		});
+	};
+
+	CheckedAPICall(duckdb_v2_aggregate_function_set_window_callback, handle(), trampoline);
+	window_callback = callback;
+	return *this;
+}
+
+auto AggregateFunction::SetWindowInitCallback(WindowInitCallback callback) & -> AggregateFunction & {
+	if (!callback) {
+		CheckedAPICall(duckdb_v2_aggregate_function_set_window_init_callback, handle(), nullptr);
+		window_init_callback = nullptr;
+		return *this;
+	}
+
+	static auto trampoline = [](duckdb_v2_aggregate_function_window_init_info_handle info,
+	                            duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *user_data = nullptr;
+			CheckedAPICall(duckdb_v2_aggregate_function_window_init_get_user_data, info, &user_data);
+			const auto &function = *static_cast<AggregateFunctionInfo *>(user_data);
+
+			auto input =
+			    detail::HandleFactory::Make<WindowInitInput>(static_cast<void *>(info), static_cast<void *>(context));
+			function.window_init_callback(input);
+		});
+	};
+
+	CheckedAPICall(duckdb_v2_aggregate_function_set_window_init_callback, handle(), trampoline);
+	window_init_callback = callback;
+	return *this;
+}
+
 auto AggregateFunction::SetStability(FunctionStability value) & -> AggregateFunction & {
 	CheckedAPICall(duckdb_v2_aggregate_function_set_property, handle(), DUCKDB_V2_FUNCTION_PROPERTY_STABILITY,
 	               ToCValue(value));
@@ -4711,9 +4767,9 @@ auto AggregateFunction::SetDistinctDependence(DistinctDependence value) & -> Agg
 auto AggregateFunction::PrepareRegistration() -> void {
 	// The callback table rides the C user_data slot so the trampolines can find
 	// it; the user's own data (SetUserData, moved out here) rides inside it.
-	auto info = std::unique_ptr<AggregateFunctionInfo>(
-	    new AggregateFunctionInfo(bind_callback, size_callback, init_callback, update_callback, combine_callback,
-	                              finalize_callback, destroy_callback, stats_callback, std::move(user_data)));
+	auto info = std::unique_ptr<AggregateFunctionInfo>(new AggregateFunctionInfo(
+	    bind_callback, size_callback, init_callback, update_callback, combine_callback, finalize_callback,
+	    destroy_callback, stats_callback, window_callback, window_init_callback, std::move(user_data)));
 	duckdb_v2_opaque opaque {info.get(), detail::TypedDelete<AggregateFunctionInfo>,
 	                         detail::TypedEquals<AggregateFunctionInfo>};
 	CheckedAPICall(duckdb_v2_aggregate_function_set_user_data, handle(), &opaque);
@@ -4975,6 +5031,140 @@ auto AggregateFunction::StatsInput::GetResultStats() const -> Stats {
 	CheckedAPICall(duckdb_v2_aggregate_function_stats_get_result_stats,
 	               static_cast<duckdb_v2_aggregate_function_stats_info_handle>(args), &stats);
 	return detail::HandleFactory::Make<Stats>(stats);
+}
+
+static_assert(sizeof(AggregateFunction::FrameBounds) == sizeof(duckdb_v2_window_frame),
+              "FrameBounds must have the layout of duckdb_v2_window_frame");
+static_assert(offsetof(duckdb_v2_window_frame, end) == sizeof(idx_t),
+              "FrameBounds must have the layout of duckdb_v2_window_frame");
+
+AggregateFunction::WindowPartition::WindowPartition(void *handle) : handle(handle) {
+	duckdb_v2_window_partition_info info {};
+	CheckedAPICall(duckdb_v2_window_partition_get_info, static_cast<duckdb_v2_window_partition_handle>(handle), &info);
+	row_count = info.row_count;
+	stats = FrameStats {info.frame_begin_min, info.frame_begin_max, info.frame_end_min, info.frame_end_max};
+	filter = info.filter;
+}
+
+auto AggregateFunction::WindowPartition::GetInput(idx_t arg_index, idx_t row, idx_t &chunk_start,
+                                                  idx_t &chunk_count) const -> Vector {
+	duckdb_v2_vector_handle vector = nullptr;
+	CheckedAPICall(duckdb_v2_window_partition_get_input, static_cast<duckdb_v2_window_partition_handle>(handle),
+	               arg_index, row, &vector, &chunk_start, &chunk_count);
+	return detail::HandleFactory::Make<Vector>(vector);
+}
+
+auto AggregateFunction::WindowPartition::ReadInput(idx_t arg_index, idx_t row, idx_t &chunk_start,
+                                                   idx_t &chunk_count) const -> VectorView {
+	auto vector = GetInput(arg_index, row, chunk_start, chunk_count);
+	if (vector.GetVectorType() == VectorType::OTHER) {
+		vector.Flatten();
+	}
+	return vector.GetView();
+}
+
+static auto GetWindowInitPartition(void *args) -> void * {
+	duckdb_v2_window_partition_handle partition = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_window_init_get_partition,
+	               static_cast<duckdb_v2_aggregate_function_window_init_info_handle>(args), &partition);
+	return partition;
+}
+
+AggregateFunction::WindowInitInput::WindowInitInput(void *args, void *context)
+    : args(args), context(detail::HandleFactory::Make<Context>(context)), partition(GetWindowInitPartition(args)) {
+}
+
+void *AggregateFunction::WindowInitInput::GetBindDataInternal() const {
+	void *bind_data = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_window_init_get_bind_data,
+	               static_cast<duckdb_v2_aggregate_function_window_init_info_handle>(args), &bind_data);
+	return RequireAggregateBindData(bind_data);
+}
+
+void *AggregateFunction::WindowInitInput::GetUserDataInternal() const {
+	void *user_data = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_window_init_get_user_data,
+	               static_cast<duckdb_v2_aggregate_function_window_init_info_handle>(args), &user_data);
+	const auto &function = *static_cast<const AggregateFunctionInfo *>(user_data);
+	return RequireAggregateUserData(function.user_data);
+}
+
+auto AggregateFunction::WindowInitInput::GetArena() const -> Arena {
+	duckdb_v2_arena_handle arena = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_window_init_get_arena,
+	               static_cast<duckdb_v2_aggregate_function_window_init_info_handle>(args), &arena);
+	return detail::HandleFactory::Make<Arena>(arena);
+}
+
+auto AggregateFunction::WindowInitInput::SetSharedStateInternal(void *state, void (*destructor)(void *)) -> void {
+	duckdb_v2_opaque opaque {state, destructor, nullptr};
+	CheckedAPICall(duckdb_v2_aggregate_function_window_init_set_shared_state,
+	               static_cast<duckdb_v2_aggregate_function_window_init_info_handle>(args), &opaque);
+}
+
+static auto GetWindowPartition(void *args) -> void * {
+	duckdb_v2_window_partition_handle partition = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_window_get_partition,
+	               static_cast<duckdb_v2_aggregate_function_window_info_handle>(args), &partition);
+	return partition;
+}
+
+AggregateFunction::WindowInput::WindowInput(void *args, void *context)
+    : args(args), context(detail::HandleFactory::Make<Context>(context)), partition(GetWindowPartition(args)) {
+	auto info = static_cast<duckdb_v2_aggregate_function_window_info_handle>(args);
+	CheckedAPICall(duckdb_v2_aggregate_function_window_get_rows, info, &first_row, &row_count);
+	const duckdb_v2_window_frame *c_frames = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_window_get_frames, info, &c_frames, &frames_per_row);
+	frames = reinterpret_cast<const FrameBounds *>(c_frames);
+}
+
+void *AggregateFunction::WindowInput::GetBindDataInternal() const {
+	void *bind_data = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_window_get_bind_data,
+	               static_cast<duckdb_v2_aggregate_function_window_info_handle>(args), &bind_data);
+	return RequireAggregateBindData(bind_data);
+}
+
+void *AggregateFunction::WindowInput::GetUserDataInternal() const {
+	void *user_data = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_window_get_user_data,
+	               static_cast<duckdb_v2_aggregate_function_window_info_handle>(args), &user_data);
+	const auto &function = *static_cast<const AggregateFunctionInfo *>(user_data);
+	return RequireAggregateUserData(function.user_data);
+}
+
+auto AggregateFunction::WindowInput::GetSharedStateInternal() const -> const void * {
+	const void *state = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_window_get_shared_state,
+	               static_cast<duckdb_v2_aggregate_function_window_info_handle>(args), &state);
+	return state;
+}
+
+auto AggregateFunction::WindowInput::GetLocalStateInternal() const -> void * {
+	void *state = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_window_get_local_state,
+	               static_cast<duckdb_v2_aggregate_function_window_info_handle>(args), &state);
+	return state;
+}
+
+auto AggregateFunction::WindowInput::SetLocalStateInternal(void *state, void (*destructor)(void *)) -> void {
+	duckdb_v2_opaque opaque {state, destructor, nullptr};
+	CheckedAPICall(duckdb_v2_aggregate_function_window_set_local_state,
+	               static_cast<duckdb_v2_aggregate_function_window_info_handle>(args), &opaque);
+}
+
+auto AggregateFunction::WindowInput::GetArena() const -> Arena {
+	duckdb_v2_arena_handle arena = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_window_get_arena,
+	               static_cast<duckdb_v2_aggregate_function_window_info_handle>(args), &arena);
+	return detail::HandleFactory::Make<Arena>(arena);
+}
+
+auto AggregateFunction::WindowInput::GetResult() const -> Vector {
+	duckdb_v2_vector_handle vector = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_window_get_result,
+	               static_cast<duckdb_v2_aggregate_function_window_info_handle>(args), &vector);
+	return detail::HandleFactory::Make<Vector>(vector);
 }
 
 auto AggregateFunction::StatsInput::GetContext() -> Context & {

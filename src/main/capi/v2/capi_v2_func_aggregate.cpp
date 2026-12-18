@@ -1,7 +1,10 @@
 #include "duckdb/main/capi_v2/capi_v2_internal.hpp"
 #include "duckdb/main/capi_v2/capi_v2_function_internal.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
+#include "duckdb/execution/execution_context.hpp"
 #include "duckdb/function/aggregate_function.hpp"
+#include "duckdb/storage/arena_allocator.hpp"
 #include "duckdb/parser/parsed_data/create_aggregate_function_info.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 
@@ -170,6 +173,102 @@ static auto Convert(CV2AggregateStatsInfo *info) -> duckdb_v2_aggregate_function
 	return reinterpret_cast<duckdb_v2_aggregate_function_stats_info_handle>(info);
 }
 
+//! The state the window callbacks of one thread and partition run on. The engine creates one more per partition,
+//! which holds the shared state the window init callback sets.
+class CV2WindowState final : public FunctionLocalState {
+public:
+	//! One cursor per argument: a scan over the partition and the chunk it last read
+	struct Cursor {
+		ColumnDataScanState scan;
+		DataChunk page;
+		bool loaded = false;
+	};
+
+	//! Set by the window callbacks, or by the window init callback for the partition's state
+	unique_ptr<CV2UserData> local;
+	unique_ptr<CV2UserData> shared;
+	//! The frames of the current window call, `frames_per_row` per row
+	vector<duckdb_v2_window_frame> frames;
+
+	auto GetCursor(const WindowPartitionInput &partition, idx_t arg_index) -> Cursor & {
+		D_ASSERT(partition.inputs);
+		if (partition.inputs != collection) {
+			cursors.clear();
+			collection = partition.inputs;
+		}
+		if (cursors.size() <= arg_index) {
+			cursors.resize(partition.column_ids.size());
+		}
+		auto &cursor = cursors[arg_index];
+		if (!cursor) {
+			cursor = make_uniq<Cursor>();
+			collection->InitializeScan(cursor->scan, {partition.column_ids[arg_index]});
+			collection->InitializeScanChunk(cursor->scan, cursor->page);
+		}
+		return *cursor;
+	}
+
+private:
+	optional_ptr<const ColumnDataCollection> collection;
+	vector<unique_ptr<Cursor>> cursors;
+};
+
+//! A partition as the window callbacks see it: the engine's input, read through the cursors of one state
+class CV2WindowPartition {
+public:
+	CV2WindowPartition(const WindowPartitionInput &input, CV2WindowState &state) : input(input), state(state) {
+	}
+
+	const WindowPartitionInput &input;
+	CV2WindowState &state;
+};
+
+static auto Convert(duckdb_v2_window_partition_handle partition) -> CV2WindowPartition * {
+	return reinterpret_cast<CV2WindowPartition *>(partition);
+}
+static auto Convert(CV2WindowPartition *partition) -> duckdb_v2_window_partition_handle {
+	return reinterpret_cast<duckdb_v2_window_partition_handle>(partition);
+}
+
+class CV2AggregateWindowInitInfo {
+public:
+	void *in_user_data = nullptr;
+	void *in_bind_data = nullptr;
+
+	CV2WindowPartition *partition = nullptr;
+	ArenaAllocator *arena = nullptr;
+	CV2WindowState *state = nullptr;
+};
+
+static auto Convert(duckdb_v2_aggregate_function_window_init_info_handle info) -> CV2AggregateWindowInitInfo * {
+	return reinterpret_cast<CV2AggregateWindowInitInfo *>(info);
+}
+static auto Convert(CV2AggregateWindowInitInfo *info) -> duckdb_v2_aggregate_function_window_init_info_handle {
+	return reinterpret_cast<duckdb_v2_aggregate_function_window_init_info_handle>(info);
+}
+
+class CV2AggregateWindowInfo {
+public:
+	void *in_user_data = nullptr;
+	void *in_bind_data = nullptr;
+
+	CV2WindowPartition *partition = nullptr;
+	ArenaAllocator *arena = nullptr;
+	const CV2WindowState *shared = nullptr;
+	CV2WindowState *local = nullptr;
+	idx_t first_row = 0;
+	idx_t row_count = 0;
+	idx_t frames_per_row = 0;
+	Vector *result = nullptr;
+};
+
+static auto Convert(duckdb_v2_aggregate_function_window_info_handle info) -> CV2AggregateWindowInfo * {
+	return reinterpret_cast<CV2AggregateWindowInfo *>(info);
+}
+static auto Convert(CV2AggregateWindowInfo *info) -> duckdb_v2_aggregate_function_window_info_handle {
+	return reinterpret_cast<duckdb_v2_aggregate_function_window_info_handle>(info);
+}
+
 class CV2AggregateFunctionInfo : public AggregateFunctionInfo {
 public:
 	duckdb_v2_aggregate_function_bind_callback_fn bind_cb = nullptr;
@@ -180,6 +279,8 @@ public:
 	duckdb_v2_aggregate_function_finalize_callback_fn finalize_cb = nullptr;
 	duckdb_v2_aggregate_function_destroy_callback_fn destroy_cb = nullptr;
 	duckdb_v2_aggregate_function_stats_callback_fn stats_cb = nullptr;
+	duckdb_v2_aggregate_function_window_callback_fn window_cb = nullptr;
+	duckdb_v2_aggregate_function_window_init_callback_fn window_init_cb = nullptr;
 	shared_ptr<CV2UserData> user_data = nullptr;
 };
 
@@ -374,6 +475,80 @@ static auto CV2AggregateStats(ClientContext &context, BoundAggregateExpression &
 	return result.ToUnique();
 }
 
+static auto CV2WindowStateInit(AggregateStateInput &) -> unique_ptr<FunctionLocalState> {
+	return make_uniq<CV2WindowState>();
+}
+
+static auto CV2WindowInit(AggregateInputData &aggr_input_data, const WindowPartitionInput &partition,
+                          data_ptr_t g_state) -> void {
+	const auto &info = aggr_input_data.function.GetExtraFunctionInfo().Cast<CV2AggregateFunctionInfo>();
+	auto &state = *reinterpret_cast<CV2WindowState *>(g_state);
+	CV2WindowPartition window_partition(partition, state);
+
+	CV2AggregateWindowInitInfo args = {};
+	args.in_user_data = info.user_data ? info.user_data->GetData() : nullptr;
+	args.in_bind_data = GetUserBindData(aggr_input_data.bind_data.get());
+	args.partition = &window_partition;
+	args.arena = &aggr_input_data.allocator;
+	args.state = &state;
+
+	CV2ErrorInfo err = {};
+	auto err_ptr = Convert(&err);
+	CV2CallbackContext callback_context(partition.context.client);
+	info.window_init_cb(Convert(&args), Convert(&callback_context), &err_ptr);
+
+	if (err.HasError()) {
+		err.ThrowAsException();
+	}
+}
+
+static auto CV2WindowBatch(AggregateInputData &aggr_input_data, const WindowPartitionInput &partition,
+                           const_data_ptr_t g_state, data_ptr_t l_state, const SubFrames *subframes_per_row,
+                           idx_t count, Vector &result, idx_t row_idx) -> void {
+	const auto &info = aggr_input_data.function.GetExtraFunctionInfo().Cast<CV2AggregateFunctionInfo>();
+	auto &local = *reinterpret_cast<CV2WindowState *>(l_state);
+
+	// Every row has as many subframes as the EXCLUDE clause asks for
+	const idx_t frames_per_row = count ? subframes_per_row[0].size() : 0;
+	local.frames.resize(count * frames_per_row);
+	for (idx_t row = 0; row < count; row++) {
+		const auto &subframes = subframes_per_row[row];
+		D_ASSERT(subframes.size() == frames_per_row);
+		for (idx_t frame = 0; frame < frames_per_row; frame++) {
+			local.frames[row * frames_per_row + frame] = {subframes[frame].start, subframes[frame].end};
+		}
+	}
+
+	// The window executor sizes the result only after the callback, which writes rows [0, count) through functions
+	// that check them against the vector's size
+	if (result.GetVectorType() == VectorType::FLAT_VECTOR && result.size() < count &&
+	    FlatVector::GetCapacity(result) >= count) {
+		FlatVector::SetSize(result, count);
+	}
+
+	CV2WindowPartition window_partition(partition, local);
+	CV2AggregateWindowInfo args = {};
+	args.in_user_data = info.user_data ? info.user_data->GetData() : nullptr;
+	args.in_bind_data = GetUserBindData(aggr_input_data.bind_data.get());
+	args.partition = &window_partition;
+	args.arena = &aggr_input_data.allocator;
+	args.shared = reinterpret_cast<const CV2WindowState *>(g_state);
+	args.local = &local;
+	args.first_row = row_idx;
+	args.row_count = count;
+	args.frames_per_row = frames_per_row;
+	args.result = &result;
+
+	CV2ErrorInfo err = {};
+	auto err_ptr = Convert(&err);
+	CV2CallbackContext callback_context(partition.context.client);
+	info.window_cb(Convert(&args), Convert(&callback_context), &err_ptr);
+
+	if (err.HasError()) {
+		err.ThrowAsException();
+	}
+}
+
 class CV2AggregateFunction {
 public:
 	explicit CV2AggregateFunction(DatabaseInstance &db) : db(db) {
@@ -402,6 +577,9 @@ public:
 		}
 		if (!info.finalize_cb) {
 			throw InvalidInputException("Finalize callback must be set for the function.");
+		}
+		if (info.window_init_cb && !info.window_cb) {
+			throw InvalidInputException("A window init callback requires a window callback.");
 		}
 
 		const auto &return_type = signature.GetReturnType();
@@ -437,6 +615,13 @@ public:
 		}
 		if (info.stats_cb) {
 			function.SetStatisticsCallback(CV2AggregateStats);
+		}
+		if (info.window_cb) {
+			function.SetInitWindowStateCallback(CV2WindowStateInit);
+			function.SetWindowBatchCallback(CV2WindowBatch);
+			if (info.window_init_cb) {
+				function.SetWindowInitCallback(CV2WindowInit);
+			}
 		}
 		function.SetExtraFunctionInfo<CV2AggregateFunctionInfo>(std::move(info));
 
@@ -903,6 +1088,215 @@ DUCKDB_V2_ERROR duckdb_v2_aggregate_function_stats_get_result_stats(duckdb_v2_ag
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(stats);
 	return WithErrorHandler(err, [&]() { *stats = Convert(&Convert(info)->result_stats); });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_set_window_callback(duckdb_v2_aggregate_function_handle function,
+                                                 duckdb_v2_aggregate_function_window_callback_fn callback,
+                                                 duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() { Convert(function)->info.window_cb = callback; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_set_window_init_callback(duckdb_v2_aggregate_function_handle function,
+                                                      duckdb_v2_aggregate_function_window_init_callback_fn callback,
+                                                      duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() { Convert(function)->info.window_init_cb = callback; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_window_init_get_user_data(duckdb_v2_aggregate_function_window_init_info_handle info,
+                                                       void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_user_data; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_window_init_get_bind_data(duckdb_v2_aggregate_function_window_init_info_handle info,
+                                                       void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_bind_data; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_window_init_get_partition(duckdb_v2_aggregate_function_window_init_info_handle info,
+                                                       duckdb_v2_window_partition_handle *partition,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(partition);
+	*partition = nullptr;
+	return WithErrorHandler(err, [&]() { *partition = Convert(Convert(info)->partition); });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_window_init_get_arena(duckdb_v2_aggregate_function_window_init_info_handle info,
+                                                   duckdb_v2_arena_handle *arena, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(arena);
+	*arena = nullptr;
+	return WithErrorHandler(err, [&]() { *arena = reinterpret_cast<duckdb_v2_arena_handle>(Convert(info)->arena); });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_window_init_set_shared_state(duckdb_v2_aggregate_function_window_init_info_handle info,
+                                                          duckdb_v2_opaque *state, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(state);
+	return WithErrorHandler(err, [&]() {
+		Convert(info)->state->shared = duckdb::make_uniq<CV2UserData>(state->ptr, state->destroy, state->equals);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_window_get_user_data(duckdb_v2_aggregate_function_window_info_handle info,
+                                                                  void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_user_data; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_window_get_bind_data(duckdb_v2_aggregate_function_window_info_handle info,
+                                                                  void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_bind_data; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_window_get_partition(duckdb_v2_aggregate_function_window_info_handle info,
+                                                                  duckdb_v2_window_partition_handle *partition,
+                                                                  duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(partition);
+	*partition = nullptr;
+	return WithErrorHandler(err, [&]() { *partition = Convert(Convert(info)->partition); });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_window_get_shared_state(duckdb_v2_aggregate_function_window_info_handle info,
+                                                     const void **state, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(state);
+	return WithErrorHandler(err, [&]() {
+		auto shared = Convert(info)->shared;
+		*state = shared && shared->shared ? shared->shared->GetData() : nullptr;
+	});
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_window_get_local_state(duckdb_v2_aggregate_function_window_info_handle info, void **state,
+                                                    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(state);
+	return WithErrorHandler(err, [&]() {
+		auto &local = Convert(info)->local->local;
+		*state = local ? local->GetData() : nullptr;
+	});
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_window_set_local_state(duckdb_v2_aggregate_function_window_info_handle info,
+                                                    duckdb_v2_opaque *state, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(state);
+	return WithErrorHandler(err, [&]() {
+		Convert(info)->local->local = duckdb::make_uniq<CV2UserData>(state->ptr, state->destroy, state->equals);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_window_get_arena(duckdb_v2_aggregate_function_window_info_handle info,
+                                                              duckdb_v2_arena_handle *arena,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(arena);
+	*arena = nullptr;
+	return WithErrorHandler(err, [&]() { *arena = reinterpret_cast<duckdb_v2_arena_handle>(Convert(info)->arena); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_window_get_rows(duckdb_v2_aggregate_function_window_info_handle info,
+                                                             idx_t *first_row, idx_t *row_count,
+                                                             duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() {
+		if (first_row) {
+			*first_row = Convert(info)->first_row;
+		}
+		if (row_count) {
+			*row_count = Convert(info)->row_count;
+		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_window_get_frames(duckdb_v2_aggregate_function_window_info_handle info,
+                                                               const duckdb_v2_window_frame **frames,
+                                                               idx_t *frames_per_row,
+                                                               duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(frames);
+	DUCKDB_CHECK_ARG(frames_per_row);
+	return WithErrorHandler(err, [&]() {
+		auto &window_info = *Convert(info);
+		*frames = window_info.local->frames.data();
+		*frames_per_row = window_info.frames_per_row;
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_window_get_result(duckdb_v2_aggregate_function_window_info_handle info,
+                                                               duckdb_v2_vector_handle *vector,
+                                                               duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(vector);
+	return WithErrorHandler(err, [&]() { *vector = Convert(Convert(info)->result); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_window_partition_get_info(duckdb_v2_window_partition_handle partition,
+                                                    duckdb_v2_window_partition_info *out_info,
+                                                    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(partition);
+	DUCKDB_CHECK_ARG(out_info);
+	return WithErrorHandler(err, [&]() {
+		const auto &input = Convert(partition)->input;
+		out_info->row_count = input.count;
+		out_info->frame_begin_min = input.stats[0].begin;
+		out_info->frame_begin_max = input.stats[0].end;
+		out_info->frame_end_min = input.stats[1].begin;
+		out_info->frame_end_max = input.stats[1].end;
+		out_info->filter = input.filter_mask.GetData();
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_window_partition_get_input(duckdb_v2_window_partition_handle partition, idx_t arg_index,
+                                                     idx_t row, duckdb_v2_vector_handle *vector, idx_t *chunk_start,
+                                                     idx_t *chunk_count, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(partition);
+	DUCKDB_CHECK_ARG(vector);
+	*vector = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &window_partition = *Convert(partition);
+		const auto &input = window_partition.input;
+		if (arg_index >= input.column_ids.size()) {
+			throw duckdb::InvalidInputException("Argument index %llu is out of range: the aggregate has %llu arguments",
+			                                    arg_index, input.column_ids.size());
+		}
+		if (row >= input.count) {
+			throw duckdb::InvalidInputException("Row %llu is out of range: the partition has %llu rows", row,
+			                                    input.count);
+		}
+		auto &cursor = window_partition.state.GetCursor(input, arg_index);
+		if (!cursor.loaded || row < cursor.scan.current_row_index || row >= cursor.scan.next_row_index) {
+			input.inputs->Seek(row, cursor.scan, cursor.page);
+			cursor.loaded = true;
+		}
+		*vector = Convert(&cursor.page.data[0]);
+		if (chunk_start) {
+			*chunk_start = cursor.scan.current_row_index;
+		}
+		if (chunk_count) {
+			*chunk_count = cursor.scan.next_row_index - cursor.scan.current_row_index;
+		}
+	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_connection_register_aggregate_function(duckdb_v2_connection_handle conn,
