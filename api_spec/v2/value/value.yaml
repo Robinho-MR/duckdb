@@ -405,8 +405,9 @@ functions:
     lifecycle:
       - ["unstable", "v2.0.0", "2026-08-04"]
     description: |
-      Returns the value as a byte string: a BLOB, or the storage bytes of a BIT, a BIGNUM, or a DECIMAL wider than 38
-      digits (the BIGNUM storage of its unscaled value, for bignum_decode).
+      Returns the value as a byte string: a BLOB, the WKB of a GEOMETRY or GEOGRAPHY in the normalized form
+      vector_get_view describes, or the storage bytes of a BIT, a BIGNUM, or a DECIMAL wider than 38 digits (the BIGNUM
+      storage of its unscaled value, for bignum_decode).
 
       The string is borrowed from the value and stays valid until the value is destroyed. That borrow is why this getter
       does not convert: a converted copy would not outlive the call. A value of any other type id, and a NULL value,

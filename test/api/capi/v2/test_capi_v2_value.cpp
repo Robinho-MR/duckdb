@@ -281,6 +281,49 @@ TEST_CASE("V2: BLOB takes any bytes and reads back through get_blob", "[capi_v2]
 	duckdb_v2_value_destroy(&text);
 }
 
+TEST_CASE("V2: GEOMETRY and GEOGRAPHY values read back as normalized WKB", "[capi_v2][value][typed][geometry]") {
+	EnvFixture fx;
+	// POINT(1 2): little-endian ISO WKB, and the same point big-endian
+	const char little_endian[21] = {'\x01', '\x01', '\x00', '\x00', '\x00', '\x00', '\x00', '\x00',
+	                                '\x00', '\x00', '\x00', '\x00', '\xF0', '\x3F', '\x00', '\x00',
+	                                '\x00', '\x00', '\x00', '\x00', '\x00', '\x40'};
+	const char big_endian[21] = {'\x00', '\x00', '\x00', '\x00', '\x01', '\x3F', '\xF0', '\x00',
+	                             '\x00', '\x00', '\x00', '\x00', '\x00', '\x00', '\x40', '\x00',
+	                             '\x00', '\x00', '\x00', '\x00', '\x00', '\x00'};
+	const auto expected = std::string(little_endian, sizeof(little_endian));
+
+	for (std::string_view name : {"GEOMETRY", "GEOGRAPHY"}) {
+		duckdb_v2_logical_type_handle type = nullptr;
+		REQUIRE(duckdb_v2_factory_create_type_from_text(fx.factory, name.data(), name.size(), &type, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+		for (auto source : {little_endian, big_endian}) {
+			auto blob = MakeBlobValue(fx.factory, source, sizeof(little_endian));
+			duckdb_v2_value_handle geometry = nullptr;
+			REQUIRE(duckdb_v2_value_cast(fx.factory, blob, type, &geometry, nullptr) == DUCKDB_V2_ERROR_NONE);
+			duckdb_v2_value_destroy(&blob);
+			// The cast normalized the big-endian point: both read back little-endian.
+			REQUIRE(ConsumeBlob(geometry) == expected);
+		}
+
+		// A NULL GEOMETRY has no bytes.
+		duckdb_v2_value_handle null_value = nullptr;
+		REQUIRE(duckdb_v2_value_create_null(fx.factory, type, &null_value, nullptr) == DUCKDB_V2_ERROR_NONE);
+		const char *out = nullptr;
+		idx_t out_length = 0;
+		REQUIRE(duckdb_v2_value_get_blob(null_value, &out, &out_length, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+		duckdb_v2_value_destroy(&null_value);
+		duckdb_v2_logical_type_destroy(&type);
+	}
+
+	// From text, with a coordinate system in the type
+	duckdb_v2_logical_type_handle crs_type = nullptr;
+	REQUIRE(duckdb_v2_factory_create_type_from_text(fx.factory, "GEOMETRY('OGC:CRS84')", 21, &crs_type, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	auto from_text = MakeValueFromText(fx.factory, crs_type, "POINT(1 2)");
+	REQUIRE(ConsumeBlob(from_text) == expected);
+	duckdb_v2_logical_type_destroy(&crs_type);
+}
+
 TEST_CASE("V2: typed getters refuse a mismatched type and a NULL value", "[capi_v2][value][typed]") {
 	EnvFixture fx;
 	// A mismatched type converts through the default cast set, so an INTEGER

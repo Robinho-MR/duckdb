@@ -5,6 +5,7 @@
 #include "test_helpers.hpp"
 
 #include <atomic>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <vector>
@@ -1105,4 +1106,72 @@ TEST_CASE("Stable C++API: scalar function in a system schema", "[cpp_api]") {
 	missing.SetName("cpp_in_missing_schema").SetSchema("no_such_schema").SetExecCallback(PlusOneExec);
 	missing.GetSignature().AddParameter("a", integer).SetReturnType(integer);
 	REQUIRE_THROWS(conn.Register(missing));
+}
+
+// ---------------------------------------------------------------------------
+// GEOMETRY rows as WKB: cpp_wkb_shift(g) moves 2D points 10 to the right.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+void WkbShiftExec(ScalarFunction::ExecInput &input) {
+	const auto count = input.GetRowCount();
+	VectorReader<GeometryRef> reader(input.GetArg(0));
+	auto result = input.GetResult();
+	VectorWriter<GeometryRef> writer(result, count);
+	std::string buffer;
+	for (idx_t row = 0; row < count; row++) {
+		if (!reader.IsValid(row)) {
+			writer.SetNull(row);
+			continue;
+		}
+		buffer = std::string(reader.Get(row).wkb);
+		if (buffer.size() == 21 && buffer[0] == '\x01' && buffer[1] == '\x01') {
+			double x = 0;
+			std::memcpy(&x, buffer.data() + 5, sizeof(x));
+			x += 10;
+			std::memcpy(&buffer[5], &x, sizeof(x));
+		}
+		writer.Set(row, GeometryRef {buffer});
+	}
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: GEOMETRY rows read and write WKB", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	const auto geometry = factory.ParseType("GEOMETRY");
+
+	auto function = ScalarFunction::Create(conn.GetFactory());
+	function.SetName("cpp_wkb_shift").SetExecCallback(WkbShiftExec);
+	function.GetSignature().AddParameter("g", geometry).SetReturnType(geometry);
+	conn.Register(function);
+
+	conn.Execute("CREATE TABLE cpp_points AS SELECT i, ('POINT(' || i || ' 2)')::GEOMETRY AS g FROM range(3000) t(i)")
+	    .Drain();
+	REQUIRE(CollectInts(conn.Execute("SELECT count(*)::INTEGER FROM cpp_points WHERE st_aswkb(cpp_wkb_shift(g)) = "
+	                                 "st_aswkb(('POINT(' || (i + 10) || ' 2)')::GEOMETRY)")) ==
+	        std::vector<int32_t> {3000});
+	// A NULL row stays NULL.
+	REQUIRE(CollectInts(conn.Execute("SELECT (cpp_wkb_shift(NULL::GEOMETRY) IS NULL)::INTEGER")) ==
+	        std::vector<int32_t> {1});
+
+	// A value reads back its WKB, little-endian ISO.
+	const char point[21] = {'\x01', '\x01', '\x00', '\x00', '\x00', '\x00', '\x00', '\x00', '\x00', '\x00', '\x00',
+	                        '\x00', '\xF0', '\x3F', '\x00', '\x00', '\x00', '\x00', '\x00', '\x00', '\x00', '\x40'};
+	auto result = conn.Execute("SELECT 'POINT(1 2)'::GEOMETRY('OGC:CRS84'), 42");
+	auto chunk = result.FetchChunk();
+	auto value = chunk.GetVector(0).GetValue(0);
+	REQUIRE(value.GetGeometry().wkb == std::string_view(point, sizeof(point)));
+	REQUIRE_THROWS_WITH(chunk.GetVector(1).GetValue(0).GetGeometry(), Catch::Contains("GEOMETRY"));
+
+	// The reader and the writer refuse a vector of another type.
+	std::vector<LogicalType> integer_types;
+	integer_types.push_back(factory.ParseType("INTEGER"));
+	DataChunk integers(factory, integer_types);
+	auto integer_vector = integers.GetVector(0);
+	REQUIRE_THROWS_WITH(VectorReader<GeometryRef>(integer_vector), Catch::Contains("GEOMETRY"));
+	REQUIRE_THROWS_WITH(VectorWriter<GeometryRef>(integer_vector, 1), Catch::Contains("GEOMETRY"));
 }
