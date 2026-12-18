@@ -1,0 +1,90 @@
+name: MinGW DuckLake bisect
+on:
+  push:
+    branches: [mingw-bisect-ducklake]
+
+jobs:
+  bisect:
+    name: MinGW ${{ matrix.sha }}
+    runs-on: windows-2022
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        sha:
+          - 4c1734396fe81a2e9607bfe79d82964bff88f0d4 # good base (main 12-15 09:50Z)
+          - c2b931076d69196823880790f4a57a1598beab22 # 12-16 07:48
+          - e546323a1fdb623aebd95787a5d2432a9892c383 # 12-16 12:50
+          - 5412fed760f3fbf0ac54d25cc677402ca82f8f71 # 12-16 13:54
+          - e864a4b6c9929abbb1b13998afbd089035bd5b19 # 12-17 10:45
+          - 7a68f047540d2ffe0d48695daedbecb4da108a69 # bad (main 12-18 09:52Z)
+    env:
+      GEN: ninja
+      CC: C:/rtools42/x86_64-w64-mingw32.static.posix/bin/gcc.exe
+      CXX: C:/rtools42/x86_64-w64-mingw32.static.posix/bin/g++.exe
+      EXTENSION_CONFIGS: '${{ github.workspace }}/duckdb/.github/config/bundled_extensions.cmake;${{ github.workspace }}/duckdb/.github/config/extensions/ducklake.cmake'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: duckdb/duckdb
+          ref: ${{ matrix.sha }}
+          path: duckdb
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Rtools
+        uses: r-lib/actions/setup-r@d3c5be51b12e724e68f33216ca3c148b66d5f0b6 # v2.12.1
+        with:
+          r-version: devel
+          update-rtools: true
+          rtools-version: '42'
+
+      - name: Dependencies
+        shell: bash
+        run: choco install make ninja --no-progress
+
+      - name: Build Environment
+        shell: bash
+        run: |
+          {
+            echo 'C:/Program Files/Git/bin'
+            echo 'C:/ProgramData/Chocolatey/bin'
+            echo 'C:/rtools42/x86_64-w64-mingw32.static.posix/bin'
+          } >> "${GITHUB_PATH}"
+
+      - name: Build
+        shell: bash
+        working-directory: duckdb
+        run: |
+          g++ --version
+          make release
+
+      - name: List tests
+        shell: bash
+        working-directory: duckdb
+        run: python build/release/test/run.py --list-tests "*ducklake*initialize*" "test/sql/attach/*" | tail -20
+
+      - name: DuckLake initialize tests
+        shell: bash
+        working-directory: duckdb
+        continue-on-error: true
+        run: python build/release/test/run.py --workers 2 "*ducklake*initialize*"
+
+      - name: Core attach tests
+        shell: bash
+        working-directory: duckdb
+        continue-on-error: true
+        run: python build/release/test/run.py --workers 2 "test/sql/attach/*"
+
+      - name: CLI reattach repro
+        shell: bash
+        working-directory: duckdb
+        continue-on-error: true
+        run: |
+          rm -f repro.db
+          ./build/release/duckdb.exe repro.db -c "CREATE TABLE t AS SELECT range i, range::VARCHAR s FROM range(300000); CHECKPOINT;"
+          ./build/release/duckdb.exe repro.db -c "INSERT INTO t SELECT 1, 'x'; SELECT count(*) FROM t;"
+          ./build/release/duckdb.exe repro.db -c "SELECT count(*), sum(i) FROM t;"
