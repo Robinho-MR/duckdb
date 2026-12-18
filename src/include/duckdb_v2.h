@@ -1691,6 +1691,45 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_connection_create_in_transaction(duckdb_v
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Draws a seed from the random engine of the context's client, the engine `random()` and `SAMPLE` draw from.
+ *
+ * A function that produces random values seeds a generator of its own with it, e.g. once per thread, rather than
+ * drawing every value from the shared engine. After `setseed()` or `duckdb_v2_context_random_set_seed()` the seeds, and
+ * so the values generated from them, repeat; without a seed they also mix in entropy. Thread-safe.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param context The context whose random engine to draw from.
+ * @param seed Receives the seed.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_random_next_seed(duckdb_v2_context_handle context, uint64_t *seed,
+                                                                duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Seeds the random engine of the context's client, as `setseed()` does: the values `random()`, `SAMPLE` and
+ * `duckdb_v2_context_random_next_seed()` draw afterwards repeat for the same seed. Thread-safe.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param context The context whose random engine to seed.
+ * @param seed The seed.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_random_set_seed(duckdb_v2_context_handle context, uint64_t seed,
+                                                               duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Checks whether the query of a context was interrupted, e.g. by `duckdb_v2_connection_interrupt()` or because it ran
  * past the `max_execution_time` setting.
  *
@@ -1708,6 +1747,28 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_connection_create_in_transaction(duckdb_v
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_interrupt_check(duckdb_v2_context_handle context,
                                                                duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves when the transaction of a context began: the value of `get_current_timestamp()` in that transaction.
+ *
+ * Every statement of a transaction sees the same start time, e.g. for functions that return the current time of the
+ * transaction, or to read data as of that time. Fails with `ERROR_INPUT_INVALID` when the context has no active
+ * transaction.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param context The context whose transaction to read.
+ * @param micros Receives the start time, as a TIMESTAMP WITH TIME ZONE - microseconds since the epoch.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_get_transaction_start_time(duckdb_v2_context_handle context,
+                                                                          int64_t *micros,
+                                                                          duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -11198,6 +11259,30 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_update_get_states(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Borrows the arena that owns the memory of the states being updated, to allocate the variable-size parts of a state,
+ * e.g. the bytes of a string it keeps.
+ *
+ * Memory allocated with `duckdb_v2_arena_allocate()` stays valid as long as the states do and is freed with them, so a
+ * state that keeps only arena memory needs no destroy callback, and an aggregate without one can use more plans, e.g.
+ * perfect hash aggregation and the streaming window. Different calls may hand out different arenas.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The update info handle.
+ * @param arena Receives the arena. Borrowed; valid only for the duration of the callback, the memory allocated from it
+ * as long as the states.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_update_get_arena(duckdb_v2_aggregate_function_update_info_handle info,
+                                              duckdb_v2_arena_handle *arena, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves the user data set via `duckdb_v2_aggregate_function_set_user_data()`.
  *
  * history:
@@ -11283,6 +11368,28 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_combine_get_sources(
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_combine_get_targets(
     duckdb_v2_aggregate_function_combine_info_handle info, void ***states, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Borrows the arena that owns the memory of the target states, see `duckdb_v2_aggregate_function_update_get_arena()`.
+ *
+ * The memory of a source state can be freed once the callback returns: a target copies into this arena whatever it
+ * keeps of a source, rather than pointing into the source.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The combine info handle.
+ * @param arena Receives the arena. Borrowed; valid only for the duration of the callback, the memory allocated from it
+ * as long as the target states.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_combine_get_arena(duckdb_v2_aggregate_function_combine_info_handle info,
+                                               duckdb_v2_arena_handle *arena, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -11547,6 +11654,26 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_import_get_states(
 DUCKDB_C_API DUCKDB_V2_ERROR
 duckdb_v2_aggregate_function_import_get_input(duckdb_v2_aggregate_function_import_info_handle info,
                                               duckdb_v2_vector_handle *vector, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Borrows the arena that owns the memory of the states being imported into, see
+ * `duckdb_v2_aggregate_function_update_get_arena()`: the states copy the variable-size data of the input into it.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The import info handle.
+ * @param arena Receives the arena. Borrowed; valid only for the duration of the callback, the memory allocated from it
+ * as long as the states.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_import_get_arena(duckdb_v2_aggregate_function_import_info_handle info,
+                                              duckdb_v2_arena_handle *arena, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE

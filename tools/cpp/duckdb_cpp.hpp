@@ -101,6 +101,7 @@ class ArrowExporter;
 struct TypeParam;
 struct NamedParam;
 struct ArrowFormat;
+struct timestamp_tz_t;
 
 enum class LogicalTypeId : uint32_t;
 enum class CastMode : uint8_t;
@@ -733,6 +734,12 @@ public:
 	/// The file system this context reads and writes through. Borrowed, and valid only while the context is.
 	auto GetFileSystem() const -> FileSystem;
 
+	/// Draws a seed from the client's random engine, the one `random()` and `SAMPLE` use, to seed a generator of your
+	/// own. The seeds repeat after `setseed()` or `SetRandomSeed`. Thread-safe. Unstable API.
+	auto NextRandomSeed() const -> uint64_t;
+	/// Seeds the client's random engine, as `setseed()` does. Thread-safe. Unstable API.
+	auto SetRandomSeed(uint64_t seed) const -> void;
+
 	/// The factory values, types and data chunks are created through in this context.
 	auto GetFactory() -> Factory & {
 		return factory;
@@ -750,6 +757,11 @@ public:
 	/// Throws `InterruptException` when the query of this context was interrupted, e.g. canceled or past the
 	/// `max_execution_time` setting. A callback that runs long without returning calls it now and then. Cheap.
 	auto InterruptCheck() const -> void;
+
+	/// When the transaction of this context began: the value of `get_current_timestamp()` in it, the same for every
+	/// statement of the transaction. Unstable API.
+	/// @throws Exception When the context has no active transaction.
+	auto GetTransactionStartTime() const -> timestamp_tz_t;
 
 	/// Writes a message to DuckDB's log, readable through `SELECT * FROM duckdb_logs`.
 	/// Whether the entry is recorded is up to the database's log configuration; a message it filters out is dropped
@@ -2799,7 +2811,8 @@ struct NamedParam {
 // heap directly when the bytes and their placement are decided separately, e.g. to write one copy of a value that
 // several rows point at.
 
-/// A borrowed handle to a vector's string heap, valid until that vector is destroyed or reshaped, e.g. by a `Flatten`.
+/// A borrowed handle to an arena: a vector's string heap, valid until that vector is destroyed or reshaped, e.g. by a
+/// `Flatten`, or the arena owning the memory of aggregate states, see `AggregateFunction::UpdateInput::GetArena`.
 class Arena final : public detail::Handle<Arena> {
 	friend detail::HandleFactory;
 
@@ -4885,6 +4898,11 @@ public:
 		/// state i. Different rows may point to the same state.
 		auto GetStates() const -> void **;
 
+		/// The arena owning the memory of the states, for the variable-size parts of a state (e.g. string bytes).
+		/// Its memory lives as long as the states, so a state keeping only arena memory needs no destroy callback.
+		/// Unstable API.
+		auto GetArena() const -> Arena;
+
 	private:
 		explicit UpdateInput(void *args) : args(args) {
 		}
@@ -4924,6 +4942,10 @@ public:
 
 		/// The target states, one pointer per pair. Source i must be combined into target i.
 		auto GetTargets() const -> void **;
+
+		/// The arena owning the memory of the target states; see `UpdateInput::GetArena`. A source's memory can be
+		/// freed after the callback, so a target copies what it keeps of a source into this arena. Unstable API.
+		auto GetArena() const -> Arena;
 
 	private:
 		explicit CombineInput(void *args) : args(args) {
@@ -5040,6 +5062,10 @@ public:
 
 		/// The exported states to read, of the state type. Read-only.
 		auto GetInput() const -> Vector;
+
+		/// The arena owning the memory of the states, to copy the input's variable-size data into; see
+		/// `UpdateInput::GetArena`. Unstable API.
+		auto GetArena() const -> Arena;
 
 	private:
 		explicit ImportInput(void *args) : args(args) {

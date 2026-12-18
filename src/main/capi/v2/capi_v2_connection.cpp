@@ -1,4 +1,6 @@
 #include "duckdb/main/capi_v2/capi_v2_internal.hpp"
+#include "duckdb/common/random_engine.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 
 using namespace duckdb::capiv2;
 
@@ -27,9 +29,43 @@ DUCKDB_V2_ERROR duckdb_v2_connection_create_in_transaction(duckdb_v2_context_han
 	});
 }
 
+DUCKDB_V2_ERROR duckdb_v2_context_random_next_seed(duckdb_v2_context_handle context, uint64_t *seed,
+                                                   duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(context);
+	DUCKDB_CHECK_ARG(seed);
+	return WithErrorHandler(err, [&]() {
+		auto &random_engine = duckdb::RandomEngine::Get(Convert(context)->context);
+		duckdb::lock_guard<duckdb::mutex> guard(random_engine.lock);
+		*seed = random_engine.NextSeed();
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_context_random_set_seed(duckdb_v2_context_handle context, uint64_t seed,
+                                                  duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(context);
+	return WithErrorHandler(err, [&]() {
+		auto &random_engine = duckdb::RandomEngine::Get(Convert(context)->context);
+		duckdb::lock_guard<duckdb::mutex> guard(random_engine.lock);
+		random_engine.SetSeed(seed);
+	});
+}
+
 DUCKDB_V2_ERROR duckdb_v2_context_interrupt_check(duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(context);
 	return WithErrorHandler(err, [&]() { Convert(context)->context.FastInterruptCheck(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_context_get_transaction_start_time(duckdb_v2_context_handle context, int64_t *micros,
+                                                             duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(context);
+	DUCKDB_CHECK_ARG(micros);
+	return WithErrorHandler(err, [&]() {
+		auto &client = Convert(context)->context;
+		if (!client.transaction.HasActiveTransaction()) {
+			throw duckdb::InvalidInputException("duckdb_v2_context_get_transaction_start_time: no active transaction");
+		}
+		*micros = duckdb::MetaTransaction::Get(client).start_timestamp.value;
+	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_connection_destroy(duckdb_v2_connection_handle *conn) {

@@ -1387,6 +1387,12 @@ auto Context::InterruptCheck() const -> void {
 	CheckedAPICall(duckdb_v2_context_interrupt_check, handle());
 }
 
+auto Context::GetTransactionStartTime() const -> timestamp_tz_t {
+	timestamp_tz_t result;
+	CheckedAPICall(duckdb_v2_context_get_transaction_start_time, handle(), &result.micros);
+	return result;
+}
+
 //----------------------------------------------------------------------------------------------------------------------
 // Extension
 //----------------------------------------------------------------------------------------------------------------------
@@ -1556,6 +1562,16 @@ auto Context::ConnectInTransaction() const -> Connection {
 	duckdb_v2_connection_handle conn = nullptr;
 	CheckedAPICall(duckdb_v2_connection_create_in_transaction, handle(), &conn);
 	return detail::HandleFactory::Make<Connection>(conn, true);
+}
+
+auto Context::NextRandomSeed() const -> uint64_t {
+	uint64_t seed = 0;
+	CheckedAPICall(duckdb_v2_context_random_next_seed, handle(), &seed);
+	return seed;
+}
+
+auto Context::SetRandomSeed(uint64_t seed) const -> void {
+	CheckedAPICall(duckdb_v2_context_random_set_seed, handle(), seed);
 }
 
 auto Context::Log(LogLevel level, std::string_view message, std::string_view log_type) const -> void {
@@ -4945,6 +4961,20 @@ auto AggregateFunction::CombineInput::GetSources() const -> void ** {
 	return states;
 }
 
+auto AggregateFunction::UpdateInput::GetArena() const -> Arena {
+	duckdb_v2_arena_handle arena = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_update_get_arena,
+	               static_cast<duckdb_v2_aggregate_function_update_info_handle>(args), &arena);
+	return detail::HandleFactory::Make<Arena>(arena);
+}
+
+auto AggregateFunction::CombineInput::GetArena() const -> Arena {
+	duckdb_v2_arena_handle arena = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_combine_get_arena,
+	               static_cast<duckdb_v2_aggregate_function_combine_info_handle>(args), &arena);
+	return detail::HandleFactory::Make<Arena>(arena);
+}
+
 auto AggregateFunction::CombineInput::GetTargets() const -> void ** {
 	void **states = nullptr;
 	CheckedAPICall(duckdb_v2_aggregate_function_combine_get_targets,
@@ -5058,6 +5088,13 @@ auto AggregateFunction::ImportInput::GetInput() const -> Vector {
 	CheckedAPICall(duckdb_v2_aggregate_function_import_get_input,
 	               static_cast<duckdb_v2_aggregate_function_import_info_handle>(args), &vector);
 	return detail::HandleFactory::Make<Vector>(vector);
+}
+
+auto AggregateFunction::ImportInput::GetArena() const -> Arena {
+	duckdb_v2_arena_handle arena = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_import_get_arena,
+	               static_cast<duckdb_v2_aggregate_function_import_info_handle>(args), &arena);
+	return detail::HandleFactory::Make<Arena>(arena);
 }
 
 void *AggregateFunction::StatsInput::GetBindDataInternal() const {

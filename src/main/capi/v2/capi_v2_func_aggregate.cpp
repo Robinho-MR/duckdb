@@ -5,6 +5,7 @@
 #include "duckdb/function/aggregate_function_input.hpp"
 #include "duckdb/function/aggregate_state.hpp"
 #include "duckdb/function/aggregate_state_layout.hpp"
+#include "duckdb/storage/arena_allocator.hpp"
 #include "duckdb/parser/parsed_data/create_aggregate_function_info.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 
@@ -99,6 +100,8 @@ public:
 	const BoundAggregateFunction *function = nullptr;
 	idx_t row_count = 0;
 	void **states = nullptr;
+	//! Owns the memory of the states
+	ArenaAllocator *arena = nullptr;
 };
 
 static auto Convert(duckdb_v2_aggregate_function_update_info_handle info) -> CV2AggregateUpdateInfo * {
@@ -116,6 +119,8 @@ public:
 	void **sources = nullptr;
 	void **targets = nullptr;
 	idx_t state_count = 0;
+	//! Owns the memory of the target states
+	ArenaAllocator *arena = nullptr;
 };
 
 static auto Convert(duckdb_v2_aggregate_function_combine_info_handle info) -> CV2AggregateCombineInfo * {
@@ -167,6 +172,8 @@ public:
 	Vector *input = nullptr;
 	void **states = nullptr;
 	idx_t state_count = 0;
+	//! Owns the memory of the states
+	ArenaAllocator *arena = nullptr;
 };
 
 static auto Convert(duckdb_v2_aggregate_function_import_info_handle info) -> CV2AggregateImportInfo * {
@@ -450,6 +457,7 @@ static auto CV2AggregateUpdate(Vector inputs[], AggregateInputData &aggr_input_d
 	args.function = &aggr_input_data.function;
 	args.row_count = count;
 	args.states = FlatVector::GetDataMutableUnsafe<void *>(states);
+	args.arena = &aggr_input_data.allocator;
 
 	CV2ErrorInfo err = {};
 	auto err_ptr = Convert(&err);
@@ -472,6 +480,7 @@ static auto CV2AggregateCombine(Vector &state, Vector &combined, AggregateInputD
 	args.sources = FlatVector::GetDataMutableUnsafe<void *>(state);
 	args.targets = FlatVector::GetDataMutableUnsafe<void *>(combined);
 	args.state_count = count;
+	args.arena = &aggr_input_data.allocator;
 
 	CV2ErrorInfo err = {};
 	auto err_ptr = Convert(&err);
@@ -547,6 +556,7 @@ static auto CV2AggregateImport(AggregateImportInputData &input) -> void {
 	args.input = &input_vector;
 	args.states = states.data();
 	args.state_count = count;
+	args.arena = &input.allocator;
 
 	CV2ErrorInfo err = {};
 	auto err_ptr = Convert(&err);
@@ -1008,6 +1018,15 @@ DUCKDB_V2_ERROR duckdb_v2_aggregate_function_update_get_states(duckdb_v2_aggrega
 	return WithErrorHandler(err, [&]() { *states = Convert(info)->states; });
 }
 
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_update_get_arena(duckdb_v2_aggregate_function_update_info_handle info,
+                                                              duckdb_v2_arena_handle *arena,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(arena);
+	*arena = nullptr;
+	return WithErrorHandler(err, [&]() { *arena = reinterpret_cast<duckdb_v2_arena_handle>(Convert(info)->arena); });
+}
+
 DUCKDB_V2_ERROR
 duckdb_v2_aggregate_function_combine_get_user_data(duckdb_v2_aggregate_function_combine_info_handle info, void **data,
                                                    duckdb_v2_error_info_handle *err) {
@@ -1044,6 +1063,15 @@ DUCKDB_V2_ERROR duckdb_v2_aggregate_function_combine_get_targets(duckdb_v2_aggre
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(states);
 	return WithErrorHandler(err, [&]() { *states = Convert(info)->targets; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_combine_get_arena(duckdb_v2_aggregate_function_combine_info_handle info,
+                                                               duckdb_v2_arena_handle *arena,
+                                                               duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(arena);
+	*arena = nullptr;
+	return WithErrorHandler(err, [&]() { *arena = reinterpret_cast<duckdb_v2_arena_handle>(Convert(info)->arena); });
 }
 
 DUCKDB_V2_ERROR
@@ -1160,6 +1188,15 @@ DUCKDB_V2_ERROR duckdb_v2_aggregate_function_import_get_input(duckdb_v2_aggregat
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(vector);
 	return WithErrorHandler(err, [&]() { *vector = Convert(Convert(info)->input); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_import_get_arena(duckdb_v2_aggregate_function_import_info_handle info,
+                                                              duckdb_v2_arena_handle *arena,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(arena);
+	*arena = nullptr;
+	return WithErrorHandler(err, [&]() { *arena = reinterpret_cast<duckdb_v2_arena_handle>(Convert(info)->arena); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_aggregate_function_stats_get_user_data(duckdb_v2_aggregate_function_stats_info_handle info,

@@ -64,6 +64,51 @@ functions:
         kind: OUT
         description: "Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`."
     return_type: ERROR
+  context_random_next_seed:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Draws a seed from the random engine of the context's client, the engine `random()` and `SAMPLE` draw from.
+
+      A function that produces random values seeds a generator of its own with it, e.g. once per thread, rather than
+      drawing every value from the shared engine. After `setseed()` or `[[context_random_set_seed]]` the seeds, and so
+      the values generated from them, repeat; without a seed they also mix in entropy. Thread-safe.
+    parameters:
+      context:
+        type: context
+        description: The context whose random engine to draw from.
+      seed:
+        type: u64
+        indirection: 1
+        kind: OUT
+        description: Receives the seed.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  context_random_set_seed:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Seeds the random engine of the context's client, as `setseed()` does: the values `random()`, `SAMPLE` and
+      `[[context_random_next_seed]]` draw afterwards repeat for the same seed. Thread-safe.
+    parameters:
+      context:
+        type: context
+        description: The context whose random engine to seed.
+      seed:
+        type: u64
+        description: The seed.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   context_interrupt_check:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-11-27"]
@@ -78,6 +123,31 @@ functions:
       context:
         type: context
         description: The context of the query to check.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  context_get_transaction_start_time:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves when the transaction of a context began: the value of `get_current_timestamp()` in that transaction.
+
+      Every statement of a transaction sees the same start time, e.g. for functions that return the current time of the
+      transaction, or to read data as of that time. Fails with `ERROR_INPUT_INVALID` when the context has no active
+      transaction.
+    parameters:
+      context:
+        type: context
+        description: The context whose transaction to read.
+      micros:
+        type: i64
+        indirection: 1
+        kind: OUT
+        description: Receives the start time, as a TIMESTAMP WITH TIME ZONE - microseconds since the epoch.
       err:
         type: error_info
         indirection: 1
