@@ -9602,6 +9602,17 @@ struct VirtualCatalogAccess {
 		});
 	}
 
+	static void PreCommit(duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_database_handle,
+	                      duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			auto state = GetTransactionObject(transaction);
+			if (state) {
+				auto wrapped = HandleFactory::Make<Context>(context);
+				static_cast<VirtualCatalogTransaction *>(state)->PreCommit(wrapped);
+			}
+		});
+	}
+
 	static void Commit(duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_database_handle,
 	                   duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
 		WithExceptionGuard(err, [&]() {
@@ -9791,6 +9802,7 @@ auto VirtualCatalog::CreateInternal(Factory &factory, const std::string &name, A
 	CheckedAPICall(duckdb_v2_vcatalog_set_name, _h, name_str.data(), name_str.size());
 	CheckedAPICall(duckdb_v2_vcatalog_set_attach_callback, _h, VirtualCatalogAccess::Attach);
 	CheckedAPICall(duckdb_v2_vcatalog_set_transaction_begin_callback, _h, VirtualCatalogAccess::Begin);
+	CheckedAPICall(duckdb_v2_vcatalog_set_transaction_precommit_callback, _h, VirtualCatalogAccess::PreCommit);
 	CheckedAPICall(duckdb_v2_vcatalog_set_transaction_commit_callback, _h, VirtualCatalogAccess::Commit);
 	CheckedAPICall(duckdb_v2_vcatalog_set_transaction_rollback_callback, _h, VirtualCatalogAccess::Rollback);
 	CheckedAPICall(duckdb_v2_vcatalog_set_schema_find_callback, _h, VirtualCatalogAccess::SchemaFind);
@@ -9926,6 +9938,9 @@ auto VirtualDatabase::CreateSchema(SchemaCreateInput &) -> VirtualSchemaEntry & 
 
 auto VirtualDatabase::DropSchema(VirtualSchemaEntry &, SchemaDropInput &) -> void {
 	ThrowNotSupported("Dropping schemas");
+}
+
+auto VirtualCatalogTransaction::PreCommit(Context &) -> void {
 }
 
 auto VirtualDatabase::OnDetach(Context &) -> void {

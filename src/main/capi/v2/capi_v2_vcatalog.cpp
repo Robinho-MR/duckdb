@@ -40,6 +40,7 @@ struct CV2VCatalogDefinition {
 	string name;
 	duckdb_v2_vcatalog_attach_callback_fn attach_cb = nullptr;
 	duckdb_v2_vcatalog_transaction_begin_callback_fn begin_cb = nullptr;
+	duckdb_v2_vcatalog_transaction_precommit_callback_fn precommit_cb = nullptr;
 	duckdb_v2_vcatalog_transaction_commit_callback_fn commit_cb = nullptr;
 	duckdb_v2_vcatalog_transaction_rollback_callback_fn rollback_cb = nullptr;
 	duckdb_v2_vcatalog_schema_find_callback_fn schema_find_cb = nullptr;
@@ -1401,6 +1402,19 @@ public:
 		return result;
 	}
 
+	//! The transaction is still open: the callback may run statements in it
+	void PreCommitTransaction(ClientContext &context, Transaction &transaction) override {
+		auto precommit_cb = catalog.definition.precommit_cb;
+		if (!precommit_cb) {
+			return;
+		}
+		auto &vcatalog_transaction = transaction.Cast<CV2VCatalogTransaction>();
+		InvokeCatalogCallback(
+		    context, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
+			    precommit_cb(Convert(&vcatalog_transaction), Convert(&catalog), callback_context, err);
+		    });
+	}
+
 	ErrorData CommitTransaction(ClientContext &context, Transaction &transaction) override {
 		auto &vcatalog_transaction = transaction.Cast<CV2VCatalogTransaction>();
 		ErrorData error;
@@ -1629,6 +1643,14 @@ duckdb_v2_vcatalog_set_transaction_begin_callback(duckdb_v2_vcatalog_handle vcat
                                                   duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(vcatalog);
 	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.begin_cb = callback; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_set_transaction_precommit_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                      duckdb_v2_vcatalog_transaction_precommit_callback_fn callback,
+                                                      duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.precommit_cb = callback; });
 }
 
 DUCKDB_V2_ERROR

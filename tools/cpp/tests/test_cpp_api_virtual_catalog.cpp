@@ -71,6 +71,13 @@ struct MemObserved {
 	int size_requests = 0;
 	//! Size requests that ran in a transaction the database began
 	int sizes_in_transaction = 0;
+
+	int precommits = 0;
+	int commits_at_precommit = -1;
+	bool fail_precommit = false;
+	//! Run in the committing transaction by the pre-commit callback; its first BIGINT lands in precommit_value
+	std::string precommit_sql;
+	int64_t precommit_value = -1;
 };
 MemObserved observed;
 
@@ -142,6 +149,17 @@ public:
 		observed.live_transactions--;
 	}
 
+	void PreCommit(Context &context) override {
+		observed.precommits++;
+		observed.commits_at_precommit = observed.commits;
+		if (!observed.precommit_sql.empty()) {
+			auto conn = context.ConnectInTransaction();
+			observed.precommit_value = QueryBigint(conn, observed.precommit_sql);
+		}
+		if (observed.fail_precommit) {
+			throw std::runtime_error("pre-commit refused");
+		}
+	}
 	void Commit(Context &context) override {
 		observed.commits++;
 		observed.commit_setting = context.GetConfig().GetOption("max_execution_time").value.ToText();
@@ -723,6 +741,56 @@ TEST_CASE("Stable C++API: virtual catalog transactions", "[cpp_api][cpp_api_vcat
 	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.numbers") == 3);
 	conn.Execute("COMMIT").Drain();
 	REQUIRE(observed.auto_commit_begins == auto_commit + 1);
+}
+
+TEST_CASE("Stable C++API: virtual catalog transactions that wrote run PreCommit before they commit",
+          "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem)").Drain();
+	conn.Execute("CREATE TEMP TABLE log (id BIGINT)").Drain();
+
+	SECTION("a read-only transaction does not") {
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.main.numbers") == 5);
+		REQUIRE(observed.precommits == 0);
+	}
+	SECTION("an auto-commit statement does, before it commits") {
+		auto commits = observed.commits;
+		conn.Execute("CREATE TABLE mem.main.made (id BIGINT)").Drain();
+		REQUIRE(observed.precommits == 1);
+		REQUIRE(observed.commits_at_precommit == commits);
+		REQUIRE(observed.commits == commits + 1);
+	}
+	SECTION("COMMIT does, and its SQL sees what the transaction wrote") {
+		observed.precommit_sql = "SELECT count(*) FROM log";
+		conn.Execute("BEGIN").Drain();
+		conn.Execute("INSERT INTO log VALUES (1), (2)").Drain();
+		conn.Execute("CREATE TABLE mem.main.made (id BIGINT)").Drain();
+		REQUIRE(observed.precommits == 0);
+		conn.Execute("COMMIT").Drain();
+		REQUIRE(observed.precommits == 1);
+		REQUIRE(observed.precommit_value == 2);
+	}
+	SECTION("ROLLBACK does not") {
+		conn.Execute("BEGIN").Drain();
+		conn.Execute("CREATE TABLE mem.main.made (id BIGINT)").Drain();
+		conn.Execute("ROLLBACK").Drain();
+		REQUIRE(observed.precommits == 0);
+	}
+	SECTION("a failure rolls the transaction back") {
+		observed.fail_precommit = true;
+		conn.Execute("BEGIN").Drain();
+		conn.Execute("INSERT INTO log VALUES (1)").Drain();
+		conn.Execute("CREATE TABLE mem.main.made (id BIGINT)").Drain();
+		auto commits = observed.commits;
+		auto rollbacks = observed.rollbacks;
+		REQUIRE_THROWS_WITH(conn.Execute("COMMIT").Drain(), Catch::Contains("pre-commit refused"));
+		REQUIRE(observed.commits == commits);
+		REQUIRE(observed.rollbacks == rollbacks + 1);
+		observed.fail_precommit = false;
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM log") == 0);
+	}
 }
 
 TEST_CASE("Stable C++API: virtual catalog DDL", "[cpp_api][cpp_api_vcatalog]") {
