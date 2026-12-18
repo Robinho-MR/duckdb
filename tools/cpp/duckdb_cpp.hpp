@@ -1835,6 +1835,7 @@ enum class LogicalTypeId : uint32_t {
 	HUGEINT = 50,
 	UUID = 54,
 	GEOMETRY = 60,
+	GEOGRAPHY = 61,
 	STRUCT = 100,
 	LIST = 101,
 	MAP = 102,
@@ -3142,6 +3143,108 @@ private:
 	/// @internal Throws `InvalidInputException` if [start, start + count) is not writable: a CONSTANT vector has a
 	/// single element, so only index 0 may be written.
 	auto CheckWriteRange(idx_t start, idx_t count) const -> void;
+};
+
+//----------------------------------------------------------------------------------------------------------------------
+// Sort keys and hashes
+//----------------------------------------------------------------------------------------------------------------------
+// Values of any type -- nested ones included -- turned into bytes that compare in SQL order, and back, and into the
+// hashes DuckDB itself computes. They are how a function that takes `ANY` stores, compares and restores values without
+// a code path per type: arg_min/arg_max keep the sort key of the best value so far, a quantile sorts keys, a sketch
+// hashes. Both are composed from vector reads and writes, so they cost a call per vector or per row rather than being
+// inlined into the engine's loops. VARIANT has no vector layout here and is rejected. Unstable API.
+
+/// How a sort key orders the values of one column. Inside nested values NULLs follow the order instead, as in
+/// PostgreSQL: last when ascending, first when descending.
+struct SortKeyOrder {
+	/// Whether larger values come first.
+	bool descending = false;
+	/// Whether top-level NULLs come after every value.
+	bool nulls_last = true;
+};
+
+/// Writes sort keys for the rows of one vector, with the same bytes as SQL `create_sort_key(value, '<order>')`: the
+/// keys of two rows compare with `memcmp` (shorter first on a tie) the way the values compare in `ORDER BY`. The key of
+/// several columns is the concatenation of their keys, in order. Reads the vector once on construction, so build one
+/// per vector and encode its rows. Unstable API.
+class SortKeyEncoder {
+public:
+	/// @param input The vector to encode. It is read in place, and must outlive the encoder and stay unchanged.
+	/// @param order How the column is ordered.
+	/// @throws NotImplementedException On a type that has no sort key, such as VARIANT.
+	SortKeyEncoder(const Vector &input, SortKeyOrder order);
+	~SortKeyEncoder();
+	SortKeyEncoder(SortKeyEncoder &&) noexcept;
+	SortKeyEncoder &operator=(SortKeyEncoder &&) noexcept;
+
+	/// Appends the key of a row to `out`. A NULL row has a key too, which sorts as `nulls_last` says.
+	/// @param row A row index within the vector's size.
+	auto Encode(idx_t row, std::string &out) const -> void;
+
+	/// Whether a row is NULL at the top level, i.e. whether its key is the NULL key.
+	auto IsNull(idx_t row) const -> bool;
+
+private:
+	struct Node;
+	std::unique_ptr<Node> root;
+	bool descending;
+};
+
+/// Reads sort keys back into values: the inverse of `SortKeyEncoder`. Unstable API.
+class SortKeyDecoder {
+public:
+	/// @param type The type the keys were encoded from.
+	/// @param order The order they were encoded with.
+	/// @throws NotImplementedException On a type that has no sort key, such as VARIANT.
+	SortKeyDecoder(const LogicalType &type, SortKeyOrder order);
+	~SortKeyDecoder();
+	SortKeyDecoder(SortKeyDecoder &&) noexcept;
+	SortKeyDecoder &operator=(SortKeyDecoder &&) noexcept;
+
+	/// Decodes the key at the start of `key` into one row of `result`. A LIST row appends its elements to the end of
+	/// the list's child vector.
+	/// @param key Bytes starting with one key, possibly followed by the keys of further columns.
+	/// @param result A FLAT vector of the decoder's type; or a CONSTANT one, for row 0.
+	/// @param row The row to write.
+	/// @return How many bytes of `key` the key took, i.e. where the next column's key starts.
+	/// @throws InvalidInputException On a key that is not of this type.
+	auto Decode(std::string_view key, Vector &result, idx_t row) const -> idx_t;
+
+	/// Whether a key is the NULL key of this order, without decoding it.
+	auto IsNull(std::string_view key) const -> bool;
+
+private:
+	struct Node;
+	std::unique_ptr<Node> root;
+	bool descending;
+};
+
+/// Shorthands over `SortKeyEncoder` and `SortKeyDecoder` for whole vectors. Unstable API.
+struct SortKey {
+	/// Writes the key of each of the first `count` rows of `input` into `result`, a FLAT BLOB vector, whose size it
+	/// sets to `count`.
+	static auto Create(const Vector &input, idx_t count, SortKeyOrder order, Vector &result) -> void;
+
+	/// `SortKeyDecoder(result.GetLogicalType(), order).Decode(key, result, row)`. Build a `SortKeyDecoder` instead to
+	/// decode many keys of one type.
+	static auto Decode(std::string_view key, SortKeyOrder order, Vector &result, idx_t row) -> idx_t;
+};
+
+/// The hashes DuckDB computes for values of any type: what its hash joins, aggregates and sketches
+/// (`approx_count_distinct`, `approx_top_k`) use, so state built with them matches the engine's. SQL `hash()` returns
+/// the same, except that it first collates TIME WITH TIME ZONE, BIT and collated VARCHAR values (also nested), as
+/// comparisons do. Unstable API.
+struct VectorHash {
+	/// The hash of a NULL value.
+	static constexpr uint64_t NULL_HASH = 0xbf58476d1ce4e5b9ULL;
+
+	/// Writes the hash of each of the first `count` rows of `input` into `hashes`: `hash(value)`.
+	/// @throws NotImplementedException On a type that has no hash here, such as VARIANT.
+	static auto Hash(const Vector &input, idx_t count, uint64_t *hashes) -> void;
+
+	/// Mixes the hash of each of the first `count` rows of `input` into `hashes`, which hold the hashes of the
+	/// preceding columns: `Hash` of the first column, then `Combine` of each next one gives `hash(col1, col2, ...)`.
+	static auto Combine(const Vector &input, idx_t count, uint64_t *hashes) -> void;
 };
 
 //----------------------------------------------------------------------------------------------------------------------
