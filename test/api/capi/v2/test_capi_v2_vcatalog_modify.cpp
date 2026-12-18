@@ -771,9 +771,9 @@ TEST_CASE("V2 vcatalog modify: a modification left to DuckDB by pushdown runs th
 	REQUIRE(Changed(fx.conn, "UPDATE db.keyed SET v = v + 1 WHERE k >= 3") == 2);
 	REQUIRE(Changed(fx.conn, "DELETE FROM db.keyed WHERE k = 1") == 1);
 	CAPTURE(store.offered);
-	REQUIRE(store.offered.find("INSERT INTO main.keyed") != std::string::npos);
-	REQUIRE(store.offered.find("UPDATE main.keyed") != std::string::npos);
-	REQUIRE(store.offered.find("DELETE FROM main.keyed") != std::string::npos);
+	REQUIRE(store.offered.find("INSERT INTO keyed") != std::string::npos);
+	REQUIRE(store.offered.find("UPDATE keyed") != std::string::npos);
+	REQUIRE(store.offered.find("DELETE FROM keyed") != std::string::npos);
 	REQUIRE(store.begins == std::vector<std::string> {"INSERT k v", "UPDATE v|shard k", "DELETE|shard k"});
 	REQUIRE(Rows(store) == "2:20 3:31 4:41");
 
@@ -784,7 +784,7 @@ TEST_CASE("V2 vcatalog modify: a modification left to DuckDB by pushdown runs th
 	                                               nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(RunSql(fx.conn, "ATTACH 'x' AS ro (TYPE vread)") == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(ErrorText(fx.conn, "DELETE FROM ro.keyed").find("DELETE is not supported") != std::string::npos);
-	REQUIRE(read_only.offered.find("DELETE FROM main.keyed") != std::string::npos);
+	REQUIRE(read_only.offered.find("DELETE FROM keyed") != std::string::npos);
 }
 
 TEST_CASE("V2 vcatalog modify: a sink error fails the statement and rolls back", "[capi_v2][vcatalog]") {
