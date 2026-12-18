@@ -1,5 +1,6 @@
 #include "test_capi_v2.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -1672,6 +1673,78 @@ void RegisterGeomParams(EnvFixture &fx, std::string_view name, DUCKDB_V2_FUNCTIO
 	duckdb_v2_logical_type_destroy(&integer);
 }
 
+// Whether every WKB the exec callback read was little-endian, and the ISO type codes it saw
+struct WkbProbe {
+	bool all_little_endian = true;
+	std::vector<uint32_t> type_codes;
+} wkb_probe;
+
+// Shifts the x coordinate of a 2D point by 10, copying any other geometry; big_endian writes the point big-endian
+void WkbShiftExec(duckdb_v2_scalar_function_exec_info_handle info, bool big_endian, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_vector_handle input = nullptr;
+	duckdb_v2_vector_handle out = nullptr;
+	idx_t count = 0;
+	if (duckdb_v2_scalar_function_exec_get_arg(info, 0, &input, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_exec_get_result(info, &out, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_exec_get_row_count(info, &count, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_vector_view view {};
+	if (duckdb_v2_vector_get_view(input, &view, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto rows = static_cast<const duckdb_v2_bytes *>(view.data);
+	for (idx_t row = 0; row < count; row++) {
+		std::string wkb(Convert(rows[SelAt(view.sel, row)]));
+		uint32_t type_code = 0;
+		if (wkb.size() >= 5) {
+			std::memcpy(&type_code, wkb.data() + 1, sizeof(type_code));
+		}
+		wkb_probe.all_little_endian = wkb_probe.all_little_endian && !wkb.empty() && wkb[0] == '\x01';
+		wkb_probe.type_codes.push_back(type_code);
+		if (wkb.size() == 21 && type_code == 1) {
+			double x = 0;
+			std::memcpy(&x, wkb.data() + 5, sizeof(x));
+			x += 10;
+			std::memcpy(&wkb[5], &x, sizeof(x));
+			if (big_endian) {
+				// byte order 0, then every 4- and 8-byte field reversed
+				wkb[0] = '\x00';
+				std::reverse(wkb.begin() + 1, wkb.begin() + 5);
+				std::reverse(wkb.begin() + 5, wkb.begin() + 13);
+				std::reverse(wkb.begin() + 13, wkb.end());
+			}
+		}
+		if (V2VectorAssignString(out, row, wkb.data(), wkb.size(), err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+	}
+}
+
+void WkbShiftLittleEndianExec(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_context_handle,
+                              duckdb_v2_error_info_handle *err) {
+	WkbShiftExec(info, false, err);
+}
+
+void WkbShiftBigEndianExec(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_context_handle,
+                           duckdb_v2_error_info_handle *err) {
+	WkbShiftExec(info, true, err);
+}
+
+void RegisterWkbShift(EnvFixture &fx, std::string_view name, duckdb_v2_scalar_function_exec_callback_fn exec) {
+	duckdb_v2_logical_type_handle geometry = nullptr;
+	REQUIRE(duckdb_v2_factory_create_type_from_text(fx.factory, "GEOMETRY", 8, &geometry, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	auto function = MakeScalar(fx.conn, name);
+	auto sig = SigOf(function);
+	SigParam(sig, "g", geometry);
+	REQUIRE(duckdb_v2_function_signature_set_return_type(sig, geometry, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_exec_callback(function, exec, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_scalar_function_destroy(&function);
+	duckdb_v2_logical_type_destroy(&geometry);
+}
+
 } // namespace
 
 TEST_CASE("V2 scalar: GEOMETRY parameters keep the CRS of their argument", "[capi_v2][scalar_function]") {
@@ -1698,6 +1771,42 @@ TEST_CASE("V2 scalar: GEOMETRY parameters keep the CRS of their argument", "[cap
 	                                              DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS_YES,
 	                                              nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 	REQUIRE(TestDestroyTable(&table) == DUCKDB_V2_ERROR_NONE);
+}
+
+TEST_CASE("V2 scalar: GEOMETRY rows are read and written as normalized WKB", "[capi_v2][scalar_function][geometry]") {
+	EnvFixture fx;
+	RegisterWkbShift(fx, "wkb_shift", WkbShiftLittleEndianExec);
+
+	wkb_probe = {};
+	REQUIRE(QueryI32(fx.conn, "SELECT (st_aswkb(wkb_shift(g)) = st_aswkb('POINT(11 2)'::GEOMETRY))::INTEGER "
+	                          "FROM (VALUES ('POINT(1 2)'::GEOMETRY)) t(g)") == 1);
+	// A big-endian BLOB cast to GEOMETRY reaches the callback normalized: little-endian, ISO type code for Z.
+	REQUIRE(QueryI32(fx.conn,
+	                 "SELECT (st_astext(wkb_shift(g)) = st_astext(g))::INTEGER FROM (VALUES "
+	                 "('\\x00\\x00\\x00\\x03\\xE9?\\xF0\\x00\\x00\\x00\\x00\\x00\\x00@\\x00\\x00\\x00\\x00\\x00"
+	                 "\\x00\\x00@\\x08\\x00\\x00\\x00\\x00\\x00\\x00'::BLOB::GEOMETRY)) t(g)") == 1);
+	REQUIRE(wkb_probe.all_little_endian);
+	auto &codes = wkb_probe.type_codes;
+	REQUIRE(std::find(codes.begin(), codes.end(), 1u) != codes.end());
+	REQUIRE(std::find(codes.begin(), codes.end(), 1001u) != codes.end());
+	REQUIRE(std::all_of(codes.begin(), codes.end(), [](uint32_t code) { return code == 1 || code == 1001; }));
+
+	// Through a table, more rows than one chunk
+	REQUIRE(RunSql(fx.conn, "CREATE TABLE points AS SELECT i, ('POINT(' || i || ' 2)')::GEOMETRY AS g "
+	                        "FROM range(3000) t(i)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(QueryI32(fx.conn, "SELECT count(*)::INTEGER FROM points WHERE st_aswkb(wkb_shift(g)) = "
+	                          "st_aswkb(('POINT(' || (i + 10) || ' 2)')::GEOMETRY)") == 3000);
+}
+
+TEST_CASE("V2 scalar: debug builds verify the WKB of GEOMETRY results", "[capi_v2][scalar_function][geometry]") {
+	EnvFixture fx;
+	RegisterWkbShift(fx, "wkb_shift_big_endian", WkbShiftBigEndianExec);
+	const auto rc = RunSql(fx.conn, "SELECT wkb_shift_big_endian('POINT(1 2)'::GEOMETRY)");
+#ifdef DEBUG
+	REQUIRE(rc != DUCKDB_V2_ERROR_NONE);
+#else
+	REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
+#endif
 }
 
 } // namespace test_capi_v2

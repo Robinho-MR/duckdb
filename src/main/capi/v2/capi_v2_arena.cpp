@@ -31,7 +31,7 @@ DUCKDB_V2_ERROR duckdb_v2_vector_get_arena(duckdb_v2_vector_handle vector, duckd
 	return WithErrorHandler(err, [&]() {
 		auto *vec = Convert(vector);
 
-		// Physical VARCHAR backs VARCHAR / BLOB / BIT / BIGNUM
+		// Physical VARCHAR backs VARCHAR / BLOB / BIT / BIGNUM / GEOMETRY / GEOGRAPHY
 		if (vec->GetType().InternalType() != duckdb::PhysicalType::VARCHAR) {
 			throw duckdb::InvalidInputException("duckdb_v2_vector_get_arena: vector is not a string/blob-backed type");
 		}
