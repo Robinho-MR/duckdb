@@ -1,7 +1,22 @@
-#include "json_serializer.hpp"
+#include "duckdb/common/serializer/json_serializer.hpp"
 #include "duckdb/common/types/blob.hpp"
 
 namespace duckdb {
+
+using namespace duckdb_yyjson; // NOLINT
+
+string JsonSerializer::WriteToString(yyjson_mut_doc *doc, yyjson_mut_val *value) {
+	size_t len = 0;
+	auto data = yyjson_mut_val_write_opts(value, YYJSON_WRITE_ALLOW_INF_AND_NAN, nullptr, &len, nullptr);
+	if (!data) {
+		yyjson_mut_doc_free(doc);
+		throw InternalException("Failed to write JSON");
+	}
+	string result(data, len);
+	free(data);
+	yyjson_mut_doc_free(doc);
+	return result;
+}
 
 void JsonSerializer::PushValue(yyjson_mut_val *val) {
 	auto current = Current();
