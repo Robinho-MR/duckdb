@@ -10904,6 +10904,10 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_set_stats_callback(
  * `duckdb_v2_aggregate_function_set_state_export_callback()` and
  * `duckdb_v2_aggregate_function_set_state_import_callback()`. The type is borrowed and copied.
  *
+ * An exported state records the argument types of its call site, and `finalize`, `combine` and `combine_aggr` rebind
+ * the function with NULL arguments of those types. A parameter declared as `ANY` records the type of its argument, so
+ * the bind callback sees the same argument types again and can rebuild the same state type.
+ *
  * history:
  * - unstable: v2.1.0
  *

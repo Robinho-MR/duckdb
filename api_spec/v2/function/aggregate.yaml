@@ -651,6 +651,10 @@ functions:
       depends on the argument types. The `CUSTOM` layout requires the export and import callbacks, set with
       `[[aggregate_function_set_state_export_callback]]` and `[[aggregate_function_set_state_import_callback]]`. The
       type is borrowed and copied.
+
+      An exported state records the argument types of its call site, and `finalize`, `combine` and `combine_aggr` rebind
+      the function with NULL arguments of those types. A parameter declared as `ANY` records the type of its argument,
+      so the bind callback sees the same argument types again and can rebuild the same state type.
     parameters:
       function:
         type: aggregate_function
