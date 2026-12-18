@@ -2249,6 +2249,46 @@ typedef struct {
 	 duckdb_v2_index_strategy_handle *out_strategy, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_copy_from_set_table_function)
 	(duckdb_v2_copy_function_handle function, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_secret_storage)
+	(duckdb_v2_extension_handle extension, duckdb_v2_secret_storage_handle storage, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_create)
+	(duckdb_v2_factory_handle factory, duckdb_v2_secret_storage_handle *storage, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_secret_storage_destroy)(duckdb_v2_secret_storage_handle *storage);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_info_add_secret)
+	(duckdb_v2_secret_storage_info_handle info, duckdb_v2_secret_handle secret, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_info_get_argument)
+	(duckdb_v2_secret_storage_info_handle info, DUCKDB_V2_SECRET_STORAGE_ARGUMENT argument, const char **value,
+	 idx_t *value_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_info_get_factory)
+	(duckdb_v2_secret_storage_info_handle info, duckdb_v2_factory_handle *factory, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_info_get_on_conflict)
+	(duckdb_v2_secret_storage_info_handle info, DUCKDB_V2_SECRET_ON_CONFLICT *on_conflict,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_info_get_secret)
+	(duckdb_v2_secret_storage_info_handle info, duckdb_v2_secret_handle *secret, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_info_set_found)
+	(duckdb_v2_secret_storage_info_handle info, bool found, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_set_drop_callback)
+	(duckdb_v2_secret_storage_handle storage, duckdb_v2_secret_storage_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_set_get_callback)
+	(duckdb_v2_secret_storage_handle storage, duckdb_v2_secret_storage_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_set_list_callback)
+	(duckdb_v2_secret_storage_handle storage, duckdb_v2_secret_storage_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_set_lookup_callback)
+	(duckdb_v2_secret_storage_handle storage, duckdb_v2_secret_storage_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_set_name)
+	(duckdb_v2_secret_storage_handle storage, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_set_store_callback)
+	(duckdb_v2_secret_storage_handle storage, duckdb_v2_secret_storage_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_set_tie_break_offset)
+	(duckdb_v2_secret_storage_handle storage, int64_t offset, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_secret_storage_set_user_data)
+	(duckdb_v2_secret_storage_handle storage, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_count)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_name)
@@ -3247,6 +3287,23 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_index_strategy_set_key_argument = duckdb_v2_index_strategy_set_key_argument;
 	result.duckdb_v2_index_type_add_strategy = duckdb_v2_index_type_add_strategy;
 	result.duckdb_v2_copy_from_set_table_function = duckdb_v2_copy_from_set_table_function;
+	result.duckdb_v2_extension_register_secret_storage = duckdb_v2_extension_register_secret_storage;
+	result.duckdb_v2_secret_storage_create = duckdb_v2_secret_storage_create;
+	result.duckdb_v2_secret_storage_destroy = duckdb_v2_secret_storage_destroy;
+	result.duckdb_v2_secret_storage_info_add_secret = duckdb_v2_secret_storage_info_add_secret;
+	result.duckdb_v2_secret_storage_info_get_argument = duckdb_v2_secret_storage_info_get_argument;
+	result.duckdb_v2_secret_storage_info_get_factory = duckdb_v2_secret_storage_info_get_factory;
+	result.duckdb_v2_secret_storage_info_get_on_conflict = duckdb_v2_secret_storage_info_get_on_conflict;
+	result.duckdb_v2_secret_storage_info_get_secret = duckdb_v2_secret_storage_info_get_secret;
+	result.duckdb_v2_secret_storage_info_set_found = duckdb_v2_secret_storage_info_set_found;
+	result.duckdb_v2_secret_storage_set_drop_callback = duckdb_v2_secret_storage_set_drop_callback;
+	result.duckdb_v2_secret_storage_set_get_callback = duckdb_v2_secret_storage_set_get_callback;
+	result.duckdb_v2_secret_storage_set_list_callback = duckdb_v2_secret_storage_set_list_callback;
+	result.duckdb_v2_secret_storage_set_lookup_callback = duckdb_v2_secret_storage_set_lookup_callback;
+	result.duckdb_v2_secret_storage_set_name = duckdb_v2_secret_storage_set_name;
+	result.duckdb_v2_secret_storage_set_store_callback = duckdb_v2_secret_storage_set_store_callback;
+	result.duckdb_v2_secret_storage_set_tie_break_offset = duckdb_v2_secret_storage_set_tie_break_offset;
+	result.duckdb_v2_secret_storage_set_user_data = duckdb_v2_secret_storage_set_user_data;
 	result.duckdb_v2_table_function_bind_get_expected_column_count =
 	    duckdb_v2_table_function_bind_get_expected_column_count;
 	result.duckdb_v2_table_function_bind_get_expected_column_name =
