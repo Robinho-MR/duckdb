@@ -219,7 +219,7 @@ struct StrpTimeFunction {
 			}
 			return make_uniq<StrpTimeBindData>(format, format_string);
 		} else if (format_value.type() == LogicalType::LIST(LogicalType::VARCHAR)) {
-			const auto &children = ListValue::GetChildren(format_value);
+			const auto children = ListValue::GetChildren(format_value);
 			if (children.empty()) {
 				throw InvalidInputException(*arguments[0], "strptime format list must not be empty");
 			}

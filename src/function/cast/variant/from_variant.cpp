@@ -1024,7 +1024,7 @@ static optional<Value> TryCastVariantValueToMap(FromVariantConversionData &conve
 	if (entries->IsNull()) {
 		return Value(target_type);
 	}
-	auto &children = ListValue::GetChildren(*entries);
+	auto children = ListValue::GetChildren(*entries);
 	for (auto &child : children) {
 		if (child.IsNull()) {
 			// a NULL entry has no key

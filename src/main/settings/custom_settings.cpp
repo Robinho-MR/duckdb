@@ -271,7 +271,7 @@ void AllowedConfigsSetting::SetGlobal(DatabaseInstance *db, DBConfig &config, co
 		throw InvalidInputException("%s setting cannot be NULL", AllowedConfigsSetting::Name);
 	}
 	config.options.allowed_configs.clear();
-	auto &list = ListValue::GetChildren(input);
+	auto list = ListValue::GetChildren(input);
 	for (auto &val : list) {
 		config.AddAllowedConfig(val.GetValue<Identifier>());
 	}
@@ -1454,7 +1454,7 @@ void ProfilingRendererSettingsSetting::OnSet(SettingCallbackInfo &info, Value &i
 	}
 	unordered_map<string, Value> new_settings;
 	for (auto &entry : MapValue::GetChildren(input)) {
-		auto &key_value = StructValue::GetChildren(entry);
+		auto key_value = StructValue::GetChildren(entry);
 		if (key_value[1].IsNull()) {
 			throw InvalidInputException("profiling_renderer_settings: the value of \"%s\" cannot be NULL",
 			                            key_value[0].ToString());

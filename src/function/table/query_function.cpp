@@ -84,7 +84,7 @@ static string UnionTablesQuery(TableFunctionBindInput &input) {
 		result += "FROM " + TableReference(input.inputs[0].ToString());
 	} else if (input.inputs[0].type() == LogicalType::LIST(LogicalType::VARCHAR)) {
 		string union_all_clause = " UNION ALL " + by_name + "FROM ";
-		const auto &children = ListValue::GetChildren(input.inputs[0]);
+		const auto children = ListValue::GetChildren(input.inputs[0]);
 
 		if (children.empty()) {
 			throw InvalidInputException("Input list is empty");

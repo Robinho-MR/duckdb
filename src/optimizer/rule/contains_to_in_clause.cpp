@@ -50,7 +50,7 @@ unique_ptr<Expression> ContainsToInClauseRule::Apply(LogicalOperator &op, vector
 
 	// No non-NULL elements: never contains any value.
 	if (non_null_elements.empty()) {
-		if (ListValue::GetChildren(list_val).empty()) {
+		if (ListValue::GetChildCount(list_val) == 0) {
 			// An empty list never contains anything, not even NULL - but keep volatile/throwing probes.
 			if (probe_arg->IsVolatile() || probe_arg->CanThrow()) {
 				return nullptr;

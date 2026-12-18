@@ -2297,7 +2297,7 @@ struct StructDatePart {
 		child_list_t<LogicalType> struct_children;
 		part_codes_t part_codes;
 		if (parts_list.type().id() == LogicalTypeId::LIST) {
-			auto &list_children = ListValue::GetChildren(parts_list);
+			auto list_children = ListValue::GetChildren(parts_list);
 			if (list_children.empty()) {
 				throw BinderException("%s requires non-empty lists of part names", bound_function.GetName());
 			}

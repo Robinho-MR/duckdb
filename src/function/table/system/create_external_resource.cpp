@@ -51,7 +51,7 @@ static bool MapTryGet(const Value &map_value, const string &key, string &out) {
 		return false;
 	}
 	for (auto &entry : MapValue::GetChildren(map_value)) {
-		auto &kv = StructValue::GetChildren(entry);
+		auto kv = StructValue::GetChildren(entry);
 		if (!kv[0].IsNull() && StringValue::Get(kv[0]) == key) {
 			out = kv[1].IsNull() ? string() : StringValue::Get(kv[1]);
 			return true;

@@ -75,7 +75,7 @@ CSVEncoder::CSVEncoder(ClientContext &context_p, const string &encoding_name_to_
 	auto marks = function->GetProperties().GetProperty(EncodingFunction::BYTE_ORDER_MARKS_PROPERTY);
 	if (marks) {
 		for (auto &mark : ListValue::GetChildren(*marks)) {
-			auto &fields = StructValue::GetChildren(mark);
+			auto fields = StructValue::GetChildren(mark);
 			byte_order_marks.emplace_back(StringValue::Get(fields[0]), StringValue::Get(fields[1]));
 		}
 	}

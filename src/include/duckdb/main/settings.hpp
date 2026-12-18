@@ -137,7 +137,7 @@ private:
 	static typename std::enable_if<IsSettingMap<T>::value, T>::type FromValue(const Value &value) {
 		T result;
 		for (auto &entry : MapValue::GetChildren(value)) {
-			auto &key_value = StructValue::GetChildren(entry);
+			auto key_value = StructValue::GetChildren(entry);
 			result.emplace(FromValue<typename T::key_type>(key_value[0]),
 			               FromValue<typename T::mapped_type>(key_value[1]));
 		}

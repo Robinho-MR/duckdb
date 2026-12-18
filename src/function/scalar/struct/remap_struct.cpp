@@ -337,7 +337,7 @@ struct RemapEntry {
 			if (remap_val.type().id() != LogicalTypeId::TUPLE) {
 				throw BinderException("Remap keys for remap_struct needs to be an unnamed struct");
 			}
-			auto &children = StructValue::GetChildren(remap_val);
+			auto children = StructValue::GetChildren(remap_val);
 			if (children.size() != 2) {
 				throw BinderException("Remap keys for remap_struct needs to have two children");
 			}
@@ -395,7 +395,7 @@ struct RemapEntry {
 				}
 				remap.child_remaps = make_uniq<identifier_map_t<RemapEntry>>();
 				auto &remap_types = StructType::GetChildTypes(struct_val.type());
-				auto &remap_values = StructValue::GetChildren(struct_val);
+				auto remap_values = StructValue::GetChildren(struct_val);
 				for (idx_t child_idx = 0; child_idx < remap_types.size(); child_idx++) {
 					PerformRemap(remap_types[child_idx].first, remap_values[child_idx], *entry->second.child_map,
 					             *target_entry->second.child_map, *remap.child_remaps, source_type);
@@ -626,7 +626,7 @@ identifier_map_t<RemapEntry> GetRemapEntries(const vector<LogicalType> &types, c
 	identifier_map_t<RemapEntry> remap_map;
 	if (!remap_val.IsNull()) {
 		auto &remap_types = StructType::GetChildTypes(types[2]);
-		auto &remap_values = StructValue::GetChildren(remap_val);
+		auto remap_values = StructValue::GetChildren(remap_val);
 		for (idx_t remap_idx = 0; remap_idx < remap_values.size(); remap_idx++) {
 			auto &remap_val = remap_values[remap_idx];
 			auto &remap_target = remap_types[remap_idx].first;
