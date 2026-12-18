@@ -1,6 +1,7 @@
 #include "test_capi_v2.hpp"
 
 #include <algorithm>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -23,6 +24,13 @@ struct Store {
 	//! The name of the table and of its columns, all BIGINT
 	std::string table_name = "t";
 	std::vector<std::string> columns = {"a", "b"};
+	//! The type of a last column `s`, none when empty
+	std::string struct_type;
+	//! The comment of the table and of its columns, none when empty
+	std::string table_comment;
+	std::map<std::string, std::string> column_comments;
+	//! Every comment the callback was asked to set
+	std::vector<std::string> comments;
 	//! Every alteration the callback was asked for
 	std::vector<std::string> alterations;
 	//! Whether the alter info refused what does not apply to the kind of alteration
@@ -102,6 +110,26 @@ bool BuildTable(duckdb_v2_context_handle context, CatalogState &state, duckdb_v2
 		               DUCKDB_V2_ERROR_NONE;
 	}
 	duckdb_v2_logical_type_destroy(&bigint);
+	if (ok && !store.struct_type.empty()) {
+		duckdb_v2_logical_type_handle struct_type = nullptr;
+		std::string_view struct_name = "s";
+		ok = duckdb_v2_factory_create_type_from_text(factory, store.struct_type.data(), store.struct_type.size(),
+		                                             &struct_type, err) == DUCKDB_V2_ERROR_NONE &&
+		     duckdb_v2_vcatalog_table_builder_add_column(builder, struct_name.data(), struct_name.size(), struct_type,
+		                                                 err) == DUCKDB_V2_ERROR_NONE;
+		duckdb_v2_logical_type_destroy(&struct_type);
+	}
+	if (ok && !store.table_comment.empty()) {
+		ok = duckdb_v2_vcatalog_table_builder_set_comment(builder, store.table_comment.data(),
+		                                                  store.table_comment.size(), err) == DUCKDB_V2_ERROR_NONE;
+	}
+	for (idx_t i = 0; ok && i < store.columns.size(); i++) {
+		auto comment = store.column_comments.find(store.columns[i]);
+		if (comment != store.column_comments.end()) {
+			ok = duckdb_v2_vcatalog_table_builder_set_column_comment(
+			         builder, i, comment->second.data(), comment->second.size(), err) == DUCKDB_V2_ERROR_NONE;
+		}
+	}
 	duckdb_v2_vcatalog_entry_handle table = nullptr;
 	if (ok) {
 		ok = duckdb_v2_vcatalog_table_builder_build(&builder, &table, err) == DUCKDB_V2_ERROR_NONE;
@@ -191,6 +219,53 @@ std::string Text(const char *text, idx_t length) {
 	return std::string(text, length);
 }
 
+// The path of the column or field the alteration works on, joined by dots
+std::string RenderPath(duckdb_v2_vcatalog_table_alter_info_handle info) {
+	idx_t length = 0;
+	if (duckdb_v2_vcatalog_table_alter_get_column_path_length(info, &length, nullptr) != DUCKDB_V2_ERROR_NONE) {
+		return "?";
+	}
+	std::string result;
+	for (idx_t i = 0; i < length; i++) {
+		const char *name = nullptr;
+		idx_t name_length = 0;
+		if (duckdb_v2_vcatalog_table_alter_get_column_path_element(info, i, &name, &name_length, nullptr) !=
+		    DUCKDB_V2_ERROR_NONE) {
+			return "?";
+		}
+		result += (i == 0 ? "" : ".") + Text(name, name_length);
+	}
+	const char *name = nullptr;
+	idx_t name_length = 0;
+	if (duckdb_v2_vcatalog_table_alter_get_column_path_element(info, length, &name, &name_length, nullptr) ==
+	    DUCKDB_V2_ERROR_NONE) {
+		return "out of bounds";
+	}
+	return result;
+}
+
+// The partition or sort keys of the alteration, joined by commas
+std::string RenderKeys(duckdb_v2_vcatalog_table_alter_info_handle info) {
+	idx_t count = 0;
+	if (duckdb_v2_vcatalog_table_alter_get_key_count(info, &count, nullptr) != DUCKDB_V2_ERROR_NONE) {
+		return "?";
+	}
+	std::string result;
+	for (idx_t i = 0; i <= count; i++) {
+		const char *sql = nullptr;
+		idx_t sql_length = 0;
+		auto rc = duckdb_v2_vcatalog_table_alter_get_key(info, i, &sql, &sql_length, nullptr);
+		if (i == count) {
+			return rc == DUCKDB_V2_ERROR_NONE ? "out of bounds" : result;
+		}
+		if (rc != DUCKDB_V2_ERROR_NONE) {
+			return "?";
+		}
+		result += (i == 0 ? "" : ", ") + Text(sql, sql_length);
+	}
+	return result;
+}
+
 // Records the alteration, applies it to the store and rebuilds the table
 void TableAlter(duckdb_v2_vcatalog_table_alter_info_handle info, duckdb_v2_vcatalog_database_handle database,
                 duckdb_v2_vcatalog_transaction_handle, duckdb_v2_vcatalog_entry_handle table,
@@ -250,12 +325,116 @@ void TableAlter(duckdb_v2_vcatalog_table_alter_info_handle info, duckdb_v2_vcata
 		rendered += "drop " + Text(column, column_length);
 		store.columns.erase(std::find(store.columns.begin(), store.columns.end(), Text(column, column_length)));
 		break;
+	case DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_COLUMN_TYPE: {
+		const char *using_sql = nullptr;
+		idx_t using_length = 0;
+		bool has_using = false;
+		store.info_checks_passed &= has_column && !has_new_name && has_type && !adds &&
+		                            duckdb_v2_vcatalog_table_alter_get_using_expression(
+		                                info, &using_sql, &using_length, &has_using, nullptr) == DUCKDB_V2_ERROR_NONE;
+		rendered += "set type " + RenderPath(info) + " " + (has_type ? Render(type) : "?");
+		if (has_using) {
+			rendered += " using " + Text(using_sql, using_length);
+		}
+		break;
+	}
+	case DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_COLUMN_DEFAULT:
+		store.info_checks_passed &= has_column && !has_new_name && !has_type && adds;
+		rendered += "set default " + RenderPath(info) + " " +
+		            (has_default ? Text(default_sql, default_length) : std::string("none"));
+		break;
+	case DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_COLUMN_NOT_NULL:
+		store.info_checks_passed &= has_column && !has_new_name && !has_type && !adds;
+		rendered += "set not null " + RenderPath(info);
+		break;
+	case DUCKDB_V2_VCATALOG_TABLE_ALTERATION_DROP_COLUMN_NOT_NULL:
+		store.info_checks_passed &= has_column && !has_new_name && !has_type && !adds;
+		rendered += "drop not null " + RenderPath(info);
+		break;
+	case DUCKDB_V2_VCATALOG_TABLE_ALTERATION_ADD_FIELD:
+		store.info_checks_passed &= has_column && has_new_name && has_type && adds;
+		rendered += "add field " + RenderPath(info) + " " + Text(new_name, new_name_length) + " " +
+		            (has_type ? Render(type) : "?");
+		if (has_default) {
+			rendered += " default " + Text(default_sql, default_length);
+		}
+		break;
+	case DUCKDB_V2_VCATALOG_TABLE_ALTERATION_DROP_FIELD:
+		store.info_checks_passed &= has_column && !has_new_name && !has_type && !adds;
+		rendered += "drop field " + RenderPath(info);
+		break;
+	case DUCKDB_V2_VCATALOG_TABLE_ALTERATION_RENAME_FIELD:
+		store.info_checks_passed &= has_column && has_new_name && !has_type && !adds;
+		rendered += "rename field " + RenderPath(info) + " to " + Text(new_name, new_name_length);
+		break;
+	case DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_PARTITIONED_BY:
+		store.info_checks_passed &= !has_column && !has_new_name && !has_type && !adds;
+		rendered += "partition by (" + RenderKeys(info) + ")";
+		break;
+	case DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_SORTED_BY:
+		store.info_checks_passed &= !has_column && !has_new_name && !has_type && !adds;
+		rendered += "sort by (" + RenderKeys(info) + ")";
+		break;
 	default:
 		rendered += "?";
 		break;
 	}
+	if (kind != DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_PARTITIONED_BY &&
+	    kind != DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_SORTED_BY) {
+		idx_t key_count = 0;
+		store.info_checks_passed &=
+		    duckdb_v2_vcatalog_table_alter_get_key_count(info, &key_count, nullptr) != DUCKDB_V2_ERROR_NONE;
+	}
 	duckdb_v2_logical_type_destroy(&type);
 	store.alterations.push_back(rendered);
+	BuildTable(context, *state, err);
+}
+
+// Records the comment with the one the entry had, applies it to the store and rebuilds the table
+void Comment(duckdb_v2_vcatalog_comment_info_handle info, duckdb_v2_vcatalog_database_handle database,
+             duckdb_v2_vcatalog_transaction_handle, duckdb_v2_vcatalog_entry_handle table,
+             duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	auto state = GetState(database, err);
+	const char *column = nullptr;
+	idx_t column_length = 0;
+	bool on_column = false;
+	const char *text = nullptr;
+	idx_t text_length = 0;
+	bool has_text = false;
+	if (!state ||
+	    duckdb_v2_vcatalog_comment_get_column_name(info, &column, &column_length, &on_column, err) !=
+	        DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_comment_get_text(info, &text, &text_length, &has_text, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &store = *state->store;
+	std::lock_guard<std::mutex> guard(store.lock);
+	// The comment the entry has before the statement
+	const char *old = nullptr;
+	idx_t old_length = 0;
+	bool has_old = false;
+	if (on_column) {
+		auto index = static_cast<idx_t>(
+		    std::find(store.columns.begin(), store.columns.end(), Text(column, column_length)) - store.columns.begin());
+		if (duckdb_v2_vcatalog_entry_get_column_comment(table, index, &old, &old_length, &has_old, err) !=
+		    DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+	} else if (duckdb_v2_vcatalog_entry_get_comment(table, &old, &old_length, &has_old, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto new_text = has_text ? Text(text, text_length) : std::string();
+	store.comments.push_back((on_column ? Text(column, column_length) : std::string("table")) + ": " +
+	                         (has_old ? Text(old, old_length) : std::string("none")) + " -> " +
+	                         (has_text ? new_text : std::string("none")));
+	if (on_column) {
+		store.column_comments[Text(column, column_length)] = new_text;
+		if (!has_text) {
+			store.column_comments.erase(Text(column, column_length));
+		}
+	} else {
+		store.table_comment = new_text;
+	}
 	BuildTable(context, *state, err);
 }
 
@@ -274,6 +453,7 @@ duckdb_v2_vcatalog_handle MakeVCatalog(duckdb_v2_factory_handle factory, Store &
 	REQUIRE(duckdb_v2_vcatalog_set_table_list_callback(vcatalog, TableList, nullptr) == DUCKDB_V2_ERROR_NONE);
 	if (alterable) {
 		REQUIRE(duckdb_v2_vcatalog_set_table_alter_callback(vcatalog, TableAlter, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_vcatalog_set_comment_callback(vcatalog, Comment, nullptr) == DUCKDB_V2_ERROR_NONE);
 	}
 	duckdb_v2_opaque data = {&store, nullptr, nullptr};
 	REQUIRE(duckdb_v2_vcatalog_set_user_data(vcatalog, &data, nullptr) == DUCKDB_V2_ERROR_NONE);
@@ -367,8 +547,8 @@ TEST_CASE("V2 vcatalog alter: what the callback cannot do fails", "[capi_v2][vca
 	SECTION("other alterations are not supported") {
 		AlterFixture f;
 		auto conn = f.fx.conn;
-		REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t ALTER COLUMN a SET DEFAULT 1"), "not supported"));
-		REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t ALTER COLUMN a TYPE VARCHAR"), "not supported"));
+		REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t SET (x = 1)"), "not supported"));
+		REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t ALTER COLUMN a TYPE USING a + 1"), "not supported"));
 		REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t ADD COLUMN g AS (a + 1)"), "generated column"));
 		REQUIRE(f.store.alterations.empty());
 	}
@@ -386,6 +566,105 @@ TEST_CASE("V2 vcatalog alter: what the callback cannot do fails", "[capi_v2][vca
 		AlterFixture f;
 		REQUIRE(duckdb_v2_vcatalog_set_table_alter_callback(nullptr, TableAlter, nullptr) != DUCKDB_V2_ERROR_NONE);
 		REQUIRE(duckdb_v2_vcatalog_table_alter_get_kind(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
+	}
+}
+
+TEST_CASE("V2 vcatalog alter: columns, fields, partitioning and sort order", "[capi_v2][vcatalog]") {
+	AlterFixture f;
+	f.store.struct_type = "STRUCT(x BIGINT, y STRUCT(z BIGINT, w BIGINT)[])";
+	auto conn = f.fx.conn;
+	const char *statements[] = {
+	    "ALTER TABLE db.t ALTER COLUMN a SET DATA TYPE INTEGER",
+	    "ALTER TABLE db.t ALTER COLUMN a TYPE VARCHAR USING a::VARCHAR || 'x'",
+	    "ALTER TABLE db.t ALTER COLUMN s.x TYPE INTEGER",
+	    "ALTER TABLE db.t ALTER COLUMN b SET DEFAULT 7",
+	    "ALTER TABLE db.t ALTER COLUMN b DROP DEFAULT",
+	    "ALTER TABLE db.t ALTER COLUMN b SET NOT NULL",
+	    "ALTER TABLE db.t ALTER COLUMN b DROP NOT NULL",
+	    "ALTER TABLE db.t ADD COLUMN s.v VARCHAR DEFAULT 'v'",
+	    "ALTER TABLE db.t ADD COLUMN s.y.element.u BIGINT",
+	    "ALTER TABLE db.t DROP COLUMN s.y.element.w",
+	    "ALTER TABLE db.t RENAME COLUMN s.x TO x2",
+	    "ALTER TABLE db.t SET PARTITIONED BY (a, year(b))",
+	    "ALTER TABLE db.t RESET PARTITIONED BY",
+	    "ALTER TABLE db.t SET SORTED BY (a DESC NULLS FIRST, b)",
+	    "ALTER TABLE db.t RESET SORTED BY",
+	};
+	for (auto statement : statements) {
+		INFO(statement);
+		REQUIRE(RunSql(conn, statement) == DUCKDB_V2_ERROR_NONE);
+	}
+	REQUIRE(f.store.alterations ==
+	        std::vector<std::string> {
+	            "t: set type a INTEGER", "t: set type a VARCHAR using (CAST(a AS VARCHAR) || 'x')",
+	            "t: set type s.x INTEGER", "t: set default b 7", "t: set default b none", "t: set not null b",
+	            "t: drop not null b", "t: add field s v VARCHAR default 'v'", "t: add field s.y.element u BIGINT",
+	            "t: drop field s.y.element.w", "t: rename field s.x to x2", "t: partition by (a, \"year\"(b))",
+	            "t: partition by ()", "t: sort by (a DESC NULLS FIRST, b)", "t: sort by ()"});
+	REQUIRE(f.store.info_checks_passed);
+}
+
+TEST_CASE("V2 vcatalog alter: DuckDB checks the columns and fields", "[capi_v2][vcatalog]") {
+	AlterFixture f;
+	f.store.struct_type = "STRUCT(x BIGINT, y STRUCT(z BIGINT)[])";
+	auto conn = f.fx.conn;
+	REQUIRE(RunSql(conn, "ALTER TABLE db.t ADD COLUMN IF NOT EXISTS s.x BIGINT") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "ALTER TABLE db.t DROP COLUMN IF EXISTS s.missing") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(f.store.alterations.empty());
+	REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t ALTER COLUMN z TYPE INTEGER"), "does not have a column"));
+	REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t ALTER COLUMN z SET DEFAULT 1"), "does not have a column"));
+	REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t ALTER COLUMN z SET NOT NULL"), "does not have a column"));
+	REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t ALTER COLUMN s.q DROP NOT NULL"), "does not have a field"));
+	REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t ADD COLUMN s.x BIGINT"), "already exists"));
+	REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t ADD COLUMN a.x BIGINT"), "is not a struct"));
+	REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t ADD COLUMN s.q.r BIGINT"), "does not have a field"));
+	REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t DROP COLUMN s.q"), "does not have a field"));
+	REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t DROP COLUMN s.y.element.z"), "last field"));
+	REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t RENAME COLUMN s.x TO y"), "already exists"));
+	REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t RENAME COLUMN s.q TO r"), "does not have a field"));
+	REQUIRE(f.store.alterations.empty());
+}
+
+// Whether the comments of the table and its columns, as DuckDB shows them, are `expected`
+bool CommentsAre(duckdb_v2_connection_handle conn, const std::string &expected) {
+	return Rows(conn, "SELECT 1 WHERE coalesce((SELECT comment FROM duckdb_tables() WHERE database_name = 'db'), "
+	                  "'none') || '/' || (SELECT string_agg(column_name || '=' || coalesce(comment, 'none'), ',' "
+	                  "ORDER BY column_index) FROM duckdb_columns() WHERE database_name = 'db') = '" +
+	                      expected + "'") == 1;
+}
+
+TEST_CASE("V2 vcatalog alter: COMMENT ON goes to the comment callback", "[capi_v2][vcatalog]") {
+	AlterFixture f;
+	auto conn = f.fx.conn;
+	REQUIRE(RunSql(conn, "COMMENT ON TABLE db.t IS 'the table'") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "COMMENT ON COLUMN db.t.A IS 'first'") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(CommentsAre(conn, "the table/a=first,b=none"));
+	REQUIRE(RunSql(conn, "COMMENT ON TABLE db.t IS 'renamed'") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "COMMENT ON COLUMN db.t.a IS NULL") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "COMMENT ON TABLE db.t IS NULL") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(f.store.comments == std::vector<std::string> {"table: none -> the table", "a: none -> first",
+	                                                      "table: the table -> renamed", "a: first -> none",
+	                                                      "table: renamed -> none"});
+	REQUIRE(CommentsAre(conn, "none/a=none,b=none"));
+
+	// DuckDB checks the entry and the column before the callback
+	f.store.comments.clear();
+	REQUIRE(Contains(ErrorText(conn, "COMMENT ON TABLE db.missing IS 'x'"), "missing"));
+	REQUIRE(Contains(ErrorText(conn, "COMMENT ON VIEW db.t IS 'x'"), "is of type"));
+	REQUIRE(Contains(ErrorText(conn, "COMMENT ON COLUMN db.t.z IS 'x'"), "z"));
+	REQUIRE(f.store.comments.empty());
+
+	SECTION("without a comment callback, setting a comment is not supported") {
+		AlterFixture plain(false);
+		REQUIRE(Contains(ErrorText(plain.fx.conn, "COMMENT ON TABLE db.t IS 'x'"),
+		                 "Setting comments is not supported in valter databases"));
+	}
+	SECTION("the getters check their arguments") {
+		REQUIRE(duckdb_v2_vcatalog_set_comment_callback(nullptr, Comment, nullptr) != DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_vcatalog_comment_get_text(nullptr, nullptr, nullptr, nullptr, nullptr) !=
+		        DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_vcatalog_entry_get_comment(nullptr, nullptr, nullptr, nullptr, nullptr) !=
+		        DUCKDB_V2_ERROR_NONE);
 	}
 }
 
