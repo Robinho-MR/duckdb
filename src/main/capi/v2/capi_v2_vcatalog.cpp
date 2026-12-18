@@ -9,6 +9,7 @@
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/bind_helpers.hpp"
+#include "duckdb/common/multi_file/multi_file_reader.hpp"
 #include "duckdb/common/reference_map.hpp"
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
@@ -201,14 +202,53 @@ static auto Convert(CV2VCatalogScan *scan) -> duckdb_v2_vcatalog_scan_handle {
 static constexpr column_t CV2_VCATALOG_ROW_ID_INDEX =
     UINT64_C(9223372036854775808) + DUCKDB_V2_TABLE_VIRTUAL_COLUMN_ROW_ID;
 
+//! The API's index of a virtual column and the engine's id of it, where they differ: the `rowid`, and the virtual
+//! columns of the reader a table in reader mode is scanned with
+using CV2VirtualColumnIds = vector<pair<idx_t, column_t>>;
+
 //! The engine's id of a column of the row identity given as the API numbers it
-static auto CV2RowIdentityEngineId(idx_t column) -> column_t {
-	return column == CV2_VCATALOG_ROW_ID_INDEX ? COLUMN_IDENTIFIER_ROW_ID : column;
+static auto CV2RowIdentityEngineId(idx_t column, const CV2VirtualColumnIds &ids) -> column_t {
+	for (auto &entry : ids) {
+		if (entry.first == column) {
+			return entry.second;
+		}
+	}
+	return column;
 }
 
 //! The API's index of a column of the row identity given by its engine id
-static auto CV2RowIdentityIndex(column_t column) -> idx_t {
-	return column == COLUMN_IDENTIFIER_ROW_ID ? CV2_VCATALOG_ROW_ID_INDEX : column;
+static auto CV2RowIdentityIndex(column_t column, const CV2VirtualColumnIds &ids) -> idx_t {
+	for (auto &entry : ids) {
+		if (entry.second == column) {
+			return entry.first;
+		}
+	}
+	return column;
+}
+
+//! The engine's id of a virtual column a table in reader mode declares: one of the reader's virtual columns
+static auto CV2ReaderVirtualColumnId(const Identifier &table, const TableColumn &column) -> column_t {
+	struct ReaderColumn {
+		const char *name;
+		LogicalTypeId type;
+		column_t id;
+	};
+	static constexpr ReaderColumn READER_COLUMNS[] = {
+	    {"filename", LogicalTypeId::VARCHAR, MultiFileReader::COLUMN_IDENTIFIER_FILENAME},
+	    {"file_row_number", LogicalTypeId::BIGINT, MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER},
+	    {"file_index", LogicalTypeId::UBIGINT, MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX}};
+	for (auto &reader_column : READER_COLUMNS) {
+		if (column.name == reader_column.name) {
+			if (column.type.id() != reader_column.type) {
+				throw InvalidInputException("The virtual column %s of the table %s must have the type %s.", column.name,
+				                            table, LogicalTypeIdToString(reader_column.type));
+			}
+			return reader_column.id;
+		}
+	}
+	throw InvalidInputException("The table %s is scanned by a reader, so its virtual columns can only be the reader's "
+	                            "filename, file_row_number and file_index, not %s.",
+	                            table, column.name);
 }
 
 //! A table of a vcatalog schema. Built and owned by the implementation, like its schema.
@@ -216,11 +256,12 @@ class CV2VCatalogTable final : public TableCatalogEntry {
 public:
 	CV2VCatalogTable(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info,
 	                 shared_ptr<CV2UserData> state_p, shared_ptr<const CV2VCatalogScan> scan_p,
-	                 virtual_column_map_t virtual_columns_p, vector<column_t> row_identity_p,
-	                 vector<ColumnValueSource> value_sources_p)
+	                 virtual_column_map_t virtual_columns_p, CV2VirtualColumnIds virtual_column_ids_p,
+	                 vector<column_t> row_identity_p, vector<ColumnValueSource> value_sources_p)
 	    : TableCatalogEntry(catalog, schema, info), state(std::move(state_p)), scan(std::move(scan_p)),
-	      virtual_columns(std::move(virtual_columns_p)), row_identity(std::move(row_identity_p)),
-	      value_sources(std::move(value_sources_p)), columns(std::move(info.columns)) {
+	      virtual_columns(std::move(virtual_columns_p)), virtual_column_ids(std::move(virtual_column_ids_p)),
+	      row_identity(std::move(row_identity_p)), value_sources(std::move(value_sources_p)),
+	      columns(std::move(info.columns)) {
 		D_ASSERT(value_sources.size() == columns.LogicalColumnCount());
 	}
 
@@ -267,6 +308,11 @@ public:
 		return !row_identity.empty();
 	}
 
+	//! The API's index of a virtual column given by its engine id
+	idx_t GetVirtualColumnIndex(column_t column) const {
+		return CV2RowIdentityIndex(column, virtual_column_ids);
+	}
+
 	ColumnValueSource GetColumnValueSource(LogicalIndex column) const override {
 		return value_sources[column.index];
 	}
@@ -308,8 +354,11 @@ public:
 	const shared_ptr<const CV2VCatalogScan> scan;
 
 private:
-	//! Keyed by the engine's ids: the rowid by COLUMN_IDENTIFIER_ROW_ID, the others by their index in the API
+	//! Keyed by the engine's ids: the rowid by COLUMN_IDENTIFIER_ROW_ID, the others by their index in the API, or in
+	//! reader mode by the reader's ids
 	const virtual_column_map_t virtual_columns;
+	//! The virtual columns whose engine id is not their index in the API
+	const CV2VirtualColumnIds virtual_column_ids;
 	//! The engine's ids of the columns of the row identity, in order
 	const vector<column_t> row_identity;
 	//! Who fills in each column a statement does not write
@@ -717,27 +766,41 @@ public:
 			throw InvalidInputException("The table %s has no columns.", info.GetTableName());
 		}
 		virtual_column_map_t virtual_columns;
+		CV2VirtualColumnIds virtual_column_ids;
 		if (has_row_id) {
 			virtual_columns.insert(make_pair(COLUMN_IDENTIFIER_ROW_ID, TableColumn("rowid", LogicalType::ROW_TYPE)));
+			virtual_column_ids.emplace_back(CV2_VCATALOG_ROW_ID_INDEX, COLUMN_IDENTIFIER_ROW_ID);
+		}
+		// A table in reader mode is scanned by the reader, whose virtual columns it declares
+		bool reader_mode = scan && scan->function && CV2IsReaderScanFunction(*scan->function);
+		if (reader_mode && has_row_id) {
+			throw InvalidInputException("The table %s is scanned by a reader, so it cannot have a rowid.",
+			                            info.GetTableName());
 		}
 		for (idx_t i = 0; i < added_virtual_columns.size(); i++) {
-			virtual_columns.insert(make_pair(CV2_VCATALOG_VIRTUAL_COLUMN_START + i, added_virtual_columns[i]));
+			auto index = CV2_VCATALOG_VIRTUAL_COLUMN_START + i;
+			auto id = reader_mode ? CV2ReaderVirtualColumnId(info.GetTableName(), added_virtual_columns[i]) : index;
+			virtual_columns.insert(make_pair(id, added_virtual_columns[i]));
+			if (id != index) {
+				virtual_column_ids.emplace_back(index, id);
+			}
 		}
 		// Virtual columns are told apart from the declared ones by their place among the columns the scan is asked for
-		if (!virtual_columns.empty() && scan && scan->function && !scan->function->projection_pushdown) {
+		if (!virtual_columns.empty() && !reader_mode && scan && scan->function &&
+		    !scan->function->projection_pushdown) {
 			throw InvalidInputException("The table %s has virtual columns, so its scan function requires projection "
 			                            "pushdown.",
 			                            info.GetTableName());
 		}
 		vector<column_t> identity;
 		for (auto column : row_identity) {
-			identity.push_back(CV2RowIdentityEngineId(column));
+			identity.push_back(CV2RowIdentityEngineId(column, virtual_column_ids));
 		}
 		// The table takes the columns of the info it is created from
 		auto table_info = unique_ptr_cast<CreateInfo, CreateTableInfo>(info.Copy());
 		return make_uniq<CV2VCatalogTable>(schema.ParentCatalog(), schema, *table_info, std::move(state),
-		                                   std::move(scan), std::move(virtual_columns), std::move(identity),
-		                                   value_sources);
+		                                   std::move(scan), std::move(virtual_columns), std::move(virtual_column_ids),
+		                                   std::move(identity), value_sources);
 	}
 
 public:
@@ -2393,7 +2456,7 @@ public:
 		}
 		vector<idx_t> identity;
 		for (idx_t i = 0; i < identity_columns.size(); i++) {
-			identity.push_back(CV2RowIdentityIndex(modified->GetRowIdColumns()[i]));
+			identity.push_back(modified->GetVirtualColumnIndex(modified->GetRowIdColumns()[i]));
 			column_types.push_back(children[0].get().GetTypes()[identity_columns[i]]);
 		}
 		CV2VCatalogModifyBeginInfo info(*modified, kind, std::move(table_columns), std::move(identity),
@@ -2753,7 +2816,7 @@ PhysicalOperator &CV2VirtualCatalog::PlanDelete(ClientContext &context, Physical
 		auto column_count = table.GetColumns().PhysicalColumnCount();
 		vector<column_t> order;
 		for (auto &entry : table.GetVirtualColumns()) {
-			order.push_back(CV2RowIdentityIndex(entry.first));
+			order.push_back(table.GetVirtualColumnIndex(entry.first));
 		}
 		for (auto column : order) {
 			idx_t rank = 0;
@@ -4241,7 +4304,7 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_set_column_value(duckdb_v2_vcat
 			source = duckdb::ColumnValueSource::REMOTE_GENERATED;
 			break;
 		default:
-			throw InvalidInputException("Unknown column value kind %d.", static_cast<int>(value));
+			throw duckdb::InvalidInputException("Unknown column value kind %d.", static_cast<int>(value));
 		}
 		Convert(builder)->SetColumnValue(index, source);
 	});
@@ -4437,7 +4500,7 @@ duckdb_v2_vcatalog_table_modify_sink_get_returning_chunk(duckdb_v2_vcatalog_tabl
 	return WithErrorHandler(err, [&]() {
 		auto &modify = *Convert(info);
 		if (!modify.returning_chunk) {
-			throw InvalidInputException("The statement of this modification does not return rows.");
+			throw duckdb::InvalidInputException("The statement of this modification does not return rows.");
 		}
 		*chunk = Convert(modify.returning_chunk.get());
 	});

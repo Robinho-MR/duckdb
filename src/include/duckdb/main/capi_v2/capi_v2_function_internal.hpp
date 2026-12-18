@@ -216,6 +216,8 @@ struct CV2TableScanBindResult {
 //! @throws InvalidInputException When the reader has no parameter of that name
 auto CV2SetReaderOption(const TableFunction &reader, named_argument_map_t &options, const string &name,
                         const Value &value) -> void;
+//! Whether a scan function is in reader mode: it lists the files of a reader
+auto CV2IsReaderScanFunction(const TableFunction &function) -> bool;
 //! The reader a scan function in reader mode lists the files of, looked up in the system catalog. Null for a scan
 //! function that is not in reader mode
 auto CV2LookupTableScanReader(ClientContext &context, const TableFunction &function) -> shared_ptr<const TableFunction>;
