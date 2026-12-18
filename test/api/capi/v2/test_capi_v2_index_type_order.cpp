@@ -22,6 +22,7 @@ constexpr idx_t NEAREST_DESC = 2;
 constexpr idx_t NEAREST_KEY_SECOND = 3;
 constexpr idx_t NEAREST_APPROX = 4;
 constexpr idx_t NEAREST_EQUAL = 5;
+constexpr idx_t NEAREST_APPROX_DESC = 6;
 
 using NearestRow = std::pair<int32_t, int64_t>;
 
@@ -41,6 +42,11 @@ struct NearestRecord {
 	bool fail_scan = false;
 	// Set as the row limit of every scan, if not 0.
 	idx_t row_limit = 0;
+	// Request the row filter in every scan init, and produce only rows of it.
+	bool request_row_filter = false;
+	// The scan callbacks that found a row filter, and the last one they found.
+	idx_t row_filter_scans = 0;
+	std::vector<int64_t> row_filter;
 	idx_t ordered_inits = 0;
 	idx_t filter_inits = 0;
 	idx_t scan_calls = 0;
@@ -137,6 +143,9 @@ void DestroyNearestCursor(void *data) {
 void NearestScanInit(duckdb_v2_index_info_handle info, duckdb_v2_index_scan_init_info_handle init,
                      duckdb_v2_context_handle, duckdb_v2_error_info_handle *) {
 	auto &record = NearestRecordOf(info);
+	if (record.request_row_filter) {
+		duckdb_v2_index_scan_init_info_request_row_filter(init, nullptr);
+	}
 	duckdb_v2_index_scan_keys_handle order = nullptr;
 	duckdb_v2_index_scan_init_info_get_order(init, &order, nullptr);
 	idx_t limit = 0;
@@ -184,7 +193,7 @@ void NearestScanInit(duckdb_v2_index_info_handle info, duckdb_v2_index_scan_init
 		return key_second ? TestDist(q, row.first) : TestDist(row.first, q);
 	};
 	std::sort(rows.begin(), rows.end(), [&](const NearestRow &a, const NearestRow &b) { return dist(a) < dist(b); });
-	if (record.strategy_id == NEAREST_DESC) {
+	if (record.strategy_id == NEAREST_DESC || record.strategy_id == NEAREST_APPROX_DESC) {
 		std::reverse(rows.begin(), rows.end());
 	}
 	auto cursor = new NearestCursor {&record};
@@ -213,9 +222,21 @@ void NearestScan(duckdb_v2_index_info_handle info, duckdb_v2_index_scan_info_han
 	void *data = nullptr;
 	duckdb_v2_vector_get_data_mutable(row_ids, &data, nullptr);
 	auto row_id_data = static_cast<int64_t *>(data);
+	const int64_t *filter = nullptr;
+	idx_t filter_count = 0;
+	bool has_filter = false;
+	duckdb_v2_index_scan_info_get_row_filter(scan, &filter, &filter_count, &has_filter, nullptr);
+	if (has_filter) {
+		record.row_filter_scans++;
+		record.row_filter.assign(filter, filter + filter_count);
+	}
 	idx_t written = 0;
 	while (written < record.batch_size && cursor.offset < cursor.row_ids.size()) {
-		row_id_data[written++] = cursor.row_ids[cursor.offset++];
+		auto row_id = cursor.row_ids[cursor.offset++];
+		if (has_filter && !std::binary_search(filter, filter + filter_count, row_id)) {
+			continue;
+		}
+		row_id_data[written++] = row_id;
 	}
 	record.produced_rows += written;
 	duckdb_v2_index_scan_info_set_count(scan, written, nullptr);
@@ -284,7 +305,7 @@ duckdb_v2_index_strategy_handle AddStrategy(duckdb_v2_index_type_handle type, DU
 	return strategy;
 }
 
-// Registers a nearest index type: exact, or approximate with its one ascending strategy.
+// Registers a nearest index type: exact, or approximate with an ascending and a descending strategy.
 void RegisterNearestType(EnvFixture &fx, const char *name, NearestRecord &record, bool approximate) {
 	duckdb_v2_index_type_handle type = nullptr;
 	REQUIRE(duckdb_v2_index_type_create(fx.factory, &type, nullptr) == DUCKDB_V2_ERROR_NONE);
@@ -302,6 +323,9 @@ void RegisterNearestType(EnvFixture &fx, const char *name, NearestRecord &record
 	if (approximate) {
 		auto strategy = AddStrategy(type, order, NEAREST_APPROX, "test_dist", 0);
 		REQUIRE(duckdb_v2_index_strategy_set_approximate(strategy, true, nullptr) == DUCKDB_V2_ERROR_NONE);
+		auto descending = AddStrategy(type, order, NEAREST_APPROX_DESC, "test_dist", 0);
+		REQUIRE(duckdb_v2_index_strategy_set_approximate(descending, true, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_index_strategy_set_descending(descending, true, nullptr) == DUCKDB_V2_ERROR_NONE);
 	} else {
 		AddStrategy(type, order, NEAREST_ASC, "test_dist", 0);
 		auto descending = AddStrategy(type, order, NEAREST_DESC, "test_dist", 0);
@@ -590,6 +614,64 @@ TEST_CASE("V2 index type: an ordered scan that declines, fails or exceeds its ro
 	REQUIRE(n.record.scan_destroys == 2);
 }
 
+TEST_CASE("V2 index type: an ordered scan with the row filter of the table scan", "[capi_v2][index_type]") {
+	NearestFixture n;
+	auto &conn = n.fx.conn;
+	n.record.request_row_filter = true;
+	const std::string filtered = "SELECT v FROM tbl WHERE v % 40 = 0 ORDER BY test_dist(k, 42) LIMIT 3";
+	// 25 rows pass: the scan produces only those, and one batch holds the result.
+	REQUIRE(QueryBoth(conn, filtered) == std::vector<int32_t> {400, 440, 360});
+	REQUIRE(n.record.ordered_inits == 1);
+	REQUIRE(n.record.scan_calls == 1);
+	REQUIRE(n.record.row_filter_scans == 1);
+	REQUIRE(n.record.row_filter.size() == 25);
+	REQUIRE(std::is_sorted(n.record.row_filter.begin(), n.record.row_filter.end()));
+	REQUIRE(std::adjacent_find(n.record.row_filter.begin(), n.record.row_filter.end()) == n.record.row_filter.end());
+	REQUIRE(QueryBoth(conn, "SELECT unnest(min_by(v, test_dist(k, 42), 3)) FROM tbl WHERE v % 40 = 0") ==
+	        std::vector<int32_t> {400, 440, 360});
+	REQUIRE(n.record.row_filter_scans == 2);
+
+	// Without filters there is no row filter.
+	REQUIRE(QueryBoth(conn, "SELECT v FROM tbl ORDER BY test_dist(k, 42) LIMIT 3") ==
+	        std::vector<int32_t> {420, 410, 430});
+	REQUIRE(n.record.ordered_inits == 3);
+	REQUIRE(n.record.row_filter_scans == 2);
+
+	// No more rows pass than the query needs: they are the result, and the index is not scanned.
+	const auto scan_calls = n.record.scan_calls;
+	REQUIRE(QueryBoth(conn, "SELECT v FROM tbl WHERE v > 950 ORDER BY test_dist(k, 0) LIMIT 10") ==
+	        std::vector<int32_t> {960, 970, 980, 990});
+	REQUIRE(QueryBoth(conn, "SELECT v FROM tbl WHERE v % 1000 = 999 ORDER BY test_dist(k, 0) LIMIT 10").empty());
+	REQUIRE(n.record.ordered_inits == 5);
+	REQUIRE(n.record.scan_calls == scan_calls);
+
+	// A deleted row is not in the row filter; a row the transaction added is scanned with the table.
+	ExecSQL(conn, "DELETE FROM tbl WHERE k = 40");
+	ExecSQL(conn, "DELETE FROM plain WHERE k = 40");
+	ExecSQL(conn, "BEGIN");
+	ExecSQL(conn, "INSERT INTO tbl VALUES (41, 400)");
+	ExecSQL(conn, "INSERT INTO plain VALUES (41, 400)");
+	REQUIRE(QueryBoth(conn, filtered) == std::vector<int32_t> {400, 440, 360});
+	REQUIRE(n.record.row_filter.size() == 24);
+	ExecSQL(conn, "ROLLBACK");
+	REQUIRE(QueryBoth(conn, filtered) == std::vector<int32_t> {440, 360, 480});
+
+	// Without the request, the scan runs as before.
+	n.record.request_row_filter = false;
+	const auto row_filter_scans = n.record.row_filter_scans;
+	REQUIRE(QueryBoth(conn, filtered) == std::vector<int32_t> {440, 360, 480});
+	REQUIRE(n.record.row_filter_scans == row_filter_scans);
+}
+
+TEST_CASE("V2 index type: what the row filter refuses", "[capi_v2][index_type]") {
+	REQUIRE(duckdb_v2_index_scan_init_info_request_row_filter(nullptr, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	const int64_t *row_ids = nullptr;
+	idx_t count = 0;
+	bool present = false;
+	REQUIRE(duckdb_v2_index_scan_info_get_row_filter(nullptr, &row_ids, &count, &present, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+}
+
 TEST_CASE("V2 index type: an approximate order strategy", "[capi_v2][index_type]") {
 	NearestFixture n(true);
 	auto &conn = n.fx.conn;
@@ -608,18 +690,27 @@ TEST_CASE("V2 index type: an approximate order strategy", "[capi_v2][index_type]
 	REQUIRE(QueryInts(conn, "SELECT v FROM tbl ORDER BY test_dist(k, 42) + 1 LIMIT 3") ==
 	        std::vector<int32_t> {410, 430, 400});
 	REQUIRE(n.record.ordered_inits == 4);
+	REQUIRE(n.record.strategy_id == NEAREST_APPROX);
+
+	// A distance spelt as "c - similarity" in ascending order is the similarity in descending order, as
+	// "1 - array_cosine_similarity(a, b)" spells a cosine distance: it matches the descending strategy.
+	REQUIRE(QueryInts(conn, "SELECT v FROM tbl ORDER BY 1 - test_dist(k, 42) LIMIT 2") ==
+	        std::vector<int32_t> {980, 970});
+	REQUIRE(n.record.strategy_id == NEAREST_APPROX_DESC);
+	REQUIRE(QueryInts(conn, "SELECT v FROM tbl ORDER BY -test_dist(k, 42) LIMIT 2") == std::vector<int32_t> {980, 970});
+	REQUIRE(n.record.ordered_inits == 6);
 
 	// Turned off, the query is exact.
 	ExecSQL(conn, "SET enable_approximate_index_scan = false");
 	REQUIRE_FALSE(ExplainMentions(conn, sql, "Index Order Scan"));
 	REQUIRE(QueryBoth(conn, sql) == std::vector<int32_t> {420, 410, 430});
-	REQUIRE(n.record.ordered_inits == 4);
+	REQUIRE(n.record.ordered_inits == 6);
 	// Also for a statement prepared while it was on.
 	ExecSQL(conn, "SET enable_approximate_index_scan = true");
 	ExecSQL(conn, "PREPARE approx_query AS " + sql);
 	ExecSQL(conn, "SET enable_approximate_index_scan = false");
 	REQUIRE(QueryInts(conn, "EXECUTE approx_query") == std::vector<int32_t> {420, 410, 430});
-	REQUIRE(n.record.ordered_inits == 4);
+	REQUIRE(n.record.ordered_inits == 6);
 }
 
 TEST_CASE("V2 index type: exact strategies do not match reversed spellings", "[capi_v2][index_type]") {

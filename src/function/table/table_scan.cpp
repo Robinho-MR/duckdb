@@ -1018,6 +1018,27 @@ TryIndexOrderScanInitGlobal(ClientContext &context, TableFunctionInitInput &inpu
 		}
 	};
 
+	// for an index that asks for them: the committed rows that pass the filters, from a scan of the table
+	index_prefilter_t prefilter;
+	if (input.filters && (input.filters->HasFilters() || input.filters->HasMultiColumnFilters())) {
+		prefilter = [&](unsafe_vector<row_t> &passing) {
+			TableScanState prefilter_state;
+			storage.InitializeScan(context, transaction, prefilter_state, storage_ids, input.filters);
+			DataChunk scanned;
+			scanned.Initialize(context, fetch_types);
+			while (true) {
+				scanned.Reset();
+				if (!prefilter_state.table_state.Scan(transaction, scanned)) {
+					break;
+				}
+				for (auto entry : scanned.data.back().Values<row_t>()) {
+					passing.push_back(entry.GetValue());
+				}
+			}
+			std::sort(passing.begin(), passing.end());
+		};
+	}
+
 	TableFilterSet no_filters;
 	const IndexScanTableInput scan_input {context,
 	                                      columns,
@@ -1035,7 +1056,8 @@ TryIndexOrderScanInitGlobal(ClientContext &context, TableFunctionInitInput &inpu
 		if (!index_type || !HasOrderedScanCallbacks(*index_type)) {
 			continue;
 		}
-		if (IndexScan::TryOrderedScan(scan_input, *index_type, *entry, hint, allow_approximate, filter, row_ids)) {
+		if (IndexScan::TryOrderedScan(scan_input, *index_type, *entry, hint, allow_approximate, filter, prefilter,
+		                              row_ids)) {
 			std::sort(row_ids.begin(), row_ids.end());
 			return DuckIndexScanInitGlobal(context, input, bind_data, std::move(row_ids), std::move(vacuum_lock));
 		}

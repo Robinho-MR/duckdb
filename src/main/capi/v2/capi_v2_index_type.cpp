@@ -849,6 +849,8 @@ struct CV2IndexScanInitInfo {
 	unique_ptr<CV2IndexScanState> scan_state;
 	//! Whether the callback declined the scan
 	bool declined = false;
+	//! Whether the callback requested the row filter
+	bool request_row_filter = false;
 };
 
 static auto Convert(duckdb_v2_index_scan_init_info_handle init) -> CV2IndexScanInitInfo * {
@@ -861,11 +863,14 @@ static auto Convert(CV2IndexScanInitInfo *init) -> duckdb_v2_index_scan_init_inf
 //! One step of a scan as the scan callback sees it
 struct CV2IndexScanInfo {
 	CV2IndexScanInfo(const IndexScanInput &input, Vector &row_ids)
-	    : scan_state(input.state.Cast<CV2IndexScanState>().state.GetData()), row_ids(row_ids) {
+	    : scan_state(input.state.Cast<CV2IndexScanState>().state.GetData()), row_ids(row_ids),
+	      row_filter(input.row_filter) {
 	}
 
 	void *scan_state;
 	Vector &row_ids;
+	//! The row filter the scan init requested, if any
+	optional_ptr<const unsafe_vector<row_t>> row_filter;
 	//! The number of row ids the callback reported
 	idx_t count = 0;
 };
@@ -892,6 +897,7 @@ static unique_ptr<IndexScanState> CV2IndexScanInit(IndexScanInitInput &input) {
 		return nullptr;
 	}
 	input.row_limit = init.row_limit;
+	input.request_row_filter = init.request_row_filter && input.order;
 	if (!init.scan_state) {
 		return make_uniq<CV2IndexScanState>(CV2UserData());
 	}
@@ -1687,6 +1693,12 @@ DUCKDB_V2_ERROR duckdb_v2_index_scan_init_info_get_limit(duckdb_v2_index_scan_in
 	});
 }
 
+DUCKDB_V2_ERROR duckdb_v2_index_scan_init_info_request_row_filter(duckdb_v2_index_scan_init_info_handle init,
+                                                                  duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(init);
+	return WithErrorHandler(err, [&]() { Convert(init)->request_row_filter = true; });
+}
+
 DUCKDB_V2_ERROR duckdb_v2_index_scan_init_info_decline(duckdb_v2_index_scan_init_info_handle init,
                                                        duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(init);
@@ -1747,6 +1759,21 @@ DUCKDB_V2_ERROR duckdb_v2_index_scan_info_set_count(duckdb_v2_index_scan_info_ha
                                                     duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(scan);
 	return WithErrorHandler(err, [&]() { Convert(scan)->count = count; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_index_scan_info_get_row_filter(duckdb_v2_index_scan_info_handle scan, const int64_t **row_ids,
+                                                         idx_t *count, bool *present,
+                                                         duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(scan);
+	DUCKDB_CHECK_ARG(row_ids);
+	DUCKDB_CHECK_ARG(count);
+	DUCKDB_CHECK_ARG(present);
+	return WithErrorHandler(err, [&]() {
+		auto &row_filter = Convert(scan)->row_filter;
+		*present = row_filter ? true : false;
+		*row_ids = row_filter ? row_filter->data() : nullptr;
+		*count = row_filter ? row_filter->size() : 0;
+	});
 }
 
 //----------------------------------------------------------------------------------------------------------------------

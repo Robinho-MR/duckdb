@@ -461,6 +461,9 @@ struct NearestShared {
 	std::vector<idx_t> search_sizes;
 	bool order_ok = false;
 	bool filter_scan_ok = false;
+	bool request_row_filter = false;
+	//! The size of the row filter of the last search, if it had one
+	std::optional<idx_t> row_filter_size;
 };
 
 class NearestScan : public GrowingIndexScan {
@@ -474,14 +477,21 @@ protected:
 	auto Search(idx_t k) -> std::vector<int64_t> override {
 		shared.searches++;
 		shared.search_sizes.push_back(k);
+		auto &row_filter = GetRowFilter();
+		shared.row_filter_size.reset();
+		if (row_filter) {
+			shared.row_filter_size = row_filter->Size();
+		}
 		auto sorted = rows;
 		std::sort(sorted.begin(), sorted.end(),
 		          [&](const std::pair<int32_t, int64_t> &x, const std::pair<int32_t, int64_t> &y) {
 			          return CppDist(x.first, q) < CppDist(y.first, q);
 		          });
 		std::vector<int64_t> result;
-		for (idx_t i = 0; i < sorted.size() && i < k; i++) {
-			result.push_back(sorted[i].second);
+		for (idx_t i = 0; i < sorted.size() && result.size() < k; i++) {
+			if (!row_filter || row_filter->Contains(sorted[i].second)) {
+				result.push_back(sorted[i].second);
+			}
 		}
 		return result;
 	}
@@ -534,6 +544,9 @@ public:
 		                  order->arguments.size() == 1 && init.GetLimit().has_value();
 		if (!shared.order_ok || order->arguments[0].IsNull()) {
 			return nullptr;
+		}
+		if (shared.request_row_filter) {
+			init.RequestRowFilter();
 		}
 		return std::make_unique<NearestScan>(init, rows, order->arguments[0].Get<int32_t>(), shared);
 	}
@@ -637,6 +650,34 @@ TEST_CASE("Stable C++API: an index type with an order strategy", "[cpp_api]") {
 	                    "SELECT v FROM plain ORDER BY cpp_dist(k, 42) LIMIT 3") ==
 	        std::vector<int32_t> {420, 410, 430});
 	REQUIRE(shared.ordered_scans == 5);
+	conn.Execute("RESET disabled_optimizers").Drain();
+
+	// With the row filter of the table scan, one search finds the rows that pass.
+	shared.request_row_filter = true;
+	shared.search_sizes.clear();
+	REQUIRE(CollectBoth(conn, "SELECT v FROM tbl WHERE v % 40 = 0 ORDER BY cpp_dist(k, 42) LIMIT 3",
+	                    "SELECT v FROM plain WHERE v % 40 = 0 ORDER BY cpp_dist(k, 42) LIMIT 3") ==
+	        std::vector<int32_t> {400, 440, 360});
+	REQUIRE(shared.search_sizes == std::vector<idx_t> {3});
+	REQUIRE(shared.row_filter_size == idx_t(25));
+	shared.search_sizes.clear();
+	REQUIRE(CollectBoth(conn, "SELECT v FROM tbl WHERE v % 40 = 0 AND k <> 40 ORDER BY cpp_dist(k, 42) LIMIT 20",
+	                    "SELECT v FROM plain WHERE v % 40 = 0 AND k <> 40 ORDER BY cpp_dist(k, 42) LIMIT 20")
+	            .size() == 20);
+	REQUIRE(shared.search_sizes == std::vector<idx_t> {20});
+	REQUIRE(shared.row_filter_size == idx_t(24));
+	// No more rows pass than the query needs: the index is not searched.
+	shared.search_sizes.clear();
+	REQUIRE(CollectBoth(conn, "SELECT v FROM tbl WHERE v > 950 ORDER BY cpp_dist(k, 0) LIMIT 10",
+	                    "SELECT v FROM plain WHERE v > 950 ORDER BY cpp_dist(k, 0) LIMIT 10") ==
+	        std::vector<int32_t> {960, 970, 980, 990});
+	REQUIRE(shared.search_sizes.empty());
+	// Without filters there is none.
+	REQUIRE(CollectBoth(conn, "SELECT v FROM tbl ORDER BY cpp_dist(k, 42) LIMIT 3",
+	                    "SELECT v FROM plain ORDER BY cpp_dist(k, 42) LIMIT 3") ==
+	        std::vector<int32_t> {420, 410, 430});
+	REQUIRE(shared.search_sizes == std::vector<idx_t> {3});
+	REQUIRE_FALSE(shared.row_filter_size.has_value());
 }
 
 // ---------------------------------------------------------------------------

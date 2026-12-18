@@ -263,6 +263,9 @@ struct IndexScanInitInput {
 	//! For an ordered scan: the number of rows the query needs (LIMIT + OFFSET). A hint: the scan may be asked for
 	//! more.
 	optional_idx limit;
+	//! Set by scan init of an ordered scan to receive the rows that pass the filters of the table scan as the row
+	//! filter of its scan. Ignored for a scan of filters, and for a table scan without filters.
+	bool request_row_filter = false;
 };
 
 struct IndexScanInput {
@@ -272,6 +275,9 @@ struct IndexScanInput {
 	//! Extra information of the index type, if any
 	optional_ptr<IndexTypeInfo> index_info;
 	IndexScanState &state;
+	//! For an ordered scan that requested it: the sorted, distinct row ids of the rows that pass the filters of the
+	//! table scan. It holds every row of the index that passes them, and may hold rows the index does not.
+	optional_ptr<const unsafe_vector<row_t>> row_filter = nullptr;
 };
 
 //! Returns the state of a scan that may use any of the scan keys, or nullptr to decline: the index cannot use them
