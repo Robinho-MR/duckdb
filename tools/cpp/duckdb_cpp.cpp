@@ -1387,6 +1387,12 @@ auto Context::InterruptCheck() const -> void {
 	CheckedAPICall(duckdb_v2_context_interrupt_check, handle());
 }
 
+auto Context::GetTransactionStartTime() const -> timestamp_tz_t {
+	timestamp_tz_t result;
+	CheckedAPICall(duckdb_v2_context_get_transaction_start_time, handle(), &result.micros);
+	return result;
+}
+
 //----------------------------------------------------------------------------------------------------------------------
 // Extension
 //----------------------------------------------------------------------------------------------------------------------
