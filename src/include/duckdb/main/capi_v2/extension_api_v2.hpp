@@ -2295,6 +2295,11 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_set_window_init_callback)
 	(duckdb_v2_aggregate_function_handle function, duckdb_v2_aggregate_function_window_init_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_stats_get_max_cardinality)
+	(duckdb_v2_aggregate_function_stats_info_handle info, bool *has_max_cardinality, idx_t *max_cardinality,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_stats_set_bind_data)
+	(duckdb_v2_aggregate_function_stats_info_handle info, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_update_get_arena)
 	(duckdb_v2_aggregate_function_update_info_handle info, duckdb_v2_arena_handle *arena,
 	 duckdb_v2_error_info_handle *err);
@@ -2342,6 +2347,8 @@ typedef struct {
 	(duckdb_v2_context_handle context, uint64_t *seed, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_context_random_set_seed)
 	(duckdb_v2_context_handle context, uint64_t seed, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_stats_set_bind_data)
+	(duckdb_v2_scalar_function_stats_info_handle info, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_window_partition_get_info)
 	(duckdb_v2_window_partition_handle partition, duckdb_v2_window_partition_info *out_info,
 	 duckdb_v2_error_info_handle *err);
@@ -3361,6 +3368,9 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_aggregate_function_set_window_callback = duckdb_v2_aggregate_function_set_window_callback;
 	result.duckdb_v2_aggregate_function_set_window_init_callback =
 	    duckdb_v2_aggregate_function_set_window_init_callback;
+	result.duckdb_v2_aggregate_function_stats_get_max_cardinality =
+	    duckdb_v2_aggregate_function_stats_get_max_cardinality;
+	result.duckdb_v2_aggregate_function_stats_set_bind_data = duckdb_v2_aggregate_function_stats_set_bind_data;
 	result.duckdb_v2_aggregate_function_update_get_arena = duckdb_v2_aggregate_function_update_get_arena;
 	result.duckdb_v2_aggregate_function_window_get_arena = duckdb_v2_aggregate_function_window_get_arena;
 	result.duckdb_v2_aggregate_function_window_get_bind_data = duckdb_v2_aggregate_function_window_get_bind_data;
@@ -3384,6 +3394,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_context_get_transaction_start_time = duckdb_v2_context_get_transaction_start_time;
 	result.duckdb_v2_context_random_next_seed = duckdb_v2_context_random_next_seed;
 	result.duckdb_v2_context_random_set_seed = duckdb_v2_context_random_set_seed;
+	result.duckdb_v2_scalar_function_stats_set_bind_data = duckdb_v2_scalar_function_stats_set_bind_data;
 	result.duckdb_v2_window_partition_get_info = duckdb_v2_window_partition_get_info;
 	result.duckdb_v2_window_partition_get_input = duckdb_v2_window_partition_get_input;
 	return result;
