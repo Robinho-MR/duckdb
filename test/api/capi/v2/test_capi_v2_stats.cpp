@@ -1969,4 +1969,172 @@ TEST_CASE("V2 stats: the output of stats() sets the statistics it shows", "[capi
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Bind data written from the stats callback. stats_agg_card(x INTEGER) -> BIGINT finalizes to its bind data, which
+// the stats callback sets to 10 * the input cardinality bound, or -1 without one. stats_scalar_bind_data(x INTEGER)
+// -> INTEGER has no bind callback; its stats callback sets 42 for exec to write.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+void StatsDeleteInt64(void *ptr) {
+	delete static_cast<int64_t *>(ptr);
+}
+
+bool StatsEqualsInt64(void *a, void *b) {
+	return *static_cast<int64_t *>(a) == *static_cast<int64_t *>(b);
+}
+
+void CardAggFinalize(duckdb_v2_aggregate_function_finalize_info_handle info, duckdb_v2_error_info_handle *err) {
+	idx_t count = 0;
+	idx_t offset = 0;
+	void *bind_data = nullptr;
+	duckdb_v2_vector_handle result = nullptr;
+	void *raw = nullptr;
+	if (duckdb_v2_aggregate_function_finalize_get_bind_data(info, &bind_data, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_finalize_get_state_count(info, &count, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_finalize_get_result(info, &result, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_finalize_get_result_offset(info, &offset, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_data_mutable(result, &raw, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	for (idx_t i = 0; i < count; i++) {
+		static_cast<int64_t *>(raw)[offset + i] = bind_data ? *static_cast<int64_t *>(bind_data) : -2;
+	}
+}
+
+void CardAggStatsCb(duckdb_v2_aggregate_function_stats_info_handle info, duckdb_v2_context_handle,
+                    duckdb_v2_error_info_handle *err) {
+	g_stats_observed.calls++;
+	bool has_max = false;
+	idx_t max_cardinality = 0;
+	if (duckdb_v2_aggregate_function_stats_get_max_cardinality(info, &has_max, &max_cardinality, err) !=
+	    DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto *value = new int64_t(has_max ? static_cast<int64_t>(max_cardinality) * 10 : -1);
+	duckdb_v2_opaque data = {value, StatsDeleteInt64, StatsEqualsInt64};
+	if (duckdb_v2_aggregate_function_stats_set_bind_data(info, &data, err) != DUCKDB_V2_ERROR_NONE) {
+		delete value;
+		return;
+	}
+	// Later reads in the same callback see the new bind data
+	void *read_back = nullptr;
+	if (duckdb_v2_aggregate_function_stats_get_bind_data(info, &read_back, err) == DUCKDB_V2_ERROR_NONE) {
+		g_stats_observed.user_data = read_back == value ? value : nullptr;
+	}
+}
+
+void RegisterCardAgg(duckdb_v2_connection_handle conn) {
+	auto integer = MakeType(FactoryOf(conn), DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
+	auto bigint = MakeType(FactoryOf(conn), DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
+	duckdb_v2_aggregate_function_handle function = nullptr;
+	REQUIRE(duckdb_v2_aggregate_function_create(FactoryOf(conn), &function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	std::string_view name = "stats_agg_card";
+	REQUIRE(duckdb_v2_aggregate_function_set_name(function, name.data(), name.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_function_signature_handle sig = nullptr;
+	REQUIRE(duckdb_v2_aggregate_function_get_signature(function, &sig, nullptr) == DUCKDB_V2_ERROR_NONE);
+	std::string_view param = "x";
+	REQUIRE(duckdb_v2_function_signature_add_parameter(sig, param.data(), param.size(), integer, nullptr,
+	                                                   DUCKDB_V2_FUNCTION_PARAMETER_KIND_STANDARD,
+	                                                   nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_function_signature_set_return_type(sig, bigint, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_size_callback(function, StatsAggSize, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_init_callback(function, StatsAggInit, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_update_callback(function, StatsAggUpdate, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_combine_callback(function, StatsAggCombine, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_finalize_callback(function, CardAggFinalize, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_stats_callback(function, CardAggStatsCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_aggregate_function(conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_aggregate_function_destroy(&function);
+	duckdb_v2_logical_type_destroy(&integer);
+	duckdb_v2_logical_type_destroy(&bigint);
+}
+
+void BindDataScalarExecCb(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_context_handle,
+                          duckdb_v2_error_info_handle *err) {
+	void *bind_data = nullptr;
+	duckdb_v2_vector_handle out = nullptr;
+	idx_t count = 0;
+	void *raw = nullptr;
+	if (duckdb_v2_scalar_function_exec_get_bind_data(info, &bind_data, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_exec_get_result(info, &out, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_exec_get_row_count(info, &count, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_data_mutable(out, &raw, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	for (idx_t i = 0; i < count; i++) {
+		static_cast<int32_t *>(raw)[i] = bind_data ? static_cast<int32_t>(*static_cast<int64_t *>(bind_data)) : -2;
+	}
+}
+
+void BindDataScalarStatsCb(duckdb_v2_scalar_function_stats_info_handle info, duckdb_v2_context_handle,
+                           duckdb_v2_error_info_handle *err) {
+	g_stats_observed.calls++;
+	auto *value = new int64_t(42);
+	duckdb_v2_opaque data = {value, StatsDeleteInt64, StatsEqualsInt64};
+	if (duckdb_v2_scalar_function_stats_set_bind_data(info, &data, err) != DUCKDB_V2_ERROR_NONE) {
+		delete value;
+	}
+}
+
+void RegisterBindDataScalar(duckdb_v2_connection_handle conn) {
+	auto integer = MakeType(FactoryOf(conn), DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
+	duckdb_v2_scalar_function_handle function = nullptr;
+	REQUIRE(duckdb_v2_scalar_function_create(FactoryOf(conn), &function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	std::string_view name = "stats_scalar_bind_data";
+	REQUIRE(duckdb_v2_scalar_function_set_name(function, name.data(), name.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_function_signature_handle sig = nullptr;
+	REQUIRE(duckdb_v2_scalar_function_get_signature(function, &sig, nullptr) == DUCKDB_V2_ERROR_NONE);
+	std::string_view param = "x";
+	REQUIRE(duckdb_v2_function_signature_add_parameter(sig, param.data(), param.size(), integer, nullptr,
+	                                                   DUCKDB_V2_FUNCTION_PARAMETER_KIND_STANDARD,
+	                                                   nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_function_signature_set_return_type(sig, integer, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_exec_callback(function, BindDataScalarExecCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_stats_callback(function, BindDataScalarStatsCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_scalar_function(conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_scalar_function_destroy(&function);
+	duckdb_v2_logical_type_destroy(&integer);
+}
+
+} // namespace
+
+TEST_CASE("V2 stats: stats callbacks read the cardinality and replace the bind data", "[capi_v2][stats]") {
+	EnvFixture fx;
+	StatsCreateTables(fx.conn);
+	RegisterCardAgg(fx.conn);
+	RegisterBindDataScalar(fx.conn);
+
+	// Three rows bound the input of the call site, and of every group
+	g_stats_observed = {};
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT stats_agg_card(i) FROM t") == 30);
+	REQUIRE(g_stats_observed.calls > 0);
+	REQUIRE(g_stats_observed.user_data != nullptr);
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT max(c) FROM (SELECT stats_agg_card(i) AS c FROM t GROUP BY i % 2)") == 30);
+
+	// A table function without a cardinality gives no bound
+	static StatsMode untouched;
+	RegisterStatsPair(fx.conn, "stats_card_source", &untouched);
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT stats_agg_card(a) FROM stats_card_source()") == -1);
+
+	// Without a bind callback, exec reads the bind data the stats callback set
+	g_stats_observed = {};
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT sum(stats_scalar_bind_data(i))::BIGINT FROM t") == 126);
+	REQUIRE(g_stats_observed.calls > 0);
+
+	bool has_max = false;
+	idx_t max_cardinality = 0;
+	duckdb_v2_opaque data = {nullptr, nullptr, nullptr};
+	REQUIRE(duckdb_v2_aggregate_function_stats_get_max_cardinality(nullptr, &has_max, &max_cardinality, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_aggregate_function_stats_set_bind_data(nullptr, &data, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_scalar_function_stats_set_bind_data(nullptr, &data, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+}
+
 } // namespace test_capi_v2

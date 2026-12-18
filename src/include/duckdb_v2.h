@@ -11416,6 +11416,55 @@ duckdb_v2_aggregate_function_stats_get_result_stats(duckdb_v2_aggregate_function
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Returns an upper bound on the number of input rows of the call site, when the optimizer has one.
+ *
+ * The bound covers all input rows together, so it also bounds the rows of every group. With the bounds of an argument
+ * it proves that, e.g., a sum cannot overflow a narrower accumulator, or narrows the result statistics. When the
+ * optimizer knows no bound, `has_max_cardinality` is set to false and `max_cardinality` is left untouched.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The stats info handle.
+ * @param has_max_cardinality Receives whether the optimizer knows an upper bound.
+ * @param max_cardinality Receives the upper bound, when there is one.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_stats_get_max_cardinality(
+    duckdb_v2_aggregate_function_stats_info_handle info, bool *has_max_cardinality, idx_t *max_cardinality,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Replaces the bind data of the call site with bind data derived from the statistics.
+ *
+ * The stats callback runs once the query is optimized far enough for its statistics to be known, after the bind
+ * callback and before the call site runs. Bind data set here is what every later callback of the call site receives, in
+ * place of the bind callback's: e.g. a value range read from the argument statistics, or the choice of a faster code
+ * path that the statistics prove safe. Build it from the current bind data, which stays valid until this call. The
+ * state type of the call site does not change. Statistics are not part of a serialized plan, and the stats callback
+ * only runs when the optimizer propagates statistics: every other callback must also work with the bind data of the
+ * bind callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The stats info handle.
+ * @param data Opaque handle bundling the bind data pointer plus optional destructor and equality callbacks, as for
+ * `duckdb_v2_function_bind_set_bind_data()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_stats_set_bind_data(
+    duckdb_v2_aggregate_function_stats_info_handle info, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Registers the aggregate function, making it available for use in SQL queries.
  *
  * The function is registered on the connection's database, visible to every connection, in the connection's
@@ -16292,6 +16341,31 @@ duckdb_v2_scalar_function_stats_get_arg_stats(duckdb_v2_scalar_function_stats_in
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_stats_get_result_stats(
     duckdb_v2_scalar_function_stats_info_handle info, duckdb_v2_stats_handle *stats, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Replaces the bind data of the call site with bind data derived from the statistics, also for a function without a
+ * bind callback.
+ *
+ * Bind data set here is what every later callback of the call site receives, in place of the bind callback's: e.g. the
+ * statistics of an argument rendered as a value, or the choice of a faster code path that the statistics prove safe.
+ * Build it from the current bind data, which stays valid until this call. Statistics are not part of a serialized plan,
+ * and the stats callback only runs when the optimizer propagates statistics: every other callback must also work with
+ * the bind data of the bind callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The stats info handle.
+ * @param data Opaque handle bundling the bind data pointer plus optional destructor and equality callbacks, as for
+ * `duckdb_v2_scalar_function_bind_set_bind_data()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_stats_set_bind_data(
+    duckdb_v2_scalar_function_stats_info_handle info, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE

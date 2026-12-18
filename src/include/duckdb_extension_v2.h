@@ -2331,6 +2331,13 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_stats_get_max_cardinality)
+	(duckdb_v2_aggregate_function_stats_info_handle info, bool *has_max_cardinality, idx_t *max_cardinality,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_stats_set_bind_data)
+	(duckdb_v2_aggregate_function_stats_info_handle info, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_stats_set_bind_data)
+	(duckdb_v2_scalar_function_stats_info_handle info, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5298,6 +5305,16 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_get_expected_column_type                                                         \
 	duckdb_ext_api.duckdb_v2_table_function_bind_get_expected_column_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_stats_get_max_cardinality                                                         \
+	duckdb_ext_api.duckdb_v2_aggregate_function_stats_get_max_cardinality
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_stats_set_bind_data duckdb_ext_api.duckdb_v2_aggregate_function_stats_set_bind_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_scalar_function_stats_set_bind_data duckdb_ext_api.duckdb_v2_scalar_function_stats_set_bind_data
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

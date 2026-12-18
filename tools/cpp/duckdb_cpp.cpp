@@ -4335,6 +4335,13 @@ void *ScalarFunction::StatsInput::GetBindDataInternal() const {
 	return RequireBindData(bind_data);
 }
 
+void ScalarFunction::StatsInput::SetBindDataInternal(void *data, bool (*equals)(void *a, void *b),
+                                                     void (*destructor)(void *)) {
+	duckdb_v2_opaque opaque {data, destructor, equals};
+	CheckedAPICall(duckdb_v2_scalar_function_stats_set_bind_data,
+	               static_cast<duckdb_v2_scalar_function_stats_info_handle>(args), &opaque);
+}
+
 void *ScalarFunction::StatsInput::GetUserDataInternal() const {
 	void *user_data = nullptr;
 	CheckedAPICall(duckdb_v2_scalar_function_stats_get_user_data,
@@ -4941,6 +4948,25 @@ void *AggregateFunction::StatsInput::GetBindDataInternal() const {
 	CheckedAPICall(duckdb_v2_aggregate_function_stats_get_bind_data,
 	               static_cast<duckdb_v2_aggregate_function_stats_info_handle>(args), &bind_data);
 	return RequireAggregateBindData(bind_data);
+}
+
+auto AggregateFunction::StatsInput::GetMaxCardinality() const -> std::optional<idx_t> {
+	bool has_max_cardinality = false;
+	idx_t max_cardinality = 0;
+	CheckedAPICall(duckdb_v2_aggregate_function_stats_get_max_cardinality,
+	               static_cast<duckdb_v2_aggregate_function_stats_info_handle>(args), &has_max_cardinality,
+	               &max_cardinality);
+	if (!has_max_cardinality) {
+		return std::nullopt;
+	}
+	return max_cardinality;
+}
+
+void AggregateFunction::StatsInput::SetBindDataInternal(void *data, bool (*equals)(void *a, void *b),
+                                                        void (*destructor)(void *)) {
+	duckdb_v2_opaque opaque {data, destructor, equals};
+	CheckedAPICall(duckdb_v2_aggregate_function_stats_set_bind_data,
+	               static_cast<duckdb_v2_aggregate_function_stats_info_handle>(args), &opaque);
 }
 
 void *AggregateFunction::StatsInput::GetUserDataInternal() const {
