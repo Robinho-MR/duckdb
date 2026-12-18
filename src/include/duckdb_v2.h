@@ -25397,6 +25397,36 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_set_column_comment
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Makes the table being built forward to a table of another attached database.
+ *
+ * A statement that reads or writes a forwarding table -- `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `MERGE INTO` --
+ * binds to the target instead: it scans, writes and checks the constraints of the target, and its `AT` clause applies
+ * to the target. Column references still name the forwarding table, e.g. `cat.sch.tbl.col`. The target is resolved each
+ * time a statement binds, so it may be attached by the find callback that returns the forwarding table, e.g. through
+ * `duckdb_v2_connection_create_in_transaction()`. A statement fails when the target does not exist, is a view, belongs
+ * to the database of the forwarding table, or forwards itself.
+ *
+ * Everything else stays with the forwarding table: listing it, its columns and comments, `DROP`, `ALTER` and `COMMENT
+ * ON` reach this catalog's callbacks, as does `CREATE TABLE ... AS`, which writes the table it creates through the
+ * modify callbacks. The scan, the virtual columns and the row identity of a forwarding table are not used. Calling this
+ * again replaces the target.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param builder The builder of the table.
+ * @param target The target, of exactly three parts -- database, schema and table -- whose database is not the one of
+ * this catalog. Borrowed and copied.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_set_forward(
+    duckdb_v2_vcatalog_table_builder_handle builder, duckdb_v2_qname_handle target, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Builds a table entry.
  *
  * The entry receives the name, the columns, the scan and the state of the builder. A table needs at least one column:

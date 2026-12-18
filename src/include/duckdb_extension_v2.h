@@ -2400,6 +2400,8 @@ typedef struct {
 	(duckdb_v2_vcatalog_table_modify_sink_info_handle info, void **data, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_transaction_begin_get_start_time)
 	(duckdb_v2_vcatalog_transaction_begin_info_handle info, int64_t *micros, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_builder_set_forward)
+	(duckdb_v2_vcatalog_table_builder_handle builder, duckdb_v2_qname_handle target, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5460,6 +5462,9 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_transaction_begin_get_start_time                                                            \
 	duckdb_ext_api.duckdb_v2_vcatalog_transaction_begin_get_start_time
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_builder_set_forward duckdb_ext_api.duckdb_v2_vcatalog_table_builder_set_forward
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

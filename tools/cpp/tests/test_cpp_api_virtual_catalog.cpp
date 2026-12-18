@@ -279,6 +279,19 @@ public:
 			main->tables["checked"] = std::make_unique<MemTable>(*main, checked, 10, rows);
 		}
 
+		// The table fwd forwards to the database.schema.table the option names
+		auto forward = input.GetOption("forward");
+		if (forward) {
+			auto target = forward->ToText();
+			auto first = target.find('.');
+			auto second = target.find('.', first + 1);
+			VirtualTableInfo forwarding("fwd");
+			forwarding.AddColumn("i", factory.ParseType("INTEGER"));
+			forwarding.SetForward(target.substr(0, first), target.substr(first + 1, second - first - 1),
+			                      target.substr(second + 1));
+			main->tables["fwd"] = std::make_unique<MemTable>(*main, forwarding, 0, 0);
+		}
+
 		VirtualViewInfo doubled("doubled", "SELECT value * 2 AS twice FROM numbers");
 		doubled.SetComment("twice the numbers");
 		main->views["doubled"] = std::make_unique<VirtualViewEntry>(*main, doubled);
@@ -802,6 +815,41 @@ TEST_CASE("Stable C++API: virtual catalog transactions", "[cpp_api][cpp_api_vcat
 	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.numbers") == 3);
 	conn.Execute("COMMIT").Drain();
 	REQUIRE(observed.auto_commit_begins == auto_commit + 1);
+}
+
+TEST_CASE("Stable C++API: virtual catalog forwarding tables", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	conn.Execute("CREATE TABLE target (i INTEGER)").Drain();
+	conn.Execute("INSERT INTO target VALUES (1), (2), (3)").Drain();
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem, forward 'memory.main.target')").Drain();
+
+	SECTION("statements bind to the target") {
+		REQUIRE(QueryBigint(conn, "SELECT sum(fwd.i)::BIGINT FROM mem.main.fwd") == 6);
+		conn.Execute("INSERT INTO mem.main.fwd VALUES (4)").Drain();
+		conn.Execute("UPDATE mem.main.fwd SET i = i * 10 WHERE i = 4").Drain();
+		conn.Execute("DELETE FROM mem.main.fwd WHERE i = 1").Drain();
+		REQUIRE(QueryBigint(conn, "SELECT sum(i)::BIGINT FROM target") == 45);
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'mem' AND "
+		                          "table_name = 'fwd'") == 1);
+	}
+	SECTION("in a transaction") {
+		conn.Execute("BEGIN").Drain();
+		conn.Execute("INSERT INTO mem.main.fwd VALUES (4)").Drain();
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.main.fwd") == 4);
+		conn.Execute("ROLLBACK").Drain();
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM target") == 3);
+	}
+	SECTION("a target that forwards itself") {
+		conn.Execute("ATTACH 'y' AS chained (TYPE vmem, forward 'mem.main.fwd')").Drain();
+		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM chained.main.fwd").Drain(),
+		                    Catch::Contains("does not forward"));
+	}
+	SECTION("a target in the same database") {
+		REQUIRE_THROWS_WITH(conn.Execute("ATTACH 'z' AS self (TYPE vmem, forward 'self.main.numbers')").Drain(),
+		                    Catch::Contains("another database"));
+	}
 }
 
 TEST_CASE("Stable C++API: virtual catalog DDL", "[cpp_api][cpp_api_vcatalog]") {

@@ -23,6 +23,7 @@
 #include "duckdb/catalog/catalog_entry/table_column_type.hpp"
 #include "duckdb/catalog/catalog_entry/column_dependency_manager.hpp"
 #include "duckdb/common/table_column.hpp"
+#include "duckdb/parser/qualified_name.hpp"
 
 namespace duckdb {
 
@@ -113,6 +114,11 @@ public:
 	//! Whether this table should be bound like a DuckDB table. Entries that are not a DuckTableEntry can also
 	//! return true (e.g. to have DML bound with the DuckDB table layout), so use TryGetDuckTableEntry() instead of
 	//! casting.
+	//! The fully qualified table of another database that statements reading or writing this table bind to instead
+	virtual optional_ptr<const QualifiedName> GetForwardTarget() const {
+		return nullptr;
+	}
+
 	virtual bool IsDuckTable() const {
 		return false;
 	}

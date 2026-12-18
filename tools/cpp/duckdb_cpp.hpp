@@ -9277,6 +9277,15 @@ public:
 		return *this;
 	}
 
+	/// Makes the table forward to `database.schema.table`, a table of another attached database. `SELECT`,
+	/// `INSERT`, `UPDATE`, `DELETE` and `MERGE INTO` bind to the target, resolved each time a statement binds, while
+	/// column references still name this table. Listing, `DROP`, `ALTER`, `COMMENT ON` and `CREATE TABLE ... AS` stay
+	/// with this table. Its scan function, virtual columns and row identity are not used.
+	auto SetForward(std::string database, std::string schema, std::string table) & -> VirtualTableInfo & {
+		forward_target = {std::move(database), std::move(schema), std::move(table)};
+		return *this;
+	}
+
 	/// Sets how the table is read. Borrowed until the table is built. A table without one cannot be read.
 	auto SetScanFunction(const VirtualScanFunction &function) & -> VirtualTableInfo & {
 		scan_function = &function;
@@ -9331,6 +9340,7 @@ private:
 	std::optional<std::vector<idx_t>> row_identity;
 	bool has_row_id = false;
 	const VirtualScanFunction *scan_function = nullptr;
+	std::vector<std::string> forward_target;
 };
 
 /// A table of a schema of a virtual catalog. Derive from it to carry the state of the table and to bind its scans.

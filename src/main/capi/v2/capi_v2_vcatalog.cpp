@@ -193,10 +193,15 @@ class CV2VCatalogTable final : public TableCatalogEntry {
 public:
 	CV2VCatalogTable(Catalog &catalog, SchemaCatalogEntry &schema, CreateTableInfo &info,
 	                 shared_ptr<CV2UserData> state_p, shared_ptr<const CV2VCatalogScan> scan_p,
-	                 virtual_column_map_t virtual_columns_p, vector<column_t> row_identity_p)
+	                 virtual_column_map_t virtual_columns_p, vector<column_t> row_identity_p,
+	                 unique_ptr<QualifiedName> forward_target_p)
 	    : TableCatalogEntry(catalog, schema, info), state(std::move(state_p)), scan(std::move(scan_p)),
 	      virtual_columns(std::move(virtual_columns_p)), row_identity(std::move(row_identity_p)),
-	      columns(std::move(info.columns)) {
+	      columns(std::move(info.columns)), forward_target(std::move(forward_target_p)) {
+	}
+
+	optional_ptr<const QualifiedName> GetForwardTarget() const override {
+		return forward_target.get();
 	}
 
 	const ColumnList &GetColumns() const override {
@@ -284,6 +289,8 @@ private:
 	//! The engine's ids of the columns of the row identity, in order
 	const vector<column_t> row_identity;
 	const ColumnList columns;
+	//! Statements that read or write the table bind to this table of another database instead
+	const unique_ptr<const QualifiedName> forward_target;
 };
 
 //----------------------------------------------------------------------------------------------------------------------
@@ -675,12 +682,26 @@ public:
 		// The table takes the columns of the info it is created from
 		auto table_info = unique_ptr_cast<CreateInfo, CreateTableInfo>(info.Copy());
 		return make_uniq<CV2VCatalogTable>(schema.ParentCatalog(), schema, *table_info, std::move(state),
-		                                   std::move(scan), std::move(virtual_columns), std::move(identity));
+		                                   std::move(scan), std::move(virtual_columns), std::move(identity),
+		                                   std::move(forward_target));
+	}
+
+	void SetForward(const QualifiedName &target) {
+		if (target.Path().size() != 3) {
+			throw InvalidInputException("The table %s must forward to a name of a database, a schema and a table.",
+			                            info.GetTableName());
+		}
+		if (target.Catalog() == schema.ParentCatalog().GetName()) {
+			throw InvalidInputException("The table %s must forward to a table of another database.",
+			                            info.GetTableName());
+		}
+		forward_target = make_uniq<QualifiedName>(target);
 	}
 
 public:
 	shared_ptr<CV2UserData> state;
 	shared_ptr<const CV2VCatalogScan> scan;
+	unique_ptr<QualifiedName> forward_target;
 
 private:
 	bool HasVirtualColumn(const Identifier &name) const {
@@ -2642,6 +2663,14 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_set_comment(duckdb_v2_vcatalog_
 	DUCKDB_CHECK_STR_ARG(comment, comment_length);
 	return WithErrorHandler(err,
 	                        [&]() { Convert(builder)->SetComment(duckdb::string(Convert(comment, comment_length))); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_set_forward(duckdb_v2_vcatalog_table_builder_handle builder,
+                                                             duckdb_v2_qname_handle target,
+                                                             duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(builder);
+	DUCKDB_CHECK_ARG(target);
+	return WithErrorHandler(err, [&]() { Convert(builder)->SetForward(*Convert(target)); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_set_column_comment(duckdb_v2_vcatalog_table_builder_handle builder,
