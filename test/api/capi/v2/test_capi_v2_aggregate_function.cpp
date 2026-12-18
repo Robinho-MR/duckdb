@@ -1498,8 +1498,6 @@ TEST_CASE("V2 aggregate: state constants are rebound for exported states", "[cap
 	REQUIRE(RunSql(fx.conn, "SELECT const_sum_no_state_type(1::INTEGER, 3)") != DUCKDB_V2_ERROR_NONE);
 }
 
-} // namespace test_capi_v2
-
 // ===========================================================================
 // Holistic aggregates: framed windows do not build segment trees for them.
 // ===========================================================================
@@ -1579,3 +1577,5 @@ TEST_CASE("V2 aggregate: holistic property", "[capi_v2][aggregate_function]") {
 	                                                  nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 	duckdb_v2_aggregate_function_destroy(&function);
 }
+
+} // namespace test_capi_v2
