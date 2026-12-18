@@ -97,11 +97,11 @@ void Attach(duckdb_v2_vcatalog_attach_info_handle info, duckdb_v2_vcatalog_datab
 }
 
 void Begin(duckdb_v2_vcatalog_transaction_begin_info_handle, duckdb_v2_vcatalog_database_handle,
-           duckdb_v2_error_info_handle *) {
+           duckdb_v2_context_handle, duckdb_v2_error_info_handle *) {
 }
 
 void Commit(duckdb_v2_vcatalog_transaction_handle, duckdb_v2_vcatalog_database_handle database,
-            duckdb_v2_error_info_handle *err) {
+            duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
 	auto state = GetState(database, err);
 	if (state) {
 		std::lock_guard<std::mutex> guard(state->store->lock);
@@ -110,7 +110,7 @@ void Commit(duckdb_v2_vcatalog_transaction_handle, duckdb_v2_vcatalog_database_h
 }
 
 void Rollback(duckdb_v2_vcatalog_transaction_handle, duckdb_v2_vcatalog_database_handle database,
-              duckdb_v2_error_info_handle *err) {
+              duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
 	auto state = GetState(database, err);
 	if (state) {
 		std::lock_guard<std::mutex> guard(state->store->lock);

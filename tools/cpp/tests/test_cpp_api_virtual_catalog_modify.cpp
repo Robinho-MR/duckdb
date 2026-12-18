@@ -167,11 +167,11 @@ void StoreScanExec(TableFunction::ExecInput &input) {
 //! Keeps the rows of every table it writes as they were before, to restore them on rollback
 class StoreTransaction final : public VirtualCatalogTransaction {
 public:
-	void Commit() override {
+	void Commit(Context &) override {
 		store_observed.commits++;
 		saved.clear();
 	}
-	void Rollback() override {
+	void Rollback(Context &) override {
 		store_observed.rollbacks++;
 		for (auto &entry : saved) {
 			entry.first->rows = std::move(entry.second.first);

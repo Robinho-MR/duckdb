@@ -270,9 +270,9 @@ public:
 		deleted = rows.deleted;
 		inserted = rows.inserted;
 	}
-	void Commit() override {
+	void Commit(Context &) override {
 	}
-	void Rollback() override {
+	void Rollback(Context &) override {
 		std::lock_guard<std::mutex> guard(rows.lock);
 		rows.deleted = deleted;
 		rows.inserted = inserted;
