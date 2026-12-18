@@ -21749,7 +21749,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_add_virtual_column(duckdb_
  * columns the predicates are applied to.
  *
  * A function that lists the files of a reader (see `duckdb_v2_table_function_set_file_reader()`) is offered the
- * predicates of the reader's scan, on the reader's columns, and its data source then starts over.
+ * predicates of the reader's scan, on the reader's columns, and its data source then starts over. The reader applies
+ * every predicate, so accepting one has no effect.
  *
  * history:
  * - unstable: v2.0.0
@@ -22747,10 +22748,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_set_operator(duckdb_v2_tab
  * one local state. The reader binds its schema on the first file the data source produces, unless a `schema` option
  * gives it. A filter pushdown callback is invoked before the scan asks for any further file, with the filters of the
  * scan: its column indexes (see `duckdb_v2_table_function_filter_pushdown_get_column_index()`) are those of the
- * reader's columns, and its virtual columns are `2^63` and above. Accepting a filter promises that every row of every
- * file the data source then produces satisfies it. Not accepting it still lets the callback skip files with it, and the
- * reader applies it as usual. Once the callback ran, the data source starts over with a new global state, and the
- * reader asks for the files again.
+ * reader's columns, and its virtual columns are `2^63` and above. The callback may skip files with any filter, and the
+ * reader applies every filter as usual, so accepting one has no effect. Once the callback ran, the data source starts
+ * over with a new global state, and the reader asks for the files again.
  *
  * A function in reader mode cannot have an operator, projection pushdown, virtual columns, or a progress, stats,
  * partitioning, partition data, claim batch, metrics, get bind info or to string callback: the reader provides those.
