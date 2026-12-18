@@ -24472,6 +24472,48 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_is_read_only(duckdb_v2_vc
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves how many options were given to `ATTACH`, e.g. to pass on every option with a prefix to a database the
+ * vcatalog attaches in turn. The options DuckDB interprets itself, such as `TYPE` and `READ_ONLY`, are not counted.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The attach info handle.
+ * @param count Receives the number of options.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_get_option_count(duckdb_v2_vcatalog_attach_info_handle info,
+                                                                        idx_t *count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the name of an option given to `ATTACH`, by index, the options ordered by name. Its value is retrieved with
+ * `duckdb_v2_vcatalog_attach_get_option()`. Retrieving the name does not mark the option as recognized: an option whose
+ * value no call retrieves still fails the `ATTACH`. Fails if the index is out of bounds. The name is borrowed and valid
+ * only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The attach info handle.
+ * @param index The index of the option, in `[0, count)`.
+ * @param name Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_get_option_name(duckdb_v2_vcatalog_attach_info_handle info,
+                                                                       idx_t index, const char **name,
+                                                                       idx_t *name_length,
+                                                                       duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves the value of an option given to `ATTACH`, e.g. `ATTACH '<path>' (TYPE <name>, <option> <value>)`.
  *
  * Option names are matched case-insensitively. The options DuckDB interprets itself, such as `TYPE` and `READ_ONLY`,

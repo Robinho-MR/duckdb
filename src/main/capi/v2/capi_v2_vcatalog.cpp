@@ -687,6 +687,17 @@ public:
 	CV2VCatalogAttachInfo(CV2VirtualCatalog &catalog, const string &name, const string &path, bool read_only,
 	                      const unordered_map<string, Value> &options)
 	    : catalog(catalog), name(name), path(path), read_only(read_only), options(options) {
+		for (auto &entry : options) {
+			option_names.push_back(entry.first);
+		}
+		std::sort(option_names.begin(), option_names.end());
+	}
+
+	const string &GetOptionName(idx_t index) const {
+		if (index >= option_names.size()) {
+			throw InvalidInputException("Option index out of bounds.");
+		}
+		return option_names[index];
 	}
 
 	//! Finds the option named `option_name`, marking it as recognized.
@@ -714,8 +725,14 @@ public:
 	const string &path;
 	const bool read_only;
 
+	idx_t GetOptionCount() const {
+		return option_names.size();
+	}
+
 private:
 	const unordered_map<string, Value> &options;
+	//! The names of the options, in order
+	vector<string> option_names;
 	unordered_set<string> recognized_options;
 };
 
@@ -1608,6 +1625,22 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_is_read_only(duckdb_v2_vcatalog_attach
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(read_only);
 	return WithErrorHandler(err, [&]() { *read_only = Convert(info)->read_only; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_get_option_count(duckdb_v2_vcatalog_attach_info_handle info, idx_t *count,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(info)->GetOptionCount(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_get_option_name(duckdb_v2_vcatalog_attach_info_handle info, idx_t index,
+                                                          const char **name, idx_t *name_length,
+                                                          duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(name);
+	DUCKDB_CHECK_ARG(name_length);
+	return WithErrorHandler(err, [&]() { SetStringOut(name, name_length, Convert(info)->GetOptionName(index)); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_get_option(duckdb_v2_vcatalog_attach_info_handle info, const char *name,

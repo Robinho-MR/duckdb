@@ -9828,6 +9828,17 @@ auto VirtualCatalog::AttachInput::GetOption(std::string_view name) -> std::optio
 	return detail::HandleFactory::Make<Value>(value);
 }
 
+auto VirtualCatalog::AttachInput::GetOptionNames() const -> std::vector<std::string_view> {
+	auto handle = static_cast<duckdb_v2_vcatalog_attach_info_handle>(info);
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_vcatalog_attach_get_option_count, handle, &count);
+	std::vector<std::string_view> names;
+	for (idx_t i = 0; i < count; i++) {
+		names.push_back(BorrowString(duckdb_v2_vcatalog_attach_get_option_name, handle, i));
+	}
+	return names;
+}
+
 auto VirtualCatalog::AttachInput::SetDefaultSchema(std::string_view name) -> void {
 	CheckedAPICall(duckdb_v2_vcatalog_attach_set_default_schema,
 	               static_cast<duckdb_v2_vcatalog_attach_info_handle>(info), name.data(), name.size());

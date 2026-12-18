@@ -56,6 +56,7 @@ struct MemObserved {
 	std::string created_view_query;
 	std::vector<std::string> created_view_aliases;
 	int cascade_drops = 0;
+	std::vector<std::string> option_names;
 };
 MemObserved observed;
 
@@ -215,6 +216,10 @@ public:
 		observed.attached_path = std::string(input.GetPath());
 		observed.attached_read_only = input.IsReadOnly();
 		observed.user_data_tag = input.GetUserData<MemUserData>().tag;
+		observed.option_names.clear();
+		for (auto option_name : input.GetOptionNames()) {
+			observed.option_names.emplace_back(option_name);
+		}
 
 		auto &factory = input.GetContext().GetFactory();
 		int64_t rows = 3;
@@ -1463,4 +1468,18 @@ TEST_CASE("Stable C++API: virtual catalog scans in parallel, with NULLs and an a
 	nullable_rows_produced = 0;
 	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM n.main.numbers WHERE value > 4900") == 66);
 	REQUIRE(nullable_rows_produced == 5000);
+}
+
+TEST_CASE("Stable C++API: virtual catalog lists the attach options", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem, ROWS 4, default_schema main)").Drain();
+	REQUIRE(observed.option_names == std::vector<std::string> {"default_schema", "rows"});
+	conn.Execute("ATTACH 'y' AS mem2 (TYPE vmem)").Drain();
+	REQUIRE(observed.option_names.empty());
+	// Listing an option does not recognize it
+	REQUIRE_THROWS_WITH(conn.Execute("ATTACH 'z' AS mem3 (TYPE vmem, unknown 1)").Drain(),
+	                    Catch::Matchers::Contains("Unrecognized option"));
+	REQUIRE(observed.option_names == std::vector<std::string> {"unknown"});
 }
