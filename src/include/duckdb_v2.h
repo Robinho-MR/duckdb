@@ -31278,6 +31278,36 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_enable_connect(duckdb_v2_
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Finds the database the connection of the context is connected to with `CONNECT`, when it was attached with the
+ * vcatalog registered under the given name: from the `CONNECT` statement until the `DISCONNECT` statement, or a
+ * `CONNECT` to another database.
+ *
+ * `database` receives null when the connection is not connected, or connected to a database of another type. Unlike
+ * `duckdb_v2_vcatalog_database_find()`, it needs no transaction, so it can be called when a query of the connection
+ * ends, e.g. to close the session the backing store runs the statements of a `CONNECT` in once the connection
+ * disconnected. The handle is borrowed: use it within the call that received the context.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param context The context of the connection to look at.
+ * @param vcatalog_name The name the vcatalog was registered under. Borrowed and copied.
+ * @param vcatalog_name_length The length of `vcatalog_name` in bytes. `vcatalog_name` must be valid UTF-8, need not be
+ * null-terminated, and may be NULL only when this is 0.
+ * @param database Receives the borrowed database handle, or null.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_find_connected(duckdb_v2_context_handle context,
+                                                                        const char *vcatalog_name,
+                                                                        idx_t vcatalog_name_length,
+                                                                        duckdb_v2_vcatalog_database_handle *database,
+                                                                        duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves what is offered, a query, a statement, or the SQL of `CONNECT`.
  *
  * history:

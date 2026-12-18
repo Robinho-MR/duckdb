@@ -178,6 +178,10 @@ struct VCatRecorder {
 	//! Whether the JSON was refused for the last statement offered
 	bool pushdown_json_refused = false;
 	idx_t pushdowns = 0;
+	//! Whether the connection was connected to the database when the last query was offered for pushdown
+	bool pushdown_connected = false;
+	//! Whether the connection was connected to the database when the last transaction began on it
+	bool begin_connected = false;
 	//! The JSON of the last query offered for pushdown
 	std::string last_pushdown_query;
 	//! The columns of the last query offered for pushdown, as name:type id
@@ -470,6 +474,12 @@ void QueryPushdown(duckdb_v2_vcatalog_query_pushdown_info_handle info, duckdb_v2
 	}
 	recorder.last_pushdown_sql.assign(text, text_length);
 	recorder.pushdown_sqls += recorder.last_pushdown_sql + "\n";
+	duckdb_v2_vcatalog_database_handle connected = nullptr;
+	if (duckdb_v2_vcatalog_database_find_connected(context, TYPE_NAME.data(), TYPE_NAME.size(), &connected, err) !=
+	    DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	recorder.pushdown_connected = connected == database;
 	if (recorder.last_pushdown_kind == DUCKDB_V2_VCATALOG_PUSHDOWN_KIND_QUERY) {
 		if (duckdb_v2_vcatalog_query_pushdown_get_query(info, &text, &text_length, err) != DUCKDB_V2_ERROR_NONE) {
 			return;
@@ -559,6 +569,12 @@ void Begin(duckdb_v2_vcatalog_transaction_begin_info_handle info, duckdb_v2_vcat
 	if (context) {
 		recorder.begin_contexts++;
 		recorder.begin_setting = ReadSetting(context);
+		duckdb_v2_vcatalog_database_handle connected = nullptr;
+		if (duckdb_v2_vcatalog_database_find_connected(context, TYPE_NAME.data(), TYPE_NAME.size(), &connected, err) !=
+		    DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		recorder.begin_connected = connected != nullptr;
 	}
 	// Set before failing, so a failed begin still has a state to destroy
 	duckdb_v2_opaque state = {new TransactionState {&recorder, catalog}, DestroyTransactionState, nullptr};
@@ -4228,6 +4244,7 @@ TEST_CASE("V2 vcatalog: CONNECT offers the SQL of every statement", "[capi_v2][v
 	REQUIRE(recorder.last_pushdown_kind == DUCKDB_V2_VCATALOG_PUSHDOWN_KIND_CONNECT);
 	REQUIRE(recorder.last_pushdown_sql == "SELECT 42 AS answer");
 	REQUIRE(recorder.pushdown_json_refused);
+	REQUIRE(recorder.pushdown_connected);
 	recorder.claim_pushdown = true;
 	REQUIRE(CountRows(conn, "SELECT anything_at_all()") == 5);
 	REQUIRE(recorder.last_pushdown_sql == "SELECT anything_at_all()");
@@ -4235,6 +4252,12 @@ TEST_CASE("V2 vcatalog: CONNECT offers the SQL of every statement", "[capi_v2][v
 	recorder.pushdowns = 0;
 	REQUIRE(CountRows(conn, "SELECT 42") == 1);
 	REQUIRE(recorder.pushdowns == 0);
+	// a transaction on the database after DISCONNECT is not connected
+	recorder.begin_connected = true;
+	REQUIRE(CountRows(conn, "SELECT * FROM v.main.t1") == 3);
+	REQUIRE(!recorder.begin_connected);
+	REQUIRE(duckdb_v2_vcatalog_database_find_connected(nullptr, TYPE_NAME.data(), TYPE_NAME.size(), nullptr, nullptr) !=
+	        DUCKDB_V2_ERROR_NONE);
 }
 
 } // namespace test_capi_v2

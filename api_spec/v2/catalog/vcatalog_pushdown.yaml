@@ -348,6 +348,45 @@ functions:
           Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_database_find_connected:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Finds the database the connection of the context is connected to with `CONNECT`, when it was attached with the
+      vcatalog registered under the given name: from the `CONNECT` statement until the `DISCONNECT` statement, or a
+      `CONNECT` to another database.
+
+      `database` receives null when the connection is not connected, or connected to a database of another type. Unlike
+      `[[vcatalog_database_find]]`, it needs no transaction, so it can be called when a query of the connection ends,
+      e.g. to close the session the backing store runs the statements of a `CONNECT` in once the connection
+      disconnected. The handle is borrowed: use it within the call that received the context.
+    parameters:
+      context:
+        type: context
+        description: The context of the connection to look at.
+      vcatalog_name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name the vcatalog was registered under. Borrowed and copied.
+      vcatalog_name_length:
+        type: idx
+        description: |
+          The length of `vcatalog_name` in bytes. `vcatalog_name` must be valid UTF-8, need not be null-terminated, and
+          may be NULL only when this is 0.
+      database:
+        type: vcatalog_database
+        indirection: 1
+        kind: OUT
+        description: Receives the borrowed database handle, or null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_query_pushdown_get_kind:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-18"]
