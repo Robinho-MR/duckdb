@@ -420,8 +420,11 @@ public:
 	virtual bool Supports(RemoteCapability capability) const {
 		return false;
 	}
+	//! Execute a query node remotely. For a modification (INSERT, UPDATE, DELETE, MERGE INTO), a nullptr declines it:
+	//! the statement is then bound locally, as without pushdown
 	virtual unique_ptr<TableRef> RemoteExecute(ClientContext &context, unique_ptr<QueryNode> node);
-	//! Execute a full (non-query) statement remotely - the returned table ref yields the statement's result
+	//! Execute a full (non-query) statement remotely - the returned table ref yields the statement's result. A nullptr
+	//! declines it: the statement is then bound locally, as without pushdown
 	virtual unique_ptr<TableRef> RemoteExecute(ClientContext &context, unique_ptr<SQLStatement> statement);
 	virtual unique_ptr<TableRef> RemoteExecute(ClientContext &context, const string &sql);
 	virtual bool SupportsPushdown(const ParsedExpression &expression);

@@ -25,8 +25,10 @@ module: vcatalog_pushdown
 # `ALTER` statements on the database. With `[[vcatalog_attach_enable_connect]]`, `CONNECT <database>` routes every
 # statement of the connection to the callback as the SQL text the user wrote. The callback reads what it is offered as
 # DuckDB's SQL with `[[vcatalog_query_pushdown_get_sql]]`, and tells the kinds apart with
-# `[[vcatalog_query_pushdown_get_kind]]`. A statement, a modification and the SQL of `CONNECT` cannot be left to DuckDB:
-# when the callback does not claim one, the statement fails.
+# `[[vcatalog_query_pushdown_get_kind]]`. A statement or a modification the callback does not claim is bound by DuckDB
+# as without pushdown, through the create, drop, alter and modify callbacks of the vcatalog, and fails as it would
+# without pushdown when the vcatalog lacks the callback. The SQL of `CONNECT` cannot be left to DuckDB: when the callback
+# does not claim it, the statement fails.
 #-----------------------------------------------------------------------------------------------------------------------
 # Enums
 #-----------------------------------------------------------------------------------------------------------------------

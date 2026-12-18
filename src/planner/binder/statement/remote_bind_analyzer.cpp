@@ -250,7 +250,10 @@ unique_ptr<SQLStatement> RemoteBindAnalyzer::PushdownStatement(const SQLStatemen
 		return nullptr;
 	}
 	auto pushed = statement.Copy();
-	FinishPushdown(pushed, std::move(result));
+	if (!FinishPushdown(pushed, std::move(result))) {
+		// declined by the catalog: the statement is bound locally
+		return nullptr;
+	}
 	return pushed;
 }
 
@@ -1361,27 +1364,40 @@ unique_ptr<SelectStatement> RemoteBindAnalyzer::WrapRemoteRef(unique_ptr<TableRe
 	return select_stmt;
 }
 
-void RemoteBindAnalyzer::FinishPushdown(unique_ptr<SQLStatement> &statement, CatalogPushdownResult result) {
+bool RemoteBindAnalyzer::FinishPushdown(unique_ptr<SQLStatement> &statement, CatalogPushdownResult result) {
 	if (result.reference_type != CatalogReferenceType::SINGLE_REMOTE_CATALOG) {
-		return;
-	}
-	// Strip the catalog name so the remote server doesn't recursively re-push
-	CatalogNameStripper::Strip(*statement, result.catalog->GetName());
-	auto node = GetNodeFromStatement(*statement);
-	if (node) {
-		statement = WrapRemoteRef(CreateRemoteFunctionRef(result, std::move(node)));
-		return;
+		return false;
 	}
 	switch (statement->type) {
+	case StatementType::SELECT_STATEMENT:
+	case StatementType::INSERT_STATEMENT:
+	case StatementType::DELETE_STATEMENT:
+	case StatementType::UPDATE_STATEMENT:
+	case StatementType::MERGE_INTO_STATEMENT:
 	case StatementType::CREATE_STATEMENT:
 	case StatementType::DROP_STATEMENT:
 	case StatementType::ALTER_STATEMENT:
 		break;
 	default:
-		return;
+		return false;
 	}
-	// a statement that is not built around a query node (DDL) is shipped to the remote as a whole
-	statement = WrapRemoteRef(result.catalog->RemoteExecute(binder.context, std::move(statement)));
+	// the catalog may decline the statement, which then stays as it is
+	auto pushed = statement->Copy();
+	// Strip the catalog name so the remote server doesn't recursively re-push
+	CatalogNameStripper::Strip(*pushed, result.catalog->GetName());
+	unique_ptr<TableRef> remote_ref;
+	auto node = GetNodeFromStatement(*pushed);
+	if (node) {
+		remote_ref = CreateRemoteFunctionRef(result, std::move(node));
+	} else {
+		// a statement that is not built around a query node (DDL) is shipped to the remote as a whole
+		remote_ref = result.catalog->RemoteExecute(binder.context, std::move(pushed));
+	}
+	if (!remote_ref) {
+		return false;
+	}
+	statement = WrapRemoteRef(std::move(remote_ref));
+	return true;
 }
 
 void RemoteBindAnalyzer::FinishPushdown(unique_ptr<QueryNode> &node, CatalogPushdownResult result) {
@@ -1402,10 +1418,16 @@ void RemoteBindAnalyzer::FinishPushdown(unique_ptr<QueryNode> &node, CatalogPush
 			}
 		}
 	}
-	CatalogNameStripper::Strip(*node, result.catalog->GetName());
+	auto pushed = node->Copy();
+	CatalogNameStripper::Strip(*pushed, result.catalog->GetName());
+	auto remote_ref = CreateRemoteFunctionRef(result, std::move(pushed));
+	if (!remote_ref) {
+		// declined by the catalog: the node stays as it is
+		return;
+	}
 	auto select_node = make_uniq<SelectNode>();
 	select_node->select_list.push_back(make_uniq<StarExpression>());
-	select_node->from_table = CreateRemoteFunctionRef(result, std::move(node));
+	select_node->from_table = std::move(remote_ref);
 	node = std::move(select_node);
 }
 
