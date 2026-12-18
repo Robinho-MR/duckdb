@@ -1,0 +1,31 @@
+# name: test/parquet/variant/variant_legacy_encoding_option.test
+# description: The variant_legacy_encoding option reads an unannotated metadata/value group as a VARIANT
+# group: [variant]
+
+require parquet
+
+# the encoded variant 42 (INT8), in a group without the VARIANT annotation
+statement ok
+COPY (
+	SELECT {'metadata': '\x01\x00\x00'::BLOB, 'value': '\x0C\x2A'::BLOB} AS v
+) TO '{TEST_DIR}/variant_unannotated.parquet'
+
+query II
+SELECT typeof(v), v FROM read_parquet('{TEST_DIR}/variant_unannotated.parquet', variant_legacy_encoding = true)
+----
+VARIANT	42
+
+query I
+SELECT typeof(v) FROM read_parquet('{TEST_DIR}/variant_unannotated.parquet')
+----
+STRUCT(metadata BLOB, "value" BLOB)
+
+query I
+SELECT typeof(v) FROM read_parquet('{TEST_DIR}/variant_unannotated.parquet', variant_legacy_encoding = false)
+----
+STRUCT(metadata BLOB, "value" BLOB)
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/variant_unannotated.parquet', variant_legacy_encoding = NULL)
+----
+Cannot use NULL
