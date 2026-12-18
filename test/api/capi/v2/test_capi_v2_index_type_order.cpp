@@ -641,7 +641,7 @@ TEST_CASE("V2 index type: an ordered scan with the row filter of the table scan"
 	const auto scan_calls = n.record.scan_calls;
 	REQUIRE(QueryBoth(conn, "SELECT v FROM tbl WHERE v > 950 ORDER BY test_dist(k, 0) LIMIT 10") ==
 	        std::vector<int32_t> {960, 970, 980, 990});
-	REQUIRE(QueryBoth(conn, "SELECT v FROM tbl WHERE v % 1000 = 999 ORDER BY test_dist(k, 0) LIMIT 10").empty());
+	REQUIRE(QueryBoth(conn, "SELECT v FROM tbl WHERE v = 5 ORDER BY test_dist(k, 0) LIMIT 10").empty());
 	REQUIRE(n.record.ordered_inits == 5);
 	REQUIRE(n.record.scan_calls == scan_calls);
 
