@@ -2333,11 +2333,61 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_value_to_sql_string)
 	(duckdb_v2_value_handle value, char *out_string, idx_t out_capacity, idx_t *out_length,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_set_window_callback)
+	(duckdb_v2_aggregate_function_handle function, duckdb_v2_aggregate_function_window_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_set_window_init_callback)
+	(duckdb_v2_aggregate_function_handle function, duckdb_v2_aggregate_function_window_init_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_get_arena)
+	(duckdb_v2_aggregate_function_window_info_handle info, duckdb_v2_arena_handle *arena,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_get_bind_data)
+	(duckdb_v2_aggregate_function_window_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_get_frames)
+	(duckdb_v2_aggregate_function_window_info_handle info, const duckdb_v2_window_frame **frames, idx_t *frames_per_row,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_get_local_state)
+	(duckdb_v2_aggregate_function_window_info_handle info, void **state, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_get_partition)
+	(duckdb_v2_aggregate_function_window_info_handle info, duckdb_v2_window_partition_handle *partition,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_get_result)
+	(duckdb_v2_aggregate_function_window_info_handle info, duckdb_v2_vector_handle *vector,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_get_rows)
+	(duckdb_v2_aggregate_function_window_info_handle info, idx_t *first_row, idx_t *row_count,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_get_shared_state)
+	(duckdb_v2_aggregate_function_window_info_handle info, const void **state, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_get_user_data)
+	(duckdb_v2_aggregate_function_window_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_init_get_arena)
+	(duckdb_v2_aggregate_function_window_init_info_handle info, duckdb_v2_arena_handle *arena,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_init_get_bind_data)
+	(duckdb_v2_aggregate_function_window_init_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_init_get_partition)
+	(duckdb_v2_aggregate_function_window_init_info_handle info, duckdb_v2_window_partition_handle *partition,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_init_get_user_data)
+	(duckdb_v2_aggregate_function_window_init_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_init_set_shared_state)
+	(duckdb_v2_aggregate_function_window_init_info_handle info, duckdb_v2_opaque *state,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_set_local_state)
+	(duckdb_v2_aggregate_function_window_info_handle info, duckdb_v2_opaque *state, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_index_scan_info_get_row_filter)
 	(duckdb_v2_index_scan_info_handle scan, const int64_t **row_ids, idx_t *count, bool *present,
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_index_scan_init_info_request_row_filter)
 	(duckdb_v2_index_scan_init_info_handle init, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_window_partition_get_info)
+	(duckdb_v2_window_partition_handle partition, duckdb_v2_window_partition_info *out_info,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_window_partition_get_input)
+	(duckdb_v2_window_partition_handle partition, idx_t arg_index, idx_t row, duckdb_v2_vector_handle *vector,
+	 idx_t *chunk_start, idx_t *chunk_count, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3365,8 +3415,32 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_table_function_bind_replace_set_query = duckdb_v2_table_function_bind_replace_set_query;
 	result.duckdb_v2_table_function_set_bind_replace_callback = duckdb_v2_table_function_set_bind_replace_callback;
 	result.duckdb_v2_value_to_sql_string = duckdb_v2_value_to_sql_string;
+	result.duckdb_v2_aggregate_function_set_window_callback = duckdb_v2_aggregate_function_set_window_callback;
+	result.duckdb_v2_aggregate_function_set_window_init_callback =
+	    duckdb_v2_aggregate_function_set_window_init_callback;
+	result.duckdb_v2_aggregate_function_window_get_arena = duckdb_v2_aggregate_function_window_get_arena;
+	result.duckdb_v2_aggregate_function_window_get_bind_data = duckdb_v2_aggregate_function_window_get_bind_data;
+	result.duckdb_v2_aggregate_function_window_get_frames = duckdb_v2_aggregate_function_window_get_frames;
+	result.duckdb_v2_aggregate_function_window_get_local_state = duckdb_v2_aggregate_function_window_get_local_state;
+	result.duckdb_v2_aggregate_function_window_get_partition = duckdb_v2_aggregate_function_window_get_partition;
+	result.duckdb_v2_aggregate_function_window_get_result = duckdb_v2_aggregate_function_window_get_result;
+	result.duckdb_v2_aggregate_function_window_get_rows = duckdb_v2_aggregate_function_window_get_rows;
+	result.duckdb_v2_aggregate_function_window_get_shared_state = duckdb_v2_aggregate_function_window_get_shared_state;
+	result.duckdb_v2_aggregate_function_window_get_user_data = duckdb_v2_aggregate_function_window_get_user_data;
+	result.duckdb_v2_aggregate_function_window_init_get_arena = duckdb_v2_aggregate_function_window_init_get_arena;
+	result.duckdb_v2_aggregate_function_window_init_get_bind_data =
+	    duckdb_v2_aggregate_function_window_init_get_bind_data;
+	result.duckdb_v2_aggregate_function_window_init_get_partition =
+	    duckdb_v2_aggregate_function_window_init_get_partition;
+	result.duckdb_v2_aggregate_function_window_init_get_user_data =
+	    duckdb_v2_aggregate_function_window_init_get_user_data;
+	result.duckdb_v2_aggregate_function_window_init_set_shared_state =
+	    duckdb_v2_aggregate_function_window_init_set_shared_state;
+	result.duckdb_v2_aggregate_function_window_set_local_state = duckdb_v2_aggregate_function_window_set_local_state;
 	result.duckdb_v2_index_scan_info_get_row_filter = duckdb_v2_index_scan_info_get_row_filter;
 	result.duckdb_v2_index_scan_init_info_request_row_filter = duckdb_v2_index_scan_init_info_request_row_filter;
+	result.duckdb_v2_window_partition_get_info = duckdb_v2_window_partition_get_info;
+	result.duckdb_v2_window_partition_get_input = duckdb_v2_window_partition_get_input;
 	return result;
 }
 
