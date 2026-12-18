@@ -9966,8 +9966,8 @@ public:
 	}
 
 	/// Makes an `UPDATE` of the table pass every column of the row to the sink, as assigned columns: the new values
-	/// of the columns the `SET` clause assigns and the current values of the others. For a backing store that
-	/// rewrites whole rows.
+	/// of the columns the `SET` clause assigns, then the current values of the others (see
+	/// `ModifyBeginInput::GetColumnIndex`). For a backing store that rewrites whole rows.
 	auto SetUpdateAllColumns(bool update_all_columns_p = true) & -> VirtualTableInfo & {
 		update_all_columns = update_all_columns_p;
 		return *this;

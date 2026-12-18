@@ -29499,8 +29499,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_set_row_id(
  * Declares whether an `UPDATE` of the table writes every column of the row, for a backing store that rewrites whole
  * rows (e.g. one that deletes the old row and writes the new one).
  *
- * With true, the sink callback of an update receives every column of the table, in order, as the columns the update
- * assigns: the new value of each assigned column, and the current value of every other one. With false, it receives
+ * With true, the sink callback of an update receives every column of the table as the columns the update assigns: the
+ * new values of the columns the `SET` clause assigns, then the current values of the others.
+ * `duckdb_v2_vcatalog_table_modify_begin_get_column_index()` tells the column at each position. With false, it receives
  * only the columns the `SET` clause assigns. Defaults to false.
  *
  * history:
