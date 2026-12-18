@@ -1031,6 +1031,9 @@ TryIndexOrderScanInitGlobal(ClientContext &context, TableFunctionInitInput &inpu
 				if (!prefilter_state.table_state.Scan(transaction, scanned)) {
 					break;
 				}
+				// the scan may leave filters to its caller
+				scanned.Flatten();
+				DuckIndexScanState::FilterFetchedRows(filter_state.GetFilterInfo(), scanned);
 				for (auto entry : scanned.data.back().Values<row_t>()) {
 					passing.push_back(entry.GetValue());
 				}
