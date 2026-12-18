@@ -46,6 +46,9 @@ TEST_CASE("V2 logging: instance and connection entries carry their scope", "[cap
 	                               instance_message.size(), nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 	REQUIRE(duckdb_v2_connection_log(nullptr, DUCKDB_V2_LOG_LEVEL_INFO, type.data(), type.size(), conn_message.data(),
 	                                 conn_message.size(), nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_instance_ref_log(nullptr, DUCKDB_V2_LOG_LEVEL_INFO, type.data(), type.size(),
+	                                   instance_message.data(), instance_message.size(),
+	                                   nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 	REQUIRE(duckdb_v2_connection_log(fx.conn, static_cast<DUCKDB_V2_LOG_LEVEL>(0), type.data(), type.size(),
 	                                 conn_message.data(), conn_message.size(),
 	                                 nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);

@@ -17,6 +17,33 @@ module: vcatalog_pushdown
 # of the table function, whose columns DuckDB casts to the types of the query and names as the query names them. The
 # callback is responsible for producing the same result DuckDB would have: it should only claim a query it can
 # translate faithfully, and leave every other one to DuckDB.
+#
+# A database whose backing store speaks DuckDB's own SQL dialect, such as another DuckDB, can take more than queries.
+# With `[[vcatalog_attach_enable_statement_pushdown]]` DuckDB also offers every other query that reads only from the
+# database (recursive CTEs, and `INSERT`, `UPDATE`, `DELETE` and `MERGE INTO` whose tables are all in the database),
+# queries it cannot bind itself (e.g. calling a function only the backing store has), and the `CREATE`, `DROP` and
+# `ALTER` statements on the database. With `[[vcatalog_attach_enable_connect]]`, `CONNECT <database>` routes every
+# statement of the connection to the callback as the SQL text the user wrote. The callback reads what it is offered as
+# DuckDB's SQL with `[[vcatalog_query_pushdown_get_sql]]`, and tells the kinds apart with
+# `[[vcatalog_query_pushdown_get_kind]]`. A statement, a modification and the SQL of `CONNECT` cannot be left to DuckDB:
+# when the callback does not claim one, the statement fails.
+#-----------------------------------------------------------------------------------------------------------------------
+# Enums
+#-----------------------------------------------------------------------------------------------------------------------
+enums:
+  VCATALOG_PUSHDOWN_KIND:
+    description: What is offered to the query pushdown callback.
+    values:
+      VCATALOG_PUSHDOWN_KIND_QUERY:
+        value: 0
+        description: |
+          A query node: a `SELECT` or set operation, or with statement pushdown also a recursive CTE or a modification.
+      VCATALOG_PUSHDOWN_KIND_STATEMENT:
+        value: 1
+        description: A `CREATE`, `DROP` or `ALTER` statement on the database, with statement pushdown.
+      VCATALOG_PUSHDOWN_KIND_CONNECT:
+        value: 2
+        description: A statement of a connection that `CONNECT`ed to the database, as the SQL text the user wrote.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Handles
@@ -41,7 +68,9 @@ callbacks:
         description: Borrowed handle to the database the query reads from.
       transaction:
         type: vcatalog_transaction
-        description: Borrowed handle to the transaction of the database the query is bound in.
+        description: |
+          Borrowed handle to the transaction of the database the query is bound in. Null for the SQL of `CONNECT` when
+          the connection has no transaction open.
       context:
         type: context
         description: Borrowed handle to the context of the connection binding the query. Never null.
@@ -103,7 +132,8 @@ functions:
     description: |
       Retrieves the query, as the JSON `json_serialize_sql` produces for a query node, without the properties that are
       null or empty. The tables of the database are referenced by schema and name, without the name of the database. The
-      JSON is borrowed and valid only for the duration of the callback.
+      JSON is borrowed and valid only for the duration of the callback. Fails for a statement and the SQL of `CONNECT`,
+      which are only offered as SQL: see `[[vcatalog_query_pushdown_get_sql]]`.
     parameters:
       info:
         type: vcatalog_query_pushdown_info
@@ -129,7 +159,10 @@ functions:
   vcatalog_query_pushdown_get_column_count:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-17"]
-    description: Retrieves the number of columns DuckDB would produce for the query.
+    description: |
+      Retrieves the number of columns DuckDB would produce for the query. It is 0 when the columns are not known: for a
+      statement, a modification, the SQL of `CONNECT`, and a query DuckDB could not bind itself. The table function of a
+      claimed query without known columns stands in for it with its own columns, as they are.
     parameters:
       info:
         type: vcatalog_query_pushdown_info
@@ -269,6 +302,132 @@ functions:
       value:
         type: value
         description: The argument value. Borrowed and copied.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_attach_enable_statement_pushdown:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Enables query pushdown as `[[vcatalog_attach_enable_query_pushdown]]` does, and declares that the backing store
+      runs DuckDB's SQL dialect, so that DuckDB also offers the statements and queries the notes of this module list.
+      The callback receives them as DuckDB's SQL. Fails when the vcatalog has no query pushdown callback.
+    parameters:
+      info:
+        type: vcatalog_attach_info
+        description: The attach info handle.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_attach_enable_connect:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Allows `CONNECT` to the database being attached: every statement of a connection connected to it, except
+      `DISCONNECT`, is offered to the query pushdown callback as the SQL text the user wrote, of kind
+      `VCATALOG_PUSHDOWN_KIND_CONNECT`, and fails when the callback does not claim it. The database counts as a remote
+      database. Fails when the vcatalog has no query pushdown callback.
+    parameters:
+      info:
+        type: vcatalog_attach_info
+        description: The attach info handle.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_database_find_connected:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Finds the database the connection of the context is connected to with `CONNECT`, when it was attached with the
+      vcatalog registered under the given name: from the `CONNECT` statement until the `DISCONNECT` statement, or a
+      `CONNECT` to another database.
+
+      `database` receives null when the connection is not connected, or connected to a database of another type. Unlike
+      `[[vcatalog_database_find]]`, it needs no transaction, so it can be called when a query of the connection ends,
+      e.g. to close the session the backing store runs the statements of a `CONNECT` in once the connection
+      disconnected. The handle is borrowed: use it within the call that received the context.
+    parameters:
+      context:
+        type: context
+        description: The context of the connection to look at.
+      vcatalog_name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name the vcatalog was registered under. Borrowed and copied.
+      vcatalog_name_length:
+        type: idx
+        description: |
+          The length of `vcatalog_name` in bytes. `vcatalog_name` must be valid UTF-8, need not be null-terminated, and
+          may be NULL only when this is 0.
+      database:
+        type: vcatalog_database
+        indirection: 1
+        kind: OUT
+        description: Receives the borrowed database handle, or null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_query_pushdown_get_kind:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: Retrieves what is offered, a query, a statement, or the SQL of `CONNECT`.
+    parameters:
+      info:
+        type: vcatalog_query_pushdown_info
+        description: The info handle.
+      kind:
+        type: VCATALOG_PUSHDOWN_KIND
+        indirection: 1
+        kind: OUT
+        description: Receives the kind.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_query_pushdown_get_sql:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves what is offered as DuckDB's SQL: a query or a statement rendered by DuckDB, with the tables of the
+      database referenced by schema and name and without the name of the database, or for `CONNECT` the SQL text of the
+      statement as the user wrote it. For a backing store that speaks DuckDB's SQL dialect it is the statement to run
+      there. The SQL is borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_query_pushdown_info
+        description: The info handle.
+      sql:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the SQL. Valid only for the duration of the callback.
+      sql_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*sql` in bytes. `*sql` is not guaranteed to be null-terminated.
       err:
         type: error_info
         indirection: 1

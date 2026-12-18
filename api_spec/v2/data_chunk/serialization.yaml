@@ -1,0 +1,158 @@
+module: serialization
+#
+# DuckDB's own binary serialization of data chunks and logical types, as its storage and its client/server protocols
+# write them. A peer of the same or a later DuckDB version reads what an earlier one wrote: the bytes of a value are
+# the object DuckDB's binary serializer writes for it, so they also embed as an object in a stream written in that
+# format. The storage version selects what a writer may use, e.g. a vector layout or a type that older readers do not
+# know, so that a reader of that version can read the bytes.
+#
+# Composing this from the vector accessors is possible, but would duplicate the format of every vector layout and
+# type, and the compatibility rules between versions, in each extension: one function covers every type and keeps the
+# format DuckDB's own.
+
+functions:
+  data_chunk_serialize:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Serializes a data chunk, its types and its rows, in DuckDB's binary format, readable with
+      `[[data_chunk_deserialize]]`. The chunk is not changed.
+    parameters:
+      chunk:
+        type: data_chunk
+        description: The chunk to serialize.
+      storage_version:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: |
+          The oldest DuckDB version that must read the bytes, as the `storage_compatibility_version` setting takes it,
+          e.g. `v1.4.0` or `latest`. Empty selects DuckDB's default.
+      storage_version_length:
+        type: idx
+        description: |
+          The length of `storage_version` in bytes. `storage_version` need not be null-terminated and may be NULL only
+          when this is 0.
+      sink:
+        type: text_sink
+        description: |
+          Receives the bytes in a single call. They are binary, and borrowed for the duration of that call.
+      user_data:
+        type: void
+        indirection: 1
+        description: Opaque pointer passed through to sink untouched. May be NULL.
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  data_chunk_deserialize:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Reads a data chunk `[[data_chunk_serialize]]` wrote, from the start of `data`, which may hold more after it. The
+      chunk is owned by the caller, who destroys it via `[[data_chunk_destroy]]`. Fails for bytes that are not a chunk,
+      or end before it does.
+    parameters:
+      factory:
+        type: factory
+        description: The factory to create the chunk with.
+      data:
+        type: void
+        indirection: 1
+        const: true
+        description: The bytes. Borrowed for the duration of the call.
+      size:
+        type: idx
+        description: The number of bytes `data` holds.
+      out_chunk:
+        type: data_chunk
+        indirection: 1
+        kind: OUT
+        description: Receives the chunk.
+      bytes_read:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of bytes the chunk took up.
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  logical_type_serialize:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Serializes a logical type, with its parameters and children, in DuckDB's binary format, readable with
+      `[[logical_type_deserialize]]`.
+    parameters:
+      type:
+        type: logical_type
+        description: The type to serialize.
+      storage_version:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The oldest DuckDB version that must read the bytes; see `[[data_chunk_serialize]]`.
+      storage_version_length:
+        type: idx
+        description: |
+          The length of `storage_version` in bytes. `storage_version` need not be null-terminated and may be NULL only
+          when this is 0.
+      sink:
+        type: text_sink
+        description: Receives the bytes in a single call. They are binary, and borrowed for the duration of that call.
+      user_data:
+        type: void
+        indirection: 1
+        description: Opaque pointer passed through to sink untouched. May be NULL.
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  logical_type_deserialize:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Reads a logical type `[[logical_type_serialize]]` wrote, from the start of `data`, which may hold more after it.
+      The type is owned by the caller, who destroys it via `[[logical_type_destroy]]`. Fails for bytes that are not a
+      type, or end before it does.
+    parameters:
+      data:
+        type: void
+        indirection: 1
+        const: true
+        description: The bytes. Borrowed for the duration of the call.
+      size:
+        type: idx
+        description: The number of bytes `data` holds.
+      out_type:
+        type: logical_type
+        indirection: 1
+        kind: OUT
+        description: Receives the type.
+      bytes_read:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of bytes the type took up.
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: |
+          Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR

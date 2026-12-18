@@ -560,6 +560,7 @@ static void VerifyEntry(CatalogEntry &entry, const CV2VCatalogSchema &schema) {
 class CV2VCatalogTransaction;
 class CV2VCatalogModifyPlanInfo;
 class CV2VCatalogTableCreateInfo;
+class CV2VCatalogQueryPushdownInfo;
 
 //----------------------------------------------------------------------------------------------------------------------
 // Catalog
@@ -644,7 +645,11 @@ public:
 	}
 
 	string GetDBPath() override {
-		return path;
+		return reported_path ? *reported_path : path;
+	}
+
+	void SetReportedPath(string reported_path_p) {
+		reported_path = std::move(reported_path_p);
 	}
 
 	void *GetCatalogState() const {
@@ -674,22 +679,83 @@ public:
 		query_pushdown = true;
 	}
 
+	void EnableStatementPushdown() {
+		EnableQueryPushdown();
+		statement_pushdown = true;
+	}
+
+	void EnableConnect() {
+		if (!definition.query_pushdown_cb) {
+			throw InvalidInputException("The vcatalog \"%s\" has no query pushdown callback.", definition.name);
+		}
+		connect = true;
+	}
+
 	bool Supports(RemoteCapability capability) const override {
-		return query_pushdown &&
-		       (capability == RemoteCapability::IS_REMOTE || capability == RemoteCapability::EXECUTE_QUERY_NODE);
+		switch (capability) {
+		case RemoteCapability::IS_REMOTE:
+			return query_pushdown || connect;
+		case RemoteCapability::EXECUTE_QUERY_NODE:
+			return query_pushdown;
+		case RemoteCapability::EXECUTE_STATEMENT:
+			return statement_pushdown;
+		case RemoteCapability::CONNECT:
+			return connect;
+		default:
+			return false;
+		}
+	}
+
+	//! Whether the query calls a table function of this catalog: DuckDB evaluates those, the backing store does not
+	//! know them
+	bool CallsOwnFunction(const QueryNode &node) const {
+		bool found = false;
+		auto copy = node.Copy();
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(
+		    *copy, [](unique_ptr<ParsedExpression> &) {},
+		    [&](TableRef &ref) {
+			    if (ref.type != TableReferenceType::TABLE_FUNCTION) {
+				    return;
+			    }
+			    auto &function = ref.Cast<TableFunctionRef>().function;
+			    if (!function || function->GetExpressionClass() != ExpressionClass::FUNCTION) {
+				    return;
+			    }
+			    auto &path = function->Cast<FunctionExpression>().GetQualifiedName().Path();
+			    for (idx_t i = 0; i + 1 < path.size(); i++) {
+				    found = found || path[i] == GetName();
+			    }
+		    });
+		return found;
 	}
 
 	bool SupportsPushdown(const QueryNode &node) override {
+		if (CallsOwnFunction(node)) {
+			return false;
+		}
+		if (statement_pushdown) {
+			return true;
+		}
 		return node.type == QueryNodeType::SELECT_NODE || node.type == QueryNodeType::SET_OPERATION_NODE;
 	}
 
+	bool SupportsPushdown(const SQLStatement &statement) override {
+		return statement_pushdown;
+	}
+
 	unique_ptr<TableRef> RemoteExecute(ClientContext &context, unique_ptr<QueryNode> node) override;
+	unique_ptr<TableRef> RemoteExecute(ClientContext &context, unique_ptr<SQLStatement> statement) override;
+	unique_ptr<TableRef> RemoteExecute(ClientContext &context, const string &sql) override;
+	bool OfferPushdown(ClientContext &context, CV2VCatalogQueryPushdownInfo &info);
 
 public:
 	const CV2VCatalogDefinition definition;
 	const string path;
 
 private:
+	//! The path the attach callback set for the database to report instead of `path`
+	optional<string> reported_path;
+
 	void DropSchema(ClientContext &context, DropInfo &info) override;
 
 	//! Drops an entry the find callbacks handed out, through the drop callback of its kind.
@@ -712,6 +778,8 @@ private:
 	Identifier default_schema = Identifier(DEFAULT_SCHEMA);
 	//! Only set while the database is being attached
 	bool query_pushdown = false;
+	bool statement_pushdown = false;
+	bool connect = false;
 };
 
 static auto Convert(duckdb_v2_vcatalog_database_handle database) -> CV2VirtualCatalog * {
@@ -1675,12 +1743,26 @@ void CV2VCatalogSchema::Scan(ClientContext &context, CatalogType type,
 //! common.
 class CV2VCatalogEntryCreateInfo {
 public:
-	CV2VCatalogEntryCreateInfo(CV2VCatalogTransaction &transaction, const Identifier &name)
-	    : transaction(transaction), name(name) {
+	CV2VCatalogEntryCreateInfo(CV2VCatalogTransaction &transaction, const Identifier &name, const CreateInfo &info)
+	    : transaction(transaction), name(name), info(info) {
+	}
+
+	//! The statement as DuckDB's SQL, without the name of the database
+	const string &GetSQL() {
+		if (!sql) {
+			auto copy = info.Copy();
+			copy->StripCatalogQualification();
+			sql = copy->ToString();
+		}
+		return *sql;
 	}
 
 	CV2VCatalogTransaction &transaction;
 	const Identifier &name;
+
+private:
+	const CreateInfo &info;
+	optional<string> sql;
 };
 
 static auto Convert(duckdb_v2_vcatalog_entry_create_info_handle info) -> CV2VCatalogEntryCreateInfo * {
@@ -1962,7 +2044,7 @@ optional_ptr<CatalogEntry> CV2VirtualCatalog::CreateSchema(CatalogTransaction tr
 	if (existing && !ReplaceExisting(transaction, *existing, CatalogType::SCHEMA_ENTRY, info.on_conflict)) {
 		return nullptr;
 	}
-	CV2VCatalogEntryCreateInfo create_info(GetTransaction(transaction), name);
+	CV2VCatalogEntryCreateInfo create_info(GetTransaction(transaction), name, info);
 	CV2VCatalogSchemaCreateInfo schema_info(*this);
 	InvokeCatalogCallback(transaction.GetContext(),
 	                      [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
@@ -1996,7 +2078,7 @@ optional_ptr<CatalogEntry> CV2VirtualCatalog::CreateTable(CatalogTransaction tra
 	if (existing && !ReplaceExisting(transaction, *existing, CatalogType::TABLE_ENTRY, info.on_conflict)) {
 		return nullptr;
 	}
-	CV2VCatalogEntryCreateInfo create_info(GetTransaction(transaction), name);
+	CV2VCatalogEntryCreateInfo create_info(GetTransaction(transaction), name, info);
 	CV2VCatalogTableCreateInfo table_info(schema, info);
 	InvokeCatalogCallback(transaction.GetContext(),
 	                      [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
@@ -2023,7 +2105,7 @@ optional_ptr<CatalogEntry> CV2VirtualCatalog::CreateView(CatalogTransaction tran
 	if (existing && !ReplaceExisting(transaction, *existing, CatalogType::VIEW_ENTRY, info.on_conflict)) {
 		return nullptr;
 	}
-	CV2VCatalogEntryCreateInfo create_info(GetTransaction(transaction), name);
+	CV2VCatalogEntryCreateInfo create_info(GetTransaction(transaction), name, info);
 	CV2VCatalogViewCreateInfo view_info(schema, info);
 	InvokeCatalogCallback(transaction.GetContext(),
 	                      [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
@@ -2064,7 +2146,7 @@ optional_ptr<CatalogEntry> CV2VirtualCatalog::CreateMacro(CatalogTransaction tra
 	if (existing && !ReplaceExisting(transaction, *existing, info.type, info.on_conflict)) {
 		return nullptr;
 	}
-	CV2VCatalogEntryCreateInfo create_info(GetTransaction(transaction), name);
+	CV2VCatalogEntryCreateInfo create_info(GetTransaction(transaction), name, info);
 	CV2VCatalogMacroCreateInfo macro_info(schema, info);
 	InvokeCatalogCallback(transaction.GetContext(),
 	                      [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
@@ -3832,8 +3914,9 @@ static void SetState(unique_ptr<CV2UserData> &state, const duckdb_v2_opaque &dat
 //! Backs the query pushdown info handle.
 class CV2VCatalogQueryPushdownInfo {
 public:
-	CV2VCatalogQueryPushdownInfo(string json_p, const BoundStatement &bound)
-	    : json(std::move(json_p)), names(bound.names), types(bound.types) {
+	CV2VCatalogQueryPushdownInfo(DUCKDB_V2_VCATALOG_PUSHDOWN_KIND kind, string sql_p, optional_ptr<QueryNode> node,
+	                             vector<Identifier> names_p, vector<LogicalType> types_p)
+	    : kind(kind), sql(std::move(sql_p)), names(std::move(names_p)), types(std::move(types_p)), node(node) {
 	}
 
 	void RequireFunctionName(const char *function_name) const {
@@ -3852,8 +3935,32 @@ public:
 		return index;
 	}
 
+	//! The query as the JSON json_serialize_sql produces, serialized on first use
+	const string &GetJSON() {
+		if (!node) {
+			throw InvalidInputException("Only a query offered for pushdown has a JSON form; use "
+			                            "duckdb_v2_vcatalog_query_pushdown_get_sql for a statement.");
+		}
+		if (!json) {
+			auto doc = duckdb_yyjson::yyjson_mut_doc_new(nullptr);
+			duckdb_yyjson::yyjson_mut_val *root;
+			try {
+				root = JsonSerializer::Serialize(*node, doc, true, true, false);
+			} catch (...) {
+				duckdb_yyjson::yyjson_mut_doc_free(doc);
+				throw;
+			}
+			// frees the document
+			json = JsonSerializer::WriteToString(doc, root);
+		}
+		return *json;
+	}
+
 public:
-	const string json;
+	const DUCKDB_V2_VCATALOG_PUSHDOWN_KIND kind;
+	//! What is offered as DuckDB's SQL
+	const string sql;
+	//! The columns DuckDB would produce; empty when they are not known
 	const vector<Identifier> names;
 	const vector<LogicalType> types;
 
@@ -3861,6 +3968,10 @@ public:
 	QualifiedName function_name;
 	vector<Value> arguments;
 	vector<pair<Identifier, Value>> named_arguments;
+
+private:
+	optional_ptr<QueryNode> node;
+	optional<string> json;
 };
 
 static auto Convert(duckdb_v2_vcatalog_query_pushdown_info_handle info) -> CV2VCatalogQueryPushdownInfo * {
@@ -3902,9 +4013,14 @@ static void CV2WalkBaseTables(TableRef &ref, const identifier_set_t &cte_scope, 
 		CV2WalkBaseTables(*ref.Cast<SubqueryRef>().subquery->node, cte_scope, callback);
 		break;
 	default:
+		// the iterator visits the nested references itself, and this one last
 		ParsedExpressionIterator::EnumerateTableRefChildren(
 		    ref, [&](unique_ptr<ParsedExpression> &child) { CV2WalkBaseTables(*child, cte_scope, callback); },
-		    [&](TableRef &child) { CV2WalkBaseTables(child, cte_scope, callback); });
+		    [&](TableRef &child) {
+			    if (child.type == TableReferenceType::BASE_TABLE) {
+				    callback(child.Cast<BaseTableRef>(), cte_scope);
+			    }
+		    });
 		break;
 	}
 }
@@ -3987,34 +4103,8 @@ static unique_ptr<TableRef> CV2ExecuteLocally(unique_ptr<QueryNode> node) {
 	return make_uniq<SubqueryRef>(std::move(select));
 }
 
-unique_ptr<TableRef> CV2VirtualCatalog::RemoteExecute(ClientContext &context, unique_ptr<QueryNode> node) {
-	auto local_node = node->Copy();
-	CV2QualifyTables(*local_node, GetName());
-	BoundStatement bound;
-	try {
-		auto bind_node = local_node->Copy();
-		bound = Binder::CreateBinder(context)->Bind(*bind_node);
-	} catch (std::exception &) {
-		// DuckDB reports the error when it binds the query itself
-		return CV2ExecuteLocally(std::move(local_node));
-	}
-	auto doc = duckdb_yyjson::yyjson_mut_doc_new(nullptr);
-	duckdb_yyjson::yyjson_mut_val *root;
-	try {
-		root = JsonSerializer::Serialize(*node, doc, true, true, false);
-	} catch (...) {
-		duckdb_yyjson::yyjson_mut_doc_free(doc);
-		throw;
-	}
-	// frees the document
-	CV2VCatalogQueryPushdownInfo info(JsonSerializer::WriteToString(doc, root), bound);
-	auto &transaction = GetTransaction(GetCatalogTransaction(context));
-	InvokeCatalogCallback(context, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
-		definition.query_pushdown_cb(Convert(&info), Convert(this), Convert(&transaction), callback_context, err);
-	});
-	if (!info.claimed) {
-		return CV2ExecuteLocally(std::move(local_node));
-	}
+//! The table function a claimed query is replaced by
+static unique_ptr<TableFunctionRef> CV2PushdownFunction(CV2VCatalogQueryPushdownInfo &info) {
 	vector<unique_ptr<ParsedExpression>> children;
 	for (auto &argument : info.arguments) {
 		children.push_back(ConstantExpression::FromValue(argument));
@@ -4026,6 +4116,62 @@ unique_ptr<TableRef> CV2VirtualCatalog::RemoteExecute(ClientContext &context, un
 	}
 	auto function = make_uniq<TableFunctionRef>();
 	function->function = make_uniq<FunctionExpression>(info.function_name, std::move(children));
+	return function;
+}
+
+//! Offers what is pushed down to the callback. Returns whether it claimed it.
+bool CV2VirtualCatalog::OfferPushdown(ClientContext &context, CV2VCatalogQueryPushdownInfo &info) {
+	// the SQL of CONNECT can arrive outside a transaction
+	optional_ptr<CV2VCatalogTransaction> transaction;
+	if (context.transaction.HasActiveTransaction()) {
+		transaction = &GetTransaction(GetCatalogTransaction(context));
+	}
+	InvokeCatalogCallback(context, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
+		definition.query_pushdown_cb(Convert(&info), Convert(this), transaction ? Convert(transaction.get()) : nullptr,
+		                             callback_context, err);
+	});
+	return info.claimed;
+}
+
+unique_ptr<TableRef> CV2VirtualCatalog::RemoteExecute(ClientContext &context, unique_ptr<QueryNode> node) {
+	auto local_node = node->Copy();
+	CV2QualifyTables(*local_node, GetName());
+	const bool is_query = node->type == QueryNodeType::SELECT_NODE || node->type == QueryNodeType::SET_OPERATION_NODE ||
+	                      node->type == QueryNodeType::RECURSIVE_CTE_NODE;
+	BoundStatement bound;
+	bool bound_ok = false;
+	if (is_query) {
+		try {
+			auto bind_node = local_node->Copy();
+			bound = Binder::CreateBinder(context)->Bind(*bind_node);
+			bound_ok = true;
+		} catch (std::exception &) {
+			if (!statement_pushdown) {
+				// DuckDB reports the error when it binds the query itself
+				return CV2ExecuteLocally(std::move(local_node));
+			}
+			// the backing store speaks DuckDB's SQL: it may know what DuckDB cannot bind here
+		}
+	}
+	if (!is_query && !statement_pushdown) {
+		throw InternalException("A modification was offered for pushdown without statement pushdown");
+	}
+	CV2VCatalogQueryPushdownInfo info(DUCKDB_V2_VCATALOG_PUSHDOWN_KIND_QUERY, node->ToString(), node.get(),
+	                                  bound_ok ? bound.names : vector<Identifier>(),
+	                                  bound_ok ? bound.types : vector<LogicalType>());
+	if (!OfferPushdown(context, info)) {
+		if (!is_query) {
+			// the statement was rewritten around the modification: there is no way back to evaluating it here
+			throw NotImplementedException("The %s database \"%s\" did not take the statement: %s", definition.name,
+			                              GetName(), info.sql);
+		}
+		return CV2ExecuteLocally(std::move(local_node));
+	}
+	auto function = CV2PushdownFunction(info);
+	if (info.types.empty()) {
+		// the columns are not known: the function produces them as they are
+		return std::move(function);
+	}
 	const Identifier relation("remote_query");
 	function->alias = relation;
 	// take the columns of the function in order, as the types and under the names of the query
@@ -4040,6 +4186,25 @@ unique_ptr<TableRef> CV2VirtualCatalog::RemoteExecute(ClientContext &context, un
 	}
 	select_node->from_table = std::move(function);
 	return CV2ExecuteLocally(std::move(select_node));
+}
+
+unique_ptr<TableRef> CV2VirtualCatalog::RemoteExecute(ClientContext &context, unique_ptr<SQLStatement> statement) {
+	CV2VCatalogQueryPushdownInfo info(DUCKDB_V2_VCATALOG_PUSHDOWN_KIND_STATEMENT, statement->ToString(), nullptr, {},
+	                                  {});
+	if (!OfferPushdown(context, info)) {
+		throw NotImplementedException("The %s database \"%s\" did not take the statement: %s", definition.name,
+		                              GetName(), info.sql);
+	}
+	return std::move(CV2PushdownFunction(info));
+}
+
+unique_ptr<TableRef> CV2VirtualCatalog::RemoteExecute(ClientContext &context, const string &sql) {
+	CV2VCatalogQueryPushdownInfo info(DUCKDB_V2_VCATALOG_PUSHDOWN_KIND_CONNECT, sql, nullptr, {}, {});
+	if (!OfferPushdown(context, info)) {
+		throw NotImplementedException("The %s database \"%s\" did not take the statement: %s", definition.name,
+		                              GetName(), sql);
+	}
+	return std::move(CV2PushdownFunction(info));
 }
 
 } // namespace duckdb::capiv2
@@ -4261,6 +4426,13 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_set_default_schema(duckdb_v2_vcatalog_
 		}
 		Convert(info)->catalog.SetDefaultSchema(duckdb::Identifier(ConvertIdentifierName(name, name_length)));
 	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_set_path(duckdb_v2_vcatalog_attach_info_handle info, const char *path,
+                                                   idx_t path_length, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_STR_ARG(path, path_length);
+	return WithErrorHandler(err, [&]() { Convert(info)->catalog.SetReportedPath(duckdb::string(path, path_length)); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_set_read_only(duckdb_v2_vcatalog_attach_info_handle info,
@@ -6101,7 +6273,7 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_query_pushdown_get_query(duckdb_v2_vcatalog_q
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(json);
 	DUCKDB_CHECK_ARG(json_length);
-	return WithErrorHandler(err, [&]() { SetStringOut(json, json_length, Convert(info)->json); });
+	return WithErrorHandler(err, [&]() { SetStringOut(json, json_length, Convert(info)->GetJSON()); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_query_pushdown_get_column_count(duckdb_v2_vcatalog_query_pushdown_info_handle info,
@@ -6175,4 +6347,66 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_query_pushdown_add_named_argument(duckdb_v2_v
 		pushdown.named_arguments.emplace_back(duckdb::Identifier(ConvertIdentifierName(name, name_length)),
 		                                      *Convert(value));
 	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_create_get_sql(duckdb_v2_vcatalog_entry_create_info_handle info,
+                                                        const char **sql, idx_t *sql_length,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(sql);
+	DUCKDB_CHECK_ARG(sql_length);
+	return WithErrorHandler(err, [&]() { SetStringOut(sql, sql_length, Convert(info)->GetSQL()); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_enable_statement_pushdown(duckdb_v2_vcatalog_attach_info_handle info,
+                                                                    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() { Convert(info)->catalog.EnableStatementPushdown(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_enable_connect(duckdb_v2_vcatalog_attach_info_handle info,
+                                                         duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() { Convert(info)->catalog.EnableConnect(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_find_connected(duckdb_v2_context_handle context, const char *vcatalog_name,
+                                                           idx_t vcatalog_name_length,
+                                                           duckdb_v2_vcatalog_database_handle *database,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(context);
+	DUCKDB_CHECK_STR_ARG(vcatalog_name, vcatalog_name_length);
+	DUCKDB_CHECK_ARG(database);
+	*database = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &client = Convert(context)->context;
+		auto connected = client.TryGetConnectedCatalog();
+		if (!connected) {
+			return;
+		}
+		auto extension = duckdb::StorageExtension::Find(duckdb::DBConfig::GetConfig(client),
+		                                                duckdb::string(Convert(vcatalog_name, vcatalog_name_length)));
+		if (!extension || extension->attach != AttachVCatalog ||
+		    connected->GetStorageExtension().get() != extension.get()) {
+			return;
+		}
+		*database = Convert(&connected->GetCatalog().Cast<CV2VirtualCatalog>());
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_query_pushdown_get_kind(duckdb_v2_vcatalog_query_pushdown_info_handle info,
+                                                           DUCKDB_V2_VCATALOG_PUSHDOWN_KIND *kind,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(kind);
+	return WithErrorHandler(err, [&]() { *kind = Convert(info)->kind; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_query_pushdown_get_sql(duckdb_v2_vcatalog_query_pushdown_info_handle info,
+                                                          const char **sql, idx_t *sql_length,
+                                                          duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(sql);
+	DUCKDB_CHECK_ARG(sql_length);
+	return WithErrorHandler(err, [&]() { SetStringOut(sql, sql_length, Convert(info)->sql); });
 }
