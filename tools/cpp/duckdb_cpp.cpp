@@ -4186,6 +4186,14 @@ auto ScalarFunction::SetCollationHandling(FunctionCollationHandling value) & -> 
 	return *this;
 }
 
+auto ScalarFunction::SetKeepArgumentTypeParameters(bool value) & -> ScalarFunction & {
+	CheckedAPICall(duckdb_v2_scalar_function_set_property, handle(),
+	               DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS,
+	               value ? DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS_YES
+	                     : DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS_NO);
+	return *this;
+}
+
 auto ScalarFunction::PrepareRegistration() -> void {
 	// The callback table rides the C user_data slot so the trampolines can find
 	// it; the user's own data (SetUserData, moved out here) rides inside it.
@@ -4705,6 +4713,14 @@ auto AggregateFunction::SetOrderDependence(OrderDependence value) & -> Aggregate
 auto AggregateFunction::SetDistinctDependence(DistinctDependence value) & -> AggregateFunction & {
 	CheckedAPICall(duckdb_v2_aggregate_function_set_property, handle(),
 	               DUCKDB_V2_FUNCTION_PROPERTY_AGG_DISTINCT_DEPENDENT, ToCValue(value));
+	return *this;
+}
+
+auto AggregateFunction::SetKeepArgumentTypeParameters(bool value) & -> AggregateFunction & {
+	CheckedAPICall(duckdb_v2_aggregate_function_set_property, handle(),
+	               DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS,
+	               value ? DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS_YES
+	                     : DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS_NO);
 	return *this;
 }
 

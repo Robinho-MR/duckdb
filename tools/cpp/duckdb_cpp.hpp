@@ -4302,6 +4302,9 @@ public:
 	/// How the result changes with the argument at `index`. Defaults to `UNKNOWN`; a call can change it from the bind
 	/// callback with `BindInput::SetArgumentMonotonicity`.
 	auto SetArgumentMonotonicity(idx_t index, FunctionMonotonicity value) & -> ScalarFunction &;
+	/// Whether a `GEOMETRY` or `GEOGRAPHY` parameter declared without a CRS binds as the type of its argument, CRS
+	/// included, instead of casting the argument to the declared type. Defaults to `false`.
+	auto SetKeepArgumentTypeParameters(bool value = true) & -> ScalarFunction &;
 
 private:
 	explicit ScalarFunction(void *impl);
@@ -4697,6 +4700,9 @@ public:
 	auto SetOrderDependence(OrderDependence value) & -> AggregateFunction &;
 	/// Whether the result is affected by a DISTINCT modifier. Defaults to `DEPENDENT`.
 	auto SetDistinctDependence(DistinctDependence value) & -> AggregateFunction &;
+	/// Whether a `GEOMETRY` or `GEOGRAPHY` parameter declared without a CRS binds as the type of its argument, CRS
+	/// included, instead of casting the argument to the declared type. Defaults to `false`.
+	auto SetKeepArgumentTypeParameters(bool value = true) & -> AggregateFunction &;
 
 private:
 	explicit AggregateFunction(void *impl);

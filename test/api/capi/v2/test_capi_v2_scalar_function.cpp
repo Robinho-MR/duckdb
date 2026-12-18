@@ -1623,3 +1623,81 @@ TEST_CASE("V2 scalar: argument monotonicity of an argument the function lacks", 
 }
 
 } // namespace test_capi_v2
+
+namespace test_capi_v2 {
+
+namespace {
+
+// out[i] = the number of type parameters of the argument vector: 1 when a GEOMETRY argument kept its CRS
+void GeomParamsExec(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_context_handle,
+                    duckdb_v2_error_info_handle *err) {
+	duckdb_v2_vector_handle input = nullptr;
+	duckdb_v2_vector_handle out = nullptr;
+	duckdb_v2_logical_type_handle type = nullptr;
+	idx_t count = 0;
+	idx_t params = 0;
+	void *raw = nullptr;
+	if (duckdb_v2_scalar_function_exec_get_arg(info, 0, &input, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_exec_get_result(info, &out, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_exec_get_row_count(info, &count, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_logical_type(input, &type, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto rc = duckdb_v2_logical_type_get_param_count(type, &params, err);
+	duckdb_v2_logical_type_destroy(&type);
+	if (rc != DUCKDB_V2_ERROR_NONE || duckdb_v2_vector_get_data_mutable(out, &raw, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto target = static_cast<int32_t *>(raw);
+	for (idx_t row = 0; row < count; row++) {
+		target[row] = static_cast<int32_t>(params);
+	}
+}
+
+void RegisterGeomParams(EnvFixture &fx, std::string_view name, DUCKDB_V2_FUNCTION_PROPERTY_VALUE keep) {
+	duckdb_v2_logical_type_handle geometry = nullptr;
+	REQUIRE(duckdb_v2_factory_create_type_from_text(fx.factory, "GEOMETRY", 8, &geometry, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	auto integer = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
+	auto function = MakeScalar(fx.conn, name);
+	auto sig = SigOf(function);
+	SigParam(sig, "g", geometry);
+	REQUIRE(duckdb_v2_function_signature_set_return_type(sig, integer, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_exec_callback(function, GeomParamsExec, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_property(function, DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS,
+	                                               keep, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_scalar_function_destroy(&function);
+	duckdb_v2_logical_type_destroy(&geometry);
+	duckdb_v2_logical_type_destroy(&integer);
+}
+
+} // namespace
+
+TEST_CASE("V2 scalar: GEOMETRY parameters keep the CRS of their argument", "[capi_v2][scalar_function]") {
+	EnvFixture fx;
+	RegisterGeomParams(fx, "geom_params_keep", DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS_YES);
+	RegisterGeomParams(fx, "geom_params_cast", DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS_NO);
+	REQUIRE(RunSql(fx.conn, "CREATE TABLE geoms AS SELECT 'POINT(1 2)'::GEOMETRY('OGC:CRS84') AS g, "
+	                        "'POINT(1 2)'::GEOMETRY AS plain") == DUCKDB_V2_ERROR_NONE);
+
+	// The argument reaches the callback with its CRS, so the plan has no CRS-only cast.
+	REQUIRE(QueryI32(fx.conn, "SELECT geom_params_keep(g) FROM geoms") == 1);
+	REQUIRE(QueryI32(fx.conn, "SELECT geom_params_cast(g) FROM geoms") == 0);
+	REQUIRE(QueryI32(fx.conn, "SELECT geom_params_keep(plain) FROM geoms") == 0);
+
+	// The key takes only its own values, and table functions do not accept it.
+	auto function = MakeScalar(fx.conn, "geom_params_errors");
+	REQUIRE(duckdb_v2_scalar_function_set_property(function, DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS,
+	                                               DUCKDB_V2_FUNCTION_PROPERTY_STABILITY_VOLATILE,
+	                                               nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_scalar_function_destroy(&function);
+	duckdb_v2_table_function_handle table = nullptr;
+	REQUIRE(TestCreateTable(fx.factory, &table) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_property(table, DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS,
+	                                              DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS_YES,
+	                                              nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(TestDestroyTable(&table) == DUCKDB_V2_ERROR_NONE);
+}
+
+} // namespace test_capi_v2

@@ -181,6 +181,8 @@ public:
 	duckdb_v2_aggregate_function_destroy_callback_fn destroy_cb = nullptr;
 	duckdb_v2_aggregate_function_stats_callback_fn stats_cb = nullptr;
 	shared_ptr<CV2UserData> user_data = nullptr;
+	//! Whether GEOMETRY / GEOGRAPHY parameters bind as the type of their argument
+	bool keep_argument_type_parameters = false;
 };
 
 static auto GetUserBindData(const FunctionData *bind_data) -> void * {
@@ -196,6 +198,9 @@ static auto CV2AggregateBind(BindAggregateFunctionInput &input) -> unique_ptr<Fu
 
 	auto result = make_uniq<CV2AggregateFunctionData>();
 	result->function = &info;
+	if (info.keep_argument_type_parameters) {
+		KeepArgumentTypeParameters(input.GetBoundFunction().GetArguments(), input.GetArguments());
+	}
 	if (!info.bind_cb) {
 		return std::move(result);
 	}
@@ -520,7 +525,13 @@ DUCKDB_V2_ERROR duckdb_v2_aggregate_function_set_property(duckdb_v2_aggregate_fu
                                                           DUCKDB_V2_FUNCTION_PROPERTY_VALUE value,
                                                           duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(function);
-	return WithErrorHandler(err, [&]() { SetAggregateFunctionProperty(Convert(function)->properties, key, value); });
+	return WithErrorHandler(err, [&]() {
+		if (key == DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS) {
+			Convert(function)->info.keep_argument_type_parameters = ConvertKeepArgumentTypeParameters(key, value);
+			return;
+		}
+		SetAggregateFunctionProperty(Convert(function)->properties, key, value);
+	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_aggregate_function_set_generic_property(duckdb_v2_aggregate_function_handle function,

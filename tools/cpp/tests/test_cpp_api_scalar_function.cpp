@@ -1106,3 +1106,44 @@ TEST_CASE("Stable C++API: scalar function in a system schema", "[cpp_api]") {
 	missing.GetSignature().AddParameter("a", integer).SetReturnType(integer);
 	REQUIRE_THROWS(conn.Register(missing));
 }
+
+// ---------------------------------------------------------------------------
+// Keeping the type parameters of GEOMETRY arguments: cpp_geom_params(g) returns how many type parameters the argument
+// vector carries, 1 when its CRS reached the callback.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+void GeomParamsExec(ScalarFunction::ExecInput &input) {
+	const auto params = static_cast<int32_t>(input.GetArg(0).GetLogicalType().GetParamCount());
+	auto result = input.GetResult();
+	auto *out = result.GetDataMutable<int32_t>();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		out[i] = params;
+	}
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: scalar function keeps the type parameters of its arguments", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	auto keep = ScalarFunction::Create(conn.GetFactory());
+	keep.SetName("cpp_geom_params_keep").SetExecCallback(GeomParamsExec).SetKeepArgumentTypeParameters();
+	keep.GetSignature().AddParameter("g", factory.ParseType("GEOMETRY")).SetReturnType(factory.ParseType("INTEGER"));
+	conn.Register(keep);
+
+	auto cast = ScalarFunction::Create(conn.GetFactory());
+	cast.SetName("cpp_geom_params_cast").SetExecCallback(GeomParamsExec).SetKeepArgumentTypeParameters(false);
+	cast.GetSignature().AddParameter("g", factory.ParseType("GEOMETRY")).SetReturnType(factory.ParseType("INTEGER"));
+	conn.Register(cast);
+
+	conn.Execute("CREATE TABLE cpp_geoms AS SELECT 'POINT(1 2)'::GEOMETRY('OGC:CRS84') AS g, "
+	             "'POINT(1 2)'::GEOMETRY AS plain")
+	    .Drain();
+	REQUIRE(CollectInts(conn.Execute("SELECT cpp_geom_params_keep(g) FROM cpp_geoms")) == std::vector<int32_t> {1});
+	REQUIRE(CollectInts(conn.Execute("SELECT cpp_geom_params_cast(g) FROM cpp_geoms")) == std::vector<int32_t> {0});
+	REQUIRE(CollectInts(conn.Execute("SELECT cpp_geom_params_keep(plain) FROM cpp_geoms")) == std::vector<int32_t> {0});
+}
