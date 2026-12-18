@@ -8824,6 +8824,9 @@ public:
 		/// option the constructor never asks for fails the `ATTACH`. The options DuckDB interprets itself, such as
 		/// `TYPE` and `READ_ONLY`, are not visible here.
 		auto GetOption(std::string_view name) -> std::optional<Value>;
+		/// The names of the options given to `ATTACH`, ordered by name, e.g. to pass on every option with a prefix.
+		/// Listing an option does not recognize it: only `GetOption` does. Borrowed, valid only for the call.
+		auto GetOptionNames() const -> std::vector<std::string_view>;
 
 		/// Sets the default schema of the database: the one a statement refers to when it names the database but no
 		/// schema, as in `<database>.<table>`. Defaults to `main`. The schema need not exist yet.

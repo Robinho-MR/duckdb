@@ -1107,6 +1107,61 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_attach_get_option_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves how many options were given to `ATTACH`, e.g. to pass on every option with a prefix to a database the
+      vcatalog attaches in turn. The options DuckDB interprets itself, such as `TYPE` and `READ_ONLY`, are not counted.
+    parameters:
+      info:
+        type: vcatalog_attach_info
+        description: The attach info handle.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of options.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_attach_get_option_name:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves the name of an option given to `ATTACH`, by index, the options ordered by name. Its value is retrieved
+      with `[[vcatalog_attach_get_option]]`. Retrieving the name does not mark the option as recognized: an option whose
+      value no call retrieves still fails the `ATTACH`. Fails if the index is out of bounds. The name is borrowed and
+      valid only for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_attach_info
+        description: The attach info handle.
+      index:
+        type: idx
+        description: The index of the option, in `[0, count)`.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_attach_get_option:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-11-04"]
