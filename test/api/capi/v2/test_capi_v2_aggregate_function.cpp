@@ -917,4 +917,245 @@ TEST_CASE("V2 aggregate: named-only arguments reach update", "[capi_v2][aggregat
 	duckdb_v2_result_destroy(&result);
 }
 
+// ===========================================================================
+// State types: EXPORT_STATE, finalize, combine and combine_aggr.
+// ===========================================================================
+
+namespace {
+
+// What the import callback saw, latched for the test to assert on.
+struct AggImportProbe {
+	idx_t calls = 0;
+	idx_t rows = 0;
+	void *user_data = &agg_bind_marker;
+	void *bind_data = &agg_bind_marker;
+} agg_import_probe;
+
+// Reads exported BIGINT sums back into my_sum's int64 states, which the engine initialized.
+void SumImport(duckdb_v2_aggregate_function_import_info_handle info, duckdb_v2_error_info_handle *err) {
+	void **states = nullptr;
+	idx_t count = 0;
+	duckdb_v2_vector_handle input = nullptr;
+	if (duckdb_v2_aggregate_function_import_get_states(info, &states, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_import_get_state_count(info, &count, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_import_get_input(info, &input, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_import_get_user_data(info, &agg_import_probe.user_data, err) !=
+	        DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_import_get_bind_data(info, &agg_import_probe.bind_data, err) !=
+	        DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_vector_view view {};
+	if (duckdb_v2_vector_get_view(input, &view, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	agg_import_probe.calls++;
+	agg_import_probe.rows += count;
+	for (idx_t i = 0; i < count; i++) {
+		const auto idx = SelAt(view.sel, i);
+		if (!RowValid(view, idx)) {
+			continue;
+		}
+		*static_cast<int64_t *>(states[i]) += static_cast<const int64_t *>(view.data)[idx];
+	}
+}
+
+// Removes the state type of every call site.
+void ClearStateTypeBind(duckdb_v2_function_bind_info_handle, duckdb_v2_aggregate_function_bind_info_handle result,
+                        duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_aggregate_function_bind_set_state_type(result, nullptr, DUCKDB_V2_AGGREGATE_STATE_LAYOUT_NONE, err);
+}
+
+// Registers a sum over INTEGER whose BIGINT states have the given state layout.
+void RegisterStateSum(EnvFixture &fx, std::string_view name, DUCKDB_V2_AGGREGATE_STATE_LAYOUT layout,
+                      duckdb_v2_aggregate_function_bind_callback_fn bind = nullptr) {
+	auto integer = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
+	auto bigint = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
+
+	auto function = MakeAggregate(fx.conn, name);
+	auto sig = AggSigOf(function);
+	AggSigParam(sig, "x", integer);
+	REQUIRE(duckdb_v2_function_signature_set_return_type(sig, bigint, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_size_callback(function, SumSize, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_init_callback(function, SumInit, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_update_callback(function, SumUpdate, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_combine_callback(function, SumCombine, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_finalize_callback(function, SumFinalize, nullptr) == DUCKDB_V2_ERROR_NONE);
+	if (bind) {
+		REQUIRE(duckdb_v2_aggregate_function_set_bind_callback(function, bind, nullptr) == DUCKDB_V2_ERROR_NONE);
+	}
+	if (layout == DUCKDB_V2_AGGREGATE_STATE_LAYOUT_CUSTOM) {
+		// the export writes the state as the BIGINT it finalizes to
+		REQUIRE(duckdb_v2_aggregate_function_set_state_export_callback(function, SumFinalize, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_aggregate_function_set_state_import_callback(function, SumImport, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+	}
+	REQUIRE(duckdb_v2_aggregate_function_set_state_type(function, bigint, layout, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_aggregate_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_aggregate_function_destroy(&function);
+	duckdb_v2_logical_type_destroy(&integer);
+	duckdb_v2_logical_type_destroy(&bigint);
+}
+
+void RequireExportableSum(EnvFixture &fx, const std::string &name) {
+	const int64_t total = 5000LL * 4999 / 2;
+	REQUIRE(AggQueryI64(fx.conn, "SELECT (" + name + "(r::INTEGER) EXPORT_STATE)::BIGINT FROM range(5000) t(r)") ==
+	        total);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT finalize(" + name + "(r::INTEGER) EXPORT_STATE) FROM range(5000) t(r)") ==
+	        total);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT finalize(combine_aggr(s)) FROM (SELECT " + name +
+	                                 "(r::INTEGER) EXPORT_STATE s FROM range(5000) t(r) GROUP BY r % 7)") == total);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT finalize(combine(a, b)) FROM (SELECT " + name + "(1) EXPORT_STATE a, " + name +
+	                                 "(2) EXPORT_STATE b FROM range(10))") == 30);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT sum(s)::BIGINT FROM (SELECT g, " + name +
+	                                 "(r::INTEGER) s FROM (SELECT r % 10 g, r FROM range(5000) t(r)) GROUP BY "
+	                                 "GROUPING SETS ((g), ()))") == 2 * total);
+}
+
+} // namespace
+
+TEST_CASE("V2 aggregate: a VALUE state type makes the states exportable", "[capi_v2][aggregate_function]") {
+	EnvFixture fx;
+	RegisterStateSum(fx, "value_sum", DUCKDB_V2_AGGREGATE_STATE_LAYOUT_VALUE);
+	RequireExportableSum(fx, "value_sum");
+}
+
+TEST_CASE("V2 aggregate: a CUSTOM state type exports through the callbacks", "[capi_v2][aggregate_function]") {
+	EnvFixture fx;
+	RegisterStateSum(fx, "custom_sum", DUCKDB_V2_AGGREGATE_STATE_LAYOUT_CUSTOM);
+	agg_import_probe = {};
+	RequireExportableSum(fx, "custom_sum");
+	REQUIRE(agg_import_probe.calls > 0);
+	REQUIRE(agg_import_probe.rows > 0);
+	REQUIRE(agg_import_probe.user_data == nullptr);
+	REQUIRE(agg_import_probe.bind_data == nullptr);
+}
+
+TEST_CASE("V2 aggregate: the bind callback can remove the state type", "[capi_v2][aggregate_function]") {
+	EnvFixture fx;
+	RegisterStateSum(fx, "unexportable_sum", DUCKDB_V2_AGGREGATE_STATE_LAYOUT_VALUE, ClearStateTypeBind);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT unexportable_sum(r::INTEGER) FROM range(10) t(r)") == 45);
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(Query(fx.conn, "SELECT unexportable_sum(1) EXPORT_STATE", &result) != DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_result_destroy(&result);
+}
+
+TEST_CASE("V2 aggregate: state type refusals", "[capi_v2][aggregate_function]") {
+	EnvFixture fx;
+	auto bigint = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
+	auto varchar = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+	auto any = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_ANY);
+	auto function = MakeAggregate(fx.conn, "refused_state");
+
+	REQUIRE(duckdb_v2_aggregate_function_set_state_type(nullptr, bigint, DUCKDB_V2_AGGREGATE_STATE_LAYOUT_VALUE,
+	                                                    nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	// Only NONE goes without a type.
+	REQUIRE(duckdb_v2_aggregate_function_set_state_type(function, nullptr, DUCKDB_V2_AGGREGATE_STATE_LAYOUT_NONE,
+	                                                    nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_state_type(function, nullptr, DUCKDB_V2_AGGREGATE_STATE_LAYOUT_VALUE,
+	                                                    nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_aggregate_function_set_state_type(function, bigint,
+	                                                    static_cast<DUCKDB_V2_AGGREGATE_STATE_LAYOUT>(7),
+	                                                    nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	// The engine reads VALUE states itself: no variable-size types, and no placeholders.
+	REQUIRE(duckdb_v2_aggregate_function_set_state_type(function, varchar, DUCKDB_V2_AGGREGATE_STATE_LAYOUT_VALUE,
+	                                                    nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_aggregate_function_set_state_type(function, any, DUCKDB_V2_AGGREGATE_STATE_LAYOUT_CUSTOM,
+	                                                    nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_aggregate_function_set_state_type(function, varchar, DUCKDB_V2_AGGREGATE_STATE_LAYOUT_CUSTOM,
+	                                                    nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_state_export_callback(nullptr, SumFinalize, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_aggregate_function_set_state_import_callback(nullptr, SumImport, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_aggregate_function_bind_set_state_type(nullptr, bigint, DUCKDB_V2_AGGREGATE_STATE_LAYOUT_VALUE,
+	                                                         nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	void *data = nullptr;
+	idx_t count = 0;
+	void **states = nullptr;
+	duckdb_v2_vector_handle vector = nullptr;
+	REQUIRE(duckdb_v2_aggregate_function_import_get_user_data(nullptr, &data, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_aggregate_function_import_get_bind_data(nullptr, &data, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_aggregate_function_import_get_state_count(nullptr, &count, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_aggregate_function_import_get_states(nullptr, &states, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_aggregate_function_import_get_input(nullptr, &vector, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+
+	// A CUSTOM state type without its callbacks cannot be registered.
+	auto sig = AggSigOf(function);
+	REQUIRE(duckdb_v2_function_signature_set_return_type(sig, bigint, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_aggregate_function_set_size_callback(function, AggNoopSize, nullptr);
+	duckdb_v2_aggregate_function_set_init_callback(function, AggNoopInit, nullptr);
+	duckdb_v2_aggregate_function_set_update_callback(function, AggNoopUpdate, nullptr);
+	duckdb_v2_aggregate_function_set_combine_callback(function, AggNoopCombine, nullptr);
+	duckdb_v2_aggregate_function_set_finalize_callback(function, AggNoopFinalize, nullptr);
+	REQUIRE(duckdb_v2_connection_register_aggregate_function(fx.conn, function, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	// Nor with only one of them.
+	REQUIRE(duckdb_v2_aggregate_function_set_state_export_callback(function, SumFinalize, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_aggregate_function(fx.conn, function, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_aggregate_function_set_state_import_callback(function, SumImport, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_aggregate_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+
+	duckdb_v2_aggregate_function_destroy(&function);
+	duckdb_v2_logical_type_destroy(&bigint);
+	duckdb_v2_logical_type_destroy(&varchar);
+	duckdb_v2_logical_type_destroy(&any);
+}
+
+// ===========================================================================
+// A finalize writing NULL: every caller lets it address its result rows.
+// ===========================================================================
+
+namespace {
+
+// Finalizes every state to NULL through duckdb_v2_vector_set_null.
+void NullFinalize(duckdb_v2_aggregate_function_finalize_info_handle info, duckdb_v2_error_info_handle *err) {
+	idx_t count = 0;
+	idx_t offset = 0;
+	duckdb_v2_vector_handle result = nullptr;
+	if (duckdb_v2_aggregate_function_finalize_get_state_count(info, &count, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_finalize_get_result(info, &result, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_finalize_get_result_offset(info, &offset, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	for (idx_t i = 0; i < count; i++) {
+		if (duckdb_v2_vector_set_null(result, offset + i, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+	}
+}
+
+} // namespace
+
+TEST_CASE("V2 aggregate: finalize can write NULL in every kind of aggregate", "[capi_v2][aggregate_function]") {
+	EnvFixture fx;
+	RegisterSumAggregate(fx, "null_sum", NullFinalize);
+
+	// Ungrouped, over no rows and over rows.
+	REQUIRE(AggQueryI64(fx.conn, "SELECT (null_sum(r::INTEGER) IS NULL)::BIGINT FROM range(0) t(r)") == 1);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT (null_sum(r::INTEGER) IS NULL)::BIGINT FROM range(5000) t(r)") == 1);
+	// Grouped.
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FILTER (v IS NULL) FROM (SELECT null_sum(r::INTEGER) v FROM "
+	                             "range(5000) t(r) GROUP BY r % 3000)") == 3000);
+	// Windows: whole partition, streaming, framed and ordered.
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FILTER (v IS NULL) FROM (SELECT null_sum(r::INTEGER) OVER () v "
+	                             "FROM range(5000) t(r))") == 5000);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FILTER (v IS NULL) FROM (SELECT null_sum(r::INTEGER) OVER (ROWS "
+	                             "UNBOUNDED PRECEDING) v FROM range(5000) t(r))") == 5000);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FILTER (v IS NULL) FROM (SELECT null_sum(r::INTEGER) OVER (ORDER BY "
+	                             "r ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) v FROM range(5000) t(r))") == 5000);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FILTER (v IS NULL) FROM (SELECT null_sum(r::INTEGER) OVER "
+	                             "(PARTITION BY r % 10 ORDER BY r) v FROM range(5000) t(r))") == 5000);
+	// Ordered aggregate.
+	REQUIRE(AggQueryI64(fx.conn, "SELECT (null_sum(r::INTEGER ORDER BY r DESC) IS NULL)::BIGINT FROM range(5000) "
+	                             "t(r)") == 1);
+}
+
 } // namespace test_capi_v2

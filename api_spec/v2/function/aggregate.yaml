@@ -50,13 +50,58 @@ handles:
     description: |
       A borrowed opaque handle to the arguments supplied to an aggregate function during the "finalize" phase. The
       "finalize" callback receives this handle and can use it to access the aggregate states and the result vector and
-      offset to write their final values to.
+      offset to write their final values to. The state export callback (see
+      `[[aggregate_function_set_state_export_callback]]`) receives it too, with a result vector of the state type.
 
   aggregate_function_destroy_info:
     description: |
       A borrowed opaque handle to the arguments supplied to an aggregate function during the state destruction "destroy"
       phase. The "destroy" callback receives this handle and can use it to access the array of aggregate states whose
       resources must be released.
+
+  aggregate_function_import_info:
+    description: |
+      A borrowed opaque handle to the arguments supplied to an aggregate function when exported states are read back
+      into aggregate states. The "import" callback receives this handle and can use it to access the vector of exported
+      states and the aggregate states to read them into.
+#-----------------------------------------------------------------------------------------------------------------------
+# Enums
+#-----------------------------------------------------------------------------------------------------------------------
+enums:
+  AGGREGATE_STATE_LAYOUT:
+    description: |
+      How the states of an aggregate function relate to their state type, set with
+      `[[aggregate_function_set_state_type]]` or `[[aggregate_function_bind_set_state_type]]`.
+
+      An aggregate with a state type can export its states as values (`EXPORT_STATE`), read such values back
+      (`finalize`, `combine`, `combine_aggr`), and take part in the plans that move states between operators, such as
+      combining the states of grouping sets or of a common subplan, and pushing a partial aggregate below a join. With
+      the `VALUE` and `OPTIONAL_VALUE` layouts, the engine reads and writes the states itself, which also lets it use
+      perfect hash aggregation for the function.
+    values:
+      AGGREGATE_STATE_LAYOUT_NONE:
+        value: 0
+        description: The states have no state type, the default. The aggregate cannot export its states.
+      AGGREGATE_STATE_LAYOUT_VALUE:
+        value: 1
+        description: |
+          A state begins with a value of the state type, stored as the C type of the corresponding vector data (e.g.
+          `int64_t` for BIGINT, `double` for DOUBLE, `bool` for BOOLEAN), and a STRUCT as the C struct with one member
+          per field, in order, with the natural alignment of the platform. The state type must have a constant size: it
+          consists of STRUCTs and of types with a fixed size, and no VARCHAR, BLOB, LIST, ARRAY or MAP. The value must
+          fit in the state size reported by the size callback.
+      AGGREGATE_STATE_LAYOUT_OPTIONAL_VALUE:
+        value: 2
+        description: |
+          Like `VALUE`, followed by a `bool` that tells whether the value is set: the state begins with the C struct
+          `{ T value; bool is_set; }`. A state whose flag is false exports as NULL, and a NULL value imports as a state
+          whose flag is false.
+      AGGREGATE_STATE_LAYOUT_CUSTOM:
+        value: 3
+        description: |
+          The state type can be any type. The function converts its states itself: the callback set with
+          `[[aggregate_function_set_state_export_callback]]` writes states as values of the state type, and the callback
+          set with `[[aggregate_function_set_state_import_callback]]` reads them back.
 #-----------------------------------------------------------------------------------------------------------------------
 # Callbacks
 #-----------------------------------------------------------------------------------------------------------------------
@@ -159,6 +204,17 @@ callbacks:
         indirection: 1
         description: Borrowed error info handle to use to report errors that occur during the callback. Errors reported
           by this callback are ignored.
+    return_type: void
+
+  aggregate_function_import_callback:
+    parameters:
+      info:
+        type: aggregate_function_import_info
+        description: Borrowed opaque handle providing access to the information available to the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to use to report errors that occur during the callback.
     return_type: void
 #-----------------------------------------------------------------------------------------------------------------------
 # Functions
@@ -583,6 +639,84 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  aggregate_function_set_state_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the state type of the aggregate function and how its states are laid out, see `[[AGGREGATE_STATE_LAYOUT]]`.
+
+      The state type is the type of the values the states export as: `EXPORT_STATE` wraps it in an `AGGREGATE_STATE`
+      type, and `finalize`, `combine` and `combine_aggr` read such values back into states. The type applies to every
+      call site, unless the bind callback replaces it with `[[aggregate_function_bind_set_state_type]]`, e.g. when it
+      depends on the argument types. The `CUSTOM` layout requires the export and import callbacks, set with
+      `[[aggregate_function_set_state_export_callback]]` and `[[aggregate_function_set_state_import_callback]]`. The
+      type is borrowed and copied.
+    parameters:
+      function:
+        type: aggregate_function
+        description: The function to set the state type of.
+      state_type:
+        type: logical_type
+        description: The state type, a fully defined concrete type. Borrowed for the call only. Ignored, and may be
+          null, when `layout` is `NONE`.
+      layout:
+        type: AGGREGATE_STATE_LAYOUT
+        description: How the states relate to the state type.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  aggregate_function_set_state_export_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the callback that exports states of the `CUSTOM` layout, see `[[aggregate_function_set_state_type]]`.
+
+      The callback is a finalize callback whose result vector has the state type: state `i` must be written into row
+      `offset + i` of the result vector, as a value the import callback reads back into an equal state. It must not
+      modify the states, which can still be read afterwards. Must be set together with the import callback.
+    parameters:
+      function:
+        type: aggregate_function
+        description: The function to set the export callback of.
+      callback:
+        type: aggregate_function_finalize_callback
+        description: The export callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  aggregate_function_set_state_import_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the callback that imports states of the `CUSTOM` layout, see `[[aggregate_function_set_state_type]]`.
+
+      The callback reads the rows of a vector of the state type, as written by the export callback, into aggregate
+      states: row `i` into state `i`. The states were initialized by the init callback, and a NULL row must leave its
+      state unchanged. The input is only valid during the callback: the states must copy all data they keep. The engine
+      destroys the imported states with the destroy callback once it no longer needs them. Must be set together with the
+      export callback.
+    parameters:
+      function:
+        type: aggregate_function
+        description: The function to set the import callback of.
+      callback:
+        type: aggregate_function_import_callback
+        description: The import callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Bind Callback Functions
   #---------------------------------------------------------------------------------------------------------------------
@@ -602,6 +736,35 @@ functions:
       return_type:
         type: logical_type
         description: The return type to set. Borrowed for the call only.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  aggregate_function_bind_set_state_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the state type of the call site being bound and how its states are laid out, see
+      `[[AGGREGATE_STATE_LAYOUT]]`.
+
+      Replaces the state type set with `[[aggregate_function_set_state_type]]` for this call site. The `NONE` layout
+      removes the state type, so the call site cannot export its states. The `CUSTOM` layout requires the export and
+      import callbacks of the function. A `VALUE` or `OPTIONAL_VALUE` layout must fit in the state size the size
+      callback reports for this call site. The type is borrowed and copied.
+    parameters:
+      info:
+        type: aggregate_function_bind_info
+        description: The bind info handle.
+      state_type:
+        type: logical_type
+        description: The state type, a fully defined concrete type. Borrowed for the call only. Ignored, and may be
+          null, when `layout` is `NONE`.
+      layout:
+        type: AGGREGATE_STATE_LAYOUT
+        description: How the states relate to the state type.
       err:
         type: error_info
         indirection: 1
@@ -1241,6 +1404,111 @@ functions:
         kind: OUT
         description: Receives the array of aggregate state pointers. Borrowed; valid only for the duration of the
           callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Import Callback Functions
+  #---------------------------------------------------------------------------------------------------------------------
+  aggregate_function_import_get_user_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: Retrieves the user data set via `[[aggregate_function_set_user_data]]`.
+    parameters:
+      info:
+        type: aggregate_function_import_info
+        description: The import info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the user data pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  aggregate_function_import_get_bind_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: Retrieves the bind data set by the function's bind callback.
+    parameters:
+      info:
+        type: aggregate_function_import_info
+        description: The import info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the bind data pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  aggregate_function_import_get_state_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: Returns the number of states to import into, which is the number of rows of the input vector.
+    parameters:
+      info:
+        type: aggregate_function_import_info
+        description: The import info handle.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of states.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  aggregate_function_import_get_states:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Returns the states to import into, one pointer per row of the input vector. The states are initialized, and
+      distinct.
+    parameters:
+      info:
+        type: aggregate_function_import_info
+        description: The import info handle.
+      states:
+        type: void
+        indirection: 3
+        kind: OUT
+        description: Receives the array of state pointers, borrowed for the callback duration.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  aggregate_function_import_get_input:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: Returns the vector of exported states to import, of the state type. Read-only.
+    parameters:
+      info:
+        type: aggregate_function_import_info
+        description: The import info handle.
+      vector:
+        type: vector
+        indirection: 1
+        kind: OUT
+        description: Receives the input vector, borrowed for the callback duration.
       err:
         type: error_info
         indirection: 1

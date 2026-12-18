@@ -4399,6 +4399,8 @@ struct AggregateFunctionInfo {
 	AggregateFunction::FinalizeCallback finalize_callback = nullptr;
 	AggregateFunction::DestroyCallback destroy_callback = nullptr;
 	AggregateFunction::StatsCallback stats_callback = nullptr;
+	AggregateFunction::FinalizeCallback export_callback = nullptr;
+	AggregateFunction::ImportCallback import_callback = nullptr;
 	detail::UserData user_data;
 
 	AggregateFunctionInfo(AggregateFunction::BindCallback bind_callback, AggregateFunction::SizeCallback size_callback,
@@ -4407,10 +4409,13 @@ struct AggregateFunctionInfo {
 	                      AggregateFunction::CombineCallback combine_callback,
 	                      AggregateFunction::FinalizeCallback finalize_callback,
 	                      AggregateFunction::DestroyCallback destroy_callback,
-	                      AggregateFunction::StatsCallback stats_callback, detail::UserData user_data)
+	                      AggregateFunction::StatsCallback stats_callback,
+	                      AggregateFunction::FinalizeCallback export_callback,
+	                      AggregateFunction::ImportCallback import_callback, detail::UserData user_data)
 	    : bind_callback(bind_callback), size_callback(size_callback), init_callback(init_callback),
 	      update_callback(update_callback), combine_callback(combine_callback), finalize_callback(finalize_callback),
-	      destroy_callback(destroy_callback), stats_callback(stats_callback), user_data(std::move(user_data)) {
+	      destroy_callback(destroy_callback), stats_callback(stats_callback), export_callback(export_callback),
+	      import_callback(import_callback), user_data(std::move(user_data)) {
 	}
 
 	bool operator==(const AggregateFunctionInfo &other) const {
@@ -4418,6 +4423,7 @@ struct AggregateFunctionInfo {
 		       init_callback == other.init_callback && update_callback == other.update_callback &&
 		       combine_callback == other.combine_callback && finalize_callback == other.finalize_callback &&
 		       destroy_callback == other.destroy_callback && stats_callback == other.stats_callback &&
+		       export_callback == other.export_callback && import_callback == other.import_callback &&
 		       user_data.get() == other.user_data.get();
 	}
 };
@@ -4672,6 +4678,77 @@ auto AggregateFunction::SetStatsCallback(StatsCallback callback) & -> AggregateF
 	return *this;
 }
 
+namespace {
+
+auto ToCValue(AggregateFunction::StateLayout value) -> DUCKDB_V2_AGGREGATE_STATE_LAYOUT {
+	switch (value) {
+	case AggregateFunction::StateLayout::NONE:
+		return DUCKDB_V2_AGGREGATE_STATE_LAYOUT_NONE;
+	case AggregateFunction::StateLayout::VALUE:
+		return DUCKDB_V2_AGGREGATE_STATE_LAYOUT_VALUE;
+	case AggregateFunction::StateLayout::OPTIONAL_VALUE:
+		return DUCKDB_V2_AGGREGATE_STATE_LAYOUT_OPTIONAL_VALUE;
+	case AggregateFunction::StateLayout::CUSTOM:
+		return DUCKDB_V2_AGGREGATE_STATE_LAYOUT_CUSTOM;
+	}
+	throw InvalidInputException("unknown aggregate state layout");
+}
+
+} // namespace
+
+auto AggregateFunction::SetStateType(const LogicalType &type, StateLayout layout) & -> AggregateFunction & {
+	CheckedAPICall(duckdb_v2_aggregate_function_set_state_type, handle(), type.handle(), ToCValue(layout));
+	return *this;
+}
+
+auto AggregateFunction::SetStateExportCallback(FinalizeCallback callback) & -> AggregateFunction & {
+	if (!callback) {
+		CheckedAPICall(duckdb_v2_aggregate_function_set_state_export_callback, handle(), nullptr);
+		export_callback = nullptr;
+		return *this;
+	}
+
+	static auto trampoline = [](duckdb_v2_aggregate_function_finalize_info_handle info,
+	                            duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *user_data = nullptr;
+			CheckedAPICall(duckdb_v2_aggregate_function_finalize_get_user_data, info, &user_data);
+			const auto &function = *static_cast<AggregateFunctionInfo *>(user_data);
+
+			auto input = detail::HandleFactory::Make<FinalizeInput>(static_cast<void *>(info));
+			function.export_callback(input);
+		});
+	};
+
+	CheckedAPICall(duckdb_v2_aggregate_function_set_state_export_callback, handle(), trampoline);
+	export_callback = callback;
+	return *this;
+}
+
+auto AggregateFunction::SetStateImportCallback(ImportCallback callback) & -> AggregateFunction & {
+	if (!callback) {
+		CheckedAPICall(duckdb_v2_aggregate_function_set_state_import_callback, handle(), nullptr);
+		import_callback = nullptr;
+		return *this;
+	}
+
+	static auto trampoline = [](duckdb_v2_aggregate_function_import_info_handle info,
+	                            duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *user_data = nullptr;
+			CheckedAPICall(duckdb_v2_aggregate_function_import_get_user_data, info, &user_data);
+			const auto &function = *static_cast<AggregateFunctionInfo *>(user_data);
+
+			auto input = detail::HandleFactory::Make<ImportInput>(static_cast<void *>(info));
+			function.import_callback(input);
+		});
+	};
+
+	CheckedAPICall(duckdb_v2_aggregate_function_set_state_import_callback, handle(), trampoline);
+	import_callback = callback;
+	return *this;
+}
+
 auto AggregateFunction::SetStability(FunctionStability value) & -> AggregateFunction & {
 	CheckedAPICall(duckdb_v2_aggregate_function_set_property, handle(), DUCKDB_V2_FUNCTION_PROPERTY_STABILITY,
 	               ToCValue(value));
@@ -4711,9 +4788,9 @@ auto AggregateFunction::SetDistinctDependence(DistinctDependence value) & -> Agg
 auto AggregateFunction::PrepareRegistration() -> void {
 	// The callback table rides the C user_data slot so the trampolines can find
 	// it; the user's own data (SetUserData, moved out here) rides inside it.
-	auto info = std::unique_ptr<AggregateFunctionInfo>(
-	    new AggregateFunctionInfo(bind_callback, size_callback, init_callback, update_callback, combine_callback,
-	                              finalize_callback, destroy_callback, stats_callback, std::move(user_data)));
+	auto info = std::unique_ptr<AggregateFunctionInfo>(new AggregateFunctionInfo(
+	    bind_callback, size_callback, init_callback, update_callback, combine_callback, finalize_callback,
+	    destroy_callback, stats_callback, export_callback, import_callback, std::move(user_data)));
 	duckdb_v2_opaque opaque {info.get(), detail::TypedDelete<AggregateFunctionInfo>,
 	                         detail::TypedEquals<AggregateFunctionInfo>};
 	CheckedAPICall(duckdb_v2_aggregate_function_set_user_data, handle(), &opaque);
@@ -4729,6 +4806,17 @@ void *AggregateFunction::BindInput::GetUserDataInternal() const {
 auto AggregateFunction::BindInput::SetReturnType(const LogicalType &type) -> void {
 	CheckedAPICall(duckdb_v2_aggregate_function_bind_set_return_type,
 	               static_cast<duckdb_v2_aggregate_function_bind_info_handle>(result), type.handle());
+}
+
+auto AggregateFunction::BindInput::SetStateType(const LogicalType &type, StateLayout layout) -> void {
+	CheckedAPICall(duckdb_v2_aggregate_function_bind_set_state_type,
+	               static_cast<duckdb_v2_aggregate_function_bind_info_handle>(result), type.handle(), ToCValue(layout));
+}
+
+auto AggregateFunction::BindInput::ClearStateType() -> void {
+	CheckedAPICall(duckdb_v2_aggregate_function_bind_set_state_type,
+	               static_cast<duckdb_v2_aggregate_function_bind_info_handle>(result), nullptr,
+	               DUCKDB_V2_AGGREGATE_STATE_LAYOUT_NONE);
 }
 
 void *AggregateFunction::SizeInput::GetBindDataInternal() const {
@@ -4934,6 +5022,42 @@ auto AggregateFunction::DestroyInput::GetStates() const -> void ** {
 	CheckedAPICall(duckdb_v2_aggregate_function_destroy_get_states,
 	               static_cast<duckdb_v2_aggregate_function_destroy_info_handle>(args), &states);
 	return states;
+}
+
+void *AggregateFunction::ImportInput::GetBindDataInternal() const {
+	void *bind_data = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_import_get_bind_data,
+	               static_cast<duckdb_v2_aggregate_function_import_info_handle>(args), &bind_data);
+	return RequireAggregateBindData(bind_data);
+}
+
+void *AggregateFunction::ImportInput::GetUserDataInternal() const {
+	void *user_data = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_import_get_user_data,
+	               static_cast<duckdb_v2_aggregate_function_import_info_handle>(args), &user_data);
+	const auto &function = *static_cast<const AggregateFunctionInfo *>(user_data);
+	return RequireAggregateUserData(function.user_data);
+}
+
+auto AggregateFunction::ImportInput::GetStateCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_aggregate_function_import_get_state_count,
+	               static_cast<duckdb_v2_aggregate_function_import_info_handle>(args), &count);
+	return count;
+}
+
+auto AggregateFunction::ImportInput::GetStates() const -> void ** {
+	void **states = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_import_get_states,
+	               static_cast<duckdb_v2_aggregate_function_import_info_handle>(args), &states);
+	return states;
+}
+
+auto AggregateFunction::ImportInput::GetInput() const -> Vector {
+	duckdb_v2_vector_handle vector = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_import_get_input,
+	               static_cast<duckdb_v2_aggregate_function_import_info_handle>(args), &vector);
+	return detail::HandleFactory::Make<Vector>(vector);
 }
 
 void *AggregateFunction::StatsInput::GetBindDataInternal() const {

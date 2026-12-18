@@ -4603,6 +4603,20 @@ public:
 		INDEPENDENT = 1,
 	};
 
+	/// How the states relate to their state type, the type they export as with `EXPORT_STATE`. Unstable API.
+	enum class StateLayout : uint8_t {
+		/// The states have no state type and cannot be exported (default).
+		NONE = 0,
+		/// A state begins with a value of the state type, stored as the C type of its vector data, and a STRUCT as
+		/// the C struct with one member per field. The type must have a constant size.
+		VALUE = 1,
+		/// Like `VALUE`, followed by a `bool` that tells whether the value is set: `struct { T value; bool is_set; }`.
+		/// A state whose flag is false exports as NULL.
+		OPTIONAL_VALUE = 2,
+		/// Any state type: the export and import callbacks convert the states.
+		CUSTOM = 3,
+	};
+
 	class BindInput;
 	class SizeInput;
 	class InitInput;
@@ -4611,6 +4625,7 @@ public:
 	class FinalizeInput;
 	class DestroyInput;
 	class StatsInput;
+	class ImportInput;
 
 	/// Called once per query while the function call is bound. Optional; required when the return type is ANY.
 	using BindCallback = void (*)(BindInput &input);
@@ -4629,6 +4644,8 @@ public:
 	/// Called while the query is optimized, possibly more than once, to narrow the statistics of the result from
 	/// those of the arguments. Optional; without it the engine knows nothing about the result. Unstable API.
 	using StatsCallback = void (*)(StatsInput &input);
+	/// Called to read a batch of exported states back into states, for the `CUSTOM` state layout. Unstable API.
+	using ImportCallback = void (*)(ImportInput &input);
 
 	AggregateFunction(AggregateFunction &&) noexcept = default;
 	AggregateFunction &operator=(AggregateFunction &&) noexcept = default;
@@ -4684,6 +4701,17 @@ public:
 	auto SetDestroyCallback(DestroyCallback callback) & -> AggregateFunction &;
 	auto SetStatsCallback(StatsCallback callback) & -> AggregateFunction &;
 
+	/// Sets the state type of every call site, and how the states relate to it; the bind callback can replace it.
+	/// The `CUSTOM` layout requires the state export and import callbacks. Unstable API.
+	auto SetStateType(const LogicalType &type, StateLayout layout) & -> AggregateFunction &;
+	/// Writes states of the `CUSTOM` layout as values of the state type: a finalize callback whose result has the
+	/// state type. It must not modify the states. Set together with the import callback. Unstable API.
+	auto SetStateExportCallback(FinalizeCallback callback) & -> AggregateFunction &;
+	/// Reads values of the state type back into initialized states, for the `CUSTOM` layout; a NULL row leaves its
+	/// state unchanged, and the states must copy the data they keep. Set together with the export callback. Unstable
+	/// API.
+	auto SetStateImportCallback(ImportCallback callback) & -> AggregateFunction &;
+
 	/// How stable the function's result is across rows and queries. Defaults to `CONSISTENT`.
 	auto SetStability(FunctionStability value) & -> AggregateFunction &;
 	/// Whether the function handles NULL inputs itself. Defaults to `DEFAULT` (NULL in, NULL out).
@@ -4713,6 +4741,8 @@ private:
 	FinalizeCallback finalize_callback = nullptr;
 	DestroyCallback destroy_callback = nullptr;
 	StatsCallback stats_callback = nullptr;
+	FinalizeCallback export_callback = nullptr;
+	ImportCallback import_callback = nullptr;
 	detail::UserData user_data;
 
 public:
@@ -4731,6 +4761,14 @@ public:
 		/// Resolves the declared return type; required, and only permitted, when the signature declared it as ANY.
 		/// @param type The concrete return type of this bound call.
 		auto SetReturnType(const LogicalType &type) -> void;
+
+		/// Replaces the state type of this bound call, and how its states relate to it. Unstable API.
+		/// @param type The state type, a fully defined concrete type.
+		/// @param layout How the states relate to the state type; for `NONE`, use `ClearStateType`.
+		auto SetStateType(const LogicalType &type, StateLayout layout) -> void;
+
+		/// Removes the state type of this bound call: its states cannot be exported. Unstable API.
+		auto ClearStateType() -> void;
 
 	private:
 		BindInput(void *args, void *result, void *context) : FunctionBindInput(args, context), result(result) {
@@ -4967,6 +5005,44 @@ public:
 
 	private:
 		explicit DestroyInput(void *args) : args(args) {
+		}
+
+		void *args;
+
+		void *GetBindDataInternal() const;
+		void *GetUserDataInternal() const;
+	};
+
+	/// What the import callback works with. Borrowed, valid only for the callback duration. Unstable API.
+	class ImportInput {
+		friend detail::HandleFactory;
+
+	public:
+		/// The bind data set via `BindInput::SetBindData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetBindData() const -> const T & {
+			return *static_cast<const T *>(GetBindDataInternal());
+		}
+
+		/// The user data set via `AggregateFunction::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+
+		/// How many states this invocation imports into: the length of `GetStates` and of the input vector.
+		auto GetStateCount() const -> idx_t;
+
+		/// The initialized states to import into, one pointer per input row: row i must be read into state i.
+		auto GetStates() const -> void **;
+
+		/// The exported states to read, of the state type. Read-only.
+		auto GetInput() const -> Vector;
+
+	private:
+		explicit ImportInput(void *args) : args(args) {
 		}
 
 		void *args;
