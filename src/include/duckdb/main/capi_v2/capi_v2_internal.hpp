@@ -433,6 +433,26 @@ private:
 	ClientContext &context;
 };
 
+//! A factory for a database without a client: built-in types and casts only, no catalog.
+class CV2DatabaseFactory final : public CV2Factory {
+public:
+	explicit CV2DatabaseFactory(DatabaseInstance &db) : db(db) {
+	}
+
+	DatabaseInstance &GetDatabase() override {
+		return db;
+	}
+	optional_ptr<ClientContext> TryGetClientContext() override {
+		return nullptr;
+	}
+	void WithTransaction(const std::function<void(ClientContext &)> &fn) override {
+		throw InvalidInputException("this requires a catalog: use the factory of a connection or a context");
+	}
+
+private:
+	DatabaseInstance &db;
+};
+
 //! A context's factory: the context's catalog and settings.
 class CV2ContextFactory final : public CV2Factory {
 public:

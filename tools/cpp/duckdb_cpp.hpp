@@ -132,6 +132,7 @@ class VirtualFile;
 class VirtualFileSystem;
 class Secret;
 class SecretFunction;
+class SecretStorage;
 class ContextState;
 class Context;
 class MultiFileFunction;
@@ -1773,6 +1774,11 @@ public:
 	/// @throws InvalidInputException When the name is missing.
 	/// @throws Exception When the name is taken, by an index type DuckDB provides itself or by one registered before.
 	auto Register(IndexType &index_type) -> void;
+	/// Registers the secret storage on the extension's database; see `SecretStorage`. Unstable API.
+	/// @throws InvalidInputException When the storage has no name.
+	/// @throws InvalidConfigurationException When a storage of the name, or of the tie-break offset it set, exists
+	/// already.
+	auto Register(SecretStorage &secret_storage) -> void;
 
 	/// Called after an extension finished loading on the database, with the name of the extension.
 	using ExtensionLoadedCallback = std::function<void(Connection &connection, std::string_view name)>;
@@ -8282,7 +8288,7 @@ private:
 /// may be destroyed after registration.
 ///
 /// Registration is not transactional: a registered secret function is visible to every connection at once, is not
-/// undone by a rollback, and lives for as long as the database does. Custom secret storages are not part of this API.
+/// undone by a rollback, and lives for as long as the database does. Custom secret storages are `SecretStorage`.
 /// Unstable API.
 class SecretFunction final : public detail::Handle<SecretFunction> {
 	friend detail::HandleFactory;
@@ -8368,6 +8374,112 @@ public:
 		Secret input;
 		Secret output;
 		std::unique_ptr<Context> context;
+		void *user_data;
+
+		void *GetUserDataInternal() const;
+	};
+};
+
+//----------------------------------------------------------------------------------------------------------------------
+// Secret Storage
+//----------------------------------------------------------------------------------------------------------------------
+
+/// A secret storage of your own, next to the `memory` and `local_file` storages: where `CREATE SECRET ... IN <name>`
+/// stores secrets, which `duckdb_secrets()` lists, and which lookups search. Its callbacks answer the secret manager's
+/// requests, so it can hold secrets it computes on demand. Create it through a `Factory`, configure it, then register
+/// it with `Extension::Register`; the object may be destroyed after registration.
+///
+/// For a lookup, the storage returns its candidate secrets of the type, and DuckDB picks the one whose scope matches
+/// the path best; between storages, a lower tie-break offset wins a tie. Callbacks may run on any thread, concurrently,
+/// with or without a context. Registration is not transactional and the storage lives as long as the database.
+/// Unstable API.
+class SecretStorage final : public detail::Handle<SecretStorage> {
+	friend detail::HandleFactory;
+	friend class Extension;
+
+public:
+	class Info;
+
+	/// Returns the secrets of `type` that could apply to `path`. Without it the storage takes part in no lookup.
+	using LookupCallback = std::vector<Secret> (*)(Info &info, std::string_view path, std::string_view type);
+	/// Returns every secret of the storage. Without it the storage lists none.
+	using ListCallback = std::vector<Secret> (*)(Info &info);
+	/// Returns the secret of a name, or nothing. Without it the storage holds no secret of any name.
+	using GetCallback = std::optional<Secret> (*)(Info &info, std::string_view name);
+	/// Stores a secret and returns it as stored. Throwing refuses it. Without it the storage refuses every secret.
+	using StoreCallback = Secret (*)(Info &info, const Secret &secret, SecretOnConflict on_conflict);
+	/// Drops the secret of a name and returns whether the storage held it. When it held none, `DROP SECRET` fails
+	/// unless it says `IF EXISTS`. Without it the storage holds no secret to drop.
+	using DropCallback = bool (*)(Info &info, std::string_view name);
+
+	SecretStorage(SecretStorage &&) noexcept = default;
+	SecretStorage &operator=(SecretStorage &&) noexcept = default;
+
+	~SecretStorage() override;
+
+	/// Creates an empty secret storage through `factory`.
+	static auto Create(Factory &factory) -> SecretStorage;
+
+	/// Names the storage, as `CREATE SECRET ... IN <name>` names it. Required, and unique.
+	auto SetName(std::string_view name) & -> SecretStorage &;
+	/// Sets the tie-break offset: between equally good matches of several storages the lower offset wins. Must differ
+	/// from that of every other storage; DuckDB's own storages use offsets below 100. Optional: without one,
+	/// registration assigns the lowest offset of at least 100 that no storage uses.
+	auto SetTieBreakOffset(int64_t offset) & -> SecretStorage &;
+
+	/// Constructs user data of type `T`, carried by the registered storage and freed when the database closes; read it
+	/// from a callback via `Info::GetUserData<T>`. Consumed by `Register`.
+	template <class T, class... ARGS>
+	auto SetUserData(ARGS &&...args) & -> SecretStorage & {
+		auto ptr = new T(std::forward<ARGS>(args)...);
+		user_data = detail::UserData(ptr, detail::TypedDelete<T>);
+		return *this;
+	}
+
+	auto SetLookupCallback(LookupCallback callback) & -> SecretStorage &;
+	auto SetListCallback(ListCallback callback) & -> SecretStorage &;
+	auto SetGetCallback(GetCallback callback) & -> SecretStorage &;
+	auto SetStoreCallback(StoreCallback callback) & -> SecretStorage &;
+	auto SetDropCallback(DropCallback callback) & -> SecretStorage &;
+
+private:
+	explicit SecretStorage(void *impl);
+	//! Moves what the callbacks need into the C handle, right before it is registered.
+	auto PrepareRegistration() -> void;
+
+	LookupCallback lookup = nullptr;
+	ListCallback list = nullptr;
+	GetCallback get = nullptr;
+	StoreCallback store = nullptr;
+	DropCallback drop = nullptr;
+	detail::UserData user_data;
+
+public:
+	/// What every callback works with. Borrowed, valid only for the callback duration.
+	class Info {
+		friend detail::HandleFactory;
+
+	public:
+		/// The user data set via `SecretStorage::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+		/// The context the request is made in, or null when it is made without one, e.g. while DuckDB loads its
+		/// secrets. Borrowed, valid only for the callback duration.
+		auto TryGetContext() -> Context *;
+		/// A factory of the storage's database, to create the secrets to return also without a context. It knows the
+		/// built-in types only.
+		auto GetFactory() -> Factory & {
+			return factory;
+		}
+
+	private:
+		Info(void *info, void *context, void *user_data);
+
+		std::optional<Context> context;
+		Factory factory;
 		void *user_data;
 
 		void *GetUserDataInternal() const;

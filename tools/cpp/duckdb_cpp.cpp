@@ -267,6 +267,10 @@ struct HandleTraits<SecretFunction> {
 	using handle = duckdb_v2_secret_function_handle;
 };
 template <>
+struct HandleTraits<SecretStorage> {
+	using handle = duckdb_v2_secret_storage_handle;
+};
+template <>
 struct HandleTraits<VirtualCatalog> {
 	using handle = duckdb_v2_vcatalog_handle;
 };
@@ -9085,6 +9089,197 @@ auto Connection::Register(SecretFunction &secret_function) -> void {
 auto Extension::Register(SecretFunction &secret_function) -> void {
 	secret_function.PrepareRegistration();
 	CheckedAPICall(duckdb_v2_extension_register_secret_function, handle(), secret_function.handle());
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Secret Storage
+//----------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+// The callback table of one registered secret storage: rides the C user_data slot, with the user's own data inside it.
+struct SecretStorageInfo {
+	SecretStorage::LookupCallback lookup;
+	SecretStorage::ListCallback list;
+	SecretStorage::GetCallback get;
+	SecretStorage::StoreCallback store;
+	SecretStorage::DropCallback drop;
+	detail::UserData user_data;
+};
+
+auto GetSecretStorageArgument(duckdb_v2_secret_storage_info_handle info, DUCKDB_V2_SECRET_STORAGE_ARGUMENT argument)
+    -> std::string_view {
+	const char *value = nullptr;
+	idx_t length = 0;
+	CheckedAPICall(duckdb_v2_secret_storage_info_get_argument, info, argument, &value, &length);
+	return value ? std::string_view(value, length) : std::string_view();
+}
+
+void AddSecretStorageSecret(duckdb_v2_secret_storage_info_handle info, const Secret &secret) {
+	CheckedAPICall(duckdb_v2_secret_storage_info_add_secret, info, secret.handle());
+}
+
+template <class FN>
+void WithSecretStorageInfo(duckdb_v2_secret_storage_info_handle info, duckdb_v2_context_handle context, void *user_data,
+                           duckdb_v2_error_info_handle *err, FN fn) {
+	WithExceptionGuard(err, [&]() {
+		const auto &table = *static_cast<const SecretStorageInfo *>(user_data);
+		auto storage_info = detail::HandleFactory::Make<SecretStorage::Info>(static_cast<void *>(info),
+		                                                                     static_cast<void *>(context), user_data);
+		fn(table, storage_info);
+	});
+}
+
+void SecretStorageLookupTrampoline(duckdb_v2_secret_storage_info_handle info, duckdb_v2_context_handle context,
+                                   void *user_data, duckdb_v2_error_info_handle *err) {
+	WithSecretStorageInfo(info, context, user_data, err, [&](const SecretStorageInfo &table, SecretStorage::Info &in) {
+		auto path = GetSecretStorageArgument(info, DUCKDB_V2_SECRET_STORAGE_ARGUMENT_PATH);
+		auto type = GetSecretStorageArgument(info, DUCKDB_V2_SECRET_STORAGE_ARGUMENT_TYPE);
+		for (auto &secret : table.lookup(in, path, type)) {
+			AddSecretStorageSecret(info, secret);
+		}
+	});
+}
+
+void SecretStorageListTrampoline(duckdb_v2_secret_storage_info_handle info, duckdb_v2_context_handle context,
+                                 void *user_data, duckdb_v2_error_info_handle *err) {
+	WithSecretStorageInfo(info, context, user_data, err, [&](const SecretStorageInfo &table, SecretStorage::Info &in) {
+		for (auto &secret : table.list(in)) {
+			AddSecretStorageSecret(info, secret);
+		}
+	});
+}
+
+void SecretStorageGetTrampoline(duckdb_v2_secret_storage_info_handle info, duckdb_v2_context_handle context,
+                                void *user_data, duckdb_v2_error_info_handle *err) {
+	WithSecretStorageInfo(info, context, user_data, err, [&](const SecretStorageInfo &table, SecretStorage::Info &in) {
+		auto secret = table.get(in, GetSecretStorageArgument(info, DUCKDB_V2_SECRET_STORAGE_ARGUMENT_NAME));
+		if (secret) {
+			AddSecretStorageSecret(info, *secret);
+		}
+	});
+}
+
+void SecretStorageStoreTrampoline(duckdb_v2_secret_storage_info_handle info, duckdb_v2_context_handle context,
+                                  void *user_data, duckdb_v2_error_info_handle *err) {
+	WithSecretStorageInfo(info, context, user_data, err, [&](const SecretStorageInfo &table, SecretStorage::Info &in) {
+		duckdb_v2_secret_handle input = nullptr;
+		CheckedAPICall(duckdb_v2_secret_storage_info_get_secret, info, &input);
+		DUCKDB_V2_SECRET_ON_CONFLICT on_conflict = DUCKDB_V2_SECRET_ON_CONFLICT_ERROR;
+		CheckedAPICall(duckdb_v2_secret_storage_info_get_on_conflict, info, &on_conflict);
+		auto secret = detail::HandleFactory::Make<Secret>(static_cast<void *>(input), false);
+		auto stored = table.store(in, secret, static_cast<SecretOnConflict>(on_conflict));
+		AddSecretStorageSecret(info, stored);
+	});
+}
+
+void SecretStorageDropTrampoline(duckdb_v2_secret_storage_info_handle info, duckdb_v2_context_handle context,
+                                 void *user_data, duckdb_v2_error_info_handle *err) {
+	WithSecretStorageInfo(info, context, user_data, err, [&](const SecretStorageInfo &table, SecretStorage::Info &in) {
+		auto found = table.drop(in, GetSecretStorageArgument(info, DUCKDB_V2_SECRET_STORAGE_ARGUMENT_NAME));
+		CheckedAPICall(duckdb_v2_secret_storage_info_set_found, info, found);
+	});
+}
+
+auto GetSecretStorageFactory(void *info) -> void * {
+	duckdb_v2_factory_handle factory = nullptr;
+	CheckedAPICall(duckdb_v2_secret_storage_info_get_factory, static_cast<duckdb_v2_secret_storage_info_handle>(info),
+	               &factory);
+	return static_cast<void *>(factory);
+}
+
+} // namespace
+
+SecretStorage::SecretStorage(void *impl) : detail::Handle<SecretStorage>(impl) {
+}
+
+SecretStorage::~SecretStorage() {
+	auto _h = handle();
+	duckdb_v2_secret_storage_destroy(&_h);
+}
+
+auto SecretStorage::Create(Factory &factory) -> SecretStorage {
+	duckdb_v2_secret_storage_handle _h = nullptr;
+	CheckedAPICall(duckdb_v2_secret_storage_create, factory.handle(), &_h);
+	return detail::HandleFactory::Make<SecretStorage>(static_cast<void *>(_h));
+}
+
+auto SecretStorage::SetName(std::string_view name) & -> SecretStorage & {
+	CheckedAPICall(duckdb_v2_secret_storage_set_name, handle(), name.data(), name.size());
+	return *this;
+}
+
+auto SecretStorage::SetTieBreakOffset(int64_t offset) & -> SecretStorage & {
+	CheckedAPICall(duckdb_v2_secret_storage_set_tie_break_offset, handle(), offset);
+	return *this;
+}
+
+auto SecretStorage::SetLookupCallback(LookupCallback callback) & -> SecretStorage & {
+	lookup = callback;
+	return *this;
+}
+
+auto SecretStorage::SetListCallback(ListCallback callback) & -> SecretStorage & {
+	list = callback;
+	return *this;
+}
+
+auto SecretStorage::SetGetCallback(GetCallback callback) & -> SecretStorage & {
+	get = callback;
+	return *this;
+}
+
+auto SecretStorage::SetStoreCallback(StoreCallback callback) & -> SecretStorage & {
+	store = callback;
+	return *this;
+}
+
+auto SecretStorage::SetDropCallback(DropCallback callback) & -> SecretStorage & {
+	drop = callback;
+	return *this;
+}
+
+SecretStorage::Info::Info(void *info, void *context_p, void *user_data)
+    : factory(detail::HandleFactory::Make<Factory>(GetSecretStorageFactory(info))), user_data(user_data) {
+	if (context_p) {
+		context.emplace(detail::HandleFactory::Make<Context>(context_p));
+	}
+}
+
+auto SecretStorage::Info::TryGetContext() -> Context * {
+	return context ? &*context : nullptr;
+}
+
+void *SecretStorage::Info::GetUserDataInternal() const {
+	auto ptr = static_cast<const SecretStorageInfo *>(user_data)->user_data.get();
+	if (!ptr) {
+		throw InvalidInputException("no user data was set; call SecretStorage::SetUserData before Register");
+	}
+	return ptr;
+}
+
+auto SecretStorage::PrepareRegistration() -> void {
+	auto storage = handle();
+	CheckedAPICall(duckdb_v2_secret_storage_set_lookup_callback, storage,
+	               lookup ? SecretStorageLookupTrampoline : nullptr);
+	CheckedAPICall(duckdb_v2_secret_storage_set_list_callback, storage, list ? SecretStorageListTrampoline : nullptr);
+	CheckedAPICall(duckdb_v2_secret_storage_set_get_callback, storage, get ? SecretStorageGetTrampoline : nullptr);
+	CheckedAPICall(duckdb_v2_secret_storage_set_store_callback, storage,
+	               store ? SecretStorageStoreTrampoline : nullptr);
+	CheckedAPICall(duckdb_v2_secret_storage_set_drop_callback, storage, drop ? SecretStorageDropTrampoline : nullptr);
+	// The callback table rides the C user_data slot so the trampolines can find it; the user's own data (SetUserData,
+	// moved out here) rides inside it.
+	auto info = std::unique_ptr<SecretStorageInfo>(
+	    new SecretStorageInfo {lookup, list, get, store, drop, std::move(user_data)});
+	duckdb_v2_opaque opaque {info.get(), detail::TypedDelete<SecretStorageInfo>, nullptr};
+	CheckedAPICall(duckdb_v2_secret_storage_set_user_data, storage, &opaque);
+	// The storage handle owns the table now, and hands it to the registered storage.
+	info.release(); // NOLINT(bugprone-unused-return-value)
+}
+
+auto Extension::Register(SecretStorage &secret_storage) -> void {
+	secret_storage.PrepareRegistration();
+	CheckedAPICall(duckdb_v2_extension_register_secret_storage, handle(), secret_storage.handle());
 }
 
 //----------------------------------------------------------------------------------------------------------------------
