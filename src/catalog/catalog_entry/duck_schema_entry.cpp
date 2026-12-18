@@ -247,6 +247,18 @@ optional_ptr<CatalogEntry> DuckSchemaEntry::CreateFunction(CatalogTransaction tr
 		// check if the original entry exists
 		auto &catalog_set = GetCatalogSet(info.type);
 		auto current_entry = catalog_set.GetEntry(transaction, info.GetFunctionName());
+		if (current_entry && info.type == CatalogType::AGGREGATE_FUNCTION_ENTRY &&
+		    current_entry->type == CatalogType::AGGREGATE_FUNCTION_ENTRY) {
+			// aggregates have no alter info: replace the entry with one holding the overloads of both
+			auto &existing = current_entry->Cast<AggregateFunctionCatalogEntry>();
+			auto merged = unique_ptr_cast<CreateInfo, CreateAggregateFunctionInfo>(info.Copy());
+			merged->functions = existing.functions;
+			merged->functions.MergeFunctionSet(info.Cast<CreateAggregateFunctionInfo>().functions, true);
+			merged->descriptions = existing.descriptions;
+			merged->descriptions.insert(merged->descriptions.end(), info.descriptions.begin(), info.descriptions.end());
+			merged->on_conflict = OnCreateConflict::REPLACE_ON_CONFLICT;
+			return CreateFunction(transaction, *merged);
+		}
 		if (current_entry) {
 			// the current entry exists - alter it instead
 			auto alter_info = info.GetAlterInfo();
