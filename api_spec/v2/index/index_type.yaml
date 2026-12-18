@@ -29,6 +29,23 @@ module: index type
 # So a scan may return more rows than match, and may return a row more than once; it must not leave out a row that
 # satisfies all scan keys.
 #
+# An index type can also declare order strategies (`INDEX_STRATEGY_KIND_ORDER`): the scalar functions it can produce
+# row ids in the order of, with a key of the index as one argument and constants as the others. They answer top-k
+# queries over a table: `ORDER BY f(key, constants) LIMIT k` with one order key and `NULLS LAST` (the default), and
+# `min_by(x, f(key, constants), k)` / `max_by` without `GROUP BY`, where every other filter of the query is a filter of
+# the table scan. DuckDB then starts an ordered scan, see `[[index_scan_init_info_get_order]]`: it pulls row ids from
+# the scan, fetches their rows and applies the filters of the table scan, until `k` rows pass. Those rows and the rows
+# the transaction added are all the table scan returns, and the query ranks them by `f` itself. If the scan ends before
+# `k` rows pass, e.g. as rows with a NULL key are not in the index, DuckDB scans the table instead. An order strategy
+# is exact unless declared approximate with `[[index_strategy_set_approximate]]`: an approximate one may produce the
+# rows in another order or leave rows out, so the result may differ from that of a table scan. The setting
+# `enable_approximate_index_scan` (default true) turns approximate strategies off. `EXPLAIN` shows the index as
+# `Index Order Scan` of the table scan.
+#
+# The query need not spell `f` the way the strategy declares it: for a FLOAT or DOUBLE `f`, `f + c`, `c + f` and
+# `f - c` with a finite constant `c` order as `f`, and so do order-preserving casts of `f`. For approximate strategies,
+# `c - f` and `-f` also order as `f` in the other direction. They differ from that order only in where NaN sorts.
+#
 # Scan keys are in key space: a scan key refers to a key of the index by its position, the one
 # `[[index_info_get_key_type]]` describes at that index, whatever expression the key is. A row with a NULL in the key
 # of a scan key never satisfies it, which is why an index does not need the rows the append callback leaves out.
@@ -72,6 +89,11 @@ enums:
         description: |
           A filter the index can scan for: a call of a scalar function with a key of the index as one argument and
           constants as the others.
+      INDEX_STRATEGY_KIND_ORDER:
+        value: 1
+        description: |
+          An order the index can scan in: the order of a call of a scalar function with a key of the index as one
+          argument and constants as the others, ascending unless set with `[[index_strategy_set_descending]]`.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Handles
@@ -859,8 +881,8 @@ functions:
       - ["unstable", "v2.1.0", "2026-12-11"]
     description: |
       Adds a strategy to the index type and returns a handle to fill it in: something an index of this type can be used
-      for. The kind is fixed when the strategy is added. `INDEX_STRATEGY_KIND_FILTER` is the only kind for now: a filter
-      an index of this type can scan for.
+      for. The kind is fixed when the strategy is added: `INDEX_STRATEGY_KIND_FILTER` for a filter an index of this type
+      can scan for, `INDEX_STRATEGY_KIND_ORDER` for an order it can scan in (see the module description).
 
       A filter of a table scan matches a filter strategy if it is a call of the scalar function of the strategy whose
       argument at the key argument is a key of the index and whose other arguments are constants, after DuckDB has
@@ -873,11 +895,15 @@ functions:
       `[[index_strategy_add_argument_type]]`. The position of the key is set with `[[index_strategy_set_key_argument]]`,
       so `<` can map to one id with the key at position 0 and to another with the key at position 1: `constant < key`. A
       filter is matched against the strategies in the order they were added, and becomes a scan key of the first one it
-      matches. Registration fails if two strategies have the same function, key argument and argument types, and if a
-      strategy has no function name.
+      matches. Registration fails if two filter strategies have the same function, key argument and argument types, if
+      two order strategies have them and the same direction, and if a strategy has no function name.
 
-      A filter that matches no strategy is not a scan key, and an index is not scanned unless there is at least one.
-      Strategies require the scan init and scan callbacks.
+      The ORDER BY of a top-k query matches an order strategy in the same way, if the strategy has the direction of the
+      query and, when approximate, approximate strategies are enabled. It reaches the scan init callback as the order of
+      `[[index_scan_init_info_get_order]]`, with the strategy id, key index and arguments of the match.
+
+      A filter that matches no strategy is not a scan key, and an index is not scanned for filters unless there is at
+      least one. Strategies require the scan init and scan callbacks.
 
       The handle is borrowed and stays valid, also when further strategies are added, until the index type is destroyed.
       Registration copies the strategies as they are at that moment, like the rest of the index type: a setter called on
@@ -1025,6 +1051,50 @@ functions:
       type:
         type: logical_type
         description: The type of the argument, or null for an argument of any type. Borrowed and copied.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_strategy_set_descending:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the direction of an order strategy: whether the index produces the rows in descending order of the function,
+      the rows with the largest values first. Without this call it is ascending. A query in the other direction does not
+      match the strategy. Fails for a filter strategy.
+    parameters:
+      strategy:
+        type: index_strategy
+        description: The order strategy to set the direction of.
+      descending:
+        type: bool
+        description: True for descending, false for ascending.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_strategy_set_approximate:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets whether an order strategy is approximate: the index may produce the rows in another order than that of the
+      function, or leave rows out, as an approximate nearest neighbour search does. The query then ranks the rows it
+      gets, and its result may differ from that of a table scan. Approximate strategies are only used while the setting
+      `enable_approximate_index_scan` is true. Without this call a strategy is exact: the index produces every row with
+      a non-NULL key, in the order of the function. Fails for a filter strategy.
+    parameters:
+      strategy:
+        type: index_strategy
+        description: The order strategy to set as approximate or exact.
+      approximate:
+        type: bool
+        description: True for approximate, false for exact.
       err:
         type: error_info
         indirection: 1
@@ -1478,7 +1548,7 @@ functions:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-10"]
     description: |
-      Returns the number of scan keys. There is at least one.
+      Returns the number of scan keys. There is at least one, except for an ordered scan, which may have none.
 
       Valid indices for the getters that take the index of a scan key are `[0, count)`. The rows the table scan returns
       satisfy all scan keys that are not optional. The scan keys may repeat or contradict each other: DuckDB hands over
@@ -1648,6 +1718,64 @@ functions:
         indirection: 1
         kind: OUT_BORROW
         description: Receives the borrowed scan keys. Valid only for the duration of the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_scan_init_info_get_order:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves the order of an ordered scan: a top-k query whose ORDER BY matches an order strategy of the index type.
+      Null for a scan of filters only. The order is one scan key, read with the getters that take the index of a scan
+      key at index 0: the strategy id of the order strategy, the index of the key and the constant arguments.
+
+      An ordered scan produces row ids in the order of the strategy, approximately so for an approximate strategy,
+      across as many scan callbacks as it takes. DuckDB fetches the rows and applies the filters of the table scan, and
+      stops calling the scan callback once `[[index_scan_init_info_get_limit]]` rows passed: the limit is a hint, and
+      the scan may be asked for more rows than that. The filters of the table scan that match a filter strategy also
+      arrive as the scan keys of `[[index_scan_init_info_get_scan_keys]]`, and the scan may use them. The row limit of
+      `[[index_scan_init_info_set_row_limit]]` applies as for any scan, and declining makes DuckDB scan the table.
+    parameters:
+      init:
+        type: index_scan_init_info
+        description: The scan init info handle.
+      order:
+        type: index_scan_keys
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the borrowed order, or null if the scan has none. Valid only for the duration of the
+          callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_scan_init_info_get_limit:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Returns the number of rows an ordered scan should find: the `k` of the top-k query, plus its `OFFSET`. Only an
+      ordered scan has one, see `[[index_scan_init_info_get_order]]`.
+    parameters:
+      init:
+        type: index_scan_init_info
+        description: The scan init info handle.
+      limit:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of rows, or 0 if the scan has none.
+      has_limit:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the scan has a limit, true exactly for an ordered scan.
       err:
         type: error_info
         indirection: 1

@@ -1786,7 +1786,7 @@ TEST_CASE("V2 index type: what a strategy refuses", "[capi_v2][index_type]") {
 	// A kind that does not exist adds nothing, and clears the handle.
 	duckdb_v2_error_info_handle err = nullptr;
 	strategy = reinterpret_cast<duckdb_v2_index_strategy_handle>(&record);
-	REQUIRE(duckdb_v2_index_type_add_strategy(type, static_cast<DUCKDB_V2_INDEX_STRATEGY_KIND>(1), LOOKUP_EQUAL,
+	REQUIRE(duckdb_v2_index_type_add_strategy(type, static_cast<DUCKDB_V2_INDEX_STRATEGY_KIND>(2), LOOKUP_EQUAL,
 	                                          &strategy, &err) == DUCKDB_V2_ERROR_INPUT_INVALID);
 	REQUIRE(strategy == nullptr);
 	REQUIRE(ConsumeIndexTypeError(err).find("strategy kind") != std::string::npos);

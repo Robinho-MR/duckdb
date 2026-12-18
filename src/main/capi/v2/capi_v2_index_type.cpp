@@ -53,6 +53,9 @@ public:
 struct CV2IndexStrategy {
 	DUCKDB_V2_INDEX_STRATEGY_KIND kind;
 	IndexFilterStrategy filter;
+	//! For an order strategy
+	bool descending = false;
+	bool approximate = false;
 };
 
 using CV2IndexOptions = vector<std::pair<string, Value>>;
@@ -549,11 +552,19 @@ static const IndexScanKey &GetScanKey(duckdb_v2_index_scan_keys_handle keys, idx
 //! The scan the scan init callback starts and the scan state it sets
 struct CV2IndexScanInitInfo {
 	explicit CV2IndexScanInitInfo(const IndexScanInitInput &input)
-	    : scan_keys(input.scan_keys), table_rows(input.table_rows) {
+	    : scan_keys(input.scan_keys), table_rows(input.table_rows), limit(input.limit), order(order_keys) {
+		if (input.order) {
+			order_keys.push_back(*input.order);
+		}
 	}
 
 	CV2IndexScanKeys scan_keys;
 	idx_t table_rows;
+	//! The number of rows an ordered scan should find
+	optional_idx limit;
+	//! The order of an ordered scan as one scan key, else empty
+	vector<IndexScanKey> order_keys;
+	CV2IndexScanKeys order;
 	//! Set when the callback sets a row limit
 	optional_idx row_limit;
 	//! Set when the callback sets a scan state
@@ -665,6 +676,14 @@ public:
 		for (auto &strategy : strategies) {
 			if (strategy->filter.function_name.empty()) {
 				throw InvalidInputException("A function name must be set for every strategy of an index type.");
+			}
+			if (strategy->kind == DUCKDB_V2_INDEX_STRATEGY_KIND_ORDER) {
+				IndexOrderStrategy order;
+				static_cast<IndexFilterStrategy &>(order) = strategy->filter;
+				order.descending = strategy->descending;
+				order.approximate = strategy->approximate;
+				result.AddOrderStrategy(std::move(order));
+				continue;
 			}
 			result.AddFilterStrategy(strategy->filter);
 		}
@@ -929,7 +948,7 @@ DUCKDB_V2_ERROR duckdb_v2_index_type_add_strategy(duckdb_v2_index_type_handle ty
 	DUCKDB_CHECK_ARG(out_strategy);
 	*out_strategy = nullptr;
 	return WithErrorHandler(err, [&]() {
-		if (kind != DUCKDB_V2_INDEX_STRATEGY_KIND_FILTER) {
+		if (kind != DUCKDB_V2_INDEX_STRATEGY_KIND_FILTER && kind != DUCKDB_V2_INDEX_STRATEGY_KIND_ORDER) {
 			throw duckdb::InvalidInputException("Unknown index strategy kind.");
 		}
 		auto strategy = duckdb::make_uniq<CV2IndexStrategy>();
@@ -986,6 +1005,30 @@ DUCKDB_V2_ERROR duckdb_v2_index_strategy_add_argument_type(duckdb_v2_index_strat
 		}
 		auto argument_type = Convert(type);
 		argument_types.push_back(*argument_type);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_index_strategy_set_descending(duckdb_v2_index_strategy_handle strategy, bool descending,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(strategy);
+	return WithErrorHandler(err, [&]() {
+		auto &order = *Convert(strategy);
+		if (order.kind != DUCKDB_V2_INDEX_STRATEGY_KIND_ORDER) {
+			throw duckdb::InvalidInputException("Only an order strategy has a direction.");
+		}
+		order.descending = descending;
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_index_strategy_set_approximate(duckdb_v2_index_strategy_handle strategy, bool approximate,
+                                                         duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(strategy);
+	return WithErrorHandler(err, [&]() {
+		auto &order = *Convert(strategy);
+		if (order.kind != DUCKDB_V2_INDEX_STRATEGY_KIND_ORDER) {
+			throw duckdb::InvalidInputException("Only an order strategy can be approximate.");
+		}
+		order.approximate = approximate;
 	});
 }
 
@@ -1268,6 +1311,32 @@ DUCKDB_V2_ERROR duckdb_v2_index_scan_init_info_get_scan_keys(duckdb_v2_index_sca
 	DUCKDB_CHECK_ARG(keys);
 	*keys = nullptr;
 	return WithErrorHandler(err, [&]() { *keys = Convert(&Convert(init)->scan_keys); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_index_scan_init_info_get_order(duckdb_v2_index_scan_init_info_handle init,
+                                                         duckdb_v2_index_scan_keys_handle *order,
+                                                         duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(init);
+	DUCKDB_CHECK_ARG(order);
+	*order = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &info = *Convert(init);
+		if (!info.order_keys.empty()) {
+			*order = Convert(&info.order);
+		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_index_scan_init_info_get_limit(duckdb_v2_index_scan_init_info_handle init, idx_t *limit,
+                                                         bool *has_limit, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(init);
+	DUCKDB_CHECK_ARG(limit);
+	DUCKDB_CHECK_ARG(has_limit);
+	return WithErrorHandler(err, [&]() {
+		auto &info = *Convert(init);
+		*has_limit = info.limit.IsValid();
+		*limit = info.limit.IsValid() ? info.limit.GetIndex() : 0;
+	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_index_scan_init_info_decline(duckdb_v2_index_scan_init_info_handle init,

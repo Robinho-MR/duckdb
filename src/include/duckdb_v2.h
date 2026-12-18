@@ -5275,6 +5275,12 @@ typedef enum DUCKDB_V2_INDEX_STRATEGY_KIND {
 	 * constants as the others.
 	 */
 	DUCKDB_V2_INDEX_STRATEGY_KIND_FILTER = 0,
+
+	/*!
+	 * An order the index can scan in: the order of a call of a scalar function with a key of the index as one argument
+	 * and constants as the others, ascending unless set with `duckdb_v2_index_strategy_set_descending()`.
+	 */
+	DUCKDB_V2_INDEX_STRATEGY_KIND_ORDER = 1,
 	DUCKDB_V2_INDEX_STRATEGY_KIND_MAX_ENUM = 0x7FFFFFFF,
 } DUCKDB_V2_INDEX_STRATEGY_KIND;
 
@@ -5853,8 +5859,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_type_set_vacuum_callback(duckdb_v2_
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
  * Adds a strategy to the index type and returns a handle to fill it in: something an index of this type can be used
- * for. The kind is fixed when the strategy is added. `INDEX_STRATEGY_KIND_FILTER` is the only kind for now: a filter an
- * index of this type can scan for.
+ * for. The kind is fixed when the strategy is added: `INDEX_STRATEGY_KIND_FILTER` for a filter an index of this type
+ * can scan for, `INDEX_STRATEGY_KIND_ORDER` for an order it can scan in (see the module description).
  *
  * A filter of a table scan matches a filter strategy if it is a call of the scalar function of the strategy whose
  * argument at the key argument is a key of the index and whose other arguments are constants, after DuckDB has folded
@@ -5867,11 +5873,16 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_type_set_vacuum_callback(duckdb_v2_
  * `duckdb_v2_index_strategy_add_argument_type()`. The position of the key is set with
  * `duckdb_v2_index_strategy_set_key_argument()`, so `<` can map to one id with the key at position 0 and to another
  * with the key at position 1: `constant < key`. A filter is matched against the strategies in the order they were
- * added, and becomes a scan key of the first one it matches. Registration fails if two strategies have the same
- * function, key argument and argument types, and if a strategy has no function name.
+ * added, and becomes a scan key of the first one it matches. Registration fails if two filter strategies have the same
+ * function, key argument and argument types, if two order strategies have them and the same direction, and if a
+ * strategy has no function name.
  *
- * A filter that matches no strategy is not a scan key, and an index is not scanned unless there is at least one.
- * Strategies require the scan init and scan callbacks.
+ * The ORDER BY of a top-k query matches an order strategy in the same way, if the strategy has the direction of the
+ * query and, when approximate, approximate strategies are enabled. It reaches the scan init callback as the order of
+ * `duckdb_v2_index_scan_init_info_get_order()`, with the strategy id, key index and arguments of the match.
+ *
+ * A filter that matches no strategy is not a scan key, and an index is not scanned for filters unless there is at least
+ * one. Strategies require the scan init and scan callbacks.
  *
  * The handle is borrowed and stays valid, also when further strategies are added, until the index type is destroyed.
  * Registration copies the strategies as they are at that moment, like the rest of the index type: a setter called on a
@@ -6006,6 +6017,47 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_strategy_set_key_argument(duckdb_v2
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_strategy_add_argument_type(duckdb_v2_index_strategy_handle strategy,
                                                                         duckdb_v2_logical_type_handle type,
                                                                         duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the direction of an order strategy: whether the index produces the rows in descending order of the function, the
+ * rows with the largest values first. Without this call it is ascending. A query in the other direction does not match
+ * the strategy. Fails for a filter strategy.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param strategy The order strategy to set the direction of.
+ * @param descending True for descending, false for ascending.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_strategy_set_descending(duckdb_v2_index_strategy_handle strategy,
+                                                                     bool descending, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets whether an order strategy is approximate: the index may produce the rows in another order than that of the
+ * function, or leave rows out, as an approximate nearest neighbour search does. The query then ranks the rows it gets,
+ * and its result may differ from that of a table scan. Approximate strategies are only used while the setting
+ * `enable_approximate_index_scan` is true. Without this call a strategy is exact: the index produces every row with a
+ * non-NULL key, in the order of the function. Fails for a filter strategy.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param strategy The order strategy to set as approximate or exact.
+ * @param approximate True for approximate, false for exact.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_strategy_set_approximate(duckdb_v2_index_strategy_handle strategy,
+                                                                      bool approximate,
+                                                                      duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -6363,7 +6415,7 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_info_is_read_only(duckdb_v2_index_i
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
- * Returns the number of scan keys. There is at least one.
+ * Returns the number of scan keys. There is at least one, except for an ordered scan, which may have none.
  *
  * Valid indices for the getters that take the index of a scan key are `[0, count)`. The rows the table scan returns
  * satisfy all scan keys that are not optional. The scan keys may repeat or contradict each other: DuckDB hands over
@@ -6502,6 +6554,53 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_scan_keys_get_argument(duckdb_v2_in
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_scan_init_info_get_scan_keys(duckdb_v2_index_scan_init_info_handle init,
                                                                           duckdb_v2_index_scan_keys_handle *keys,
                                                                           duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the order of an ordered scan: a top-k query whose ORDER BY matches an order strategy of the index type.
+ * Null for a scan of filters only. The order is one scan key, read with the getters that take the index of a scan key
+ * at index 0: the strategy id of the order strategy, the index of the key and the constant arguments.
+ *
+ * An ordered scan produces row ids in the order of the strategy, approximately so for an approximate strategy, across
+ * as many scan callbacks as it takes. DuckDB fetches the rows and applies the filters of the table scan, and stops
+ * calling the scan callback once `duckdb_v2_index_scan_init_info_get_limit()` rows passed: the limit is a hint, and the
+ * scan may be asked for more rows than that. The filters of the table scan that match a filter strategy also arrive as
+ * the scan keys of `duckdb_v2_index_scan_init_info_get_scan_keys()`, and the scan may use them. The row limit of
+ * `duckdb_v2_index_scan_init_info_set_row_limit()` applies as for any scan, and declining makes DuckDB scan the table.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param init The scan init info handle.
+ * @param order Receives the borrowed order, or null if the scan has none. Valid only for the duration of the callback.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_scan_init_info_get_order(duckdb_v2_index_scan_init_info_handle init,
+                                                                      duckdb_v2_index_scan_keys_handle *order,
+                                                                      duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the number of rows an ordered scan should find: the `k` of the top-k query, plus its `OFFSET`. Only an
+ * ordered scan has one, see `duckdb_v2_index_scan_init_info_get_order()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param init The scan init info handle.
+ * @param limit Receives the number of rows, or 0 if the scan has none.
+ * @param has_limit Receives whether the scan has a limit, true exactly for an ordered scan.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_scan_init_info_get_limit(duckdb_v2_index_scan_init_info_handle init,
+                                                                      idx_t *limit, bool *has_limit,
+                                                                      duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE

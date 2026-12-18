@@ -1,4 +1,5 @@
 #include "duckdb/optimizer/late_materialization.hpp"
+#include "duckdb/function/table/table_scan.hpp"
 
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/optimizer/late_materialization_helper.hpp"
@@ -216,6 +217,10 @@ bool LateMaterialization::TryLateMaterialization(unique_ptr<LogicalOperator> &op
 		}
 	}
 	auto &get = child.get().Cast<LogicalGet>();
+	if (TableScanFunction::HasIndexOrderHint(get)) {
+		// an index produces the rows of the top-k: the scan is cheap already
+		return false;
+	}
 	column_binding_set_t required_columns;
 	for (auto &entry : column_references) {
 		required_columns.insert(entry.first);
