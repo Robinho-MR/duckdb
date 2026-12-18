@@ -1839,6 +1839,11 @@ typedef struct _duckdb_v2_context_state_profile {
  * When the key gets registered while the init runs, by another thread or by the init itself, the state registered first
  * is kept, and the one this init set up is released as if the init had failed. A failure reported through `err` leaves
  * the key unregistered and fails the call that triggered the init.
+ *
+ * A file system the init borrows from `context` with `duckdb_v2_context_get_file_system()` belongs to the state: unlike
+ * the context, it stays valid until the state is destroyed, and may be used from any thread, also outside any callback,
+ * e.g. by a library's own I/O threads. Files opened through it must be closed before the destructor of the state's user
+ * data returns. The connection's file system is destroyed after its states.
  */
 typedef void (*duckdb_v2_context_state_init_callback_fn)(duckdb_v2_context_handle context, void *user_data,
                                                          duckdb_v2_context_state_handle state,
@@ -3669,7 +3674,11 @@ typedef void (*duckdb_v2_file_system_path_glob_callback_fn)(const char *path, id
 /*!
  * Borrows the file system of a context.
  *
- * The returned handle is borrowed: it is valid only for as long as the context is, and must not be destroyed.
+ * The returned handle is borrowed: it is valid only for as long as the context is, and must not be destroyed. One
+ * exception: the file system borrowed in the init callback of a context state
+ * (`duckdb_v2_context_get_or_create_state()`, `duckdb_v2_connection_get_or_create_state()`) stays valid until that
+ * state is destroyed, and may be used from any thread. Files opened through it must be closed before the destructor of
+ * the state's user data returns.
  *
  * history:
  * - unstable: v2.0.0

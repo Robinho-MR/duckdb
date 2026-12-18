@@ -665,7 +665,12 @@ private:
 /// events you care about; the others do nothing.
 ///
 /// The events of one connection arrive one at a time, but a state is reached from the threads of a query too: guard
-/// what they share. Unstable API.
+/// what they share.
+///
+/// A state may keep the file system of its connection: `Context::GetFileSystem` called on the context handed to the
+/// function that creates the state (see `Context::GetOrCreateState`) returns a file system that stays valid until the
+/// state is destroyed, and may be used from any thread, also outside any callback. Close the files opened through it
+/// before the state's destructor returns. Unstable API.
 class ContextState {
 	friend class Context;
 
@@ -749,7 +754,9 @@ public:
 		return config;
 	}
 
-	/// The file system this context reads and writes through. Borrowed, and valid only while the context is.
+	/// The file system this context reads and writes through. Borrowed, and valid only while the context is, except in
+	/// the function that creates a `ContextState`: there it stays valid until that state is destroyed, and may be used
+	/// from any thread (see `ContextState`).
 	auto GetFileSystem() const -> FileSystem;
 
 	/// The factory values, types and data chunks are created through in this context.

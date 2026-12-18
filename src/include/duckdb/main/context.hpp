@@ -113,10 +113,10 @@ private:
 	unique_ptr<ClientConfig> config;
 	shared_ptr<Logger> logger;
 	shared_ptr<QueryProfiler> profiler;
-	unique_ptr<RegisteredStateManager> registered_state;
 	unique_ptr<FileSystem> client_file_system;
 	//! The buffer manager wrapper of the services
 	unique_ptr<BufferManager> buffer_manager;
+	unique_ptr<RegisteredStateManager> registered_state;
 };
 
 } // namespace duckdb
