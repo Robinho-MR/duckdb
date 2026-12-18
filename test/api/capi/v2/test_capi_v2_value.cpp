@@ -285,11 +285,11 @@ TEST_CASE("V2: GEOMETRY and GEOGRAPHY values read back as normalized WKB", "[cap
 	EnvFixture fx;
 	// POINT(1 2): little-endian ISO WKB, and the same point big-endian
 	const char little_endian[21] = {'\x01', '\x01', '\x00', '\x00', '\x00', '\x00', '\x00', '\x00',
-	                                '\x00', '\x00', '\x00', '\x00', '\xF0', '\x3F', '\x00', '\x00',
-	                                '\x00', '\x00', '\x00', '\x00', '\x00', '\x40'};
+	                                '\x00', '\x00', '\x00', '\xF0', '\x3F', '\x00', '\x00', '\x00',
+	                                '\x00', '\x00', '\x00', '\x00', '\x40'};
 	const char big_endian[21] = {'\x00', '\x00', '\x00', '\x00', '\x01', '\x3F', '\xF0', '\x00',
-	                             '\x00', '\x00', '\x00', '\x00', '\x00', '\x00', '\x40', '\x00',
-	                             '\x00', '\x00', '\x00', '\x00', '\x00', '\x00'};
+	                             '\x00', '\x00', '\x00', '\x00', '\x00', '\x40', '\x00', '\x00',
+	                             '\x00', '\x00', '\x00', '\x00', '\x00'};
 	const auto expected = std::string(little_endian, sizeof(little_endian));
 
 	for (std::string_view name : {"GEOMETRY", "GEOGRAPHY"}) {

@@ -1159,7 +1159,7 @@ TEST_CASE("Stable C++API: GEOMETRY rows read and write WKB", "[cpp_api]") {
 	        std::vector<int32_t> {1});
 
 	// A value reads back its WKB, little-endian ISO.
-	const char point[21] = {'\x01', '\x01', '\x00', '\x00', '\x00', '\x00', '\x00', '\x00', '\x00', '\x00', '\x00',
+	const char point[21] = {'\x01', '\x01', '\x00', '\x00', '\x00', '\x00', '\x00', '\x00', '\x00', '\x00',
 	                        '\x00', '\xF0', '\x3F', '\x00', '\x00', '\x00', '\x00', '\x00', '\x00', '\x00', '\x40'};
 	auto result = conn.Execute("SELECT 'POINT(1 2)'::GEOMETRY('OGC:CRS84'), 42");
 	auto chunk = result.FetchChunk();
