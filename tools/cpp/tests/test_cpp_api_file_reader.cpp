@@ -4,6 +4,7 @@
 #include "test_cpp_api.hpp"
 #include "test_helpers.hpp"
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <string>
@@ -117,22 +118,53 @@ std::vector<std::string> WriteFiles(Connection &conn, const std::string &prefix)
 class FileTable final : public VirtualTableEntry {
 public:
 	FileTable(VirtualSchemaEntry &schema, const VirtualTableInfo &info, std::vector<std::string> files,
-	          std::string schema_column = std::string())
-	    : VirtualTableEntry(schema, info), files(std::move(files)), schema_column(std::move(schema_column)) {
+	          std::string schema_column = std::string(), bool is_csv = true)
+	    : VirtualTableEntry(schema, info), files(std::move(files)), schema_column(std::move(schema_column)),
+	      is_csv(is_csv) {
 	}
 
 	void BindScan(ScanBindInput &input) override {
 		input.SetBindData<FileListData>(FileListData {files});
 		auto &factory = input.GetContext().GetFactory();
-		input.SetReaderOption("header", Value::Create(factory, true));
+		if (is_csv) {
+			input.SetReaderOption("header", Value::Create(factory, true));
+		}
 		if (!schema_column.empty()) {
 			input.SetReaderOption("schema", MakeSchema(factory, schema_column, "VARCHAR"));
 		}
 	}
 
+	std::unique_ptr<VirtualTableModification> BeginModification(ModifyBeginInput &input) override;
+
 	std::vector<std::string> files;
 	std::string schema_column;
+	bool is_csv;
 };
+
+//! The rows deleted from a table, as filename:file_row_number
+std::vector<std::string> &DeletedRows() {
+	static std::vector<std::string> rows;
+	return rows;
+}
+
+//! A delete that records the row identity it receives: the file and the position of each row
+class FileDelete final : public VirtualTableModification {
+public:
+	void Sink(SinkInput &input) override {
+		auto chunk = input.GetChunk();
+		auto filenames = chunk.GetVector(0);
+		auto positions = chunk.GetVector(1);
+		for (idx_t row = 0; row < chunk.GetRowCount(); row++) {
+			DeletedRows().push_back(filenames.GetValue(row).ToText() + ":" + positions.GetValue(row).ToText());
+		}
+	}
+};
+
+std::unique_ptr<VirtualTableModification> FileTable::BeginModification(ModifyBeginInput &input) {
+	REQUIRE(input.GetKind() == Modification::DELETE_ROWS);
+	REQUIRE(input.GetIdentityCount() == 2);
+	return std::make_unique<FileDelete>();
+}
 
 class FileSchema final : public VirtualSchemaEntry {
 public:
@@ -163,7 +195,8 @@ public:
 class FileDatabase final : public VirtualDatabase {
 public:
 	explicit FileDatabase(VirtualCatalog::AttachInput &input)
-	    : VirtualDatabase(input), scan(*this, MakeScan(input.GetContext().GetFactory())), main(*this, "main") {
+	    : VirtualDatabase(input), scan(*this, MakeScan(input.GetContext().GetFactory(), "read_csv")),
+	      parquet_scan(*this, MakeScan(input.GetContext().GetFactory(), "read_parquet")), main(*this, "main") {
 		auto &factory = input.GetContext().GetFactory();
 		auto &files = input.GetUserData<FileListUserData>().files;
 
@@ -187,11 +220,34 @@ public:
 		VirtualTableInfo empty("empty");
 		empty.AddColumn("i", factory.ParseType("BIGINT")).SetScanFunction(scan);
 		main.tables["empty"] = std::make_unique<FileTable>(main, empty, std::vector<std::string>());
+
+		// the reader's virtual columns identify the rows of the table: the parquet copies of the files
+		VirtualTableInfo deletable("deletable");
+		deletable.AddColumn("i", factory.ParseType("BIGINT")).SetScanFunction(parquet_scan);
+		auto filename = deletable.AddVirtualColumn("filename", factory.ParseType("VARCHAR"));
+		auto position = deletable.AddVirtualColumn("file_row_number", factory.ParseType("BIGINT"));
+		deletable.SetRowIdentity({filename, position});
+		std::vector<std::string> parquet_files;
+		for (auto &file : files) {
+			parquet_files.push_back(file + ".parquet");
+		}
+		main.tables["deletable"] = std::make_unique<FileTable>(main, deletable, parquet_files, std::string(), false);
+
+		// a table in reader mode has only the reader's virtual columns
+		VirtualTableInfo unknown("unknown");
+		unknown.AddColumn("i", factory.ParseType("BIGINT")).SetScanFunction(scan);
+		unknown.AddVirtualColumn("position", factory.ParseType("BIGINT"));
+		REQUIRE_THROWS_WITH(FileTable(main, unknown, files),
+		                    Catch::Matchers::Contains("filename, file_row_number and file_index, not"));
+		VirtualTableInfo mistyped("mistyped");
+		mistyped.AddColumn("i", factory.ParseType("BIGINT")).SetScanFunction(scan);
+		mistyped.AddVirtualColumn("file_row_number", factory.ParseType("INTEGER"));
+		REQUIRE_THROWS_WITH(FileTable(main, mistyped, files), Catch::Matchers::Contains("must have the type BIGINT"));
 	}
 
-	static TableFunction MakeScan(Factory &factory) {
+	static TableFunction MakeScan(Factory &factory, const std::string &reader) {
 		auto function = TableFunction::Create(factory);
-		function.SetFileReader("read_csv", factory.ParseType("VARCHAR"));
+		function.SetFileReader(reader, factory.ParseType("VARCHAR"));
 		function.SetInitGlobalCallback(FileListInitGlobal).SetExecCallback(FileListExec);
 		return function;
 	}
@@ -207,6 +263,7 @@ public:
 	}
 
 	VirtualScanFunction scan;
+	VirtualScanFunction parquet_scan;
 	FileSchema main;
 };
 
@@ -288,4 +345,29 @@ TEST_CASE("Stable C++API: a virtual catalog table is scanned by a reader", "[cpp
 	conn.Execute("EXPLAIN SELECT count(*) FROM (SELECT * FROM files.numbers WHERE i > 1) WHERE i < 30").Drain();
 	REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM files.mismatched").Drain(),
 	                    Catch::Matchers::Contains("not the columns of the table"));
+}
+
+TEST_CASE("Stable C++API: the reader's virtual columns identify the rows of a virtual catalog table",
+          "[cpp_api][cpp_api_file_reader]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto files = WriteFiles(conn, "cpp_file_reader_identity");
+	for (auto &file : files) {
+		conn.Execute("COPY (FROM read_csv('" + file + "', header = true)) TO '" + file + ".parquet'").Drain();
+	}
+	auto catalog = VirtualCatalog::Create<FileDatabase>(conn.GetFactory(), "vfiles");
+	catalog.SetUserData<FileListUserData>(FileListUserData {files});
+	conn.Register(catalog);
+	conn.Execute("ATTACH 'somewhere' AS files (TYPE vfiles)").Drain();
+
+	REQUIRE(QueryBigint(conn,
+	                    "SELECT max(file_row_number) FROM files.deletable WHERE filename LIKE '%_1.csv.parquet'") == 1);
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM files.deletable WHERE i > 1") == 2);
+	DeletedRows().clear();
+	REQUIRE(QueryBigint(conn, "DELETE FROM files.deletable WHERE i > 1") == 2);
+	auto deleted = DeletedRows();
+	std::sort(deleted.begin(), deleted.end());
+	REQUIRE(deleted == std::vector<std::string> {files[0] + ".parquet:1", files[1] + ".parquet:0"});
+	// a table without a row identity cannot be deleted from
+	REQUIRE_THROWS(conn.Execute("DELETE FROM files.numbers").Drain());
 }
