@@ -5341,6 +5341,23 @@ typedef struct _duckdb_v2_index_scan_info {
 	void *internal_ptr;
 } * duckdb_v2_index_scan_info_handle;
 
+/*!
+ * A borrowed opaque handle to the stream an index is stored as, received by the serialize callback and valid only for
+ * the duration of that call. Written with `duckdb_v2_index_writer_write()`.
+ */
+typedef struct _duckdb_v2_index_writer {
+	void *internal_ptr;
+} * duckdb_v2_index_writer_handle;
+
+/*!
+ * A borrowed opaque handle to the stream a stored index was written as, obtained in the create callback from
+ * `duckdb_v2_index_info_get_reader()` and valid only for the duration of that call. Read with
+ * `duckdb_v2_index_reader_read()`.
+ */
+typedef struct _duckdb_v2_index_reader {
+	void *internal_ptr;
+} * duckdb_v2_index_reader_handle;
+
 /* --- Constants for index type --- */
 
 /* --- Function pointer typedefs for index type --- */
@@ -5375,6 +5392,16 @@ typedef void (*duckdb_v2_index_type_scan_callback_fn)(duckdb_v2_index_info_handl
                                                       duckdb_v2_index_scan_info_handle scan,
                                                       duckdb_v2_context_handle context,
                                                       duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_index_type_vacuum_callback_fn)(duckdb_v2_index_info_handle info,
+                                                        duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_index_visit_callback_fn)(duckdb_v2_index_info_handle info, void *user_data, bool *stop,
+                                                  duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_index_type_serialize_callback_fn)(duckdb_v2_index_info_handle info,
+                                                           duckdb_v2_index_writer_handle writer,
+                                                           duckdb_v2_error_info_handle *err);
 
 /* --- Functions for index type --- */
 
@@ -5584,6 +5611,55 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_type_set_clear_callback(duckdb_v2_i
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_type_set_size_callback(duckdb_v2_index_type_handle type,
                                                                     duckdb_v2_index_type_size_callback_fn callback,
                                                                     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the vacuum callback of the index type.
+ *
+ * The vacuum callback reorganises an index, e.g. to compact it or to release the space of the rows the delete callback
+ * removed. DuckDB invokes it once at the end of `CREATE INDEX`, after the rows of the table were added, and for every
+ * index of a table that `VACUUM <table>` names. It never runs at the same time as another callback on the same index.
+ * Optional: without one, vacuuming an index does nothing.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param type The index type to set the vacuum callback of.
+ * @param callback The vacuum callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_type_set_vacuum_callback(duckdb_v2_index_type_handle type,
+                                                                      duckdb_v2_index_type_vacuum_callback_fn callback,
+                                                                      duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the serialize callback of the index type, which lets its indexes be stored in a database file.
+ *
+ * The serialize callback writes the whole index to a stream with `duckdb_v2_index_writer_write()`, in a format of the
+ * index type's choosing, e.g. a version number followed by its contents. DuckDB invokes it when it stores an index that
+ * changed since it was last written: at a checkpoint, and when a `CREATE INDEX` commits to the write-ahead log. An
+ * index that did not change since is stored again without calling it. When the index is loaded again, the create
+ * callback restores it from what the callback wrote, through `duckdb_v2_index_info_get_reader()`. The callback never
+ * runs at the same time as another callback on the same index. Optional: without one, `CREATE INDEX` fails on a table
+ * of a database that is stored in a file.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param type The index type to set the serialize callback of.
+ * @param callback The serialize callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_type_set_serialize_callback(
+    duckdb_v2_index_type_handle type, duckdb_v2_index_type_serialize_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -5997,6 +6073,201 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_info_get_option_value(duckdb_v2_ind
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves the name of the table of the index. Valid in the visit callback of `duckdb_v2_context_visit_indexes()`
+ * only: in every other callback it fails with `ERROR_INPUT_INVALID`.
+ *
+ * The name is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The index info handle.
+ * @param name Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_info_get_table_name(duckdb_v2_index_info_handle info, const char **name,
+                                                                 idx_t *name_length, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the name of the schema of the table of the index. Valid in the visit callback of
+ * `duckdb_v2_context_visit_indexes()` only: in every other callback it fails with `ERROR_INPUT_INVALID`.
+ *
+ * The name is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The index info handle.
+ * @param name Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_info_get_schema_name(duckdb_v2_index_info_handle info, const char **name,
+                                                                  idx_t *name_length, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the name of the database (catalog) of the table of the index. Valid in the visit callback of
+ * `duckdb_v2_context_visit_indexes()` only: in every other callback it fails with `ERROR_INPUT_INVALID`.
+ *
+ * The name is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The index info handle.
+ * @param name Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_info_get_catalog_name(duckdb_v2_index_info_handle info, const char **name,
+                                                                   idx_t *name_length,
+                                                                   duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reports whether the database of the index is read-only, e.g. attached with `READ_ONLY`. An index of a read-only
+ * database receives no append, delete, clear or vacuum calls for changes of its table. Valid in every callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The index info handle.
+ * @param read_only Receives whether the database of the index is read-only.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_info_is_read_only(duckdb_v2_index_info_handle info, bool *read_only,
+                                                               duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reports whether the index is stored in a database file: false for an index of an in-memory database or of a temporary
+ * table, which only an index type with a serialize callback can create. E.g. for an index type that refuses to be
+ * stored unless a setting allows it. Valid in every callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The index info handle.
+ * @param stored Receives whether the index is stored in a database file.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_info_is_stored(duckdb_v2_index_info_handle info, bool *stored,
+                                                            duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the stream a stored index was written as, for the create callback to restore the index from.
+ *
+ * Valid in the create callback only: in every other callback it fails with `ERROR_INPUT_INVALID`. For an index that
+ * `CREATE INDEX` creates, `reader` receives null. For an index that DuckDB loads from a database file or replays from
+ * the write-ahead log, it receives the stream the serialize callback wrote, read from its start with
+ * `duckdb_v2_index_reader_read()`; the key types and the `WITH` options are those of the stored index. A reported error
+ * of the create callback fails the statement that loads the index, and the index stays stored as it was: it can still
+ * be dropped.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The index info handle.
+ * @param reader Receives the borrowed stream, or null for a new index. Valid only for the duration of the create
+ * callback.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_info_get_reader(duckdb_v2_index_info_handle info,
+                                                             duckdb_v2_index_reader_handle *reader,
+                                                             duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the context of the statement that creates or loads the index, e.g. to read a setting that decides whether
+ * the index type accepts it.
+ *
+ * Valid in the create callback only: in every other callback it fails with `ERROR_INPUT_INVALID`. For an index that
+ * `CREATE INDEX` creates, it is the context of that statement. For a stored index, it is the context of the statement
+ * that first needs the index, which may be any statement on its table. The create callback must not run SQL through it.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The index info handle.
+ * @param context Receives the borrowed context. Valid only for the duration of the create callback.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_info_get_context(duckdb_v2_index_info_handle info,
+                                                              duckdb_v2_context_handle *context,
+                                                              duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Appends bytes to the stream an index is stored as.
+ *
+ * DuckDB copies the bytes into storage it manages as they arrive, so an index may write itself in pieces of any size
+ * without holding the whole stream in memory.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param writer The stream to append to.
+ * @param data A caller-owned buffer of at least `size` bytes, holding what to append. May be null when `size` is 0.
+ * @param size The number of bytes to append.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_writer_write(duckdb_v2_index_writer_handle writer, const void *data,
+                                                          idx_t size, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads the next bytes of the stream a stored index was written as.
+ *
+ * Reads up to `buffer_size` bytes from the current position of the stream, advancing it by however many were read.
+ * Fewer bytes than asked for means the stream ended, and zero means there is nothing left; neither is an error.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param reader The stream to read from.
+ * @param buffer A caller-owned buffer of at least `buffer_size` bytes, receiving what was read. May be null when
+ * `buffer_size` is 0.
+ * @param buffer_size The maximum number of bytes to read.
+ * @param bytes_read Receives how many bytes were read, fewer than `buffer_size` only at the end of the stream.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_reader_read(duckdb_v2_index_reader_handle reader, void *buffer,
+                                                         idx_t buffer_size, idx_t *bytes_read,
+                                                         duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Returns the number of scan keys. There is at least one.
  *
  * Valid indices for the getters that take the index of a scan key are `[0, count)`. The rows the table scan returns
@@ -6310,16 +6581,65 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_scan_info_set_count(duckdb_v2_index
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Visits the indexes of an index type that the transaction of a context sees, handing each to a callback.
+ *
+ * For a function of the extension that reports on or works with its indexes, e.g. a table function that lists their
+ * statistics. The visited indexes are those of `type_name` on DuckDB tables in every attached database the context
+ * sees, including temporary tables and those created in the context's transaction, optionally narrowed to one catalog,
+ * schema or index name. Names are matched case-insensitively, and an empty name (or null with length 0) does not
+ * narrow. An index that is still being built by another statement is not visited. A name that matches nothing is not an
+ * error: the callback is just not invoked, and the caller decides what that means.
+ *
+ * An index that is not bound yet is bound first, as a scan of its table would bind it. While the callback runs, DuckDB
+ * holds the index for reading: the callback may run at the same time as scans of the index and as the size callback,
+ * never with an append, delete, clear, vacuum or destroy callback of the index. It reads the state of the index through
+ * `duckdb_v2_index_info_get_state()` and must copy out what it needs: the index info handle is borrowed for that call
+ * only. A change to an index goes through its callbacks, e.g. `VACUUM <table>` for the vacuum callback, never through a
+ * visit. The callback must not run SQL or visit indexes itself.
+ *
+ * The visit ends after the last index, when the callback sets `stop`, or when it reports an error, which this function
+ * then fails with.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param ctx The context whose transaction decides which indexes exist.
+ * @param type_name The name of the index type to visit the indexes of. Borrowed.
+ * @param type_name_length The length of `type_name` in bytes. `type_name` must be valid UTF-8, need not be
+ * null-terminated, and must not be empty.
+ * @param catalog The name of the database (catalog) to visit the indexes of, or empty for all. Borrowed.
+ * @param catalog_length The length of `catalog` in bytes. `catalog` must be valid UTF-8, need not be null-terminated,
+ * and may be NULL only when this is 0.
+ * @param schema The name of the schema to visit the indexes of, or empty for all. Borrowed.
+ * @param schema_length The length of `schema` in bytes. `schema` must be valid UTF-8, need not be null-terminated, and
+ * may be NULL only when this is 0.
+ * @param index_name The name of the index to visit, or empty for all. Borrowed.
+ * @param index_name_length The length of `index_name` in bytes. `index_name` must be valid UTF-8, need not be
+ * null-terminated, and may be NULL only when this is 0.
+ * @param callback The callback invoked for every visited index.
+ * @param user_data Passed to every invocation of `callback` untouched. May be null.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_visit_indexes(
+    duckdb_v2_context_handle ctx, const char *type_name, idx_t type_name_length, const char *catalog,
+    idx_t catalog_length, const char *schema, idx_t schema_length, const char *index_name, idx_t index_name_length,
+    duckdb_v2_index_visit_callback_fn callback, void *user_data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Registers the index type on the instance, making it known under its name to every connection.
  *
  * Registration is not transactional and requires a name. With a create callback, it requires the append, delete and
  * clear callbacks too; without one, `CREATE INDEX ... USING <name>` fails with an error. The scan init and scan
- * callbacks are set both or not at all, and only with a create callback; strategies require them, and each strategy
- * requires a function name. It fails when the name is taken: by an index type DuckDB provides itself, such as `ART`, or
- * by one registered before. A registered index type cannot be unregistered. The index type must have been created
- * through a factory of the same instance. Its user data passes to the registered index type. The caller still owns the
- * handle after registration and must destroy it with `duckdb_v2_index_type_destroy()`, which does not affect the
- * registered index type.
+ * callbacks are set both or not at all, and only with a create callback, as the vacuum and serialize callbacks;
+ * strategies require the scan callbacks, and each strategy requires a function name. It fails when the name is taken:
+ * by an index type DuckDB provides itself, such as `ART`, or by one registered before. A registered index type cannot
+ * be unregistered. The index type must have been created through a factory of the same instance. Its user data passes
+ * to the registered index type. The caller still owns the handle after registration and must destroy it with
+ * `duckdb_v2_index_type_destroy()`, which does not affect the registered index type.
  *
  * history:
  * - unstable: v2.1.0
@@ -6342,11 +6662,12 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_instance_register_index_type(duckdb_v2_in
  * The index type is attributed to the extension. Use this from the extension's load callback. Registration is not
  * transactional and requires a name. With a create callback, it requires the append, delete and clear callbacks too;
  * without one, `CREATE INDEX ... USING <name>` fails with an error. The scan init and scan callbacks are set both or
- * not at all, and only with a create callback; strategies require them, and each strategy requires a function name. It
- * fails when the name is taken: by an index type DuckDB provides itself, such as `ART`, or by one registered before. A
- * registered index type cannot be unregistered. The index type must have been created through a factory of the same
- * instance. Its user data passes to the registered index type. The caller still owns the handle after registration and
- * must destroy it with `duckdb_v2_index_type_destroy()`, which does not affect the registered index type.
+ * not at all, and only with a create callback, as the vacuum and serialize callbacks; strategies require the scan
+ * callbacks, and each strategy requires a function name. It fails when the name is taken: by an index type DuckDB
+ * provides itself, such as `ART`, or by one registered before. A registered index type cannot be unregistered. The
+ * index type must have been created through a factory of the same instance. Its user data passes to the registered
+ * index type. The caller still owns the handle after registration and must destroy it with
+ * `duckdb_v2_index_type_destroy()`, which does not affect the registered index type.
  *
  * history:
  * - unstable: v2.1.0

@@ -2321,8 +2321,37 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_index_type_add_strategy)
 	(duckdb_v2_index_type_handle type, DUCKDB_V2_INDEX_STRATEGY_KIND kind, idx_t strategy_id,
 	 duckdb_v2_index_strategy_handle *out_strategy, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_visit_indexes)
+	(duckdb_v2_context_handle ctx, const char *type_name, idx_t type_name_length, const char *catalog,
+	 idx_t catalog_length, const char *schema, idx_t schema_length, const char *index_name, idx_t index_name_length,
+	 duckdb_v2_index_visit_callback_fn callback, void *user_data, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_copy_from_set_table_function)
 	(duckdb_v2_copy_function_handle function, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_info_get_catalog_name)
+	(duckdb_v2_index_info_handle info, const char **name, idx_t *name_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_info_get_context)
+	(duckdb_v2_index_info_handle info, duckdb_v2_context_handle *context, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_info_get_reader)
+	(duckdb_v2_index_info_handle info, duckdb_v2_index_reader_handle *reader, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_info_get_schema_name)
+	(duckdb_v2_index_info_handle info, const char **name, idx_t *name_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_info_get_table_name)
+	(duckdb_v2_index_info_handle info, const char **name, idx_t *name_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_info_is_read_only)
+	(duckdb_v2_index_info_handle info, bool *read_only, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_info_is_stored)
+	(duckdb_v2_index_info_handle info, bool *stored, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_reader_read)
+	(duckdb_v2_index_reader_handle reader, void *buffer, idx_t buffer_size, idx_t *bytes_read,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_type_set_serialize_callback)
+	(duckdb_v2_index_type_handle type, duckdb_v2_index_type_serialize_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_type_set_vacuum_callback)
+	(duckdb_v2_index_type_handle type, duckdb_v2_index_type_vacuum_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_writer_write)
+	(duckdb_v2_index_writer_handle writer, const void *data, idx_t size, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_count)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_name)
@@ -5285,7 +5314,43 @@ typedef struct {
 #define duckdb_v2_index_type_add_strategy duckdb_ext_api.duckdb_v2_index_type_add_strategy
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_context_visit_indexes duckdb_ext_api.duckdb_v2_context_visit_indexes
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_copy_from_set_table_function duckdb_ext_api.duckdb_v2_copy_from_set_table_function
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_info_get_catalog_name duckdb_ext_api.duckdb_v2_index_info_get_catalog_name
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_info_get_context duckdb_ext_api.duckdb_v2_index_info_get_context
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_info_get_reader duckdb_ext_api.duckdb_v2_index_info_get_reader
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_info_get_schema_name duckdb_ext_api.duckdb_v2_index_info_get_schema_name
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_info_get_table_name duckdb_ext_api.duckdb_v2_index_info_get_table_name
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_info_is_read_only duckdb_ext_api.duckdb_v2_index_info_is_read_only
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_info_is_stored duckdb_ext_api.duckdb_v2_index_info_is_stored
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_reader_read duckdb_ext_api.duckdb_v2_index_reader_read
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_type_set_serialize_callback duckdb_ext_api.duckdb_v2_index_type_set_serialize_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_type_set_vacuum_callback duckdb_ext_api.duckdb_v2_index_type_set_vacuum_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_index_writer_write duckdb_ext_api.duckdb_v2_index_writer_write
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_get_expected_column_count                                                        \

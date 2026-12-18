@@ -112,6 +112,11 @@ class CastFunction;
 class PragmaFunction;
 class LogSink;
 class IndexType;
+class Index;
+class IndexWriter;
+class IndexReader;
+class VisitedIndex;
+struct IndexVisitFilter;
 class MacroFunction;
 class ReplacementScan;
 class VirtualCatalog;
@@ -219,6 +224,10 @@ struct HandleFactory {
 /// @internal
 /// Detaches what a virtual file system's callback returns, for the engine to take ownership of.
 struct VfsReport;
+
+/// @internal
+/// The callbacks of an index type made with `IndexType::Create<INDEX>`.
+struct IndexTypeAccess;
 
 template <class T>
 struct always_false : std::false_type {};
@@ -750,6 +759,20 @@ public:
 	/// Throws `InterruptException` when the query of this context was interrupted, e.g. canceled or past the
 	/// `max_execution_time` setting. A callback that runs long without returning calls it now and then. Cheap.
 	auto InterruptCheck() const -> void;
+
+	/// Hands each index of an index type that this context's transaction sees to `visit`, holding the index for reading
+	/// while `visit` runs: scans may run at the same time, changes to the index wait. `visit` reads the index through
+	/// `VisitedIndex::GetIndex` and copies out what it needs; it must not run SQL or visit indexes itself. An index
+	/// type of another API cannot be visited. A filter that matches nothing visits nothing, without error.
+	/// @param type_name The name of the index type, as `IndexType::Create` gave it.
+	/// @param visit Called once per index, in no particular order. `VisitedIndex::Stop` ends the visit early, and an
+	/// exception it throws ends the visit and is rethrown.
+	/// @param filter Narrows the visit to one catalog, schema or index name. Names match case-insensitively.
+	/// @throws InvalidInputException When the type name is empty, or names an index type of another API.
+	auto VisitIndexes(std::string_view type_name, const std::function<void(VisitedIndex &index)> &visit,
+	                  const IndexVisitFilter &filter) const -> void;
+	/// Visits every index of an index type, as above without a filter.
+	auto VisitIndexes(std::string_view type_name, const std::function<void(VisitedIndex &index)> &visit) const -> void;
 
 	/// Writes a message to DuckDB's log, readable through `SELECT * FROM duckdb_logs`.
 	/// Whether the entry is recorded is up to the database's log configuration; a message it filters out is dropped
@@ -1649,8 +1672,9 @@ public:
 	/// DuckDB provides itself or by one registered before.
 	auto Register(LogSink &log_sink) -> void;
 	/// Registers the index type, making it known under its name to every connection. Not transactional; the index
-	/// type lives as long as the database. It has no behaviour yet: `duckdb_index_types()` lists it, and
-	/// `CREATE INDEX ... USING <name>` fails.
+	/// type lives as long as the database. An index type made with `IndexType::Create<INDEX>` builds indexes of
+	/// `INDEX`; one without a class is only listed by `duckdb_index_types()`, and `CREATE INDEX ... USING <name>`
+	/// fails. User data set via `SetUserData` is consumed by registration.
 	/// @throws InvalidInputException When the name is missing.
 	/// @throws Exception When the name is taken, by an index type DuckDB provides itself or by one registered before.
 	auto Register(IndexType &index_type) -> void;
@@ -1761,8 +1785,9 @@ public:
 	/// are already registered.
 	auto Register(SecretFunction &secret_function) -> void;
 	/// Registers the index type, making it known under its name to every connection. Not transactional; the index
-	/// type lives as long as the database. It has no behaviour yet: `duckdb_index_types()` lists it, and
-	/// `CREATE INDEX ... USING <name>` fails.
+	/// type lives as long as the database. An index type made with `IndexType::Create<INDEX>` builds indexes of
+	/// `INDEX`; one without a class is only listed by `duckdb_index_types()`, and `CREATE INDEX ... USING <name>`
+	/// fails. User data set via `SetUserData` is consumed by registration.
 	/// @throws InvalidInputException When the name is missing.
 	/// @throws Exception When the name is taken, by an index type DuckDB provides itself or by one registered before.
 	auto Register(IndexType &index_type) -> void;
@@ -7478,18 +7503,31 @@ public:
 //----------------------------------------------------------------------------------------------------------------------
 
 /// A user-defined index type: the name `CREATE INDEX ... USING <name>` refers to. Create one through a `Factory` of
-/// the database it will be registered in, give it a name, then register it with `Instance::Register` or
-/// `Extension::Register`. The index type object may be destroyed after registration; the registered index type lives
-/// as long as the database.
+/// the database it will be registered in, for the class that implements its indexes, then register it with
+/// `Instance::Register` or `Extension::Register`. The index type object may be destroyed after registration; the
+/// registered index type lives as long as the database.
 ///
-/// An index type has no behaviour yet: `duckdb_index_types()` lists it under its name, and
-/// `CREATE INDEX ... USING <name>` fails.
+/// An index is an object of a class derived from `Index`: `CREATE INDEX ... USING <name>` constructs one from a
+/// `CreateInput &`, appends the rows of the table to it, and from then on DuckDB keeps it in line with its table
+/// through its virtual functions. A function reports failure by throwing. DuckDB never calls two functions of one index
+/// at the same time, except `GetInMemorySize` and the visits of `Context::VisitIndexes`, which may run next to each
+/// other; functions of different indexes run concurrently, on any thread.
+///
+/// An index whose class overrides `Index::Serialize` can be stored in a database file: DuckDB stores what it writes,
+/// and restores the index after a restart by constructing it from a `CreateInput &` whose `GetReader` gives the stream.
+/// Without an override, `CREATE INDEX` fails on a table of a database that is stored in a file.
+///
+/// An index type created without a class, through `Create(Factory &)`, has no behaviour: `duckdb_index_types()` lists
+/// it under its name, and `CREATE INDEX ... USING <name>` fails.
 class IndexType final : public detail::Handle<IndexType> {
 	friend detail::HandleFactory;
+	friend struct detail::IndexTypeAccess;
 	friend class Instance;
 	friend class Extension;
 
 public:
+	class CreateInput;
+
 	IndexType(IndexType &&) noexcept = default;
 	IndexType &operator=(IndexType &&) noexcept = default;
 
@@ -7499,13 +7537,253 @@ public:
 	/// factory's database.
 	static auto Create(Factory &factory) -> IndexType;
 
+	/// Creates an index type through `factory` whose indexes are objects of `INDEX`: every `CREATE INDEX` constructs
+	/// one from a `CreateInput &`, and fails when the constructor throws. The index is destroyed when it is dropped,
+	/// when its table is, or when the database closes.
+	/// @param name The name `CREATE INDEX ... USING <name>` refers to the index type by, matched case-insensitively.
+	template <class INDEX>
+	static auto Create(Factory &factory, const std::string &name) -> IndexType {
+		static_assert(std::is_base_of<Index, INDEX>::value, "INDEX must derive from Index");
+		return CreateInternal(factory, name, CreateIndex<INDEX>, OverridesSerialize<INDEX>());
+	}
+
 	/// Sets the name `CREATE INDEX ... USING <name>` refers to the index type by, matched case-insensitively.
 	auto SetName(const std::string &name) & -> IndexType &;
 
+	/// Constructs user data of type `T`, shared by every index of the type and freed at database teardown; read it via
+	/// `CreateInput::GetUserData<T>`. Consumed by registration: set it again before re-registering.
+	template <class T, class... ARGS>
+	auto SetUserData(ARGS &&...args) & -> IndexType & {
+		auto ptr = new T(std::forward<ARGS>(args)...);
+		user_data = detail::UserData(ptr, detail::TypedDelete<T>);
+		return *this;
+	}
+
 private:
+	using CreateFunction = std::unique_ptr<Index> (*)(CreateInput &input);
+
+	template <class INDEX>
+	static auto CreateIndex(CreateInput &input) -> std::unique_ptr<Index> {
+		return std::make_unique<INDEX>(input);
+	}
+
+	//! Whether `INDEX` (or a base between it and `Index`) declares its own `Serialize`
+	template <class INDEX, class BASE = Index>
+	static constexpr auto OverridesSerialize() -> bool {
+		return !std::is_same<decltype(&INDEX::Serialize), decltype(&BASE::Serialize)>::value;
+	}
+
 	explicit IndexType(void *impl);
+	static auto CreateInternal(Factory &factory, const std::string &name, CreateFunction create, bool serializable)
+	    -> IndexType;
 	//! Moves what the callbacks need into the C handle, right before it is registered.
 	auto PrepareRegistration() -> void;
+
+	CreateFunction create_function = nullptr;
+	detail::UserData user_data;
+
+public:
+	/// What the constructor of an index works with: the `CREATE INDEX` it is constructed for. Borrowed, valid only for
+	/// the duration of the constructor.
+	class CreateInput {
+		friend struct detail::IndexTypeAccess;
+
+	public:
+		/// The name of the index. Borrowed, valid only for the call.
+		auto GetName() const -> std::string_view;
+		/// The number of keys: the expressions between the parentheses of `CREATE INDEX`.
+		auto GetKeyCount() const -> idx_t;
+		/// The type of the key at `index`, in `[0, GetKeyCount())`.
+		auto GetKeyType(idx_t index) const -> LogicalType;
+		/// The value of a `WITH` option, matched case-insensitively; nothing when it was not given.
+		auto GetOption(std::string_view name) const -> std::optional<Value>;
+		/// The names of the `WITH` options, ordered by name. Borrowed, valid only for the call.
+		auto GetOptionNames() const -> std::vector<std::string_view>;
+		/// Whether the database of the index is read-only.
+		auto IsReadOnly() const -> bool;
+		/// Whether the index is stored in a database file: false for an in-memory database or a temporary table.
+		auto IsStored() const -> bool;
+		/// The stream a stored index was written as by `Index::Serialize`, to restore it from, positioned at its
+		/// start; nullptr for an index that `CREATE INDEX` creates. Borrowed, valid only for the constructor.
+		auto GetReader() -> IndexReader *;
+		/// The context of the statement that creates the index, or that first needs a stored one, e.g. to read a
+		/// setting. Borrowed, valid only for the constructor; it must not run SQL.
+		auto GetContext() -> Context &;
+
+		/// The user data set via `IndexType::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+
+	public:
+		~CreateInput();
+
+	private:
+		CreateInput(void *info, void *user_data);
+
+		void *GetUserDataInternal() const;
+
+		void *info;
+		void *user_data;
+		std::unique_ptr<IndexReader> reader;
+		bool reader_fetched = false;
+		std::optional<Context> context;
+	};
+};
+
+/// The stream an index is stored as, given to `Index::Serialize`. Borrowed, valid only for that call.
+class IndexWriter {
+	friend struct detail::IndexTypeAccess;
+
+public:
+	/// The magic number `WriteHeader` writes: "DIDX" in little-endian byte order.
+	static constexpr uint32_t HEADER_MAGIC = 0x58444944;
+
+	/// Appends `size` bytes. DuckDB copies them into its storage as they arrive.
+	auto Write(const void *data, idx_t size) -> void;
+	/// Appends the bytes of a value of a trivially copyable type, in the byte order of the machine.
+	template <class T>
+	auto Write(const T &value) -> void {
+		static_assert(std::is_trivially_copyable<T>::value, "T must be trivially copyable");
+		Write(&value, sizeof(T));
+	}
+	/// Appends a header for the format of the stream: `HEADER_MAGIC`, then `version`. Read it with
+	/// `IndexReader::ReadHeader`, to tell the versions of a format apart.
+	auto WriteHeader(uint32_t version) -> void;
+
+private:
+	explicit IndexWriter(void *writer);
+
+	void *writer;
+};
+
+/// The stream a stored index was written as, given by `IndexType::CreateInput::GetReader`. Borrowed, valid only for
+/// the constructor of the index.
+class IndexReader {
+	friend class IndexType::CreateInput;
+
+public:
+	/// Reads up to `size` bytes into `buffer` and returns how many; fewer only at the end of the stream.
+	auto Read(void *buffer, idx_t size) -> idx_t;
+	/// Reads exactly `size` bytes into `buffer`.
+	/// @throws IOException When the stream ends before.
+	auto ReadExact(void *buffer, idx_t size) -> void;
+	/// Reads a value of a trivially copyable type written by `IndexWriter::Write`.
+	/// @throws IOException When the stream ends before.
+	template <class T>
+	auto Read() -> T {
+		static_assert(std::is_trivially_copyable<T>::value, "T must be trivially copyable");
+		T value;
+		ReadExact(&value, sizeof(T));
+		return value;
+	}
+	/// Reads the header `IndexWriter::WriteHeader` wrote and returns its version.
+	/// @throws IOException When the stream does not start with a header.
+	auto ReadHeader() -> uint32_t;
+
+private:
+	explicit IndexReader(void *reader);
+
+	void *reader;
+};
+
+/// An index of a user-defined index type: derive from it, and name the class in `IndexType::Create<INDEX>`. Never
+/// copied and never moved: DuckDB refers to it by address.
+///
+/// The keys DuckDB passes are the values of the key expressions, one column per key and of the types
+/// `CreateInput::GetKeyType` reports, and the row ids are a BIGINT vector with one row id per row. A row with a NULL in
+/// any key is never passed.
+class Index {
+public:
+	Index(const Index &) = delete;
+	Index &operator=(const Index &) = delete;
+	Index(Index &&) = delete;
+	Index &operator=(Index &&) = delete;
+
+	virtual ~Index() = default;
+
+	/// Adds rows: the rows of the table when the index is created, and from then on the rows committed to it. When it
+	/// throws, the statement that changes the table fails, and the index must be as it was.
+	virtual auto Append(const DataChunk &keys, const Vector &row_ids) -> void = 0;
+	/// Removes rows, each identified by the keys and row id it was appended with. It runs when the change commits,
+	/// which cannot be undone: an exception is a fatal error.
+	virtual auto Delete(const DataChunk &keys, const Vector &row_ids) -> void = 0;
+	/// Removes every row, before DuckDB appends the rows of the table anew and before the index is destroyed. An
+	/// exception is ignored.
+	virtual auto Clear() -> void = 0;
+	/// The number of bytes of memory the index holds. May run next to a visit. 0 unless overridden.
+	virtual auto GetInMemorySize() const -> idx_t {
+		return 0;
+	}
+	/// Reorganises the index, e.g. compacts it after deletes: at the end of `CREATE INDEX` and for `VACUUM <table>`.
+	/// When it throws, that statement fails, and the index must stay usable. Does nothing unless overridden.
+	virtual auto Vacuum() -> void {
+	}
+	/// Writes the whole index, for DuckDB to store it in a database file: at a checkpoint, and when its `CREATE INDEX`
+	/// commits, but only after the index changed since it was last written. Its constructor restores it from the
+	/// stream, see `IndexType::CreateInput::GetReader`. When it throws, the checkpoint or the commit fails. An index
+	/// type whose class overrides it can be stored; the default is never called.
+	virtual auto Serialize(IndexWriter &writer) const -> void;
+
+	/// This index as the class of the implementation. Not checked: the index must be a `T`.
+	template <class T>
+	auto Cast() -> T & {
+		static_assert(std::is_base_of<Index, T>::value, "T must derive from Index");
+		return static_cast<T &>(*this);
+	}
+
+	/// Const overload of the above.
+	template <class T>
+	auto Cast() const -> const T & {
+		static_assert(std::is_base_of<Index, T>::value, "T must derive from Index");
+		return static_cast<const T &>(*this);
+	}
+
+protected:
+	Index() = default;
+};
+
+/// Narrows `Context::VisitIndexes`. An empty name does not narrow.
+struct IndexVisitFilter {
+	/// The database (catalog) of the tables.
+	std::string_view catalog;
+	/// The schema of the tables.
+	std::string_view schema;
+	/// The name of the index.
+	std::string_view index_name;
+};
+
+/// One index `Context::VisitIndexes` visits. Borrowed, valid only for the duration of the visit.
+class VisitedIndex {
+	friend struct detail::IndexTypeAccess;
+
+public:
+	/// The index, as the class it was created as. Not checked: the index type of the visit must create `T`s.
+	template <class T>
+	auto GetIndex() const -> const T & {
+		return GetIndexInternal().Cast<T>();
+	}
+	/// The name of the index. Borrowed, valid only for the visit.
+	auto GetIndexName() const -> std::string_view;
+	/// The name of the table of the index. Borrowed, valid only for the visit.
+	auto GetTableName() const -> std::string_view;
+	/// The name of the schema of the table. Borrowed, valid only for the visit.
+	auto GetSchemaName() const -> std::string_view;
+	/// The name of the database (catalog) of the table. Borrowed, valid only for the visit.
+	auto GetCatalogName() const -> std::string_view;
+	/// Whether the database of the index is read-only.
+	auto IsReadOnly() const -> bool;
+	/// Ends the visit after this index.
+	auto Stop() -> void;
+
+private:
+	VisitedIndex(void *info, bool *stop);
+	auto GetIndexInternal() const -> const Index &;
+
+	void *info;
+	bool *stop;
 };
 
 //----------------------------------------------------------------------------------------------------------------------

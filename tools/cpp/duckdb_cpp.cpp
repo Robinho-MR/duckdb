@@ -7729,6 +7729,102 @@ void *LogSink::FlushInput::GetUserDataInternal() const {
 // Index Type
 //----------------------------------------------------------------------------------------------------------------------
 
+namespace detail {
+
+struct IndexTypeAccess {
+	//! The C user data of an index type with a class: how to create its indexes, and the user's own data.
+	struct Info {
+		Info(IndexType::CreateFunction create, UserData user_data_p)
+		    : create(create), user_data(std::move(user_data_p)) {
+		}
+
+		IndexType::CreateFunction create;
+		UserData user_data;
+	};
+
+	static auto GetIndex(duckdb_v2_index_info_handle info) -> Index * {
+		void *state = nullptr;
+		CheckedAPICall(duckdb_v2_index_info_get_state, info, &state);
+		return static_cast<Index *>(state);
+	}
+
+	static auto RequireIndex(duckdb_v2_index_info_handle info) -> Index & {
+		auto index = GetIndex(info);
+		if (!index) {
+			throw InternalException("an index of the index type has no state");
+		}
+		return *index;
+	}
+
+	static void Create(duckdb_v2_index_info_handle info, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *data = nullptr;
+			CheckedAPICall(duckdb_v2_index_info_get_user_data, info, &data);
+			auto &type_info = *static_cast<Info *>(data);
+			IndexType::CreateInput input(info, type_info.user_data.get());
+			auto index = type_info.create(input);
+			if (!index) {
+				throw InternalException("the index class created no index");
+			}
+			CheckedAPICall(duckdb_v2_index_info_set_state, info, index.get());
+			// The destroy callback owns it now.
+			index.release(); // NOLINT(bugprone-unused-return-value)
+		});
+	}
+
+	static void Destroy(duckdb_v2_index_info_handle info) {
+		WithExceptionGuard(nullptr, [&]() { delete GetIndex(info); });
+	}
+
+	static void Append(duckdb_v2_index_info_handle info, duckdb_v2_data_chunk_handle keys,
+	                   duckdb_v2_vector_handle row_ids, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			auto key_chunk = HandleFactory::Make<DataChunk>(keys, false);
+			auto row_id_vector = HandleFactory::Make<Vector>(row_ids);
+			RequireIndex(info).Append(key_chunk, row_id_vector);
+		});
+	}
+
+	static void Delete(duckdb_v2_index_info_handle info, duckdb_v2_data_chunk_handle keys,
+	                   duckdb_v2_vector_handle row_ids, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			auto key_chunk = HandleFactory::Make<DataChunk>(keys, false);
+			auto row_id_vector = HandleFactory::Make<Vector>(row_ids);
+			RequireIndex(info).Delete(key_chunk, row_id_vector);
+		});
+	}
+
+	static void Clear(duckdb_v2_index_info_handle info, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() { RequireIndex(info).Clear(); });
+	}
+
+	static void Size(duckdb_v2_index_info_handle info, idx_t *size, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() { *size = RequireIndex(info).GetInMemorySize(); });
+	}
+
+	static void Vacuum(duckdb_v2_index_info_handle info, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() { RequireIndex(info).Vacuum(); });
+	}
+
+	static void Serialize(duckdb_v2_index_info_handle info, duckdb_v2_index_writer_handle writer,
+	                      duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			IndexWriter index_writer(writer);
+			RequireIndex(info).Serialize(index_writer);
+		});
+	}
+
+	static void Visit(duckdb_v2_index_info_handle info, void *user_data, bool *stop, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			auto &visit = *static_cast<const std::function<void(VisitedIndex &)> *>(user_data);
+			VisitedIndex visited(info, stop);
+			visit(visited);
+		});
+	}
+};
+
+} // namespace detail
+
 IndexType::IndexType(void *impl) : detail::Handle<IndexType>(impl) {
 }
 
@@ -7743,6 +7839,27 @@ auto IndexType::Create(Factory &factory) -> IndexType {
 	return detail::HandleFactory::Make<IndexType>(_h);
 }
 
+auto IndexType::CreateInternal(Factory &factory, const std::string &name, CreateFunction create, bool serializable)
+    -> IndexType {
+	using detail::IndexTypeAccess;
+
+	auto result = Create(factory);
+	result.SetName(name);
+	result.create_function = create;
+	auto _h = result.handle();
+	CheckedAPICall(duckdb_v2_index_type_set_create_callback, _h, IndexTypeAccess::Create);
+	CheckedAPICall(duckdb_v2_index_type_set_destroy_callback, _h, IndexTypeAccess::Destroy);
+	CheckedAPICall(duckdb_v2_index_type_set_append_callback, _h, IndexTypeAccess::Append);
+	CheckedAPICall(duckdb_v2_index_type_set_delete_callback, _h, IndexTypeAccess::Delete);
+	CheckedAPICall(duckdb_v2_index_type_set_clear_callback, _h, IndexTypeAccess::Clear);
+	CheckedAPICall(duckdb_v2_index_type_set_size_callback, _h, IndexTypeAccess::Size);
+	CheckedAPICall(duckdb_v2_index_type_set_vacuum_callback, _h, IndexTypeAccess::Vacuum);
+	if (serializable) {
+		CheckedAPICall(duckdb_v2_index_type_set_serialize_callback, _h, IndexTypeAccess::Serialize);
+	}
+	return result;
+}
+
 auto IndexType::SetName(const std::string &name) & -> IndexType & {
 	auto view = ToStr(name);
 	CheckedAPICall(duckdb_v2_index_type_set_name, handle(), view.data(), view.size());
@@ -7750,6 +7867,224 @@ auto IndexType::SetName(const std::string &name) & -> IndexType & {
 }
 
 auto IndexType::PrepareRegistration() -> void {
+	if (!create_function) {
+		return;
+	}
+	// The create function rides the C user_data slot so the create callback can find it; the user's own data
+	// (SetUserData, moved out here) rides inside it.
+	auto info = std::make_unique<detail::IndexTypeAccess::Info>(create_function, std::move(user_data));
+	duckdb_v2_opaque opaque {info.get(), detail::TypedDelete<detail::IndexTypeAccess::Info>, nullptr};
+	CheckedAPICall(duckdb_v2_index_type_set_user_data, handle(), &opaque);
+	// The index type owns it now.
+	info.release(); // NOLINT(bugprone-unused-return-value)
+}
+
+IndexType::CreateInput::CreateInput(void *info, void *user_data) : info(info), user_data(user_data) {
+}
+
+IndexType::CreateInput::~CreateInput() = default;
+
+auto IndexType::CreateInput::GetReader() -> IndexReader * {
+	if (!reader_fetched) {
+		duckdb_v2_index_reader_handle handle = nullptr;
+		CheckedAPICall(duckdb_v2_index_info_get_reader, static_cast<duckdb_v2_index_info_handle>(info), &handle);
+		if (handle) {
+			reader.reset(new IndexReader(handle));
+		}
+		reader_fetched = true;
+	}
+	return reader.get();
+}
+
+auto IndexType::CreateInput::GetContext() -> Context & {
+	if (!context) {
+		duckdb_v2_context_handle handle = nullptr;
+		CheckedAPICall(duckdb_v2_index_info_get_context, static_cast<duckdb_v2_index_info_handle>(info), &handle);
+		context.emplace(detail::HandleFactory::Make<Context>(handle));
+	}
+	return *context;
+}
+
+auto IndexType::CreateInput::GetName() const -> std::string_view {
+	const char *name = nullptr;
+	idx_t name_length = 0;
+	CheckedAPICall(duckdb_v2_index_info_get_index_name, static_cast<duckdb_v2_index_info_handle>(info), &name,
+	               &name_length);
+	return FromStr(name, name_length);
+}
+
+auto IndexType::CreateInput::GetKeyCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_index_info_get_key_count, static_cast<duckdb_v2_index_info_handle>(info), &count);
+	return count;
+}
+
+auto IndexType::CreateInput::GetKeyType(idx_t index) const -> LogicalType {
+	duckdb_v2_logical_type_handle type = nullptr;
+	CheckedAPICall(duckdb_v2_index_info_get_key_type, static_cast<duckdb_v2_index_info_handle>(info), index, &type);
+	return detail::HandleFactory::Make<LogicalType>(type);
+}
+
+static auto IndexOptionNameEquals(std::string_view a, std::string_view b) -> bool {
+	return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+		       return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+	       });
+}
+
+auto IndexType::CreateInput::GetOption(std::string_view name) const -> std::optional<Value> {
+	auto handle = static_cast<duckdb_v2_index_info_handle>(info);
+	auto names = GetOptionNames();
+	for (idx_t i = 0; i < names.size(); i++) {
+		if (!IndexOptionNameEquals(names[i], name)) {
+			continue;
+		}
+		duckdb_v2_value_handle value = nullptr;
+		CheckedAPICall(duckdb_v2_index_info_get_option_value, handle, i, &value);
+		return detail::HandleFactory::Make<Value>(value);
+	}
+	return std::nullopt;
+}
+
+auto IndexType::CreateInput::GetOptionNames() const -> std::vector<std::string_view> {
+	auto handle = static_cast<duckdb_v2_index_info_handle>(info);
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_index_info_get_option_count, handle, &count);
+	std::vector<std::string_view> names;
+	names.reserve(count);
+	for (idx_t i = 0; i < count; i++) {
+		const char *name = nullptr;
+		idx_t name_length = 0;
+		CheckedAPICall(duckdb_v2_index_info_get_option_name, handle, i, &name, &name_length);
+		names.push_back(FromStr(name, name_length));
+	}
+	return names;
+}
+
+auto IndexType::CreateInput::IsReadOnly() const -> bool {
+	bool read_only = false;
+	CheckedAPICall(duckdb_v2_index_info_is_read_only, static_cast<duckdb_v2_index_info_handle>(info), &read_only);
+	return read_only;
+}
+
+auto IndexType::CreateInput::IsStored() const -> bool {
+	bool stored = false;
+	CheckedAPICall(duckdb_v2_index_info_is_stored, static_cast<duckdb_v2_index_info_handle>(info), &stored);
+	return stored;
+}
+
+auto IndexType::CreateInput::GetUserDataInternal() const -> void * {
+	if (!user_data) {
+		throw InvalidInputException("the index type has no user data");
+	}
+	return user_data;
+}
+
+auto Index::Serialize(IndexWriter &) const -> void {
+	throw NotImplementedException("the index class does not override Index::Serialize");
+}
+
+IndexWriter::IndexWriter(void *writer) : writer(writer) {
+}
+
+auto IndexWriter::Write(const void *data, idx_t size) -> void {
+	CheckedAPICall(duckdb_v2_index_writer_write, static_cast<duckdb_v2_index_writer_handle>(writer), data, size);
+}
+
+auto IndexWriter::WriteHeader(uint32_t version) -> void {
+	Write(HEADER_MAGIC);
+	Write(version);
+}
+
+IndexReader::IndexReader(void *reader) : reader(reader) {
+}
+
+auto IndexReader::Read(void *buffer, idx_t size) -> idx_t {
+	idx_t bytes_read = 0;
+	CheckedAPICall(duckdb_v2_index_reader_read, static_cast<duckdb_v2_index_reader_handle>(reader), buffer, size,
+	               &bytes_read);
+	return bytes_read;
+}
+
+auto IndexReader::ReadExact(void *buffer, idx_t size) -> void {
+	if (Read(buffer, size) != size) {
+		throw IOException("the stored stream of the index ended early");
+	}
+}
+
+auto IndexReader::ReadHeader() -> uint32_t {
+	uint32_t magic = 0;
+	if (Read(&magic, sizeof(magic)) != sizeof(magic) || magic != IndexWriter::HEADER_MAGIC) {
+		throw IOException("the stored stream of the index does not start with a header");
+	}
+	return Read<uint32_t>();
+}
+
+VisitedIndex::VisitedIndex(void *info, bool *stop) : info(info), stop(stop) {
+}
+
+auto VisitedIndex::GetIndexInternal() const -> const Index & {
+	return detail::IndexTypeAccess::RequireIndex(static_cast<duckdb_v2_index_info_handle>(info));
+}
+
+auto VisitedIndex::GetIndexName() const -> std::string_view {
+	const char *name = nullptr;
+	idx_t name_length = 0;
+	CheckedAPICall(duckdb_v2_index_info_get_index_name, static_cast<duckdb_v2_index_info_handle>(info), &name,
+	               &name_length);
+	return FromStr(name, name_length);
+}
+
+auto VisitedIndex::GetTableName() const -> std::string_view {
+	const char *name = nullptr;
+	idx_t name_length = 0;
+	CheckedAPICall(duckdb_v2_index_info_get_table_name, static_cast<duckdb_v2_index_info_handle>(info), &name,
+	               &name_length);
+	return FromStr(name, name_length);
+}
+
+auto VisitedIndex::GetSchemaName() const -> std::string_view {
+	const char *name = nullptr;
+	idx_t name_length = 0;
+	CheckedAPICall(duckdb_v2_index_info_get_schema_name, static_cast<duckdb_v2_index_info_handle>(info), &name,
+	               &name_length);
+	return FromStr(name, name_length);
+}
+
+auto VisitedIndex::GetCatalogName() const -> std::string_view {
+	const char *name = nullptr;
+	idx_t name_length = 0;
+	CheckedAPICall(duckdb_v2_index_info_get_catalog_name, static_cast<duckdb_v2_index_info_handle>(info), &name,
+	               &name_length);
+	return FromStr(name, name_length);
+}
+
+auto VisitedIndex::IsReadOnly() const -> bool {
+	bool read_only = false;
+	CheckedAPICall(duckdb_v2_index_info_is_read_only, static_cast<duckdb_v2_index_info_handle>(info), &read_only);
+	return read_only;
+}
+
+auto VisitedIndex::Stop() -> void {
+	*stop = true;
+}
+
+auto Context::VisitIndexes(std::string_view type_name, const std::function<void(VisitedIndex &index)> &visit,
+                           const IndexVisitFilter &filter) const -> void {
+	auto type = ToStr(type_name);
+	auto catalog = ToStr(filter.catalog);
+	auto schema = ToStr(filter.schema);
+	auto index_name = ToStr(filter.index_name);
+	// The callback finds the function through the user data pointer, which the C API only passes through.
+	std::function<void(VisitedIndex &)> callback = visit;
+	void *user_data = &callback;
+	CheckedAPICall(duckdb_v2_context_visit_indexes, handle(), type.data(), type.size(), catalog.data(), catalog.size(),
+	               schema.data(), schema.size(), index_name.data(), index_name.size(), detail::IndexTypeAccess::Visit,
+	               user_data);
+}
+
+auto Context::VisitIndexes(std::string_view type_name, const std::function<void(VisitedIndex &index)> &visit) const
+    -> void {
+	VisitIndexes(type_name, visit, IndexVisitFilter {});
 }
 
 //----------------------------------------------------------------------------------------------------------------------
