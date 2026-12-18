@@ -9453,6 +9453,7 @@ auto SecretStorage::PrepareRegistration() -> void {
 auto Extension::Register(SecretStorage &secret_storage) -> void {
 	secret_storage.PrepareRegistration();
 	CheckedAPICall(duckdb_v2_extension_register_secret_storage, handle(), secret_storage.handle());
+}
 
 auto Context::FindDatabaseType(std::string_view name) const -> std::optional<std::string> {
 	std::string literal = "'";
