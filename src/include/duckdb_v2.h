@@ -7230,6 +7230,30 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_instance_ref_try_autoload_extension(duckd
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Opens a new connection to the instance a reference refers to, from any thread, e.g. for each session of a server that
+ * runs on threads of its own. Fails with `ERROR_CONFIGURATION_INVALID` once the instance is closed.
+ *
+ * The connection is independent of any other: it starts with the default settings and search path of a new connection,
+ * and runs its statements in transactions of its own. Unlike the reference, it keeps the instance open until it is
+ * destroyed with `duckdb_v2_connection_destroy()`, so destroy it when the work it serves ends, e.g. when the session it
+ * belongs to closes.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param ref The reference.
+ * @param out_conn Receives the new connection handle.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_connection_create_from_instance_ref(duckdb_v2_instance_ref_handle ref,
+                                                                           duckdb_v2_connection_handle *out_conn,
+                                                                           duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Reads the name of the HTTP layer requests go through: `Built-In` for DuckDB's own, which sends GET requests only, or
  * the name an extension such as httpfs gives its own.
  *
@@ -10059,6 +10083,118 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_secret_get_match_score(duckdb_v2_secret_h
 #endif
 
 /* --- Struct definitions for secret --- */
+
+/* ============================================================================
+ * MODULE: serialization
+ * ============================================================================ */
+
+/* --- Enums for serialization --- */
+
+/* --- Struct forward declarations for serialization --- */
+
+/* --- Types for serialization --- */
+
+/* --- Constants for serialization --- */
+
+/* --- Function pointer typedefs for serialization --- */
+
+/* --- Functions for serialization --- */
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Serializes a data chunk, its types and its rows, in DuckDB's binary format, readable with
+ * `duckdb_v2_data_chunk_deserialize()`. The chunk is not changed.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param chunk The chunk to serialize.
+ * @param storage_version The oldest DuckDB version that must read the bytes, as the `storage_compatibility_version`
+ * setting takes it, e.g. `v1.4.0` or `latest`. Empty selects DuckDB's default.
+ * @param storage_version_length The length of `storage_version` in bytes. `storage_version` need not be null-terminated
+ * and may be NULL only when this is 0.
+ * @param sink Receives the bytes in a single call. They are binary, and borrowed for the duration of that call.
+ * @param user_data Opaque pointer passed through to sink untouched. May be NULL.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_chunk_serialize(duckdb_v2_data_chunk_handle chunk,
+                                                            const char *storage_version, idx_t storage_version_length,
+                                                            duckdb_v2_text_sink_fn sink, void *user_data,
+                                                            duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads a data chunk `duckdb_v2_data_chunk_serialize()` wrote, from the start of `data`, which may hold more after it.
+ * The chunk is owned by the caller, who destroys it via `duckdb_v2_data_chunk_destroy()`. Fails for bytes that are not
+ * a chunk, or end before it does.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param factory The factory to create the chunk with.
+ * @param data The bytes. Borrowed for the duration of the call.
+ * @param size The number of bytes `data` holds.
+ * @param out_chunk Receives the chunk.
+ * @param bytes_read Receives the number of bytes the chunk took up.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_chunk_deserialize(duckdb_v2_factory_handle factory, const void *data,
+                                                              idx_t size, duckdb_v2_data_chunk_handle *out_chunk,
+                                                              idx_t *bytes_read, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Serializes a logical type, with its parameters and children, in DuckDB's binary format, readable with
+ * `duckdb_v2_logical_type_deserialize()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param type The type to serialize.
+ * @param storage_version The oldest DuckDB version that must read the bytes; see `duckdb_v2_data_chunk_serialize()`.
+ * @param storage_version_length The length of `storage_version` in bytes. `storage_version` need not be null-terminated
+ * and may be NULL only when this is 0.
+ * @param sink Receives the bytes in a single call. They are binary, and borrowed for the duration of that call.
+ * @param user_data Opaque pointer passed through to sink untouched. May be NULL.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_logical_type_serialize(duckdb_v2_logical_type_handle type,
+                                                              const char *storage_version, idx_t storage_version_length,
+                                                              duckdb_v2_text_sink_fn sink, void *user_data,
+                                                              duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads a logical type `duckdb_v2_logical_type_serialize()` wrote, from the start of `data`, which may hold more after
+ * it. The type is owned by the caller, who destroys it via `duckdb_v2_logical_type_destroy()`. Fails for bytes that are
+ * not a type, or end before it does.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param data The bytes. Borrowed for the duration of the call.
+ * @param size The number of bytes `data` holds.
+ * @param out_type Receives the type.
+ * @param bytes_read Receives the number of bytes the type took up.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_logical_type_deserialize(const void *data, idx_t size,
+                                                                duckdb_v2_logical_type_handle *out_type,
+                                                                idx_t *bytes_read, duckdb_v2_error_info_handle *err);
+#endif
+
+/* --- Struct definitions for serialization --- */
 
 /* ============================================================================
  * MODULE: stats
@@ -27886,6 +28022,29 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_create_get_name(duckdb_v2_
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves the statement that creates the schema, table, view or macro as DuckDB's SQL, with its schema but without
+ * the name of the database, e.g. `CREATE TABLE s.t(i INTEGER DEFAULT(42) NOT NULL);`. For a backing store that speaks
+ * DuckDB's SQL dialect, such as another DuckDB, this keeps every detail of the statement (types, defaults, constraints,
+ * `IF NOT EXISTS`) that the other getters describe one by one. For `CREATE TABLE ... AS`, the statement creates the
+ * table without its rows. The SQL is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The create info handle.
+ * @param sql Receives a borrowed pointer to the SQL. Valid only for the duration of the callback.
+ * @param sql_length Receives the length of `*sql` in bytes. `*sql` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_create_get_sql(duckdb_v2_vcatalog_entry_create_info_handle info,
+                                                                     const char **sql, idx_t *sql_length,
+                                                                     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Reports the schema the callback created.
  *
  * The schema must have been built in the database it is created in. It stays owned by the caller, which must keep it
@@ -30359,6 +30518,19 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_set_order_by(
 
 /* --- Enums for vcatalog_pushdown --- */
 
+//! What is offered to the query pushdown callback.
+typedef enum DUCKDB_V2_VCATALOG_PUSHDOWN_KIND {
+	//! A query node: a `SELECT` or set operation, or with statement pushdown also a recursive CTE or a modification.
+	DUCKDB_V2_VCATALOG_PUSHDOWN_KIND_QUERY = 0,
+
+	//! A `CREATE`, `DROP` or `ALTER` statement on the database, with statement pushdown.
+	DUCKDB_V2_VCATALOG_PUSHDOWN_KIND_STATEMENT = 1,
+
+	//! A statement of a connection that `CONNECT`ed to the database, as the SQL text the user wrote.
+	DUCKDB_V2_VCATALOG_PUSHDOWN_KIND_CONNECT = 2,
+	DUCKDB_V2_VCATALOG_PUSHDOWN_KIND_MAX_ENUM = 0x7FFFFFFF,
+} DUCKDB_V2_VCATALOG_PUSHDOWN_KIND;
+
 /* --- Struct forward declarations for vcatalog_pushdown --- */
 
 /* --- Types for vcatalog_pushdown --- */
@@ -30426,7 +30598,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_enable_query_pushdown(duc
 /*!
  * Retrieves the query, as the JSON `json_serialize_sql` produces for a query node, without the properties that are null
  * or empty. The tables of the database are referenced by schema and name, without the name of the database. The JSON is
- * borrowed and valid only for the duration of the callback.
+ * borrowed and valid only for the duration of the callback. Fails for a statement and the SQL of `CONNECT`, which are
+ * only offered as SQL: see `duckdb_v2_vcatalog_query_pushdown_get_sql()`.
  *
  * history:
  * - unstable: v2.1.0
@@ -30445,7 +30618,9 @@ duckdb_v2_vcatalog_query_pushdown_get_query(duckdb_v2_vcatalog_query_pushdown_in
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
- * Retrieves the number of columns DuckDB would produce for the query.
+ * Retrieves the number of columns DuckDB would produce for the query. It is 0 when the columns are not known: for a
+ * statement, a modification, the SQL of `CONNECT`, and a query DuckDB could not bind itself. The table function of a
+ * claimed query without known columns stands in for it with its own columns, as they are.
  *
  * history:
  * - unstable: v2.1.0
@@ -30561,6 +30736,83 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_query_pushdown_add_argument(
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_query_pushdown_add_named_argument(
     duckdb_v2_vcatalog_query_pushdown_info_handle info, const char *name, idx_t name_length,
     duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Enables query pushdown as `duckdb_v2_vcatalog_attach_enable_query_pushdown()` does, and declares that the backing
+ * store runs DuckDB's SQL dialect, so that DuckDB also offers the statements and queries the notes of this module list.
+ * The callback receives them as DuckDB's SQL. Fails when the vcatalog has no query pushdown callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The attach info handle.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_enable_statement_pushdown(
+    duckdb_v2_vcatalog_attach_info_handle info, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Allows `CONNECT` to the database being attached: every statement of a connection connected to it, except
+ * `DISCONNECT`, is offered to the query pushdown callback as the SQL text the user wrote, of kind
+ * `VCATALOG_PUSHDOWN_KIND_CONNECT`, and fails when the callback does not claim it. The database counts as a remote
+ * database. Fails when the vcatalog has no query pushdown callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The attach info handle.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_enable_connect(duckdb_v2_vcatalog_attach_info_handle info,
+                                                                      duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves what is offered, a query, a statement, or the SQL of `CONNECT`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param kind Receives the kind.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_query_pushdown_get_kind(duckdb_v2_vcatalog_query_pushdown_info_handle info,
+                                           DUCKDB_V2_VCATALOG_PUSHDOWN_KIND *kind, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves what is offered as DuckDB's SQL: a query or a statement rendered by DuckDB, with the tables of the database
+ * referenced by schema and name and without the name of the database, or for `CONNECT` the SQL text of the statement as
+ * the user wrote it. For a backing store that speaks DuckDB's SQL dialect it is the statement to run there. The SQL is
+ * borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param sql Receives a borrowed pointer to the SQL. Valid only for the duration of the callback.
+ * @param sql_length Receives the length of `*sql` in bytes. `*sql` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_query_pushdown_get_sql(duckdb_v2_vcatalog_query_pushdown_info_handle info, const char **sql,
+                                          idx_t *sql_length, duckdb_v2_error_info_handle *err);
 #endif
 
 /* --- Struct definitions for vcatalog_pushdown --- */

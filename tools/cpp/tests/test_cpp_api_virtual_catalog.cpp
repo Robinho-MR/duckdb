@@ -74,11 +74,14 @@ struct MemObserved {
 	std::vector<std::string> alterations;
 	std::vector<std::string> comments;
 	std::vector<std::string> option_names;
+	std::string created_sql;
 	int pushdowns = 0;
 	bool claim_pushdown = false;
 	bool pushdown_in_transaction = false;
 	std::string pushdown_query;
 	std::vector<std::string> pushdown_columns;
+	VirtualDatabase::QueryPushdownInput::Kind pushdown_kind = VirtualDatabase::QueryPushdownInput::Kind::QUERY;
+	std::string pushdown_sql;
 };
 MemObserved observed;
 
@@ -270,6 +273,12 @@ public:
 		if (pushdown && pushdown->ToText() == "true") {
 			input.EnableQueryPushdown();
 		}
+		if (pushdown && pushdown->ToText() == "statements") {
+			input.EnableStatementPushdown();
+		}
+		if (pushdown && pushdown->ToText() == "connect") {
+			input.EnableConnect();
+		}
 
 		auto main = std::make_unique<MemSchema>(*this, "main");
 
@@ -321,8 +330,16 @@ public:
 
 	void PushdownQuery(QueryPushdownInput &input) override {
 		observed.pushdowns++;
-		observed.pushdown_in_transaction = dynamic_cast<MemTransaction *>(&input.GetTransaction()) != nullptr;
-		observed.pushdown_query = std::string(input.GetQuery());
+		observed.pushdown_kind = input.GetKind();
+		observed.pushdown_in_transaction = observed.pushdown_kind != QueryPushdownInput::Kind::CONNECT &&
+		                                   dynamic_cast<MemTransaction *>(&input.GetTransaction()) != nullptr;
+		observed.pushdown_sql = std::string(input.GetSQL());
+		observed.pushdown_query.clear();
+		if (observed.pushdown_kind == QueryPushdownInput::Kind::QUERY) {
+			observed.pushdown_query = std::string(input.GetQuery());
+		} else {
+			REQUIRE_THROWS_WITH(input.GetQuery(), Catch::Matchers::Contains("get_sql"));
+		}
 		observed.pushdown_columns.clear();
 		for (idx_t i = 0; i < input.GetColumnCount(); i++) {
 			observed.pushdown_columns.push_back(std::string(input.GetColumnName(i)) + " " +
@@ -419,6 +436,7 @@ VirtualTableEntry &MemSchema::CreateTable(TableCreateInput &input) {
 	VirtualTableInfo info(name);
 	observed.created_columns.clear();
 	observed.created_constraints.clear();
+	observed.created_sql = std::string(input.GetSQL());
 	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
 		auto column = std::string(input.GetColumnName(i)) + " " + input.GetColumnType(i).ToText();
 		if (input.IsColumnNotNull(i)) {
@@ -1003,6 +1021,11 @@ TEST_CASE("Stable C++API: virtual catalog DDL", "[cpp_api][cpp_api_vcatalog]") {
 		REQUIRE(observed.created_columns[1] == "name VARCHAR");
 		REQUIRE(observed.created_constraints.size() == 1);
 		REQUIRE(observed.created_constraints[0] == "PRIMARY KEY(id)");
+		// the statement as DuckDB's SQL, without the name of the database
+		REQUIRE(observed.created_sql.find("CREATE TABLE ") == 0);
+		REQUIRE(observed.created_sql.find("made") != std::string::npos);
+		REQUIRE(observed.created_sql.find("PRIMARY KEY") != std::string::npos);
+		REQUIRE(observed.created_sql.find("mem.") == std::string::npos);
 		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.main.made") == 0);
 		// The table that was built reports its columns, and carries the NOT NULL it was given.
 		REQUIRE(observed.built_columns.size() == 2);
@@ -2439,5 +2462,55 @@ TEST_CASE("Stable C++API: virtual catalog query pushdown", "[cpp_api][cpp_api_vc
 			rows += chunk.GetRowCount();
 		}
 		REQUIRE(rows == 7);
+	}
+}
+
+TEST_CASE("Stable C++API: virtual catalog statement pushdown and CONNECT", "[cpp_api][cpp_api_vcatalog]") {
+	using Kind = VirtualDatabase::QueryPushdownInput::Kind;
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	observed.pushdowns = 0;
+	observed.claim_pushdown = false;
+
+	SECTION("statements are offered as SQL") {
+		conn.Execute("ATTACH 'somewhere' AS mem (TYPE vmem, rows 5, pushdown statements)").Drain();
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.main.numbers") == 5);
+		REQUIRE(observed.pushdown_kind == Kind::QUERY);
+		REQUIRE(observed.pushdown_sql.find("main.numbers") != std::string::npos);
+		REQUIRE(observed.pushdown_sql.find("mem.") == std::string::npos);
+		REQUIRE_THROWS_WITH(conn.Execute("UPDATE mem.main.numbers SET value = 1").Drain(),
+		                    Catch::Matchers::Contains("did not take the statement"));
+		REQUIRE(observed.pushdown_sql.find("UPDATE main.numbers") != std::string::npos);
+		REQUIRE(observed.pushdown_columns.empty());
+		observed.claim_pushdown = true;
+		conn.Execute("CREATE TABLE mem.main.remote_only(i INTEGER)").Drain();
+		REQUIRE(observed.pushdown_kind == Kind::STATEMENT);
+		REQUIRE(observed.pushdown_sql.find("CREATE TABLE") != std::string::npos);
+		// only the backing store knows the function
+		auto result = conn.Execute("SELECT remote_only_function(value) FROM mem.main.numbers");
+		idx_t rows = 0;
+		for (auto chunk = result.FetchChunk(); chunk; chunk = result.FetchChunk()) {
+			rows += chunk.GetRowCount();
+		}
+		REQUIRE(rows == 7);
+	}
+
+	SECTION("CONNECT offers the SQL as written") {
+		conn.Execute("ATTACH 'somewhere' AS mem (TYPE vmem, rows 5, pushdown connect)").Drain();
+		conn.Execute("CONNECT mem").Drain();
+		observed.claim_pushdown = true;
+		auto result = conn.Execute("SELECT whatever FROM wherever");
+		idx_t rows = 0;
+		for (auto chunk = result.FetchChunk(); chunk; chunk = result.FetchChunk()) {
+			rows += chunk.GetRowCount();
+		}
+		REQUIRE(rows == 7);
+		REQUIRE(observed.pushdown_kind == Kind::CONNECT);
+		REQUIRE(observed.pushdown_sql == "SELECT whatever FROM wherever");
+		observed.claim_pushdown = false;
+		REQUIRE_THROWS_WITH(conn.Execute("SELECT 1").Drain(), Catch::Matchers::Contains("did not take the statement"));
+		conn.Execute("DISCONNECT").Drain();
+		REQUIRE(QueryBigint(conn, "SELECT 2::BIGINT") == 2);
 	}
 }

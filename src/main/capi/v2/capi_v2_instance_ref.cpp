@@ -422,3 +422,16 @@ DUCKDB_V2_ERROR duckdb_v2_http_response_destroy(duckdb_v2_http_response_handle *
 		}
 	});
 }
+
+DUCKDB_V2_ERROR duckdb_v2_connection_create_from_instance_ref(duckdb_v2_instance_ref_handle ref,
+                                                              duckdb_v2_connection_handle *out_conn,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(ref);
+	DUCKDB_CHECK_ARG(out_conn);
+	*out_conn = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto db = Convert(ref)->Lock();
+		auto connection = duckdb::make_uniq<CV2Connection>(duckdb::Connection(*db));
+		*out_conn = Convert(connection.release());
+	});
+}

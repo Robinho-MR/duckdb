@@ -1968,6 +1968,12 @@ public:
 	}
 
 	/// Renders the type as SQL text. An aliased type is rendered as its alias.
+	/// The type in DuckDB's binary format: the object its binary serializer writes. Unstable API.
+	/// @param storage_version The oldest DuckDB version that must read the bytes, e.g. `v1.4.0`; empty for the default.
+	auto Serialize(std::string_view storage_version = {}) const -> std::string;
+	/// Reads a type `Serialize` wrote from the start of `data`, which may hold more after it. Unstable API.
+	/// @param bytes_read Receives the number of bytes the type took up.
+	static auto Deserialize(std::string_view data, idx_t &bytes_read) -> LogicalType;
 	auto ToText() const -> std::string;
 
 	/// How many parameters the type carries:
@@ -3408,6 +3414,14 @@ public:
 	/// `ColumnDataCollection` scan -- is gone.
 	/// @param factory The factory whose database supplies the copy's memory.
 	auto Copy(Factory &factory) const -> DataChunk;
+
+	/// The chunk, its types and its rows, in DuckDB's binary format: the object its binary serializer writes. Unstable
+	/// API.
+	/// @param storage_version The oldest DuckDB version that must read the bytes, e.g. `v1.4.0`; empty for the default.
+	auto Serialize(std::string_view storage_version = {}) const -> std::string;
+	/// Reads a chunk `Serialize` wrote from the start of `data`, which may hold more after it. Unstable API.
+	/// @param bytes_read Receives the number of bytes the chunk took up.
+	static auto Deserialize(Factory &factory, std::string_view data, idx_t &bytes_read) -> DataChunk;
 
 private:
 	explicit DataChunk(void *impl, bool owned);
@@ -8701,6 +8715,10 @@ public:
 	/// log, on the calling thread. A response with an error status is a response; a request that got none returns a
 	/// response of status 0 with the reason in `error`.
 	auto SendHttpRequest(const HttpRequest &request) const -> HttpResponse;
+	/// Opens a new connection to the database from any thread, e.g. for a session of a server running on threads of
+	/// its own. Unlike the reference, the connection keeps the database open until it is destroyed. Unstable API.
+	/// @throws InvalidConfigurationException When the database is closed.
+	auto Connect() const -> Connection;
 
 private:
 	explicit InstanceRef(void *impl);
@@ -9108,6 +9126,7 @@ protected:
 class VirtualCatalogInput {
 public:
 	/// The transaction the call runs in.
+	/// @throws InvalidInputException For the SQL of `CONNECT` offered outside a transaction.
 	auto GetTransaction() const -> VirtualCatalogTransaction &;
 
 	/// The context of the connection the call runs for. Borrowed, valid only for the call.
@@ -9128,6 +9147,10 @@ class VirtualCatalogCreateInput : public detail::VirtualCatalogInput {
 public:
 	/// The name of the entry to create. Borrowed, valid only for the call.
 	auto GetName() const -> std::string_view;
+	/// The statement creating the entry as DuckDB's SQL, with its schema but without the name of the database, e.g.
+	/// for a backing store that speaks DuckDB's SQL. For `CREATE TABLE ... AS`, it creates the table without its rows.
+	/// Borrowed, valid only for the call.
+	auto GetSQL() const -> std::string_view;
 
 protected:
 	VirtualCatalogCreateInput(void *info, void *transaction, void *context);
@@ -9280,6 +9303,13 @@ public:
 		/// `VirtualDatabase::PushdownQuery`. The database then counts as remote: a two-part name such as
 		/// `<database>.<x>` is not checked against its schemas.
 		auto EnableQueryPushdown() -> void;
+		/// Enables query pushdown, and declares that the backing store runs DuckDB's SQL: DuckDB also offers
+		/// recursive CTEs, modifications of the database, queries it cannot bind itself and the `CREATE`, `DROP` and
+		/// `ALTER` statements on the database. Read them with `QueryPushdownInput::GetSQL`.
+		auto EnableStatementPushdown() -> void;
+		/// Allows `CONNECT` to the database: every statement of a connected connection is offered to
+		/// `VirtualDatabase::PushdownQuery` as the SQL text the user wrote, and fails when not claimed.
+		auto EnableConnect() -> void;
 
 		/// The user data set via `VirtualCatalog::SetUserData`.
 		/// @throws InvalidInputException When none was set.
@@ -9434,11 +9464,27 @@ public:
 		friend struct detail::VirtualCatalogAccess;
 
 	public:
+		/// What is offered.
+		enum class Kind : uint8_t {
+			/// A query node: a `SELECT` or set operation, or with statement pushdown a recursive CTE or modification.
+			QUERY,
+			/// A `CREATE`, `DROP` or `ALTER` statement on the database, with statement pushdown.
+			STATEMENT,
+			/// A statement of a connection connected to the database, as the user wrote it.
+			CONNECT
+		};
+
+		/// What is offered.
+		auto GetKind() const -> Kind;
+		/// What is offered as DuckDB's SQL, its tables referenced without the name of the database, or for `CONNECT`
+		/// the SQL text as the user wrote it. Borrowed, valid only for the call. Unclaimed statements, modifications
+		/// and `CONNECT` SQL fail.
+		auto GetSQL() const -> std::string_view;
 		/// The query, as the JSON `json_serialize_sql` produces for a query node, without the properties that are
 		/// null or empty. Its tables are referenced without the name of the database. Borrowed, valid only for the
 		/// call.
 		auto GetQuery() const -> std::string_view;
-		/// The number of columns DuckDB would produce for the query.
+		/// The number of columns DuckDB would produce for the query, 0 when they are not known.
 		auto GetColumnCount() const -> idx_t;
 		/// The name DuckDB would give a column of the query. Borrowed, valid only for the call.
 		auto GetColumnName(idx_t index) const -> std::string_view;

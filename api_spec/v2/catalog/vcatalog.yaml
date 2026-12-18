@@ -3292,6 +3292,37 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_entry_create_get_sql:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves the statement that creates the schema, table, view or macro as DuckDB's SQL, with its schema but without
+      the name of the database, e.g. `CREATE TABLE s.t(i INTEGER DEFAULT(42) NOT NULL);`. For a backing store that
+      speaks DuckDB's SQL dialect, such as another DuckDB, this keeps every detail of the statement (types, defaults,
+      constraints, `IF NOT EXISTS`) that the other getters describe one by one. For `CREATE TABLE ... AS`, the statement
+      creates the table without its rows. The SQL is borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_entry_create_info
+        description: The create info handle.
+      sql:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the SQL. Valid only for the duration of the callback.
+      sql_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*sql` in bytes. `*sql` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Schema Create Info
   #---------------------------------------------------------------------------------------------------------------------
