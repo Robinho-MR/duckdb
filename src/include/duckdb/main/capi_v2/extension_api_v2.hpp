@@ -2260,6 +2260,11 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_secret_storage)
 	(duckdb_v2_extension_handle extension, duckdb_v2_secret_storage_handle storage, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_function_signature_add_typed_kwarg)
+	(duckdb_v2_function_signature_handle sig, const char *kwargs_name, idx_t kwargs_name_length, const char *name,
+	 idx_t name_length, duckdb_v2_logical_type_handle type, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_function_signature_add_unnamed_parameter)
+	(duckdb_v2_function_signature_handle sig, duckdb_v2_logical_type_handle type, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_instance_register_extension_loaded_callback)
 	(duckdb_v2_instance_handle instance, duckdb_v2_extension_loaded_callback_fn callback, duckdb_v2_opaque *user_data,
 	 duckdb_v2_error_info_handle *err);
@@ -2320,15 +2325,24 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_register_database_access)
 	(duckdb_v2_table_function_bind_info_handle info, const char *database, idx_t database_length,
 	 DUCKDB_V2_TABLE_DATABASE_ACCESS access, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_replace_set_query)
+	(duckdb_v2_table_function_bind_replace_info_handle info, const char *query, idx_t query_length,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_set_reader_option)
 	(duckdb_v2_table_function_bind_info_handle info, const char *name, idx_t name_length, duckdb_v2_value_handle value,
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_set_statement_result)
 	(duckdb_v2_table_function_bind_info_handle info, DUCKDB_V2_TABLE_STATEMENT_RESULT result,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_bind_replace_callback)
+	(duckdb_v2_table_function_handle function, duckdb_v2_table_function_bind_replace_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_file_reader)
 	(duckdb_v2_table_function_handle function, const char *reader_name, idx_t reader_name_length,
 	 duckdb_v2_logical_type_handle file_type, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_value_to_sql_string)
+	(duckdb_v2_value_handle value, char *out_string, idx_t out_capacity, idx_t *out_length,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_at_clause_get_unit)
 	(duckdb_v2_vcatalog_at_clause_handle at_clause, const char **unit, idx_t *unit_length,
 	 duckdb_v2_error_info_handle *err);
@@ -3482,6 +3496,8 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_extension_register_extension_loaded_callback =
 	    duckdb_v2_extension_register_extension_loaded_callback;
 	result.duckdb_v2_extension_register_secret_storage = duckdb_v2_extension_register_secret_storage;
+	result.duckdb_v2_function_signature_add_typed_kwarg = duckdb_v2_function_signature_add_typed_kwarg;
+	result.duckdb_v2_function_signature_add_unnamed_parameter = duckdb_v2_function_signature_add_unnamed_parameter;
 	result.duckdb_v2_instance_register_extension_loaded_callback =
 	    duckdb_v2_instance_register_extension_loaded_callback;
 	result.duckdb_v2_secret_get_match_score = duckdb_v2_secret_get_match_score;
@@ -3512,9 +3528,12 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	    duckdb_v2_table_function_bind_get_expected_column_type;
 	result.duckdb_v2_table_function_bind_register_database_access =
 	    duckdb_v2_table_function_bind_register_database_access;
+	result.duckdb_v2_table_function_bind_replace_set_query = duckdb_v2_table_function_bind_replace_set_query;
 	result.duckdb_v2_table_function_bind_set_reader_option = duckdb_v2_table_function_bind_set_reader_option;
 	result.duckdb_v2_table_function_bind_set_statement_result = duckdb_v2_table_function_bind_set_statement_result;
+	result.duckdb_v2_table_function_set_bind_replace_callback = duckdb_v2_table_function_set_bind_replace_callback;
 	result.duckdb_v2_table_function_set_file_reader = duckdb_v2_table_function_set_file_reader;
+	result.duckdb_v2_value_to_sql_string = duckdb_v2_value_to_sql_string;
 	result.duckdb_v2_vcatalog_at_clause_get_unit = duckdb_v2_vcatalog_at_clause_get_unit;
 	result.duckdb_v2_vcatalog_at_clause_get_value = duckdb_v2_vcatalog_at_clause_get_value;
 	result.duckdb_v2_vcatalog_attach_set_read_only = duckdb_v2_vcatalog_attach_set_read_only;

@@ -2334,6 +2334,11 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_secret_storage)
 	(duckdb_v2_extension_handle extension, duckdb_v2_secret_storage_handle storage, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_function_signature_add_typed_kwarg)
+	(duckdb_v2_function_signature_handle sig, const char *kwargs_name, idx_t kwargs_name_length, const char *name,
+	 idx_t name_length, duckdb_v2_logical_type_handle type, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_function_signature_add_unnamed_parameter)
+	(duckdb_v2_function_signature_handle sig, duckdb_v2_logical_type_handle type, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_instance_register_extension_loaded_callback)
 	(duckdb_v2_instance_handle instance, duckdb_v2_extension_loaded_callback_fn callback, duckdb_v2_opaque *user_data,
 	 duckdb_v2_error_info_handle *err);
@@ -2394,15 +2399,24 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_register_database_access)
 	(duckdb_v2_table_function_bind_info_handle info, const char *database, idx_t database_length,
 	 DUCKDB_V2_TABLE_DATABASE_ACCESS access, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_replace_set_query)
+	(duckdb_v2_table_function_bind_replace_info_handle info, const char *query, idx_t query_length,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_set_reader_option)
 	(duckdb_v2_table_function_bind_info_handle info, const char *name, idx_t name_length, duckdb_v2_value_handle value,
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_set_statement_result)
 	(duckdb_v2_table_function_bind_info_handle info, DUCKDB_V2_TABLE_STATEMENT_RESULT result,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_bind_replace_callback)
+	(duckdb_v2_table_function_handle function, duckdb_v2_table_function_bind_replace_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_file_reader)
 	(duckdb_v2_table_function_handle function, const char *reader_name, idx_t reader_name_length,
 	 duckdb_v2_logical_type_handle file_type, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_value_to_sql_string)
+	(duckdb_v2_value_handle value, char *out_string, idx_t out_capacity, idx_t *out_length,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_at_clause_get_unit)
 	(duckdb_v2_vcatalog_at_clause_handle at_clause, const char **unit, idx_t *unit_length,
 	 duckdb_v2_error_info_handle *err);
@@ -5533,6 +5547,13 @@ typedef struct {
 #define duckdb_v2_extension_register_secret_storage duckdb_ext_api.duckdb_v2_extension_register_secret_storage
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_function_signature_add_typed_kwarg duckdb_ext_api.duckdb_v2_function_signature_add_typed_kwarg
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_function_signature_add_unnamed_parameter                                                             \
+	duckdb_ext_api.duckdb_v2_function_signature_add_unnamed_parameter
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_instance_register_extension_loaded_callback                                                          \
 	duckdb_ext_api.duckdb_v2_instance_register_extension_loaded_callback
 #endif
@@ -5613,6 +5634,9 @@ typedef struct {
 	duckdb_ext_api.duckdb_v2_table_function_bind_register_database_access
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_bind_replace_set_query duckdb_ext_api.duckdb_v2_table_function_bind_replace_set_query
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_set_reader_option duckdb_ext_api.duckdb_v2_table_function_bind_set_reader_option
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -5620,7 +5644,14 @@ typedef struct {
 	duckdb_ext_api.duckdb_v2_table_function_bind_set_statement_result
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_set_bind_replace_callback                                                             \
+	duckdb_ext_api.duckdb_v2_table_function_set_bind_replace_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_set_file_reader duckdb_ext_api.duckdb_v2_table_function_set_file_reader
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_value_to_sql_string duckdb_ext_api.duckdb_v2_value_to_sql_string
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_at_clause_get_unit duckdb_ext_api.duckdb_v2_vcatalog_at_clause_get_unit
