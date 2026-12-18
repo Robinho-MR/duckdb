@@ -1402,4 +1402,99 @@ TEST_CASE("V2 aggregate: ANY parameters record the argument type of an exported 
 	REQUIRE(RunSql(fx.conn, "SELECT any_int_sum(1::BIGINT)") == DUCKDB_V2_ERROR_INPUT_INVALID);
 }
 
+// ===========================================================================
+// State constants: a constant argument of the call site is rebound as itself.
+// ===========================================================================
+
+namespace {
+
+DUCKDB_V2_ERROR const_sum_out_of_range_rc = DUCKDB_V2_ERROR_NONE;
+
+// const_sum(x, k) needs a non-NULL constant k, and records it as a state constant at `index`.
+void ConstSumBindAt(duckdb_v2_function_bind_info_handle info, duckdb_v2_aggregate_function_bind_info_handle agg_info,
+                    idx_t index, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_value_handle k = nullptr;
+	if (duckdb_v2_function_bind_get_arg_value(info, 1, &k, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	bool is_null = true;
+	duckdb_v2_value_is_null(k, &is_null, nullptr);
+	if (is_null) {
+		duckdb_v2_value_destroy(&k);
+		duckdb_v2_error_info_set_code(*err, DUCKDB_V2_ERROR_INPUT_INVALID);
+		std::string_view text = "const_sum needs a constant k";
+		duckdb_v2_error_info_set_text(*err, text.data(), text.size());
+		return;
+	}
+	if (index == 1) {
+		duckdb_v2_aggregate_function_bind_set_state_constant(agg_info, index, k, err);
+	} else {
+		const_sum_out_of_range_rc = duckdb_v2_aggregate_function_bind_set_state_constant(agg_info, index, k, nullptr);
+	}
+	duckdb_v2_value_destroy(&k);
+}
+
+void ConstSumBind(duckdb_v2_function_bind_info_handle info, duckdb_v2_aggregate_function_bind_info_handle agg_info,
+                  duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
+	ConstSumBindAt(info, agg_info, 1, err);
+}
+
+void ConstSumOutOfRangeBind(duckdb_v2_function_bind_info_handle info,
+                            duckdb_v2_aggregate_function_bind_info_handle agg_info, duckdb_v2_context_handle,
+                            duckdb_v2_error_info_handle *err) {
+	ConstSumBindAt(info, agg_info, 2, err);
+}
+
+void RegisterConstSum(EnvFixture &fx, std::string_view name, duckdb_v2_aggregate_function_bind_callback_fn bind,
+                      bool with_state_type) {
+	auto integer = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
+	auto bigint = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
+	auto function = MakeAggregate(fx.conn, name);
+	auto sig = AggSigOf(function);
+	AggSigParam(sig, "x", integer);
+	AggSigParam(sig, "k", integer);
+	REQUIRE(duckdb_v2_function_signature_set_return_type(sig, bigint, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_bind_callback(function, bind, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_size_callback(function, SumSize, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_init_callback(function, SumInit, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_update_callback(function, SumUpdate, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_combine_callback(function, SumCombine, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_finalize_callback(function, SumFinalize, nullptr) == DUCKDB_V2_ERROR_NONE);
+	if (with_state_type) {
+		REQUIRE(duckdb_v2_aggregate_function_set_state_type(function, bigint, DUCKDB_V2_AGGREGATE_STATE_LAYOUT_VALUE,
+		                                                    nullptr) == DUCKDB_V2_ERROR_NONE);
+	}
+	REQUIRE(duckdb_v2_connection_register_aggregate_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_aggregate_function_destroy(&function);
+	duckdb_v2_logical_type_destroy(&integer);
+	duckdb_v2_logical_type_destroy(&bigint);
+}
+
+} // namespace
+
+TEST_CASE("V2 aggregate: state constants are rebound for exported states", "[capi_v2][aggregate_function]") {
+	EnvFixture fx;
+	RegisterConstSum(fx, "const_sum", ConstSumBind, true);
+	RegisterConstSum(fx, "const_sum_oob", ConstSumOutOfRangeBind, true);
+	RegisterConstSum(fx, "const_sum_no_state_type", ConstSumBind, false);
+
+	// Without the state constant, finalize would rebind with a NULL k, which the bind refuses
+	const int64_t total = 5000LL * 4999 / 2;
+	REQUIRE(AggQueryI64(fx.conn, "SELECT finalize(const_sum(r::INTEGER, 3) EXPORT_STATE) FROM range(5000) t(r)") ==
+	        total);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT finalize(combine_aggr(s)) FROM (SELECT const_sum(r::INTEGER, 3) "
+	                             "EXPORT_STATE s FROM range(5000) t(r) GROUP BY r % 7)") == total);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT finalize(combine(a, b)) FROM (SELECT const_sum(1::INTEGER, 3) EXPORT_STATE "
+	                             "a, const_sum(2::INTEGER, 3) EXPORT_STATE b FROM range(10))") == 30);
+	REQUIRE(RunSql(fx.conn, "SELECT const_sum(1, NULL::INTEGER)") == DUCKDB_V2_ERROR_INPUT_INVALID);
+
+	// An index past the last argument is refused, and the bind goes on without the constant
+	REQUIRE(AggQueryI64(fx.conn, "SELECT const_sum_oob(r::INTEGER, 3) FROM range(10) t(r)") == 45);
+	REQUIRE(const_sum_out_of_range_rc != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(fx.conn, "SELECT finalize(const_sum_oob(1::INTEGER, 3) EXPORT_STATE)") != DUCKDB_V2_ERROR_NONE);
+
+	// A state constant without a state type is refused
+	REQUIRE(RunSql(fx.conn, "SELECT const_sum_no_state_type(1::INTEGER, 3)") != DUCKDB_V2_ERROR_NONE);
+}
+
 } // namespace test_capi_v2

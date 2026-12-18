@@ -2354,6 +2354,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_bind_set_state_constant)
+	(duckdb_v2_aggregate_function_bind_info_handle info, idx_t index, duckdb_v2_value_handle value,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_combine_get_arena)
 	(duckdb_v2_aggregate_function_combine_info_handle info, duckdb_v2_arena_handle *arena,
 	 duckdb_v2_error_info_handle *err);
@@ -5368,6 +5371,10 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_get_expected_column_type                                                         \
 	duckdb_ext_api.duckdb_v2_table_function_bind_get_expected_column_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_bind_set_state_constant                                                           \
+	duckdb_ext_api.duckdb_v2_aggregate_function_bind_set_state_constant
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_aggregate_function_combine_get_arena duckdb_ext_api.duckdb_v2_aggregate_function_combine_get_arena

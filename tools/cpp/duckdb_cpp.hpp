@@ -4783,6 +4783,12 @@ public:
 		/// Removes the state type of this bound call: its states cannot be exported. Unstable API.
 		auto ClearStateType() -> void;
 
+		/// Records the value argument `index` is rebound with when an exported state of this call site is read back
+		/// by `finalize`, `combine` or `combine_aggr`, which otherwise pass NULL: for an argument the bind reads as a
+		/// constant, e.g. a separator. Requires a state type. Unstable API.
+		/// @param index Argument index in [0, GetArgCount()).
+		auto SetStateConstant(idx_t index, const Value &value) -> void;
+
 	private:
 		BindInput(void *args, void *result, void *context) : FunctionBindInput(args, context), result(result) {
 		}

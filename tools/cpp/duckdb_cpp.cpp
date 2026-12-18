@@ -4829,6 +4829,11 @@ auto AggregateFunction::BindInput::SetStateType(const LogicalType &type, StateLa
 	               static_cast<duckdb_v2_aggregate_function_bind_info_handle>(result), type.handle(), ToCValue(layout));
 }
 
+auto AggregateFunction::BindInput::SetStateConstant(idx_t index, const Value &value) -> void {
+	CheckedAPICall(duckdb_v2_aggregate_function_bind_set_state_constant,
+	               static_cast<duckdb_v2_aggregate_function_bind_info_handle>(result), index, value.handle());
+}
+
 auto AggregateFunction::BindInput::ClearStateType() -> void {
 	CheckedAPICall(duckdb_v2_aggregate_function_bind_set_state_type,
 	               static_cast<duckdb_v2_aggregate_function_bind_info_handle>(result), nullptr,

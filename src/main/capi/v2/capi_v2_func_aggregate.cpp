@@ -11,6 +11,19 @@
 
 namespace duckdb::capiv2 {
 
+static auto StateConstantsEqual(const map<idx_t, Value> &a, const map<idx_t, Value> &b) -> bool {
+	if (a.size() != b.size()) {
+		return false;
+	}
+	for (auto a_it = a.begin(), b_it = b.begin(); a_it != a.end(); ++a_it, ++b_it) {
+		if (a_it->first != b_it->first || a_it->second.type() != b_it->second.type() ||
+		    !Value::NotDistinctFrom(a_it->second, b_it->second)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 class CV2AggregateFunctionData final : public FunctionData {
 public:
 	// The function this call binds to. All V2 aggregates share the same C++ callbacks, so the bind data
@@ -21,6 +34,8 @@ public:
 	// The state type of the call site, and how the states relate to it
 	LogicalType state_type;
 	DUCKDB_V2_AGGREGATE_STATE_LAYOUT state_layout = DUCKDB_V2_AGGREGATE_STATE_LAYOUT_NONE;
+	// The values the arguments are rebound with when an exported state is read back, by argument index
+	map<idx_t, Value> state_constants;
 
 	auto Copy() const -> unique_ptr<FunctionData> override {
 		auto copy = make_uniq<CV2AggregateFunctionData>();
@@ -28,13 +43,14 @@ public:
 		copy->handle = handle;
 		copy->state_type = state_type;
 		copy->state_layout = state_layout;
+		copy->state_constants = state_constants;
 		return std::move(copy);
 	}
 
 	auto Equals(const FunctionData &other) const -> bool override {
 		const auto &other_data = other.Cast<CV2AggregateFunctionData>();
 		if (function != other_data.function || state_layout != other_data.state_layout ||
-		    state_type != other_data.state_type) {
+		    state_type != other_data.state_type || !StateConstantsEqual(state_constants, other_data.state_constants)) {
 			return false;
 		}
 		if (!handle && !other_data.handle) {
@@ -309,18 +325,18 @@ static auto CV2AggregateGetStateType(AggregateLayoutInput &input) -> AggregateSt
 	const auto &data = input.bind_data->Cast<CV2AggregateFunctionData>();
 	D_ASSERT(data.state_layout != DUCKDB_V2_AGGREGATE_STATE_LAYOUT_NONE);
 	const auto state_size = AlignValue(input.function.GetStateSize(input.bind_data));
+	AggregateStateLayout result;
+	result.type = data.state_type;
+	result.total_state_size = state_size;
+	for (const auto &entry : data.state_constants) {
+		result.constant_parameters.emplace(entry.first, entry.second);
+	}
 	if (data.state_layout == DUCKDB_V2_AGGREGATE_STATE_LAYOUT_CUSTOM) {
 		// the export and import callbacks convert the states, the fields are not read
-		AggregateStateLayout result;
-		result.type = data.state_type;
-		result.total_state_size = state_size;
 		return result;
 	}
 	idx_t value_size = 0;
-	AggregateStateLayout result;
-	result.type = data.state_type;
 	result.field = BuildStateField(data.state_type, data.state_layout, value_size);
-	result.total_state_size = state_size;
 	return result;
 }
 
@@ -335,6 +351,9 @@ static auto ApplyStateType(BoundAggregateFunction &function, const CV2AggregateF
 	callbacks.get_state_type = nullptr;
 	callbacks.export_aggregate_state = nullptr;
 	callbacks.import_aggregate_state = nullptr;
+	if (data.state_layout == DUCKDB_V2_AGGREGATE_STATE_LAYOUT_NONE && !data.state_constants.empty()) {
+		throw InvalidInputException("State constants require a state type of the call site");
+	}
 	switch (data.state_layout) {
 	case DUCKDB_V2_AGGREGATE_STATE_LAYOUT_NONE:
 		return;
@@ -917,6 +936,22 @@ DUCKDB_V2_ERROR duckdb_v2_aggregate_function_bind_set_state_type(duckdb_v2_aggre
 		CheckStateLayout(layout);
 		data.state_type = CheckStateType(state_type, layout);
 		data.state_layout = layout;
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_bind_set_state_constant(duckdb_v2_aggregate_function_bind_info_handle info,
+                                                                     idx_t index, duckdb_v2_value_handle value,
+                                                                     duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(value);
+	return WithErrorHandler(err, [&]() {
+		auto &bind_info = *Convert(info);
+		const auto argument_count = bind_info.in_input->GetBoundFunction().GetArguments().size();
+		if (index >= argument_count) {
+			throw duckdb::InvalidInputException("Argument index %llu is out of range: the call has %llu arguments",
+			                                    index, argument_count);
+		}
+		bind_info.out_data->state_constants[index] = *Convert(value);
 	});
 }
 
