@@ -723,8 +723,10 @@ public:
 		for (idx_t i = 0; i < added_virtual_columns.size(); i++) {
 			virtual_columns.insert(make_pair(CV2_VCATALOG_VIRTUAL_COLUMN_START + i, added_virtual_columns[i]));
 		}
-		// Virtual columns are told apart from the declared ones by their place among the columns the scan is asked for
-		if (!virtual_columns.empty() && scan && scan->function && !scan->function->projection_pushdown) {
+		// Virtual columns are told apart from the declared ones by their place among the columns the scan is asked for.
+		// In reader mode, the reader is asked for them.
+		if (!virtual_columns.empty() && scan && scan->function && !scan->function->projection_pushdown &&
+		    !CV2TableScanReadsFiles(*scan->function)) {
 			throw InvalidInputException("The table %s has virtual columns, so its scan function requires projection "
 			                            "pushdown.",
 			                            info.GetTableName());

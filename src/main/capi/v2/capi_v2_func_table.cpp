@@ -1178,6 +1178,10 @@ auto CV2BuildTableScanFunction(duckdb_v2_table_function_handle function, Databas
 	return Convert(function)->BuildTableScan(target, default_name);
 }
 
+auto CV2TableScanReadsFiles(const TableFunction &function) -> bool {
+	return !function.function_info->Cast<CV2TableFunctionInfo>().reader_name.empty();
+}
+
 auto CV2LookupTableScanReader(ClientContext &context, const TableFunction &function)
     -> shared_ptr<const TableFunction> {
 	auto &info = function.function_info->Cast<CV2TableFunctionInfo>();
