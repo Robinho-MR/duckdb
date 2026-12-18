@@ -1558,6 +1558,16 @@ auto Context::ConnectInTransaction() const -> Connection {
 	return detail::HandleFactory::Make<Connection>(conn, true);
 }
 
+auto Context::NextRandomSeed() const -> uint64_t {
+	uint64_t seed = 0;
+	CheckedAPICall(duckdb_v2_context_random_next_seed, handle(), &seed);
+	return seed;
+}
+
+auto Context::SetRandomSeed(uint64_t seed) const -> void {
+	CheckedAPICall(duckdb_v2_context_random_set_seed, handle(), seed);
+}
+
 auto Context::Log(LogLevel level, std::string_view message, std::string_view log_type) const -> void {
 	auto log_type_str = ToStr(log_type);
 	auto message_str = ToStr(message);
