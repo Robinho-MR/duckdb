@@ -158,6 +158,8 @@ struct MultiFileReaderData {
 	vector<LogicalType> extra_columns;
 	//! Whether the columns of the file are converted to the types of the scan with TRY_CAST (see cast_mode)
 	bool try_cast = false;
+	//! Whether a naive timestamp of the file read as TIMESTAMP WITH TIME ZONE is a UTC instant (see timestamp_as_utc)
+	bool timestamp_as_utc = false;
 
 	vector<LogicalType> GetExtraColumns(const MultiFileReaderGlobalState &global_state) const {
 		auto result = global_state.extra_columns;

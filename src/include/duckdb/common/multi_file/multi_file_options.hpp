@@ -66,6 +66,10 @@ struct MultiFileOptions {
 	//! Whether the columns of a file are converted to the types of the scan with TRY_CAST ("cast_mode" 'try') -
 	//! a value that does not convert becomes NULL instead of an error
 	bool try_cast = false;
+	//! Whether a timestamp a file stores without time zone (such as Parquet's INT96, or TIMESTAMP without
+	//! isAdjustedToUTC) that the scan reads as TIMESTAMP WITH TIME ZONE is taken as a UTC instant ("timestamp_as_utc"),
+	//! also inside nested types, instead of being converted in the session time zone
+	bool timestamp_as_utc = false;
 
 	case_insensitive_map_t<LogicalType> hive_types_schema;
 
