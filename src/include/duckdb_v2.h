@@ -25321,6 +25321,55 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_is_column_not_null(duckdb_
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves the comment of a table or a view, as set with `duckdb_v2_vcatalog_table_builder_set_comment()` or
+ * `duckdb_v2_vcatalog_view_builder_set_comment()`. An entry without a comment has none: `present` then receives false
+ * and `comment` is left untouched. The comment is borrowed and valid while the entry is.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param entry The entry.
+ * @param comment Receives a borrowed pointer to the comment, if present. Valid while the entry is.
+ * @param comment_length Receives the length of `*comment` in bytes, if present. `*comment` is not guaranteed to be
+ * null-terminated.
+ * @param present Receives whether there is a comment.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_get_comment(duckdb_v2_vcatalog_entry_handle entry,
+                                                                  const char **comment, idx_t *comment_length,
+                                                                  bool *present, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the comment of the column of a table at the given index, as set with
+ * `duckdb_v2_vcatalog_table_builder_set_column_comment()`. A column without a comment has none: `present` then receives
+ * false and `comment` is left untouched. Fails if the index is out of bounds, and for a view. The comment is borrowed
+ * and valid while the entry is.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param entry The entry.
+ * @param index The index of the column.
+ * @param comment Receives a borrowed pointer to the comment, if present. Valid while the entry is.
+ * @param comment_length Receives the length of `*comment` in bytes, if present. `*comment` is not guaranteed to be
+ * null-terminated.
+ * @param present Receives whether there is a comment.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_get_column_comment(duckdb_v2_vcatalog_entry_handle entry,
+                                                                         idx_t index, const char **comment,
+                                                                         idx_t *comment_length, bool *present,
+                                                                         duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves the name to resolve, as written in the statement. How it is matched against the tables of the schema is up
  * to the vcatalog. The name is borrowed and valid only for the duration of the callback.
  *
@@ -25564,6 +25613,31 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_view_builder_set_state(duckdb_v2
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_view_builder_set_comment(duckdb_v2_vcatalog_view_builder_handle builder,
                                                                          const char *comment, idx_t comment_length,
                                                                          duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the comment of a column of the view being built, shown e.g. by `duckdb_columns()`. The column is named by the
+ * name the query of the view gives it, also when the view has an alias for it. DuckDB does not check the name against
+ * the query. Calling this again for the same column replaces its comment.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param builder The builder of the view.
+ * @param name The name of the column. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and must
+ * not be 0.
+ * @param comment The comment. Borrowed and copied.
+ * @param comment_length The length of `comment` in bytes. `comment` must be valid UTF-8, need not be null-terminated,
+ * and may be NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_view_builder_set_column_comment(
+    duckdb_v2_vcatalog_view_builder_handle builder, const char *name, idx_t name_length, const char *comment,
+    idx_t comment_length, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -26173,6 +26247,14 @@ typedef struct _duckdb_v2_vcatalog_table_alter_info {
 	void *internal_ptr;
 } * duckdb_v2_vcatalog_table_alter_info_handle;
 
+/*!
+ * A borrowed opaque handle to a `COMMENT ON` statement, received by the comment callback and valid only for the
+ * duration of that call. It tells the comment, and the column it is set on, if any.
+ */
+typedef struct _duckdb_v2_vcatalog_comment_info {
+	void *internal_ptr;
+} * duckdb_v2_vcatalog_comment_info_handle;
+
 /* --- Constants for vcatalog_alter --- */
 
 /* --- Function pointer typedefs for vcatalog_alter --- */
@@ -26183,6 +26265,13 @@ typedef void (*duckdb_v2_vcatalog_table_alter_callback_fn)(duckdb_v2_vcatalog_ta
                                                            duckdb_v2_vcatalog_entry_handle table,
                                                            duckdb_v2_context_handle context,
                                                            duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_vcatalog_comment_callback_fn)(duckdb_v2_vcatalog_comment_info_handle info,
+                                                       duckdb_v2_vcatalog_database_handle database,
+                                                       duckdb_v2_vcatalog_transaction_handle transaction,
+                                                       duckdb_v2_vcatalog_entry_handle entry,
+                                                       duckdb_v2_context_handle context,
+                                                       duckdb_v2_error_info_handle *err);
 
 /* --- Functions for vcatalog_alter --- */
 
@@ -26418,6 +26507,76 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_key_count(
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_key(duckdb_v2_vcatalog_table_alter_info_handle info,
                                                                     idx_t index, const char **sql, idx_t *sql_length,
                                                                     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional comment callback of the vcatalog, invoked for `COMMENT ON TABLE`, `COMMENT ON VIEW` and `COMMENT ON
+ * COLUMN` of a table or a view of a database of its type.
+ *
+ * The callback stores the comment in the backing store. The entry stays owned by the implementation, which keeps it
+ * alive as for an alteration: the find callbacks hand out the entry with its new comment from then on, built with
+ * `duckdb_v2_vcatalog_table_builder_set_comment()`, `duckdb_v2_vcatalog_table_builder_set_column_comment()`,
+ * `duckdb_v2_vcatalog_view_builder_set_comment()` or `duckdb_v2_vcatalog_view_builder_set_column_comment()`. DuckDB
+ * checks that the entry is of the kind the statement names and that the column exists. Without a comment callback,
+ * setting a comment fails as not supported.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_comment_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                                     duckdb_v2_vcatalog_comment_callback_fn callback,
+                                                                     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the name of the column the comment is set on, as the table names it, or for a view as its query names it,
+ * also when the view has an alias for it. A comment on the table or the view itself has none: `present` then receives
+ * false and `name` is left untouched. The name is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param name Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+ * @param present Receives whether the comment is set on a column.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_comment_get_column_name(duckdb_v2_vcatalog_comment_info_handle info,
+                                                                        const char **name, idx_t *name_length,
+                                                                        bool *present,
+                                                                        duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the comment to set. `COMMENT ON ... IS NULL` removes the comment: `present` then receives false and `text`
+ * is left untouched. The text is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param text Receives a borrowed pointer to the comment. Valid only for the duration of the callback.
+ * @param text_length Receives the length of `*text` in bytes. `*text` is not guaranteed to be null-terminated.
+ * @param present Receives whether there is a comment to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_comment_get_text(duckdb_v2_vcatalog_comment_info_handle info,
+                                                                 const char **text, idx_t *text_length, bool *present,
+                                                                 duckdb_v2_error_info_handle *err);
 #endif
 
 /* --- Struct definitions for vcatalog_alter --- */
