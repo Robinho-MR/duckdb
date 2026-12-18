@@ -275,6 +275,10 @@ struct HandleTraits<SecretStorage> {
 	using handle = duckdb_v2_secret_storage_handle;
 };
 template <>
+struct HandleTraits<InstanceRef> {
+	using handle = duckdb_v2_instance_ref_handle;
+};
+template <>
 struct HandleTraits<VirtualCatalog> {
 	using handle = duckdb_v2_vcatalog_handle;
 };
@@ -9475,6 +9479,148 @@ auto Context::FindDatabaseType(std::string_view name) const -> std::optional<std
 		}
 	}
 	return found;
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Instance Reference
+//----------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+auto CopyInstanceRef(duckdb_v2_instance_ref_handle ref) -> void * {
+	if (!ref) {
+		return nullptr;
+	}
+	duckdb_v2_instance_ref_handle copy = nullptr;
+	CheckedAPICall(duckdb_v2_instance_ref_copy, ref, &copy);
+	return static_cast<void *>(copy);
+}
+
+} // namespace
+
+InstanceRef::InstanceRef(void *impl) : detail::Handle<InstanceRef>(impl) {
+}
+
+InstanceRef::InstanceRef(const InstanceRef &other) : detail::Handle<InstanceRef>(CopyInstanceRef(other.handle())) {
+}
+
+InstanceRef &InstanceRef::operator=(const InstanceRef &other) {
+	if (this != &other) {
+		InstanceRef copy(other);
+		*this = std::move(copy);
+	}
+	return *this;
+}
+
+InstanceRef::~InstanceRef() {
+	auto _h = handle();
+	duckdb_v2_instance_ref_destroy(&_h);
+}
+
+auto Context::GetInstanceRef() const -> InstanceRef {
+	duckdb_v2_instance_ref_handle ref = nullptr;
+	CheckedAPICall(duckdb_v2_context_get_instance_ref, handle(), &ref);
+	return detail::HandleFactory::Make<InstanceRef>(static_cast<void *>(ref));
+}
+
+auto InstanceRef::IsAlive() const -> bool {
+	bool alive = false;
+	CheckedAPICall(duckdb_v2_instance_ref_is_alive, handle(), &alive);
+	return alive;
+}
+
+auto InstanceRef::IsSame(const InstanceRef &other) const -> bool {
+	bool same = false;
+	CheckedAPICall(duckdb_v2_instance_ref_is_same, handle(), other.handle(), &same);
+	return same;
+}
+
+auto InstanceRef::GetSetting(std::string_view name) const -> std::optional<Value> {
+	duckdb_v2_value_handle value = nullptr;
+	bool present = false;
+	CheckedAPICall(duckdb_v2_instance_ref_get_setting, handle(), name.data(), name.size(), &value, &present);
+	if (!present) {
+		return std::nullopt;
+	}
+	return detail::HandleFactory::Make<Value>(value);
+}
+
+auto InstanceRef::TryAutoloadExtension(std::string_view name) const -> bool {
+	bool loaded = false;
+	CheckedAPICall(duckdb_v2_instance_ref_try_autoload_extension, handle(), name.data(), name.size(), &loaded);
+	return loaded;
+}
+
+auto InstanceRef::GetHttpTransportName() const -> std::string {
+	return RenderText(duckdb_v2_instance_ref_get_http_transport_name, handle());
+}
+
+namespace {
+
+template <class SEND>
+auto SendHttpRequestWith(const HttpRequest &request, SEND send) -> HttpResponse {
+	duckdb_v2_http_request_handle c_request = nullptr;
+	CheckedAPICall(duckdb_v2_http_request_create, static_cast<DUCKDB_V2_HTTP_METHOD>(request.method),
+	               request.url.data(), request.url.size(), &c_request);
+	struct RequestGuard {
+		duckdb_v2_http_request_handle &handle;
+		~RequestGuard() {
+			duckdb_v2_http_request_destroy(&handle);
+		}
+	} request_guard {c_request};
+	for (auto &header : request.headers) {
+		CheckedAPICall(duckdb_v2_http_request_set_header, c_request, header.first.data(), header.first.size(),
+		               header.second.data(), header.second.size());
+	}
+	CheckedAPICall(duckdb_v2_http_request_set_body, c_request, static_cast<const void *>(request.body.data()),
+	               request.body.size(), request.content_type.data(), request.content_type.size());
+
+	duckdb_v2_http_response_handle c_response = nullptr;
+	send(c_request, &c_response);
+	struct ResponseGuard {
+		duckdb_v2_http_response_handle &handle;
+		~ResponseGuard() {
+			duckdb_v2_http_response_destroy(&handle);
+		}
+	} response_guard {c_response};
+
+	HttpResponse result;
+	CheckedAPICall(duckdb_v2_http_response_get_status, c_response, &result.status);
+	const char *text = nullptr;
+	idx_t length = 0;
+	CheckedAPICall(duckdb_v2_http_response_get_error, c_response, &text, &length);
+	result.error.assign(text, length);
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_http_response_get_header_count, c_response, &count);
+	for (idx_t i = 0; i < count; i++) {
+		const char *name = nullptr;
+		idx_t name_length = 0;
+		const char *value = nullptr;
+		idx_t value_length = 0;
+		CheckedAPICall(duckdb_v2_http_response_get_header, c_response, i, &name, &name_length, &value, &value_length);
+		result.headers.emplace_back(std::string(name, name_length), std::string(value, value_length));
+	}
+	const void *body = nullptr;
+	idx_t body_length = 0;
+	CheckedAPICall(duckdb_v2_http_response_get_body, c_response, &body, &body_length);
+	result.body.assign(static_cast<const char *>(body), body_length);
+	return result;
+}
+
+} // namespace
+
+auto InstanceRef::SendHttpRequest(const HttpRequest &request) const -> HttpResponse {
+	return SendHttpRequestWith(
+	    request, [&](duckdb_v2_http_request_handle c_request, duckdb_v2_http_response_handle *c_response) {
+		    CheckedAPICall(duckdb_v2_instance_ref_http_request, handle(), c_request, c_response);
+	    });
+}
+
+auto Context::SendHttpRequest(const HttpRequest &request) const -> HttpResponse {
+	return SendHttpRequestWith(
+	    request, [&](duckdb_v2_http_request_handle c_request, duckdb_v2_http_response_handle *c_response) {
+		    CheckedAPICall(duckdb_v2_context_http_request, handle(), c_request, c_response);
+	    });
 }
 
 //----------------------------------------------------------------------------------------------------------------------
