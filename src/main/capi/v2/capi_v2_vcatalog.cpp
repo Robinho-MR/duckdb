@@ -3718,6 +3718,23 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_set_default_schema(duckdb_v2_vcatalog_
 	});
 }
 
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_set_default_table(duckdb_v2_vcatalog_attach_info_handle info,
+                                                            const char *schema, idx_t schema_length, const char *name,
+                                                            idx_t name_length, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_STR_ARG(schema, schema_length);
+	DUCKDB_CHECK_STR_ARG(name, name_length);
+	return WithErrorHandler(err, [&]() {
+		if (name_length == 0) {
+			throw duckdb::InvalidInputException("The name of the default table cannot be empty.");
+		}
+		auto schema_name = schema_length == 0 ? duckdb::Identifier(DEFAULT_SCHEMA)
+		                                      : duckdb::Identifier(ConvertIdentifierName(schema, schema_length));
+		Convert(info)->catalog.SetDefaultTable(schema_name,
+		                                       duckdb::Identifier(ConvertIdentifierName(name, name_length)));
+	});
+}
+
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_set_read_only(duckdb_v2_vcatalog_attach_info_handle info,
                                                         duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(info);

@@ -2673,6 +2673,9 @@ typedef struct {
 	 duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_transaction_begin_get_start_time)
 	(duckdb_v2_vcatalog_transaction_begin_info_handle info, int64_t *micros, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_attach_set_default_table)
+	(duckdb_v2_vcatalog_attach_info_handle info, const char *schema, idx_t schema_length, const char *name,
+	 idx_t name_length, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_clause_supported)
 	(duckdb_v2_vcatalog_handle vcatalog, DUCKDB_V2_VCATALOG_TABLE_CLAUSE clause, bool supported,
 	 duckdb_v2_error_info_handle *err);
@@ -6145,6 +6148,9 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_transaction_begin_get_start_time                                                            \
 	duckdb_ext_api.duckdb_v2_vcatalog_transaction_begin_get_start_time
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_attach_set_default_table duckdb_ext_api.duckdb_v2_vcatalog_attach_set_default_table
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_set_table_clause_supported duckdb_ext_api.duckdb_v2_vcatalog_set_table_clause_supported

@@ -10767,6 +10767,12 @@ auto VirtualCatalog::AttachInput::SetDefaultSchema(std::string_view name) -> voi
 	               static_cast<duckdb_v2_vcatalog_attach_info_handle>(info), name.data(), name.size());
 }
 
+auto VirtualCatalog::AttachInput::SetDefaultTable(std::string_view schema, std::string_view name) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_attach_set_default_table,
+	               static_cast<duckdb_v2_vcatalog_attach_info_handle>(info), schema.data(), schema.size(), name.data(),
+	               name.size());
+}
+
 auto VirtualCatalog::AttachInput::SetReadOnly() -> void {
 	CheckedAPICall(duckdb_v2_vcatalog_attach_set_read_only, static_cast<duckdb_v2_vcatalog_attach_info_handle>(info));
 }

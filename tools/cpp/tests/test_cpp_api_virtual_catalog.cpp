@@ -252,6 +252,10 @@ public:
 		if (default_schema) {
 			input.SetDefaultSchema(default_schema->ToText());
 		}
+		auto default_table = input.GetOption("single_table");
+		if (default_table) {
+			input.SetDefaultTable("", default_table->ToText());
+		}
 		// A database attached at a snapshot cannot be written to
 		auto snapshot = input.GetOption("snapshot");
 		if (snapshot) {
@@ -898,6 +902,13 @@ TEST_CASE("Stable C++API: virtual catalog attach failures", "[cpp_api][cpp_api_v
 	REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM other.numbers").Drain(),
 	                    Catch::Matchers::Contains("does not exist"));
 	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM other.main.numbers") == 3);
+
+	// A database names its default table: the one a statement naming only the database reads.
+	conn.Execute("ATTACH 'x' AS single (TYPE vmem, single_table 'numbers')").Drain();
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM single") == 3);
+	REQUIRE(QueryBigint(conn, "SELECT max(value) FROM single") ==
+	        QueryBigint(conn, "SELECT max(value) FROM single.numbers"));
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM other").Drain(), Catch::Matchers::Contains("other"));
 
 	// The name is taken once registered.
 	auto again = VirtualCatalog::Create<MemDatabase>(conn.GetFactory(), "vmem");

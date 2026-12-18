@@ -26825,6 +26825,35 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_set_default_schema(duckdb
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Sets the default table of the database being attached: the table a statement reads when it names the database alone,
+ * as in `FROM <database>`, as the `DEFAULT_TABLE` option of `ATTACH` does. For a database that holds a single table,
+ * such as one attached at the path of that table.
+ *
+ * The names are not checked against the database: a default table the table find callback does not find behaves as a
+ * table that does not exist. A `DEFAULT_TABLE` option given to the `ATTACH` takes precedence. Calling this again
+ * replaces the table.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The attach info handle.
+ * @param schema The name of the schema of the table, or the empty string for `main`. Borrowed and copied.
+ * @param schema_length The length of `schema` in bytes. `schema` must be valid UTF-8 and need not be null-terminated.
+ * @param name The name of the table. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and must
+ * not be 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_set_default_table(duckdb_v2_vcatalog_attach_info_handle info,
+                                                                         const char *schema, idx_t schema_length,
+                                                                         const char *name, idx_t name_length,
+                                                                         duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Marks the database being attached read-only, as if it had been attached with the `READ_ONLY` option, e.g. for a
  * database attached at a past version of the backing store.
  *
