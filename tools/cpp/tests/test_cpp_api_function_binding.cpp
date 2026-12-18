@@ -644,3 +644,58 @@ TEST_CASE("Stable C++API: a scalar function maintains index keys without a conte
 	REQUIRE(get_context_threw);
 	REQUIRE(CollectBigints(conn.Execute("SELECT ctx_ten(i) FROM t ORDER BY i")) == std::vector<int64_t> {10, 20, 30});
 }
+
+namespace {
+
+// seed_draw() -> BIGINT: a seed from the client's random engine, with the same bits
+void SeedDrawExec(ScalarFunction::ExecInput &input) {
+	const auto seed = static_cast<int64_t>(input.GetContext().NextRandomSeed());
+	ScalarExecutor::Execute<int64_t>(input, [&]() { return seed; });
+}
+
+// seed_set(seed) -> BIGINT: seeds the client's random engine and returns 0
+void SeedSetExec(ScalarFunction::ExecInput &input) {
+	auto &context = input.GetContext();
+	ScalarExecutor::Execute<int64_t, int64_t>(input, [&](int64_t seed) {
+		context.SetRandomSeed(static_cast<uint64_t>(seed));
+		return int64_t(0);
+	});
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: the context draws from and seeds the client's random engine", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	auto bigint = factory.ParseType("BIGINT");
+
+	auto seed_draw = ScalarFunction::Create(factory);
+	seed_draw.SetName("seed_draw").SetExecCallback(SeedDrawExec);
+	seed_draw.SetStability(FunctionStability::VOLATILE);
+	seed_draw.GetSignature().SetReturnType(bigint);
+	conn.Register(seed_draw);
+	auto seed_set = ScalarFunction::Create(factory);
+	seed_set.SetName("seed_set").SetExecCallback(SeedSetExec);
+	seed_set.SetStability(FunctionStability::VOLATILE);
+	seed_set.GetSignature().AddParameter("seed", bigint).SetReturnType(bigint);
+	conn.Register(seed_set);
+
+	// The seeds repeat after seeding, through this API or setseed()
+	conn.Execute("SELECT seed_set(1234)").Drain();
+	auto first = CollectBigints(conn.Execute("SELECT seed_draw()"));
+	auto second = CollectBigints(conn.Execute("SELECT seed_draw()"));
+	REQUIRE(first != second);
+	conn.Execute("SELECT seed_set(1234)").Drain();
+	REQUIRE(CollectBigints(conn.Execute("SELECT seed_draw()")) == first);
+	REQUIRE(CollectBigints(conn.Execute("SELECT seed_draw()")) == second);
+	conn.Execute("SELECT setseed(-0.5)").Drain();
+	auto after_setseed = CollectBigints(conn.Execute("SELECT seed_draw()"));
+	conn.Execute("SELECT setseed(-0.5)").Drain();
+	REQUIRE(CollectBigints(conn.Execute("SELECT seed_draw()")) == after_setseed);
+	// random() draws from the same engine
+	conn.Execute("SELECT seed_set(99)").Drain();
+	auto random_value = CollectBigints(conn.Execute("SELECT (random() * 1000000000)::BIGINT"));
+	conn.Execute("SELECT seed_set(99)").Drain();
+	REQUIRE(CollectBigints(conn.Execute("SELECT (random() * 1000000000)::BIGINT")) == random_value);
+}
