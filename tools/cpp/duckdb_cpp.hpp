@@ -113,6 +113,8 @@ class PragmaFunction;
 class LogSink;
 class IndexType;
 class Index;
+class IndexWriter;
+class IndexReader;
 class VisitedIndex;
 struct IndexVisitFilter;
 class MacroFunction;
@@ -7511,6 +7513,10 @@ public:
 /// at the same time, except `GetInMemorySize` and the visits of `Context::VisitIndexes`, which may run next to each
 /// other; functions of different indexes run concurrently, on any thread.
 ///
+/// An index whose class overrides `Index::Serialize` can be stored in a database file: DuckDB stores what it writes,
+/// and restores the index after a restart by constructing it from a `CreateInput &` whose `GetReader` gives the stream.
+/// Without an override, `CREATE INDEX` fails on a table of a database that is stored in a file.
+///
 /// An index type created without a class, through `Create(Factory &)`, has no behaviour: `duckdb_index_types()` lists
 /// it under its name, and `CREATE INDEX ... USING <name>` fails.
 class IndexType final : public detail::Handle<IndexType> {
@@ -7538,7 +7544,7 @@ public:
 	template <class INDEX>
 	static auto Create(Factory &factory, const std::string &name) -> IndexType {
 		static_assert(std::is_base_of<Index, INDEX>::value, "INDEX must derive from Index");
-		return CreateInternal(factory, name, CreateIndex<INDEX>);
+		return CreateInternal(factory, name, CreateIndex<INDEX>, OverridesSerialize<INDEX>());
 	}
 
 	/// Sets the name `CREATE INDEX ... USING <name>` refers to the index type by, matched case-insensitively.
@@ -7561,8 +7567,15 @@ private:
 		return std::make_unique<INDEX>(input);
 	}
 
+	//! Whether `INDEX` (or a base between it and `Index`) declares its own `Serialize`
+	template <class INDEX, class BASE = Index>
+	static constexpr auto OverridesSerialize() -> bool {
+		return !std::is_same<decltype(&INDEX::Serialize), decltype(&BASE::Serialize)>::value;
+	}
+
 	explicit IndexType(void *impl);
-	static auto CreateInternal(Factory &factory, const std::string &name, CreateFunction create) -> IndexType;
+	static auto CreateInternal(Factory &factory, const std::string &name, CreateFunction create, bool serializable)
+	    -> IndexType;
 	//! Moves what the callbacks need into the C handle, right before it is registered.
 	auto PrepareRegistration() -> void;
 
@@ -7588,6 +7601,14 @@ public:
 		auto GetOptionNames() const -> std::vector<std::string_view>;
 		/// Whether the database of the index is read-only.
 		auto IsReadOnly() const -> bool;
+		/// Whether the index is stored in a database file: false for an in-memory database or a temporary table.
+		auto IsStored() const -> bool;
+		/// The stream a stored index was written as by `Index::Serialize`, to restore it from, positioned at its
+		/// start; nullptr for an index that `CREATE INDEX` creates. Borrowed, valid only for the constructor.
+		auto GetReader() -> IndexReader *;
+		/// The context of the statement that creates the index, or that first needs a stored one, e.g. to read a
+		/// setting. Borrowed, valid only for the constructor; it must not run SQL.
+		auto GetContext() -> Context &;
 
 		/// The user data set via `IndexType::SetUserData`.
 		/// @throws InvalidInputException When none was set.
@@ -7596,6 +7617,9 @@ public:
 			return *static_cast<T *>(GetUserDataInternal());
 		}
 
+	public:
+		~CreateInput();
+
 	private:
 		CreateInput(void *info, void *user_data);
 
@@ -7603,7 +7627,66 @@ public:
 
 		void *info;
 		void *user_data;
+		std::unique_ptr<IndexReader> reader;
+		bool reader_fetched = false;
+		std::optional<Context> context;
 	};
+};
+
+/// The stream an index is stored as, given to `Index::Serialize`. Borrowed, valid only for that call.
+class IndexWriter {
+	friend struct detail::IndexTypeAccess;
+
+public:
+	/// The magic number `WriteHeader` writes: "DIDX" in little-endian byte order.
+	static constexpr uint32_t HEADER_MAGIC = 0x58444944;
+
+	/// Appends `size` bytes. DuckDB copies them into its storage as they arrive.
+	auto Write(const void *data, idx_t size) -> void;
+	/// Appends the bytes of a value of a trivially copyable type, in the byte order of the machine.
+	template <class T>
+	auto Write(const T &value) -> void {
+		static_assert(std::is_trivially_copyable<T>::value, "T must be trivially copyable");
+		Write(&value, sizeof(T));
+	}
+	/// Appends a header for the format of the stream: `HEADER_MAGIC`, then `version`. Read it with
+	/// `IndexReader::ReadHeader`, to tell the versions of a format apart.
+	auto WriteHeader(uint32_t version) -> void;
+
+private:
+	explicit IndexWriter(void *writer);
+
+	void *writer;
+};
+
+/// The stream a stored index was written as, given by `IndexType::CreateInput::GetReader`. Borrowed, valid only for
+/// the constructor of the index.
+class IndexReader {
+	friend class IndexType::CreateInput;
+
+public:
+	/// Reads up to `size` bytes into `buffer` and returns how many; fewer only at the end of the stream.
+	auto Read(void *buffer, idx_t size) -> idx_t;
+	/// Reads exactly `size` bytes into `buffer`.
+	/// @throws IOException When the stream ends before.
+	auto ReadExact(void *buffer, idx_t size) -> void;
+	/// Reads a value of a trivially copyable type written by `IndexWriter::Write`.
+	/// @throws IOException When the stream ends before.
+	template <class T>
+	auto Read() -> T {
+		static_assert(std::is_trivially_copyable<T>::value, "T must be trivially copyable");
+		T value;
+		ReadExact(&value, sizeof(T));
+		return value;
+	}
+	/// Reads the header `IndexWriter::WriteHeader` wrote and returns its version.
+	/// @throws IOException When the stream does not start with a header.
+	auto ReadHeader() -> uint32_t;
+
+private:
+	explicit IndexReader(void *reader);
+
+	void *reader;
 };
 
 /// An index of a user-defined index type: derive from it, and name the class in `IndexType::Create<INDEX>`. Never
@@ -7638,6 +7721,11 @@ public:
 	/// When it throws, that statement fails, and the index must stay usable. Does nothing unless overridden.
 	virtual auto Vacuum() -> void {
 	}
+	/// Writes the whole index, for DuckDB to store it in a database file: at a checkpoint, and when its `CREATE INDEX`
+	/// commits, but only after the index changed since it was last written. Its constructor restores it from the
+	/// stream, see `IndexType::CreateInput::GetReader`. When it throws, the checkpoint or the commit fails. An index
+	/// type whose class overrides it can be stored; the default is never called.
+	virtual auto Serialize(IndexWriter &writer) const -> void;
 
 	/// This index as the class of the implementation. Not checked: the index must be a `T`.
 	template <class T>
