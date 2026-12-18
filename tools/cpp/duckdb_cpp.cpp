@@ -7807,9 +7807,9 @@ struct IndexTypeAccess {
 	}
 
 	static void ScanInit(duckdb_v2_index_info_handle info, duckdb_v2_index_scan_init_info_handle init,
-	                     duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
+	                     duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
 		WithExceptionGuard(err, [&]() {
-			IndexScanInit scan_init(init);
+			IndexScanInit scan_init(init, context);
 			auto scan = RequireIndex(info).InitScan(scan_init);
 			if (!scan) {
 				CheckedAPICall(duckdb_v2_index_scan_init_info_decline, init);
@@ -8054,7 +8054,8 @@ auto IndexStrategy::SetApproximate(bool approximate) -> IndexStrategy & {
 	return *this;
 }
 
-IndexScanInit::IndexScanInit(void *init) : init(init) {
+IndexScanInit::IndexScanInit(void *init, void *context)
+    : init(init), context(detail::HandleFactory::Make<Context>(context)) {
 }
 
 auto IndexScanInit::GetScanKeys() const -> std::vector<IndexScanKey> {
@@ -8091,6 +8092,10 @@ auto IndexScanInit::GetTableRowCount() const -> idx_t {
 	CheckedAPICall(duckdb_v2_index_scan_init_info_get_table_row_count,
 	               static_cast<duckdb_v2_index_scan_init_info_handle>(init), &count);
 	return count;
+}
+
+auto IndexScanInit::GetContext() -> Context & {
+	return context;
 }
 
 auto IndexScanInit::SetRowLimit(idx_t limit) -> void {

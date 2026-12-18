@@ -7682,11 +7682,14 @@ public:
 	auto GetTableRowCount() const -> idx_t;
 	/// Abandons the scan for a table scan once it produced more distinct row ids than `limit`.
 	auto SetRowLimit(idx_t limit) -> void;
+	/// The context of the query, e.g. to read its settings. Borrowed, valid only for the `InitScan` call.
+	auto GetContext() -> Context &;
 
 private:
-	explicit IndexScanInit(void *init);
+	IndexScanInit(void *init, void *context);
 
 	void *init;
+	Context context;
 };
 
 /// A scan of an index, returned by `Index::InitScan`. Destroyed when the scan ends, is abandoned or fails.

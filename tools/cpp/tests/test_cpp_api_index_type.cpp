@@ -310,6 +310,7 @@ struct NearestShared {
 	idx_t filter_scans = 0;
 	idx_t searches = 0;
 	idx_t last_limit = 0;
+	int64_t last_threads = 0;
 	std::vector<idx_t> search_sizes;
 	bool order_ok = false;
 	bool filter_scan_ok = false;
@@ -381,6 +382,7 @@ public:
 		}
 		shared.ordered_scans++;
 		shared.last_limit = init.GetLimit().value_or(0);
+		shared.last_threads = init.GetContext().GetConfig().GetOption("threads").value.Get<int64_t>();
 		shared.order_ok = order->strategy_id == NEAREST_ASC && order->key_index == 0 && !order->optional &&
 		                  order->arguments.size() == 1 && init.GetLimit().has_value();
 		if (!shared.order_ok || order->arguments[0].IsNull()) {
@@ -470,6 +472,12 @@ TEST_CASE("Stable C++API: an index type with an order strategy", "[cpp_api]") {
 	                    "SELECT unnest(min_by(v, cpp_dist(k, 7), 2)) FROM plain") == std::vector<int32_t> {70, 60});
 	REQUIRE(shared.ordered_scans == 4);
 
+	// The scan reads the settings of its query through its context.
+	conn.Execute("SET threads = 3").Drain();
+	CollectNearestInts(conn, "SELECT v FROM tbl ORDER BY cpp_dist(k, 42) LIMIT 3");
+	REQUIRE(shared.ordered_scans == 5);
+	REQUIRE(shared.last_threads == 3);
+
 	// A scan of filters only is declined.
 	REQUIRE(CollectBoth(conn, "SELECT v FROM tbl WHERE k = 5", "SELECT v FROM plain WHERE k = 5") ==
 	        std::vector<int32_t> {50});
@@ -481,5 +489,5 @@ TEST_CASE("Stable C++API: an index type with an order strategy", "[cpp_api]") {
 	REQUIRE(CollectBoth(conn, "SELECT v FROM tbl ORDER BY cpp_dist(k, 42) LIMIT 3",
 	                    "SELECT v FROM plain ORDER BY cpp_dist(k, 42) LIMIT 3") ==
 	        std::vector<int32_t> {420, 410, 430});
-	REQUIRE(shared.ordered_scans == 4);
+	REQUIRE(shared.ordered_scans == 5);
 }
