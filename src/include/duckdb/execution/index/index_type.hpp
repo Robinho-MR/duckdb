@@ -225,6 +225,15 @@ struct IndexFilterStrategy {
 	idx_t strategy_id = 0;
 };
 
+//! Declares that an index type can produce row ids in the order of "function(..., key, ...)" whose other arguments
+//! are constants: the ORDER BY of a top-k query (ORDER BY ... LIMIT k, or min_by/max_by with k) over its table.
+struct IndexOrderStrategy : public IndexFilterStrategy {
+	//! Whether the index produces the rows in descending order of the function, else ascending
+	bool descending = false;
+	//! Whether the order is approximate: the rows may come in another order, or some may be missing
+	bool approximate = false;
+};
+
 //! A filter of the table scan that matches a filter strategy of the index type.
 //! The scan keys of a scan hold together (AND); a NULL key never satisfies one.
 struct IndexScanKey {
@@ -249,6 +258,14 @@ struct IndexScanInitInput {
 	//! Set by scan init to have the scan abandoned once it has produced more distinct row ids than this.
 	//! Unset means no limit. The limit of an index covers its deltas as well; a delta cannot set one.
 	optional_idx row_limit;
+	//! For an ordered scan: the order to produce the row ids in, matching an order strategy, else nullptr
+	optional_ptr<const IndexScanKey> order = nullptr;
+	//! For an ordered scan: the number of rows the query needs (LIMIT + OFFSET). A hint: the scan may be asked for
+	//! more.
+	optional_idx limit;
+	//! Set by scan init of an ordered scan to receive the rows that pass the filters of the table scan as the row
+	//! filter of its scan. Ignored for a scan of filters, and for a table scan without filters.
+	bool request_row_filter = false;
 };
 
 struct IndexScanInput {
@@ -258,6 +275,9 @@ struct IndexScanInput {
 	//! Extra information of the index type, if any
 	optional_ptr<IndexTypeInfo> index_info;
 	IndexScanState &state;
+	//! For an ordered scan that requested it: the sorted, distinct row ids of the rows that pass the filters of the
+	//! table scan. It holds every row of the index that passes them, and may hold rows the index does not.
+	optional_ptr<const unsafe_vector<row_t>> row_filter = nullptr;
 };
 
 //! Returns the state of a scan that may use any of the scan keys, or nullptr to decline: the index cannot use them
@@ -286,9 +306,13 @@ public:
 
 	index_build_plan_t create_plan = nullptr;          // escape hatch for creating the physical plan
 	index_create_function_t create_instance = nullptr; // function to create an instance of the index
+	//! False if no index of the type supports delta indexes: CREATE INDEX then never creates a template instance
+	bool may_support_delta_indexes = true;
 
 	//! The filters the index type can scan for. An index is only scanned for filters matching one of them.
 	vector<IndexFilterStrategy> filter_strategies;
+	//! The orders the index type can scan in. Matched against the ORDER BY of top-k queries.
+	vector<IndexOrderStrategy> order_strategies;
 	//! Scan callbacks: both or none. The row ids may be a superset of the matching rows and may repeat.
 	//! Scans of one index may run concurrently with each other, never with a change to the index.
 	index_scan_init_t scan_init = nullptr;
@@ -305,6 +329,8 @@ public:
 	//! Declares a filter strategy; a function can be declared once per key position and argument types.
 	//! A filter is matched against the strategies in the order they were declared.
 	DUCKDB_API void AddFilterStrategy(IndexFilterStrategy strategy);
+	//! Declares an order strategy; a function can be declared once per key position, argument types and direction
+	DUCKDB_API void AddOrderStrategy(IndexOrderStrategy strategy);
 };
 
 } // namespace duckdb

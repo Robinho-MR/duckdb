@@ -46,6 +46,7 @@
 #include "duckdb/optimizer/aggregate_function_rewriter.hpp"
 #include "duckdb/optimizer/aggregate_reuse.hpp"
 #include "duckdb/optimizer/topn_optimizer.hpp"
+#include "duckdb/optimizer/index_order_scan.hpp"
 #include "duckdb/optimizer/topn_window_elimination.hpp"
 #include "duckdb/optimizer/type_pushdown.hpp"
 #include "duckdb/optimizer/unnest_rewriter.hpp"
@@ -516,6 +517,12 @@ void Optimizer::RunBuiltInOptimizers() {
 	RunOptimizer(OptimizerType::TOP_N, [&]() {
 		TopN topn(context);
 		plan = topn.Optimize(std::move(plan));
+	});
+
+	// let an index with an order strategy answer a top-k query over a table scan
+	RunOptimizer(OptimizerType::INDEX_ORDER_SCAN, [&]() {
+		IndexOrderScan index_order_scan(context);
+		index_order_scan.Optimize(*plan);
 	});
 
 	// try to use late materialization

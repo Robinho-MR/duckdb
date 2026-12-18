@@ -1,6 +1,9 @@
 #include "duckdb/execution/index/index_scan.hpp"
 
 #include "duckdb/common/algorithm.hpp"
+#include "duckdb/common/serializer/deserializer.hpp"
+#include "duckdb/common/serializer/serializer.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/execution/expression_executor.hpp"
@@ -10,11 +13,13 @@
 #include "duckdb/function/scalar/struct_utils.hpp"
 #include "duckdb/parser/column_list.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_parameter_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
@@ -56,7 +61,9 @@ bool TryGetKeyPath(const Expression &expr, idx_t &column, vector<idx_t> &path) {
 //! Rewrites filters over the columns of a table scan into predicates over the keys of an index
 class IndexKeyMapper {
 public:
-	IndexKeyMapper(const IndexScanTableInput &input, const BoundIndex &index) : input(input), index(index) {
+	IndexKeyMapper(ClientContext &context, const ColumnList &columns, const vector<ColumnIndex> &scan_columns,
+	               const BoundIndex &index)
+	    : context(context), table_columns(columns), index(index) {
 		// the references to the indexed columns, as the key expressions spell them
 		indexed_columns.resize(index.GetColumnIds().size());
 		for (auto &key : index.unbound_expressions) {
@@ -68,7 +75,7 @@ public:
 				    }
 			    });
 		}
-		for (auto &scan_column : input.scan_columns) {
+		for (auto &scan_column : scan_columns) {
 			scan_column_expressions.push_back(MapScanColumn(scan_column));
 		}
 	}
@@ -166,7 +173,7 @@ private:
 		auto &column_ids = index.GetColumnIds();
 		for (idx_t i = 0; i < column_ids.size(); i++) {
 			// the index stores physical column ids
-			if (input.columns.GetColumn(PhysicalIndex(column_ids[i])).Logical() == column) {
+			if (table_columns.GetColumn(PhysicalIndex(column_ids[i])).Logical() == column) {
 				return i;
 			}
 		}
@@ -203,14 +210,15 @@ private:
 			return nullptr;
 		}
 		Value value;
-		if (!ExpressionExecutor::TryEvaluateScalar(input.context, expr, value)) {
+		if (!ExpressionExecutor::TryEvaluateScalar(context, expr, value)) {
 			return nullptr;
 		}
 		return make_uniq<BoundConstantExpression>(std::move(value));
 	}
 
 private:
-	const IndexScanTableInput &input;
+	ClientContext &context;
+	const ColumnList &table_columns;
 	const BoundIndex &index;
 	//! For each column of the index, the reference its key expressions use (nullptr if unused)
 	vector<unique_ptr<Expression>> indexed_columns;
@@ -289,7 +297,7 @@ bool RejectsNullKeys(ClientContext &context, const Expression &predicate, idx_t 
 //! The filters of the table scan as predicates over the keys of the index.
 //! Empty unless they exclude every row with a NULL key, as an index does not have to contain those rows.
 vector<IndexScanPredicate> GetKeyPredicates(const IndexScanTableInput &input, const BoundIndex &index) {
-	const IndexKeyMapper mapper(input, index);
+	const IndexKeyMapper mapper(input.context, input.columns, input.scan_columns, index);
 	const auto key_count = index.unbound_expressions.size();
 	vector<bool> rejects_null(key_count, false);
 	vector<IndexScanPredicate> result;
@@ -435,37 +443,43 @@ bool HasStrategy(const IndexType &index_type, const PredicateFunction &function)
 	return false;
 }
 
+//! Matches "function(..., key, ...)" with constants for the other arguments against one strategy
+bool MatchStrategy(const IndexFilterStrategy &strategy, const PredicateFunction &function,
+                   const vector<reference<const Expression>> &arguments, IndexScanKey &result) {
+	if (strategy.key_argument >= arguments.size() || !MatchesFunction(strategy, function) ||
+	    !MatchesArgumentTypes(strategy, arguments)) {
+		return false;
+	}
+	auto &key = arguments[strategy.key_argument].get();
+	if (key.GetExpressionClass() != ExpressionClass::BOUND_REF) {
+		return false;
+	}
+	IndexScanKey scan_key;
+	scan_key.key_index = key.Cast<BoundReferenceExpression>().Index();
+	scan_key.strategy_id = strategy.strategy_id;
+	for (idx_t i = 0; i < arguments.size(); i++) {
+		if (i == strategy.key_argument) {
+			continue;
+		}
+		auto value = GetConstant(arguments[i].get());
+		if (!value) {
+			return false;
+		}
+		scan_key.arguments.push_back(*value);
+	}
+	result = std::move(scan_key);
+	return true;
+}
+
 //! Matches "function(..., key, ...)" with constants for the other arguments against the filter strategies
 void MatchFunction(const IndexType &index_type, const PredicateFunction &function,
                    const vector<reference<const Expression>> &arguments, bool optional, vector<IndexScanKey> &result) {
 	for (auto &strategy : index_type.filter_strategies) {
-		if (strategy.key_argument >= arguments.size() || !MatchesFunction(strategy, function) ||
-		    !MatchesArgumentTypes(strategy, arguments)) {
-			continue;
-		}
-		auto &key = arguments[strategy.key_argument].get();
-		if (key.GetExpressionClass() != ExpressionClass::BOUND_REF) {
-			continue;
-		}
 		IndexScanKey scan_key;
-		scan_key.key_index = key.Cast<BoundReferenceExpression>().Index();
-		scan_key.strategy_id = strategy.strategy_id;
-		scan_key.optional = optional;
-		bool is_constant = true;
-		for (idx_t i = 0; i < arguments.size(); i++) {
-			if (i == strategy.key_argument) {
-				continue;
-			}
-			auto value = GetConstant(arguments[i].get());
-			if (!value) {
-				is_constant = false;
-				break;
-			}
-			scan_key.arguments.push_back(*value);
-		}
-		if (!is_constant) {
+		if (!MatchStrategy(strategy, function, arguments, scan_key)) {
 			continue;
 		}
+		scan_key.optional = optional;
 		result.push_back(std::move(scan_key));
 		return;
 	}
@@ -587,6 +601,160 @@ IndexScanResult ScanIndex(const IndexScanTableInput &input, const IndexType &ind
 	}
 }
 
+//! Whether the expression is a finite FLOAT or DOUBLE constant of the type
+bool IsFiniteConstant(const Expression &expr, const LogicalType &type) {
+	auto value = GetConstant(expr);
+	if (!value || value->IsNull() || value->type() != type) {
+		return false;
+	}
+	return Value::IsFinite(value->GetValue<double>());
+}
+
+//! The part of an order key that decides the order on its own: "x + c", "c + x" and "x - c" with a finite float c
+//! order as x, "c - x" and "-x" as x reversed, and an order-preserving cast as its input. A reversal is exact up to
+//! NaN, which sorts last in both directions.
+const Expression &PeelOrderKey(const Expression &expr, bool &reversed) {
+	reference<const Expression> current = expr;
+	while (current.get().GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &call = current.get().Cast<BoundFunctionExpression>();
+		auto &type = call.GetReturnType();
+		if (BoundCastExpression::IsCast(call)) {
+			auto &child = BoundCastExpression::Child(call);
+			if (BoundCastExpression::IsTryCast(call) ||
+			    !BoundCastExpression::CastIsOrderPreserving(child.GetReturnType(), type)) {
+				break;
+			}
+			current = child;
+			continue;
+		}
+		if (type.id() != LogicalTypeId::FLOAT && type.id() != LogicalTypeId::DOUBLE) {
+			break;
+		}
+		PredicateFunction function;
+		if (!GetPredicateFunction(call, function) || !StringUtil::CIEquals(function.schema, DEFAULT_SCHEMA)) {
+			break;
+		}
+		auto &children = call.GetChildren();
+		for (auto &child : children) {
+			if (child->GetReturnType() != type) {
+				return current.get();
+			}
+		}
+		const bool is_add = function.name == "+";
+		const bool is_subtract = function.name == "-";
+		if (is_subtract && children.size() == 1) {
+			reversed = !reversed;
+			current = *children[0];
+			continue;
+		}
+		if ((!is_add && !is_subtract) || children.size() != 2) {
+			break;
+		}
+		if (IsFiniteConstant(*children[1], type)) {
+			current = *children[0];
+			continue;
+		}
+		if (!IsFiniteConstant(*children[0], type)) {
+			break;
+		}
+		reversed = reversed != is_subtract;
+		current = *children[1];
+	}
+	return current.get();
+}
+
+//! Replaces the parameters of a prepared statement by their values, NULL while they have none
+unique_ptr<Expression> ReplaceParameters(unique_ptr<Expression> expr) {
+	return ExpressionIterator::PreorderReplace<BoundParameterExpression>(
+	    std::move(expr), [&](const BoundParameterExpression &parameter) -> unique_ptr<Expression> {
+		    auto &type = parameter.GetReturnType();
+		    auto &data = parameter.ParameterData();
+		    if (!data) {
+			    return make_uniq<BoundConstantExpression>(Value(type));
+		    }
+		    auto value = data->GetValue().DefaultTryCastAs(type);
+		    return make_uniq<BoundConstantExpression>(value ? std::move(*value) : Value(type));
+	    });
+}
+
+enum class OrderedScanResult : uint8_t { FILLED, EXHAUSTED, DECLINED, ROW_LIMIT_EXCEEDED, ROW_FILTER_IS_RESULT };
+
+//! The rows that pass the filters of the table scan, computed once for an ordered scan that requests them
+struct OrderedScanRowFilter {
+	explicit OrderedScanRowFilter(const index_prefilter_t &prefilter) : prefilter(prefilter) {
+	}
+
+	//! The row filter if the table scan has filters, else nullptr
+	optional_ptr<const unsafe_vector<row_t>> Get() {
+		if (!prefilter) {
+			return nullptr;
+		}
+		if (!row_ids) {
+			row_ids = make_uniq<unsafe_vector<row_t>>();
+			prefilter(*row_ids);
+		}
+		return row_ids.get();
+	}
+
+	const index_prefilter_t &prefilter;
+	unique_ptr<unsafe_vector<row_t>> row_ids;
+};
+
+//! Scans one index instance in order, passing the row ids not seen before to the filter. Stops once `survivors` holds
+//! `stop_at` rows, if set. The row limit is the one scan init sets if it is unset.
+OrderedScanResult ScanIndexOrdered(const IndexScanTableInput &input, const IndexType &index_type,
+                                   const BoundIndex &index, const vector<IndexScanKey> &scan_keys,
+                                   const IndexScanKey &order, idx_t limit, optional_idx stop_at, Vector &scan_row_ids,
+                                   unordered_set<row_t> &seen, const index_row_filter_t &filter,
+                                   OrderedScanRowFilter &row_filter, unsafe_vector<row_t> &survivors,
+                                   optional_idx &row_limit) {
+	IndexScanInitInput init_input {
+	    input.context, index, index_type.index_info.get(), scan_keys, input.table_rows, optional_idx(), &order, limit};
+	auto state = index_type.scan_init(init_input);
+	if (!state) {
+		return OrderedScanResult::DECLINED;
+	}
+	if (!row_limit.IsValid()) {
+		row_limit = init_input.row_limit;
+	}
+	const auto max_rows = row_limit.IsValid() ? row_limit.GetIndex() : NumericLimits<idx_t>::Maximum();
+
+	optional_ptr<const unsafe_vector<row_t>> scan_row_filter;
+	if (init_input.request_row_filter) {
+		scan_row_filter = row_filter.Get();
+		if (scan_row_filter && stop_at.IsValid() && scan_row_filter->size() <= stop_at.GetIndex()) {
+			// every row that passes is part of the result: there is nothing to order
+			return OrderedScanResult::ROW_FILTER_IS_RESULT;
+		}
+	}
+	IndexScanInput scan_input {input.context, index, index_type.index_info.get(), *state, scan_row_filter};
+	unsafe_vector<row_t> candidates;
+	while (!stop_at.IsValid() || survivors.size() < stop_at.GetIndex()) {
+		const auto count = index_type.scan(scan_input, scan_row_ids);
+		if (count == 0) {
+			return OrderedScanResult::EXHAUSTED;
+		}
+		if (count > STANDARD_VECTOR_SIZE || scan_row_ids.GetVectorType() != VectorType::FLAT_VECTOR) {
+			throw InternalException("Index type \"%s\" must scan at most one flat vector of row ids at a time",
+			                        index_type.name);
+		}
+		auto data = FlatVector::GetData<row_t>(scan_row_ids);
+		candidates.clear();
+		for (idx_t i = 0; i < count; i++) {
+			if (seen.insert(data[i]).second) {
+				candidates.push_back(data[i]);
+			}
+		}
+		if (seen.size() > max_rows) {
+			return OrderedScanResult::ROW_LIMIT_EXCEEDED;
+		}
+		if (!candidates.empty()) {
+			filter(candidates, survivors);
+		}
+	}
+	return OrderedScanResult::FILLED;
+}
+
 } // namespace
 
 bool IndexScan::HasScanCallbacks(const IndexType &index_type) {
@@ -633,6 +801,155 @@ bool IndexScan::TryScan(const IndexScanTableInput &input, const IndexType &index
 	}
 	SortAndDeduplicate(row_ids);
 	return true;
+}
+
+bool IndexScan::MatchOrder(ClientContext &context, const ColumnList &columns, const IndexOrderHint &hint,
+                           const IndexType &index_type, const BoundIndex &index, bool allow_approximate,
+                           IndexOrderMatch &result) {
+	if (index_type.order_strategies.empty() || !hint.expression || hint.columns.empty()) {
+		return false;
+	}
+	bool reversed = false;
+	const auto expression = ReplaceParameters(hint.expression->Copy());
+	auto &order_key = PeelOrderKey(*expression, reversed);
+	const IndexKeyMapper mapper(context, columns, hint.columns, index);
+	vector<ProjectionIndex> hint_columns;
+	for (idx_t i = 0; i < hint.columns.size(); i++) {
+		hint_columns.emplace_back(i);
+	}
+	auto key_space =
+	    mapper.ToKeySpace(order_key.Copy(), array_ptr<const ProjectionIndex>(hint_columns.data(), hint_columns.size()));
+	if (!key_space || key_space->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &call = key_space->Cast<BoundFunctionExpression>();
+	PredicateFunction function;
+	if (!GetPredicateFunction(call, function)) {
+		return false;
+	}
+	vector<reference<const Expression>> arguments;
+	for (auto &child : call.GetChildren()) {
+		arguments.push_back(*child);
+	}
+	const bool descending = hint.descending != reversed;
+	for (auto &strategy : index_type.order_strategies) {
+		if (strategy.descending != descending || (strategy.approximate && !allow_approximate)) {
+			continue;
+		}
+		if (reversed && !strategy.approximate) {
+			// NaN sorts last in both directions, so a reversed order is not exact
+			continue;
+		}
+		IndexScanKey order;
+		if (!MatchStrategy(strategy, function, arguments, order)) {
+			continue;
+		}
+		result.order = std::move(order);
+		result.approximate = strategy.approximate;
+		return true;
+	}
+	return false;
+}
+
+bool IndexScan::TryOrderedScan(const IndexScanTableInput &input, const IndexType &index_type, IndexEntry &entry,
+                               const IndexOrderHint &hint, bool allow_approximate, const index_row_filter_t &filter,
+                               const index_prefilter_t &prefilter, unsafe_vector<row_t> &row_ids) {
+	row_ids.clear();
+	if (hint.limit == 0) {
+		return false;
+	}
+
+	// writers are excluded while the handle is held; other scans are not
+	auto handle = entry.GetReadHandle<BoundIndex>();
+	auto &index = *handle;
+	if (!index.SupportsDeltaIndexes() && !entry.RemovalsVisibleTo(input.visibility_bound)) {
+		return false;
+	}
+	IndexOrderMatch match;
+	if (!MatchOrder(input.context, input.columns, hint, index_type, index, allow_approximate, match)) {
+		return false;
+	}
+	const auto scan_keys = GetScanKeys(input, index_type, index);
+
+	Vector scan_row_ids(LogicalType::ROW_TYPE);
+	unordered_set<row_t> seen;
+	optional_idx row_limit;
+	OrderedScanRowFilter row_filter(prefilter);
+	const auto result = ScanIndexOrdered(input, index_type, index, scan_keys, match.order, hint.limit, hint.limit,
+	                                     scan_row_ids, seen, filter, row_filter, row_ids, row_limit);
+	if (result == OrderedScanResult::ROW_FILTER_IS_RESULT) {
+		// the committed rows that pass, which the deltas of the index cannot add to
+		row_ids.assign(row_filter.row_ids->begin(), row_filter.row_ids->end());
+		return true;
+	}
+	if (result != OrderedScanResult::FILLED) {
+		// fewer rows pass than the query needs: only a scan of the table finds the rest, e.g. those with NULL keys
+		row_ids.clear();
+		return false;
+	}
+	if (!row_limit.IsValid()) {
+		row_limit = NumericLimits<idx_t>::Maximum();
+	}
+	// the deltas are small: every row of them that passes is a candidate
+	for (const auto delta_type : {IndexDeltaType::DELETED_ROWS_IN_USE, IndexDeltaType::ADDED_DATA}) {
+		auto delta = handle.FindDelta(delta_type);
+		if (!delta) {
+			continue;
+		}
+		if (ScanIndexOrdered(input, index_type, *delta, scan_keys, match.order, hint.limit, optional_idx(),
+		                     scan_row_ids, seen, filter, row_filter, row_ids,
+		                     row_limit) != OrderedScanResult::EXHAUSTED) {
+			row_ids.clear();
+			return false;
+		}
+	}
+	return true;
+}
+
+//===--------------------------------------------------------------------===//
+// IndexOrderHint
+//===--------------------------------------------------------------------===//
+IndexOrderHint::IndexOrderHint() {
+}
+
+IndexOrderHint::~IndexOrderHint() {
+}
+
+unique_ptr<IndexOrderHint> IndexOrderHint::Copy() const {
+	auto result = make_uniq<IndexOrderHint>();
+	result->expression = expression ? expression->Copy() : nullptr;
+	result->columns = columns;
+	result->descending = descending;
+	result->limit = limit;
+	result->index_name = index_name;
+	result->approximate = approximate;
+	return result;
+}
+
+bool IndexOrderHint::Equals(const IndexOrderHint &other) const {
+	return Expression::Equals(expression, other.expression) && columns == other.columns &&
+	       descending == other.descending && limit == other.limit && index_name == other.index_name &&
+	       approximate == other.approximate;
+}
+
+void IndexOrderHint::Serialize(Serializer &serializer) const {
+	serializer.WritePropertyWithDefault<unique_ptr<Expression>>(100, "expression", expression);
+	serializer.WritePropertyWithDefault<vector<ColumnIndex>>(101, "columns", columns);
+	serializer.WritePropertyWithDefault<bool>(102, "descending", descending);
+	serializer.WritePropertyWithDefault<idx_t>(103, "limit", limit);
+	serializer.WritePropertyWithDefault<string>(104, "index_name", index_name);
+	serializer.WritePropertyWithDefault<bool>(105, "approximate", approximate);
+}
+
+unique_ptr<IndexOrderHint> IndexOrderHint::Deserialize(Deserializer &deserializer) {
+	auto result = make_uniq<IndexOrderHint>();
+	deserializer.ReadPropertyWithDefault<unique_ptr<Expression>>(100, "expression", result->expression);
+	deserializer.ReadPropertyWithDefault<vector<ColumnIndex>>(101, "columns", result->columns);
+	deserializer.ReadPropertyWithDefault<bool>(102, "descending", result->descending);
+	deserializer.ReadPropertyWithDefault<idx_t>(103, "limit", result->limit);
+	deserializer.ReadPropertyWithDefault<string>(104, "index_name", result->index_name);
+	deserializer.ReadPropertyWithDefault<bool>(105, "approximate", result->approximate);
+	return result;
 }
 
 } // namespace duckdb

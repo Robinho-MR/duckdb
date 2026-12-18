@@ -5275,6 +5275,12 @@ typedef enum DUCKDB_V2_INDEX_STRATEGY_KIND {
 	 * constants as the others.
 	 */
 	DUCKDB_V2_INDEX_STRATEGY_KIND_FILTER = 0,
+
+	/*!
+	 * An order the index can scan in: the order of a call of a scalar function with a key of the index as one argument
+	 * and constants as the others, ascending unless set with `duckdb_v2_index_strategy_set_descending()`.
+	 */
+	DUCKDB_V2_INDEX_STRATEGY_KIND_ORDER = 1,
 	DUCKDB_V2_INDEX_STRATEGY_KIND_MAX_ENUM = 0x7FFFFFFF,
 } DUCKDB_V2_INDEX_STRATEGY_KIND;
 
@@ -5301,6 +5307,17 @@ typedef struct _duckdb_v2_index_type {
 typedef struct _duckdb_v2_index_strategy {
 	void *internal_ptr;
 } * duckdb_v2_index_strategy_handle;
+
+/*!
+ * A borrowed opaque handle to the bulk build of an index, received by the build callbacks and valid only for the
+ * duration of that call. Gives the number of workers and of rows of the table, and in the local init, sink and combine
+ * callbacks the worker and its local state, set by the local init callback via
+ * `duckdb_v2_index_build_info_set_local_state()`. The create callback reaches it through
+ * `duckdb_v2_index_info_get_build_info()`.
+ */
+typedef struct _duckdb_v2_index_build_info {
+	void *internal_ptr;
+} * duckdb_v2_index_build_info_handle;
 
 /*!
  * A borrowed opaque handle to one index of an index type, received by every callback of the index type and valid only
@@ -5392,6 +5409,24 @@ typedef void (*duckdb_v2_index_type_scan_callback_fn)(duckdb_v2_index_info_handl
                                                       duckdb_v2_index_scan_info_handle scan,
                                                       duckdb_v2_context_handle context,
                                                       duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_index_type_build_local_init_callback_fn)(duckdb_v2_index_info_handle info,
+                                                                  duckdb_v2_index_build_info_handle build,
+                                                                  duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_index_type_build_sink_callback_fn)(duckdb_v2_index_info_handle info,
+                                                            duckdb_v2_index_build_info_handle build,
+                                                            duckdb_v2_data_chunk_handle keys,
+                                                            duckdb_v2_vector_handle row_ids,
+                                                            duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_index_type_build_combine_callback_fn)(duckdb_v2_index_info_handle info,
+                                                               duckdb_v2_index_build_info_handle build,
+                                                               duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_index_type_build_finalize_callback_fn)(duckdb_v2_index_info_handle info,
+                                                                duckdb_v2_index_build_info_handle build,
+                                                                duckdb_v2_error_info_handle *err);
 
 typedef void (*duckdb_v2_index_type_vacuum_callback_fn)(duckdb_v2_index_info_handle info,
                                                         duckdb_v2_error_info_handle *err);
@@ -5615,6 +5650,212 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_type_set_size_callback(duckdb_v2_in
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Sets the build local init callback of the index type.
+ *
+ * The build local init callback prepares one worker of the bulk build of an index: it sets the local state the sink
+ * callbacks of that worker collect their rows into, with `duckdb_v2_index_build_info_set_local_state()`. It is invoked
+ * once per worker, after the create callback, before any sink callback of that worker. Local init callbacks of
+ * different workers may run concurrently with each other and with sink callbacks of other workers.
+ *
+ * The build callbacks are optional, but come as four: registration fails for an index type that has only some of the
+ * build local init, sink, combine and finalize callbacks, or that has them without a create callback. Without them,
+ * `CREATE INDEX` appends the rows of the table through the append callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param type The index type to set the build local init callback of.
+ * @param callback The build local init callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_type_set_build_local_init_callback(
+    duckdb_v2_index_type_handle type, duckdb_v2_index_type_build_local_init_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the build sink callback of the index type.
+ *
+ * The build sink callback adds a batch of rows of the table to a build. Rows that have a NULL in any key are not
+ * passed. Sink callbacks of different workers run concurrently, each with its own local state: what they write to the
+ * state of the index, the index type synchronises itself. Sink callbacks of one worker run one after the other.
+ *
+ * The build callbacks are optional, but come as four: registration fails for an index type that has only some of the
+ * build local init, sink, combine and finalize callbacks, or that has them without a create callback. Without them,
+ * `CREATE INDEX` appends the rows of the table through the append callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param type The index type to set the build sink callback of.
+ * @param callback The build sink callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_type_set_build_sink_callback(
+    duckdb_v2_index_type_handle type, duckdb_v2_index_type_build_sink_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the build combine callback of the index type.
+ *
+ * The build combine callback is invoked once per worker, after its last sink callback: it merges what the worker
+ * collected in its local state into the state of the index. Combine callbacks of one build never run at the same time
+ * as each other. The local state is destroyed after its combine callback.
+ *
+ * The build callbacks are optional, but come as four: registration fails for an index type that has only some of the
+ * build local init, sink, combine and finalize callbacks, or that has them without a create callback. Without them,
+ * `CREATE INDEX` appends the rows of the table through the append callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param type The index type to set the build combine callback of.
+ * @param callback The build combine callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_type_set_build_combine_callback(
+    duckdb_v2_index_type_handle type, duckdb_v2_index_type_build_combine_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the build finalize callback of the index type.
+ *
+ * The build finalize callback is invoked once, after every combine callback, to complete the index, e.g. to sort or
+ * pack what the workers collected. Then DuckDB vacuums the index and installs it.
+ *
+ * The build callbacks are optional, but come as four: registration fails for an index type that has only some of the
+ * build local init, sink, combine and finalize callbacks, or that has them without a create callback. Without them,
+ * `CREATE INDEX` appends the rows of the table through the append callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param type The index type to set the build finalize callback of.
+ * @param callback The build finalize callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_type_set_build_finalize_callback(
+    duckdb_v2_index_type_handle type, duckdb_v2_index_type_build_finalize_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the local state of the worker the build local init callback prepares.
+ *
+ * The sink and combine callbacks of the worker find it via `duckdb_v2_index_build_info_get_local_state()`. The opaque
+ * handle bundles the pointer with an optional destructor, invoked exactly once after the combine callback of the
+ * worker, also when the build fails before that, and also when the local init callback reports an error after setting
+ * it. The `equals` field is not used. Valid in the local init callback only, and fails in every other one. Calling this
+ * again destroys and replaces the previous local state.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param build The build info handle.
+ * @param data Opaque handle bundling the local state pointer plus an optional destructor.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_build_info_set_local_state(duckdb_v2_index_build_info_handle build,
+                                                                        duckdb_v2_opaque *data,
+                                                                        duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the pointer of the local state of the worker, set by the build local init callback via
+ * `duckdb_v2_index_build_info_set_local_state()`. Valid in the local init, sink and combine callbacks; in the finalize
+ * callback, and in the create callback, there is no worker and this yields null.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param build The build info handle.
+ * @param state Receives the local state pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_build_info_get_local_state(duckdb_v2_index_build_info_handle build,
+                                                                        void **state, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the index of the worker the callback runs for: a number in `[0, max)`, with `max` from
+ * `duckdb_v2_index_build_info_get_max_workers()`, unique among the workers of the build and the same in every callback
+ * of one worker, e.g. a thread id for a structure that takes one. Valid in the local init, sink and combine callbacks;
+ * it fails in the finalize and create callbacks, which run for no worker.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param build The build info handle.
+ * @param worker_index Receives the index of the worker.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_build_info_get_worker_index(duckdb_v2_index_build_info_handle build,
+                                                                         idx_t *worker_index,
+                                                                         duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the most workers the build can have: an upper bound of the number of local init callbacks, and of the worker
+ * indexes. Valid in every build callback and in the create callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param build The build info handle.
+ * @param count Receives the most workers the build can have.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_build_info_get_max_workers(duckdb_v2_index_build_info_handle build,
+                                                                        idx_t *count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the number of rows of the table when the build started, e.g. to reserve room for the index. The build may see
+ * fewer rows: those with a NULL key are not passed, and rows deleted meanwhile are not scanned. Valid in every build
+ * callback and in the create callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param build The build info handle.
+ * @param count Receives the number of rows of the table.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_build_info_get_table_row_count(duckdb_v2_index_build_info_handle build,
+                                                                            idx_t *count,
+                                                                            duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Sets the vacuum callback of the index type.
  *
  * The vacuum callback reorganises an index, e.g. to compact it or to release the space of the rows the delete callback
@@ -5665,8 +5906,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_type_set_serialize_callback(
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
  * Adds a strategy to the index type and returns a handle to fill it in: something an index of this type can be used
- * for. The kind is fixed when the strategy is added. `INDEX_STRATEGY_KIND_FILTER` is the only kind for now: a filter an
- * index of this type can scan for.
+ * for. The kind is fixed when the strategy is added: `INDEX_STRATEGY_KIND_FILTER` for a filter an index of this type
+ * can scan for, `INDEX_STRATEGY_KIND_ORDER` for an order it can scan in (see the module description).
  *
  * A filter of a table scan matches a filter strategy if it is a call of the scalar function of the strategy whose
  * argument at the key argument is a key of the index and whose other arguments are constants, after DuckDB has folded
@@ -5679,11 +5920,16 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_type_set_serialize_callback(
  * `duckdb_v2_index_strategy_add_argument_type()`. The position of the key is set with
  * `duckdb_v2_index_strategy_set_key_argument()`, so `<` can map to one id with the key at position 0 and to another
  * with the key at position 1: `constant < key`. A filter is matched against the strategies in the order they were
- * added, and becomes a scan key of the first one it matches. Registration fails if two strategies have the same
- * function, key argument and argument types, and if a strategy has no function name.
+ * added, and becomes a scan key of the first one it matches. Registration fails if two filter strategies have the same
+ * function, key argument and argument types, if two order strategies have them and the same direction, and if a
+ * strategy has no function name.
  *
- * A filter that matches no strategy is not a scan key, and an index is not scanned unless there is at least one.
- * Strategies require the scan init and scan callbacks.
+ * The ORDER BY of a top-k query matches an order strategy in the same way, if the strategy has the direction of the
+ * query and, when approximate, approximate strategies are enabled. It reaches the scan init callback as the order of
+ * `duckdb_v2_index_scan_init_info_get_order()`, with the strategy id, key index and arguments of the match.
+ *
+ * A filter that matches no strategy is not a scan key, and an index is not scanned for filters unless there is at least
+ * one. Strategies require the scan init and scan callbacks.
  *
  * The handle is borrowed and stays valid, also when further strategies are added, until the index type is destroyed.
  * Registration copies the strategies as they are at that moment, like the rest of the index type: a setter called on a
@@ -5818,6 +6064,47 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_strategy_set_key_argument(duckdb_v2
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_strategy_add_argument_type(duckdb_v2_index_strategy_handle strategy,
                                                                         duckdb_v2_logical_type_handle type,
                                                                         duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the direction of an order strategy: whether the index produces the rows in descending order of the function, the
+ * rows with the largest values first. Without this call it is ascending. A query in the other direction does not match
+ * the strategy. Fails for a filter strategy.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param strategy The order strategy to set the direction of.
+ * @param descending True for descending, false for ascending.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_strategy_set_descending(duckdb_v2_index_strategy_handle strategy,
+                                                                     bool descending, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets whether an order strategy is approximate: the index may produce the rows in another order than that of the
+ * function, or leave rows out, as an approximate nearest neighbour search does. The query then ranks the rows it gets,
+ * and its result may differ from that of a table scan. Approximate strategies are only used while the setting
+ * `enable_approximate_index_scan` is true. Without this call a strategy is exact: the index produces every row with a
+ * non-NULL key, in the order of the function. Fails for a filter strategy.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param strategy The order strategy to set as approximate or exact.
+ * @param approximate True for approximate, false for exact.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_strategy_set_approximate(duckdb_v2_index_strategy_handle strategy,
+                                                                      bool approximate,
+                                                                      duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -6137,6 +6424,26 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_info_get_catalog_name(duckdb_v2_ind
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves the build an index is created for, e.g. for the create callback to reserve room for the rows of the table
+ * with `duckdb_v2_index_build_info_get_table_row_count()` before the sink callbacks run. Yields null in every other
+ * callback than create, and when the index type has no build callbacks.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The index info handle.
+ * @param build Receives the borrowed build info, or null. Valid only for the duration of the callback.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_info_get_build_info(duckdb_v2_index_info_handle info,
+                                                                 duckdb_v2_index_build_info_handle *build,
+                                                                 duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Reports whether the database of the index is read-only, e.g. attached with `READ_ONLY`. An index of a read-only
  * database receives no append, delete, clear or vacuum calls for changes of its table. Valid in every callback.
  *
@@ -6268,7 +6575,7 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_reader_read(duckdb_v2_index_reader_
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
- * Returns the number of scan keys. There is at least one.
+ * Returns the number of scan keys. There is at least one, except for an ordered scan, which may have none.
  *
  * Valid indices for the getters that take the index of a scan key are `[0, count)`. The rows the table scan returns
  * satisfy all scan keys that are not optional. The scan keys may repeat or contradict each other: DuckDB hands over
@@ -6411,6 +6718,53 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_scan_init_info_get_scan_keys(duckdb
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves the order of an ordered scan: a top-k query whose ORDER BY matches an order strategy of the index type.
+ * Null for a scan of filters only. The order is one scan key, read with the getters that take the index of a scan key
+ * at index 0: the strategy id of the order strategy, the index of the key and the constant arguments.
+ *
+ * An ordered scan produces row ids in the order of the strategy, approximately so for an approximate strategy, across
+ * as many scan callbacks as it takes. DuckDB fetches the rows and applies the filters of the table scan, and stops
+ * calling the scan callback once `duckdb_v2_index_scan_init_info_get_limit()` rows passed: the limit is a hint, and the
+ * scan may be asked for more rows than that. The filters of the table scan that match a filter strategy also arrive as
+ * the scan keys of `duckdb_v2_index_scan_init_info_get_scan_keys()`, and the scan may use them. The row limit of
+ * `duckdb_v2_index_scan_init_info_set_row_limit()` applies as for any scan, and declining makes DuckDB scan the table.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param init The scan init info handle.
+ * @param order Receives the borrowed order, or null if the scan has none. Valid only for the duration of the callback.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_scan_init_info_get_order(duckdb_v2_index_scan_init_info_handle init,
+                                                                      duckdb_v2_index_scan_keys_handle *order,
+                                                                      duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the number of rows an ordered scan should find: the `k` of the top-k query, plus its `OFFSET`. Only an
+ * ordered scan has one, see `duckdb_v2_index_scan_init_info_get_order()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param init The scan init info handle.
+ * @param limit Receives the number of rows, or 0 if the scan has none.
+ * @param has_limit Receives whether the scan has a limit, true exactly for an ordered scan.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_scan_init_info_get_limit(duckdb_v2_index_scan_init_info_handle init,
+                                                                      idx_t *limit, bool *has_limit,
+                                                                      duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Returns the number of rows in the table of the index, for an index that estimates how much of the table a scan would
  * produce.
  *
@@ -6478,6 +6832,34 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_scan_init_info_set_row_limit(duckdb
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_scan_init_info_set_scan_state(duckdb_v2_index_scan_init_info_handle init,
                                                                            duckdb_v2_opaque *data,
                                                                            duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Asks DuckDB for the rows that pass the filters of the table scan, before the first scan callback of an ordered scan.
+ * An index whose search can test a row for membership, as a filtered nearest neighbour search can, then finds the best
+ * rows that pass a selective filter without producing the many better rows that do not.
+ *
+ * DuckDB then scans the table with its filters once and gives the scan callback the sorted, distinct row ids of the
+ * rows that pass, via `duckdb_v2_index_scan_info_get_row_filter()`: the same row filter for the scans of the index and
+ * of all its deltas. The row filter may hold rows the index does not, and every row of the index that passes the
+ * filters is in it. DuckDB still applies the filters to the rows the scan produces.
+ *
+ * DuckDB ignores the request for a scan of filters, see `duckdb_v2_index_scan_init_info_get_order()`, and when the
+ * table scan has no filters: the scan callback then finds no row filter. A scan that declines makes no request.
+ * Scanning the table costs as much as a table scan of the query: an index type requests a row filter only where the
+ * filters are expected to be selective, e.g. behind an option of its own.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param init The scan init info handle.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_scan_init_info_request_row_filter(
+    duckdb_v2_index_scan_init_info_handle init, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -6561,6 +6943,32 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_scan_info_get_capacity(duckdb_v2_in
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves the row filter the scan init callback asked for with `duckdb_v2_index_scan_init_info_request_row_filter()`:
+ * the row ids of the rows that pass the filters of the table scan, sorted ascending and distinct.
+ *
+ * An ordered scan that requested a row filter finds it in every scan callback; any other scan finds none. A scan may
+ * limit its search to the rows of the row filter, e.g. with a binary search per candidate. The array is borrowed and
+ * stays valid until the scan ends.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param scan The scan info handle.
+ * @param row_ids Receives a borrowed pointer to the row ids, or null if there is no row filter. Valid until the scan
+ * ends.
+ * @param count Receives the number of row ids, 0 if there is no row filter.
+ * @param present Receives whether there is a row filter. An empty row filter is present, and no row passes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_scan_info_get_row_filter(duckdb_v2_index_scan_info_handle scan,
+                                                                      const int64_t **row_ids, idx_t *count,
+                                                                      bool *present, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Sets the number of row ids the scan callback wrote to the vector of `duckdb_v2_index_scan_info_get_row_ids()`.
  *
  * A count of 0 ends the scan, and so does returning without calling this. A scan callback that returns with a count
@@ -6635,11 +7043,12 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_visit_indexes(
  * Registration is not transactional and requires a name. With a create callback, it requires the append, delete and
  * clear callbacks too; without one, `CREATE INDEX ... USING <name>` fails with an error. The scan init and scan
  * callbacks are set both or not at all, and only with a create callback, as the vacuum and serialize callbacks;
- * strategies require the scan callbacks, and each strategy requires a function name. It fails when the name is taken:
- * by an index type DuckDB provides itself, such as `ART`, or by one registered before. A registered index type cannot
- * be unregistered. The index type must have been created through a factory of the same instance. Its user data passes
- * to the registered index type. The caller still owns the handle after registration and must destroy it with
- * `duckdb_v2_index_type_destroy()`, which does not affect the registered index type.
+ * strategies require the scan callbacks, and each strategy requires a function name. The four build callbacks are set
+ * all or none, and only with a create callback. It fails when the name is taken: by an index type DuckDB provides
+ * itself, such as `ART`, or by one registered before. A registered index type cannot be unregistered. The index type
+ * must have been created through a factory of the same instance. Its user data passes to the registered index type. The
+ * caller still owns the handle after registration and must destroy it with `duckdb_v2_index_type_destroy()`, which does
+ * not affect the registered index type.
  *
  * history:
  * - unstable: v2.1.0
@@ -6663,11 +7072,12 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_instance_register_index_type(duckdb_v2_in
  * transactional and requires a name. With a create callback, it requires the append, delete and clear callbacks too;
  * without one, `CREATE INDEX ... USING <name>` fails with an error. The scan init and scan callbacks are set both or
  * not at all, and only with a create callback, as the vacuum and serialize callbacks; strategies require the scan
- * callbacks, and each strategy requires a function name. It fails when the name is taken: by an index type DuckDB
- * provides itself, such as `ART`, or by one registered before. A registered index type cannot be unregistered. The
- * index type must have been created through a factory of the same instance. Its user data passes to the registered
- * index type. The caller still owns the handle after registration and must destroy it with
- * `duckdb_v2_index_type_destroy()`, which does not affect the registered index type.
+ * callbacks, and each strategy requires a function name. The four build callbacks are set all or none, and only with a
+ * create callback. It fails when the name is taken: by an index type DuckDB provides itself, such as `ART`, or by one
+ * registered before. A registered index type cannot be unregistered. The index type must have been created through a
+ * factory of the same instance. Its user data passes to the registered index type. The caller still owns the handle
+ * after registration and must destroy it with `duckdb_v2_index_type_destroy()`, which does not affect the registered
+ * index type.
  *
  * history:
  * - unstable: v2.1.0
@@ -13595,9 +14005,16 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_connection_register_custom_option(duckdb_
  *
  * Use this from the extension's load callback. Registration is not transactional, requires a name and a type, or a
  * default value to take the type from, and fails when an option of the same name already exists. A value given for the
- * option at startup is picked up. The custom option must have been created through a factory of the same instance. The
- * caller still owns the handle after registration and must destroy it with `duckdb_v2_custom_option_destroy()`, which
- * does not affect the registered option.
+ * option at startup is picked up. The custom option must have been created through a factory of the same instance.
+ *
+ * The one exception is an option this extension registered before with the same type, default value, default scope and
+ * supported scopes, as when the extension loads into a database that reuses the configuration of an earlier one.
+ * Registration then succeeds and keeps the option's value; the new description, update callback and user data replace
+ * the old ones. An option registered by another extension, or through `duckdb_v2_connection_register_custom_option()`,
+ * still fails.
+ *
+ * The caller still owns the handle after registration and must destroy it with `duckdb_v2_custom_option_destroy()`,
+ * which does not affect the registered option.
  *
  * history:
  * - unstable: v2.0.0

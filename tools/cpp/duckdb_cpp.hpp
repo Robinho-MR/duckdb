@@ -27,10 +27,12 @@
 /// The usual path through the API: open an `Instance`, which hands out `Connection`s, and a `Connection` parses and
 /// executes SQL into a streaming `QueryResult` that yields `DataChunk`s of `Vector`s.
 
+#include <algorithm>
 #include <utility>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <type_traits>
 #include <functional>
 #include <memory>
@@ -112,7 +114,11 @@ class CastFunction;
 class PragmaFunction;
 class LogSink;
 class IndexType;
+class IndexStrategy;
 class Index;
+class IndexBuildInput;
+class IndexScanInit;
+class IndexScan;
 class IndexWriter;
 class IndexReader;
 class VisitedIndex;
@@ -228,6 +234,10 @@ struct VfsReport;
 /// @internal
 /// The callbacks of an index type made with `IndexType::Create<INDEX>`.
 struct IndexTypeAccess;
+
+/// @internal
+/// The base of `IndexBuilder`, without the type of its local state.
+class IndexBuilderBase;
 
 template <class T>
 struct always_false : std::false_type {};
@@ -7539,16 +7549,32 @@ public:
 
 	/// Creates an index type through `factory` whose indexes are objects of `INDEX`: every `CREATE INDEX` constructs
 	/// one from a `CreateInput &`, and fails when the constructor throws. The index is destroyed when it is dropped,
-	/// when its table is, or when the database closes.
+	/// when its table is, or when the database closes. When `INDEX` derives from `IndexBuilder`, `CREATE INDEX` builds
+	/// it in parallel through the functions of `IndexBuilder`; otherwise it appends the rows of the table through
+	/// `Index::Append`.
 	/// @param name The name `CREATE INDEX ... USING <name>` refers to the index type by, matched case-insensitively.
 	template <class INDEX>
 	static auto Create(Factory &factory, const std::string &name) -> IndexType {
 		static_assert(std::is_base_of<Index, INDEX>::value, "INDEX must derive from Index");
-		return CreateInternal(factory, name, CreateIndex<INDEX>, OverridesSerialize<INDEX>());
+		return CreateInternal(factory, name, CreateIndex<INDEX>,
+		                      std::is_base_of<detail::IndexBuilderBase, INDEX>::value, OverridesSerialize<INDEX>());
 	}
 
 	/// Sets the name `CREATE INDEX ... USING <name>` refers to the index type by, matched case-insensitively.
 	auto SetName(const std::string &name) & -> IndexType &;
+
+	/// Declares a filter strategy: a call of the scalar function `function_name` whose argument at the key argument
+	/// (0 unless set on the returned strategy) is a key of the index and whose other arguments are constants. A table
+	/// scan with such a filter is offered to `Index::InitScan`, as a scan key with `strategy_id`. Requires an index
+	/// type created for a class.
+	/// @returns The strategy, to narrow it down further. Borrowed, valid as long as this index type.
+	auto AddFilterStrategy(idx_t strategy_id, const std::string &function_name) & -> IndexStrategy;
+	/// Declares an order strategy: the index can produce row ids in the order of a call of the scalar function
+	/// `function_name` with a key of the index and constants, ascending unless set on the returned strategy. A top-k
+	/// query (`ORDER BY f(key, constants) LIMIT k`, or `min_by`/`max_by` with `k` without `GROUP BY`) over the table is
+	/// then offered to `Index::InitScan` as an ordered scan, see `IndexScanInit::GetOrder`.
+	/// @returns The strategy, to narrow it down further. Borrowed, valid as long as this index type.
+	auto AddOrderStrategy(idx_t strategy_id, const std::string &function_name) & -> IndexStrategy;
 
 	/// Constructs user data of type `T`, shared by every index of the type and freed at database teardown; read it via
 	/// `CreateInput::GetUserData<T>`. Consumed by registration: set it again before re-registering.
@@ -7574,13 +7600,16 @@ private:
 	}
 
 	explicit IndexType(void *impl);
-	static auto CreateInternal(Factory &factory, const std::string &name, CreateFunction create, bool serializable)
-	    -> IndexType;
+	static auto CreateInternal(Factory &factory, const std::string &name, CreateFunction create, bool builder,
+	                           bool serializable) -> IndexType;
 	//! Moves what the callbacks need into the C handle, right before it is registered.
 	auto PrepareRegistration() -> void;
 
+	auto AddStrategy(int kind, idx_t strategy_id, const std::string &function_name) -> IndexStrategy;
+
 	CreateFunction create_function = nullptr;
 	detail::UserData user_data;
+	bool has_strategies = false;
 
 public:
 	/// What the constructor of an index works with: the `CREATE INDEX` it is constructed for. Borrowed, valid only for
@@ -7601,6 +7630,11 @@ public:
 		auto GetOptionNames() const -> std::vector<std::string_view>;
 		/// Whether the database of the index is read-only.
 		auto IsReadOnly() const -> bool;
+		/// The number of rows of the table when an `IndexBuilder` starts building the index, e.g. to reserve room;
+		/// nothing when the index is not built by an `IndexBuilder`.
+		auto GetBuildTableRowCount() const -> std::optional<idx_t>;
+		/// The most workers an `IndexBuilder` building the index can have; nothing when the index is not built by one.
+		auto GetBuildMaxWorkers() const -> std::optional<idx_t>;
 		/// Whether the index is stored in a database file: false for an in-memory database or a temporary table.
 		auto IsStored() const -> bool;
 		/// The stream a stored index was written as by `Index::Serialize`, to restore it from, positioned at its
@@ -7631,6 +7665,147 @@ public:
 		bool reader_fetched = false;
 		std::optional<Context> context;
 	};
+};
+
+/// A strategy of an index type, see `IndexType::AddFilterStrategy` and `IndexType::AddOrderStrategy`. Borrowed from
+/// the index type: valid as long as it, and changes after registration only affect later registrations.
+class IndexStrategy {
+	friend class IndexType;
+
+public:
+	/// Sets the schema of the function. `main` unless set.
+	auto SetFunctionSchema(const std::string &schema) -> IndexStrategy &;
+	/// Sets the position of the key among the arguments of the function. 0 unless set.
+	auto SetKeyArgument(idx_t position) -> IndexStrategy &;
+	/// Adds the type of the next argument, to match only the calls with these argument types; call it once per
+	/// argument of the function, in order. Matches every overload unless called.
+	auto AddArgumentType(const LogicalType &type) -> IndexStrategy &;
+	/// For an order strategy: produces the rows with the largest values first. Ascending unless set.
+	auto SetDescending(bool descending = true) -> IndexStrategy &;
+	/// For an order strategy: the order is approximate, as for an approximate nearest neighbour search. The query then
+	/// ranks the rows it gets, and its result may differ from that of a table scan; the setting
+	/// `enable_approximate_index_scan` turns approximate strategies off. Exact unless set.
+	auto SetApproximate(bool approximate = true) -> IndexStrategy &;
+
+private:
+	explicit IndexStrategy(void *strategy);
+
+	void *strategy;
+};
+
+/// A filter of a table scan, or the order of a top-k query, that matches a strategy of the index type, in key space.
+struct IndexScanKey {
+	/// The strategy id the strategy was declared with.
+	idx_t strategy_id = 0;
+	/// The key of the index the function applies to, in `[0, CreateInput::GetKeyCount())`.
+	idx_t key_index = 0;
+	/// Whether the filter is a hint the table scan may skip; never set for an order.
+	bool optional = false;
+	/// The constant arguments of the function other than the key, in order.
+	std::vector<Value> arguments;
+};
+
+/// A scan of an index that is being started, given to `Index::InitScan`. Borrowed, valid only for that call.
+class IndexScanInit {
+	friend struct detail::IndexTypeAccess;
+
+public:
+	/// The filters of the table scan that match a filter strategy. Empty only for an ordered scan.
+	auto GetScanKeys() const -> std::vector<IndexScanKey>;
+	/// For an ordered scan, the order to produce row ids in: a top-k query whose ORDER BY matches an order strategy.
+	/// Nothing for a scan of filters. DuckDB fetches the rows the scan produces, applies the filters of the table scan,
+	/// and stops once `GetLimit` rows passed; if the scan ends before, it scans the table instead.
+	auto GetOrder() const -> std::optional<IndexScanKey>;
+	/// For an ordered scan, the number of rows the query needs (its `k` plus `OFFSET`). A hint: the scan may be asked
+	/// for more. Nothing for a scan of filters.
+	auto GetLimit() const -> std::optional<idx_t>;
+	/// The number of rows in the table.
+	auto GetTableRowCount() const -> idx_t;
+	/// Abandons the scan for a table scan once it produced more distinct row ids than `limit`.
+	auto SetRowLimit(idx_t limit) -> void;
+	/// For an ordered scan: asks DuckDB to scan the table with its filters first, and to give the scan the rows that
+	/// pass as `IndexScan::GetRowFilter`. If no more than `GetLimit` rows pass, those rows are the result and the scan
+	/// does not run. Ignored for a scan of filters, and when the table scan has no filters.
+	auto RequestRowFilter() -> void;
+	/// The context of the query, e.g. to read its settings. Borrowed, valid only for the `InitScan` call.
+	auto GetContext() -> Context &;
+
+private:
+	IndexScanInit(void *init, void *context);
+
+	void *init;
+	Context context;
+};
+
+/// The rows that pass the filters of a table scan, for an ordered scan that requested them with
+/// `IndexScanInit::RequestRowFilter`: their row ids, sorted ascending and distinct. Every row of the index that passes
+/// the filters is in it. Borrowed: valid until the scan ends.
+class IndexRowFilter {
+public:
+	IndexRowFilter(const int64_t *row_ids, idx_t count) : row_ids(row_ids), count(count) {
+	}
+
+	/// Whether the row passes the filters.
+	auto Contains(int64_t row_id) const -> bool {
+		return std::binary_search(begin(), end(), row_id);
+	}
+	auto Size() const -> idx_t {
+		return count;
+	}
+	auto begin() const -> const int64_t * { // NOLINT: range-based for
+		return row_ids;
+	}
+	auto end() const -> const int64_t * { // NOLINT: range-based for
+		return row_ids + count;
+	}
+
+private:
+	const int64_t *row_ids;
+	idx_t count;
+};
+
+/// A scan of an index, returned by `Index::InitScan`. Destroyed when the scan ends, is abandoned or fails.
+class IndexScan {
+	friend struct detail::IndexTypeAccess;
+
+public:
+	virtual ~IndexScan() = default;
+	/// Writes up to `capacity` row ids to `row_ids` and returns how many; 0 ends the scan. Row ids may repeat, and a
+	/// scan of filters may produce rows that do not pass them, but none that do may be missing. An ordered scan
+	/// produces them in its order, approximately for an approximate strategy.
+	virtual auto Scan(int64_t *row_ids, idx_t capacity) -> idx_t = 0;
+	/// The row filter `IndexScanInit::RequestRowFilter` asked for, during `Scan`. Nothing if the scan did not ask for
+	/// one, or DuckDB ignored the request. A scan may produce only rows of it.
+	auto GetRowFilter() const -> const std::optional<IndexRowFilter> & {
+		return row_filter;
+	}
+
+private:
+	std::optional<IndexRowFilter> row_filter;
+};
+
+/// An ordered scan for an index that searches for its best `k` rows at a time, e.g. a nearest neighbour search. It
+/// searches for `GetLimit` rows first and doubles `k` on every further search, returning each row id once, until a
+/// search returns fewer than `k` rows or `k` reaches the number of rows of the table, or of the row filter. With a row
+/// filter, `Search` is expected to return only rows of it.
+class GrowingIndexScan : public IndexScan {
+public:
+	/// @param init The scan init of the ordered scan.
+	explicit GrowingIndexScan(const IndexScanInit &init);
+
+	auto Scan(int64_t *row_ids, idx_t capacity) -> idx_t final;
+
+protected:
+	/// Returns up to `k` row ids, best first. A later call with a larger `k` may return the earlier rows again.
+	virtual auto Search(idx_t k) -> std::vector<int64_t> = 0;
+
+private:
+	idx_t k;
+	idx_t max_k;
+	bool exhausted = false;
+	std::vector<int64_t> pending;
+	idx_t pending_offset = 0;
+	std::unordered_set<int64_t> returned;
 };
 
 /// The stream an index is stored as, given to `Index::Serialize`. Borrowed, valid only for that call.
@@ -7721,6 +7896,13 @@ public:
 	/// When it throws, that statement fails, and the index must stay usable. Does nothing unless overridden.
 	virtual auto Vacuum() -> void {
 	}
+	/// Starts a scan for the strategies of the index type: of the filters `init` gives, or in the order it gives.
+	/// Returns nullptr to decline, e.g. when the index cannot use the scan keys: DuckDB then scans the table. Scans may
+	/// run next to each other and to `GetInMemorySize`, never next to a change of the index. Declines unless
+	/// overridden.
+	virtual auto InitScan(IndexScanInit &) const -> std::unique_ptr<IndexScan> {
+		return nullptr;
+	}
 	/// Writes the whole index, for DuckDB to store it in a database file: at a checkpoint, and when its `CREATE INDEX`
 	/// commits, but only after the index changed since it was last written. Its constructor restores it from the
 	/// stream, see `IndexType::CreateInput::GetReader`. When it throws, the checkpoint or the commit fails. An index
@@ -7743,6 +7925,83 @@ public:
 
 protected:
 	Index() = default;
+};
+
+/// What the build functions of an `IndexBuilder` work with. Borrowed, valid only for the call.
+class IndexBuildInput {
+	friend struct detail::IndexTypeAccess;
+	friend class IndexType::CreateInput;
+
+public:
+	/// The worker the call runs for: a number in `[0, GetMaxWorkers())`, unique among the workers of the build and
+	/// the same in every call of one worker, e.g. a thread id.
+	/// @throws InvalidInputException In `IndexBuilder::Finalize`, which runs for no worker.
+	auto GetWorkerIndex() const -> idx_t;
+	/// The most workers the build can have.
+	auto GetMaxWorkers() const -> idx_t;
+	/// The number of rows of the table when the build started. The build may see fewer.
+	auto GetTableRowCount() const -> idx_t;
+
+private:
+	explicit IndexBuildInput(void *build);
+
+	void *build;
+};
+
+namespace detail {
+
+/// @internal
+class IndexBuilderBase : public Index {
+	friend struct IndexTypeAccess;
+
+private:
+	//! The local state of a worker and its destructor, owned by the caller
+	virtual auto InitLocalInternal(IndexBuildInput &input) -> std::pair<void *, void (*)(void *)> = 0;
+	virtual auto SinkInternal(void *local, const DataChunk &keys, const Vector &row_ids, IndexBuildInput &input)
+	    -> void = 0;
+	virtual auto CombineInternal(void *local, IndexBuildInput &input) -> void = 0;
+	virtual auto FinalizeInternal(IndexBuildInput &input) -> void = 0;
+};
+
+} // namespace detail
+
+/// An index that `CREATE INDEX` builds in parallel: derive from it instead of `Index`. Every worker of the build gets
+/// a local state from `InitLocal`, passes the batches of rows it scans to `Sink`, and merges its local state into the
+/// index with `Combine`; `Finalize` then runs once. Sinks of different workers run concurrently: what they change in
+/// the index itself, the index synchronises. Combines never run at the same time as each other or as `Finalize`.
+/// After `Finalize`, the index is maintained through the functions of `Index`. A function reports failure by
+/// throwing, which fails `CREATE INDEX`.
+/// @tparam LOCAL The local state of a worker, destroyed after its `Combine`.
+template <class LOCAL>
+class IndexBuilder : public detail::IndexBuilderBase {
+public:
+	/// Creates the local state of a worker, before its first `Sink`.
+	virtual auto InitLocal(IndexBuildInput &input) -> std::unique_ptr<LOCAL> = 0;
+	/// Adds a batch of rows, scanned by the worker of `local`. Rows with a NULL key are not passed.
+	virtual auto Sink(LOCAL &local, const DataChunk &keys, const Vector &row_ids, IndexBuildInput &input) -> void = 0;
+	/// Merges what the worker of `local` collected into the index, after its last `Sink`.
+	virtual auto Combine(LOCAL &local, IndexBuildInput &input) -> void = 0;
+	/// Completes the index after every `Combine`, e.g. sorts or packs it. Does nothing unless overridden.
+	virtual auto Finalize(IndexBuildInput &input) -> void {
+	}
+
+private:
+	auto InitLocalInternal(IndexBuildInput &input) -> std::pair<void *, void (*)(void *)> final {
+		auto local = InitLocal(input);
+		if (!local) {
+			throw InvalidInputException("IndexBuilder::InitLocal returned no local state");
+		}
+		return {local.release(), detail::TypedDelete<LOCAL>};
+	}
+	auto SinkInternal(void *local, const DataChunk &keys, const Vector &row_ids, IndexBuildInput &input) -> void final {
+		Sink(*static_cast<LOCAL *>(local), keys, row_ids, input);
+	}
+	auto CombineInternal(void *local, IndexBuildInput &input) -> void final {
+		Combine(*static_cast<LOCAL *>(local), input);
+	}
+	auto FinalizeInternal(IndexBuildInput &input) -> void final {
+		Finalize(input);
+	}
 };
 
 /// Narrows `Context::VisitIndexes`. An empty name does not narrow.

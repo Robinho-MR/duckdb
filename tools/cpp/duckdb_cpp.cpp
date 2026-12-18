@@ -7806,6 +7806,126 @@ struct IndexTypeAccess {
 		WithExceptionGuard(err, [&]() { RequireIndex(info).Vacuum(); });
 	}
 
+	static auto RequireBuilder(duckdb_v2_index_info_handle info) -> IndexBuilderBase & {
+		return static_cast<IndexBuilderBase &>(RequireIndex(info));
+	}
+
+	static void BuildLocalInit(duckdb_v2_index_info_handle info, duckdb_v2_index_build_info_handle build,
+	                           duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			IndexBuildInput input(build);
+			auto local = RequireBuilder(info).InitLocalInternal(input);
+			duckdb_v2_opaque opaque {local.first, local.second, nullptr};
+			auto rc = duckdb_v2_index_build_info_set_local_state(build, &opaque, nullptr);
+			if (rc != DUCKDB_V2_ERROR_NONE) {
+				local.second(local.first);
+				throw InternalException("the local state of an index build could not be set");
+			}
+		});
+	}
+
+	static auto GetLocal(duckdb_v2_index_build_info_handle build) -> void * {
+		void *local = nullptr;
+		CheckedAPICall(duckdb_v2_index_build_info_get_local_state, build, &local);
+		return local;
+	}
+
+	static void BuildSink(duckdb_v2_index_info_handle info, duckdb_v2_index_build_info_handle build,
+	                      duckdb_v2_data_chunk_handle keys, duckdb_v2_vector_handle row_ids,
+	                      duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			IndexBuildInput input(build);
+			auto key_chunk = HandleFactory::Make<DataChunk>(keys, false);
+			auto row_id_vector = HandleFactory::Make<Vector>(row_ids);
+			RequireBuilder(info).SinkInternal(GetLocal(build), key_chunk, row_id_vector, input);
+		});
+	}
+
+	static void BuildCombine(duckdb_v2_index_info_handle info, duckdb_v2_index_build_info_handle build,
+	                         duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			IndexBuildInput input(build);
+			RequireBuilder(info).CombineInternal(GetLocal(build), input);
+		});
+	}
+
+	static void BuildFinalize(duckdb_v2_index_info_handle info, duckdb_v2_index_build_info_handle build,
+	                          duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			IndexBuildInput input(build);
+			RequireBuilder(info).FinalizeInternal(input);
+		});
+	}
+
+	static void ScanInit(duckdb_v2_index_info_handle info, duckdb_v2_index_scan_init_info_handle init,
+	                     duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			IndexScanInit scan_init(init, context);
+			auto scan = RequireIndex(info).InitScan(scan_init);
+			if (!scan) {
+				CheckedAPICall(duckdb_v2_index_scan_init_info_decline, init);
+				return;
+			}
+			duckdb_v2_opaque state {scan.get(), TypedDelete<IndexScan>, nullptr};
+			CheckedAPICall(duckdb_v2_index_scan_init_info_set_scan_state, init, &state);
+			// The scan state owns it now.
+			scan.release(); // NOLINT(bugprone-unused-return-value)
+		});
+	}
+
+	static void Scan(duckdb_v2_index_info_handle, duckdb_v2_index_scan_info_handle scan, duckdb_v2_context_handle,
+	                 duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *state = nullptr;
+			CheckedAPICall(duckdb_v2_index_scan_info_get_scan_state, scan, &state);
+			duckdb_v2_vector_handle row_ids = nullptr;
+			CheckedAPICall(duckdb_v2_index_scan_info_get_row_ids, scan, &row_ids);
+			idx_t capacity = 0;
+			CheckedAPICall(duckdb_v2_index_scan_info_get_capacity, scan, &capacity);
+			void *data = nullptr;
+			CheckedAPICall(duckdb_v2_vector_get_data_mutable, row_ids, &data);
+			auto &index_scan = *static_cast<IndexScan *>(state);
+			const int64_t *filter_row_ids = nullptr;
+			idx_t filter_count = 0;
+			bool has_filter = false;
+			CheckedAPICall(duckdb_v2_index_scan_info_get_row_filter, scan, &filter_row_ids, &filter_count, &has_filter);
+			if (has_filter) {
+				index_scan.row_filter.emplace(filter_row_ids, filter_count);
+			} else {
+				index_scan.row_filter.reset();
+			}
+			auto count = index_scan.Scan(static_cast<int64_t *>(data), capacity);
+			if (count > capacity) {
+				throw InvalidInputException("an index scan produced more row ids than it has room for");
+			}
+			CheckedAPICall(duckdb_v2_index_scan_info_set_count, scan, count);
+		});
+	}
+
+	static auto ReadScanKeys(duckdb_v2_index_scan_keys_handle keys) -> std::vector<IndexScanKey> {
+		std::vector<IndexScanKey> result;
+		if (!keys) {
+			return result;
+		}
+		idx_t count = 0;
+		CheckedAPICall(duckdb_v2_index_scan_keys_get_count, keys, &count);
+		for (idx_t i = 0; i < count; i++) {
+			IndexScanKey key;
+			CheckedAPICall(duckdb_v2_index_scan_keys_get_strategy, keys, i, &key.strategy_id);
+			CheckedAPICall(duckdb_v2_index_scan_keys_get_key_index, keys, i, &key.key_index);
+			CheckedAPICall(duckdb_v2_index_scan_keys_is_optional, keys, i, &key.optional);
+			idx_t argument_count = 0;
+			CheckedAPICall(duckdb_v2_index_scan_keys_get_argument_count, keys, i, &argument_count);
+			for (idx_t a = 0; a < argument_count; a++) {
+				duckdb_v2_value_handle value = nullptr;
+				CheckedAPICall(duckdb_v2_index_scan_keys_get_argument, keys, i, a, &value);
+				key.arguments.push_back(HandleFactory::Make<Value>(value));
+			}
+			result.push_back(std::move(key));
+		}
+		return result;
+	}
+
 	static void Serialize(duckdb_v2_index_info_handle info, duckdb_v2_index_writer_handle writer,
 	                      duckdb_v2_error_info_handle *err) {
 		WithExceptionGuard(err, [&]() {
@@ -7839,8 +7959,8 @@ auto IndexType::Create(Factory &factory) -> IndexType {
 	return detail::HandleFactory::Make<IndexType>(_h);
 }
 
-auto IndexType::CreateInternal(Factory &factory, const std::string &name, CreateFunction create, bool serializable)
-    -> IndexType {
+auto IndexType::CreateInternal(Factory &factory, const std::string &name, CreateFunction create, bool builder,
+                               bool serializable) -> IndexType {
 	using detail::IndexTypeAccess;
 
 	auto result = Create(factory);
@@ -7854,6 +7974,12 @@ auto IndexType::CreateInternal(Factory &factory, const std::string &name, Create
 	CheckedAPICall(duckdb_v2_index_type_set_clear_callback, _h, IndexTypeAccess::Clear);
 	CheckedAPICall(duckdb_v2_index_type_set_size_callback, _h, IndexTypeAccess::Size);
 	CheckedAPICall(duckdb_v2_index_type_set_vacuum_callback, _h, IndexTypeAccess::Vacuum);
+	if (builder) {
+		CheckedAPICall(duckdb_v2_index_type_set_build_local_init_callback, _h, IndexTypeAccess::BuildLocalInit);
+		CheckedAPICall(duckdb_v2_index_type_set_build_sink_callback, _h, IndexTypeAccess::BuildSink);
+		CheckedAPICall(duckdb_v2_index_type_set_build_combine_callback, _h, IndexTypeAccess::BuildCombine);
+		CheckedAPICall(duckdb_v2_index_type_set_build_finalize_callback, _h, IndexTypeAccess::BuildFinalize);
+	}
 	if (serializable) {
 		CheckedAPICall(duckdb_v2_index_type_set_serialize_callback, _h, IndexTypeAccess::Serialize);
 	}
@@ -7866,9 +7992,32 @@ auto IndexType::SetName(const std::string &name) & -> IndexType & {
 	return *this;
 }
 
+auto IndexType::AddStrategy(int kind, idx_t strategy_id, const std::string &function_name) -> IndexStrategy {
+	duckdb_v2_index_strategy_handle strategy = nullptr;
+	CheckedAPICall(duckdb_v2_index_type_add_strategy, handle(), static_cast<DUCKDB_V2_INDEX_STRATEGY_KIND>(kind),
+	               strategy_id, &strategy);
+	auto name = ToStr(function_name);
+	CheckedAPICall(duckdb_v2_index_strategy_set_function_name, strategy, name.data(), name.size());
+	has_strategies = true;
+	return IndexStrategy(strategy);
+}
+
+auto IndexType::AddFilterStrategy(idx_t strategy_id, const std::string &function_name) & -> IndexStrategy {
+	return AddStrategy(DUCKDB_V2_INDEX_STRATEGY_KIND_FILTER, strategy_id, function_name);
+}
+
+auto IndexType::AddOrderStrategy(idx_t strategy_id, const std::string &function_name) & -> IndexStrategy {
+	return AddStrategy(DUCKDB_V2_INDEX_STRATEGY_KIND_ORDER, strategy_id, function_name);
+}
+
 auto IndexType::PrepareRegistration() -> void {
 	if (!create_function) {
 		return;
+	}
+	if (has_strategies) {
+		// Only an index type with strategies is scanned: the others would decline every scan.
+		CheckedAPICall(duckdb_v2_index_type_set_scan_init_callback, handle(), detail::IndexTypeAccess::ScanInit);
+		CheckedAPICall(duckdb_v2_index_type_set_scan_callback, handle(), detail::IndexTypeAccess::Scan);
 	}
 	// The create function rides the C user_data slot so the create callback can find it; the user's own data
 	// (SetUserData, moved out here) rides inside it.
@@ -7966,6 +8115,52 @@ auto IndexType::CreateInput::IsReadOnly() const -> bool {
 	return read_only;
 }
 
+static auto CreateInputBuild(void *info) -> duckdb_v2_index_build_info_handle {
+	duckdb_v2_index_build_info_handle build = nullptr;
+	CheckedAPICall(duckdb_v2_index_info_get_build_info, static_cast<duckdb_v2_index_info_handle>(info), &build);
+	return build;
+}
+
+auto IndexType::CreateInput::GetBuildTableRowCount() const -> std::optional<idx_t> {
+	auto build = CreateInputBuild(info);
+	if (!build) {
+		return std::nullopt;
+	}
+	return IndexBuildInput(build).GetTableRowCount();
+}
+
+auto IndexType::CreateInput::GetBuildMaxWorkers() const -> std::optional<idx_t> {
+	auto build = CreateInputBuild(info);
+	if (!build) {
+		return std::nullopt;
+	}
+	return IndexBuildInput(build).GetMaxWorkers();
+}
+
+IndexBuildInput::IndexBuildInput(void *build) : build(build) {
+}
+
+auto IndexBuildInput::GetWorkerIndex() const -> idx_t {
+	idx_t worker = 0;
+	CheckedAPICall(duckdb_v2_index_build_info_get_worker_index, static_cast<duckdb_v2_index_build_info_handle>(build),
+	               &worker);
+	return worker;
+}
+
+auto IndexBuildInput::GetMaxWorkers() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_index_build_info_get_max_workers, static_cast<duckdb_v2_index_build_info_handle>(build),
+	               &count);
+	return count;
+}
+
+auto IndexBuildInput::GetTableRowCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_index_build_info_get_table_row_count,
+	               static_cast<duckdb_v2_index_build_info_handle>(build), &count);
+	return count;
+}
+
 auto IndexType::CreateInput::IsStored() const -> bool {
 	bool stored = false;
 	CheckedAPICall(duckdb_v2_index_info_is_stored, static_cast<duckdb_v2_index_info_handle>(info), &stored);
@@ -7977,6 +8172,125 @@ auto IndexType::CreateInput::GetUserDataInternal() const -> void * {
 		throw InvalidInputException("the index type has no user data");
 	}
 	return user_data;
+}
+
+IndexStrategy::IndexStrategy(void *strategy) : strategy(strategy) {
+}
+
+auto IndexStrategy::SetFunctionSchema(const std::string &schema) -> IndexStrategy & {
+	auto view = ToStr(schema);
+	CheckedAPICall(duckdb_v2_index_strategy_set_function_schema, static_cast<duckdb_v2_index_strategy_handle>(strategy),
+	               view.data(), view.size());
+	return *this;
+}
+
+auto IndexStrategy::SetKeyArgument(idx_t position) -> IndexStrategy & {
+	CheckedAPICall(duckdb_v2_index_strategy_set_key_argument, static_cast<duckdb_v2_index_strategy_handle>(strategy),
+	               position);
+	return *this;
+}
+
+auto IndexStrategy::AddArgumentType(const LogicalType &type) -> IndexStrategy & {
+	CheckedAPICall(duckdb_v2_index_strategy_add_argument_type, static_cast<duckdb_v2_index_strategy_handle>(strategy),
+	               type.handle());
+	return *this;
+}
+
+auto IndexStrategy::SetDescending(bool descending) -> IndexStrategy & {
+	CheckedAPICall(duckdb_v2_index_strategy_set_descending, static_cast<duckdb_v2_index_strategy_handle>(strategy),
+	               descending);
+	return *this;
+}
+
+auto IndexStrategy::SetApproximate(bool approximate) -> IndexStrategy & {
+	CheckedAPICall(duckdb_v2_index_strategy_set_approximate, static_cast<duckdb_v2_index_strategy_handle>(strategy),
+	               approximate);
+	return *this;
+}
+
+IndexScanInit::IndexScanInit(void *init, void *context)
+    : init(init), context(detail::HandleFactory::Make<Context>(context)) {
+}
+
+auto IndexScanInit::GetScanKeys() const -> std::vector<IndexScanKey> {
+	duckdb_v2_index_scan_keys_handle keys = nullptr;
+	CheckedAPICall(duckdb_v2_index_scan_init_info_get_scan_keys,
+	               static_cast<duckdb_v2_index_scan_init_info_handle>(init), &keys);
+	return detail::IndexTypeAccess::ReadScanKeys(keys);
+}
+
+auto IndexScanInit::GetOrder() const -> std::optional<IndexScanKey> {
+	duckdb_v2_index_scan_keys_handle order = nullptr;
+	CheckedAPICall(duckdb_v2_index_scan_init_info_get_order, static_cast<duckdb_v2_index_scan_init_info_handle>(init),
+	               &order);
+	auto keys = detail::IndexTypeAccess::ReadScanKeys(order);
+	if (keys.empty()) {
+		return std::nullopt;
+	}
+	return std::move(keys[0]);
+}
+
+auto IndexScanInit::GetLimit() const -> std::optional<idx_t> {
+	idx_t limit = 0;
+	bool has_limit = false;
+	CheckedAPICall(duckdb_v2_index_scan_init_info_get_limit, static_cast<duckdb_v2_index_scan_init_info_handle>(init),
+	               &limit, &has_limit);
+	if (!has_limit) {
+		return std::nullopt;
+	}
+	return limit;
+}
+
+auto IndexScanInit::GetTableRowCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_index_scan_init_info_get_table_row_count,
+	               static_cast<duckdb_v2_index_scan_init_info_handle>(init), &count);
+	return count;
+}
+
+auto IndexScanInit::GetContext() -> Context & {
+	return context;
+}
+
+auto IndexScanInit::SetRowLimit(idx_t limit) -> void {
+	CheckedAPICall(duckdb_v2_index_scan_init_info_set_row_limit,
+	               static_cast<duckdb_v2_index_scan_init_info_handle>(init), limit);
+}
+
+auto IndexScanInit::RequestRowFilter() -> void {
+	CheckedAPICall(duckdb_v2_index_scan_init_info_request_row_filter,
+	               static_cast<duckdb_v2_index_scan_init_info_handle>(init));
+}
+
+GrowingIndexScan::GrowingIndexScan(const IndexScanInit &init)
+    : k(std::max<idx_t>(init.GetLimit().value_or(1), 1)), max_k(std::max<idx_t>(init.GetTableRowCount(), 1)) {
+}
+
+auto GrowingIndexScan::Scan(int64_t *row_ids, idx_t capacity) -> idx_t {
+	// no search finds more rows than the row filter holds
+	auto &row_filter = GetRowFilter();
+	const auto search_max = row_filter ? std::max<idx_t>(std::min(max_k, row_filter->Size()), 1) : max_k;
+	while (pending_offset == pending.size()) {
+		if (exhausted) {
+			return 0;
+		}
+		pending.clear();
+		pending_offset = 0;
+		k = std::min(k, search_max);
+		auto found = Search(k);
+		for (auto row_id : found) {
+			if (returned.insert(row_id).second) {
+				pending.push_back(row_id);
+			}
+		}
+		exhausted = found.size() < k || k >= search_max;
+		k = k > search_max / 2 ? search_max : k * 2;
+	}
+	idx_t count = 0;
+	while (count < capacity && pending_offset < pending.size()) {
+		row_ids[count++] = pending[pending_offset++];
+	}
+	return count;
 }
 
 auto Index::Serialize(IndexWriter &) const -> void {

@@ -99,6 +99,7 @@ set(OPTIMIZER_ORDERING
     remove_redundant_order_keys.cpp
     limit_pushdown.cpp
     topn_optimizer.cpp
+    index_order_scan.cpp
     topn_window_elimination.cpp
     sampling_pushdown.cpp)
 set_source_files_properties(${OPTIMIZER_ORDERING} PROPERTIES UNITY_GROUP

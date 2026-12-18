@@ -56,8 +56,10 @@ public:
 	explicit CV2CustomOption(DatabaseInstance &db) : db(db) {
 	}
 
-	//! Validates the configuration and registers the option on `target`.
-	void Register(DatabaseInstance &target) {
+	//! Validates the configuration and registers the option on `target`, for the extension of that name if it is not
+	//! empty. An extension that registers an option it registered before with the same definition, as on a load into a
+	//! database that reuses an earlier one's configuration, replaces its callback and description and keeps its value.
+	void Register(DatabaseInstance &target, const Identifier &extension_name) {
 		CheckRegistrationTarget(db, target, "custom option");
 		if (name.empty()) {
 			throw InvalidInputException("Option name cannot be empty.");
@@ -84,11 +86,6 @@ public:
 			throw InvalidInputException("The default scope of the option must be a scope it supports.");
 		}
 
-		auto &config = DBConfig::GetConfig(target);
-		if (DBConfig::GetOptionByName(name) || config.HasExtensionOption(name)) {
-			throw InvalidInputException("An option named %s already exists.", name);
-		}
-
 		ExtensionOption option;
 		option.description = description;
 		option.type = option_type;
@@ -101,7 +98,31 @@ public:
 		option_info->user_data = user_data;
 		option_info->type = option_type;
 		option.info = std::move(option_info);
+		option.extension_name = extension_name;
+
+		auto &config = DBConfig::GetConfig(target);
+		if (DBConfig::GetOptionByName(name)) {
+			throw InvalidInputException("An option named %s already exists.", name);
+		}
+		ExtensionOption existing;
+		if (config.TryGetExtensionOption(name, existing)) {
+			if (!IsSameDefinition(existing, option)) {
+				throw InvalidInputException("An option named %s already exists.", name);
+			}
+			config.ReplaceExtensionOption(name, std::move(option));
+			return;
+		}
 		config.AddExtensionOption(name, std::move(option));
+	}
+
+private:
+	//! Whether `existing` was registered by the same extension as `option`, with the same type, default and scopes
+	static bool IsSameDefinition(const ExtensionOption &existing, const ExtensionOption &option) {
+		return !option.extension_name.empty() && existing.extension_name == option.extension_name &&
+		       existing.type == option.type && existing.default_value.type() == option.default_value.type() &&
+		       Value::NotDistinctFrom(existing.default_value, option.default_value) &&
+		       existing.default_scope == option.default_scope && existing.supports_global == option.supports_global &&
+		       existing.supports_session == option.supports_session;
 	}
 
 public:
@@ -277,7 +298,8 @@ DUCKDB_V2_ERROR duckdb_v2_connection_register_custom_option(duckdb_v2_connection
                                                             duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(conn);
 	DUCKDB_CHECK_ARG(option);
-	return WithErrorHandler(err, [&]() { Convert(option)->Register(*Convert(conn)->context->db); });
+	return WithErrorHandler(err,
+	                        [&]() { Convert(option)->Register(*Convert(conn)->context->db, duckdb::Identifier()); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_extension_register_custom_option(duckdb_v2_extension_handle extension,
@@ -287,7 +309,7 @@ DUCKDB_V2_ERROR duckdb_v2_extension_register_custom_option(duckdb_v2_extension_h
 	DUCKDB_CHECK_ARG(option);
 	return WithErrorHandler(err, [&]() {
 		auto &loader = GetExtensionLoader(extension);
-		Convert(option)->Register(loader.GetDatabaseInstance());
+		Convert(option)->Register(loader.GetDatabaseInstance(), loader.GetRegisteredExtensionName());
 	});
 }
 

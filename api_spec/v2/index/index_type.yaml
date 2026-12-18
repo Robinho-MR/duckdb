@@ -10,6 +10,15 @@ module: index type
 # sees neither expressions nor locks while it maintains an index. `CREATE INDEX` creates an empty index and appends the
 # rows of the table to it.
 #
+# An index type with the build callbacks builds its indexes in bulk instead, from several threads: `CREATE INDEX` runs
+# the create callback, then on every worker thread the build local init callback, the build sink callback for each
+# batch of rows that worker scans, and the build combine callback, and finally the build finalize callback once. Sink
+# callbacks of one build run concurrently with each other, on different workers; each worker keeps what it collects in
+# a local state of its own. They may also write to the state of the index, which the index type then synchronises
+# itself. Combine callbacks never run at the same time as each other or as the finalize callback. The index is not
+# visible to any other callback until the finalize callback returned; from then on, the append and delete callbacks
+# keep it in line with its table as for any index. The build callbacks only build an index for `CREATE INDEX`.
+#
 # An index type with the scan callbacks is also read by queries. It declares filter strategies with
 # `[[index_type_add_strategy]]`: the scalar functions it can scan for when one argument is a key of the index
 # and the others are constants, each with a strategy id of its choosing. When a table scan starts with filters over the
@@ -19,6 +28,23 @@ module: index type
 # with AND, and a scan may use any of them or none: DuckDB fetches the rows and evaluates every filter on them again.
 # So a scan may return more rows than match, and may return a row more than once; it must not leave out a row that
 # satisfies all scan keys.
+#
+# An index type can also declare order strategies (`INDEX_STRATEGY_KIND_ORDER`): the scalar functions it can produce
+# row ids in the order of, with a key of the index as one argument and constants as the others. They answer top-k
+# queries over a table: `ORDER BY f(key, constants) LIMIT k` with one order key and `NULLS LAST` (the default), and
+# `min_by(x, f(key, constants), k)` / `max_by` without `GROUP BY`, where every other filter of the query is a filter of
+# the table scan. DuckDB then starts an ordered scan, see `[[index_scan_init_info_get_order]]`: it pulls row ids from
+# the scan, fetches their rows and applies the filters of the table scan, until `k` rows pass. Those rows and the rows
+# the transaction added are all the table scan returns, and the query ranks them by `f` itself. If the scan ends before
+# `k` rows pass, e.g. as rows with a NULL key are not in the index, DuckDB scans the table instead. An order strategy
+# is exact unless declared approximate with `[[index_strategy_set_approximate]]`: an approximate one may produce the
+# rows in another order or leave rows out, so the result may differ from that of a table scan. The setting
+# `enable_approximate_index_scan` (default true) turns approximate strategies off. `EXPLAIN` shows the index as
+# `Index Order Scan` of the table scan.
+#
+# The query need not spell `f` the way the strategy declares it: for a FLOAT or DOUBLE `f`, `f + c`, `c + f` and
+# `f - c` with a finite constant `c` order as `f`, and so do order-preserving casts of `f`. For approximate strategies,
+# `c - f` and `-f` also order as `f` in the other direction. They differ from that order only in where NaN sorts.
 #
 # Scan keys are in key space: a scan key refers to a key of the index by its position, the one
 # `[[index_info_get_key_type]]` describes at that index, whatever expression the key is. A row with a NULL in the key
@@ -71,6 +97,11 @@ enums:
         description: |
           A filter the index can scan for: a call of a scalar function with a key of the index as one argument and
           constants as the others.
+      INDEX_STRATEGY_KIND_ORDER:
+        value: 1
+        description: |
+          An order the index can scan in: the order of a call of a scalar function with a key of the index as one
+          argument and constants as the others, ascending unless set with `[[index_strategy_set_descending]]`.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Handles
@@ -88,6 +119,13 @@ handles:
       A borrowed opaque handle to a strategy of an index type being built. Obtained from `[[index_type_add_strategy]]`,
       filled in with `[[index_strategy_set_function_name]]` and the other setters, and valid until the index type is
       destroyed with `[[index_type_destroy]]`. It is never destroyed on its own.
+
+  index_build_info:
+    description: |
+      A borrowed opaque handle to the bulk build of an index, received by the build callbacks and valid only for the
+      duration of that call. Gives the number of workers and of rows of the table, and in the local init, sink and
+      combine callbacks the worker and its local state, set by the local init callback via
+      `[[index_build_info_set_local_state]]`. The create callback reaches it through `[[index_info_get_build_info]]`.
 
   index_info:
     description: |
@@ -261,6 +299,74 @@ callbacks:
         type: error_info
         indirection: 1
         description: Borrowed error info handle to report a failure through. A reported error fails the query.
+    return_type: void
+
+  index_type_build_local_init_callback:
+    parameters:
+      info:
+        type: index_info
+        description: Borrowed opaque handle to the index being built.
+      build:
+        type: index_build_info
+        description: Borrowed opaque handle to the build, with the worker, its local state and the size of the build.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to report a failure through. A reported error fails the `CREATE INDEX`. A local
+          state the callback set before reporting is still destroyed.
+    return_type: void
+
+  index_type_build_sink_callback:
+    parameters:
+      info:
+        type: index_info
+        description: Borrowed opaque handle to the index being built.
+      build:
+        type: index_build_info
+        description: Borrowed opaque handle to the build, with the worker, its local state and the size of the build.
+      keys:
+        type: data_chunk
+        description: |
+          The keys of the rows to add: one column per key of the index, in the order and of the types
+          `[[index_info_get_key_type]]` reports, and one row per row to add. Borrowed for the duration of the call.
+      row_ids:
+        type: vector
+        description: |
+          The row ids of the rows to add: a BIGINT vector with one row id per row of `keys`, in the same order. Borrowed
+          for the duration of the call.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to report a failure through. A reported error fails the `CREATE INDEX`.
+    return_type: void
+
+  index_type_build_combine_callback:
+    parameters:
+      info:
+        type: index_info
+        description: Borrowed opaque handle to the index being built.
+      build:
+        type: index_build_info
+        description: Borrowed opaque handle to the build, with the worker, its local state and the size of the build.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to report a failure through. A reported error fails the `CREATE INDEX`.
+    return_type: void
+
+  index_type_build_finalize_callback:
+    parameters:
+      info:
+        type: index_info
+        description: Borrowed opaque handle to the index being built.
+      build:
+        type: index_build_info
+        description: Borrowed opaque handle to the build, with the worker, its local state and the size of the build.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to report a failure through. A reported error fails the `CREATE INDEX`.
     return_type: void
 
   index_type_vacuum_callback:
@@ -555,6 +661,232 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  index_type_set_build_local_init_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the build local init callback of the index type.
+
+      The build local init callback prepares one worker of the bulk build of an index: it sets the local state the sink
+      callbacks of that worker collect their rows into, with `[[index_build_info_set_local_state]]`. It is invoked once
+      per worker, after the create callback, before any sink callback of that worker. Local init callbacks of different
+      workers may run concurrently with each other and with sink callbacks of other workers.
+
+      The build callbacks are optional, but come as four: registration fails for an index type that has only some of the
+      build local init, sink, combine and finalize callbacks, or that has them without a create callback. Without them,
+      `CREATE INDEX` appends the rows of the table through the append callback.
+    parameters:
+      type:
+        type: index_type
+        description: The index type to set the build local init callback of.
+      callback:
+        type: index_type_build_local_init_callback
+        description: The build local init callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_type_set_build_sink_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the build sink callback of the index type.
+
+      The build sink callback adds a batch of rows of the table to a build. Rows that have a NULL in any key are not
+      passed. Sink callbacks of different workers run concurrently, each with its own local state: what they write to
+      the state of the index, the index type synchronises itself. Sink callbacks of one worker run one after the other.
+
+      The build callbacks are optional, but come as four: registration fails for an index type that has only some of the
+      build local init, sink, combine and finalize callbacks, or that has them without a create callback. Without them,
+      `CREATE INDEX` appends the rows of the table through the append callback.
+    parameters:
+      type:
+        type: index_type
+        description: The index type to set the build sink callback of.
+      callback:
+        type: index_type_build_sink_callback
+        description: The build sink callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_type_set_build_combine_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the build combine callback of the index type.
+
+      The build combine callback is invoked once per worker, after its last sink callback: it merges what the worker
+      collected in its local state into the state of the index. Combine callbacks of one build never run at the same
+      time as each other. The local state is destroyed after its combine callback.
+
+      The build callbacks are optional, but come as four: registration fails for an index type that has only some of the
+      build local init, sink, combine and finalize callbacks, or that has them without a create callback. Without them,
+      `CREATE INDEX` appends the rows of the table through the append callback.
+    parameters:
+      type:
+        type: index_type
+        description: The index type to set the build combine callback of.
+      callback:
+        type: index_type_build_combine_callback
+        description: The build combine callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_type_set_build_finalize_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the build finalize callback of the index type.
+
+      The build finalize callback is invoked once, after every combine callback, to complete the index, e.g. to sort or
+      pack what the workers collected. Then DuckDB vacuums the index and installs it.
+
+      The build callbacks are optional, but come as four: registration fails for an index type that has only some of the
+      build local init, sink, combine and finalize callbacks, or that has them without a create callback. Without them,
+      `CREATE INDEX` appends the rows of the table through the append callback.
+    parameters:
+      type:
+        type: index_type
+        description: The index type to set the build finalize callback of.
+      callback:
+        type: index_type_build_finalize_callback
+        description: The build finalize callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_build_info_set_local_state:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the local state of the worker the build local init callback prepares.
+
+      The sink and combine callbacks of the worker find it via `[[index_build_info_get_local_state]]`. The opaque handle
+      bundles the pointer with an optional destructor, invoked exactly once after the combine callback of the worker,
+      also when the build fails before that, and also when the local init callback reports an error after setting it.
+      The `equals` field is not used. Valid in the local init callback only, and fails in every other one. Calling this
+      again destroys and replaces the previous local state.
+    parameters:
+      build:
+        type: index_build_info
+        description: The build info handle.
+      data:
+        type: opaque
+        indirection: 1
+        description: Opaque handle bundling the local state pointer plus an optional destructor.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_build_info_get_local_state:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves the pointer of the local state of the worker, set by the build local init callback via
+      `[[index_build_info_set_local_state]]`. Valid in the local init, sink and combine callbacks; in the finalize
+      callback, and in the create callback, there is no worker and this yields null.
+    parameters:
+      build:
+        type: index_build_info
+        description: The build info handle.
+      state:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the local state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_build_info_get_worker_index:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Returns the index of the worker the callback runs for: a number in `[0, max)`, with `max` from
+      `[[index_build_info_get_max_workers]]`, unique among the workers of the build and the same in every callback of
+      one worker, e.g. a thread id for a structure that takes one. Valid in the local init, sink and combine callbacks;
+      it fails in the finalize and create callbacks, which run for no worker.
+    parameters:
+      build:
+        type: index_build_info
+        description: The build info handle.
+      worker_index:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the index of the worker.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_build_info_get_max_workers:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Returns the most workers the build can have: an upper bound of the number of local init callbacks, and of the
+      worker indexes. Valid in every build callback and in the create callback.
+    parameters:
+      build:
+        type: index_build_info
+        description: The build info handle.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the most workers the build can have.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_build_info_get_table_row_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Returns the number of rows of the table when the build started, e.g. to reserve room for the index. The build may
+      see fewer rows: those with a NULL key are not passed, and rows deleted meanwhile are not scanned. Valid in every
+      build callback and in the create callback.
+    parameters:
+      build:
+        type: index_build_info
+        description: The build info handle.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of rows of the table.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   index_type_set_vacuum_callback:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-17"]
@@ -611,8 +943,8 @@ functions:
       - ["unstable", "v2.1.0", "2026-12-11"]
     description: |
       Adds a strategy to the index type and returns a handle to fill it in: something an index of this type can be used
-      for. The kind is fixed when the strategy is added. `INDEX_STRATEGY_KIND_FILTER` is the only kind for now: a filter
-      an index of this type can scan for.
+      for. The kind is fixed when the strategy is added: `INDEX_STRATEGY_KIND_FILTER` for a filter an index of this type
+      can scan for, `INDEX_STRATEGY_KIND_ORDER` for an order it can scan in (see the module description).
 
       A filter of a table scan matches a filter strategy if it is a call of the scalar function of the strategy whose
       argument at the key argument is a key of the index and whose other arguments are constants, after DuckDB has
@@ -625,11 +957,15 @@ functions:
       `[[index_strategy_add_argument_type]]`. The position of the key is set with `[[index_strategy_set_key_argument]]`,
       so `<` can map to one id with the key at position 0 and to another with the key at position 1: `constant < key`. A
       filter is matched against the strategies in the order they were added, and becomes a scan key of the first one it
-      matches. Registration fails if two strategies have the same function, key argument and argument types, and if a
-      strategy has no function name.
+      matches. Registration fails if two filter strategies have the same function, key argument and argument types, if
+      two order strategies have them and the same direction, and if a strategy has no function name.
 
-      A filter that matches no strategy is not a scan key, and an index is not scanned unless there is at least one.
-      Strategies require the scan init and scan callbacks.
+      The ORDER BY of a top-k query matches an order strategy in the same way, if the strategy has the direction of the
+      query and, when approximate, approximate strategies are enabled. It reaches the scan init callback as the order of
+      `[[index_scan_init_info_get_order]]`, with the strategy id, key index and arguments of the match.
+
+      A filter that matches no strategy is not a scan key, and an index is not scanned for filters unless there is at
+      least one. Strategies require the scan init and scan callbacks.
 
       The handle is borrowed and stays valid, also when further strategies are added, until the index type is destroyed.
       Registration copies the strategies as they are at that moment, like the rest of the index type: a setter called on
@@ -777,6 +1113,50 @@ functions:
       type:
         type: logical_type
         description: The type of the argument, or null for an argument of any type. Borrowed and copied.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_strategy_set_descending:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the direction of an order strategy: whether the index produces the rows in descending order of the function,
+      the rows with the largest values first. Without this call it is ascending. A query in the other direction does not
+      match the strategy. Fails for a filter strategy.
+    parameters:
+      strategy:
+        type: index_strategy
+        description: The order strategy to set the direction of.
+      descending:
+        type: bool
+        description: True for descending, false for ascending.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_strategy_set_approximate:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets whether an order strategy is approximate: the index may produce the rows in another order than that of the
+      function, or leave rows out, as an approximate nearest neighbour search does. The query then ranks the rows it
+      gets, and its result may differ from that of a table scan. Approximate strategies are only used while the setting
+      `enable_approximate_index_scan` is true. Without this call a strategy is exact: the index produces every row with
+      a non-NULL key, in the order of the function. Fails for a filter strategy.
+    parameters:
+      strategy:
+        type: index_strategy
+        description: The order strategy to set as approximate or exact.
+      approximate:
+        type: bool
+        description: True for approximate, false for exact.
       err:
         type: error_info
         indirection: 1
@@ -1178,6 +1558,29 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  index_info_get_build_info:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves the build an index is created for, e.g. for the create callback to reserve room for the rows of the
+      table with `[[index_build_info_get_table_row_count]]` before the sink callbacks run. Yields null in every other
+      callback than create, and when the index type has no build callbacks.
+    parameters:
+      info:
+        type: index_info
+        description: The index info handle.
+      build:
+        type: index_build_info
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the borrowed build info, or null. Valid only for the duration of the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   index_info_is_read_only:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-17"]
@@ -1349,7 +1752,7 @@ functions:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-10"]
     description: |
-      Returns the number of scan keys. There is at least one.
+      Returns the number of scan keys. There is at least one, except for an ordered scan, which may have none.
 
       Valid indices for the getters that take the index of a scan key are `[0, count)`. The rows the table scan returns
       satisfy all scan keys that are not optional. The scan keys may repeat or contradict each other: DuckDB hands over
@@ -1526,6 +1929,64 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  index_scan_init_info_get_order:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves the order of an ordered scan: a top-k query whose ORDER BY matches an order strategy of the index type.
+      Null for a scan of filters only. The order is one scan key, read with the getters that take the index of a scan
+      key at index 0: the strategy id of the order strategy, the index of the key and the constant arguments.
+
+      An ordered scan produces row ids in the order of the strategy, approximately so for an approximate strategy,
+      across as many scan callbacks as it takes. DuckDB fetches the rows and applies the filters of the table scan, and
+      stops calling the scan callback once `[[index_scan_init_info_get_limit]]` rows passed: the limit is a hint, and
+      the scan may be asked for more rows than that. The filters of the table scan that match a filter strategy also
+      arrive as the scan keys of `[[index_scan_init_info_get_scan_keys]]`, and the scan may use them. The row limit of
+      `[[index_scan_init_info_set_row_limit]]` applies as for any scan, and declining makes DuckDB scan the table.
+    parameters:
+      init:
+        type: index_scan_init_info
+        description: The scan init info handle.
+      order:
+        type: index_scan_keys
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the borrowed order, or null if the scan has none. Valid only for the duration of the
+          callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_scan_init_info_get_limit:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Returns the number of rows an ordered scan should find: the `k` of the top-k query, plus its `OFFSET`. Only an
+      ordered scan has one, see `[[index_scan_init_info_get_order]]`.
+    parameters:
+      init:
+        type: index_scan_init_info
+        description: The scan init info handle.
+      limit:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of rows, or 0 if the scan has none.
+      has_limit:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the scan has a limit, true exactly for an ordered scan.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   index_scan_init_info_get_table_row_count:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-10"]
@@ -1597,6 +2058,34 @@ functions:
         type: opaque
         indirection: 1
         description: Opaque handle bundling the scan state pointer plus an optional destructor.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_scan_init_info_request_row_filter:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Asks DuckDB for the rows that pass the filters of the table scan, before the first scan callback of an ordered
+      scan. An index whose search can test a row for membership, as a filtered nearest neighbour search can, then finds
+      the best rows that pass a selective filter without producing the many better rows that do not.
+
+      DuckDB then scans the table with its filters once and gives the scan callback the sorted, distinct row ids of the
+      rows that pass, via `[[index_scan_info_get_row_filter]]`: the same row filter for the scans of the index and of
+      all its deltas. The row filter may hold rows the index does not, and every row of the index that passes the
+      filters is in it. DuckDB still applies the filters to the rows the scan produces.
+
+      DuckDB ignores the request for a scan of filters, see `[[index_scan_init_info_get_order]]`, and when the table
+      scan has no filters: the scan callback then finds no row filter. A scan that declines makes no request. Scanning
+      the table costs as much as a table scan of the query: an index type requests a row filter only where the filters
+      are expected to be selective, e.g. behind an option of its own.
+    parameters:
+      init:
+        type: index_scan_init_info
+        description: The scan init info handle.
       err:
         type: error_info
         indirection: 1
@@ -1689,6 +2178,44 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives the capacity of the row id vector.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_scan_info_get_row_filter:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves the row filter the scan init callback asked for with `[[index_scan_init_info_request_row_filter]]`: the
+      row ids of the rows that pass the filters of the table scan, sorted ascending and distinct.
+
+      An ordered scan that requested a row filter finds it in every scan callback; any other scan finds none. A scan may
+      limit its search to the rows of the row filter, e.g. with a binary search per candidate. The array is borrowed and
+      stays valid until the scan ends.
+    parameters:
+      scan:
+        type: index_scan_info
+        description: The scan info handle.
+      row_ids:
+        type: i64
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the row ids, or null if there is no row filter. Valid until the scan
+          ends.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of row ids, 0 if there is no row filter.
+      present:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether there is a row filter. An empty row filter is present, and no row passes.
       err:
         type: error_info
         indirection: 1
@@ -1815,11 +2342,12 @@ functions:
       Registration is not transactional and requires a name. With a create callback, it requires the append, delete and
       clear callbacks too; without one, `CREATE INDEX ... USING <name>` fails with an error. The scan init and scan
       callbacks are set both or not at all, and only with a create callback, as the vacuum and serialize callbacks;
-      strategies require the scan callbacks, and each strategy requires a function name. It fails when the name is
-      taken: by an index type DuckDB provides itself, such as `ART`, or by one registered before. A registered index
-      type cannot be unregistered. The index type must have been created through a factory of the same instance. Its
-      user data passes to the registered index type. The caller still owns the handle after registration and must
-      destroy it with `[[index_type_destroy]]`, which does not affect the registered index type.
+      strategies require the scan callbacks, and each strategy requires a function name. The four build callbacks are
+      set all or none, and only with a create callback. It fails when the name is taken: by an index type DuckDB
+      provides itself, such as `ART`, or by one registered before. A registered index type cannot be unregistered. The
+      index type must have been created through a factory of the same instance. Its user data passes to the registered
+      index type. The caller still owns the handle after registration and must destroy it with `[[index_type_destroy]]`,
+      which does not affect the registered index type.
     role: method
     belongs_to: instance
     parameters:
@@ -1845,11 +2373,12 @@ functions:
       transactional and requires a name. With a create callback, it requires the append, delete and clear callbacks too;
       without one, `CREATE INDEX ... USING <name>` fails with an error. The scan init and scan callbacks are set both or
       not at all, and only with a create callback, as the vacuum and serialize callbacks; strategies require the scan
-      callbacks, and each strategy requires a function name. It fails when the name is taken: by an index type DuckDB
-      provides itself, such as `ART`, or by one registered before. A registered index type cannot be unregistered. The
-      index type must have been created through a factory of the same instance. Its user data passes to the registered
-      index type. The caller still owns the handle after registration and must destroy it with `[[index_type_destroy]]`,
-      which does not affect the registered index type.
+      callbacks, and each strategy requires a function name. The four build callbacks are set all or none, and only with
+      a create callback. It fails when the name is taken: by an index type DuckDB provides itself, such as `ART`, or by
+      one registered before. A registered index type cannot be unregistered. The index type must have been created
+      through a factory of the same instance. Its user data passes to the registered index type. The caller still owns
+      the handle after registration and must destroy it with `[[index_type_destroy]]`, which does not affect the
+      registered index type.
     role: method
     belongs_to: extension
     parameters:

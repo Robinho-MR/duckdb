@@ -176,6 +176,7 @@ static const ConfigurationOption internal_options[] = {
     DUCKDB_SETTING_CALLBACK(DisabledOptimizersSetting),
     DUCKDB_SETTING_CALLBACK(DuckDBAPISetting),
     DUCKDB_SETTING(DynamicOrFilterThresholdSetting),
+    DUCKDB_SETTING(EnableApproximateIndexScanSetting),
     DUCKDB_GLOBAL(EnableBlockAllocatorSetting),
     DUCKDB_SETTING_CALLBACK(EnableExternalAccessSetting),
     DUCKDB_SETTING_CALLBACK(EnableExternalFileCacheSetting),
@@ -682,6 +683,10 @@ void DBConfig::AddExtensionOption(const Identifier &name, ExtensionOption extens
 		user_settings.SetUserSetting(setting_index, iter->second);
 		options.unrecognized_options.erase(iter);
 	}
+}
+
+void DBConfig::ReplaceExtensionOption(const Identifier &name, ExtensionOption extension_option) {
+	user_settings.ReplaceExtensionOption(name, std::move(extension_option));
 }
 
 identifier_map_t<ExtensionOption> DBConfig::GetExtensionSettings() const {

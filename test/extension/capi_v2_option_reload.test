@@ -1,0 +1,41 @@
+# name: test/extension/capi_v2_option_reload.test
+# description: A V2 C API extension loads again into a database that reuses the configuration of an earlier one
+# group: [extension]
+
+require notmingw
+
+require skip_reload
+
+require allow_unsigned_extensions
+
+load {TEST_DIR}/capi_v2_option_reload.db
+
+statement ok
+LOAD '{BUILD_DIRECTORY}/test/extension/cpp_api_demo.duckdb_extension';
+
+query I
+SELECT current_setting('cpp_demo_level');
+----
+7
+
+statement ok
+SET GLOBAL cpp_demo_level = 3;
+
+# The restarted database reuses the configuration, which holds the option the extension registered
+restart
+
+statement ok
+LOAD '{BUILD_DIRECTORY}/test/extension/cpp_api_demo.duckdb_extension';
+
+query I
+SELECT current_setting('cpp_demo_level');
+----
+3
+
+statement ok
+RESET GLOBAL cpp_demo_level;
+
+query I
+SELECT current_setting('cpp_demo_level');
+----
+7

@@ -87,6 +87,8 @@ public:
 	SettingLookupResult TryGetSetting(idx_t setting_index, Value &result_value) const;
 	bool HasExtensionOption(const Identifier &name) const;
 	idx_t AddExtensionOption(const Identifier &name, ExtensionOption extension_option);
+	//! Replaces a registered extension option, keeping its setting index and value
+	void ReplaceExtensionOption(const Identifier &name, ExtensionOption extension_option);
 	identifier_map_t<ExtensionOption> GetExtensionSettings() const;
 	bool TryGetExtensionOption(const Identifier &name, ExtensionOption &result) const;
 	optional_idx TryGetExtensionSettingIndex(const Identifier &name) const;
