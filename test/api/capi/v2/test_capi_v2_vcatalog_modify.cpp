@@ -730,7 +730,8 @@ TEST_CASE("V2 vcatalog modify: updates and deletes receive the row identity", "[
 	SECTION("an update writes every column") {
 		f.store.update_all_columns = true;
 		REQUIRE(Changed(f.fx.conn, "UPDATE db.by_rowid SET v = k + 100 WHERE rowid = 1") == 1);
-		REQUIRE(f.store.begins == std::vector<std::string> {"UPDATE k v|rowid"});
+		// the assigned columns first, then the others
+		REQUIRE(f.store.begins == std::vector<std::string> {"UPDATE v k|rowid"});
 		REQUIRE(Rows(f.store) == "1:10 2:102 3:30");
 		REQUIRE(duckdb_v2_vcatalog_table_builder_set_update_all_columns(nullptr, true, nullptr) !=
 		        DUCKDB_V2_ERROR_NONE);
