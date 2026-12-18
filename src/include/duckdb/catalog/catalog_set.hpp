@@ -143,6 +143,10 @@ public:
 
 	//! Override the default generator - this should not be used after the catalog set has been used
 	void SetDefaultGenerator(unique_ptr<DefaultGenerator> defaults);
+	//! Builds a default generator around the current one
+	using wrap_default_generator_t = std::function<unique_ptr<DefaultGenerator>(unique_ptr<DefaultGenerator>)>;
+	//! Replaces the default generator with the one `wrap` builds around it, under the catalog lock
+	void WrapDefaultGenerator(const wrap_default_generator_t &wrap);
 
 private:
 	bool DropDependencies(CatalogTransaction transaction, const Identifier &name, bool cascade,
