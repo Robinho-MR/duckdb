@@ -25,14 +25,4 @@ struct ModeFun {
 	static AggregateFunctionSet GetFunctions();
 };
 
-struct ApproxTopKFun {
-	static constexpr const char *Name = "approx_top_k";
-	static constexpr const char *Parameters = "val,k";
-	static constexpr const char *Description = "Finds the k approximately most occurring values in the data set";
-	static constexpr const char *Example = "approx_top_k(x, 5)";
-	static constexpr const char *Categories = "";
-
-	static AggregateFunction GetFunction();
-};
-
 } // namespace duckdb

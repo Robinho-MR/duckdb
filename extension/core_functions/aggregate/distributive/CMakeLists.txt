@@ -1,7 +1,10 @@
 add_library_unity(
   duckdb_core_functions_distributive
   OBJECT
+  approx_count.cpp
+  arg_min_max.cpp
   bitagg.cpp
+  bitstring_agg.cpp
   bool.cpp
   kahan_sum.cpp
   kurtosis.cpp

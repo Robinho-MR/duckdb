@@ -1,6 +1,7 @@
 add_library_unity(
   duckdb_core_functions_holistic
   OBJECT
+  approx_top_k.cpp
   approximate_quantile.cpp
   lttb.cpp
   mad.cpp

@@ -37,20 +37,4 @@ struct HistogramExactFun {
 	static AggregateFunction GetFunction();
 };
 
-struct ListFun {
-	static constexpr const char *Name = "list";
-	static constexpr const char *Parameters = "arg";
-	static constexpr const char *Description = "Returns a LIST containing all the values of a column.";
-	static constexpr const char *Example = "list(A)";
-	static constexpr const char *Categories = "";
-
-	static AggregateFunction GetFunction();
-};
-
-struct ArrayAggFun {
-	using ALIAS = ListFun;
-
-	static constexpr const char *Name = "array_agg";
-};
-
 } // namespace duckdb

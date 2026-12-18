@@ -3,7 +3,7 @@
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/vector_iterator.hpp"
 #include "duckdb/common/vector/vector_writer.hpp"
-#include "duckdb/function/aggregate/distributive_functions.hpp"
+#include "core_functions/aggregate/distributive_functions.hpp"
 
 namespace duckdb {
 

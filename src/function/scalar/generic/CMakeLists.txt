@@ -12,8 +12,6 @@ add_library_unity(
   has_error.cpp
   hash.cpp
   invoke.cpp
-  least.cpp
-  stats.cpp
   system_functions.cpp
   try_rethrow.cpp
   type_functions.cpp)

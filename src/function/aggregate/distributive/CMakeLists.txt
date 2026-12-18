@@ -1,9 +1,6 @@
 add_library_unity(
   duckdb_aggr_distr
   OBJECT
-  approx_count.cpp
-  arg_min_max.cpp
-  bitstring_agg.cpp
   count.cpp
   decimal_avg.cpp
   first_last_any.cpp

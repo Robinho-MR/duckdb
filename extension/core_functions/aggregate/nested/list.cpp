@@ -2,7 +2,7 @@
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/storage/statistics/list_stats.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
-#include "duckdb/function/aggregate/nested_functions.hpp"
+#include "core_functions/aggregate/nested_functions.hpp"
 
 namespace duckdb {
 

@@ -1,5 +1,5 @@
 #include "duckdb/common/types/decimal.hpp"
-#include "duckdb/function/scalar/generic_functions.hpp"
+#include "core_functions/scalar/generic_functions.hpp"
 #include "duckdb/common/operator/comparison_operators.hpp"
 #include "duckdb/common/smaller_binary.hpp"
 #include "duckdb/common/type_visitor.hpp"

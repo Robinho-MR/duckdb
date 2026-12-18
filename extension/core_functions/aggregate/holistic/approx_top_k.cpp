@@ -3,7 +3,7 @@
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/function/aggregate/histogram_helpers.hpp"
-#include "duckdb/function/aggregate/holistic_functions.hpp"
+#include "core_functions/aggregate/holistic_functions.hpp"
 #include "duckdb/common/arena_containers/arena_vector.hpp"
 
 namespace duckdb {

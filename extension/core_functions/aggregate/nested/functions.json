@@ -1,0 +1,10 @@
+[
+    {
+        "name": "list",
+        "parameters": "arg",
+        "description": "Returns a LIST containing all the values of a column.",
+        "example": "list(A)",
+        "type": "aggregate_function",
+        "aliases": ["array_agg"]
+    }
+]

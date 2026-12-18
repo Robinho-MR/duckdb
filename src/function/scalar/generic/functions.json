@@ -82,29 +82,6 @@
         "type": "scalar_function"
     },
     {
-        "name": "least",
-        "parameters": "arg1,...",
-        "description": "Returns the smallest value. For strings lexicographical ordering is used. Note that uppercase characters are considered “smaller” than lowercase characters, and collations are not supported.",
-        "examples": ["least(42, 84)", "least('abc', 'bcd', 'cde', 'EFG')"],
-        "categories": ["string", "numeric", "date", "timestamp", "aggregate"],
-        "type": "scalar_function_set"
-    },
-    {
-        "name": "greatest",
-        "parameters": "arg1,...",
-        "description": "Returns the largest value. For strings lexicographical ordering is used. Note that lowercase characters are considered “larger” than uppercase characters and collations are not supported.",
-        "examples": ["greatest(42, 84)", "greatest('abc', 'bcd', 'cde', 'EFG')"],
-        "categories": ["string", "numeric", "date", "timestamp", "aggregate"],
-        "type": "scalar_function_set"
-    },
-    {
-        "name": "stats",
-        "parameters": "expression",
-        "description": "Returns a string with statistics about the expression. Expression can be a column, constant, or SQL expression",
-        "example": "stats(5)",
-        "type": "scalar_function"
-    },
-    {
         "name": "typeof",
         "parameters": "expression",
         "description": "Returns the name of the data type of the result of the expression",
