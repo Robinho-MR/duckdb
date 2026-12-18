@@ -135,7 +135,8 @@ void MultiFileReader::AddParameters(TableFunction &table_function, MultiFilePara
 			    .Add("file_row_number", LogicalType::BOOLEAN)
 			    .Add("column_statistics", LogicalTypeId::ANY)
 			    .Add("virtual_columns", LogicalTypeId::ANY)
-			    .Add("cast_mode", LogicalType::VARCHAR);
+			    .Add("cast_mode", LogicalType::VARCHAR)
+			    .Add("timestamp_as_utc", LogicalType::BOOLEAN);
 		}
 		options.Add("allow_empty", LogicalType::BOOLEAN);
 	};
@@ -557,7 +558,8 @@ bool MultiFileReader::IsOption(const Identifier &key) {
 	                                                     "schema",
 	                                                     "file_row_number",
 	                                                     "virtual_columns",
-	                                                     "cast_mode"};
+	                                                     "cast_mode",
+	                                                     "timestamp_as_utc"};
 	return StaticStringSet(OPTION_NAMES).Contains(key);
 }
 
@@ -676,6 +678,11 @@ bool MultiFileReader::ParseOption(const Identifier &key, const Value &val, Multi
 		} else {
 			throw InvalidInputException("cast_mode must be 'strict' or 'try', not '%s'", StringValue::Get(val));
 		}
+	} else if (key == "timestamp_as_utc") {
+		if (val.IsNull()) {
+			throw InvalidInputException("Cannot use NULL as argument for %s", key);
+		}
+		options.timestamp_as_utc = BooleanValue::Get(val);
 	} else {
 		throw InternalException("MultiFileReader::ParseOption: option %s is declared in IsOption but not parsed", key);
 	}
@@ -914,6 +921,7 @@ void MultiFileReader::FinalizeBind(MultiFileReaderData &reader_data, const Multi
 		file_value_columns.insert(entry.column_idx.GetIndex());
 	}
 	reader_data.try_cast = file_options.try_cast;
+	reader_data.timestamp_as_utc = file_options.timestamp_as_utc;
 	std::map<string, string> hive_partitions;
 	bool hive_partitions_parsed = false;
 	Value pre_open_constant;

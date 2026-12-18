@@ -1,0 +1,84 @@
+# name: test/sql/multi_file/multi_file_timestamp_as_utc.test
+# description: Test the timestamp_as_utc option: naive timestamps read as TIMESTAMP WITH TIME ZONE are UTC instants
+# group: [multi_file]
+
+require parquet
+
+require icu
+
+statement ok
+SET TimeZone = 'America/New_York'
+
+# DuckDB writes TIMESTAMP without isAdjustedToUTC
+statement ok
+COPY (
+	SELECT i,
+	       TIMESTAMP '2024-01-01 12:00:00' + INTERVAL (i) HOUR AS ts,
+	       TIMESTAMP_NS '2024-01-01 12:00:00.123456789' AS ts_ns,
+	       {'t': TIMESTAMP '2024-01-01 12:00:00', 'n': TIMESTAMP '2024-01-01 12:00:00'} AS s,
+	       [TIMESTAMP '2024-01-01 12:00:00'] AS l,
+	       MAP {'k': TIMESTAMP '2024-01-01 12:00:00'} AS m
+	FROM range(3) t(i)
+) TO '{TEST_DIR}/naive_ts.parquet'
+
+statement ok
+SET VARIABLE naive_ts_schema = MAP {
+	'i': {name: 'i', type: 'BIGINT', default_value: NULL},
+	'ts': {name: 'ts', type: 'TIMESTAMPTZ', default_value: NULL},
+	'ts_ns': {name: 'ts_ns', type: 'TIMESTAMPTZ', default_value: NULL},
+	's': {name: 's', type: 'STRUCT(t TIMESTAMPTZ, n TIMESTAMP)', default_value: NULL},
+	'l': {name: 'l', type: 'TIMESTAMPTZ[]', default_value: NULL},
+	'm': {name: 'm', type: 'MAP(VARCHAR, TIMESTAMPTZ)', default_value: NULL}
+}
+
+# without the option, the value is a wall-clock time in the session time zone
+query I
+SELECT ts FROM read_parquet('{TEST_DIR}/naive_ts.parquet', schema = getvariable('naive_ts_schema')) WHERE i = 0
+----
+2024-01-01 12:00:00-05
+
+# with it, the stored value is the UTC instant
+query IIIII
+SELECT ts, ts_ns, s, l, m
+FROM read_parquet('{TEST_DIR}/naive_ts.parquet', schema = getvariable('naive_ts_schema'), timestamp_as_utc = true)
+WHERE i = 0
+----
+2024-01-01 07:00:00-05	2024-01-01 07:00:00.123457-05	{'t': '2024-01-01 07:00:00-05', 'n': '2024-01-01 12:00:00'}	['2024-01-01 07:00:00-05']	{k='2024-01-01 07:00:00-05'}
+
+# a filter on the column compares the UTC instants
+query I
+SELECT i
+FROM read_parquet('{TEST_DIR}/naive_ts.parquet', schema = getvariable('naive_ts_schema'), timestamp_as_utc = true)
+WHERE ts = TIMESTAMPTZ '2024-01-01 13:00:00+00'
+----
+1
+
+query I
+SELECT i
+FROM read_parquet('{TEST_DIR}/naive_ts.parquet', schema = getvariable('naive_ts_schema'), timestamp_as_utc = true)
+WHERE ts >= TIMESTAMPTZ '2024-01-01 08:00:00-05'
+ORDER BY i
+----
+1
+2
+
+# a timestamp read as TIMESTAMP is unchanged
+query I
+SELECT ts FROM read_parquet('{TEST_DIR}/naive_ts.parquet', timestamp_as_utc = true) WHERE i = 0
+----
+2024-01-01 12:00:00
+
+# the option applies to every multi-file reader
+statement ok
+COPY (SELECT TIMESTAMP '2024-01-01 12:00:00' AS ts) TO '{TEST_DIR}/naive_ts.csv'
+
+query I
+SELECT ts FROM read_csv('{TEST_DIR}/naive_ts.csv', columns = {'ts': 'TIMESTAMP'},
+	schema = MAP {'ts': {name: 'ts', type: 'TIMESTAMPTZ', default_value: NULL}}, timestamp_as_utc = true)
+----
+2024-01-01 07:00:00-05
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/naive_ts.parquet', timestamp_as_utc = NULL)
+----
+Cannot use NULL as argument for "timestamp_as_utc"
