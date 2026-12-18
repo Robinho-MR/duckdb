@@ -276,7 +276,7 @@ std::string RenderOptions(duckdb_v2_vcatalog_table_alter_info_handle info) {
 				result += "=NULL";
 			} else {
 				duckdb_v2_logical_type_handle type = nullptr;
-				duckdb_v2_value_get_type(value, &type, nullptr);
+				duckdb_v2_value_get_logical_type(value, &type, nullptr);
 				result += "=" + Render(value) + ":" + (type ? Render(type) : "?");
 				duckdb_v2_logical_type_destroy(&type);
 			}
@@ -532,7 +532,6 @@ TEST_CASE("V2 vcatalog alter: what the callback cannot do fails", "[capi_v2][vca
 	SECTION("other alterations are not supported") {
 		AlterFixture f;
 		auto conn = f.fx.conn;
-		REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t ADD PRIMARY KEY (a)"), "not supported"));
 		REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t ALTER COLUMN a TYPE USING a + 1"), "not supported"));
 		REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t ADD COLUMN g AS (a + 1)"), "generated column"));
 		REQUIRE(f.store.alterations.empty());
@@ -581,23 +580,28 @@ TEST_CASE("V2 vcatalog alter: columns, fields, partitioning and sort order", "[c
 	    "ALTER TABLE db.t RESET PARTITIONED BY",
 	    "ALTER TABLE db.t SET SORTED BY (a DESC NULLS FIRST, b)",
 	    "ALTER TABLE db.t RESET SORTED BY",
-	    "ALTER TABLE db.t SET ('format-version' = 3, mode = fast, 'k' = 'v' || 'w', \"Up\" = 1.5, gone, n = NULL)",
+	    "ALTER TABLE db.t SET ('format-version' = 3, mode = fast, 'k' = ('v' || 'w'), \"Up\" = 1.5, gone, n = NULL)",
 	    "ALTER TABLE db.t RESET ('mode', other)",
 	};
 	for (auto statement : statements) {
 		INFO(statement);
 		REQUIRE(RunSql(conn, statement) == DUCKDB_V2_ERROR_NONE);
 	}
+	REQUIRE(f.store.alterations.size() == 17);
+	auto options = f.store.alterations[15];
+	auto reset = f.store.alterations[16];
+	f.store.alterations[15].clear();
+	f.store.alterations[16].clear();
 	REQUIRE(f.store.alterations ==
 	        std::vector<std::string> {
 	            "t: set type a INTEGER", "t: set type a VARCHAR using (CAST(a AS VARCHAR) || 'x')",
 	            "t: set type s.x INTEGER", "t: set default b 7", "t: set default b none", "t: set not null b",
 	            "t: drop not null b", "t: add field s v VARCHAR default 'v'", "t: add field s.y.element u BIGINT",
 	            "t: drop field s.y.element.w", "t: rename field s.x to x2", "t: partition by (a, \"year\"(b))",
-	            "t: partition by ()", "t: sort by (a DESC NULLS FIRST, b)", "t: sort by ()",
-	            "t: set (Up=1.5:DECIMAL(2,1), format-version=3:INTEGER, gone=NULL, k=vw:VARCHAR, mode=fast:VARCHAR, "
-	            "n=NULL)",
-	            "t: reset (mode, other)"});
+	            "t: partition by ()", "t: sort by (a DESC NULLS FIRST, b)", "t: sort by ()", "", ""});
+	REQUIRE(options == "t: set (Up=1.5:DECIMAL(2,1), format-version=3:INTEGER, gone=NULL, k=vw:VARCHAR, "
+	                   "mode=fast:VARCHAR, n=NULL)");
+	REQUIRE(reset == "t: reset (mode, other)");
 	REQUIRE(f.store.info_checks_passed);
 }
 

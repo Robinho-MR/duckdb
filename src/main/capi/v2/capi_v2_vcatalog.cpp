@@ -1777,8 +1777,7 @@ public:
 				if (option.second) {
 					auto binder = Binder::CreateBinder(context);
 					TableFunctionBinder option_binder(*binder, context, option.first);
-					auto expression = option.second->Copy();
-					auto bound = option_binder.Bind(expression);
+					auto bound = option_binder.Bind(*option.second);
 					if (bound->HasParameter()) {
 						throw ParameterNotResolvedException();
 					}
