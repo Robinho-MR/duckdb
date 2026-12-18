@@ -517,6 +517,80 @@ TEST_CASE("Stable C++API: aggregate function properties", "[cpp_api]") {
 	        std::vector<int64_t> {1000LL * 999 / 2});
 }
 
+namespace {
+
+std::atomic<int> holistic_combines {0};
+
+void CountingCombine(AggregateFunction::CombineInput &input) {
+	holistic_combines++;
+	SumCombine(input);
+}
+
+void RegisterHolisticSum(Connection &conn, const std::string &name, AggregateFunction::Holistic holistic) {
+	auto &factory = conn.GetFactory();
+	auto function = AggregateFunction::Create(factory);
+	function.SetName(name)
+	    .WithSignature([&](FunctionSignature &sig) {
+		    sig.AddParameter("a", factory.ParseType("INTEGER")).SetReturnType(factory.ParseType("BIGINT"));
+	    })
+	    .SetSizeCallback(SumSize)
+	    .SetInitCallback(SumInit)
+	    .SetUpdateCallback(SumUpdate)
+	    .SetCombineCallback(CountingCombine)
+	    .SetFinalizeCallback(SumFinalize)
+	    .SetHolistic(holistic);
+	conn.Register(function);
+}
+
+std::string ExplainPlan(Connection &conn, const std::string &sql) {
+	std::string plan;
+	auto result = conn.Execute("EXPLAIN " + sql);
+	while (auto chunk = result.FetchChunk()) {
+		auto view = chunk.GetVector(1).GetView();
+		for (idx_t i = 0; i < chunk.GetRowCount(); i++) {
+			plan += std::string(view.Data<varchar_t>()[view.SelAt(i)].view());
+		}
+	}
+	return plan;
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: holistic aggregate function", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterHolisticSum(conn, "cpp_sum_default", AggregateFunction::Holistic::NO);
+	RegisterHolisticSum(conn, "cpp_sum_holistic", AggregateFunction::Holistic::YES);
+	RegisterHolisticSum(conn, "cpp_sum_holistic_trees", AggregateFunction::Holistic::YES_WINDOW_TREES);
+
+	// Frames of 11 rows over 0..999: every frame is summed, whichever aggregator the window picks.
+	int64_t expected = 0;
+	for (int64_t r = 0; r < 1000; r++) {
+		for (int64_t p = r < 10 ? 0 : r - 10; p <= r; p++) {
+			expected += p;
+		}
+	}
+	auto framed = [&](const std::string &name) {
+		holistic_combines = 0;
+		REQUIRE(CollectBigInts(conn.Execute("SELECT sum(s)::BIGINT FROM (SELECT " + name +
+		                                    "(r::INTEGER) OVER (ORDER BY r ROWS 10 PRECEDING) AS s "
+		                                    "FROM range(1000) t(r))")) == std::vector<int64_t> {expected});
+		return holistic_combines.load();
+	};
+	// Only a holistic aggregate without window trees skips the segment tree, which combines its nodes.
+	REQUIRE(framed("cpp_sum_default") > 0);
+	REQUIRE(framed("cpp_sum_holistic") == 0);
+	REQUIRE(framed("cpp_sum_holistic_trees") > 0);
+
+	// A running window streams, except for a holistic aggregate.
+	const std::string running =
+	    "(r::INTEGER) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM range(10) t(r)";
+	REQUIRE(ExplainPlan(conn, "SELECT cpp_sum_default" + running).find("STREAMING_WINDOW") != std::string::npos);
+	REQUIRE(ExplainPlan(conn, "SELECT cpp_sum_holistic" + running).find("STREAMING_WINDOW") == std::string::npos);
+	REQUIRE(CollectBigInts(conn.Execute("SELECT max(s)::BIGINT FROM (SELECT cpp_sum_holistic" + running +
+	                                    ") sub(s)")) == std::vector<int64_t> {45});
+}
+
 TEST_CASE("Stable C++API: aggregate function description and examples", "[cpp_api]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();

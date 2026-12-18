@@ -4630,6 +4630,16 @@ public:
 		CUSTOM = 3,
 	};
 
+	/// Whether a state keeps every input value, as a median does. Unstable API.
+	enum class Holistic : uint8_t {
+		/// States stay small, so combining them is cheap (default).
+		NO = 0,
+		/// States keep every input value: framed windows aggregate each frame instead of building a segment tree.
+		YES = 1,
+		/// As `YES`, but framed windows may still build a segment tree.
+		YES_WINDOW_TREES = 2,
+	};
+
 	class BindInput;
 	class SizeInput;
 	class InitInput;
@@ -4738,6 +4748,9 @@ public:
 	auto SetOrderDependence(OrderDependence value) & -> AggregateFunction &;
 	/// Whether the result is affected by a DISTINCT modifier. Defaults to `DEPENDENT`.
 	auto SetDistinctDependence(DistinctDependence value) & -> AggregateFunction &;
+	/// Whether a state keeps every input value, so the engine avoids plans that combine many states. Defaults to `NO`.
+	/// Unstable API.
+	auto SetHolistic(Holistic value) & -> AggregateFunction &;
 
 private:
 	explicit AggregateFunction(void *impl);

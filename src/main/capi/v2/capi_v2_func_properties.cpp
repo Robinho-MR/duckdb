@@ -129,6 +129,23 @@ void SetAggregateProperty(AggregateFunctionProperties &props, DUCKDB_V2_FUNCTION
 		default:
 			ThrowUnknownValue(key, value);
 		}
+	case DUCKDB_V2_FUNCTION_PROPERTY_AGG_HOLISTIC:
+		switch (value) {
+		case DUCKDB_V2_FUNCTION_PROPERTY_AGG_HOLISTIC_NO:
+			props.is_holistic = false;
+			props.allow_window_trees = false;
+			return;
+		case DUCKDB_V2_FUNCTION_PROPERTY_AGG_HOLISTIC_YES:
+			props.is_holistic = true;
+			props.allow_window_trees = false;
+			return;
+		case DUCKDB_V2_FUNCTION_PROPERTY_AGG_HOLISTIC_YES_WINDOW_TREES:
+			props.is_holistic = true;
+			props.allow_window_trees = true;
+			return;
+		default:
+			ThrowUnknownValue(key, value);
+		}
 	default:
 		ThrowUnknownKey(key);
 	}
