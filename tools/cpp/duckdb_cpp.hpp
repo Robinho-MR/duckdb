@@ -8830,6 +8830,11 @@ public:
 		/// @throws InvalidInputException When the name is empty.
 		auto SetDefaultSchema(std::string_view name) -> void;
 
+		/// Sets the default table of the database: the one `FROM <database>` reads, as the `DEFAULT_TABLE` option of
+		/// `ATTACH` does (which takes precedence). An empty schema means `main`. The table need not exist yet.
+		/// @throws InvalidInputException When the name is empty.
+		auto SetDefaultTable(std::string_view schema, std::string_view name) -> void;
+
 		/// The user data set via `VirtualCatalog::SetUserData`.
 		/// @throws InvalidInputException When none was set.
 		template <class T>
