@@ -77,6 +77,37 @@ functions:
         description: Optional. On failure, receives an opaque info handle the caller must destroy via
           error_info_destroy.
     return_type: ERROR
+  context_get_query_id:
+    lifecycle:
+      - ["unstable", "v2.0.0", "2026-12-18"]
+    description: |
+      Retrieves the id of the query the context runs: the `query_id` its log entries carry in `duckdb_logs`, e.g. to tag
+      a request sent elsewhere so that log entries written there can be matched with this query's.
+
+      A context that runs no query has none: `present` then receives false and `query_id` receives 0.
+    role: getter
+    belongs_to: context
+    parameters:
+      ctx:
+        type: context
+        description: The context.
+      query_id:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the id of the query, or 0 when there is none.
+      present:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the context runs a query.
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
   instance_log:
     lifecycle:
       - ["unstable", "v2.0.0", "2026-10-08"]
@@ -93,6 +124,51 @@ functions:
       instance:
         type: instance
         description: The instance to log through.
+      level:
+        type: LOG_LEVEL
+        description: Severity of the message.
+      log_type:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The log type to record under, matched case-sensitively. Empty selects the default type.
+      log_type_length:
+        type: idx
+        description: The length of `log_type` in bytes. `log_type` need not be null-terminated and may be NULL only when
+          this is 0.
+      message:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The message body. Borrowed for the call only.
+      message_length:
+        type: idx
+        description: The length of `message` in bytes. `message` need not be null-terminated and may be NULL only when
+          this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          error_info_destroy.
+    return_type: ERROR
+  instance_ref_log:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Writes a message to DuckDB's log through a weak reference to the instance.
+
+      Behaves as `[[instance_log]]`: the entry is attributed to the database scope and the database's log configuration
+      decides whether it is recorded. Unlike a long-lived connection, this always uses the current configuration, so it
+      suits code that outlives any query, such as background threads. Fails if the instance has been closed.
+    role: method
+    belongs_to: instance_ref
+    parameters:
+      ref:
+        type: instance_ref
+        description: The reference to log through.
       level:
         type: LOG_LEVEL
         description: Severity of the message.

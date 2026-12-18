@@ -1,11 +1,14 @@
 #include "duckdb/main/capi_v2/capi_v2_internal.hpp"
 #include "duckdb/logging/log_manager.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension_helper.hpp"
 #include "duckdb/main/http/http_util.hpp"
 
 namespace duckdb::capiv2 {
+
+void WriteLog(Logger &logger, DUCKDB_V2_LOG_LEVEL level, std::string_view log_type, std::string_view message);
 
 //! A weak reference to a database instance.
 struct CV2InstanceRef {
@@ -433,5 +436,15 @@ DUCKDB_V2_ERROR duckdb_v2_connection_create_from_instance_ref(duckdb_v2_instance
 		auto db = Convert(ref)->Lock();
 		auto connection = duckdb::make_uniq<CV2Connection>(duckdb::Connection(*db));
 		*out_conn = Convert(connection.release());
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_instance_ref_log(duckdb_v2_instance_ref_handle ref, DUCKDB_V2_LOG_LEVEL level,
+                                           const char *log_type, idx_t log_type_length, const char *message,
+                                           idx_t message_length, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(ref);
+	return WithErrorHandler(err, [&]() {
+		auto db = Convert(ref)->Lock();
+		WriteLog(duckdb::Logger::Get(*db), level, Convert(log_type, log_type_length), Convert(message, message_length));
 	});
 }

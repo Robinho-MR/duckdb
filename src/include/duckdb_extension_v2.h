@@ -2651,12 +2651,19 @@ typedef struct {
 	(duckdb_v2_vcatalog_transaction_begin_info_handle info, int64_t *micros, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_connection_create_from_instance_ref)
 	(duckdb_v2_instance_ref_handle ref, duckdb_v2_connection_handle *out_conn, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_get_query_id)
+	(duckdb_v2_context_handle ctx, idx_t *query_id, bool *present, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_data_chunk_deserialize)
 	(duckdb_v2_factory_handle factory, const void *data, idx_t size, duckdb_v2_data_chunk_handle *out_chunk,
 	 idx_t *bytes_read, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_data_chunk_serialize)
 	(duckdb_v2_data_chunk_handle chunk, const char *storage_version, idx_t storage_version_length,
 	 duckdb_v2_text_sink_fn sink, void *user_data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_ref_log)
+	(duckdb_v2_instance_ref_handle ref, DUCKDB_V2_LOG_LEVEL level, const char *log_type, idx_t log_type_length,
+	 const char *message, idx_t message_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_log_type_set_message_type)
+	(duckdb_v2_log_type_handle log_type, duckdb_v2_logical_type_handle type, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_logical_type_deserialize)
 	(const void *data, idx_t size, duckdb_v2_logical_type_handle *out_type, idx_t *bytes_read,
 	 duckdb_v2_error_info_handle *err);
@@ -2672,6 +2679,8 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_attach_get_option_name)
 	(duckdb_v2_vcatalog_attach_info_handle info, idx_t index, const char **name, idx_t *name_length,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_attach_set_path)
+	(duckdb_v2_vcatalog_attach_info_handle info, const char *path, idx_t path_length, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_comment_get_column_name)
 	(duckdb_v2_vcatalog_comment_info_handle info, const char **name, idx_t *name_length, bool *present,
 	 duckdb_v2_error_info_handle *err);
@@ -6189,10 +6198,19 @@ typedef struct {
 #define duckdb_v2_connection_create_from_instance_ref duckdb_ext_api.duckdb_v2_connection_create_from_instance_ref
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_context_get_query_id duckdb_ext_api.duckdb_v2_context_get_query_id
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_data_chunk_deserialize duckdb_ext_api.duckdb_v2_data_chunk_deserialize
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_data_chunk_serialize duckdb_ext_api.duckdb_v2_data_chunk_serialize
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_instance_ref_log duckdb_ext_api.duckdb_v2_instance_ref_log
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_log_type_set_message_type duckdb_ext_api.duckdb_v2_log_type_set_message_type
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_logical_type_deserialize duckdb_ext_api.duckdb_v2_logical_type_deserialize
@@ -6212,6 +6230,9 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_attach_get_option_name duckdb_ext_api.duckdb_v2_vcatalog_attach_get_option_name
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_attach_set_path duckdb_ext_api.duckdb_v2_vcatalog_attach_set_path
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_comment_get_column_name duckdb_ext_api.duckdb_v2_vcatalog_comment_get_column_name

@@ -96,3 +96,29 @@ TEST_CASE("Stable C++API: a weak reference opens connections from another thread
 	                       HasErrorCode(DUCKDB_V2_ERROR_CONFIGURATION_INVALID));
 	captured_instance.reset();
 }
+
+TEST_CASE("Stable C++API: a weak reference logs with the current log configuration", "[cpp_api]") {
+	{
+		auto db = Instance(":memory:");
+		auto conn = db.Connect();
+		auto function = PragmaFunction::Create(conn.GetFactory());
+		function.SetName("cpp_capture_instance_log").SetExecCallback(CapturePragma);
+		conn.Register(function);
+		conn.Execute("PRAGMA cpp_capture_instance_log").Drain();
+		REQUIRE(captured_instance.has_value());
+		auto ref = *captured_instance;
+		ref.Log(LogLevel::LOG_INFO, "cpp ref log while off");
+		// enabled after the reference was taken, and on another connection
+		conn.Execute("SET enable_logging = true").Drain();
+		std::thread worker([&]() { ref.Log(LogLevel::LOG_INFO, "cpp ref log"); });
+		worker.join();
+		auto result = conn.Execute("SELECT count(*) FILTER (message = 'cpp ref log' AND scope = 'DATABASE'), "
+		                           "count(*) FILTER (message = 'cpp ref log while off') FROM duckdb_logs");
+		auto chunk = result.FetchChunk();
+		REQUIRE(chunk.GetVector(0).GetValue(0).ToText() == "1");
+		REQUIRE(chunk.GetVector(1).GetValue(0).ToText() == "0");
+	}
+	REQUIRE_THROWS_MATCHES(captured_instance->Log(LogLevel::LOG_INFO, "closed"), Exception,
+	                       HasErrorCode(DUCKDB_V2_ERROR_CONFIGURATION_INVALID));
+	captured_instance.reset();
+}

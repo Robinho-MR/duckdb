@@ -141,3 +141,61 @@ TEST_CASE("Stable C++API: a registered log type can be enabled", "[cpp_api]") {
 	auto unnamed = LogType::Create(db.GetFactory());
 	REQUIRE_THROWS(db.Register(unnamed));
 }
+
+TEST_CASE("Stable C++API: a log type with a message type is parsed by duckdb_logs_parsed", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+
+	auto log_type = LogType::Create(db.GetFactory());
+	log_type.SetName("CppStructuredLogType")
+	    .SetMessageType(db.GetFactory().ParseType("STRUCT(kind VARCHAR, n BIGINT)"));
+	db.Register(log_type);
+	conn.Execute("CALL enable_logging('CppStructuredLogType')").Drain();
+	conn.Log(LogLevel::LOG_INFO, "{'kind': 'first', 'n': 42}", "CppStructuredLogType");
+	auto result = conn.Execute("SELECT n FROM duckdb_logs_parsed('CppStructuredLogType') WHERE kind = 'first'");
+	auto chunk = result.FetchChunk();
+	REQUIRE(chunk.GetRowCount() == 1);
+	auto view = chunk.GetVector(0).GetView();
+	REQUIRE(view.Data<int64_t>()[view.SelAt(0)] == 42);
+
+	// The message type must be nested
+	auto flat = LogType::Create(db.GetFactory());
+	REQUIRE_THROWS(flat.SetMessageType(db.GetFactory().ParseType("BIGINT")));
+}
+
+namespace {
+
+void QueryIdBind(ScalarFunction::BindInput &input) {
+	auto query_id = input.GetContext().GetQueryId();
+	if (!query_id) {
+		throw InvalidInputException("no query id");
+	}
+	input.GetContext().Log(LogLevel::LOG_INFO, "query " + std::to_string(*query_id));
+}
+
+void QueryIdExec(ScalarFunction::ExecInput &input) {
+	auto result = input.GetResult();
+	auto *out = result.GetDataMutable<int32_t>();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		out[i] = 1;
+	}
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a context reports the id of its query as its log entries carry it", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto integer = conn.GetFactory().ParseType("INTEGER");
+	auto function = ScalarFunction::Create(conn.GetFactory());
+	function.SetName("cpp_query_id").SetBindCallback(QueryIdBind).SetExecCallback(QueryIdExec);
+	function.GetSignature().SetReturnType(integer);
+	conn.Register(function);
+
+	conn.Execute("CALL enable_logging()").Drain();
+	conn.Execute("SELECT cpp_query_id()").Drain();
+	auto result = conn.Execute("SELECT count(*) FROM duckdb_logs WHERE message = 'query ' || query_id::VARCHAR");
+	auto chunk = result.FetchChunk();
+	auto view = chunk.GetVector(0).GetView();
+	REQUIRE(view.Data<int64_t>()[view.SelAt(0)] >= 1);
+}

@@ -145,6 +145,8 @@ struct VCatRecorder {
 	int64_t begin_start_time = 0;
 	//! Mark every database read-only from its attach callback
 	bool attach_set_read_only = false;
+	//! The path every database reports, set from its attach callback when not empty
+	std::string attach_set_path;
 	idx_t detaches = 0;
 	bool fail_detach = false;
 	//! A statement the detach callback runs on a connection of its own, and whether it succeeded
@@ -405,6 +407,11 @@ void Attach(duckdb_v2_vcatalog_attach_info_handle info, duckdb_v2_vcatalog_datab
 		recorder.states_seen = false;
 	}
 	if (recorder.attach_set_read_only && duckdb_v2_vcatalog_attach_set_read_only(info, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	if (!recorder.attach_set_path.empty() &&
+	    duckdb_v2_vcatalog_attach_set_path(info, recorder.attach_set_path.data(), recorder.attach_set_path.size(),
+	                                       err) != DUCKDB_V2_ERROR_NONE) {
 		return;
 	}
 	if (recorder.enable_pushdown &&
@@ -3486,6 +3493,21 @@ TEST_CASE("V2 vcatalog: the attach callback marks a database read-only", "[capi_
 	REQUIRE(RunSql(conn, "INSERT INTO v.main.t1 VALUES (1, 'x')") != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(recorder.schema_creates + recorder.table_creates + recorder.view_creates + recorder.table_drops == 0);
 	REQUIRE(CountRows(conn, "SELECT * FROM duckdb_databases() WHERE database_name = 'v' AND readonly") == 1);
+}
+
+TEST_CASE("V2 vcatalog: the attach callback sets the path the database reports", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	// Without it, the path as attached, without the type prefix
+	REQUIRE(RunSql(conn, "ATTACH 'vtest:plain' AS plain") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(CountRows(conn, "SELECT * FROM duckdb_databases() WHERE database_name = 'plain' AND path = 'plain'") == 1);
+
+	recorder.attach_set_path = "vtest:canonical";
+	REQUIRE(RunSql(conn, "ATTACH 'vtest:p' AS v") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(CountRows(conn,
+	                  "SELECT * FROM duckdb_databases() WHERE database_name = 'v' AND path = 'vtest:canonical'") == 1);
+	REQUIRE(duckdb_v2_vcatalog_attach_set_path(nullptr, "x", 1, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 }
 
 TEST_CASE("V2 vcatalog: begin, commit and rollback receive the context", "[capi_v2][vcatalog]") {

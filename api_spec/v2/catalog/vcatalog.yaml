@@ -1494,6 +1494,37 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_attach_set_path:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Sets the path the database reports, e.g. in the `path` column of `duckdb_databases()`, for a vcatalog whose
+      canonical path differs from the one `[[vcatalog_attach_get_path]]` retrieves, such as one that keeps its `<name>:`
+      prefix or names the server the path resolved to.
+
+      Defaults to the path given to `ATTACH`, with a leading `<name>:` prefix removed. Calling this again replaces the
+      path. It does not change what `[[vcatalog_attach_get_path]]` retrieves.
+    parameters:
+      info:
+        type: vcatalog_attach_info
+        description: The attach info handle.
+      path:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The path to report. Borrowed and copied.
+      path_length:
+        type: idx
+        description: The length of `path` in bytes. `path` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Transaction Begin Info
   #---------------------------------------------------------------------------------------------------------------------

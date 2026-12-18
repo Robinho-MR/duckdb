@@ -645,7 +645,11 @@ public:
 	}
 
 	string GetDBPath() override {
-		return path;
+		return reported_path ? *reported_path : path;
+	}
+
+	void SetReportedPath(string reported_path_p) {
+		reported_path = std::move(reported_path_p);
 	}
 
 	void *GetCatalogState() const {
@@ -749,6 +753,9 @@ public:
 	const string path;
 
 private:
+	//! The path the attach callback set for the database to report instead of `path`
+	optional<string> reported_path;
+
 	void DropSchema(ClientContext &context, DropInfo &info) override;
 
 	//! Drops an entry the find callbacks handed out, through the drop callback of its kind.
@@ -4419,6 +4426,13 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_set_default_schema(duckdb_v2_vcatalog_
 		}
 		Convert(info)->catalog.SetDefaultSchema(duckdb::Identifier(ConvertIdentifierName(name, name_length)));
 	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_set_path(duckdb_v2_vcatalog_attach_info_handle info, const char *path,
+                                                   idx_t path_length, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_STR_ARG(path, path_length);
+	return WithErrorHandler(err, [&]() { Convert(info)->catalog.SetReportedPath(duckdb::string(path, path_length)); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_set_read_only(duckdb_v2_vcatalog_attach_info_handle info,

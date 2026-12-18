@@ -817,6 +817,9 @@ public:
 	/// @param message The message body.
 	/// @param log_type The log type to record under, matched case-sensitively. Empty selects the default type.
 	auto Log(LogLevel level, std::string_view message, std::string_view log_type = {}) const -> void;
+	/// The id of the query this context runs, as the `query_id` of its entries in `duckdb_logs`; nothing when it runs
+	/// none.
+	auto GetQueryId() const -> std::optional<idx_t>;
 
 	/// Looks up the secret of a type that applies best to a path, the way DuckDB resolves the credentials of a file it
 	/// opens: of the secrets of the type visible to this context's transaction, the one whose scope is the longest
@@ -7555,7 +7558,7 @@ enum class LogScope : uint8_t {
 /// A log type of your own: a name `CALL enable_logging('<name>')` accepts and the `log_type` of the `Log` functions
 /// write entries under, with a level its entries are written at. Create one through a `Factory` of the database it
 /// will be registered in, give it a name, then register it with `Instance::Register` or `Extension::Register`. Its
-/// entries are plain text.
+/// entries are plain text, unless it is given a message type.
 class LogType final : public detail::Handle<LogType> {
 	friend detail::HandleFactory;
 
@@ -7573,6 +7576,9 @@ public:
 	auto SetName(const std::string &name) & -> LogType &;
 	/// Sets the level the entries of the log type are written at.
 	auto SetLevel(LogLevel level) & -> LogType &;
+	/// Makes the entries structured: each is the text of a value of `type`, a nested type such as a STRUCT, and
+	/// `duckdb_logs_parsed('<name>')` returns one column per field.
+	auto SetMessageType(const LogicalType &type) & -> LogType &;
 
 private:
 	explicit LogType(void *impl);
@@ -8719,6 +8725,10 @@ public:
 	/// its own. Unlike the reference, the connection keeps the database open until it is destroyed. Unstable API.
 	/// @throws InvalidConfigurationException When the database is closed.
 	auto Connect() const -> Connection;
+	/// Writes a message to the log at database scope, as `Instance::Log` does, with the current log configuration, from
+	/// any thread. Unstable API.
+	/// @throws InvalidConfigurationException When the database is closed.
+	auto Log(LogLevel level, std::string_view message, std::string_view log_type = {}) const -> void;
 
 private:
 	explicit InstanceRef(void *impl);
@@ -9298,6 +9308,8 @@ public:
 		/// Marks the database read-only, as the `READ_ONLY` option does, once the constructor returns. Cannot be
 		/// undone.
 		auto SetReadOnly() -> void;
+		/// Sets the path the database reports, e.g. in `duckdb_databases()`. Defaults to `GetPath`.
+		auto SetPath(std::string_view path) -> void;
 
 		/// Enables query pushdown for the database: DuckDB offers the queries that read only from it to
 		/// `VirtualDatabase::PushdownQuery`. The database then counts as remote: a two-part name such as

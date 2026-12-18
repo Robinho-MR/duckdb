@@ -269,6 +269,10 @@ public:
 		if (snapshot) {
 			input.SetReadOnly();
 		}
+		auto reported_path = input.GetOption("reported_path");
+		if (reported_path) {
+			input.SetPath(reported_path->ToText());
+		}
 		auto pushdown = input.GetOption("pushdown");
 		if (pushdown && pushdown->ToText() == "true") {
 			input.EnableQueryPushdown();
@@ -1324,6 +1328,15 @@ TEST_CASE("Stable C++API: virtual catalog detach, checkpoint and size", "[cpp_ap
 	// The instance closing detaches nothing, and destroys the databases
 	REQUIRE(observed.detaches == detaches);
 	REQUIRE(observed.live_databases == 0);
+}
+
+TEST_CASE("Stable C++API: a virtual catalog database reports the path it sets", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	conn.Execute("ATTACH 'vmem:x' AS reported (reported_path 'vmem:canonical')").Drain();
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_databases() WHERE database_name = 'reported' AND path = "
+	                          "'vmem:canonical'") == 1);
 }
 
 TEST_CASE("Stable C++API: virtual catalog databases marked read-only refuse writes", "[cpp_api][cpp_api_vcatalog]") {

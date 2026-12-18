@@ -1653,6 +1653,16 @@ auto Context::Log(LogLevel level, std::string_view message, std::string_view log
 	               log_type_str.size(), message_str.data(), message_str.size());
 }
 
+auto Context::GetQueryId() const -> std::optional<idx_t> {
+	idx_t query_id = 0;
+	bool present = false;
+	CheckedAPICall(duckdb_v2_context_get_query_id, handle(), &query_id, &present);
+	if (!present) {
+		return std::nullopt;
+	}
+	return query_id;
+}
+
 auto Connection::Log(LogLevel level, std::string_view message, std::string_view log_type) const -> void {
 	auto log_type_str = ToStr(log_type);
 	auto message_str = ToStr(message);
@@ -7854,6 +7864,11 @@ auto LogType::SetLevel(LogLevel level) & -> LogType & {
 	return *this;
 }
 
+auto LogType::SetMessageType(const LogicalType &type) & -> LogType & {
+	CheckedAPICall(duckdb_v2_log_type_set_message_type, handle(), type.handle());
+	return *this;
+}
+
 LogSink::~LogSink() {
 	auto _h = handle();
 	duckdb_v2_log_sink_destroy(&_h);
@@ -9577,6 +9592,11 @@ auto InstanceRef::Connect() const -> Connection {
 	return detail::HandleFactory::Make<Connection>(conn, true);
 }
 
+auto InstanceRef::Log(LogLevel level, std::string_view message, std::string_view log_type) const -> void {
+	CheckedAPICall(duckdb_v2_instance_ref_log, handle(), static_cast<DUCKDB_V2_LOG_LEVEL>(level), log_type.data(),
+	               log_type.size(), message.data(), message.size());
+}
+
 auto InstanceRef::TryAutoloadExtension(std::string_view name) const -> bool {
 	bool loaded = false;
 	CheckedAPICall(duckdb_v2_instance_ref_try_autoload_extension, handle(), name.data(), name.size(), &loaded);
@@ -10740,6 +10760,12 @@ auto VirtualCatalog::AttachInput::SetDefaultSchema(std::string_view name) -> voi
 
 auto VirtualCatalog::AttachInput::SetReadOnly() -> void {
 	CheckedAPICall(duckdb_v2_vcatalog_attach_set_read_only, static_cast<duckdb_v2_vcatalog_attach_info_handle>(info));
+}
+
+auto VirtualCatalog::AttachInput::SetPath(std::string_view path) -> void {
+	auto view = ToStr(path);
+	CheckedAPICall(duckdb_v2_vcatalog_attach_set_path, static_cast<duckdb_v2_vcatalog_attach_info_handle>(info),
+	               view.data(), view.size());
 }
 
 auto VirtualCatalog::AttachInput::EnableQueryPushdown() -> void {
