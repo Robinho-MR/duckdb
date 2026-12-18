@@ -218,7 +218,9 @@ void RemoteBindAnalyzer::Rewrite(unique_ptr<SQLStatement> &statement) {
 		return;
 	}
 	auto result = AnalyzeStatement(*statement);
-	FinishPushdown(statement, result);
+	if (!FinishPushdown(statement, result)) {
+		PushdownDeferredQueries();
+	}
 }
 
 CatalogPushdownResult RemoteBindAnalyzer::AnalyzeStatement(SQLStatement &statement) {
@@ -251,7 +253,8 @@ unique_ptr<SQLStatement> RemoteBindAnalyzer::PushdownStatement(const SQLStatemen
 	}
 	auto pushed = statement.Copy();
 	if (!FinishPushdown(pushed, std::move(result))) {
-		// declined by the catalog: the statement is bound locally
+		// declined by the catalog: the statement is bound locally, the queries in it are still offered
+		PushdownDeferredQueries();
 		return nullptr;
 	}
 	return pushed;
@@ -486,6 +489,8 @@ CatalogPushdownResult RemoteBindAnalyzer::RewriteNode(InsertQueryNode &node) {
 			}
 			if (push_select_only) {
 				FinishPushdown(node.select_statement->node, select_result);
+			} else {
+				DeferQueryPushdown(node.select_statement->node, select_result);
 			}
 		}
 	}
@@ -745,6 +750,8 @@ CatalogPushdownResult RemoteBindAnalyzer::RewriteCreateInfo(CreateInfo &info, co
 	    (target.reference_type != CatalogReferenceType::SINGLE_REMOTE_CATALOG || target.catalog != result.catalog)) {
 		// the table itself is not created in the remote catalog - push down only the query that fills it
 		FinishPushdown(table_info.query->node, result);
+	} else if (result.reference_type == CatalogReferenceType::SINGLE_REMOTE_CATALOG) {
+		DeferQueryPushdown(table_info.query->node, result);
 	}
 	return result;
 }
@@ -1398,6 +1405,22 @@ bool RemoteBindAnalyzer::FinishPushdown(unique_ptr<SQLStatement> &statement, Cat
 	}
 	statement = WrapRemoteRef(std::move(remote_ref));
 	return true;
+}
+
+void RemoteBindAnalyzer::DeferQueryPushdown(unique_ptr<QueryNode> &node, CatalogPushdownResult result) {
+	auto root = this;
+	while (root->parent) {
+		root = root->parent.get();
+	}
+	root->deferred_queries.emplace_back(node, std::move(result));
+}
+
+void RemoteBindAnalyzer::PushdownDeferredQueries() {
+	auto deferred = std::move(deferred_queries);
+	deferred_queries.clear();
+	for (auto &entry : deferred) {
+		FinishPushdown(entry.first.get(), std::move(entry.second));
+	}
 }
 
 void RemoteBindAnalyzer::FinishPushdown(unique_ptr<QueryNode> &node, CatalogPushdownResult result) {

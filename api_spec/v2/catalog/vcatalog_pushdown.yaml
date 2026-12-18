@@ -26,9 +26,12 @@ module: vcatalog_pushdown
 # statement of the connection to the callback as the SQL text the user wrote. The callback reads what it is offered as
 # DuckDB's SQL with `[[vcatalog_query_pushdown_get_sql]]`, and tells the kinds apart with
 # `[[vcatalog_query_pushdown_get_kind]]`. A statement or a modification the callback does not claim is bound by DuckDB
-# as without pushdown, through the create, drop, alter and modify callbacks of the vcatalog, and fails as it would
-# without pushdown when the vcatalog lacks the callback. The SQL of `CONNECT` cannot be left to DuckDB: when the callback
-# does not claim it, the statement fails.
+# as without statement pushdown, through the create, drop, alter and modify callbacks of the vcatalog, and fails as it
+# would without statement pushdown when the vcatalog lacks the callback. The query of an `INSERT ... SELECT` or a
+# `CREATE TABLE ... AS` that is not claimed is then offered on its own. A callback that must not leave a kind of
+# statement to DuckDB, e.g. because DuckDB cannot run it faithfully against the backing store, fails it by reporting an
+# error instead. The SQL of `CONNECT` cannot be left to DuckDB: when the callback does not claim it, the statement
+# fails.
 #-----------------------------------------------------------------------------------------------------------------------
 # Enums
 #-----------------------------------------------------------------------------------------------------------------------
