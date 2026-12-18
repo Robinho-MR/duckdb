@@ -1,5 +1,4 @@
 add_subdirectory(variant)
-add_subdirectory(regression)
 add_subdirectory(nested)
 add_subdirectory(holistic)
 add_subdirectory(algebraic)

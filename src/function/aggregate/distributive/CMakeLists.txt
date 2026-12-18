@@ -5,14 +5,10 @@ add_library_unity(
   arg_min_max.cpp
   bitagg.cpp
   bitstring_agg.cpp
-  bool.cpp
   count.cpp
   decimal_avg.cpp
   first_last_any.cpp
-  kurtosis.cpp
   minmax.cpp
-  product.cpp
-  skew.cpp
   string_agg.cpp
   sum.cpp)
 set(ALL_OBJECT_FILES

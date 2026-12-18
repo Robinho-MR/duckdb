@@ -246,26 +246,6 @@ struct BitstringAggFun {
 	static AggregateFunctionSet GetFunctions();
 };
 
-struct BoolAndFun {
-	static constexpr const char *Name = "bool_and";
-	static constexpr const char *Parameters = "arg";
-	static constexpr const char *Description = "Returns TRUE if every input value is TRUE, otherwise FALSE.";
-	static constexpr const char *Example = "bool_and(A)";
-	static constexpr const char *Categories = "";
-
-	static AggregateFunction GetFunction();
-};
-
-struct BoolOrFun {
-	static constexpr const char *Name = "bool_or";
-	static constexpr const char *Parameters = "arg";
-	static constexpr const char *Description = "Returns TRUE if any input value is TRUE, otherwise FALSE.";
-	static constexpr const char *Example = "bool_or(A)";
-	static constexpr const char *Categories = "";
-
-	static AggregateFunction GetFunction();
-};
-
 struct CountIfFun {
 	static constexpr const char *Name = "count_if";
 	static constexpr const char *Parameters = "arg";
@@ -290,68 +270,6 @@ struct EntropyFun {
 	static constexpr const char *Categories = "";
 
 	static AggregateFunctionSet GetFunctions();
-};
-
-struct KahanSumFun {
-	static constexpr const char *Name = "kahan_sum";
-	static constexpr const char *Parameters = "arg";
-	static constexpr const char *Description = "Calculates the sum using a more accurate floating point summation (Kahan Sum).";
-	static constexpr const char *Example = "kahan_sum(A)";
-	static constexpr const char *Categories = "";
-
-	static AggregateFunction GetFunction();
-};
-
-struct FsumFun {
-	using ALIAS = KahanSumFun;
-
-	static constexpr const char *Name = "fsum";
-};
-
-struct SumkahanFun {
-	using ALIAS = KahanSumFun;
-
-	static constexpr const char *Name = "sumkahan";
-};
-
-struct KurtosisFun {
-	static constexpr const char *Name = "kurtosis";
-	static constexpr const char *Parameters = "x";
-	static constexpr const char *Description = "Returns the excess kurtosis (Fisher’s definition) of all input values, with a bias correction according to the sample size";
-	static constexpr const char *Example = "";
-	static constexpr const char *Categories = "";
-
-	static AggregateFunction GetFunction();
-};
-
-struct KurtosisPopFun {
-	static constexpr const char *Name = "kurtosis_pop";
-	static constexpr const char *Parameters = "x";
-	static constexpr const char *Description = "Returns the excess kurtosis (Fisher’s definition) of all input values, without bias correction";
-	static constexpr const char *Example = "";
-	static constexpr const char *Categories = "";
-
-	static AggregateFunction GetFunction();
-};
-
-struct ProductFun {
-	static constexpr const char *Name = "product";
-	static constexpr const char *Parameters = "arg";
-	static constexpr const char *Description = "Calculates the product of all tuples in arg.";
-	static constexpr const char *Example = "product(A)";
-	static constexpr const char *Categories = "";
-
-	static AggregateFunction GetFunction();
-};
-
-struct SkewnessFun {
-	static constexpr const char *Name = "skewness";
-	static constexpr const char *Parameters = "x";
-	static constexpr const char *Description = "Returns the skewness of all input values.";
-	static constexpr const char *Example = "skewness(A)";
-	static constexpr const char *Categories = "";
-
-	static AggregateFunction GetFunction();
 };
 
 struct StringAggFun {

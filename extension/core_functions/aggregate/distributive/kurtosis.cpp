@@ -1,5 +1,5 @@
 #include "duckdb/common/operator/add.hpp"
-#include "duckdb/function/aggregate/distributive_functions.hpp"
+#include "core_functions/aggregate/distributive_functions.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"

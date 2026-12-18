@@ -1,4 +1,4 @@
-#include "duckdb/function/aggregate/distributive_functions.hpp"
+#include "core_functions/aggregate/distributive_functions.hpp"
 #include "duckdb/common/operator/aggregate_operators.hpp"
 
 namespace duckdb {

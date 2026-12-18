@@ -11,8 +11,8 @@
 
 #include "duckdb/common/operator/add.hpp"
 #include "duckdb/function/aggregate_function.hpp"
-#include "duckdb/function/aggregate/algebraic/covar.hpp"
-#include "duckdb/function/aggregate/algebraic/stddev.hpp"
+#include "core_functions/aggregate/algebraic/covar.hpp"
+#include "core_functions/aggregate/algebraic/stddev.hpp"
 
 namespace duckdb {
 
