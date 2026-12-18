@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <future>
 #include <string>
+#include <thread>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -486,6 +487,126 @@ TEST_CASE("V2 connection state: init and destructor may use the context", "[capi
 		REQUIRE(destroyed);
 		REQUIRE(lookup == DUCKDB_V2_ERROR_NONE);
 	}
+}
+
+namespace {
+
+// A state that keeps the file system its init borrowed, and reads a file through it from its destructor.
+struct FileSystemKeeper {
+	duckdb_v2_file_system_handle fs = nullptr;
+	std::string path;
+	std::string read_on_destroy;
+	DUCKDB_V2_ERROR destroy_rc = DUCKDB_V2_ERROR_API;
+	bool *destroyed = nullptr;
+};
+
+// Opens `path` through `fs` and reads it whole, closing it again.
+DUCKDB_V2_ERROR ReadThrough(duckdb_v2_file_system_handle fs, const std::string &path, std::string &out) {
+	const DUCKDB_V2_FILE_FLAG read_flag = DUCKDB_V2_FILE_FLAG_READ;
+	duckdb_v2_file_handle file = nullptr;
+	auto rc = duckdb_v2_file_system_open(fs, path.data(), path.size(), &read_flag, 1, nullptr, &file, nullptr);
+	if (rc != DUCKDB_V2_ERROR_NONE) {
+		return rc;
+	}
+	char buffer[64];
+	idx_t read = 0;
+	rc = duckdb_v2_file_read(file, buffer, sizeof(buffer), &read, nullptr);
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		out = std::string(buffer, read);
+	}
+	duckdb_v2_file_destroy(&file);
+	return rc;
+}
+
+void DestroyKeeper(void *ptr) {
+	auto keeper = static_cast<FileSystemKeeper *>(ptr);
+	keeper->destroy_rc = ReadThrough(keeper->fs, keeper->path, keeper->read_on_destroy);
+	if (keeper->destroyed) {
+		*keeper->destroyed = true;
+	}
+}
+
+void InitKeeper(duckdb_v2_context_handle context, void *init_user_data, duckdb_v2_context_state_handle state,
+                duckdb_v2_error_info_handle *err) {
+	auto keeper = static_cast<FileSystemKeeper *>(init_user_data);
+	if (duckdb_v2_context_get_file_system(context, &keeper->fs, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_opaque data = {keeper, DestroyKeeper, nullptr};
+	duckdb_v2_context_state_set_user_data(state, &data, err);
+}
+
+// fs_keeper_touch(): creates the keeper state from inside a query, through the callback's context
+void KeeperTouchExec(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_context_handle context,
+                     duckdb_v2_error_info_handle *err) {
+	void *user_data = nullptr;
+	duckdb_v2_vector_handle out = nullptr;
+	void *raw = nullptr;
+	idx_t count = 0;
+	if (duckdb_v2_scalar_function_exec_get_user_data(info, &user_data, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_exec_get_result(info, &out, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_exec_get_row_count(info, &count, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_data_mutable(out, &raw, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	const char *key = "v2_test.fs_keeper";
+	if (duckdb_v2_context_get_or_create_state(context, key, std::strlen(key), InitKeeper, user_data, nullptr, err) !=
+	    DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	for (idx_t row = 0; row < count; row++) {
+		static_cast<int32_t *>(raw)[row] = 1;
+	}
+}
+
+} // namespace
+
+TEST_CASE("V2 connection state: the file system borrowed in the init lives as long as the state",
+          "[capi_v2][state][file_system]") {
+	EnvFixture fx;
+	auto path = duckdb::TestCreatePath("v2_state_fs.csv");
+	REQUIRE(RunSql(fx.conn, "COPY (SELECT 'kept' AS a) TO '" + path + "' (HEADER false)") == DUCKDB_V2_ERROR_NONE);
+
+	bool destroyed = false;
+	auto keeper = new FileSystemKeeper();
+	keeper->path = path;
+	keeper->destroyed = &destroyed;
+
+	// the state is created from inside a query: the context of the exec callback does not outlive the callback
+	auto integer = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
+	duckdb_v2_scalar_function_handle function = nullptr;
+	REQUIRE(duckdb_v2_scalar_function_create(fx.factory, &function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_name(function, "fs_keeper_touch", 15, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_function_signature_handle sig = nullptr;
+	REQUIRE(duckdb_v2_scalar_function_get_signature(function, &sig, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_function_signature_set_return_type(sig, integer, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_opaque user_data = {keeper, [](void *ptr) { delete static_cast<FileSystemKeeper *>(ptr); }, nullptr};
+	REQUIRE(duckdb_v2_scalar_function_set_user_data(function, &user_data, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_property(function, DUCKDB_V2_FUNCTION_PROPERTY_STABILITY,
+	                                               DUCKDB_V2_FUNCTION_PROPERTY_STABILITY_VOLATILE,
+	                                               nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_exec_callback(function, KeeperTouchExec, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_scalar_function_destroy(&function);
+	duckdb_v2_logical_type_destroy(&integer);
+
+	REQUIRE(RunSql(fx.conn, "SELECT fs_keeper_touch()") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(keeper->fs != nullptr);
+
+	// after the query, from a thread of our own, outside any callback
+	std::string read_by_thread;
+	DUCKDB_V2_ERROR thread_rc = DUCKDB_V2_ERROR_API;
+	std::thread reader([&]() { thread_rc = ReadThrough(keeper->fs, path, read_by_thread); });
+	reader.join();
+	REQUIRE(thread_rc == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(read_by_thread == "kept\n");
+
+	// the state is destroyed with the connection, and can still read through the file system while it is
+	REQUIRE_FALSE(destroyed);
+	duckdb_v2_connection_destroy(&fx.conn);
+	REQUIRE(destroyed);
+	REQUIRE(keeper->destroy_rc == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(keeper->read_on_destroy == "kept\n");
 }
 
 } // namespace test_capi_v2

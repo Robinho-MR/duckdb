@@ -196,7 +196,10 @@ functions:
     description: |
       Borrows the file system of a context.
 
-      The returned handle is borrowed: it is valid only for as long as the context is, and must not be destroyed.
+      The returned handle is borrowed: it is valid only for as long as the context is, and must not be destroyed. One
+      exception: the file system borrowed in the init callback of a context state (`[[context_get_or_create_state]]`,
+      `[[connection_get_or_create_state]]`) stays valid until that state is destroyed, and may be used from any thread.
+      Files opened through it must be closed before the destructor of the state's user data returns.
     parameters:
       context:
         type: context

@@ -3,6 +3,9 @@ module: context state
 # State an extension keeps per connection. It is an object of the extension's, registered on a client context under a
 # key. It lives as long as the connection does, is told when queries and transactions begin and end, can add to the
 # query profile, and is destroyed with the connection. It is the counterpart of DuckDB's `ClientContextState`.
+#
+# A state may keep the connection's file system: the one its init callback borrows from its context through
+# `context_get_file_system` stays valid until the state is destroyed, and may be used from any thread.
 
 handles:
   context_state:
@@ -26,6 +29,11 @@ callbacks:
       When the key gets registered while the init runs, by another thread or by the init itself, the state registered
       first is kept, and the one this init set up is released as if the init had failed. A failure reported through
       `err` leaves the key unregistered and fails the call that triggered the init.
+
+      A file system the init borrows from `context` with `[[context_get_file_system]]` belongs to the state: unlike the
+      context, it stays valid until the state is destroyed, and may be used from any thread, also outside any callback,
+      e.g. by a library's own I/O threads. Files opened through it must be closed before the destructor of the state's
+      user data returns. The connection's file system is destroyed after its states.
     parameters:
       context:
         type: context
