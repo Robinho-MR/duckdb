@@ -22,6 +22,7 @@ constexpr idx_t NEAREST_DESC = 2;
 constexpr idx_t NEAREST_KEY_SECOND = 3;
 constexpr idx_t NEAREST_APPROX = 4;
 constexpr idx_t NEAREST_EQUAL = 5;
+constexpr idx_t NEAREST_APPROX_DESC = 6;
 
 using NearestRow = std::pair<int32_t, int64_t>;
 
@@ -184,7 +185,7 @@ void NearestScanInit(duckdb_v2_index_info_handle info, duckdb_v2_index_scan_init
 		return key_second ? TestDist(q, row.first) : TestDist(row.first, q);
 	};
 	std::sort(rows.begin(), rows.end(), [&](const NearestRow &a, const NearestRow &b) { return dist(a) < dist(b); });
-	if (record.strategy_id == NEAREST_DESC) {
+	if (record.strategy_id == NEAREST_DESC || record.strategy_id == NEAREST_APPROX_DESC) {
 		std::reverse(rows.begin(), rows.end());
 	}
 	auto cursor = new NearestCursor {&record};
@@ -284,7 +285,7 @@ duckdb_v2_index_strategy_handle AddStrategy(duckdb_v2_index_type_handle type, DU
 	return strategy;
 }
 
-// Registers a nearest index type: exact, or approximate with its one ascending strategy.
+// Registers a nearest index type: exact, or approximate with an ascending and a descending strategy.
 void RegisterNearestType(EnvFixture &fx, const char *name, NearestRecord &record, bool approximate) {
 	duckdb_v2_index_type_handle type = nullptr;
 	REQUIRE(duckdb_v2_index_type_create(fx.factory, &type, nullptr) == DUCKDB_V2_ERROR_NONE);
@@ -302,6 +303,9 @@ void RegisterNearestType(EnvFixture &fx, const char *name, NearestRecord &record
 	if (approximate) {
 		auto strategy = AddStrategy(type, order, NEAREST_APPROX, "test_dist", 0);
 		REQUIRE(duckdb_v2_index_strategy_set_approximate(strategy, true, nullptr) == DUCKDB_V2_ERROR_NONE);
+		auto descending = AddStrategy(type, order, NEAREST_APPROX_DESC, "test_dist", 0);
+		REQUIRE(duckdb_v2_index_strategy_set_approximate(descending, true, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_index_strategy_set_descending(descending, true, nullptr) == DUCKDB_V2_ERROR_NONE);
 	} else {
 		AddStrategy(type, order, NEAREST_ASC, "test_dist", 0);
 		auto descending = AddStrategy(type, order, NEAREST_DESC, "test_dist", 0);
@@ -608,18 +612,27 @@ TEST_CASE("V2 index type: an approximate order strategy", "[capi_v2][index_type]
 	REQUIRE(QueryInts(conn, "SELECT v FROM tbl ORDER BY test_dist(k, 42) + 1 LIMIT 3") ==
 	        std::vector<int32_t> {410, 430, 400});
 	REQUIRE(n.record.ordered_inits == 4);
+	REQUIRE(n.record.strategy_id == NEAREST_APPROX);
+
+	// A distance spelt as "c - similarity" in ascending order is the similarity in descending order, as
+	// "1 - array_cosine_similarity(a, b)" spells a cosine distance: it matches the descending strategy.
+	REQUIRE(QueryInts(conn, "SELECT v FROM tbl ORDER BY 1 - test_dist(k, 42) LIMIT 2") ==
+	        std::vector<int32_t> {980, 970});
+	REQUIRE(n.record.strategy_id == NEAREST_APPROX_DESC);
+	REQUIRE(QueryInts(conn, "SELECT v FROM tbl ORDER BY -test_dist(k, 42) LIMIT 2") == std::vector<int32_t> {980, 970});
+	REQUIRE(n.record.ordered_inits == 6);
 
 	// Turned off, the query is exact.
 	ExecSQL(conn, "SET enable_approximate_index_scan = false");
 	REQUIRE_FALSE(ExplainMentions(conn, sql, "Index Order Scan"));
 	REQUIRE(QueryBoth(conn, sql) == std::vector<int32_t> {420, 410, 430});
-	REQUIRE(n.record.ordered_inits == 4);
+	REQUIRE(n.record.ordered_inits == 6);
 	// Also for a statement prepared while it was on.
 	ExecSQL(conn, "SET enable_approximate_index_scan = true");
 	ExecSQL(conn, "PREPARE approx_query AS " + sql);
 	ExecSQL(conn, "SET enable_approximate_index_scan = false");
 	REQUIRE(QueryInts(conn, "EXECUTE approx_query") == std::vector<int32_t> {420, 410, 430});
-	REQUIRE(n.record.ordered_inits == 4);
+	REQUIRE(n.record.ordered_inits == 6);
 }
 
 TEST_CASE("V2 index type: exact strategies do not match reversed spellings", "[capi_v2][index_type]") {
