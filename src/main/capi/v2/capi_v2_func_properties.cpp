@@ -188,6 +188,41 @@ void SetAggregateFunctionProperty(AggregateFunctionProperties &props, DUCKDB_V2_
 	throw InvalidInputException("Function property key " + ToHex(AsU32(key)) + " is not valid for aggregate functions");
 }
 
+auto ConvertKeepArgumentTypeParameters(DUCKDB_V2_FUNCTION_PROPERTY_KEY key, DUCKDB_V2_FUNCTION_PROPERTY_VALUE value)
+    -> bool {
+	ValidateValueMatchesKey(key, value);
+	switch (value) {
+	case DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS_NO:
+		return false;
+	case DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS_YES:
+		return true;
+	default:
+		ThrowUnknownValue(key, value);
+	}
+}
+
+//! The types whose parameters do not change the physical layout, so that an argument keeps them without a cast
+static auto KeepsTypeParameters(const LogicalType &type) -> bool {
+	switch (type.id()) {
+	case LogicalTypeId::GEOMETRY:
+	case LogicalTypeId::GEOGRAPHY:
+		return !GeoType::HasCRS(type);
+	default:
+		return false;
+	}
+}
+
+void KeepArgumentTypeParameters(vector<LogicalType> &parameter_types, const vector<unique_ptr<Expression>> &arguments) {
+	for (idx_t i = 0; i < arguments.size() && i < parameter_types.size(); i++) {
+		auto &parameter_type = parameter_types[i];
+		auto &argument_type = arguments[i]->GetReturnType();
+		if (argument_type.id() != parameter_type.id() || !KeepsTypeParameters(parameter_type)) {
+			continue;
+		}
+		parameter_type = argument_type;
+	}
+}
+
 static auto GenericPropertyName(const char *name, idx_t name_length) -> string {
 	auto result = ConvertIdentifierName(name, name_length);
 	if (result.empty()) {

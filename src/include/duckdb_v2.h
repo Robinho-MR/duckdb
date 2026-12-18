@@ -684,6 +684,13 @@ typedef enum DUCKDB_V2_FUNCTION_PROPERTY_KEY {
 	DUCKDB_V2_FUNCTION_PROPERTY_COLLATION_HANDLING = 66304,
 
 	/*!
+	 * Scalar and aggregate only. Whether a parameter declared as a parametric type without parameters binds as the type
+	 * of its argument, parameters included, instead of casting the argument to the declared type. Accepts the
+	 * `FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS_*` values. Defaults to `NO`.
+	 */
+	DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS = 66560,
+
+	/*!
 	 * Aggregate only. Whether the aggregate's result depends on the order in which rows are aggregated. Accepts the
 	 * `FUNCTION_PROPERTY_AGG_ORDER_DEPENDENT_*` values. Defaults to `YES`.
 	 */
@@ -742,6 +749,21 @@ typedef enum DUCKDB_V2_FUNCTION_PROPERTY_VALUE {
 
 	//! Collations are ignored by the function.
 	DUCKDB_V2_FUNCTION_PROPERTY_COLLATION_HANDLING_IGNORE = 66306,
+
+	/*!
+	 * Arguments are cast to the declared parameter types (default). A `GEOMETRY('OGC:CRS84')` argument of a `GEOMETRY`
+	 * parameter is cast to `GEOMETRY`, which drops its coordinate reference system.
+	 */
+	DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS_NO = 66560,
+
+	/*!
+	 * After the overload is chosen, a parameter declared as `GEOMETRY` or `GEOGRAPHY` without a coordinate reference
+	 * system takes the type of its argument when the argument has the same type id, so no cast is inserted and the
+	 * callbacks see the argument's coordinate reference system in its type. Other parameters are cast as usual. The
+	 * rule covers only types whose parameters do not change the physical layout, and may be extended to more such
+	 * types. The return type is still the declared one, or the one the resolve types callback sets.
+	 */
+	DUCKDB_V2_FUNCTION_PROPERTY_KEEP_ARGUMENT_TYPE_PARAMETERS_YES = 66561,
 
 	//! The aggregate's result depends on the order in which rows are aggregated (default).
 	DUCKDB_V2_FUNCTION_PROPERTY_AGG_ORDER_DEPENDENT_YES = 196608,
