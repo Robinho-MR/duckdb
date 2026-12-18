@@ -51,6 +51,10 @@ struct ModStore {
 	bool fail_sink = false;
 	//! The row count finalize reports for a delete, if not zero
 	idx_t delete_row_count = 0;
+	//! Enable statement pushdown for every database attached, with a callback that claims nothing
+	bool statement_pushdown = false;
+	//! The SQL of every modification offered for pushdown, one per line
+	std::string offered;
 };
 
 struct CatalogState {
@@ -90,10 +94,30 @@ void Attach(duckdb_v2_vcatalog_attach_info_handle info, duckdb_v2_vcatalog_datab
 	if (duckdb_v2_vcatalog_database_get_user_data(database, &user_data, err) != DUCKDB_V2_ERROR_NONE) {
 		return;
 	}
-	duckdb_v2_opaque state = {new CatalogState {static_cast<ModStore *>(user_data)}, DestroyCatalogState, nullptr};
+	auto store = static_cast<ModStore *>(user_data);
+	duckdb_v2_opaque state = {new CatalogState {store}, DestroyCatalogState, nullptr};
 	if (duckdb_v2_vcatalog_attach_set_catalog_state(info, &state, err) != DUCKDB_V2_ERROR_NONE) {
 		DestroyCatalogState(state.ptr);
+		return;
 	}
+	if (store->statement_pushdown) {
+		duckdb_v2_vcatalog_attach_enable_statement_pushdown(info, err);
+	}
+}
+
+// Records what it is offered and claims nothing
+void QueryPushdown(duckdb_v2_vcatalog_query_pushdown_info_handle info, duckdb_v2_vcatalog_database_handle database,
+                   duckdb_v2_vcatalog_transaction_handle, duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
+	void *user_data = nullptr;
+	const char *sql = nullptr;
+	idx_t sql_length = 0;
+	if (duckdb_v2_vcatalog_database_get_user_data(database, &user_data, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_query_pushdown_get_sql(info, &sql, &sql_length, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &store = *static_cast<ModStore *>(user_data);
+	std::lock_guard<std::mutex> guard(store.lock);
+	store.offered += std::string(sql, sql_length) + "\n";
 }
 
 void Begin(duckdb_v2_vcatalog_transaction_begin_info_handle, duckdb_v2_vcatalog_database_handle,
@@ -607,6 +631,7 @@ duckdb_v2_vcatalog_handle MakeVCatalog(duckdb_v2_factory_handle factory, std::st
 	REQUIRE(duckdb_v2_vcatalog_set_schema_list_callback(vcatalog, SchemaList, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_table_find_callback(vcatalog, TableFind, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_table_list_callback(vcatalog, TableList, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_set_query_pushdown_callback(vcatalog, QueryPushdown, nullptr) == DUCKDB_V2_ERROR_NONE);
 	if (modifiable) {
 		REQUIRE(duckdb_v2_vcatalog_set_table_modify_begin_callback(vcatalog, ModifyBegin, nullptr) ==
 		        DUCKDB_V2_ERROR_NONE);
@@ -732,6 +757,42 @@ TEST_CASE("V2 vcatalog modify: updates and deletes receive the row identity", "[
 		REQUIRE(Rows(f.store) == "2:20 3:30");
 	}
 	REQUIRE(f.store.modify_states_destroyed == f.store.begins.size());
+}
+
+TEST_CASE("V2 vcatalog modify: a modification left to DuckDB by pushdown runs through the modify callbacks",
+          "[capi_v2][vcatalog]") {
+	ModStore store;
+	store.statement_pushdown = true;
+	EnvFixture fx;
+	REQUIRE(duckdb_v2_connection_register_vcatalog(fx.conn, MakeVCatalog(fx.factory, "vmod", store, true), nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(fx.conn, "ATTACH 'x' AS db (TYPE vmod)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(Changed(fx.conn, "INSERT INTO db.keyed VALUES (4, 40)") == 1);
+	REQUIRE(Changed(fx.conn, "UPDATE db.keyed SET v = v + 1 WHERE k >= 3") == 2);
+	REQUIRE(Changed(fx.conn, "DELETE FROM db.keyed WHERE k = 1") == 1);
+	CAPTURE(store.offered);
+	REQUIRE(store.offered.find("INSERT INTO keyed") != std::string::npos);
+	REQUIRE(store.offered.find("UPDATE keyed") != std::string::npos);
+	REQUIRE(store.offered.find("DELETE FROM keyed") != std::string::npos);
+	REQUIRE(store.begins == std::vector<std::string> {"INSERT k v", "UPDATE v|shard k", "DELETE|shard k"});
+	REQUIRE(Rows(store) == "2:20 3:31 4:41");
+
+	// The query of a declined INSERT ... SELECT is still offered on its own
+	store.offered.clear();
+	REQUIRE(Changed(fx.conn, "INSERT INTO db.keyed SELECT k + 10, v FROM db.keyed WHERE k = 2") == 1);
+	CAPTURE(store.offered);
+	REQUIRE(store.offered.rfind("INSERT INTO keyed", 0) == 0);
+	REQUIRE(store.offered.find("\nSELECT") != std::string::npos);
+	REQUIRE(Rows(store) == "2:20 3:31 4:41 12:20");
+
+	// Without the modify callbacks, it fails as it does without pushdown
+	ModStore read_only;
+	read_only.statement_pushdown = true;
+	REQUIRE(duckdb_v2_connection_register_vcatalog(fx.conn, MakeVCatalog(fx.factory, "vread", read_only, false),
+	                                               nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(fx.conn, "ATTACH 'x' AS ro (TYPE vread)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(ErrorText(fx.conn, "DELETE FROM ro.keyed").find("DELETE is not supported") != std::string::npos);
+	REQUIRE(read_only.offered.find("DELETE FROM keyed") != std::string::npos);
 }
 
 TEST_CASE("V2 vcatalog modify: a sink error fails the statement and rolls back", "[capi_v2][vcatalog]") {
