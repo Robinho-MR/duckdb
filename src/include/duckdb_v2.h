@@ -5022,6 +5022,378 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_destroy(duckdb_v2_file_handle *file)
 /* --- Struct definitions for file system --- */
 
 /* ============================================================================
+ * MODULE: forwarding database type
+ * ============================================================================ */
+
+/* --- Enums for forwarding database type --- */
+
+/* --- Struct forward declarations for forwarding database type --- */
+
+/* --- Types for forwarding database type --- */
+
+/*!
+ * An owned opaque handle to a forwarding database type being built. Created with
+ * `duckdb_v2_forwarding_database_type_create()`, configured with the setters, made available with
+ * `duckdb_v2_extension_register_forwarding_database_type()`, and destroyed with
+ * `duckdb_v2_forwarding_database_type_destroy()`.
+ */
+typedef struct _duckdb_v2_forwarding_database_type {
+	void *internal_ptr;
+} * duckdb_v2_forwarding_database_type_handle;
+
+/*!
+ * A borrowed opaque handle to the `ATTACH` a forwarding database type serves: its name, path and options, and the
+ * forward. Valid only for the duration of the attach callback.
+ */
+typedef struct _duckdb_v2_forwarding_attach_info {
+	void *internal_ptr;
+} * duckdb_v2_forwarding_attach_info_handle;
+
+/* --- Constants for forwarding database type --- */
+
+/* --- Function pointer typedefs for forwarding database type --- */
+
+typedef void (*duckdb_v2_forwarding_attach_callback_fn)(duckdb_v2_forwarding_attach_info_handle info,
+                                                        duckdb_v2_context_handle context, void *user_data,
+                                                        duckdb_v2_error_info_handle *err);
+
+/* --- Functions for forwarding database type --- */
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates a new forwarding database type through a factory.
+ *
+ * The caller owns the returned handle and must destroy it with `duckdb_v2_forwarding_database_type_destroy()`, also
+ * after registration. The type can only be registered on the instance the factory belongs to.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param factory The factory to create the type through.
+ * @param type On success, receives the newly created type. Owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_forwarding_database_type_create(duckdb_v2_factory_handle factory,
+                                                                       duckdb_v2_forwarding_database_type_handle *type,
+                                                                       duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the name of the type, as `ATTACH ... (TYPE <name>)` names it. Required.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param type The type to configure.
+ * @param name The name. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_forwarding_database_type_set_name(duckdb_v2_forwarding_database_type_handle type,
+                                                                         const char *name, idx_t name_length,
+                                                                         duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the attach callback. Required. It must forward the attach with `duckdb_v2_forwarding_attach_forward()` exactly
+ * once, or report an error.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param type The type to configure.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_forwarding_database_type_set_attach_callback(
+    duckdb_v2_forwarding_database_type_handle type, duckdb_v2_forwarding_attach_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets arbitrary user data on the type, handed to its attach callback.
+ *
+ * The opaque handle bundles the pointer with an optional destructor, invoked when the data is no longer needed: when
+ * the type handle is destroyed without being registered, or when the instance it is registered on closes.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param type The type to set the user data of.
+ * @param data Opaque handle bundling the user data pointer plus an optional destructor.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_forwarding_database_type_set_user_data(
+    duckdb_v2_forwarding_database_type_handle type, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Registers the forwarding database type on the loading extension's instance, attributed to the extension: the
+ * `extension_name` column of `duckdb_storage_extensions()` names it.
+ *
+ * Fails with `ERROR_INPUT_INVALID` when the name or the attach callback is missing, or when a database type of the name
+ * is registered already. The caller still owns the handle after registration and must destroy it with
+ * `duckdb_v2_forwarding_database_type_destroy()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param extension The extension being loaded.
+ * @param type The type to register.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_extension_register_forwarding_database_type(
+    duckdb_v2_extension_handle extension, duckdb_v2_forwarding_database_type_handle type,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys a forwarding database type handle and sets it to NULL. A registered type is not affected.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param type The type handle to destroy. Null-safe.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_forwarding_database_type_destroy(duckdb_v2_forwarding_database_type_handle *type);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads the name the database is attached under: the alias of `ATTACH ... AS <alias>`, or else the name DuckDB derived
+ * from the path.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The attach.
+ * @param name Receives a pointer to the name. Borrowed, valid for the duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_forwarding_attach_get_name(duckdb_v2_forwarding_attach_info_handle info,
+                                                                  const char **name, idx_t *name_length,
+                                                                  duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads the path the attach is forwarded with: the path of the `ATTACH` with a leading `<type>:` prefix removed, until
+ * `duckdb_v2_forwarding_attach_set_path()` replaces it.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The attach.
+ * @param path Receives a pointer to the path. Borrowed, valid until the path is set or the callback returns.
+ * @param path_length Receives the length of `*path` in bytes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_forwarding_attach_get_path(duckdb_v2_forwarding_attach_info_handle info,
+                                                                  const char **path, idx_t *path_length,
+                                                                  duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Replaces the path the attach is forwarded with.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The attach.
+ * @param path The path. Borrowed and copied.
+ * @param path_length The length of `path` in bytes. `path` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_forwarding_attach_set_path(duckdb_v2_forwarding_attach_info_handle info,
+                                                                  const char *path, idx_t path_length,
+                                                                  duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads the path exactly as the `ATTACH` statement gave it, before a `<type>:` prefix was removed. A database attached
+ * other than by a statement has none: `present` then receives false.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The attach.
+ * @param path Receives a pointer to the path. Borrowed, valid for the duration of the callback.
+ * @param path_length Receives the length of `*path` in bytes.
+ * @param present Receives whether the statement gave a path.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_forwarding_attach_get_original_path(duckdb_v2_forwarding_attach_info_handle info,
+                                                                           const char **path, idx_t *path_length,
+                                                                           bool *present,
+                                                                           duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads how many options the attach is forwarded with: the options of the `ATTACH` but those DuckDB interprets itself,
+ * such as `TYPE` and `READ_ONLY`, as changed by the callback so far.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The attach.
+ * @param count Receives the number of options.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_forwarding_attach_get_option_count(duckdb_v2_forwarding_attach_info_handle info,
+                                                                          idx_t *count,
+                                                                          duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads the name of an option, in the case the statement spelled it. The order is unspecified and changes when an
+ * option is set or removed. Fails with `ERROR_INPUT_OUT_OF_RANGE` when the index is out of range.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The attach.
+ * @param index The index of the option, in `[0, count)`.
+ * @param name Receives a pointer to the name. Borrowed, valid until an option is set or removed.
+ * @param name_length Receives the length of `*name` in bytes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_forwarding_attach_get_option_name(duckdb_v2_forwarding_attach_info_handle info,
+                                                                         idx_t index, const char **name,
+                                                                         idx_t *name_length,
+                                                                         duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads the value of an option, by its name in exactly the case the statement spelled it. An option of no such name has
+ * no value: `present` then receives false and `value` is left untouched.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The attach.
+ * @param name The name of the option. Borrowed for the duration of the call.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param value Receives the value, if present. Owned by the caller; destroy via `duckdb_v2_value_destroy()`.
+ * @param present Receives whether the option exists.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_forwarding_attach_get_option(duckdb_v2_forwarding_attach_info_handle info,
+                                                                    const char *name, idx_t name_length,
+                                                                    duckdb_v2_value_handle *value, bool *present,
+                                                                    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets an option the attach is forwarded with, under exactly the name given: an option whose name differs only in case
+ * is a different option, and is kept.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The attach.
+ * @param name The name of the option. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param value The value. Borrowed and copied.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_forwarding_attach_set_option(duckdb_v2_forwarding_attach_info_handle info,
+                                                                    const char *name, idx_t name_length,
+                                                                    duckdb_v2_value_handle value,
+                                                                    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Removes an option, by its name in exactly the case the statement spelled it, so the attach is forwarded without it.
+ * Removing an option that does not exist does nothing.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The attach.
+ * @param name The name of the option. Borrowed for the duration of the call.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_forwarding_attach_remove_option(duckdb_v2_forwarding_attach_info_handle info,
+                                                                       const char *name, idx_t name_length,
+                                                                       duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Attaches the database through another database type, with the path and options as they are now. Runs the target's
+ * attach at once and reports its error, which the callback can replace with one of its own.
+ *
+ * Fails with `ERROR_CONFIGURATION_INVALID` when no database type of the name is registered, or it does not attach, and
+ * with `ERROR_INPUT_INVALID` when the attach was forwarded already or the name is that of the type itself.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The attach.
+ * @param type_name The name of the database type to forward to. Borrowed for the duration of the call.
+ * @param type_name_length The length of `type_name` in bytes. `type_name` must be valid UTF-8, need not be
+ * null-terminated, and may be NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_forwarding_attach_forward(duckdb_v2_forwarding_attach_info_handle info,
+                                                                 const char *type_name, idx_t type_name_length,
+                                                                 duckdb_v2_error_info_handle *err);
+#endif
+
+/* --- Struct definitions for forwarding database type --- */
+
+/* ============================================================================
  * MODULE: function
  * ============================================================================ */
 
