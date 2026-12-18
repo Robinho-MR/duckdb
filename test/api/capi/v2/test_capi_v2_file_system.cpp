@@ -222,6 +222,10 @@ TEST_CASE("V2 file system: open refusals", "[capi_v2][file_system]") {
 	auto missing = duckdb::TestCreatePath("v2_fs_missing.bin");
 	REQUIRE(FsTryOpen(fs, missing, {DUCKDB_V2_FILE_FLAG_READ}, &handle) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(handle == nullptr);
+	// A caller that takes a missing file as no file still learns that it is missing.
+	REQUIRE(FsTryOpen(fs, missing, {DUCKDB_V2_FILE_FLAG_READ, DUCKDB_V2_FILE_FLAG_NULL_IF_NOT_EXISTS}, &handle) ==
+	        DUCKDB_V2_ERROR_IO_FILE_NOT_FOUND);
+	REQUIRE(handle == nullptr);
 
 	// An open without flags cannot say whether the file is being read or written.
 	auto path = duckdb::TestCreatePath("v2_fs_flags.bin");

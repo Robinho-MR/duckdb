@@ -7698,6 +7698,10 @@ enum class FileFlags : uint8_t {
 	/// Do not log the file's operations to the `FileSystem` log, as for the engine's own log files. A file system that
 	/// forwards to another passes it on. Unstable API.
 	DISABLE_LOGGING = 12,
+	/// The caller takes a missing file as no file: an open still reports it as `FileNotFoundException`, which the
+	/// engine turns into no file. A file system can tell a missing file from a failure the caller sees as it is, such
+	/// as an HTTP 404 it would otherwise report as an HTTP error. Unstable API.
+	NULL_IF_NOT_EXISTS = 13,
 };
 
 /// What a path refers to, as a stat or a listing reports it. Unstable API.

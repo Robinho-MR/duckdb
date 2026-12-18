@@ -3655,6 +3655,14 @@ typedef enum DUCKDB_V2_FILE_FLAG {
 	 * forwards to another passes it on.
 	 */
 	DUCKDB_V2_FILE_FLAG_DISABLE_LOGGING = 12,
+
+	/*!
+	 * The caller takes a missing file as no file rather than as a failure. The open still reports a missing file as
+	 * `ERROR_IO_FILE_NOT_FOUND`, and the engine turns that into no file for the callers that asked for it. A file
+	 * system can use the flag to tell a missing file from a failure that the caller is to see as it is, such as an HTTP
+	 * 404 it would otherwise report as an HTTP error; one that forwards to another passes it on.
+	 */
+	DUCKDB_V2_FILE_FLAG_NULL_IF_NOT_EXISTS = 13,
 	DUCKDB_V2_FILE_FLAG_MAX_ENUM = 0x7FFFFFFF,
 } DUCKDB_V2_FILE_FLAG;
 
@@ -3860,7 +3868,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_connection_get_file_system(duckdb_v2_conn
  *
  * Failure to open -- a missing file without `FILE_FLAG_CREATE`, insufficient permissions, an existing file under
  * `FILE_FLAG_EXCLUSIVE_CREATE` -- is reported as an error. A missing file is reported as `ERROR_IO_FILE_NOT_FOUND`, and
- * an existing file under `FILE_FLAG_EXCLUSIVE_CREATE` as `ERROR_IO_FILE_EXISTS`.
+ * an existing file under `FILE_FLAG_EXCLUSIVE_CREATE` as `ERROR_IO_FILE_EXISTS`. `FILE_FLAG_NULL_IF_NOT_EXISTS` does
+ * not change this: it passes on to the file system that a missing file is no failure to this caller.
  *
  * Flag combinations that contradict each other, such as naming neither read nor write or combining `FILE_FLAG_CREATE`
  * with `FILE_FLAG_CREATE_NEW`, are a programming error rather than a supported input. An assertion build catches them;

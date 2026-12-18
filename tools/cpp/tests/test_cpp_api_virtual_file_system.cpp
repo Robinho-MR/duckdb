@@ -43,6 +43,7 @@ struct MemStore {
 	int reads_had_instance_context = 0;
 	int reads_refused_state = 0;
 	std::string last_open_value;
+	bool last_open_null_if_not_exists = false;
 };
 
 // The per-file state: which file, in which store.
@@ -124,6 +125,7 @@ auto MemOpen(VirtualFileSystem::OpenInput &input) -> std::unique_ptr<VirtualFile
 	std::lock_guard<std::mutex> guard(store.lock);
 	// What the open saw, for the test to assert on.
 	store.opens++;
+	store.last_open_null_if_not_exists = input.HasFlag(FileFlags::NULL_IF_NOT_EXISTS);
 	auto context = input.TryGetContext();
 	if (context && context->GetScope() == ContextScope::CONNECTION) {
 		store.open_had_context++;
@@ -440,6 +442,11 @@ TEST_CASE("Stable C++ API: virtual file system callback errors and open values",
 	REQUIRE_THROWS_MATCHES(fs.OpenFile("mem://missing.csv", {FileFlags::READ}), Exception,
 	                       HasErrorCode(DUCKDB_V2_ERROR_IO_FILE_NOT_FOUND));
 	REQUIRE_THROWS_WITH(fs.OpenFile("mem://missing.csv", {FileFlags::READ}), Catch::Contains("mem: no such file"));
+	REQUIRE(!store.last_open_null_if_not_exists);
+	// The open sees a caller that takes a missing file as no file, which still learns that the file is missing.
+	REQUIRE_THROWS_MATCHES(fs.OpenFile("mem://missing.csv", {FileFlags::READ, FileFlags::NULL_IF_NOT_EXISTS}),
+	                       Exception, HasErrorCode(DUCKDB_V2_ERROR_IO_FILE_NOT_FOUND));
+	REQUIRE(store.last_open_null_if_not_exists);
 
 	// An exclusive create of an existing file is a typed exception of its own.
 	REQUIRE_THROWS_AS(
