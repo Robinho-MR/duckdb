@@ -987,6 +987,11 @@ ResultColumnMapping MultiFileColumnMapper::CreateColumnMappingByMapper(const Col
 		    global_id.IsPushdownExtract()
 		        ? GetPushdownExtractMapping(context, global_column, global_id, local_columns, mapper, true)
 		        : PushdownExtractMapping::PUSHDOWN;
+		if (extract_mapping == PushdownExtractMapping::PUSHDOWN && global_id.IsPushdownExtract() &&
+		    reader_data.timestamp_as_utc && TypeVisitor::Contains(global_column.type, LogicalTypeId::TIMESTAMP_TZ)) {
+			// an extracted field is converted by the reader, so map the whole column to convert it after the read
+			extract_mapping = PushdownExtractMapping::WHOLE_COLUMN;
+		}
 		if (extract_mapping == PushdownExtractMapping::NULL_VALUE) {
 			reader_data.expressions.push_back(make_uniq<BoundConstantExpression>(Value(global_id.GetScanType())));
 			continue;
@@ -1614,7 +1619,25 @@ static bool IsNaiveTimestamp(const LogicalType &type) {
 }
 
 static bool ReadsNaiveTimestampAsInstant(const LogicalType &source, const LogicalType &target) {
-	return TypeVisitor::Contains(source, IsNaiveTimestamp) && TypeVisitor::Contains(target, LogicalTypeId::TIMESTAMP_TZ);
+	return TypeVisitor::Contains(source, IsNaiveTimestamp) &&
+	       TypeVisitor::Contains(target, LogicalTypeId::TIMESTAMP_TZ);
+}
+
+struct NaiveTimestampAsUtcCastInfo : public BindCastInfo {
+	explicit NaiveTimestampAsUtcCastInfo(ClientContext &context) : context(context) {
+	}
+	ClientContext &context;
+};
+
+//! The built-in cast for a naive timestamp to TIMESTAMP WITH TIME ZONE, the configured cast for anything else
+static BoundCastInfo BindNaiveTimestampAsUtcCast(BindCastInput &input, const LogicalType &source,
+                                                 const LogicalType &target) {
+	if (ReadsNaiveTimestampAsInstant(source, target)) {
+		return nullptr;
+	}
+	auto &context = input.info->Cast<NaiveTimestampAsUtcCastInfo>().context;
+	GetCastFunctionInput get_input(context);
+	return CastFunctionSet::Get(context).GetCastFunction(source, target, get_input);
 }
 
 //! Bind the conversions of naive timestamps to TIMESTAMP WITH TIME ZONE with the built-in casts, which take the stored
@@ -1626,15 +1649,18 @@ static void ReadNaiveTimestampsAsUtc(ClientContext &context, unique_ptr<Expressi
 		auto target = BoundCastExpression::TargetType(cast);
 		if (ReadsNaiveTimestampAsInstant(source, target)) {
 			auto try_cast = BoundCastExpression::IsTryCast(cast);
-			CastFunctionSet builtin_casts;
+			// nested casts bind their children through the same set
+			CastFunctionSet utc_casts;
+			utc_casts.RegisterCastFunction(LogicalType::ANY, LogicalType::ANY, BindNaiveTimestampAsUtcCast,
+			                               make_shared_ptr<NaiveTimestampAsUtcCastInfo>(context));
 			GetCastFunctionInput get_input(context);
-			auto bound_cast = builtin_casts.GetCastFunction(source, target, get_input);
+			auto bound_cast = utc_casts.GetCastFunction(source, target, get_input);
 			expr = BoundCastExpression::Create(std::move(BoundCastExpression::ChildMutable(cast)), target,
 			                                   std::move(bound_cast), try_cast);
 		}
 	}
-	ExpressionIterator::EnumerateChildren(*expr,
-	                                      [&](unique_ptr<Expression> &child) { ReadNaiveTimestampsAsUtc(context, child); });
+	ExpressionIterator::EnumerateChildren(
+	    *expr, [&](unique_ptr<Expression> &child) { ReadNaiveTimestampsAsUtc(context, child); });
 }
 
 ReaderInitializeType MultiFileColumnMapper::CreateMapping(MultiFileColumnMappingMode mapping_mode) {

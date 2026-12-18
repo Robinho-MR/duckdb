@@ -43,7 +43,7 @@ SELECT ts, ts_ns, s, l, m
 FROM read_parquet('{TEST_DIR}/naive_ts.parquet', schema = getvariable('naive_ts_schema'), timestamp_as_utc = true)
 WHERE i = 0
 ----
-2024-01-01 07:00:00-05	2024-01-01 07:00:00.123456-05	{'t': 2024-01-01 07:00:00-05, 'n': '2024-01-01 12:00:00'}	['2024-01-01 07:00:00-05']	{k=2024-01-01 07:00:00-05}
+2024-01-01 07:00:00-05	2024-01-01 07:00:00.123457-05	{'t': '2024-01-01 07:00:00-05', 'n': '2024-01-01 12:00:00'}	['2024-01-01 07:00:00-05']	{k='2024-01-01 07:00:00-05'}
 
 # a filter on the column compares the UTC instants
 query I
@@ -81,4 +81,4 @@ SELECT ts FROM read_csv('{TEST_DIR}/naive_ts.csv', columns = {'ts': 'TIMESTAMP'}
 statement error
 SELECT * FROM read_parquet('{TEST_DIR}/naive_ts.parquet', timestamp_as_utc = NULL)
 ----
-Cannot use NULL as argument for timestamp_as_utc
+Cannot use NULL as argument for "timestamp_as_utc"

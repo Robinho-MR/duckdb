@@ -1,0 +1,39 @@
+# name: test/sql/multi_file/multi_file_timestamp_as_utc_nested.test
+# description: timestamp_as_utc on struct fields mapped by a schema with children, next to fields cast by an extension
+# group: [multi_file]
+
+require parquet
+
+require icu
+
+require json
+
+statement ok
+SET TimeZone = 'America/New_York'
+
+statement ok
+COPY (
+	SELECT {'t': TIMESTAMP '2024-01-01 12:00:00', 'j': '{"a": 1}'} AS s,
+	       [{'t': TIMESTAMP '2024-01-01 12:00:00'}] AS l
+) TO '{TEST_DIR}/naive_ts_nested.parquet'
+
+statement ok
+SET VARIABLE nested_schema = MAP {
+	's': {name: 's', type: 'STRUCT(t TIMESTAMPTZ, j JSON)', default_value: NULL, children: MAP {
+		't': {name: 't', type: 'TIMESTAMPTZ', default_value: NULL, children: NULL},
+		'j': {name: 'j', type: 'JSON', default_value: NULL, children: NULL}}},
+	'l': {name: 'l', type: 'STRUCT(t TIMESTAMPTZ)[]', default_value: NULL, children: MAP {
+		'element': {name: 'element', type: 'STRUCT(t TIMESTAMPTZ)', default_value: NULL, children: MAP {
+			't': {name: 't', type: 'TIMESTAMPTZ', default_value: NULL, children: NULL}}}}}
+}
+
+query III
+SELECT s.t, s.j->>'a', l[1].t
+FROM read_parquet('{TEST_DIR}/naive_ts_nested.parquet', schema = getvariable('nested_schema'), timestamp_as_utc = true)
+----
+2024-01-01 07:00:00-05	1	2024-01-01 07:00:00-05
+
+query I
+SELECT s.t FROM read_parquet('{TEST_DIR}/naive_ts_nested.parquet', schema = getvariable('nested_schema'))
+----
+2024-01-01 12:00:00-05
