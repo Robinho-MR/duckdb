@@ -702,7 +702,33 @@ public:
 		}
 	}
 
+	//! Whether the query calls a table function of this catalog: DuckDB evaluates those, the backing store does not
+	//! know them
+	bool CallsOwnFunction(const QueryNode &node) const {
+		bool found = false;
+		auto copy = node.Copy();
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(
+		    *copy, [](unique_ptr<ParsedExpression> &) {},
+		    [&](TableRef &ref) {
+			    if (ref.type != TableReferenceType::TABLE_FUNCTION) {
+				    return;
+			    }
+			    auto &function = ref.Cast<TableFunctionRef>().function;
+			    if (!function || function->GetExpressionClass() != ExpressionClass::FUNCTION) {
+				    return;
+			    }
+			    auto &path = function->Cast<FunctionExpression>().GetQualifiedName().Path();
+			    for (idx_t i = 0; i + 1 < path.size(); i++) {
+				    found = found || path[i] == GetName();
+			    }
+		    });
+		return found;
+	}
+
 	bool SupportsPushdown(const QueryNode &node) override {
+		if (CallsOwnFunction(node)) {
+			return false;
+		}
 		if (statement_pushdown) {
 			return true;
 		}
@@ -3980,9 +4006,14 @@ static void CV2WalkBaseTables(TableRef &ref, const identifier_set_t &cte_scope, 
 		CV2WalkBaseTables(*ref.Cast<SubqueryRef>().subquery->node, cte_scope, callback);
 		break;
 	default:
+		// the iterator visits the nested references itself, and this one last
 		ParsedExpressionIterator::EnumerateTableRefChildren(
 		    ref, [&](unique_ptr<ParsedExpression> &child) { CV2WalkBaseTables(*child, cte_scope, callback); },
-		    [&](TableRef &child) { CV2WalkBaseTables(child, cte_scope, callback); });
+		    [&](TableRef &child) {
+			    if (child.type == TableReferenceType::BASE_TABLE) {
+				    callback(child.Cast<BaseTableRef>(), cte_scope);
+			    }
+		    });
 		break;
 	}
 }

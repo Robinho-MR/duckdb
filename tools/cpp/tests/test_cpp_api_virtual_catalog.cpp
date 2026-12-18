@@ -2266,6 +2266,7 @@ void FnTimesTenExec(ScalarFunction::ExecInput &input) {
 struct FnObserved {
 	std::string last_macro_sql;
 	idx_t drops = 0;
+	idx_t pushdowns = 0;
 };
 FnObserved fn_observed;
 
@@ -2346,10 +2347,17 @@ class FnDatabase final : public VirtualDatabase {
 public:
 	explicit FnDatabase(VirtualCatalog::AttachInput &input)
 	    : VirtualDatabase(input), main(*this, input.GetContext().GetFactory()) {
+		if (input.GetOption("pushdown")) {
+			input.EnableQueryPushdown();
+			input.EnableStatementPushdown();
+		}
 	}
 
 	std::unique_ptr<VirtualCatalogTransaction> BeginTransaction(BeginTransactionInput &) override {
 		return std::make_unique<BareTransaction>();
+	}
+	void PushdownQuery(QueryPushdownInput &) override {
+		fn_observed.pushdowns++;
 	}
 	VirtualSchemaEntry *FindSchema(SchemaFindInput &input) override {
 		return input.GetName() == "main" ? &main : nullptr;
@@ -2385,6 +2393,12 @@ TEST_CASE("Stable C++API: virtual catalog functions and macros", "[cpp_api][cpp_
 		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM snapshots()") == 3);
 		REQUIRE(QueryBigint(conn, "SELECT times_ten(abs(-2))") == 20);
 		conn.Execute("USE memory").Drain();
+	}
+	SECTION("a query that calls a function of the catalog is not pushed down") {
+		conn.Execute("ATTACH 'x' AS pushed (TYPE vfn, pushdown true)").Drain();
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM pushed.set_option('a', 1) WHERE o = 'a'") == 1);
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM pushed.main.snapshots()") == 3);
+		REQUIRE(fn_observed.pushdowns == 0);
 	}
 	SECTION("a scalar function is not a table function") {
 		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM lake.times_ten(1)").Drain(),
@@ -2483,6 +2497,9 @@ TEST_CASE("Stable C++API: virtual catalog statement pushdown and CONNECT", "[cpp
 		                    Catch::Matchers::Contains("did not take the statement"));
 		REQUIRE(observed.pushdown_sql.find("UPDATE main.numbers") != std::string::npos);
 		REQUIRE(observed.pushdown_columns.empty());
+		// references other than tables, joins and subqueries
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.main.numbers, (VALUES (1), (2)) v(x)") == 10);
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.main.numbers, range(2)") == 10);
 		observed.claim_pushdown = true;
 		conn.Execute("CREATE TABLE mem.main.remote_only(i INTEGER)").Drain();
 		REQUIRE(observed.pushdown_kind == Kind::STATEMENT);
