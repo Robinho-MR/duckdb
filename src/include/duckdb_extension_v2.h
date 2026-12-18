@@ -2369,6 +2369,11 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_set_window_init_callback)
 	(duckdb_v2_aggregate_function_handle function, duckdb_v2_aggregate_function_window_init_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_stats_get_max_cardinality)
+	(duckdb_v2_aggregate_function_stats_info_handle info, bool *has_max_cardinality, idx_t *max_cardinality,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_stats_set_bind_data)
+	(duckdb_v2_aggregate_function_stats_info_handle info, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_update_get_arena)
 	(duckdb_v2_aggregate_function_update_info_handle info, duckdb_v2_arena_handle *arena,
 	 duckdb_v2_error_info_handle *err);
@@ -2416,6 +2421,8 @@ typedef struct {
 	(duckdb_v2_context_handle context, uint64_t *seed, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_context_random_set_seed)
 	(duckdb_v2_context_handle context, uint64_t seed, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_stats_set_bind_data)
+	(duckdb_v2_scalar_function_stats_info_handle info, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_window_partition_get_info)
 	(duckdb_v2_window_partition_handle partition, duckdb_v2_window_partition_info *out_info,
 	 duckdb_v2_error_info_handle *err);
@@ -5440,6 +5447,13 @@ typedef struct {
 	duckdb_ext_api.duckdb_v2_aggregate_function_set_window_init_callback
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_stats_get_max_cardinality                                                         \
+	duckdb_ext_api.duckdb_v2_aggregate_function_stats_get_max_cardinality
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_stats_set_bind_data duckdb_ext_api.duckdb_v2_aggregate_function_stats_set_bind_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_aggregate_function_update_get_arena duckdb_ext_api.duckdb_v2_aggregate_function_update_get_arena
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -5506,6 +5520,9 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_context_random_set_seed duckdb_ext_api.duckdb_v2_context_random_set_seed
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_scalar_function_stats_set_bind_data duckdb_ext_api.duckdb_v2_scalar_function_stats_set_bind_data
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_window_partition_get_info duckdb_ext_api.duckdb_v2_window_partition_get_info

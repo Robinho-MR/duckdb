@@ -4363,6 +4363,13 @@ void *ScalarFunction::StatsInput::GetBindDataInternal() const {
 	return RequireBindData(bind_data);
 }
 
+void ScalarFunction::StatsInput::SetBindDataInternal(void *data, bool (*equals)(void *a, void *b),
+                                                     void (*destructor)(void *)) {
+	duckdb_v2_opaque opaque {data, destructor, equals};
+	CheckedAPICall(duckdb_v2_scalar_function_stats_set_bind_data,
+	               static_cast<duckdb_v2_scalar_function_stats_info_handle>(args), &opaque);
+}
+
 void *ScalarFunction::StatsInput::GetUserDataInternal() const {
 	void *user_data = nullptr;
 	CheckedAPICall(duckdb_v2_scalar_function_stats_get_user_data,
@@ -5179,6 +5186,25 @@ void *AggregateFunction::StatsInput::GetBindDataInternal() const {
 	CheckedAPICall(duckdb_v2_aggregate_function_stats_get_bind_data,
 	               static_cast<duckdb_v2_aggregate_function_stats_info_handle>(args), &bind_data);
 	return RequireAggregateBindData(bind_data);
+}
+
+auto AggregateFunction::StatsInput::GetMaxCardinality() const -> std::optional<idx_t> {
+	bool has_max_cardinality = false;
+	idx_t max_cardinality = 0;
+	CheckedAPICall(duckdb_v2_aggregate_function_stats_get_max_cardinality,
+	               static_cast<duckdb_v2_aggregate_function_stats_info_handle>(args), &has_max_cardinality,
+	               &max_cardinality);
+	if (!has_max_cardinality) {
+		return std::nullopt;
+	}
+	return max_cardinality;
+}
+
+void AggregateFunction::StatsInput::SetBindDataInternal(void *data, bool (*equals)(void *a, void *b),
+                                                        void (*destructor)(void *)) {
+	duckdb_v2_opaque opaque {data, destructor, equals};
+	CheckedAPICall(duckdb_v2_aggregate_function_stats_set_bind_data,
+	               static_cast<duckdb_v2_aggregate_function_stats_info_handle>(args), &opaque);
 }
 
 void *AggregateFunction::StatsInput::GetUserDataInternal() const {
@@ -10783,6 +10809,912 @@ auto ColumnDescription::HasGenerated() const -> bool {
 	bool result = false;
 	CheckedAPICall(duckdb_v2_column_description_has_generated, handle(), &result);
 	return result;
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Sort keys and hashes
+//----------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+// The storage a sort key or hash reads a type as: the engine's physical type.
+enum class KeyKind : uint8_t {
+	BOOL,
+	INT8,
+	INT16,
+	INT32,
+	INT64,
+	UINT8,
+	UINT16,
+	UINT32,
+	UINT64,
+	INT128,
+	UINT128,
+	FLOAT,
+	DOUBLE,
+	INTERVAL,
+	VARCHAR,
+	BLOB,
+	STRUCT,
+	LIST,
+	ARRAY
+};
+
+auto ResolveStorageKind(LogicalTypeId id, const LogicalType &type) -> KeyKind {
+	switch (id) {
+	case LogicalTypeId::BOOLEAN:
+		return KeyKind::BOOL;
+	case LogicalTypeId::TINYINT:
+		return KeyKind::INT8;
+	case LogicalTypeId::SMALLINT:
+		return KeyKind::INT16;
+	case LogicalTypeId::SQLNULL:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::DATE:
+		return KeyKind::INT32;
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIME_NS:
+	case LogicalTypeId::TIME_TZ:
+	case LogicalTypeId::TIMESTAMP_SEC:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
+		return KeyKind::INT64;
+	case LogicalTypeId::UTINYINT:
+		return KeyKind::UINT8;
+	case LogicalTypeId::USMALLINT:
+		return KeyKind::UINT16;
+	case LogicalTypeId::UINTEGER:
+		return KeyKind::UINT32;
+	case LogicalTypeId::UBIGINT:
+		return KeyKind::UINT64;
+	case LogicalTypeId::HUGEINT:
+	case LogicalTypeId::UUID:
+		return KeyKind::INT128;
+	case LogicalTypeId::UHUGEINT:
+		return KeyKind::UINT128;
+	case LogicalTypeId::FLOAT:
+		return KeyKind::FLOAT;
+	case LogicalTypeId::DOUBLE:
+		return KeyKind::DOUBLE;
+	case LogicalTypeId::INTERVAL:
+		return KeyKind::INTERVAL;
+	case LogicalTypeId::VARCHAR:
+		return KeyKind::VARCHAR;
+	case LogicalTypeId::BLOB:
+	case LogicalTypeId::BIT:
+	case LogicalTypeId::BIGNUM:
+	case LogicalTypeId::GEOMETRY:
+	case LogicalTypeId::GEOGRAPHY:
+		return KeyKind::BLOB;
+	case LogicalTypeId::DECIMAL:
+		return ResolveStorageKind(type.GetDecimalInternalTypeId(), type);
+	case LogicalTypeId::ENUM:
+		return ResolveStorageKind(type.GetEnumInternalTypeId(), type);
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::TUPLE:
+	case LogicalTypeId::UNION:
+		return KeyKind::STRUCT;
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::MAP:
+		return KeyKind::LIST;
+	case LogicalTypeId::ARRAY:
+		return KeyKind::ARRAY;
+	default:
+		throw NotImplementedException("Sort keys and hashes do not support the type " + type.ToText());
+	}
+}
+
+auto ResolveStorageKind(const LogicalType &type) -> KeyKind {
+	return ResolveStorageKind(type.GetTypeId(), type);
+}
+
+// A vector and its descendants, read once.
+struct VectorTree {
+	explicit VectorTree(const Vector &vector_p) : vector(detail::HandleFactory::Make<Vector>(vector_p.handle())) {
+		auto type = vector.GetLogicalType();
+		kind = ResolveStorageKind(type);
+		if (vector.GetVectorType() == VectorType::OTHER) {
+			vector.Flatten();
+		}
+		view = vector.GetView();
+		switch (kind) {
+		case KeyKind::STRUCT: {
+			const auto child_count = vector.GetChildCount();
+			children.reserve(child_count);
+			for (idx_t i = 0; i < child_count; i++) {
+				children.emplace_back(vector.GetChild(i));
+			}
+			break;
+		}
+		case KeyKind::LIST:
+			children.emplace_back(vector.GetChild(0));
+			break;
+		case KeyKind::ARRAY:
+			array_size = type.GetArraySize();
+			children.emplace_back(vector.GetChild(0));
+			break;
+		default:
+			break;
+		}
+	}
+
+	Vector vector;
+	KeyKind kind;
+	VectorView view {};
+	idx_t array_size = 0;
+	std::vector<VectorTree> children;
+};
+
+constexpr uint8_t SORT_KEY_NULL_FIRST_BYTE = 1;
+constexpr uint8_t SORT_KEY_NULL_LAST_BYTE = 2;
+constexpr uint8_t SORT_KEY_DELIMITER = 0;
+constexpr uint8_t SORT_KEY_BLOB_ESCAPE = 1;
+
+auto SortKeyNullByte(bool nulls_last) -> uint8_t {
+	return nulls_last ? SORT_KEY_NULL_LAST_BYTE : SORT_KEY_NULL_FIRST_BYTE;
+}
+
+auto SortKeyValidByte(bool nulls_last) -> uint8_t {
+	return nulls_last ? SORT_KEY_NULL_FIRST_BYTE : SORT_KEY_NULL_LAST_BYTE;
+}
+
+// Nested values order their NULLs by the direction, whatever the top level asked for.
+auto SortKeyChildNullsLast(bool descending) -> bool {
+	return !descending;
+}
+
+template <class T>
+auto PutBigEndian(std::string &out, T value) -> void {
+	for (idx_t i = sizeof(T); i > 0; i--) {
+		out.push_back(static_cast<char>(static_cast<uint8_t>(value >> (8 * (i - 1)))));
+	}
+}
+
+template <class T>
+auto GetBigEndian(const uint8_t *data) -> T {
+	T value = 0;
+	for (idx_t i = 0; i < sizeof(T); i++) {
+		value = static_cast<T>((value << 8) | data[i]);
+	}
+	return value;
+}
+
+template <class S, class U>
+auto EncodeSigned(std::string &out, S value) -> void {
+	PutBigEndian<U>(out, static_cast<U>(static_cast<U>(value) ^ (static_cast<U>(1) << (sizeof(U) * 8 - 1))));
+}
+
+template <class S, class U>
+auto DecodeSigned(const uint8_t *data) -> S {
+	return static_cast<S>(GetBigEndian<U>(data) ^ (static_cast<U>(1) << (sizeof(U) * 8 - 1)));
+}
+
+auto EncodeFloatBits(float x) -> uint32_t {
+	if (x == 0) {
+		return 1U << 31;
+	}
+	if (x != x) {
+		return UINT32_MAX;
+	}
+	if (x > std::numeric_limits<float>::max()) {
+		return UINT32_MAX - 1;
+	}
+	if (x < -std::numeric_limits<float>::max()) {
+		return 0;
+	}
+	uint32_t bits;
+	std::memcpy(&bits, &x, sizeof(bits));
+	return (bits & (1U << 31)) == 0 ? bits | (1U << 31) : ~bits;
+}
+
+auto DecodeFloatBits(uint32_t input) -> float {
+	if (input == UINT32_MAX) {
+		return std::numeric_limits<float>::quiet_NaN();
+	}
+	if (input == UINT32_MAX - 1) {
+		return std::numeric_limits<float>::infinity();
+	}
+	if (input == 0) {
+		return -std::numeric_limits<float>::infinity();
+	}
+	input = (input & (1U << 31)) ? input ^ (1U << 31) : ~input;
+	float result;
+	std::memcpy(&result, &input, sizeof(result));
+	return result;
+}
+
+auto EncodeDoubleBits(double x) -> uint64_t {
+	if (x == 0) {
+		return 1ULL << 63;
+	}
+	if (x != x) {
+		return UINT64_MAX;
+	}
+	if (x > std::numeric_limits<double>::max()) {
+		return UINT64_MAX - 1;
+	}
+	if (x < -std::numeric_limits<double>::max()) {
+		return 0;
+	}
+	uint64_t bits;
+	std::memcpy(&bits, &x, sizeof(bits));
+	return bits < (1ULL << 63) ? bits + (1ULL << 63) : ~bits;
+}
+
+auto DecodeDoubleBits(uint64_t input) -> double {
+	if (input == UINT64_MAX) {
+		return std::numeric_limits<double>::quiet_NaN();
+	}
+	if (input == UINT64_MAX - 1) {
+		return std::numeric_limits<double>::infinity();
+	}
+	if (input == 0) {
+		return -std::numeric_limits<double>::infinity();
+	}
+	input = (input & (1ULL << 63)) ? input ^ (1ULL << 63) : ~input;
+	double result;
+	std::memcpy(&result, &input, sizeof(result));
+	return result;
+}
+
+auto EncodeLeafValue(const VectorTree &tree, idx_t idx, std::string &out) -> void {
+	switch (tree.kind) {
+	case KeyKind::BOOL:
+		out.push_back(tree.view.Data<bool>()[idx] ? 1 : 0);
+		break;
+	case KeyKind::INT8:
+		EncodeSigned<int8_t, uint8_t>(out, tree.view.Data<int8_t>()[idx]);
+		break;
+	case KeyKind::INT16:
+		EncodeSigned<int16_t, uint16_t>(out, tree.view.Data<int16_t>()[idx]);
+		break;
+	case KeyKind::INT32:
+		EncodeSigned<int32_t, uint32_t>(out, tree.view.Data<int32_t>()[idx]);
+		break;
+	case KeyKind::INT64:
+		EncodeSigned<int64_t, uint64_t>(out, tree.view.Data<int64_t>()[idx]);
+		break;
+	case KeyKind::UINT8:
+		PutBigEndian<uint8_t>(out, tree.view.Data<uint8_t>()[idx]);
+		break;
+	case KeyKind::UINT16:
+		PutBigEndian<uint16_t>(out, tree.view.Data<uint16_t>()[idx]);
+		break;
+	case KeyKind::UINT32:
+		PutBigEndian<uint32_t>(out, tree.view.Data<uint32_t>()[idx]);
+		break;
+	case KeyKind::UINT64:
+		PutBigEndian<uint64_t>(out, tree.view.Data<uint64_t>()[idx]);
+		break;
+	case KeyKind::INT128: {
+		const auto &value = tree.view.Data<int128_t>()[idx];
+		EncodeSigned<int64_t, uint64_t>(out, value.upper);
+		PutBigEndian<uint64_t>(out, value.lower);
+		break;
+	}
+	case KeyKind::UINT128: {
+		const auto &value = tree.view.Data<uint128_t>()[idx];
+		PutBigEndian<uint64_t>(out, value.upper);
+		PutBigEndian<uint64_t>(out, value.lower);
+		break;
+	}
+	case KeyKind::FLOAT:
+		PutBigEndian<uint32_t>(out, EncodeFloatBits(tree.view.Data<float>()[idx]));
+		break;
+	case KeyKind::DOUBLE:
+		PutBigEndian<uint64_t>(out, EncodeDoubleBits(tree.view.Data<double>()[idx]));
+		break;
+	case KeyKind::INTERVAL: {
+		const auto &value = tree.view.Data<interval_t>()[idx];
+		EncodeSigned<int32_t, uint32_t>(out, value.months);
+		EncodeSigned<int32_t, uint32_t>(out, value.days);
+		EncodeSigned<int64_t, uint64_t>(out, value.micros);
+		break;
+	}
+	case KeyKind::VARCHAR: {
+		// Every byte moves up by one, so that none collides with the delimiter
+		const auto text = tree.view.Data<blob_t>()[idx].view();
+		for (auto c : text) {
+			out.push_back(static_cast<char>(static_cast<uint8_t>(static_cast<uint8_t>(c) + 1)));
+		}
+		out.push_back(static_cast<char>(SORT_KEY_DELIMITER));
+		break;
+	}
+	case KeyKind::BLOB: {
+		// Bytes are kept, but \x00 and \x01 are escaped by a \x01
+		const auto bytes = tree.view.Data<blob_t>()[idx].view();
+		for (auto c : bytes) {
+			if (static_cast<uint8_t>(c) <= SORT_KEY_BLOB_ESCAPE) {
+				out.push_back(static_cast<char>(SORT_KEY_BLOB_ESCAPE));
+			}
+			out.push_back(c);
+		}
+		out.push_back(static_cast<char>(SORT_KEY_DELIMITER));
+		break;
+	}
+	default:
+		throw InternalException("Sort key: not a leaf type");
+	}
+}
+
+auto FlipBytes(std::string &out, idx_t start) -> void {
+	for (idx_t i = start; i < out.size(); i++) {
+		out[i] = static_cast<char>(~static_cast<uint8_t>(out[i]));
+	}
+}
+
+} // namespace
+
+struct SortKeyEncoder::Node {
+	Node(const Vector &vector, bool nulls_last, bool descending)
+	    : tree(vector), null_byte(SortKeyNullByte(nulls_last)), valid_byte(SortKeyValidByte(nulls_last)),
+	      child_null_byte(SortKeyNullByte(SortKeyChildNullsLast(descending))),
+	      child_valid_byte(SortKeyValidByte(SortKeyChildNullsLast(descending))) {
+	}
+
+	auto Encode(const VectorTree &node, idx_t row, bool top_level, bool descending, std::string &out) const -> void {
+		const auto null_marker = top_level ? null_byte : child_null_byte;
+		const auto valid_marker = top_level ? valid_byte : child_valid_byte;
+		const auto idx = node.view.SelAt(row);
+		const auto valid = node.view.RowIsValid(idx);
+		switch (node.kind) {
+		case KeyKind::STRUCT:
+			out.push_back(static_cast<char>(valid ? valid_marker : null_marker));
+			for (auto &child : node.children) {
+				Encode(child, row, false, descending, out);
+			}
+			return;
+		case KeyKind::LIST: {
+			if (!valid) {
+				out.push_back(static_cast<char>(null_marker));
+				return;
+			}
+			out.push_back(static_cast<char>(valid_marker));
+			const auto &entry = node.view.Data<list_entry_t>()[idx];
+			for (idx_t i = 0; i < entry.length; i++) {
+				Encode(node.children[0], entry.offset + i, false, descending, out);
+			}
+			out.push_back(static_cast<char>(descending ? ~SORT_KEY_DELIMITER : SORT_KEY_DELIMITER));
+			return;
+		}
+		case KeyKind::ARRAY: {
+			// The elements of a NULL array are encoded too
+			out.push_back(static_cast<char>(valid ? valid_marker : null_marker));
+			for (idx_t i = 0; i < node.array_size; i++) {
+				Encode(node.children[0], idx * node.array_size + i, false, descending, out);
+			}
+			out.push_back(static_cast<char>(descending ? ~SORT_KEY_DELIMITER : SORT_KEY_DELIMITER));
+			return;
+		}
+		default: {
+			if (!valid) {
+				out.push_back(static_cast<char>(null_marker));
+				return;
+			}
+			out.push_back(static_cast<char>(valid_marker));
+			const auto start = out.size();
+			EncodeLeafValue(node, idx, out);
+			if (descending) {
+				FlipBytes(out, start);
+			}
+			return;
+		}
+		}
+	}
+
+	VectorTree tree;
+	uint8_t null_byte;
+	uint8_t valid_byte;
+	uint8_t child_null_byte;
+	uint8_t child_valid_byte;
+};
+
+SortKeyEncoder::SortKeyEncoder(const Vector &input, SortKeyOrder order)
+    : root(std::make_unique<Node>(input, order.nulls_last, order.descending)), descending(order.descending) {
+}
+
+SortKeyEncoder::~SortKeyEncoder() = default;
+SortKeyEncoder::SortKeyEncoder(SortKeyEncoder &&) noexcept = default;
+SortKeyEncoder &SortKeyEncoder::operator=(SortKeyEncoder &&) noexcept = default;
+
+auto SortKeyEncoder::Encode(idx_t row, std::string &out) const -> void {
+	root->Encode(root->tree, row, true, descending, out);
+}
+
+auto SortKeyEncoder::IsNull(idx_t row) const -> bool {
+	return !root->tree.view.IsValid(row);
+}
+
+namespace {
+
+// Reads a key front to back, failing rather than reading past its end.
+struct SortKeyReader {
+	std::string_view key;
+	idx_t position = 0;
+
+	auto Peek() const -> uint8_t {
+		if (position >= key.size()) {
+			throw InvalidInputException("Sort key ends before the value it encodes");
+		}
+		return static_cast<uint8_t>(key[position]);
+	}
+	auto Next() -> uint8_t {
+		auto byte = Peek();
+		position++;
+		return byte;
+	}
+	// The next `count` bytes, flipped back for a descending key.
+	auto Take(idx_t count, bool descending, uint8_t *buffer) -> const uint8_t * {
+		if (key.size() - position < count) {
+			throw InvalidInputException("Sort key ends before the value it encodes");
+		}
+		for (idx_t i = 0; i < count; i++) {
+			auto byte = static_cast<uint8_t>(key[position + i]);
+			buffer[i] = descending ? static_cast<uint8_t>(~byte) : byte;
+		}
+		position += count;
+		return buffer;
+	}
+};
+
+auto SetRowInvalid(Vector &vector, idx_t row) -> void {
+	if (vector.GetVectorType() == VectorType::CONSTANT) {
+		vector.SetConstantValid(false);
+	} else {
+		vector.GetValidityMutable().SetInvalid(row);
+	}
+}
+
+template <class T>
+auto StoreValue(Vector &vector, idx_t row, T value) -> void {
+	vector.GetDataMutable<T>()[row] = value;
+}
+
+} // namespace
+
+struct SortKeyDecoder::Node {
+	Node(const LogicalType &type, bool nulls_last, bool descending) : kind(ResolveStorageKind(type)) {
+		null_byte = SortKeyNullByte(nulls_last);
+		const auto child_nulls_last = SortKeyChildNullsLast(descending);
+		switch (kind) {
+		case KeyKind::STRUCT: {
+			const auto id = type.GetTypeId();
+			if (id == LogicalTypeId::UNION) {
+				// Child 0 of a UNION vector is its tag
+				children.emplace_back(KeyKind::UINT8, child_nulls_last);
+				for (idx_t i = 0; i < type.GetUnionMemberCount(); i++) {
+					children.emplace_back(type.GetUnionMemberType(i), child_nulls_last, descending);
+				}
+			} else {
+				for (idx_t i = 0; i < type.GetStructChildCount(); i++) {
+					children.emplace_back(type.GetStructChildType(i), child_nulls_last, descending);
+				}
+			}
+			break;
+		}
+		case KeyKind::LIST:
+			if (type.GetTypeId() == LogicalTypeId::MAP) {
+				children.emplace_back(MapEntryNode(type, child_nulls_last, descending));
+			} else {
+				children.emplace_back(type.GetListChildType(), child_nulls_last, descending);
+			}
+			break;
+		case KeyKind::ARRAY:
+			array_size = type.GetArraySize();
+			children.emplace_back(type.GetArrayChildType(), child_nulls_last, descending);
+			break;
+		default:
+			break;
+		}
+	}
+	Node(KeyKind kind, bool nulls_last) : kind(kind), null_byte(SortKeyNullByte(nulls_last)) {
+	}
+
+	// A MAP's entries are a STRUCT(key, value)
+	static auto MapEntryNode(const LogicalType &type, bool nulls_last, bool descending) -> Node {
+		Node entry(KeyKind::STRUCT, nulls_last);
+		entry.children.emplace_back(type.GetMapKeyType(), nulls_last, descending);
+		entry.children.emplace_back(type.GetMapValueType(), nulls_last, descending);
+		return entry;
+	}
+
+	auto Decode(SortKeyReader &reader, bool descending, Vector &vector, idx_t row) const -> void {
+		const auto marker = reader.Next();
+		const bool is_null = marker == null_byte;
+		switch (kind) {
+		case KeyKind::STRUCT:
+			if (is_null) {
+				SetRowInvalid(vector, row);
+			}
+			for (idx_t i = 0; i < children.size(); i++) {
+				auto child = vector.GetChild(i);
+				children[i].Decode(reader, descending, child, row);
+			}
+			return;
+		case KeyKind::LIST: {
+			if (is_null) {
+				SetRowInvalid(vector, row);
+				return;
+			}
+			const uint8_t delimiter = descending ? static_cast<uint8_t>(~SORT_KEY_DELIMITER) : SORT_KEY_DELIMITER;
+			auto child = vector.GetChild(0);
+			const auto start = child.GetSize();
+			auto size = start;
+			while (reader.Peek() != delimiter) {
+				child.SetSize(++size);
+				children[0].Decode(reader, descending, child, size - 1);
+			}
+			reader.Next();
+			vector.GetDataMutable<list_entry_t>()[row] = list_entry_t {start, size - start};
+			return;
+		}
+		case KeyKind::ARRAY: {
+			if (is_null) {
+				SetRowInvalid(vector, row);
+			}
+			const uint8_t delimiter = descending ? static_cast<uint8_t>(~SORT_KEY_DELIMITER) : SORT_KEY_DELIMITER;
+			auto child = vector.GetChild(0);
+			idx_t found = 0;
+			while (reader.Peek() != delimiter) {
+				if (found == array_size) {
+					throw InvalidInputException("Failed to decode array - found more elements than its size");
+				}
+				children[0].Decode(reader, descending, child, row * array_size + found);
+				found++;
+			}
+			reader.Next();
+			if (found != array_size) {
+				throw InvalidInputException("Failed to decode array - found " + std::to_string(found) +
+				                            " elements but expected " + std::to_string(array_size));
+			}
+			return;
+		}
+		default:
+			break;
+		}
+		if (is_null) {
+			SetRowInvalid(vector, row);
+			return;
+		}
+		uint8_t buffer[16];
+		switch (kind) {
+		case KeyKind::BOOL:
+			StoreValue<bool>(vector, row, *reader.Take(1, descending, buffer) != 0);
+			break;
+		case KeyKind::INT8:
+			StoreValue(vector, row, DecodeSigned<int8_t, uint8_t>(reader.Take(1, descending, buffer)));
+			break;
+		case KeyKind::INT16:
+			StoreValue(vector, row, DecodeSigned<int16_t, uint16_t>(reader.Take(2, descending, buffer)));
+			break;
+		case KeyKind::INT32:
+			StoreValue(vector, row, DecodeSigned<int32_t, uint32_t>(reader.Take(4, descending, buffer)));
+			break;
+		case KeyKind::INT64:
+			StoreValue(vector, row, DecodeSigned<int64_t, uint64_t>(reader.Take(8, descending, buffer)));
+			break;
+		case KeyKind::UINT8:
+			StoreValue(vector, row, GetBigEndian<uint8_t>(reader.Take(1, descending, buffer)));
+			break;
+		case KeyKind::UINT16:
+			StoreValue(vector, row, GetBigEndian<uint16_t>(reader.Take(2, descending, buffer)));
+			break;
+		case KeyKind::UINT32:
+			StoreValue(vector, row, GetBigEndian<uint32_t>(reader.Take(4, descending, buffer)));
+			break;
+		case KeyKind::UINT64:
+			StoreValue(vector, row, GetBigEndian<uint64_t>(reader.Take(8, descending, buffer)));
+			break;
+		case KeyKind::INT128: {
+			auto bytes = reader.Take(16, descending, buffer);
+			StoreValue(vector, row,
+			           int128_t {GetBigEndian<uint64_t>(bytes + 8), DecodeSigned<int64_t, uint64_t>(bytes)});
+			break;
+		}
+		case KeyKind::UINT128: {
+			auto bytes = reader.Take(16, descending, buffer);
+			StoreValue(vector, row, uint128_t {GetBigEndian<uint64_t>(bytes + 8), GetBigEndian<uint64_t>(bytes)});
+			break;
+		}
+		case KeyKind::FLOAT:
+			StoreValue(vector, row, DecodeFloatBits(GetBigEndian<uint32_t>(reader.Take(4, descending, buffer))));
+			break;
+		case KeyKind::DOUBLE:
+			StoreValue(vector, row, DecodeDoubleBits(GetBigEndian<uint64_t>(reader.Take(8, descending, buffer))));
+			break;
+		case KeyKind::INTERVAL: {
+			auto bytes = reader.Take(16, descending, buffer);
+			StoreValue(vector, row,
+			           interval_t {DecodeSigned<int32_t, uint32_t>(bytes), DecodeSigned<int32_t, uint32_t>(bytes + 4),
+			                       DecodeSigned<int64_t, uint64_t>(bytes + 8)});
+			break;
+		}
+		case KeyKind::VARCHAR:
+		case KeyKind::BLOB: {
+			const uint8_t delimiter = descending ? static_cast<uint8_t>(~SORT_KEY_DELIMITER) : SORT_KEY_DELIMITER;
+			const uint8_t escape = descending ? static_cast<uint8_t>(~SORT_KEY_BLOB_ESCAPE) : SORT_KEY_BLOB_ESCAPE;
+			std::string bytes;
+			for (auto byte = reader.Next(); byte != delimiter; byte = reader.Next()) {
+				if (kind == KeyKind::BLOB && byte == escape) {
+					byte = reader.Next();
+				}
+				auto decoded = descending ? static_cast<uint8_t>(~byte) : byte;
+				bytes.push_back(static_cast<char>(kind == KeyKind::VARCHAR ? decoded - 1 : decoded));
+			}
+			vector.AssignStringUnsafe(row, bytes);
+			break;
+		}
+		default:
+			throw InternalException("Sort key: not a leaf type");
+		}
+	}
+
+	KeyKind kind;
+	uint8_t null_byte;
+	idx_t array_size = 0;
+	std::vector<Node> children;
+};
+
+SortKeyDecoder::SortKeyDecoder(const LogicalType &type, SortKeyOrder order)
+    : root(std::make_unique<Node>(type, order.nulls_last, order.descending)), descending(order.descending) {
+}
+
+SortKeyDecoder::~SortKeyDecoder() = default;
+SortKeyDecoder::SortKeyDecoder(SortKeyDecoder &&) noexcept = default;
+SortKeyDecoder &SortKeyDecoder::operator=(SortKeyDecoder &&) noexcept = default;
+
+auto SortKeyDecoder::Decode(std::string_view key, Vector &result, idx_t row) const -> idx_t {
+	SortKeyReader reader {key};
+	root->Decode(reader, descending, result, row);
+	return reader.position;
+}
+
+auto SortKeyDecoder::IsNull(std::string_view key) const -> bool {
+	return !key.empty() && static_cast<uint8_t>(key[0]) == root->null_byte;
+}
+
+auto SortKey::Create(const Vector &input, idx_t count, SortKeyOrder order, Vector &result) -> void {
+	SortKeyEncoder encoder(input, order);
+	result.SetSize(count);
+	std::string key;
+	for (idx_t row = 0; row < count; row++) {
+		key.clear();
+		encoder.Encode(row, key);
+		result.AssignStringUnsafe(row, key);
+	}
+}
+
+auto SortKey::Decode(std::string_view key, SortKeyOrder order, Vector &result, idx_t row) -> idx_t {
+	return SortKeyDecoder(result.GetLogicalType(), order).Decode(key, result, row);
+}
+
+namespace {
+
+constexpr uint64_t HASH_MULTIPLIER = 0xd6e8feb86659fd93ULL;
+constexpr uint64_t EMPTY_STRUCT_HASH = 0x9e3779b97f4a7c15ULL;
+
+auto MurmurHash64(uint64_t x) -> uint64_t {
+	x ^= x >> 32;
+	x *= HASH_MULTIPLIER;
+	x ^= x >> 32;
+	x *= HASH_MULTIPLIER;
+	x ^= x >> 32;
+	return x;
+}
+
+auto CombineHashScalar(uint64_t a, uint64_t b) -> uint64_t {
+	a ^= a >> 32;
+	a *= HASH_MULTIPLIER;
+	return a ^ b;
+}
+
+auto LoadLittleEndian(const uint8_t *data, idx_t count) -> uint64_t {
+	uint64_t value = 0;
+	for (idx_t i = 0; i < count; i++) {
+		value |= static_cast<uint64_t>(data[i]) << (8 * i);
+	}
+	return value;
+}
+
+auto HashBytes(std::string_view bytes) -> uint64_t {
+	const auto *data = reinterpret_cast<const uint8_t *>(bytes.data());
+	const auto len = static_cast<uint64_t>(bytes.size());
+	uint64_t h = 0xe17a1465ULL ^ (len * 0xc6a4a7935bd1e995ULL);
+	idx_t pos = 0;
+	for (; pos + 8 <= len; pos += 8) {
+		h ^= LoadLittleEndian(data + pos, 8);
+		h *= HASH_MULTIPLIER;
+	}
+	if (pos < len) {
+		h ^= LoadLittleEndian(data + pos, len - pos);
+		h *= HASH_MULTIPLIER;
+	}
+	return MurmurHash64(h);
+}
+
+// Integers narrower than 64 bits hash their value widened to 32 bits, sign-extended
+template <class T>
+auto HashNarrow(T value) -> uint64_t {
+	return MurmurHash64(static_cast<uint32_t>(value));
+}
+
+auto HashInterval(const interval_t &value) -> uint64_t {
+	constexpr int64_t MICROS_PER_DAY = 86400000000LL;
+	constexpr int64_t DAYS_PER_MONTH = 30;
+	// Equal intervals hash equally: carry micros into days and days into months, keeping the remainders positive
+	int64_t micros = value.micros;
+	int64_t carry_days = micros / MICROS_PER_DAY;
+	micros -= carry_days * MICROS_PER_DAY;
+	if (micros < 0) {
+		--carry_days;
+		micros += MICROS_PER_DAY;
+	}
+	int64_t days = static_cast<int64_t>(value.days) + carry_days;
+	int64_t carry_months = days / DAYS_PER_MONTH;
+	days -= carry_months * DAYS_PER_MONTH;
+	if (days < 0) {
+		--carry_months;
+		days += DAYS_PER_MONTH;
+	}
+	const int64_t months = static_cast<int64_t>(value.months) + carry_months;
+	return MurmurHash64(static_cast<uint64_t>(days)) ^ MurmurHash64(static_cast<uint64_t>(months)) ^
+	       MurmurHash64(static_cast<uint64_t>(micros));
+}
+
+auto HashLeaf(const VectorTree &tree, idx_t idx) -> uint64_t {
+	switch (tree.kind) {
+	case KeyKind::BOOL:
+		return HashNarrow<int8_t>(tree.view.Data<int8_t>()[idx]);
+	case KeyKind::INT8:
+		return HashNarrow(tree.view.Data<int8_t>()[idx]);
+	case KeyKind::INT16:
+		return HashNarrow(tree.view.Data<int16_t>()[idx]);
+	case KeyKind::INT32:
+		return HashNarrow(tree.view.Data<int32_t>()[idx]);
+	case KeyKind::UINT8:
+		return HashNarrow(tree.view.Data<uint8_t>()[idx]);
+	case KeyKind::UINT16:
+		return HashNarrow(tree.view.Data<uint16_t>()[idx]);
+	case KeyKind::UINT32:
+		return HashNarrow(tree.view.Data<uint32_t>()[idx]);
+	case KeyKind::INT64:
+		return MurmurHash64(static_cast<uint64_t>(tree.view.Data<int64_t>()[idx]));
+	case KeyKind::UINT64:
+		return MurmurHash64(tree.view.Data<uint64_t>()[idx]);
+	case KeyKind::INT128: {
+		const auto &value = tree.view.Data<int128_t>()[idx];
+		return MurmurHash64(value.lower) ^ MurmurHash64(static_cast<uint64_t>(value.upper));
+	}
+	case KeyKind::UINT128: {
+		const auto &value = tree.view.Data<uint128_t>()[idx];
+		return MurmurHash64(value.lower) ^ MurmurHash64(value.upper);
+	}
+	case KeyKind::FLOAT: {
+		// -0 hashes as 0, and every NaN alike
+		auto value = tree.view.Data<float>()[idx];
+		if (value == 0.0f) {
+			value = 0.0f;
+		} else if (value != value) {
+			value = std::numeric_limits<float>::quiet_NaN();
+		}
+		uint32_t bits;
+		std::memcpy(&bits, &value, sizeof(bits));
+		return MurmurHash64(bits);
+	}
+	case KeyKind::DOUBLE: {
+		auto value = tree.view.Data<double>()[idx];
+		if (value == 0.0) {
+			value = 0.0;
+		} else if (value != value) {
+			value = std::numeric_limits<double>::quiet_NaN();
+		}
+		uint64_t bits;
+		std::memcpy(&bits, &value, sizeof(bits));
+		return MurmurHash64(bits);
+	}
+	case KeyKind::INTERVAL:
+		return HashInterval(tree.view.Data<interval_t>()[idx]);
+	case KeyKind::VARCHAR:
+	case KeyKind::BLOB:
+		return HashBytes(tree.view.Data<blob_t>()[idx].view());
+	default:
+		throw InternalException("Hash: not a leaf type");
+	}
+}
+
+auto CombineRowHash(const VectorTree &tree, idx_t row, uint64_t hash) -> uint64_t;
+
+// The hash of one row on its own, as the first column of a key
+auto RowHash(const VectorTree &tree, idx_t row) -> uint64_t {
+	const auto idx = tree.view.SelAt(row);
+	switch (tree.kind) {
+	case KeyKind::STRUCT: {
+		// The fields' hashes mixed in order; the struct's own validity is not part of it
+		if (tree.children.empty()) {
+			return EMPTY_STRUCT_HASH;
+		}
+		auto hash = RowHash(tree.children[0], row);
+		for (idx_t i = 1; i < tree.children.size(); i++) {
+			hash = CombineRowHash(tree.children[i], row, hash);
+		}
+		return hash;
+	}
+	case KeyKind::LIST: {
+		const auto &entry = tree.view.Data<list_entry_t>()[idx];
+		if (!tree.view.RowIsValid(idx) || entry.length == 0) {
+			return VectorHash::NULL_HASH;
+		}
+		auto hash = RowHash(tree.children[0], entry.offset);
+		for (idx_t i = 1; i < entry.length; i++) {
+			hash = CombineHashScalar(hash, RowHash(tree.children[0], entry.offset + i));
+		}
+		return hash;
+	}
+	case KeyKind::ARRAY: {
+		if (!tree.view.RowIsValid(idx)) {
+			return VectorHash::NULL_HASH;
+		}
+		uint64_t hash = 0;
+		for (idx_t i = 0; i < tree.array_size; i++) {
+			hash = CombineHashScalar(hash, RowHash(tree.children[0], idx * tree.array_size + i));
+		}
+		return hash;
+	}
+	default:
+		return tree.view.RowIsValid(idx) ? HashLeaf(tree, idx) : VectorHash::NULL_HASH;
+	}
+}
+
+// Mixes one row into the hash of the preceding columns
+auto CombineRowHash(const VectorTree &tree, idx_t row, uint64_t hash) -> uint64_t {
+	const auto idx = tree.view.SelAt(row);
+	switch (tree.kind) {
+	case KeyKind::STRUCT:
+		for (auto &child : tree.children) {
+			hash = CombineRowHash(child, row, hash);
+		}
+		return hash;
+	case KeyKind::LIST: {
+		if (!tree.view.RowIsValid(idx)) {
+			return hash;
+		}
+		const auto &entry = tree.view.Data<list_entry_t>()[idx];
+		for (idx_t i = 0; i < entry.length; i++) {
+			hash = CombineHashScalar(hash, RowHash(tree.children[0], entry.offset + i));
+		}
+		return hash;
+	}
+	case KeyKind::ARRAY:
+		if (!tree.view.RowIsValid(idx)) {
+			return hash;
+		}
+		for (idx_t i = 0; i < tree.array_size; i++) {
+			hash = CombineHashScalar(hash, RowHash(tree.children[0], idx * tree.array_size + i));
+		}
+		return hash;
+	default:
+		return CombineHashScalar(hash, tree.view.RowIsValid(idx) ? HashLeaf(tree, idx) : VectorHash::NULL_HASH);
+	}
+}
+
+} // namespace
+
+auto VectorHash::Hash(const Vector &input, idx_t count, uint64_t *hashes) -> void {
+	VectorTree tree(input);
+	for (idx_t row = 0; row < count; row++) {
+		hashes[row] = RowHash(tree, row);
+	}
+}
+
+auto VectorHash::Combine(const Vector &input, idx_t count, uint64_t *hashes) -> void {
+	VectorTree tree(input);
+	for (idx_t row = 0; row < count; row++) {
+		hashes[row] = CombineRowHash(tree, row, hashes[row]);
+	}
 }
 
 } // namespace cxx

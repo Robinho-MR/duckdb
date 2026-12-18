@@ -1080,6 +1080,34 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  scalar_function_stats_set_bind_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Replaces the bind data of the call site with bind data derived from the statistics, also for a function without a
+      bind callback.
+
+      Bind data set here is what every later callback of the call site receives, in place of the bind callback's: e.g.
+      the statistics of an argument rendered as a value, or the choice of a faster code path that the statistics prove
+      safe. Build it from the current bind data, which stays valid until this call. Statistics are not part of a
+      serialized plan, and the stats callback only runs when the optimizer propagates statistics: every other callback
+      must also work with the bind data of the bind callback.
+    parameters:
+      info:
+        type: scalar_function_stats_info
+        description: The stats info handle.
+      data:
+        type: opaque
+        indirection: 1
+        description: Opaque handle bundling the bind data pointer plus optional destructor and equality callbacks, as
+          for `[[scalar_function_bind_set_bind_data]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
 
   scalar_function_stats_propagate_monotone_bounds:
     lifecycle:
