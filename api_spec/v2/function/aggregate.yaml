@@ -1385,6 +1385,65 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  aggregate_function_stats_get_max_cardinality:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Returns an upper bound on the number of input rows of the call site, when the optimizer has one.
+
+      The bound covers all input rows together, so it also bounds the rows of every group. With the bounds of an
+      argument it proves that, e.g., a sum cannot overflow a narrower accumulator, or narrows the result statistics.
+      When the optimizer knows no bound, `has_max_cardinality` is set to false and `max_cardinality` is left untouched.
+    parameters:
+      info:
+        type: aggregate_function_stats_info
+        description: The stats info handle.
+      has_max_cardinality:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the optimizer knows an upper bound.
+      max_cardinality:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the upper bound, when there is one.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  aggregate_function_stats_set_bind_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Replaces the bind data of the call site with bind data derived from the statistics.
+
+      The stats callback runs once the query is optimized far enough for its statistics to be known, after the bind
+      callback and before the call site runs. Bind data set here is what every later callback of the call site receives,
+      in place of the bind callback's: e.g. a value range read from the argument statistics, or the choice of a faster
+      code path that the statistics prove safe. Build it from the current bind data, which stays valid until this call.
+      The state type of the call site does not change. Statistics are not part of a serialized plan, and the stats
+      callback only runs when the optimizer propagates statistics: every other callback must also work with the bind
+      data of the bind callback.
+    parameters:
+      info:
+        type: aggregate_function_stats_info
+        description: The stats info handle.
+      data:
+        type: opaque
+        indirection: 1
+        description: Opaque handle bundling the bind data pointer plus optional destructor and equality callbacks, as
+          for `[[function_bind_set_bind_data]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
 
   #---------------------------------------------------------------------------------------------------------------------
   # Register

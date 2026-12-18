@@ -332,3 +332,102 @@ TEST_CASE("Stable C++API: table stats callback sets min and max from a value", "
 	// "a" is unknown, so its filter is evaluated
 	REQUIRE(CountOf(conn, "SELECT count(*) FROM cpp_stats_pair_value() WHERE a < 10") == 3);
 }
+
+// ---------------------------------------------------------------------------
+// Bind data written from the stats callback. cpp_stats_card(x INTEGER) -> BIGINT binds 1, and its stats callback
+// replaces that with 10 * the input cardinality bound + 1, or -1 without a bound; finalize writes the bind data.
+// cpp_stats_bind_data(x INTEGER) -> INTEGER has no bind callback, and its stats callback sets 42 for exec to write.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct DerivedData {
+	int64_t value;
+	bool operator==(const DerivedData &other) const {
+		return value == other.value;
+	}
+};
+
+void CardBind(AggregateFunction::BindInput &input) {
+	input.SetBindData<DerivedData>(DerivedData {1});
+}
+
+void CardFinalize(AggregateFunction::FinalizeInput &input) {
+	auto result = input.GetResult();
+	auto *out = result.GetDataMutable<int64_t>();
+	const auto offset = input.GetResultOffset();
+	for (idx_t i = 0; i < input.GetStateCount(); i++) {
+		out[offset + i] = input.GetBindData<DerivedData>().value;
+	}
+}
+
+void CardStats(AggregateFunction::StatsInput &input) {
+	stats_probe.calls++;
+	const auto previous = input.GetBindData<DerivedData>().value;
+	const auto max_cardinality = input.GetMaxCardinality();
+	// The optimizer may propagate statistics more than once, so the value must not build on itself
+	input.SetBindData<DerivedData>(
+	    DerivedData {max_cardinality ? static_cast<int64_t>(*max_cardinality) * 10 + (previous > 0 ? 1 : 0) : -1});
+	// The callback reads the bind data it set
+	stats_probe.arg_count = static_cast<idx_t>(input.GetBindData<DerivedData>().value);
+}
+
+void BindDataExec(ScalarFunction::ExecInput &input) {
+	auto result = input.GetResult();
+	auto *out = result.GetDataMutable<int32_t>();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		out[i] = static_cast<int32_t>(input.GetBindData<DerivedData>().value);
+	}
+}
+
+void BindDataStats(ScalarFunction::StatsInput &input) {
+	stats_probe.calls++;
+	input.SetBindData<DerivedData>(DerivedData {42});
+}
+
+void RegisterDerivedBindData(Connection &conn) {
+	auto &factory = conn.GetFactory();
+	auto aggregate = AggregateFunction::Create(factory);
+	aggregate.SetName("cpp_stats_card")
+	    .WithSignature([&](FunctionSignature &sig) {
+		    sig.AddParameter("x", factory.ParseType("INTEGER")).SetReturnType(factory.ParseType("BIGINT"));
+	    })
+	    .SetBindCallback(CardBind)
+	    .SetSizeCallback(AggSize)
+	    .SetInitCallback(AggInit)
+	    .SetUpdateCallback(AggUpdate)
+	    .SetCombineCallback(AggCombine)
+	    .SetFinalizeCallback(CardFinalize)
+	    .SetStatsCallback(CardStats);
+	conn.Register(aggregate);
+
+	const auto integer = factory.ParseType("INTEGER");
+	auto scalar = ScalarFunction::Create(factory);
+	scalar.SetName("cpp_stats_bind_data").SetExecCallback(BindDataExec).SetStatsCallback(BindDataStats);
+	scalar.GetSignature().AddParameter("x", integer).SetReturnType(integer);
+	conn.Register(scalar);
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: stats callbacks replace the bind data", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	CreateTables(conn);
+	RegisterDerivedBindData(conn);
+
+	// A table of three rows bounds the input, of every group too
+	stats_probe = {};
+	REQUIRE(CountOf(conn, "SELECT cpp_stats_card(i) FROM t") == 31);
+	REQUIRE(stats_probe.calls > 0);
+	REQUIRE(stats_probe.arg_count == 31);
+	REQUIRE(CountOf(conn, "SELECT max(c) FROM (SELECT cpp_stats_card(i) AS c FROM t GROUP BY i % 2)") == 31);
+	// A table function without a cardinality gives no bound
+	RegisterPair(conn, "cpp_stats_card_source", StatsMode {});
+	REQUIRE(CountOf(conn, "SELECT cpp_stats_card(a) FROM cpp_stats_card_source()") == -1);
+
+	// The scalar has no bind callback; exec reads what the stats callback set
+	stats_probe = {};
+	REQUIRE(CountOf(conn, "SELECT sum(cpp_stats_bind_data(i))::BIGINT FROM t") == 126);
+	REQUIRE(stats_probe.calls > 0);
+}

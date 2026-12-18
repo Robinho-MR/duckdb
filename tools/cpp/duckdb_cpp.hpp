@@ -4520,6 +4520,15 @@ public:
 			return *static_cast<const T *>(GetBindDataInternal());
 		}
 
+		/// Replaces the bind data of the call with bind data of type `T` derived from the statistics, also for a
+		/// function without a bind callback. The init and exec callbacks then read it via `GetBindData<T>`. Build it
+		/// first: this call may release the current bind data. Unstable API.
+		template <class T, class... ARGS>
+		void SetBindData(ARGS &&...args) {
+			auto ptr = new T(std::forward<ARGS>(args)...);
+			SetBindDataInternal(ptr, detail::SelectEquals<T>(), detail::TypedDelete<T>);
+		}
+
 		/// The user data set via `ScalarFunction::SetUserData`.
 		/// @throws InvalidInputException When none was set.
 		template <class T>
@@ -4560,6 +4569,7 @@ public:
 
 		void *GetBindDataInternal() const;
 		void *GetUserDataInternal() const;
+		void SetBindDataInternal(void *data, bool (*equals)(void *a, void *b), void (*destructor)(void *));
 	};
 };
 
@@ -4991,6 +5001,17 @@ public:
 			return *static_cast<const T *>(GetBindDataInternal());
 		}
 
+		/// Replaces the bind data of the call site with bind data of type `T` derived from the statistics, e.g. a value
+		/// range, or a faster code path that they prove safe. Every later callback reads it via `GetBindData<T>`; the
+		/// state type does not change. Build it first: this call may release the current bind data.
+		/// Statistics are not part of a serialized plan, so what must survive serialization belongs in the bind.
+		/// Unstable API.
+		template <class T, class... ARGS>
+		void SetBindData(ARGS &&...args) {
+			auto ptr = new T(std::forward<ARGS>(args)...);
+			SetBindDataInternal(ptr, detail::SelectEquals<T>(), detail::TypedDelete<T>);
+		}
+
 		/// The user data set via `AggregateFunction::SetUserData`.
 		/// @throws InvalidInputException When none was set.
 		template <class T>
@@ -5012,6 +5033,10 @@ public:
 		/// The statistics of the result, for the callback to narrow.
 		auto GetResultStats() const -> Stats;
 
+		/// An upper bound on the number of input rows of the call site, which bounds every group too, when the
+		/// optimizer has one. Unstable API.
+		auto GetMaxCardinality() const -> std::optional<idx_t>;
+
 		/// The query's context. Borrowed, valid only for the callback duration.
 		auto GetContext() -> Context &;
 
@@ -5021,6 +5046,8 @@ public:
 
 		void *args;
 		Context context;
+
+		void SetBindDataInternal(void *data, bool (*equals)(void *a, void *b), void (*destructor)(void *));
 
 		void *GetBindDataInternal() const;
 		void *GetUserDataInternal() const;
