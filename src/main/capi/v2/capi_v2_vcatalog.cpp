@@ -6,6 +6,7 @@
 #include "duckdb/catalog/catalog_entry/copy_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_macro_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/index_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_macro_catalog_entry.hpp"
@@ -36,6 +37,12 @@
 #include "duckdb/main/extension_helper.hpp"
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parallel/pipeline.hpp"
+#include "duckdb/execution/physical_operator.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/parsed_data/create_index_info.hpp"
+#include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/planner/operator/logical_extension_operator.hpp"
 #include "duckdb/parser/constraints/check_constraint.hpp"
 #include "duckdb/parser/constraints/foreign_key_constraint.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
@@ -129,6 +136,10 @@ struct CV2VCatalogDefinition {
 	duckdb_v2_vcatalog_macro_create_callback_fn macro_create_cb = nullptr;
 	duckdb_v2_vcatalog_function_drop_callback_fn function_drop_cb = nullptr;
 	duckdb_v2_vcatalog_query_pushdown_callback_fn query_pushdown_cb = nullptr;
+	duckdb_v2_vcatalog_index_find_callback_fn index_find_cb = nullptr;
+	duckdb_v2_vcatalog_index_list_callback_fn index_list_cb = nullptr;
+	duckdb_v2_vcatalog_index_create_callback_fn index_create_cb = nullptr;
+	duckdb_v2_vcatalog_index_drop_callback_fn index_drop_cb = nullptr;
 	shared_ptr<CV2UserData> user_data;
 
 	void *GetUserData() const {
@@ -171,9 +182,7 @@ public:
 	optional_ptr<CatalogEntry> LookupEntry(CatalogTransaction transaction, const EntryLookupInfo &lookup_info) override;
 
 	optional_ptr<CatalogEntry> CreateIndex(CatalogTransaction transaction, CreateIndexInfo &info,
-	                                       TableCatalogEntry &table) override {
-		ThrowNotSupported("Creating indexes");
-	}
+	                                       TableCatalogEntry &table) override;
 
 	//! Macros are created through the macro create callback; functions are handed out by the implementation
 	optional_ptr<CatalogEntry> CreateFunction(CatalogTransaction transaction, CreateFunctionInfo &info) override;
@@ -488,6 +497,8 @@ static auto ToEntryKind(CatalogType type) -> DUCKDB_V2_VCATALOG_ENTRY_KIND {
 		return DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE;
 	case CatalogType::VIEW_ENTRY:
 		return DUCKDB_V2_VCATALOG_ENTRY_KIND_VIEW;
+	case CatalogType::INDEX_ENTRY:
+		return DUCKDB_V2_VCATALOG_ENTRY_KIND_INDEX;
 	case CatalogType::SCALAR_FUNCTION_ENTRY:
 		return DUCKDB_V2_VCATALOG_ENTRY_KIND_SCALAR_FUNCTION;
 	case CatalogType::TABLE_FUNCTION_ENTRY:
@@ -517,6 +528,52 @@ static void VerifyFunctionEntry(CatalogEntry &entry, const SchemaCatalogEntry &s
 	}
 }
 
+//----------------------------------------------------------------------------------------------------------------------
+// Index
+//----------------------------------------------------------------------------------------------------------------------
+//! An index of a vcatalog schema. Built and owned by the implementation, like its table.
+class CV2VCatalogIndex final : public IndexCatalogEntry {
+public:
+	CV2VCatalogIndex(Catalog &catalog, SchemaCatalogEntry &schema, CreateIndexInfo &info,
+	                 shared_ptr<CV2UserData> state_p)
+	    : IndexCatalogEntry(catalog, schema, info), state(std::move(state_p)), table_name(info.table) {
+	}
+
+	Identifier GetSchemaName() const override {
+		return schema.name;
+	}
+
+	Identifier GetTableName() const override {
+		return table_name;
+	}
+
+	//! The SQL the index was built from
+	string ToSQL() const override {
+		return sql;
+	}
+
+	//! Throws unless the index can be handed to DuckDB as an index of `schema`.
+	void VerifyParent(const CV2VCatalogSchema &schema_p) const {
+		if (&ParentSchema() != &schema_p) {
+			throw InvalidInputException("The index %s was built in a different schema.", name);
+		}
+	}
+
+public:
+	const shared_ptr<CV2UserData> state;
+
+private:
+	const Identifier table_name;
+};
+
+//! The index behind an entry handle, which must be of the index kind
+static auto GetIndex(CatalogEntry &entry) -> CV2VCatalogIndex & {
+	if (entry.type != CatalogType::INDEX_ENTRY) {
+		throw InvalidInputException("The entry %s is not an index.", entry.name);
+	}
+	return entry.Cast<CV2VCatalogIndex>();
+}
+
 //! Tables and views are told apart by their catalog type
 static auto Convert(duckdb_v2_vcatalog_entry_handle entry) -> CatalogEntry * {
 	return reinterpret_cast<CatalogEntry *>(entry);
@@ -541,6 +598,9 @@ static auto GetEntryState(CatalogEntry &entry) -> void * {
 	if (IsFunctionEntry(entry)) {
 		return GetFunctionState(entry);
 	}
+	if (entry.type == CatalogType::INDEX_ENTRY) {
+		return GetState(entry.Cast<CV2VCatalogIndex>().state);
+	}
 	return IsTableEntry(entry) ? GetState(entry.Cast<CV2VCatalogTable>().state)
 	                           : GetState(entry.Cast<CV2VCatalogView>().state);
 }
@@ -549,6 +609,9 @@ static auto GetEntryState(CatalogEntry &entry) -> void * {
 static void VerifyEntry(CatalogEntry &entry, const CV2VCatalogSchema &schema) {
 	if (IsFunctionEntry(entry)) {
 		throw InvalidInputException("The entry %s is not a table or a view.", entry.name);
+	}
+	if (entry.type == CatalogType::INDEX_ENTRY) {
+		throw InvalidInputException("The entry %s is an index, not a table or a view.", entry.name);
 	}
 	if (IsTableEntry(entry)) {
 		entry.Cast<CV2VCatalogTable>().VerifyParent(schema);
@@ -632,9 +695,15 @@ public:
 	                                PhysicalOperator &plan) override;
 
 	unique_ptr<LogicalOperator> BindCreateIndex(Binder &binder, CreateStatement &stmt, TableCatalogEntry &table,
-	                                            unique_ptr<LogicalOperator> plan) override {
-		throw NotImplementedException("Creating indexes is not supported in %s databases", definition.name);
-	}
+	                                            unique_ptr<LogicalOperator> plan) override;
+
+	optional_ptr<CatalogEntry> ResolveIndex(CatalogTransaction transaction, CV2VCatalogSchema &schema,
+	                                        const string &name);
+	void ListIndexes(ClientContext &context, CV2VCatalogSchema &schema,
+	                 const std::function<void(CatalogEntry &)> &callback);
+	optional_ptr<CatalogEntry> CreateIndex(CatalogTransaction transaction, CreateIndexInfo &info,
+	                                       CV2VCatalogTable &table);
+	void DropIndex(ClientContext &context, CV2VCatalogSchema &schema, DropInfo &info);
 
 	DatabaseSize GetDatabaseSize(ClientContext &context) override;
 
@@ -1712,6 +1781,9 @@ optional_ptr<CatalogEntry> CV2VCatalogSchema::LookupEntry(CatalogTransaction tra
                                                           const EntryLookupInfo &lookup_info) {
 	auto &catalog = ParentCatalog().Cast<CV2VirtualCatalog>();
 	auto type = lookup_info.GetCatalogType();
+	if (type == CatalogType::INDEX_ENTRY) {
+		return catalog.ResolveIndex(transaction, *this, lookup_info.GetEntryName());
+	}
 	if (IsTableOrView(type)) {
 		return catalog.ResolveTable(transaction, *this, lookup_info.GetEntryName(), lookup_info.GetAtClause());
 	}
@@ -1724,6 +1796,10 @@ optional_ptr<CatalogEntry> CV2VCatalogSchema::LookupEntry(CatalogTransaction tra
 
 void CV2VCatalogSchema::Scan(ClientContext &context, CatalogType type,
                              const std::function<void(CatalogEntry &)> &callback) {
+	if (type == CatalogType::INDEX_ENTRY) {
+		ParentCatalog().Cast<CV2VirtualCatalog>().ListIndexes(context, *this, callback);
+		return;
+	}
 	auto &catalog = ParentCatalog().Cast<CV2VirtualCatalog>();
 	if (IsTableOrView(type)) {
 		catalog.ListTables(context, *this, type, callback);
@@ -2009,6 +2085,15 @@ void CV2VirtualCatalog::DropEntry(CatalogTransaction transaction, CatalogEntry &
 		    });
 		break;
 	}
+	case CatalogType::INDEX_ENTRY: {
+		auto drop_cb = definition.index_drop_cb;
+		check(drop_cb, "indexes");
+		InvokeCatalogCallback(
+		    transaction.GetContext(), [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+			    drop_cb(Convert(&info), Convert(this), Convert(&vcatalog_transaction), Convert(&entry), context, err);
+		    });
+		break;
+	}
 	default:
 		throw InternalException("Unsupported entry type in CV2VirtualCatalog::DropEntry");
 	}
@@ -2194,6 +2279,10 @@ optional_ptr<CatalogEntry> CV2VCatalogSchema::CreateView(CatalogTransaction tran
 void CV2VCatalogSchema::DropEntry(ClientContext &context, DropInfo &info) {
 	if (FunctionNamespace(info.type) != CatalogType::INVALID) {
 		ParentCatalog().Cast<CV2VirtualCatalog>().DropFunction(context, *this, info);
+		return;
+	}
+	if (info.type == CatalogType::INDEX_ENTRY) {
+		ParentCatalog().Cast<CV2VirtualCatalog>().DropIndex(context, *this, info);
 		return;
 	}
 	if (!IsTableOrView(info.type)) {
@@ -3817,6 +3906,302 @@ PhysicalOperator &CV2VirtualCatalog::PlanMergeInto(ClientContext &context, Physi
 	// The actions are modifications of their own: they run one after the other, as the statement's other callbacks do
 	result.serialize_actions = true;
 	return result;
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Indexes
+//----------------------------------------------------------------------------------------------------------------------
+//! Adds the columns of `table` an index expression refers to, throwing for a column the table does not have
+static void CollectIndexColumns(const ParsedExpression &expr, const TableCatalogEntry &table,
+                                vector<column_t> &column_ids) {
+	if (expr.GetExpressionType() == ExpressionType::COLUMN_REF) {
+		auto &column_name = expr.Cast<ColumnRefExpression>().GetColumnName();
+		if (!table.ColumnExists(column_name)) {
+			throw BinderException("Table %s does not have a column with name %s", table.name, column_name);
+		}
+		auto oid = table.GetColumn(column_name).Oid();
+		if (std::find(column_ids.begin(), column_ids.end(), oid) == column_ids.end()) {
+			column_ids.push_back(oid);
+		}
+		return;
+	}
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](const ParsedExpression &child) { CollectIndexColumns(child, table, column_ids); });
+}
+
+//! Builds an index of a table of a vcatalog schema from a CREATE INDEX statement.
+class CV2VCatalogIndexBuilder {
+public:
+	CV2VCatalogIndexBuilder(CV2VCatalogTable &table_p, const string &sql) : table(table_p) {
+		// A builder has no connection to parse for, so syntax added by extensions is not available
+		auto parser = Parser::GetBuiltinParser();
+		parser.ParseQuery(sql);
+		if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::CREATE_STATEMENT ||
+		    parser.statements[0]->Cast<CreateStatement>().info->type != CatalogType::INDEX_ENTRY) {
+			throw InvalidInputException("The SQL of an index must be a single CREATE INDEX statement.");
+		}
+		auto &statement = parser.statements[0]->Cast<CreateStatement>();
+		info = unique_ptr_cast<CreateInfo, CreateIndexInfo>(std::move(statement.info));
+		info->sql = sql;
+		// Whatever the statement says, the index is one of this table
+		info->SetQualification(Identifier(table.ParentCatalog().GetName()), table.ParentSchema().name);
+		info->table = table.name;
+		info->temporary = false;
+		if (info->parsed_expressions.empty()) {
+			for (auto &expr : info->expressions) {
+				info->parsed_expressions.push_back(expr->Copy());
+			}
+		}
+		for (auto &expr : info->parsed_expressions) {
+			CollectIndexColumns(*expr, table, info->column_ids);
+		}
+	}
+
+	//! Takes the index over from the builder, which is destroyed afterwards
+	unique_ptr<CV2VCatalogIndex> Build() {
+		return make_uniq<CV2VCatalogIndex>(table.ParentCatalog(), table.ParentSchema(), *info, std::move(state));
+	}
+
+public:
+	shared_ptr<CV2UserData> state;
+
+private:
+	CV2VCatalogTable &table;
+	unique_ptr<CreateIndexInfo> info;
+};
+
+static auto Convert(duckdb_v2_vcatalog_index_builder_handle builder) -> CV2VCatalogIndexBuilder * {
+	return reinterpret_cast<CV2VCatalogIndexBuilder *>(builder);
+}
+static auto Convert(CV2VCatalogIndexBuilder *builder) -> duckdb_v2_vcatalog_index_builder_handle {
+	return reinterpret_cast<duckdb_v2_vcatalog_index_builder_handle>(builder);
+}
+
+//! Backs the index find info handle.
+class CV2VCatalogIndexFindInfo {
+public:
+	CV2VCatalogIndexFindInfo(CV2VCatalogSchema &schema, const string &name) : schema(schema), name(name) {
+	}
+
+	CV2VCatalogSchema &schema;
+	const string &name;
+	optional_ptr<CV2VCatalogIndex> result;
+};
+
+static auto Convert(duckdb_v2_vcatalog_index_find_info_handle info) -> CV2VCatalogIndexFindInfo * {
+	return reinterpret_cast<CV2VCatalogIndexFindInfo *>(info);
+}
+static auto Convert(CV2VCatalogIndexFindInfo *info) -> duckdb_v2_vcatalog_index_find_info_handle {
+	return reinterpret_cast<duckdb_v2_vcatalog_index_find_info_handle>(info);
+}
+
+//! Backs the index list info handle.
+class CV2VCatalogIndexListInfo {
+public:
+	explicit CV2VCatalogIndexListInfo(CV2VCatalogSchema &schema) : schema(schema) {
+	}
+
+	void AddIndex(CV2VCatalogIndex &index) {
+		if (added.insert(index).second) {
+			indexes.push_back(index);
+		}
+	}
+
+	CV2VCatalogSchema &schema;
+	vector<reference<CV2VCatalogIndex>> indexes;
+
+private:
+	reference_set_t<CV2VCatalogIndex> added;
+};
+
+static auto Convert(duckdb_v2_vcatalog_index_list_info_handle info) -> CV2VCatalogIndexListInfo * {
+	return reinterpret_cast<CV2VCatalogIndexListInfo *>(info);
+}
+static auto Convert(CV2VCatalogIndexListInfo *info) -> duckdb_v2_vcatalog_index_list_info_handle {
+	return reinterpret_cast<duckdb_v2_vcatalog_index_list_info_handle>(info);
+}
+
+//! Drops the qualification of the column references of an index expression
+static void UnqualifyColumnReferences(ParsedExpression &expr) {
+	if (expr.GetExpressionType() == ExpressionType::COLUMN_REF) {
+		auto &names = expr.Cast<ColumnRefExpression>().ColumnNamesMutable();
+		auto name = std::move(names.back());
+		names.clear();
+		names.push_back(std::move(name));
+		return;
+	}
+	ParsedExpressionIterator::EnumerateChildren(expr, UnqualifyColumnReferences);
+}
+
+//! Backs the index create info handle.
+class CV2VCatalogIndexCreateInfo {
+public:
+	CV2VCatalogIndexCreateInfo(CV2VCatalogTable &table, const CreateIndexInfo &info)
+	    : table(table), unique(info.constraint_type == IndexConstraintType::UNIQUE) {
+		auto &source = info.parsed_expressions.empty() ? info.expressions : info.parsed_expressions;
+		for (auto &expr : source) {
+			auto copy = expr->Copy();
+			UnqualifyColumnReferences(*copy);
+			expressions.push_back(copy->ToString());
+		}
+	}
+
+	CV2VCatalogTable &table;
+	const bool unique;
+	vector<string> expressions;
+	optional_ptr<CV2VCatalogIndex> result;
+};
+
+static auto Convert(duckdb_v2_vcatalog_index_create_info_handle info) -> CV2VCatalogIndexCreateInfo * {
+	return reinterpret_cast<CV2VCatalogIndexCreateInfo *>(info);
+}
+static auto Convert(CV2VCatalogIndexCreateInfo *info) -> duckdb_v2_vcatalog_index_create_info_handle {
+	return reinterpret_cast<duckdb_v2_vcatalog_index_create_info_handle>(info);
+}
+
+optional_ptr<CatalogEntry> CV2VirtualCatalog::ResolveIndex(CatalogTransaction transaction, CV2VCatalogSchema &schema,
+                                                           const string &name) {
+	auto find_cb = definition.index_find_cb;
+	if (!find_cb) {
+		return nullptr;
+	}
+	CV2VCatalogIndexFindInfo info(schema, name);
+	auto &vcatalog_transaction = GetTransaction(transaction);
+	InvokeCatalogCallback(
+	    transaction.GetContext(), [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		    find_cb(Convert(&info), Convert(this), Convert(&vcatalog_transaction), Convert(&schema), context, err);
+	    });
+	return info.result.get();
+}
+
+void CV2VirtualCatalog::ListIndexes(ClientContext &context, CV2VCatalogSchema &schema,
+                                    const std::function<void(CatalogEntry &)> &callback) {
+	auto list_cb = definition.index_list_cb;
+	if (!list_cb) {
+		return;
+	}
+	CV2VCatalogIndexListInfo info(schema);
+	auto &vcatalog_transaction = Transaction::Get(context, *this).Cast<CV2VCatalogTransaction>();
+	InvokeCatalogCallback(context, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
+		list_cb(Convert(&info), Convert(this), Convert(&vcatalog_transaction), Convert(&schema), callback_context, err);
+	});
+	for (auto &index : info.indexes) {
+		callback(index.get());
+	}
+}
+
+optional_ptr<CatalogEntry> CV2VirtualCatalog::CreateIndex(CatalogTransaction transaction, CreateIndexInfo &info,
+                                                          CV2VCatalogTable &table) {
+	auto create_cb = definition.index_create_cb;
+	if (!create_cb) {
+		throw NotImplementedException("Creating indexes is not supported in %s databases", definition.name);
+	}
+	auto &schema = table.ParentSchema().Cast<CV2VCatalogSchema>();
+	auto &name = info.GetIndexName();
+	auto existing = ResolveIndex(transaction, schema, name.GetIdentifierName());
+	if (existing) {
+		if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
+			return nullptr;
+		}
+		throw CatalogException::EntryAlreadyExists(CatalogType::INDEX_ENTRY, name);
+	}
+	CV2VCatalogEntryCreateInfo create_info(GetTransaction(transaction), name, info);
+	CV2VCatalogIndexCreateInfo index_info(table, info);
+	InvokeCatalogCallback(transaction.GetContext(),
+	                      [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		                      create_cb(Convert(&create_info), Convert(&index_info), Convert(this),
+		                                Convert(&create_info.transaction), Convert(&table), context, err);
+	                      });
+	return index_info.result.get();
+}
+
+void CV2VirtualCatalog::DropIndex(ClientContext &context, CV2VCatalogSchema &schema, DropInfo &info) {
+	auto transaction = GetCatalogTransaction(context);
+	auto &name = info.GetQualifiedName().Name();
+	auto entry = ResolveIndex(transaction, schema, name.GetIdentifierName());
+	if (!entry) {
+		if (info.if_not_found == OnEntryNotFound::RETURN_NULL) {
+			return;
+		}
+		throw CatalogException::MissingEntry(CatalogType::INDEX_ENTRY, name, string());
+	}
+	DropEntry(transaction, *entry, info.cascade);
+}
+
+optional_ptr<CatalogEntry> CV2VCatalogSchema::CreateIndex(CatalogTransaction transaction, CreateIndexInfo &info,
+                                                          TableCatalogEntry &table) {
+	return ParentCatalog().Cast<CV2VirtualCatalog>().CreateIndex(transaction, info, table.Cast<CV2VCatalogTable>());
+}
+
+//! Creates an index of a vcatalog table through the index create callback: DuckDB builds nothing itself
+class PhysicalVCatalogCreateIndex final : public PhysicalOperator {
+public:
+	PhysicalVCatalogCreateIndex(PhysicalPlan &physical_plan, unique_ptr<CreateIndexInfo> info_p,
+	                            CV2VCatalogTable &table_p)
+	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, {LogicalType::BIGINT}, 1),
+	      info(std::move(info_p)), table(table_p) {
+	}
+
+	unique_ptr<CreateIndexInfo> info;
+	CV2VCatalogTable &table;
+
+public:
+	bool IsSource() const override {
+		return true;
+	}
+
+	string GetName() const override {
+		return "CREATE_INDEX";
+	}
+
+	SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &chunk,
+	                                 OperatorSourceInput &input) const override {
+		auto &catalog = table.ParentCatalog().Cast<CV2VirtualCatalog>();
+		catalog.CreateIndex(catalog.GetCatalogTransaction(context.client), *info, table);
+		return SourceResultType::FINISHED;
+	}
+};
+
+class LogicalVCatalogCreateIndex final : public LogicalExtensionOperator {
+public:
+	LogicalVCatalogCreateIndex(unique_ptr<CreateIndexInfo> info_p, CV2VCatalogTable &table_p)
+	    : info(std::move(info_p)), table(table_p) {
+	}
+
+	unique_ptr<CreateIndexInfo> info;
+	CV2VCatalogTable &table;
+
+public:
+	PhysicalOperator &CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) override {
+		return planner.Make<PhysicalVCatalogCreateIndex>(std::move(info), table);
+	}
+
+	void Serialize(Serializer &serializer) const override {
+		throw NotImplementedException("Cannot serialize the creation of an index of a vcatalog table");
+	}
+
+	string GetExtensionName() const override {
+		return "vcatalog";
+	}
+
+protected:
+	void ResolveTypes() override {
+		types = {LogicalType::BIGINT};
+	}
+};
+
+unique_ptr<LogicalOperator> CV2VirtualCatalog::BindCreateIndex(Binder &binder, CreateStatement &stmt,
+                                                               TableCatalogEntry &table,
+                                                               unique_ptr<LogicalOperator> plan) {
+	if (!definition.index_create_cb) {
+		throw NotImplementedException("Creating indexes is not supported in %s databases", definition.name);
+	}
+	auto info = unique_ptr_cast<CreateInfo, CreateIndexInfo>(std::move(stmt.info));
+	vector<column_t> column_ids;
+	for (auto &expr : info->parsed_expressions.empty() ? info->expressions : info->parsed_expressions) {
+		CollectIndexColumns(*expr, table, column_ids);
+	}
+	return make_uniq<LogicalVCatalogCreateIndex>(std::move(info), table.Cast<CV2VCatalogTable>());
 }
 
 //----------------------------------------------------------------------------------------------------------------------
@@ -6385,4 +6770,169 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_query_pushdown_get_sql(duckdb_v2_vcatalog_que
 	DUCKDB_CHECK_ARG(sql);
 	DUCKDB_CHECK_ARG(sql_length);
 	return WithErrorHandler(err, [&]() { SetStringOut(sql, sql_length, Convert(info)->sql); });
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Indexes
+//----------------------------------------------------------------------------------------------------------------------
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_index_find_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                           duckdb_v2_vcatalog_index_find_callback_fn callback,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.index_find_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_index_list_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                           duckdb_v2_vcatalog_index_list_callback_fn callback,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.index_list_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_index_create_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                             duckdb_v2_vcatalog_index_create_callback_fn callback,
+                                                             duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.index_create_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_index_drop_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                           duckdb_v2_vcatalog_index_drop_callback_fn callback,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.index_drop_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_index_builder_create(duckdb_v2_vcatalog_entry_handle table, const char *sql,
+                                                        idx_t sql_length,
+                                                        duckdb_v2_vcatalog_index_builder_handle *builder,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(table);
+	DUCKDB_CHECK_STR_ARG(sql, sql_length);
+	DUCKDB_CHECK_ARG(builder);
+	*builder = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto owned = duckdb::make_uniq<CV2VCatalogIndexBuilder>(GetTable(*Convert(table)),
+		                                                        duckdb::string(Convert(sql, sql_length)));
+		*builder = Convert(owned.release());
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_index_builder_destroy(duckdb_v2_vcatalog_index_builder_handle *builder) {
+	return WithErrorHandler(nullptr, [&]() {
+		if (!builder) {
+			return;
+		}
+		if (*builder) {
+			delete Convert(*builder);
+			*builder = nullptr;
+		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_index_builder_set_state(duckdb_v2_vcatalog_index_builder_handle builder,
+                                                           duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(builder);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() {
+		Convert(builder)->state = duckdb::make_shared_ptr<CV2UserData>(data->ptr, data->destroy, data->equals);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_index_builder_build(duckdb_v2_vcatalog_index_builder_handle *builder,
+                                                       duckdb_v2_vcatalog_entry_handle *entry,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(builder);
+	DUCKDB_CHECK_ARG(*builder);
+	DUCKDB_CHECK_ARG(entry);
+	*entry = nullptr;
+	// Consumed whatever the outcome
+	duckdb::unique_ptr<CV2VCatalogIndexBuilder> owned(Convert(*builder));
+	*builder = nullptr;
+	return WithErrorHandler(err, [&]() {
+		duckdb::unique_ptr<duckdb::CatalogEntry> index = owned->Build();
+		*entry = Convert(index.release());
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_index_find_get_name(duckdb_v2_vcatalog_index_find_info_handle info,
+                                                       const char **name, idx_t *name_length,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(name);
+	DUCKDB_CHECK_ARG(name_length);
+	return WithErrorHandler(err, [&]() {
+		auto &request_name = Convert(info)->name;
+		*name = request_name.data();
+		*name_length = request_name.size();
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_index_find_set_entry(duckdb_v2_vcatalog_index_find_info_handle info,
+                                                        duckdb_v2_vcatalog_entry_handle entry,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(entry);
+	return WithErrorHandler(err, [&]() {
+		auto &request = *Convert(info);
+		auto &index = GetIndex(*Convert(entry));
+		index.VerifyParent(request.schema);
+		request.result = &index;
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_index_list_add_entry(duckdb_v2_vcatalog_index_list_info_handle info,
+                                                        duckdb_v2_vcatalog_entry_handle entry,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(entry);
+	return WithErrorHandler(err, [&]() {
+		auto &listing = *Convert(info);
+		auto &index = GetIndex(*Convert(entry));
+		index.VerifyParent(listing.schema);
+		listing.AddIndex(index);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_index_create_is_unique(duckdb_v2_vcatalog_index_create_info_handle info,
+                                                          bool *unique, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(unique);
+	return WithErrorHandler(err, [&]() { *unique = Convert(info)->unique; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_index_create_get_expression_count(duckdb_v2_vcatalog_index_create_info_handle info,
+                                                                     idx_t *count, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(info)->expressions.size(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_index_create_get_expression(duckdb_v2_vcatalog_index_create_info_handle info,
+                                                               idx_t index, const char **sql, idx_t *sql_length,
+                                                               duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(sql);
+	DUCKDB_CHECK_ARG(sql_length);
+	return WithErrorHandler(err, [&]() {
+		auto &expressions = Convert(info)->expressions;
+		if (index >= expressions.size()) {
+			throw duckdb::InvalidInputException("Expression index out of bounds.");
+		}
+		*sql = expressions[index].data();
+		*sql_length = expressions[index].size();
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_index_create_set_entry(duckdb_v2_vcatalog_index_create_info_handle info,
+                                                          duckdb_v2_vcatalog_entry_handle entry,
+                                                          duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(entry);
+	return WithErrorHandler(err, [&]() {
+		auto &request = *Convert(info);
+		auto &index = GetIndex(*Convert(entry));
+		index.VerifyParent(request.table.ParentSchema().Cast<CV2VCatalogSchema>());
+		request.result = &index;
+	});
 }
