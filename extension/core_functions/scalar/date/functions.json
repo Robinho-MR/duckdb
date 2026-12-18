@@ -1,5 +1,12 @@
 [
     {
+        "name": "age",
+        "parameters": "timestamp1,timestamp2",
+        "description": "Subtract arguments, resulting in the time difference between the two timestamps",
+        "example": "age(TIMESTAMP '2001-04-10', TIMESTAMP '1992-09-20')",
+        "type": "scalar_function_set"
+    },
+    {
         "name": "century",
         "parameters": "ts",
         "description": "Extract the century component from a date or timestamp",
@@ -118,6 +125,13 @@
         "description": "Extract the era component from a date or timestamp",
         "example": "era(timestamp '2021-08-03 11:59:44.123456')",
         "type": "scalar_function_set"
+    },
+    {
+        "name": "get_current_timestamp",
+        "description": "Returns the current timestamp",
+        "example": "get_current_timestamp()",
+        "type": "scalar_function",
+        "aliases": ["now", "transaction_timestamp"]
     },
     {
         "struct": "HoursFun",

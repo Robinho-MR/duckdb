@@ -1,5 +1,26 @@
 [
     {
+        "name": "bit_and",
+        "parameters": "arg",
+        "description": "Returns the bitwise AND of all bits in a given expression.",
+        "example": "bit_and(A)",
+        "type": "aggregate_function_set"
+    },
+    {
+        "name": "bit_or",
+        "parameters": "arg",
+        "description": "Returns the bitwise OR of all bits in a given expression.",
+        "example": "bit_or(A)",
+        "type": "aggregate_function_set"
+    },
+    {
+        "name": "bit_xor",
+        "parameters": "arg",
+        "description": "Returns the bitwise XOR of all bits in a given expression.",
+        "example": "bit_xor(A)",
+        "type": "aggregate_function_set"
+    },
+    {
         "name": "bool_and",
         "parameters": "arg",
         "description": "Returns TRUE if every input value is TRUE, otherwise FALSE.",

@@ -45,36 +45,4 @@ struct TryStrpTimeFun {
 	static ScalarFunctionSet GetFunctions();
 };
 
-struct AgeFun {
-	static constexpr const char *Name = "age";
-	static constexpr const char *Parameters = "timestamp1,timestamp2";
-	static constexpr const char *Description = "Subtract arguments, resulting in the time difference between the two timestamps";
-	static constexpr const char *Example = "age(TIMESTAMP '2001-04-10', TIMESTAMP '1992-09-20')";
-	static constexpr const char *Categories = "";
-
-	static ScalarFunctionSet GetFunctions();
-};
-
-struct GetCurrentTimestampFun {
-	static constexpr const char *Name = "get_current_timestamp";
-	static constexpr const char *Parameters = "";
-	static constexpr const char *Description = "Returns the current timestamp";
-	static constexpr const char *Example = "get_current_timestamp()";
-	static constexpr const char *Categories = "";
-
-	static ScalarFunction GetFunction();
-};
-
-struct NowFun {
-	using ALIAS = GetCurrentTimestampFun;
-
-	static constexpr const char *Name = "now";
-};
-
-struct TransactionTimestampFun {
-	using ALIAS = GetCurrentTimestampFun;
-
-	static constexpr const char *Name = "transaction_timestamp";
-};
-
 } // namespace duckdb

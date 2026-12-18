@@ -3,7 +3,6 @@ add_library_unity(
   OBJECT
   approx_count.cpp
   arg_min_max.cpp
-  bitagg.cpp
   bitstring_agg.cpp
   count.cpp
   decimal_avg.cpp

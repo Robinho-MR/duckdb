@@ -1,4 +1,4 @@
-#include "duckdb/function/scalar/random_functions.hpp"
+#include "core_functions/scalar/random_functions.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/execution/expression_executor.hpp"

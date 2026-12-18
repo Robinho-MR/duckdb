@@ -1,6 +1,7 @@
 add_library_unity(
   duckdb_core_functions_distributive
   OBJECT
+  bitagg.cpp
   bool.cpp
   kahan_sum.cpp
   kurtosis.cpp

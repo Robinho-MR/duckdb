@@ -206,36 +206,6 @@ struct ArgMaxNullsLastFun {
 	static AggregateFunctionSet GetFunctions();
 };
 
-struct BitAndFun {
-	static constexpr const char *Name = "bit_and";
-	static constexpr const char *Parameters = "arg";
-	static constexpr const char *Description = "Returns the bitwise AND of all bits in a given expression.";
-	static constexpr const char *Example = "bit_and(A)";
-	static constexpr const char *Categories = "";
-
-	static AggregateFunctionSet GetFunctions();
-};
-
-struct BitOrFun {
-	static constexpr const char *Name = "bit_or";
-	static constexpr const char *Parameters = "arg";
-	static constexpr const char *Description = "Returns the bitwise OR of all bits in a given expression.";
-	static constexpr const char *Example = "bit_or(A)";
-	static constexpr const char *Categories = "";
-
-	static AggregateFunctionSet GetFunctions();
-};
-
-struct BitXorFun {
-	static constexpr const char *Name = "bit_xor";
-	static constexpr const char *Parameters = "arg";
-	static constexpr const char *Description = "Returns the bitwise XOR of all bits in a given expression.";
-	static constexpr const char *Example = "bit_xor(A)";
-	static constexpr const char *Categories = "";
-
-	static AggregateFunctionSet GetFunctions();
-};
-
 struct BitstringAggFun {
 	static constexpr const char *Name = "bitstring_agg";
 	static constexpr const char *Parameters = "arg,min,max";
