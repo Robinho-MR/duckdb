@@ -161,7 +161,8 @@ public:
 		result->bind_data = interface.InitializeBindData(*result, std::move(options_p));
 		result->interface = std::move(interface_p);
 
-		if (IsEmptyResult(*result)) {
+		// without files, a 'schema' option still gives the columns: binding it reads no file
+		if (IsEmptyResult(*result) && result->file_options.schema.empty()) {
 			result->types.emplace_back(LogicalType::BOOLEAN);
 			result->names.emplace_back("empty");
 			result->columns = MultiFileColumnDefinition::ColumnsFromNamesAndTypes(result->names, result->types);

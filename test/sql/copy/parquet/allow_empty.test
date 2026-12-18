@@ -26,6 +26,20 @@ SELECT count(*) FROM read_parquet(['{TEST_DIR}/allow_empty_missing.parquet'], al
 ----
 0
 
+# a schema gives the columns of a scan without files
+query TT
+SELECT column_name, column_type
+FROM (DESCRIBE SELECT * FROM read_parquet(['{TEST_DIR}/allow_empty_missing.parquet'], allow_empty = true,
+	schema = MAP {1: {name: 'id', type: 'INTEGER', default_value: NULL}, 2: {name: 'payload', type: 'VARCHAR', default_value: NULL}}));
+----
+id	INTEGER
+payload	VARCHAR
+
+query IT
+SELECT * FROM read_parquet(['{TEST_DIR}/allow_empty_missing.parquet'], allow_empty = true,
+	schema = MAP {1: {name: 'id', type: 'INTEGER', default_value: NULL}, 2: {name: 'payload', type: 'VARCHAR', default_value: NULL}});
+----
+
 statement ok
 COPY allow_empty_source TO '{TEST_DIR}/allow_empty.parquet' (FORMAT PARQUET);
 
