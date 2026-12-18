@@ -1158,4 +1158,185 @@ TEST_CASE("V2 aggregate: finalize can write NULL in every kind of aggregate", "[
 	                             "t(r)") == 1);
 }
 
+// ===========================================================================
+// arena_max(VARCHAR) -> VARCHAR: the greatest string, its bytes copied into the
+// state arena. The state keeps nothing else, so there is no destroy callback.
+// ===========================================================================
+
+namespace {
+
+struct ArenaMaxState {
+	duckdb_v2_bytes value;
+	bool is_set;
+};
+
+struct {
+	bool update_arena_missing = false;
+	bool combine_arena_missing = false;
+} arena_probe;
+
+// Whether `a` sorts after `b`, as VARCHAR comparison does: by bytes, then by length.
+bool ArenaGreater(std::string_view a, std::string_view b) {
+	return a.compare(b) > 0;
+}
+
+// Copies `value` into the state, its bytes into `arena`.
+bool ArenaMaxAssign(ArenaMaxState &state, std::string_view value, duckdb_v2_arena_handle arena,
+                    duckdb_v2_error_info_handle *err) {
+	DUCKDB_V2_ERROR rc = DUCKDB_V2_ERROR_NONE;
+	state.value = MakeString(arena, value.data(), value.size(), rc, err);
+	state.is_set = true;
+	return rc == DUCKDB_V2_ERROR_NONE;
+}
+
+void ArenaMaxSize(duckdb_v2_aggregate_function_size_info_handle info, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_aggregate_function_size_set_state_size(info, sizeof(ArenaMaxState), err);
+}
+
+void ArenaMaxInit(duckdb_v2_aggregate_function_init_info_handle info, duckdb_v2_error_info_handle *err) {
+	void **states = nullptr;
+	idx_t count = 0;
+	if (duckdb_v2_aggregate_function_init_get_states(info, &states, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_init_get_state_count(info, &count, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	for (idx_t i = 0; i < count; i++) {
+		*static_cast<ArenaMaxState *>(states[i]) = ArenaMaxState {};
+	}
+}
+
+void ArenaMaxUpdate(duckdb_v2_aggregate_function_update_info_handle info, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_vector_handle arg = nullptr;
+	void **states = nullptr;
+	idx_t count = 0;
+	duckdb_v2_arena_handle arena = nullptr;
+	if (duckdb_v2_aggregate_function_update_get_arg(info, 0, &arg, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_update_get_states(info, &states, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_update_get_row_count(info, &count, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_update_get_arena(info, &arena, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	if (!arena) {
+		arena_probe.update_arena_missing = true;
+		return;
+	}
+	duckdb_v2_vector_view view {};
+	if (duckdb_v2_vector_get_view(arg, &view, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	const auto *data = static_cast<const duckdb_v2_bytes *>(view.data);
+	for (idx_t i = 0; i < count; i++) {
+		const auto idx = SelAt(view.sel, i);
+		if (!RowValid(view, idx)) {
+			continue;
+		}
+		auto &state = *static_cast<ArenaMaxState *>(states[i]);
+		const auto input = Convert(data[idx]);
+		if (!state.is_set || ArenaGreater(input, Convert(state.value))) {
+			if (!ArenaMaxAssign(state, input, arena, err)) {
+				return;
+			}
+		}
+	}
+}
+
+void ArenaMaxCombine(duckdb_v2_aggregate_function_combine_info_handle info, duckdb_v2_error_info_handle *err) {
+	void **sources = nullptr;
+	void **targets = nullptr;
+	idx_t count = 0;
+	duckdb_v2_arena_handle arena = nullptr;
+	if (duckdb_v2_aggregate_function_combine_get_sources(info, &sources, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_combine_get_targets(info, &targets, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_combine_get_state_count(info, &count, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_combine_get_arena(info, &arena, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	if (!arena) {
+		arena_probe.combine_arena_missing = true;
+		return;
+	}
+	for (idx_t i = 0; i < count; i++) {
+		const auto &source = *static_cast<const ArenaMaxState *>(sources[i]);
+		auto &target = *static_cast<ArenaMaxState *>(targets[i]);
+		if (!source.is_set) {
+			continue;
+		}
+		// the source's memory may be freed after the call: copy its bytes into the target's arena
+		const auto value = Convert(source.value);
+		if (!target.is_set || ArenaGreater(value, Convert(target.value))) {
+			if (!ArenaMaxAssign(target, value, arena, err)) {
+				return;
+			}
+		}
+	}
+}
+
+void ArenaMaxFinalize(duckdb_v2_aggregate_function_finalize_info_handle info, duckdb_v2_error_info_handle *err) {
+	void **states = nullptr;
+	idx_t count = 0;
+	idx_t offset = 0;
+	duckdb_v2_vector_handle result = nullptr;
+	if (duckdb_v2_aggregate_function_finalize_get_states(info, &states, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_finalize_get_state_count(info, &count, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_finalize_get_result(info, &result, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_finalize_get_result_offset(info, &offset, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	for (idx_t i = 0; i < count; i++) {
+		// the queries below only finalize states that saw a value
+		const auto value = Convert(static_cast<const ArenaMaxState *>(states[i])->value);
+		if (V2VectorAssignString(result, offset + i, value.data(), value.size(), err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+	}
+}
+
+} // namespace
+
+TEST_CASE("V2 aggregate: states keep their strings in the state arena", "[capi_v2][aggregate_function]") {
+	EnvFixture fx;
+	arena_probe = {};
+	auto varchar = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+	auto function = MakeAggregate(fx.conn, "arena_max");
+	auto sig = AggSigOf(function);
+	AggSigParam(sig, "x", varchar);
+	REQUIRE(duckdb_v2_function_signature_set_return_type(sig, varchar, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_size_callback(function, ArenaMaxSize, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_init_callback(function, ArenaMaxInit, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_update_callback(function, ArenaMaxUpdate, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_combine_callback(function, ArenaMaxCombine, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_finalize_callback(function, ArenaMaxFinalize, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_aggregate_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_destroy(&function) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_logical_type_destroy(&varchar);
+
+	// Strings longer than the inline length, so a state must own a copy of the bytes.
+	REQUIRE(RunSql(fx.conn, "CREATE TABLE strs AS SELECT r, r % 1000 AS g, "
+	                        "repeat('x', (r % 37)::INTEGER) || ((r * 7919) % 10007)::VARCHAR AS s "
+	                        "FROM range(100000) t(r)") == DUCKDB_V2_ERROR_NONE);
+	// Ungrouped, grouped over many states (combined across threads), and window frames, which combine states of a
+	// segment tree, each checked against the built-in max.
+	REQUIRE(AggQueryI64(fx.conn, "SELECT (arena_max(s) = max(s))::BIGINT FROM strs") == 1);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FROM (SELECT g, arena_max(s) AS a, max(s) AS m FROM strs "
+	                             "GROUP BY g) WHERE a IS DISTINCT FROM m") == 0);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FROM (SELECT g, arena_max(s) AS a, max(s) AS m FROM strs "
+	                             "GROUP BY GROUPING SETS ((g), (g % 7), ())) WHERE a IS DISTINCT FROM m") == 0);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FROM (SELECT arena_max(s) OVER w AS a, max(s) OVER w AS m "
+	                             "FROM strs WINDOW w AS (PARTITION BY g ORDER BY r ROWS BETWEEN 5 PRECEDING AND "
+	                             "CURRENT ROW)) WHERE a IS DISTINCT FROM m") == 0);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FROM (SELECT arena_max(s) OVER w AS a, max(s) OVER w AS m "
+	                             "FROM strs WINDOW w AS (ORDER BY r ROWS UNBOUNDED PRECEDING)) "
+	                             "WHERE a IS DISTINCT FROM m") == 0);
+	REQUIRE_FALSE(arena_probe.update_arena_missing);
+	REQUIRE_FALSE(arena_probe.combine_arena_missing);
+
+	// A null info or out parameter is refused.
+	duckdb_v2_arena_handle arena = nullptr;
+	REQUIRE(duckdb_v2_aggregate_function_update_get_arena(nullptr, &arena, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_aggregate_function_combine_get_arena(nullptr, &arena, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+}
+
 } // namespace test_capi_v2

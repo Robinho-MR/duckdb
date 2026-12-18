@@ -4945,6 +4945,20 @@ auto AggregateFunction::CombineInput::GetSources() const -> void ** {
 	return states;
 }
 
+auto AggregateFunction::UpdateInput::GetArena() const -> Arena {
+	duckdb_v2_arena_handle arena = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_update_get_arena,
+	               static_cast<duckdb_v2_aggregate_function_update_info_handle>(args), &arena);
+	return detail::HandleFactory::Make<Arena>(arena);
+}
+
+auto AggregateFunction::CombineInput::GetArena() const -> Arena {
+	duckdb_v2_arena_handle arena = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_combine_get_arena,
+	               static_cast<duckdb_v2_aggregate_function_combine_info_handle>(args), &arena);
+	return detail::HandleFactory::Make<Arena>(arena);
+}
+
 auto AggregateFunction::CombineInput::GetTargets() const -> void ** {
 	void **states = nullptr;
 	CheckedAPICall(duckdb_v2_aggregate_function_combine_get_targets,
