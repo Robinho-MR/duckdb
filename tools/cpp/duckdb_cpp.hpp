@@ -9371,6 +9371,16 @@ public:
 		/// Sets the type the column at a position arrives in: DuckDB casts the values to it. Defaults to the type
 		/// of the column.
 		auto SetColumnType(idx_t position, const LogicalType &type) -> void;
+		/// Sets on how many threads at most the modification runs, which defaults to 1. With more than one, `Sink`
+		/// runs concurrently on several threads, each with the local state `VirtualTableModification::InitLocal`
+		/// made for it. The engine may use fewer threads, e.g. one for an ordered insert without batch indexes.
+		/// @throws InvalidInputException When `max_threads` is 0.
+		auto SetMaxThreads(idx_t max_threads) -> void;
+		/// Whether the modification preserves the order of its rows: an insert does unless the setting
+		/// `preserve_insertion_order` is off or its query has no order; an update or a delete never does. A
+		/// parallel modification that preserves the order gets a batch index with every batch, see
+		/// `SinkInput::GetBatchIndex`.
+		auto PreservesOrder() const -> bool;
 
 	private:
 		ModifyBeginInput(void *info, void *transaction, void *context);
@@ -9380,18 +9390,33 @@ public:
 };
 
 /// A statement modifying the rows of a table of a virtual catalog, begun by `VirtualTableEntry::BeginModification`.
-/// Owned by DuckDB, and destroyed once the statement is done with it. Its functions run one at a time, in the
-/// transaction of the statement.
+/// Owned by DuckDB, and destroyed once the statement is done with it. Its functions run in the transaction of the
+/// statement, one at a time unless `ModifyBeginInput::SetMaxThreads` raised the number of threads: then `InitLocal`,
+/// `Sink` and `Combine` of different threads run concurrently, while `Finalize` runs alone, last.
 class VirtualTableModification : public detail::VirtualCatalogObject {
 	friend struct detail::VirtualCatalogAccess;
 
 public:
+	class InitLocalInput;
 	class SinkInput;
+	class CombineInput;
 	class FinalizeInput;
 
+	/// The state of one thread of a parallel modification, made by `InitLocal`.
+	class LocalState {
+	public:
+		virtual ~LocalState() = default;
+	};
+
+	/// Makes the local state of a thread joining the modification, before its first batch; it is destroyed after
+	/// the thread's `Combine`. Returns null unless overridden.
+	virtual auto InitLocal(InitLocalInput &input) -> std::unique_ptr<LocalState>;
 	/// Writes a batch of rows: the columns `ModifyBeginInput` describes, in its order. An update receives the row
 	/// identity as it was before the update, also when it assigns a column of the identity.
 	virtual auto Sink(SinkInput &input) -> void = 0;
+	/// Called once for every thread after its last batch, possibly while other threads still write rows, e.g. to
+	/// merge its local state into the modification. Does nothing unless overridden.
+	virtual auto Combine(CombineInput &input) -> void;
 	/// Called once every batch was written. Does nothing unless overridden.
 	virtual auto Finalize(FinalizeInput &input) -> void;
 
@@ -9399,6 +9424,16 @@ protected:
 	VirtualTableModification() = default;
 
 public:
+	/// What `InitLocal` works with. Borrowed, valid only for the call.
+	class InitLocalInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	private:
+		InitLocalInput(void *info, void *transaction, void *context);
+
+		void *info;
+	};
+
 	/// What `Sink` works with. Borrowed, valid only for the call.
 	class SinkInput final : public detail::VirtualCatalogInput {
 		friend struct detail::VirtualCatalogAccess;
@@ -9406,9 +9441,42 @@ public:
 	public:
 		/// The batch to write. Borrowed, valid only for the call.
 		auto GetChunk() const -> DataChunk;
+		/// The local state `InitLocal` made for this thread, or null.
+		template <class T>
+		auto GetLocalState() const -> T * {
+			return static_cast<T *>(GetLocalStateInternal());
+		}
+		/// The batch index of the rows and the lowest batch index not complete yet, in a parallel modification
+		/// that preserves the order of its rows; none otherwise. Every batch index below the second is complete.
+		auto GetBatchIndex() const -> std::optional<std::pair<idx_t, idx_t>>;
+		/// Adds a task to run before the modification takes this batch, e.g. to wait until the backing store can
+		/// take more rows. The batch counts as not taken: once the tasks have run, `Sink` is called again with the
+		/// same batch and local state. The engine runs the tasks on its scheduler without holding up this thread, or
+		/// one after the other on the calling thread when the statement runs synchronously. A task runs once, cannot
+		/// reach this input, and an exception it throws fails the statement.
+		auto AddTask(std::function<void()> task) -> void;
 
 	private:
 		SinkInput(void *info, void *transaction, void *context);
+		auto GetLocalStateInternal() const -> LocalState *;
+
+		void *info;
+	};
+
+	/// What `Combine` works with. Borrowed, valid only for the call.
+	class CombineInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The local state `InitLocal` made for this thread, or null.
+		template <class T>
+		auto GetLocalState() const -> T * {
+			return static_cast<T *>(GetLocalStateInternal());
+		}
+
+	private:
+		CombineInput(void *info, void *transaction, void *context);
+		auto GetLocalStateInternal() const -> LocalState *;
 
 		void *info;
 	};

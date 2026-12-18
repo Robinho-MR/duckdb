@@ -9775,6 +9775,37 @@ struct VirtualCatalogAccess {
 		});
 	}
 
+	static void ModifyInitLocal(duckdb_v2_vcatalog_table_modify_init_local_info_handle info,
+	                            duckdb_v2_vcatalog_database_handle, duckdb_v2_vcatalog_transaction_handle transaction,
+	                            duckdb_v2_vcatalog_entry_handle, duckdb_v2_context_handle context,
+	                            duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *state = nullptr;
+			CheckedAPICall(duckdb_v2_vcatalog_table_modify_init_local_get_state, info, &state);
+			VirtualTableModification::InitLocalInput input(info, transaction, context);
+			auto local = static_cast<VirtualTableModification *>(state)->InitLocal(input);
+			if (!local) {
+				return;
+			}
+			duckdb_v2_opaque data {local.get(), TypedDelete<VirtualTableModification::LocalState>, nullptr};
+			CheckedAPICall(duckdb_v2_vcatalog_table_modify_init_local_set_local_state, info, &data);
+			// DuckDB owns the local state now.
+			local.release(); // NOLINT(bugprone-unused-return-value)
+		});
+	}
+
+	static void ModifyCombine(duckdb_v2_vcatalog_table_modify_combine_info_handle info,
+	                          duckdb_v2_vcatalog_database_handle, duckdb_v2_vcatalog_transaction_handle transaction,
+	                          duckdb_v2_vcatalog_entry_handle, duckdb_v2_context_handle context,
+	                          duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *state = nullptr;
+			CheckedAPICall(duckdb_v2_vcatalog_table_modify_combine_get_state, info, &state);
+			VirtualTableModification::CombineInput input(info, transaction, context);
+			static_cast<VirtualTableModification *>(state)->Combine(input);
+		});
+	}
+
 	static void ModifyFinalize(duckdb_v2_vcatalog_table_modify_finalize_info_handle info,
 	                           duckdb_v2_vcatalog_database_handle, duckdb_v2_vcatalog_transaction_handle transaction,
 	                           duckdb_v2_vcatalog_entry_handle, duckdb_v2_context_handle context,
@@ -9828,6 +9859,9 @@ auto VirtualCatalog::CreateInternal(Factory &factory, const std::string &name, A
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_modify_begin_callback, _h, VirtualCatalogAccess::ModifyBegin);
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_modify_sink_callback, _h, VirtualCatalogAccess::ModifySink);
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_modify_finalize_callback, _h, VirtualCatalogAccess::ModifyFinalize);
+	// Always parallel-capable: a modification stays on one thread unless it raises its thread count.
+	CheckedAPICall(duckdb_v2_vcatalog_set_table_modify_init_local_callback, _h, VirtualCatalogAccess::ModifyInitLocal);
+	CheckedAPICall(duckdb_v2_vcatalog_set_table_modify_combine_callback, _h, VirtualCatalogAccess::ModifyCombine);
 	return result;
 }
 
@@ -10288,7 +10322,82 @@ auto VirtualTableEntry::ModifyBeginInput::SetColumnType(idx_t position, const Lo
 	               static_cast<duckdb_v2_vcatalog_table_modify_begin_info_handle>(info), position, type.handle());
 }
 
+auto VirtualTableEntry::ModifyBeginInput::SetMaxThreads(idx_t max_threads) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_begin_set_max_threads,
+	               static_cast<duckdb_v2_vcatalog_table_modify_begin_info_handle>(info), max_threads);
+}
+
+auto VirtualTableEntry::ModifyBeginInput::PreservesOrder() const -> bool {
+	bool preserves_order = false;
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_begin_preserves_order,
+	               static_cast<duckdb_v2_vcatalog_table_modify_begin_info_handle>(info), &preserves_order);
+	return preserves_order;
+}
+
+auto VirtualTableModification::InitLocal(InitLocalInput &) -> std::unique_ptr<LocalState> {
+	return nullptr;
+}
+
+auto VirtualTableModification::Combine(CombineInput &) -> void {
+}
+
 auto VirtualTableModification::Finalize(FinalizeInput &) -> void {
+}
+
+VirtualTableModification::InitLocalInput::InitLocalInput(void *info, void *transaction, void *context)
+    : VirtualCatalogInput(transaction, context), info(info) {
+}
+
+VirtualTableModification::CombineInput::CombineInput(void *info, void *transaction, void *context)
+    : VirtualCatalogInput(transaction, context), info(info) {
+}
+
+auto VirtualTableModification::CombineInput::GetLocalStateInternal() const -> LocalState * {
+	void *local_state = nullptr;
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_combine_get_local_state,
+	               static_cast<duckdb_v2_vcatalog_table_modify_combine_info_handle>(info), &local_state);
+	return static_cast<LocalState *>(local_state);
+}
+
+auto VirtualTableModification::SinkInput::GetLocalStateInternal() const -> LocalState * {
+	void *local_state = nullptr;
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_sink_get_local_state,
+	               static_cast<duckdb_v2_vcatalog_table_modify_sink_info_handle>(info), &local_state);
+	return static_cast<LocalState *>(local_state);
+}
+
+auto VirtualTableModification::SinkInput::GetBatchIndex() const -> std::optional<std::pair<idx_t, idx_t>> {
+	idx_t batch_index = 0;
+	idx_t min_batch_index = 0;
+	duckdb_v2_error_info_handle err = nullptr;
+	auto rc = duckdb_v2_vcatalog_table_modify_sink_get_batch_index(
+	    static_cast<duckdb_v2_vcatalog_table_modify_sink_info_handle>(info), &batch_index, &min_batch_index, &err);
+	if (rc == DUCKDB_V2_ERROR_INPUT_INVALID) {
+		// The modification has no batch indexes
+		duckdb_v2_error_info_destroy(&err);
+		return std::nullopt;
+	}
+	if (rc != DUCKDB_V2_ERROR_NONE) {
+		ThrowAPIError(rc, err);
+	}
+	return std::make_pair(batch_index, min_batch_index);
+}
+
+namespace {
+
+void RunModifyTask(void *data, duckdb_v2_error_info_handle *err) {
+	auto &task = *static_cast<std::function<void()> *>(data);
+	WithExceptionGuard(err, [&]() { task(); });
+}
+
+} // namespace
+
+auto VirtualTableModification::SinkInput::AddTask(std::function<void()> task) -> void {
+	duckdb_v2_opaque data {new std::function<void()>(std::move(task)), detail::TypedDelete<std::function<void()>>,
+	                       nullptr};
+	// the call takes the data over, also when it fails
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_sink_add_task,
+	               static_cast<duckdb_v2_vcatalog_table_modify_sink_info_handle>(info), RunModifyTask, &data);
 }
 
 VirtualTableModification::SinkInput::SinkInput(void *info, void *transaction, void *context)

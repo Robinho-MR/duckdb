@@ -19,8 +19,11 @@ module: vcatalog_modify
 # `[[vcatalog_table_builder_add_constraint]]`); DuckDB checks neither these nor the other constraints itself, the
 # backing store does.
 #
-# The callbacks of one modification never run concurrently, and run in the transaction of the statement, which rolls
-# back with it. `RETURNING` is not supported.
+# The callbacks of one modification run in the transaction of the statement, which rolls back with it, and never
+# concurrently, unless the vcatalog makes its modifications parallel with an init local callback (see
+# `[[vcatalog_set_table_modify_init_local_callback]]`): then the sink callbacks of several threads run concurrently,
+# each thread with a local state of its own. A sink callback can block its thread on tasks instead of taking a batch of
+# rows, see `[[vcatalog_table_modify_sink_add_task]]`. `RETURNING` is not supported.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Handles
@@ -43,6 +46,18 @@ handles:
       A borrowed opaque handle to a modification of a table completing, received by the table modify finalize callback
       and valid only for the duration of that call. It gives access to the state of the modification, and sets the
       number of rows the statement reports.
+
+  vcatalog_table_modify_init_local_info:
+    description: |
+      A borrowed opaque handle to a thread joining a parallel modification of a table, received by the table modify init
+      local callback and valid only for the duration of that call. It gives access to the state of the modification, and
+      sets the local state of the thread.
+
+  vcatalog_table_modify_combine_info:
+    description: |
+      A borrowed opaque handle to a thread finishing its part of a parallel modification of a table, received by the
+      table modify combine callback and valid only for the duration of that call. It gives access to the state of the
+      modification and the local state of the thread.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Enums
@@ -143,6 +158,69 @@ callbacks:
           the statement modifying the table.
     return_type: void
 
+  vcatalog_table_modify_init_local_callback:
+    parameters:
+      info:
+        type: vcatalog_table_modify_init_local_info
+        description: Borrowed opaque handle to the thread joining the modification.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      transaction:
+        type: vcatalog_transaction
+        description: Borrowed handle to the transaction the callback runs in.
+      table:
+        type: vcatalog_entry
+        description: Borrowed handle to the table modified, an entry of the table kind.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection running the statement. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement modifying the table.
+    return_type: void
+
+  vcatalog_table_modify_combine_callback:
+    parameters:
+      info:
+        type: vcatalog_table_modify_combine_info
+        description: Borrowed opaque handle to the thread finishing its part of the modification.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      transaction:
+        type: vcatalog_transaction
+        description: Borrowed handle to the transaction the callback runs in.
+      table:
+        type: vcatalog_entry
+        description: Borrowed handle to the table modified, an entry of the table kind.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection running the statement. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement modifying the table.
+    return_type: void
+
+  vcatalog_table_modify_task_callback:
+    parameters:
+      data:
+        type: void
+        indirection: 1
+        description: The data the task was added with, see `[[vcatalog_table_modify_sink_add_task]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to use to report errors that occur during the callback. Reporting an
+          error fails the statement modifying the table.
+    return_type: void
+
 #-----------------------------------------------------------------------------------------------------------------------
 # Functions
 #-----------------------------------------------------------------------------------------------------------------------
@@ -216,6 +294,60 @@ functions:
         description: The vcatalog to set the callback of.
       callback:
         type: vcatalog_table_modify_finalize_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_table_modify_init_local_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the optional table modify init local callback of the vcatalog, which makes the modifications of the tables of
+      a database of its type parallel: a modification whose begin callback raised the number of threads with
+      `[[vcatalog_table_modify_begin_set_max_threads]]` then runs on up to that many threads.
+
+      The callback is invoked once for every thread that joins a modification, after the begin callback and before the
+      first batch of rows of that thread, and sets the local state of the thread with
+      `[[vcatalog_table_modify_init_local_set_local_state]]`. In a parallel modification, the sink callbacks of
+      different threads run concurrently, each with the local state of its thread; the sink callbacks of one thread
+      never do. The combine callback (see `[[vcatalog_set_table_modify_combine_callback]]`) runs once per thread after
+      its last batch, possibly while other threads still receive rows, and the finalize callback runs alone, after every
+      combine callback. The engine may use fewer threads than asked, e.g. when the rows come from a source that is read
+      by one thread. Without an init local callback, the callbacks of a modification never run concurrently.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_table_modify_init_local_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_table_modify_combine_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the optional table modify combine callback of the vcatalog, invoked once for every thread of a modification
+      after that thread received its last batch of rows, e.g. to merge the local state of the thread into the state of
+      the modification. It runs before the finalize callback, and possibly while other threads still receive rows, so it
+      synchronizes its access to the state of the modification. A thread that received no rows is combined as well.
+      Requires an init local callback, see `[[vcatalog_set_table_modify_init_local_callback]]`: without one, a
+      modification has no threads to combine, and the combine callback is not invoked.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_table_modify_combine_callback
         description: The callback to set.
       err:
         type: error_info
@@ -476,6 +608,101 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_table_modify_begin_set_max_threads:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets on how many threads at most the modification runs, which defaults to 1. It takes effect only when the
+      vcatalog has an init local callback, see `[[vcatalog_set_table_modify_init_local_callback]]`, and the engine may
+      use fewer threads, e.g. for an insert that preserves the order of its rows but whose rows have no batch index (see
+      `[[vcatalog_table_modify_begin_preserves_order]]`), which runs on one thread. Fails if `max_threads` is 0.
+    parameters:
+      info:
+        type: vcatalog_table_modify_begin_info
+        description: The info handle.
+      max_threads:
+        type: idx
+        description: The highest number of threads, at least 1.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_begin_preserves_order:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves whether the modification preserves the order of its rows. DuckDB decides it when it plans the statement,
+      as for its own tables: an insert, including `CREATE TABLE ... AS`, preserves the order of the rows of its query
+      unless the setting `preserve_insertion_order` is off or the query has no order, and an update or a delete never
+      does. A parallel modification that preserves the order receives a batch index with every batch of rows, see
+      `[[vcatalog_table_modify_sink_get_batch_index]]`, or runs on one thread when the rows have none.
+    parameters:
+      info:
+        type: vcatalog_table_modify_begin_info
+        description: The info handle.
+      preserves_order:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the modification preserves the order of its rows.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Table Modify Init Local Info
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_table_modify_init_local_get_state:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: Retrieves the state of the modification, as set by the begin callback.
+    parameters:
+      info:
+        type: vcatalog_table_modify_init_local_info
+        description: The info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_init_local_set_local_state:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the local state of the thread, retrievable from the sink callbacks of the thread and from its combine
+      callback.
+
+      The opaque handle bundles the pointer with an optional destructor, invoked once the thread is done with the
+      modification: after its combine callback, or when the statement fails. Calling this again replaces the previous
+      local state, destroying it.
+    parameters:
+      info:
+        type: vcatalog_table_modify_init_local_info
+        description: The info handle.
+      data:
+        type: opaque
+        indirection: 1
+        description: Opaque handle bundling the local state pointer plus an optional destructor.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Table Modify Sink Info
   #---------------------------------------------------------------------------------------------------------------------
@@ -519,6 +746,137 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives the borrowed chunk.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_sink_get_local_state:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves the local state of the thread, as set by the init local callback. Null in a modification that is not
+      parallel, see `[[vcatalog_set_table_modify_init_local_callback]]`.
+    parameters:
+      info:
+        type: vcatalog_table_modify_sink_info
+        description: The info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the local state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_sink_get_batch_index:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves the batch index of the rows of a parallel modification that preserves their order, see
+      `[[vcatalog_table_modify_begin_preserves_order]]`. The rows of a lower batch index come first.
+
+      A thread receives the rows of one batch index in order, and may receive several batches of rows with the same
+      index; a new index on a thread means that it is done with the previous one. `min_batch_index` is the lowest batch
+      index that threads still work on: every batch index below it is complete, so its rows can be written out in order.
+      Fails with `ERROR_INPUT_INVALID` in a modification that has no batch indexes: one that does not preserve the order
+      of its rows, or that runs on one thread because it is not parallel or its rows have none.
+    parameters:
+      info:
+        type: vcatalog_table_modify_sink_info
+        description: The info handle.
+      batch_index:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the batch index of the rows.
+      min_batch_index:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the lowest batch index that is not complete yet.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_sink_add_task:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Adds a task to run before the modification takes the batch of rows, e.g. to wait until a backing store that is
+      busy can take more rows.
+
+      Once the sink callback returns, the batch counts as not taken: the thread is blocked until every task the callback
+      added has run, after which the sink callback is invoked again with the same batch, possibly on another thread of
+      the engine but with the same local state. The engine runs the tasks on its scheduler, where they do not hold up
+      the thread the modification ran on, or runs them on the calling thread, one after the other, when the statement
+      runs synchronously. A task runs once, without access to the sink info, and must not touch the state of the
+      modification that other threads write unsynchronized. A task that fails fails the statement.
+    parameters:
+      info:
+        type: vcatalog_table_modify_sink_info
+        description: The info handle.
+      task:
+        type: vcatalog_table_modify_task_callback
+        description: The task to run.
+      data:
+        type: opaque
+        indirection: 1
+        description: |
+          Opaque handle bundling the data the task is called with plus an optional destructor, invoked once the task has
+          run or when it is discarded. The pointer may be null. Taken over by the call, also when it fails.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Table Modify Combine Info
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_table_modify_combine_get_state:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: Retrieves the state of the modification, as set by the begin callback.
+    parameters:
+      info:
+        type: vcatalog_table_modify_combine_info
+        description: The info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_combine_get_local_state:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: Retrieves the local state of the thread, as set by the init local callback.
+    parameters:
+      info:
+        type: vcatalog_table_modify_combine_info
+        description: The info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the local state pointer, or null if none was set.
       err:
         type: error_info
         indirection: 1
