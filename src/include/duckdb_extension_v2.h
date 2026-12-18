@@ -2363,15 +2363,65 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_import_get_arena)
 	(duckdb_v2_aggregate_function_import_info_handle info, duckdb_v2_arena_handle *arena,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_set_window_callback)
+	(duckdb_v2_aggregate_function_handle function, duckdb_v2_aggregate_function_window_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_set_window_init_callback)
+	(duckdb_v2_aggregate_function_handle function, duckdb_v2_aggregate_function_window_init_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_update_get_arena)
 	(duckdb_v2_aggregate_function_update_info_handle info, duckdb_v2_arena_handle *arena,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_get_arena)
+	(duckdb_v2_aggregate_function_window_info_handle info, duckdb_v2_arena_handle *arena,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_get_bind_data)
+	(duckdb_v2_aggregate_function_window_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_get_frames)
+	(duckdb_v2_aggregate_function_window_info_handle info, const duckdb_v2_window_frame **frames, idx_t *frames_per_row,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_get_local_state)
+	(duckdb_v2_aggregate_function_window_info_handle info, void **state, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_get_partition)
+	(duckdb_v2_aggregate_function_window_info_handle info, duckdb_v2_window_partition_handle *partition,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_get_result)
+	(duckdb_v2_aggregate_function_window_info_handle info, duckdb_v2_vector_handle *vector,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_get_rows)
+	(duckdb_v2_aggregate_function_window_info_handle info, idx_t *first_row, idx_t *row_count,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_get_shared_state)
+	(duckdb_v2_aggregate_function_window_info_handle info, const void **state, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_get_user_data)
+	(duckdb_v2_aggregate_function_window_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_init_get_arena)
+	(duckdb_v2_aggregate_function_window_init_info_handle info, duckdb_v2_arena_handle *arena,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_init_get_bind_data)
+	(duckdb_v2_aggregate_function_window_init_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_init_get_partition)
+	(duckdb_v2_aggregate_function_window_init_info_handle info, duckdb_v2_window_partition_handle *partition,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_init_get_user_data)
+	(duckdb_v2_aggregate_function_window_init_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_init_set_shared_state)
+	(duckdb_v2_aggregate_function_window_init_info_handle info, duckdb_v2_opaque *state,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_window_set_local_state)
+	(duckdb_v2_aggregate_function_window_info_handle info, duckdb_v2_opaque *state, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_context_get_transaction_start_time)
 	(duckdb_v2_context_handle context, int64_t *micros, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_context_random_next_seed)
 	(duckdb_v2_context_handle context, uint64_t *seed, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_context_random_set_seed)
 	(duckdb_v2_context_handle context, uint64_t seed, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_window_partition_get_info)
+	(duckdb_v2_window_partition_handle partition, duckdb_v2_window_partition_info *out_info,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_window_partition_get_input)
+	(duckdb_v2_window_partition_handle partition, idx_t arg_index, idx_t row, duckdb_v2_vector_handle *vector,
+	 idx_t *chunk_start, idx_t *chunk_count, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5383,7 +5433,70 @@ typedef struct {
 #define duckdb_v2_aggregate_function_import_get_arena duckdb_ext_api.duckdb_v2_aggregate_function_import_get_arena
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_set_window_callback duckdb_ext_api.duckdb_v2_aggregate_function_set_window_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_set_window_init_callback                                                          \
+	duckdb_ext_api.duckdb_v2_aggregate_function_set_window_init_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_aggregate_function_update_get_arena duckdb_ext_api.duckdb_v2_aggregate_function_update_get_arena
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_window_get_arena duckdb_ext_api.duckdb_v2_aggregate_function_window_get_arena
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_window_get_bind_data                                                              \
+	duckdb_ext_api.duckdb_v2_aggregate_function_window_get_bind_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_window_get_frames duckdb_ext_api.duckdb_v2_aggregate_function_window_get_frames
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_window_get_local_state                                                            \
+	duckdb_ext_api.duckdb_v2_aggregate_function_window_get_local_state
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_window_get_partition                                                              \
+	duckdb_ext_api.duckdb_v2_aggregate_function_window_get_partition
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_window_get_result duckdb_ext_api.duckdb_v2_aggregate_function_window_get_result
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_window_get_rows duckdb_ext_api.duckdb_v2_aggregate_function_window_get_rows
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_window_get_shared_state                                                           \
+	duckdb_ext_api.duckdb_v2_aggregate_function_window_get_shared_state
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_window_get_user_data                                                              \
+	duckdb_ext_api.duckdb_v2_aggregate_function_window_get_user_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_window_init_get_arena                                                             \
+	duckdb_ext_api.duckdb_v2_aggregate_function_window_init_get_arena
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_window_init_get_bind_data                                                         \
+	duckdb_ext_api.duckdb_v2_aggregate_function_window_init_get_bind_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_window_init_get_partition                                                         \
+	duckdb_ext_api.duckdb_v2_aggregate_function_window_init_get_partition
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_window_init_get_user_data                                                         \
+	duckdb_ext_api.duckdb_v2_aggregate_function_window_init_get_user_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_window_init_set_shared_state                                                      \
+	duckdb_ext_api.duckdb_v2_aggregate_function_window_init_set_shared_state
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_window_set_local_state                                                            \
+	duckdb_ext_api.duckdb_v2_aggregate_function_window_set_local_state
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_context_get_transaction_start_time duckdb_ext_api.duckdb_v2_context_get_transaction_start_time
@@ -5393,6 +5506,12 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_context_random_set_seed duckdb_ext_api.duckdb_v2_context_random_set_seed
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_window_partition_get_info duckdb_ext_api.duckdb_v2_window_partition_get_info
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_window_partition_get_input duckdb_ext_api.duckdb_v2_window_partition_get_input
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION
