@@ -9261,6 +9261,11 @@ public:
 	/// takes the name of a database.
 	static auto FindDatabase(Context &context, std::string_view type, std::string_view database_name)
 	    -> VirtualDatabase *;
+	/// The database of the virtual catalog registered as `type` that the connection of `context` is connected to with
+	/// `CONNECT`, from the `CONNECT` statement until `DISCONNECT` or a `CONNECT` to another database; null when it is
+	/// not connected to one. Needs no transaction: use it e.g. in `ContextState::OnQueryEnd` to close the session of a
+	/// `CONNECT` once the connection disconnected.
+	static auto FindConnectedDatabase(Context &context, std::string_view type) -> VirtualDatabase *;
 
 private:
 	using AttachFunction = std::unique_ptr<VirtualDatabase> (*)(AttachInput &input);

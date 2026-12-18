@@ -82,8 +82,18 @@ struct MemObserved {
 	std::vector<std::string> pushdown_columns;
 	VirtualDatabase::QueryPushdownInput::Kind pushdown_kind = VirtualDatabase::QueryPushdownInput::Kind::QUERY;
 	std::string pushdown_sql;
+	//! Whether the connection was connected to the database "mem" when its last query ended
+	bool connected_at_query_end = false;
 };
 MemObserved observed;
+
+//! Records at the end of each query of its connection whether the connection is CONNECT-ed to "mem"
+class ConnectedRecorder final : public ContextState {
+public:
+	void OnQueryEnd(Context &context, std::optional<std::string_view>) override {
+		observed.connected_at_query_end = VirtualCatalog::FindConnectedDatabase(context, "vmem") != nullptr;
+	}
+};
 
 struct MemUserData {
 	std::string tag;
@@ -338,6 +348,11 @@ public:
 		observed.pushdown_in_transaction = observed.pushdown_kind != QueryPushdownInput::Kind::CONNECT &&
 		                                   dynamic_cast<MemTransaction *>(&input.GetTransaction()) != nullptr;
 		observed.pushdown_sql = std::string(input.GetSQL());
+		if (observed.pushdown_kind == QueryPushdownInput::Kind::CONNECT) {
+			REQUIRE(VirtualCatalog::FindConnectedDatabase(input.GetContext(), "vmem") == this);
+			input.GetContext().GetOrCreateState<ConnectedRecorder>("connected_recorder",
+			                                                       [](Context &) { return new ConnectedRecorder(); });
+		}
 		observed.pushdown_query.clear();
 		if (observed.pushdown_kind == QueryPushdownInput::Kind::QUERY) {
 			observed.pushdown_query = std::string(input.GetQuery());
@@ -2536,6 +2551,7 @@ TEST_CASE("Stable C++API: virtual catalog statement pushdown and CONNECT", "[cpp
 		conn.Execute("ATTACH 'somewhere' AS mem (TYPE vmem, rows 5, pushdown connect)").Drain();
 		conn.Execute("CONNECT mem").Drain();
 		observed.claim_pushdown = true;
+		observed.connected_at_query_end = false;
 		auto result = conn.Execute("SELECT whatever FROM wherever");
 		idx_t rows = 0;
 		for (auto chunk = result.FetchChunk(); chunk; chunk = result.FetchChunk()) {
@@ -2546,7 +2562,10 @@ TEST_CASE("Stable C++API: virtual catalog statement pushdown and CONNECT", "[cpp
 		REQUIRE(observed.pushdown_sql == "SELECT whatever FROM wherever");
 		observed.claim_pushdown = false;
 		REQUIRE_THROWS_WITH(conn.Execute("SELECT 1").Drain(), Catch::Matchers::Contains("did not take the statement"));
+		// the state is told when a query ends, which also finds the database it is connected to
+		REQUIRE(observed.connected_at_query_end);
 		conn.Execute("DISCONNECT").Drain();
+		REQUIRE(!observed.connected_at_query_end);
 		REQUIRE(QueryBigint(conn, "SELECT 2::BIGINT") == 2);
 	}
 }

@@ -2687,6 +2687,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_comment_get_text)
 	(duckdb_v2_vcatalog_comment_info_handle info, const char **text, idx_t *text_length, bool *present,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_database_find_connected)
+	(duckdb_v2_context_handle context, const char *vcatalog_name, idx_t vcatalog_name_length,
+	 duckdb_v2_vcatalog_database_handle *database, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_entry_create_get_sql)
 	(duckdb_v2_vcatalog_entry_create_info_handle info, const char **sql, idx_t *sql_length,
 	 duckdb_v2_error_info_handle *err);
@@ -6239,6 +6242,9 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_comment_get_text duckdb_ext_api.duckdb_v2_vcatalog_comment_get_text
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_database_find_connected duckdb_ext_api.duckdb_v2_vcatalog_database_find_connected
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_entry_create_get_sql duckdb_ext_api.duckdb_v2_vcatalog_entry_create_get_sql

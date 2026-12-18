@@ -10690,6 +10690,15 @@ auto VirtualCatalog::FindDatabase(Context &context, std::string_view type, std::
 	return &detail::VirtualCatalogAccess::GetDatabase(database);
 }
 
+auto VirtualCatalog::FindConnectedDatabase(Context &context, std::string_view type) -> VirtualDatabase * {
+	duckdb_v2_vcatalog_database_handle database = nullptr;
+	CheckedAPICall(duckdb_v2_vcatalog_database_find_connected, context.handle(), type.data(), type.size(), &database);
+	if (!database) {
+		return nullptr;
+	}
+	return &detail::VirtualCatalogAccess::GetDatabase(database);
+}
+
 auto VirtualCatalog::PrepareRegistration() -> void {
 	// The attach function rides the C user_data slot so the attach callback can find it; the user's own data
 	// (SetUserData, moved out here) rides inside it.
