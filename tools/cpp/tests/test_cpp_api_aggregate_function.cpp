@@ -585,8 +585,8 @@ TEST_CASE("Stable C++API: holistic aggregate function", "[cpp_api]") {
 	// A running window streams, except for a holistic aggregate.
 	const std::string running =
 	    "(r::INTEGER) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM range(10) t(r)";
-	REQUIRE(ExplainPlan(conn, "SELECT cpp_sum_default" + running).find("STREAMING_WINDOW") != std::string::npos);
-	REQUIRE(ExplainPlan(conn, "SELECT cpp_sum_holistic" + running).find("STREAMING_WINDOW") == std::string::npos);
+	REQUIRE(ExplainPlan(conn, "SELECT cpp_sum_default" + running).find("Streaming Window") != std::string::npos);
+	REQUIRE(ExplainPlan(conn, "SELECT cpp_sum_holistic" + running).find("Streaming Window") == std::string::npos);
 	REQUIRE(CollectBigInts(conn.Execute("SELECT max(s)::BIGINT FROM (SELECT cpp_sum_holistic" + running +
 	                                    ") sub(s)")) == std::vector<int64_t> {45});
 }
