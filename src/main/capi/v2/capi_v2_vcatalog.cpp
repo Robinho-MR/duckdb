@@ -38,6 +38,7 @@
 #include "duckdb/planner/operator/logical_merge_into.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
+#include "duckdb/planner/tableref/bound_at_clause.hpp"
 #include "duckdb/storage/database_size.hpp"
 #include "duckdb/storage/storage_extension.hpp"
 #include "duckdb/storage/table_storage_info.hpp"
@@ -67,6 +68,8 @@ struct CV2VCatalogDefinition {
 	duckdb_v2_vcatalog_table_modify_begin_callback_fn modify_begin_cb = nullptr;
 	duckdb_v2_vcatalog_table_modify_sink_callback_fn modify_sink_cb = nullptr;
 	duckdb_v2_vcatalog_table_modify_finalize_callback_fn modify_finalize_cb = nullptr;
+	//! Whether references with an AT clause are passed on to the find callbacks
+	bool time_travel = false;
 	shared_ptr<CV2UserData> user_data;
 
 	void *GetUserData() const {
@@ -359,14 +362,18 @@ public:
 	                                              OnEntryNotFound if_not_found) override {
 		return LookupSchemaPath(transaction, schema_lookup, if_not_found,
 		                        [&](const EntryLookupInfo &lookup) -> optional_ptr<CatalogEntry> {
-			                        return ResolveSchema(transaction, lookup.GetEntryName());
+			                        return ResolveSchema(transaction, lookup.GetEntryName(), lookup.GetAtClause());
 		                        });
+	}
+
+	bool SupportsTimeTravel() const override {
+		return definition.time_travel;
 	}
 
 	void ScanSchemas(ClientContext &context, std::function<void(SchemaCatalogEntry &)> callback) override;
 
 	optional_ptr<CatalogEntry> ResolveTable(CatalogTransaction transaction, CV2VCatalogSchema &schema,
-	                                        const string &name);
+	                                        const string &name, optional_ptr<BoundAtClause> at_clause = nullptr);
 	void ListTables(ClientContext &context, CV2VCatalogSchema &schema, CatalogType kind,
 	                const std::function<void(CatalogEntry &)> &callback);
 
@@ -437,7 +444,8 @@ private:
 	bool ReplaceExisting(CatalogTransaction transaction, CatalogEntry &existing, CatalogType type,
 	                     OnCreateConflict on_conflict);
 
-	optional_ptr<CatalogEntry> ResolveSchema(CatalogTransaction transaction, const string &name);
+	optional_ptr<CatalogEntry> ResolveSchema(CatalogTransaction transaction, const string &name,
+	                                         optional_ptr<BoundAtClause> at_clause = nullptr);
 
 	//! Throws unless the vcatalog can modify the rows of its tables, naming the statement
 	void CheckModifiable(const char *statement) const;
@@ -898,6 +906,16 @@ static auto Convert(CV2VCatalogBeginInfo *info) -> duckdb_v2_vcatalog_transactio
 }
 
 //----------------------------------------------------------------------------------------------------------------------
+// AT Clause
+//----------------------------------------------------------------------------------------------------------------------
+static auto Convert(duckdb_v2_vcatalog_at_clause_handle at_clause) -> BoundAtClause * {
+	return reinterpret_cast<BoundAtClause *>(at_clause);
+}
+static auto Convert(BoundAtClause *at_clause) -> duckdb_v2_vcatalog_at_clause_handle {
+	return reinterpret_cast<duckdb_v2_vcatalog_at_clause_handle>(at_clause);
+}
+
+//----------------------------------------------------------------------------------------------------------------------
 // Finding and Listing Schemas
 //----------------------------------------------------------------------------------------------------------------------
 static void *GetTransactionState(CV2VCatalogTransaction &transaction) {
@@ -914,13 +932,15 @@ static void CheckSchemaOf(CV2VirtualCatalog &catalog, CV2VCatalogSchema &schema)
 //! Backs the schema find info handle.
 class CV2VCatalogSchemaFindInfo {
 public:
-	CV2VCatalogSchemaFindInfo(CV2VirtualCatalog &catalog, CV2VCatalogTransaction &transaction, const string &name)
-	    : catalog(catalog), transaction(transaction), name(name) {
+	CV2VCatalogSchemaFindInfo(CV2VirtualCatalog &catalog, CV2VCatalogTransaction &transaction, const string &name,
+	                          optional_ptr<BoundAtClause> at_clause)
+	    : catalog(catalog), transaction(transaction), name(name), at_clause(at_clause) {
 	}
 
 	CV2VirtualCatalog &catalog;
 	CV2VCatalogTransaction &transaction;
 	const string &name;
+	optional_ptr<BoundAtClause> at_clause;
 	optional_ptr<CV2VCatalogSchema> result;
 };
 
@@ -967,12 +987,13 @@ CV2VCatalogTransaction &CV2VirtualCatalog::GetTransaction(CatalogTransaction tra
 	return Transaction::Get(transaction.GetContext(), *this).Cast<CV2VCatalogTransaction>();
 }
 
-optional_ptr<CatalogEntry> CV2VirtualCatalog::ResolveSchema(CatalogTransaction transaction, const string &name) {
+optional_ptr<CatalogEntry> CV2VirtualCatalog::ResolveSchema(CatalogTransaction transaction, const string &name,
+                                                            optional_ptr<BoundAtClause> at_clause) {
 	auto find_cb = definition.schema_find_cb;
 	if (!find_cb) {
 		return nullptr;
 	}
-	CV2VCatalogSchemaFindInfo info(*this, GetTransaction(transaction), name);
+	CV2VCatalogSchemaFindInfo info(*this, GetTransaction(transaction), name, at_clause);
 	InvokeCatalogCallback(transaction.GetContext(),
 	                      [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
 		                      find_cb(Convert(&info), Convert(this), Convert(&info.transaction), context, err);
@@ -1001,13 +1022,15 @@ void CV2VirtualCatalog::ScanSchemas(ClientContext &context, std::function<void(S
 //! Backs the table find info handle.
 class CV2VCatalogTableFindInfo {
 public:
-	CV2VCatalogTableFindInfo(CV2VCatalogTransaction &transaction, CV2VCatalogSchema &schema, const string &name)
-	    : transaction(transaction), schema(schema), name(name) {
+	CV2VCatalogTableFindInfo(CV2VCatalogTransaction &transaction, CV2VCatalogSchema &schema, const string &name,
+	                         optional_ptr<BoundAtClause> at_clause)
+	    : transaction(transaction), schema(schema), name(name), at_clause(at_clause) {
 	}
 
 	CV2VCatalogTransaction &transaction;
 	CV2VCatalogSchema &schema;
 	const string &name;
+	optional_ptr<BoundAtClause> at_clause;
 	//! The table or view found
 	optional_ptr<CatalogEntry> result;
 };
@@ -1051,12 +1074,12 @@ static auto Convert(CV2VCatalogTableListInfo *info) -> duckdb_v2_vcatalog_table_
 }
 
 optional_ptr<CatalogEntry> CV2VirtualCatalog::ResolveTable(CatalogTransaction transaction, CV2VCatalogSchema &schema,
-                                                           const string &name) {
+                                                           const string &name, optional_ptr<BoundAtClause> at_clause) {
 	auto find_cb = definition.table_find_cb;
 	if (!find_cb) {
 		return nullptr;
 	}
-	CV2VCatalogTableFindInfo info(GetTransaction(transaction), schema, name);
+	CV2VCatalogTableFindInfo info(GetTransaction(transaction), schema, name, at_clause);
 	InvokeCatalogCallback(
 	    transaction.GetContext(), [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
 		    find_cb(Convert(&info), Convert(this), Convert(&info.transaction), Convert(&schema), context, err);
@@ -1092,7 +1115,8 @@ optional_ptr<CatalogEntry> CV2VCatalogSchema::LookupEntry(CatalogTransaction tra
 	if (!IsTableOrView(lookup_info.GetCatalogType())) {
 		return nullptr;
 	}
-	return ParentCatalog().Cast<CV2VirtualCatalog>().ResolveTable(transaction, *this, lookup_info.GetEntryName());
+	return ParentCatalog().Cast<CV2VirtualCatalog>().ResolveTable(transaction, *this, lookup_info.GetEntryName(),
+	                                                              lookup_info.GetAtClause());
 }
 
 void CV2VCatalogSchema::Scan(ClientContext &context, CatalogType type,
@@ -2110,6 +2134,33 @@ duckdb_v2_vcatalog_set_transaction_rollback_callback(duckdb_v2_vcatalog_handle v
 	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.rollback_cb = callback; });
 }
 
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_time_travel(duckdb_v2_vcatalog_handle vcatalog, bool supported,
+                                                   duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.time_travel = supported; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_at_clause_get_unit(duckdb_v2_vcatalog_at_clause_handle at_clause, const char **unit,
+                                                      idx_t *unit_length, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(at_clause);
+	DUCKDB_CHECK_ARG(unit);
+	DUCKDB_CHECK_ARG(unit_length);
+	return WithErrorHandler(err, [&]() {
+		auto &unit_name = Convert(at_clause)->Unit().GetIdentifierName();
+		*unit = unit_name.data();
+		*unit_length = unit_name.size();
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_at_clause_get_value(duckdb_v2_vcatalog_at_clause_handle at_clause,
+                                                       duckdb_v2_value_handle *value,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(at_clause);
+	DUCKDB_CHECK_ARG(value);
+	*value = nullptr;
+	return WithErrorHandler(err, [&]() { *value = Convert(new duckdb::Value(Convert(at_clause)->GetValue())); });
+}
+
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_get_name(duckdb_v2_vcatalog_attach_info_handle info, const char **name,
                                                    idx_t *name_length, duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(info);
@@ -2326,6 +2377,15 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_transaction_get_state(duckdb_v2_vcatalog_tran
 	DUCKDB_CHECK_ARG(transaction);
 	DUCKDB_CHECK_ARG(data);
 	return WithErrorHandler(err, [&]() { *data = GetTransactionState(*Convert(transaction)); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_find_get_at_clause(duckdb_v2_vcatalog_schema_find_info_handle info,
+                                                             duckdb_v2_vcatalog_at_clause_handle *at_clause,
+                                                             duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(at_clause);
+	*at_clause = nullptr;
+	return WithErrorHandler(err, [&]() { *at_clause = Convert(Convert(info)->at_clause.get()); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_find_get_name(duckdb_v2_vcatalog_schema_find_info_handle info,
@@ -2627,6 +2687,15 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_is_column_not_null(duckdb_v2_vcatalog_e
 	DUCKDB_CHECK_ARG(entry);
 	DUCKDB_CHECK_ARG(not_null);
 	return WithErrorHandler(err, [&]() { *not_null = GetTable(*Convert(entry)).IsColumnNotNull(index); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_find_get_at_clause(duckdb_v2_vcatalog_table_find_info_handle info,
+                                                            duckdb_v2_vcatalog_at_clause_handle *at_clause,
+                                                            duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(at_clause);
+	*at_clause = nullptr;
+	return WithErrorHandler(err, [&]() { *at_clause = Convert(Convert(info)->at_clause.get()); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_find_get_name(duckdb_v2_vcatalog_table_find_info_handle info,
