@@ -1464,3 +1464,76 @@ TEST_CASE("Stable C++API: virtual catalog scans in parallel, with NULLs and an a
 	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM n.main.numbers WHERE value > 4900") == 66);
 	REQUIRE(nullable_rows_produced == 5000);
 }
+
+namespace {
+
+// --- A database that looks itself up through SQL, on connections of its own ---
+
+struct LookupObserved {
+	Instance *instance = nullptr;
+	int nesting = 0;
+	int max_nesting = 0;
+	int failed_lookups = 0;
+};
+LookupObserved lookup_observed;
+
+class SelfLookupDatabase final : public VirtualDatabase {
+public:
+	explicit SelfLookupDatabase(VirtualCatalog::AttachInput &input)
+	    : VirtualDatabase(input), main(*this, input.GetContext().GetFactory()) {
+	}
+
+	std::unique_ptr<VirtualCatalogTransaction> BeginTransaction(BeginTransactionInput &) override {
+		return std::make_unique<BareTransaction>();
+	}
+	VirtualSchemaEntry *FindSchema(SchemaFindInput &input) override {
+		LookUpMetadata();
+		return input.GetName() == "main" ? &main : nullptr;
+	}
+	void ListSchemas(SchemaListInput &input) override {
+		LookUpMetadata();
+		input.Add(main);
+	}
+
+	//! A metadata query that fails to find its table, on a connection independent of the statement
+	void LookUpMetadata() {
+		lookup_observed.nesting++;
+		lookup_observed.max_nesting = std::max(lookup_observed.max_nesting, lookup_observed.nesting);
+		// Bounded, so that a regression fails the test instead of overflowing the stack
+		if (lookup_observed.nesting <= 3) {
+			auto conn = lookup_observed.instance->Connect();
+			try {
+				conn.Execute("SELECT * FROM missing_metadata_table").Drain();
+			} catch (std::exception &) {
+				lookup_observed.failed_lookups++;
+			}
+		}
+		lookup_observed.nesting--;
+	}
+
+	BareSchema main;
+};
+
+} // namespace
+
+TEST_CASE("Stable C++API: a failed lookup on a connection of a virtual catalog does not re-enter it",
+          "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	lookup_observed = LookupObserved();
+	lookup_observed.instance = &db;
+	auto conn = db.Connect();
+	auto catalog = VirtualCatalog::Create<SelfLookupDatabase>(conn.GetFactory(), "vselflookup");
+	conn.Register(catalog);
+	conn.Execute("ATTACH 'x' AS lake (TYPE vselflookup)").Drain();
+
+	// The error of the inner lookup lists the schemas of the catalogs its own statement used, not those of the lake
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'lake'") == 1);
+	REQUIRE(lookup_observed.max_nesting == 1);
+	REQUIRE(lookup_observed.failed_lookups > 0);
+
+	// A statement that used the lake does list its schemas for the hint of its own missing table
+	lookup_observed.max_nesting = 0;
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM lake.main.missing").Drain(), Catch::Matchers::Contains("missing"));
+	REQUIRE(lookup_observed.max_nesting == 1);
+	conn.Execute("DETACH lake").Drain();
+}
