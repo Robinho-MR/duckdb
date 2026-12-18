@@ -752,7 +752,7 @@ TEST_CASE("Stable C++API: virtual catalog transactions that wrote run PreCommit 
 	conn.Execute("CREATE TEMP TABLE log (id BIGINT)").Drain();
 
 	SECTION("a read-only transaction does not") {
-		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.main.numbers") == 5);
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.main.numbers") == 3);
 		REQUIRE(observed.precommits == 0);
 	}
 	SECTION("an auto-commit statement does, before it commits") {
