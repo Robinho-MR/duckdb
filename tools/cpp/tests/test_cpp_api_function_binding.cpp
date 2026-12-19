@@ -644,3 +644,27 @@ TEST_CASE("Stable C++API: a scalar function maintains index keys without a conte
 	REQUIRE(get_context_threw);
 	REQUIRE(CollectBigints(conn.Execute("SELECT ctx_ten(i) FROM t ORDER BY i")) == std::vector<int64_t> {10, 20, 30});
 }
+
+namespace {
+
+std::vector<LogicalType> ParseTypes(Factory &factory, const std::vector<std::string> &texts) {
+	std::vector<LogicalType> types;
+	for (auto &text : texts) {
+		types.push_back(factory.ParseType(text));
+	}
+	return types;
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: the common type of a set of types", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	REQUIRE(factory.CreateCommonType(ParseTypes(factory, {"INTEGER", "BIGINT"})).ToText() == "BIGINT");
+	REQUIRE(factory.CreateCommonType(ParseTypes(factory, {"DECIMAL(4,1)", "DECIMAL(5,4)"})).ToText() == "DECIMAL(7,4)");
+	REQUIRE(factory.CreateCommonType(ParseTypes(factory, {"VARCHAR"})).ToText() == "VARCHAR");
+	REQUIRE_THROWS(factory.CreateCommonType({}));
+	REQUIRE_THROWS(factory.CreateCommonType(ParseTypes(factory, {"INTEGER[]", "DATE"})));
+}
