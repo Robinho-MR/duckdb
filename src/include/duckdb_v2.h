@@ -29374,10 +29374,13 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_modify_combine_callbac
  * defined.
  *
  * A table whose scan function is in reader mode (see `duckdb_v2_table_function_set_file_reader()`) is scanned by the
- * reader, so its virtual columns are those of the reader: `filename` (VARCHAR), `file_row_number` (BIGINT) and
- * `file_index` (UBIGINT). The reader produces them, and the row identity can consist of them, e.g. to find the rows of
- * a delete in its files. The table is built with this index for them all the same. Building the table fails for any
- * other name or type, and for a table in reader mode with a `rowid`.
+ * reader, so `filename` (VARCHAR), `file_row_number` (BIGINT) and `file_index` (UBIGINT) are those of the reader. The
+ * reader produces them, and the row identity can consist of them, e.g. to find the rows of a delete in its files. Its
+ * other virtual columns are declared to the reader with its `virtual_columns` option, unless the scan gives that option
+ * itself, and the reader takes their values from the `column_values` of the files and its `computed_virtual_columns`
+ * option. The table is built with this index for them all the same. Building the table fails for one of the reader's
+ * names with another type, and for a table in reader mode with a `rowid` set by
+ * `duckdb_v2_vcatalog_table_builder_set_row_id()`.
  *
  * history:
  * - unstable: v2.1.0

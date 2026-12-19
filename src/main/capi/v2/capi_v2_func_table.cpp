@@ -907,6 +907,29 @@ static auto CV2TableSchemaOption(TableCatalogEntry &table) -> Value {
 	return Value::MAP(LogicalType::VARCHAR, definition_type, std::move(keys), std::move(definitions));
 }
 
+//! The `virtual_columns` option that declares the virtual columns of a table which the reader does not have itself,
+//! in the order of their ids; NULL if there are none
+static auto CV2TableVirtualColumnsOption(TableCatalogEntry &table) -> Value {
+	auto virtual_columns = table.GetVirtualColumns();
+	map<column_t, const TableColumn *> declared;
+	for (auto &entry : virtual_columns) {
+		if (entry.first >= MultiFileReader::COLUMN_IDENTIFIER_DECLARED_VIRTUAL_START) {
+			declared.emplace(entry.first, &entry.second);
+		}
+	}
+	if (declared.empty()) {
+		return Value();
+	}
+	vector<Value> names;
+	vector<Value> types;
+	for (auto &entry : declared) {
+		D_ASSERT(entry.first == MultiFileReader::COLUMN_IDENTIFIER_DECLARED_VIRTUAL_START + names.size());
+		names.emplace_back(entry.second->name.GetIdentifierName());
+		types.emplace_back(entry.second->type.ToString());
+	}
+	return Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(names), std::move(types));
+}
+
 static auto CV2TableScanGetTableEntry(optional_ptr<const FunctionData> bind_data) -> optional_ptr<TableCatalogEntry>;
 
 class CV2TableFunction {
@@ -1236,6 +1259,12 @@ static auto CV2BindTableScanReader(ClientContext &context, TableFunction &functi
 	input.options = std::move(bind.reader_options);
 	if (input.options.find(Identifier("schema")) == input.options.end()) {
 		input.options[Identifier("schema")] = CV2TableSchemaOption(table);
+	}
+	if (input.options.find(Identifier("virtual_columns")) == input.options.end()) {
+		auto virtual_columns = CV2TableVirtualColumnsOption(table);
+		if (!virtual_columns.IsNull()) {
+			input.options[Identifier("virtual_columns")] = std::move(virtual_columns);
+		}
 	}
 	auto reader_function = CV2MakeReaderFunction(*bind.reader, function, info.file_type);
 	// statements that modify the table find it through the scan, e.g. a DELETE

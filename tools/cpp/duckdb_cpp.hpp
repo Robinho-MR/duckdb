@@ -9891,9 +9891,11 @@ public:
 	/// `rowid` of a table of DuckDB, and that `*`, `INSERT` and `UPDATE` leave out. Returns the column index the
 	/// scan function sees it under (`FIRST_VIRTUAL_COLUMN` for the first one), e.g. to name it in `SetRowIdentity`.
 	/// A table with virtual columns needs a scan function with projection pushdown.
-	/// A table whose scan function is in reader mode (`TableFunction::SetFileReader`) has the reader's virtual columns
-	/// only: `filename` (VARCHAR), `file_row_number` (BIGINT) and `file_index` (UBIGINT), which may make up its row
-	/// identity. Unstable API for those.
+	/// A table whose scan function is in reader mode (`TableFunction::SetFileReader`) takes `filename` (VARCHAR),
+	/// `file_row_number` (BIGINT) and `file_index` (UBIGINT) from the reader, and they may make up its row identity.
+	/// Its other virtual columns are declared to the reader with its `virtual_columns` option, unless the scan gives
+	/// that option itself; the reader takes their values from the files' `column_values` and their
+	/// `computed_virtual_columns` option. Unstable API for those.
 	auto AddVirtualColumn(std::string column_name, LogicalType type) & -> idx_t {
 		virtual_column_names.push_back(std::move(column_name));
 		virtual_column_types.push_back(std::move(type));

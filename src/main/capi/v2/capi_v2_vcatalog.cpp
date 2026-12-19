@@ -263,8 +263,10 @@ static auto CV2RowIdentityIndex(column_t column, const CV2VirtualColumnIds &ids)
 	return column;
 }
 
-//! The engine's id of a virtual column a table in reader mode declares: one of the reader's virtual columns
-static auto CV2ReaderVirtualColumnId(const Identifier &table, const TableColumn &column) -> column_t {
+//! The engine's id of a virtual column a table in reader mode declares: one of the reader's virtual columns, or else
+//! the next of the reader's declared virtual columns (its "virtual_columns" option)
+static auto CV2ReaderVirtualColumnId(const Identifier &table, const TableColumn &column, idx_t &declared_count)
+    -> column_t {
 	struct ReaderColumn {
 		const char *name;
 		LogicalTypeId type;
@@ -283,9 +285,7 @@ static auto CV2ReaderVirtualColumnId(const Identifier &table, const TableColumn 
 			return reader_column.id;
 		}
 	}
-	throw InvalidInputException("The table %s is scanned by a reader, so its virtual columns can only be the reader's "
-	                            "filename, file_row_number and file_index, not %s.",
-	                            table, column.name);
+	return MultiFileReader::COLUMN_IDENTIFIER_DECLARED_VIRTUAL_START + declared_count++;
 }
 
 //! A table of a vcatalog schema. Built and owned by the implementation, like its schema.
@@ -946,9 +946,12 @@ public:
 			throw InvalidInputException("The table %s is scanned by a reader, so it cannot have a rowid.",
 			                            info.GetTableName());
 		}
+		idx_t declared_count = 0;
 		for (idx_t i = 0; i < added_virtual_columns.size(); i++) {
 			auto index = CV2_VCATALOG_VIRTUAL_COLUMN_START + i;
-			auto id = reader_mode ? CV2ReaderVirtualColumnId(info.GetTableName(), added_virtual_columns[i]) : index;
+			auto id = reader_mode
+			              ? CV2ReaderVirtualColumnId(info.GetTableName(), added_virtual_columns[i], declared_count)
+			              : index;
 			virtual_columns.insert(make_pair(id, added_virtual_columns[i]));
 			if (id != index) {
 				virtual_column_ids.emplace_back(index, id);
