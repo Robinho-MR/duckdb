@@ -5239,6 +5239,9 @@ public:
 		/// output chunk carries only the number of rows: set the size of the chunk and write no values, so none of
 		/// the data behind the columns needs to be read. Without it, the scan produces its first column instead.
 		EMPTY = 1,
+		/// `rowid`, the BIGINT row id of a row of a `VirtualTableEntry` built with one (`VirtualTableInfo::SetRowId`).
+		/// Produced by the scan function of such a table; not declarable with `AddVirtualColumn`.
+		ROW_ID = 2,
 	};
 
 	/// The first column index that stands for a virtual column rather than a declared one. The index the inputs'
@@ -8660,6 +8663,7 @@ class VirtualCatalogEntry;
 class VirtualSchemaEntry;
 class VirtualTableEntry;
 class VirtualViewEntry;
+class VirtualTableModification;
 class VirtualScanFunction;
 class VirtualCatalog;
 
@@ -9213,6 +9217,40 @@ public:
 		return *this;
 	}
 
+	/// The column index the first virtual column `AddVirtualColumn` adds is given; the next ones follow it.
+	static constexpr idx_t FIRST_VIRTUAL_COLUMN = (static_cast<idx_t>(1) << 63) + (static_cast<idx_t>(1) << 32);
+	/// The column index of the `rowid` of a table built with `SetRowId`, as the scan sees it.
+	static constexpr idx_t ROW_ID_COLUMN =
+	    TableFunction::VIRTUAL_COLUMN_START + static_cast<idx_t>(TableFunction::VirtualColumn::ROW_ID);
+
+	/// Adds a virtual column: one the scan function produces only when a statement asks for it by name, as the
+	/// `rowid` of a table of DuckDB, and that `*`, `INSERT` and `UPDATE` leave out. Returns the column index the
+	/// scan function sees it under (`FIRST_VIRTUAL_COLUMN` for the first one), e.g. to name it in `SetRowIdentity`.
+	/// A table with virtual columns needs a scan function with projection pushdown.
+	auto AddVirtualColumn(std::string column_name, LogicalType type) & -> idx_t {
+		virtual_column_names.push_back(std::move(column_name));
+		virtual_column_types.push_back(std::move(type));
+		return FIRST_VIRTUAL_COLUMN + virtual_column_names.size() - 1;
+	}
+
+	/// Sets the row identity: the columns whose values tell the rows apart, by which `UPDATE`, `DELETE` and
+	/// `MERGE INTO` find the rows to change. A column is the index of a column of the table, the index
+	/// `AddVirtualColumn` returned, or `ROW_ID_COLUMN`. The backing store guarantees that their values are unique and
+	/// not NULL; DuckDB does not check it. Without one, the rows of the table can be inserted but not updated or
+	/// deleted. Takes precedence over `SetRowId`.
+	auto SetRowIdentity(std::vector<idx_t> columns) & -> VirtualTableInfo & {
+		row_identity = std::move(columns);
+		return *this;
+	}
+
+	/// Gives the table a row id: the `rowid` column, which the scan function produces as
+	/// `TableFunction::VirtualColumn::ROW_ID`, and which is the row identity unless `SetRowIdentity` sets another.
+	/// Requires projection pushdown on the scan function.
+	auto SetRowId(bool has_row_id_p = true) & -> VirtualTableInfo & {
+		has_row_id = has_row_id_p;
+		return *this;
+	}
+
 private:
 	std::string name;
 	std::vector<std::string> column_names;
@@ -9222,6 +9260,10 @@ private:
 	std::vector<std::string> constraints;
 	std::optional<std::string> comment;
 	std::vector<std::pair<idx_t, std::string>> column_comments;
+	std::vector<std::string> virtual_column_names;
+	std::vector<LogicalType> virtual_column_types;
+	std::optional<std::vector<idx_t>> row_identity;
+	bool has_row_id = false;
 	const VirtualScanFunction *scan_function = nullptr;
 };
 
@@ -9231,6 +9273,17 @@ class VirtualTableEntry : public VirtualCatalogEntry {
 
 public:
 	class ScanBindInput;
+	class ModifyBeginInput;
+
+	/// What a statement modifying the rows of a table does.
+	enum class Modification : uint8_t {
+		/// `INSERT`, or `CREATE TABLE ... AS` once the table is created: every column, in table order.
+		INSERT_ROWS = 0,
+		/// `DELETE`: no columns, only the row identity.
+		DELETE_ROWS = 1,
+		/// `UPDATE`: the columns assigned, then the row identity.
+		UPDATE_ROWS = 2,
+	};
 
 	/// Builds a table of `schema` from `info`.
 	/// @throws InvalidInputException When the table has no columns or two columns of the same name, a column
@@ -9255,6 +9308,12 @@ public:
 	/// Binds a scan of the table: called once per reference to the table in a query, in place of the bind callback
 	/// of the scan function. Sets what the scan needs as bind data. Does nothing unless overridden.
 	virtual auto BindScan(ScanBindInput &input) -> void;
+
+	/// Begins a statement that modifies the rows of the table (`INSERT`, `UPDATE`, `DELETE`, an action of a
+	/// `MERGE INTO`, or `CREATE TABLE ... AS` once the table is created), which then hands the rows to the returned
+	/// object batch by batch. The input says which columns the batches hold, and may change the types they arrive in.
+	/// Fails as not supported unless overridden.
+	virtual auto BeginModification(ModifyBeginInput &input) -> std::unique_ptr<VirtualTableModification>;
 
 private:
 	VirtualSchemaEntry &schema;
@@ -9288,6 +9347,83 @@ public:
 		ScanBindInput(void *info, void *transaction, void *context);
 
 		void SetBindDataInternal(void *data, bool (*equals)(void *a, void *b), void (*destructor)(void *));
+
+		void *info;
+	};
+
+	/// What `BeginModification` works with. Borrowed, valid only for the call.
+	class ModifyBeginInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// What the statement does.
+		auto GetKind() const -> Modification;
+		/// How many columns of the table the batches hold first: every column for an insert, the columns assigned
+		/// for an update, none for a delete.
+		auto GetColumnCount() const -> idx_t;
+		/// How many columns of the row identity the batches hold after those: the row identity for an update or a
+		/// delete, none for an insert.
+		auto GetIdentityCount() const -> idx_t;
+		/// The column at a position of the batches: a column of the table for a position below `GetColumnCount()`,
+		/// a column of the row identity (as in `VirtualTableInfo::SetRowIdentity`) after it.
+		/// @param position Position in [0, GetColumnCount() + GetIdentityCount()).
+		auto GetColumnIndex(idx_t position) const -> idx_t;
+		/// Sets the type the column at a position arrives in: DuckDB casts the values to it. Defaults to the type
+		/// of the column.
+		auto SetColumnType(idx_t position, const LogicalType &type) -> void;
+
+	private:
+		ModifyBeginInput(void *info, void *transaction, void *context);
+
+		void *info;
+	};
+};
+
+/// A statement modifying the rows of a table of a virtual catalog, begun by `VirtualTableEntry::BeginModification`.
+/// Owned by DuckDB, and destroyed once the statement is done with it. Its functions run one at a time, in the
+/// transaction of the statement.
+class VirtualTableModification : public detail::VirtualCatalogObject {
+	friend struct detail::VirtualCatalogAccess;
+
+public:
+	class SinkInput;
+	class FinalizeInput;
+
+	/// Writes a batch of rows: the columns `ModifyBeginInput` describes, in its order. An update receives the row
+	/// identity as it was before the update, also when it assigns a column of the identity.
+	virtual auto Sink(SinkInput &input) -> void = 0;
+	/// Called once every batch was written. Does nothing unless overridden.
+	virtual auto Finalize(FinalizeInput &input) -> void;
+
+protected:
+	VirtualTableModification() = default;
+
+public:
+	/// What `Sink` works with. Borrowed, valid only for the call.
+	class SinkInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The batch to write. Borrowed, valid only for the call.
+		auto GetChunk() const -> DataChunk;
+
+	private:
+		SinkInput(void *info, void *transaction, void *context);
+
+		void *info;
+	};
+
+	/// What `Finalize` works with. Borrowed, valid only for the call.
+	class FinalizeInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// Sets the row count the statement reports, in place of the number of rows written. A `MERGE INTO`
+		/// reports the rows it acted on instead.
+		auto SetRowCount(idx_t count) -> void;
+
+	private:
+		FinalizeInput(void *info, void *transaction, void *context);
 
 		void *info;
 	};
