@@ -2734,6 +2734,17 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_view_builder_set_column_comment)
 	(duckdb_v2_vcatalog_view_builder_handle builder, const char *name, idx_t name_length, const char *comment,
 	 idx_t comment_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_schema_builder_set_parent)
+	(duckdb_v2_vcatalog_schema_builder_handle builder, duckdb_v2_vcatalog_schema_handle parent,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_schema_create_get_parent)
+	(duckdb_v2_vcatalog_schema_create_info_handle info, duckdb_v2_vcatalog_schema_handle *parent,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_schema_find_get_parent)
+	(duckdb_v2_vcatalog_schema_find_info_handle info, duckdb_v2_vcatalog_schema_handle *parent,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_nested_schemas)
+	(duckdb_v2_vcatalog_handle vcatalog, bool supported, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3937,6 +3948,10 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	    duckdb_v2_vcatalog_table_modify_plan_set_write_option;
 	result.duckdb_v2_vcatalog_table_modify_plan_write_files = duckdb_v2_vcatalog_table_modify_plan_write_files;
 	result.duckdb_v2_vcatalog_view_builder_set_column_comment = duckdb_v2_vcatalog_view_builder_set_column_comment;
+	result.duckdb_v2_vcatalog_schema_builder_set_parent = duckdb_v2_vcatalog_schema_builder_set_parent;
+	result.duckdb_v2_vcatalog_schema_create_get_parent = duckdb_v2_vcatalog_schema_create_get_parent;
+	result.duckdb_v2_vcatalog_schema_find_get_parent = duckdb_v2_vcatalog_schema_find_get_parent;
+	result.duckdb_v2_vcatalog_set_nested_schemas = duckdb_v2_vcatalog_set_nested_schemas;
 	return result;
 }
 
