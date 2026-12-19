@@ -23,8 +23,58 @@
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/function/function_binder.hpp"
 
 namespace duckdb {
+
+//! A declared virtual column of "computed_virtual_columns" for a file: the base, plus the row number within the file
+//! when asked, and a column of the file that stores the value taking precedence where it is not NULL
+static MultiFileReaderVirtualColumnBinding BindComputedVirtualColumn(ClientContext &context,
+                                                                     const MultiFileComputedColumn &computed,
+                                                                     const vector<MultiFileColumnDefinition> &columns,
+                                                                     const LogicalType &type,
+                                                                     MultiFileLocalIndex local_idx) {
+	optional_idx stored_column;
+	if (computed.file_field_id.IsValid()) {
+		for (idx_t i = 0; i < columns.size(); i++) {
+			auto &identifier = columns[i].identifier;
+			if (!identifier.IsNull() && identifier.type().IsIntegral() &&
+			    identifier.GetValue<int64_t>() == NumericCast<int64_t>(computed.file_field_id.GetIndex())) {
+				stored_column = i;
+				break;
+			}
+		}
+	}
+	// the stored column comes first among the columns the reader reads for this one, the row number after it
+	auto next_idx = local_idx.GetIndex() + (stored_column.IsValid() ? 1 : 0);
+	vector<idx_t> column_ids;
+	unique_ptr<Expression> value;
+	if (computed.add_file_row_number && !computed.base.IsNull()) {
+		vector<unique_ptr<Expression>> children;
+		children.push_back(make_uniq<BoundConstantExpression>(computed.base));
+		children.push_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, next_idx));
+		FunctionBinder binder(context);
+		value = binder.BindScalarFunction(Identifier::DefaultSchema(), "+", std::move(children), true);
+		value = BoundCastExpression::AddCastToType(context, std::move(value), type);
+		column_ids.push_back(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
+	} else {
+		value = make_uniq<BoundConstantExpression>(computed.base);
+	}
+	if (!stored_column.IsValid()) {
+		if (column_ids.empty()) {
+			return MultiFileReaderVirtualColumnBinding(computed.base);
+		}
+		return MultiFileReaderVirtualColumnBinding(std::move(value), std::move(column_ids));
+	}
+	auto &stored_type = columns[stored_column.GetIndex()].type;
+	unique_ptr<Expression> stored = make_uniq<BoundReferenceExpression>(stored_type, local_idx.GetIndex());
+	stored = BoundCastExpression::AddCastToType(context, std::move(stored), type);
+	auto coalesce = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, type);
+	coalesce->GetChildrenMutable().push_back(std::move(stored));
+	coalesce->GetChildrenMutable().push_back(std::move(value));
+	column_ids.insert(column_ids.begin(), stored_column.GetIndex());
+	return MultiFileReaderVirtualColumnBinding(std::move(coalesce), std::move(column_ids));
+}
 
 MultiFileColumnMapper::MultiFileColumnMapper(ClientContext &context, MultiFileReader &multi_file_reader,
                                              MultiFileReaderData &reader_data,
@@ -890,18 +940,25 @@ ResultColumnMapping MultiFileColumnMapper::CreateColumnMappingByMapper(const Col
 				throw InternalException("Virtual column id %d not found in virtual columns map", global_column_id);
 			}
 			auto &virtual_column_type = virtual_entry->second.type;
-			// check if this column is constant for the entire file
-			auto constant_expr =
-			    multi_file_reader.GetConstantVirtualColumn(reader_data, global_column_id, virtual_column_type);
-			if (constant_expr) {
-				// the column is constant for the entire file - handle it
-				expressions.push_back(std::move(constant_expr));
-				continue;
+			auto computed = reader_data.computed_columns.find(global_column_id);
+			if (computed == reader_data.computed_columns.end()) {
+				// check if this column is constant for the entire file
+				auto constant_expr =
+				    multi_file_reader.GetConstantVirtualColumn(reader_data, global_column_id, virtual_column_type);
+				if (constant_expr) {
+					// the column is constant for the entire file - handle it
+					expressions.push_back(std::move(constant_expr));
+					continue;
+				}
 			}
 			// the column is not constant for the file
 			// get the expression to evaluate the column OR the global column to read into
-			auto virtual_column_bind_result = multi_file_reader.GetVirtualColumnExpression(
-			    context, reader_data, local_columns, global_column_id, virtual_column_type, local_idx);
+			auto virtual_column_bind_result =
+			    computed != reader_data.computed_columns.end()
+			        ? BindComputedVirtualColumn(context, computed->second, local_columns, virtual_column_type,
+			                                    local_idx)
+			        : multi_file_reader.GetVirtualColumnExpression(context, reader_data, local_columns,
+			                                                       global_column_id, virtual_column_type, local_idx);
 			auto bind_result_type = virtual_column_bind_result.GetType();
 			switch (bind_result_type) {
 			case MultiFileReaderVirtualColumnBinding::VirtualColumnBindingType::CONSTANT: {

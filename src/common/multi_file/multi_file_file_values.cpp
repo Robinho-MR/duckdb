@@ -12,6 +12,7 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/common/multi_file/base_file_reader.hpp"
 #include "duckdb/planner/table_filter.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
@@ -113,6 +114,48 @@ Value MultiFileFileValues::CastColumnValue(ClientContext &context, const OpenFil
 	return std::move(*result);
 }
 
+void MultiFileFileValues::ApplyFieldIds(BaseFileReader &reader) {
+	if (!HasOption(reader.file, FIELD_IDS_OPTION)) {
+		return;
+	}
+	auto field_ids = RestoreVariantMap(UnpackVariant(GetOption(reader.file, FIELD_IDS_OPTION)), 1);
+	if (field_ids.type().id() != LogicalTypeId::MAP ||
+	    MapType::KeyType(field_ids.type()).id() != LogicalTypeId::VARCHAR ||
+	    !MapType::ValueType(field_ids.type()).IsIntegral()) {
+		throw InvalidInputException("The %s of file \"%s\" must be a MAP of column path to field id (MAP(VARCHAR, "
+		                            "INTEGER)), not %s",
+		                            FIELD_IDS_OPTION, reader.file.path, field_ids.type().ToString());
+	}
+	for (auto &entry : MapValue::GetChildren(field_ids)) {
+		auto &key_value = StructValue::GetChildren(entry);
+		if (key_value[0].IsNull() || key_value[1].IsNull()) {
+			throw InvalidInputException("The %s of file \"%s\" cannot have a NULL column path or field id",
+			                            FIELD_IDS_OPTION, reader.file.path);
+		}
+		auto &key = StringValue::Get(key_value[0]);
+		auto path = MultiFileOptions::ParseColumnPath(key, FIELD_IDS_OPTION);
+		// a path the file does not have names nothing: the file lacks the column
+		auto columns = &reader.columns;
+		optional_ptr<MultiFileColumnDefinition> column;
+		for (auto &component : path) {
+			column = nullptr;
+			for (auto &candidate : *columns) {
+				if (StringUtil::CIEquals(candidate.name.GetIdentifierName(), component)) {
+					column = &candidate;
+					break;
+				}
+			}
+			if (!column) {
+				break;
+			}
+			columns = &column->children;
+		}
+		if (column) {
+			column->identifier = Value::INTEGER(key_value[1].GetValue<int32_t>());
+		}
+	}
+}
+
 optional_idx MultiFileFileValues::GetRowCount(const OpenFileInfo &file) {
 	if (!HasOption(file, ROW_COUNT_OPTION)) {
 		return optional_idx();
@@ -191,6 +234,15 @@ void MultiFileFileValues::AddConstants(ClientContext &context, MultiFileReaderDa
 		}
 		auto &name = column->name.GetIdentifierName();
 		auto entry = values.find(name);
+		MultiFileComputedColumn computed;
+		if (IsVirtualColumn(column_id.GetPrimaryIndex()) &&
+		    options.GetComputedVirtualColumn(name, computed.add_file_row_number, computed.file_field_id)) {
+			// the column is computed per row: the value of the file is the base of the computation
+			computed.base = entry == values.end() ? Value(column->type)
+			                                      : CastColumnValue(context, file, name, entry->second, column->type);
+			reader_data.computed_columns[column_id.GetPrimaryIndex()] = std::move(computed);
+			continue;
+		}
 		if (entry == values.end()) {
 			if (IsVirtualColumn(column_id.GetPrimaryIndex())) {
 				// a declared virtual column the file gives no value for is NULL
@@ -238,6 +290,13 @@ bool MultiFileFileValues::CanSkipFile(ClientContext &context, const OpenFileInfo
 		}
 		auto &name = column->name.GetIdentifierName();
 		auto entry = values.find(name);
+		bool add_file_row_number;
+		optional_idx file_field_id;
+		if (IsVirtualColumn(column_id.GetPrimaryIndex()) &&
+		    options.GetComputedVirtualColumn(name, add_file_row_number, file_field_id)) {
+			// not a constant of the file
+			continue;
+		}
 		if (entry != values.end() || IsVirtualColumn(column_id.GetPrimaryIndex())) {
 			auto constant = entry != values.end() ? CastColumnValue(context, file, name, entry->second, column->type)
 			                                      : Value(column->type);
@@ -306,6 +365,13 @@ static void CollectFilterColumns(const Expression &expr, const MultiFileOptions 
 				return;
 			}
 			column.name = declared->name.GetIdentifierName();
+			bool add_file_row_number;
+			optional_idx file_field_id;
+			if (options.GetComputedVirtualColumn(column.name, add_file_row_number, file_field_id)) {
+				// not a constant of the file
+				result.prunable = false;
+				return;
+			}
 		} else if (column_id < info.column_names.size()) {
 			column.name = info.column_names[column_id].GetIdentifierName();
 		} else {

@@ -32,6 +32,10 @@ struct VCatRecorder {
 	std::string path;
 	bool attach_read_only = false;
 	std::string secret;
+	//! The options given to ATTACH, and the values of those whose name starts with `pass_`
+	std::vector<std::string> option_names;
+	std::vector<std::string> passed_options;
+	bool option_index_checked = true;
 	idx_t begins = 0;
 	bool begin_read_only = false;
 	bool begin_auto_commit = false;
@@ -116,6 +120,15 @@ struct VCatRecorder {
 	bool skip_create_report = false;
 	//! Whether a view could not be built without a query, or from SQL that is not what a view is made of
 	bool invalid_views_rejected = false;
+	idx_t function_finds = 0;
+	std::string last_function_find;
+	idx_t function_lists = 0;
+	idx_t macro_creates = 0;
+	idx_t function_drops = 0;
+	//! The overloads, parameters and bodies the last macro create callback was given
+	std::string last_macro_create;
+	//! Whether a function builder refused SQL that is not a CREATE MACRO, and a function without a name
+	bool invalid_functions_rejected = false;
 	//! The instance the databases are attached on, for the callbacks to connect to
 	duckdb_v2_instance_handle instance = nullptr;
 	//! Begins, commits and rollbacks that received the context of a connection
@@ -182,6 +195,10 @@ struct CatalogState {
 	std::vector<duckdb_v2_vcatalog_schema_handle> dropped_schemas;
 	std::vector<duckdb_v2_vcatalog_entry_handle> dropped_tables;
 	std::vector<duckdb_v2_vcatalog_entry_handle> dropped_views;
+	//! The functions of "main", in the order of MainFunctions(). Created on first use, destroyed on DETACH.
+	std::vector<duckdb_v2_vcatalog_entry_handle> functions;
+	std::vector<CreatedEntry<duckdb_v2_vcatalog_entry_handle>> created_functions;
+	std::vector<duckdb_v2_vcatalog_entry_handle> dropped_functions;
 };
 
 void DestroyCatalogState(void *ptr) {
@@ -210,6 +227,15 @@ void DestroyCatalogState(void *ptr) {
 	}
 	for (auto &view : state->dropped_views) {
 		duckdb_v2_vcatalog_entry_destroy(&view);
+	}
+	for (auto &function : state->functions) {
+		duckdb_v2_vcatalog_entry_destroy(&function);
+	}
+	for (auto &created : state->created_functions) {
+		duckdb_v2_vcatalog_entry_destroy(&created.entry);
+	}
+	for (auto &function : state->dropped_functions) {
+		duckdb_v2_vcatalog_entry_destroy(&function);
 	}
 	for (auto &created : state->created_schemas) {
 		duckdb_v2_vcatalog_schema_destroy(&created.schema);
@@ -284,6 +310,32 @@ void Attach(duckdb_v2_vcatalog_attach_info_handle info, duckdb_v2_vcatalog_datab
 			return;
 		}
 	}
+	// Options are enumerated by name; those with the prefix `pass_` are recognized by retrieving them
+	idx_t option_count = 0;
+	if (duckdb_v2_vcatalog_attach_get_option_count(info, &option_count, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	recorder.option_names.clear();
+	recorder.passed_options.clear();
+	for (idx_t i = 0; i < option_count; i++) {
+		if (duckdb_v2_vcatalog_attach_get_option_name(info, i, &text, &text_length, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		std::string name(text, text_length);
+		recorder.option_names.push_back(name);
+		if (name.rfind("pass_", 0) != 0) {
+			continue;
+		}
+		duckdb_v2_value_handle value = nullptr;
+		if (duckdb_v2_vcatalog_attach_get_option(info, name.data(), name.size(), &value, &present, err) !=
+		    DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		recorder.passed_options.push_back(name + (present ? "" : "?"));
+		duckdb_v2_value_destroy(&value);
+	}
+	recorder.option_index_checked = duckdb_v2_vcatalog_attach_get_option_name(info, option_count, &text, &text_length,
+	                                                                          nullptr) != DUCKDB_V2_ERROR_NONE;
 	option_name = "DEFAULT_SCHEMA";
 	duckdb_v2_value_handle default_schema = nullptr;
 	if (duckdb_v2_vcatalog_attach_get_option(info, option_name.data(), option_name.size(), &default_schema, &present,
@@ -1674,6 +1726,363 @@ void DatabaseSize(duckdb_v2_vcatalog_database_size_info_handle info, duckdb_v2_v
 	duckdb_v2_vcatalog_database_size_set_bytes(info, recorder->database_size, err);
 }
 
+// ---------------------------------------------------------------------------
+// Functions and macros
+// ---------------------------------------------------------------------------
+
+// The macros every "main" schema has, as the CREATE MACRO statements they are built from.
+const std::vector<std::string> &MainMacros() {
+	static const std::vector<std::string> macros = {
+	    "CREATE MACRO twice(x) AS x * 2",
+	    "CREATE MACRO numbers(n := 3) AS TABLE SELECT range AS i FROM range(n)",
+	};
+	return macros;
+}
+
+constexpr std::string_view IDENT_NAME = "ident";
+
+void IdentExec(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_context_handle,
+               duckdb_v2_error_info_handle *err) {
+	duckdb_v2_vector_handle in = nullptr;
+	duckdb_v2_vector_handle out = nullptr;
+	idx_t count = 0;
+	if (duckdb_v2_scalar_function_exec_get_arg(info, 0, &in, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_exec_get_result(info, &out, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_exec_get_row_count(info, &count, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_vector_view view {};
+	void *raw = nullptr;
+	if (duckdb_v2_vector_get_view(in, &view, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_data_mutable(out, &raw, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto src = static_cast<const int32_t *>(view.data);
+	auto dst = static_cast<int32_t *>(raw);
+	for (idx_t i = 0; i < count; i++) {
+		dst[i] = src[SelAt(view.sel, i)] + 100;
+	}
+}
+
+// ident(x INTEGER) -> INTEGER, adding 100: a scalar function of "main".
+duckdb_v2_scalar_function_handle MakeIdentFunction(duckdb_v2_factory_handle factory, bool named,
+                                                   duckdb_v2_error_info_handle *err) {
+	duckdb_v2_scalar_function_handle function = nullptr;
+	duckdb_v2_logical_type_handle integer = nullptr;
+	duckdb_v2_function_signature_handle sig = nullptr;
+	std::string_view parameter = "x";
+	auto rc = duckdb_v2_scalar_function_create(factory, &function, err);
+	if (rc == DUCKDB_V2_ERROR_NONE && named) {
+		rc = duckdb_v2_scalar_function_set_name(function, IDENT_NAME.data(), IDENT_NAME.size(), err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_factory_create_type_from_id(factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER, nullptr, nullptr,
+		                                           nullptr, 0, &integer, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_scalar_function_get_signature(function, &sig, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_function_signature_add_parameter(sig, parameter.data(), parameter.size(), integer, nullptr,
+		                                                DUCKDB_V2_FUNCTION_PARAMETER_KIND_STANDARD, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_function_signature_set_return_type(sig, integer, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_scalar_function_set_exec_callback(function, IdentExec, err);
+	}
+	duckdb_v2_logical_type_destroy(&integer);
+	if (rc != DUCKDB_V2_ERROR_NONE) {
+		duckdb_v2_scalar_function_destroy(&function);
+	}
+	return function;
+}
+
+// Builds a function entry from `builder`, carrying the catalog state as its own state.
+duckdb_v2_vcatalog_entry_handle BuildFunction(duckdb_v2_vcatalog_function_builder_handle &builder, CatalogState &state,
+                                              duckdb_v2_error_info_handle *err) {
+	duckdb_v2_opaque data = {&state, nullptr, nullptr};
+	duckdb_v2_vcatalog_entry_handle entry = nullptr;
+	if (duckdb_v2_vcatalog_function_builder_set_state(builder, &data, err) == DUCKDB_V2_ERROR_NONE) {
+		duckdb_v2_vcatalog_function_builder_build(&builder, &entry, err);
+	}
+	if (builder) {
+		state.recorder->builders_consumed = false;
+		duckdb_v2_vcatalog_function_builder_destroy(&builder);
+	}
+	return entry;
+}
+
+// Builds the functions of "main": ident, then MainMacros().
+bool EnsureFunctions(duckdb_v2_context_handle context, CatalogState &state, duckdb_v2_error_info_handle *err) {
+	if (!state.functions.empty()) {
+		return true;
+	}
+	duckdb_v2_factory_handle factory = nullptr;
+	if (duckdb_v2_context_get_factory(context, &factory, err) != DUCKDB_V2_ERROR_NONE) {
+		return false;
+	}
+	auto schema = state.schemas[0];
+	// Neither SQL that is no CREATE MACRO nor a function without a name builds anything
+	duckdb_v2_vcatalog_function_builder_handle builder = nullptr;
+	std::string_view not_a_macro = "CREATE VIEW x AS SELECT 42";
+	auto unnamed = MakeIdentFunction(factory, false, nullptr);
+	state.recorder->invalid_functions_rejected =
+	    duckdb_v2_vcatalog_function_builder_create_from_sql(schema, not_a_macro.data(), not_a_macro.size(), &builder,
+	                                                        nullptr) != DUCKDB_V2_ERROR_NONE &&
+	    !builder && unnamed &&
+	    duckdb_v2_vcatalog_function_builder_create_from_scalar_function(schema, unnamed, &builder, nullptr) !=
+	        DUCKDB_V2_ERROR_NONE &&
+	    !builder;
+	duckdb_v2_scalar_function_destroy(&unnamed);
+
+	auto ident = MakeIdentFunction(factory, true, err);
+	if (!ident) {
+		return false;
+	}
+	// The entry copies the function, so it need not outlive it
+	auto rc = duckdb_v2_vcatalog_function_builder_create_from_scalar_function(schema, ident, &builder, err);
+	duckdb_v2_scalar_function_destroy(&ident);
+	if (rc != DUCKDB_V2_ERROR_NONE) {
+		return false;
+	}
+	auto entry = BuildFunction(builder, state, err);
+	if (!entry) {
+		return false;
+	}
+	state.functions.push_back(entry);
+	for (auto &sql : MainMacros()) {
+		if (duckdb_v2_vcatalog_function_builder_create_from_sql(schema, sql.data(), sql.size(), &builder, err) !=
+		    DUCKDB_V2_ERROR_NONE) {
+			return false;
+		}
+		entry = BuildFunction(builder, state, err);
+		if (!entry) {
+			return false;
+		}
+		state.functions.push_back(entry);
+	}
+	return true;
+}
+
+// Whether a function entry belongs to the namespace `kind` names: scalar functions share theirs with macros, table
+// functions theirs with table macros.
+bool InNamespace(duckdb_v2_vcatalog_entry_handle entry, DUCKDB_V2_VCATALOG_ENTRY_KIND kind) {
+	DUCKDB_V2_VCATALOG_ENTRY_KIND entry_kind = DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE;
+	if (duckdb_v2_vcatalog_entry_get_kind(entry, &entry_kind, nullptr) != DUCKDB_V2_ERROR_NONE) {
+		return false;
+	}
+	auto table_namespace = entry_kind == DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE_FUNCTION ||
+	                       entry_kind == DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE_MACRO;
+	return table_namespace == (kind == DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE_FUNCTION);
+}
+
+std::string EntryName(duckdb_v2_vcatalog_entry_handle entry) {
+	const char *name = nullptr;
+	idx_t name_length = 0;
+	if (duckdb_v2_vcatalog_entry_get_name(entry, &name, &name_length, nullptr) != DUCKDB_V2_ERROR_NONE) {
+		return std::string();
+	}
+	return std::string(name, name_length);
+}
+
+void FunctionFind(duckdb_v2_vcatalog_function_find_info_handle info, duckdb_v2_vcatalog_database_handle database,
+                  duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_schema_handle schema,
+                  duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	VCatRecorder *recorder = nullptr;
+	RecorderLock guard;
+	CatalogState *state = nullptr;
+	const char *name = nullptr;
+	idx_t name_length = 0;
+	DUCKDB_V2_VCATALOG_ENTRY_KIND kind = DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE;
+	if (!GetStates(database, recorder, state, guard, err) ||
+	    duckdb_v2_vcatalog_function_find_get_name(info, &name, &name_length, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_function_find_get_kind(info, &kind, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	recorder->function_finds++;
+	recorder->last_function_find.assign(name, name_length);
+	if (!context || !transaction) {
+		recorder->contexts_seen = false;
+	}
+	for (auto &created : state->created_functions) {
+		if (created.schema == schema && EqualsIgnoreCase(created.name, recorder->last_function_find) &&
+		    InNamespace(created.entry, kind)) {
+			duckdb_v2_vcatalog_function_find_set_entry(info, created.entry, err);
+			return;
+		}
+	}
+	if (state->schemas.empty() || schema != state->schemas[0] || !EnsureFunctions(context, *state, err)) {
+		return;
+	}
+	for (auto &function : state->functions) {
+		if (EqualsIgnoreCase(EntryName(function), recorder->last_function_find) && InNamespace(function, kind)) {
+			duckdb_v2_vcatalog_function_find_set_entry(info, function, err);
+			return;
+		}
+	}
+}
+
+void FunctionList(duckdb_v2_vcatalog_function_list_info_handle info, duckdb_v2_vcatalog_database_handle database,
+                  duckdb_v2_vcatalog_transaction_handle, duckdb_v2_vcatalog_schema_handle schema,
+                  duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	VCatRecorder *recorder = nullptr;
+	RecorderLock guard;
+	CatalogState *state = nullptr;
+	if (!GetStates(database, recorder, state, guard, err)) {
+		return;
+	}
+	recorder->function_lists++;
+	for (auto &created : state->created_functions) {
+		// Entries of the other namespace are skipped
+		if (created.schema == schema &&
+		    duckdb_v2_vcatalog_function_list_add_entry(info, created.entry, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+	}
+	if (state->schemas.empty() || schema != state->schemas[0] || !EnsureFunctions(context, *state, err)) {
+		return;
+	}
+	for (auto &function : state->functions) {
+		if (duckdb_v2_vcatalog_function_list_add_entry(info, function, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+	}
+}
+
+// Describes the macro to create as "TABLE? (p TYPE := default, ...) body | ...".
+DUCKDB_V2_ERROR DescribeMacro(duckdb_v2_vcatalog_macro_create_info_handle macro_info, std::string &description,
+                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_V2_VCATALOG_ENTRY_KIND kind = DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE;
+	idx_t overloads = 0;
+	auto rc = duckdb_v2_vcatalog_macro_create_get_kind(macro_info, &kind, err);
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_macro_create_get_overload_count(macro_info, &overloads, err);
+	}
+	if (kind == DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE_MACRO) {
+		description += "TABLE ";
+	}
+	for (idx_t o = 0; o < overloads && rc == DUCKDB_V2_ERROR_NONE; o++) {
+		idx_t parameters = 0;
+		rc = duckdb_v2_vcatalog_macro_create_get_parameter_count(macro_info, o, &parameters, err);
+		description += o > 0 ? " | (" : "(";
+		for (idx_t i = 0; i < parameters && rc == DUCKDB_V2_ERROR_NONE; i++) {
+			const char *text = nullptr;
+			idx_t text_length = 0;
+			bool present = false;
+			duckdb_v2_logical_type_handle type = nullptr;
+			rc = duckdb_v2_vcatalog_macro_create_get_parameter_name(macro_info, o, i, &text, &text_length, err);
+			if (rc != DUCKDB_V2_ERROR_NONE) {
+				break;
+			}
+			description += (i > 0 ? ", " : "") + std::string(text, text_length);
+			rc = duckdb_v2_vcatalog_macro_create_get_parameter_type(macro_info, o, i, &type, err);
+			if (rc == DUCKDB_V2_ERROR_NONE && type) {
+				description += " " + TypeText(type);
+			}
+			duckdb_v2_logical_type_destroy(&type);
+			if (rc == DUCKDB_V2_ERROR_NONE) {
+				rc = duckdb_v2_vcatalog_macro_create_get_parameter_default(macro_info, o, i, &text, &text_length,
+				                                                           &present, err);
+			}
+			if (rc == DUCKDB_V2_ERROR_NONE && present) {
+				description += " := " + std::string(text, text_length);
+			}
+		}
+		const char *body = nullptr;
+		idx_t body_length = 0;
+		if (rc == DUCKDB_V2_ERROR_NONE) {
+			rc = duckdb_v2_vcatalog_macro_create_get_body(macro_info, o, &body, &body_length, err);
+		}
+		if (rc == DUCKDB_V2_ERROR_NONE) {
+			description += ") " + std::string(body, body_length);
+		}
+	}
+	return rc;
+}
+
+void MacroCreate(duckdb_v2_vcatalog_entry_create_info_handle info,
+                 duckdb_v2_vcatalog_macro_create_info_handle macro_info, duckdb_v2_vcatalog_database_handle database,
+                 duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_schema_handle schema,
+                 duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	VCatRecorder *recorder = nullptr;
+	RecorderLock guard;
+	CatalogState *state = nullptr;
+	std::string name;
+	if (!BeginCreate(info, database, transaction, context, recorder, state, guard, name, err)) {
+		return;
+	}
+	std::string description;
+	if (DescribeMacro(macro_info, description, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	// Rebuilt from SQL, as an implementation persisting the macro would
+	DUCKDB_V2_VCATALOG_ENTRY_KIND kind = DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE;
+	duckdb_v2_vcatalog_macro_create_get_kind(macro_info, &kind, nullptr);
+	auto table_macro = kind == DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE_MACRO;
+	const char *body = nullptr;
+	idx_t body_length = 0;
+	idx_t parameters = 0;
+	if (duckdb_v2_vcatalog_macro_create_get_body(macro_info, 0, &body, &body_length, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_macro_create_get_parameter_count(macro_info, 0, &parameters, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	std::string sql = "CREATE MACRO \"" + name + "\"(";
+	for (idx_t i = 0; i < parameters; i++) {
+		const char *text = nullptr;
+		idx_t text_length = 0;
+		bool present = false;
+		if (duckdb_v2_vcatalog_macro_create_get_parameter_name(macro_info, 0, i, &text, &text_length, err) !=
+		    DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		sql += (i > 0 ? ", " : "") + std::string(text, text_length);
+		if (duckdb_v2_vcatalog_macro_create_get_parameter_default(macro_info, 0, i, &text, &text_length, &present,
+		                                                          err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		if (present) {
+			sql += " := " + std::string(text, text_length);
+		}
+	}
+	sql += table_macro ? ") AS TABLE " : ") AS ";
+	sql += std::string(body, body_length);
+	duckdb_v2_vcatalog_function_builder_handle builder = nullptr;
+	if (duckdb_v2_vcatalog_function_builder_create_from_sql(schema, sql.data(), sql.size(), &builder, err) !=
+	    DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto entry = BuildFunction(builder, *state, err);
+	if (!entry) {
+		return;
+	}
+	recorder->macro_creates++;
+	recorder->last_macro_create = description;
+	state->created_functions.push_back({name, schema, entry});
+	duckdb_v2_vcatalog_macro_create_set_entry(macro_info, entry, err);
+}
+
+void FunctionDrop(duckdb_v2_vcatalog_entry_drop_info_handle info, duckdb_v2_vcatalog_database_handle database,
+                  duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_entry_handle function,
+                  duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	VCatRecorder *recorder = nullptr;
+	RecorderLock guard;
+	CatalogState *state = nullptr;
+	if (!BeginDrop(info, database, transaction, context, recorder, state, guard, err)) {
+		return;
+	}
+	for (auto entry = state->created_functions.begin(); entry != state->created_functions.end(); entry++) {
+		if (entry->entry == function) {
+			recorder->function_drops++;
+			state->dropped_functions.push_back(function);
+			state->created_functions.erase(entry);
+			return;
+		}
+	}
+	VCatalogFail(err, "the function is built in");
+}
+
 // A vcatalog with every callback set, recording into `recorder`.
 duckdb_v2_vcatalog_handle MakeVCatalog(duckdb_v2_factory_handle factory, std::string_view name,
                                        VCatRecorder *recorder) {
@@ -1696,6 +2105,10 @@ duckdb_v2_vcatalog_handle MakeVCatalog(duckdb_v2_factory_handle factory, std::st
 	REQUIRE(duckdb_v2_vcatalog_set_table_drop_callback(vcatalog, TableDrop, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_view_create_callback(vcatalog, ViewCreate, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_view_drop_callback(vcatalog, ViewDrop, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_set_function_find_callback(vcatalog, FunctionFind, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_set_function_list_callback(vcatalog, FunctionList, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_set_macro_create_callback(vcatalog, MacroCreate, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_set_function_drop_callback(vcatalog, FunctionDrop, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_detach_callback(vcatalog, Detach, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_checkpoint_callback(vcatalog, Checkpoint, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_database_size_callback(vcatalog, DatabaseSize, nullptr) == DUCKDB_V2_ERROR_NONE);
@@ -1804,6 +2217,23 @@ TEST_CASE("V2 vcatalog: ATTACH invokes the attach callback", "[capi_v2][vcatalog
 		REQUIRE(RunSql(conn, "DETACH v") == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(recorder.catalog_states_destroyed == 1);
 	}
+}
+
+TEST_CASE("V2 vcatalog: the attach callback enumerates the options", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest, pass_b 'two', SECRET 's', pass_a 1)") == DUCKDB_V2_ERROR_NONE);
+	// Ordered by name; TYPE is DuckDB's own
+	REQUIRE(recorder.option_names == std::vector<std::string> {"pass_a", "pass_b", "secret"});
+	REQUIRE(recorder.passed_options == std::vector<std::string> {"pass_a", "pass_b"});
+	REQUIRE(recorder.option_index_checked);
+	REQUIRE(RunSql(conn, "ATTACH 'q' AS w (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(recorder.option_names.empty());
+	// Listing an option does not recognize it
+	REQUIRE(Contains(ErrorText(conn, "ATTACH 'r' AS x (TYPE vtest, other 1)"), "Unrecognized option"));
+	REQUIRE(recorder.option_names == std::vector<std::string> {"other"});
+	REQUIRE(duckdb_v2_vcatalog_attach_get_option_count(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
 }
 
 TEST_CASE("V2 vcatalog: a failing ATTACH destroys the catalog state", "[capi_v2][vcatalog]") {
@@ -2699,6 +3129,126 @@ TEST_CASE("V2 vcatalog: nothing is created or dropped in a read-only database", 
 	}
 	REQUIRE(recorder.schema_creates + recorder.table_creates + recorder.view_creates == 0);
 	REQUIRE(recorder.last_create.empty());
+}
+
+TEST_CASE("V2 vcatalog: functions and macros are found through the function find callback", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+
+	// catalog.schema.function and catalog.function
+	REQUIRE(CountRows(conn, "SELECT 1 WHERE v.main.ident(1) = 101") == 1);
+	REQUIRE(recorder.last_function_find == "ident");
+	REQUIRE(CountRows(conn, "SELECT 1 WHERE v.twice(21) = 42") == 1);
+	REQUIRE(CountRows(conn, "SELECT i FROM v.numbers()") == 3);
+	REQUIRE(CountRows(conn, "SELECT i FROM v.main.numbers(n := 5)") == 5);
+	REQUIRE(recorder.invalid_functions_rejected);
+	REQUIRE(recorder.builders_consumed);
+
+	SECTION("unqualified names reach the schema on the search path") {
+		REQUIRE(RunSql(conn, "USE v") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(CountRows(conn, "SELECT 1 WHERE ident(2) = 102 AND twice(2) = 4") == 1);
+		REQUIRE(CountRows(conn, "SELECT * FROM numbers()") == 3);
+		// Built-in functions still resolve
+		REQUIRE(CountRows(conn, "SELECT 1 WHERE abs(-1) = 1") == 1);
+		REQUIRE(RunSql(conn, "USE memory") == DUCKDB_V2_ERROR_NONE);
+	}
+	SECTION("a scalar function is not a table function, nor the other way around") {
+		REQUIRE(Contains(ErrorText(conn, "SELECT * FROM v.main.ident(1)"), "does not exist"));
+		REQUIRE(Contains(ErrorText(conn, "SELECT v.main.numbers()"), "numbers"));
+	}
+	SECTION("other schemas have no functions") {
+		REQUIRE(Contains(ErrorText(conn, "SELECT v.other.twice(1)"), "does not exist"));
+	}
+	SECTION("functions and macros are listed") {
+		REQUIRE(CountRows(conn, "SELECT function_name FROM duckdb_functions() WHERE database_name = 'v'") == 3);
+		REQUIRE(CountRows(conn, "SELECT 1 FROM duckdb_functions() WHERE database_name = 'v' AND "
+		                        "function_name = 'numbers' AND function_type = 'table_macro'") == 1);
+		REQUIRE(CountRows(conn, "SELECT 1 FROM duckdb_functions() WHERE database_name = 'v' AND "
+		                        "function_name = 'ident' AND function_type = 'scalar'") == 1);
+		REQUIRE(recorder.function_lists > 0);
+	}
+	SECTION("built-in functions are not dropped") {
+		REQUIRE(Contains(ErrorText(conn, "DROP MACRO v.main.twice"), "built in"));
+		REQUIRE(Contains(ErrorText(conn, "DROP MACRO TABLE v.main.twice"), "does not exist"));
+	}
+	REQUIRE(recorder.contexts_seen);
+}
+
+TEST_CASE("V2 vcatalog: macros are created and dropped through their callbacks", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+
+	REQUIRE(RunSql(conn, "CREATE MACRO v.main.add_to(a INTEGER, b := 10) AS a + b") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(recorder.macro_creates == 1);
+	REQUIRE(recorder.last_create == "add_to");
+	CAPTURE(recorder.last_macro_create);
+	REQUIRE(recorder.last_macro_create == "(a INTEGER, b := 10) (a + b)");
+	REQUIRE(CountRows(conn, "SELECT 1 WHERE v.add_to(1) = 11 AND v.main.add_to(1, b := 2) = 3") == 1);
+
+	REQUIRE(RunSql(conn, "CREATE MACRO v.main.evens(n) AS TABLE SELECT range AS i FROM range(0, n, 2)") ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(recorder.macro_creates == 2);
+	REQUIRE(Contains(recorder.last_macro_create, "TABLE (n) SELECT"));
+	REQUIRE(CountRows(conn, "SELECT * FROM v.evens(10)") == 5);
+	REQUIRE(CountRows(conn, "SELECT function_name FROM duckdb_functions() WHERE database_name = 'v'") == 5);
+
+	SECTION("a macro that exists is not created again") {
+		REQUIRE(Contains(ErrorText(conn, "CREATE MACRO v.main.add_to(x) AS x"), "already exists"));
+		REQUIRE(RunSql(conn, "CREATE MACRO IF NOT EXISTS v.main.add_to(x) AS x") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.macro_creates == 2);
+	}
+	SECTION("OR REPLACE drops the macro that exists first") {
+		REQUIRE(RunSql(conn, "CREATE OR REPLACE MACRO v.main.add_to(x) AS x * 3") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.function_drops == 1);
+		REQUIRE(recorder.macro_creates == 3);
+		REQUIRE(CountRows(conn, "SELECT 1 WHERE v.add_to(2) = 6") == 1);
+	}
+	SECTION("macros are dropped") {
+		REQUIRE(RunSql(conn, "DROP MACRO v.main.add_to") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(conn, "DROP MACRO TABLE v.main.evens") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.function_drops == 2);
+		REQUIRE(Contains(ErrorText(conn, "SELECT v.add_to(1)"), "does not exist"));
+		REQUIRE(RunSql(conn, "DROP MACRO IF EXISTS v.main.add_to") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.function_drops == 2);
+	}
+	SECTION("a failing create callback fails the statement") {
+		recorder.fail_ddl = true;
+		REQUIRE(Contains(ErrorText(conn, "CREATE MACRO v.main.m() AS 1"), "create refused"));
+		recorder.fail_ddl = false;
+	}
+	REQUIRE(recorder.states_seen);
+	REQUIRE(recorder.builders_consumed);
+}
+
+TEST_CASE("V2 vcatalog: function arguments are checked", "[capi_v2][vcatalog]") {
+	const char *text = nullptr;
+	idx_t length = 0;
+	idx_t count = 0;
+	bool flag = false;
+	DUCKDB_V2_VCATALOG_ENTRY_KIND kind = DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE;
+	duckdb_v2_logical_type_handle type = nullptr;
+	duckdb_v2_vcatalog_function_builder_handle builder = nullptr;
+	duckdb_v2_vcatalog_entry_handle entry = nullptr;
+	std::string_view sql = "CREATE MACRO m() AS 1";
+	REQUIRE(duckdb_v2_vcatalog_set_function_find_callback(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_set_macro_create_callback(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_function_builder_create_from_sql(nullptr, sql.data(), sql.size(), &builder, nullptr) !=
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_function_builder_create_from_table_function(nullptr, nullptr, &builder, nullptr) !=
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_function_builder_build(&builder, &entry, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_function_find_get_name(nullptr, &text, &length, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_function_find_get_kind(nullptr, &kind, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_function_list_add_entry(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_macro_create_get_overload_count(nullptr, &count, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_macro_create_get_parameter_type(nullptr, 0, 0, &type, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_macro_create_get_parameter_default(nullptr, 0, 0, &text, &length, &flag, nullptr) !=
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_macro_create_set_entry(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
 }
 
 TEST_CASE("V2 vcatalog: create and drop arguments are checked", "[capi_v2][vcatalog]") {

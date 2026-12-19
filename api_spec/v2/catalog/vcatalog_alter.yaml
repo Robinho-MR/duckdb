@@ -11,6 +11,10 @@ module: vcatalog_alter
 # on, the find callbacks hand out the table as it is after the alteration, which the implementation builds anew. The
 # other `ALTER TABLE` statements fail as not supported.
 #
+# `COMMENT ON TABLE`, `COMMENT ON VIEW` and `COMMENT ON COLUMN` of a table or a view go to the callback set with
+# `[[vcatalog_set_comment_callback]]`, which stores the comment in the backing store. DuckDB resolves the entry and the
+# column the same way, and the find callbacks hand out the entry with its new comment from then on.
+#
 # A column or a field is named by its path: the name of the column, followed by the names of the fields leading to the
 # field, see `[[vcatalog_table_alter_get_column_path_length]]`. The element of a list or an array is the field
 # `element`, the key and the value of a map are the fields `key` and `value`.
@@ -23,6 +27,10 @@ handles:
     description: |
       A borrowed opaque handle to an alteration of a table, received by the table alter callback and valid only for the
       duration of that call. It tells what the alteration does, and to which column.
+  vcatalog_comment_info:
+    description: |
+      A borrowed opaque handle to a `COMMENT ON` statement, received by the comment callback and valid only for the
+      duration of that call. It tells the comment, and the column it is set on, if any.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Enums
@@ -131,6 +139,31 @@ callbacks:
         description: |
           Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
           the statement altering the table.
+    return_type: void
+
+  vcatalog_comment_callback:
+    parameters:
+      info:
+        type: vcatalog_comment_info
+        description: Borrowed opaque handle to the comment.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      transaction:
+        type: vcatalog_transaction
+        description: Borrowed handle to the transaction the callback runs in.
+      entry:
+        type: vcatalog_entry
+        description: Borrowed handle to the table or the view commented on, as it was before the statement.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection setting the comment. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement setting the comment.
     return_type: void
 
 #-----------------------------------------------------------------------------------------------------------------------
@@ -439,6 +472,100 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives the length of `*sql` in bytes. `*sql` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_comment_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Sets the optional comment callback of the vcatalog, invoked for `COMMENT ON TABLE`, `COMMENT ON VIEW` and
+      `COMMENT ON COLUMN` of a table or a view of a database of its type.
+
+      The callback stores the comment in the backing store. The entry stays owned by the implementation, which keeps it
+      alive as for an alteration: the find callbacks hand out the entry with its new comment from then on, built with
+      `[[vcatalog_table_builder_set_comment]]`, `[[vcatalog_table_builder_set_column_comment]]`,
+      `[[vcatalog_view_builder_set_comment]]` or `[[vcatalog_view_builder_set_column_comment]]`. DuckDB checks that the
+      entry is of the kind the statement names and that the column exists. Without a comment callback, setting a comment
+      fails as not supported.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_comment_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_comment_get_column_name:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves the name of the column the comment is set on, as the table names it, or for a view as its query names
+      it, also when the view has an alias for it. A comment on the table or the view itself has none: `present` then
+      receives false and `name` is left untouched. The name is borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_comment_info
+        description: The info handle.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      present:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the comment is set on a column.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_comment_get_text:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves the comment to set. `COMMENT ON ... IS NULL` removes the comment: `present` then receives false and
+      `text` is left untouched. The text is borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_comment_info
+        description: The info handle.
+      text:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the comment. Valid only for the duration of the callback.
+      text_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*text` in bytes. `*text` is not guaranteed to be null-terminated.
+      present:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether there is a comment to set.
       err:
         type: error_info
         indirection: 1
