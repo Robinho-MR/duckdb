@@ -542,7 +542,8 @@ void MultiFileOptions::Serialize(Serializer &serializer) const {
 	serializer.WritePropertyWithDefault<vector<MultiFileColumnDefinition>>(113, "bound_schema", bound_schema);
 	serializer.WritePropertyWithDefault<vector<MultiFileColumnDefinition>>(114, "virtual_columns", virtual_columns);
 	serializer.WritePropertyWithDefault<bool>(115, "try_cast", try_cast);
-	serializer.WritePropertyWithDefault<bool>(116, "timestamp_as_utc", timestamp_as_utc);
+	serializer.WriteProperty<Value>(116, "computed_virtual_columns", computed_virtual_columns);
+	serializer.WritePropertyWithDefault<bool>(117, "timestamp_as_utc", timestamp_as_utc);
 }
 
 MultiFileOptions MultiFileOptions::Deserialize(Deserializer &deserializer) {
@@ -563,7 +564,8 @@ MultiFileOptions MultiFileOptions::Deserialize(Deserializer &deserializer) {
 	deserializer.ReadPropertyWithDefault<vector<MultiFileColumnDefinition>>(113, "bound_schema", result.bound_schema);
 	deserializer.ReadPropertyWithDefault<vector<MultiFileColumnDefinition>>(114, "virtual_columns", result.virtual_columns);
 	deserializer.ReadPropertyWithDefault<bool>(115, "try_cast", result.try_cast);
-	deserializer.ReadPropertyWithDefault<bool>(116, "timestamp_as_utc", result.timestamp_as_utc);
+	deserializer.ReadProperty<Value>(116, "computed_virtual_columns", result.computed_virtual_columns);
+	deserializer.ReadPropertyWithDefault<bool>(117, "timestamp_as_utc", result.timestamp_as_utc);
 	return result;
 }
 
