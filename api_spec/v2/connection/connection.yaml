@@ -1,5 +1,22 @@
 module: connection
 
+enums:
+  SEARCH_PATH:
+    description: |
+      Which part of a context's search path `[[context_get_search_path]]` reads. The search path lists the schemas the
+      binder looks in, in order, for a name that names no schema.
+    values:
+      SEARCH_PATH_DEFAULT:
+        value: 0
+        description: "One entry: the default schema, where unqualified names are created (`USE`, `SET schema`)."
+      SEARCH_PATH_SET:
+        value: 1
+        description: "The entries `SET search_path` and `USE` set, in order, without the implicit ones."
+      SEARCH_PATH_FULL:
+        value: 2
+        description: "Every entry searched, in order: the temporary schema, the entries set, the default database's default
+          schema and the system schemas."
+
 functions:
   connection_create:
     lifecycle:
@@ -148,6 +165,108 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives the start time, as a TIMESTAMP WITH TIME ZONE - microseconds since the epoch.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  context_get_query_text:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Retrieves the text of the statement a context is running: the value of `current_query()`.
+
+      A statement of a multi-statement query reports its own text. Fails with `ERROR_INPUT_INVALID` when the context
+      runs no statement.
+    parameters:
+      context:
+        type: context
+        description: The context whose statement to read.
+      out_text:
+        type: value
+        indirection: 1
+        kind: OUT
+        description: Receives the text, a VARCHAR value. Owned by the caller; destroy via `[[value_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  context_get_transaction_id:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Retrieves the id of a context's transaction: the value of `txid_current()`.
+
+      The id is unique within the database instance and the same for every statement of the transaction. Fails with
+      `ERROR_INPUT_INVALID` when the context has no active transaction.
+    parameters:
+      context:
+        type: context
+        description: The context whose transaction to read.
+      id:
+        type: u64
+        indirection: 1
+        kind: OUT
+        description: Receives the transaction id.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  context_get_default_database:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Retrieves the name of a context's default database: the value of `current_database()`, the database a name that
+      names no database is looked up in.
+
+      Fails with `ERROR_CATALOG` when the default database was detached, or when no database is attached.
+    parameters:
+      context:
+        type: context
+        description: The context to read.
+      out_name:
+        type: value
+        indirection: 1
+        kind: OUT
+        description: Receives the name, a VARCHAR value. Owned by the caller; destroy via `[[value_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  context_get_search_path:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Retrieves a context's search path, or a part of it: the schemas the binder looks in for a name that names no
+      schema, in the order it looks.
+
+      The result is a `LIST(STRUCT("catalog" VARCHAR, "schema" VARCHAR))` value, one element per entry. `catalog` is
+      NULL for an entry that names no database: its schema is looked up in the default database
+      (`[[context_get_default_database]]`). `schema` is the schema name; a nested schema is named by its path, the names
+      joined with dots and quoted where required. Names are identifiers: compare them case-insensitively.
+    parameters:
+      context:
+        type: context
+        description: The context to read.
+      part:
+        type: SEARCH_PATH
+        description: Which part of the search path to read.
+      out_path:
+        type: value
+        indirection: 1
+        kind: OUT
+        description: Receives the entries, a LIST value. Owned by the caller; destroy via `[[value_destroy]]`.
       err:
         type: error_info
         indirection: 1

@@ -714,6 +714,29 @@ private:
 };
 
 /// A borrowed handle to a client context: the one a callback is handed, valid only for the duration of that callback.
+/// Which part of a context's search path `Context::GetSearchPath` reads.
+enum class SearchPathPart : uint8_t {
+	/// One entry: the default schema, where unqualified names are created (`USE`, `SET schema`).
+	DEFAULT = 0,
+	/// The entries `SET search_path` and `USE` set, in order, without the implicit ones.
+	SET = 1,
+	/// Every entry searched, in order: the temporary schema, the entries set, the default database's default schema
+	/// and the system schemas.
+	FULL = 2,
+};
+
+/// An entry of a search path: a schema, and the database it is in.
+struct SearchPathEntry {
+	/// The database, or nothing when the entry names none: the schema is then looked up in the default database.
+	std::optional<std::string> catalog;
+	/// The schema. A nested schema is named by its path, the names joined with dots and quoted where required.
+	std::string schema;
+
+	auto operator==(const SearchPathEntry &other) const -> bool {
+		return catalog == other.catalog && schema == other.schema;
+	}
+};
+
 class Context final : public detail::Handle<Context> {
 	friend detail::HandleFactory;
 
@@ -762,6 +785,23 @@ public:
 	/// statement of the transaction. Unstable API.
 	/// @throws Exception When the context has no active transaction.
 	auto GetTransactionStartTime() const -> timestamp_tz_t;
+
+	/// The text of the statement this context runs: the value of `current_query()`. Unstable API.
+	/// @throws Exception When the context runs no statement.
+	auto GetQueryText() const -> std::string;
+
+	/// The id of this context's transaction, the value of `txid_current()`. Unstable API.
+	/// @throws Exception When the context has no active transaction.
+	auto GetTransactionId() const -> uint64_t;
+
+	/// The name of the database a name that names no database is looked up in: the value of `current_database()`.
+	/// Unstable API.
+	/// @throws Exception When the default database was detached, or no database is attached.
+	auto GetDefaultDatabase() const -> std::string;
+
+	/// The entries of this context's search path, or a part of it, in the order the binder searches them. Names are
+	/// identifiers: compare them case-insensitively. Unstable API.
+	auto GetSearchPath(SearchPathPart part = SearchPathPart::FULL) const -> std::vector<SearchPathEntry>;
 
 	/// Writes a message to DuckDB's log, readable through `SELECT * FROM duckdb_logs`.
 	/// Whether the entry is recorded is up to the database's log configuration; a message it filters out is dropped

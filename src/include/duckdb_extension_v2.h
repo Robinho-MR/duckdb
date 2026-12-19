@@ -2429,6 +2429,15 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_window_partition_get_input)
 	(duckdb_v2_window_partition_handle partition, idx_t arg_index, idx_t row, duckdb_v2_vector_handle *vector,
 	 idx_t *chunk_start, idx_t *chunk_count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_get_default_database)
+	(duckdb_v2_context_handle context, duckdb_v2_value_handle *out_name, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_get_query_text)
+	(duckdb_v2_context_handle context, duckdb_v2_value_handle *out_text, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_get_search_path)
+	(duckdb_v2_context_handle context, DUCKDB_V2_SEARCH_PATH part, duckdb_v2_value_handle *out_path,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_get_transaction_id)
+	(duckdb_v2_context_handle context, uint64_t *id, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5529,6 +5538,18 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_window_partition_get_input duckdb_ext_api.duckdb_v2_window_partition_get_input
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_context_get_default_database duckdb_ext_api.duckdb_v2_context_get_default_database
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_context_get_query_text duckdb_ext_api.duckdb_v2_context_get_query_text
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_context_get_search_path duckdb_ext_api.duckdb_v2_context_get_search_path
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_context_get_transaction_id duckdb_ext_api.duckdb_v2_context_get_transaction_id
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

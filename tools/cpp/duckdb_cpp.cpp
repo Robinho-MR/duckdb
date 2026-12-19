@@ -1564,6 +1564,51 @@ auto Context::ConnectInTransaction() const -> Connection {
 	return detail::HandleFactory::Make<Connection>(conn, true);
 }
 
+auto Context::GetQueryText() const -> std::string {
+	duckdb_v2_value_handle text = nullptr;
+	CheckedAPICall(duckdb_v2_context_get_query_text, handle(), &text);
+	auto value = detail::HandleFactory::Make<Value>(text);
+	return std::string(value.Get<varchar_t>());
+}
+
+auto Context::GetTransactionId() const -> uint64_t {
+	uint64_t id = 0;
+	CheckedAPICall(duckdb_v2_context_get_transaction_id, handle(), &id);
+	return id;
+}
+
+auto Context::GetDefaultDatabase() const -> std::string {
+	duckdb_v2_value_handle name = nullptr;
+	CheckedAPICall(duckdb_v2_context_get_default_database, handle(), &name);
+	auto value = detail::HandleFactory::Make<Value>(name);
+	return std::string(value.Get<varchar_t>());
+}
+
+static_assert(static_cast<int>(SearchPathPart::DEFAULT) == DUCKDB_V2_SEARCH_PATH_DEFAULT &&
+                  static_cast<int>(SearchPathPart::SET) == DUCKDB_V2_SEARCH_PATH_SET &&
+                  static_cast<int>(SearchPathPart::FULL) == DUCKDB_V2_SEARCH_PATH_FULL,
+              "SearchPathPart must mirror DUCKDB_V2_SEARCH_PATH");
+
+auto Context::GetSearchPath(SearchPathPart part) const -> std::vector<SearchPathEntry> {
+	duckdb_v2_value_handle path = nullptr;
+	CheckedAPICall(duckdb_v2_context_get_search_path, handle(), static_cast<DUCKDB_V2_SEARCH_PATH>(part), &path);
+	auto value = detail::HandleFactory::Make<Value>(path);
+	std::vector<SearchPathEntry> result;
+	const auto count = value.GetChildCount();
+	result.reserve(count);
+	for (idx_t i = 0; i < count; i++) {
+		auto entry = value.GetChild(i);
+		auto catalog = entry.GetChild(0);
+		SearchPathEntry out;
+		if (!catalog.IsNull()) {
+			out.catalog = std::string(catalog.Get<varchar_t>());
+		}
+		out.schema = std::string(entry.GetChild(1).Get<varchar_t>());
+		result.push_back(std::move(out));
+	}
+	return result;
+}
+
 auto Context::NextRandomSeed() const -> uint64_t {
 	uint64_t seed = 0;
 	CheckedAPICall(duckdb_v2_context_random_next_seed, handle(), &seed);

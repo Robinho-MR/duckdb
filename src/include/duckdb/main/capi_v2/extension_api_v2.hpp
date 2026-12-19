@@ -2355,6 +2355,15 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_window_partition_get_input)
 	(duckdb_v2_window_partition_handle partition, idx_t arg_index, idx_t row, duckdb_v2_vector_handle *vector,
 	 idx_t *chunk_start, idx_t *chunk_count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_get_default_database)
+	(duckdb_v2_context_handle context, duckdb_v2_value_handle *out_name, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_get_query_text)
+	(duckdb_v2_context_handle context, duckdb_v2_value_handle *out_text, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_get_search_path)
+	(duckdb_v2_context_handle context, DUCKDB_V2_SEARCH_PATH part, duckdb_v2_value_handle *out_path,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_get_transaction_id)
+	(duckdb_v2_context_handle context, uint64_t *id, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3397,6 +3406,10 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_scalar_function_stats_set_bind_data = duckdb_v2_scalar_function_stats_set_bind_data;
 	result.duckdb_v2_window_partition_get_info = duckdb_v2_window_partition_get_info;
 	result.duckdb_v2_window_partition_get_input = duckdb_v2_window_partition_get_input;
+	result.duckdb_v2_context_get_default_database = duckdb_v2_context_get_default_database;
+	result.duckdb_v2_context_get_query_text = duckdb_v2_context_get_query_text;
+	result.duckdb_v2_context_get_search_path = duckdb_v2_context_get_search_path;
+	result.duckdb_v2_context_get_transaction_id = duckdb_v2_context_get_transaction_id;
 	return result;
 }
 
