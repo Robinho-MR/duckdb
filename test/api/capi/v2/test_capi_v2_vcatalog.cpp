@@ -4129,6 +4129,10 @@ TEST_CASE("V2 vcatalog: queries are offered to the query pushdown callback", "[c
 		                        "local_one) WHERE x = '4'") == 1);
 		REQUIRE(CountRows(conn, "SELECT x FROM (SELECT name AS x FROM v.main.t1 UNION ALL SELECT 'local' FROM "
 		                        "local_one) WHERE typeof(x) = 'VARCHAR'") == 6);
+		// a query with a recursive CTE is offered whole
+		REQUIRE(CountRows(conn, "WITH RECURSIVE r(n) AS (SELECT id FROM v.main.t1 UNION ALL SELECT n + 1 FROM r "
+		                        "WHERE n < 3) SELECT n FROM r") == 5);
+		REQUIRE(recorder.last_pushdown_query.find("\"RECURSIVE_CTE_NODE\"") != std::string::npos);
 		// a join with a local table is not offered
 		recorder.pushdowns = 0;
 		REQUIRE(CountRows(conn, "SELECT name FROM v.main.t1 JOIN local_one ON true") == 3);

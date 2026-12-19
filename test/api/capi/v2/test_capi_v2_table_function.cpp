@@ -548,6 +548,13 @@ void FailingExecCb(duckdb_v2_data_source_exec_info_handle, duckdb_v2_context_han
 	duckdb_v2_error_info_set_text(*err, text_str.data(), text_str.size());
 }
 
+void GeneralErrorBindCb(duckdb_v2_function_bind_info_handle, duckdb_v2_table_function_bind_info_handle,
+                        duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_error_info_set_code(*err, DUCKDB_V2_ERROR_RUNTIME_GENERAL);
+	std::string_view text_str = "remote server refused";
+	duckdb_v2_error_info_set_text(*err, text_str.data(), text_str.size());
+}
+
 // A bind callback that declares nothing: registration cannot catch this, the scan must.
 void NoColumnsBindCb(duckdb_v2_function_bind_info_handle, duckdb_v2_table_function_bind_info_handle,
                      duckdb_v2_context_handle, duckdb_v2_error_info_handle *) {
@@ -785,6 +792,30 @@ TEST_CASE("V2 table: bind and exec errors propagate to the result", "[capi_v2][t
 	// The ANY column is rejected where it is declared, and the bind callback ignores the failure,
 	// so the scan fails for having declared nothing.
 	REQUIRE_FALSE(QueryError(fx.conn, "SELECT * FROM any_column()").empty());
+}
+
+TEST_CASE("V2 table: a general error is an Invalid Error", "[capi_v2][table_function]") {
+	EnvFixture fx;
+	auto general = MakeTable(fx.conn, "general_error");
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(general, GeneralErrorBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_exec_callback(TestSourceOf(general), RangeExecCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(TestRegisterTable(fx.conn, general, nullptr) == DUCKDB_V2_ERROR_NONE);
+	TestDestroyTable(&general);
+
+	// the message ends with the position of the call in the query
+	REQUIRE(QueryError(fx.conn, "SELECT * FROM general_error()").rfind("Invalid Error: remote server refused\n", 0) ==
+	        0);
+
+	// The kind of error round-trips: the query reports the code the callback set.
+	duckdb_v2_result_handle result = nullptr;
+	duckdb_v2_error_info_handle err = nullptr;
+	REQUIRE(Query(fx.conn, "SELECT * FROM general_error()", &result, &err) == DUCKDB_V2_ERROR_RUNTIME_GENERAL);
+	DUCKDB_V2_ERROR code = DUCKDB_V2_ERROR_NONE;
+	REQUIRE(duckdb_v2_error_info_get_code(err, &code) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(code == DUCKDB_V2_ERROR_RUNTIME_GENERAL);
+	duckdb_v2_error_info_destroy(&err);
+	duckdb_v2_result_destroy(&result);
 }
 
 // ===========================================================================

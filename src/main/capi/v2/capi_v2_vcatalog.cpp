@@ -805,7 +805,9 @@ public:
 		if (statement_pushdown) {
 			return true;
 		}
-		return node.type == QueryNodeType::SELECT_NODE || node.type == QueryNodeType::SET_OPERATION_NODE;
+		// a recursive CTE is offered as part of the query that defines it
+		return node.type == QueryNodeType::SELECT_NODE || node.type == QueryNodeType::SET_OPERATION_NODE ||
+		       node.type == QueryNodeType::RECURSIVE_CTE_NODE;
 	}
 
 	bool SupportsPushdown(const SQLStatement &statement) override {
