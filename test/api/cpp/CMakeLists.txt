@@ -24,9 +24,15 @@ add_library(
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_context_support.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_custom_option.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_file_reader.cpp
+  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_virtual_file_system_lazy_glob.cpp
+  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_object_cache.cpp
+  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_crypto_provider.cpp
+  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_virtual_file_system_file_context.cpp
+  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_http_exception.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_file_system.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_function_binding.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_index_type.cpp
+  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_http_client.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_instance_ref.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_log_sink.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_operator.cpp

@@ -4449,7 +4449,7 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_find(duckdb_v2_context_handle contex
 	DUCKDB_CHECK_ARG(database);
 	*database = nullptr;
 	return WithErrorHandler(err, [&]() {
-		auto &client = Convert(context)->context;
+		auto &client = Convert(context)->GetClient("duckdb_v2_vcatalog_database_find");
 		auto extension = duckdb::StorageExtension::Find(duckdb::DBConfig::GetConfig(client),
 		                                                duckdb::string(Convert(vcatalog_name, vcatalog_name_length)));
 		if (!extension || extension->attach != AttachVCatalog) {
@@ -4472,7 +4472,7 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_transaction_modifies(duckdb_v2_vcata
 	DUCKDB_CHECK_ARG(out_modifies);
 	*out_modifies = false;
 	return WithErrorHandler(err, [&]() {
-		auto &client = Convert(context)->context;
+		auto &client = Convert(context)->GetClient("duckdb_v2_vcatalog_database_transaction_modifies");
 		auto &attached = Convert(database)->GetAttached();
 		auto transaction = duckdb::MetaTransaction::Get(client).TryGetTransaction(attached);
 		*out_modifies = transaction && !transaction->IsReadOnly();
@@ -4486,7 +4486,7 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_get_transaction_state(duckdb_v2_vcat
 	DUCKDB_CHECK_ARG(context);
 	DUCKDB_CHECK_ARG(data);
 	return WithErrorHandler(err, [&]() {
-		auto &client = Convert(context)->context;
+		auto &client = Convert(context)->GetClient("duckdb_v2_vcatalog_database_get_transaction_state");
 		auto &attached = Convert(database)->GetAttached();
 		auto &meta_transaction = duckdb::MetaTransaction::Get(client);
 		if (modifies) {

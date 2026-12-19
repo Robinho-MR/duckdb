@@ -28,6 +28,7 @@
 #include "duckdb/planner/expression/bound_parameter_data.hpp"
 #include "duckdb/main/db_instance_cache.hpp"
 #include "duckdb/common/open_file_info.hpp"
+#include "duckdb/common/exception/http_exception.hpp"
 
 #include <cerrno>
 #include <deque>
@@ -254,7 +255,7 @@ inline auto Convert(CV2Config *config) -> duckdb_v2_config_handle {
 //! An instance's config: GLOBAL only.
 class CV2InstanceConfig final : public CV2Config {
 public:
-	explicit CV2InstanceConfig(CV2Instance &instance) : instance(instance) {
+	explicit CV2InstanceConfig(DatabaseInstance &db) : db(db) {
 	}
 
 	DUCKDB_V2_SETTING_SCOPE ReadValue(std::string_view name, Value &result) override;
@@ -264,7 +265,7 @@ public:
 	idx_t GetOptionCount() override;
 
 private:
-	CV2Instance &instance;
+	DatabaseInstance &db;
 };
 
 //! A factory handle: the scope values, types and data chunks are created in.
@@ -291,7 +292,7 @@ inline auto Convert(CV2Factory *factory) -> duckdb_v2_factory_handle {
 //! An instance's factory: built-in types and casts only, no catalog.
 class CV2InstanceFactory final : public CV2Factory {
 public:
-	explicit CV2InstanceFactory(CV2Instance &instance) : instance(instance) {
+	explicit CV2InstanceFactory(DatabaseInstance &db) : db(db) {
 	}
 
 	DatabaseInstance &GetDatabase() override;
@@ -301,7 +302,7 @@ public:
 	void WithTransaction(const std::function<void(ClientContext &)> &fn) override;
 
 private:
-	CV2Instance &instance;
+	DatabaseInstance &db;
 };
 
 //! The common type of a non-empty set of types, folded left to right in the factory's scope. Throws
@@ -467,21 +468,44 @@ private:
 	CV2Context &context;
 };
 
-//! A context handle: the client context plus how a call through it obtains a transaction.
+//! A context handle: the services of a client, or of the database when there is none, plus how a call through it
+//! obtains a transaction.
 class CV2Context {
 public:
-	explicit CV2Context(ClientContext &context)
-	    : context(context), factory(*this), config_handle(context),
-	      file_system(FileSystem::GetFileSystem(context), context.GetContext()) {
+	//! The context of a client: its settings, catalog and transaction.
+	explicit CV2Context(ClientContext &client)
+	    : context(client.GetContext()), client(&client), factory(make_uniq<CV2ContextFactory>(*this)),
+	      config_handle(make_uniq<CV2ClientConfig>(client)),
+	      file_system(FileSystem::GetFileSystem(client), client.GetContext()) {
+	}
+	//! A context of the database itself: its global settings, logger and file system, without a client.
+	explicit CV2Context(DatabaseInstance &db)
+	    : context(db.GetContext()), factory(make_uniq<CV2InstanceFactory>(db)),
+	      config_handle(make_uniq<CV2InstanceConfig>(db)),
+	      file_system(db.GetContext().GetFileSystem(), db.GetContext()) {
 	}
 	virtual ~CV2Context() = default;
 
-	//! Runs `fn` with a transaction active on the context.
+	//! Runs `fn` with a transaction active on the client.
 	virtual void WithContext(const std::function<void(ClientContext &)> &fn) = 0;
 
-	ClientContext &context;
-	CV2ContextFactory factory;
-	CV2ClientConfig config_handle;
+	//! The client, or throws for a context of the database: `what` needs a client.
+	ClientContext &GetClient(const char *what) {
+		if (!client) {
+			throw InvalidInputException("%s needs the context of a connection, not that of the database instance",
+			                            what);
+		}
+		return *client;
+	}
+	DatabaseInstance &GetDatabase() const {
+		return context.GetDatabase();
+	}
+
+	//! The services: the client's, or the database's.
+	Context &context;
+	optional_ptr<ClientContext> client;
+	unique_ptr<CV2Factory> factory;
+	unique_ptr<CV2Config> config_handle;
 	CV2FileSystem file_system;
 	//! The value the last environment variable lookup through this handle returned, which the caller borrows
 	string environment_value;
@@ -491,11 +515,11 @@ public:
 };
 
 inline DatabaseInstance &CV2ContextFactory::GetDatabase() {
-	return DatabaseInstance::GetDatabase(context.context);
+	return context.GetDatabase();
 }
 
 inline optional_ptr<ClientContext> CV2ContextFactory::TryGetClientContext() {
-	return &context.context;
+	return context.client;
 }
 
 inline void CV2ContextFactory::WithTransaction(const std::function<void(ClientContext &)> &fn) {
@@ -509,7 +533,7 @@ public:
 	}
 
 	void WithContext(const std::function<void(ClientContext &)> &fn) override {
-		fn(context);
+		fn(*client);
 	}
 };
 
@@ -521,7 +545,18 @@ public:
 	}
 
 	void WithContext(const std::function<void(ClientContext &)> &fn) override {
-		context.RunFunctionInTransaction([&]() { fn(context); });
+		client->RunFunctionInTransaction([&]() { fn(*client); });
+	}
+};
+
+//! A context of the database instance, for an operation no client performs: it has no transaction to run a call in.
+class CV2InstanceContext final : public CV2Context {
+public:
+	explicit CV2InstanceContext(DatabaseInstance &db) : CV2Context(db) {
+	}
+
+	void WithContext(const std::function<void(ClientContext &)> &fn) override {
+		fn(GetClient("This call"));
 	}
 };
 
@@ -833,7 +868,7 @@ inline auto Convert(CV2File *handle) -> duckdb_v2_file_handle {
 
 //! Reads from a file of a registered virtual file system until the buffer is full or the file ends, without asking
 //! for its size; nothing for any other file.
-optional<idx_t> TryReadVirtualFileAt(FileHandle &handle, void *buffer, idx_t count, idx_t location);
+optional<idx_t> TryReadVirtualFileAt(Context &context, FileHandle &handle, void *buffer, idx_t count, idx_t location);
 
 // What is known about one file or directory: the engine's own metadata, whose extended info holds the named values.
 // Behind both an owned file_metadata handle and a read-only file_metadata_view.
@@ -1055,7 +1090,8 @@ public:
 // Classify the exception currently being handled into a V2 error code and detail strings. Must be called from inside
 // a catch block. Never throws: if rendering the detail itself fails, it degrades to a bare code with empty detail
 // (RESOURCE_OUT_OF_MEMORY on allocation failure). Defined in capi_v2.cpp.
-auto RenderCaughtError(DUCKDB_V2_ERROR &code, string &text, optional<string> &raw_message) noexcept -> void;
+auto RenderCaughtError(DUCKDB_V2_ERROR &code, string &text, optional<string> &raw_message,
+                       unordered_map<string, string> *extra_info = nullptr) noexcept -> void;
 
 // The null test behind DUCKDB_CHECK_ARG: a pointer/handle is invalid when null; a string/identifier view is invalid
 // when it is null, or when its pointer is null while it carries a non-zero length.
@@ -1103,6 +1139,8 @@ struct CV2ErrorInfo {
 	// directly-set message. Both written on the error path (WithErrorHandler).
 	string message;
 	optional<string> raw_message;
+	//! The structured detail the error came with, such as the status code of an HTTP error.
+	unordered_map<string, string> extra_info;
 
 	bool HasError() const {
 		return code != DUCKDB_V2_ERROR_NONE;
@@ -1128,6 +1166,12 @@ struct CV2ErrorInfo {
 				}
 				throw IOException(ExceptionType::IO, text);
 			}
+			if (*type == ExceptionType::HTTP) {
+				throw HTTPException(extra_info, text);
+			}
+			if (!extra_info.empty()) {
+				throw duckdb::Exception(extra_info, *type, text);
+			}
 			throw duckdb::Exception(*type, text);
 		}
 		throw duckdb::InvalidInputException(text);
@@ -1150,12 +1194,13 @@ DUCKDB_V2_ERROR WithErrorHandler(duckdb_v2_error_info_handle *err, T callback) n
 	auto code = static_cast<DUCKDB_V2_ERROR>(DUCKDB_V2_ERROR_NONE);
 	auto text = string();
 	optional<string> raw_message;
+	unordered_map<string, string> extra_info;
 
 	try {
 		// Invoke the callback
 		callback();
 	} catch (...) {
-		RenderCaughtError(code, text, raw_message);
+		RenderCaughtError(code, text, raw_message, &extra_info);
 	}
 
 	// Success leaves the slot untouched.
@@ -1182,6 +1227,7 @@ DUCKDB_V2_ERROR WithErrorHandler(duckdb_v2_error_info_handle *err, T callback) n
 		out.code = code;
 		out.message = std::move(text);
 		out.raw_message = std::move(raw_message);
+		out.extra_info = std::move(extra_info);
 	}
 
 	return code;

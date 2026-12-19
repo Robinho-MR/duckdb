@@ -1,0 +1,746 @@
+module: http client
+#
+# Supplying the HTTP client DuckDB sends its own requests with: extension installation, repository metadata, and the
+# requests of `[[context_http_request]]` and `[[instance_ref_http_request]]`. DuckDB's built-in client sends GET
+# requests only; an extension such as httpfs registers a client that sends every method.
+#
+# The client is a transport: it sends one attempt of a request and reports what came back. DuckDB keeps everything
+# around the attempt: the file access check, retries with back-off and per-host retry quotas, and the HTTP log, which
+# records every attempt with its timings when `enable_logging` includes the HTTP log type.
+#
+# A client is built with the setters below and registered on an instance. Registration replaces the HTTP client the
+# instance had, built in or registered before, for the requests that start afterwards; requests already running finish
+# on the client they started with. Registration is not transactional.
+#
+# Callbacks must be safe to run concurrently and on any thread, including threads DuckDB does not know. A request is
+# not interrupted with the query that sends it: it ends with the timeouts the client applies.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Enums
+#-----------------------------------------------------------------------------------------------------------------------
+enums:
+  HTTP_REQUEST_ERROR:
+    description: Why a request got no response.
+    values:
+      HTTP_REQUEST_ERROR_UNKNOWN:
+        value: 1
+        description: An unclassified failure.
+      HTTP_REQUEST_ERROR_TIMEOUT:
+        value: 2
+        description: Connecting or transferring took too long.
+      HTTP_REQUEST_ERROR_CONNECT:
+        value: 3
+        description: Resolving or connecting to the host or proxy failed.
+      HTTP_REQUEST_ERROR_TLS:
+        value: 4
+        description: The TLS handshake or the verification of the server certificate failed.
+      HTTP_REQUEST_ERROR_TRANSPORT:
+        value: 5
+        description: Another known transport failure, e.g. the connection was closed.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Handles
+#-----------------------------------------------------------------------------------------------------------------------
+handles:
+  http_client:
+    description: |
+      An owned opaque handle to an HTTP client being built. Created with `[[http_client_create]]`, configured with the
+      setters, registered with `[[instance_register_http_client]]` or `[[extension_register_http_client]]`, and
+      destroyed with `[[http_client_destroy]]`.
+
+  http_client_params:
+    description: |
+      A borrowed opaque handle to the parameters of the requests DuckDB is about to send to a URL, received by the
+      params callback and valid only for the duration of that call.
+
+  http_client_request:
+    description: |
+      A borrowed opaque handle to one attempt of a request, received by the request callback and valid only for the
+      duration of that call. Everything read from it is borrowed for that long.
+
+  http_client_response:
+    description: |
+      A borrowed opaque handle to the response of one attempt, which the request callback fills, valid only for the
+      duration of that call.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Callbacks
+#-----------------------------------------------------------------------------------------------------------------------
+callbacks:
+  http_client_params_callback:
+    description: |
+      Runs once before DuckDB sends requests to a URL, before the first attempt, to set the parameters DuckDB applies
+      around the attempts, e.g. from the client's own settings and secrets.
+    parameters:
+      user_data:
+        type: void
+        indirection: 1
+        description: "The user data set via `[[http_client_set_user_data]]`, or null if none was set."
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection the requests are sent for, valid for the duration
+          of the call. NULL when they are sent for the instance, without a connection.
+      url:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The URL. Borrowed for the duration of the call; not null-terminated."
+      url_length:
+        type: idx
+        description: The length of `url` in bytes.
+      params:
+        type: http_client_params
+        description: "The parameters to set."
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to report a failure through. A reported error fails the request.
+    return_type: void
+
+  http_client_request_callback:
+    description: |
+      Sends one attempt of a request and fills the response with what came back: a status, headers and a body, or with
+      `[[http_client_response_set_error]]` the reason no response was received. A response with an error status is a
+      response. Send the request once, without retries of its own; follow redirects only when
+      `[[http_client_request_get_follow_location]]` says so.
+    parameters:
+      user_data:
+        type: void
+        indirection: 1
+        description: "The user data set via `[[http_client_set_user_data]]`, or null if none was set."
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection the request is sent for, valid for the duration of
+          the call. NULL when it is sent for the instance, without a connection.
+      request:
+        type: http_client_request
+        description: "The attempt to send."
+      response:
+        type: http_client_response
+        description: "The response to fill."
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to report a failure through. A reported error fails the request without
+          a retry; a failure of the transport belongs in `[[http_client_response_set_error]]`, which DuckDB retries.
+    return_type: void
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Functions
+#-----------------------------------------------------------------------------------------------------------------------
+functions:
+  #---------------------------------------------------------------------------------------------------------------------
+  # Building a client
+  #---------------------------------------------------------------------------------------------------------------------
+  http_client_create:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Creates a new HTTP client through a factory, with a name and no callbacks.
+
+      The name is what `[[instance_ref_get_http_transport_name]]` reports once the client is registered. The client can
+      only be registered on the instance the factory belongs to. The caller owns the handle and must destroy it with
+      `[[http_client_destroy]]`, also after registration.
+    role: constructor
+    belongs_to: http_client
+    parameters:
+      factory:
+        type: factory
+        description: "The factory to create the client through."
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The name of the client. Borrowed and copied."
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8 and non-empty, and need not be
+          null-terminated.
+      client:
+        type: http_client
+        indirection: 1
+        kind: OUT
+        description: "On success, receives the new client. Owned by the caller."
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_client_set_user_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Sets user data handed to every callback of the client. It is destroyed when the instance closes, also when another
+      client replaced this one, or with the handle if the client was never registered.
+    role: setter
+    belongs_to: http_client
+    parameters:
+      client:
+        type: http_client
+        description: "The client."
+      data:
+        type: opaque
+        indirection: 1
+        description: "Opaque handle bundling the user data pointer plus an optional destructor."
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_client_set_params_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Sets the optional callback that sets the parameters of the requests to a URL. Without it, DuckDB's defaults apply:
+      3 retries, waiting 100 ms and four times longer before each further one, with keep-alive.
+    role: setter
+    belongs_to: http_client
+    parameters:
+      client:
+        type: http_client
+        description: "The client."
+      callback:
+        type: http_client_params_callback
+        description: "The callback."
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_client_set_request_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: Sets the callback that sends a request. Required before registration.
+    role: setter
+    belongs_to: http_client
+    parameters:
+      client:
+        type: http_client
+        description: "The client."
+      callback:
+        type: http_client_request_callback
+        description: "The callback."
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  instance_register_http_client:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Registers the client as the HTTP client of the instance, replacing the one it had; see the module notes.
+
+      Requires the request callback. Fails when the client was created through a factory of another instance. Its user
+      data passes to the registered client. The caller still owns the handle and must destroy it with
+      `[[http_client_destroy]]`, which does not affect the registered client.
+    role: method
+    belongs_to: instance
+    parameters:
+      instance:
+        type: instance
+        description: "The instance to register on."
+      client:
+        type: http_client
+        description: "The client to register."
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  extension_register_http_client:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Registers the client on the loading extension's instance. Use this from the extension's load callback. Follows the
+      rules of `[[instance_register_http_client]]`.
+    role: method
+    belongs_to: extension
+    parameters:
+      extension:
+        type: extension
+        description: "The loading extension."
+      client:
+        type: http_client
+        description: "The client to register."
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_client_destroy:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Destroys the client handle. Null-safe; the handle is set to null on return. Does not affect a registered client.
+    role: destructor
+    belongs_to: http_client
+    parameters:
+      client:
+        type: http_client
+        indirection: 1
+        description: "The client to destroy."
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Parameters
+  #---------------------------------------------------------------------------------------------------------------------
+  http_client_params_set_retries:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Sets how often DuckDB retries an attempt that got no response or a retryable status (408, 429, most 5xx), and how
+      long it waits: `wait_ms` before the first retry, multiplied by `backoff` before each further one. A throttled
+      answer (429, 503) gets a few extra retries unless `retries` is 0. POST and PATCH requests are not retried after a
+      response.
+    role: setter
+    belongs_to: http_client_params
+    parameters:
+      params:
+        type: http_client_params
+        description: "The parameters."
+      retries:
+        type: u64
+        description: "The number of retries; 0 sends each request once."
+      wait_ms:
+        type: u64
+        description: "The wait before the first retry, in milliseconds."
+      backoff:
+        type: f32
+        description: "The factor the wait grows by with each further retry; at least 1."
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_client_params_set_keep_alive:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Sets whether connections are kept alive. The default is true. A caller of DuckDB's may still turn it off for its
+      requests; `[[http_client_request_get_keep_alive]]` reports the final value.
+    role: setter
+    belongs_to: http_client_params
+    parameters:
+      params:
+        type: http_client_params
+        description: "The parameters."
+      keep_alive:
+        type: bool
+        description: "Whether connections are kept alive."
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_client_params_set_verify_certificate:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Says whether the settings or secrets that apply to the URL ask for the server certificate to be verified, or not.
+      Without a call, they say nothing and the client's default applies. DuckDB reads this: it refuses to read
+      repository metadata from a host whose verification is switched off, and it requires verification for that
+      metadata. `[[http_client_request_get_verify_certificate]]` reports the final value.
+    role: setter
+    belongs_to: http_client_params
+    parameters:
+      params:
+        type: http_client_params
+        description: "The parameters."
+      verify:
+        type: bool
+        description: "Whether the server certificate is verified."
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Request
+  #---------------------------------------------------------------------------------------------------------------------
+  http_client_request_get_method:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: Reads the method of the request.
+    role: getter
+    belongs_to: http_client_request
+    parameters:
+      request:
+        type: http_client_request
+        description: "The request."
+      method:
+        type: HTTP_METHOD
+        indirection: 1
+        kind: OUT
+        description: "Receives the method."
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_client_request_get_url:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: Reads the URL of the request.
+    role: getter
+    belongs_to: http_client_request
+    parameters:
+      request:
+        type: http_client_request
+        description: "The request."
+      url:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a pointer to the URL. Borrowed, valid for the duration of the callback.
+      url_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*url` in bytes.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_client_request_get_header_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Reads how many headers the request has: the caller's, and the default headers of the instance, such as
+      `User-Agent`, under them. A name may repeat.
+    role: getter
+    belongs_to: http_client_request
+    parameters:
+      request:
+        type: http_client_request
+        description: "The request."
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of headers.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_client_request_get_header:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Reads a header of the request by index. Fails with `ERROR_INPUT_OUT_OF_RANGE` when the index is out of range.
+    role: getter
+    belongs_to: http_client_request
+    parameters:
+      request:
+        type: http_client_request
+        description: "The request."
+      index:
+        type: idx
+        description: The index of the header, in `[0, count)`.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a pointer to the name. Borrowed, valid for the duration of the callback.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes.
+      value:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a pointer to the value. Borrowed, valid for the duration of the callback.
+      value_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*value` in bytes.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_client_request_get_body:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Reads the body of a POST, PUT or PATCH request, and for PUT and PATCH its content type. Other methods have an
+      empty body and content type.
+    role: getter
+    belongs_to: http_client_request
+    parameters:
+      request:
+        type: http_client_request
+        description: "The request."
+      data:
+        type: void
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a pointer to the body. Borrowed, valid for the duration of the callback.
+      data_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of the body in bytes.
+      content_type:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a pointer to the content type. Borrowed, valid for the duration of the callback.
+      content_type_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*content_type` in bytes; 0 when there is none.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_client_request_get_follow_location:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: Reads whether the client follows redirects for this request.
+    role: getter
+    belongs_to: http_client_request
+    parameters:
+      request:
+        type: http_client_request
+        description: "The request."
+      follow:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether redirects are followed.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_client_request_get_keep_alive:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Reads whether the connection of this request is kept alive: as the params callback set it, unless the caller
+      turned it off.
+    role: getter
+    belongs_to: http_client_request
+    parameters:
+      request:
+        type: http_client_request
+        description: "The request."
+      keep_alive:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the connection is kept alive.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_client_request_get_verify_certificate:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Reads whether the server certificate must be verified for this request, or not, when the params callback or the
+      caller decided it. Otherwise `decided` receives false and the client's default applies.
+    role: getter
+    belongs_to: http_client_request
+    parameters:
+      request:
+        type: http_client_request
+        description: "The request."
+      decided:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether verification was decided for this request.
+      verify:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the certificate is verified; false when nothing was decided.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Response
+  #---------------------------------------------------------------------------------------------------------------------
+  http_client_response_set_status:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Sets the status of the response and its reason phrase. Set it, and the headers, before writing the body.
+    role: setter
+    belongs_to: http_client_response
+    parameters:
+      response:
+        type: http_client_response
+        description: "The response."
+      status:
+        type: i32
+        description: "The status code, in `[100, 599]`."
+      reason:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The reason phrase, e.g. `Not Found`. Borrowed and copied."
+      reason_length:
+        type: idx
+        description: The length of `reason` in bytes. `reason` may be NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_client_response_add_header:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: Adds a header to the response. A header of the same name added before is kept.
+    role: setter
+    belongs_to: http_client_response
+    parameters:
+      response:
+        type: http_client_response
+        description: "The response."
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The name. Borrowed and copied."
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` may be NULL only when this is 0.
+      value:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The value. Borrowed and copied."
+      value_length:
+        type: idx
+        description: The length of `value` in bytes. `value` may be NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_client_response_write_body:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Appends to the body of the response, after its status and headers are set. Call it as the body arrives: a GET
+      whose caller reads the body as a stream hands each piece on right away, and the first call shows the caller the
+      status and headers. When `accepted` receives false, the caller wants no more of the body: stop the transfer and
+      return.
+    role: method
+    belongs_to: http_client_response
+    parameters:
+      response:
+        type: http_client_response
+        description: "The response."
+      data:
+        type: void
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The next piece of the body. Borrowed for the duration of the call."
+      data_length:
+        type: idx
+        description: The length of `data` in bytes. `data` may be NULL only when this is 0.
+      accepted:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the caller wants more of the body.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_client_response_set_error:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Reports that the attempt got no response, and why. The status, headers and body set before are dropped. DuckDB
+      retries the attempt as its parameters say.
+    role: setter
+    belongs_to: http_client_response
+    parameters:
+      response:
+        type: http_client_response
+        description: "The response."
+      error:
+        type: HTTP_REQUEST_ERROR
+        description: "The kind of failure."
+      message:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: "What failed, e.g. the client library's error text. Borrowed and copied."
+      message_length:
+        type: idx
+        description: The length of `message` in bytes. `message` may be NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR

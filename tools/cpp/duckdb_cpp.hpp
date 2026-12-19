@@ -35,6 +35,7 @@
 #include <type_traits>
 #include <functional>
 #include <memory>
+#include <map>
 #include <optional>
 #include <tuple>
 #include <vector>
@@ -136,6 +137,7 @@ class InstanceRef;
 struct HttpRequest;
 struct HttpResponse;
 class ForwardingDatabaseType;
+class HttpClient;
 class Secret;
 class SecretFunction;
 class SecretStorage;
@@ -150,6 +152,8 @@ class CopyFunction;
 class Factory;
 class Extension;
 class Stats;
+class ObjectCache;
+class CryptoProvider;
 
 //----------------------------------------------------------------------------------------------------------------------
 // Internal Implementation Details
@@ -341,6 +345,12 @@ public:
 	Exception(const int code, const std::string &message, std::string raw_message = {})
 	    : std::runtime_error(message), code(code), raw_message(std::move(raw_message)) {
 	}
+	/// @param extra_info Structured detail that comes with the error, such as the status code of an HTTP error.
+	Exception(const int code, const std::string &message, std::string raw_message,
+	          std::map<std::string, std::string> extra_info)
+	    : std::runtime_error(message), code(code), raw_message(std::move(raw_message)),
+	      extra_info(std::move(extra_info)) {
+	}
 
 	/// The numeric error code identifying the kind of error. Prefer catching a typed subclass where one exists.
 	auto GetCode() const -> int {
@@ -353,9 +363,15 @@ public:
 		return raw_message;
 	}
 
+	/// The structured detail that came with the error, in the engine's key-value form. Empty for most errors.
+	auto GetExtraInfo() const -> const std::map<std::string, std::string> & {
+		return extra_info;
+	}
+
 private:
 	int code;
 	std::string raw_message;
+	std::map<std::string, std::string> extra_info;
 };
 
 /// Invalid input: a malformed SQL string, an argument of the wrong kind, a misused handle, and the like.
@@ -430,6 +446,30 @@ public:
 class IOException : public Exception {
 public:
 	explicit IOException(const std::string &message, std::string raw_message = {});
+};
+
+/// An HTTP request that came back with an error status, or failed on the way: what an HTTP-based file system reports.
+/// It is an I/O failure that callers can tell from a local one, e.g. to retry it.
+class HTTPException : public Exception {
+public:
+	explicit HTTPException(const std::string &message, std::string raw_message = {});
+	/// An error with the detail of the response that caused it, as the engine reports it: the keys of `extra_info`
+	/// are `status_code`, `reason`, `response_body` and a `header_<name>` for each response header.
+	HTTPException(const std::string &message, std::map<std::string, std::string> extra_info,
+	              std::string raw_message = {});
+	/// Builds the detail from a response: its status code, reason, body and headers.
+	static auto FromResponse(const std::string &message, int status_code, const std::string &reason,
+	                         const std::string &response_body,
+	                         const std::vector<std::pair<std::string, std::string>> &headers) -> HTTPException;
+
+	/// The status code of the response, or none when the error did not come with one.
+	auto GetStatusCode() const -> std::optional<int>;
+	/// The reason phrase of the response, empty when there is none.
+	auto GetReason() const -> std::string;
+	/// The body of the response, empty when there is none.
+	auto GetResponseBody() const -> std::string;
+	/// The response headers: the first value of each header name.
+	auto GetResponseHeaders() const -> std::vector<std::pair<std::string, std::string>>;
 };
 
 /// A configuration that is not valid, e.g. a setting or a secret option whose value cannot be used.
@@ -734,7 +774,16 @@ private:
 	const void *type_tag = nullptr;
 };
 
+/// What a context belongs to, and so what a call through it reaches.
+enum class ContextScope : uint8_t {
+	/// The database instance: its global settings and committed secrets, without a catalog or a transaction.
+	INSTANCE = 0,
+	/// A connection: its settings, catalog and transaction.
+	CONNECTION = 1,
+};
+
 /// A borrowed handle to a client context: the one a callback is handed, valid only for the duration of that callback.
+/// A file system operation no client performs receives a context of the database instance instead (see `GetScope`).
 class Context final : public detail::Handle<Context> {
 	friend detail::HandleFactory;
 
@@ -754,6 +803,9 @@ public:
 
 	/// The file system this context reads and writes through. Borrowed, and valid only while the context is.
 	auto GetFileSystem() const -> FileSystem;
+
+	/// The object cache of the database this context belongs to. Borrowed, and valid only while the context is.
+	auto GetObjectCache() const -> ObjectCache;
 
 	/// The factory values, types and data chunks are created through in this context.
 	auto GetFactory() -> Factory & {
@@ -809,6 +861,11 @@ public:
 	/// than one started with `BEGIN`. Unstable API.
 	/// @throws Exception When the context has no active transaction.
 	auto IsAutoCommit() const -> bool;
+
+	/// Whether this is the context of a connection, or of the database instance. A context of the instance reads the
+	/// global settings and committed secrets, and has no catalog or transaction: `ConnectInTransaction`,
+	/// `CreateSecret` and the states throw on it.
+	auto GetScope() const -> ContextScope;
 
 	/// Writes a message to DuckDB's log, readable through `SELECT * FROM duckdb_logs`.
 	/// Whether the entry is recorded is up to the database's log configuration; a message it filters out is dropped
@@ -1726,6 +1783,11 @@ public:
 	/// @throws InvalidInputException When the name is missing.
 	/// @throws Exception When the name is taken, by an index type DuckDB provides itself or by one registered before.
 	auto Register(IndexType &index_type) -> void;
+	/// Registers the crypto provider the database encrypts and decrypts with, for its lifetime. A provider that
+	/// cannot be registered is freed right away.
+	/// @throws InvalidInputException When the provider is null.
+	/// @throws Exception When the database already has a provider.
+	auto RegisterCryptoProvider(std::unique_ptr<CryptoProvider> provider) -> void;
 
 	/// The file system of this database, with its GLOBAL settings and secrets. Borrowed, and valid only while the
 	/// instance is.
@@ -1738,6 +1800,12 @@ public:
 	/// @param message The message body.
 	/// @param log_type The log type to record under, matched case-sensitively. Empty selects the default type.
 	auto Log(LogLevel level, std::string_view message, std::string_view log_type = {}) const -> void;
+
+	/// Registers the HTTP client the database sends its own HTTP requests with, replacing the one it had, for the
+	/// requests that start afterwards. A client that cannot be registered is freed right away. Unstable API.
+	/// @param name What `InstanceRef::GetHttpTransportName` reports.
+	/// @throws InvalidInputException When the client is null or the name empty.
+	auto RegisterHttpClient(std::string_view name, std::unique_ptr<HttpClient> client) -> void;
 
 private:
 	explicit Instance(void *impl);
@@ -1754,6 +1822,45 @@ private:
 // Loading an extension is how catalog entries (functions, types, casts) and database-level hooks get installed under
 // the extension's identity, so DuckDB can attribute them to the extension that provided them. Outside a load, the same
 // objects are registered on a `Connection` or an `Instance` instead.
+
+/// A cipher and its mode of operation.
+enum class CryptoCipher : uint8_t {
+	/// AES-GCM: 12-byte IV, optional additional authenticated data, 16-byte authentication tag.
+	AES_GCM = 1,
+	/// AES-CTR: 16-byte IV (initial counter block), no authentication tag.
+	AES_CTR = 2,
+};
+
+/// The direction of a cipher stream.
+enum class CryptoMode : uint8_t { ENCRYPT = 0, DECRYPT = 1 };
+
+/// The cryptography DuckDB encrypts and decrypts with: database files, temporary files and Parquet encryption. The
+/// built-in provider only decrypts; writing encrypted data needs a provider DuckDB considers secure, which an
+/// extension supplies by deriving from this class and registering it with `Extension::RegisterCryptoProvider`. Hashing
+/// and HMAC fall back to the built-in provider. Every member may be called concurrently, on any thread.
+class CryptoProvider {
+public:
+	/// One stream of a cipher: initialized with an IV, fed with data, and finished.
+	class Cipher {
+	public:
+		virtual ~Cipher() = default;
+		/// Starts the stream with an IV, and for AES-GCM the additional authenticated data (possibly empty).
+		virtual void Init(const uint8_t *iv, idx_t iv_length, const uint8_t *aad, idx_t aad_length) = 0;
+		/// Processes input, writing at most `out_capacity` bytes of output.
+		/// @return The number of bytes written.
+		virtual auto Update(const uint8_t *in, idx_t in_length, uint8_t *out, idx_t out_capacity) -> idx_t = 0;
+		/// Ends the stream. AES-GCM encryption writes the authentication tag, decryption verifies it: throw on a
+		/// mismatch. AES-CTR has no tag, and `tag_length` is 0.
+		virtual void Finalize(uint8_t *tag, idx_t tag_length) = 0;
+	};
+
+	virtual ~CryptoProvider() = default;
+	/// Creates a stream of a cipher with a 16-, 24- or 32-byte key.
+	virtual auto CreateCipher(CryptoCipher cipher, CryptoMode mode, const uint8_t *key, idx_t key_length)
+	    -> std::unique_ptr<Cipher> = 0;
+	/// Fills a buffer with cryptographically secure random bytes.
+	virtual void RandomBytes(uint8_t *out, idx_t length) = 0;
+};
 
 /// The extension being loaded, handed to its load entry point.
 /// Borrowed for the duration of the load: never store or outlive one.
@@ -1781,6 +1888,11 @@ public:
 	/// @throws InvalidInputException When the name or the single-file function is missing, or the single-file
 	/// function does not exist or does not take the file to read as its only positional parameter.
 	auto Register(MultiFileFunction &multi_file_function) -> void;
+	/// Registers the crypto provider the database encrypts and decrypts with, for its lifetime. Fails when the database
+	/// already has one.
+	/// @param factory The factory of the loading context.
+	/// @throws Exception When the database already has a provider.
+	auto RegisterCryptoProvider(Factory &factory, std::unique_ptr<CryptoProvider> provider) -> void;
 	/// Registers the type. The type object remains valid and may be adjusted
 	/// and registered again.
 	/// @throws InvalidInputException When the name or the base type is missing, or the base type is not concrete.
@@ -1862,6 +1974,13 @@ public:
 	/// long as the database. It also runs for this extension, once its load finishes. Query `duckdb_extensions()` for
 	/// the extensions loaded before. Unstable API.
 	auto OnExtensionLoaded(ExtensionLoadedCallback callback) -> void;
+
+	/// Registers the HTTP client the database sends its own HTTP requests with, replacing the one it had, for the
+	/// requests that start afterwards. A client that cannot be registered is freed right away. Unstable API.
+	/// @param factory The factory of the loading context.
+	/// @param name What `InstanceRef::GetHttpTransportName` reports.
+	/// @throws InvalidInputException When the client is null or the name empty.
+	auto RegisterHttpClient(Factory &factory, std::string_view name, std::unique_ptr<HttpClient> client) -> void;
 
 private:
 	explicit Extension(void *impl);
@@ -7781,6 +7900,10 @@ enum class FileFlags : uint8_t {
 	/// Do not log the file's operations to the `FileSystem` log, as for the engine's own log files. A file system that
 	/// forwards to another passes it on. Unstable API.
 	DISABLE_LOGGING = 12,
+	/// The caller takes a missing file as no file: an open still reports it as `FileNotFoundException`, which the
+	/// engine turns into no file. A file system can tell a missing file from a failure the caller sees as it is, such
+	/// as an HTTP 404 it would otherwise report as an HTTP error. Unstable API.
+	NULL_IF_NOT_EXISTS = 13,
 };
 
 /// What a path refers to, as a stat or a listing reports it. Unstable API.
@@ -8048,6 +8171,71 @@ private:
 /// @throws InvalidInputException When the file is neither, or a file struct has no VARCHAR `filename` field.
 auto GetFilePath(const Value &file) -> std::string;
 
+/// A cache of objects shared by every connection of a database, which lives as long as the database does. Entries are
+/// addressed by a type and a key, and are accounted against the memory the database allows its cached objects: an
+/// entry with a size is evicted when the cache is over the limit, one without a size is pinned until it is deleted.
+/// Borrowed from a `Context`, and valid only for as long as that is.
+class ObjectCache final : public detail::Handle<ObjectCache> {
+	friend detail::HandleFactory;
+
+public:
+	ObjectCache(ObjectCache &&) noexcept = default;
+	ObjectCache &operator=(ObjectCache &&) noexcept = default;
+
+	~ObjectCache() override;
+
+	/// Looks an entry up, creating it first with `create` when there is none. Of threads racing for the same entry
+	/// one runs its `create` and the others wait for it. `create` must not use the object cache itself.
+	/// @param type The type of the entry, which together with the key addresses it.
+	/// @param key The key of the entry.
+	/// @param create Called as `create(size_bytes)`, returns the object. It sets `size_bytes` to the approximate
+	/// memory the object takes up; left at 0 the entry is pinned.
+	/// @return The object, which stays alive for as long as it is held, even when the entry is evicted or deleted.
+	/// @throws Exception When `create` throws, or the entry holds an object of another type.
+	template <class T, class CREATE>
+	auto GetOrCreate(std::string_view type, std::string_view key, CREATE &&create) const -> std::shared_ptr<T> {
+		struct Creator {
+			CREATE &create;
+		};
+		Creator creator {create};
+		auto object = GetOrCreateInternal(
+		    type, key,
+		    [](void *user_data, idx_t &size_bytes) -> std::shared_ptr<void> {
+			    return std::static_pointer_cast<void>(static_cast<Creator *>(user_data)->create(size_bytes));
+		    },
+		    &creator);
+		return std::static_pointer_cast<T>(object);
+	}
+
+	/// Looks an entry up.
+	/// @return The object, or null when there is no such entry.
+	template <class T>
+	auto Get(std::string_view type, std::string_view key) const -> std::shared_ptr<T> {
+		return std::static_pointer_cast<T>(GetInternal(type, key));
+	}
+
+	/// Puts an object into the cache, replacing the entry of the same type and key.
+	/// @param size_bytes The approximate memory the object takes up, or 0 to pin the entry.
+	template <class T>
+	auto Put(std::string_view type, std::string_view key, std::shared_ptr<T> object, idx_t size_bytes = 0) const
+	    -> void {
+		PutInternal(type, key, std::static_pointer_cast<void>(std::move(object)), size_bytes);
+	}
+
+	/// Deletes an entry. Deleting an entry that is not there is not an error.
+	auto Delete(std::string_view type, std::string_view key) const -> void;
+
+private:
+	explicit ObjectCache(void *impl);
+
+	auto GetOrCreateInternal(std::string_view type, std::string_view key,
+	                         std::shared_ptr<void> (*create)(void *user_data, idx_t &size_bytes), void *user_data) const
+	    -> std::shared_ptr<void>;
+	auto GetInternal(std::string_view type, std::string_view key) const -> std::shared_ptr<void>;
+	auto PutInternal(std::string_view type, std::string_view key, std::shared_ptr<void> object, idx_t size_bytes) const
+	    -> void;
+};
+
 /// The file system DuckDB itself reads and writes through, so files open the way the engine would open them --
 /// including through virtual and remote file systems registered by other extensions.
 /// Borrowed from a `Context` or `Connection`, and valid only for as long as that is.
@@ -8092,6 +8280,11 @@ public:
 	auto IsRemote(const std::string &path) const -> bool;
 	/// `path` expanded as `OpenFile` expands it: a leading `~` becomes the configured home directory.
 	auto Expand(const std::string &path) const -> std::string;
+	/// `path` as a setting that names a file keeps it: `~` expanded and a relative path made absolute.
+	auto Canonicalize(const std::string &path) const -> std::string;
+	/// Whether the configuration lets `path` be accessed: external access is enabled, or the path is in
+	/// `allowed_paths` or under an entry of `allowed_directories`. The path need not exist.
+	auto CanAccess(const std::string &path) const -> bool;
 
 	/// The paths of the files matching a glob pattern, e.g. `data/*.csv`, in the order the file system lists them.
 	/// A pattern without glob characters matches the file it names, if there is one.
@@ -8177,6 +8370,19 @@ public:
 	/// pattern syntax is the file system's own. A path naming one existing file is returned as its own single match,
 	/// and a pattern or path matching nothing returns no entries.
 	using GlobCallback = FileListing (*)(Info &info, std::string_view pattern);
+	/// The matches of a glob, produced batch by batch as the query consumes them, so that a `LIMIT` stops the listing
+	/// early. Returned by a `LazyGlobCallback`, and freed when the engine is done with the glob.
+	class GlobListing {
+	public:
+		virtual ~GlobListing() = default;
+		/// Adds the next batch of matches to `batch`, in the order the files are to be read. A batch may be empty
+		/// while more follow. Calls never run concurrently, but may run on different threads.
+		/// @return Whether another batch may follow.
+		virtual auto Next(Info &info, FileListing &batch) -> bool = 0;
+	};
+	/// Like `GlobCallback`, for a backend that lists a page at a time: it returns the producer of the matches, which
+	/// the engine asks for batches only as far as the query needs.
+	using LazyGlobCallback = std::unique_ptr<GlobListing> (*)(Info &info, std::string_view pattern);
 	/// Removes a file, or creates or removes a directory. Removing a file or directory that does not exist throws
 	/// an `Exception` with the `IO_FILE_NOT_FOUND` code; a backend without directories cannot tell a missing
 	/// directory from an empty one and succeeds instead. Creating a directory that exists, or whose parents are
@@ -8236,6 +8442,8 @@ public:
 	auto SetStatCallback(StatCallback callback) & -> VirtualFileSystem &;
 	auto SetListCallback(ListCallback callback) & -> VirtualFileSystem &;
 	auto SetGlobCallback(GlobCallback callback) & -> VirtualFileSystem &;
+	/// Sets the glob callback as a lazy one, replacing `SetGlobCallback`.
+	auto SetLazyGlobCallback(LazyGlobCallback callback) & -> VirtualFileSystem &;
 	auto SetRemoveFileCallback(PathCallback callback) & -> VirtualFileSystem &;
 	auto SetCreateDirectoryCallback(PathCallback callback) & -> VirtualFileSystem &;
 	auto SetRemoveDirectoryCallback(PathCallback callback) & -> VirtualFileSystem &;
@@ -8268,6 +8476,7 @@ private:
 	StatCallback stat = nullptr;
 	ListCallback list = nullptr;
 	GlobCallback glob = nullptr;
+	LazyGlobCallback lazy_glob = nullptr;
 	PathCallback remove_file = nullptr;
 	PathCallback create_directory = nullptr;
 	PathCallback remove_directory = nullptr;
@@ -8299,12 +8508,15 @@ public:
 		/// with a context available should prefer `Context::GetFileSystem`. Borrowed.
 		auto GetFileSystem() const -> FileSystem;
 
-		/// The context of the client performing the operation, or null if there is none. A query's operations,
-		/// also those as it ends, receive the query's context, and an operation through a connection's file system
-		/// receives the connection's. Opening a file shared between clients, such as a database being attached, has
-		/// none, and so do an operation no client performs and the file operations, which the engine does not yet
-		/// pass a context to. A call through a connection's context takes its lock, so hold no lock of the file
-		/// system's own across one. Borrowed, valid only for the callback duration.
+		/// The context of the operation. A query's operations, also those as it ends, receive the query's context,
+		/// and an operation through a connection's file system receives the connection's. Opening a file shared
+		/// between clients, such as a database being attached, receives the context of the client opening it, which
+		/// must not be kept past the open. The read and write callbacks of a file receive the context of the client
+		/// the read or write is for. An operation no client performs, and the other file operations, which the engine
+		/// does not yet pass a client to, receive the context of the database (`ContextScope::INSTANCE`): its global
+		/// settings and committed secrets, without a transaction. A call through a connection's context
+		/// takes its lock, so hold no lock of the file system's own across one. Borrowed, valid only for the callback
+		/// duration.
 		auto TryGetContext() -> Context *;
 
 	protected:
@@ -8756,6 +8968,7 @@ enum class HttpMethod : uint8_t {
 	HTTP_HEAD = 3,
 	HTTP_DELETE = 4,
 	HTTP_OPTIONS = 5,
+	HTTP_PATCH = 6,
 };
 
 /// An HTTP request to send with `InstanceRef::SendHttpRequest`.
@@ -8764,9 +8977,9 @@ struct HttpRequest {
 	std::string url;
 	/// Replace the headers of the same name DuckDB adds to every request, such as `User-Agent`.
 	std::vector<std::pair<std::string, std::string>> headers;
-	/// The body of a POST or PUT request; other methods send none.
+	/// The body of a POST, PUT or PATCH request; other methods send none.
 	std::string body;
-	/// The content type of a PUT body.
+	/// The content type of a PUT or PATCH body.
 	std::string content_type;
 };
 
@@ -8803,7 +9016,7 @@ public:
 	/// @return Whether the extension is loaded now.
 	auto TryAutoloadExtension(std::string_view name) const -> bool;
 	/// The name of the HTTP layer requests go through: `Built-In` for DuckDB's own, which sends GET requests only, or
-	/// the name an extension such as httpfs gives its own.
+	/// the name of the `HttpClient` an extension such as httpfs registered.
 	auto GetHttpTransportName() const -> std::string;
 	/// Sends an HTTP request through the HTTP layer of the database, once, with its HTTP settings, default headers and
 	/// log, on the calling thread. A response with an error status is a response; a request that got none returns a
@@ -8812,6 +9025,112 @@ public:
 
 private:
 	explicit InstanceRef(void *impl);
+};
+
+/// Why an HTTP request got no response.
+enum class HttpRequestError : uint8_t {
+	/// An unclassified failure.
+	UNKNOWN = 1,
+	/// Connecting or transferring took too long.
+	TIMEOUT = 2,
+	/// Resolving or connecting to the host or proxy failed.
+	CONNECT = 3,
+	/// The TLS handshake or the verification of the server certificate failed.
+	TLS = 4,
+	/// Another known transport failure, e.g. the connection was closed.
+	TRANSPORT = 5,
+};
+
+/// The HTTP client DuckDB sends its own requests with: extension installation, repository metadata, and
+/// `Context::SendHttpRequest` / `InstanceRef::SendHttpRequest`. DuckDB's built-in client sends GET requests only; an
+/// extension derives from this class to send every method, and registers it with `Extension::RegisterHttpClient`.
+///
+/// The client sends one attempt of a request at a time. DuckDB keeps the file access check, the retries and the HTTP
+/// log around it. Every member may be called concurrently, on any thread, and a request is not interrupted with the
+/// query that sends it. The client lives until the database closes, also when another one replaced it. Unstable API.
+class HttpClient {
+public:
+	/// The parameters of the requests DuckDB is about to send to a URL. Borrowed for the duration of
+	/// `InitializeParams`.
+	class Params {
+		friend detail::HandleFactory;
+
+	public:
+		/// How often DuckDB retries an attempt that got no response or a retryable status, waiting `wait_ms` before
+		/// the first retry and `backoff` times longer before each further one. Defaults: 3, 100 and 4.
+		auto SetRetries(uint64_t retries, uint64_t wait_ms, float backoff) -> void;
+		/// Whether connections are kept alive. Defaults to true.
+		auto SetKeepAlive(bool keep_alive) -> void;
+		/// Whether the settings or secrets that apply to the URL ask for the server certificate to be verified.
+		auto SetVerifyCertificate(bool verify) -> void;
+
+	private:
+		explicit Params(void *impl) : impl(impl) {
+		}
+		void *impl;
+	};
+
+	/// One attempt of a request. Borrowed for the duration of `Send`, as is everything read from it.
+	class Request {
+		friend detail::HandleFactory;
+
+	public:
+		auto GetMethod() const -> HttpMethod;
+		auto GetUrl() const -> std::string_view;
+		/// The caller's headers, and the default headers of the database, such as `User-Agent`, under them. A name may
+		/// repeat.
+		auto GetHeaders() const -> std::vector<std::pair<std::string_view, std::string_view>>;
+		/// The body of a POST, PUT or PATCH request; empty for other methods.
+		auto GetBody() const -> std::string_view;
+		/// The content type of a PUT or PATCH body; empty when there is none.
+		auto GetContentType() const -> std::string_view;
+		/// Whether redirects are followed.
+		auto GetFollowLocation() const -> bool;
+		/// Whether the connection is kept alive.
+		auto GetKeepAlive() const -> bool;
+		/// Whether the server certificate must be verified, or nothing when the client's default applies.
+		auto GetVerifyCertificate() const -> std::optional<bool>;
+
+	private:
+		explicit Request(void *impl) : impl(impl) {
+		}
+		void *impl;
+	};
+
+	/// The response of one attempt, which `Send` fills. Borrowed for the duration of `Send`.
+	class Response {
+		friend detail::HandleFactory;
+
+	public:
+		/// Sets the status, in [100, 599], and the reason phrase. Set it, and the headers, before writing the body.
+		auto SetStatus(int32_t status, std::string_view reason = {}) -> void;
+		/// Adds a header; one of the same name added before is kept.
+		auto AddHeader(std::string_view name, std::string_view value) -> void;
+		/// Appends to the body, as it arrives: a GET whose caller reads the body as a stream hands each piece on
+		/// right away.
+		/// @return Whether the caller wants more of the body. Stop the transfer and return when it does not.
+		auto WriteBody(std::string_view data) -> bool;
+		/// Reports that the attempt got no response, and why. DuckDB retries it as its parameters say.
+		auto SetError(HttpRequestError error, std::string_view message) -> void;
+
+	private:
+		explicit Response(void *impl) : impl(impl) {
+		}
+		void *impl;
+	};
+
+	virtual ~HttpClient() = default;
+
+	/// Runs once before DuckDB sends requests to `url`, to set the parameters it applies around the attempts, e.g.
+	/// from the client's own settings and secrets. The default leaves DuckDB's defaults.
+	/// @param context The context of the connection the requests are sent for, or null when they are sent for the
+	/// database, without a connection.
+	virtual void InitializeParams(Context *context, std::string_view url, Params &params) {
+	}
+	/// Sends one attempt of `request`, without retries of its own, and fills `response` with what came back. Throw to
+	/// fail the request without a retry; a failure of the transport belongs in `Response::SetError`.
+	/// @param context As for `InitializeParams`.
+	virtual void Send(Context *context, const Request &request, Response &response) = 0;
 };
 
 //----------------------------------------------------------------------------------------------------------------------

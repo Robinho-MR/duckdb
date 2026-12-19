@@ -39,7 +39,11 @@ struct MemStore {
 	int closes = 0;
 	int open_had_context = 0;
 	int reads_had_context = 0;
+	int writes_had_context = 0;
+	int reads_had_instance_context = 0;
+	int reads_refused_state = 0;
 	std::string last_open_value;
+	bool last_open_null_if_not_exists = false;
 };
 
 // The per-file state: which file, in which store.
@@ -121,7 +125,9 @@ auto MemOpen(VirtualFileSystem::OpenInput &input) -> std::unique_ptr<VirtualFile
 	std::lock_guard<std::mutex> guard(store.lock);
 	// What the open saw, for the test to assert on.
 	store.opens++;
-	if (input.TryGetContext()) {
+	store.last_open_null_if_not_exists = input.HasFlag(FileFlags::NULL_IF_NOT_EXISTS);
+	auto context = input.TryGetContext();
+	if (context && context->GetScope() == ContextScope::CONNECTION) {
 		store.open_had_context++;
 	}
 	if (auto hint = input.GetMetadata().GetValue("mem_hint")) {
@@ -147,8 +153,18 @@ auto MemOpen(VirtualFileSystem::OpenInput &input) -> std::unique_ptr<VirtualFile
 auto MemReadAt(Info &info, VirtualFile &file, void *buffer, idx_t size, idx_t location) -> idx_t {
 	auto &mem = FileOf(file);
 	std::lock_guard<std::mutex> guard(mem.store.lock);
-	if (info.TryGetContext()) {
+	auto context = info.TryGetContext();
+	if (context && context->GetScope() == ContextScope::CONNECTION) {
 		mem.store.reads_had_context++;
+	}
+	if (context && context->GetScope() == ContextScope::INSTANCE) {
+		mem.store.reads_had_instance_context++;
+		// A context of the database instance has no connection to hold a state.
+		try {
+			context->RemoveState("mem_probe");
+		} catch (const InvalidInputException &) {
+			mem.store.reads_refused_state++;
+		}
 	}
 	auto &data = mem.store.files[mem.path];
 	if (location >= data.size()) {
@@ -159,9 +175,13 @@ auto MemReadAt(Info &info, VirtualFile &file, void *buffer, idx_t size, idx_t lo
 	return count;
 }
 
-auto MemWriteAt(Info &, VirtualFile &file, const void *buffer, idx_t size, idx_t location) -> idx_t {
+auto MemWriteAt(Info &info, VirtualFile &file, const void *buffer, idx_t size, idx_t location) -> idx_t {
 	auto &mem = FileOf(file);
 	std::lock_guard<std::mutex> guard(mem.store.lock);
+	auto context = info.TryGetContext();
+	if (context && context->GetScope() == ContextScope::CONNECTION) {
+		mem.store.writes_had_context++;
+	}
 	auto &data = mem.store.files[mem.path];
 	if (data.size() < location + size) {
 		data.resize(location + size);
@@ -349,10 +369,12 @@ TEST_CASE("Stable C++ API: a virtual file system serves read_csv and glob", "[cp
 	auto rows = CollectBigints(conn.Execute("SELECT i FROM read_csv('mem://data/*.csv') ORDER BY i"));
 	REQUIRE(rows == std::vector<int64_t> {1, 2, 3});
 
-	// Opens from a query carry its context; file operations get none; every open closed its file.
+	// Opens and reads from a query carry its context; a read for no client gets that of the database instance,
+	// which has no connection to hold a state; every open closed its file.
 	REQUIRE(store.opens > 0);
 	REQUIRE(store.open_had_context == store.opens);
-	REQUIRE(store.reads_had_context == 0);
+	REQUIRE(store.reads_had_context > 0);
+	REQUIRE(store.reads_refused_state == store.reads_had_instance_context);
 	REQUIRE(store.closes == store.opens);
 }
 
@@ -364,6 +386,8 @@ TEST_CASE("Stable C++ API: a virtual file system takes COPY TO and the consumer 
 
 	conn.Execute("COPY (SELECT range AS i FROM range(5)) TO 'mem://out/x.csv' (HEADER)").Drain();
 	REQUIRE(store.files.count("mem://out/x.csv") == 1);
+	// The writes of a query carry its context
+	REQUIRE(store.writes_had_context > 0);
 	auto rows = CollectBigints(conn.Execute("SELECT i FROM read_csv('mem://out/x.csv') ORDER BY i"));
 	REQUIRE(rows == std::vector<int64_t> {0, 1, 2, 3, 4});
 
@@ -418,6 +442,11 @@ TEST_CASE("Stable C++ API: virtual file system callback errors and open values",
 	REQUIRE_THROWS_MATCHES(fs.OpenFile("mem://missing.csv", {FileFlags::READ}), Exception,
 	                       HasErrorCode(DUCKDB_V2_ERROR_IO_FILE_NOT_FOUND));
 	REQUIRE_THROWS_WITH(fs.OpenFile("mem://missing.csv", {FileFlags::READ}), Catch::Contains("mem: no such file"));
+	REQUIRE(!store.last_open_null_if_not_exists);
+	// The open sees a caller that takes a missing file as no file, which still learns that the file is missing.
+	REQUIRE_THROWS_MATCHES(fs.OpenFile("mem://missing.csv", {FileFlags::READ, FileFlags::NULL_IF_NOT_EXISTS}),
+	                       Exception, HasErrorCode(DUCKDB_V2_ERROR_IO_FILE_NOT_FOUND));
+	REQUIRE(store.last_open_null_if_not_exists);
 
 	// An exclusive create of an existing file is a typed exception of its own.
 	REQUIRE_THROWS_AS(

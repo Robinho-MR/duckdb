@@ -77,6 +77,13 @@ enums:
           Do not log the file's operations to the `FileSystem` log. The engine opens its own log files with it, since
           logging a write to the log would wait on the log itself. A file system that logs nothing may ignore it; one
           that forwards to another passes it on.
+      FILE_FLAG_NULL_IF_NOT_EXISTS:
+        value: 13
+        description: |
+          The caller takes a missing file as no file rather than as a failure. The open still reports a missing file as
+          `ERROR_IO_FILE_NOT_FOUND`, and the engine turns that into no file for the callers that asked for it. A file
+          system can use the flag to tell a missing file from a failure that the caller is to see as it is, such as an
+          HTTP 404 it would otherwise report as an HTTP error; one that forwards to another passes it on.
 
   FILE_TYPE:
     description: |
@@ -199,6 +206,9 @@ functions:
       Borrows the file system of a context.
 
       The returned handle is borrowed: it is valid only for as long as the context is, and must not be destroyed.
+
+      For a context of the database instance (`CONTEXT_SCOPE_INSTANCE`) it is the file system of the database, without a
+      client.
     parameters:
       context:
         type: context
@@ -296,7 +306,8 @@ functions:
 
       Failure to open -- a missing file without `FILE_FLAG_CREATE`, insufficient permissions, an existing file under
       `FILE_FLAG_EXCLUSIVE_CREATE` -- is reported as an error. A missing file is reported as `ERROR_IO_FILE_NOT_FOUND`,
-      and an existing file under `FILE_FLAG_EXCLUSIVE_CREATE` as `ERROR_IO_FILE_EXISTS`.
+      and an existing file under `FILE_FLAG_EXCLUSIVE_CREATE` as `ERROR_IO_FILE_EXISTS`. `FILE_FLAG_NULL_IF_NOT_EXISTS`
+      does not change this: it passes on to the file system that a missing file is no failure to this caller.
 
       Flag combinations that contradict each other, such as naming neither read nor write or combining
       `FILE_FLAG_CREATE` with `FILE_FLAG_CREATE_NEW`, are a programming error rather than a supported input. An
@@ -439,6 +450,79 @@ functions:
         type: void
         indirection: 1
         description: Opaque pointer passed through to `sink` untouched. May be NULL.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  file_system_path_canonicalize:
+    lifecycle:
+      - ["unstable", "v2.0.0", "2026-12-14"]
+    description: |
+      Canonicalizes a path as the file system does for a setting that names a file: a leading `~` becomes the home
+      directory and a relative path becomes absolute, resolved against the working directory.
+
+      The canonical path is handed to `sink` in a single call.
+    parameters:
+      file_system:
+        type: file_system
+        description: The file system whose settings canonicalize the path.
+      path:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The path to canonicalize. Borrowed for the call only.
+      path_length:
+        type: idx
+        description: The length of `path` in bytes. `path` need not be null-terminated and may be NULL only when this is
+          0.
+      sink:
+        type: text_sink
+        description: Receives the canonical path in a single call. Borrowed for the duration of that call; see
+          `text_sink` for the full contract.
+      user_data:
+        type: void
+        indirection: 1
+        description: Opaque pointer passed through to `sink` untouched. May be NULL.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  file_system_path_can_access:
+    lifecycle:
+      - ["unstable", "v2.0.0", "2026-12-14"]
+    description: |
+      Whether the configuration lets a path be accessed: `enable_external_access`, and without it `allowed_paths` and
+      `allowed_directories`.
+
+      This is the check the engine makes before it opens a path, for a backend that reaches a path of its own accord,
+      such as the source of a server-side copy. The path is checked as it is written, with `~` expanded and a remote
+      path that climbs out of its prefix refused. It need not exist.
+    parameters:
+      file_system:
+        type: file_system
+        description: The file system whose configuration decides.
+      path:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The path to check. Borrowed for the call only.
+      path_length:
+        type: idx
+        description: The length of `path` in bytes. `path` need not be null-terminated and may be NULL only when this is
+          0.
+      out_can_access:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the path may be accessed.
       err:
         type: error_info
         indirection: 1

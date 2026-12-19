@@ -239,6 +239,10 @@ struct HandleTraits<FileSystem> {
 	using handle = duckdb_v2_file_system_handle;
 };
 template <>
+struct HandleTraits<ObjectCache> {
+	using handle = duckdb_v2_object_cache_handle;
+};
+template <>
 struct HandleTraits<FileHandle> {
 	using handle = duckdb_v2_file_handle;
 };
@@ -341,6 +345,57 @@ IOException::IOException(const std::string &message, std::string raw_message)
     : Exception(DUCKDB_V2_ERROR_IO_GENERAL, message, std::move(raw_message)) {
 }
 
+HTTPException::HTTPException(const std::string &message, std::string raw_message)
+    : Exception(DUCKDB_V2_ERROR_IO_HTTP, message, std::move(raw_message)) {
+}
+
+HTTPException::HTTPException(const std::string &message, std::map<std::string, std::string> extra_info,
+                             std::string raw_message)
+    : Exception(DUCKDB_V2_ERROR_IO_HTTP, message, std::move(raw_message), std::move(extra_info)) {
+}
+
+auto HTTPException::FromResponse(const std::string &message, int status_code, const std::string &reason,
+                                 const std::string &response_body,
+                                 const std::vector<std::pair<std::string, std::string>> &headers) -> HTTPException {
+	std::map<std::string, std::string> extra_info;
+	extra_info["status_code"] = std::to_string(status_code);
+	extra_info["reason"] = reason;
+	extra_info["response_body"] = response_body;
+	for (auto &header : headers) {
+		extra_info.emplace("header_" + header.first, header.second);
+	}
+	return HTTPException(message, std::move(extra_info));
+}
+
+auto HTTPException::GetStatusCode() const -> std::optional<int> {
+	auto entry = GetExtraInfo().find("status_code");
+	if (entry == GetExtraInfo().end()) {
+		return std::nullopt;
+	}
+	return std::stoi(entry->second);
+}
+
+auto HTTPException::GetReason() const -> std::string {
+	auto entry = GetExtraInfo().find("reason");
+	return entry == GetExtraInfo().end() ? std::string() : entry->second;
+}
+
+auto HTTPException::GetResponseBody() const -> std::string {
+	auto entry = GetExtraInfo().find("response_body");
+	return entry == GetExtraInfo().end() ? std::string() : entry->second;
+}
+
+auto HTTPException::GetResponseHeaders() const -> std::vector<std::pair<std::string, std::string>> {
+	std::vector<std::pair<std::string, std::string>> headers;
+	const std::string prefix = "header_";
+	for (auto &entry : GetExtraInfo()) {
+		if (entry.first.compare(0, prefix.size(), prefix) == 0) {
+			headers.emplace_back(entry.first.substr(prefix.size()), entry.second);
+		}
+	}
+	return headers;
+}
+
 InvalidConfigurationException::InvalidConfigurationException(const std::string &message, std::string raw_message)
     : Exception(DUCKDB_V2_ERROR_CONFIGURATION_INVALID, message, std::move(raw_message)) {
 }
@@ -372,6 +427,21 @@ namespace {
 	}
 	std::string message = message_view ? std::string(message_view, message_view_length) : "unknown error";
 	std::string raw = raw_view ? std::string(raw_view, raw_view_length) : "";
+	std::map<std::string, std::string> extra_info;
+	if (err) {
+		idx_t extra_count = 0;
+		duckdb_v2_error_info_get_extra_info_count(err, &extra_count);
+		for (idx_t i = 0; i < extra_count; i++) {
+			const char *key = nullptr;
+			const char *value = nullptr;
+			idx_t key_length = 0;
+			idx_t value_length = 0;
+			if (duckdb_v2_error_info_get_extra_info_at(err, i, &key, &key_length, &value, &value_length) ==
+			    DUCKDB_V2_ERROR_NONE) {
+				extra_info.emplace(std::string(key, key_length), std::string(value, value_length));
+			}
+		}
+	}
 	duckdb_v2_error_info_destroy(&err);
 	// Map error codes with a dedicated exception type to that type so callers can catch it directly.
 	switch (code) {
@@ -399,6 +469,8 @@ namespace {
 		throw FileExistsException(message, std::move(raw));
 	case DUCKDB_V2_ERROR_IO_GENERAL:
 		throw IOException(message, std::move(raw));
+	case DUCKDB_V2_ERROR_IO_HTTP:
+		throw HTTPException(message, std::move(extra_info), std::move(raw));
 	case DUCKDB_V2_ERROR_CONFIGURATION_INVALID:
 		throw InvalidConfigurationException(message, std::move(raw));
 	case DUCKDB_V2_ERROR_CONFIGURATION_PERMISSION:
@@ -406,7 +478,7 @@ namespace {
 	case DUCKDB_V2_ERROR_RESOURCE_MISSING_EXTENSION:
 		throw MissingExtensionException(message, std::move(raw));
 	default:
-		throw Exception(code, message, std::move(raw));
+		throw Exception(code, message, std::move(raw), std::move(extra_info));
 	}
 }
 
@@ -600,6 +672,7 @@ template <class T>
 auto WithExceptionGuard(duckdb_v2_error_info_handle *err, T callback) -> DUCKDB_V2_ERROR {
 	auto code = static_cast<DUCKDB_V2_ERROR>(DUCKDB_V2_ERROR_NONE);
 	auto text = std::string();
+	std::map<std::string, std::string> extra_info;
 
 	try {
 		// Invoke the callback
@@ -609,6 +682,7 @@ auto WithExceptionGuard(duckdb_v2_error_info_handle *err, T callback) -> DUCKDB_
 		// An error raised by the engine carries its error-type prefix in what(); the engine adds that prefix again when
 		// it reports the error, so pass on the message without it.
 		text = ex.GetRawMessage().empty() ? ex.what() : ex.GetRawMessage();
+		extra_info = ex.GetExtraInfo();
 	} catch (const std::bad_alloc &) {
 		// as the engine reports it: an allocation failure is an out-of-memory error, not a misuse of the API
 		code = DUCKDB_V2_ERROR_RESOURCE_OUT_OF_MEMORY;
@@ -626,6 +700,10 @@ auto WithExceptionGuard(duckdb_v2_error_info_handle *err, T callback) -> DUCKDB_
 		duckdb_v2_error_info_set_code(*err, code);
 		auto text_str = ToStr(text);
 		duckdb_v2_error_info_set_text(*err, text_str.data(), text_str.size());
+		for (auto &entry : extra_info) {
+			duckdb_v2_error_info_set_extra_info(*err, entry.first.data(), entry.first.size(), entry.second.data(),
+			                                    entry.second.size());
+		}
 	}
 
 	return code;
@@ -1425,6 +1503,16 @@ auto Context::IsAutoCommit() const -> bool {
 	return auto_commit;
 }
 
+static_assert(static_cast<int>(ContextScope::INSTANCE) == DUCKDB_V2_CONTEXT_SCOPE_INSTANCE &&
+                  static_cast<int>(ContextScope::CONNECTION) == DUCKDB_V2_CONTEXT_SCOPE_CONNECTION,
+              "ContextScope must mirror DUCKDB_V2_CONTEXT_SCOPE");
+
+auto Context::GetScope() const -> ContextScope {
+	DUCKDB_V2_CONTEXT_SCOPE scope = DUCKDB_V2_CONTEXT_SCOPE_CONNECTION;
+	CheckedAPICall(duckdb_v2_context_get_scope, handle(), &scope);
+	return static_cast<ContextScope>(scope);
+}
+
 //----------------------------------------------------------------------------------------------------------------------
 // Extension
 //----------------------------------------------------------------------------------------------------------------------
@@ -1522,6 +1610,86 @@ auto Connection::Register(CustomOption &custom_option) -> void {
 auto Extension::Register(CustomOption &custom_option) -> void {
 	custom_option.PrepareRegistration();
 	CheckedAPICall(duckdb_v2_extension_register_custom_option, handle(), custom_option.handle());
+}
+
+namespace {
+
+// The provider callbacks reach the user's provider through the user data of the C provider.
+auto ProviderOf(void *user_data) -> CryptoProvider & {
+	return *static_cast<CryptoProvider *>(user_data);
+}
+
+auto CipherOf(void *stream) -> CryptoProvider::Cipher & {
+	return *static_cast<CryptoProvider::Cipher *>(stream);
+}
+
+void CipherCreateTrampoline(void *user_data, DUCKDB_V2_CRYPTO_CIPHER cipher, DUCKDB_V2_CRYPTO_MODE mode,
+                            const uint8_t *key, idx_t key_length, void **stream, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() {
+		auto created = ProviderOf(user_data).CreateCipher(static_cast<CryptoCipher>(cipher),
+		                                                  static_cast<CryptoMode>(mode), key, key_length);
+		*stream = created.release();
+	});
+}
+
+void CipherInitTrampoline(void *, void *stream, const uint8_t *iv, idx_t iv_length, const uint8_t *aad,
+                          idx_t aad_length, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() { CipherOf(stream).Init(iv, iv_length, aad, aad_length); });
+}
+
+void CipherUpdateTrampoline(void *, void *stream, const uint8_t *in, idx_t in_length, uint8_t *out, idx_t out_capacity,
+                            idx_t *out_length, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() { *out_length = CipherOf(stream).Update(in, in_length, out, out_capacity); });
+}
+
+void CipherFinalizeTrampoline(void *, void *stream, uint8_t *tag, idx_t tag_length, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() { CipherOf(stream).Finalize(tag, tag_length); });
+}
+
+void CipherDestroyTrampoline(void *, void *stream) {
+	delete static_cast<CryptoProvider::Cipher *>(stream);
+}
+
+void RandomTrampoline(void *user_data, uint8_t *out, idx_t length, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() { ProviderOf(user_data).RandomBytes(out, length); });
+}
+
+// Destroys the C provider handle however registration ends.
+struct ProviderHandle {
+	duckdb_v2_crypto_provider_handle provider = nullptr;
+	~ProviderHandle() {
+		duckdb_v2_crypto_provider_destroy(&provider);
+	}
+};
+
+// Builds the C provider around the user's provider, which it owns from here on, also when registration fails.
+void BuildProvider(ProviderHandle &holder, Factory &factory, std::unique_ptr<CryptoProvider> provider) {
+	if (!provider) {
+		throw InvalidInputException("a crypto provider is required");
+	}
+	CheckedAPICall(duckdb_v2_crypto_provider_create, factory.handle(), &holder.provider);
+	duckdb_v2_opaque opaque {provider.release(), detail::TypedDelete<CryptoProvider>, nullptr};
+	CheckedAPICall(duckdb_v2_crypto_provider_set_user_data, holder.provider, &opaque);
+	CheckedAPICall(duckdb_v2_crypto_provider_set_cipher_create_callback, holder.provider, CipherCreateTrampoline);
+	CheckedAPICall(duckdb_v2_crypto_provider_set_cipher_init_callback, holder.provider, CipherInitTrampoline);
+	CheckedAPICall(duckdb_v2_crypto_provider_set_cipher_update_callback, holder.provider, CipherUpdateTrampoline);
+	CheckedAPICall(duckdb_v2_crypto_provider_set_cipher_finalize_callback, holder.provider, CipherFinalizeTrampoline);
+	CheckedAPICall(duckdb_v2_crypto_provider_set_cipher_destroy_callback, holder.provider, CipherDestroyTrampoline);
+	CheckedAPICall(duckdb_v2_crypto_provider_set_random_callback, holder.provider, RandomTrampoline);
+}
+
+} // namespace
+
+auto Extension::RegisterCryptoProvider(Factory &factory, std::unique_ptr<CryptoProvider> provider) -> void {
+	ProviderHandle holder;
+	BuildProvider(holder, factory, std::move(provider));
+	CheckedAPICall(duckdb_v2_extension_register_crypto_provider, handle(), holder.provider);
+}
+
+auto Instance::RegisterCryptoProvider(std::unique_ptr<CryptoProvider> provider) -> void {
+	ProviderHandle holder;
+	BuildProvider(holder, factory, std::move(provider));
+	CheckedAPICall(duckdb_v2_instance_register_crypto_provider, handle(), holder.provider);
 }
 
 auto Connection::Register(ReplacementScan &replacement_scan) -> void {
@@ -8001,6 +8169,84 @@ auto IndexType::PrepareRegistration() -> void {
 FileSystem::FileSystem(void *impl) : detail::Handle<FileSystem>(impl) {
 }
 
+auto Context::GetObjectCache() const -> ObjectCache {
+	duckdb_v2_object_cache_handle cache = nullptr;
+	CheckedAPICall(duckdb_v2_context_get_object_cache, handle(), &cache);
+	return detail::HandleFactory::Make<ObjectCache>(cache);
+}
+
+ObjectCache::ObjectCache(void *impl) : Handle(static_cast<duckdb_v2_object_cache_handle>(impl)) {
+}
+
+ObjectCache::~ObjectCache() {
+	// Borrowed: the database owns the cache, so there is nothing to release here.
+}
+
+namespace {
+
+// What an entry holds: the object, kept alive by whoever still holds it when the entry goes away.
+using CachedObject = std::shared_ptr<void>;
+
+struct ObjectCreation {
+	std::shared_ptr<void> (*create)(void *user_data, idx_t &size_bytes);
+	void *user_data;
+};
+
+void CreateCachedObject(void *user_data, duckdb_v2_opaque *data, idx_t *size_bytes, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() {
+		auto &creation = *static_cast<ObjectCreation *>(user_data);
+		idx_t size = 0;
+		auto object = creation.create(creation.user_data, size);
+		*data = duckdb_v2_opaque {new CachedObject(std::move(object)), detail::TypedDelete<CachedObject>, nullptr};
+		*size_bytes = size;
+	});
+}
+
+auto TakeCachedObject(duckdb_v2_object_cache_entry_handle entry) -> std::shared_ptr<void> {
+	if (!entry) {
+		return nullptr;
+	}
+	void *data = nullptr;
+	duckdb_v2_error_info_handle err = nullptr;
+	auto code = duckdb_v2_object_cache_entry_get_data(entry, &data, &err);
+	if (code != DUCKDB_V2_ERROR_NONE) {
+		duckdb_v2_object_cache_entry_destroy(&entry);
+		ThrowAPIError(code, err);
+	}
+	auto object = *static_cast<CachedObject *>(data);
+	duckdb_v2_object_cache_entry_destroy(&entry);
+	return object;
+}
+
+} // namespace
+
+auto ObjectCache::GetOrCreateInternal(std::string_view type, std::string_view key,
+                                      std::shared_ptr<void> (*create)(void *user_data, idx_t &size_bytes),
+                                      void *user_data) const -> std::shared_ptr<void> {
+	ObjectCreation creation {create, user_data};
+	duckdb_v2_object_cache_entry_handle entry = nullptr;
+	CheckedAPICall(duckdb_v2_object_cache_get_or_create, handle(), type.data(), type.size(), key.data(), key.size(),
+	               CreateCachedObject, &creation, &entry);
+	return TakeCachedObject(entry);
+}
+
+auto ObjectCache::GetInternal(std::string_view type, std::string_view key) const -> std::shared_ptr<void> {
+	duckdb_v2_object_cache_entry_handle entry = nullptr;
+	CheckedAPICall(duckdb_v2_object_cache_get, handle(), type.data(), type.size(), key.data(), key.size(), &entry);
+	return TakeCachedObject(entry);
+}
+
+auto ObjectCache::PutInternal(std::string_view type, std::string_view key, std::shared_ptr<void> object,
+                              idx_t size_bytes) const -> void {
+	duckdb_v2_opaque data {new CachedObject(std::move(object)), detail::TypedDelete<CachedObject>, nullptr};
+	CheckedAPICall(duckdb_v2_object_cache_put, handle(), type.data(), type.size(), key.data(), key.size(), &data,
+	               size_bytes);
+}
+
+auto ObjectCache::Delete(std::string_view type, std::string_view key) const -> void {
+	CheckedAPICall(duckdb_v2_object_cache_delete, handle(), type.data(), type.size(), key.data(), key.size());
+}
+
 FileSystem::~FileSystem() {
 	// Borrowed: the context or connection owns the file system, so there is nothing to release here.
 }
@@ -8030,6 +8276,27 @@ auto FileSystem::Expand(const std::string &path) const -> std::string {
 	auto path_str = ToStr(path);
 	std::string out;
 	CheckedAPICall(duckdb_v2_file_system_path_expand, handle(), path_str.data(), path_str.size(), sink, &out);
+	return out;
+}
+
+auto FileSystem::CanAccess(const std::string &path) const -> bool {
+	auto path_str = ToStr(path);
+	bool can_access = false;
+	CheckedAPICall(duckdb_v2_file_system_path_can_access, handle(), path_str.data(), path_str.size(), &can_access);
+	return can_access;
+}
+
+auto FileSystem::Canonicalize(const std::string &path) const -> std::string {
+	auto sink = [](const char *text, idx_t text_length, void *user_data, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&] {
+			if (text && text_length) {
+				static_cast<std::string *>(user_data)->assign(text, text_length);
+			}
+		});
+	};
+	auto path_str = ToStr(path);
+	std::string out;
+	CheckedAPICall(duckdb_v2_file_system_path_canonicalize, handle(), path_str.data(), path_str.size(), sink, &out);
 	return out;
 }
 
@@ -8492,6 +8759,7 @@ struct VirtualFileSystemInfo {
 	VirtualFileSystem::StatCallback stat = nullptr;
 	VirtualFileSystem::ListCallback list = nullptr;
 	VirtualFileSystem::GlobCallback glob = nullptr;
+	VirtualFileSystem::LazyGlobCallback lazy_glob = nullptr;
 	VirtualFileSystem::PathCallback remove_file = nullptr;
 	VirtualFileSystem::PathCallback create_directory = nullptr;
 	VirtualFileSystem::PathCallback remove_directory = nullptr;
@@ -8584,6 +8852,29 @@ void GlobTrampoline(duckdb_v2_vfs_info_handle info, duckdb_v2_vfs_glob_info_hand
 		auto wrapped = InfoOf(info);
 		auto result = TableOf(info).glob(wrapped, FromStr(pattern, pattern_length));
 		*listing = detail::VfsReport::Release(result);
+	});
+}
+
+void GlobNextTrampoline(duckdb_v2_vfs_info_handle info, duckdb_v2_vfs_glob_info_handle, void *data,
+                        duckdb_v2_file_listing_handle *listing, bool *has_more, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() {
+		auto wrapped = InfoOf(info);
+		auto batch = FileListing::Create();
+		*has_more = static_cast<VirtualFileSystem::GlobListing *>(data)->Next(wrapped, batch);
+		*listing = detail::VfsReport::Release(batch);
+	});
+}
+
+void LazyGlobTrampoline(duckdb_v2_vfs_info_handle info, duckdb_v2_vfs_glob_info_handle op_info, const char *pattern,
+                        idx_t pattern_length, duckdb_v2_file_listing_handle *, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() {
+		auto wrapped = InfoOf(info);
+		auto producer = TableOf(info).lazy_glob(wrapped, FromStr(pattern, pattern_length));
+		if (!producer) {
+			throw InvalidInputException("a lazy glob callback must return its listing");
+		}
+		duckdb_v2_opaque opaque {producer.release(), detail::TypedDelete<VirtualFileSystem::GlobListing>, nullptr};
+		CheckedAPICall(duckdb_v2_vfs_glob_set_lazy_listing, op_info, GlobNextTrampoline, &opaque);
 	});
 }
 
@@ -8745,6 +9036,11 @@ auto VirtualFileSystem::SetGlobCallback(GlobCallback callback) & -> VirtualFileS
 	return *this;
 }
 
+auto VirtualFileSystem::SetLazyGlobCallback(LazyGlobCallback callback) & -> VirtualFileSystem & {
+	lazy_glob = callback;
+	return *this;
+}
+
 auto VirtualFileSystem::SetRemoveFileCallback(PathCallback callback) & -> VirtualFileSystem & {
 	remove_file = callback;
 	return *this;
@@ -8829,7 +9125,8 @@ auto VirtualFileSystem::RegisterInternal(void *vfs) -> void {
 	CheckedAPICall(duckdb_v2_vfs_set_claim_callback, handle, claim ? ClaimTrampoline : nullptr);
 	CheckedAPICall(duckdb_v2_vfs_set_stat_callback, handle, stat ? StatTrampoline : nullptr);
 	CheckedAPICall(duckdb_v2_vfs_set_list_callback, handle, list ? ListTrampoline : nullptr);
-	CheckedAPICall(duckdb_v2_vfs_set_glob_callback, handle, glob ? GlobTrampoline : nullptr);
+	CheckedAPICall(duckdb_v2_vfs_set_glob_callback, handle,
+	               lazy_glob ? LazyGlobTrampoline : (glob ? GlobTrampoline : nullptr));
 	CheckedAPICall(duckdb_v2_vfs_set_remove_file_callback, handle, remove_file ? RemoveFileTrampoline : nullptr);
 	CheckedAPICall(duckdb_v2_vfs_set_create_directory_callback, handle,
 	               create_directory ? CreateDirectoryTrampoline : nullptr);
@@ -8853,6 +9150,7 @@ auto VirtualFileSystem::RegisterInternal(void *vfs) -> void {
 	table->stat = stat;
 	table->list = list;
 	table->glob = glob;
+	table->lazy_glob = lazy_glob;
 	table->remove_file = remove_file;
 	table->create_directory = create_directory;
 	table->remove_directory = remove_directory;
@@ -9780,6 +10078,201 @@ auto Context::SendHttpRequest(const HttpRequest &request) const -> HttpResponse 
 	    request, [&](duckdb_v2_http_request_handle c_request, duckdb_v2_http_response_handle *c_response) {
 		    CheckedAPICall(duckdb_v2_context_http_request, handle(), c_request, c_response);
 	    });
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// HTTP Client
+//----------------------------------------------------------------------------------------------------------------------
+
+auto HttpClient::Params::SetRetries(uint64_t retries, uint64_t wait_ms, float backoff) -> void {
+	CheckedAPICall(duckdb_v2_http_client_params_set_retries, static_cast<duckdb_v2_http_client_params_handle>(impl),
+	               retries, wait_ms, backoff);
+}
+
+auto HttpClient::Params::SetKeepAlive(bool keep_alive) -> void {
+	CheckedAPICall(duckdb_v2_http_client_params_set_keep_alive, static_cast<duckdb_v2_http_client_params_handle>(impl),
+	               keep_alive);
+}
+
+auto HttpClient::Params::SetVerifyCertificate(bool verify) -> void {
+	CheckedAPICall(duckdb_v2_http_client_params_set_verify_certificate,
+	               static_cast<duckdb_v2_http_client_params_handle>(impl), verify);
+}
+
+namespace {
+
+auto RequestHandle(void *impl) -> duckdb_v2_http_client_request_handle {
+	return static_cast<duckdb_v2_http_client_request_handle>(impl);
+}
+
+auto ResponseHandle(void *impl) -> duckdb_v2_http_client_response_handle {
+	return static_cast<duckdb_v2_http_client_response_handle>(impl);
+}
+
+} // namespace
+
+auto HttpClient::Request::GetMethod() const -> HttpMethod {
+	DUCKDB_V2_HTTP_METHOD method;
+	CheckedAPICall(duckdb_v2_http_client_request_get_method, RequestHandle(impl), &method);
+	return static_cast<HttpMethod>(method);
+}
+
+auto HttpClient::Request::GetUrl() const -> std::string_view {
+	const char *url = nullptr;
+	idx_t length = 0;
+	CheckedAPICall(duckdb_v2_http_client_request_get_url, RequestHandle(impl), &url, &length);
+	return {url, length};
+}
+
+auto HttpClient::Request::GetHeaders() const -> std::vector<std::pair<std::string_view, std::string_view>> {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_http_client_request_get_header_count, RequestHandle(impl), &count);
+	std::vector<std::pair<std::string_view, std::string_view>> result;
+	result.reserve(count);
+	for (idx_t i = 0; i < count; i++) {
+		const char *name = nullptr;
+		const char *value = nullptr;
+		idx_t name_length = 0;
+		idx_t value_length = 0;
+		CheckedAPICall(duckdb_v2_http_client_request_get_header, RequestHandle(impl), i, &name, &name_length, &value,
+		               &value_length);
+		result.emplace_back(std::string_view(name, name_length), std::string_view(value, value_length));
+	}
+	return result;
+}
+
+auto HttpClient::Request::GetBody() const -> std::string_view {
+	const void *data = nullptr;
+	idx_t length = 0;
+	const char *content_type = nullptr;
+	idx_t content_type_length = 0;
+	CheckedAPICall(duckdb_v2_http_client_request_get_body, RequestHandle(impl), &data, &length, &content_type,
+	               &content_type_length);
+	return {static_cast<const char *>(data), length};
+}
+
+auto HttpClient::Request::GetContentType() const -> std::string_view {
+	const void *data = nullptr;
+	idx_t length = 0;
+	const char *content_type = nullptr;
+	idx_t content_type_length = 0;
+	CheckedAPICall(duckdb_v2_http_client_request_get_body, RequestHandle(impl), &data, &length, &content_type,
+	               &content_type_length);
+	return {content_type, content_type_length};
+}
+
+auto HttpClient::Request::GetFollowLocation() const -> bool {
+	bool follow = false;
+	CheckedAPICall(duckdb_v2_http_client_request_get_follow_location, RequestHandle(impl), &follow);
+	return follow;
+}
+
+auto HttpClient::Request::GetKeepAlive() const -> bool {
+	bool keep_alive = false;
+	CheckedAPICall(duckdb_v2_http_client_request_get_keep_alive, RequestHandle(impl), &keep_alive);
+	return keep_alive;
+}
+
+auto HttpClient::Request::GetVerifyCertificate() const -> std::optional<bool> {
+	bool decided = false;
+	bool verify = false;
+	CheckedAPICall(duckdb_v2_http_client_request_get_verify_certificate, RequestHandle(impl), &decided, &verify);
+	if (!decided) {
+		return std::nullopt;
+	}
+	return verify;
+}
+
+auto HttpClient::Response::SetStatus(int32_t status, std::string_view reason) -> void {
+	CheckedAPICall(duckdb_v2_http_client_response_set_status, ResponseHandle(impl), status, reason.data(),
+	               reason.size());
+}
+
+auto HttpClient::Response::AddHeader(std::string_view name, std::string_view value) -> void {
+	CheckedAPICall(duckdb_v2_http_client_response_add_header, ResponseHandle(impl), name.data(), name.size(),
+	               value.data(), value.size());
+}
+
+auto HttpClient::Response::WriteBody(std::string_view data) -> bool {
+	bool accepted = false;
+	CheckedAPICall(duckdb_v2_http_client_response_write_body, ResponseHandle(impl), data.data(), data.size(),
+	               &accepted);
+	return accepted;
+}
+
+auto HttpClient::Response::SetError(HttpRequestError error, std::string_view message) -> void {
+	CheckedAPICall(duckdb_v2_http_client_response_set_error, ResponseHandle(impl),
+	               static_cast<DUCKDB_V2_HTTP_REQUEST_ERROR>(error), message.data(), message.size());
+}
+
+namespace {
+
+auto HttpClientOf(void *user_data) -> HttpClient & {
+	return *static_cast<HttpClient *>(user_data);
+}
+
+void HttpClientParamsTrampoline(void *user_data, duckdb_v2_context_handle context, const char *url, idx_t url_length,
+                                duckdb_v2_http_client_params_handle params, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() {
+		auto wrapped = detail::HandleFactory::Make<HttpClient::Params>(static_cast<void *>(params));
+		if (!context) {
+			HttpClientOf(user_data).InitializeParams(nullptr, std::string_view(url, url_length), wrapped);
+			return;
+		}
+		auto ctx = detail::HandleFactory::Make<Context>(static_cast<void *>(context));
+		HttpClientOf(user_data).InitializeParams(&ctx, std::string_view(url, url_length), wrapped);
+	});
+}
+
+void HttpClientRequestTrampoline(void *user_data, duckdb_v2_context_handle context,
+                                 duckdb_v2_http_client_request_handle request,
+                                 duckdb_v2_http_client_response_handle response, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() {
+		auto wrapped_request = detail::HandleFactory::Make<HttpClient::Request>(static_cast<void *>(request));
+		auto wrapped_response = detail::HandleFactory::Make<HttpClient::Response>(static_cast<void *>(response));
+		if (!context) {
+			HttpClientOf(user_data).Send(nullptr, wrapped_request, wrapped_response);
+			return;
+		}
+		auto ctx = detail::HandleFactory::Make<Context>(static_cast<void *>(context));
+		HttpClientOf(user_data).Send(&ctx, wrapped_request, wrapped_response);
+	});
+}
+
+// Destroys the C client handle however registration ends.
+struct HttpClientHandle {
+	duckdb_v2_http_client_handle client = nullptr;
+	~HttpClientHandle() {
+		duckdb_v2_http_client_destroy(&client);
+	}
+};
+
+// Builds the C client around the user's client, which it owns from here on, also when registration fails.
+void BuildHttpClient(HttpClientHandle &holder, Factory &factory, std::string_view name,
+                     std::unique_ptr<HttpClient> client) {
+	if (!client) {
+		throw InvalidInputException("an HTTP client is required");
+	}
+	CheckedAPICall(duckdb_v2_http_client_create, factory.handle(), name.data(), name.size(), &holder.client);
+	duckdb_v2_opaque opaque {client.release(), detail::TypedDelete<HttpClient>, nullptr};
+	CheckedAPICall(duckdb_v2_http_client_set_user_data, holder.client, &opaque);
+	CheckedAPICall(duckdb_v2_http_client_set_params_callback, holder.client, HttpClientParamsTrampoline);
+	CheckedAPICall(duckdb_v2_http_client_set_request_callback, holder.client, HttpClientRequestTrampoline);
+}
+
+} // namespace
+
+auto Extension::RegisterHttpClient(Factory &factory, std::string_view name, std::unique_ptr<HttpClient> client)
+    -> void {
+	HttpClientHandle holder;
+	BuildHttpClient(holder, factory, name, std::move(client));
+	CheckedAPICall(duckdb_v2_extension_register_http_client, handle(), holder.client);
+}
+
+auto Instance::RegisterHttpClient(std::string_view name, std::unique_ptr<HttpClient> client) -> void {
+	HttpClientHandle holder;
+	BuildHttpClient(holder, factory, name, std::move(client));
+	CheckedAPICall(duckdb_v2_instance_register_http_client, handle(), holder.client);
 }
 
 //----------------------------------------------------------------------------------------------------------------------

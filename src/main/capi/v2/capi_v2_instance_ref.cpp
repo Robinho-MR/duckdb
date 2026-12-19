@@ -72,6 +72,8 @@ static RequestType ConvertMethod(DUCKDB_V2_HTTP_METHOD method) {
 		return RequestType::DELETE_REQUEST;
 	case DUCKDB_V2_HTTP_METHOD_OPTIONS:
 		return RequestType::OPTIONS_REQUEST;
+	case DUCKDB_V2_HTTP_METHOD_PATCH:
+		return RequestType::PATCH_REQUEST;
 	default:
 		throw InvalidInputException("Unknown HTTP method.");
 	}
@@ -136,6 +138,12 @@ static unique_ptr<CV2HttpResponse> SendRequest(DatabaseInstance &db, optional_pt
 		response = http_util.Request(info, client);
 		break;
 	}
+	case RequestType::PATCH_REQUEST: {
+		PatchRequestInfo info(request.url, headers, *params, body, request.body.size(), request.content_type);
+		info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+		response = http_util.Request(info, client);
+		break;
+	}
 	default: {
 		OptionsRequestInfo info(request.url, headers, *params);
 		info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
@@ -175,7 +183,7 @@ DUCKDB_V2_ERROR duckdb_v2_context_get_instance_ref(duckdb_v2_context_handle ctx,
 	DUCKDB_CHECK_ARG(ref);
 	*ref = nullptr;
 	return WithErrorHandler(err, [&]() {
-		auto &db = duckdb::DatabaseInstance::GetDatabase(Convert(ctx)->context);
+		auto &db = Convert(ctx)->GetDatabase();
 		auto result = duckdb::make_uniq<CV2InstanceRef>();
 		result->db = db.shared_from_this();
 		result->identity = &db;
@@ -345,9 +353,8 @@ DUCKDB_V2_ERROR duckdb_v2_context_http_request(duckdb_v2_context_handle ctx, duc
 	DUCKDB_CHECK_ARG(response);
 	*response = nullptr;
 	return WithErrorHandler(err, [&]() {
-		auto &context = Convert(ctx)->context;
-		auto &db = duckdb::DatabaseInstance::GetDatabase(context);
-		*response = Convert(SendRequest(db, &context, *Convert(request)).release());
+		auto &context = *Convert(ctx);
+		*response = Convert(SendRequest(context.GetDatabase(), context.client, *Convert(request)).release());
 	});
 }
 

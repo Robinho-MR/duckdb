@@ -26,7 +26,7 @@ DUCKDB_V2_ERROR duckdb_v2_connection_create_in_transaction(duckdb_v2_context_han
 	DUCKDB_CHECK_ARG(out_conn);
 	*out_conn = nullptr;
 	return WithErrorHandler(err, [&]() {
-		auto &context = Convert(ctx)->context;
+		auto &context = Convert(ctx)->GetClient("Creating a connection in its transaction");
 		auto connection = duckdb::make_uniq<CV2Connection>(duckdb::Connection::CreateInTransaction(context));
 		*out_conn = Convert(connection.release());
 	});
@@ -39,7 +39,7 @@ DUCKDB_V2_ERROR duckdb_v2_connection_create_from_context(duckdb_v2_context_handl
 	DUCKDB_CHECK_ARG(out_conn);
 	*out_conn = nullptr;
 	return WithErrorHandler(err, [&]() {
-		auto &db = duckdb::DatabaseInstance::GetDatabase(Convert(ctx)->context);
+		auto &db = Convert(ctx)->GetDatabase();
 		auto connection = duckdb::make_uniq<CV2Connection>(duckdb::Connection(db));
 		*out_conn = Convert(connection.release());
 	});
@@ -55,7 +55,7 @@ DUCKDB_V2_ERROR duckdb_v2_context_get_environment_variable(duckdb_v2_context_han
 	DUCKDB_CHECK_ARG(present);
 	return WithErrorHandler(err, [&]() {
 		auto &context = *Convert(ctx);
-		auto &db = duckdb::DatabaseInstance::GetDatabase(context.context);
+		auto &db = context.GetDatabase();
 		duckdb::string result;
 		*present = duckdb::OSUtil::Get(db).GetEnv(duckdb::string(name, name_length), result);
 		if (*present) {
@@ -71,7 +71,7 @@ DUCKDB_V2_ERROR duckdb_v2_context_autoload_extension(duckdb_v2_context_handle ct
 	DUCKDB_CHECK_ARG(ctx);
 	DUCKDB_CHECK_STR_ARG(name, name_length);
 	return WithErrorHandler(err, [&]() {
-		auto &db = duckdb::DatabaseInstance::GetDatabase(Convert(ctx)->context);
+		auto &db = Convert(ctx)->GetDatabase();
 		duckdb::ExtensionHelper::AutoLoadExtension(db, duckdb::string(name, name_length));
 	});
 }
@@ -89,7 +89,7 @@ DUCKDB_V2_ERROR duckdb_v2_context_get_extension_repository(duckdb_v2_context_han
 	DUCKDB_CHECK_ARG(present);
 	return WithErrorHandler(err, [&]() {
 		auto &context = *Convert(ctx);
-		auto &db = duckdb::DatabaseInstance::GetDatabase(context.context);
+		auto &db = context.GetDatabase();
 		duckdb::ExtensionRepository repository;
 		*present = duckdb::ExtensionRepositoryManager::TryGetRepository(db, duckdb::FileSystem::GetFileSystem(db),
 		                                                                duckdb::string(name, name_length), repository);
@@ -113,7 +113,7 @@ DUCKDB_V2_ERROR duckdb_v2_context_is_extension_installed_from(duckdb_v2_context_
 	DUCKDB_CHECK_STR_ARG(repository, repository_length);
 	DUCKDB_CHECK_ARG(installed);
 	return WithErrorHandler(err, [&]() {
-		auto &db = duckdb::DatabaseInstance::GetDatabase(Convert(ctx)->context);
+		auto &db = Convert(ctx)->GetDatabase();
 		auto &fs = duckdb::FileSystem::GetFileSystem(db);
 		auto file_name = duckdb::string(extension, extension_length) + ".duckdb_extension";
 		auto repository_name = duckdb::string(repository, repository_length);
@@ -139,11 +139,20 @@ DUCKDB_V2_ERROR duckdb_v2_context_is_auto_commit(duckdb_v2_context_handle ctx, b
 	DUCKDB_CHECK_ARG(out_auto_commit);
 	*out_auto_commit = false;
 	return WithErrorHandler(err, [&]() {
-		auto &context = Convert(ctx)->context;
+		auto &context = Convert(ctx)->GetClient("duckdb_v2_context_is_auto_commit");
 		if (!context.transaction.HasActiveTransaction()) {
 			throw duckdb::InvalidInputException("The context has no active transaction.");
 		}
 		*out_auto_commit = context.transaction.IsAutoCommit();
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_context_get_scope(duckdb_v2_context_handle context, DUCKDB_V2_CONTEXT_SCOPE *out_scope,
+                                            duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(context);
+	DUCKDB_CHECK_ARG(out_scope);
+	return WithErrorHandler(err, [&]() {
+		*out_scope = Convert(context)->client ? DUCKDB_V2_CONTEXT_SCOPE_CONNECTION : DUCKDB_V2_CONTEXT_SCOPE_INSTANCE;
 	});
 }
 

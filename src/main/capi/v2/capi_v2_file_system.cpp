@@ -57,6 +57,9 @@ static void ApplyFileFlag(FileOpenFlags &flags, DUCKDB_V2_FILE_FLAG flag) {
 	case DUCKDB_V2_FILE_FLAG_DISABLE_LOGGING:
 		flags |= FileOpenFlags::FILE_FLAGS_DISABLE_LOGGING;
 		break;
+	case DUCKDB_V2_FILE_FLAG_NULL_IF_NOT_EXISTS:
+		flags |= FileOpenFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS;
+		break;
 	default:
 		// Includes FILE_FLAG_INVALID, which names no behaviour.
 		throw InvalidInputException("'%d' is not a file flag.", static_cast<int>(flag));
@@ -154,6 +157,9 @@ DUCKDB_V2_ERROR duckdb_v2_file_system_open(duckdb_v2_file_system_handle file_sys
 		// The context's own FileSystem passes its context itself, which is how a remote file system reaches
 		// settings and secrets.
 		auto handle = slot.fs.OpenFile(info, open_flags);
+		if (!handle && open_flags.ReturnNullIfNotExists()) {
+			throw duckdb::FileNotFoundException("File \"%s\" does not exist", info.path);
+		}
 		if (!handle) {
 			throw duckdb::IOException("Failed to open file: %s", info.path);
 		}
@@ -281,6 +287,37 @@ DUCKDB_V2_ERROR duckdb_v2_file_system_path_expand(duckdb_v2_file_system_handle f
 			expanded = slot.fs.ExpandPath(duckdb::string(Convert(path, path_length)));
 		}
 		InvokeTextSink(sink, expanded, user_data);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_file_system_path_canonicalize(duckdb_v2_file_system_handle file_system, const char *path,
+                                                        idx_t path_length, duckdb_v2_text_sink_fn sink, void *user_data,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(file_system);
+	DUCKDB_CHECK_STR_ARG(path, path_length);
+	DUCKDB_CHECK_ARG(sink);
+	return WithErrorHandler(err, [&]() {
+		duckdb::string canonical;
+		{
+			auto &slot = *Convert(file_system);
+			CV2FileSystemOperation operation(slot);
+			canonical = slot.fs.CanonicalizePath(duckdb::string(Convert(path, path_length)));
+		}
+		InvokeTextSink(sink, canonical, user_data);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_file_system_path_can_access(duckdb_v2_file_system_handle file_system, const char *path,
+                                                      idx_t path_length, bool *out_can_access,
+                                                      duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(file_system);
+	DUCKDB_CHECK_STR_ARG(path, path_length);
+	DUCKDB_CHECK_ARG(out_can_access);
+	return WithErrorHandler(err, [&]() {
+		auto &slot = *Convert(file_system);
+		auto &config = duckdb::DBConfig::GetConfig(slot.query.GetDatabase());
+		*out_can_access = config.CanAccessFile(slot.query, duckdb::string(Convert(path, path_length)),
+		                                       duckdb::FileType::FILE_TYPE_REGULAR);
 	});
 }
 
@@ -420,7 +457,7 @@ DUCKDB_V2_ERROR duckdb_v2_file_read_at(duckdb_v2_file_handle file, void *buffer,
 		// Reading a file that cannot seek would move its position.
 		RequireSeekable(f, "read");
 		// A registered file system reads like pread, and says where the file ends without being asked its size.
-		if (auto read = TryReadVirtualFileAt(f.Handle(), buffer, buffer_size, location)) {
+		if (auto read = TryReadVirtualFileAt(f.query, f.Handle(), buffer, buffer_size, location)) {
 			*bytes_read = *read;
 			return;
 		}

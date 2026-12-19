@@ -113,8 +113,9 @@ handles:
     description: |
       A borrowed opaque handle to what every file system operation has in common, passed first to every callback,
       followed by the handle of the operation itself. It provides access to the file system's user data, to the engine's
-      file system for delegation, and to the context of the query performing the operation when there is one. Anything a
-      file callback needs about its file -- the path, the flags -- the "open" callback stashes in the per-file state.
+      file system for delegation, and to the context of the operation: that of the client performing it, or else that of
+      the database. Anything a file callback needs about its file -- the path, the flags -- the "open" callback stashes
+      in the per-file state.
 
   vfs_claim_info:
     description: |
@@ -130,7 +131,8 @@ handles:
 
   vfs_glob_info:
     description: |
-      A borrowed opaque handle to one glob operation.
+      A borrowed opaque handle to one glob operation. The glob callback can answer it lazily with
+      `[[vfs_glob_set_lazy_listing]]`.
 
   vfs_remove_file_info:
     description: |
@@ -231,8 +233,8 @@ callbacks:
 
       It receives what `[[file_system_open]]` takes: the path, the flags as a complete list, and the metadata
       accompanying the open. The context of the query opening the file is read from `info`. A file the engine shares
-      between clients, such as an attached database or its WAL, outlives the query that opens it, so its open has no
-      context: `[[vfs_info_try_get_context]]` returns null, and a callback that delegates uses
+      between clients, such as an attached database or its WAL, outlives the query that opens it: its open receives the
+      context of the client that opens it, which must not be kept past the open, and a callback that delegates uses
       `[[vfs_info_get_file_system]]`. On success the callback attaches per-file state via `[[vfs_file_open_set_data]]`,
       which every other file callback then receives, and reports any property of the file via
       `[[vfs_file_open_set_property]]`. What the open learned about the file it reports through `out_metadata`. For a
@@ -276,7 +278,8 @@ callbacks:
           locked for as long as it is open, which a file system that can lock should honour, and `FILE_FLAG_PRIVATE`
           that a file it creates is to be readable and writable by its owner only. `FILE_FLAG_DISABLE_LOGGING` marks a
           file the engine writes its log to; an overlay must pass it on, or the open underneath logs while the log
-          waits.
+          waits. `FILE_FLAG_NULL_IF_NOT_EXISTS` says that the caller takes a missing file as no file: report it as
+          `ERROR_IO_FILE_NOT_FOUND` then, also where the file system would otherwise report it as another error.
       flag_count:
         type: idx
         description: The number of flags.
@@ -673,6 +676,47 @@ callbacks:
           Receives the matching files: an owned listing the callback creates with `[[file_listing_create]]` and fills
           in. Starts out null, and left null nothing matched. Owned by the engine from here on, also when the callback
           fails.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to use to report errors that occur during the callback.
+    return_type: void
+
+  vfs_glob_next_callback:
+    description: |
+      Resolves the next batch of files of a lazy glob.
+
+      A "glob" callback that cannot know all its matches cheaply, such as the listing of an object store that returns
+      them a page at a time, hands the engine this callback with `[[vfs_glob_set_lazy_listing]]` instead of a listing.
+      The engine then calls it only as far as the query needs matches, so a `LIMIT` stops the listing early. It reports
+      the next batch of matches in `listing`, in the order the files are to be read, and in `has_more` whether another
+      batch can follow. Calls of one glob never run concurrently, but may run on different threads, and a call can come
+      after the "glob" callback returned. It may report an empty batch while more follow.
+    parameters:
+      info:
+        type: vfs_info
+        description: Borrowed opaque handle to the shared info of the operation. Valid only for the duration of the
+          callback.
+      op_info:
+        type: vfs_glob_info
+        description: Borrowed opaque handle to this glob operation. Valid only for the duration of the callback.
+      data:
+        type: void
+        indirection: 1
+        description: The state attached with `[[vfs_glob_set_lazy_listing]]`. Never null.
+      listing:
+        type: file_listing
+        indirection: 1
+        kind: OUT
+        description: |
+          Receives the next batch: an owned listing the callback creates with `[[file_listing_create]]` and fills in.
+          Starts out null, and left null the batch is empty. Owned by the engine from here on, also when the callback
+          fails.
+      has_more:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether another batch may follow. Starts out false, which ends the glob.
       err:
         type: error_info
         indirection: 1
@@ -1438,11 +1482,39 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vfs_glob_set_lazy_listing:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-11"]
+    description: |
+      Answers the glob lazily: the engine asks `next` for batches of matches as the query consumes them, instead of
+      reading a listing the "glob" callback fills in.
+
+      Call it from the "glob" callback, which then leaves its listing null. The opaque handle bundles the state `next`
+      receives with an optional destructor, invoked once the engine is done with the glob, also when the query stops
+      reading it early. Calling this again destroys the previous state and replaces it.
+    parameters:
+      op_info:
+        type: vfs_glob_info
+        description: The glob info handle of the "glob" callback.
+      next:
+        type: vfs_glob_next_callback
+        description: The callback that reports the next batch of matches.
+      data:
+        type: opaque
+        indirection: 1
+        description: Opaque handle bundling the state of the glob plus an optional destructor.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vfs_info_try_get_context:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-09-16"]
     description: |
-      Retrieves the context of the query performing the operation, if there is one.
+      Retrieves the context of the operation: that of the client performing it, or else that of the database.
 
       The context is how a backend reaches the settings and secrets of the client performing the operation. An operation
       the engine performs for a query receives the query's context, also one as the query ends, such as writing its
@@ -1452,15 +1524,20 @@ functions:
       context: a call through it joins the connection's transaction, or runs in one of its own when there is none. That
       file system is for use outside the connection's queries: a callback of a query on the connection uses the file
       system of the context it receives instead. The open of a file the engine shares between clients, such as an
-      attached database or its WAL, returns null, since that file outlives the query that opens it, and so does an
-      operation that no client performs, such as one through `[[vfs_info_get_file_system]]`.
+      attached database or its WAL, receives the context of the client that opens it. The file outlives that client, so
+      the context, and anything borrowed from it, must not be kept past the open.
+
+      An operation that no client performs receives the context of the database, of scope `CONTEXT_SCOPE_INSTANCE` (see
+      `[[context_get_scope]]`): one through `[[vfs_info_get_file_system]]`, a claim, a read or write the engine performs
+      for no client, and the file callbacks other than "read at" and "write at" (close, abort, sync, truncate and stat),
+      since the engine does not yet pass a client to those. It reads the global settings and the committed secrets, has
+      no transaction, and is valid for as long as the registered file system is. The "read at" and "write at" callbacks
+      of a read or write the engine performs for a client receive that client's context.
 
       A call through the connection's context takes the connection's lock, which a query on the connection holds while
       it calls into the file system. A file system must therefore not hold a lock of its own across a call through the
       context: the call would wait for the query, and the query for that lock. Make the call first, as the secret lookup
       of an open, and take the lock afterwards.
-
-      Always null in the file callbacks: the engine does not yet pass a context to individual file operations.
     parameters:
       info:
         type: vfs_info
@@ -1469,8 +1546,7 @@ functions:
         type: context
         indirection: 1
         kind: OUT
-        description: Receives the borrowed context, or null if no client performs the operation, it opens a file shared
-          between clients, or it is a file callback.
+        description: Receives the borrowed context, that of the database if no client performs the operation.
       err:
         type: error_info
         indirection: 1

@@ -83,9 +83,9 @@ public:
 	}
 
 	void WithContext(const std::function<void(ClientContext &)> &fn) override {
-		auto &transaction = context.transaction;
+		auto &transaction = client->transaction;
 		if (transaction.HasActiveTransaction() || !transaction.IsAutoCommit()) {
-			fn(context);
+			fn(*client);
 			return;
 		}
 		if (transaction.IsEnding()) {
@@ -95,7 +95,7 @@ public:
 		}
 		transaction.BeginTransaction();
 		try {
-			fn(context);
+			fn(*client);
 		} catch (std::exception &ex) {
 			ErrorData error(ex);
 			transaction.Rollback(error);
@@ -105,8 +105,8 @@ public:
 	}
 };
 
-// What every callback receives about the operation it serves: the context when there is one, and the way back to
-// the file system.
+// What every callback receives about the operation it serves: the context of its client, or of the database when no
+// client performs it, and the way back to the file system.
 class CV2VirtualFileSystemInfo {
 public:
 	optional_ptr<Context> context;
@@ -119,7 +119,7 @@ public:
 	auto ContextHandle() -> duckdb_v2_context_handle {
 		auto client = context ? context->TryGetClientContext() : nullptr;
 		if (!client) {
-			return nullptr;
+			return InstanceContextHandle();
 		}
 		if (!context_handle) {
 			// Only a caller outside the client's queries may take the client's lock: the engine already holds it.
@@ -131,9 +131,12 @@ public:
 		}
 		return Convert(context_handle.get());
 	}
+
+	auto InstanceContextHandle() -> duckdb_v2_context_handle;
 };
 
-// The per-operation handle of every callback but open. Nothing in it yet, so one shared instance serves them all.
+// The per-operation handle of every callback but open and glob. Nothing in it yet, so one shared instance serves them
+// all.
 struct CV2VirtualFileOperationInfo {};
 
 template <class HANDLE>
@@ -173,7 +176,7 @@ public:
 	FileMetadata metadata;
 	//! Whether the file was written or truncated since, which makes that metadata stale.
 	std::atomic<bool> written {false};
-	//! What the file callbacks receive. Without a per-call context from the engine it is fixed for the file's life.
+	//! What the file callbacks that are given no context receive: close, abort, sync, truncate and stat.
 	CV2VirtualFileSystemInfo op_info;
 };
 
@@ -186,6 +189,19 @@ public:
 	bool is_on_disk = false;
 };
 
+// The glob callback's own handle: the glob request it answers, which may turn lazy.
+class CV2VirtualFileGlobInfo {
+public:
+	CV2UserData data;
+	duckdb_v2_vfs_glob_next_callback_fn next = nullptr;
+};
+
+static auto Convert(duckdb_v2_vfs_glob_info_handle info) -> CV2VirtualFileGlobInfo * {
+	return reinterpret_cast<CV2VirtualFileGlobInfo *>(info);
+}
+static auto Convert(CV2VirtualFileGlobInfo *info) -> duckdb_v2_vfs_glob_info_handle {
+	return reinterpret_cast<duckdb_v2_vfs_glob_info_handle>(info);
+}
 static auto Convert(duckdb_v2_vfs_info_handle info) -> CV2VirtualFileSystemInfo * {
 	return reinterpret_cast<CV2VirtualFileSystemInfo *>(info);
 }
@@ -302,8 +318,7 @@ protected:
 		}
 
 		CV2VirtualFileOpenInfo info;
-		// A handle shared between clients outlives the client opening it, so its open must not see that client.
-		auto system_info = SystemInfo(flags.MultiClientAccess() ? nullptr : &context);
+		auto system_info = SystemInfo(&context);
 		auto flag_list = FlagList(flags);
 		// What a listing knew about the file and the caller's hints, for the callback to read.
 		auto metadata = CV2FileMetadata::FromOptions(file);
@@ -383,11 +398,37 @@ public:
 	//===--------------------------------------------------------------------===//
 	// I/O
 	//===--------------------------------------------------------------------===//
-	void Read(FileHandle &handle_p, void *buffer, int64_t nr_bytes, idx_t location) override {
+	void Read(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override {
+		ReadFully(nullptr, handle, buffer, nr_bytes, location);
+	}
+	void Read(Context &context, FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override {
+		ReadFully(&context, handle, buffer, nr_bytes, location);
+	}
+	void Write(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override {
+		WriteFully(nullptr, handle, buffer, nr_bytes, location);
+	}
+	void Write(Context &context, FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override {
+		WriteFully(&context, handle, buffer, nr_bytes, location);
+	}
+	int64_t Read(FileHandle &handle, void *buffer, int64_t nr_bytes) override {
+		return ReadSequential(nullptr, handle, buffer, nr_bytes);
+	}
+	int64_t Read(Context &context, FileHandle &handle, void *buffer, int64_t nr_bytes) override {
+		return ReadSequential(&context, handle, buffer, nr_bytes);
+	}
+	int64_t Write(FileHandle &handle, void *buffer, int64_t nr_bytes) override {
+		return WriteSequential(nullptr, handle, buffer, nr_bytes);
+	}
+	int64_t Write(Context &context, FileHandle &handle, void *buffer, int64_t nr_bytes) override {
+		return WriteSequential(&context, handle, buffer, nr_bytes);
+	}
+
+	void ReadFully(optional_ptr<Context> context, FileHandle &handle_p, void *buffer, int64_t nr_bytes,
+	               idx_t location) {
 		auto &handle = handle_p.Cast<CV2VirtualFile>();
 		auto total = NumericCast<idx_t>(nr_bytes);
 		// The engine's contract here is all or nothing.
-		auto done = ReadUpTo(handle, buffer, total, location);
+		auto done = ReadUpTo(context, handle, buffer, total, location);
 		if (done < total) {
 			throw IOException("Could not read all bytes from file \"%s\": wanted %llu bytes at offset %llu, but "
 			                  "the file ended after %llu",
@@ -396,12 +437,12 @@ public:
 	}
 
 	//! Reads at an offset until the buffer is full or the file ends, which is what `file_read_at` promises.
-	idx_t ReadUpTo(CV2VirtualFile &handle, void *buffer, idx_t total, idx_t location) {
+	idx_t ReadUpTo(optional_ptr<Context> context, CV2VirtualFile &handle, void *buffer, idx_t total, idx_t location) {
 		auto *out = static_cast<data_ptr_t>(buffer);
 		// The callback may come up short anywhere, and only a zero says that the file ended.
 		idx_t done = 0;
 		while (done < total) {
-			auto read = ReadAt(handle, out + done, total - done, location + done);
+			auto read = ReadAt(context, handle, out + done, total - done, location + done);
 			if (read == 0) {
 				break;
 			}
@@ -410,14 +451,15 @@ public:
 		return done;
 	}
 
-	void Write(FileHandle &handle_p, void *buffer, int64_t nr_bytes, idx_t location) override {
+	void WriteFully(optional_ptr<Context> context, FileHandle &handle_p, void *buffer, int64_t nr_bytes,
+	                idx_t location) {
 		auto &handle = handle_p.Cast<CV2VirtualFile>();
 		auto total = NumericCast<idx_t>(nr_bytes);
 		auto *data = static_cast<const_data_ptr_t>(buffer);
 		// The callback may come up short; the engine's contract here is all or nothing.
 		idx_t done = 0;
 		while (done < total) {
-			auto written = WriteAt(handle, data + done, total - done, location + done);
+			auto written = WriteAt(context, handle, data + done, total - done, location + done);
 			if (written == 0) {
 				throw IOException("Could not write all bytes to file \"%s\": wanted %llu bytes, but only %llu could "
 				                  "be written",
@@ -428,21 +470,21 @@ public:
 	}
 
 	// The file system keeps no cursor: the engine's sequential reads and writes are served at a position kept here.
-	int64_t Read(FileHandle &handle_p, void *buffer, int64_t nr_bytes) override {
+	int64_t ReadSequential(optional_ptr<Context> context, FileHandle &handle_p, void *buffer, int64_t nr_bytes) {
 		auto &handle = handle_p.Cast<CV2VirtualFile>();
 		// One offset read at the position: short reads and a zero at the end are what the engine wants.
-		auto bytes_read = ReadAt(handle, buffer, NumericCast<idx_t>(nr_bytes), handle.position);
+		auto bytes_read = ReadAt(context, handle, buffer, NumericCast<idx_t>(nr_bytes), handle.position);
 		if (handle.is_seekable) {
 			handle.position += bytes_read;
 		}
 		return NumericCast<int64_t>(bytes_read);
 	}
 
-	int64_t Write(FileHandle &handle_p, void *buffer, int64_t nr_bytes) override {
+	int64_t WriteSequential(optional_ptr<Context> context, FileHandle &handle_p, void *buffer, int64_t nr_bytes) {
 		auto &handle = handle_p.Cast<CV2VirtualFile>();
 		// Every sequential write to a file opened for appending lands at its end.
 		auto location = handle.flags.OpenForAppending() ? handle.end.load() : handle.position;
-		Write(handle, buffer, nr_bytes, location);
+		WriteFully(context, handle, buffer, nr_bytes, location);
 		if (handle.is_seekable) {
 			handle.position = location + NumericCast<idx_t>(nr_bytes);
 		}
@@ -679,12 +721,22 @@ protected:
 		if (cb.glob) {
 			unique_ptr<CV2FileListing> listing;
 			auto pattern = SystemInfo(&context);
+			CV2VirtualFileGlobInfo glob_info;
 			VfsInvokeCallback([&](duckdb_v2_error_info_handle err) {
 				duckdb_v2_file_listing_handle out_listing = nullptr;
-				cb.glob(Convert(&pattern), EmptyOperationInfo<duckdb_v2_vfs_glob_info_handle>(), path.data(),
-				        path.size(), &out_listing, &err);
+				cb.glob(Convert(&pattern), Convert(&glob_info), path.data(), path.size(), &out_listing, &err);
 				listing = AdoptReported(out_listing);
 			});
+			if (glob_info.next) {
+				// A listing reported next to a lazy one comes first.
+				auto lazy = make_uniq<LazyGlobList>(*this, &context, std::move(glob_info));
+				if (listing) {
+					for (auto &entry : listing->entries) {
+						lazy->AddExpanded(ToOpenFileInfo(entry));
+					}
+				}
+				return std::move(lazy);
+			}
 			if (listing) {
 				for (auto &entry : listing->entries) {
 					result.push_back(ToOpenFileInfo(entry));
@@ -701,10 +753,21 @@ protected:
 public:
 	CV2VirtualFileSystemConfig config;
 
+	//! The context of the database, for an operation no client performs: one for the life of this file system, built
+	//! the first time a callback asks for it.
+	CV2Context &InstanceContext() {
+		lock_guard<mutex> guard(delegate_lock);
+		if (!instance_context) {
+			instance_context = make_uniq<CV2InstanceContext>(db);
+		}
+		return *instance_context;
+	}
+
 private:
 	DatabaseInstance &db;
 	mutex delegate_lock;
 	unique_ptr<CV2FileSystem> delegate;
+	unique_ptr<CV2InstanceContext> instance_context;
 
 	template <class FN>
 	void RequireCallback(FN callback, const char *what) const {
@@ -712,6 +775,45 @@ private:
 			throw NotImplementedException("File system \"%s\" has no \"%s\" callback", config.name, what);
 		}
 	}
+
+	//! The matches of a glob, asked for batch by batch as the query consumes them.
+	class LazyGlobList final : public LazyMultiFileList {
+	public:
+		LazyGlobList(CV2VirtualFileSystem &owner_p, optional_ptr<Context> context, CV2VirtualFileGlobInfo glob_p)
+		    : LazyMultiFileList(context), owner(owner_p), glob(std::move(glob_p)) {
+		}
+
+		void AddExpanded(OpenFileInfo file) {
+			expanded_files.push_back(std::move(file));
+		}
+
+	protected:
+		bool ExpandNextPath() const override {
+			if (finished) {
+				return false;
+			}
+			auto info = owner.SystemInfo(services);
+			unique_ptr<CV2FileListing> listing;
+			bool has_more = false;
+			VfsInvokeCallback([&](duckdb_v2_error_info_handle err) {
+				duckdb_v2_file_listing_handle out_listing = nullptr;
+				glob.next(Convert(&info), Convert(&glob), glob.data.GetData(), &out_listing, &has_more, &err);
+				listing = AdoptReported(out_listing);
+			});
+			finished = !has_more;
+			if (listing) {
+				for (auto &entry : listing->entries) {
+					expanded_files.push_back(ToOpenFileInfo(entry));
+				}
+			}
+			return true;
+		}
+
+	private:
+		CV2VirtualFileSystem &owner;
+		mutable CV2VirtualFileGlobInfo glob;
+		mutable bool finished = false;
+	};
 
 	CV2VirtualFileSystemInfo SystemInfo(optional_ptr<Context> context) {
 		CV2VirtualFileSystemInfo info;
@@ -746,15 +848,16 @@ private:
 		}
 	}
 
-	idx_t ReadAt(CV2VirtualFile &handle, void *buffer, idx_t count, idx_t location) {
+	idx_t ReadAt(optional_ptr<Context> context, CV2VirtualFile &handle, void *buffer, idx_t count, idx_t location) {
 		auto &cb = config.callbacks;
 		RequireOpen(handle, "read");
 		RequireCallback(cb.read_at, "read at");
 		RequireSequential(handle, "read", location);
 		idx_t bytes_read = 0;
 		VfsInvokeCallback([&](duckdb_v2_error_info_handle err) {
-			cb.read_at(Convert(&handle.op_info), EmptyOperationInfo<duckdb_v2_vfs_file_read_at_info_handle>(),
-			           handle.Data(), buffer, count, location, &bytes_read, &err);
+			auto info = SystemInfo(context);
+			cb.read_at(Convert(&info), EmptyOperationInfo<duckdb_v2_vfs_file_read_at_info_handle>(), handle.Data(),
+			           buffer, count, location, &bytes_read, &err);
 		});
 		if (bytes_read > count) {
 			throw IOException("The read at callback of file system \"%s\" reported %llu bytes read into a buffer "
@@ -768,7 +871,8 @@ private:
 		return bytes_read;
 	}
 
-	idx_t WriteAt(CV2VirtualFile &handle, const_data_ptr_t buffer, idx_t count, idx_t location) {
+	idx_t WriteAt(optional_ptr<Context> context, CV2VirtualFile &handle, const_data_ptr_t buffer, idx_t count,
+	              idx_t location) {
 		auto &cb = config.callbacks;
 		RequireOpen(handle, "write");
 		RequireCallback(cb.write_at, "write at");
@@ -776,8 +880,9 @@ private:
 		handle.written = true;
 		idx_t written = 0;
 		VfsInvokeCallback([&](duckdb_v2_error_info_handle err) {
-			cb.write_at(Convert(&handle.op_info), EmptyOperationInfo<duckdb_v2_vfs_file_write_at_info_handle>(),
-			            handle.Data(), buffer, count, location, &written, &err);
+			auto info = SystemInfo(context);
+			cb.write_at(Convert(&info), EmptyOperationInfo<duckdb_v2_vfs_file_write_at_info_handle>(), handle.Data(),
+			            buffer, count, location, &written, &err);
 		});
 		if (written > count) {
 			throw IOException("The write at callback of file system \"%s\" reported %llu bytes written from a "
@@ -912,6 +1017,10 @@ void CV2VirtualFile::Close() {
 	file_system.Cast<CV2VirtualFileSystem>().CloseFile(*this);
 }
 
+auto CV2VirtualFileSystemInfo::InstanceContextHandle() -> duckdb_v2_context_handle {
+	return Convert(&owner->InstanceContext());
+}
+
 // The builder. Holds the configuration until registration copies it into a fresh engine-side file system.
 class CV2VirtualFileSystemBuilder {
 public:
@@ -976,6 +1085,8 @@ static idx_t FileFlagBit(DUCKDB_V2_FILE_FLAG flag) {
 		return FileOpenFlags::FILE_FLAGS_PRIVATE;
 	case DUCKDB_V2_FILE_FLAG_DISABLE_LOGGING:
 		return FileOpenFlags::FILE_FLAGS_DISABLE_LOGGING;
+	case DUCKDB_V2_FILE_FLAG_NULL_IF_NOT_EXISTS:
+		return FileOpenFlags::FILE_FLAGS_NULL_IF_NOT_EXISTS;
 	default:
 		// Includes FILE_FLAG_INVALID, which names no behaviour.
 		throw InvalidInputException("'%d' is not a file flag.", static_cast<int>(flag));
@@ -1005,7 +1116,8 @@ static vector<DUCKDB_V2_FILE_FLAG> FlagList(const FileOpenFlags &flags) {
 	                                                    DUCKDB_V2_FILE_FLAG_SHARED_LOCK,
 	                                                    DUCKDB_V2_FILE_FLAG_EXCLUSIVE_LOCK,
 	                                                    DUCKDB_V2_FILE_FLAG_PRIVATE,
-	                                                    DUCKDB_V2_FILE_FLAG_DISABLE_LOGGING};
+	                                                    DUCKDB_V2_FILE_FLAG_DISABLE_LOGGING,
+	                                                    DUCKDB_V2_FILE_FLAG_NULL_IF_NOT_EXISTS};
 	vector<DUCKDB_V2_FILE_FLAG> result;
 	for (auto flag : ALL_FLAGS) {
 		if (HasFlag(flags, flag)) {
@@ -1015,13 +1127,13 @@ static vector<DUCKDB_V2_FILE_FLAG> FlagList(const FileOpenFlags &flags) {
 	return result;
 }
 
-optional<idx_t> TryReadVirtualFileAt(FileHandle &handle, void *buffer, idx_t count, idx_t location) {
+optional<idx_t> TryReadVirtualFileAt(Context &context, FileHandle &handle, void *buffer, idx_t count, idx_t location) {
 	// Every handle this file system opens is a CV2VirtualFile.
 	if (!handle.file_system.IsCAPIFileSystem()) {
 		return nullopt;
 	}
 	auto &file = handle.Cast<CV2VirtualFile>();
-	return file.file_system.Cast<CV2VirtualFileSystem>().ReadUpTo(file, buffer, count, location);
+	return file.file_system.Cast<CV2VirtualFileSystem>().ReadUpTo(&context, file, buffer, count, location);
 }
 
 } // namespace duckdb::capiv2
@@ -1248,6 +1360,19 @@ DUCKDB_V2_ERROR duckdb_v2_vfs_info_get_file_system(duckdb_v2_vfs_info_handle inf
 	DUCKDB_CHECK_ARG(file_system);
 	*file_system = nullptr;
 	return WithErrorHandler(err, [&]() { *file_system = Convert(&Convert(info)->owner->Delegate()); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vfs_glob_set_lazy_listing(duckdb_v2_vfs_glob_info_handle op_info,
+                                                    duckdb_v2_vfs_glob_next_callback_fn next, duckdb_v2_opaque *data,
+                                                    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(op_info);
+	DUCKDB_CHECK_ARG(next);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() {
+		auto &glob = *Convert(op_info);
+		glob.data = CV2UserData(data->ptr, data->destroy, data->equals);
+		glob.next = next;
+	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vfs_info_try_get_context(duckdb_v2_vfs_info_handle info, duckdb_v2_context_handle *context,

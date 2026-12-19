@@ -222,6 +222,10 @@ TEST_CASE("V2 file system: open refusals", "[capi_v2][file_system]") {
 	auto missing = duckdb::TestCreatePath("v2_fs_missing.bin");
 	REQUIRE(FsTryOpen(fs, missing, {DUCKDB_V2_FILE_FLAG_READ}, &handle) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(handle == nullptr);
+	// A caller that takes a missing file as no file still learns that it is missing.
+	REQUIRE(FsTryOpen(fs, missing, {DUCKDB_V2_FILE_FLAG_READ, DUCKDB_V2_FILE_FLAG_NULL_IF_NOT_EXISTS}, &handle) ==
+	        DUCKDB_V2_ERROR_IO_FILE_NOT_FOUND);
+	REQUIRE(handle == nullptr);
 
 	// An open without flags cannot say whether the file is being read or written.
 	auto path = duckdb::TestCreatePath("v2_fs_flags.bin");
@@ -768,6 +772,21 @@ TEST_CASE("V2 file system: path queries", "[capi_v2][file_system]") {
 	REQUIRE(expand("~/book.xlsx") == "/v2_home/book.xlsx");
 	REQUIRE(expand("/abs/book.xlsx") == "/abs/book.xlsx");
 
+	// A relative path becomes absolute, and an absolute one stays as it is.
+	auto canonicalize = [&](const std::string &path) {
+		TextSinkTarget target;
+		REQUIRE(duckdb_v2_file_system_path_canonicalize(fs, path.data(), path.size(), AppendToString, &target,
+		                                                nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(target.calls == 1);
+		return target.text;
+	};
+	REQUIRE(canonicalize("/abs/book.xlsx") == "/abs/book.xlsx");
+	REQUIRE(canonicalize("~/book.xlsx") == "/v2_home/book.xlsx");
+	auto relative = canonicalize("relative/book.xlsx");
+	REQUIRE(relative.size() > std::string("relative/book.xlsx").size());
+	REQUIRE(relative.front() == '/');
+	REQUIRE(relative.find("relative/book.xlsx") == relative.size() - std::string("relative/book.xlsx").size());
+
 	auto path_str = std::string_view(path);
 	bool out = false;
 	REQUIRE(duckdb_v2_file_system_path_exists(nullptr, path_str.data(), path_str.size(), &out, nullptr) ==
@@ -776,6 +795,29 @@ TEST_CASE("V2 file system: path queries", "[capi_v2][file_system]") {
 	        DUCKDB_V2_ERROR_INPUT_INVALID);
 	REQUIRE(duckdb_v2_file_system_path_expand(fs, path_str.data(), path_str.size(), nullptr, nullptr, nullptr) ==
 	        DUCKDB_V2_ERROR_INPUT_INVALID);
+}
+
+TEST_CASE("V2 file system: path_can_access follows the access configuration", "[capi_v2][file_system]") {
+	EnvFixture fx;
+	auto fs = FsOf(fx.conn);
+	auto can_access = [&](const std::string &path) {
+		bool result = false;
+		REQUIRE(duckdb_v2_file_system_path_can_access(fs, path.data(), path.size(), &result, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+		return result;
+	};
+	auto run = [&](const char *sql) {
+		duckdb_v2_result_handle result = nullptr;
+		REQUIRE(Query(fx.conn, sql, &result) == DUCKDB_V2_ERROR_NONE);
+		DrainRowCount(result);
+		duckdb_v2_result_destroy(&result);
+	};
+	REQUIRE(can_access("s3://bucket/key"));
+	run("SET allowed_directories = ['s3://allowed/']");
+	run("SET enable_external_access = false");
+	REQUIRE(can_access("s3://allowed/key"));
+	REQUIRE_FALSE(can_access("s3://other/key"));
+	REQUIRE_FALSE(can_access("s3://allowed/../other/key"));
 }
 
 namespace {

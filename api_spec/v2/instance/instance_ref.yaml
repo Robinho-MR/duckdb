@@ -5,10 +5,10 @@ module: instance reference
 # know. A reference does not keep the instance open: once the instance closes, every call through the reference fails
 # with `ERROR_CONFIGURATION_INVALID`.
 #
-# An HTTP request is built with `[[http_request_create]]` and sent through the HTTP layer of the instance (httpfs when
-# loaded): with `[[context_http_request]]` from a callback, with the HTTP settings and log of the connection, or with
-# `[[instance_ref_http_request]]` from any thread, with the global ones. A request is not interrupted with the
-# query that sends it: it ends with the HTTP timeouts of its settings.
+# An HTTP request is built with `[[http_request_create]]` and sent through the HTTP layer of the instance (the client
+# an extension registered, e.g. httpfs): with `[[context_http_request]]` from a callback, with the HTTP settings and
+# log of the connection, or with `[[instance_ref_http_request]]` from any thread, with the global ones. A request is
+# not interrupted with the query that sends it: it ends with the HTTP timeouts of its settings.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Enums
@@ -35,6 +35,9 @@ enums:
       HTTP_METHOD_OPTIONS:
         value: 5
         description: OPTIONS.
+      HTTP_METHOD_PATCH:
+        value: 6
+        description: PATCH.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Handles
@@ -240,7 +243,7 @@ functions:
       - ["unstable", "v2.1.0", "2026-12-17"]
     description: |
       Reads the name of the HTTP layer requests go through: `Built-In` for DuckDB's own, which sends GET requests only,
-      or the name an extension such as httpfs gives its own.
+      or the name of the client an extension such as httpfs registered with `[[extension_register_http_client]]`.
 
       Writes into a caller-supplied buffer exactly like `[[value_to_string]]`: pass `out_name = NULL` to receive the
       required length, otherwise out_capacity must be at least `out_length + 1` or the call returns
@@ -348,7 +351,7 @@ functions:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-17"]
     description: |
-      Sets the body of a POST or PUT request, and for a PUT its content type. Other methods send no body.
+      Sets the body of a POST, PUT or PATCH request, and for PUT and PATCH its content type. Other methods send no body.
     role: setter
     belongs_to: http_request
     parameters:
@@ -369,7 +372,7 @@ functions:
         indirection: 1
         const: true
         kind: IN
-        description: "The content type of a PUT body; ignored for POST. Borrowed and copied."
+        description: "The content type of a PUT or PATCH body; ignored for POST. Borrowed and copied."
       content_type_length:
         type: idx
         description: The length of `content_type` in bytes. `content_type` may be NULL only when this is 0.
