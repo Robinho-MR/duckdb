@@ -644,3 +644,74 @@ TEST_CASE("Stable C++API: a scalar function maintains index keys without a conte
 	REQUIRE(get_context_threw);
 	REQUIRE(CollectBigints(conn.Execute("SELECT ctx_ten(i) FROM t ORDER BY i")) == std::vector<int64_t> {10, 20, 30});
 }
+
+namespace {
+
+// type_name(x): the name of the argument's type, folded to a constant at bind
+void TypeNameBind(ScalarFunction::BindInput &input) {
+	const auto type = input.GetArgType(0);
+	input.ReplaceWithConstant(Value::Create(input.GetContext().GetFactory(), varchar_t(type.ToText())));
+}
+
+// as_type(x, witness): x cast to the type of witness
+void AsTypeResolveTypes(ScalarFunction::ResolveTypesInput &input) {
+	input.SetReturnType(input.GetArgType(1));
+}
+
+void AsTypeBind(ScalarFunction::BindInput &input) {
+	input.ReplaceWithCast(0, input.GetArgType(1));
+}
+
+void TwiceBind(ScalarFunction::BindInput &input) {
+	input.ReplaceWithCast(0, input.GetArgType(0));
+	input.ReplaceCall("abs", {0});
+}
+
+void NotExecuted(ScalarFunction::ExecInput &) {
+	throw InvalidInputException("the call is replaced at bind and never executed");
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a bind folds the call to a constant or a cast", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	auto type_name = ScalarFunction::Create(factory);
+	type_name.SetName("type_name").SetBindCallback(TypeNameBind).SetExecCallback(NotExecuted);
+	type_name.GetSignature()
+	    .AddParameter("x", factory.CreateType(LogicalTypeId::ANY))
+	    .SetReturnType(factory.ParseType("VARCHAR"));
+	conn.Register(type_name);
+	auto as_type = ScalarFunction::Create(factory);
+	as_type.SetName("as_type").SetResolveTypesCallback(AsTypeResolveTypes).SetBindCallback(AsTypeBind);
+	as_type.SetExecCallback(NotExecuted);
+	as_type.GetSignature()
+	    .AddParameter("x", factory.CreateType(LogicalTypeId::ANY))
+	    .AddParameter("witness", factory.CreateType(LogicalTypeId::ANY))
+	    .SetReturnType(factory.CreateType(LogicalTypeId::ANY));
+	conn.Register(as_type);
+	auto twice = ScalarFunction::Create(factory);
+	twice.SetName("twice").SetBindCallback(TwiceBind).SetExecCallback(NotExecuted);
+	twice.GetSignature().AddParameter("x", factory.ParseType("INTEGER")).SetReturnType(factory.ParseType("INTEGER"));
+	conn.Register(twice);
+
+	// the constant, also on a column, and where SQL requires a constant
+	REQUIRE(CollectStrings(conn.Execute("SELECT type_name(i) FROM range(3) t(i)")) ==
+	        std::vector<std::string> {"BIGINT", "BIGINT", "BIGINT"});
+	REQUIRE(CollectStrings(conn.Execute("SELECT type_name([{'a': 1}])")) ==
+	        std::vector<std::string> {"STRUCT(a INTEGER)[]"});
+	REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM range(10) GROUP BY type_name(range)")) ==
+	        std::vector<int64_t> {10});
+
+	// the cast: the result has the witness type, and a cast the engine lacks fails at bind
+	REQUIRE(CollectStrings(conn.Execute("SELECT typeof(as_type(42, NULL::VARCHAR)), as_type(42, NULL::VARCHAR)")) ==
+	        std::vector<std::string> {"VARCHAR"});
+	REQUIRE(CollectBigints(conn.Execute("SELECT as_type(i::INTEGER, 0::BIGINT) FROM range(2) t(i)")) ==
+	        std::vector<int64_t> {0, 1});
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT as_type([1], 0::INTEGER)").Drain(), Catch::Contains("Unimplemented"));
+
+	// a call is replaced once
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT twice(-3)").Drain(), Catch::Contains("already replaced"));
+}
