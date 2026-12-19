@@ -2892,6 +2892,16 @@ public:
 		return parallel && preserve_order && use_batch_index;
 	}
 
+	//! The lowest batch index not complete yet. A thread's own minimum is that of its last batch change, and a batch
+	//! sunk again after a task must see the threads that moved on since.
+	static optional_idx CurrentMinBatchIndex(ExecutionContext &context, const CV2VCatalogModifyLocalState &lstate) {
+		auto minimum = lstate.partition_info.min_batch_index;
+		if (!minimum.IsValid() || !context.pipeline || context.pipeline->IsExternalInput()) {
+			return minimum;
+		}
+		return MaxValue(minimum.GetIndex(), context.pipeline->GetMinimumBatchIndex());
+	}
+
 	bool IsSource() const override {
 		return true;
 	}
@@ -3049,7 +3059,7 @@ public:
 			}
 			if (HasBatchIndex()) {
 				info.batch_index = lstate.partition_info.batch_index;
-				info.min_batch_index = lstate.partition_info.min_batch_index;
+				info.min_batch_index = CurrentMinBatchIndex(context, lstate);
 			}
 			InvokeCatalogCallback(
 			    context.client, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
