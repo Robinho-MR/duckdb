@@ -1264,6 +1264,16 @@ static auto CV2BindTableScanReader(ClientContext &context, TableFunction &functi
 	return result;
 }
 
+//! The virtual columns of a scan of a catalog table: those of the table, and the empty column of the function
+template <bool EMPTY>
+static auto CV2TableScanVirtualColumns(ClientContext &, optional_ptr<FunctionData> bind_data) -> virtual_column_map_t {
+	auto result = bind_data->Cast<CV2TableFunctionData>().table->GetVirtualColumns();
+	if (EMPTY) {
+		result.insert(make_pair(COLUMN_IDENTIFIER_EMPTY, TableColumn("", LogicalType::BOOLEAN)));
+	}
+	return result;
+}
+
 auto CV2BindTableScan(ClientContext &context, TableFunction &function, TableCatalogEntry &table,
                       CV2TableScanBindResult bind) -> unique_ptr<FunctionData> {
 	auto &info = function.function_info->Cast<CV2TableFunctionInfo>();
@@ -1279,6 +1289,9 @@ auto CV2BindTableScan(ClientContext &context, TableFunction &function, TableCata
 		return CV2BindTableScanReader(context, function, table, std::move(result), std::move(bind));
 	}
 	result->table = table;
+	// The function's own virtual columns would hide those of the table, such as its rowid
+	function.get_virtual_columns =
+	    info.scan.empty_column ? CV2TableScanVirtualColumns<true> : CV2TableScanVirtualColumns<false>;
 	for (auto &column : table.GetColumns().Logical()) {
 		result->column_types.push_back(column.Type());
 		result->column_names.push_back(column.Name());
