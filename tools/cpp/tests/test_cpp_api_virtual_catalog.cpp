@@ -76,6 +76,8 @@ struct MemObserved {
 	//! Size requests that ran in a transaction the database began
 	int sizes_in_transaction = 0;
 	std::vector<std::string> alterations;
+	std::vector<std::string> comments;
+	std::vector<std::string> option_names;
 
 	int precommits = 0;
 	int commits_at_precommit = -1;
@@ -242,6 +244,7 @@ public:
 	void DropTable(VirtualTableEntry &table, TableDropInput &input) override;
 	void DropView(VirtualViewEntry &view, ViewDropInput &input) override;
 	void AlterTable(VirtualTableEntry &table, TableAlterInput &input) override;
+	void SetComment(VirtualCatalogEntry &entry, CommentInput &input) override;
 
 	MemDatabase &mem;
 	std::map<std::string, std::unique_ptr<MemTable>> tables;
@@ -256,6 +259,10 @@ public:
 		observed.attached_path = std::string(input.GetPath());
 		observed.attached_read_only = input.IsReadOnly();
 		observed.user_data_tag = input.GetUserData<MemUserData>().tag;
+		observed.option_names.clear();
+		for (auto option_name : input.GetOptionNames()) {
+			observed.option_names.emplace_back(option_name);
+		}
 
 		auto &factory = input.GetContext().GetFactory();
 		int64_t rows = 3;
@@ -621,6 +628,42 @@ void MemSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 	mem.dropped_entries.push_back(std::move(entry->second));
 	tables.erase(entry);
 	tables[std::string(altered->GetName())] = std::move(altered);
+}
+
+//! Records the comment with the one the entry had; the view `renamed` is rebuilt with it
+void MemSchema::SetComment(VirtualCatalogEntry &entry, CommentInput &input) {
+	auto column = input.GetColumnName();
+	auto comment = input.GetComment();
+	std::optional<std::string_view> old;
+	auto table = tables.find(std::string(entry.GetName()));
+	if (table != tables.end() && table->second.get() == &entry) {
+		if (column) {
+			for (idx_t i = 0; i < table->second->GetColumnCount(); i++) {
+				if (table->second->GetColumnName(i) == *column) {
+					old = table->second->GetColumnComment(i);
+				}
+			}
+		} else {
+			old = table->second->GetComment();
+		}
+	} else if (!column) {
+		old = static_cast<VirtualViewEntry &>(entry).GetComment();
+	}
+	observed.comments.push_back(std::string(entry.GetName()) + "." + (column ? std::string(*column) : "") + ": " +
+	                            (old ? std::string(*old) : "none") + " -> " +
+	                            (comment ? std::string(*comment) : "none"));
+	if (entry.GetName() != "renamed") {
+		return;
+	}
+	auto info = VirtualViewInfo::FromSQL("CREATE VIEW renamed (first) AS SELECT a FROM pairs");
+	if (column && comment) {
+		info.SetColumnComment(std::string(*column), std::string(*comment));
+	} else if (comment) {
+		info.SetComment(std::string(*comment));
+	}
+	auto &slot = views["renamed"];
+	mem.dropped_entries.push_back(std::move(slot));
+	slot = std::make_unique<VirtualViewEntry>(*this, info);
 }
 
 void RegisterMem(Connection &conn) {
@@ -1199,6 +1242,38 @@ TEST_CASE("Stable C++API: virtual catalog alters tables", "[cpp_api][cpp_api_vca
 		REQUIRE_THROWS_WITH(conn.Execute(statement).Drain(), Catch::Matchers::Contains("not supported"));
 	}
 	REQUIRE(observed.alterations.empty());
+}
+
+TEST_CASE("Stable C++API: virtual catalog sets comments", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem)").Drain();
+	conn.Execute("CREATE TABLE mem.main.made (id BIGINT)").Drain();
+	conn.Execute("COMMENT ON TABLE mem.main.made IS 'a table'").Drain();
+	conn.Execute("COMMENT ON COLUMN mem.main.made.ID IS 'an id'").Drain();
+	conn.Execute("COMMENT ON VIEW mem.main.renamed IS 'a view'").Drain();
+	{
+		auto result = conn.Execute("SELECT comment FROM duckdb_views() WHERE database_name = 'mem' AND "
+		                           "view_name = 'renamed'");
+		REQUIRE(result.FetchChunk().GetVector(0).GetValue(0).ToText() == "a view");
+	}
+	// A column of a view is named as its query names it, not by its alias
+	conn.Execute("COMMENT ON COLUMN mem.main.renamed.first IS 'first column'").Drain();
+	{
+		auto result = conn.Execute("SELECT comment FROM duckdb_columns() WHERE database_name = 'mem' AND "
+		                           "table_name = 'renamed'");
+		REQUIRE(result.FetchChunk().GetVector(0).GetValue(0).ToText() == "first column");
+	}
+	conn.Execute("COMMENT ON VIEW mem.main.renamed IS NULL").Drain();
+	REQUIRE(observed.comments ==
+	        std::vector<std::string> {"made.: none -> a table", "made.id: none -> an id", "renamed.: none -> a view",
+	                                  "renamed.a: none -> first column", "renamed.: none -> none"});
+	REQUIRE_THROWS_WITH(conn.Execute("COMMENT ON TABLE mem.main.renamed IS 'x'").Drain(),
+	                    Catch::Matchers::Contains("is of type"));
+	REQUIRE_THROWS_WITH(conn.Execute("COMMENT ON COLUMN mem.main.made.missing IS 'x'").Drain(),
+	                    Catch::Matchers::Contains("missing"));
+	REQUIRE(observed.comments.size() == 5);
 }
 
 TEST_CASE("Stable C++API: virtual catalog alters columns, fields, partitioning and sort order",
@@ -2254,4 +2329,287 @@ TEST_CASE("Stable C++API: virtual catalog databases are reached from table funct
 	conn.Execute("BEGIN TRANSACTION READ ONLY").Drain();
 	REQUIRE_THROWS_AS(conn.Execute("SELECT n FROM mem_probe('mem', 'touch')").Drain(), Exception);
 	conn.Execute("ROLLBACK").Drain();
+}
+
+TEST_CASE("Stable C++API: virtual catalog lists the attach options", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem, ROWS 4, default_schema main)").Drain();
+	REQUIRE(observed.option_names == std::vector<std::string> {"default_schema", "rows"});
+	conn.Execute("ATTACH 'y' AS mem2 (TYPE vmem)").Drain();
+	REQUIRE(observed.option_names.empty());
+	// Listing an option does not recognize it
+	REQUIRE_THROWS_WITH(conn.Execute("ATTACH 'z' AS mem3 (TYPE vmem, unknown 1)").Drain(),
+	                    Catch::Matchers::Contains("Unrecognized option"));
+	REQUIRE(observed.option_names == std::vector<std::string> {"unknown"});
+}
+
+namespace {
+
+// --- A database that looks itself up through SQL, on connections of its own ---
+
+struct LookupObserved {
+	Instance *instance = nullptr;
+	int nesting = 0;
+	int max_nesting = 0;
+	int failed_lookups = 0;
+};
+LookupObserved lookup_observed;
+
+class SelfLookupDatabase final : public VirtualDatabase {
+public:
+	explicit SelfLookupDatabase(VirtualCatalog::AttachInput &input)
+	    : VirtualDatabase(input), main(*this, input.GetContext().GetFactory()) {
+	}
+
+	std::unique_ptr<VirtualCatalogTransaction> BeginTransaction(BeginTransactionInput &) override {
+		return std::make_unique<BareTransaction>();
+	}
+	VirtualSchemaEntry *FindSchema(SchemaFindInput &input) override {
+		LookUpMetadata();
+		return input.GetName() == "main" ? &main : nullptr;
+	}
+	void ListSchemas(SchemaListInput &input) override {
+		LookUpMetadata();
+		input.Add(main);
+	}
+
+	//! A metadata query that fails to find its table, on a connection independent of the statement
+	void LookUpMetadata() {
+		lookup_observed.nesting++;
+		lookup_observed.max_nesting = std::max(lookup_observed.max_nesting, lookup_observed.nesting);
+		// Bounded, so that a regression fails the test instead of overflowing the stack
+		if (lookup_observed.nesting <= 3) {
+			auto conn = lookup_observed.instance->Connect();
+			try {
+				conn.Execute("SELECT * FROM missing_metadata_table").Drain();
+			} catch (std::exception &) {
+				lookup_observed.failed_lookups++;
+			}
+		}
+		lookup_observed.nesting--;
+	}
+
+	BareSchema main;
+};
+
+} // namespace
+
+TEST_CASE("Stable C++API: a failed lookup on a connection of a virtual catalog does not re-enter it",
+          "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	lookup_observed = LookupObserved();
+	lookup_observed.instance = &db;
+	auto conn = db.Connect();
+	auto catalog = VirtualCatalog::Create<SelfLookupDatabase>(conn.GetFactory(), "vselflookup");
+	conn.Register(catalog);
+	conn.Execute("ATTACH 'x' AS lake (TYPE vselflookup)").Drain();
+
+	// The error of the inner lookup lists the schemas of the catalogs its own statement used, not those of the lake
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'lake'") == 1);
+	REQUIRE(lookup_observed.max_nesting == 1);
+	REQUIRE(lookup_observed.failed_lookups > 0);
+
+	// A statement that used the lake does list its schemas for the hint of its own missing table
+	lookup_observed.max_nesting = 0;
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM lake.main.missing").Drain(), Catch::Matchers::Contains("missing"));
+	REQUIRE(lookup_observed.max_nesting == 1);
+	conn.Execute("DETACH lake").Drain();
+}
+
+// --- A database whose schema has functions and macros ---
+
+namespace {
+
+struct CountUpGlobal {
+	bool done = false;
+};
+
+// snapshots(): the rows 1, 2 and 3.
+void CountUpBind(TableFunction::BindInput &input) {
+	input.AddResultColumn("snapshot_id", input.GetContext().GetFactory().ParseType("BIGINT"));
+}
+
+void CountUpInitGlobal(TableFunction::InitGlobalInput &input) {
+	input.SetGlobalState<CountUpGlobal>(CountUpGlobal {});
+}
+
+void CountUpExec(TableFunction::ExecInput &input) {
+	auto &global = input.GetGlobalState<CountUpGlobal>();
+	auto chunk = input.GetOutputChunk();
+	auto vec = chunk.GetVector(0);
+	if (global.done) {
+		vec.SetSize(0);
+		return;
+	}
+	global.done = true;
+	auto data = vec.GetDataMutable<int64_t>();
+	for (int64_t i = 0; i < 3; i++) {
+		data[i] = i + 1;
+	}
+	vec.SetSize(3);
+}
+
+void FnTimesTenExec(ScalarFunction::ExecInput &input) {
+	ScalarExecutor::Execute<int64_t, int64_t>(input, [](int64_t a) { return a * 10; });
+}
+
+// What the function schema saw, for the test to assert on.
+struct FnObserved {
+	std::string last_macro_sql;
+	idx_t drops = 0;
+};
+FnObserved fn_observed;
+
+class FnSchema final : public VirtualSchemaEntry {
+public:
+	FnSchema(VirtualDatabase &database, Factory &factory) : VirtualSchemaEntry(database, "main") {
+		auto bigint = factory.ParseType("BIGINT");
+		auto snapshots_function = TableFunction::Create(factory);
+		snapshots_function.SetName("snapshots")
+		    .SetBindCallback(CountUpBind)
+		    .SetInitGlobalCallback(CountUpInitGlobal)
+		    .SetExecCallback(CountUpExec);
+		snapshots = std::make_unique<VirtualFunctionEntry>(*this, std::move(snapshots_function));
+		auto times_ten_function = ScalarFunction::Create(factory);
+		times_ten_function.SetName("times_ten").SetExecCallback(FnTimesTenExec);
+		times_ten_function.GetSignature().AddParameter("a", bigint).SetReturnType(bigint);
+		times_ten = std::make_unique<VirtualFunctionEntry>(*this, std::move(times_ten_function));
+		set_option = std::make_unique<VirtualFunctionEntry>(
+		    *this, "CREATE MACRO set_option(option, value := NULL) AS TABLE SELECT option AS o, value AS v");
+	}
+
+	VirtualCatalogEntry *FindTable(TableFindInput &) override {
+		return nullptr;
+	}
+	void ListTables(TableListInput &) override {
+	}
+
+	VirtualFunctionEntry *FindFunction(FunctionFindInput &input) override {
+		for (auto entry : All()) {
+			auto table_namespace = entry->GetFunctionKind() == VirtualFunctionEntry::FunctionKind::TABLE_FUNCTION ||
+			                       entry->GetFunctionKind() == VirtualFunctionEntry::FunctionKind::TABLE_MACRO;
+			if (entry->GetName() == input.GetName() &&
+			    table_namespace == (input.GetKind() == FunctionNamespace::TABLE)) {
+				return entry;
+			}
+		}
+		return nullptr;
+	}
+	void ListFunctions(FunctionListInput &input) override {
+		// Entries of the other namespace are skipped
+		for (auto entry : All()) {
+			input.Add(*entry);
+		}
+	}
+	VirtualFunctionEntry &CreateMacro(MacroCreateInput &input) override {
+		fn_observed.last_macro_sql = input.ToSQL();
+		created.push_back(std::make_unique<VirtualFunctionEntry>(*this, fn_observed.last_macro_sql));
+		return *created.back();
+	}
+	void DropFunction(VirtualFunctionEntry &function, FunctionDropInput &) override {
+		for (auto it = created.begin(); it != created.end(); it++) {
+			if (it->get() == &function) {
+				fn_observed.drops++;
+				dropped.push_back(std::move(*it));
+				created.erase(it);
+				return;
+			}
+		}
+		throw std::runtime_error("built-in functions are not dropped");
+	}
+
+	std::vector<VirtualFunctionEntry *> All() {
+		std::vector<VirtualFunctionEntry *> result {snapshots.get(), times_ten.get(), set_option.get()};
+		for (auto &entry : created) {
+			result.push_back(entry.get());
+		}
+		return result;
+	}
+
+	std::unique_ptr<VirtualFunctionEntry> snapshots;
+	std::unique_ptr<VirtualFunctionEntry> times_ten;
+	std::unique_ptr<VirtualFunctionEntry> set_option;
+	std::vector<std::unique_ptr<VirtualFunctionEntry>> created;
+	std::vector<std::unique_ptr<VirtualFunctionEntry>> dropped;
+};
+
+class FnDatabase final : public VirtualDatabase {
+public:
+	explicit FnDatabase(VirtualCatalog::AttachInput &input)
+	    : VirtualDatabase(input), main(*this, input.GetContext().GetFactory()) {
+	}
+
+	std::unique_ptr<VirtualCatalogTransaction> BeginTransaction(BeginTransactionInput &) override {
+		return std::make_unique<BareTransaction>();
+	}
+	VirtualSchemaEntry *FindSchema(SchemaFindInput &input) override {
+		return input.GetName() == "main" ? &main : nullptr;
+	}
+	void ListSchemas(SchemaListInput &input) override {
+		input.Add(main);
+	}
+
+	FnSchema main;
+};
+
+} // namespace
+
+TEST_CASE("Stable C++API: virtual catalog functions and macros", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto catalog = VirtualCatalog::Create<FnDatabase>(conn.GetFactory(), "vfn");
+	conn.Register(catalog);
+	conn.Execute("ATTACH 'x' AS lake (TYPE vfn)").Drain();
+	fn_observed = FnObserved {};
+
+	REQUIRE(QueryBigint(conn, "SELECT sum(snapshot_id)::BIGINT FROM lake.snapshots()") == 6);
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM lake.main.snapshots()") == 3);
+	REQUIRE(QueryBigint(conn, "SELECT lake.times_ten(4)") == 40);
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM lake.set_option('a', 1) WHERE o = 'a' AND v = 1") == 1);
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM lake.set_option('a') WHERE v IS NULL") == 1);
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_functions() WHERE database_name = 'lake'") == 3);
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_functions() WHERE database_name = 'lake' AND "
+	                          "function_name = 'snapshots' AND function_type = 'table'") == 1);
+
+	SECTION("unqualified names reach the schema on the search path") {
+		conn.Execute("USE lake").Drain();
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM snapshots()") == 3);
+		REQUIRE(QueryBigint(conn, "SELECT times_ten(abs(-2))") == 20);
+		conn.Execute("USE memory").Drain();
+	}
+	SECTION("a scalar function is not a table function") {
+		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM lake.times_ten(1)").Drain(),
+		                    Catch::Matchers::Contains("does not exist"));
+	}
+	SECTION("macros are created from the SQL the input renders, and dropped") {
+		conn.Execute("CREATE MACRO lake.main.add_to(a BIGINT, b := 10) AS a + b, (a, b, c) AS a + b + c").Drain();
+		CAPTURE(fn_observed.last_macro_sql);
+		REQUIRE(fn_observed.last_macro_sql == "CREATE MACRO \"add_to\"(\"a\" BIGINT, \"b\" := 10) AS (a + b), "
+		                                      "(\"a\", \"b\", \"c\") AS ((a + b) + c)");
+		REQUIRE(QueryBigint(conn, "SELECT lake.add_to(1::BIGINT)") == 11);
+		REQUIRE(QueryBigint(conn, "SELECT lake.add_to(1, 2, 3)::BIGINT") == 6);
+		conn.Execute("CREATE MACRO lake.main.firsts(n) AS TABLE SELECT * FROM lake.snapshots() LIMIT n").Drain();
+		REQUIRE(fn_observed.last_macro_sql.find("AS TABLE SELECT") != std::string::npos);
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM lake.firsts(2)") == 2);
+		conn.Execute("CREATE OR REPLACE MACRO lake.main.add_to(a) AS a * 2").Drain();
+		REQUIRE(fn_observed.drops == 1);
+		REQUIRE(QueryBigint(conn, "SELECT lake.add_to(21)::BIGINT") == 42);
+		conn.Execute("DROP MACRO lake.main.add_to").Drain();
+		conn.Execute("DROP MACRO TABLE lake.main.firsts").Drain();
+		REQUIRE(fn_observed.drops == 3);
+		REQUIRE_THROWS_WITH(conn.Execute("SELECT lake.add_to(1)").Drain(), Catch::Matchers::Contains("does not exist"));
+		REQUIRE_THROWS_WITH(conn.Execute("DROP MACRO TABLE lake.main.set_option").Drain(),
+		                    Catch::Matchers::Contains("built-in functions are not dropped"));
+	}
+	SECTION("a schema that overrides nothing has no functions and refuses macros") {
+		auto bare = VirtualCatalog::Create<BareDatabase>(conn.GetFactory(), "vbare_fn");
+		conn.Register(bare);
+		conn.Execute("ATTACH 'x' AS bare (TYPE vbare_fn)").Drain();
+		REQUIRE_THROWS_WITH(conn.Execute("SELECT bare.times_ten(1)").Drain(),
+		                    Catch::Matchers::Contains("does not exist"));
+		REQUIRE_THROWS_WITH(conn.Execute("CREATE MACRO bare.main.m() AS 1").Drain(),
+		                    Catch::Matchers::Contains("not supported"));
+	}
 }

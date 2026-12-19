@@ -72,6 +72,21 @@ enums:
       VCATALOG_ENTRY_KIND_VIEW:
         value: 1
         description: A view, a query DuckDB runs in place of the reference to it.
+      VCATALOG_ENTRY_KIND_SCALAR_FUNCTION:
+        value: 4
+        description: |
+          A scalar function, see the notes of the vcatalog_function module. As the kind of a function lookup or listing,
+          the scalar functions and the macros.
+      VCATALOG_ENTRY_KIND_TABLE_FUNCTION:
+        value: 5
+        description: |
+          A table function. As the kind of a function lookup or listing, the table functions and the table macros.
+      VCATALOG_ENTRY_KIND_MACRO:
+        value: 6
+        description: A macro, created with `CREATE MACRO ... AS <expression>`.
+      VCATALOG_ENTRY_KIND_TABLE_MACRO:
+        value: 7
+        description: A table macro, created with `CREATE MACRO ... AS TABLE <query>`.
 
   VCATALOG_TABLE_CLAUSE:
     description: |
@@ -144,8 +159,8 @@ handles:
       kind, see `[[vcatalog_entry_get_kind]]`. Tables and views share a namespace, so they share a handle. Built with
       `[[vcatalog_table_builder_build]]` or `[[vcatalog_view_builder_build]]`, handed to DuckDB by the table find and
       list callbacks, and destroyed with `[[vcatalog_entry_destroy]]` within the rules of the module notes. It carries a
-      name and the implementation's own state, and is immutable. Entry kinds added later, e.g. macros or sequences, are
-      handed out through the same handle.
+      name and the implementation's own state, and is immutable. The functions and macros of a schema are handed out
+      through the same handle, see the vcatalog_function module.
 
       A table also carries its columns and the scan its rows are read with. A view carries a query, which DuckDB runs in
       place of a statement's reference to the view: it binds the query every time, resolving unqualified names in the
@@ -1002,8 +1017,8 @@ functions:
 
       The callback resolves the name with `[[vcatalog_table_find_set_entry]]`, or leaves it unresolved when the schema
       has no such table or view. As for schemas, DuckDB keeps nothing between calls, so keep the callback fast. DuckDB
-      finds no other kinds of entries, such as functions or types, in the schemas of a vcatalog. Without a table find
-      callback, no table or view of a database of the type can be resolved by name.
+      finds functions and macros through the callbacks of the vcatalog_function module. Without a table find callback,
+      no table or view of a database of the type can be resolved by name.
     parameters:
       vcatalog:
         type: vcatalog
@@ -1400,6 +1415,61 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives whether the database is attached read-only.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_attach_get_option_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves how many options were given to `ATTACH`, e.g. to pass on every option with a prefix to a database the
+      vcatalog attaches in turn. The options DuckDB interprets itself, such as `TYPE` and `READ_ONLY`, are not counted.
+    parameters:
+      info:
+        type: vcatalog_attach_info
+        description: The attach info handle.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of options.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_attach_get_option_name:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves the name of an option given to `ATTACH`, by index, the options ordered by name. Its value is retrieved
+      with `[[vcatalog_attach_get_option]]`. Retrieving the name does not mark the option as recognized: an option whose
+      value no call retrieves still fails the `ATTACH`. Fails if the index is out of bounds. The name is borrowed and
+      valid only for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_attach_info
+        description: The attach info handle.
+      index:
+        type: idx
+        description: The index of the option, in `[0, count)`.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
       err:
         type: error_info
         indirection: 1
@@ -2525,7 +2595,7 @@ functions:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-08"]
     description: |
-      Retrieves the kind of the entry: a table or a view.
+      Retrieves the kind of the entry: a table, a view, or a function or macro of the vcatalog_function module.
     parameters:
       entry:
         type: vcatalog_entry
@@ -2703,6 +2773,80 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives whether the column is declared `NOT NULL`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_entry_get_comment:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves the comment of a table or a view, as set with `[[vcatalog_table_builder_set_comment]]` or
+      `[[vcatalog_view_builder_set_comment]]`. An entry without a comment has none: `present` then receives false and
+      `comment` is left untouched. The comment is borrowed and valid while the entry is.
+    parameters:
+      entry:
+        type: vcatalog_entry
+        description: The entry.
+      comment:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the comment, if present. Valid while the entry is.
+      comment_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*comment` in bytes, if present. `*comment` is not guaranteed to be
+          null-terminated.
+      present:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether there is a comment.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_entry_get_column_comment:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves the comment of the column of a table at the given index, as set with
+      `[[vcatalog_table_builder_set_column_comment]]`. A column without a comment has none: `present` then receives
+      false and `comment` is left untouched. Fails if the index is out of bounds, and for a view. The comment is
+      borrowed and valid while the entry is.
+    parameters:
+      entry:
+        type: vcatalog_entry
+        description: The entry.
+      index:
+        type: idx
+        description: The index of the column.
+      comment:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the comment, if present. Valid while the entry is.
+      comment_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*comment` in bytes, if present. `*comment` is not guaranteed to be
+          null-terminated.
+      present:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether there is a comment.
       err:
         type: error_info
         indirection: 1
@@ -3027,6 +3171,44 @@ functions:
       builder:
         type: vcatalog_view_builder
         description: The builder of the view.
+      comment:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The comment. Borrowed and copied.
+      comment_length:
+        type: idx
+        description: The length of `comment` in bytes. `comment` must be valid UTF-8, need not be null-terminated, and
+          may be NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_view_builder_set_column_comment:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Sets the comment of a column of the view being built, shown e.g. by `duckdb_columns()`. The column is named by the
+      name the query of the view gives it, also when the view has an alias for it. DuckDB does not check the name
+      against the query. Calling this again for the same column replaces its comment.
+    parameters:
+      builder:
+        type: vcatalog_view_builder
+        description: The builder of the view.
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the column. Borrowed and copied.
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and must
+          not be 0.
       comment:
         type: char
         indirection: 1

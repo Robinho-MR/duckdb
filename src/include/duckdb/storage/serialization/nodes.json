@@ -963,6 +963,11 @@
       },
       {
         "id": 116,
+        "name": "computed_virtual_columns",
+        "type": "Value"
+      },
+      {
+        "id": 117,
         "name": "timestamp_as_utc",
         "type": "bool"
       }
