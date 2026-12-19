@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -31,6 +33,9 @@ struct Observed {
 	idx_t max_threads = 1;
 	bool block_once = false;
 	bool fail_task = false;
+	//! Whether the insert takes a batch only once every batch before it is complete
+	bool strictly_in_order = false;
+	std::atomic<idx_t> order_waits {0};
 	std::atomic<idx_t> inits {0};
 	std::atomic<idx_t> combines {0};
 	std::atomic<idx_t> live_locals {0};
@@ -165,6 +170,17 @@ public:
 				observed->tasks_run++;
 			});
 			return;
+		}
+		if (observed->strictly_in_order) {
+			auto batch = input.GetBatchIndex();
+			if (batch && batch->first > batch->second) {
+				// The batches before it are not complete: wait for them, and fail rather than wait forever
+				if (++observed->order_waits > 200000) {
+					throw std::runtime_error("the minimum batch index did not advance");
+				}
+				input.AddTask([]() { std::this_thread::sleep_for(std::chrono::microseconds(100)); });
+				return;
+			}
 		}
 		auto chunk = input.GetChunk();
 		auto vec = chunk.GetVector(0);
@@ -372,6 +388,15 @@ TEST_CASE("Stable C++API: a parallel insert into a virtual table", "[cpp_api][cp
 				REQUIRE(batches[i - 1].second.second < batches[i].second.first);
 			}
 		}
+	}
+	SECTION("in order, taking each batch once the batches before it are complete") {
+		// The minimum batch index advances while the sinks wait, also when the last batches have no rows
+		f.state.strictly_in_order = true;
+		f.conn.Execute("CREATE TABLE big AS SELECT range AS k FROM range(2000000)").Drain();
+		REQUIRE(QueryBigint(f.conn, "INSERT INTO par.numbers SELECT k FROM big") == 2000000);
+		REQUIRE(QueryBigint(f.conn, "INSERT INTO par.numbers SELECT k FROM big WHERE k < 250000") == 250000);
+		REQUIRE(f.state.batches_without_index == 0);
+		REQUIRE_FALSE(f.state.bad_batch_index);
 	}
 	SECTION("without insertion order: no batch indexes") {
 		f.conn.Execute("SET preserve_insertion_order = false").Drain();
