@@ -2901,6 +2901,8 @@ typedef struct {
 	(duckdb_v2_instance_handle instance, duckdb_v2_http_client_handle client, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_attach_clear_default_schema)
 	(duckdb_v2_vcatalog_attach_info_handle info, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_entry_create_is_if_not_exists)
+	(duckdb_v2_vcatalog_entry_create_info_handle info, bool *if_not_exists, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_entry_create_is_replace)
 	(duckdb_v2_vcatalog_entry_create_info_handle info, bool *replace, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_create_exists_callback)
@@ -6601,6 +6603,9 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_attach_clear_default_schema duckdb_ext_api.duckdb_v2_vcatalog_attach_clear_default_schema
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_entry_create_is_if_not_exists duckdb_ext_api.duckdb_v2_vcatalog_entry_create_is_if_not_exists
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_entry_create_is_replace duckdb_ext_api.duckdb_v2_vcatalog_entry_create_is_replace

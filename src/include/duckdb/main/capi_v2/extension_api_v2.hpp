@@ -2827,6 +2827,8 @@ typedef struct {
 	(duckdb_v2_instance_handle instance, duckdb_v2_http_client_handle client, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_attach_clear_default_schema)
 	(duckdb_v2_vcatalog_attach_info_handle info, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_entry_create_is_if_not_exists)
+	(duckdb_v2_vcatalog_entry_create_info_handle info, bool *if_not_exists, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_entry_create_is_replace)
 	(duckdb_v2_vcatalog_entry_create_info_handle info, bool *replace, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_create_exists_callback)
@@ -4077,6 +4079,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_http_client_set_user_data = duckdb_v2_http_client_set_user_data;
 	result.duckdb_v2_instance_register_http_client = duckdb_v2_instance_register_http_client;
 	result.duckdb_v2_vcatalog_attach_clear_default_schema = duckdb_v2_vcatalog_attach_clear_default_schema;
+	result.duckdb_v2_vcatalog_entry_create_is_if_not_exists = duckdb_v2_vcatalog_entry_create_is_if_not_exists;
 	result.duckdb_v2_vcatalog_entry_create_is_replace = duckdb_v2_vcatalog_entry_create_is_replace;
 	result.duckdb_v2_vcatalog_set_table_create_exists_callback = duckdb_v2_vcatalog_set_table_create_exists_callback;
 	return result;

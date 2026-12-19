@@ -29297,6 +29297,27 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_create_is_replace(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves whether the statement is a `CREATE ... IF NOT EXISTS`. DuckDB skips such a statement itself when the lookup
+ * of the name finds an entry, so the create callback only runs for a name the catalog did not find. The flag matters to
+ * a catalog whose backing store can still find the name taken while it creates the entry, e.g. a remote catalog another
+ * client registered the name in since the lookup: under `IF NOT EXISTS` that is not an error, and the callback reports
+ * the entry it found instead of one it created.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The create info handle.
+ * @param if_not_exists Receives whether the statement is skipped when an entry of that name exists.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_create_is_if_not_exists(
+    duckdb_v2_vcatalog_entry_create_info_handle info, bool *if_not_exists, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Reports the schema the callback created.
  *
  * The schema must have been built in the database it is created in. It stays owned by the caller, which must keep it
