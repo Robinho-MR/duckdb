@@ -1,5 +1,6 @@
 #include "duckdb/main/capi_v2/capi_v2_internal.hpp"
 
+#include "duckdb/common/enums/file_glob_options.hpp"
 #include "duckdb/common/file_open_flags.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/open_file_info.hpp"
@@ -296,7 +297,9 @@ DUCKDB_V2_ERROR duckdb_v2_file_system_path_glob(duckdb_v2_file_system_handle fil
 		{
 			auto &slot = *Convert(file_system);
 			CV2FileSystemOperation operation(slot);
-			matches = slot.fs.Glob(duckdb::string(Convert(pattern, pattern_length)));
+			// The listing glob() uses: a file system may only implement this one
+			matches = slot.fs.GlobFiles(duckdb::string(Convert(pattern, pattern_length)),
+			                            duckdb::FileGlobInput(duckdb::FileGlobOptions::ALLOW_EMPTY));
 		}
 		for (auto &match : matches) {
 			CV2ErrorInfo info;
