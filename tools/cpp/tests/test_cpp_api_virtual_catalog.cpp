@@ -770,7 +770,7 @@ TEST_CASE("Stable C++API: virtual catalog CREATE TABLE clauses", "[cpp_api][cpp_
 
 	SECTION("the create callback reads the clauses it takes") {
 		conn.Execute("CREATE TABLE clauses.t (a INTEGER, ts TIMESTAMP) PARTITIONED BY (a, year(ts)) "
-		             "WITH ('format-version' = 2, mode = fast, location = 'loc')")
+		             "WITH ('format-version' = 2, mode = 'fast', location = 'loc')")
 		    .Drain();
 		REQUIRE(observed.created_partition_keys == std::vector<std::string> {"a", "\"year\"(ts)"});
 		REQUIRE(observed.created_sort_keys.empty());
@@ -791,6 +791,15 @@ TEST_CASE("Stable C++API: virtual catalog CREATE TABLE clauses", "[cpp_api][cpp_
 
 	SECTION("an option must be a constant") {
 		REQUIRE_THROWS(conn.Execute("CREATE TABLE clauses.t (a INTEGER) WITH (x = (SELECT 1))").Drain());
+	}
+
+	SECTION("a bare name follows table_function_identifier_conversion") {
+		conn.Execute("SET table_function_identifier_conversion = 'ENABLE_IMPLICIT_STRING'").Drain();
+		conn.Execute("CREATE TABLE clauses.t (a INTEGER) WITH (mode = fast)").Drain();
+		REQUIRE(observed.created_options == std::vector<std::string> {"mode=fast VARCHAR"});
+		conn.Execute("SET table_function_identifier_conversion = 'DISABLE_IMPLICIT_STRING'").Drain();
+		REQUIRE_THROWS_WITH(conn.Execute("CREATE TABLE clauses.u (a INTEGER) WITH (mode = fast)").Drain(),
+		                    Catch::Matchers::Contains("Deprecated implicit conversion of unbound identifiers"));
 	}
 }
 
