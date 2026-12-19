@@ -10411,7 +10411,8 @@ auto VirtualTableModification::SinkInput::GetWrittenFiles() const -> std::vector
 		file.path = vectors[0].GetValue(row).ToText();
 		file.row_count = vectors[1].GetValue(row).Get<uint64_t>();
 		file.file_size = vectors[2].GetValue(row).Get<uint64_t>();
-		file.footer_size = vectors[3].GetValue(row).Get<uint64_t>();
+		auto footer_size = vectors[3].GetValue(row);
+		file.footer_size = footer_size.IsNull() ? 0 : footer_size.Get<uint64_t>();
 		file.column_statistics = ReadMapValue<std::map<std::string, std::string>>(
 		    vectors[4].GetValue(row), [&](const Value &stats) { return ReadMapValue<std::string>(stats, read_text); });
 		file.partition_keys = ReadMapValue<std::string>(vectors[5].GetValue(row), read_text);
