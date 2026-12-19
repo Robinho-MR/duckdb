@@ -121,6 +121,8 @@ struct MultiFileOptions {
 	//! Whether "computed_virtual_columns" computes the column of the given name, and how
 	DUCKDB_API bool GetComputedVirtualColumn(const string &name, bool &add_file_row_number,
 	                                         optional_idx &file_field_id) const;
+	//! The components of a quoted column path, as a key of "column_statistics" names a column
+	DUCKDB_API static vector<string> ParseColumnPath(const string &key, const char *option);
 	//! Check "computed_virtual_columns" against "virtual_columns" once both are set
 	DUCKDB_API void VerifyComputedVirtualColumns() const;
 	//! Set "maximum_sample_files" from an option value - a positive count, or -1 for all files
