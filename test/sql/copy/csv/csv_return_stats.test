@@ -61,7 +61,7 @@ SELECT bool_and(s.file_size_bytes = b.size) FROM stats s JOIN read_blob('{TEST_D
 true
 
 query I
-SELECT bool_and(s.count = (SELECT count(*) FROM read_csv(s.filename))) FROM stats s;
+SELECT bool_and(s.count = f.rows) FROM stats s JOIN (SELECT filename, count(*) AS rows FROM read_csv('{TEST_DIR}/csv_stats_rotated/*.csv', filename = true) GROUP BY filename) f ON s.filename = f.filename;
 ----
 true
 
