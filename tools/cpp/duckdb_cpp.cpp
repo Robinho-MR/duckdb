@@ -167,6 +167,10 @@ struct HandleTraits<AggregateFunction> {
 	using handle = duckdb_v2_aggregate_function_handle;
 };
 template <>
+struct HandleTraits<WindowFunction> {
+	using handle = duckdb_v2_window_function_handle;
+};
+template <>
 struct HandleTraits<TableFunction> {
 	using handle = duckdb_v2_table_function_handle;
 };
@@ -1412,6 +1416,16 @@ auto Connection::Register(AggregateFunction &aggregate_function) -> void {
 auto Extension::Register(AggregateFunction &aggregate_function) -> void {
 	aggregate_function.PrepareRegistration();
 	CheckedAPICall(duckdb_v2_extension_register_aggregate_function, handle(), aggregate_function.handle());
+}
+
+auto Connection::Register(WindowFunction &window_function) -> void {
+	window_function.PrepareRegistration();
+	CheckedAPICall(duckdb_v2_connection_register_window_function, handle(), window_function.handle());
+}
+
+auto Extension::Register(WindowFunction &window_function) -> void {
+	window_function.PrepareRegistration();
+	CheckedAPICall(duckdb_v2_extension_register_window_function, handle(), window_function.handle());
 }
 
 auto Connection::Register(TableFunction &table_function) -> void {
@@ -5373,6 +5387,421 @@ auto AggregateFunction::WindowInput::GetResult() const -> Vector {
 
 auto AggregateFunction::StatsInput::GetContext() -> Context & {
 	return context;
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Window Function
+//----------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+// The callback table for one registered window function, riding the C user_data slot; the user's own slot rides
+// inside it.
+struct WindowFunctionInfo {
+	WindowFunction::BindCallback bind_callback = nullptr;
+	WindowFunction::GlobalInitCallback global_init_callback = nullptr;
+	WindowFunction::LocalInitCallback local_init_callback = nullptr;
+	WindowFunction::FinalizeCallback finalize_callback = nullptr;
+	WindowFunction::EvaluateCallback evaluate_callback = nullptr;
+	detail::UserData user_data;
+
+	WindowFunctionInfo(WindowFunction::BindCallback bind_callback,
+	                   WindowFunction::GlobalInitCallback global_init_callback,
+	                   WindowFunction::LocalInitCallback local_init_callback,
+	                   WindowFunction::FinalizeCallback finalize_callback,
+	                   WindowFunction::EvaluateCallback evaluate_callback, detail::UserData user_data)
+	    : bind_callback(bind_callback), global_init_callback(global_init_callback),
+	      local_init_callback(local_init_callback), finalize_callback(finalize_callback),
+	      evaluate_callback(evaluate_callback), user_data(std::move(user_data)) {
+	}
+
+	bool operator==(const WindowFunctionInfo &other) const {
+		return bind_callback == other.bind_callback && global_init_callback == other.global_init_callback &&
+		       local_init_callback == other.local_init_callback && finalize_callback == other.finalize_callback &&
+		       evaluate_callback == other.evaluate_callback && user_data.get() == other.user_data.get();
+	}
+};
+
+void *RequireWindowUserData(void *function_info) {
+	const auto &function = *static_cast<const WindowFunctionInfo *>(function_info);
+	auto ptr = function.user_data.get();
+	if (!ptr) {
+		throw InvalidInputException("no user data was set; call WindowFunction::SetUserData before Register");
+	}
+	return ptr;
+}
+
+void *RequireWindowBindData(void *ptr) {
+	if (!ptr) {
+		throw InvalidInputException("no bind data was set; call BindInput::SetBindData in the bind callback");
+	}
+	return ptr;
+}
+
+} // namespace
+
+WindowFunction::WindowFunction(void *impl) : detail::Handle<WindowFunction>(impl) {
+}
+
+WindowFunction::~WindowFunction() {
+	auto _h = handle();
+	duckdb_v2_window_function_destroy(&_h);
+}
+
+auto WindowFunction::Create(Factory &factory) -> WindowFunction {
+	duckdb_v2_window_function_handle _h = nullptr;
+	CheckedAPICall(duckdb_v2_window_function_create, factory.handle(), &_h);
+	return detail::HandleFactory::Make<WindowFunction>(_h);
+}
+
+auto WindowFunction::SetName(const std::string &name) & -> WindowFunction & {
+	auto view = ToStr(name);
+	CheckedAPICall(duckdb_v2_window_function_set_name, handle(), view.data(), view.size());
+	return *this;
+}
+
+auto WindowFunction::GetDocs() -> FunctionDocs {
+	duckdb_v2_function_docs_handle docs = nullptr;
+	CheckedAPICall(duckdb_v2_window_function_get_docs, handle(), &docs);
+	return detail::HandleFactory::Make<FunctionDocs>(docs);
+}
+
+auto WindowFunction::GetSignature() -> FunctionSignature {
+	duckdb_v2_function_signature_handle sig = nullptr;
+	CheckedAPICall(duckdb_v2_window_function_get_signature, handle(), &sig);
+	return detail::HandleFactory::Make<FunctionSignature>(sig);
+}
+
+auto WindowFunction::SetUserDataInternal(void *data, void (*destructor)(void *)) -> void {
+	user_data = detail::UserData(data, destructor);
+}
+
+auto WindowFunction::SetBindCallback(BindCallback callback) & -> WindowFunction & {
+	if (!callback) {
+		CheckedAPICall(duckdb_v2_window_function_set_bind_callback, handle(), nullptr);
+		bind_callback = nullptr;
+		return *this;
+	}
+	static auto trampoline = [](duckdb_v2_function_bind_info_handle info, duckdb_v2_context_handle context,
+	                            duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *user_data = nullptr;
+			CheckedAPICall(duckdb_v2_function_bind_get_user_data, info, &user_data);
+			const auto &function = *static_cast<WindowFunctionInfo *>(user_data);
+			auto input =
+			    detail::HandleFactory::Make<BindInput>(static_cast<void *>(info), static_cast<void *>(context));
+			function.bind_callback(input);
+		});
+	};
+	CheckedAPICall(duckdb_v2_window_function_set_bind_callback, handle(), trampoline);
+	bind_callback = callback;
+	return *this;
+}
+
+auto WindowFunction::SetGlobalInitCallback(GlobalInitCallback callback) & -> WindowFunction & {
+	if (!callback) {
+		CheckedAPICall(duckdb_v2_window_function_set_global_init_callback, handle(), nullptr);
+		global_init_callback = nullptr;
+		return *this;
+	}
+	static auto trampoline = [](duckdb_v2_window_function_global_init_info_handle info,
+	                            duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *user_data = nullptr;
+			CheckedAPICall(duckdb_v2_window_function_global_init_get_user_data, info, &user_data);
+			const auto &function = *static_cast<WindowFunctionInfo *>(user_data);
+			auto input =
+			    detail::HandleFactory::Make<GlobalInitInput>(static_cast<void *>(info), static_cast<void *>(context));
+			function.global_init_callback(input);
+		});
+	};
+	CheckedAPICall(duckdb_v2_window_function_set_global_init_callback, handle(), trampoline);
+	global_init_callback = callback;
+	return *this;
+}
+
+auto WindowFunction::SetLocalInitCallback(LocalInitCallback callback) & -> WindowFunction & {
+	if (!callback) {
+		CheckedAPICall(duckdb_v2_window_function_set_local_init_callback, handle(), nullptr);
+		local_init_callback = nullptr;
+		return *this;
+	}
+	static auto trampoline = [](duckdb_v2_window_function_local_init_info_handle info, duckdb_v2_context_handle context,
+	                            duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *user_data = nullptr;
+			CheckedAPICall(duckdb_v2_window_function_local_init_get_user_data, info, &user_data);
+			const auto &function = *static_cast<WindowFunctionInfo *>(user_data);
+			auto input =
+			    detail::HandleFactory::Make<LocalInitInput>(static_cast<void *>(info), static_cast<void *>(context));
+			function.local_init_callback(input);
+		});
+	};
+	CheckedAPICall(duckdb_v2_window_function_set_local_init_callback, handle(), trampoline);
+	local_init_callback = callback;
+	return *this;
+}
+
+auto WindowFunction::SetFinalizeCallback(FinalizeCallback callback) & -> WindowFunction & {
+	if (!callback) {
+		CheckedAPICall(duckdb_v2_window_function_set_finalize_callback, handle(), nullptr);
+		finalize_callback = nullptr;
+		return *this;
+	}
+	static auto trampoline = [](duckdb_v2_window_function_finalize_info_handle info, duckdb_v2_context_handle context,
+	                            duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *user_data = nullptr;
+			CheckedAPICall(duckdb_v2_window_function_finalize_get_user_data, info, &user_data);
+			const auto &function = *static_cast<WindowFunctionInfo *>(user_data);
+			auto input =
+			    detail::HandleFactory::Make<FinalizeInput>(static_cast<void *>(info), static_cast<void *>(context));
+			function.finalize_callback(input);
+		});
+	};
+	CheckedAPICall(duckdb_v2_window_function_set_finalize_callback, handle(), trampoline);
+	finalize_callback = callback;
+	return *this;
+}
+
+auto WindowFunction::SetEvaluateCallback(EvaluateCallback callback) & -> WindowFunction & {
+	if (!callback) {
+		CheckedAPICall(duckdb_v2_window_function_set_evaluate_callback, handle(), nullptr);
+		evaluate_callback = nullptr;
+		return *this;
+	}
+	static auto trampoline = [](duckdb_v2_window_function_evaluate_info_handle info, duckdb_v2_context_handle context,
+	                            duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *user_data = nullptr;
+			CheckedAPICall(duckdb_v2_window_function_evaluate_get_user_data, info, &user_data);
+			const auto &function = *static_cast<WindowFunctionInfo *>(user_data);
+			auto input =
+			    detail::HandleFactory::Make<EvaluateInput>(static_cast<void *>(info), static_cast<void *>(context));
+			function.evaluate_callback(input);
+		});
+	};
+	CheckedAPICall(duckdb_v2_window_function_set_evaluate_callback, handle(), trampoline);
+	evaluate_callback = callback;
+	return *this;
+}
+
+auto WindowFunction::SetAllowOrderBy(bool allow) & -> WindowFunction & {
+	CheckedAPICall(duckdb_v2_window_function_set_option, handle(), DUCKDB_V2_WINDOW_FUNCTION_OPTION_ALLOW_ORDER_BY,
+	               allow);
+	return *this;
+}
+
+auto WindowFunction::SetAllowIgnoreNulls(bool allow) & -> WindowFunction & {
+	CheckedAPICall(duckdb_v2_window_function_set_option, handle(), DUCKDB_V2_WINDOW_FUNCTION_OPTION_ALLOW_IGNORE_NULLS,
+	               allow);
+	return *this;
+}
+
+auto WindowFunction::PrepareRegistration() -> void {
+	auto info = std::unique_ptr<WindowFunctionInfo>(new WindowFunctionInfo(bind_callback, global_init_callback,
+	                                                                       local_init_callback, finalize_callback,
+	                                                                       evaluate_callback, std::move(user_data)));
+	duckdb_v2_opaque opaque {info.get(), detail::TypedDelete<WindowFunctionInfo>,
+	                         detail::TypedEquals<WindowFunctionInfo>};
+	CheckedAPICall(duckdb_v2_window_function_set_user_data, handle(), &opaque);
+	info.release(); // NOLINT(bugprone-unused-return-value)
+}
+
+void *WindowFunction::BindInput::GetUserDataInternal() const {
+	return RequireWindowUserData(GetFunctionInfo());
+}
+
+// Global init
+
+static auto GlobalInitInfo(void *args) -> duckdb_v2_window_function_global_init_info_handle {
+	return static_cast<duckdb_v2_window_function_global_init_info_handle>(args);
+}
+
+WindowFunction::GlobalInitInput::GlobalInitInput(void *args, void *context)
+    : args(args), context(detail::HandleFactory::Make<Context>(context)) {
+}
+
+void *WindowFunction::GlobalInitInput::GetBindDataInternal() const {
+	void *bind_data = nullptr;
+	CheckedAPICall(duckdb_v2_window_function_global_init_get_bind_data, GlobalInitInfo(args), &bind_data);
+	return RequireWindowBindData(bind_data);
+}
+
+void *WindowFunction::GlobalInitInput::GetUserDataInternal() const {
+	void *user_data = nullptr;
+	CheckedAPICall(duckdb_v2_window_function_global_init_get_user_data, GlobalInitInfo(args), &user_data);
+	return RequireWindowUserData(user_data);
+}
+
+auto WindowFunction::GlobalInitInput::GetRowCount() const -> idx_t {
+	idx_t result = 0;
+	CheckedAPICall(duckdb_v2_window_function_global_init_get_row_count, GlobalInitInfo(args), &result);
+	return result;
+}
+
+auto WindowFunction::GlobalInitInput::GetPartitionCount() const -> idx_t {
+	idx_t result = 0;
+	CheckedAPICall(duckdb_v2_window_function_global_init_get_partition_count, GlobalInitInfo(args), &result);
+	return result;
+}
+
+auto WindowFunction::GlobalInitInput::GetPartition(idx_t index) const -> PartitionBounds {
+	PartitionBounds result {0, 0};
+	CheckedAPICall(duckdb_v2_window_function_global_init_get_partition, GlobalInitInfo(args), index, &result.begin,
+	               &result.end);
+	return result;
+}
+
+auto WindowFunction::GlobalInitInput::IgnoresNulls() const -> bool {
+	bool result = false;
+	CheckedAPICall(duckdb_v2_window_function_global_init_get_ignore_nulls, GlobalInitInfo(args), &result);
+	return result;
+}
+
+auto WindowFunction::GlobalInitInput::GetArgumentOrderCount() const -> idx_t {
+	idx_t result = 0;
+	CheckedAPICall(duckdb_v2_window_function_global_init_get_argument_order_count, GlobalInitInfo(args), &result);
+	return result;
+}
+
+auto WindowFunction::GlobalInitInput::GetArgumentOrder(idx_t index) const -> ArgumentOrder {
+	ArgumentOrder result {false, false};
+	CheckedAPICall(duckdb_v2_window_function_global_init_get_argument_order, GlobalInitInfo(args), index,
+	               &result.descending, &result.nulls_first);
+	return result;
+}
+
+auto WindowFunction::GlobalInitInput::SetStateInternal(void *state, void (*destructor)(void *)) -> void {
+	duckdb_v2_opaque opaque {state, destructor, nullptr};
+	CheckedAPICall(duckdb_v2_window_function_global_init_set_state, GlobalInitInfo(args), &opaque);
+}
+
+// Local init
+
+static auto LocalInitInfo(void *args) -> duckdb_v2_window_function_local_init_info_handle {
+	return static_cast<duckdb_v2_window_function_local_init_info_handle>(args);
+}
+
+WindowFunction::LocalInitInput::LocalInitInput(void *args, void *context)
+    : args(args), context(detail::HandleFactory::Make<Context>(context)) {
+}
+
+void *WindowFunction::LocalInitInput::GetBindDataInternal() const {
+	void *bind_data = nullptr;
+	CheckedAPICall(duckdb_v2_window_function_local_init_get_bind_data, LocalInitInfo(args), &bind_data);
+	return RequireWindowBindData(bind_data);
+}
+
+void *WindowFunction::LocalInitInput::GetUserDataInternal() const {
+	void *user_data = nullptr;
+	CheckedAPICall(duckdb_v2_window_function_local_init_get_user_data, LocalInitInfo(args), &user_data);
+	return RequireWindowUserData(user_data);
+}
+
+auto WindowFunction::LocalInitInput::GetGlobalStateInternal() const -> void * {
+	void *state = nullptr;
+	CheckedAPICall(duckdb_v2_window_function_local_init_get_global_state, LocalInitInfo(args), &state);
+	return state;
+}
+
+auto WindowFunction::LocalInitInput::SetStateInternal(void *state, void (*destructor)(void *)) -> void {
+	duckdb_v2_opaque opaque {state, destructor, nullptr};
+	CheckedAPICall(duckdb_v2_window_function_local_init_set_state, LocalInitInfo(args), &opaque);
+}
+
+// Finalize
+
+static auto FinalizeInfo(void *args) -> duckdb_v2_window_function_finalize_info_handle {
+	return static_cast<duckdb_v2_window_function_finalize_info_handle>(args);
+}
+
+static auto GetFinalizePartition(void *args) -> void * {
+	duckdb_v2_window_partition_handle partition = nullptr;
+	CheckedAPICall(duckdb_v2_window_function_finalize_get_partition, FinalizeInfo(args), &partition);
+	return partition;
+}
+
+WindowFunction::FinalizeInput::FinalizeInput(void *args, void *context)
+    : args(args), context(detail::HandleFactory::Make<Context>(context)),
+      partition(detail::HandleFactory::Make<WindowPartition>(GetFinalizePartition(args))) {
+}
+
+void *WindowFunction::FinalizeInput::GetBindDataInternal() const {
+	void *bind_data = nullptr;
+	CheckedAPICall(duckdb_v2_window_function_finalize_get_bind_data, FinalizeInfo(args), &bind_data);
+	return RequireWindowBindData(bind_data);
+}
+
+void *WindowFunction::FinalizeInput::GetUserDataInternal() const {
+	void *user_data = nullptr;
+	CheckedAPICall(duckdb_v2_window_function_finalize_get_user_data, FinalizeInfo(args), &user_data);
+	return RequireWindowUserData(user_data);
+}
+
+auto WindowFunction::FinalizeInput::GetGlobalStateInternal() const -> void * {
+	void *state = nullptr;
+	CheckedAPICall(duckdb_v2_window_function_finalize_get_global_state, FinalizeInfo(args), &state);
+	return state;
+}
+
+auto WindowFunction::FinalizeInput::GetLocalStateInternal() const -> void * {
+	void *state = nullptr;
+	CheckedAPICall(duckdb_v2_window_function_finalize_get_local_state, FinalizeInfo(args), &state);
+	return state;
+}
+
+auto WindowFunction::FinalizeInput::GetWorkerIndex() const -> idx_t {
+	idx_t result = 0;
+	CheckedAPICall(duckdb_v2_window_function_finalize_get_worker_index, FinalizeInfo(args), &result);
+	return result;
+}
+
+auto WindowFunction::FinalizeInput::GetWorkerCount() const -> idx_t {
+	idx_t result = 0;
+	CheckedAPICall(duckdb_v2_window_function_finalize_get_worker_count, FinalizeInfo(args), &result);
+	return result;
+}
+
+// Evaluate
+
+static auto EvaluateInfo(void *args) -> duckdb_v2_window_function_evaluate_info_handle {
+	return static_cast<duckdb_v2_window_function_evaluate_info_handle>(args);
+}
+
+WindowFunction::EvaluateInput::EvaluateInput(void *args, void *context)
+    : args(args), context(detail::HandleFactory::Make<Context>(context)) {
+	CheckedAPICall(duckdb_v2_window_function_evaluate_get_rows, EvaluateInfo(args), &first_row, &row_count);
+}
+
+void *WindowFunction::EvaluateInput::GetBindDataInternal() const {
+	void *bind_data = nullptr;
+	CheckedAPICall(duckdb_v2_window_function_evaluate_get_bind_data, EvaluateInfo(args), &bind_data);
+	return RequireWindowBindData(bind_data);
+}
+
+void *WindowFunction::EvaluateInput::GetUserDataInternal() const {
+	void *user_data = nullptr;
+	CheckedAPICall(duckdb_v2_window_function_evaluate_get_user_data, EvaluateInfo(args), &user_data);
+	return RequireWindowUserData(user_data);
+}
+
+auto WindowFunction::EvaluateInput::GetGlobalStateInternal() const -> void * {
+	void *state = nullptr;
+	CheckedAPICall(duckdb_v2_window_function_evaluate_get_global_state, EvaluateInfo(args), &state);
+	return state;
+}
+
+auto WindowFunction::EvaluateInput::GetLocalStateInternal() const -> void * {
+	void *state = nullptr;
+	CheckedAPICall(duckdb_v2_window_function_evaluate_get_local_state, EvaluateInfo(args), &state);
+	return state;
+}
+
+auto WindowFunction::EvaluateInput::GetResult() const -> Vector {
+	duckdb_v2_vector_handle vector = nullptr;
+	CheckedAPICall(duckdb_v2_window_function_evaluate_get_result, EvaluateInfo(args), &vector);
+	return detail::HandleFactory::Make<Vector>(vector);
 }
 
 //----------------------------------------------------------------------------------------------------------------------
