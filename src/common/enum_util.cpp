@@ -5322,7 +5322,7 @@ namespace {
 template <>
 struct EnumStringInfo<PhysicalOperatorType> {
 	static constexpr const char *NAME = "PhysicalOperatorType";
-	static constexpr uint32_t COUNT = 90;
+	static constexpr uint32_t COUNT = 91;
 	static const StringUtil::EnumStringLiteral *Values() {
 	static constexpr StringUtil::EnumStringLiteral values[] {
 		{ static_cast<uint32_t>(PhysicalOperatorType::INVALID), "INVALID" },
@@ -5414,7 +5414,8 @@ struct EnumStringInfo<PhysicalOperatorType> {
 		{ static_cast<uint32_t>(PhysicalOperatorType::CREATE_SECRET), "CREATE_SECRET" },
 		{ static_cast<uint32_t>(PhysicalOperatorType::RECURSIVE_KEY_JOIN), "RECURSIVE_KEY_JOIN" },
 		{ static_cast<uint32_t>(PhysicalOperatorType::SECURE_VIEW), "SECURE_VIEW" },
-		{ static_cast<uint32_t>(PhysicalOperatorType::MERGE_ACTION_SOURCE), "MERGE_ACTION_SOURCE" }
+		{ static_cast<uint32_t>(PhysicalOperatorType::MERGE_ACTION_SOURCE), "MERGE_ACTION_SOURCE" },
+		{ static_cast<uint32_t>(PhysicalOperatorType::OVERLAP_JOIN), "OVERLAP_JOIN" }
 	};
 	return values;
 	}

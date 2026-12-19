@@ -2,6 +2,8 @@
 #include "duckdb/common/types/geometry.hpp"
 #include "duckdb/common/types/geometry_crs.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
+#include "duckdb/common/vector/vector_iterator.hpp"
+#include "duckdb/common/vector/vector_writer.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
@@ -238,6 +240,43 @@ static FilterPropagateResult IntersectsExtentFilterPrune(const FunctionStatistic
 	return FilterPropagateResult::NO_PRUNING_POSSIBLE;
 }
 
+// The planar box of a geometry, NULL if it is empty: the boxes a join on st_intersects_extent compares
+static void GeometryBoxFunction(DataChunk &input, ExpressionState &state, Vector &result) {
+	auto geometries = input.data[0].Values<string_t>();
+	auto writer = FlatVector::Writer<VectorStructType<double, double, double, double>>(result, input.size());
+	for (auto entry : geometries) {
+		auto extent = GeometryExtent::Empty();
+		if (!entry.IsValid() || Geometry::GetExtent(entry.GetValue(), extent, GeometryModel::PLANAR) == 0) {
+			writer.WriteNull();
+			continue;
+		}
+		writer.WriteValue([&](auto &min_x, auto &min_y, auto &max_x, auto &max_y) {
+			min_x.WriteValue(extent.x_min);
+			min_y.WriteValue(extent.y_min);
+			max_x.WriteValue(extent.x_max);
+			max_y.WriteValue(extent.y_max);
+		});
+	}
+}
+
+static LogicalType GeometryBoxType() {
+	child_list_t<LogicalType> fields;
+	fields.emplace_back("min_x", LogicalType::DOUBLE);
+	fields.emplace_back("min_y", LogicalType::DOUBLE);
+	fields.emplace_back("max_x", LogicalType::DOUBLE);
+	fields.emplace_back("max_y", LogicalType::DOUBLE);
+	return LogicalType::STRUCT(std::move(fields));
+}
+
+//! A join on st_intersects_extent(a, b) only pairs rows whose boxes intersect
+static shared_ptr<const OverlapPredicateInfo> GeometryOverlapPredicate() {
+	ScalarFunction box_function("st_extent", {}, GeometryBoxType(), GeometryBoxFunction);
+	box_function.GetSignature().AddParameter("geom", LogicalType::GEOMETRY());
+	auto info = make_shared_ptr<OverlapPredicateInfo>();
+	info->box_function = make_shared_ptr<ScalarFunction>(std::move(box_function));
+	return std::move(info);
+}
+
 ScalarFunctionSet StIntersectsExtentFun::GetFunctions() {
 	ScalarFunctionSet set;
 
@@ -246,6 +285,7 @@ ScalarFunctionSet StIntersectsExtentFun::GetFunctions() {
 	    .AddParameter("geom1", LogicalType::GEOMETRY())
 	    .AddParameter("geom2", LogicalType::GEOMETRY());
 	geom_func.SetFilterPruneCallback(IntersectsExtentFilterPrune<GeometryModel::PLANAR>);
+	geom_func.SetOverlapPredicate(GeometryOverlapPredicate());
 	set.AddFunction(geom_func);
 
 	ScalarFunction geog_func({}, LogicalType::BOOLEAN, IntersectsExtentFunction<GeometryModel::GEODETIC>);

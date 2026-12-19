@@ -1677,6 +1677,20 @@ struct EnableOptimizerSetting {
 	static constexpr idx_t SettingIndex = NEXT_SETTING_INDEX();
 };
 
+struct EnableOverlapJoinSetting {
+	using RETURN_TYPE = bool;
+	static constexpr const char *Name = "enable_overlap_join";
+	static constexpr const char *Description =
+	    "Plan joins on a declared overlap predicate, such as st_intersects_extent, as overlap joins, which index the "
+	    "boxes of the build side.";
+	static constexpr const char *InputType = "BOOLEAN";
+	static constexpr bool IsDebug = false;
+	static constexpr bool IsDeprecated = false;
+	static constexpr const char *DefaultValue = "true";
+	static constexpr SettingScopeTarget Scope = SettingScopeTarget::LOCAL_DEFAULT;
+	static constexpr idx_t SettingIndex = NEXT_SETTING_INDEX();
+};
+
 struct EnableProfilingSetting {
 	using RETURN_TYPE = string;
 	static constexpr const char *Name = "enable_profiling";

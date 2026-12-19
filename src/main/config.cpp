@@ -187,6 +187,7 @@ static const ConfigurationOption internal_options[] = {
     DUCKDB_SETTING(EnableObjectCacheSetting),
     DUCKDB_SETTING(EnableOptimisticWriteSetting),
     DUCKDB_SETTING(EnableOptimizerSetting),
+    DUCKDB_SETTING(EnableOverlapJoinSetting),
     DUCKDB_LOCAL(EnableProfilingSetting),
     DUCKDB_SETTING_CALLBACK(EnableProgressBarSetting),
     DUCKDB_SETTING_CALLBACK(EnableProgressBarPrintSetting),
