@@ -1873,6 +1873,36 @@ void RangeBoxExec(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_con
 	}
 }
 
+// c_in_range(x, box) = box.lo <= x <= box.hi
+void InRangeExec(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_context_handle,
+                 duckdb_v2_error_info_handle *err) {
+	duckdb_v2_vector_view x {};
+	duckdb_v2_vector_handle box = nullptr;
+	duckdb_v2_vector_handle lo = nullptr;
+	duckdb_v2_vector_handle hi = nullptr;
+	duckdb_v2_vector_view lo_view {};
+	duckdb_v2_vector_view hi_view {};
+	duckdb_v2_vector_handle out = nullptr;
+	idx_t count = 0;
+	void *raw = nullptr;
+	if (!GetDoubleView(info, 0, x, err) ||
+	    duckdb_v2_scalar_function_exec_get_arg(info, 1, &box, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_flatten(box, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_child(box, 0, &lo, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_child(box, 1, &hi, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_view(lo, &lo_view, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_view(hi, &hi_view, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_exec_get_result(info, &out, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_exec_get_row_count(info, &count, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_data_mutable(out, &raw, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	for (idx_t i = 0; i < count; i++) {
+		const auto value = DoubleAt(x, i);
+		static_cast<bool *>(raw)[i] = DoubleAt(lo_view, i) <= value && value <= DoubleAt(hi_view, i);
+	}
+}
+
 duckdb_v2_logical_type_handle MakeRangeBoxType(duckdb_v2_factory_handle factory) {
 	const char *names[] = {"lo", "hi"};
 	const idx_t lengths[] = {2, 2};
@@ -1936,14 +1966,22 @@ TEST_CASE("V2 scalar: a declared overlap predicate is joined as an overlap join"
 	auto range_box = MakeDoubleFunction(fx, "c_range_box", {dbl}, box, RangeBoxExec);
 	REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, range_box, nullptr) == DUCKDB_V2_ERROR_NONE);
 	duckdb_v2_scalar_function_destroy(&range_box);
+	auto in_range = MakeDoubleFunction(fx, "c_in_range", {dbl, box}, boolean, InRangeExec);
+	REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, in_range, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_scalar_function_destroy(&in_range);
 
 	auto near = MakeDoubleFunction(fx, "c_near", {dbl, dbl, dbl}, boolean, NearExec);
+	// the filter function needs the declaration of the predicate first
+	REQUIRE(duckdb_v2_scalar_function_set_overlap_join_pushdown(near, "c_in_range", 10, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
 	REQUIRE(duckdb_v2_scalar_function_set_overlap_join(near, nullptr, 3, 2, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 	REQUIRE(duckdb_v2_scalar_function_set_overlap_join(near, "", 0, 2, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 	// argument 1 is a key
 	REQUIRE(duckdb_v2_scalar_function_set_overlap_join(near, "c_range_box", 11, 1, nullptr) ==
 	        DUCKDB_V2_ERROR_INPUT_INVALID);
 	REQUIRE(duckdb_v2_scalar_function_set_overlap_join(near, "c_range_box", 11, 2, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_overlap_join_pushdown(near, "c_in_range", 10, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, near, nullptr) == DUCKDB_V2_ERROR_NONE);
 	duckdb_v2_scalar_function_destroy(&near);
 
@@ -1963,6 +2001,8 @@ TEST_CASE("V2 scalar: a declared overlap predicate is joined as an overlap join"
 	const std::string join = "SELECT count(*)::INTEGER FROM probe JOIN build ON c_near(x, y, 2)";
 	REQUIRE(PlanMentions(fx.conn, "EXPLAIN " + join, "Overlap Join"));
 	REQUIRE(QueryI32(fx.conn, join) == 500);
+	// the bounds of the build side are pushed into the scan of the probe side, as an optional filter
+	REQUIRE(PlanMentions(fx.conn, "EXPLAIN ANALYZE " + join, "c_in_range"));
 	// a distance that is not constant is not an overlap join
 	REQUIRE(!PlanMentions(fx.conn, "EXPLAIN SELECT count(*) FROM probe JOIN build ON c_near(x, y, x)", "Overlap Join"));
 

@@ -4422,6 +4422,9 @@ public:
 	/// `box_function(b)` for its first two arguments, widened by the constant argument at `expand_argument` (0: none).
 	/// Joins on it are then planned as overlap joins. Unstable API.
 	auto SetOverlapJoin(const std::string &box_function, idx_t expand_argument = 0) & -> ScalarFunction &;
+	/// Lets overlap joins on the function push `filter_function(key, bounds)` into the scans of their probe side, as
+	/// an optional filter. Requires `SetOverlapJoin`. Unstable API.
+	auto SetOverlapJoinPushdown(const std::string &filter_function) & -> ScalarFunction &;
 	/// Whether a `GEOMETRY` or `GEOGRAPHY` parameter declared without a CRS binds as the type of its argument, CRS
 	/// included, instead of casting the argument to the declared type. Defaults to `false`.
 	auto SetKeepArgumentTypeParameters(bool value = true) & -> ScalarFunction &;

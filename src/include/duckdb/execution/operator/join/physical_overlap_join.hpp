@@ -13,6 +13,7 @@
 #include "duckdb/execution/operator/join/physical_join.hpp"
 #include "duckdb/function/overlap_predicate_info.hpp"
 #include "duckdb/planner/joinside.hpp"
+#include "duckdb/planner/operator/logical_any_join.hpp"
 
 #include <functional>
 
@@ -56,7 +57,7 @@ public:
 	PhysicalOverlapJoin(PhysicalPlan &physical_plan, LogicalOperator &op, PhysicalOperator &left,
 	                    PhysicalOperator &right, unique_ptr<Expression> condition, JoinType join_type,
 	                    idx_t estimated_cardinality, unique_ptr<Expression> probe_box, unique_ptr<Expression> build_box,
-	                    double expand);
+	                    double expand, unique_ptr<OverlapJoinPushdownInfo> pushdown);
 
 	//! The join condition, over the columns of the left child followed by those of the right child
 	unique_ptr<Expression> condition;
@@ -71,6 +72,8 @@ public:
 	//! The layout of the build side: its columns, then the box (2 * dimensions FLOAT), then a match flag for
 	//! RIGHT and FULL OUTER joins
 	shared_ptr<TupleDataLayout> layout;
+	//! The probe-side scans the bounds of the build side are pushed into
+	unique_ptr<OverlapJoinPushdownInfo> pushdown;
 
 public:
 	//! The column of the build layout where the box starts
@@ -138,6 +141,10 @@ public:
 	//! the conjunct into an expression over the build side.
 	static unique_ptr<OverlapJoinPlan> PlanCondition(ClientContext &context, const Expression &condition,
 	                                                 const SideFunction &get_side, const KeyFunction &build_key);
+	//! Binds filter(key, box) for the predicate of a match, with a NULL box. Returns nullptr if the predicate declares
+	//! no valid filter function for the key.
+	static unique_ptr<Expression> BindFilter(ClientContext &context, const OverlapJoinMatch &match,
+	                                         unique_ptr<Expression> key, const LogicalType &box_type);
 	//! Binds box(key) for the predicate of a match. Returns nullptr if there is no valid box function for the key.
 	static unique_ptr<Expression> BindBox(ClientContext &context, const OverlapJoinMatch &match,
 	                                      unique_ptr<Expression> key);
@@ -149,6 +156,10 @@ public:
 	//! Reads `count` boxes into `out` (2 * dimensions floats per row), rounding outwards and widening them by `expand`.
 	//! A NULL box is written as NaN, which intersects nothing.
 	static void ReadBoxes(Vector &boxes, idx_t count, idx_t dimensions, double expand, float *out);
+
+private:
+	//! Pushes filter(key, bounds) into the probe-side scans
+	void PushBounds(ClientContext &context, const float *bounds) const;
 };
 
 } // namespace duckdb

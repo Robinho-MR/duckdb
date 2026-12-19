@@ -4301,6 +4301,12 @@ auto ScalarFunction::SetOverlapJoin(const std::string &box_function, idx_t expan
 	return *this;
 }
 
+auto ScalarFunction::SetOverlapJoinPushdown(const std::string &filter_function) & -> ScalarFunction & {
+	auto view = ToStr(filter_function);
+	CheckedAPICall(duckdb_v2_scalar_function_set_overlap_join_pushdown, handle(), view.data(), view.size());
+	return *this;
+}
+
 auto ScalarFunction::BindInput::SetStability(FunctionStability value) -> void {
 	CheckedAPICall(duckdb_v2_scalar_function_bind_set_property,
 	               static_cast<duckdb_v2_scalar_function_bind_info_handle>(result),
