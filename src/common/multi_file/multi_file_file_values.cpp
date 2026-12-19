@@ -191,6 +191,15 @@ void MultiFileFileValues::AddConstants(ClientContext &context, MultiFileReaderDa
 		}
 		auto &name = column->name.GetIdentifierName();
 		auto entry = values.find(name);
+		MultiFileComputedColumn computed;
+		if (IsVirtualColumn(column_id.GetPrimaryIndex()) &&
+		    options.GetComputedVirtualColumn(name, computed.add_file_row_number, computed.file_field_id)) {
+			// the column is computed per row: the value of the file is the base of the computation
+			computed.base = entry == values.end() ? Value(column->type)
+			                                      : CastColumnValue(context, file, name, entry->second, column->type);
+			reader_data.computed_columns[column_id.GetPrimaryIndex()] = std::move(computed);
+			continue;
+		}
 		if (entry == values.end()) {
 			if (IsVirtualColumn(column_id.GetPrimaryIndex())) {
 				// a declared virtual column the file gives no value for is NULL
@@ -238,6 +247,13 @@ bool MultiFileFileValues::CanSkipFile(ClientContext &context, const OpenFileInfo
 		}
 		auto &name = column->name.GetIdentifierName();
 		auto entry = values.find(name);
+		bool add_file_row_number;
+		optional_idx file_field_id;
+		if (IsVirtualColumn(column_id.GetPrimaryIndex()) &&
+		    options.GetComputedVirtualColumn(name, add_file_row_number, file_field_id)) {
+			// not a constant of the file
+			continue;
+		}
 		if (entry != values.end() || IsVirtualColumn(column_id.GetPrimaryIndex())) {
 			auto constant = entry != values.end() ? CastColumnValue(context, file, name, entry->second, column->type)
 			                                      : Value(column->type);
@@ -306,6 +322,13 @@ static void CollectFilterColumns(const Expression &expr, const MultiFileOptions 
 				return;
 			}
 			column.name = declared->name.GetIdentifierName();
+			bool add_file_row_number;
+			optional_idx file_field_id;
+			if (options.GetComputedVirtualColumn(column.name, add_file_row_number, file_field_id)) {
+				// not a constant of the file
+				result.prunable = false;
+				return;
+			}
 		} else if (column_id < info.column_names.size()) {
 			column.name = info.column_names[column_id].GetIdentifierName();
 		} else {
