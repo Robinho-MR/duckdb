@@ -83,7 +83,8 @@ bool TableFunctionFileReader::SupportsDeletionFilter() const {
 
 void TableFunctionFileReader::BindFunction(ClientContext &context, const TableFunctionFileReaderOptions &options,
                                            const MultiFileOptions &file_options, bool schema_only,
-                                           optional_ptr<const FunctionData> file_bind_data) {
+                                           optional_ptr<const FunctionData> file_bind_data,
+                                           optional_ptr<const MultiFileList> file_list) {
 	if (!function.bind) {
 		throw InternalException("Table function %s cannot be wrapped in a multi file function - it has no bind",
 		                        function.name);
@@ -108,6 +109,9 @@ void TableFunctionFileReader::BindFunction(ClientContext &context, const TableFu
 	TableFunctionFileBindInput file_input;
 	file_input.multi_file_options = file_options;
 	file_input.multi_file_scan = options.multi_file_scan;
+	if (options.multi_file_scan_deferred && file_list) {
+		file_input.multi_file_scan = file_list->GetExpandResult() == FileExpandResult::MULTIPLE_FILES;
+	}
 	file_input.schema_only = schema_only;
 	file_input.file_bind_data = file_bind_data;
 	if (!options.expected_names.empty()) {
@@ -623,8 +627,9 @@ void TableFunctionMultiFileWrapper::FinalizeBindData(MultiFileBindData &multi_fi
 		}
 	}
 	if (!multi_file_data.file_options.schema.empty()) {
-		// the schema was given up front, so BindReader never ran to find out whether the scan reads several files
-		data.options.multi_file_scan = multi_file_data.file_list->GetExpandResult() == FileExpandResult::MULTIPLE_FILES;
+		// the schema was given up front, so BindReader never ran to find out whether the scan reads several files.
+		// Asking now would list the files before the filters are pushed into the list
+		data.options.multi_file_scan_deferred = true;
 		return;
 	}
 	if (!schema_combined || !combined_bind_data) {
@@ -740,7 +745,7 @@ shared_ptr<BaseFileReader> TableFunctionMultiFileWrapper::CreateReader(ClientCon
                                                                        const MultiFileBindData &bind_data) {
 	auto &data = bind_data.bind_data->Cast<TableFunctionMultiFileData>();
 	auto result = make_shared_ptr<TableFunctionFileReader>(function, file, data.options.named_parameters, settings);
-	result->BindFunction(context, data.options, bind_data.file_options);
+	result->BindFunction(context, data.options, bind_data.file_options, false, nullptr, bind_data.file_list.get());
 	return std::move(result);
 }
 
@@ -753,7 +758,8 @@ shared_ptr<BaseFileReader> TableFunctionMultiFileWrapper::CreateReader(ClientCon
 	auto result =
 	    make_shared_ptr<TableFunctionFileReader>(function, union_data.file, data.options.named_parameters, settings);
 	// this file was already bound to combine the schemas - the bind can reuse what that read from the file
-	result->BindFunction(context, data.options, bind_data.file_options, false, union_entry.bind_data.get());
+	result->BindFunction(context, data.options, bind_data.file_options, false, union_entry.bind_data.get(),
+	                     bind_data.file_list.get());
 	return std::move(result);
 }
 
