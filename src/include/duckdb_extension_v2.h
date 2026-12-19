@@ -2331,6 +2331,19 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_at_clause_get_unit)
+	(duckdb_v2_vcatalog_at_clause_handle at_clause, const char **unit, idx_t *unit_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_at_clause_get_value)
+	(duckdb_v2_vcatalog_at_clause_handle at_clause, duckdb_v2_value_handle *value, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_schema_find_get_at_clause)
+	(duckdb_v2_vcatalog_schema_find_info_handle info, duckdb_v2_vcatalog_at_clause_handle *at_clause,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_time_travel)
+	(duckdb_v2_vcatalog_handle vcatalog, bool supported, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_find_get_at_clause)
+	(duckdb_v2_vcatalog_table_find_info_handle info, duckdb_v2_vcatalog_at_clause_handle *at_clause,
+	 duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5298,6 +5311,21 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_get_expected_column_type                                                         \
 	duckdb_ext_api.duckdb_v2_table_function_bind_get_expected_column_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_at_clause_get_unit duckdb_ext_api.duckdb_v2_vcatalog_at_clause_get_unit
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_at_clause_get_value duckdb_ext_api.duckdb_v2_vcatalog_at_clause_get_value
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_schema_find_get_at_clause duckdb_ext_api.duckdb_v2_vcatalog_schema_find_get_at_clause
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_set_time_travel duckdb_ext_api.duckdb_v2_vcatalog_set_time_travel
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_find_get_at_clause duckdb_ext_api.duckdb_v2_vcatalog_table_find_get_at_clause
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

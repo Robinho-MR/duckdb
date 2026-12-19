@@ -9521,6 +9521,10 @@ struct VirtualCatalogAccess {
 		UserData user_data;
 	};
 
+	static auto MakeAtClause(void *at_clause) -> AtClause {
+		return AtClause(at_clause);
+	}
+
 	static auto GetDatabase(duckdb_v2_vcatalog_database_handle database) -> VirtualDatabase & {
 		void *state = nullptr;
 		CheckedAPICall(duckdb_v2_vcatalog_database_get_catalog_state, database, &state);
@@ -9776,6 +9780,11 @@ auto VirtualCatalog::CreateInternal(Factory &factory, const std::string &name, A
 	return result;
 }
 
+auto VirtualCatalog::SetTimeTravel(bool supported) & -> VirtualCatalog & {
+	CheckedAPICall(duckdb_v2_vcatalog_set_time_travel, handle(), supported);
+	return *this;
+}
+
 auto VirtualCatalog::PrepareRegistration() -> void {
 	// The attach function rides the C user_data slot so the attach callback can find it; the user's own data
 	// (SetUserData, moved out here) rides inside it.
@@ -9905,8 +9914,30 @@ auto VirtualDatabase::BeginTransactionInput::IsReadOnly() const -> bool {
 	return read_only;
 }
 
+auto AtClause::GetUnit() const -> std::string_view {
+	return BorrowString(duckdb_v2_vcatalog_at_clause_get_unit,
+	                    static_cast<duckdb_v2_vcatalog_at_clause_handle>(at_clause));
+}
+
+auto AtClause::GetValue() const -> Value {
+	duckdb_v2_value_handle value = nullptr;
+	CheckedAPICall(duckdb_v2_vcatalog_at_clause_get_value, static_cast<duckdb_v2_vcatalog_at_clause_handle>(at_clause),
+	               &value);
+	return detail::HandleFactory::Make<Value>(value);
+}
+
 VirtualDatabase::SchemaFindInput::SchemaFindInput(void *info, void *transaction, void *context)
     : VirtualCatalogInput(transaction, context), info(info) {
+	duckdb_v2_vcatalog_at_clause_handle handle = nullptr;
+	CheckedAPICall(duckdb_v2_vcatalog_schema_find_get_at_clause,
+	               static_cast<duckdb_v2_vcatalog_schema_find_info_handle>(info), &handle);
+	if (handle) {
+		at_clause = detail::VirtualCatalogAccess::MakeAtClause(handle);
+	}
+}
+
+auto VirtualDatabase::SchemaFindInput::GetAtClause() const -> const AtClause * {
+	return at_clause ? &*at_clause : nullptr;
 }
 
 auto VirtualDatabase::SchemaFindInput::GetName() const -> std::string_view {
@@ -9985,6 +10016,16 @@ auto VirtualSchemaEntry::DropView(VirtualViewEntry &, ViewDropInput &) -> void {
 
 VirtualSchemaEntry::TableFindInput::TableFindInput(void *info, void *transaction, void *context)
     : VirtualCatalogInput(transaction, context), info(info) {
+	duckdb_v2_vcatalog_at_clause_handle handle = nullptr;
+	CheckedAPICall(duckdb_v2_vcatalog_table_find_get_at_clause,
+	               static_cast<duckdb_v2_vcatalog_table_find_info_handle>(info), &handle);
+	if (handle) {
+		at_clause = detail::VirtualCatalogAccess::MakeAtClause(handle);
+	}
+}
+
+auto VirtualSchemaEntry::TableFindInput::GetAtClause() const -> const AtClause * {
+	return at_clause ? &*at_clause : nullptr;
 }
 
 auto VirtualSchemaEntry::TableFindInput::GetName() const -> std::string_view {
