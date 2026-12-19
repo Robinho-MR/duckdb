@@ -10407,11 +10407,12 @@ typedef struct _duckdb_v2_aggregate_function_window_info {
 } * duckdb_v2_aggregate_function_window_info_handle;
 
 /*!
- * A borrowed opaque handle to the rows of a window partition, as an aggregate's window callbacks see them: the argument
- * values, the FILTER of the call and bounds on the frames. Borrowed from an
- * `duckdb_v2_aggregate_function_window_init_info_handle` or an `duckdb_v2_aggregate_function_window_info_handle`, valid
- * only for the duration of the callback. Its rows are numbered from 0, and can hold several partitions of the
- * `PARTITION BY` clause: the frames never cross from one to another.
+ * A borrowed opaque handle to the rows of a window partition, as an aggregate's window callbacks or a window function's
+ * finalize callback see them: the argument values, the FILTER of the call and bounds on the frames. Borrowed from an
+ * `duckdb_v2_aggregate_function_window_init_info_handle`, an `duckdb_v2_aggregate_function_window_info_handle` or a
+ * `duckdb_v2_window_function_finalize_info_handle`, valid only for the duration of the callback. Its rows are numbered
+ * from 0, and can hold several partitions of the `PARTITION BY` clause: the frames never cross from one to another. For
+ * a window function, its rows are the rows of a hash group, it has no FILTER, and its frame bounds are 0.
  */
 typedef struct _duckdb_v2_window_partition {
 	void *internal_ptr;
@@ -11823,10 +11824,10 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_partition_get_info(duckdb_v2_windo
  * vector covers: its row `j` is the partition row `chunk_start + j`, for `j` in `[0, chunk_count)`.
  *
  * The vector is part of a cursor that the engine keeps per argument and per state (the shared state for the window init
- * callback, the local state for the window callback), so reading the rows of one vector in turn does not rescan the
- * partition. The vector stays valid until the next call for the same argument from the same callback state, and at most
- * until the callback returns. Its NULLs are the NULL arguments, and it may be a constant or dictionary vector: read it
- * through `duckdb_v2_vector_get_view()`.
+ * callback, the local state for the window callback, the worker for a window function's finalize), so reading the rows
+ * of one vector in turn does not rescan the partition. The vector stays valid until the next call for the same argument
+ * from the same callback state, and at most until the callback returns. Its NULLs are the NULL arguments, and it may be
+ * a constant or dictionary vector: read it through `duckdb_v2_vector_get_view()`.
  *
  * history:
  * - unstable: v2.1.0
@@ -22260,6 +22261,890 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_multi_file_function_destroy(duckdb_v2_mul
 #endif
 
 /* --- Struct definitions for table --- */
+
+/* ============================================================================
+ * MODULE: window
+ * ============================================================================ */
+
+/* --- Enums for window --- */
+
+/*!
+ * A clause that a call of a window function may use, set with `duckdb_v2_window_function_set_option()`. A clause that
+ * is not allowed makes the call fail to bind. Every option is off by default.
+ */
+typedef enum DUCKDB_V2_WINDOW_FUNCTION_OPTION {
+	/*!
+	 * Allows an `ORDER BY` among the arguments, e.g. `f(x ORDER BY y) OVER ()`. Its expressions are materialized after
+	 * the arguments, and read through `duckdb_v2_window_partition_get_input()` at the argument indexes that follow the
+	 * arguments (see `duckdb_v2_window_function_global_init_get_argument_order()`). Applying the order is left to the
+	 * function. The `ORDER BY` of the `OVER` clause is always allowed: it orders the rows of each partition.
+	 */
+	DUCKDB_V2_WINDOW_FUNCTION_OPTION_ALLOW_ORDER_BY = 0,
+
+	/*!
+	 * Allows `IGNORE NULLS` and `RESPECT NULLS`. Whether the call ignores NULLs is read with
+	 * `duckdb_v2_window_function_global_init_get_ignore_nulls()`, and applying it is left to the function.
+	 */
+	DUCKDB_V2_WINDOW_FUNCTION_OPTION_ALLOW_IGNORE_NULLS = 1,
+	DUCKDB_V2_WINDOW_FUNCTION_OPTION_MAX_ENUM = 0x7FFFFFFF,
+} DUCKDB_V2_WINDOW_FUNCTION_OPTION;
+
+/* --- Struct forward declarations for window --- */
+
+/* --- Types for window --- */
+
+/*!
+ * An owned opaque handle to a custom window function being built. Created with `duckdb_v2_window_function_create()`,
+ * configured with the setter functions and the signature obtained via `duckdb_v2_window_function_get_signature()`, made
+ * available with `duckdb_v2_connection_register_window_function()` or `duckdb_v2_extension_register_window_function()`,
+ * and destroyed with `duckdb_v2_window_function_destroy()`.
+ */
+typedef struct _duckdb_v2_window_function {
+	void *internal_ptr;
+} * duckdb_v2_window_function_handle;
+
+/*!
+ * A borrowed opaque handle to the arguments supplied to a window function's global init callback, which runs once per
+ * hash group. The callback can use it to read the shape of the hash group and to set its global state.
+ */
+typedef struct _duckdb_v2_window_function_global_init_info {
+	void *internal_ptr;
+} * duckdb_v2_window_function_global_init_info_handle;
+
+/*!
+ * A borrowed opaque handle to the arguments supplied to a window function's local init callback, which runs once per
+ * worker of a hash group. The callback can use it to read the global state and to set the worker's local state.
+ */
+typedef struct _duckdb_v2_window_function_local_init_info {
+	void *internal_ptr;
+} * duckdb_v2_window_function_local_init_info_handle;
+
+/*!
+ * A borrowed opaque handle to the arguments supplied to a window function's finalize callback, which every worker of a
+ * hash group calls once. The callback can use it to read the rows of the hash group and the states.
+ */
+typedef struct _duckdb_v2_window_function_finalize_info {
+	void *internal_ptr;
+} * duckdb_v2_window_function_finalize_info_handle;
+
+/*!
+ * A borrowed opaque handle to the arguments supplied to a window function's evaluate callback, which writes the results
+ * of a batch of rows of a hash group.
+ */
+typedef struct _duckdb_v2_window_function_evaluate_info {
+	void *internal_ptr;
+} * duckdb_v2_window_function_evaluate_info_handle;
+
+/* --- Constants for window --- */
+
+/* --- Function pointer typedefs for window --- */
+
+typedef void (*duckdb_v2_window_function_bind_callback_fn)(duckdb_v2_function_bind_info_handle info,
+                                                           duckdb_v2_context_handle context,
+                                                           duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_window_function_global_init_callback_fn)(
+    duckdb_v2_window_function_global_init_info_handle info, duckdb_v2_context_handle context,
+    duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_window_function_local_init_callback_fn)(duckdb_v2_window_function_local_init_info_handle info,
+                                                                 duckdb_v2_context_handle context,
+                                                                 duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_window_function_finalize_callback_fn)(duckdb_v2_window_function_finalize_info_handle info,
+                                                               duckdb_v2_context_handle context,
+                                                               duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_window_function_evaluate_callback_fn)(duckdb_v2_window_function_evaluate_info_handle info,
+                                                               duckdb_v2_context_handle context,
+                                                               duckdb_v2_error_info_handle *err);
+
+/* --- Functions for window --- */
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates a new window function through a factory.
+ *
+ * The function starts out empty: configure it with the setter functions and the signature obtained via
+ * `duckdb_v2_window_function_get_signature()`, then make it available with
+ * `duckdb_v2_connection_register_window_function()` or `duckdb_v2_extension_register_window_function()`. The caller
+ * owns the returned handle and must destroy it with `duckdb_v2_window_function_destroy()`, also after registration.
+ *
+ * The window function can only be registered on the database the factory belongs to.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param factory The factory to create the window function through.
+ * @param function On success, receives the newly created window function. Owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_create(duckdb_v2_factory_handle factory,
+                                                              duckdb_v2_window_function_handle *function,
+                                                              duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the name of the window function.
+ *
+ * The name is borrowed and copied. Calling this again replaces the previous name. A name must be set before
+ * registration.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to set the name of.
+ * @param name The name to set. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_set_name(duckdb_v2_window_function_handle function,
+                                                                const char *name, idx_t name_length,
+                                                                duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the documentation of the function so it can be filled in.
+ *
+ * Set a description with `duckdb_v2_function_docs_set_description()`, and add examples and categories with
+ * `duckdb_v2_function_docs_add_example()` and `duckdb_v2_function_docs_add_category()`. The documentation is modified
+ * in place and is registered with the function. Optional.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to get the documentation of.
+ * @param docs The returned documentation. Borrowed and valid for the lifetime of the function handle.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_get_docs(duckdb_v2_window_function_handle function,
+                                                                duckdb_v2_function_docs_handle *docs,
+                                                                duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the function's signature so it can be configured.
+ *
+ * Add parameters with `duckdb_v2_function_signature_add_parameter()` and set the return type with
+ * `duckdb_v2_function_signature_set_return_type()`. The signature is modified in place; the function must be given a
+ * signature with a complete return type before registration.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to get the signature of.
+ * @param sig The returned signature. Borrowed and valid for the lifetime of the function handle.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_get_signature(duckdb_v2_window_function_handle function,
+                                                                     duckdb_v2_function_signature_handle *sig,
+                                                                     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets arbitrary user data on the window function.
+ *
+ * Associates an opaque pointer with the function, retrievable from each callback via its user data accessor (e.g.
+ * `duckdb_v2_function_bind_get_user_data()`, `duckdb_v2_window_function_finalize_get_user_data()`, etc.). The opaque
+ * handle bundles the pointer with an optional destructor, invoked when the data is no longer needed.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to set the user data of.
+ * @param data Opaque handle bundling the user data pointer plus an optional destructor.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_set_user_data(duckdb_v2_window_function_handle function,
+                                                                     duckdb_v2_opaque *data,
+                                                                     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Allows or refuses a clause in the calls of the window function. Every option is off by default: a call that uses a
+ * clause the function does not allow fails to bind. `DISTINCT`, `FILTER` and `EXCLUDE` are always refused.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to set the option of.
+ * @param option The option to set.
+ * @param enable Whether calls may use the clause.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_set_option(duckdb_v2_window_function_handle function,
+                                                                  DUCKDB_V2_WINDOW_FUNCTION_OPTION option, bool enable,
+                                                                  duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional bind callback of the window function.
+ *
+ * The bind callback is invoked during query planning for each call site of the function. Through its
+ * `duckdb_v2_function_bind_info_handle` it can inspect the argument types and constant argument values, e.g. the
+ * parameters of a clustering, and set "bind data" that is shared with the other callbacks.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to set the bind callback of.
+ * @param callback The bind callback to set, or null to remove it.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_set_bind_callback(
+    duckdb_v2_window_function_handle function, duckdb_v2_window_function_bind_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional global init callback of the window function.
+ *
+ * The callback runs once per hash group, before any other callback of the hash group. It can read the number of rows
+ * and the partitions of the hash group, but not their values, which are only materialized for finalize. It sets the
+ * global state that the other callbacks of the hash group read.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to set the callback of.
+ * @param callback The callback to set, or null to remove it.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_set_global_init_callback(
+    duckdb_v2_window_function_handle function, duckdb_v2_window_function_global_init_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional local init callback of the window function.
+ *
+ * The callback runs once per worker of a hash group, after the global init callback, possibly concurrently for
+ * different workers. It sets the local state of the worker, which its finalize and evaluate callbacks read.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to set the callback of.
+ * @param callback The callback to set, or null to remove it.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_set_local_init_callback(
+    duckdb_v2_window_function_handle function, duckdb_v2_window_function_local_init_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional finalize callback of the window function.
+ *
+ * Every worker of a hash group calls it once, after the rows of the hash group have been materialized and before any
+ * evaluate callback of the hash group. The calls may run concurrently or one after another, so a call must never wait
+ * for another worker to call finalize: it may only wait for work that another call has already started. When the last
+ * call returns, the hash group must be done, as evaluate follows. A common pattern is a queue of tasks in the global
+ * state: each call takes tasks until there are none left, and waits only for the tasks still running. When a call
+ * reports an error, the engine does not stop the other calls: a queue stops handing out tasks itself, and long tasks
+ * check `duckdb_v2_context_interrupt_check()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to set the callback of.
+ * @param callback The callback to set, or null to remove it.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_set_finalize_callback(
+    duckdb_v2_window_function_handle function, duckdb_v2_window_function_finalize_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the evaluate callback of the window function, which registration requires.
+ *
+ * The callback writes the results of a batch of consecutive rows of a hash group (see
+ * `duckdb_v2_window_function_evaluate_get_rows()`). It runs after every finalize call of the hash group, concurrently
+ * for different workers, but never twice at once for the same local state.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to set the callback of.
+ * @param callback The callback to set, or null to remove it.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_set_evaluate_callback(
+    duckdb_v2_window_function_handle function, duckdb_v2_window_function_evaluate_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the user data set via `duckdb_v2_window_function_set_user_data()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The global init info handle.
+ * @param data Receives the user data pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_global_init_get_user_data(
+    duckdb_v2_window_function_global_init_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the bind data set by the bind callback via `duckdb_v2_function_bind_set_bind_data()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The global init info handle.
+ * @param data Receives the bind data pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_global_init_get_bind_data(
+    duckdb_v2_window_function_global_init_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns how many rows the hash group has. They are numbered from 0, in the order of the `PARTITION BY` and `ORDER BY`
+ * of the `OVER` clause, and every other callback of the hash group uses these numbers.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The global init info handle.
+ * @param row_count Receives the row count.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_global_init_get_row_count(
+    duckdb_v2_window_function_global_init_info_handle info, idx_t *row_count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns how many partitions of the `PARTITION BY` clause the hash group holds: one when the `OVER` clause has none,
+ * and none when the hash group has no rows.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The global init info handle.
+ * @param partition_count Receives the partition count.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_global_init_get_partition_count(
+    duckdb_v2_window_function_global_init_info_handle info, idx_t *partition_count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the rows `[begin, end)` of one partition of the hash group. The partitions are ascending, contiguous and
+ * never empty.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The global init info handle.
+ * @param index The partition, in `[0, partition count)`.
+ * @param begin Receives the first row of the partition.
+ * @param end Receives one past the last row of the partition.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_window_function_global_init_get_partition(duckdb_v2_window_function_global_init_info_handle info, idx_t index,
+                                                    idx_t *begin, idx_t *end, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns whether the call says `IGNORE NULLS`, which requires `WINDOW_FUNCTION_OPTION_ALLOW_IGNORE_NULLS`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The global init info handle.
+ * @param ignore_nulls Receives whether the call ignores NULLs.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_global_init_get_ignore_nulls(
+    duckdb_v2_window_function_global_init_info_handle info, bool *ignore_nulls, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns how many expressions the `ORDER BY` among the arguments has, which requires
+ * `WINDOW_FUNCTION_OPTION_ALLOW_ORDER_BY`. 0 without one.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The global init info handle.
+ * @param order_count Receives the number of order expressions.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_global_init_get_argument_order_count(
+    duckdb_v2_window_function_global_init_info_handle info, idx_t *order_count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the direction of one expression of the `ORDER BY` among the arguments. Its values are read through
+ * `duckdb_v2_window_partition_get_input()` at the argument index `argument count + index`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The global init info handle.
+ * @param index The order expression, in `[0, order count)`.
+ * @param descending Optional. Receives whether the expression sorts descending.
+ * @param nulls_first Optional. Receives whether NULLs sort first.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_global_init_get_argument_order(
+    duckdb_v2_window_function_global_init_info_handle info, idx_t index, bool *descending, bool *nulls_first,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the global state of the hash group, which every other callback of the hash group reads.
+ *
+ * The engine owns the state from then on: it calls the state's destroy callback, if any, once the hash group is done,
+ * and before that when the state is replaced. Callbacks of different workers run concurrently, so a state they modify
+ * must be synchronized. The destroy callback must not fail.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The global init info handle.
+ * @param state Opaque handle bundling the state pointer plus an optional destructor. Copied.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_global_init_set_state(
+    duckdb_v2_window_function_global_init_info_handle info, duckdb_v2_opaque *state, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the user data set via `duckdb_v2_window_function_set_user_data()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The local init info handle.
+ * @param data Receives the user data pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_local_init_get_user_data(
+    duckdb_v2_window_function_local_init_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the bind data set by the bind callback via `duckdb_v2_function_bind_set_bind_data()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The local init info handle.
+ * @param data Receives the bind data pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_local_init_get_bind_data(
+    duckdb_v2_window_function_local_init_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the global state set via `duckdb_v2_window_function_global_init_set_state()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The local init info handle.
+ * @param state Receives the global state pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_local_init_get_global_state(
+    duckdb_v2_window_function_local_init_info_handle info, void **state, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the local state of the worker, which its finalize and evaluate callbacks read.
+ *
+ * The engine owns the state from then on: it calls the state's destroy callback, if any, once the worker is done with
+ * the hash group, and before that when the state is replaced. The destroy callback must not fail.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The local init info handle.
+ * @param state Opaque handle bundling the state pointer plus an optional destructor. Copied.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_local_init_set_state(
+    duckdb_v2_window_function_local_init_info_handle info, duckdb_v2_opaque *state, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the user data set via `duckdb_v2_window_function_set_user_data()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The finalize info handle.
+ * @param data Receives the user data pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_finalize_get_user_data(
+    duckdb_v2_window_function_finalize_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the bind data set by the bind callback via `duckdb_v2_function_bind_set_bind_data()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The finalize info handle.
+ * @param data Receives the bind data pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_finalize_get_bind_data(
+    duckdb_v2_window_function_finalize_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the global state set via `duckdb_v2_window_function_global_init_set_state()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The finalize info handle.
+ * @param state Receives the global state pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_finalize_get_global_state(
+    duckdb_v2_window_function_finalize_info_handle info, void **state, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the local state of the worker set via `duckdb_v2_window_function_local_init_set_state()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The finalize info handle.
+ * @param state Receives the local state pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_finalize_get_local_state(
+    duckdb_v2_window_function_finalize_info_handle info, void **state, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Borrows the rows of the hash group, to read the arguments of each row with `duckdb_v2_window_partition_get_input()`.
+ * The partition's rows are the rows of the hash group, which can hold several partitions of the `PARTITION BY` clause
+ * (see `duckdb_v2_window_function_global_init_get_partition()`). It has no FILTER, and its frame bounds are 0. Its
+ * cursors belong to the worker, so each worker reads independently.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The finalize info handle.
+ * @param partition Receives the partition. Borrowed; valid only for the duration of the callback.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_finalize_get_partition(
+    duckdb_v2_window_function_finalize_info_handle info, duckdb_v2_window_partition_handle *partition,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns which worker of the hash group calls finalize, in `[0, worker count)`. Every index is used by exactly one
+ * call, but in no particular order.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The finalize info handle.
+ * @param worker_index Receives the worker index.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_finalize_get_worker_index(
+    duckdb_v2_window_function_finalize_info_handle info, idx_t *worker_index, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns how many workers the hash group has: how many times finalize is called for it. At least 1.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The finalize info handle.
+ * @param worker_count Receives the worker count.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_finalize_get_worker_count(
+    duckdb_v2_window_function_finalize_info_handle info, idx_t *worker_count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the user data set via `duckdb_v2_window_function_set_user_data()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The evaluate info handle.
+ * @param data Receives the user data pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_evaluate_get_user_data(
+    duckdb_v2_window_function_evaluate_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the bind data set by the bind callback via `duckdb_v2_function_bind_set_bind_data()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The evaluate info handle.
+ * @param data Receives the bind data pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_evaluate_get_bind_data(
+    duckdb_v2_window_function_evaluate_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the global state set via `duckdb_v2_window_function_global_init_set_state()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The evaluate info handle.
+ * @param state Receives the global state pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_evaluate_get_global_state(
+    duckdb_v2_window_function_evaluate_info_handle info, void **state, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the local state of the worker set via `duckdb_v2_window_function_local_init_set_state()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The evaluate info handle.
+ * @param state Receives the local state pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_evaluate_get_local_state(
+    duckdb_v2_window_function_evaluate_info_handle info, void **state, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns which rows the callback writes: the hash group rows `[first_row, first_row + row_count)`, written to the
+ * result rows `[0, row_count)`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The evaluate info handle.
+ * @param first_row Optional. Receives the hash group row of result row 0.
+ * @param row_count Optional. Receives how many rows the callback writes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_window_function_evaluate_get_rows(duckdb_v2_window_function_evaluate_info_handle info, idx_t *first_row,
+                                            idx_t *row_count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the result vector the callback must write, every row in `[0, row_count)` (see
+ * `duckdb_v2_window_function_evaluate_get_rows()`). Borrowed; valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The evaluate info handle.
+ * @param vector Receives the borrowed result vector to write into.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_window_function_evaluate_get_result(duckdb_v2_window_function_evaluate_info_handle info,
+                                              duckdb_v2_vector_handle *vector, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Registers the window function, making it available for use in SQL queries with an `OVER` clause. Called without one,
+ * it fails to bind.
+ *
+ * The function is registered on the connection's database, visible to every connection, in the connection's
+ * transaction. Registration requires a name, an evaluate callback, and a signature with a complete return type.
+ * Registering a function with the name of an existing window function replaces it. The window function must have been
+ * created through a factory of the same database. The caller still owns the handle after registration and must destroy
+ * it with `duckdb_v2_window_function_destroy()`, which does not affect the registered function.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param conn The connection to register on.
+ * @param function The window function to register.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_connection_register_window_function(duckdb_v2_connection_handle conn,
+                                                                           duckdb_v2_window_function_handle function,
+                                                                           duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Registers the window function, making it available for use in SQL queries with an `OVER` clause. Called without one,
+ * it fails to bind.
+ *
+ * The function is registered on the loading extension's database and attributed to the extension. Use this from the
+ * extension's load callback. Registration requires a name, an evaluate callback, and a signature with a complete return
+ * type. Registering a function with the name of an existing window function replaces it. The window function must have
+ * been created through a factory of the same database. The caller still owns the handle after registration and must
+ * destroy it with `duckdb_v2_window_function_destroy()`, which does not affect the registered function.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param extension The loading extension.
+ * @param function The window function to register.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_extension_register_window_function(duckdb_v2_extension_handle extension,
+                                                                          duckdb_v2_window_function_handle function,
+                                                                          duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys the window function, releasing its resources.
+ *
+ * Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
+ * double-destruction. Destroying the handle after registration does not affect the registered function.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_window_function_destroy(duckdb_v2_window_function_handle *function);
+#endif
+
+/* --- Struct definitions for window --- */
 
 /* ============================================================================
  * MODULE: arrow

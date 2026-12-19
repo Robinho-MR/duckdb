@@ -71,11 +71,12 @@ handles:
 
   window_partition:
     description: |
-      A borrowed opaque handle to the rows of a window partition, as an aggregate's window callbacks see them: the
-      argument values, the FILTER of the call and bounds on the frames. Borrowed from an
-      `[[aggregate_function_window_init_info]]` or an `[[aggregate_function_window_info]]`, valid only for the duration
-      of the callback. Its rows are numbered from 0, and can hold several partitions of the `PARTITION BY` clause: the
-      frames never cross from one to another.
+      A borrowed opaque handle to the rows of a window partition, as an aggregate's window callbacks or a window
+      function's finalize callback see them: the argument values, the FILTER of the call and bounds on the frames.
+      Borrowed from an `[[aggregate_function_window_init_info]]`, an `[[aggregate_function_window_info]]` or a
+      `[[window_function_finalize_info]]`, valid only for the duration of the callback. Its rows are numbered from 0,
+      and can hold several partitions of the `PARTITION BY` clause: the frames never cross from one to another. For a
+      window function, its rows are the rows of a hash group, it has no FILTER, and its frame bounds are 0.
 #-----------------------------------------------------------------------------------------------------------------------
 # Structs
 #-----------------------------------------------------------------------------------------------------------------------
@@ -1918,10 +1919,10 @@ functions:
       that vector covers: its row `j` is the partition row `chunk_start + j`, for `j` in `[0, chunk_count)`.
 
       The vector is part of a cursor that the engine keeps per argument and per state (the shared state for the window
-      init callback, the local state for the window callback), so reading the rows of one vector in turn does not rescan
-      the partition. The vector stays valid until the next call for the same argument from the same callback state, and
-      at most until the callback returns. Its NULLs are the NULL arguments, and it may be a constant or dictionary
-      vector: read it through `[[vector_get_view]]`.
+      init callback, the local state for the window callback, the worker for a window function's finalize), so reading
+      the rows of one vector in turn does not rescan the partition. The vector stays valid until the next call for the
+      same argument from the same callback state, and at most until the callback returns. Its NULLs are the NULL
+      arguments, and it may be a constant or dictionary vector: read it through `[[vector_get_view]]`.
     parameters:
       partition:
         type: window_partition
