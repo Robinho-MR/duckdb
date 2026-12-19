@@ -553,6 +553,10 @@ public:
 		default_schema = std::move(name);
 	}
 
+	void ClearDefaultSchema() {
+		default_schema = optional<Identifier>();
+	}
+
 	//! The transaction of this database a catalog transaction runs in.
 	CV2VCatalogTransaction &GetTransaction(CatalogTransaction transaction);
 
@@ -580,7 +584,7 @@ private:
 	//! Destroyed after every transaction state: the attached database destroys its transaction manager first
 	unique_ptr<CV2UserData> catalog_state;
 	//! Only set while the database is being attached
-	Identifier default_schema = Identifier(DEFAULT_SCHEMA);
+	optional<Identifier> default_schema = Identifier(DEFAULT_SCHEMA);
 };
 
 static auto Convert(duckdb_v2_vcatalog_database_handle database) -> CV2VirtualCatalog * {
@@ -3716,6 +3720,12 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_set_default_schema(duckdb_v2_vcatalog_
 		}
 		Convert(info)->catalog.SetDefaultSchema(duckdb::Identifier(ConvertIdentifierName(name, name_length)));
 	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_clear_default_schema(duckdb_v2_vcatalog_attach_info_handle info,
+                                                               duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() { Convert(info)->catalog.ClearDefaultSchema(); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_set_default_table(duckdb_v2_vcatalog_attach_info_handle info,
