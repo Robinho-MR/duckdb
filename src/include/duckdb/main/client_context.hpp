@@ -303,6 +303,8 @@ public:
 
 	//! Returns the current query string (if any)
 	const string &GetCurrentQuery();
+	//! Whether the context runs a query, whose text GetCurrentQuery returns
+	DUCKDB_API bool HasActiveQuery() const;
 	//! Whether the statement that runs now is the last of the active query. A statement that expands into several
 	//! runs them as one query in one transaction; for any other query this is always true
 	DUCKDB_API bool ActiveQueryIsLastStatement() const;
