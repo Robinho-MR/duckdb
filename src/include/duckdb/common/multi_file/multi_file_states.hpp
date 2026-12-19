@@ -116,6 +116,16 @@ struct MultiFileBindData : public TableFunctionData {
 };
 
 //! Per-file data for the multi file reader
+//! How a declared virtual column of "computed_virtual_columns" is computed for a file
+struct MultiFileComputedColumn {
+	//! The value "column_values" gives for the file, cast to the type of the column; NULL when it gives none
+	Value base;
+	//! Whether the row number within the file is added to the base
+	bool add_file_row_number = false;
+	//! The field id of a column of the file whose non-NULL values take precedence
+	optional_idx file_field_id;
+};
+
 struct MultiFileReaderData {
 	// Create data for an unopened file
 	explicit MultiFileReaderData(const OpenFileInfo &file_to_be_opened)
@@ -149,6 +159,8 @@ struct MultiFileReaderData {
 	shared_ptr<BaseUnionData> union_data;
 	//! The constants that should be applied at the various positions
 	MultiFileConstantMap constant_map;
+	//! The declared virtual columns "computed_virtual_columns" computes per row, by virtual column id
+	unordered_map<column_t, MultiFileComputedColumn> computed_columns;
 	//! The set of expressions that should be evaluated to obtain the final result
 	vector<unique_ptr<Expression>> expressions;
 	//! Predicates that need the values produced by FinalizeChunk for this file.

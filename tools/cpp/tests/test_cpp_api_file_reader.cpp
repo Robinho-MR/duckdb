@@ -233,12 +233,13 @@ public:
 		}
 		main.tables["deletable"] = std::make_unique<FileTable>(main, deletable, parquet_files, std::string(), false);
 
-		// a table in reader mode has only the reader's virtual columns
-		VirtualTableInfo unknown("unknown");
-		unknown.AddColumn("i", factory.ParseType("BIGINT")).SetScanFunction(scan);
-		unknown.AddVirtualColumn("position", factory.ParseType("BIGINT"));
-		REQUIRE_THROWS_WITH(FileTable(main, unknown, files),
-		                    Catch::Matchers::Contains("filename, file_row_number and file_index, not"));
+		// the reader's virtual columns keep their types, other ones are declared to the reader
+		VirtualTableInfo declared("declared");
+		declared.AddColumn("i", factory.ParseType("BIGINT")).SetScanFunction(parquet_scan);
+		declared.AddVirtualColumn("snapshot_id", factory.ParseType("BIGINT"));
+		declared.AddVirtualColumn("file_row_number", factory.ParseType("BIGINT"));
+		declared.AddVirtualColumn("origin", factory.ParseType("VARCHAR"));
+		main.tables["declared"] = std::make_unique<FileTable>(main, declared, parquet_files, std::string(), false);
 		VirtualTableInfo mistyped("mistyped");
 		mistyped.AddColumn("i", factory.ParseType("BIGINT")).SetScanFunction(scan);
 		mistyped.AddVirtualColumn("file_row_number", factory.ParseType("INTEGER"));
@@ -370,4 +371,24 @@ TEST_CASE("Stable C++API: the reader's virtual columns identify the rows of a vi
 	REQUIRE(deleted == std::vector<std::string> {files[0] + ".parquet:1", files[1] + ".parquet:0"});
 	// a table without a row identity cannot be deleted from
 	REQUIRE_THROWS(conn.Execute("DELETE FROM files.numbers").Drain());
+}
+
+TEST_CASE("Stable C++API: a virtual catalog table in reader mode declares its other virtual columns to the reader",
+          "[cpp_api][cpp_api_file_reader]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto files = WriteFiles(conn, "cpp_file_reader_declared");
+	for (auto &file : files) {
+		conn.Execute("COPY (FROM read_csv('" + file + "', header = true)) TO '" + file + ".parquet'").Drain();
+	}
+	auto catalog = VirtualCatalog::Create<FileDatabase>(conn.GetFactory(), "vfiles");
+	catalog.SetUserData<FileListUserData>(FileListUserData {files});
+	conn.Register(catalog);
+	conn.Execute("ATTACH 'somewhere' AS files (TYPE vfiles)").Drain();
+
+	// the files give no value for them, so they are NULL; the reader's own one still has its values
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM files.declared WHERE snapshot_id IS NULL AND origin IS NULL") == 3);
+	REQUIRE(QueryBigint(conn, "SELECT sum(file_row_number) FROM files.declared") == 1);
+	// they are not part of *
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM (DESCRIBE SELECT * FROM files.declared)") == 1);
 }
