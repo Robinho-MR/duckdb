@@ -10828,6 +10828,13 @@ auto VirtualCatalogCreateInput::GetName() const -> std::string_view {
 	                    static_cast<duckdb_v2_vcatalog_entry_create_info_handle>(info));
 }
 
+auto VirtualCatalogCreateInput::IsReplace() const -> bool {
+	bool replace = false;
+	CheckedAPICall(duckdb_v2_vcatalog_entry_create_is_replace,
+	               static_cast<duckdb_v2_vcatalog_entry_create_info_handle>(info), &replace);
+	return replace;
+}
+
 VirtualCatalogDropInput::VirtualCatalogDropInput(void *info, void *transaction, void *context)
     : VirtualCatalogInput(transaction, context), info(info) {
 }
