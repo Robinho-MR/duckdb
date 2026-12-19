@@ -2662,6 +2662,8 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_plan_write_files)
 	(duckdb_v2_vcatalog_table_modify_plan_info_handle info, const char *format, idx_t format_length, const char *path,
 	 idx_t path_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_entry_create_is_if_not_exists)
+	(duckdb_v2_vcatalog_entry_create_info_handle info, bool *if_not_exists, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_entry_create_is_replace)
 	(duckdb_v2_vcatalog_entry_create_info_handle info, bool *replace, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_create_exists_callback)
@@ -3845,6 +3847,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_vcatalog_table_modify_plan_set_write_option =
 	    duckdb_v2_vcatalog_table_modify_plan_set_write_option;
 	result.duckdb_v2_vcatalog_table_modify_plan_write_files = duckdb_v2_vcatalog_table_modify_plan_write_files;
+	result.duckdb_v2_vcatalog_entry_create_is_if_not_exists = duckdb_v2_vcatalog_entry_create_is_if_not_exists;
 	result.duckdb_v2_vcatalog_entry_create_is_replace = duckdb_v2_vcatalog_entry_create_is_replace;
 	result.duckdb_v2_vcatalog_set_table_create_exists_callback = duckdb_v2_vcatalog_set_table_create_exists_callback;
 	return result;

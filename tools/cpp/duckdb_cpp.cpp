@@ -10830,6 +10830,13 @@ auto VirtualCatalogCreateInput::IsReplace() const -> bool {
 	return replace;
 }
 
+auto VirtualCatalogCreateInput::IsIfNotExists() const -> bool {
+	bool if_not_exists = false;
+	CheckedAPICall(duckdb_v2_vcatalog_entry_create_is_if_not_exists,
+	               static_cast<duckdb_v2_vcatalog_entry_create_info_handle>(info), &if_not_exists);
+	return if_not_exists;
+}
+
 VirtualCatalogDropInput::VirtualCatalogDropInput(void *info, void *transaction, void *context)
     : VirtualCatalogInput(transaction, context), info(info) {
 }

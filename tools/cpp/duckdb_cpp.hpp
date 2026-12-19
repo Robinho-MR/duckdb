@@ -9245,6 +9245,9 @@ public:
 	/// Whether the statement is a `CREATE OR REPLACE`. DuckDB has already dropped an existing entry of that name
 	/// through the drop callback of its kind.
 	auto IsReplace() const -> bool;
+	/// Whether the statement is a `CREATE ... IF NOT EXISTS`. DuckDB skips it itself when the lookup finds the
+	/// name; a catalog that finds the name taken only while creating returns the entry it found instead.
+	auto IsIfNotExists() const -> bool;
 
 protected:
 	VirtualCatalogCreateInput(void *info, void *transaction, void *context);

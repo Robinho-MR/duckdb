@@ -4726,6 +4726,15 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_create_is_replace(duckdb_v2_vcatalog_en
 	    err, [&]() { *replace = Convert(info)->on_conflict == duckdb::OnCreateConflict::REPLACE_ON_CONFLICT; });
 }
 
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_create_is_if_not_exists(duckdb_v2_vcatalog_entry_create_info_handle info,
+                                                                 bool *if_not_exists,
+                                                                 duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(if_not_exists);
+	return WithErrorHandler(
+	    err, [&]() { *if_not_exists = Convert(info)->on_conflict == duckdb::OnCreateConflict::IGNORE_ON_CONFLICT; });
+}
+
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_create_set_schema(duckdb_v2_vcatalog_schema_create_info_handle info,
                                                             duckdb_v2_vcatalog_schema_handle schema,
                                                             duckdb_v2_error_info_handle *err) {
