@@ -6,9 +6,10 @@ module: vcatalog_pushdown
 # A database opts in when it is attached, with `[[vcatalog_attach_enable_query_pushdown]]`. DuckDB then offers every
 # query whose tables all belong to that database to the query pushdown callback of its vcatalog, set with
 # `[[vcatalog_set_query_pushdown_callback]]`, before it binds the query: a `SELECT`, or a set operation such as
-# `UNION`, which may be the whole statement or a part of it, e.g. a subquery that reads only from the database while
-# the rest of the statement reads from elsewhere. The callback receives the query as the JSON DuckDB's
-# `json_serialize_sql` produces for a query node, and the names and types of the columns DuckDB would produce for it.
+# `UNION`, with its common table expressions, recursive ones included. The query may be the whole statement or a part
+# of it, e.g. a subquery that reads only from the database while the rest of the statement reads from elsewhere. The
+# callback receives the query as the JSON DuckDB's `json_serialize_sql` produces for a query node, and the names and
+# types of the columns DuckDB would produce for it.
 #
 # A query may be offered more than once, e.g. when its statement is bound again.
 #
