@@ -51,6 +51,8 @@ struct MemObserved {
 	int view_lists = 0;
 
 	std::vector<std::string> created_columns;
+	//! The column count of each IF NOT EXISTS create of a table that exists
+	std::vector<idx_t> create_exists_columns;
 	std::vector<std::string> built_columns;
 	std::vector<std::string> created_constraints;
 	std::vector<std::string> created_partition_keys;
@@ -240,6 +242,14 @@ public:
 	}
 
 	VirtualTableEntry &CreateTable(TableCreateInput &input) override;
+	void CheckCreateTableExists(TableCreateInput &input) override {
+		observed.create_exists_columns.push_back(input.GetColumnCount());
+		for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+			if (input.GetColumnName(i) == "refused") {
+				throw InvalidInputException("column refused even though the table exists");
+			}
+		}
+	}
 	VirtualViewEntry &CreateView(ViewCreateInput &input) override;
 	void DropTable(VirtualTableEntry &table, TableDropInput &input) override;
 	void DropView(VirtualViewEntry &view, ViewDropInput &input) override;
@@ -1162,6 +1172,10 @@ TEST_CASE("Stable C++API: virtual catalog DDL", "[cpp_api][cpp_api_vcatalog]") {
 
 		REQUIRE_FALSE(observed.created_replace);
 		conn.Execute("CREATE TABLE IF NOT EXISTS mem.main.made (other INTEGER)").Drain();
+		REQUIRE(observed.created_columns.size() == 2);
+		REQUIRE(observed.create_exists_columns == std::vector<idx_t> {1});
+		REQUIRE_THROWS_WITH(conn.Execute("CREATE TABLE IF NOT EXISTS mem.main.made AS SELECT 1 AS refused").Drain(),
+		                    Catch::Matchers::Contains("column refused even though the table exists"));
 		REQUIRE(observed.created_columns.size() == 2);
 		conn.Execute("CREATE OR REPLACE TABLE mem.main.made (other INTEGER)").Drain();
 		REQUIRE(observed.created_columns.size() == 1);
