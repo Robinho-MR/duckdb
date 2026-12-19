@@ -20,7 +20,17 @@ namespace test_capi_v2 {
 // Named, so the unity build does not mix these helpers with those of the other vcatalog tests.
 namespace vcatalog_write_files {
 
-enum class PlanMode { ROWS, PARTITIONED, SINGLE_FILE, ENCRYPTED, UNKNOWN_FORMAT, BAD_OPTION, BAD_COLUMN };
+enum class PlanMode {
+	ROWS,
+	PARTITIONED,
+	PARTITION_PATH,
+	SINGLE_FILE,
+	ENCRYPTED,
+	UNKNOWN_FORMAT,
+	BAD_OPTION,
+	BAD_COLUMN,
+	BAD_PARTITION_PATH
+};
 
 constexpr const char *ENCRYPTION_KEY = "0123456789112345";
 
@@ -385,6 +395,22 @@ void ModifyPlan(duckdb_v2_vcatalog_table_modify_plan_info_handle info, duckdb_v2
 		duckdb_v2_vcatalog_table_modify_plan_write_files(info, parquet.data(), parquet.size(), path.data(), path.size(),
 		                                                 err);
 		return;
+	case PlanMode::PARTITION_PATH:
+	case PlanMode::BAD_PARTITION_PATH: {
+		// Partitioned by grp into directories named by an expression, not grp=<value>; without PARTITION_BY it fails
+		auto rc = duckdb_v2_vcatalog_table_modify_plan_write_files(info, parquet.data(), parquet.size(), path.data(),
+		                                                           path.size(), err);
+		if (rc == DUCKDB_V2_ERROR_NONE && mode == PlanMode::PARTITION_PATH) {
+			rc = SetOption(info, "PARTITION_BY", VarcharValue(factory, "grp"), err);
+		}
+		if (rc == DUCKDB_V2_ERROR_NONE && mode == PlanMode::PARTITION_PATH) {
+			rc = SetOption(info, "WRITE_PARTITION_COLUMNS", ValueFromText(factory, "BOOLEAN", "true"), err);
+		}
+		if (rc == DUCKDB_V2_ERROR_NONE) {
+			SetOption(info, "PARTITION_PATH", VarcharValue(factory, "'part-' || upper(grp)"), err);
+		}
+		return;
+	}
 	case PlanMode::ENCRYPTED: {
 		if (duckdb_v2_vcatalog_table_modify_plan_write_files(info, parquet.data(), parquet.size(), path.data(),
 		                                                     path.size(), err) != DUCKDB_V2_ERROR_NONE) {
@@ -745,6 +771,34 @@ TEST_CASE("V2 vcatalog write files: a partitioned and rotated parquet write", "[
 	                                   "y.filename AND x.lo <= y.hi AND y.lo <= x.hi") == 0);
 }
 
+TEST_CASE("V2 vcatalog write files: a partition path names the partition directories", "[capi_v2][vcatalog]") {
+	FilesFixture f;
+	auto dir = f.Path("vcatalog_write_partition_path");
+	f.Use(PlanMode::PARTITION_PATH, dir);
+	REQUIRE(Changed(f.fx.conn, "INSERT INTO db.events SELECT range, 'g' || (range % 3), range::INTEGER "
+	                           "FROM range(30)") == 30);
+	REQUIRE(f.store.files.size() == 3);
+	uint64_t total = 0;
+	for (auto &file : f.store.files) {
+		total += file.count;
+		// The directory is the expression's, and the sink still gets the partition values
+		auto separator = file.path.find_last_of("/\\");
+		REQUIRE(separator != std::string::npos);
+		auto directory = file.path.substr(0, separator);
+		auto partition = directory.substr(directory.find_last_of("/\\") + 1);
+		REQUIRE(file.path.find(dir) == 0);
+		REQUIRE(file.partition_keys.size() == std::string("{grp=g0}").size());
+		REQUIRE(partition == "part-G" + file.partition_keys.substr(6, 1));
+		REQUIRE(file.count == 10);
+	}
+	REQUIRE(total == 30);
+	// The files hold the rows of their partition
+	REQUIRE(QueryBigint(f.fx.conn, "SELECT count(*) FROM read_parquet(" + FileList(f.store) +
+	                                   ", filename = true) WHERE upper(grp) <> regexp_extract(filename, "
+	                                   "'part-(G\\d)', 1)") == 0);
+	REQUIRE(f.store.finalizes == 1);
+}
+
 TEST_CASE("V2 vcatalog write files: encryption keys, CREATE TABLE AS and MERGE INTO", "[capi_v2][vcatalog]") {
 	FilesFixture f;
 
@@ -801,6 +855,10 @@ TEST_CASE("V2 vcatalog write files: errors of the write stage fail the statement
 	f.Use(PlanMode::BAD_COLUMN, path);
 	REQUIRE(ErrorText(f.fx.conn, "INSERT INTO db.events VALUES (1, 'a', 10)").find("no_such_column") !=
 	        std::string::npos);
+	f.Use(PlanMode::BAD_PARTITION_PATH, path);
+	REQUIRE(ErrorText(f.fx.conn, "INSERT INTO db.events VALUES (1, 'a', 10)")
+	            .find("PARTITION_PATH requires "
+	                  "PARTITION_BY") != std::string::npos);
 	REQUIRE(f.store.begins_writing_files == 0);
 	REQUIRE(f.store.states_destroyed == 0);
 
