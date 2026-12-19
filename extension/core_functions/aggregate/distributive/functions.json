@@ -93,21 +93,6 @@
         "type": "aggregate_function"
     },
     {
-        "name": "count_if",
-        "parameters": "arg",
-        "description": "Counts the total number of TRUE values for a boolean column",
-        "example": "count_if(A)",
-        "type": "aggregate_function",
-        "aliases": ["countif"]
-    },
-    {
-        "name": "entropy",
-        "parameters": "x",
-        "description": "Returns the log-2 entropy of count input-values.",
-        "example": "",
-        "type": "aggregate_function_set"
-    },
-    {
         "name": "kahan_sum",
         "parameters": "arg",
         "description": "Calculates the sum using a more accurate floating point summation (Kahan Sum).",
@@ -150,19 +135,5 @@
         "example": "string_agg(A, '-')",
         "type": "aggregate_function_set",
         "aliases": ["group_concat","listagg"]
-    },
-    {
-        "name": "sum",
-        "parameters": "arg",
-        "description": "Calculates the sum value for all tuples in arg.",
-        "example": "sum(A)",
-        "type": "aggregate_function_set"
-    },
-    {
-        "name": "sum_no_overflow",
-        "parameters": "arg",
-        "description": "Internal only. Calculates the sum value for all tuples in arg without overflow checks.",
-        "example": "sum_no_overflow(A)",
-        "type": "aggregate_function_set"
     }
 ]

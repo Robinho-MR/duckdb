@@ -1,8 +1,10 @@
 add_library_unity(
   duckdb_func_generic_main
   OBJECT
+  alias.cpp
   barrier.cpp
   constant_or_null.cpp
+  current_setting.cpp
   error.cpp
   getvariable.cpp
   has_error.cpp

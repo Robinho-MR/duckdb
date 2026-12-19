@@ -15,26 +15,6 @@
 
 namespace duckdb {
 
-struct AliasFun {
-	static constexpr const char *Name = "alias";
-	static constexpr const char *Parameters = "expr";
-	static constexpr const char *Description = "Returns the name of a given expression";
-	static constexpr const char *Example = "alias(42 + 1)";
-	static constexpr const char *Categories = "";
-
-	static ScalarFunction GetFunction();
-};
-
-struct CurrentSettingFun {
-	static constexpr const char *Name = "current_setting";
-	static constexpr const char *Parameters = "setting_name";
-	static constexpr const char *Description = "Returns the current value of the configuration setting";
-	static constexpr const char *Example = "current_setting('access_mode')";
-	static constexpr const char *Categories = "";
-
-	static ScalarFunction GetFunction();
-};
-
 struct LeastFun {
 	static constexpr const char *Name = "least";
 	static constexpr const char *Parameters = "arg1,...";
@@ -183,16 +163,6 @@ struct EquiWidthBinsFun {
 	static constexpr const char *Categories = "";
 
 	static ScalarFunctionSet GetFunctions();
-};
-
-struct IsHistogramOtherBinFun {
-	static constexpr const char *Name = "is_histogram_other_bin";
-	static constexpr const char *Parameters = "val";
-	static constexpr const char *Description = "Whether or not the provided value is the histogram \"other\" bin (used for values not belonging to any provided bin)";
-	static constexpr const char *Example = "is_histogram_other_bin(v)";
-	static constexpr const char *Categories = "";
-
-	static ScalarFunction GetFunction();
 };
 
 struct CastToTypeFun {

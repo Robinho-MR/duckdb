@@ -112,4 +112,50 @@ struct CombineAggrFun {
 	static AggregateFunction GetFunction();
 };
 
+struct CountIfFun {
+	static constexpr const char *Name = "count_if";
+	static constexpr const char *Parameters = "arg";
+	static constexpr const char *Description = "Counts the total number of TRUE values for a boolean column";
+	static constexpr const char *Example = "count_if(A)";
+	static constexpr const char *Categories = "";
+
+	static AggregateFunction GetFunction();
+};
+
+struct CountifFun {
+	using ALIAS = CountIfFun;
+
+	static constexpr const char *Name = "countif";
+};
+
+struct EntropyFun {
+	static constexpr const char *Name = "entropy";
+	static constexpr const char *Parameters = "x";
+	static constexpr const char *Description = "Returns the log-2 entropy of count input-values.";
+	static constexpr const char *Example = "";
+	static constexpr const char *Categories = "";
+
+	static AggregateFunctionSet GetFunctions();
+};
+
+struct SumFun {
+	static constexpr const char *Name = "sum";
+	static constexpr const char *Parameters = "arg";
+	static constexpr const char *Description = "Calculates the sum value for all tuples in arg.";
+	static constexpr const char *Example = "sum(A)";
+	static constexpr const char *Categories = "";
+
+	static AggregateFunctionSet GetFunctions();
+};
+
+struct SumNoOverflowFun {
+	static constexpr const char *Name = "sum_no_overflow";
+	static constexpr const char *Parameters = "arg";
+	static constexpr const char *Description = "Internal only. Calculates the sum value for all tuples in arg without overflow checks.";
+	static constexpr const char *Example = "sum_no_overflow(A)";
+	static constexpr const char *Categories = "";
+
+	static AggregateFunctionSet GetFunctions();
+};
+
 } // namespace duckdb

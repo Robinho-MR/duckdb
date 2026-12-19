@@ -1,0 +1,116 @@
+# Porting core_functions to the stable V2 C API: status (WIP)
+
+Goal: build `core_functions` against the stable C++ API only (`tools/cpp/duckdb_cpp.hpp`, as `extension/icu` already
+is), so it includes nothing of the engine.
+
+This change moves every function that **cannot** be ported with the API into core (`src/function/...`). The functions
+left in `extension/core_functions` can be ported with the API of the integration branch `core-functions-v2-deps`. The
+port itself is a follow-up, one directory at a time.
+
+Audit: 299 `functions.json` entries. The first pass (API as of main `bef405e32c2`) moved 99 into core. 65 of them are
+back in the extension, unblocked by the component PRs below, so **34 stay in core**: 20 blocked by missing API calls, 9
+by structural issues, and 5 portable ones that share a source file with a blocked function. 265 are in the extension.
+
+## API this port builds on
+
+`core-functions-v2-deps` = main + these fork PRs. Each is generic (several extensions use it) and tested in C and C++.
+
+| PR | API | Functions it brought back |
+| --- | --- | --- |
+| Robinho-MR/duckdb#492 (with #499) | Aggregate state types: `VALUE` / `OPTIONAL_VALUE` / `CUSTOM` layouts with export/import, so `EXPORT_STATE`, `finalize`, `combine`, `combine_aggr`, perfect hash aggregation and grouping-set combining work | corr, covar_pop, covar_samp, favg, sem, stddev_pop, stddev_samp, var_pop, var_samp, regr_avgx, regr_avgy, regr_count, regr_intercept, regr_r2, regr_slope, regr_sxx, regr_sxy, regr_syy, bool_and, bool_or, kahan_sum, kurtosis, kurtosis_pop, product, skewness |
+| Robinho-MR/duckdb#529 | State arena: `aggregate_function_{update,combine}_get_arena` (C++ `UpdateInput/CombineInput::GetArena`). Variable-size state data without a destroy callback | bit_and, bit_or, bit_xor (BIT overloads) |
+| commit on `core-functions-v2-deps` | `aggregate_function_import_get_arena` (needs #492 and #529; joins whichever lands second) | imported BIT states |
+| Robinho-MR/duckdb#530 | `context_get_transaction_start_time` (C++ `Context::GetTransactionStartTime`) | get_current_timestamp, age |
+| Robinho-MR/duckdb#531 | `context_random_next_seed` / `context_random_set_seed` (C++ `Context::NextRandomSeed` / `SetRandomSeed`): the client's engine that `random()` and `SAMPLE` use | random, setseed, uuid, uuidv4, uuidv7 |
+| Robinho-MR/duckdb#540 | `FUNCTION_PROPERTY_AGG_HOLISTIC` (C++ `SetHolistic`): no segment trees for framed windows, holistic in grouping sets | with #541: median, mad, quantile_cont, quantile_disc |
+| Robinho-MR/duckdb#541 | Window callbacks (`aggregate_function_set_window{,_init}_callback`, C++ `SetWindowCallback` / `SetWindowInitCallback`): the partition, its frames, shared and local states, as core's `window_init` / `window_batch` | with #540: median, mad, quantile_cont, quantile_disc |
+| Robinho-MR/duckdb#542 (on #492) | No API: `ANY` parameters resolve to the argument type at bind, so exported states record `f(T)` | quantile_disc, median (any orderable type) |
+| Robinho-MR/duckdb#544 | No C API: C++ `SortKeyEncoder` / `SortKeyDecoder` / `SortKey` (the engine's sort-key bytes, as `create_sort_key`) and `VectorHash` (the engine's vector hash, as `hash()`), composed from vector reads and writes. VARIANT is not supported | arg_min, arg_max (+ `_null`, `_nulls_last`, N variants; argmin, argmax, min_by, max_by), approx_top_k, approx_count_distinct, list (+ array_agg), least, greatest |
+| Robinho-MR/duckdb#545 | `aggregate_function_stats_get_max_cardinality` and `{aggregate,scalar}_function_stats_set_bind_data` (C++ `StatsInput::GetMaxCardinality` / `SetBindData`) | bitstring_agg, stats |
+| Robinho-MR/duckdb#543 (on #492) | `aggregate_function_bind_set_state_constant` (C++ `BindInput::SetStateConstant`): constant arguments carried by exported states | string_agg (+ listagg, group_concat), approx_quantile, lttb, quantile_cont, quantile_disc (+ quantile) |
+| Robinho-MR/duckdb#574 | `context_get_query_text`, `context_get_transaction_id`, `context_get_default_database`, `context_get_search_path` (`SEARCH_PATH_DEFAULT` / `_SET` / `_FULL`); C++ `Context::GetQueryText` / `GetTransactionId` / `GetDefaultDatabase` / `GetSearchPath` | current_query, current_schema, current_schemas, current_database, in_search_path, txid_current |
+| Robinho-MR/duckdb#575 | `scalar_function_bind_replace_with_constant` / `_replace_with_cast` (C++ `BindInput::ReplaceWithConstant` / `ReplaceWithCast`): the call folds to a constant or becomes a cast of an argument. can_cast_implicitly reads the cost through the existing `cast_get_implicit_cast_cost` | typeof, get_type, can_cast_implicitly, cast_to_type |
+| Robinho-MR/duckdb#576 | No C API: C++ `Factory::CreateCommonType` over `factory_create_common_type` | (least, greatest: already back, now without a raw C call) |
+
+Splits: `favg` moved out of `avg.cpp` into `aggregate/algebraic/favg.cpp`, and `kahan_sum` out of `sum.cpp` into
+`aggregate/distributive/kahan_sum.cpp` (`avg` and `sum` stay in core). Files split by the first pass so that portable
+code stays in the extension: `math/numeric.cpp` (abs/ceil/floor/trunc/round/round_even moved to
+`src/function/scalar/math/numeric_rounding.cpp`). `generic/system_functions.cpp` and `generic/type_functions.cpp` are
+whole again in the extension, as on main. Portable but in core because they share a file
+with a blocked function: `list_distinct`/`list_unique` (`list_aggregates.cpp`, with `list_aggregate`),
+`is_histogram_other_bin` (`binned_histogram.cpp`, with `histogram`), `histogram_exact` (`histogram.cpp`), `count_if`
+(`sum.cpp`: it is `sum`'s BOOLEAN overload).
+
+## Why the 34 functions stay in core
+
+### Missing API calls
+
+Each row lists the blocker that is left; a function can have several.
+
+| Missing call / capability | Functions |
+| --- | --- |
+| **Sort keys and hashes of VARIANT values** (V2 vectors expose no VARIANT children) and the engine's list-segment state machinery | variant_group_object |
+| **Generic DECIMAL parameter type** (DECIMAL without width/scale; an ANY overload has cast score 5 and captures every non-exact type, which changes overload resolution) | `@`/abs, ceil, floor, trunc, round, round_even, sum/avg/sum_no_overflow (DECIMAL overloads) |
+| **`integer_rounding` argument property** (`RoundsToInteger`, read by `monotone_preimage.cpp`) | ceil, floor, trunc |
+| **Stats callback can't rewrite the expression** (`expr_ptr`) | abs (dropped for inputs >= 0); isnan stays in the extension but loses its fold-to-false |
+| **Schema-qualified `ReplaceCall`** (today it only resolves names in the function's own schema) and zero-copy VARCHAR<->BLOB (no heap-reference API; `regex_range_filter.cpp` inserts `encode()` automatically) | encode, decode |
+| **Autoload an extension by setting name** (the value lookup itself works through `Config::TryGetOption`). Not added: `config_get_option_value` would have to autoload and report core's "unrecognized configuration parameter" error with its suggestions instead of `ERROR_INPUT_INVALID` "unknown configuration option", a change of its error contract; a separate autoload call would serve only this function | current_setting |
+| **Filter-prune callback** (perf only) | `^@` / starts_with |
+| **Full engine `VectorType`** (V2 collapses SEQUENCE/FSST/SHREDDED/... to OTHER) | vector_type |
+| **Bind a function by name and execute it on element vectors** (collations: default_collation, NOCASE/ICU, interval normalization; `PUSH_COMBINABLE` would collate the output too) | list_sort, list_reverse_sort, list_grade_up |
+| **Rewrite the call into an arbitrary expression** (`bind_expression`; `ReplaceCall` only forwards a subset of the arguments) | switch (lazy CASE) |
+| **Flag the binder** (`Binder::SetExtractsEmptyMemberName`, checked by the storage manager) | union_extract |
+
+Not pursued as component PRs (yet): the generic DECIMAL parameter unblocks a function only together with another
+missing call (stats rewrite, `integer_rounding`), so on its own it moves nothing back.
+
+### Structural (needs a design change, not just a new call)
+
+- **Lambdas**: list_transform, list_filter, list_reduce, and the lambda infrastructure (`lambda_functions.cpp`, now
+  `src/function/lambda_functions.cpp`). V2 has no lambda parameters and no `BoundLambdaExpression`. The engine casts
+  their bind data or special-cases them: `list_comprehension_rewrite.cpp`, `collation_binding.cpp` (core binds
+  `list_transform` with a lambda to push nested collations), `bind_function_expression.cpp` (`list_reduce` rebind),
+  `bind_star_expression.cpp`, `bound_function_expression.cpp`, `propagate_function.cpp`.
+- **Invoking another aggregate**: list_aggregate (`list_aggr`, ...) binds any catalog aggregate and drives its
+  states. V2 can register an aggregate but cannot look one up or call it.
+- **Mandatory multi-stage aggregate rewrite**: mode, entropy and histogram use `SetRewriteCallback` (MANDATORY)
+  through `FrequencyAggregateRewrite`, which builds bound expressions and aggregate stages
+  (`aggregate_rewrite.hpp`, `multi_stage_aggregate_rewriter.cpp`).
+- **alias**: needs the argument expression's name, the call's own alias at exec, `RequiresExpressionNames` and an
+  unbind hook (`sql_export_functions.cpp`, `window_range_info.cpp`).
+- **index_key**: reads storage/ART internals and calls `RegisterDBRead` on the binder.
+
+## Caveats for the functions that stay (portable, but not free)
+
+- **No template types and no bind-time argument casts.** Functions with `TEMPLATE` unification (list_value,
+  list_has_*, map_*, flatten, list_distinct, ...) or incomplete `ARRAY(T, ?)` parameters (array_distance and
+  friends) must take ANY, compute the common type (`Factory::CreateCommonType`), and `Vector::Cast` in exec. The optimizer no longer sees those casts. When typed overloads exist next to the
+  ANY one, the ANY overload (cast score 5) wins over implicit casts. `set_arg_type` would have removed most of this,
+  but it was dropped from duckdb/duckdb#30446: use per-type overloads where the set of types is closed.
+- **Engine helpers have to be duplicated** (as ICU did): Date/Timestamp/Interval arithmetic, StrfTime, Hugeint and
+  Decimal casts, sort keys, string utilities, `VectorOperations::Hash`, the client's PCG generator (`random()` seeds
+  its own generator from `Context::NextRandomSeed`, so the values after `setseed()` only match core's if the
+  generator is the same), UUIDv4/v7 formatting.
+- **Aggregates with a state type** need the state layout to match core's, or old exported states (and plans that
+  store them) no longer read back: `VALUE` layouts must declare the same STRUCT fields as `StructStateType`.
+- **Quantiles and lttb** (back with the window, holistic, ANY and state-constant PRs): quantile_disc and median on
+  non-numeric types use the sort-key fallback, which the port builds on `SortKeyEncoder` / `SortKeyDecoder`; the
+  quantile tree vendors `MergeSortTree`. lttb keeps its points in an arena-backed list (#529) instead of
+  `ListSegmentFunctions`. Exported states must record the same constants as core's (the quantile list, the separator,
+  `n`), or old states no longer read back.
+- **Sort keys and hashes** (arg_min/arg_max, approx_top_k, approx_count_distinct, list, least/greatest): the C++
+  helpers make one C call per row and value, slower than the engine's vectorized `CreateSortKeyHelpers` and
+  `VectorOperations::Hash`. least/greatest also compute the common type (`Factory::CreateCommonType`) and cast in
+  exec. list loses its list-length result statistics unless the port computes them.
+- **Bind data written by a stats callback** (bitstring_agg, stats) is not serialized and is absent when statistics
+  propagation does not run (e.g. with the optimizer disabled): bitstring_agg without explicit min/max then fails
+  as it does in core when statistics are missing. `stats()` must render the statistics as core's `ToStruct` does
+  (`duckdb_v2_stats_get_value` returns string bounds as values, `stats()` renders them as text).
+- **Stats callbacks** can still produce exact min/max (date_part, year, ..., list lengths), but can't swap the
+  implementation (e.g. instr loses its ASCII fast path).
+- **Aliases** have to be registered as separate functions (no `alias_of`). V2 functions default to fallible, and
+  `BindInput` can't change fallibility per call.
+- **Old plans**: `SkipBuiltInBindData` (`function_serialization.hpp`) only knows ICU's layout for struct date_part
+  bind data. V2 functions rebind on deserialization instead.
+- `src/optimizer/window_fusion.cpp` and `topn_window_elimination.cpp` still return early unless `core_functions` is
+  loaded. topn still needs `array_length`/`generate_series` from the extension, so that guard stays for now.

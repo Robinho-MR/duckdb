@@ -66,5 +66,26 @@
         "example": "hash('\uD83E\uDD86')",
         "categories": ["string"],
         "type": "scalar_function"
+    },
+    {
+        "name": "alias",
+        "parameters": "expr",
+        "description": "Returns the name of a given expression",
+        "example": "alias(42 + 1)",
+        "type": "scalar_function"
+    },
+    {
+        "name": "current_setting",
+        "parameters": "setting_name",
+        "description": "Returns the current value of the configuration setting",
+        "example": "current_setting('access_mode')",
+        "type": "scalar_function"
+    },
+    {
+        "name": "is_histogram_other_bin",
+        "parameters": "val",
+        "description": "Whether or not the provided value is the histogram \"other\" bin (used for values not belonging to any provided bin)",
+        "example": "is_histogram_other_bin(v)",
+        "type": "scalar_function"
     }
 ]
