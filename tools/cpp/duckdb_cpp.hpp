@@ -9289,9 +9289,11 @@ public:
 		/// A child, in source order.
 		/// @throws InvalidInputException When `index` is out of range.
 		auto GetChild(idx_t index) const -> Match;
-		/// The descendants named `rule_name`, in source order, without looking inside the nodes found.
+		/// The matches of the rule `rule_name` among the descendants, in source order, without looking inside the
+		/// matches found. Each is the node of the rule itself, not an optional or a choice around it that carries its
+		/// name.
 		auto FindAll(std::string_view rule_name) const -> std::vector<Match>;
-		/// The first descendant named `rule_name`, or nothing.
+		/// The first match of the rule `rule_name` among the descendants, as `FindAll` finds them, or nothing.
 		auto Find(std::string_view rule_name) const -> std::optional<Match>;
 
 	private:
