@@ -908,6 +908,7 @@ void MultiFileReader::FinalizeBind(MultiFileReaderData &reader_data, const Multi
 		}
 	}
 	// the values the open options of the file give for its columns come first
+	MultiFileFileValues::ApplyFieldIds(*reader_data.reader);
 	MultiFileFileValues::AddConstants(context, reader_data, file_options, global_columns, global_column_ids);
 	unordered_set<idx_t> file_value_columns;
 	for (auto &entry : reader_data.constant_map) {
@@ -1565,7 +1566,7 @@ void MultiFileOptions::SetColumnStatistics(Context &context, const Identifier &k
 // A key of the column_statistics option names a column of the scan - the way RETURN_STATS names what it wrote: every
 // component of the path quoted, "s"."x" for field x of struct column s, "l"."element" for the elements of list or
 // array column l, "m"."key" / "m"."value" for a map. A key without quotes is a plain top-level column name.
-static vector<string> ParseColumnStatisticsKey(const string &key) {
+static vector<string> ParseColumnStatisticsKey(const string &key, const char *option = "column_statistics") {
 	vector<string> path;
 	if (key.find('"') == string::npos) {
 		path.push_back(key);
@@ -1574,14 +1575,13 @@ static vector<string> ParseColumnStatisticsKey(const string &key) {
 	idx_t pos = 0;
 	while (pos < key.size()) {
 		if (key[pos] != '"') {
-			throw InvalidInputException(
-			    "column_statistics: key '%s' is not a quoted column path (\"column\".\"field\")", key);
+			throw InvalidInputException("%s: key '%s' is not a quoted column path (\"column\".\"field\")", option, key);
 		}
 		string component;
 		pos++;
 		while (true) {
 			if (pos >= key.size()) {
-				throw InvalidInputException("column_statistics: key '%s' has an unterminated quote", key);
+				throw InvalidInputException("%s: key '%s' has an unterminated quote", option, key);
 			}
 			if (key[pos] == '"') {
 				if (pos + 1 < key.size() && key[pos + 1] == '"') {
@@ -1597,13 +1597,17 @@ static vector<string> ParseColumnStatisticsKey(const string &key) {
 		path.push_back(std::move(component));
 		if (pos < key.size()) {
 			if (key[pos] != '.') {
-				throw InvalidInputException("column_statistics: key '%s' has '%c' where a '.' or the end was expected",
-				                            key, key[pos]);
+				throw InvalidInputException("%s: key '%s' has '%c' where a '.' or the end was expected", option, key,
+				                            key[pos]);
 			}
 			pos++;
 		}
 	}
 	return path;
+}
+
+vector<string> MultiFileOptions::ParseColumnPath(const string &key, const char *option) {
+	return ParseColumnStatisticsKey(key, option);
 }
 
 // Apply the statistics given for one (possibly nested) column to the statistics object of that column.
