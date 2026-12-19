@@ -630,6 +630,9 @@ typedef enum DUCKDB_V2_ERROR {
 
 	//! A required pointer was unexpectedly null.
 	DUCKDB_V2_ERROR_RUNTIME_NULL_POINTER = 8004,
+
+	//! An error of no more specific kind. DuckDB reports it as an `Invalid Error`.
+	DUCKDB_V2_ERROR_RUNTIME_GENERAL = 8005,
 	DUCKDB_V2_ERROR_MAX_ENUM = 0x7FFFFFFF,
 } DUCKDB_V2_ERROR;
 

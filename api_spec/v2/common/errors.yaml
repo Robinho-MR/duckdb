@@ -169,3 +169,6 @@ enums:
       ERROR_RUNTIME_NULL_POINTER:
         value: 8004
         description: "A required pointer was unexpectedly null."
+      ERROR_RUNTIME_GENERAL:
+        value: 8005
+        description: "An error of no more specific kind. DuckDB reports it as an `Invalid Error`."
