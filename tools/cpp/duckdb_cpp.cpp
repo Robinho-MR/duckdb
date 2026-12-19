@@ -5435,6 +5435,17 @@ static_assert(static_cast<uint8_t>(TableFunction::VirtualColumn::FILE_ROW_NUMBER
               "TableFunction::VirtualColumn::FILE_ROW_NUMBER mismatch");
 static_assert(static_cast<uint8_t>(TableFunction::VirtualColumn::EMPTY) == DUCKDB_V2_TABLE_VIRTUAL_COLUMN_EMPTY,
               "TableFunction::VirtualColumn::EMPTY mismatch");
+static_assert(static_cast<uint8_t>(TableFunction::VirtualColumn::ROW_ID) == DUCKDB_V2_TABLE_VIRTUAL_COLUMN_ROW_ID,
+              "TableFunction::VirtualColumn::ROW_ID mismatch");
+static_assert(static_cast<uint8_t>(VirtualTableEntry::Modification::INSERT_ROWS) ==
+                  DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT,
+              "VirtualTableEntry::Modification::INSERT_ROWS mismatch");
+static_assert(static_cast<uint8_t>(VirtualTableEntry::Modification::DELETE_ROWS) ==
+                  DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_DELETE,
+              "VirtualTableEntry::Modification::DELETE_ROWS mismatch");
+static_assert(static_cast<uint8_t>(VirtualTableEntry::Modification::UPDATE_ROWS) ==
+                  DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_UPDATE,
+              "VirtualTableEntry::Modification::UPDATE_ROWS mismatch");
 
 auto TableFunction::GetVirtualColumn(idx_t column_index) -> VirtualColumn {
 	if (!IsVirtualColumn(column_index)) {
@@ -5446,6 +5457,8 @@ auto TableFunction::GetVirtualColumn(idx_t column_index) -> VirtualColumn {
 		return VirtualColumn::FILE_ROW_NUMBER;
 	case DUCKDB_V2_TABLE_VIRTUAL_COLUMN_EMPTY:
 		return VirtualColumn::EMPTY;
+	case DUCKDB_V2_TABLE_VIRTUAL_COLUMN_ROW_ID:
+		return VirtualColumn::ROW_ID;
 	default:
 		throw InvalidInputException("The column index " + std::to_string(column_index) +
 		                            " stands for an unknown virtual column");
@@ -9734,6 +9747,59 @@ struct VirtualCatalogAccess {
 			GetTable(table).BindScan(input);
 		});
 	}
+
+	static void ModifyBegin(duckdb_v2_vcatalog_table_modify_begin_info_handle info, duckdb_v2_vcatalog_database_handle,
+	                        duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_entry_handle table,
+	                        duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			VirtualTableEntry::ModifyBeginInput input(info, transaction, context);
+			auto modification = GetTable(table).BeginModification(input);
+			if (!modification) {
+				throw InvalidInputException("BeginModification returned no modification");
+			}
+			duckdb_v2_opaque state {modification.get(), TypedDelete<VirtualTableModification>, nullptr};
+			CheckedAPICall(duckdb_v2_vcatalog_table_modify_begin_set_state, info, &state);
+			// DuckDB owns the modification now.
+			modification.release(); // NOLINT(bugprone-unused-return-value)
+		});
+	}
+
+	static void ModifySink(duckdb_v2_vcatalog_table_modify_sink_info_handle info, duckdb_v2_vcatalog_database_handle,
+	                       duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_entry_handle,
+	                       duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *state = nullptr;
+			CheckedAPICall(duckdb_v2_vcatalog_table_modify_sink_get_state, info, &state);
+			VirtualTableModification::SinkInput input(info, transaction, context);
+			static_cast<VirtualTableModification *>(state)->Sink(input);
+		});
+	}
+
+	static void ModifyPlan(duckdb_v2_vcatalog_table_modify_plan_info_handle info, duckdb_v2_vcatalog_database_handle,
+	                       duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_schema_handle schema,
+	                       duckdb_v2_vcatalog_entry_handle table, duckdb_v2_context_handle context,
+	                       duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			ModifyPlanInput input(info, transaction, context);
+			if (table) {
+				GetTable(table).PlanModification(input);
+			} else {
+				GetSchema(schema).PlanCreateTableAs(input);
+			}
+		});
+	}
+
+	static void ModifyFinalize(duckdb_v2_vcatalog_table_modify_finalize_info_handle info,
+	                           duckdb_v2_vcatalog_database_handle, duckdb_v2_vcatalog_transaction_handle transaction,
+	                           duckdb_v2_vcatalog_entry_handle, duckdb_v2_context_handle context,
+	                           duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *state = nullptr;
+			CheckedAPICall(duckdb_v2_vcatalog_table_modify_finalize_get_state, info, &state);
+			VirtualTableModification::FinalizeInput input(info, transaction, context);
+			static_cast<VirtualTableModification *>(state)->Finalize(input);
+		});
+	}
 };
 
 } // namespace detail
@@ -9773,6 +9839,10 @@ auto VirtualCatalog::CreateInternal(Factory &factory, const std::string &name, A
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_drop_callback, _h, VirtualCatalogAccess::TableDrop);
 	CheckedAPICall(duckdb_v2_vcatalog_set_view_create_callback, _h, VirtualCatalogAccess::ViewCreate);
 	CheckedAPICall(duckdb_v2_vcatalog_set_view_drop_callback, _h, VirtualCatalogAccess::ViewDrop);
+	CheckedAPICall(duckdb_v2_vcatalog_set_table_modify_begin_callback, _h, VirtualCatalogAccess::ModifyBegin);
+	CheckedAPICall(duckdb_v2_vcatalog_set_table_modify_sink_callback, _h, VirtualCatalogAccess::ModifySink);
+	CheckedAPICall(duckdb_v2_vcatalog_set_table_modify_finalize_callback, _h, VirtualCatalogAccess::ModifyFinalize);
+	CheckedAPICall(duckdb_v2_vcatalog_set_table_modify_plan_callback, _h, VirtualCatalogAccess::ModifyPlan);
 	return result;
 }
 
@@ -9983,6 +10053,9 @@ auto VirtualSchemaEntry::DropView(VirtualViewEntry &, ViewDropInput &) -> void {
 	ThrowNotSupported("Dropping views");
 }
 
+auto VirtualSchemaEntry::PlanCreateTableAs(ModifyPlanInput &) -> void {
+}
+
 VirtualSchemaEntry::TableFindInput::TableFindInput(void *info, void *transaction, void *context)
     : VirtualCatalogInput(transaction, context), info(info) {
 }
@@ -10133,6 +10206,23 @@ VirtualTableEntry::VirtualTableEntry(VirtualSchemaEntry &schema_p, const Virtual
 		CheckedAPICall(duckdb_v2_vcatalog_table_builder_set_scan, builder.handle,
 		               static_cast<duckdb_v2_vcatalog_scan_handle>(info.scan_function->scan));
 	}
+	for (size_t i = 0; i < info.virtual_column_names.size(); i++) {
+		auto column_name = ToStr(info.virtual_column_names[i]);
+		idx_t column_index = 0;
+		CheckedAPICall(duckdb_v2_vcatalog_table_builder_add_virtual_column, builder.handle, column_name.data(),
+		               column_name.size(), info.virtual_column_types[i].handle(), &column_index);
+		if (column_index != VirtualTableInfo::FIRST_VIRTUAL_COLUMN + i) {
+			throw InvalidInputException("The virtual column " + info.virtual_column_names[i] +
+			                            " was given an unexpected column index");
+		}
+	}
+	if (info.has_row_id) {
+		CheckedAPICall(duckdb_v2_vcatalog_table_builder_set_row_id, builder.handle, true);
+	}
+	if (info.row_identity) {
+		CheckedAPICall(duckdb_v2_vcatalog_table_builder_set_row_identity, builder.handle, info.row_identity->data(),
+		               info.row_identity->size());
+	}
 
 	duckdb_v2_vcatalog_entry_handle table = nullptr;
 	// Consumes the builder, also when it fails.
@@ -10166,6 +10256,196 @@ auto VirtualTableEntry::IsColumnNotNull(idx_t index) const -> bool {
 }
 
 auto VirtualTableEntry::BindScan(ScanBindInput &) -> void {
+}
+
+auto VirtualTableEntry::BeginModification(ModifyBeginInput &input) -> std::unique_ptr<VirtualTableModification> {
+	switch (input.GetKind()) {
+	case Modification::INSERT_ROWS:
+		ThrowNotSupported("Inserting rows");
+	case Modification::DELETE_ROWS:
+		ThrowNotSupported("Deleting rows");
+	default:
+		ThrowNotSupported("Updating rows");
+	}
+}
+
+VirtualTableEntry::ModifyBeginInput::ModifyBeginInput(void *info, void *transaction, void *context)
+    : VirtualCatalogInput(transaction, context), info(info) {
+}
+
+auto VirtualTableEntry::ModifyBeginInput::GetKind() const -> Modification {
+	DUCKDB_V2_VCATALOG_TABLE_MODIFICATION kind = DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT;
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_begin_get_kind,
+	               static_cast<duckdb_v2_vcatalog_table_modify_begin_info_handle>(info), &kind);
+	return static_cast<Modification>(kind);
+}
+
+auto VirtualTableEntry::ModifyBeginInput::GetColumnCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_begin_get_column_count,
+	               static_cast<duckdb_v2_vcatalog_table_modify_begin_info_handle>(info), &count);
+	return count;
+}
+
+auto VirtualTableEntry::ModifyBeginInput::GetIdentityCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_begin_get_identity_count,
+	               static_cast<duckdb_v2_vcatalog_table_modify_begin_info_handle>(info), &count);
+	return count;
+}
+
+auto VirtualTableEntry::ModifyBeginInput::GetColumnIndex(idx_t position) const -> idx_t {
+	idx_t index = 0;
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_begin_get_column_index,
+	               static_cast<duckdb_v2_vcatalog_table_modify_begin_info_handle>(info), position, &index);
+	return index;
+}
+
+auto VirtualTableEntry::ModifyBeginInput::SetColumnType(idx_t position, const LogicalType &type) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_begin_set_column_type,
+	               static_cast<duckdb_v2_vcatalog_table_modify_begin_info_handle>(info), position, type.handle());
+}
+
+auto VirtualTableEntry::PlanModification(ModifyPlanInput &) -> void {
+}
+
+auto VirtualTableEntry::ModifyBeginInput::WritesFiles() const -> bool {
+	bool writes_files = false;
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_begin_writes_files,
+	               static_cast<duckdb_v2_vcatalog_table_modify_begin_info_handle>(info), &writes_files);
+	return writes_files;
+}
+
+ModifyPlanInput::ModifyPlanInput(void *info, void *transaction, void *context)
+    : VirtualCatalogInput(transaction, context), info(info) {
+}
+
+static auto GetPlanCreateInfo(void *info) -> duckdb_v2_vcatalog_table_create_info_handle {
+	duckdb_v2_vcatalog_table_create_info_handle create_info = nullptr;
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_plan_get_create_info,
+	               static_cast<duckdb_v2_vcatalog_table_modify_plan_info_handle>(info), &create_info);
+	return create_info;
+}
+
+static auto GetRequiredPlanCreateInfo(void *info) -> duckdb_v2_vcatalog_table_create_info_handle {
+	auto create_info = GetPlanCreateInfo(info);
+	if (!create_info) {
+		throw InvalidInputException("The statement is no CREATE TABLE AS: the table describes its columns");
+	}
+	return create_info;
+}
+
+auto ModifyPlanInput::IsCreateTableAs() const -> bool {
+	return GetPlanCreateInfo(info) != nullptr;
+}
+
+auto ModifyPlanInput::GetColumnCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_vcatalog_table_create_get_column_count, GetRequiredPlanCreateInfo(info), &count);
+	return count;
+}
+
+auto ModifyPlanInput::GetColumnName(idx_t index) const -> std::string_view {
+	return BorrowString(duckdb_v2_vcatalog_table_create_get_column_name, GetRequiredPlanCreateInfo(info), index);
+}
+
+auto ModifyPlanInput::GetColumnType(idx_t index) const -> LogicalType {
+	duckdb_v2_logical_type_handle type = nullptr;
+	CheckedAPICall(duckdb_v2_vcatalog_table_create_get_column_type, GetRequiredPlanCreateInfo(info), index, &type);
+	return detail::HandleFactory::Make<LogicalType>(type);
+}
+
+auto ModifyPlanInput::WriteFiles(std::string_view format, std::string_view path) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_plan_write_files,
+	               static_cast<duckdb_v2_vcatalog_table_modify_plan_info_handle>(info), format.data(), format.size(),
+	               path.data(), path.size());
+}
+
+auto ModifyPlanInput::SetWriteOption(std::string_view name, const Value &value) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_plan_set_write_option,
+	               static_cast<duckdb_v2_vcatalog_table_modify_plan_info_handle>(info), name.data(), name.size(),
+	               value.handle());
+}
+
+auto ModifyPlanInput::AddWriteColumn(std::string_view name, std::string_view expression) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_plan_add_write_column,
+	               static_cast<duckdb_v2_vcatalog_table_modify_plan_info_handle>(info), name.data(), name.size(),
+	               expression.data(), expression.size());
+}
+
+auto ModifyPlanInput::SetOrderBy(std::string_view order_by) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_plan_set_order_by,
+	               static_cast<duckdb_v2_vcatalog_table_modify_plan_info_handle>(info), order_by.data(),
+	               order_by.size());
+}
+
+auto VirtualTableModification::Finalize(FinalizeInput &) -> void {
+}
+
+//! The entries of a MAP value as text, the values in turn read by `read_value`
+template <class T, class READ>
+static auto ReadMapValue(const Value &map, READ read_value) -> std::map<std::string, T> {
+	std::map<std::string, T> result;
+	for (idx_t i = 0; i + 1 < map.GetChildCount(); i += 2) {
+		result.emplace(map.GetChild(i).ToText(), read_value(map.GetChild(i + 1)));
+	}
+	return result;
+}
+
+auto VirtualTableModification::SinkInput::GetWrittenFiles() const -> std::vector<WrittenFile> {
+	static constexpr idx_t WRITTEN_FILE_COLUMNS = 7;
+	auto chunk = GetChunk();
+	if (chunk.GetVectorCount() != WRITTEN_FILE_COLUMNS) {
+		throw InvalidInputException("The batch does not hold the files an insert wrote");
+	}
+	std::vector<Vector> vectors;
+	for (idx_t i = 0; i < WRITTEN_FILE_COLUMNS; i++) {
+		vectors.push_back(chunk.GetVector(i));
+	}
+	auto read_text = [](const Value &value) {
+		return value.ToText();
+	};
+	std::vector<WrittenFile> result;
+	for (idx_t row = 0; row < chunk.GetRowCount(); row++) {
+		WrittenFile file;
+		file.path = vectors[0].GetValue(row).ToText();
+		file.row_count = vectors[1].GetValue(row).Get<uint64_t>();
+		file.file_size = vectors[2].GetValue(row).Get<uint64_t>();
+		auto footer_size = vectors[3].GetValue(row);
+		file.footer_size = footer_size.IsNull() ? 0 : footer_size.Get<uint64_t>();
+		file.column_statistics = ReadMapValue<std::map<std::string, std::string>>(
+		    vectors[4].GetValue(row), [&](const Value &stats) { return ReadMapValue<std::string>(stats, read_text); });
+		file.partition_keys = ReadMapValue<std::string>(vectors[5].GetValue(row), read_text);
+		file.extra_info = ReadMapValue<Value>(vectors[6].GetValue(row), [](Value value) {
+			if (value.GetLogicalType().GetTypeId() == LogicalTypeId::VARIANT) {
+				return value.VariantToValue();
+			}
+			return value;
+		});
+		result.push_back(std::move(file));
+	}
+	return result;
+}
+
+VirtualTableModification::SinkInput::SinkInput(void *info, void *transaction, void *context)
+    : VirtualCatalogInput(transaction, context), info(info) {
+}
+
+auto VirtualTableModification::SinkInput::GetChunk() const -> DataChunk {
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_sink_get_chunk,
+	               static_cast<duckdb_v2_vcatalog_table_modify_sink_info_handle>(info), &chunk);
+	// Borrowed: the engine owns the chunk.
+	return detail::HandleFactory::Make<DataChunk>(chunk, false);
+}
+
+VirtualTableModification::FinalizeInput::FinalizeInput(void *info, void *transaction, void *context)
+    : VirtualCatalogInput(transaction, context), info(info) {
+}
+
+auto VirtualTableModification::FinalizeInput::SetRowCount(idx_t count) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_finalize_set_row_count,
+	               static_cast<duckdb_v2_vcatalog_table_modify_finalize_info_handle>(info), count);
 }
 
 VirtualTableEntry::ScanBindInput::ScanBindInput(void *info, void *transaction, void *context)
