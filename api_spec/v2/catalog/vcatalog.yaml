@@ -1482,7 +1482,8 @@ functions:
       the database but no schema, as in `<database>.<table>`, and the one `USE <database>` selects.
 
       Defaults to `main`. The name is not checked against the schemas of the database: a default schema the schema find
-      callback does not find behaves as a schema that does not exist. Calling this again replaces the name.
+      callback does not find behaves as a schema that does not exist. Calling this again replaces the name, and
+      `[[vcatalog_attach_clear_default_schema]]` removes it.
     parameters:
       info:
         type: vcatalog_attach_info
@@ -1497,6 +1498,27 @@ functions:
         type: idx
         description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and must
           not be 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_attach_clear_default_schema:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Leaves the database being attached without a default schema, for a catalog that has no schema to fall back on. A
+      statement that names the database but no schema, as in `<database>.<table>`, then refers to no schema, and
+      `USE <database>` fails as for a name that is neither a database nor a schema. Names with a schema are not
+      affected.
+
+      `[[vcatalog_attach_set_default_schema]]` sets a default schema again.
+    parameters:
+      info:
+        type: vcatalog_attach_info
+        description: The attach info handle.
       err:
         type: error_info
         indirection: 1

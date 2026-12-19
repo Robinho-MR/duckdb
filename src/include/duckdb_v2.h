@@ -26846,7 +26846,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_set_catalog_state(duckdb_
  * the database but no schema, as in `<database>.<table>`, and the one `USE <database>` selects.
  *
  * Defaults to `main`. The name is not checked against the schemas of the database: a default schema the schema find
- * callback does not find behaves as a schema that does not exist. Calling this again replaces the name.
+ * callback does not find behaves as a schema that does not exist. Calling this again replaces the name, and
+ * `duckdb_v2_vcatalog_attach_clear_default_schema()` removes it.
  *
  * history:
  * - unstable: v2.1.0
@@ -26862,6 +26863,26 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_set_catalog_state(duckdb_
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_set_default_schema(duckdb_v2_vcatalog_attach_info_handle info,
                                                                           const char *name, idx_t name_length,
                                                                           duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Leaves the database being attached without a default schema, for a catalog that has no schema to fall back on. A
+ * statement that names the database but no schema, as in `<database>.<table>`, then refers to no schema, and `USE
+ * <database>` fails as for a name that is neither a database nor a schema. Names with a schema are not affected.
+ *
+ * `duckdb_v2_vcatalog_attach_set_default_schema()` sets a default schema again.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The attach info handle.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_clear_default_schema(duckdb_v2_vcatalog_attach_info_handle info,
+                                                                            duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
