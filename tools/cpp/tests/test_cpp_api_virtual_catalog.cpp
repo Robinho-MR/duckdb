@@ -56,6 +56,21 @@ struct MemObserved {
 	std::string created_view_query;
 	std::vector<std::string> created_view_aliases;
 	int cascade_drops = 0;
+
+	//! Begins that received the context of a connection, and what they read through it
+	int begins_with_context = 0;
+	std::string begin_setting;
+	int64_t begin_start_time = 0;
+	std::string commit_setting;
+	std::string rollback_setting;
+	int detaches = 0;
+	bool fail_detach = false;
+	int checkpoints = 0;
+	int forced_checkpoints = 0;
+	bool fail_checkpoint = false;
+	int size_requests = 0;
+	//! Size requests that ran in a transaction the database began
+	int sizes_in_transaction = 0;
 };
 MemObserved observed;
 
@@ -127,11 +142,13 @@ public:
 		observed.live_transactions--;
 	}
 
-	void Commit() override {
+	void Commit(Context &context) override {
 		observed.commits++;
+		observed.commit_setting = context.GetConfig().GetOption("max_execution_time").value.ToText();
 	}
-	void Rollback() override {
+	void Rollback(Context &context) override {
 		observed.rollbacks++;
+		observed.rollback_setting = context.GetConfig().GetOption("max_execution_time").value.ToText();
 	}
 
 	int lookups = 0;
@@ -230,6 +247,11 @@ public:
 		if (default_schema) {
 			input.SetDefaultSchema(default_schema->ToText());
 		}
+		// A database attached at a snapshot cannot be written to
+		auto snapshot = input.GetOption("snapshot");
+		if (snapshot) {
+			input.SetReadOnly();
+		}
 
 		auto main = std::make_unique<MemSchema>(*this, "main");
 
@@ -255,6 +277,19 @@ public:
 			checked.AddColumn("value", factory.ParseType("BIGINT")).SetScanFunction(scan);
 			checked.AddConstraint(check->ToText());
 			main->tables["checked"] = std::make_unique<MemTable>(*main, checked, 10, rows);
+		}
+
+		// The table fwd forwards to the database.schema.table the option names
+		auto forward = input.GetOption("forward");
+		if (forward) {
+			auto target = forward->ToText();
+			auto first = target.find('.');
+			auto second = target.find('.', first + 1);
+			VirtualTableInfo forwarding("fwd");
+			forwarding.AddColumn("i", factory.ParseType("INTEGER"));
+			forwarding.SetForward(target.substr(0, first), target.substr(first + 1, second - first - 1),
+			                      target.substr(second + 1));
+			main->tables["fwd"] = std::make_unique<MemTable>(*main, forwarding, 0, 0);
 		}
 
 		VirtualViewInfo doubled("doubled", "SELECT value * 2 AS twice FROM numbers");
@@ -287,7 +322,39 @@ public:
 		if (input.IsAutoCommit()) {
 			observed.auto_commit_begins++;
 		}
+		auto context = input.GetContext();
+		if (context) {
+			observed.begins_with_context++;
+			observed.begin_setting = context->GetConfig().GetOption("max_execution_time").value.ToText();
+		}
+		observed.begin_start_time = input.GetStartTime().micros;
 		return std::make_unique<MemTransaction>();
+	}
+
+	void OnDetach(Context &) override {
+		observed.detaches++;
+		if (observed.fail_detach) {
+			throw InvalidInputException("the mem database refused to detach");
+		}
+	}
+
+	void Checkpoint(Context &, bool force) override {
+		observed.checkpoints++;
+		if (force) {
+			observed.forced_checkpoints++;
+		}
+		if (observed.fail_checkpoint) {
+			throw InvalidInputException("the mem database refused to checkpoint");
+		}
+	}
+
+	uint64_t GetDatabaseSize(DatabaseSizeInput &input) override {
+		observed.size_requests++;
+		// The transaction arrives as the class of the implementation.
+		if (input.GetTransaction().Cast<MemTransaction>().lookups >= 0) {
+			observed.sizes_in_transaction++;
+		}
+		return 1536;
 	}
 
 	VirtualSchemaEntry *FindSchema(SchemaFindInput &input) override {
@@ -424,9 +491,9 @@ public:
 
 class BareTransaction final : public VirtualCatalogTransaction {
 public:
-	void Commit() override {
+	void Commit(Context &) override {
 	}
-	void Rollback() override {
+	void Rollback(Context &) override {
 	}
 };
 
@@ -536,6 +603,85 @@ public:
 	VirtualScanFunction scan;
 	ConstrainedSchema main;
 	ConstrainedSchema s2;
+};
+
+// --- A database whose table events exists at the versions 1 to 3: version n has n rows, starting at 100 * n ---
+
+struct VersionedObserved {
+	std::string schema_unit;
+	std::string table_unit;
+	std::string table_value;
+	int finds_without_at_clause = 0;
+};
+VersionedObserved versioned_observed;
+
+class VersionedSchema final : public VirtualSchemaEntry {
+public:
+	VersionedSchema(VirtualDatabase &database, Factory &factory, VirtualScanFunction &scan)
+	    : VirtualSchemaEntry(database, "main") {
+		for (int64_t version = 1; version <= 3; version++) {
+			VirtualTableInfo info("events");
+			info.AddColumn("value", factory.ParseType("BIGINT")).SetScanFunction(scan);
+			versions[version] = std::make_unique<MemTable>(*this, info, 100 * version, version);
+		}
+	}
+
+	VirtualCatalogEntry *FindTable(TableFindInput &input) override {
+		if (input.GetName() != "events") {
+			return nullptr;
+		}
+		auto at_clause = input.GetAtClause();
+		if (!at_clause) {
+			versioned_observed.finds_without_at_clause++;
+			return versions[3].get();
+		}
+		auto unit = std::string(at_clause->GetUnit());
+		versioned_observed.table_unit = unit;
+		versioned_observed.table_value = at_clause->GetValue().ToText();
+		// Each version is an object of its own
+		if (unit == "VERSION") {
+			auto version = std::stoll(versioned_observed.table_value);
+			auto entry = versions.find(version);
+			if (entry == versions.end()) {
+				throw InvalidInputException("events has no version " + versioned_observed.table_value);
+			}
+			return entry->second.get();
+		}
+		if (unit == "TIMESTAMP") {
+			return versions[2].get();
+		}
+		throw InvalidInputException("unsupported unit " + unit);
+	}
+	void ListTables(TableListInput &input) override {
+		input.Add(*versions[3]);
+	}
+
+	std::map<int64_t, std::unique_ptr<MemTable>> versions;
+};
+
+class VersionedDatabase final : public VirtualDatabase {
+public:
+	explicit VersionedDatabase(VirtualCatalog::AttachInput &input)
+	    : VirtualDatabase(input), scan(*this, MemDatabase::MakeScan(input.GetContext().GetFactory())),
+	      main(*this, input.GetContext().GetFactory(), scan) {
+	}
+
+	std::unique_ptr<VirtualCatalogTransaction> BeginTransaction(BeginTransactionInput &) override {
+		return std::make_unique<MemTransaction>();
+	}
+	VirtualSchemaEntry *FindSchema(SchemaFindInput &input) override {
+		auto at_clause = input.GetAtClause();
+		if (at_clause) {
+			versioned_observed.schema_unit = std::string(at_clause->GetUnit());
+		}
+		return input.GetName() == "main" ? &main : nullptr;
+	}
+	void ListSchemas(SchemaListInput &input) override {
+		input.Add(main);
+	}
+
+	VirtualScanFunction scan;
+	VersionedSchema main;
 };
 
 } // namespace
@@ -671,6 +817,41 @@ TEST_CASE("Stable C++API: virtual catalog transactions", "[cpp_api][cpp_api_vcat
 	REQUIRE(observed.auto_commit_begins == auto_commit + 1);
 }
 
+TEST_CASE("Stable C++API: virtual catalog forwarding tables", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	conn.Execute("CREATE TABLE target (i INTEGER)").Drain();
+	conn.Execute("INSERT INTO target VALUES (1), (2), (3)").Drain();
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem, forward 'memory.main.target')").Drain();
+
+	SECTION("statements bind to the target") {
+		REQUIRE(QueryBigint(conn, "SELECT sum(fwd.i)::BIGINT FROM mem.main.fwd") == 6);
+		conn.Execute("INSERT INTO mem.main.fwd VALUES (4)").Drain();
+		conn.Execute("UPDATE mem.main.fwd SET i = i * 10 WHERE i = 4").Drain();
+		conn.Execute("DELETE FROM mem.main.fwd WHERE i = 1").Drain();
+		REQUIRE(QueryBigint(conn, "SELECT sum(i)::BIGINT FROM target") == 45);
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'mem' AND "
+		                          "table_name = 'fwd'") == 1);
+	}
+	SECTION("in a transaction") {
+		conn.Execute("BEGIN").Drain();
+		conn.Execute("INSERT INTO mem.main.fwd VALUES (4)").Drain();
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.main.fwd") == 4);
+		conn.Execute("ROLLBACK").Drain();
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM target") == 3);
+	}
+	SECTION("a target that forwards itself") {
+		conn.Execute("ATTACH 'y' AS chained (TYPE vmem, forward 'mem.main.fwd')").Drain();
+		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM chained.main.fwd").Drain(),
+		                    Catch::Contains("does not forward"));
+	}
+	SECTION("a target in the same database") {
+		REQUIRE_THROWS_WITH(conn.Execute("ATTACH 'z' AS self (TYPE vmem, forward 'self.main.numbers')").Drain(),
+		                    Catch::Contains("another database"));
+	}
+}
+
 TEST_CASE("Stable C++API: virtual catalog DDL", "[cpp_api][cpp_api_vcatalog]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
@@ -786,6 +967,106 @@ TEST_CASE("Stable C++API: virtual catalog defaults", "[cpp_api][cpp_api_vcatalog
 	                    Catch::Matchers::Contains("Dropping tables is not supported"));
 	REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM bare.main.plain").Drain(),
 	                    Catch::Matchers::Contains("has no scan"));
+}
+
+TEST_CASE("Stable C++API: virtual catalog transactions receive the context and start time",
+          "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem)").Drain();
+	conn.Execute("SET max_execution_time = 123456").Drain();
+
+	conn.Execute("BEGIN").Drain();
+	auto begins = observed.begins_with_context;
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.numbers") == 3);
+	REQUIRE(observed.begins_with_context == begins + 1);
+	REQUIRE(observed.begin_setting == "123456");
+	// The start time is the one get_current_timestamp() has in the transaction
+	REQUIRE(QueryBigint(conn, "SELECT epoch_us(get_current_timestamp())") == observed.begin_start_time);
+	conn.Execute("COMMIT").Drain();
+	REQUIRE(observed.commit_setting == "123456");
+
+	conn.Execute("SET max_execution_time = 654321").Drain();
+	conn.Execute("BEGIN").Drain();
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.numbers") == 3);
+	conn.Execute("ROLLBACK").Drain();
+	REQUIRE(observed.rollback_setting == "654321");
+	conn.Execute("SET max_execution_time = 0").Drain();
+}
+
+TEST_CASE("Stable C++API: virtual catalog detach, checkpoint and size", "[cpp_api][cpp_api_vcatalog]") {
+	int detaches = 0;
+	{
+		auto db = Instance(":memory:");
+		auto conn = db.Connect();
+		RegisterMem(conn);
+		conn.Execute("ATTACH 'x' AS mem (TYPE vmem)").Drain();
+
+		SECTION("CHECKPOINT") {
+			conn.Execute("CHECKPOINT mem").Drain();
+			REQUIRE(observed.checkpoints == 1);
+			REQUIRE(observed.forced_checkpoints == 0);
+			conn.Execute("FORCE CHECKPOINT mem").Drain();
+			REQUIRE(observed.checkpoints == 2);
+			REQUIRE(observed.forced_checkpoints == 1);
+			observed.fail_checkpoint = true;
+			REQUIRE_THROWS_WITH(conn.Execute("CHECKPOINT mem").Drain(),
+			                    Catch::Matchers::Contains("the mem database refused to checkpoint"));
+			observed.fail_checkpoint = false;
+		}
+		SECTION("database size") {
+			REQUIRE(QueryBigint(conn, "SELECT count(*) FROM pragma_database_size() WHERE database_name = 'mem' AND "
+			                          "database_size = '1.5 KiB' AND total_blocks = 0 AND block_size = 0") == 1);
+			REQUIRE(observed.size_requests == 1);
+			REQUIRE(observed.sizes_in_transaction == 1);
+		}
+		SECTION("DETACH") {
+			conn.Execute("DETACH mem").Drain();
+			REQUIRE(observed.detaches == 1);
+			REQUIRE(observed.live_databases == 0);
+		}
+		SECTION("a failing detach still detaches") {
+			observed.fail_detach = true;
+			REQUIRE_THROWS_WITH(conn.Execute("DETACH mem").Drain(),
+			                    Catch::Matchers::Contains("the mem database refused to detach"));
+			REQUIRE(observed.detaches == 1);
+			REQUIRE(observed.live_databases == 0);
+			REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_databases() WHERE database_name = 'mem'") == 0);
+			observed.fail_detach = false;
+		}
+		SECTION("ATTACH OR REPLACE detaches the replaced database") {
+			observed.fail_detach = true;
+			conn.Execute("ATTACH OR REPLACE 'y' AS mem (TYPE vmem)").Drain();
+			REQUIRE(observed.detaches == 1);
+			REQUIRE(observed.live_databases == 1);
+			observed.fail_detach = false;
+		}
+		detaches = observed.detaches;
+	}
+	// The instance closing detaches nothing, and destroys the databases
+	REQUIRE(observed.detaches == detaches);
+	REQUIRE(observed.live_databases == 0);
+}
+
+TEST_CASE("Stable C++API: virtual catalog databases marked read-only refuse writes", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	conn.Execute("ATTACH 'x' AS snap (TYPE vmem, snapshot true)").Drain();
+	// The ATTACH did not ask for it
+	REQUIRE_FALSE(observed.attached_read_only);
+
+	auto read_only = observed.read_only_begins;
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM snap.numbers") == 3);
+	REQUIRE(observed.read_only_begins == read_only + 1);
+	for (auto statement :
+	     {"CREATE TABLE snap.main.t (i BIGINT)", "CREATE SCHEMA snap.s", "DROP TABLE snap.main.pairs"}) {
+		INFO(statement);
+		REQUIRE_THROWS_WITH(conn.Execute(statement).Drain(), Catch::Matchers::Contains("read-only"));
+	}
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_databases() WHERE database_name = 'snap' AND readonly") ==
+	        1);
 }
 
 TEST_CASE("Stable C++API: virtual catalog objects cast to the class of the implementation",
@@ -986,14 +1267,15 @@ TEST_CASE("Stable C++API: virtual catalog refuses DML on tables with constraints
 		const char *error;
 	};
 	const Refused statements[] = {
-	    {"INSERT INTO v.main.t VALUES (1)", "INSERT is not supported in vconstrained databases"},
-	    {"DELETE FROM v.main.t", "DELETE is not supported in vconstrained databases"},
-	    {"DELETE FROM v.main.t WHERE value = 1", "DELETE is not supported in vconstrained databases"},
-	    {"UPDATE v.main.t SET value = 2", "UPDATE is not supported in vconstrained databases"},
-	    {"TRUNCATE v.main.t", "DELETE is not supported in vconstrained databases"},
+	    {"INSERT INTO v.main.t VALUES (1)", "Inserting rows is not supported in this database"},
+	    {"DELETE FROM v.main.t", "DELETE is not supported for the table \"t\", which has no row identity"},
+	    {"DELETE FROM v.main.t WHERE value = 1",
+	     "DELETE is not supported for the table \"t\", which has no row identity"},
+	    {"UPDATE v.main.t SET value = 2", "UPDATE is not supported for the table \"t\", which has no row identity"},
+	    {"TRUNCATE v.main.t", "DELETE is not supported for the table \"t\", which has no row identity"},
 	    {"MERGE INTO v.main.t USING (SELECT 1 AS id) s ON value = id WHEN MATCHED THEN DELETE "
 	     "WHEN NOT MATCHED THEN INSERT VALUES (id)",
-	     "MERGE INTO is not supported in vconstrained databases"},
+	     "is not supported for the table \"t\", which has no row identity"},
 	    {"CREATE INDEX idx ON v.main.t (value)", "Creating indexes is not supported in vconstrained databases"}};
 	for (auto constraint : constraints) {
 		conn.Execute(std::string("ATTACH 'x' AS v (TYPE vconstrained, constraint '") + constraint + "')").Drain();
@@ -1261,14 +1543,14 @@ TEST_CASE("Stable C++API: virtual catalog CHECKs bind where they are used, not w
 	conn.Execute("CREATE MACRO positive(x) AS x > 0").Drain();
 	conn.Execute("ATTACH 'x' AS mem (TYPE vmem, check 'CHECK (positive(value))')").Drain();
 	REQUIRE_THROWS_WITH(conn.Execute("INSERT INTO mem.main.checked VALUES (1)").Drain(),
-	                    Catch::Matchers::Contains("INSERT is not supported in vmem databases"));
+	                    Catch::Matchers::Contains("Inserting rows is not supported in this database"));
 	conn.Execute("DROP MACRO positive").Drain();
 	REQUIRE_THROWS_WITH(conn.Execute("INSERT INTO mem.main.checked VALUES (1)").Drain(),
 	                    Catch::Matchers::Contains("positive does not exist"));
 	REQUIRE(QueryBigint(conn, "SELECT sum(value)::BIGINT FROM mem.main.checked") == 33);
 	conn.Execute("CREATE MACRO positive(x) AS x > 0").Drain();
 	REQUIRE_THROWS_WITH(conn.Execute("INSERT INTO mem.main.checked VALUES (1)").Drain(),
-	                    Catch::Matchers::Contains("INSERT is not supported in vmem databases"));
+	                    Catch::Matchers::Contains("Inserting rows is not supported in this database"));
 }
 
 TEST_CASE("Stable C++API: virtual catalog constraints are refused as CREATE TABLE refuses them",
@@ -1463,4 +1745,36 @@ TEST_CASE("Stable C++API: virtual catalog scans in parallel, with NULLs and an a
 	nullable_rows_produced = 0;
 	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM n.main.numbers WHERE value > 4900") == 66);
 	REQUIRE(nullable_rows_produced == 5000);
+}
+
+TEST_CASE("Stable C++API: virtual catalog time travel", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	versioned_observed = VersionedObserved();
+	auto catalog = VirtualCatalog::Create<VersionedDatabase>(conn.GetFactory(), "vversioned");
+	catalog.SetTimeTravel(true);
+	conn.Register(catalog);
+	auto without = VirtualCatalog::Create<VersionedDatabase>(conn.GetFactory(), "vcurrent");
+	conn.Register(without);
+	conn.Execute("ATTACH 'x' AS ver (TYPE vversioned)").Drain();
+	conn.Execute("ATTACH 'x' AS cur (TYPE vcurrent)").Drain();
+
+	// Without time travel, DuckDB refuses the AT clause
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM cur.main.events") == 3);
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM cur.main.events AT (VERSION => 1)").Drain(),
+	                    Catch::Matchers::Contains("does not support time travel"));
+
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM ver.main.events") == 3);
+	REQUIRE(QueryBigint(conn, "SELECT min(value) FROM ver.main.events AT (VERSION => 1)") == 100);
+	REQUIRE(versioned_observed.table_unit == "VERSION");
+	REQUIRE(versioned_observed.table_value == "1");
+	REQUIRE(versioned_observed.schema_unit == "VERSION");
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM ver.main.events AT (TIMESTAMP => TIMESTAMP '2026-01-01')") == 2);
+	REQUIRE(versioned_observed.table_value == "2026-01-01 00:00:00");
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM ver.main.events AT (VERSION => 9)").Drain(),
+	                    Catch::Matchers::Contains("events has no version 9"));
+	// Two versions of the table are two tables
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM ver.main.events a, ver.main.events b AT (VERSION => 2)") == 6);
+	REQUIRE(QueryBigint(conn, "SELECT max(a.value) - min(b.value) FROM ver.main.events a, ver.main.events b AT "
+	                          "(VERSION => 1)") == 202);
 }
