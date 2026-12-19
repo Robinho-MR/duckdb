@@ -17028,7 +17028,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_bind_set_argument_monoton
  * itself with the function of that part. The bind data the callback set is discarded.
  *
  * The replacement is bound like a call written in SQL, so its overload is chosen by the types of the arguments, and it
- * may itself replace its call. Binding it fails like such a call when no function of that name takes those arguments.
+ * may itself replace its call. Binding it fails like such a call when no function of that name takes those arguments. A
+ * call is replaced at most once: calling this function, `duckdb_v2_scalar_function_bind_replace_with_constant()` or
+ * `duckdb_v2_scalar_function_bind_replace_with_cast()` again in the same callback fails with `ERROR_INPUT_INVALID`.
  *
  * history:
  * - unstable: v2.1.0
@@ -17046,6 +17048,57 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_bind_set_argument_monoton
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_bind_replace_call(
     duckdb_v2_scalar_function_bind_info_handle info, const char *name, idx_t name_length, const idx_t *arg_indices,
     idx_t arg_count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Replaces the call being bound with a constant.
+ *
+ * Once the bind callback returns, the query uses `value` in place of the call: its return type is the type of `value`,
+ * and the call is not executed. A function whose result follows from the types or the constant values of its arguments
+ * uses it, e.g. a function returning the name of its argument's type, so that the result is a constant wherever SQL
+ * needs one. The value is copied. The bind data the callback set is discarded. A call is replaced at most once: after
+ * this function, `duckdb_v2_scalar_function_bind_replace_with_cast()` or
+ * `duckdb_v2_scalar_function_bind_replace_call()` in the same callback fails with `ERROR_INPUT_INVALID`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The bind info handle.
+ * @param value The constant to replace the call with. Borrowed for the call only.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_bind_replace_with_constant(
+    duckdb_v2_scalar_function_bind_info_handle info, duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Replaces the call being bound with one of its arguments, cast to a type.
+ *
+ * Once the bind callback returns, the query uses the argument at `index`, cast to `type` as `CAST(argument AS type)`
+ * would, in place of the call; an argument that already has the type is used as it is. The call's return type is
+ * `type`. The cast is an ordinary cast expression, so the optimizer and SQL rendering treat it like a cast written in
+ * SQL, and a cast the engine cannot apply fails the bind. The type is copied. The bind data the callback set is
+ * discarded. A call is replaced at most once: after this function,
+ * `duckdb_v2_scalar_function_bind_replace_with_constant()` or `duckdb_v2_scalar_function_bind_replace_call()` in the
+ * same callback fails with `ERROR_INPUT_INVALID`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The bind info handle.
+ * @param index The index of the argument, in the order the arguments are passed.
+ * @param type The type to cast the argument to. Borrowed for the call only.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_scalar_function_bind_replace_with_cast(duckdb_v2_scalar_function_bind_info_handle info, idx_t index,
+                                                 duckdb_v2_logical_type_handle type, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE

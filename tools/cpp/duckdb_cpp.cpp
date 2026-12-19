@@ -4235,6 +4235,16 @@ auto ScalarFunction::BindInput::ReplaceCall(const std::string &name, const std::
 	               arg_indices.data(), arg_indices.size());
 }
 
+auto ScalarFunction::BindInput::ReplaceWithConstant(const Value &value) -> void {
+	CheckedAPICall(duckdb_v2_scalar_function_bind_replace_with_constant,
+	               static_cast<duckdb_v2_scalar_function_bind_info_handle>(result), value.handle());
+}
+
+auto ScalarFunction::BindInput::ReplaceWithCast(idx_t index, const LogicalType &type) -> void {
+	CheckedAPICall(duckdb_v2_scalar_function_bind_replace_with_cast,
+	               static_cast<duckdb_v2_scalar_function_bind_info_handle>(result), index, type.handle());
+}
+
 auto ScalarFunction::SetStability(FunctionStability value) & -> ScalarFunction & {
 	CheckedAPICall(duckdb_v2_scalar_function_set_property, handle(), DUCKDB_V2_FUNCTION_PROPERTY_STABILITY,
 	               ToCValue(value));

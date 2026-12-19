@@ -1622,4 +1622,98 @@ TEST_CASE("V2 scalar: argument monotonicity of an argument the function lacks", 
 	REQUIRE(bind_past_end_monotonicity_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
 }
 
+namespace {
+
+struct {
+	DUCKDB_V2_ERROR second_replacement_rc = DUCKDB_V2_ERROR_NONE;
+	DUCKDB_V2_ERROR after_call_rc = DUCKDB_V2_ERROR_NONE;
+	DUCKDB_V2_ERROR bad_index_rc = DUCKDB_V2_ERROR_NONE;
+} replace_probe;
+
+// c_fold(a): a constant selector 1 folds the call to the INTEGER 42, 2 to the VARCHAR 'folded'; otherwise it runs
+void FoldBind(duckdb_v2_function_bind_info_handle info, duckdb_v2_scalar_function_bind_info_handle result,
+              duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_value_handle selector = nullptr;
+	if (duckdb_v2_function_bind_get_arg_value(info, 0, &selector, nullptr) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	int32_t value = 0;
+	bool is_null = true;
+	duckdb_v2_value_is_null(selector, &is_null, nullptr);
+	if (!is_null) {
+		duckdb_v2_value_get_int(selector, &value, nullptr);
+	}
+	duckdb_v2_value_destroy(&selector);
+	duckdb_v2_factory_handle factory = nullptr;
+	duckdb_v2_context_get_factory(context, &factory, nullptr);
+	duckdb_v2_value_handle constant = nullptr;
+	if (value == 1) {
+		constant = MakeInt32Value(factory, 42);
+	} else if (value == 2) {
+		constant = MakeVarcharValue(factory, "folded");
+	} else {
+		return;
+	}
+	duckdb_v2_scalar_function_bind_replace_with_constant(result, constant, err);
+	// a call is replaced once: a second replacement of any kind fails
+	duckdb_v2_error_info_handle second_err = nullptr;
+	replace_probe.second_replacement_rc =
+	    duckdb_v2_scalar_function_bind_replace_with_constant(result, constant, &second_err);
+	duckdb_v2_error_info_destroy(&second_err);
+	const idx_t args[] = {0};
+	replace_probe.after_call_rc =
+	    duckdb_v2_scalar_function_bind_replace_call(result, "c_double", 8, args, 1, &second_err);
+	duckdb_v2_error_info_destroy(&second_err);
+	duckdb_v2_value_destroy(&constant);
+}
+
+// c_widen(a, b): the call becomes CAST(a AS BIGINT)
+void WidenBind(duckdb_v2_function_bind_info_handle, duckdb_v2_scalar_function_bind_info_handle result,
+               duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_factory_handle factory = nullptr;
+	duckdb_v2_context_get_factory(context, &factory, nullptr);
+	auto bigint = MakeType(factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
+	duckdb_v2_error_info_handle bad_err = nullptr;
+	replace_probe.bad_index_rc = duckdb_v2_scalar_function_bind_replace_with_cast(result, 2, bigint, &bad_err);
+	duckdb_v2_error_info_destroy(&bad_err);
+	duckdb_v2_scalar_function_bind_replace_with_cast(result, 0, bigint, err);
+	duckdb_v2_logical_type_destroy(&bigint);
+}
+
+} // namespace
+
+TEST_CASE("V2 scalar: a bind replaces the call with a constant or a cast", "[capi_v2][scalar_function]") {
+	EnvFixture fx;
+	replace_probe = {};
+	auto doubler = MakeIntFunction(fx, "c_double", 1, DoubleExec);
+	REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, doubler, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_scalar_function_destroy(&doubler);
+	auto fold = MakeIntFunction(fx, "c_fold", 1, DoubleExec, FoldBind);
+	REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, fold, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_scalar_function_destroy(&fold);
+	auto widen = MakeIntFunction(fx, "c_widen", 2, DoubleExec, WidenBind);
+	REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, widen, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_scalar_function_destroy(&widen);
+
+	// folded: the constant, of its own type, also where SQL needs a constant; not folded: the exec callback doubles
+	REQUIRE(QueryI32(fx.conn, "SELECT c_fold(1)") == 42);
+	REQUIRE(QueryI32(fx.conn, "SELECT (typeof(c_fold(2)) = 'VARCHAR' AND c_fold(2) = 'folded')::INTEGER") == 1);
+	REQUIRE(QueryI32(fx.conn, "SELECT c_fold(3)") == 6);
+	REQUIRE(QueryI32(fx.conn, "SELECT count(*)::INTEGER FROM range(100) LIMIT c_fold(1)") == 100);
+	REQUIRE(QueryI32(fx.conn, "SELECT list_value(10, 20, 30)[c_fold(1) - 40]") == 20);
+	REQUIRE(replace_probe.second_replacement_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(replace_probe.after_call_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+
+	// the cast: the argument, of the cast's type
+	REQUIRE(QueryI32(fx.conn, "SELECT (typeof(c_widen(7, 1)) = 'BIGINT')::INTEGER") == 1);
+	REQUIRE(QueryI32(fx.conn, "SELECT c_widen(i::INTEGER, 1)::INTEGER FROM range(5, 6) t(i)") == 5);
+	REQUIRE(replace_probe.bad_index_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+
+	// null arguments are refused
+	REQUIRE(duckdb_v2_scalar_function_bind_replace_with_constant(nullptr, nullptr, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_scalar_function_bind_replace_with_cast(nullptr, 0, nullptr, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+}
+
 } // namespace test_capi_v2
