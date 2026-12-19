@@ -492,3 +492,27 @@ TEST_CASE("Test Aggregate Function Overloads C API", "[capi]") {
 	REQUIRE_NO_FAIL(*result);
 	REQUIRE(result->Fetch<int64_t>(0, 0) == 80);
 }
+
+TEST_CASE("Test Aggregate Function Overloads Registered Separately C API", "[capi]") {
+	CAPITester tester;
+	duckdb::unique_ptr<CAPIResult> result;
+
+	REQUIRE(tester.OpenDatabase(nullptr));
+	CAPIRegisterWeightedSum(tester.connection, "my_weighted_sum", DuckDBSuccess);
+	// a set with a signature that already exists is rejected as a whole
+	CAPIRegisterWeightedSumOverloads(tester.connection, "my_weighted_sum", DuckDBError);
+	REQUIRE_FAIL(tester.Query("SELECT my_weighted_sum(40)"));
+
+	// a new signature is added as an overload
+	auto function = CAPIGetAggregateFunction(tester.connection, "my_weighted_sum", 1);
+	REQUIRE(duckdb_register_aggregate_function(tester.connection, function) == DuckDBSuccess);
+	duckdb_destroy_aggregate_function(&function);
+
+	result = tester.Query("SELECT my_weighted_sum(40)");
+	REQUIRE_NO_FAIL(*result);
+	REQUIRE(result->Fetch<int64_t>(0, 0) == 40);
+
+	result = tester.Query("SELECT my_weighted_sum(40, 2)");
+	REQUIRE_NO_FAIL(*result);
+	REQUIRE(result->Fetch<int64_t>(0, 0) == 80);
+}
