@@ -27988,6 +27988,19 @@ typedef enum DUCKDB_V2_VCATALOG_TABLE_ALTERATION {
 	 * `duckdb_v2_vcatalog_table_alter_get_key()` gives, or no longer sorted without keys.
 	 */
 	DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_SORTED_BY = 12,
+
+	/*!
+	 * `ALTER TABLE ... SET (name = value, ...)`: the table gets the options
+	 * `duckdb_v2_vcatalog_table_alter_get_option()` gives. What an option means, and which options exist, is up to the
+	 * implementation.
+	 */
+	DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_OPTIONS = 13,
+
+	/*!
+	 * `ALTER TABLE ... RESET (name, ...)`: the options `duckdb_v2_vcatalog_table_alter_get_option()` names go back to
+	 * their defaults.
+	 */
+	DUCKDB_V2_VCATALOG_TABLE_ALTERATION_RESET_OPTIONS = 14,
 	DUCKDB_V2_VCATALOG_TABLE_ALTERATION_MAX_ENUM = 0x7FFFFFFF,
 } DUCKDB_V2_VCATALOG_TABLE_ALTERATION;
 
@@ -28161,8 +28174,8 @@ duckdb_v2_vcatalog_table_alter_get_column_default(duckdb_v2_vcatalog_table_alter
 /*!
  * Retrieves how many names the path of the column or the field the alteration works on has: 1 for a column, more for a
  * field of a struct column. For `VCATALOG_TABLE_ALTERATION_ADD_FIELD` the path leads to the struct that gets the field.
- * Fails for the alterations of the table itself: renaming it, adding a column, and setting its partitioning or sort
- * order.
+ * Fails for the alterations of the table itself: renaming it, adding a column, and setting its partitioning, its sort
+ * order or its options.
  *
  * history:
  * - unstable: v2.1.0
@@ -28333,6 +28346,55 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_comment_get_column_name(duckdb_v
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_comment_get_text(duckdb_v2_vcatalog_comment_info_handle info,
                                                                  const char **text, idx_t *text_length, bool *present,
                                                                  duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves how many options an alteration that sets or resets options of the table gives. Fails for the other kinds of
+ * alterations.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param count Receives the number of options.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_option_count(
+    duckdb_v2_vcatalog_table_alter_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves an option of an alteration that sets or resets options of the table, in the order of the names. For
+ * `VCATALOG_TABLE_ALTERATION_SET_OPTIONS` the value is a constant DuckDB evaluated as it evaluates the named parameters
+ * of a table function: `'format-version' = 2` gives an INTEGER, and a bare name such as `mode = fast` gives its text as
+ * a VARCHAR. An option without a value, or with `NULL`, gives a NULL value. Cast it to the type the option needs. For
+ * `VCATALOG_TABLE_ALTERATION_RESET_OPTIONS` there are only names, and `value` receives null. Fails if the index is out
+ * of bounds, and for the other kinds of alterations. The name is borrowed and valid only for the duration of the
+ * callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param index The index of the option, in `[0, count)`.
+ * @param name Receives a borrowed pointer to the name of the option, as the statement spells it. Valid only for the
+ * duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+ * @param value Receives the value of the option, owned by the caller, who must destroy it via
+ * `duckdb_v2_value_destroy()`. Receives null for `VCATALOG_TABLE_ALTERATION_RESET_OPTIONS`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_option(duckdb_v2_vcatalog_table_alter_info_handle info,
+                                                                       idx_t index, const char **name,
+                                                                       idx_t *name_length,
+                                                                       duckdb_v2_value_handle *value,
+                                                                       duckdb_v2_error_info_handle *err);
 #endif
 
 /* --- Struct definitions for vcatalog_alter --- */

@@ -266,6 +266,43 @@ std::string RenderKeys(duckdb_v2_vcatalog_table_alter_info_handle info) {
 	return result;
 }
 
+// The options of the alteration as name=value:type, or the bare name without a value, joined by commas
+std::string RenderOptions(duckdb_v2_vcatalog_table_alter_info_handle info) {
+	idx_t count = 0;
+	if (duckdb_v2_vcatalog_table_alter_get_option_count(info, &count, nullptr) != DUCKDB_V2_ERROR_NONE) {
+		return "?";
+	}
+	std::string result;
+	for (idx_t i = 0; i <= count; i++) {
+		const char *name = nullptr;
+		idx_t name_length = 0;
+		duckdb_v2_value_handle value = nullptr;
+		auto rc = duckdb_v2_vcatalog_table_alter_get_option(info, i, &name, &name_length, &value, nullptr);
+		if (i == count) {
+			duckdb_v2_value_destroy(&value);
+			return rc == DUCKDB_V2_ERROR_NONE ? "out of bounds" : result;
+		}
+		if (rc != DUCKDB_V2_ERROR_NONE) {
+			return "?";
+		}
+		result += (i == 0 ? "" : ", ") + Text(name, name_length);
+		if (value) {
+			bool is_null = false;
+			duckdb_v2_value_is_null(value, &is_null, nullptr);
+			if (is_null) {
+				result += "=NULL";
+			} else {
+				duckdb_v2_logical_type_handle type = nullptr;
+				duckdb_v2_value_get_logical_type(value, &type, nullptr);
+				result += "=" + Render(value) + ":" + (type ? Render(type) : "?");
+				duckdb_v2_logical_type_destroy(&type);
+			}
+			duckdb_v2_value_destroy(&value);
+		}
+	}
+	return result;
+}
+
 // Records the alteration, applies it to the store and rebuilds the table
 void TableAlter(duckdb_v2_vcatalog_table_alter_info_handle info, duckdb_v2_vcatalog_database_handle database,
                 duckdb_v2_vcatalog_transaction_handle, duckdb_v2_vcatalog_entry_handle table,
@@ -375,6 +412,14 @@ void TableAlter(duckdb_v2_vcatalog_table_alter_info_handle info, duckdb_v2_vcata
 		store.info_checks_passed &= !has_column && !has_new_name && !has_type && !adds;
 		rendered += "sort by (" + RenderKeys(info) + ")";
 		break;
+	case DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_OPTIONS:
+		store.info_checks_passed &= !has_column && !has_new_name && !has_type && !adds;
+		rendered += "set (" + RenderOptions(info) + ")";
+		break;
+	case DUCKDB_V2_VCATALOG_TABLE_ALTERATION_RESET_OPTIONS:
+		store.info_checks_passed &= !has_column && !has_new_name && !has_type && !adds;
+		rendered += "reset (" + RenderOptions(info) + ")";
+		break;
 	default:
 		rendered += "?";
 		break;
@@ -384,6 +429,12 @@ void TableAlter(duckdb_v2_vcatalog_table_alter_info_handle info, duckdb_v2_vcata
 		idx_t key_count = 0;
 		store.info_checks_passed &=
 		    duckdb_v2_vcatalog_table_alter_get_key_count(info, &key_count, nullptr) != DUCKDB_V2_ERROR_NONE;
+	}
+	if (kind != DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_OPTIONS &&
+	    kind != DUCKDB_V2_VCATALOG_TABLE_ALTERATION_RESET_OPTIONS) {
+		idx_t option_count = 0;
+		store.info_checks_passed &=
+		    duckdb_v2_vcatalog_table_alter_get_option_count(info, &option_count, nullptr) != DUCKDB_V2_ERROR_NONE;
 	}
 	duckdb_v2_logical_type_destroy(&type);
 	store.alterations.push_back(rendered);
@@ -547,7 +598,6 @@ TEST_CASE("V2 vcatalog alter: what the callback cannot do fails", "[capi_v2][vca
 	SECTION("other alterations are not supported") {
 		AlterFixture f;
 		auto conn = f.fx.conn;
-		REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t SET (x = 1)"), "not supported"));
 		REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t ALTER COLUMN a TYPE USING a + 1"), "not supported"));
 		REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t ADD COLUMN g AS (a + 1)"), "generated column"));
 		REQUIRE(f.store.alterations.empty());
@@ -566,6 +616,13 @@ TEST_CASE("V2 vcatalog alter: what the callback cannot do fails", "[capi_v2][vca
 		AlterFixture f;
 		REQUIRE(duckdb_v2_vcatalog_set_table_alter_callback(nullptr, TableAlter, nullptr) != DUCKDB_V2_ERROR_NONE);
 		REQUIRE(duckdb_v2_vcatalog_table_alter_get_kind(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
+		idx_t count = 0;
+		REQUIRE(duckdb_v2_vcatalog_table_alter_get_option_count(nullptr, &count, nullptr) != DUCKDB_V2_ERROR_NONE);
+		const char *name = nullptr;
+		idx_t name_length = 0;
+		duckdb_v2_value_handle value = nullptr;
+		REQUIRE(duckdb_v2_vcatalog_table_alter_get_option(nullptr, 0, &name, &name_length, &value, nullptr) !=
+		        DUCKDB_V2_ERROR_NONE);
 	}
 }
 
@@ -589,18 +646,28 @@ TEST_CASE("V2 vcatalog alter: columns, fields, partitioning and sort order", "[c
 	    "ALTER TABLE db.t RESET PARTITIONED BY",
 	    "ALTER TABLE db.t SET SORTED BY (a DESC NULLS FIRST, b)",
 	    "ALTER TABLE db.t RESET SORTED BY",
+	    "ALTER TABLE db.t SET ('format-version' = 3, mode = 'fast', 'k' = ('v' || 'w'), \"Up\" = 1.5, gone, n = NULL)",
+	    "ALTER TABLE db.t RESET ('mode', other)",
 	};
 	for (auto statement : statements) {
 		INFO(statement);
 		REQUIRE(RunSql(conn, statement) == DUCKDB_V2_ERROR_NONE);
 	}
+	REQUIRE(f.store.alterations.size() == 17);
+	auto options = f.store.alterations[15];
+	auto reset = f.store.alterations[16];
+	f.store.alterations[15].clear();
+	f.store.alterations[16].clear();
 	REQUIRE(f.store.alterations ==
 	        std::vector<std::string> {
 	            "t: set type a INTEGER", "t: set type a VARCHAR using (CAST(a AS VARCHAR) || 'x')",
 	            "t: set type s.x INTEGER", "t: set default b 7", "t: set default b none", "t: set not null b",
 	            "t: drop not null b", "t: add field s v VARCHAR default 'v'", "t: add field s.y.element u BIGINT",
 	            "t: drop field s.y.element.w", "t: rename field s.x to x2", "t: partition by (a, \"year\"(b))",
-	            "t: partition by ()", "t: sort by (a DESC NULLS FIRST, b)", "t: sort by ()"});
+	            "t: partition by ()", "t: sort by (a DESC NULLS FIRST, b)", "t: sort by ()", "", ""});
+	REQUIRE(options == "t: set (Up=1.5:DECIMAL(2,1), format-version=3:INTEGER, gone=NULL, k=vw:VARCHAR, "
+	                   "mode=fast:VARCHAR, n=NULL)");
+	REQUIRE(reset == "t: reset (mode, other)");
 	REQUIRE(f.store.info_checks_passed);
 }
 

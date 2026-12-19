@@ -2159,7 +2159,7 @@ void CV2VCatalogSchema::DropEntry(ClientContext &context, DropInfo &info) {
 //! Backs the table alter info handle.
 class CV2VCatalogAlterInfo {
 public:
-	explicit CV2VCatalogAlterInfo(AlterTableInfo &info) : info(info) {
+	CV2VCatalogAlterInfo(ClientContext &context, AlterTableInfo &info) : info(info) {
 		switch (info.alter_table_type) {
 		case AlterTableType::RENAME_COLUMN:
 			column_path.push_back(info.Cast<RenameColumnInfo>().old_name);
@@ -2220,9 +2220,24 @@ public:
 				keys.push_back(order.ToString());
 			}
 			break;
+		case AlterTableType::SET_TABLE_OPTIONS:
+			for (auto &option : info.Cast<SetTableOptionsInfo>().table_options) {
+				options.emplace_back(option.first,
+				                     option.second ? BindTableOption(context, option.first, *option.second) : Value());
+			}
+			break;
+		case AlterTableType::RESET_TABLE_OPTIONS:
+			for (auto &option : info.Cast<ResetTableOptionsInfo>().table_options) {
+				options.emplace_back(option.GetIdentifierName(), nullopt);
+			}
+			break;
 		default:
 			break;
 		}
+		std::sort(options.begin(), options.end(),
+		          [](const pair<string, optional<Value>> &a, const pair<string, optional<Value>> &b) {
+			          return a.first < b.first;
+		          });
 	}
 
 	DUCKDB_V2_VCATALOG_TABLE_ALTERATION GetKind() const {
@@ -2253,6 +2268,10 @@ public:
 			return DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_PARTITIONED_BY;
 		case AlterTableType::SET_SORTED_BY:
 			return DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_SORTED_BY;
+		case AlterTableType::SET_TABLE_OPTIONS:
+			return DUCKDB_V2_VCATALOG_TABLE_ALTERATION_SET_OPTIONS;
+		case AlterTableType::RESET_TABLE_OPTIONS:
+			return DUCKDB_V2_VCATALOG_TABLE_ALTERATION_RESET_OPTIONS;
 		default:
 			throw InternalException("Unsupported alteration of a vcatalog table");
 		}
@@ -2328,6 +2347,15 @@ public:
 		return keys;
 	}
 
+	//! The options set, with their values, or reset, without
+	const vector<pair<string, optional<Value>>> &GetOptions() const {
+		if (info.alter_table_type != AlterTableType::SET_TABLE_OPTIONS &&
+		    info.alter_table_type != AlterTableType::RESET_TABLE_OPTIONS) {
+			throw InvalidInputException("The alteration sets or resets no options.");
+		}
+		return options;
+	}
+
 	AlterTableInfo &info;
 
 private:
@@ -2344,6 +2372,7 @@ private:
 	//! The USING expression as SQL, empty without one
 	string using_sql;
 	vector<string> keys;
+	vector<pair<string, optional<Value>>> options;
 };
 
 static auto Convert(duckdb_v2_vcatalog_table_alter_info_handle info) -> CV2VCatalogAlterInfo * {
@@ -2420,6 +2449,8 @@ void CV2VirtualCatalog::AlterTable(CatalogTransaction transaction, CV2VCatalogSc
 	case AlterTableType::RENAME_FIELD:
 	case AlterTableType::SET_PARTITIONED_BY:
 	case AlterTableType::SET_SORTED_BY:
+	case AlterTableType::SET_TABLE_OPTIONS:
+	case AlterTableType::RESET_TABLE_OPTIONS:
 		break;
 	default:
 		throw NotImplementedException("This ALTER TABLE is not supported in %s databases", definition.name);
@@ -2589,7 +2620,7 @@ void CV2VirtualCatalog::AlterTable(CatalogTransaction transaction, CV2VCatalogSc
 	default:
 		break;
 	}
-	CV2VCatalogAlterInfo alter_info(info);
+	CV2VCatalogAlterInfo alter_info(transaction.GetContext(), info);
 	auto &vcatalog_transaction = GetTransaction(transaction);
 	InvokeCatalogCallback(transaction.GetContext(),
 	                      [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
@@ -5077,6 +5108,34 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_view_builder_set_column_comment(duckdb_v2_vca
 	return WithErrorHandler(err, [&]() {
 		Convert(builder)->SetColumnComment(duckdb::string(Convert(name, name_length)),
 		                                   duckdb::string(Convert(comment, comment_length)));
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_option_count(duckdb_v2_vcatalog_table_alter_info_handle info,
+                                                                idx_t *count, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(info)->GetOptions().size(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_option(duckdb_v2_vcatalog_table_alter_info_handle info, idx_t index,
+                                                          const char **name, idx_t *name_length,
+                                                          duckdb_v2_value_handle *value,
+                                                          duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(name);
+	DUCKDB_CHECK_ARG(name_length);
+	DUCKDB_CHECK_ARG(value);
+	*value = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &options = Convert(info)->GetOptions();
+		if (index >= options.size()) {
+			throw InvalidInputException("Option index out of bounds.");
+		}
+		SetStringOut(name, name_length, options[index].first);
+		if (options[index].second) {
+			*value = Convert(new duckdb::Value(*options[index].second));
+		}
 	});
 }
 
