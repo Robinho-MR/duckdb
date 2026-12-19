@@ -3,8 +3,6 @@ add_library_unity(
   OBJECT
   alias.cpp
   barrier.cpp
-  can_implicitly_cast.cpp
-  cast_to_type.cpp
   constant_or_null.cpp
   current_setting.cpp
   error.cpp
@@ -12,9 +10,8 @@ add_library_unity(
   has_error.cpp
   hash.cpp
   invoke.cpp
-  system_functions.cpp
-  try_rethrow.cpp
-  type_functions.cpp)
+  try_rethrow.cpp)
+
 set(ALL_OBJECT_FILES
     ${ALL_OBJECT_FILES} $<TARGET_OBJECTS:duckdb_func_generic_main>
     PARENT_SCOPE)

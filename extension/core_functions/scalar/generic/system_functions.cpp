@@ -1,6 +1,6 @@
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/catalog/catalog.hpp"
-#include "duckdb/function/scalar/generic_functions.hpp"
+#include "core_functions/scalar/generic_functions.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_data.hpp"
@@ -99,6 +99,11 @@ void TransactionIdCurrent(DataChunk &input, ExpressionState &state, Vector &resu
 }
 
 // version
+void VersionFunction(DataChunk &input, ExpressionState &state, Vector &result) {
+	auto val = Value(DuckDB::LibraryVersion());
+	result.Reference(val, count_t(input.size()));
+}
+
 } // namespace
 
 ScalarFunction CurrentQueryFun::GetFunction() {
@@ -141,6 +146,10 @@ ScalarFunction CurrentTransactionIdFun::GetFunction() {
 	ScalarFunction txid_current({}, LogicalType::UBIGINT, TransactionIdCurrent);
 	txid_current.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
 	return txid_current;
+}
+
+ScalarFunction VersionFun::GetFunction() {
+	return ScalarFunction({}, LogicalType::VARCHAR, VersionFunction);
 }
 
 } // namespace duckdb
