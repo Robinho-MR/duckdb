@@ -130,7 +130,7 @@ DUCKDB_V2_ERROR duckdb_v2_context_is_extension_installed_from(duckdb_v2_context_
 
 DUCKDB_V2_ERROR duckdb_v2_context_interrupt_check(duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(context);
-	return WithErrorHandler(err, [&]() { Convert(context)->context.FastInterruptCheck(); });
+	return WithErrorHandler(err, [&]() { Convert(context)->context.InterruptCheck(); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_context_is_auto_commit(duckdb_v2_context_handle ctx, bool *out_auto_commit,
