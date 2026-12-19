@@ -537,6 +537,18 @@ private:
 			                            "parameters",
 			                            arg_properties.size() - 1, signature.GetParameterCount());
 		}
+		if (overlap_predicate) {
+			const auto parameter_count = signature.GetParameterCount();
+			if (!signature.IsVariadic() && parameter_count < 2) {
+				throw InvalidInputException("An overlap predicate must take at least two parameters: the keys");
+			}
+			auto &expand = overlap_predicate->expand_argument;
+			if (expand.IsValid() && !signature.IsVariadic() && expand.GetIndex() >= parameter_count) {
+				throw InvalidInputException("The expand argument %llu of the overlap predicate is out of range: the "
+				                            "function has %llu parameters",
+				                            expand.GetIndex(), parameter_count);
+			}
+		}
 	}
 
 	//! The scalar function made of the validated configuration and `function_info`
@@ -547,6 +559,9 @@ private:
 		function.GetSignature() = signature;
 		if (!arg_properties.empty()) {
 			function.SetArgProperties(arg_properties);
+		}
+		if (overlap_predicate) {
+			function.SetOverlapPredicate(make_shared_ptr<OverlapPredicateInfo>(*overlap_predicate));
 		}
 
 		if (function_info.resolve_types_cb) {
@@ -578,6 +593,8 @@ public:
 	Identifier schema = Identifier::DefaultSchema();
 	FunctionProperties properties;
 	vector<ArgProperties> arg_properties;
+	//! Set when the function is declared an overlap predicate
+	unique_ptr<OverlapPredicateInfo> overlap_predicate;
 };
 
 static auto ConvertMonotonicity(DUCKDB_V2_FUNCTION_MONOTONICITY monotonicity) -> Monotonicity {
@@ -781,6 +798,31 @@ DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_argument_monotonicity(duckdb_v2_sc
 			props.resize(index + 1);
 		}
 		props[index].monotonicity = value;
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_overlap_join(duckdb_v2_scalar_function_handle function,
+                                                           const char *box_function_name,
+                                                           idx_t box_function_name_length, idx_t expand_argument,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	DUCKDB_CHECK_STR_ARG(box_function_name, box_function_name_length);
+	return WithErrorHandler(err, [&]() {
+		if (box_function_name_length == 0) {
+			throw duckdb::InvalidInputException("The box function name of an overlap predicate cannot be empty");
+		}
+		if (expand_argument == 1) {
+			throw duckdb::InvalidInputException(
+			    "The expand argument of an overlap predicate must be at least 2 (the keys are 0 and 1), or 0 for none");
+		}
+		auto &predicate = Convert(function)->overlap_predicate;
+		if (!predicate) {
+			predicate = duckdb::make_uniq<duckdb::OverlapPredicateInfo>();
+		}
+		predicate->box_function_name =
+		    duckdb::Identifier(ConvertIdentifierName(box_function_name, box_function_name_length));
+		predicate->expand_argument =
+		    expand_argument == 0 ? duckdb::optional_idx() : duckdb::optional_idx(expand_argument);
 	});
 }
 

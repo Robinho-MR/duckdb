@@ -1623,3 +1623,164 @@ TEST_CASE("V2 scalar: argument monotonicity of an argument the function lacks", 
 }
 
 } // namespace test_capi_v2
+
+namespace test_capi_v2 {
+
+namespace {
+
+bool GetDoubleView(duckdb_v2_scalar_function_exec_info_handle info, idx_t index, duckdb_v2_vector_view &view,
+                   duckdb_v2_error_info_handle *err) {
+	duckdb_v2_vector_handle vector = nullptr;
+	return duckdb_v2_scalar_function_exec_get_arg(info, index, &vector, err) == DUCKDB_V2_ERROR_NONE &&
+	       duckdb_v2_vector_get_view(vector, &view, err) == DUCKDB_V2_ERROR_NONE;
+}
+
+double DoubleAt(const duckdb_v2_vector_view &view, idx_t i) {
+	return static_cast<const double *>(view.data)[SelAt(view.sel, i)];
+}
+
+// c_near(a, b, d) = |a - b| <= d
+void NearExec(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_context_handle,
+              duckdb_v2_error_info_handle *err) {
+	duckdb_v2_vector_view a {};
+	duckdb_v2_vector_view b {};
+	duckdb_v2_vector_view d {};
+	duckdb_v2_vector_handle out = nullptr;
+	idx_t count = 0;
+	void *raw = nullptr;
+	if (!GetDoubleView(info, 0, a, err) || !GetDoubleView(info, 1, b, err) || !GetDoubleView(info, 2, d, err) ||
+	    duckdb_v2_scalar_function_exec_get_result(info, &out, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_exec_get_row_count(info, &count, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_data_mutable(out, &raw, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	for (idx_t i = 0; i < count; i++) {
+		const auto distance = DoubleAt(a, i) - DoubleAt(b, i);
+		static_cast<bool *>(raw)[i] = distance <= DoubleAt(d, i) && -distance <= DoubleAt(d, i);
+	}
+}
+
+// c_range_box(x) = {'lo': x, 'hi': x}
+void RangeBoxExec(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_context_handle,
+                  duckdb_v2_error_info_handle *err) {
+	duckdb_v2_vector_view x {};
+	duckdb_v2_vector_handle out = nullptr;
+	duckdb_v2_vector_handle lo = nullptr;
+	duckdb_v2_vector_handle hi = nullptr;
+	idx_t count = 0;
+	void *lo_raw = nullptr;
+	void *hi_raw = nullptr;
+	if (!GetDoubleView(info, 0, x, err) ||
+	    duckdb_v2_scalar_function_exec_get_result(info, &out, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_exec_get_row_count(info, &count, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_child(out, 0, &lo, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_child(out, 1, &hi, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_data_mutable(lo, &lo_raw, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_data_mutable(hi, &hi_raw, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	for (idx_t i = 0; i < count; i++) {
+		static_cast<double *>(lo_raw)[i] = DoubleAt(x, i);
+		static_cast<double *>(hi_raw)[i] = DoubleAt(x, i);
+	}
+}
+
+duckdb_v2_logical_type_handle MakeRangeBoxType(duckdb_v2_factory_handle factory) {
+	const char *names[] = {"lo", "hi"};
+	const idx_t lengths[] = {2, 2};
+	auto dbl = MakeType(factory, DUCKDB_V2_LOGICAL_TYPE_ID_DOUBLE);
+	duckdb_v2_value_handle fields[] = {MakeTypeValue(factory, dbl), MakeTypeValue(factory, dbl)};
+	duckdb_v2_logical_type_destroy(&dbl);
+	duckdb_v2_logical_type_handle type = nullptr;
+	REQUIRE(duckdb_v2_factory_create_type_from_id(factory, DUCKDB_V2_LOGICAL_TYPE_ID_STRUCT, names, lengths, fields, 2,
+	                                              &type, nullptr) == DUCKDB_V2_ERROR_NONE);
+	for (auto &field : fields) {
+		duckdb_v2_value_destroy(&field);
+	}
+	return type;
+}
+
+duckdb_v2_scalar_function_handle MakeDoubleFunction(EnvFixture &fx, std::string_view name,
+                                                    const std::vector<duckdb_v2_logical_type_handle> &parameters,
+                                                    duckdb_v2_logical_type_handle return_type,
+                                                    duckdb_v2_scalar_function_exec_callback_fn exec) {
+	auto function = MakeScalar(fx.conn, name);
+	auto sig = SigOf(function);
+	const char *names[] = {"a", "b", "c"};
+	for (idx_t i = 0; i < parameters.size(); i++) {
+		SigParam(sig, names[i], parameters[i]);
+	}
+	REQUIRE(duckdb_v2_function_signature_set_return_type(sig, return_type, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_exec_callback(function, exec, nullptr) == DUCKDB_V2_ERROR_NONE);
+	return function;
+}
+
+// Whether the EXPLAIN (ANALYZE) of a query mentions `needle`
+bool PlanMentions(duckdb_v2_connection_handle conn, const std::string &explain, const std::string &needle) {
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(Query(conn, explain, &result) == DUCKDB_V2_ERROR_NONE);
+	bool found = false;
+	while (auto chunk = StepChunk(result)) {
+		idx_t count = 0;
+		duckdb_v2_data_chunk_get_size(chunk, &count, nullptr);
+		duckdb_v2_vector_handle vector = nullptr;
+		duckdb_v2_data_chunk_get_vector(chunk, 1, &vector, nullptr);
+		duckdb_v2_vector_view view {};
+		duckdb_v2_vector_get_view(vector, &view, nullptr);
+		for (idx_t i = 0; i < count; i++) {
+			auto bytes = static_cast<const duckdb_v2_bytes *>(view.data)[SelAt(view.sel, i)];
+			found = found || std::string(Convert(bytes)).find(needle) != std::string::npos;
+		}
+		duckdb_v2_data_chunk_destroy(&chunk);
+	}
+	duckdb_v2_result_destroy(&result);
+	return found;
+}
+
+} // namespace
+
+TEST_CASE("V2 scalar: a declared overlap predicate is joined as an overlap join", "[capi_v2][scalar_function]") {
+	EnvFixture fx;
+	auto dbl = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_DOUBLE);
+	auto boolean = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BOOLEAN);
+	auto box = MakeRangeBoxType(fx.factory);
+
+	auto range_box = MakeDoubleFunction(fx, "c_range_box", {dbl}, box, RangeBoxExec);
+	REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, range_box, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_scalar_function_destroy(&range_box);
+
+	auto near = MakeDoubleFunction(fx, "c_near", {dbl, dbl, dbl}, boolean, NearExec);
+	REQUIRE(duckdb_v2_scalar_function_set_overlap_join(near, nullptr, 3, 2, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_scalar_function_set_overlap_join(near, "", 0, 2, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	// argument 1 is a key
+	REQUIRE(duckdb_v2_scalar_function_set_overlap_join(near, "c_range_box", 11, 1, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_scalar_function_set_overlap_join(near, "c_range_box", 11, 2, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, near, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_scalar_function_destroy(&near);
+
+	// the expand argument must be one of the parameters
+	auto past_end = MakeDoubleFunction(fx, "c_near_past_end", {dbl, dbl, dbl}, boolean, NearExec);
+	REQUIRE(duckdb_v2_scalar_function_set_overlap_join(past_end, "c_range_box", 11, 3, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, past_end, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_scalar_function_destroy(&past_end);
+
+	duckdb_v2_logical_type_destroy(&box);
+	duckdb_v2_logical_type_destroy(&boolean);
+	duckdb_v2_logical_type_destroy(&dbl);
+
+	ExecSQL(fx.conn, "CREATE TABLE probe AS SELECT i::DOUBLE AS x FROM range(10000) t(i)");
+	ExecSQL(fx.conn, "CREATE TABLE build AS SELECT (i * 10)::DOUBLE AS y FROM range(100, 200) t(i)");
+	const std::string join = "SELECT count(*)::INTEGER FROM probe JOIN build ON c_near(x, y, 2)";
+	REQUIRE(PlanMentions(fx.conn, "EXPLAIN " + join, "Overlap Join"));
+	REQUIRE(QueryI32(fx.conn, join) == 500);
+	// a distance that is not constant is not an overlap join
+	REQUIRE(!PlanMentions(fx.conn, "EXPLAIN SELECT count(*) FROM probe JOIN build ON c_near(x, y, x)", "Overlap Join"));
+
+	ExecSQL(fx.conn, "SET enable_overlap_join = false");
+	REQUIRE(!PlanMentions(fx.conn, "EXPLAIN " + join, "Overlap Join"));
+	REQUIRE(QueryI32(fx.conn, join) == 500);
+}
+
+} // namespace test_capi_v2

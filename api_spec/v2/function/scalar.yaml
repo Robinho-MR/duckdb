@@ -428,6 +428,48 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  scalar_function_set_overlap_join:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Declares the function an overlap predicate: `f(a, b, ...)` is only true where the box of `a` intersects the box of
+      `b`, widened on every side by the value of the argument at `expand_argument`.
+
+      A join whose condition calls the function with one key from each side, e.g. `ON f(l.x, r.y)`, is then planned as
+      an overlap join, which indexes the boxes of the build side in an R-tree and evaluates the condition only on the
+      pairs whose boxes intersect. The box of a key is computed by calling the scalar function `box_function_name`,
+      looked up in the schema of this function, with the key: it must return
+      `STRUCT(min_1, ..., min_k, max_1, ..., max_k)` of `FLOAT` or `DOUBLE`, and NULL for a key that matches nothing. A
+      key without such a box function is not joined as an overlap join. Declaring a predicate that is true for keys
+      whose boxes do not intersect produces wrong query results.
+
+      The join is only planned as an overlap join when the argument at `expand_argument` is a constant non-negative
+      number, e.g. the distance of a distance predicate. The keys are the first two arguments, so `expand_argument` 0
+      means the boxes are not widened.
+    parameters:
+      function:
+        type: scalar_function
+        description: The function to declare an overlap predicate.
+      box_function_name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the box function.
+      box_function_name_length:
+        type: idx
+        description: The length of `box_function_name` in bytes. `box_function_name` must be valid UTF-8 and need not be
+          null-terminated.
+      expand_argument:
+        type: idx
+        description: The index of the argument the boxes are widened by, at least 2, or 0 for none.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   scalar_function_set_resolve_types_callback:
     lifecycle:
       - ["unstable", "v2.0.0", "2026-10-05"]
