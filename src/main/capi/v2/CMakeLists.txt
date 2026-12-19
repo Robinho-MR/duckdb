@@ -31,6 +31,7 @@ add_library_unity(
   capi_v2_func_scalar.cpp
   capi_v2_func_signature.cpp
   capi_v2_func_table.cpp
+  capi_v2_http_client.cpp
   capi_v2_identifier.cpp
   capi_v2_index_type.cpp
   capi_v2_instance.cpp
