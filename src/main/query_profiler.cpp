@@ -213,6 +213,7 @@ bool QueryProfiler::OperatorRequiresProfiling(const PhysicalOperatorType op_type
 	case PhysicalOperatorType::IE_JOIN:
 	case PhysicalOperatorType::LEFT_DELIM_JOIN:
 	case PhysicalOperatorType::RIGHT_DELIM_JOIN:
+	case PhysicalOperatorType::OVERLAP_JOIN:
 	case PhysicalOperatorType::UNION:
 	case PhysicalOperatorType::CTE:
 	case PhysicalOperatorType::CTE_SCAN:

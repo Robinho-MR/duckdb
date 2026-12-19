@@ -136,6 +136,8 @@ enum class PhysicalOperatorType : uint8_t {
 	SECURE_VIEW,
 	//! Source of a MERGE INTO action pipeline. Keep appended to preserve existing enum values.
 	MERGE_ACTION_SOURCE,
+	//! Join on a declared overlap predicate. Keep appended to preserve existing enum values.
+	OVERLAP_JOIN,
 };
 
 string PhysicalOperatorToString(PhysicalOperatorType type);

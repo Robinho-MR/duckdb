@@ -13,6 +13,7 @@
 #include "duckdb/function/function.hpp"
 #include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/enums/filter_propagate_result.hpp"
+#include "duckdb/function/overlap_predicate_info.hpp"
 
 namespace duckdb {
 
@@ -392,6 +393,17 @@ public:
 
 	DUCKDB_API bool operator==(const ScalarFunction &rhs) const;
 	DUCKDB_API bool operator!=(const ScalarFunction &rhs) const;
+
+	//! Declares the function an overlap predicate (null: it is not one)
+	void SetOverlapPredicate(shared_ptr<const OverlapPredicateInfo> info) {
+		overlap_predicate = std::move(info);
+	}
+	const shared_ptr<const OverlapPredicateInfo> &GetOverlapPredicate() const {
+		return overlap_predicate;
+	}
+
+private:
+	shared_ptr<const OverlapPredicateInfo> overlap_predicate;
 
 public:
 	unique_ptr<BoundFunctionExpression> Bind(ClientContext &context, vector<unique_ptr<Expression>> arguments,
