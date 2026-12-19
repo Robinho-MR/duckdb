@@ -40,6 +40,13 @@ SELECT * FROM read_parquet(['{TEST_DIR}/allow_empty_missing.parquet'], allow_emp
 	schema = MAP {1: {name: 'id', type: 'INTEGER', default_value: NULL}, 2: {name: 'payload', type: 'VARCHAR', default_value: NULL}});
 ----
 
+# and the virtual columns of the reader, also those the scan declares
+query ITIT
+SELECT id, filename, file_row_number, extra FROM read_parquet(['{TEST_DIR}/allow_empty_missing.parquet'], allow_empty = true,
+	schema = MAP {1: {name: 'id', type: 'INTEGER', default_value: NULL}, 2: {name: 'payload', type: 'VARCHAR', default_value: NULL}},
+	virtual_columns = MAP {'extra': 'VARCHAR'});
+----
+
 statement ok
 COPY allow_empty_source TO '{TEST_DIR}/allow_empty.parquet' (FORMAT PARQUET);
 

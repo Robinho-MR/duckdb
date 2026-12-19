@@ -1547,7 +1547,8 @@ public:
 	                                                       optional_ptr<FunctionData> bind_data_p) {
 		auto &bind_data = bind_data_p->Cast<MultiFileBindData>();
 		virtual_column_map_t result;
-		if (IsEmptyResult(bind_data)) {
+		// with a 'schema' option, a scan without files still binds the reader and with it its virtual columns
+		if (IsEmptyResult(bind_data) && bind_data.file_options.schema.empty()) {
 			return result;
 		}
 		MultiFileReader::GetVirtualColumns(context, bind_data.reader_bind, result);
