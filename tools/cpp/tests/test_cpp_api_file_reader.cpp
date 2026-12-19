@@ -93,6 +93,67 @@ void FileListSchemaBind(TableFunction::BindInput &input) {
 	input.SetBindData<FileListData>(FileListData {input.GetUserData<FileListUserData>().files});
 }
 
+//! What a list function that narrows its files to the filters of the scan saw
+struct PruneLog {
+	idx_t pushdowns = 0;
+	idx_t exec_calls_before_pushdown = 0;
+};
+
+//! cpp_list_pruned(): the files of the user data, read with a schema; a filter i = '<n>' keeps the n-th file only
+struct PruneData {
+	std::vector<std::string> files;
+	std::shared_ptr<PruneLog> log;
+	bool operator==(const PruneData &other) const {
+		return files == other.files && log == other.log;
+	}
+};
+
+struct PruneUserData {
+	std::vector<std::string> files;
+	std::shared_ptr<PruneLog> log;
+};
+
+void PruneBind(TableFunction::BindInput &input) {
+	auto &factory = input.GetContext().GetFactory();
+	auto &user = input.GetUserData<PruneUserData>();
+	input.SetReaderOption("header", Value::Create(factory, true));
+	input.SetReaderOption("schema", MakeSchema(factory, "i", "VARCHAR"));
+	input.SetBindData<PruneData>(PruneData {user.files, user.log});
+}
+
+void PrunePushdown(TableFunction::FilterPushdownInput &input) {
+	auto &bind = input.GetBindData<PruneData>();
+	bind.log->pushdowns++;
+	for (idx_t i = 0; i < input.GetFilterCount(); i++) {
+		auto filter = input.GetFilter(i);
+		if (filter.GetType() != ExpressionType::COMPARE_EQUAL ||
+		    filter.GetChild(1).GetType() != ExpressionType::VALUE_CONSTANT) {
+			continue;
+		}
+		auto n = std::stoul(filter.GetChild(1).GetConstantValue().ToText());
+		std::vector<std::string> kept;
+		if (n >= 1 && n <= bind.files.size()) {
+			kept.push_back(bind.files[n - 1]);
+		}
+		bind.files = kept;
+	}
+}
+
+void PruneExec(TableFunction::ExecInput &input) {
+	const auto &bind = input.GetBindData<PruneData>();
+	if (bind.log->pushdowns == 0) {
+		bind.log->exec_calls_before_pushdown++;
+	}
+	auto &global = input.GetGlobalState<FileListGlobal>();
+	auto vector = input.GetOutputChunk().GetVector(0);
+	if (global.position >= bind.files.size()) {
+		vector.SetSize(0);
+		return;
+	}
+	vector.AssignString(0, bind.files[global.position++]);
+	vector.SetSize(1);
+}
+
 TableFunction MakeFileList(Factory &factory, const std::string &name, std::vector<std::string> files,
                            TableFunction::BindCallback bind) {
 	auto function = TableFunction::Create(factory);
@@ -370,4 +431,37 @@ TEST_CASE("Stable C++API: the reader's virtual columns identify the rows of a vi
 	REQUIRE(deleted == std::vector<std::string> {files[0] + ".parquet:1", files[1] + ".parquet:0"});
 	// a table without a row identity cannot be deleted from
 	REQUIRE_THROWS(conn.Execute("DELETE FROM files.numbers").Drain());
+}
+
+TEST_CASE("Stable C++API: a list function with a schema narrows its files to the filters before it lists them",
+          "[cpp_api][cpp_api_file_reader]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	auto files = WriteFiles(conn, "cpp_file_reader_pruned");
+	auto log = std::make_shared<PruneLog>();
+
+	auto function = TableFunction::Create(factory);
+	function.SetName("cpp_list_pruned");
+	function.SetUserData<PruneUserData>(PruneUserData {files, log});
+	function.SetFileReader("read_csv", factory.ParseType("VARCHAR"));
+	function.SetBindCallback(PruneBind);
+	function.SetFilterPushdownCallback(PrunePushdown);
+	function.SetInitGlobalCallback(FileListInitGlobal).SetExecCallback(PruneExec);
+	conn.Register(function);
+
+	// the schema gives the columns, so the files are only listed once the filter narrowed them down: i = '2' keeps
+	// the second file, which has no such row, although the first one has
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM cpp_list_pruned() WHERE i = '2'") == 0);
+	REQUIRE(log->pushdowns >= 1);
+	REQUIRE(log->exec_calls_before_pushdown == 0);
+	*log = PruneLog();
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM cpp_list_pruned() WHERE i = '1'") == 1);
+	REQUIRE(log->pushdowns >= 1);
+	REQUIRE(log->exec_calls_before_pushdown == 0);
+	// without a filter every file is read
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM cpp_list_pruned()") == 3);
+	REQUIRE(QueryBigint(conn, "SELECT count(DISTINCT filename) FROM cpp_list_pruned()") == 2);
+	// a filter that leaves no file
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM cpp_list_pruned() WHERE i = '3'") == 0);
 }
