@@ -1,0 +1,1082 @@
+module: window
+# Custom window functions: a function that computes one result per row from all the rows of its window partition, e.g.
+# a clustering of the partition. The engine sorts the input into hash groups, each holding one or more partitions of
+# the `PARTITION BY` clause. Per hash group, it then calls:
+#   * global init, once, to set the state of the hash group;
+#   * local init, once per worker of the hash group, to set the state of that worker;
+#   * finalize, once per worker, with the hash group's rows readable through a `[[window_partition]]`;
+#   * evaluate, per batch of rows, to write the result of each row.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Enums
+#-----------------------------------------------------------------------------------------------------------------------
+enums:
+  WINDOW_FUNCTION_OPTION:
+    description: |
+      A clause that a call of a window function may use, set with `[[window_function_set_option]]`. A clause that is not
+      allowed makes the call fail to bind. Every option is off by default.
+    values:
+      WINDOW_FUNCTION_OPTION_ALLOW_ORDER_BY:
+        value: 0
+        description: |
+          Allows an `ORDER BY` among the arguments, e.g. `f(x ORDER BY y) OVER ()`. Its expressions are materialized
+          after the arguments, and read through `[[window_partition_get_input]]` at the argument indexes that follow the
+          arguments (see `[[window_function_global_init_get_argument_order]]`). Applying the order is left to the
+          function. The `ORDER BY` of the `OVER` clause is always allowed: it orders the rows of each partition.
+      WINDOW_FUNCTION_OPTION_ALLOW_IGNORE_NULLS:
+        value: 1
+        description: |
+          Allows `IGNORE NULLS` and `RESPECT NULLS`. Whether the call ignores NULLs is read with
+          `[[window_function_global_init_get_ignore_nulls]]`, and applying it is left to the function.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Handles
+#-----------------------------------------------------------------------------------------------------------------------
+handles:
+  window_function:
+    description: |
+      An owned opaque handle to a custom window function being built. Created with `[[window_function_create]]`,
+      configured with the setter functions and the signature obtained via `[[window_function_get_signature]]`, made
+      available with `[[connection_register_window_function]]` or `[[extension_register_window_function]]`, and
+      destroyed with `[[window_function_destroy]]`.
+
+  window_function_global_init_info:
+    description: |
+      A borrowed opaque handle to the arguments supplied to a window function's global init callback, which runs once
+      per hash group. The callback can use it to read the shape of the hash group and to set its global state.
+
+  window_function_local_init_info:
+    description: |
+      A borrowed opaque handle to the arguments supplied to a window function's local init callback, which runs once per
+      worker of a hash group. The callback can use it to read the global state and to set the worker's local state.
+
+  window_function_finalize_info:
+    description: |
+      A borrowed opaque handle to the arguments supplied to a window function's finalize callback, which every worker of
+      a hash group calls once. The callback can use it to read the rows of the hash group and the states.
+
+  window_function_evaluate_info:
+    description: |
+      A borrowed opaque handle to the arguments supplied to a window function's evaluate callback, which writes the
+      results of a batch of rows of a hash group.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Callbacks
+#-----------------------------------------------------------------------------------------------------------------------
+callbacks:
+  window_function_bind_callback:
+    parameters:
+      info:
+        type: function_bind_info
+        description: |
+          Borrowed opaque handle providing access to the arguments of the call site being bound, the user data and the
+          bind data.
+      context:
+        type: context
+        description: Borrowed handle to the context of the query currently executing the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to use to report errors that occur during the callback.
+    return_type: void
+
+  window_function_global_init_callback:
+    parameters:
+      info:
+        type: window_function_global_init_info
+        description: Borrowed opaque handle providing access to the information available to the callback.
+      context:
+        type: context
+        description: Borrowed handle to the context of the query currently executing the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to use to report errors that occur during the callback.
+    return_type: void
+
+  window_function_local_init_callback:
+    parameters:
+      info:
+        type: window_function_local_init_info
+        description: Borrowed opaque handle providing access to the information available to the callback.
+      context:
+        type: context
+        description: Borrowed handle to the context of the query currently executing the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to use to report errors that occur during the callback.
+    return_type: void
+
+  window_function_finalize_callback:
+    parameters:
+      info:
+        type: window_function_finalize_info
+        description: Borrowed opaque handle providing access to the information available to the callback.
+      context:
+        type: context
+        description: Borrowed handle to the context of the query currently executing the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to use to report errors that occur during the callback.
+    return_type: void
+
+  window_function_evaluate_callback:
+    parameters:
+      info:
+        type: window_function_evaluate_info
+        description: Borrowed opaque handle providing access to the information available to the callback.
+      context:
+        type: context
+        description: Borrowed handle to the context of the query currently executing the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to use to report errors that occur during the callback.
+    return_type: void
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Functions
+#-----------------------------------------------------------------------------------------------------------------------
+functions:
+  #---------------------------------------------------------------------------------------------------------------------
+  # Constructors
+  #---------------------------------------------------------------------------------------------------------------------
+  window_function_create:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Creates a new window function through a factory.
+
+      The function starts out empty: configure it with the setter functions and the signature obtained via
+      `[[window_function_get_signature]]`, then make it available with `[[connection_register_window_function]]` or
+      `[[extension_register_window_function]]`. The caller owns the returned handle and must destroy it with
+      `[[window_function_destroy]]`, also after registration.
+
+      The window function can only be registered on the database the factory belongs to.
+    role: constructor
+    belongs_to: window_function
+    parameters:
+      factory:
+        type: factory
+        description: The factory to create the window function through.
+      function:
+        type: window_function
+        indirection: 1
+        kind: OUT
+        description: On success, receives the newly created window function. Owned by the caller.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Properties
+  #---------------------------------------------------------------------------------------------------------------------
+  window_function_set_name:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Sets the name of the window function.
+
+      The name is borrowed and copied. Calling this again replaces the previous name. A name must be set before
+      registration.
+    parameters:
+      function:
+        type: window_function
+        description: The function to set the name of.
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name to set. Borrowed and copied.
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_get_docs:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Returns the documentation of the function so it can be filled in.
+
+      Set a description with `[[function_docs_set_description]]`, and add examples and categories with
+      `[[function_docs_add_example]]` and `[[function_docs_add_category]]`. The documentation is modified in place and
+      is registered with the function. Optional.
+    parameters:
+      function:
+        type: window_function
+        kind: IN
+        description: The function to get the documentation of.
+      docs:
+        type: function_docs
+        indirection: 1
+        kind: OUT
+        description: The returned documentation. Borrowed and valid for the lifetime of the function handle.
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_get_signature:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Returns the function's signature so it can be configured.
+
+      Add parameters with `[[function_signature_add_parameter]]` and set the return type with
+      `[[function_signature_set_return_type]]`. The signature is modified in place; the function must be given a
+      signature with a complete return type before registration.
+    parameters:
+      function:
+        type: window_function
+        kind: IN
+        description: The function to get the signature of.
+      sig:
+        type: function_signature
+        indirection: 1
+        kind: OUT
+        description: The returned signature. Borrowed and valid for the lifetime of the function handle.
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_set_user_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Sets arbitrary user data on the window function.
+
+      Associates an opaque pointer with the function, retrievable from each callback via its user data accessor (e.g.
+      `[[function_bind_get_user_data]]`, `[[window_function_finalize_get_user_data]]`, etc.). The opaque handle bundles
+      the pointer with an optional destructor, invoked when the data is no longer needed.
+    parameters:
+      function:
+        type: window_function
+        description: The function to set the user data of.
+      data:
+        type: opaque
+        indirection: 1
+        description: Opaque handle bundling the user data pointer plus an optional destructor.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_set_option:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Allows or refuses a clause in the calls of the window function. Every option is off by default: a call that uses a
+      clause the function does not allow fails to bind. `DISTINCT`, `FILTER` and `EXCLUDE` are always refused.
+    parameters:
+      function:
+        type: window_function
+        description: The function to set the option of.
+      option:
+        type: WINDOW_FUNCTION_OPTION
+        description: The option to set.
+      enable:
+        type: bool
+        description: Whether calls may use the clause.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_set_bind_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Sets the optional bind callback of the window function.
+
+      The bind callback is invoked during query planning for each call site of the function. Through its
+      `[[function_bind_info]]` it can inspect the argument types and constant argument values, e.g. the parameters of a
+      clustering, and set "bind data" that is shared with the other callbacks.
+    parameters:
+      function:
+        type: window_function
+        description: The function to set the bind callback of.
+      callback:
+        type: window_function_bind_callback
+        description: The bind callback to set, or null to remove it.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_set_global_init_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Sets the optional global init callback of the window function.
+
+      The callback runs once per hash group, before any other callback of the hash group. It can read the number of rows
+      and the partitions of the hash group, but not their values, which are only materialized for finalize. It sets the
+      global state that the other callbacks of the hash group read.
+    parameters:
+      function:
+        type: window_function
+        description: The function to set the callback of.
+      callback:
+        type: window_function_global_init_callback
+        description: The callback to set, or null to remove it.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_set_local_init_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Sets the optional local init callback of the window function.
+
+      The callback runs once per worker of a hash group, after the global init callback, possibly concurrently for
+      different workers. It sets the local state of the worker, which its finalize and evaluate callbacks read.
+    parameters:
+      function:
+        type: window_function
+        description: The function to set the callback of.
+      callback:
+        type: window_function_local_init_callback
+        description: The callback to set, or null to remove it.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_set_finalize_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Sets the optional finalize callback of the window function.
+
+      Every worker of a hash group calls it once, after the rows of the hash group have been materialized and before any
+      evaluate callback of the hash group. The calls may run concurrently or one after another, so a call must never
+      wait for another worker to call finalize: it may only wait for work that another call has already started. When
+      the last call returns, the hash group must be done, as evaluate follows. A common pattern is a queue of tasks in
+      the global state: each call takes tasks until there are none left, and waits only for the tasks still running.
+      When a call reports an error, the engine does not stop the other calls: a queue stops handing out tasks itself,
+      and long tasks check `[[context_interrupt_check]]`.
+    parameters:
+      function:
+        type: window_function
+        description: The function to set the callback of.
+      callback:
+        type: window_function_finalize_callback
+        description: The callback to set, or null to remove it.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_set_evaluate_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Sets the evaluate callback of the window function, which registration requires.
+
+      The callback writes the results of a batch of consecutive rows of a hash group (see
+      `[[window_function_evaluate_get_rows]]`). It runs after every finalize call of the hash group, concurrently for
+      different workers, but never twice at once for the same local state.
+    parameters:
+      function:
+        type: window_function
+        description: The function to set the callback of.
+      callback:
+        type: window_function_evaluate_callback
+        description: The callback to set, or null to remove it.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Global Init Callback Functions
+  #---------------------------------------------------------------------------------------------------------------------
+  window_function_global_init_get_user_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: Retrieves the user data set via `[[window_function_set_user_data]]`.
+    parameters:
+      info:
+        type: window_function_global_init_info
+        description: The global init info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the user data pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_global_init_get_bind_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: Retrieves the bind data set by the bind callback via `[[function_bind_set_bind_data]]`.
+    parameters:
+      info:
+        type: window_function_global_init_info
+        description: The global init info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the bind data pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_global_init_get_row_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Returns how many rows the hash group has. They are numbered from 0, in the order of the `PARTITION BY` and
+      `ORDER BY` of the `OVER` clause, and every other callback of the hash group uses these numbers.
+    parameters:
+      info:
+        type: window_function_global_init_info
+        description: The global init info handle.
+      row_count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the row count.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_global_init_get_partition_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Returns how many partitions of the `PARTITION BY` clause the hash group holds: one when the `OVER` clause has
+      none, and none when the hash group has no rows.
+    parameters:
+      info:
+        type: window_function_global_init_info
+        description: The global init info handle.
+      partition_count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the partition count.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_global_init_get_partition:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Returns the rows `[begin, end)` of one partition of the hash group. The partitions are ascending, contiguous and
+      never empty.
+    parameters:
+      info:
+        type: window_function_global_init_info
+        description: The global init info handle.
+      index:
+        type: idx
+        description: The partition, in `[0, partition count)`.
+      begin:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the first row of the partition.
+      end:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives one past the last row of the partition.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_global_init_get_ignore_nulls:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Returns whether the call says `IGNORE NULLS`, which requires `WINDOW_FUNCTION_OPTION_ALLOW_IGNORE_NULLS`.
+    parameters:
+      info:
+        type: window_function_global_init_info
+        description: The global init info handle.
+      ignore_nulls:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the call ignores NULLs.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_global_init_get_argument_order_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Returns how many expressions the `ORDER BY` among the arguments has, which requires
+      `WINDOW_FUNCTION_OPTION_ALLOW_ORDER_BY`. 0 without one.
+    parameters:
+      info:
+        type: window_function_global_init_info
+        description: The global init info handle.
+      order_count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of order expressions.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_global_init_get_argument_order:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Returns the direction of one expression of the `ORDER BY` among the arguments. Its values are read through
+      `[[window_partition_get_input]]` at the argument index `argument count + index`.
+    parameters:
+      info:
+        type: window_function_global_init_info
+        description: The global init info handle.
+      index:
+        type: idx
+        description: The order expression, in `[0, order count)`.
+      descending:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Optional. Receives whether the expression sorts descending.
+      nulls_first:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Optional. Receives whether NULLs sort first.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_global_init_set_state:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Sets the global state of the hash group, which every other callback of the hash group reads.
+
+      The engine owns the state from then on: it calls the state's destroy callback, if any, once the hash group is
+      done, and before that when the state is replaced. Callbacks of different workers run concurrently, so a state they
+      modify must be synchronized. The destroy callback must not fail.
+    parameters:
+      info:
+        type: window_function_global_init_info
+        description: The global init info handle.
+      state:
+        type: opaque
+        indirection: 1
+        description: Opaque handle bundling the state pointer plus an optional destructor. Copied.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Local Init Callback Functions
+  #---------------------------------------------------------------------------------------------------------------------
+  window_function_local_init_get_user_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: Retrieves the user data set via `[[window_function_set_user_data]]`.
+    parameters:
+      info:
+        type: window_function_local_init_info
+        description: The local init info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the user data pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_local_init_get_bind_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: Retrieves the bind data set by the bind callback via `[[function_bind_set_bind_data]]`.
+    parameters:
+      info:
+        type: window_function_local_init_info
+        description: The local init info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the bind data pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_local_init_get_global_state:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: Retrieves the global state set via `[[window_function_global_init_set_state]]`.
+    parameters:
+      info:
+        type: window_function_local_init_info
+        description: The local init info handle.
+      state:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the global state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_local_init_set_state:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Sets the local state of the worker, which its finalize and evaluate callbacks read.
+
+      The engine owns the state from then on: it calls the state's destroy callback, if any, once the worker is done
+      with the hash group, and before that when the state is replaced. The destroy callback must not fail.
+    parameters:
+      info:
+        type: window_function_local_init_info
+        description: The local init info handle.
+      state:
+        type: opaque
+        indirection: 1
+        description: Opaque handle bundling the state pointer plus an optional destructor. Copied.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Finalize Callback Functions
+  #---------------------------------------------------------------------------------------------------------------------
+  window_function_finalize_get_user_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: Retrieves the user data set via `[[window_function_set_user_data]]`.
+    parameters:
+      info:
+        type: window_function_finalize_info
+        description: The finalize info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the user data pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_finalize_get_bind_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: Retrieves the bind data set by the bind callback via `[[function_bind_set_bind_data]]`.
+    parameters:
+      info:
+        type: window_function_finalize_info
+        description: The finalize info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the bind data pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_finalize_get_global_state:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: Retrieves the global state set via `[[window_function_global_init_set_state]]`.
+    parameters:
+      info:
+        type: window_function_finalize_info
+        description: The finalize info handle.
+      state:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the global state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_finalize_get_local_state:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: Retrieves the local state of the worker set via `[[window_function_local_init_set_state]]`.
+    parameters:
+      info:
+        type: window_function_finalize_info
+        description: The finalize info handle.
+      state:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the local state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_finalize_get_partition:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Borrows the rows of the hash group, to read the arguments of each row with `[[window_partition_get_input]]`. The
+      partition's rows are the rows of the hash group, which can hold several partitions of the `PARTITION BY` clause
+      (see `[[window_function_global_init_get_partition]]`). It has no FILTER, and its frame bounds are 0. Its cursors
+      belong to the worker, so each worker reads independently.
+    parameters:
+      info:
+        type: window_function_finalize_info
+        description: The finalize info handle.
+      partition:
+        type: window_partition
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the partition. Borrowed; valid only for the duration of the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_finalize_get_worker_index:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Returns which worker of the hash group calls finalize, in `[0, worker count)`. Every index is used by exactly one
+      call, but in no particular order.
+    parameters:
+      info:
+        type: window_function_finalize_info
+        description: The finalize info handle.
+      worker_index:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the worker index.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_finalize_get_worker_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Returns how many workers the hash group has: how many times finalize is called for it. At least 1.
+    parameters:
+      info:
+        type: window_function_finalize_info
+        description: The finalize info handle.
+      worker_count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the worker count.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Evaluate Callback Functions
+  #---------------------------------------------------------------------------------------------------------------------
+  window_function_evaluate_get_user_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: Retrieves the user data set via `[[window_function_set_user_data]]`.
+    parameters:
+      info:
+        type: window_function_evaluate_info
+        description: The evaluate info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the user data pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_evaluate_get_bind_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: Retrieves the bind data set by the bind callback via `[[function_bind_set_bind_data]]`.
+    parameters:
+      info:
+        type: window_function_evaluate_info
+        description: The evaluate info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the bind data pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_evaluate_get_global_state:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: Retrieves the global state set via `[[window_function_global_init_set_state]]`.
+    parameters:
+      info:
+        type: window_function_evaluate_info
+        description: The evaluate info handle.
+      state:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the global state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_evaluate_get_local_state:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: Retrieves the local state of the worker set via `[[window_function_local_init_set_state]]`.
+    parameters:
+      info:
+        type: window_function_evaluate_info
+        description: The evaluate info handle.
+      state:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the local state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_evaluate_get_rows:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Returns which rows the callback writes: the hash group rows `[first_row, first_row + row_count)`, written to the
+      result rows `[0, row_count)`.
+    parameters:
+      info:
+        type: window_function_evaluate_info
+        description: The evaluate info handle.
+      first_row:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Optional. Receives the hash group row of result row 0.
+      row_count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Optional. Receives how many rows the callback writes.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  window_function_evaluate_get_result:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Retrieves the result vector the callback must write, every row in `[0, row_count)` (see
+      `[[window_function_evaluate_get_rows]]`). Borrowed; valid only for the duration of the callback.
+    parameters:
+      info:
+        type: window_function_evaluate_info
+        description: The evaluate info handle.
+      vector:
+        type: vector
+        indirection: 1
+        kind: OUT
+        description: Receives the borrowed result vector to write into.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Register
+  #---------------------------------------------------------------------------------------------------------------------
+  connection_register_window_function:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Registers the window function, making it available for use in SQL queries with an `OVER` clause. Called without
+      one, it fails to bind.
+
+      The function is registered on the connection's database, visible to every connection, in the connection's
+      transaction. Registration requires a name, an evaluate callback, and a signature with a complete return type.
+      Registering a function with the name of an existing window function replaces it. The window function must have
+      been created through a factory of the same database. The caller still owns the handle after registration and must
+      destroy it with `[[window_function_destroy]]`, which does not affect the registered function.
+    role: method
+    belongs_to: connection
+    parameters:
+      conn:
+        type: connection
+        description: The connection to register on.
+      function:
+        type: window_function
+        description: The window function to register.
+      err:
+        type: error_info
+        indirection: 1
+        description: "Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`."
+    return_type: ERROR
+
+  extension_register_window_function:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Registers the window function, making it available for use in SQL queries with an `OVER` clause. Called without
+      one, it fails to bind.
+
+      The function is registered on the loading extension's database and attributed to the extension. Use this from the
+      extension's load callback. Registration requires a name, an evaluate callback, and a signature with a complete
+      return type. Registering a function with the name of an existing window function replaces it. The window function
+      must have been created through a factory of the same database. The caller still owns the handle after registration
+      and must destroy it with `[[window_function_destroy]]`, which does not affect the registered function.
+    role: method
+    belongs_to: extension
+    parameters:
+      extension:
+        type: extension
+        description: The loading extension.
+      function:
+        type: window_function
+        description: The window function to register.
+      err:
+        type: error_info
+        indirection: 1
+        description: "Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`."
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Destroy
+  #---------------------------------------------------------------------------------------------------------------------
+  window_function_destroy:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Destroys the window function, releasing its resources.
+
+      Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
+      double-destruction. Destroying the handle after registration does not affect the registered function.
+    parameters:
+      function:
+        type: window_function
+        description: The function to destroy.
+        indirection: 1
+    return_type: ERROR

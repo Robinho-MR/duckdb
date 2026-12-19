@@ -41,6 +41,9 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <atomic>
+#include <mutex>
+#include <thread>
 
 // Arrow C Data and C Stream Interface structs. Forward declared only: the definitions come from `duckdb_v2.h` or from
 // the consumer's own Arrow headers, under the standard ARROW_C_DATA_INTERFACE and ARROW_C_STREAM_INTERFACE guards.
@@ -136,6 +139,7 @@ class Context;
 class MultiFileFunction;
 class ScalarFunction;
 class AggregateFunction;
+class WindowFunction;
 class TableFunction;
 class Operator;
 class CopyFunction;
@@ -1201,6 +1205,10 @@ public:
 	/// adjusted and registered again; user data set via `SetUserData` is consumed by the first registration.
 	/// @throws InvalidInputException When the name, a required callback, or a usable return type is missing.
 	auto Register(AggregateFunction &aggregate_function) -> void;
+	/// Registers the window function, which replaces a window function of the same name. The function object remains
+	/// valid; user data set via `SetUserData` is consumed by the first registration. Unstable API.
+	/// @throws InvalidInputException When the name, the evaluate callback, or a complete return type is missing.
+	auto Register(WindowFunction &window_function) -> void;
 	/// Registers the function. The function object remains valid and may be
 	/// adjusted and registered again; user data set via `SetUserData` is consumed by the first registration.
 	/// @throws InvalidInputException When the name, bind callback or exec callback is missing, the signature
@@ -1700,6 +1708,10 @@ public:
 	/// adjusted and registered again; user data set via `SetUserData` is consumed by the first registration.
 	/// @throws InvalidInputException When the name, a required callback, or a usable return type is missing.
 	auto Register(AggregateFunction &aggregate_function) -> void;
+	/// Registers the window function, which replaces a window function of the same name. The function object remains
+	/// valid; user data set via `SetUserData` is consumed by the first registration. Unstable API.
+	/// @throws InvalidInputException When the name, the evaluate callback, or a complete return type is missing.
+	auto Register(WindowFunction &window_function) -> void;
 	/// Registers the function. The function object remains valid and may be
 	/// adjusted and registered again; user data set via `SetUserData` is consumed by the first registration.
 	/// @throws InvalidInputException When the name, bind callback or exec callback is missing, the signature
@@ -5084,6 +5096,7 @@ public:
 	/// duration. Rows are numbered from 0; they can hold several partitions of the PARTITION BY clause, but no frame
 	/// crosses from one to another. Unstable API.
 	class WindowPartition {
+		friend detail::HandleFactory;
 		friend class WindowInitInput;
 		friend class WindowInput;
 
@@ -5309,6 +5322,420 @@ public:
 		auto GetLocalStateInternal() const -> void *;
 		auto SetLocalStateInternal(void *state, void (*destructor)(void *)) -> void;
 	};
+};
+
+//----------------------------------------------------------------------------------------------------------------------
+// Window Function
+//----------------------------------------------------------------------------------------------------------------------
+
+/// A custom window function, called with an `OVER` clause: it computes one result per row from all the rows of the
+/// row's partition, e.g. a clustering of the partition. The engine sorts the input into hash groups, each holding one
+/// or more partitions of the `PARTITION BY` clause, and calls per hash group: global init once, local init once per
+/// worker, finalize once per worker with the rows readable, then evaluate per batch of rows. Unstable API.
+class WindowFunction final : public detail::Handle<WindowFunction> {
+	friend detail::HandleFactory;
+	friend class Connection;
+	friend class Extension;
+
+public:
+	class BindInput;
+	class GlobalInitInput;
+	class LocalInitInput;
+	class FinalizeInput;
+	class EvaluateInput;
+	/// The rows of a hash group as finalize reads them. It has no FILTER, and its frame stats are 0.
+	using WindowPartition = AggregateFunction::WindowPartition;
+
+	/// The rows `[begin, end)` of one partition of a hash group.
+	struct PartitionBounds {
+		idx_t begin;
+		idx_t end;
+	};
+
+	/// The direction of one expression of an `ORDER BY` among the arguments.
+	struct ArgumentOrder {
+		bool descending;
+		bool nulls_first;
+	};
+
+	/// Called once per query while the function call is bound, e.g. to read constant parameters. Optional.
+	using BindCallback = void (*)(BindInput &input);
+	/// Called once per hash group, before its other callbacks, to set its global state. Optional.
+	using GlobalInitCallback = void (*)(GlobalInitInput &input);
+	/// Called once per worker of a hash group, possibly concurrently, to set the worker's local state. Optional.
+	using LocalInitCallback = void (*)(LocalInitInput &input);
+	/// Called once by every worker of a hash group, possibly concurrently or one after another, once its rows are
+	/// readable. A call must never wait for another worker to call finalize; `WindowTaskQueue` shares the work without
+	/// doing so. When the last call returns, the hash group must be done. Optional.
+	using FinalizeCallback = void (*)(FinalizeInput &input);
+	/// Called per batch of rows of a hash group, after all its finalize calls, to write their results. Required.
+	using EvaluateCallback = void (*)(EvaluateInput &input);
+
+	WindowFunction(WindowFunction &&) noexcept = default;
+	WindowFunction &operator=(WindowFunction &&) noexcept = default;
+	~WindowFunction() override;
+
+	/// Creates an empty WindowFunction through `factory`. Register it through a `Connection` or an `Extension` of the
+	/// factory's database.
+	static auto Create(Factory &factory) -> WindowFunction;
+
+	/// Sets the function's name, as SQL will call it.
+	auto SetName(const std::string &name) & -> WindowFunction &;
+	/// The documentation of the function, borrowed for in-place mutation.
+	auto GetDocs() -> FunctionDocs;
+	/// Calls `configure` with the documentation of the function, borrowed for in-place mutation.
+	template <class F>
+	auto WithDocs(F &&configure) & -> WindowFunction & {
+		auto docs = GetDocs();
+		configure(docs);
+		return *this;
+	}
+	/// The function's signature, borrowed for in-place mutation. Registration requires a complete return type.
+	auto GetSignature() -> FunctionSignature;
+	/// Calls `configure` with the function's signature, borrowed for in-place mutation.
+	template <class F>
+	auto WithSignature(F &&configure) & -> WindowFunction & {
+		auto sig = GetSignature();
+		configure(sig);
+		return *this;
+	}
+
+	/// Constructs user data of type `T`, carried by the registered function; read it from any callback via the
+	/// inputs' `GetUserData<T>`. Consumed by registration: set it again before re-registering.
+	template <class T, class... ARGS>
+	auto SetUserData(ARGS &&...args) & -> WindowFunction & {
+		auto ptr = new T(std::forward<ARGS>(args)...);
+		SetUserDataInternal(ptr, detail::TypedDelete<T>);
+		return *this;
+	}
+
+	auto SetBindCallback(BindCallback callback) & -> WindowFunction &;
+	auto SetGlobalInitCallback(GlobalInitCallback callback) & -> WindowFunction &;
+	auto SetLocalInitCallback(LocalInitCallback callback) & -> WindowFunction &;
+	auto SetFinalizeCallback(FinalizeCallback callback) & -> WindowFunction &;
+	auto SetEvaluateCallback(EvaluateCallback callback) & -> WindowFunction &;
+
+	/// Whether calls may use an `ORDER BY` among the arguments, e.g. `f(x ORDER BY y) OVER ()`. Its expressions are
+	/// read from the partition after the arguments, and applying the order is left to the function. Defaults to
+	/// false. The `ORDER BY` of the `OVER` clause is always allowed.
+	auto SetAllowOrderBy(bool allow) & -> WindowFunction &;
+	/// Whether calls may use `IGNORE NULLS` or `RESPECT NULLS`, which the function applies itself. Defaults to false.
+	auto SetAllowIgnoreNulls(bool allow) & -> WindowFunction &;
+
+private:
+	explicit WindowFunction(void *impl);
+	//! Moves what the callbacks need into the C handle, right before it is registered.
+	auto PrepareRegistration() -> void;
+	auto SetUserDataInternal(void *data, void (*destructor)(void *)) -> void;
+
+	BindCallback bind_callback = nullptr;
+	GlobalInitCallback global_init_callback = nullptr;
+	LocalInitCallback local_init_callback = nullptr;
+	FinalizeCallback finalize_callback = nullptr;
+	EvaluateCallback evaluate_callback = nullptr;
+	detail::UserData user_data;
+
+public:
+	/// What the bind callback works with. Borrowed, valid only for the callback duration.
+	class BindInput final : public FunctionBindInput {
+		friend detail::HandleFactory;
+
+	public:
+		/// The user data set via `WindowFunction::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+
+	private:
+		BindInput(void *args, void *context) : FunctionBindInput(args, context) {
+		}
+
+		void *GetUserDataInternal() const;
+	};
+
+	/// What the global init callback works with. Borrowed, valid only for the callback duration.
+	class GlobalInitInput {
+		friend detail::HandleFactory;
+
+	public:
+		/// The bind data set via `BindInput::SetBindData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetBindData() const -> const T & {
+			return *static_cast<const T *>(GetBindDataInternal());
+		}
+		/// The user data set via `WindowFunction::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+
+		/// How many rows the hash group has, numbered from 0 in the order of the `OVER` clause.
+		auto GetRowCount() const -> idx_t;
+		/// How many partitions of the `PARTITION BY` clause the hash group holds.
+		auto GetPartitionCount() const -> idx_t;
+		/// The rows of one partition, in [0, GetPartitionCount()). Ascending, contiguous and never empty.
+		auto GetPartition(idx_t index) const -> PartitionBounds;
+		/// Whether the call says `IGNORE NULLS`, see `SetAllowIgnoreNulls`.
+		auto IgnoresNulls() const -> bool;
+		/// How many expressions the `ORDER BY` among the arguments has, see `SetAllowOrderBy`. They are read from the
+		/// partition at the argument indexes that follow the arguments.
+		auto GetArgumentOrderCount() const -> idx_t;
+		/// The direction of one expression of the `ORDER BY` among the arguments.
+		auto GetArgumentOrder(idx_t index) const -> ArgumentOrder;
+
+		/// Constructs the global state of the hash group, which every other callback reads with `GetGlobalState<T>`.
+		/// The engine destroys it once the hash group is done. Workers use it concurrently: synchronize what they
+		/// modify.
+		template <class T, class... ARGS>
+		auto EmplaceState(ARGS &&...args) -> T & {
+			std::unique_ptr<T> state(new T(std::forward<ARGS>(args)...));
+			SetStateInternal(state.get(), detail::TypedDelete<T>);
+			return *state.release();
+		}
+
+		/// The query's context. Borrowed, valid only for the callback duration.
+		auto GetContext() -> Context & {
+			return context;
+		}
+
+	private:
+		GlobalInitInput(void *args, void *context);
+
+		void *args;
+		Context context;
+
+		void *GetBindDataInternal() const;
+		void *GetUserDataInternal() const;
+		auto SetStateInternal(void *state, void (*destructor)(void *)) -> void;
+	};
+
+	/// What the local init callback works with. Borrowed, valid only for the callback duration.
+	class LocalInitInput {
+		friend detail::HandleFactory;
+
+	public:
+		template <class T>
+		auto GetBindData() const -> const T & {
+			return *static_cast<const T *>(GetBindDataInternal());
+		}
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+		/// The global state `GlobalInitInput::EmplaceState<T>` constructed, or null when there is none.
+		template <class T>
+		auto GetGlobalState() const -> T * {
+			return static_cast<T *>(GetGlobalStateInternal());
+		}
+
+		/// Constructs the local state of the worker, which its finalize and evaluate callbacks read with
+		/// `GetLocalState<T>`. The engine destroys it once the worker is done with the hash group.
+		template <class T, class... ARGS>
+		auto EmplaceState(ARGS &&...args) -> T & {
+			std::unique_ptr<T> state(new T(std::forward<ARGS>(args)...));
+			SetStateInternal(state.get(), detail::TypedDelete<T>);
+			return *state.release();
+		}
+
+		/// The query's context. Borrowed, valid only for the callback duration.
+		auto GetContext() -> Context & {
+			return context;
+		}
+
+	private:
+		LocalInitInput(void *args, void *context);
+
+		void *args;
+		Context context;
+
+		void *GetBindDataInternal() const;
+		void *GetUserDataInternal() const;
+		auto GetGlobalStateInternal() const -> void *;
+		auto SetStateInternal(void *state, void (*destructor)(void *)) -> void;
+	};
+
+	/// What the finalize callback works with. Borrowed, valid only for the callback duration.
+	class FinalizeInput {
+		friend detail::HandleFactory;
+
+	public:
+		template <class T>
+		auto GetBindData() const -> const T & {
+			return *static_cast<const T *>(GetBindDataInternal());
+		}
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+		/// The global state, or null when there is none.
+		template <class T>
+		auto GetGlobalState() const -> T * {
+			return static_cast<T *>(GetGlobalStateInternal());
+		}
+		/// The local state of this worker, or null when there is none.
+		template <class T>
+		auto GetLocalState() const -> T * {
+			return static_cast<T *>(GetLocalStateInternal());
+		}
+
+		/// The rows of the hash group. Its cursors belong to this worker.
+		auto GetPartition() -> WindowPartition & {
+			return partition;
+		}
+		/// Which worker calls, in [0, GetWorkerCount()), each index used once.
+		auto GetWorkerIndex() const -> idx_t;
+		/// How many workers call finalize for the hash group. At least 1.
+		auto GetWorkerCount() const -> idx_t;
+
+		/// The query's context. Borrowed, valid only for the callback duration.
+		auto GetContext() -> Context & {
+			return context;
+		}
+
+	private:
+		FinalizeInput(void *args, void *context);
+
+		void *args;
+		Context context;
+		WindowPartition partition;
+
+		void *GetBindDataInternal() const;
+		void *GetUserDataInternal() const;
+		auto GetGlobalStateInternal() const -> void *;
+		auto GetLocalStateInternal() const -> void *;
+	};
+
+	/// What the evaluate callback works with. Borrowed, valid only for the callback duration.
+	class EvaluateInput {
+		friend detail::HandleFactory;
+
+	public:
+		template <class T>
+		auto GetBindData() const -> const T & {
+			return *static_cast<const T *>(GetBindDataInternal());
+		}
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+		/// The global state, or null when there is none.
+		template <class T>
+		auto GetGlobalState() const -> T * {
+			return static_cast<T *>(GetGlobalStateInternal());
+		}
+		/// The local state of this worker, or null when there is none.
+		template <class T>
+		auto GetLocalState() const -> T * {
+			return static_cast<T *>(GetLocalStateInternal());
+		}
+
+		/// The hash group row of result row 0.
+		auto FirstRow() const -> idx_t {
+			return first_row;
+		}
+		/// How many rows to write: result row i is the hash group row `FirstRow() + i`, for i in [0, RowCount()).
+		auto RowCount() const -> idx_t {
+			return row_count;
+		}
+		/// The result vector to fill, rows [0, RowCount()).
+		auto GetResult() const -> Vector;
+
+		/// The query's context. Borrowed, valid only for the callback duration.
+		auto GetContext() -> Context & {
+			return context;
+		}
+
+	private:
+		EvaluateInput(void *args, void *context);
+
+		void *args;
+		Context context;
+		idx_t first_row = 0;
+		idx_t row_count = 0;
+
+		void *GetBindDataInternal() const;
+		void *GetUserDataInternal() const;
+		auto GetGlobalStateInternal() const -> void *;
+		auto GetLocalStateInternal() const -> void *;
+	};
+};
+
+/// Shares the work of a window function's finalize among the workers of a hash group, in stages: the tasks of a stage
+/// run concurrently, and a stage starts once every task of the previous one is done. Keep it in the global state, and
+/// call `Work` from every finalize call: a worker takes tasks until none are left, and waits only for tasks other
+/// workers are running, never for a worker to arrive. Unstable API.
+class WindowTaskQueue {
+public:
+	/// Runs tasks until every stage is done. `next_stage(idx_t &task_count)` is called by one worker at a time once
+	/// every task of the previous stage is done, and first before any task: it returns false when no stage is left,
+	/// else sets the task count of the next stage, which may be 0. `run_task(idx_t task_index)` runs a task of the
+	/// current stage. The query's interrupt is checked between tasks. When a task throws, the queue stops handing out
+	/// tasks, so the other workers return too, and the exception is rethrown.
+	template <class NEXT_STAGE, class RUN_TASK>
+	auto Work(const Context &context, NEXT_STAGE &&next_stage, RUN_TASK &&run_task) -> void {
+		try {
+			while (true) {
+				context.InterruptCheck();
+				idx_t task_index = 0;
+				const auto result = TryGetTask(next_stage, task_index);
+				if (result == TaskResult::DONE) {
+					return;
+				}
+				if (result == TaskResult::WAIT) {
+					std::this_thread::yield();
+					continue;
+				}
+				run_task(task_index);
+				completed_tasks.fetch_add(1);
+			}
+		} catch (...) {
+			Abort();
+			throw;
+		}
+	}
+
+	/// Stops handing out tasks: `Work` returns once its current task is done.
+	auto Abort() -> void {
+		std::lock_guard<std::mutex> guard(lock);
+		done = true;
+	}
+
+private:
+	enum class TaskResult : uint8_t { TASK, WAIT, DONE };
+
+	template <class NEXT_STAGE>
+	auto TryGetTask(NEXT_STAGE &next_stage, idx_t &task_index) -> TaskResult {
+		std::lock_guard<std::mutex> guard(lock);
+		while (!done) {
+			if (next_task < total_tasks) {
+				task_index = next_task++;
+				return TaskResult::TASK;
+			}
+			if (completed_tasks.load() < total_tasks) {
+				return TaskResult::WAIT;
+			}
+			next_task = 0;
+			completed_tasks = 0;
+			total_tasks = 0;
+			idx_t task_count = 0;
+			if (!next_stage(task_count)) {
+				done = true;
+				break;
+			}
+			total_tasks = task_count;
+		}
+		return TaskResult::DONE;
+	}
+
+	std::mutex lock;
+	bool done = false;
+	idx_t total_tasks = 0;
+	idx_t next_task = 0;
+	std::atomic<idx_t> completed_tasks {0};
 };
 
 //----------------------------------------------------------------------------------------------------------------------
