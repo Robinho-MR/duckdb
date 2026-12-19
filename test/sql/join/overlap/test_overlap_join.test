@@ -1,0 +1,186 @@
+# name: test/sql/join/overlap/test_overlap_join.test
+# description: Joins on the overlap predicate st_intersects_extent are planned as overlap joins
+# group: [overlap]
+
+statement ok
+SET threads=4
+
+# A 100 x 100 grid of points, and 100 boxes of 6 x 6 points each
+statement ok
+CREATE TABLE pts AS
+SELECT x * 100 + y AS id, ('POINT (' || x || ' ' || y || ')')::GEOMETRY AS g
+FROM range(100) r1(x), range(100) r2(y);
+
+statement ok
+CREATE TABLE boxes AS
+SELECT i * 10 + j AS id,
+       ('POLYGON ((' || 10 * i || ' ' || 10 * j || ', ' || 10 * i + 5 || ' ' || 10 * j || ', ' ||
+        10 * i + 5 || ' ' || 10 * j + 5 || ', ' || 10 * i || ' ' || 10 * j + 5 || ', ' ||
+        10 * i || ' ' || 10 * j || '))')::GEOMETRY AS g
+FROM range(10) r1(i), range(10) r2(j);
+
+query II
+EXPLAIN SELECT count(*) FROM pts p JOIN boxes b ON st_intersects_extent(p.g, b.g);
+----
+physical_plan	<REGEX>:.*Overlap Join.*
+
+# Touching boxes intersect
+query II
+SELECT count(*), sum(p.id + b.id) FROM pts p JOIN boxes b ON st_intersects_extent(p.g, b.g);
+----
+3600	17449200
+
+# Either argument order, and the && operator
+query I
+SELECT count(*) FROM pts p JOIN boxes b ON st_intersects_extent(b.g, p.g);
+----
+3600
+
+query II
+EXPLAIN SELECT count(*) FROM pts p JOIN boxes b ON b.g && p.g;
+----
+physical_plan	<REGEX>:.*Overlap Join.*
+
+query I
+SELECT count(*) FROM pts p JOIN boxes b ON b.g && p.g;
+----
+3600
+
+# More conjuncts are evaluated on the pairs whose boxes intersect
+query I
+SELECT count(*) FROM pts p JOIN boxes b ON st_intersects_extent(p.g, b.g) AND p.id % 2 = 0 AND b.id < 50;
+----
+900
+
+# Outer joins
+query I
+SELECT count(*) FROM pts p LEFT JOIN boxes b ON st_intersects_extent(p.g, b.g);
+----
+10000
+
+query I
+SELECT count(*) FROM pts p LEFT JOIN boxes b ON st_intersects_extent(p.g, b.g) WHERE b.id IS NULL;
+----
+6400
+
+query I
+SELECT count(*) FROM (FROM pts WHERE id < 10) p RIGHT JOIN boxes b ON st_intersects_extent(p.g, b.g);
+----
+105
+
+query I
+SELECT count(*) FROM (FROM pts WHERE id < 10) p FULL OUTER JOIN boxes b ON st_intersects_extent(p.g, b.g);
+----
+109
+
+query II
+EXPLAIN SELECT count(*) FROM pts p FULL OUTER JOIN boxes b ON st_intersects_extent(p.g, b.g);
+----
+physical_plan	<REGEX>:.*Overlap Join.*
+
+# The results match those of the nested loop join
+foreach jointype INNER LEFT RIGHT FULL
+
+statement ok
+CREATE OR REPLACE TABLE overlap_result AS
+SELECT p.id AS p, b.id AS b FROM pts p {jointype} JOIN boxes b ON st_intersects_extent(p.g, b.g) AND (p.id + b.id) % 3 <> 0;
+
+statement ok
+SET enable_overlap_join = false;
+
+query II
+EXPLAIN SELECT count(*) FROM pts p {jointype} JOIN boxes b ON st_intersects_extent(p.g, b.g);
+----
+physical_plan	<!REGEX>:.*Overlap Join.*
+
+statement ok
+CREATE OR REPLACE TABLE nested_loop_result AS
+SELECT p.id AS p, b.id AS b FROM pts p {jointype} JOIN boxes b ON st_intersects_extent(p.g, b.g) AND (p.id + b.id) % 3 <> 0;
+
+statement ok
+RESET enable_overlap_join;
+
+query I
+SELECT count(*) FROM ((FROM overlap_result EXCEPT ALL FROM nested_loop_result) UNION ALL (FROM nested_loop_result EXCEPT ALL FROM overlap_result));
+----
+0
+
+endloop
+
+# NULL and empty geometries match nothing
+statement ok
+CREATE TABLE odd (id INT, g GEOMETRY);
+
+statement ok
+INSERT INTO odd VALUES (1, NULL), (2, 'POINT EMPTY'::GEOMETRY), (3, 'POINT (2 3)'::GEOMETRY), (4, 'LINESTRING EMPTY'::GEOMETRY);
+
+query II
+SELECT o.id, count(b.id) FROM odd o LEFT JOIN boxes b ON st_intersects_extent(o.g, b.g) GROUP BY ALL ORDER BY ALL;
+----
+1	0
+2	0
+3	1
+4	0
+
+query II
+SELECT o.id, count(p.id) FROM pts p RIGHT JOIN odd o ON st_intersects_extent(p.g, o.g) GROUP BY ALL ORDER BY ALL;
+----
+1	0
+2	0
+3	1
+4	0
+
+# An empty build side, or one without a box
+query I
+SELECT count(*) FROM pts p JOIN (FROM boxes WHERE id < 0) b ON st_intersects_extent(p.g, b.g);
+----
+0
+
+query I
+SELECT count(*) FROM pts p LEFT JOIN (FROM boxes WHERE id < 0) b ON st_intersects_extent(p.g, b.g);
+----
+10000
+
+query I
+SELECT count(*) FROM pts p JOIN (FROM odd WHERE id <> 3) o ON st_intersects_extent(p.g, o.g);
+----
+0
+
+query I
+SELECT count(*) FROM pts p LEFT JOIN (FROM odd WHERE id <> 3) o ON st_intersects_extent(p.g, o.g);
+----
+10000
+
+query I
+SELECT count(*) FROM pts p FULL OUTER JOIN (FROM odd WHERE id <> 3) o ON st_intersects_extent(p.g, o.g);
+----
+10003
+
+# Keys computed by expressions, over several columns
+query I
+SELECT count(*)
+FROM (SELECT id, id % 100 AS x, id // 100 AS y FROM pts) p
+JOIN boxes b ON st_intersects_extent(('POINT (' || p.y || ' ' || p.x || ')')::GEOMETRY, b.g);
+----
+3600
+
+# A volatile condition is not planned as an overlap join
+query II
+EXPLAIN SELECT count(*) FROM pts p JOIN boxes b ON st_intersects_extent(p.g, b.g) AND random() < 2;
+----
+physical_plan	<!REGEX>:.*Overlap Join.*
+
+# Neither is a join on GEOGRAPHY, whose boxes may cross the antimeridian
+query II
+EXPLAIN SELECT count(*) FROM pts p JOIN boxes b ON st_intersects_extent(p.g::GEOGRAPHY, b.g::GEOGRAPHY);
+----
+physical_plan	<!REGEX>:.*Overlap Join.*
+
+# More candidates for one probe row than fit in a vector
+query I
+SELECT count(*)
+FROM (FROM pts WHERE id < 2100) p
+JOIN (SELECT range AS id, 'POLYGON ((0 0, 99 0, 99 99, 0 99, 0 0))'::GEOMETRY AS g FROM range(2100)) b
+ON st_intersects_extent(p.g, b.g) AND p.id <> b.id;
+----
+4407900

@@ -934,6 +934,13 @@
         "default_value": "true"
     },
     {
+        "name": "enable_overlap_join",
+        "description": "Plan joins on a declared overlap predicate, such as st_intersects_extent, as overlap joins, which index the boxes of the build side.",
+        "type": "BOOLEAN",
+        "default_scope": "local",
+        "default_value": "true"
+    },
+    {
         "name": "enable_profiling",
         "description": "Enables profiling and sets the output format, which can be JSON, QUERY_TREE, or QUERY_TREE_OPTIMIZER.",
         "type": "VARCHAR",
