@@ -26494,6 +26494,32 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_create_callback(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Sets the optional table create exists callback of the vcatalog, invoked for a `CREATE TABLE ... IF NOT EXISTS`, or a
+ * `CREATE TABLE ... AS` with `IF NOT EXISTS`, in a database of its type when a table of the name exists, just before
+ * DuckDB skips the statement.
+ *
+ * The callback gets the table the statement asks for, as the table create callback does, and creates nothing: it need
+ * not call `duckdb_v2_vcatalog_table_create_set_entry()`, and the entry it reports is ignored. Reporting an error fails
+ * the statement, so that a catalog can refuse a definition it could never create, such as a column type it cannot store
+ * or an unknown option, whether or not the table exists. Without the callback, or when no table of the name exists, the
+ * statement goes as before.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_create_exists_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_create_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Sets whether `CREATE TABLE` and `CREATE TABLE ... AS` in a database of the vcatalog's type take a clause. By default
  * they take none: a statement with the clause fails as not supported before any callback runs. Once taken, the table
  * create callback and the table modify plan callback of a `CREATE TABLE ... AS` read the clause from the table create
