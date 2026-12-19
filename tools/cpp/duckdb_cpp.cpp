@@ -11089,7 +11089,9 @@ struct VirtualCatalogAccess {
 	                         duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_context_handle context,
 	                         duckdb_v2_error_info_handle *err) {
 		WithExceptionGuard(err, [&]() {
-			VirtualDatabase::SchemaCreateInput input(info, transaction, context);
+			duckdb_v2_vcatalog_schema_handle parent = nullptr;
+			CheckedAPICall(duckdb_v2_vcatalog_schema_create_get_parent, schema_info, &parent);
+			VirtualDatabase::SchemaCreateInput input(info, transaction, context, parent ? &GetSchema(parent) : nullptr);
 			auto &schema = GetDatabase(database).CreateSchema(input);
 			CheckedAPICall(duckdb_v2_vcatalog_schema_create_set_schema, schema_info, SchemaHandle(schema));
 		});
@@ -11408,6 +11410,11 @@ auto VirtualCatalog::SetTimeTravel(bool supported) & -> VirtualCatalog & {
 	return *this;
 }
 
+auto VirtualCatalog::SetNestedSchemas(bool supported) & -> VirtualCatalog & {
+	CheckedAPICall(duckdb_v2_vcatalog_set_nested_schemas, handle(), supported);
+	return *this;
+}
+
 auto VirtualCatalog::FindDatabase(Context &context, std::string_view type, std::string_view database_name)
     -> VirtualDatabase * {
 	duckdb_v2_vcatalog_database_handle database = nullptr;
@@ -11655,6 +11662,13 @@ auto VirtualDatabase::SchemaFindInput::GetAtClause() const -> const AtClause * {
 	return at_clause ? &*at_clause : nullptr;
 }
 
+auto VirtualDatabase::SchemaFindInput::GetParent() const -> VirtualSchemaEntry * {
+	duckdb_v2_vcatalog_schema_handle parent = nullptr;
+	CheckedAPICall(duckdb_v2_vcatalog_schema_find_get_parent,
+	               static_cast<duckdb_v2_vcatalog_schema_find_info_handle>(info), &parent);
+	return parent ? &detail::VirtualCatalogAccess::GetSchema(parent) : nullptr;
+}
+
 auto VirtualDatabase::SchemaFindInput::GetName() const -> std::string_view {
 	return BorrowString(duckdb_v2_vcatalog_schema_find_get_name,
 	                    static_cast<duckdb_v2_vcatalog_schema_find_info_handle>(info));
@@ -11706,11 +11720,23 @@ auto VirtualCatalogEntry::GetName() const -> std::string_view {
 }
 
 VirtualSchemaEntry::VirtualSchemaEntry(VirtualDatabase &database_p, std::string_view name)
-    : VirtualCatalogEntry(Kind::SCHEMA), database(database_p) {
+    : VirtualSchemaEntry(database_p, nullptr, name) {
+}
+
+VirtualSchemaEntry::VirtualSchemaEntry(VirtualSchemaEntry &parent_p, std::string_view name)
+    : VirtualSchemaEntry(parent_p.database, &parent_p, name) {
+}
+
+VirtualSchemaEntry::VirtualSchemaEntry(VirtualDatabase &database_p, VirtualSchemaEntry *parent_p, std::string_view name)
+    : VirtualCatalogEntry(Kind::SCHEMA), database(database_p), parent(parent_p) {
 	SchemaBuilderGuard builder;
 	CheckedAPICall(duckdb_v2_vcatalog_schema_builder_create,
 	               static_cast<duckdb_v2_vcatalog_database_handle>(database.database), name.data(), name.size(),
 	               &builder.handle);
+	if (parent) {
+		CheckedAPICall(duckdb_v2_vcatalog_schema_builder_set_parent, builder.handle,
+		               detail::VirtualCatalogAccess::SchemaHandle(*parent));
+	}
 	// The entry refers back to this object, which outlives it: no destructor.
 	duckdb_v2_opaque state {this, nullptr, nullptr};
 	CheckedAPICall(duckdb_v2_vcatalog_schema_builder_set_state, builder.handle, &state);

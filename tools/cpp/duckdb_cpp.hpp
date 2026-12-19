@@ -9764,6 +9764,11 @@ public:
 	/// Off by default, in which case DuckDB refuses the clause. When on, `FindSchema` and `FindTable` receive it, and
 	/// hand out the entry of the version it resolves to: a table at another version is another object.
 	auto SetTimeTravel(bool supported) & -> VirtualCatalog &;
+	/// Sets whether schemas can hold schemas, as in `CREATE SCHEMA v.s1.s2` and `FROM s1.s2.t`. Off by default, in
+	/// which case DuckDB refuses nested schema paths. When on, a schema built with a parent is nested in it,
+	/// `FindSchema` and `CreateSchema` receive the schema the name is resolved or created in, and `ListSchemas` adds
+	/// the schemas of every level.
+	auto SetNestedSchemas(bool supported) & -> VirtualCatalog &;
 	/// The database attached under `database_name` with the virtual catalog registered as `type`, as the connection
 	/// of `context` sees it; null when there is none, or it is a database of another type. Valid while the database
 	/// stays attached: use it within the call that received the context, e.g. the bind of a table function that
@@ -9944,6 +9949,8 @@ public:
 		/// Whether the lookup is that of `CREATE SCHEMA` or `DROP SCHEMA`, which decides whether the schema exists:
 		/// false for every other lookup, e.g. those binding a statement or `USE`.
 		auto IsDDL() const -> bool;
+		/// With nested schemas, the schema to resolve the name in; null for a schema of the database itself.
+		auto GetParent() const -> VirtualSchemaEntry *;
 
 	private:
 		SchemaFindInput(void *info, void *transaction, void *context);
@@ -9957,7 +9964,7 @@ public:
 		friend struct detail::VirtualCatalogAccess;
 
 	public:
-		/// Adds a schema of this database to the listing. A schema added twice is listed once.
+		/// Adds a schema of this database to the listing, at any level of nesting. A schema added twice is listed once.
 		auto Add(VirtualSchemaEntry &schema) -> void;
 
 	private:
@@ -9970,10 +9977,19 @@ public:
 	class SchemaCreateInput final : public VirtualCatalogCreateInput {
 		friend struct detail::VirtualCatalogAccess;
 
-	private:
-		SchemaCreateInput(void *info, void *transaction, void *context)
-		    : VirtualCatalogCreateInput(info, transaction, context) {
+	public:
+		/// With nested schemas, the schema to create the schema in, as `FindSchema` found it; null for a schema of the
+		/// database itself. Construct the schema created with it as its parent.
+		auto GetParent() const -> VirtualSchemaEntry * {
+			return parent;
 		}
+
+	private:
+		SchemaCreateInput(void *info, void *transaction, void *context, VirtualSchemaEntry *parent)
+		    : VirtualCatalogCreateInput(info, transaction, context), parent(parent) {
+		}
+
+		VirtualSchemaEntry *parent;
 	};
 
 	/// What `DropSchema` works with. Borrowed, valid only for the call.
@@ -10082,6 +10098,10 @@ public:
 	auto GetDatabase() const -> VirtualDatabase & {
 		return database;
 	}
+	/// The schema this one is nested in, or null for a schema of the database itself.
+	auto GetParent() const -> VirtualSchemaEntry * {
+		return parent;
+	}
 
 	/// The table or view of the given name, or null when the schema has none. How the name is matched is up to the
 	/// schema. DuckDB caches nothing: it asks again for every lookup.
@@ -10142,9 +10162,15 @@ public:
 protected:
 	/// Builds a schema of `database` named `name`.
 	VirtualSchemaEntry(VirtualDatabase &database, std::string_view name);
+	/// Builds a schema named `name` nested in `parent`, which must outlive it. Needs nested schemas, see
+	/// `VirtualCatalog::SetNestedSchemas`.
+	VirtualSchemaEntry(VirtualSchemaEntry &parent, std::string_view name);
 
 private:
+	VirtualSchemaEntry(VirtualDatabase &database, VirtualSchemaEntry *parent, std::string_view name);
+
 	VirtualDatabase &database;
+	VirtualSchemaEntry *parent;
 
 public:
 	/// What `FindTable` works with. Borrowed, valid only for the call.

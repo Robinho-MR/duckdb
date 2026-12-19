@@ -27175,9 +27175,11 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_transaction_rollback_callbac
  * of its type: e.g. for `v.main.t`, for `USE v`, or for an unqualified name on the search path.
  *
  * The callback resolves the name with `duckdb_v2_vcatalog_schema_find_set_schema()`, or leaves it unresolved when there
- * is no such schema. DuckDB keeps nothing between calls, so the callback runs every time DuckDB resolves the name,
- * often several times per statement: keep it fast, e.g. by keeping the schemas in the catalog state. Without a find
- * callback, no schema of a database of the type can be resolved by name.
+ * is no such schema. With nested schemas, see `duckdb_v2_vcatalog_set_nested_schemas()`, it resolves the name within
+ * the schema `duckdb_v2_vcatalog_schema_find_get_parent()` reports, one level of the path at a time. DuckDB keeps
+ * nothing between calls, so the callback runs every time DuckDB resolves the name, often several times per statement:
+ * keep it fast, e.g. by keeping the schemas in the catalog state. Without a find callback, no schema of a database of
+ * the type can be resolved by name.
  *
  * history:
  * - unstable: v2.1.0
@@ -27198,8 +27200,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_schema_find_callback(
  * Sets the optional schema list callback of the vcatalog, invoked when DuckDB lists the schemas of a database of its
  * type, e.g. for `duckdb_schemas()`.
  *
- * The callback adds every schema of the database with `duckdb_v2_vcatalog_schema_list_add_schema()`. Without a list
- * callback, a database of the type lists no schemas.
+ * The callback adds every schema of the database with `duckdb_v2_vcatalog_schema_list_add_schema()`, with nested
+ * schemas those at every level: the parent each one was built with places it in the tree. Without a list callback, a
+ * database of the type lists no schemas.
  *
  * history:
  * - unstable: v2.1.0
@@ -27267,8 +27270,10 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_list_callback(
  * Sets the optional schema create callback of the vcatalog, invoked for `CREATE SCHEMA` in a database of its type.
  *
  * The callback creates the schema named by `duckdb_v2_vcatalog_entry_create_get_name()` in the backing store, and
- * reports it with `duckdb_v2_vcatalog_schema_create_set_schema()`. Schemas within schemas are not supported. Without a
- * schema create callback, `CREATE SCHEMA` fails as not supported.
+ * reports it with `duckdb_v2_vcatalog_schema_create_set_schema()`. With nested schemas, see
+ * `duckdb_v2_vcatalog_set_nested_schemas()`, the schema is created within the one
+ * `duckdb_v2_vcatalog_schema_create_get_parent()` reports, which DuckDB has found before. Without a schema create
+ * callback, `CREATE SCHEMA` fails as not supported.
  *
  * history:
  * - unstable: v2.1.0
@@ -27456,6 +27461,30 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_view_drop_callback(
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_time_travel(duckdb_v2_vcatalog_handle vcatalog, bool supported,
                                                                 duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets whether the schemas of the databases of the vcatalog can hold schemas of their own, as in `CREATE SCHEMA
+ * v.s1.s2` and `FROM s1.s2.t`.
+ *
+ * Without nested schemas, which is the default, DuckDB refuses a nested schema path before any callback is invoked.
+ * With them, DuckDB resolves a path one level at a time: the schema find callback receives the schema found for the
+ * level before through `duckdb_v2_vcatalog_schema_find_get_parent()`, null for the outermost level. A schema is placed
+ * in the tree by the parent it is built with, see `duckdb_v2_vcatalog_schema_builder_set_parent()`. The schema list
+ * callback adds the schemas of every level, and `duckdb_schemas()` reports the parent of each in `parent_schema`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set nested schemas for.
+ * @param supported Whether schemas can hold schemas.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_nested_schemas(duckdb_v2_vcatalog_handle vcatalog, bool supported,
+                                                                   duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -28017,6 +28046,30 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_builder_set_state(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Sets the schema the schema being built is nested in. Without a parent, which is the default, the schema is a schema
+ * of the database itself.
+ *
+ * The parent must have been built in the same database, which must have nested schemas, see
+ * `duckdb_v2_vcatalog_set_nested_schemas()`. It stays owned by the caller, which must keep it alive for as long as the
+ * schema built here is. A nested schema named `main` is not internal: only the `main` schema of the database is.
+ * Calling this again replaces the parent.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param builder The builder to set the parent of.
+ * @param parent The schema to nest the schema in. Remains owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_schema_builder_set_parent(duckdb_v2_vcatalog_schema_builder_handle builder,
+                                             duckdb_v2_vcatalog_schema_handle parent, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Builds a schema.
  *
  * The schema receives the name and the state of the builder. Building it does not make it visible: DuckDB only sees the
@@ -28172,6 +28225,26 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_find_get_at_clause(
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_find_is_ddl(duckdb_v2_vcatalog_schema_find_info_handle info,
                                                                    bool *is_ddl, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the schema to resolve the name in, or null when the name is that of a schema of the database itself. Only a
+ * vcatalog with nested schemas receives one, see `duckdb_v2_vcatalog_set_nested_schemas()`: for `FROM s1.s2.t` the
+ * callback resolves `s1` without a parent, and then `s2` with the schema it found for `s1`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The find info handle.
+ * @param parent Receives the borrowed parent schema, or null. Owned by the implementation, which handed it out.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_find_get_parent(duckdb_v2_vcatalog_schema_find_info_handle info,
+                                                                       duckdb_v2_vcatalog_schema_handle *parent,
+                                                                       duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -29271,6 +29344,27 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_create_get_name(duckdb_v2_
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_create_is_replace(
     duckdb_v2_vcatalog_entry_create_info_handle info, bool *replace, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the schema to create the schema in, as found by the schema find callback, or null when the schema is a
+ * schema of the database itself. Only a vcatalog with nested schemas receives one, see
+ * `duckdb_v2_vcatalog_set_nested_schemas()`: for `CREATE SCHEMA v.s1.s2` it is the schema found for `s1`. Build the
+ * schema reported with `duckdb_v2_vcatalog_schema_create_set_schema()` with this parent.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The schema create info handle.
+ * @param parent Receives the borrowed parent schema, or null. Owned by the implementation, which handed it out.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_schema_create_get_parent(duckdb_v2_vcatalog_schema_create_info_handle info,
+                                            duckdb_v2_vcatalog_schema_handle *parent, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE

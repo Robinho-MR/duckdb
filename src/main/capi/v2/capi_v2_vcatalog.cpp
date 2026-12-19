@@ -122,6 +122,8 @@ struct CV2VCatalogDefinition {
 	duckdb_v2_vcatalog_database_size_callback_fn database_size_cb = nullptr;
 	//! Whether references with an AT clause are passed on to the find callbacks
 	bool time_travel = false;
+	//! Whether schemas can hold schemas
+	bool nested_schemas = false;
 	duckdb_v2_vcatalog_function_find_callback_fn function_find_cb = nullptr;
 	duckdb_v2_vcatalog_function_list_callback_fn function_list_cb = nullptr;
 	duckdb_v2_vcatalog_macro_create_callback_fn macro_create_cb = nullptr;
@@ -179,8 +181,9 @@ static void *GetState(const shared_ptr<CV2UserData> &state) {
 //! list callbacks.
 class CV2VCatalogSchema final : public SchemaCatalogEntry {
 public:
-	CV2VCatalogSchema(Catalog &catalog, CreateSchemaInfo &info, shared_ptr<CV2UserData> state_p)
-	    : SchemaCatalogEntry(catalog, info), state(std::move(state_p)) {
+	CV2VCatalogSchema(Catalog &catalog, CreateSchemaInfo &info, shared_ptr<CV2UserData> state_p,
+	                  optional_ptr<CV2VCatalogSchema> parent)
+	    : SchemaCatalogEntry(catalog, info, parent.get()), state(std::move(state_p)) {
 	}
 
 	void Scan(ClientContext &context, CatalogType type, const std::function<void(CatalogEntry &)> &callback) override;
@@ -637,7 +640,7 @@ public:
 	                                              OnEntryNotFound if_not_found, bool is_ddl) {
 		return LookupSchemaPath(
 		    transaction, schema_lookup, if_not_found, [&](const EntryLookupInfo &lookup) -> optional_ptr<CatalogEntry> {
-			    return ResolveSchema(transaction, lookup.GetEntryName(), lookup.GetAtClause(), is_ddl);
+			    return ResolveSchema(transaction, lookup.GetEntryName(), lookup.GetAtClause(), nullptr, is_ddl);
 		    });
 	}
 
@@ -645,7 +648,13 @@ public:
 		return definition.time_travel;
 	}
 
+	bool SupportsNestedSchemas() const override {
+		return definition.nested_schemas;
+	}
+
 	void ScanSchemas(ClientContext &context, std::function<void(SchemaCatalogEntry &)> callback) override;
+	//! The schemas the list callback reports, in the order it added them
+	vector<reference<CV2VCatalogSchema>> ListSchemas(ClientContext &context);
 
 	optional_ptr<CatalogEntry> ResolveTable(CatalogTransaction transaction, CV2VCatalogSchema &schema,
 	                                        const string &name, optional_ptr<BoundAtClause> at_clause = nullptr);
@@ -736,9 +745,13 @@ private:
 	bool ReplaceExisting(CatalogTransaction transaction, CatalogEntry &existing, CatalogType type,
 	                     OnCreateConflict on_conflict);
 
+public:
+	//! Resolves a schema of the database, or with a parent one nested in it
 	optional_ptr<CatalogEntry> ResolveSchema(CatalogTransaction transaction, const string &name,
-	                                         optional_ptr<BoundAtClause> at_clause = nullptr, bool is_ddl = false);
+	                                         optional_ptr<BoundAtClause> at_clause = nullptr,
+	                                         optional_ptr<CV2VCatalogSchema> parent = nullptr, bool is_ddl = false);
 
+private:
 	//! Throws unless the vcatalog can modify the rows of its tables, naming the statement
 	void CheckModifiable(const char *statement) const;
 
@@ -762,22 +775,26 @@ static auto Convert(CV2VirtualCatalog *database) -> duckdb_v2_vcatalog_database_
 //! Builds schemas of a vcatalog database, which share its state.
 class CV2VCatalogSchemaBuilder {
 public:
-	CV2VCatalogSchemaBuilder(CV2VirtualCatalog &catalog, const Identifier &name) : catalog(catalog) {
+	CV2VCatalogSchemaBuilder(CV2VirtualCatalog &catalog, const Identifier &name) : catalog(catalog), name(name) {
 		info.SetSchema(name);
-		// As DuckDB's own main schema, which EXPORT DATABASE leaves to the database it imports into
-		info.internal = StringUtil::CIEquals(name.GetIdentifierName(), DEFAULT_SCHEMA);
 	}
 
 	unique_ptr<CV2VCatalogSchema> Build() {
-		return make_uniq<CV2VCatalogSchema>(catalog, info, std::move(state));
+		// As DuckDB's own main schema, which EXPORT DATABASE leaves to the database it imports into
+		info.internal = !parent && StringUtil::CIEquals(name.GetIdentifierName(), DEFAULT_SCHEMA);
+		return make_uniq<CV2VCatalogSchema>(catalog, info, std::move(state), parent);
 	}
+
+	void SetParent(CV2VCatalogSchema &parent_p);
 
 public:
 	shared_ptr<CV2UserData> state;
 
 private:
 	CV2VirtualCatalog &catalog;
+	Identifier name;
 	CreateSchemaInfo info;
+	optional_ptr<CV2VCatalogSchema> parent;
 };
 
 static auto Convert(duckdb_v2_vcatalog_schema_builder_handle builder) -> CV2VCatalogSchemaBuilder * {
@@ -1397,14 +1414,16 @@ static void CheckSchemaOf(CV2VirtualCatalog &catalog, CV2VCatalogSchema &schema)
 class CV2VCatalogSchemaFindInfo {
 public:
 	CV2VCatalogSchemaFindInfo(CV2VirtualCatalog &catalog, CV2VCatalogTransaction &transaction, const string &name,
-	                          optional_ptr<BoundAtClause> at_clause, bool is_ddl)
-	    : catalog(catalog), transaction(transaction), name(name), at_clause(at_clause), is_ddl(is_ddl) {
+	                          optional_ptr<BoundAtClause> at_clause, optional_ptr<CV2VCatalogSchema> parent,
+	                          bool is_ddl)
+	    : catalog(catalog), transaction(transaction), name(name), at_clause(at_clause), parent(parent), is_ddl(is_ddl) {
 	}
 
 	CV2VirtualCatalog &catalog;
 	CV2VCatalogTransaction &transaction;
 	const string &name;
 	optional_ptr<BoundAtClause> at_clause;
+	optional_ptr<CV2VCatalogSchema> parent;
 	//! Whether the lookup is that of CREATE SCHEMA or DROP SCHEMA
 	bool is_ddl;
 	optional_ptr<CV2VCatalogSchema> result;
@@ -1495,12 +1514,13 @@ DatabaseSize CV2VirtualCatalog::GetDatabaseSize(ClientContext &context) {
 }
 
 optional_ptr<CatalogEntry> CV2VirtualCatalog::ResolveSchema(CatalogTransaction transaction, const string &name,
-                                                            optional_ptr<BoundAtClause> at_clause, bool is_ddl) {
+                                                            optional_ptr<BoundAtClause> at_clause,
+                                                            optional_ptr<CV2VCatalogSchema> parent, bool is_ddl) {
 	auto find_cb = definition.schema_find_cb;
 	if (!find_cb) {
 		return nullptr;
 	}
-	CV2VCatalogSchemaFindInfo info(*this, GetTransaction(transaction), name, at_clause, is_ddl);
+	CV2VCatalogSchemaFindInfo info(*this, GetTransaction(transaction), name, at_clause, parent, is_ddl);
 	InvokeCatalogCallback(transaction.GetContext(),
 	                      [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
 		                      find_cb(Convert(&info), Convert(this), Convert(&info.transaction), context, err);
@@ -1508,18 +1528,45 @@ optional_ptr<CatalogEntry> CV2VirtualCatalog::ResolveSchema(CatalogTransaction t
 	return info.result.get();
 }
 
-void CV2VirtualCatalog::ScanSchemas(ClientContext &context, std::function<void(SchemaCatalogEntry &)> callback) {
+vector<reference<CV2VCatalogSchema>> CV2VirtualCatalog::ListSchemas(ClientContext &context) {
 	auto list_cb = definition.schema_list_cb;
 	if (!list_cb) {
-		return;
+		return {};
 	}
 	CV2VCatalogSchemaListInfo info(*this, Transaction::Get(context, *this).Cast<CV2VCatalogTransaction>());
 	InvokeCatalogCallback(context, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
 		list_cb(Convert(&info), Convert(this), Convert(&info.transaction), callback_context, err);
 	});
+	return std::move(info.schemas);
+}
+
+void CV2VirtualCatalog::ScanSchemas(ClientContext &context, std::function<void(SchemaCatalogEntry &)> callback) {
 	// Visited once the callback returned, so the engine's callback cannot run inside the implementation's
-	for (auto &schema : info.schemas) {
-		callback(schema.get());
+	auto schemas = ListSchemas(context);
+	// As DuckDB's own catalogs, visit the tree depth first, each schema before those nested in it
+	reference_map_t<SchemaCatalogEntry, vector<reference<CV2VCatalogSchema>>> children;
+	reference_set_t<SchemaCatalogEntry> listed;
+	for (auto &schema : schemas) {
+		listed.insert(schema.get());
+	}
+	vector<reference<CV2VCatalogSchema>> roots;
+	for (auto &schema : schemas) {
+		auto parent = schema.get().GetParentSchema();
+		if (parent && listed.count(*parent)) {
+			children[*parent].push_back(schema);
+		} else {
+			roots.push_back(schema);
+		}
+	}
+	vector<reference<CV2VCatalogSchema>> pending(roots.rbegin(), roots.rend());
+	while (!pending.empty()) {
+		auto &schema = pending.back().get();
+		pending.pop_back();
+		callback(schema);
+		auto entry = children.find(schema);
+		if (entry != children.end()) {
+			pending.insert(pending.end(), entry->second.rbegin(), entry->second.rend());
+		}
 	}
 }
 
@@ -1712,6 +1759,9 @@ optional_ptr<CatalogEntry> CV2VCatalogSchema::LookupEntry(CatalogTransaction tra
 	if (kind != CatalogType::INVALID) {
 		return catalog.ResolveFunction(transaction, *this, lookup_info.GetEntryName(), kind);
 	}
+	if (type == CatalogType::SCHEMA_ENTRY && catalog.SupportsNestedSchemas()) {
+		return catalog.ResolveSchema(transaction, lookup_info.GetEntryName(), lookup_info.GetAtClause(), this);
+	}
 	return nullptr;
 }
 
@@ -1726,6 +1776,14 @@ void CV2VCatalogSchema::Scan(ClientContext &context, CatalogType type,
 	auto kind = FunctionNamespace(type);
 	if (kind != CatalogType::INVALID) {
 		catalog.ListFunctions(context, *this, kind, callback);
+		return;
+	}
+	if (type == CatalogType::SCHEMA_ENTRY && catalog.SupportsNestedSchemas()) {
+		for (auto &schema : catalog.ListSchemas(context)) {
+			if (schema.get().GetParentSchema().get() == this) {
+				callback(schema.get());
+			}
+		}
 	}
 }
 
@@ -1756,10 +1814,12 @@ static auto Convert(CV2VCatalogEntryCreateInfo *info) -> duckdb_v2_vcatalog_entr
 //! Backs the schema create info handle.
 class CV2VCatalogSchemaCreateInfo {
 public:
-	explicit CV2VCatalogSchemaCreateInfo(CV2VirtualCatalog &catalog) : catalog(catalog) {
+	CV2VCatalogSchemaCreateInfo(CV2VirtualCatalog &catalog, optional_ptr<CV2VCatalogSchema> parent)
+	    : catalog(catalog), parent(parent) {
 	}
 
 	CV2VirtualCatalog &catalog;
+	optional_ptr<CV2VCatalogSchema> parent;
 	optional_ptr<CV2VCatalogSchema> result;
 };
 
@@ -2052,16 +2112,25 @@ optional_ptr<CatalogEntry> CV2VirtualCatalog::CreateSchema(CatalogTransaction tr
 	if (!create_cb) {
 		throw NotImplementedException("Creating schemas is not supported in %s databases", definition.name);
 	}
+	optional_ptr<CV2VCatalogSchema> parent;
 	if (info.IsNested()) {
-		throw NotImplementedException("Nested schemas are not supported in %s databases", definition.name);
+		if (!SupportsNestedSchemas()) {
+			throw NotImplementedException("Nested schemas are not supported in %s databases", definition.name);
+		}
+		vector<Identifier> path {Identifier(GetName())};
+		for (auto &parent_name : info.ParentSchemas()) {
+			path.push_back(parent_name);
+		}
+		EntryLookupInfo lookup(CatalogType::SCHEMA_ENTRY, QualifiedName::FromPath(std::move(path)));
+		parent = &LookupSchema(transaction, lookup, OnEntryNotFound::THROW_EXCEPTION)->Cast<CV2VCatalogSchema>();
 	}
 	auto &name = info.SchemaName();
-	auto existing = ResolveSchema(transaction, name.GetIdentifierName(), nullptr, true);
+	auto existing = ResolveSchema(transaction, name.GetIdentifierName(), nullptr, parent, true);
 	if (existing && !ReplaceExisting(transaction, *existing, CatalogType::SCHEMA_ENTRY, info.on_conflict)) {
 		return nullptr;
 	}
 	CV2VCatalogEntryCreateInfo create_info(GetTransaction(transaction), name, info.on_conflict);
-	CV2VCatalogSchemaCreateInfo schema_info(*this);
+	CV2VCatalogSchemaCreateInfo schema_info(*this, parent);
 	InvokeCatalogCallback(transaction.GetContext(),
 	                      [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
 		                      create_cb(Convert(&create_info), Convert(&schema_info), Convert(this),
@@ -2069,6 +2138,9 @@ optional_ptr<CatalogEntry> CV2VirtualCatalog::CreateSchema(CatalogTransaction tr
 	                      });
 	if (!schema_info.result) {
 		throw InvalidInputException("The schema create callback did not report the schema %s.", name);
+	}
+	if (schema_info.result->GetParentSchema().get() != parent.get()) {
+		throw InvalidInputException("The schema create callback reported the schema %s with a different parent.", name);
 	}
 	return schema_info.result.get();
 }
@@ -4908,6 +4980,12 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_size_set_bytes(duckdb_v2_vcatalog_da
 	return WithErrorHandler(err, [&]() { Convert(info)->bytes = bytes; });
 }
 
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_nested_schemas(duckdb_v2_vcatalog_handle vcatalog, bool supported,
+                                                      duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.nested_schemas = supported; });
+}
+
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_time_travel(duckdb_v2_vcatalog_handle vcatalog, bool supported,
                                                    duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(vcatalog);
@@ -5188,6 +5266,23 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_builder_set_state(duckdb_v2_vcatalog_s
 	});
 }
 
+void CV2VCatalogSchemaBuilder::SetParent(CV2VCatalogSchema &parent_p) {
+	if (!catalog.SupportsNestedSchemas()) {
+		throw InvalidInputException("The schema %s cannot have a parent: %s databases have no nested schemas.", name,
+		                            catalog.GetCatalogType());
+	}
+	CheckSchemaOf(catalog, parent_p);
+	parent = parent_p;
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_builder_set_parent(duckdb_v2_vcatalog_schema_builder_handle builder,
+                                                             duckdb_v2_vcatalog_schema_handle parent,
+                                                             duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(builder);
+	DUCKDB_CHECK_ARG(parent);
+	return WithErrorHandler(err, [&]() { Convert(builder)->SetParent(*Convert(parent)); });
+}
+
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_builder_build(duckdb_v2_vcatalog_schema_builder_handle *builder,
                                                         duckdb_v2_vcatalog_schema_handle *schema,
                                                         duckdb_v2_error_info_handle *err) {
@@ -5257,6 +5352,15 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_find_get_at_clause(duckdb_v2_vcatalog_
 	return WithErrorHandler(err, [&]() { *at_clause = Convert(Convert(info)->at_clause.get()); });
 }
 
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_find_get_parent(duckdb_v2_vcatalog_schema_find_info_handle info,
+                                                          duckdb_v2_vcatalog_schema_handle *parent,
+                                                          duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(parent);
+	*parent = nullptr;
+	return WithErrorHandler(err, [&]() { *parent = Convert(Convert(info)->parent.get()); });
+}
+
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_find_get_name(duckdb_v2_vcatalog_schema_find_info_handle info,
                                                         const char **name, idx_t *name_length,
                                                         duckdb_v2_error_info_handle *err) {
@@ -5285,6 +5389,10 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_find_set_schema(duckdb_v2_vcatalog_sch
 	return WithErrorHandler(err, [&]() {
 		auto &request = *Convert(info);
 		CheckSchemaOf(request.catalog, *Convert(schema));
+		if (Convert(schema)->GetParentSchema().get() != request.parent.get()) {
+			throw InvalidInputException("The schema %s has another parent than the schema it was found in.",
+			                            Convert(schema)->name);
+		}
 		request.result = Convert(schema);
 	});
 }
@@ -6114,6 +6222,15 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_create_is_replace(duckdb_v2_vcatalog_en
 	DUCKDB_CHECK_ARG(replace);
 	return WithErrorHandler(
 	    err, [&]() { *replace = Convert(info)->on_conflict == duckdb::OnCreateConflict::REPLACE_ON_CONFLICT; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_create_get_parent(duckdb_v2_vcatalog_schema_create_info_handle info,
+                                                            duckdb_v2_vcatalog_schema_handle *parent,
+                                                            duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(parent);
+	*parent = nullptr;
+	return WithErrorHandler(err, [&]() { *parent = Convert(Convert(info)->parent.get()); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_create_set_schema(duckdb_v2_vcatalog_schema_create_info_handle info,
