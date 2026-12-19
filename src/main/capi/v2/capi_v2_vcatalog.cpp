@@ -405,7 +405,9 @@ public:
 	}
 
 	bool SupportsPushdown(const QueryNode &node) override {
-		return node.type == QueryNodeType::SELECT_NODE || node.type == QueryNodeType::SET_OPERATION_NODE;
+		// a recursive CTE is offered as part of the query that defines it
+		return node.type == QueryNodeType::SELECT_NODE || node.type == QueryNodeType::SET_OPERATION_NODE ||
+		       node.type == QueryNodeType::RECURSIVE_CTE_NODE;
 	}
 
 	unique_ptr<TableRef> RemoteExecute(ClientContext &context, unique_ptr<QueryNode> node) override;
