@@ -1116,8 +1116,10 @@ functions:
       A thread receives the rows of one batch index in order, and may receive several batches of rows with the same
       index; a new index on a thread means that it is done with the previous one. `min_batch_index` is the lowest batch
       index that threads still work on: every batch index below it is complete, so its rows can be written out in order.
-      Fails with `ERROR_INPUT_INVALID` in a modification that has no batch indexes: one that does not preserve the order
-      of its rows, or that runs on one thread because it is not parallel or its rows have none.
+      It is read for each call, so a batch that waits on a task for the batches before it to be complete sees it
+      advance, see `[[vcatalog_table_modify_sink_add_task]]`. Fails with `ERROR_INPUT_INVALID` in a modification that
+      has no batch indexes: one that does not preserve the order of its rows, or that runs on one thread because it is
+      not parallel or its rows have none.
     parameters:
       info:
         type: vcatalog_table_modify_sink_info
