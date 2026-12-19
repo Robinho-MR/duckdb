@@ -49,6 +49,8 @@ struct VCatRecorder {
 	std::vector<std::string> schema_names = {"main", "other"};
 	idx_t schema_finds = 0;
 	std::string last_schema_find;
+	//! Whether a find received a parent schema, which only nested schemas pass
+	bool schema_find_parent_seen = false;
 	idx_t schema_lists = 0;
 	idx_t schemas_destroyed = 0;
 	//! Whether every catalog callback received a context
@@ -768,6 +770,13 @@ void SchemaFind(duckdb_v2_vcatalog_schema_find_info_handle info, duckdb_v2_vcata
 	}
 	recorder->schema_finds++;
 	recorder->last_schema_find.assign(name, name_length);
+	duckdb_v2_vcatalog_schema_handle parent = nullptr;
+	if (duckdb_v2_vcatalog_schema_find_get_parent(info, &parent, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	if (parent) {
+		recorder->schema_find_parent_seen = true;
+	}
 	if (!context) {
 		recorder->contexts_seen = false;
 	}
@@ -2568,7 +2577,13 @@ TEST_CASE("V2 vcatalog: schemas are found through the find callback", "[capi_v2]
 		recorder.fail_schema_find = true;
 		REQUIRE(Contains(ErrorText(conn, "USE v.other"), "schema find refused"));
 	}
+	SECTION("without nested schemas, a nested path is refused") {
+		REQUIRE(RunSql(conn, "USE v.other") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE_FALSE(ErrorText(conn, "SELECT * FROM v.main.other.t1").empty());
+		REQUIRE_FALSE(ErrorText(conn, "CREATE SCHEMA v.main.nested").empty());
+	}
 	REQUIRE(recorder.schema_finds > 0);
+	REQUIRE_FALSE(recorder.schema_find_parent_seen);
 	REQUIRE(recorder.states_seen);
 	REQUIRE(recorder.contexts_seen);
 }
@@ -2645,6 +2660,10 @@ TEST_CASE("V2 vcatalog: schema arguments are checked", "[capi_v2][vcatalog]") {
 	REQUIRE(duckdb_v2_vcatalog_schema_destroy(&schema) == DUCKDB_V2_ERROR_NONE);
 	void *state = nullptr;
 	REQUIRE(duckdb_v2_vcatalog_schema_get_state(nullptr, &state, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_set_nested_schemas(nullptr, true, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_schema_builder_set_parent(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_schema_find_get_parent(nullptr, &schema, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_schema_create_get_parent(nullptr, &schema, nullptr) != DUCKDB_V2_ERROR_NONE);
 }
 
 TEST_CASE("V2 vcatalog: tables are found through the find callback", "[capi_v2][vcatalog]") {
