@@ -1775,19 +1775,9 @@ public:
 			}
 			break;
 		case AlterTableType::SET_TABLE_OPTIONS:
-			// Evaluated as the named parameters of a table function are: a bare name is its text
 			for (auto &option : info.Cast<SetTableOptionsInfo>().table_options) {
-				Value value;
-				if (option.second) {
-					auto binder = Binder::CreateBinder(context);
-					TableFunctionBinder option_binder(*binder, context, option.first);
-					auto bound = option_binder.Bind(*option.second);
-					if (bound->HasParameter()) {
-						throw ParameterNotResolvedException();
-					}
-					value = ExpressionExecutor::EvaluateScalar(context, *bound, true);
-				}
-				options.emplace_back(option.first, std::move(value));
+				options.emplace_back(option.first,
+				                     option.second ? BindTableOption(context, option.first, *option.second) : Value());
 			}
 			break;
 		case AlterTableType::RESET_TABLE_OPTIONS:
