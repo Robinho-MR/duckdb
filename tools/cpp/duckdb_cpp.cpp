@@ -1551,6 +1551,18 @@ auto Factory::GetImplicitCastCost(const LogicalType &source, const LogicalType &
 	return cost;
 }
 
+auto Factory::CreateCommonType(const std::vector<LogicalType> &types) const -> LogicalType {
+	std::vector<duckdb_v2_logical_type_handle> handles;
+	handles.reserve(types.size());
+	for (auto &type : types) {
+		handles.push_back(type.handle());
+	}
+	duckdb_v2_logical_type_handle common = nullptr;
+	CheckedAPICall(duckdb_v2_factory_create_common_type, handle(), handles.data(), static_cast<idx_t>(handles.size()),
+	               &common);
+	return detail::HandleFactory::Make<LogicalType>(common);
+}
+
 auto Factory::ParseType(std::string_view text) const -> LogicalType {
 	duckdb_v2_logical_type_handle type = nullptr;
 	auto text_str = std::string_view(text.data(), text.size());

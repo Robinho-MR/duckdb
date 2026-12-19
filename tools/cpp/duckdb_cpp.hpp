@@ -593,6 +593,12 @@ public:
 	/// are. Includes the casts registered on the factory's database so far.
 	auto GetImplicitCastCost(const LogicalType &source, const LogicalType &target) const -> int64_t;
 
+	/// The common type of `types`: the type every one of them implicitly casts to, as a SQL list literal resolves it,
+	/// e.g. BIGINT for INTEGER and BIGINT. Combined pairwise from left to right. A factory of a connection or a
+	/// callback also applies the casts extensions registered.
+	/// @throws Exception When `types` is empty, holds ANY, or the types have no common type.
+	auto CreateCommonType(const std::vector<LogicalType> &types) const -> LogicalType;
+
 	/// Builds a type from a type name plus parameters. Like a structured version of `ParseType`
 	/// @param name The type's unqualified name, e.g. "LIST" or "DECIMAL".
 	/// @param params The type's parameters, in the order SQL takes them. A `TypeParam` with an empty name is considered
