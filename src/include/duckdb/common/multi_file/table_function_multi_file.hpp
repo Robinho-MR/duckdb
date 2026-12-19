@@ -164,6 +164,9 @@ public:
 	shared_ptr<FunctionData> schema_bind_data;
 	//! Whether the scan reads several files
 	bool multi_file_scan = false;
+	//! Whether multi_file_scan is only known once the files are read: a scan whose schema is given up front does not
+	//! list its files when it is bound, so that filters pushed into the list can narrow it down first
+	bool multi_file_scan_deferred = false;
 };
 
 //! Bind data of a multi-file function that wraps a single-file table function
@@ -290,10 +293,12 @@ public:
 	//! Bind the wrapped table function over this file - this sets up the columns of the reader.
 	//! When the schema of the scan is known upfront, the file is bound against that schema
 	//! When schema_only is set the file is bound only to determine the schema of the scan and is not read with the
-	//! resulting bind data. file_bind_data is what an earlier bind of this same file produced, if there was one
+	//! resulting bind data. file_bind_data is what an earlier bind of this same file produced, if there was one.
+	//! file_list is the list of the scan, asked whether it has several files when the bind could not ask it yet
 	void BindFunction(ClientContext &context, const TableFunctionFileReaderOptions &options,
 	                  const MultiFileOptions &file_options, bool schema_only = false,
-	                  optional_ptr<const FunctionData> file_bind_data = nullptr);
+	                  optional_ptr<const FunctionData> file_bind_data = nullptr,
+	                  optional_ptr<const MultiFileList> file_list = nullptr);
 	//! The cardinality of this file (if the wrapped function can provide one)
 	optional_idx GetCardinality() const {
 		return cardinality;
