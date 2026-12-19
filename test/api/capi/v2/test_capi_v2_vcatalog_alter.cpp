@@ -580,7 +580,7 @@ TEST_CASE("V2 vcatalog alter: columns, fields, partitioning and sort order", "[c
 	    "ALTER TABLE db.t RESET PARTITIONED BY",
 	    "ALTER TABLE db.t SET SORTED BY (a DESC NULLS FIRST, b)",
 	    "ALTER TABLE db.t RESET SORTED BY",
-	    "ALTER TABLE db.t SET ('format-version' = 3, mode = fast, 'k' = ('v' || 'w'), \"Up\" = 1.5, gone, n = NULL)",
+	    "ALTER TABLE db.t SET ('format-version' = 3, mode = 'fast', 'k' = ('v' || 'w'), \"Up\" = 1.5, gone, n = NULL)",
 	    "ALTER TABLE db.t RESET ('mode', other)",
 	};
 	for (auto statement : statements) {
