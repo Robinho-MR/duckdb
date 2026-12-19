@@ -63,6 +63,13 @@ struct MultiFileOptions {
 	//! (Optional) Hidden columns given by the "virtual_columns" option: a query can read them by name, but they are
 	//! not returned by SELECT *. Their value in a file is the one its "column_values" open option gives, else NULL
 	vector<MultiFileColumnDefinition> virtual_columns;
+	//! (Optional) Which of the virtual columns are computed per row, given by the "computed_virtual_columns" option:
+	//! a MAP of column name to STRUCT(add_file_row_number BOOLEAN, file_field_id INTEGER). Such a column is the value
+	//! "column_values" gives for the file (NULL when it gives none), plus the row number within the file with
+	//! add_file_row_number - and where the file has a column of field id file_field_id, that column's non-NULL values
+	//! take precedence. E.g. a row id that is a per-file first row id plus the row number unless the file stores it,
+	//! as Iceberg v3 row lineage defines _row_id. NULL when not given.
+	Value computed_virtual_columns;
 	//! Whether the columns of a file are converted to the types of the scan with TRY_CAST ("cast_mode" 'try') -
 	//! a value that does not convert becomes NULL instead of an error
 	bool try_cast = false;
@@ -109,6 +116,13 @@ struct MultiFileOptions {
 	DUCKDB_API optional_ptr<const MultiFileColumnDefinition> GetDeclaredVirtualColumn(column_t column_id) const;
 	//! The virtual column id of the column at the given position of "virtual_columns"
 	DUCKDB_API static column_t GetDeclaredVirtualColumnId(idx_t index);
+	//! Set "computed_virtual_columns" from an option value - see computed_virtual_columns for its shape
+	DUCKDB_API void SetComputedVirtualColumns(const Value &val);
+	//! Whether "computed_virtual_columns" computes the column of the given name, and how
+	DUCKDB_API bool GetComputedVirtualColumn(const string &name, bool &add_file_row_number,
+	                                         optional_idx &file_field_id) const;
+	//! Check "computed_virtual_columns" against "virtual_columns" once both are set
+	DUCKDB_API void VerifyComputedVirtualColumns() const;
 	//! Set "maximum_sample_files" from an option value - a positive count, or -1 for all files
 	DUCKDB_API void SetMaximumSampleFiles(Context &context, const Identifier &key, const Value &val);
 	//! Set "maximum_sample_files" from an option value, returning false if it is not a valid count
