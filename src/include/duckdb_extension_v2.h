@@ -2334,6 +2334,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_set_overlap_join)
 	(duckdb_v2_scalar_function_handle function, const char *box_function_name, idx_t box_function_name_length,
 	 idx_t expand_argument, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_set_overlap_join_pushdown)
+	(duckdb_v2_scalar_function_handle function, const char *filter_function_name, idx_t filter_function_name_length,
+	 duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5304,6 +5307,10 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_scalar_function_set_overlap_join duckdb_ext_api.duckdb_v2_scalar_function_set_overlap_join
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_scalar_function_set_overlap_join_pushdown                                                            \
+	duckdb_ext_api.duckdb_v2_scalar_function_set_overlap_join_pushdown
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

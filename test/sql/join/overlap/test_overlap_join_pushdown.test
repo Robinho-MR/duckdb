@@ -1,0 +1,113 @@
+# name: test/sql/join/overlap/test_overlap_join_pushdown.test
+# description: Overlap joins on st_intersects_extent push the bounds of their build side into the probe-side scan
+# group: [overlap]
+
+statement ok
+SET threads=4
+
+statement ok
+CREATE TABLE pts AS
+SELECT x * 100 + y AS id, ('POINT (' || x || ' ' || y || ')')::GEOMETRY AS pg
+FROM range(100) r1(x), range(100) r2(y);
+
+# Four boxes in the corner of the grid
+statement ok
+CREATE TABLE boxes AS
+SELECT i * 2 + j AS id,
+       ('POLYGON ((' || 10 * i || ' ' || 10 * j || ', ' || 10 * i + 5 || ' ' || 10 * j || ', ' ||
+        10 * i + 5 || ' ' || 10 * j + 5 || ', ' || 10 * i || ' ' || 10 * j + 5 || ', ' ||
+        10 * i || ' ' || 10 * j || '))')::GEOMETRY AS bg
+FROM range(2) r1(i), range(2) r2(j);
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM pts p JOIN boxes b ON st_intersects_extent(p.pg, b.bg);
+----
+analyzed_plan	<REGEX>:.*Overlap Join.*optional: st_intersects_extent\(pg, .*
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM pts p JOIN boxes b ON st_intersects_extent(b.bg, p.pg) AND p.id % 2 = 0;
+----
+analyzed_plan	<REGEX>:.*Overlap Join.*optional: st_intersects_extent\(pg, .*
+
+# The probe rows of a LEFT or FULL OUTER join cannot be filtered
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM pts p LEFT JOIN boxes b ON st_intersects_extent(p.pg, b.bg);
+----
+analyzed_plan	<!REGEX>:.*optional: st_intersects_extent\(pg.*
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM pts p FULL JOIN boxes b ON st_intersects_extent(p.pg, b.bg);
+----
+analyzed_plan	<!REGEX>:.*optional: st_intersects_extent\(pg.*
+
+# A probe key that is not a column is not pushed
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM pts p JOIN boxes b ON st_intersects_extent(st_geomfromwkb(st_aswkb(p.pg)), b.bg);
+----
+analyzed_plan	<!REGEX>:.*optional: st_intersects_extent.*
+
+query I
+SELECT count(*) FROM pts p JOIN boxes b ON st_intersects_extent(p.pg, b.bg);
+----
+144
+
+query I
+SELECT count(*) FROM pts p RIGHT JOIN boxes b ON st_intersects_extent(p.pg, b.bg);
+----
+144
+
+query I
+SELECT count(*) FROM pts p LEFT JOIN boxes b ON st_intersects_extent(p.pg, b.bg);
+----
+10000
+
+# The same rows as a nested loop join, which pushes nothing
+foreach join_type INNER RIGHT
+
+query II
+SELECT p.id, b.id FROM pts p {join_type} JOIN boxes b ON st_intersects_extent(p.pg, b.bg)
+EXCEPT ALL
+SELECT p.id, b.id FROM pts p {join_type} JOIN boxes b ON st_intersects_extent(p.pg, b.bg) OR p.id < 0
+----
+
+query II
+SELECT p.id, b.id FROM pts p {join_type} JOIN boxes b ON st_intersects_extent(p.pg, b.bg) OR p.id < 0
+EXCEPT ALL
+SELECT p.id, b.id FROM pts p {join_type} JOIN boxes b ON st_intersects_extent(p.pg, b.bg)
+----
+
+endloop
+
+# The filter skips the row groups outside of the bounds by their statistics
+statement ok
+CREATE TABLE line AS SELECT ('POINT (' || i || ' 0)')::GEOMETRY AS pg FROM range(300000) t(i);
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM line p JOIN boxes b ON st_intersects_extent(p.pg, b.bg);
+----
+analyzed_plan	<REGEX>:.*Row Groups Scanned: 1 / 3.*
+
+query I
+SELECT count(*) FROM line p JOIN boxes b ON st_intersects_extent(p.pg, b.bg);
+----
+12
+
+# A build side without boxes pushes nothing
+query I
+SELECT count(*) FROM pts p RIGHT JOIN (SELECT * FROM boxes WHERE id < 0) b ON st_intersects_extent(p.pg, b.bg);
+----
+0
+
+# Recomputed for every execution of a prepared statement
+statement ok
+PREPARE q AS SELECT count(*) FROM pts p JOIN boxes b ON st_intersects_extent(p.pg, b.bg) AND b.id < $1;
+
+query I
+EXECUTE q(1);
+----
+36
+
+query I
+EXECUTE q(4);
+----
+144

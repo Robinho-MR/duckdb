@@ -268,12 +268,86 @@ static LogicalType GeometryBoxType() {
 	return LogicalType::STRUCT(std::move(fields));
 }
 
+static GeometryExtent GetBoxExtent(double min_x, double min_y, double max_x, double max_y) {
+	auto extent = GeometryExtent::Unknown();
+	extent.x_min = min_x;
+	extent.y_min = min_y;
+	extent.x_max = max_x;
+	extent.y_max = max_y;
+	return extent;
+}
+
+// Whether the planar box of a geometry intersects a box: the filter a join on st_intersects_extent pushes
+static void GeometryBoxFilterFunction(DataChunk &input, ExpressionState &state, Vector &result) {
+	auto geometries = input.data[0].Values<string_t>();
+	auto boxes = input.data[1].Values<VectorStructType<double, double, double, double>>();
+	auto writer = FlatVector::Writer<bool>(result, input.size());
+	for (idx_t i = 0; i < input.size(); i++) {
+		auto geometry = geometries[i];
+		auto box = boxes[i];
+		auto min_x = box.GetChildValue<0>();
+		auto min_y = box.GetChildValue<1>();
+		auto max_x = box.GetChildValue<2>();
+		auto max_y = box.GetChildValue<3>();
+		if (!geometry.IsValid() || !box.IsValid() || !min_x.IsValid() || !min_y.IsValid() || !max_x.IsValid() ||
+		    !max_y.IsValid()) {
+			writer.WriteNull();
+			continue;
+		}
+		auto extent = GeometryExtent::Empty();
+		if (Geometry::GetExtent(geometry.GetValue(), extent, GeometryModel::PLANAR) == 0) {
+			writer.WriteValue(false);
+			continue;
+		}
+		auto box_extent = GetBoxExtent(min_x.GetValue(), min_y.GetValue(), max_x.GetValue(), max_y.GetValue());
+		writer.WriteValue(extent.IntersectsXY(box_extent, GeometryModel::PLANAR));
+	}
+}
+
+static FilterPropagateResult GeometryBoxFilterPrune(const FunctionStatisticsPruneInput &input) {
+	auto &children = input.function.GetChildren();
+	if (children.size() != 2 || children[1]->GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
+		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	}
+	auto &box = children[1]->Cast<BoundConstantExpression>().GetValue();
+	if (box.IsNull()) {
+		return FilterPropagateResult::FILTER_ALWAYS_FALSE;
+	}
+	auto &coordinates = StructValue::GetChildren(box);
+	for (auto &coordinate : coordinates) {
+		if (coordinate.IsNull()) {
+			return FilterPropagateResult::FILTER_ALWAYS_FALSE;
+		}
+	}
+	auto column_stats = input.ChildStats(0);
+	if (!column_stats || column_stats->GetStatsType() != StatisticsType::GEOMETRY_STATS) {
+		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	}
+	if (!column_stats->CanHaveNoNull()) {
+		return FilterPropagateResult::FILTER_ALWAYS_FALSE;
+	}
+	const auto &column_extent = GeometryStats::GetExtent(*column_stats);
+	if (!column_extent.CanPruneXY()) {
+		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	}
+	auto box_extent = GetBoxExtent(coordinates[0].GetValue<double>(), coordinates[1].GetValue<double>(),
+	                               coordinates[2].GetValue<double>(), coordinates[3].GetValue<double>());
+	if (!box_extent.IntersectsXY(column_extent, GeometryModel::PLANAR)) {
+		return FilterPropagateResult::FILTER_ALWAYS_FALSE;
+	}
+	return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+}
+
 //! A join on st_intersects_extent(a, b) only pairs rows whose boxes intersect
 static shared_ptr<const OverlapPredicateInfo> GeometryOverlapPredicate() {
 	ScalarFunction box_function("st_extent", {}, GeometryBoxType(), GeometryBoxFunction);
 	box_function.GetSignature().AddParameter("geom", LogicalType::GEOMETRY());
+	ScalarFunction filter_function("st_intersects_extent", {}, LogicalType::BOOLEAN, GeometryBoxFilterFunction);
+	filter_function.GetSignature().AddParameter("geom", LogicalType::GEOMETRY()).AddParameter("box", GeometryBoxType());
+	filter_function.SetFilterPruneCallback(GeometryBoxFilterPrune);
 	auto info = make_shared_ptr<OverlapPredicateInfo>();
 	info->box_function = make_shared_ptr<ScalarFunction>(std::move(box_function));
+	info->filter_function = make_shared_ptr<ScalarFunction>(std::move(filter_function));
 	return std::move(info);
 }
 

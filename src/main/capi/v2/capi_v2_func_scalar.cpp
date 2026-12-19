@@ -826,6 +826,27 @@ DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_overlap_join(duckdb_v2_scalar_func
 	});
 }
 
+DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_overlap_join_pushdown(duckdb_v2_scalar_function_handle function,
+                                                                    const char *filter_function_name,
+                                                                    idx_t filter_function_name_length,
+                                                                    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	DUCKDB_CHECK_STR_ARG(filter_function_name, filter_function_name_length);
+	return WithErrorHandler(err, [&]() {
+		if (filter_function_name_length == 0) {
+			throw duckdb::InvalidInputException("The filter function name of an overlap predicate cannot be empty");
+		}
+		auto &predicate = Convert(function)->overlap_predicate;
+		if (!predicate) {
+			throw duckdb::InvalidInputException(
+			    "The function is not an overlap predicate: declare it with duckdb_v2_scalar_function_set_overlap_join "
+			    "first");
+		}
+		predicate->filter_function_name =
+		    duckdb::Identifier(ConvertIdentifierName(filter_function_name, filter_function_name_length));
+	});
+}
+
 DUCKDB_V2_ERROR duckdb_v2_scalar_function_bind_set_property(duckdb_v2_scalar_function_bind_info_handle info,
                                                             DUCKDB_V2_FUNCTION_PROPERTY_KEY key,
                                                             DUCKDB_V2_FUNCTION_PROPERTY_VALUE value,

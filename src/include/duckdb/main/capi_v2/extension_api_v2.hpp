@@ -2260,6 +2260,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_set_overlap_join)
 	(duckdb_v2_scalar_function_handle function, const char *box_function_name, idx_t box_function_name_length,
 	 idx_t expand_argument, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_set_overlap_join_pushdown)
+	(duckdb_v2_scalar_function_handle function, const char *filter_function_name, idx_t filter_function_name_length,
+	 duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3257,6 +3260,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_table_function_bind_get_expected_column_type =
 	    duckdb_v2_table_function_bind_get_expected_column_type;
 	result.duckdb_v2_scalar_function_set_overlap_join = duckdb_v2_scalar_function_set_overlap_join;
+	result.duckdb_v2_scalar_function_set_overlap_join_pushdown = duckdb_v2_scalar_function_set_overlap_join_pushdown;
 	return result;
 }
 

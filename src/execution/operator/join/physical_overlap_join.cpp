@@ -10,7 +10,11 @@
 #include "duckdb/execution/operator/join/physical_comparison_join.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/filter/table_filter_functions.hpp"
+#include "duckdb/planner/table_filter_set.hpp"
 
 #include <cmath>
 #include <limits>
@@ -25,10 +29,10 @@ PhysicalOverlapJoin::PhysicalOverlapJoin(PhysicalPlan &physical_plan, LogicalOpe
                                          PhysicalOperator &right, unique_ptr<Expression> condition_p,
                                          JoinType join_type, idx_t estimated_cardinality,
                                          unique_ptr<Expression> probe_box_p, unique_ptr<Expression> build_box_p,
-                                         double expand_p)
+                                         double expand_p, unique_ptr<OverlapJoinPushdownInfo> pushdown_p)
     : PhysicalJoin(physical_plan, op, PhysicalOperatorType::OVERLAP_JOIN, join_type, estimated_cardinality),
       condition(std::move(condition_p)), probe_box(std::move(probe_box_p)), build_box(std::move(build_box_p)),
-      expand(expand_p) {
+      expand(expand_p), pushdown(std::move(pushdown_p)) {
 	children.push_back(left);
 	children.push_back(right);
 	D_ASSERT(join_type == JoinType::INNER || join_type == JoinType::LEFT || join_type == JoinType::RIGHT ||
@@ -164,6 +168,33 @@ unique_ptr<Expression> PhysicalOverlapJoin::BindBox(ClientContext &context, cons
 	return result;
 }
 
+//! A box of type `box_type` with the given coordinates
+static Value MakeBox(const LogicalType &box_type, const vector<double> &coordinates) {
+	auto &fields = StructType::GetChildTypes(box_type);
+	vector<Value> values;
+	for (idx_t c = 0; c < fields.size(); c++) {
+		values.push_back(Value::DOUBLE(coordinates[c]).DefaultCastAs(fields[c].second));
+	}
+	return Value::STRUCT(box_type, std::move(values));
+}
+
+unique_ptr<Expression> PhysicalOverlapJoin::BindFilter(ClientContext &context, const OverlapJoinMatch &match,
+                                                       unique_ptr<Expression> key, const LogicalType &box_type) {
+	// bound with a placeholder box: a NULL constant would fold the call
+	auto placeholder = MakeBox(box_type, vector<double>(StructType::GetChildCount(box_type), 0));
+	vector<unique_ptr<Expression>> children;
+	children.push_back(std::move(key));
+	children.push_back(make_uniq<BoundConstantExpression>(std::move(placeholder)));
+	auto result = BindDeclaredFunction(context, match, match.info->filter_function_name, match.info->filter_function,
+	                                   std::move(children));
+	if (!result || result->GetReturnType().id() != LogicalTypeId::BOOLEAN || result->IsVolatile() ||
+	    result->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+	    result->Cast<BoundFunctionExpression>().GetChildren().size() != 2) {
+		return nullptr;
+	}
+	return result;
+}
+
 static void GetConjuncts(const Expression &condition, vector<reference<const Expression>> &conjuncts) {
 	if (condition.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
 		for (auto &child : condition.Cast<BoundConjunctionExpression>().GetChildren()) {
@@ -291,7 +322,37 @@ public:
 };
 
 unique_ptr<GlobalSinkState> PhysicalOverlapJoin::GetGlobalSinkState(ClientContext &context) const {
+	if (pushdown) {
+		// a previous execution, e.g. of a recursive CTE, can have pushed filters
+		for (auto &target : pushdown->targets) {
+			target.dynamic_filters->ClearFilters(*this);
+		}
+	}
 	return make_uniq<OverlapJoinGlobalSinkState>(context, *this);
+}
+
+void PhysicalOverlapJoin::PushBounds(ClientContext &context, const float *bounds) const {
+	vector<double> coordinates;
+	for (idx_t c = 0; c < 2 * dimensions; c++) {
+		if (!std::isfinite(bounds[c])) {
+			// the bounds are unbounded on a side: they filter almost nothing
+			return;
+		}
+		coordinates.push_back(static_cast<double>(bounds[c]));
+	}
+	auto box = MakeBox(build_box->GetReturnType(), coordinates);
+	for (auto &target : pushdown->targets) {
+		auto filter = target.filter->Copy();
+		auto &box_argument = filter->Cast<BoundFunctionExpression>().GetChildrenMutable()[1];
+		auto value = box.TryCastAs(context, box_argument->GetReturnType());
+		if (!value) {
+			continue;
+		}
+		box_argument = make_uniq<BoundConstantExpression>(std::move(*value));
+		auto optional_filter = CreateOptionalFilterExpression(std::move(filter), target.column_type);
+		target.dynamic_filters->PushFilter(*this, target.column_index,
+		                                   make_uniq<ExpressionFilter>(std::move(optional_filter)));
+	}
 }
 
 unique_ptr<LocalSinkState> PhysicalOverlapJoin::GetLocalSinkState(ExecutionContext &context) const {
@@ -372,6 +433,9 @@ SinkFinalizeType PhysicalOverlapJoin::Finalize(Pipeline &pipeline, Event &event,
 		}
 	} while (iterator.Next());
 	tree.Build(slot);
+	if (pushdown && slot > 0) {
+		PushBounds(context, tree.Bounds());
+	}
 
 	if (slot == 0 && join_type == JoinType::INNER) {
 		// no build row has a box: nothing can match
