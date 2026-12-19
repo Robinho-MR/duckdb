@@ -23,6 +23,8 @@ add_library_unity(
   test_capi_v2_file_system.cpp
   test_capi_v2_identifier.cpp
   test_capi_v2_index_type.cpp
+  test_capi_v2_http_client.cpp
+  test_capi_v2_instance_ref.cpp
   test_capi_v2_log_sink.cpp
   test_capi_v2_log_type.cpp
   test_capi_v2_query_metrics.cpp

@@ -2351,10 +2351,57 @@ typedef struct {
 	(duckdb_v2_log_type_handle log_type, DUCKDB_V2_LOG_LEVEL level, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_log_type_set_name)
 	(duckdb_v2_log_type_handle log_type, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_get_instance_ref)
+	(duckdb_v2_context_handle ctx, duckdb_v2_instance_ref_handle *ref, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_context_get_scope)
 	(duckdb_v2_context_handle context, DUCKDB_V2_CONTEXT_SCOPE *out_scope, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_http_request)
+	(duckdb_v2_context_handle ctx, duckdb_v2_http_request_handle request, duckdb_v2_http_response_handle *response,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_copy_from_set_table_function)
 	(duckdb_v2_copy_function_handle function, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_request_create)
+	(DUCKDB_V2_HTTP_METHOD method, const char *url, idx_t url_length, duckdb_v2_http_request_handle *request,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_http_request_destroy)(duckdb_v2_http_request_handle *request);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_request_set_body)
+	(duckdb_v2_http_request_handle request, const void *data, idx_t data_length, const char *content_type,
+	 idx_t content_type_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_request_set_header)
+	(duckdb_v2_http_request_handle request, const char *name, idx_t name_length, const char *value, idx_t value_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_http_response_destroy)(duckdb_v2_http_response_handle *response);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_response_get_body)
+	(duckdb_v2_http_response_handle response, const void **data, idx_t *data_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_response_get_error)
+	(duckdb_v2_http_response_handle response, const char **text, idx_t *text_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_response_get_header)
+	(duckdb_v2_http_response_handle response, idx_t index, const char **name, idx_t *name_length, const char **value,
+	 idx_t *value_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_response_get_header_count)
+	(duckdb_v2_http_response_handle response, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_response_get_status)
+	(duckdb_v2_http_response_handle response, int32_t *status, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_ref_copy)
+	(duckdb_v2_instance_ref_handle ref, duckdb_v2_instance_ref_handle *copy, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_instance_ref_destroy)(duckdb_v2_instance_ref_handle *ref);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_ref_get_http_transport_name)
+	(duckdb_v2_instance_ref_handle ref, char *out_name, idx_t out_capacity, idx_t *out_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_ref_get_setting)
+	(duckdb_v2_instance_ref_handle ref, const char *name, idx_t name_length, duckdb_v2_value_handle *value,
+	 bool *present, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_ref_http_request)
+	(duckdb_v2_instance_ref_handle ref, duckdb_v2_http_request_handle request, duckdb_v2_http_response_handle *response,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_ref_is_alive)
+	(duckdb_v2_instance_ref_handle ref, bool *alive, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_ref_is_same)
+	(duckdb_v2_instance_ref_handle ref, duckdb_v2_instance_ref_handle other, bool *same,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_ref_try_autoload_extension)
+	(duckdb_v2_instance_ref_handle ref, const char *name, idx_t name_length, bool *loaded,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_count)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_name)
@@ -2363,6 +2410,60 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_http_client)
+	(duckdb_v2_extension_handle extension, duckdb_v2_http_client_handle client, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_client_create)
+	(duckdb_v2_factory_handle factory, const char *name, idx_t name_length, duckdb_v2_http_client_handle *client,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_http_client_destroy)(duckdb_v2_http_client_handle *client);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_client_params_set_keep_alive)
+	(duckdb_v2_http_client_params_handle params, bool keep_alive, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_client_params_set_retries)
+	(duckdb_v2_http_client_params_handle params, uint64_t retries, uint64_t wait_ms, float backoff,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_client_params_set_verify_certificate)
+	(duckdb_v2_http_client_params_handle params, bool verify, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_client_request_get_body)
+	(duckdb_v2_http_client_request_handle request, const void **data, idx_t *data_length, const char **content_type,
+	 idx_t *content_type_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_client_request_get_follow_location)
+	(duckdb_v2_http_client_request_handle request, bool *follow, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_client_request_get_header)
+	(duckdb_v2_http_client_request_handle request, idx_t index, const char **name, idx_t *name_length,
+	 const char **value, idx_t *value_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_client_request_get_header_count)
+	(duckdb_v2_http_client_request_handle request, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_client_request_get_keep_alive)
+	(duckdb_v2_http_client_request_handle request, bool *keep_alive, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_client_request_get_method)
+	(duckdb_v2_http_client_request_handle request, DUCKDB_V2_HTTP_METHOD *method, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_client_request_get_url)
+	(duckdb_v2_http_client_request_handle request, const char **url, idx_t *url_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_client_request_get_verify_certificate)
+	(duckdb_v2_http_client_request_handle request, bool *decided, bool *verify, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_client_response_add_header)
+	(duckdb_v2_http_client_response_handle response, const char *name, idx_t name_length, const char *value,
+	 idx_t value_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_client_response_set_error)
+	(duckdb_v2_http_client_response_handle response, DUCKDB_V2_HTTP_REQUEST_ERROR error, const char *message,
+	 idx_t message_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_client_response_set_status)
+	(duckdb_v2_http_client_response_handle response, int32_t status, const char *reason, idx_t reason_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_client_response_write_body)
+	(duckdb_v2_http_client_response_handle response, const void *data, idx_t data_length, bool *accepted,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_client_set_params_callback)
+	(duckdb_v2_http_client_handle client, duckdb_v2_http_client_params_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_client_set_request_callback)
+	(duckdb_v2_http_client_handle client, duckdb_v2_http_client_request_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_client_set_user_data)
+	(duckdb_v2_http_client_handle client, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_register_http_client)
+	(duckdb_v2_instance_handle instance, duckdb_v2_http_client_handle client, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5359,10 +5460,70 @@ typedef struct {
 #define duckdb_v2_log_type_set_name duckdb_ext_api.duckdb_v2_log_type_set_name
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_context_get_instance_ref duckdb_ext_api.duckdb_v2_context_get_instance_ref
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_context_get_scope duckdb_ext_api.duckdb_v2_context_get_scope
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_context_http_request duckdb_ext_api.duckdb_v2_context_http_request
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_copy_from_set_table_function duckdb_ext_api.duckdb_v2_copy_from_set_table_function
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_request_create duckdb_ext_api.duckdb_v2_http_request_create
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_request_destroy duckdb_ext_api.duckdb_v2_http_request_destroy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_request_set_body duckdb_ext_api.duckdb_v2_http_request_set_body
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_request_set_header duckdb_ext_api.duckdb_v2_http_request_set_header
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_response_destroy duckdb_ext_api.duckdb_v2_http_response_destroy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_response_get_body duckdb_ext_api.duckdb_v2_http_response_get_body
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_response_get_error duckdb_ext_api.duckdb_v2_http_response_get_error
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_response_get_header duckdb_ext_api.duckdb_v2_http_response_get_header
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_response_get_header_count duckdb_ext_api.duckdb_v2_http_response_get_header_count
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_response_get_status duckdb_ext_api.duckdb_v2_http_response_get_status
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_instance_ref_copy duckdb_ext_api.duckdb_v2_instance_ref_copy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_instance_ref_destroy duckdb_ext_api.duckdb_v2_instance_ref_destroy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_instance_ref_get_http_transport_name duckdb_ext_api.duckdb_v2_instance_ref_get_http_transport_name
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_instance_ref_get_setting duckdb_ext_api.duckdb_v2_instance_ref_get_setting
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_instance_ref_http_request duckdb_ext_api.duckdb_v2_instance_ref_http_request
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_instance_ref_is_alive duckdb_ext_api.duckdb_v2_instance_ref_is_alive
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_instance_ref_is_same duckdb_ext_api.duckdb_v2_instance_ref_is_same
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_instance_ref_try_autoload_extension duckdb_ext_api.duckdb_v2_instance_ref_try_autoload_extension
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_get_expected_column_count                                                        \
@@ -5375,6 +5536,75 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_get_expected_column_type                                                         \
 	duckdb_ext_api.duckdb_v2_table_function_bind_get_expected_column_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_extension_register_http_client duckdb_ext_api.duckdb_v2_extension_register_http_client
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_client_create duckdb_ext_api.duckdb_v2_http_client_create
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_client_destroy duckdb_ext_api.duckdb_v2_http_client_destroy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_client_params_set_keep_alive duckdb_ext_api.duckdb_v2_http_client_params_set_keep_alive
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_client_params_set_retries duckdb_ext_api.duckdb_v2_http_client_params_set_retries
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_client_params_set_verify_certificate                                                            \
+	duckdb_ext_api.duckdb_v2_http_client_params_set_verify_certificate
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_client_request_get_body duckdb_ext_api.duckdb_v2_http_client_request_get_body
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_client_request_get_follow_location                                                              \
+	duckdb_ext_api.duckdb_v2_http_client_request_get_follow_location
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_client_request_get_header duckdb_ext_api.duckdb_v2_http_client_request_get_header
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_client_request_get_header_count duckdb_ext_api.duckdb_v2_http_client_request_get_header_count
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_client_request_get_keep_alive duckdb_ext_api.duckdb_v2_http_client_request_get_keep_alive
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_client_request_get_method duckdb_ext_api.duckdb_v2_http_client_request_get_method
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_client_request_get_url duckdb_ext_api.duckdb_v2_http_client_request_get_url
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_client_request_get_verify_certificate                                                           \
+	duckdb_ext_api.duckdb_v2_http_client_request_get_verify_certificate
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_client_response_add_header duckdb_ext_api.duckdb_v2_http_client_response_add_header
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_client_response_set_error duckdb_ext_api.duckdb_v2_http_client_response_set_error
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_client_response_set_status duckdb_ext_api.duckdb_v2_http_client_response_set_status
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_client_response_write_body duckdb_ext_api.duckdb_v2_http_client_response_write_body
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_client_set_params_callback duckdb_ext_api.duckdb_v2_http_client_set_params_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_client_set_request_callback duckdb_ext_api.duckdb_v2_http_client_set_request_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_client_set_user_data duckdb_ext_api.duckdb_v2_http_client_set_user_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_instance_register_http_client duckdb_ext_api.duckdb_v2_instance_register_http_client
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

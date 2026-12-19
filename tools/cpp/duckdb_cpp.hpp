@@ -133,6 +133,10 @@ class VirtualFile;
 class VirtualFileSystem;
 class Secret;
 class SecretFunction;
+class InstanceRef;
+struct HttpRequest;
+struct HttpResponse;
+class HttpClient;
 class ContextState;
 class Context;
 class MultiFileFunction;
@@ -798,6 +802,12 @@ public:
 	/// callback returns: a commit while it is still open rolls the transaction back.
 	/// @throws Exception When the context has no active transaction or the transaction was aborted.
 	auto ConnectInTransaction() const -> Connection;
+	/// A weak reference to the database of this context, for work that outlives the call, e.g. on threads of another
+	/// library. Unstable API.
+	auto GetInstanceRef() const -> InstanceRef;
+	/// Sends an HTTP request through the HTTP layer of the database, once, with the HTTP settings and log of this
+	/// context; see `InstanceRef::SendHttpRequest`. Unstable API.
+	auto SendHttpRequest(const HttpRequest &request) const -> HttpResponse;
 
 	/// Throws `InterruptException` when the query of this context was interrupted, e.g. canceled or past the
 	/// `max_execution_time` setting. A callback that runs long without returning calls it now and then. Cheap.
@@ -1738,6 +1748,12 @@ public:
 	/// @param log_type The log type to record under, matched case-sensitively. Empty selects the default type.
 	auto Log(LogLevel level, std::string_view message, std::string_view log_type = {}) const -> void;
 
+	/// Registers the HTTP client the database sends its own HTTP requests with, replacing the one it had, for the
+	/// requests that start afterwards. A client that cannot be registered is freed right away. Unstable API.
+	/// @param name What `InstanceRef::GetHttpTransportName` reports.
+	/// @throws InvalidInputException When the client is null or the name empty.
+	auto RegisterHttpClient(std::string_view name, std::unique_ptr<HttpClient> client) -> void;
+
 private:
 	explicit Instance(void *impl);
 	//! The (name, value) pairs of the options that were set, in the textual form SQL `SET` accepts.
@@ -1886,6 +1902,12 @@ public:
 	/// @throws InvalidInputException When the name is missing.
 	/// @throws Exception When the name is taken, by an index type DuckDB provides itself or by one registered before.
 	auto Register(IndexType &index_type) -> void;
+	/// Registers the HTTP client the database sends its own HTTP requests with, replacing the one it had, for the
+	/// requests that start afterwards. A client that cannot be registered is freed right away. Unstable API.
+	/// @param factory The factory of the loading context.
+	/// @param name What `InstanceRef::GetHttpTransportName` reports.
+	/// @throws InvalidInputException When the client is null or the name empty.
+	auto RegisterHttpClient(Factory &factory, std::string_view name, std::unique_ptr<HttpClient> client) -> void;
 
 private:
 	explicit Extension(void *impl);
@@ -8540,6 +8562,183 @@ public:
 
 		void *GetUserDataInternal() const;
 	};
+};
+
+//----------------------------------------------------------------------------------------------------------------------
+// Instance Reference
+//----------------------------------------------------------------------------------------------------------------------
+
+/// The method of an HTTP request. The names stay clear of the `<windows.h>` macros.
+enum class HttpMethod : uint8_t {
+	HTTP_GET = 0,
+	HTTP_POST = 1,
+	HTTP_PUT = 2,
+	HTTP_HEAD = 3,
+	HTTP_DELETE = 4,
+	HTTP_OPTIONS = 5,
+	HTTP_PATCH = 6,
+};
+
+/// An HTTP request to send with `InstanceRef::SendHttpRequest`.
+struct HttpRequest {
+	HttpMethod method = HttpMethod::HTTP_GET;
+	std::string url;
+	/// Replace the headers of the same name DuckDB adds to every request, such as `User-Agent`.
+	std::vector<std::pair<std::string, std::string>> headers;
+	/// The body of a POST, PUT or PATCH request; other methods send none.
+	std::string body;
+	/// The content type of a PUT or PATCH body.
+	std::string content_type;
+};
+
+/// What an HTTP request got back.
+struct HttpResponse {
+	/// The status code, or 0 when the request got no response.
+	int32_t status = 0;
+	/// Why the request got no response; empty when it got one.
+	std::string error;
+	std::vector<std::pair<std::string, std::string>> headers;
+	std::string body;
+};
+
+/// A weak reference to a database instance: it does not keep the database open, and once the database closes every
+/// call through it throws `InvalidConfigurationException`. Copyable and thread-safe. Unstable API.
+class InstanceRef final : public detail::Handle<InstanceRef> {
+	friend detail::HandleFactory;
+
+public:
+	InstanceRef(const InstanceRef &other);
+	InstanceRef &operator=(const InstanceRef &other);
+	InstanceRef(InstanceRef &&) noexcept = default;
+	InstanceRef &operator=(InstanceRef &&) noexcept = default;
+
+	~InstanceRef() override;
+
+	/// Whether the database is still open. It may close right after.
+	auto IsAlive() const -> bool;
+	/// Whether both refer to the same database, also once it is closed.
+	auto IsSame(const InstanceRef &other) const -> bool;
+	/// The global value of a setting, extension options included, or nothing when it has none.
+	auto GetSetting(std::string_view name) const -> std::optional<Value>;
+	/// Loads an extension of DuckDB's the way autoloading does.
+	/// @return Whether the extension is loaded now.
+	auto TryAutoloadExtension(std::string_view name) const -> bool;
+	/// The name of the HTTP layer requests go through: `Built-In` for DuckDB's own, which sends GET requests only, or
+	/// the name of the `HttpClient` an extension such as httpfs registered.
+	auto GetHttpTransportName() const -> std::string;
+	/// Sends an HTTP request through the HTTP layer of the database, once, with its HTTP settings, default headers and
+	/// log, on the calling thread. A response with an error status is a response; a request that got none returns a
+	/// response of status 0 with the reason in `error`.
+	auto SendHttpRequest(const HttpRequest &request) const -> HttpResponse;
+
+private:
+	explicit InstanceRef(void *impl);
+};
+
+/// Why an HTTP request got no response.
+enum class HttpRequestError : uint8_t {
+	/// An unclassified failure.
+	UNKNOWN = 1,
+	/// Connecting or transferring took too long.
+	TIMEOUT = 2,
+	/// Resolving or connecting to the host or proxy failed.
+	CONNECT = 3,
+	/// The TLS handshake or the verification of the server certificate failed.
+	TLS = 4,
+	/// Another known transport failure, e.g. the connection was closed.
+	TRANSPORT = 5,
+};
+
+/// The HTTP client DuckDB sends its own requests with: extension installation, repository metadata, and
+/// `Context::SendHttpRequest` / `InstanceRef::SendHttpRequest`. DuckDB's built-in client sends GET requests only; an
+/// extension derives from this class to send every method, and registers it with `Extension::RegisterHttpClient`.
+///
+/// The client sends one attempt of a request at a time. DuckDB keeps the file access check, the retries and the HTTP
+/// log around it. Every member may be called concurrently, on any thread, and a request is not interrupted with the
+/// query that sends it. The client lives until the database closes, also when another one replaced it. Unstable API.
+class HttpClient {
+public:
+	/// The parameters of the requests DuckDB is about to send to a URL. Borrowed for the duration of
+	/// `InitializeParams`.
+	class Params {
+		friend detail::HandleFactory;
+
+	public:
+		/// How often DuckDB retries an attempt that got no response or a retryable status, waiting `wait_ms` before
+		/// the first retry and `backoff` times longer before each further one. Defaults: 3, 100 and 4.
+		auto SetRetries(uint64_t retries, uint64_t wait_ms, float backoff) -> void;
+		/// Whether connections are kept alive. Defaults to true.
+		auto SetKeepAlive(bool keep_alive) -> void;
+		/// Whether the settings or secrets that apply to the URL ask for the server certificate to be verified.
+		auto SetVerifyCertificate(bool verify) -> void;
+
+	private:
+		explicit Params(void *impl) : impl(impl) {
+		}
+		void *impl;
+	};
+
+	/// One attempt of a request. Borrowed for the duration of `Send`, as is everything read from it.
+	class Request {
+		friend detail::HandleFactory;
+
+	public:
+		auto GetMethod() const -> HttpMethod;
+		auto GetUrl() const -> std::string_view;
+		/// The caller's headers, and the default headers of the database, such as `User-Agent`, under them. A name may
+		/// repeat.
+		auto GetHeaders() const -> std::vector<std::pair<std::string_view, std::string_view>>;
+		/// The body of a POST, PUT or PATCH request; empty for other methods.
+		auto GetBody() const -> std::string_view;
+		/// The content type of a PUT or PATCH body; empty when there is none.
+		auto GetContentType() const -> std::string_view;
+		/// Whether redirects are followed.
+		auto GetFollowLocation() const -> bool;
+		/// Whether the connection is kept alive.
+		auto GetKeepAlive() const -> bool;
+		/// Whether the server certificate must be verified, or nothing when the client's default applies.
+		auto GetVerifyCertificate() const -> std::optional<bool>;
+
+	private:
+		explicit Request(void *impl) : impl(impl) {
+		}
+		void *impl;
+	};
+
+	/// The response of one attempt, which `Send` fills. Borrowed for the duration of `Send`.
+	class Response {
+		friend detail::HandleFactory;
+
+	public:
+		/// Sets the status, in [100, 599], and the reason phrase. Set it, and the headers, before writing the body.
+		auto SetStatus(int32_t status, std::string_view reason = {}) -> void;
+		/// Adds a header; one of the same name added before is kept.
+		auto AddHeader(std::string_view name, std::string_view value) -> void;
+		/// Appends to the body, as it arrives: a GET whose caller reads the body as a stream hands each piece on
+		/// right away.
+		/// @return Whether the caller wants more of the body. Stop the transfer and return when it does not.
+		auto WriteBody(std::string_view data) -> bool;
+		/// Reports that the attempt got no response, and why. DuckDB retries it as its parameters say.
+		auto SetError(HttpRequestError error, std::string_view message) -> void;
+
+	private:
+		explicit Response(void *impl) : impl(impl) {
+		}
+		void *impl;
+	};
+
+	virtual ~HttpClient() = default;
+
+	/// Runs once before DuckDB sends requests to `url`, to set the parameters it applies around the attempts, e.g.
+	/// from the client's own settings and secrets. The default leaves DuckDB's defaults.
+	/// @param context The context of the connection the requests are sent for, or null when they are sent for the
+	/// database, without a connection.
+	virtual void InitializeParams(Context *context, std::string_view url, Params &params) {
+	}
+	/// Sends one attempt of `request`, without retries of its own, and fills `response` with what came back. Throw to
+	/// fail the request without a retry; a failure of the transport belongs in `Response::SetError`.
+	/// @param context As for `InitializeParams`.
+	virtual void Send(Context *context, const Request &request, Response &response) = 0;
 };
 
 //----------------------------------------------------------------------------------------------------------------------
