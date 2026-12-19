@@ -10502,6 +10502,17 @@ struct VirtualCatalogAccess {
 		});
 	}
 
+	static void TableCreateExists(duckdb_v2_vcatalog_entry_create_info_handle info,
+	                              duckdb_v2_vcatalog_table_create_info_handle table_info,
+	                              duckdb_v2_vcatalog_database_handle, duckdb_v2_vcatalog_transaction_handle transaction,
+	                              duckdb_v2_vcatalog_schema_handle schema, duckdb_v2_context_handle context,
+	                              duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			VirtualSchemaEntry::TableCreateInput input(info, table_info, transaction, context);
+			GetSchema(schema).CheckCreateTableExists(input);
+		});
+	}
+
 	static void TableDrop(duckdb_v2_vcatalog_entry_drop_info_handle info, duckdb_v2_vcatalog_database_handle,
 	                      duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_entry_handle table,
 	                      duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
@@ -10671,6 +10682,7 @@ auto VirtualCatalog::CreateInternal(Factory &factory, const std::string &name, A
 	CheckedAPICall(duckdb_v2_vcatalog_set_schema_create_callback, _h, VirtualCatalogAccess::SchemaCreate);
 	CheckedAPICall(duckdb_v2_vcatalog_set_schema_drop_callback, _h, VirtualCatalogAccess::SchemaDrop);
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_create_callback, _h, VirtualCatalogAccess::TableCreate);
+	CheckedAPICall(duckdb_v2_vcatalog_set_table_create_exists_callback, _h, VirtualCatalogAccess::TableCreateExists);
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_drop_callback, _h, VirtualCatalogAccess::TableDrop);
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_alter_callback, _h, VirtualCatalogAccess::TableAlter);
 	CheckedAPICall(duckdb_v2_vcatalog_set_view_create_callback, _h, VirtualCatalogAccess::ViewCreate);
@@ -10983,6 +10995,9 @@ VirtualSchemaEntry::VirtualSchemaEntry(VirtualDatabase &database_p, std::string_
 
 auto VirtualSchemaEntry::CreateTable(TableCreateInput &) -> VirtualTableEntry & {
 	ThrowNotSupported("Creating tables");
+}
+
+auto VirtualSchemaEntry::CheckCreateTableExists(TableCreateInput &) -> void {
 }
 
 auto VirtualSchemaEntry::CreateView(ViewCreateInput &) -> VirtualViewEntry & {
