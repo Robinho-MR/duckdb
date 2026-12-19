@@ -174,6 +174,28 @@ void RangeBoxExec(ScalarFunction::ExecInput &input) {
 	}
 }
 
+// in_range(x, box) = box.lo <= x <= box.hi
+void InRangeExec(ScalarFunction::ExecInput &input) {
+	auto x = input.GetArg(0).GetView();
+	auto box = input.GetArg(1);
+	box.Flatten();
+	auto lo = box.GetChild(0).GetView();
+	auto hi = box.GetChild(1).GetView();
+	auto out = input.GetResult().GetDataMutable<bool>();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		const auto value = x.Data<double>()[x.SelAt(i)];
+		out[i] = lo.Data<double>()[lo.SelAt(i)] <= value && value <= hi.Data<double>()[hi.SelAt(i)];
+	}
+}
+
+std::string Analyze(Connection &conn, const std::string &sql) {
+	std::string plan;
+	for (auto &line : CollectStrings(conn.Execute("EXPLAIN ANALYZE " + sql), 1)) {
+		plan += line;
+	}
+	return plan;
+}
+
 void CountForeverExec(ScalarFunction::ExecInput &input) {
 	// a long loop checks for interrupts
 	while (true) {
@@ -347,13 +369,18 @@ TEST_CASE("Stable C++API: a join on a declared overlap predicate", "[cpp_api]") 
 	range_box.SetName("range_box").SetExecCallback(RangeBoxExec);
 	range_box.GetSignature().AddParameter("x", dbl).SetReturnType(box);
 	conn.Register(range_box);
+	auto in_range = ScalarFunction::Create(factory);
+	in_range.SetName("in_range").SetExecCallback(InRangeExec);
+	in_range.GetSignature().AddParameter("x", dbl).AddParameter("box", box).SetReturnType(factory.ParseType("BOOLEAN"));
+	conn.Register(in_range);
 
 	auto near = ScalarFunction::Create(factory);
 	near.SetName("near").SetExecCallback(NearExec);
 	near.GetSignature().AddParameter("a", dbl).AddParameter("b", dbl).AddParameter("d", dbl).SetReturnType(
 	    factory.ParseType("BOOLEAN"));
+	REQUIRE_THROWS_WITH(near.SetOverlapJoinPushdown("in_range"), Catch::Contains("not an overlap predicate"));
 	REQUIRE_THROWS_WITH(near.SetOverlapJoin("range_box", 1), Catch::Contains("at least 2"));
-	near.SetOverlapJoin("range_box", 2);
+	near.SetOverlapJoin("range_box", 2).SetOverlapJoinPushdown("in_range");
 	conn.Register(near);
 
 	conn.Execute("CREATE TABLE probe AS SELECT i::DOUBLE AS x FROM range(10000) t(i)").Drain();
@@ -363,6 +390,8 @@ TEST_CASE("Stable C++API: a join on a declared overlap predicate", "[cpp_api]") 
 	REQUIRE(CollectBigints(conn.Execute(join)) == std::vector<int64_t> {500});
 	const std::string left_join = "SELECT count(*) FROM probe LEFT JOIN build ON near(x, y, 2)";
 	REQUIRE(CollectBigints(conn.Execute(left_join)) == std::vector<int64_t> {10000});
+	// the bounds of the build side are pushed into the scan of the probe side, as an optional filter
+	REQUIRE(Analyze(conn, join).find("in_range") != std::string::npos);
 
 	conn.Execute("SET enable_overlap_join = false").Drain();
 	REQUIRE(Plan(conn, join).find("Overlap Join") == std::string::npos);
