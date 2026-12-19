@@ -9530,6 +9530,14 @@ void FindGrammarMatches(const GrammarExtension::Match &match, std::string_view r
 		}
 		auto child = match.GetChild(i);
 		if (child.GetRuleName() == rule_name) {
+			// An optional or a choice carries the name of the rule it holds: hand out the rule's own node
+			while (child.GetChildCount() == 1) {
+				auto inner = child.GetChild(0);
+				if (inner.GetRuleName() != rule_name) {
+					break;
+				}
+				child = inner;
+			}
 			result.push_back(child);
 		} else {
 			FindGrammarMatches(child, rule_name, first_only, result);

@@ -34,6 +34,7 @@ struct GrammarObserved {
 	std::string first_term;
 	bool has_missing = true;
 	std::string offset;
+	std::string shift_first_child;
 };
 GrammarObserved grammar_observed;
 
@@ -50,6 +51,9 @@ void ListStatement(GrammarExtension::StatementInput &input) {
 	auto shift = match.Find("CppShift");
 	auto offset = shift && shift->GetChildCount() > 0 ? std::string(shift->Find("CppTerm")->GetText()) : "0";
 	grammar_observed.offset = offset;
+	if (shift && shift->GetChildCount() > 0) {
+		grammar_observed.shift_first_child = std::string(shift->GetChild(0).GetText());
+	}
 
 	// The SHIFT term is found too: the list terms are the ones before it.
 	auto list_count = grammar_observed.terms.size() - (shift ? 1 : 0);
@@ -99,6 +103,8 @@ TEST_CASE("Stable C++API: grammar extension rewrites a statement", "[cpp_api]") 
 	REQUIRE(CollectGrammarBigints(conn.Execute("CPPLIST 1, 2 SHIFT 10")) == std::vector<int64_t> {11, 12});
 	REQUIRE(grammar_observed.terms == std::vector<std::string> {"1", "2", "10"});
 	REQUIRE(grammar_observed.offset == "10");
+	// The optional around CppShift carries its name: Find hands out the rule, whose first child is its keyword
+	REQUIRE(grammar_observed.shift_first_child == "SHIFT");
 }
 
 TEST_CASE("Stable C++API: grammar extension callbacks throw and carry user data", "[cpp_api]") {
