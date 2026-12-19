@@ -22,6 +22,7 @@
 #include "duckdb/execution/operator/persistent/physical_merge_into.hpp"
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
@@ -43,6 +44,7 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_binder/relation_binder.hpp"
+#include "duckdb/planner/expression_binder/table_function_binder.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/planner/operator/logical_copy_to_file.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
@@ -82,7 +84,29 @@ struct CV2VCatalogDefinition {
 	duckdb_v2_vcatalog_table_modify_sink_callback_fn modify_sink_cb = nullptr;
 	duckdb_v2_vcatalog_table_modify_finalize_callback_fn modify_finalize_cb = nullptr;
 	duckdb_v2_vcatalog_table_modify_plan_callback_fn modify_plan_cb = nullptr;
+	//! Whether `CREATE TABLE` takes `PARTITIONED BY`, `SORTED BY` and `WITH (...)`
+	bool partitioned_by = false;
+	bool sorted_by = false;
+	bool with_options = false;
 	shared_ptr<CV2UserData> user_data;
+
+	//! The error for a clause of a `CREATE TABLE` the vcatalog does not take, if any
+	ErrorData CheckTableClauses(const CreateTableInfo &info) const {
+		auto unsupported = [&](const char *clause) {
+			return ErrorData(ExceptionType::CATALOG,
+			                 StringUtil::Format("%s is not supported for tables in a %s catalog", clause, name));
+		};
+		if (!info.partition_keys.empty() && !partitioned_by) {
+			return unsupported("PARTITIONED BY");
+		}
+		if (!info.sort_keys.empty() && !sorted_by) {
+			return unsupported("SORTED BY");
+		}
+		if (!info.options.empty() && !with_options) {
+			return unsupported("WITH clause");
+		}
+		return ErrorData();
+	}
 
 	void *GetUserData() const {
 		return user_data ? user_data->GetData() : nullptr;
@@ -341,6 +365,17 @@ static auto GetEntryState(CatalogEntry &entry) -> void * {
 	                           : GetState(entry.Cast<CV2VCatalogView>().state);
 }
 
+//! Evaluates a table option as COPY and ATTACH options are: a bare name follows table_function_identifier_conversion
+static Value BindTableOption(ClientContext &context, const string &name, const ParsedExpression &expression) {
+	auto binder = Binder::CreateBinder(context);
+	TableFunctionBinder option_binder(*binder, context, name);
+	auto bound = option_binder.Bind(expression);
+	if (bound->HasParameter()) {
+		throw ParameterNotResolvedException();
+	}
+	return ExpressionExecutor::EvaluateScalar(context, *bound, true);
+}
+
 //! Throws unless the entry was built in `schema`
 static void VerifyEntry(CatalogEntry &entry, const CV2VCatalogSchema &schema) {
 	if (IsTableEntry(entry)) {
@@ -368,6 +403,10 @@ public:
 
 	string GetCatalogType() override {
 		return definition.name;
+	}
+
+	ErrorData SupportsCreateTable(BoundCreateTableInfo &info) override {
+		return definition.CheckTableClauses(info.Base());
 	}
 
 	optional_ptr<CatalogEntry> CreateSchema(CatalogTransaction transaction, CreateSchemaInfo &info) override;
@@ -1166,11 +1205,22 @@ static auto Convert(CV2VCatalogSchemaCreateInfo *info) -> duckdb_v2_vcatalog_sch
 //! Backs the table create info handle.
 class CV2VCatalogTableCreateInfo {
 public:
-	CV2VCatalogTableCreateInfo(CV2VCatalogSchema &schema, const CreateTableInfo &info)
+	CV2VCatalogTableCreateInfo(ClientContext &context, CV2VCatalogSchema &schema, const CreateTableInfo &info)
 	    : schema(schema), columns(info.columns), not_null(columns.LogicalColumnCount(), false) {
 		for (auto &column : columns.Logical()) {
 			defaults.push_back(column.HasDefaultValue() ? column.DefaultValue().ToString() : string());
 		}
+		for (auto &key : info.partition_keys) {
+			partition_keys.push_back(key->ToString());
+		}
+		for (auto &key : info.sort_keys) {
+			sort_keys.push_back(key->ToString());
+		}
+		for (auto &option : info.options) {
+			options.emplace_back(option.first, BindTableOption(context, option.first, *option.second));
+		}
+		std::sort(options.begin(), options.end(),
+		          [](const pair<string, Value> &a, const pair<string, Value> &b) { return a.first < b.first; });
 		for (auto &constraint : info.constraints) {
 			switch (constraint->type) {
 			case ConstraintType::NOT_NULL:
@@ -1209,7 +1259,23 @@ public:
 	vector<string> defaults;
 	//! The other constraints of the table as SQL
 	vector<string> constraints;
+	//! The keys of `PARTITIONED BY` and `SORTED BY` as SQL
+	vector<string> partition_keys;
+	vector<string> sort_keys;
+	//! The options of `WITH (...)` by name, evaluated
+	vector<pair<string, Value>> options;
 	optional_ptr<CatalogEntry> result;
+
+	const vector<string> &GetKeys(DUCKDB_V2_VCATALOG_TABLE_CLAUSE clause) const {
+		switch (clause) {
+		case DUCKDB_V2_VCATALOG_TABLE_CLAUSE_PARTITIONED_BY:
+			return partition_keys;
+		case DUCKDB_V2_VCATALOG_TABLE_CLAUSE_SORTED_BY:
+			return sort_keys;
+		default:
+			throw InvalidInputException("Only PARTITIONED BY and SORTED BY have keys.");
+		}
+	}
 };
 
 static auto Convert(duckdb_v2_vcatalog_table_create_info_handle info) -> CV2VCatalogTableCreateInfo * {
@@ -1365,8 +1431,12 @@ optional_ptr<CatalogEntry> CV2VirtualCatalog::CreateTable(CatalogTransaction tra
 	if (existing && !ReplaceExisting(transaction, *existing, CatalogType::TABLE_ENTRY, info.on_conflict)) {
 		return nullptr;
 	}
+	auto clause_error = definition.CheckTableClauses(info);
+	if (clause_error.HasError()) {
+		clause_error.Throw();
+	}
 	CV2VCatalogEntryCreateInfo create_info(GetTransaction(transaction), name);
-	CV2VCatalogTableCreateInfo table_info(schema, info);
+	CV2VCatalogTableCreateInfo table_info(transaction.GetContext(), schema, info);
 	InvokeCatalogCallback(transaction.GetContext(),
 	                      [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
 		                      create_cb(Convert(&create_info), Convert(&table_info), Convert(this),
@@ -2124,7 +2194,11 @@ PhysicalOperator &CV2VirtualCatalog::PlanCreateTableAs(ClientContext &context, P
 	CheckModifiable("CREATE TABLE AS");
 	auto &schema = op.schema.Cast<CV2VCatalogSchema>();
 	auto &create_table = op.info->Base();
-	CV2VCatalogTableCreateInfo create_info(schema, create_table);
+	auto clause_error = definition.CheckTableClauses(create_table);
+	if (clause_error.HasError()) {
+		clause_error.Throw();
+	}
+	CV2VCatalogTableCreateInfo create_info(context, schema, create_table);
 	auto write_stage = PlanWriteFiles(context, schema, nullptr, &create_info);
 	auto &result = planner
 	                   .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
@@ -3082,6 +3156,28 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_create_callback(duckdb_v2_vcatalog_
 	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.table_create_cb = callback; });
 }
 
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_clause_supported(duckdb_v2_vcatalog_handle vcatalog,
+                                                              DUCKDB_V2_VCATALOG_TABLE_CLAUSE clause, bool supported,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() {
+		auto &definition = Convert(vcatalog)->definition;
+		switch (clause) {
+		case DUCKDB_V2_VCATALOG_TABLE_CLAUSE_PARTITIONED_BY:
+			definition.partitioned_by = supported;
+			break;
+		case DUCKDB_V2_VCATALOG_TABLE_CLAUSE_SORTED_BY:
+			definition.sorted_by = supported;
+			break;
+		case DUCKDB_V2_VCATALOG_TABLE_CLAUSE_WITH_OPTIONS:
+			definition.with_options = supported;
+			break;
+		default:
+			throw duckdb::InvalidInputException("Unknown table clause.");
+		}
+	});
+}
+
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_drop_callback(duckdb_v2_vcatalog_handle vcatalog,
                                                            duckdb_v2_vcatalog_table_drop_callback_fn callback,
                                                            duckdb_v2_error_info_handle *err) {
@@ -3196,6 +3292,56 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_create_get_constraint(duckdb_v2_vcatalo
 			throw duckdb::InvalidInputException("Constraint index out of bounds.");
 		}
 		SetStringOut(sql, sql_length, constraints[index]);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_create_get_key_count(duckdb_v2_vcatalog_table_create_info_handle info,
+                                                              DUCKDB_V2_VCATALOG_TABLE_CLAUSE clause, idx_t *count,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(info)->GetKeys(clause).size(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_create_get_key(duckdb_v2_vcatalog_table_create_info_handle info,
+                                                        DUCKDB_V2_VCATALOG_TABLE_CLAUSE clause, idx_t index,
+                                                        const char **sql, idx_t *sql_length,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(sql);
+	DUCKDB_CHECK_ARG(sql_length);
+	return WithErrorHandler(err, [&]() {
+		auto &keys = Convert(info)->GetKeys(clause);
+		if (index >= keys.size()) {
+			throw duckdb::InvalidInputException("Key index out of bounds.");
+		}
+		SetStringOut(sql, sql_length, keys[index]);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_create_get_option_count(duckdb_v2_vcatalog_table_create_info_handle info,
+                                                                 idx_t *count, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(info)->options.size(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_create_get_option(duckdb_v2_vcatalog_table_create_info_handle info,
+                                                           idx_t index, const char **name, idx_t *name_length,
+                                                           duckdb_v2_value_handle *value,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(name);
+	DUCKDB_CHECK_ARG(name_length);
+	DUCKDB_CHECK_ARG(value);
+	*value = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &options = Convert(info)->options;
+		if (index >= options.size()) {
+			throw duckdb::InvalidInputException("Option index out of bounds.");
+		}
+		SetStringOut(name, name_length, options[index].first);
+		*value = Convert(new duckdb::Value(options[index].second));
 	});
 }
 

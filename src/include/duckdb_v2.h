@@ -23693,6 +23693,21 @@ typedef enum DUCKDB_V2_VCATALOG_ENTRY_KIND {
 	DUCKDB_V2_VCATALOG_ENTRY_KIND_MAX_ENUM = 0x7FFFFFFF,
 } DUCKDB_V2_VCATALOG_ENTRY_KIND;
 
+/*!
+ * A clause of `CREATE TABLE` that only some backing stores take, see `duckdb_v2_vcatalog_set_table_clause_supported()`.
+ */
+typedef enum DUCKDB_V2_VCATALOG_TABLE_CLAUSE {
+	//! `PARTITIONED BY (...)`: the keys the table is partitioned by, see `duckdb_v2_vcatalog_table_create_get_key()`.
+	DUCKDB_V2_VCATALOG_TABLE_CLAUSE_PARTITIONED_BY = 0,
+
+	//! `SORTED BY (...)`: the keys the table is sorted by, see `duckdb_v2_vcatalog_table_create_get_key()`.
+	DUCKDB_V2_VCATALOG_TABLE_CLAUSE_SORTED_BY = 1,
+
+	//! `WITH (name = value, ...)`: options of the table, see `duckdb_v2_vcatalog_table_create_get_option()`.
+	DUCKDB_V2_VCATALOG_TABLE_CLAUSE_WITH_OPTIONS = 2,
+	DUCKDB_V2_VCATALOG_TABLE_CLAUSE_MAX_ENUM = 0x7FFFFFFF,
+} DUCKDB_V2_VCATALOG_TABLE_CLAUSE;
+
 /* --- Struct forward declarations for vcatalog --- */
 
 /* --- Types for vcatalog --- */
@@ -24346,6 +24361,30 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_schema_drop_callback(
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_create_callback(
     duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_create_callback_fn callback,
     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets whether `CREATE TABLE` and `CREATE TABLE ... AS` in a database of the vcatalog's type take a clause. By default
+ * they take none: a statement with the clause fails as not supported before any callback runs. Once taken, the table
+ * create callback and the table modify plan callback of a `CREATE TABLE ... AS` read the clause from the table create
+ * info, with `duckdb_v2_vcatalog_table_create_get_key()` or `duckdb_v2_vcatalog_table_create_get_option()`, and fail
+ * for what the backing store cannot do, e.g. an unknown option.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to configure.
+ * @param clause The clause.
+ * @param supported Whether the clause is taken.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_clause_supported(duckdb_v2_vcatalog_handle vcatalog,
+                                                                           DUCKDB_V2_VCATALOG_TABLE_CLAUSE clause,
+                                                                           bool supported,
+                                                                           duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -25920,6 +25959,93 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_create_get_constraint_coun
 DUCKDB_C_API DUCKDB_V2_ERROR
 duckdb_v2_vcatalog_table_create_get_constraint(duckdb_v2_vcatalog_table_create_info_handle info, idx_t index,
                                                const char **sql, idx_t *sql_length, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves how many keys the `PARTITIONED BY` or the `SORTED BY` clause of the table to create gives, 0 without the
+ * clause. Fails for `VCATALOG_TABLE_CLAUSE_WITH_OPTIONS`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The table create info handle.
+ * @param clause `VCATALOG_TABLE_CLAUSE_PARTITIONED_BY` or `VCATALOG_TABLE_CLAUSE_SORTED_BY`.
+ * @param count Receives the number of keys.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_create_get_key_count(
+    duckdb_v2_vcatalog_table_create_info_handle info, DUCKDB_V2_VCATALOG_TABLE_CLAUSE clause, idx_t *count,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves a key of the `PARTITIONED BY` or the `SORTED BY` clause of the table to create, as SQL in DuckDB's dialect:
+ * an expression over the columns, e.g. `year(ts)` or `bucket(16, id)`, as `ALTER TABLE ... SET PARTITIONED BY` gives
+ * its keys. DuckDB does not bind the keys: the backing store interprets them. Fails if the index is out of bounds, and
+ * for `VCATALOG_TABLE_CLAUSE_WITH_OPTIONS`. The SQL is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The table create info handle.
+ * @param clause `VCATALOG_TABLE_CLAUSE_PARTITIONED_BY` or `VCATALOG_TABLE_CLAUSE_SORTED_BY`.
+ * @param index The index of the key, in `[0, count)`.
+ * @param sql Receives a borrowed pointer to the SQL of the key. Valid only for the duration of the callback.
+ * @param sql_length Receives the length of `*sql` in bytes. `*sql` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_create_get_key(duckdb_v2_vcatalog_table_create_info_handle info,
+                                                                     DUCKDB_V2_VCATALOG_TABLE_CLAUSE clause,
+                                                                     idx_t index, const char **sql, idx_t *sql_length,
+                                                                     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves how many options the `WITH (...)` clause of the table to create gives, 0 without the clause.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The table create info handle.
+ * @param count Receives the number of options.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_create_get_option_count(
+    duckdb_v2_vcatalog_table_create_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves an option of the `WITH (...)` clause of the table to create, in the order of the names. The value is a
+ * constant DuckDB evaluated as it evaluates the named parameters of a table function: `'format-version' = 2` gives an
+ * INTEGER, and a bare name such as `mode = fast` gives its text as a VARCHAR. Cast it to the type the option needs.
+ * Fails if the index is out of bounds. The name is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The table create info handle.
+ * @param index The index of the option, in `[0, count)`.
+ * @param name Receives a borrowed pointer to the name of the option, as the statement spells it. Valid only for the
+ * duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+ * @param value Receives the value of the option. Owned by the caller; destroy via `duckdb_v2_value_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_create_get_option(
+    duckdb_v2_vcatalog_table_create_info_handle info, idx_t index, const char **name, idx_t *name_length,
+    duckdb_v2_value_handle *value, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
