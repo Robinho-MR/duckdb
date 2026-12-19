@@ -1,0 +1,493 @@
+#include "duckdb/common/multi_file/multi_file_file_values.hpp"
+
+#include "duckdb/common/multi_file/multi_file_column_mapper.hpp"
+#include "duckdb/common/multi_file/multi_file_list.hpp"
+#include "duckdb/common/multi_file/multi_file_reader.hpp"
+#include "duckdb/common/multi_file/multi_file_states.hpp"
+#include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/function/partition_stats.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/table_filter.hpp"
+#include "duckdb/storage/statistics/base_statistics.hpp"
+#include "duckdb/storage/statistics/node_statistics.hpp"
+
+namespace duckdb {
+
+static const Value &GetOption(const OpenFileInfo &file, const char *name) {
+	D_ASSERT(MultiFileFileValues::HasOption(file, name));
+	return file.extended_info->options.find(name)->second;
+}
+
+// a VARIANT stores a MAP as a list of key/value structs: restore the given number of nested map levels
+static Value RestoreVariantMap(const Value &value, idx_t map_levels) {
+	if (map_levels == 0 || value.IsNull() || value.type().id() != LogicalTypeId::LIST) {
+		return value;
+	}
+	auto &entry_type = ListType::GetChildType(value.type());
+	if (entry_type.id() != LogicalTypeId::STRUCT || StructType::GetChildCount(entry_type) != 2 ||
+	    StructType::GetChildName(entry_type, 0).GetIdentifierName() != "key" ||
+	    StructType::GetChildName(entry_type, 1).GetIdentifierName() != "value") {
+		return value;
+	}
+	vector<Value> keys;
+	vector<Value> values;
+	for (auto &entry : ListValue::GetChildren(value)) {
+		auto &key_value = StructValue::GetChildren(entry);
+		keys.push_back(key_value[0]);
+		values.push_back(RestoreVariantMap(key_value[1], map_levels - 1));
+	}
+	auto value_type = values.empty() ? StructType::GetChildType(entry_type, 1) : values[0].type();
+	for (auto &entry_value : values) {
+		if (entry_value.type() != value_type) {
+			return value;
+		}
+	}
+	return Value::MAP(StructType::GetChildType(entry_type, 0), value_type, std::move(keys), std::move(values));
+}
+
+static Value UnpackVariant(const Value &value) {
+	if (value.type().id() == LogicalTypeId::VARIANT && !value.IsNull()) {
+		return VariantValue::GetValue(value);
+	}
+	return value;
+}
+
+case_insensitive_map_t<Value> MultiFileFileValues::GetColumnValues(const OpenFileInfo &file) {
+	case_insensitive_map_t<Value> result;
+	if (!HasOption(file, COLUMN_VALUES_OPTION)) {
+		return result;
+	}
+	auto values = RestoreVariantMap(UnpackVariant(GetOption(file, COLUMN_VALUES_OPTION)), 1);
+	auto &type = values.type();
+	switch (type.id()) {
+	case LogicalTypeId::STRUCT: {
+		auto &children = StructValue::GetChildren(values);
+		for (idx_t i = 0; i < children.size(); i++) {
+			result[StructType::GetChildName(type, i).GetIdentifierName()] = UnpackVariant(children[i]);
+		}
+		break;
+	}
+	case LogicalTypeId::MAP: {
+		for (auto &entry : MapValue::GetChildren(values)) {
+			auto &key_value = StructValue::GetChildren(entry);
+			if (key_value[0].IsNull()) {
+				throw InvalidInputException("The %s of file \"%s\" cannot have a NULL column name",
+				                            COLUMN_VALUES_OPTION, file.path);
+			}
+			result[key_value[0].ToString()] = UnpackVariant(key_value[1]);
+		}
+		break;
+	}
+	default:
+		throw InvalidInputException("The %s of file \"%s\" must be a STRUCT or a MAP of column name to value, not %s",
+		                            COLUMN_VALUES_OPTION, file.path, type.ToString());
+	}
+	return result;
+}
+
+bool MultiFileFileValues::HasColumnValue(const OpenFileInfo &file, const Identifier &column) {
+	if (!HasOption(file, COLUMN_VALUES_OPTION)) {
+		return false;
+	}
+	auto values = GetColumnValues(file);
+	return values.find(column.GetIdentifierName()) != values.end();
+}
+
+Value MultiFileFileValues::CastColumnValue(ClientContext &context, const OpenFileInfo &file, const string &column,
+                                           const Value &value, const LogicalType &type) {
+	if (value.type() == type) {
+		return value;
+	}
+	string error;
+	auto result = value.TryCastAs(context, type, &error);
+	if (!result) {
+		throw InvalidInputException("The %s of file \"%s\" give the value %s for column \"%s\", which cannot be cast "
+		                            "to its type %s",
+		                            COLUMN_VALUES_OPTION, file.path, value.ToSQLString(), column, type.ToString());
+	}
+	return std::move(*result);
+}
+
+optional_idx MultiFileFileValues::GetRowCount(const OpenFileInfo &file) {
+	if (!HasOption(file, ROW_COUNT_OPTION)) {
+		return optional_idx();
+	}
+	auto &value = GetOption(file, ROW_COUNT_OPTION);
+	string error;
+	auto count = UnpackVariant(value).DefaultTryCastAs(LogicalType::UBIGINT, &error);
+	if (!count || count->IsNull()) {
+		throw InvalidInputException("The %s of file \"%s\" must be a number of rows, not %s", ROW_COUNT_OPTION,
+		                            file.path, value.ToSQLString());
+	}
+	return UBigIntValue::Get(*count);
+}
+
+unique_ptr<BaseStatistics> MultiFileFileValues::GetColumnStatistics(ClientContext &context, const OpenFileInfo &file,
+                                                                    const Identifier &column, const LogicalType &type) {
+	if (!HasOption(file, COLUMN_STATISTICS_OPTION)) {
+		return nullptr;
+	}
+	MultiFileOptions file_options;
+	file_options.SetColumnStatistics(context.GetContext(), Identifier(COLUMN_STATISTICS_OPTION),
+	                                 RestoreVariantMap(UnpackVariant(GetOption(file, COLUMN_STATISTICS_OPTION)), 2));
+	return file_options.GetColumnStatistics(context.GetContext(), column, type);
+}
+
+optional_ptr<const MultiFileColumnDefinition>
+MultiFileFileValues::GetColumn(const MultiFileOptions &options, const vector<MultiFileColumnDefinition> &columns,
+                               column_t column_id) {
+	if (IsVirtualColumn(column_id)) {
+		return options.GetDeclaredVirtualColumn(column_id);
+	}
+	if (column_id >= columns.size()) {
+		return nullptr;
+	}
+	return &columns[column_id];
+}
+
+static void VerifyColumnValueNames(const OpenFileInfo &file, const case_insensitive_map_t<Value> &values,
+                                   const MultiFileOptions &options,
+                                   const vector<MultiFileColumnDefinition> &global_columns) {
+	for (auto &entry : values) {
+		bool found = false;
+		for (auto &column : global_columns) {
+			if (StringUtil::CIEquals(column.name.GetIdentifierName(), entry.first)) {
+				found = true;
+				break;
+			}
+		}
+		for (idx_t i = 0; !found && i < options.virtual_columns.size(); i++) {
+			found = StringUtil::CIEquals(options.virtual_columns[i].name.GetIdentifierName(), entry.first);
+		}
+		if (!found) {
+			throw InvalidInputException("The %s of file \"%s\" give a value for \"%s\", which is not a column of the "
+			                            "scan - nor a column declared by virtual_columns",
+			                            MultiFileFileValues::COLUMN_VALUES_OPTION, file.path, entry.first);
+		}
+	}
+}
+
+void MultiFileFileValues::AddConstants(ClientContext &context, MultiFileReaderData &reader_data,
+                                       const MultiFileOptions &options,
+                                       const vector<MultiFileColumnDefinition> &global_columns,
+                                       const vector<ColumnIndex> &global_column_ids) {
+	auto &file = reader_data.reader->file;
+	const bool has_values = HasOption(file, COLUMN_VALUES_OPTION);
+	if (!has_values && options.virtual_columns.empty()) {
+		return;
+	}
+	auto values = GetColumnValues(file);
+	VerifyColumnValueNames(file, values, options, global_columns);
+	for (idx_t i = 0; i < global_column_ids.size(); i++) {
+		auto &column_id = global_column_ids[i];
+		auto column = GetColumn(options, global_columns, column_id.GetPrimaryIndex());
+		if (!column) {
+			continue;
+		}
+		auto &name = column->name.GetIdentifierName();
+		auto entry = values.find(name);
+		if (entry == values.end()) {
+			if (IsVirtualColumn(column_id.GetPrimaryIndex())) {
+				// a declared virtual column the file gives no value for is NULL
+				reader_data.constant_map.Add(MultiFileGlobalIndex(i), Value(column->type));
+			}
+			continue;
+		}
+		if (column_id.HasChildren()) {
+			throw NotImplementedException(
+			    "The %s of file \"%s\" give a value for column \"%s\", of which the scan only "
+			    "reads a part - which is not supported",
+			    COLUMN_VALUES_OPTION, file.path, name);
+		}
+		auto &type = column_id.HasType() ? column_id.GetScanType() : column->type;
+		reader_data.constant_map.Add(MultiFileGlobalIndex(i),
+		                             CastColumnValue(context, file, name, entry->second, type));
+	}
+}
+
+static bool PrunesFile(FilterPropagateResult result) {
+	return result == FilterPropagateResult::FILTER_ALWAYS_FALSE ||
+	       result == FilterPropagateResult::FILTER_FALSE_OR_NULL;
+}
+
+bool MultiFileFileValues::CanSkipFile(ClientContext &context, const OpenFileInfo &file, const MultiFileOptions &options,
+                                      const vector<MultiFileColumnDefinition> &global_columns,
+                                      const vector<ColumnIndex> &global_column_ids, const TableFilterSet &filters) {
+	if (!HasPruningOptions(file) && options.virtual_columns.empty()) {
+		return false;
+	}
+	auto values = GetColumnValues(file);
+	const bool has_stats = HasOption(file, COLUMN_STATISTICS_OPTION);
+	for (auto &it : filters.ColumnFilters()) {
+		auto projection_idx = it.GetIndex().GetIndex();
+		if (projection_idx >= global_column_ids.size()) {
+			continue;
+		}
+		auto &column_id = global_column_ids[projection_idx];
+		if (column_id.HasChildren() || column_id.HasType()) {
+			continue;
+		}
+		auto column = GetColumn(options, global_columns, column_id.GetPrimaryIndex());
+		if (!column) {
+			continue;
+		}
+		auto &name = column->name.GetIdentifierName();
+		auto entry = values.find(name);
+		if (entry != values.end() || IsVirtualColumn(column_id.GetPrimaryIndex())) {
+			auto constant = entry != values.end() ? CastColumnValue(context, file, name, entry->second, column->type)
+			                                      : Value(column->type);
+			if (!EvaluateTableFilterAgainstConstant(context, it.Filter(), constant)) {
+				return true;
+			}
+			continue;
+		}
+		if (!has_stats) {
+			continue;
+		}
+		auto stats = GetColumnStatistics(context, file, column->name, column->type);
+		if (!stats) {
+			continue;
+		}
+		auto &expr_filter = ExpressionFilter::GetExpressionFilter(it.Filter(), "MultiFileFileValues::CanSkipFile");
+		if (PrunesFile(expr_filter.CheckStatistics(context, *stats))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+namespace {
+
+//! The columns of the scan a filter expression references, by projection index
+struct FilterColumn {
+	ProjectionIndex projection;
+	string name;
+	LogicalType type;
+	bool is_virtual;
+};
+
+struct FilterColumns {
+	vector<FilterColumn> columns;
+	//! Whether every column the filter references is a whole column of the scan
+	bool prunable = true;
+};
+
+} // namespace
+
+static void CollectFilterColumns(const Expression &expr, const MultiFileOptions &options,
+                                 const MultiFilePushdownInfo &info, FilterColumns &result) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto &colref = expr.Cast<BoundColumnRefExpression>();
+		auto binding = colref.Binding();
+		if (colref.Depth() != 0 || binding.table_index != info.table_index ||
+		    binding.column_index.GetIndex() >= info.column_indexes.size()) {
+			result.prunable = false;
+			return;
+		}
+		auto &column_index = info.column_indexes[binding.column_index.GetIndex()];
+		if (column_index.HasChildren() || column_index.HasType()) {
+			result.prunable = false;
+			return;
+		}
+		auto column_id = column_index.GetPrimaryIndex();
+		FilterColumn column;
+		column.projection = binding.column_index;
+		column.type = colref.GetReturnType();
+		column.is_virtual = IsVirtualColumn(column_id);
+		if (column.is_virtual) {
+			auto declared = options.GetDeclaredVirtualColumn(column_id);
+			if (!declared) {
+				result.prunable = false;
+				return;
+			}
+			column.name = declared->name.GetIdentifierName();
+		} else if (column_id < info.column_names.size()) {
+			column.name = info.column_names[column_id].GetIdentifierName();
+		} else {
+			result.prunable = false;
+			return;
+		}
+		for (auto &existing : result.columns) {
+			if (existing.projection == column.projection) {
+				return;
+			}
+		}
+		result.columns.push_back(std::move(column));
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(
+	    expr, [&](const Expression &child) { CollectFilterColumns(child, options, info, result); });
+}
+
+//! Replace the column references of a filter - with the result of the callback, which returns nullptr to keep one
+static void ReplaceColumnRefs(unique_ptr<Expression> &expr,
+                              const std::function<unique_ptr<Expression>(BoundColumnRefExpression &)> &replace) {
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto replacement = replace(expr->Cast<BoundColumnRefExpression>());
+		if (replacement) {
+			expr = std::move(replacement);
+		}
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(*expr,
+	                                      [&](unique_ptr<Expression> &child) { ReplaceColumnRefs(child, replace); });
+}
+
+static bool FilterPrunesFile(ClientContext &context, const OpenFileInfo &file, const Expression &filter,
+                             const FilterColumns &filter_columns, const case_insensitive_map_t<Value> &values) {
+	// a filter over columns the file gives values for is a constant for the file
+	bool all_constant = true;
+	for (auto &column : filter_columns.columns) {
+		if (!column.is_virtual && values.find(column.name) == values.end()) {
+			all_constant = false;
+			break;
+		}
+	}
+	if (all_constant) {
+		auto expr = filter.Copy();
+		ReplaceColumnRefs(expr, [&](BoundColumnRefExpression &colref) -> unique_ptr<Expression> {
+			for (auto &column : filter_columns.columns) {
+				if (column.projection != colref.Binding().column_index) {
+					continue;
+				}
+				auto entry = values.find(column.name);
+				auto value = entry == values.end() ? Value(column.type)
+				                                   : MultiFileFileValues::CastColumnValue(context, file, column.name,
+				                                                                          entry->second, column.type);
+				return make_uniq<BoundConstantExpression>(std::move(value));
+			}
+			return nullptr;
+		});
+		Value result;
+		if (!expr->IsFoldable() || !ExpressionExecutor::TryEvaluateScalar(context, *expr, result)) {
+			return false;
+		}
+		return result.IsNull() || !BooleanValue::Get(result.DefaultCastAs(LogicalType::BOOLEAN));
+	}
+	// the statistics of the file can prove a filter over a single column false
+	if (filter_columns.columns.size() != 1 ||
+	    !MultiFileFileValues::HasOption(file, MultiFileFileValues::COLUMN_STATISTICS_OPTION)) {
+		return false;
+	}
+	auto &column = filter_columns.columns[0];
+	auto stats = MultiFileFileValues::GetColumnStatistics(context, file, Identifier(column.name), column.type);
+	if (!stats) {
+		return false;
+	}
+	auto expr = filter.Copy();
+	ReplaceColumnRefs(expr, [&](BoundColumnRefExpression &colref) -> unique_ptr<Expression> {
+		return make_uniq<BoundReferenceExpression>(colref.GetReturnType(), 0ULL);
+	});
+	return PrunesFile(ExpressionFilter::CheckExpressionStatistics(&context, *expr, *stats));
+}
+
+bool MultiFileFileValues::PruneFiles(ClientContext &context, const MultiFileOptions &options,
+                                     MultiFilePushdownInfo &info, const vector<unique_ptr<Expression>> &filters,
+                                     vector<OpenFileInfo> &files) {
+	if (filters.empty() || files.empty()) {
+		return false;
+	}
+	vector<FilterColumns> filter_columns;
+	bool any_prunable = false;
+	for (auto &filter : filters) {
+		FilterColumns columns;
+		CollectFilterColumns(*filter, options, info, columns);
+		if (columns.columns.empty()) {
+			columns.prunable = false;
+		}
+		any_prunable = any_prunable || columns.prunable;
+		filter_columns.push_back(std::move(columns));
+	}
+	if (!any_prunable) {
+		return false;
+	}
+	vector<OpenFileInfo> remaining_files;
+	vector<bool> pruned_by(filters.size(), false);
+	for (auto &file : files) {
+		if (!HasPruningOptions(file) && options.virtual_columns.empty()) {
+			remaining_files.push_back(file);
+			continue;
+		}
+		auto values = GetColumnValues(file);
+		bool prune = false;
+		for (idx_t i = 0; i < filters.size() && !prune; i++) {
+			if (!filter_columns[i].prunable) {
+				continue;
+			}
+			if (FilterPrunesFile(context, file, *filters[i], filter_columns[i], values)) {
+				prune = true;
+				pruned_by[i] = true;
+			}
+		}
+		if (!prune) {
+			remaining_files.push_back(file);
+		}
+	}
+	if (remaining_files.size() == files.size()) {
+		return false;
+	}
+	for (idx_t i = 0; i < filters.size(); i++) {
+		if (!pruned_by[i]) {
+			continue;
+		}
+		if (!info.extra_info.file_filters.empty()) {
+			info.extra_info.file_filters += "\n";
+		}
+		info.extra_info.file_filters += filters[i]->ToString();
+	}
+	if (!info.extra_info.total_files.IsValid()) {
+		info.extra_info.total_files = files.size();
+	}
+	info.extra_info.filtered_files = remaining_files.size();
+	files = std::move(remaining_files);
+	return true;
+}
+
+bool MultiFileFileValues::TryGetRowCountPartitionStats(const MultiFileList &files,
+                                                       vector<PartitionStatistics> &result) {
+	if (files.GetExpandResult() == FileExpandResult::NO_FILES || !GetRowCount(files.GetFirstFile()).IsValid()) {
+		return false;
+	}
+	vector<PartitionStatistics> partitions;
+	idx_t row_start = 0;
+	for (auto &file : files.Files()) {
+		auto row_count = GetRowCount(file);
+		if (!row_count.IsValid()) {
+			return false;
+		}
+		PartitionStatistics partition;
+		partition.row_start = row_start;
+		partition.count = row_count.GetIndex();
+		partition.count_type = CountType::COUNT_EXACT;
+		row_start += partition.count;
+		partitions.push_back(std::move(partition));
+	}
+	result = std::move(partitions);
+	return true;
+}
+
+unique_ptr<NodeStatistics> MultiFileFileValues::TryGetRowCountCardinality(const MultiFileList &files, idx_t max_files) {
+	if (files.GetExpandResult() == FileExpandResult::NO_FILES || !GetRowCount(files.GetFirstFile()).IsValid()) {
+		return nullptr;
+	}
+	auto file_count = files.GetFileCount(max_files);
+	if (file_count.type != FileExpansionType::ALL_FILES_EXPANDED) {
+		return nullptr;
+	}
+	idx_t total = 0;
+	for (auto &file : files.Files()) {
+		auto row_count = GetRowCount(file);
+		if (!row_count.IsValid()) {
+			return nullptr;
+		}
+		total += row_count.GetIndex();
+	}
+	return make_uniq<NodeStatistics>(total, total);
+}
+
+} // namespace duckdb

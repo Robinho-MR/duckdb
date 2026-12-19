@@ -115,7 +115,8 @@
         "test/sql/optimizer/secure_view_statistics.test",
         "test/sql/window/test_window_agg_stats_propagation.test",
         "test/optimizer/statistics/statistics_cast_time_of_day.test",
-        "test/parquet/parquet_schema_time_of_day_cast.test"
+        "test/parquet/parquet_schema_time_of_day_cast.test",
+        "test/sql/multi_file/multi_file_file_values_pruning.test"
       ]
     }
   ]

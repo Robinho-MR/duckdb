@@ -1,4 +1,5 @@
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
+#include "duckdb/common/multi_file/multi_file_file_values.hpp"
 #include "duckdb/common/static_string_table.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/function/partition_stats.hpp"
@@ -132,7 +133,9 @@ void MultiFileReader::AddParameters(TableFunction &table_function, MultiFilePara
 			    .Add("hive_types_autocast", LogicalType::BOOLEAN)
 			    .Add("schema", LogicalTypeId::ANY)
 			    .Add("file_row_number", LogicalType::BOOLEAN)
-			    .Add("column_statistics", LogicalTypeId::ANY);
+			    .Add("column_statistics", LogicalTypeId::ANY)
+			    .Add("virtual_columns", LogicalTypeId::ANY)
+			    .Add("cast_mode", LogicalType::VARCHAR);
 		}
 		options.Add("allow_empty", LogicalType::BOOLEAN);
 	};
@@ -552,7 +555,9 @@ bool MultiFileReader::IsOption(const Identifier &key) {
 	                                                     "hive_type",
 	                                                     "bound_schema",
 	                                                     "schema",
-	                                                     "file_row_number"};
+	                                                     "file_row_number",
+	                                                     "virtual_columns",
+	                                                     "cast_mode"};
 	return StaticStringSet(OPTION_NAMES).Contains(key);
 }
 
@@ -657,6 +662,20 @@ bool MultiFileReader::ParseOption(const Identifier &key, const Value &val, Multi
 			throw InvalidInputException("Cannot use NULL as argument for %s", key);
 		}
 		options.file_row_number = BooleanValue::Get(val);
+	} else if (key == "virtual_columns") {
+		options.SetVirtualColumns(context, val);
+	} else if (key == "cast_mode") {
+		if (val.IsNull()) {
+			throw InvalidInputException("Cannot use NULL as argument for %s", key);
+		}
+		auto mode = StringUtil::Lower(StringValue::Get(val));
+		if (mode == "strict") {
+			options.try_cast = false;
+		} else if (mode == "try") {
+			options.try_cast = true;
+		} else {
+			throw InvalidInputException("cast_mode must be 'strict' or 'try', not '%s'", StringValue::Get(val));
+		}
 	} else {
 		throw InternalException("MultiFileReader::ParseOption: option %s is declared in IsOption but not parsed", key);
 	}
@@ -888,6 +907,13 @@ void MultiFileReader::FinalizeBind(MultiFileReaderData &reader_data, const Multi
 			name_map[column.name.GetIdentifierName()] = col_idx;
 		}
 	}
+	// the values the open options of the file give for its columns come first
+	MultiFileFileValues::AddConstants(context, reader_data, file_options, global_columns, global_column_ids);
+	unordered_set<idx_t> file_value_columns;
+	for (auto &entry : reader_data.constant_map) {
+		file_value_columns.insert(entry.column_idx.GetIndex());
+	}
+	reader_data.try_cast = file_options.try_cast;
 	std::map<string, string> hive_partitions;
 	bool hive_partitions_parsed = false;
 	Value pre_open_constant;
@@ -895,6 +921,9 @@ void MultiFileReader::FinalizeBind(MultiFileReaderData &reader_data, const Multi
 		auto global_idx = MultiFileGlobalIndex(i);
 		auto &col_id = global_column_ids[i];
 		auto column_id = col_id.GetPrimaryIndex();
+		if (file_value_columns.find(i) != file_value_columns.end()) {
+			continue;
+		}
 		if (TryResolvePreOpenConstant(column_id, filename, reader_data.reader->file_list_idx.GetIndex(), options,
 		                              file_options, context, hive_partitions, hive_partitions_parsed,
 		                              pre_open_constant)) {
@@ -1731,13 +1760,49 @@ unique_ptr<BaseStatistics> MultiFileOptions::GetColumnStatistics(Context &contex
 		}
 		auto target = DescendColumnStatistics(*result, path, 1);
 		if (!target) {
-			// checked at bind, see VerifyColumnStatistics
-			throw InternalException("column_statistics: '%s' names no part of column \"%s\"", key,
-			                        column_name.GetIdentifierName());
+			// checked at bind for the option of the scan (see VerifyColumnStatistics), not for those of a file
+			throw InvalidInputException("column_statistics: '%s' names no part of column \"%s\" of type %s", key,
+			                            column_name.GetIdentifierName(), type.ToString());
 		}
 		ApplyColumnStatistics(context, *target, key_value[1], key);
 	}
 	return result;
+}
+
+void MultiFileOptions::SetVirtualColumns(ClientContext &context, const Value &val) {
+	if (val.IsNull() || val.type().id() != LogicalTypeId::MAP ||
+	    MapType::KeyType(val.type()).id() != LogicalTypeId::VARCHAR ||
+	    MapType::ValueType(val.type()).id() != LogicalTypeId::VARCHAR) {
+		throw InvalidInputException("virtual_columns must be a MAP of column name to type name (MAP(VARCHAR, "
+		                            "VARCHAR)), not %s",
+		                            val.IsNull() ? string("NULL") : val.type().ToString());
+	}
+	virtual_columns.clear();
+	case_insensitive_set_t seen;
+	for (auto &entry : MapValue::GetChildren(val)) {
+		auto &key_value = StructValue::GetChildren(entry);
+		if (key_value[0].IsNull() || key_value[1].IsNull()) {
+			throw InvalidInputException("virtual_columns cannot have a NULL column name or type");
+		}
+		auto &name = StringValue::Get(key_value[0]);
+		if (!seen.insert(name).second) {
+			throw InvalidInputException("virtual_columns declares column \"%s\" more than once", name);
+		}
+		auto type = TransformStringToLogicalType(StringValue::Get(key_value[1]), context);
+		virtual_columns.emplace_back(Identifier(name), std::move(type));
+	}
+}
+
+column_t MultiFileOptions::GetDeclaredVirtualColumnId(idx_t index) {
+	return MultiFileReader::COLUMN_IDENTIFIER_DECLARED_VIRTUAL_START + index;
+}
+
+optional_ptr<const MultiFileColumnDefinition> MultiFileOptions::GetDeclaredVirtualColumn(column_t column_id) const {
+	if (column_id < MultiFileReader::COLUMN_IDENTIFIER_DECLARED_VIRTUAL_START ||
+	    column_id - MultiFileReader::COLUMN_IDENTIFIER_DECLARED_VIRTUAL_START >= virtual_columns.size()) {
+		return nullptr;
+	}
+	return &virtual_columns[column_id - MultiFileReader::COLUMN_IDENTIFIER_DECLARED_VIRTUAL_START];
 }
 
 bool MultiFileOptions::AnySet() const {

@@ -1,0 +1,222 @@
+# name: test/sql/multi_file/multi_file_file_values_pruning.test
+# description: Test skipping files by the column values and statistics their open options give, and counting rows by their row_count
+# group: [multi_file]
+
+require parquet
+
+statement ok
+COPY (SELECT i, i * 10 AS v FROM range(10) t(i)) TO '{TEST_DIR}/file_values_pruning_1.parquet'
+
+statement ok
+COPY (SELECT i + 10 AS i, i * 10 AS v FROM range(10) t(i)) TO '{TEST_DIR}/file_values_pruning_2.parquet'
+
+statement ok
+COPY (SELECT i + 20 AS i, i * 10 AS v FROM range(10) t(i)) TO '{TEST_DIR}/file_values_pruning_3.parquet'
+
+statement ok
+SET VARIABLE pruning_schema = MAP {
+	'i': {name: 'i', type: 'BIGINT', default_value: NULL},
+	'v': {name: 'v', type: 'BIGINT', default_value: NULL},
+	'part': {name: 'part', type: 'INTEGER', default_value: NULL}
+}
+
+statement ok
+SET VARIABLE pruning_files = [
+	{'filename': '{TEST_DIR}/file_values_pruning_1.parquet', 'column_values': {'part': 1, 'snapshot_id': 100},
+	 'column_statistics': MAP {'i': MAP {'min': '0', 'max': '9', 'null_count': '0'}}},
+	{'filename': '{TEST_DIR}/file_values_pruning_2.parquet', 'column_values': {'part': 2, 'snapshot_id': 200},
+	 'column_statistics': MAP {'i': MAP {'min': '10', 'max': '19', 'null_count': '0'}}},
+	{'filename': '{TEST_DIR}/file_values_pruning_3.parquet', 'column_values': {'part': 3, 'snapshot_id': 300},
+	 'column_statistics': MAP {'i': MAP {'min': '20', 'max': '29', 'null_count': '0'}}}
+]
+
+statement ok
+CREATE MACRO pruning_scan() AS TABLE
+SELECT *, snapshot_id FROM read_parquet(getvariable('pruning_files'), schema = getvariable('pruning_schema'),
+                                        virtual_columns = MAP {'snapshot_id': 'BIGINT'})
+
+# static filters on column values: the files are pruned while the query is planned, as EXPLAIN shows
+query II
+EXPLAIN SELECT * FROM pruning_scan() WHERE part = 2
+----
+physical_plan	<REGEX>:.*File Filters:.*part = 2.*Scanning Files:.*1\/3.*
+
+query I
+SELECT sum(i) FROM pruning_scan() WHERE part = 2
+----
+145
+
+query II
+EXPLAIN SELECT * FROM pruning_scan() WHERE part IN (1, 3)
+----
+physical_plan	<REGEX>:.*Scanning Files:.*2\/3.*
+
+query II
+EXPLAIN SELECT * FROM pruning_scan() WHERE snapshot_id > 250
+----
+physical_plan	<REGEX>:.*Scanning Files:.*1\/3.*
+
+query I
+SELECT count(*) FROM pruning_scan() WHERE snapshot_id > 250
+----
+10
+
+# ... and on the statistics of the files
+query II
+EXPLAIN SELECT * FROM pruning_scan() WHERE i > 25
+----
+physical_plan	<REGEX>:.*File Filters:.*Scanning Files:.*1\/3.*
+
+query I
+SELECT sum(i) FROM pruning_scan() WHERE i > 25
+----
+110
+
+query II
+EXPLAIN SELECT * FROM pruning_scan() WHERE i BETWEEN 5 AND 12
+----
+physical_plan	<REGEX>:.*Scanning Files:.*2\/3.*
+
+query I
+SELECT count(*) FROM pruning_scan() WHERE i BETWEEN 5 AND 12
+----
+8
+
+# a filter nothing is known about prunes nothing
+query II
+EXPLAIN SELECT * FROM pruning_scan() WHERE v = 50
+----
+physical_plan	<!REGEX>:.*Scanning Files:.*
+
+# filters that only become known while the query runs (a join, a subquery) skip the files when they are opened
+statement ok
+CREATE TABLE pruning_parts AS SELECT 3 AS p
+
+query II
+EXPLAIN ANALYZE SELECT sum(i) FROM pruning_scan() WHERE part = (SELECT max(p) FROM pruning_parts)
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 1[^0-9].*
+
+query I
+SELECT sum(i) FROM pruning_scan() WHERE part = (SELECT max(p) FROM pruning_parts)
+----
+245
+
+query II
+EXPLAIN ANALYZE SELECT sum(i) FROM pruning_scan() WHERE i = (SELECT max(p) * 5 FROM pruning_parts)
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 1[^0-9].*
+
+query I
+SELECT sum(i) FROM pruning_scan() WHERE i = (SELECT max(p) * 5 FROM pruning_parts)
+----
+15
+
+query II
+EXPLAIN ANALYZE SELECT sum(i) FROM pruning_scan() t JOIN pruning_parts ON t.part = pruning_parts.p
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 1[^0-9].*
+
+query I
+SELECT sum(i) FROM pruning_scan() t JOIN pruning_parts ON t.part = pruning_parts.p
+----
+245
+
+# statistics that do not parse are an error when they are used
+statement error
+SELECT count(*) FROM read_parquet([{'filename': '{TEST_DIR}/file_values_pruning_1.parquet', 'column_statistics': MAP {'i': MAP {'min': 'abc', 'max': 'def'}}}]) WHERE i > 5
+----
+Could not convert string 'abc' to INT64
+
+statement error
+SELECT count(*) FROM read_parquet([{'filename': '{TEST_DIR}/file_values_pruning_1.parquet', 'column_statistics': 42}]) WHERE i > 5
+----
+<REGEX>:Invalid Input Error:.*column_statistics" must be a MAP.*
+
+# row_count: count(*) is answered from the row counts of the files, without reading them. The row counts here are
+# deliberately not those of the files, to show where the answer comes from
+query I
+SELECT count(*) FROM read_parquet([
+	{'filename': '{TEST_DIR}/file_values_pruning_1.parquet', 'row_count': 100},
+	{'filename': '{TEST_DIR}/file_values_pruning_2.parquet', 'row_count': 200}
+])
+----
+300
+
+# a file that does not exist is never opened
+query I
+SELECT count(*) FROM read_parquet([
+	{'filename': '{TEST_DIR}/file_values_pruning_1.parquet', 'row_count': 10},
+	{'filename': '{TEST_DIR}/file_values_pruning_does_not_exist.parquet', 'row_count': 5}
+])
+----
+15
+
+# the row count of a file with a filter query counts the rows the query keeps - the metadata of the file cannot
+query I
+SELECT count(*) FROM read_parquet([
+	{'filename': '{TEST_DIR}/file_values_pruning_1.parquet', 'row_count': 3, 'filter_query': 'SELECT 2::BIGINT, 5::BIGINT, NULL::BIT'},
+	{'filename': '{TEST_DIR}/file_values_pruning_2.parquet', 'row_count': 10}
+])
+----
+13
+
+# when a file has no row count, the files are scanned
+query I
+SELECT count(*) FROM read_parquet([
+	{'filename': '{TEST_DIR}/file_values_pruning_1.parquet', 'row_count': 100},
+	{'filename': '{TEST_DIR}/file_values_pruning_2.parquet', 'row_count': NULL}
+])
+----
+20
+
+# a filter needs the rows
+query I
+SELECT count(*) FROM read_parquet([
+	{'filename': '{TEST_DIR}/file_values_pruning_1.parquet', 'row_count': 100},
+	{'filename': '{TEST_DIR}/file_values_pruning_2.parquet', 'row_count': 200}
+]) WHERE i > 15
+----
+4
+
+# the row counts are the cardinality of the scan
+query II
+EXPLAIN SELECT * FROM read_parquet([
+	{'filename': '{TEST_DIR}/file_values_pruning_1.parquet', 'row_count': 1000},
+	{'filename': '{TEST_DIR}/file_values_pruning_2.parquet', 'row_count': 2000}
+])
+----
+physical_plan	<REGEX>:.*~3,000 rows.*
+
+statement error
+SELECT count(*) FROM read_parquet([{'filename': '{TEST_DIR}/file_values_pruning_1.parquet', 'row_count': 'many'}])
+----
+<REGEX>:Invalid Input Error:.*row_count of file.*must be a number of rows.*
+
+# the same for CSV
+statement ok
+COPY (SELECT i, i * 10 AS v FROM range(10) t(i)) TO '{TEST_DIR}/file_values_pruning_1.csv'
+
+statement ok
+COPY (SELECT i + 10 AS i, i * 10 AS v FROM range(10) t(i)) TO '{TEST_DIR}/file_values_pruning_2.csv'
+
+statement ok
+SET VARIABLE pruning_csv_files = [
+	{'filename': '{TEST_DIR}/file_values_pruning_1.csv', 'column_values': {'part': 1}, 'row_count': 10},
+	{'filename': '{TEST_DIR}/file_values_pruning_2.csv', 'column_values': {'part': 2}, 'row_count': 10}
+]
+
+query II
+EXPLAIN SELECT * FROM read_csv(getvariable('pruning_csv_files'), schema = getvariable('pruning_schema')) WHERE part = 2
+----
+physical_plan	<REGEX>:.*File Filters:.*part = 2.*Scanning Files:.*1\/2.*
+
+query I
+SELECT sum(i) FROM read_csv(getvariable('pruning_csv_files'), schema = getvariable('pruning_schema')) WHERE part = 2
+----
+145
+
+query I
+SELECT count(*) FROM read_csv(getvariable('pruning_csv_files'), schema = getvariable('pruning_schema'))
+----
+20

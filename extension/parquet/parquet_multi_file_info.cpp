@@ -250,14 +250,20 @@ static vector<PartitionStatistics> GetCachedPartitionStats(ClientContext &contex
 	}
 
 	// all caches are valid! we can return the partition stats
+	bool has_column_values = false;
+	for (auto &file : bind_data.file_list->Files()) {
+		has_column_values =
+		    has_column_values || MultiFileFileValues::HasOption(file, MultiFileFileValues::COLUMN_VALUES_OPTION);
+	}
 	for (auto &cache : cached_metadata) {
 		if (bind_data.file_options.union_by_name || !parquet_options) {
 			ParquetReader::GetPartitionStats(cache.metadata->metadata->file_metadata, result);
 			continue;
 		}
 		auto reader = ParquetReader::CreateMetadataReader(context, *parquet_options, cache.metadata);
-		// Column accessors address physical ordinals and types, not the mapped output or generated roles.
-		if (!bind_data.HasIdentityMapping(reader->GetColumns())) {
+		// Column accessors address physical ordinals and types, not the mapped output or generated roles - nor the
+		// columns a file gives values for in its open options
+		if (has_column_values || !bind_data.HasIdentityMapping(reader->GetColumns())) {
 			ParquetReader::GetPartitionStats(cache.metadata->metadata->file_metadata, result);
 			continue;
 		}
@@ -282,6 +288,11 @@ static vector<PartitionStatistics> GetCachedPartitionStats(ClientContext &contex
 static vector<PartitionStatistics> ParquetMultiFileGetPartitionStats(ClientContext &context,
                                                                      GetPartitionStatsInput &input) {
 	auto &bind_data = input.bind_data->Cast<MultiFileBindData>();
+	vector<PartitionStatistics> row_count_partitions;
+	if (MultiFileFileValues::TryGetRowCountPartitionStats(*bind_data.file_list, row_count_partitions)) {
+		// the files give the number of rows the scan reads from them in their open options
+		return row_count_partitions;
+	}
 	if (bind_data.file_list->GetExpandResult() == FileExpandResult::SINGLE_FILE) {
 		if (TableFunctionQueryFilter::HasFilterQuery(bind_data.file_list->GetFirstFile())) {
 			// the filter query decides which rows are scanned - the metadata does not tell how many the scan produces
@@ -296,6 +307,11 @@ static vector<PartitionStatistics> ParquetMultiFileGetPartitionStats(ClientConte
 			auto &file = *bind_data.union_readers[0];
 			identity = bind_data.HasIdentityMapping(
 			    MultiFileColumnDefinition::ColumnsFromNamesAndTypes(StringsToIdentifiers(file.names), file.types));
+		}
+		if (MultiFileFileValues::HasOption(bind_data.file_list->GetFirstFile(),
+		                                   MultiFileFileValues::COLUMN_VALUES_OPTION)) {
+			// columns the file gives values for are not read from it - its row groups do not describe them
+			identity = false;
 		}
 		if (!identity) {
 			for (auto &partition : result) {
