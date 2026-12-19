@@ -876,6 +876,48 @@ TEST_CASE("Test that a linked extension loaded from a file is not loaded again f
 	}
 }
 
+TEST_CASE("Test that autoloading a linked extension does not install it", "[api]") {
+	// the autoinstall repository does not exist, so any install from it fails
+	auto make_db = []() {
+		DBConfig config;
+		config.options.load_extensions = false;
+		config.SetOptionByName("autoinstall_known_extensions", true);
+		config.SetOptionByName("autoload_known_extensions", true);
+		config.SetOptionByName("autoinstall_extension_repository",
+		                       TestCreatePath("autoload_linked_missing_repository"));
+		return make_uniq<DuckDB>(nullptr, &config);
+	};
+	{
+		auto db = make_db();
+		bool linked = false;
+		for (auto &entry : DBConfig::GetConfig(*db->instance).linked_extensions) {
+			linked = linked || entry.name == "json";
+		}
+		if (!linked) {
+			return;
+		}
+	}
+
+	SECTION("from the database") {
+		auto db = make_db();
+		REQUIRE_NOTHROW(ExtensionHelper::AutoLoadExtension(*db->instance, "json"));
+		REQUIRE(db->instance->ExtensionIsLoaded("json"));
+	}
+
+	SECTION("from a client context") {
+		auto db = make_db();
+		Connection con(*db);
+		REQUIRE(ExtensionHelper::TryAutoLoadExtension(*con.context, "json"));
+		REQUIRE(db->instance->ExtensionIsLoaded("json"));
+	}
+
+	SECTION("trying from the database") {
+		auto db = make_db();
+		REQUIRE(ExtensionHelper::TryAutoLoadExtension(*db->instance, "json"));
+		REQUIRE(db->instance->ExtensionIsLoaded("json"));
+	}
+}
+
 TEST_CASE("Loaded extension matches repo by name and identity", "[api]") {
 	// keep test and directory names short so the paths stay within the Windows loader's limit
 	auto repository_directory = TestCreatePath("li_repo");
