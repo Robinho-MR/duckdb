@@ -114,7 +114,24 @@ Value MultiFileFileValues::CastColumnValue(ClientContext &context, const OpenFil
 	return std::move(*result);
 }
 
+static void ClearFieldIds(vector<MultiFileColumnDefinition> &columns) {
+	for (auto &column : columns) {
+		column.identifier = Value();
+		ClearFieldIds(column.children);
+	}
+}
+
 void MultiFileFileValues::ApplyFieldIds(BaseFileReader &reader) {
+	if (HasOption(reader.file, REPLACE_FIELD_IDS_OPTION)) {
+		auto replace = UnpackVariant(GetOption(reader.file, REPLACE_FIELD_IDS_OPTION));
+		if (replace.type().id() != LogicalTypeId::BOOLEAN) {
+			throw InvalidInputException("The %s of file \"%s\" must be a BOOLEAN, not %s", REPLACE_FIELD_IDS_OPTION,
+			                            reader.file.path, replace.type().ToString());
+		}
+		if (BooleanValue::Get(replace)) {
+			ClearFieldIds(reader.columns);
+		}
+	}
 	if (!HasOption(reader.file, FIELD_IDS_OPTION)) {
 		return;
 	}
@@ -150,7 +167,8 @@ void MultiFileFileValues::ApplyFieldIds(BaseFileReader &reader) {
 			}
 			columns = &column->children;
 		}
-		if (column) {
+		// the field id the file gives a column wins
+		if (column && column->identifier.IsNull()) {
 			column->identifier = Value::INTEGER(key_value[1].GetValue<int32_t>());
 		}
 	}
