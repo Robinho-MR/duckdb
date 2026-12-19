@@ -307,6 +307,16 @@ struct GlobalWriteCSVData : public GlobalFunctionData {
 		file_writer->Close();
 	}
 
+	//! The bytes of the file as stored, once it is closed
+	idx_t StoredSize() const {
+		return file_writer->GetTotalWritten();
+	}
+
+	//! The rows written to the file
+	atomic<idx_t> row_count {0};
+	//! Where RETURN_STATS reads the statistics of the file
+	optional_ptr<CopyFunctionFileStatistics> written_statistics;
+
 private:
 	static unique_ptr<CompressedFileWriter> OpenCompressedWriter(ClientContext &context,
 	                                                             const FileCompressionType &compression,
@@ -367,6 +377,7 @@ static void WriteCSVSink(ExecutionContext &context, const FunctionData &bind_dat
 
 	WriteCSVChunkInternal(global_state.GetWriter(), local_data.writer_local_state, local_data.cast_chunk, input,
 	                      local_data.executor);
+	global_state.row_count += input.size();
 }
 
 //===--------------------------------------------------------------------===//
@@ -394,6 +405,18 @@ void WriteCSVFinalize(ClientContext &context, const FunctionData &bind_data, Glo
 		writer.WriteRawString(writer.writer_options.newline);
 	}
 	global_state.Close();
+	if (global_state.written_statistics) {
+		global_state.written_statistics->row_count = global_state.row_count;
+		global_state.written_statistics->file_size_bytes = global_state.StoredSize();
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// Written Statistics
+//===--------------------------------------------------------------------===//
+static void WriteCSVGetWrittenStatistics(ClientContext &context, const FunctionData &bind_data,
+                                         GlobalFunctionData &gstate, CopyFunctionFileStatistics &statistics) {
+	gstate.Cast<GlobalWriteCSVData>().written_statistics = &statistics;
 }
 
 //===--------------------------------------------------------------------===//
@@ -417,6 +440,8 @@ struct WriteCSVBatchData : public PreparedBatchData {
 
 	//! The thread-local buffer to write data into
 	unique_ptr<CSVWriterState> writer_local_state;
+	//! The rows the batch holds, counted for the file it is flushed to
+	idx_t row_count = 0;
 };
 
 unique_ptr<PreparedBatchData> WriteCSVPrepareBatch(ClientContext &context, const FunctionData &bind_data,
@@ -441,6 +466,7 @@ unique_ptr<PreparedBatchData> WriteCSVPrepareBatch(ClientContext &context, const
 	for (auto &chunk : collection->Chunks()) {
 		WriteCSVChunkInternal(global_state.GetWriter(), *batch->writer_local_state, cast_chunk, chunk, executor);
 	}
+	batch->row_count = collection->Count();
 	return std::move(batch);
 }
 
@@ -452,6 +478,7 @@ void WriteCSVFlushBatch(ClientContext &context, const FunctionData &bind_data, G
 	auto &csv_batch = batch.Cast<WriteCSVBatchData>();
 	auto &global_state = gstate.Cast<GlobalWriteCSVData>();
 	global_state.Flush(*csv_batch.writer_local_state);
+	global_state.row_count += csv_batch.row_count;
 	global_state.StoreLocalState(std::move(csv_batch.writer_local_state));
 }
 
@@ -477,6 +504,7 @@ void CSVCopyFunction::RegisterFunction(BuiltinFunctions &set) {
 	info.prepare_batch = WriteCSVPrepareBatch;
 	info.flush_batch = WriteCSVFlushBatch;
 	info.file_size_bytes = WriteCSVFileSizeBytes;
+	info.copy_to_get_written_statistics = WriteCSVGetWrittenStatistics;
 
 	info.copy_from_bind = TableFunctionMultiFileWrapper::MultiFileBindCopy;
 	info.copy_from_function = ReadCSVTableFunction::GetFunction();

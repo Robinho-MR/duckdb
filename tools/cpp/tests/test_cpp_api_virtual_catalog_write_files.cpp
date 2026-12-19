@@ -117,6 +117,10 @@ public:
 		info.SetRowId();
 		info.SetScanFunction(scan);
 		tables["events"] = std::make_unique<LakeTable>(*this, info, this->root + "/events", "parquet");
+		VirtualTableInfo notes_info("notes");
+		notes_info.AddColumn("id", factory.ParseType("BIGINT"));
+		notes_info.SetScanFunction(scan);
+		tables["notes"] = std::make_unique<LakeTable>(*this, notes_info, this->root + "/notes", "csv");
 		VirtualTableInfo broken_info("broken");
 		broken_info.AddColumn("id", factory.ParseType("BIGINT"));
 		broken_info.SetScanFunction(scan);
@@ -345,6 +349,20 @@ TEST_CASE("Stable C++API: virtual catalog inserts write files", "[cpp_api][cpp_a
 		REQUIRE_THROWS_WITH(conn.Execute("CREATE TABLE lake.sorted SORTED BY (a) AS SELECT 1 AS a").Drain(),
 		                    Catch::Contains("SORTED BY is not supported"));
 		REQUIRE(lake_observed.create_table_as_plans == 1);
+	}
+
+	SECTION("an insert writes CSV files") {
+		REQUIRE(LakeQueryBigint(conn, "INSERT INTO lake.notes SELECT range FROM range(50)") == 50);
+		REQUIRE_FALSE(lake_observed.files.empty());
+		idx_t rows = 0;
+		for (auto &file : lake_observed.files) {
+			REQUIRE(file.path.find(lake_root + "/notes/data_") == 0);
+			REQUIRE(file.file_size > 0);
+			REQUIRE(file.column_statistics.empty());
+			rows += file.row_count;
+		}
+		REQUIRE(rows == 50);
+		REQUIRE(LakeQueryBigint(conn, "SELECT sum(id)::BIGINT FROM read_csv(" + LakeFileList() + ")") == 1225);
 	}
 
 	SECTION("the write stage fails the statement") {

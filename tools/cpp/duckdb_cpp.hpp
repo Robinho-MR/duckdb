@@ -10375,6 +10375,7 @@ public:
 		std::string path;
 		idx_t row_count = 0;
 		idx_t file_size = 0;
+		/// 0 for a format without a footer, such as csv.
 		idx_t footer_size = 0;
 		/// Statistics by quoted column path, e.g. `"s"."a"`, then by name, e.g. `min`, `max`, `null_count`, as text.
 		std::map<std::string, std::map<std::string, std::string>> column_statistics;
