@@ -2334,8 +2334,14 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_modify_begin_callback)
 	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_modify_begin_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_modify_combine_callback)
+	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_modify_combine_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_modify_finalize_callback)
 	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_modify_finalize_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_modify_init_local_callback)
+	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_modify_init_local_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_modify_sink_callback)
 	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_modify_sink_callback_fn callback,
@@ -2358,18 +2364,39 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_begin_get_kind)
 	(duckdb_v2_vcatalog_table_modify_begin_info_handle info, DUCKDB_V2_VCATALOG_TABLE_MODIFICATION *kind,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_begin_preserves_order)
+	(duckdb_v2_vcatalog_table_modify_begin_info_handle info, bool *preserves_order, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_begin_set_column_type)
 	(duckdb_v2_vcatalog_table_modify_begin_info_handle info, idx_t position, duckdb_v2_logical_type_handle type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_begin_set_max_threads)
+	(duckdb_v2_vcatalog_table_modify_begin_info_handle info, idx_t max_threads, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_begin_set_state)
 	(duckdb_v2_vcatalog_table_modify_begin_info_handle info, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_combine_get_local_state)
+	(duckdb_v2_vcatalog_table_modify_combine_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_combine_get_state)
+	(duckdb_v2_vcatalog_table_modify_combine_info_handle info, void **data, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_finalize_get_state)
 	(duckdb_v2_vcatalog_table_modify_finalize_info_handle info, void **data, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_finalize_set_row_count)
 	(duckdb_v2_vcatalog_table_modify_finalize_info_handle info, idx_t count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_init_local_get_state)
+	(duckdb_v2_vcatalog_table_modify_init_local_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_init_local_set_local_state)
+	(duckdb_v2_vcatalog_table_modify_init_local_info_handle info, duckdb_v2_opaque *data,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_sink_add_task)
+	(duckdb_v2_vcatalog_table_modify_sink_info_handle info, duckdb_v2_vcatalog_table_modify_task_callback_fn task,
+	 duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_sink_get_batch_index)
+	(duckdb_v2_vcatalog_table_modify_sink_info_handle info, idx_t *batch_index, idx_t *min_batch_index,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_sink_get_chunk)
 	(duckdb_v2_vcatalog_table_modify_sink_info_handle info, duckdb_v2_data_chunk_handle *chunk,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_sink_get_local_state)
+	(duckdb_v2_vcatalog_table_modify_sink_info_handle info, void **data, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_sink_get_state)
 	(duckdb_v2_vcatalog_table_modify_sink_info_handle info, void **data, duckdb_v2_error_info_handle *err);
 #endif
@@ -5345,8 +5372,16 @@ typedef struct {
 	duckdb_ext_api.duckdb_v2_vcatalog_set_table_modify_begin_callback
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_set_table_modify_combine_callback                                                           \
+	duckdb_ext_api.duckdb_v2_vcatalog_set_table_modify_combine_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_set_table_modify_finalize_callback                                                          \
 	duckdb_ext_api.duckdb_v2_vcatalog_set_table_modify_finalize_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_set_table_modify_init_local_callback                                                        \
+	duckdb_ext_api.duckdb_v2_vcatalog_set_table_modify_init_local_callback
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_set_table_modify_sink_callback                                                              \
@@ -5379,11 +5414,27 @@ typedef struct {
 #define duckdb_v2_vcatalog_table_modify_begin_get_kind duckdb_ext_api.duckdb_v2_vcatalog_table_modify_begin_get_kind
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_begin_preserves_order                                                          \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_begin_preserves_order
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_table_modify_begin_set_column_type                                                          \
 	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_begin_set_column_type
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_begin_set_max_threads                                                          \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_begin_set_max_threads
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_table_modify_begin_set_state duckdb_ext_api.duckdb_v2_vcatalog_table_modify_begin_set_state
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_combine_get_local_state                                                        \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_combine_get_local_state
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_combine_get_state                                                              \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_combine_get_state
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_table_modify_finalize_get_state                                                             \
@@ -5394,7 +5445,26 @@ typedef struct {
 	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_finalize_set_row_count
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_init_local_get_state                                                           \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_init_local_get_state
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_init_local_set_local_state                                                     \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_init_local_set_local_state
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_sink_add_task duckdb_ext_api.duckdb_v2_vcatalog_table_modify_sink_add_task
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_sink_get_batch_index                                                           \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_sink_get_batch_index
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_table_modify_sink_get_chunk duckdb_ext_api.duckdb_v2_vcatalog_table_modify_sink_get_chunk
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_sink_get_local_state                                                           \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_sink_get_local_state
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_table_modify_sink_get_state duckdb_ext_api.duckdb_v2_vcatalog_table_modify_sink_get_state

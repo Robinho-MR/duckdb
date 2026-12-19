@@ -1,6 +1,7 @@
 #include "test_capi_v2.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -771,6 +772,215 @@ TEST_CASE("V2 vcatalog modify: modifications need the callbacks", "[capi_v2][vca
 	REQUIRE(duckdb_v2_vcatalog_set_table_modify_sink_callback(nullptr, ModifySink, nullptr) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_table_modify_finalize_callback(nullptr, ModifyFinalize, nullptr) !=
 	        DUCKDB_V2_ERROR_NONE);
+}
+
+// --- Parallel modifications: the sink callbacks of several threads, a local state each ---
+
+struct ParallelObserved {
+	std::atomic<idx_t> inits {0};
+	std::atomic<idx_t> combines {0};
+	std::atomic<idx_t> locals_destroyed {0};
+	std::atomic<idx_t> combined_rows {0};
+	std::atomic<idx_t> batches_with_index {0};
+	std::atomic<idx_t> batches_refused_index {0};
+	std::atomic<idx_t> tasks_run {0};
+	std::atomic<bool> bad_batch_index {false};
+	std::atomic<bool> state_mismatch {false};
+	bool preserves_order = false;
+	bool refused_zero_threads = false;
+	bool block_once = false;
+};
+ParallelObserved *parallel_observed = nullptr;
+
+struct ParallelLocal {
+	void *modify_state;
+	idx_t rows = 0;
+	bool blocked = false;
+};
+
+void DestroyParallelLocal(void *ptr) {
+	parallel_observed->locals_destroyed++;
+	delete static_cast<ParallelLocal *>(ptr);
+}
+
+void ParallelBegin(duckdb_v2_vcatalog_table_modify_begin_info_handle info, duckdb_v2_vcatalog_database_handle database,
+                   duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_entry_handle table,
+                   duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	ModifyBegin(info, database, transaction, table, context, err);
+	bool preserves_order = false;
+	if (duckdb_v2_vcatalog_table_modify_begin_preserves_order(info, &preserves_order, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	parallel_observed->preserves_order = preserves_order;
+	parallel_observed->refused_zero_threads =
+	    duckdb_v2_vcatalog_table_modify_begin_set_max_threads(info, 0, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID;
+	duckdb_v2_vcatalog_table_modify_begin_set_max_threads(info, 4, err);
+}
+
+void ParallelInitLocal(duckdb_v2_vcatalog_table_modify_init_local_info_handle info, duckdb_v2_vcatalog_database_handle,
+                       duckdb_v2_vcatalog_transaction_handle, duckdb_v2_vcatalog_entry_handle, duckdb_v2_context_handle,
+                       duckdb_v2_error_info_handle *err) {
+	void *state = nullptr;
+	if (duckdb_v2_vcatalog_table_modify_init_local_get_state(info, &state, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	parallel_observed->inits++;
+	duckdb_v2_opaque local = {new ParallelLocal {state}, DestroyParallelLocal, nullptr};
+	duckdb_v2_vcatalog_table_modify_init_local_set_local_state(info, &local, err);
+}
+
+void CountTask(void *, duckdb_v2_error_info_handle *) {
+	parallel_observed->tasks_run++;
+}
+
+void ParallelSink(duckdb_v2_vcatalog_table_modify_sink_info_handle info, duckdb_v2_vcatalog_database_handle database,
+                  duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_entry_handle table,
+                  duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	void *state = nullptr;
+	void *local_ptr = nullptr;
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	idx_t size = 0;
+	if (duckdb_v2_vcatalog_table_modify_sink_get_state(info, &state, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_table_modify_sink_get_local_state(info, &local_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_table_modify_sink_get_chunk(info, &chunk, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_chunk_get_size(chunk, &size, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &local = *static_cast<ParallelLocal *>(local_ptr);
+	if (local.modify_state != state) {
+		parallel_observed->state_mismatch = true;
+	}
+	if (parallel_observed->block_once && !local.blocked) {
+		// The batch is not taken: the sink callback receives it again once the task has run
+		local.blocked = true;
+		duckdb_v2_opaque data = {nullptr, nullptr, nullptr};
+		duckdb_v2_vcatalog_table_modify_sink_add_task(info, CountTask, &data, err);
+		return;
+	}
+	idx_t batch_index = 0;
+	idx_t min_batch_index = 0;
+	auto rc = duckdb_v2_vcatalog_table_modify_sink_get_batch_index(info, &batch_index, &min_batch_index, nullptr);
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		parallel_observed->batches_with_index++;
+		if (batch_index < min_batch_index) {
+			parallel_observed->bad_batch_index = true;
+		}
+	} else if (rc == DUCKDB_V2_ERROR_INPUT_INVALID) {
+		parallel_observed->batches_refused_index++;
+	}
+	local.rows += size;
+	ModifySink(info, database, transaction, table, context, err);
+}
+
+void ParallelCombine(duckdb_v2_vcatalog_table_modify_combine_info_handle info, duckdb_v2_vcatalog_database_handle,
+                     duckdb_v2_vcatalog_transaction_handle, duckdb_v2_vcatalog_entry_handle, duckdb_v2_context_handle,
+                     duckdb_v2_error_info_handle *err) {
+	void *state = nullptr;
+	void *local_ptr = nullptr;
+	if (duckdb_v2_vcatalog_table_modify_combine_get_state(info, &state, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_table_modify_combine_get_local_state(info, &local_ptr, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &local = *static_cast<ParallelLocal *>(local_ptr);
+	if (local.modify_state != state) {
+		parallel_observed->state_mismatch = true;
+	}
+	parallel_observed->combines++;
+	parallel_observed->combined_rows += local.rows;
+}
+
+struct ParallelFixture {
+	ParallelObserved observed;
+	ModStore store;
+	EnvFixture fx;
+
+	ParallelFixture() {
+		parallel_observed = &observed;
+		auto vcatalog = MakeVCatalog(fx.factory, "vpar", store, true);
+		REQUIRE(duckdb_v2_vcatalog_set_table_modify_begin_callback(vcatalog, ParallelBegin, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_vcatalog_set_table_modify_sink_callback(vcatalog, ParallelSink, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_vcatalog_set_table_modify_init_local_callback(vcatalog, ParallelInitLocal, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_vcatalog_set_table_modify_combine_callback(vcatalog, ParallelCombine, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_connection_register_vcatalog(fx.conn, vcatalog, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(fx.conn, "ATTACH 'x' AS db (TYPE vpar)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(fx.conn, "SET threads = 4") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(fx.conn, "CREATE TABLE src AS SELECT range AS k, range::INTEGER AS v FROM range(300000)") ==
+		        DUCKDB_V2_ERROR_NONE);
+	}
+	~ParallelFixture() {
+		parallel_observed = nullptr;
+	}
+};
+
+TEST_CASE("V2 vcatalog modify: a parallel insert has a local state per thread", "[capi_v2][vcatalog]") {
+	ParallelFixture f;
+	REQUIRE(Changed(f.fx.conn, "INSERT INTO db.keyed SELECT k + 10, v FROM src") == 300000);
+	REQUIRE(f.observed.preserves_order);
+	REQUIRE(f.observed.refused_zero_threads);
+	REQUIRE(f.observed.inits > 1);
+	REQUIRE(f.observed.combines == f.observed.inits);
+	REQUIRE(f.observed.locals_destroyed == f.observed.inits);
+	REQUIRE(f.observed.combined_rows == 300000);
+	REQUIRE_FALSE(f.observed.state_mismatch);
+	// An ordered insert from a source with batch indexes passes them on with every batch
+	REQUIRE(f.observed.batches_with_index > 0);
+	REQUIRE(f.observed.batches_refused_index == 0);
+	REQUIRE_FALSE(f.observed.bad_batch_index);
+	REQUIRE(f.store.modify_states_destroyed == 1);
+	std::lock_guard<std::mutex> guard(f.store.lock);
+	REQUIRE(f.store.rows.size() == 300003);
+}
+
+TEST_CASE("V2 vcatalog modify: a delete has no batch indexes", "[capi_v2][vcatalog]") {
+	ParallelFixture f;
+	REQUIRE(Changed(f.fx.conn, "DELETE FROM db.by_rowid WHERE k >= 2") == 2);
+	REQUIRE_FALSE(f.observed.preserves_order);
+	REQUIRE(f.observed.batches_with_index == 0);
+	REQUIRE(f.observed.batches_refused_index > 0);
+	REQUIRE(f.observed.combines == f.observed.inits);
+	REQUIRE(Rows(f.store) == "1:10");
+}
+
+TEST_CASE("V2 vcatalog modify: a sink blocks on a task before it takes a batch", "[capi_v2][vcatalog]") {
+	ParallelFixture f;
+	f.observed.block_once = true;
+	REQUIRE(Changed(f.fx.conn, "INSERT INTO db.keyed SELECT k + 10, v FROM src") == 300000);
+	REQUIRE(f.observed.tasks_run > 0);
+	REQUIRE(f.observed.tasks_run <= f.observed.inits);
+	REQUIRE(f.observed.combined_rows == 300000);
+}
+
+TEST_CASE("V2 vcatalog modify: the parallel functions check their arguments", "[capi_v2][vcatalog]") {
+	void *data = nullptr;
+	idx_t index = 0;
+	bool flag = false;
+	duckdb_v2_opaque opaque = {nullptr, nullptr, nullptr};
+	REQUIRE(duckdb_v2_vcatalog_set_table_modify_init_local_callback(nullptr, ParallelInitLocal, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_vcatalog_set_table_modify_combine_callback(nullptr, ParallelCombine, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_vcatalog_table_modify_begin_set_max_threads(nullptr, 2, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_vcatalog_table_modify_begin_preserves_order(nullptr, &flag, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_vcatalog_table_modify_init_local_get_state(nullptr, &data, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_vcatalog_table_modify_init_local_set_local_state(nullptr, &opaque, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_vcatalog_table_modify_sink_get_local_state(nullptr, &data, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_vcatalog_table_modify_sink_get_batch_index(nullptr, &index, &index, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_vcatalog_table_modify_sink_add_task(nullptr, CountTask, &opaque, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_vcatalog_table_modify_combine_get_state(nullptr, &data, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_vcatalog_table_modify_combine_get_local_state(nullptr, &data, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
 }
 
 } // namespace vcatalog_modify
