@@ -1,0 +1,123 @@
+# name: test/sql/multi_file/multi_file_computed_virtual_columns.test
+# description: Test the computed_virtual_columns option: per-file values plus the row number, or a stored column
+# group: [multi_file]
+
+require parquet
+
+statement ok
+COPY (SELECT i FROM range(5) t(i)) TO '{TEST_DIR}/computed_1.parquet' (FIELD_IDS {i: 1})
+
+statement ok
+COPY (SELECT i + 5 AS i FROM range(5) t(i)) TO '{TEST_DIR}/computed_2.parquet' (FIELD_IDS {i: 1})
+
+# a file that stores some of the row ids and sequence numbers itself, as rows rewritten by a compaction do
+statement ok
+COPY (SELECT i + 10 AS i, CASE WHEN i % 2 = 0 THEN i * 100 END AS stored_row_id,
+             CASE WHEN i % 2 = 0 THEN 7 END AS stored_sequence_number FROM range(5) t(i))
+TO '{TEST_DIR}/computed_3.parquet' (FIELD_IDS {i: 1, stored_row_id: 2147483540, stored_sequence_number: 2147483539})
+
+statement ok
+SET VARIABLE computed_schema = MAP {1: {name: 'i', type: 'BIGINT', default_value: NULL}}
+
+# the ducklake rowid: the first row id of the file plus the row number within it
+query II
+SELECT i, rowid FROM read_parquet([
+	{'filename': '{TEST_DIR}/computed_1.parquet', 'column_values': {'rowid': 100}},
+	{'filename': '{TEST_DIR}/computed_2.parquet', 'column_values': {'rowid': 1000}}
+], schema = getvariable('computed_schema'), virtual_columns = MAP {'rowid': 'BIGINT'},
+   computed_virtual_columns = MAP {'rowid': {add_file_row_number: true, file_field_id: 2147483540}})
+ORDER BY i
+----
+0	100
+1	101
+2	102
+3	103
+4	104
+5	1000
+6	1001
+7	1002
+8	1003
+9	1004
+
+statement ok
+CREATE MACRO lineage_scan() AS TABLE
+SELECT i, _row_id, _last_updated_sequence_number, file_row_number FROM read_parquet([
+	{'filename': '{TEST_DIR}/computed_1.parquet', 'column_values': {'_row_id': 100, '_last_updated_sequence_number': 1}},
+	{'filename': '{TEST_DIR}/computed_2.parquet', 'column_values': {'_last_updated_sequence_number': 2}},
+	{'filename': '{TEST_DIR}/computed_3.parquet', 'column_values': {'_row_id': 2000, '_last_updated_sequence_number': 3}}
+], schema = getvariable('computed_schema'),
+   virtual_columns = MAP {'_row_id': 'BIGINT', '_last_updated_sequence_number': 'BIGINT'},
+   computed_virtual_columns = MAP {
+	'_row_id': {add_file_row_number: true, file_field_id: 2147483540},
+	'_last_updated_sequence_number': {add_file_row_number: false, file_field_id: 2147483539}
+   })
+
+# Iceberg row lineage: a non-NULL stored value wins, a file without a first row id has NULL row ids
+query IIII
+SELECT * FROM lineage_scan() ORDER BY i
+----
+0	100	1	0
+1	101	1	1
+2	102	1	2
+3	103	1	3
+4	104	1	4
+5	NULL	2	0
+6	NULL	2	1
+7	NULL	2	2
+8	NULL	2	3
+9	NULL	2	4
+10	0	7	0
+11	2001	3	1
+12	200	7	2
+13	2003	3	3
+14	400	7	4
+
+# the computed columns can be filtered on, and read without any other column
+query II
+SELECT i, _row_id FROM lineage_scan() WHERE _row_id IN (103, 200, 2003) ORDER BY i
+----
+3	103
+12	200
+13	2003
+
+query II
+SELECT count(_row_id), sum(_last_updated_sequence_number) FROM lineage_scan()
+----
+10	42
+
+# a computed column is not a constant of the file, so it does not prune it
+query I
+SELECT count(*) FROM lineage_scan() WHERE _last_updated_sequence_number = 7
+----
+3
+
+# without file_field_id, the per-file value is all there is
+query II
+SELECT min(seq), max(seq) FROM (SELECT seq FROM read_parquet([
+	{'filename': '{TEST_DIR}/computed_3.parquet', 'column_values': {'seq': 3}}
+], virtual_columns = MAP {'seq': 'BIGINT'}, computed_virtual_columns = MAP {'seq': {add_file_row_number: false}}))
+----
+3	3
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/computed_1.parquet', computed_virtual_columns = MAP {'x': {add_file_row_number: true}})
+----
+<REGEX>:Binder Error:.*computed_virtual_columns.*"x".*virtual_columns.*
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/computed_1.parquet', virtual_columns = MAP {'x': 'VARCHAR'},
+                           computed_virtual_columns = MAP {'x': {add_file_row_number: true}})
+----
+<REGEX>:Binder Error:.*BIGINT.*
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/computed_1.parquet', virtual_columns = MAP {'x': 'BIGINT'},
+                           computed_virtual_columns = MAP {'x': {first_row_id: 1}})
+----
+<REGEX>:Invalid Input Error:.*add_file_row_number.*file_field_id.*
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/computed_1.parquet', virtual_columns = MAP {'x': 'BIGINT'},
+                           computed_virtual_columns = 42)
+----
+<REGEX>:Invalid Input Error:.*computed_virtual_columns must be a MAP.*

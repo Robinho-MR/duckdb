@@ -907,6 +907,29 @@ static auto CV2TableSchemaOption(TableCatalogEntry &table) -> Value {
 	return Value::MAP(LogicalType::VARCHAR, definition_type, std::move(keys), std::move(definitions));
 }
 
+//! The `virtual_columns` option that declares the virtual columns of a table which the reader does not have itself,
+//! in the order of their ids; NULL if there are none
+static auto CV2TableVirtualColumnsOption(TableCatalogEntry &table) -> Value {
+	auto virtual_columns = table.GetVirtualColumns();
+	map<column_t, const TableColumn *> declared;
+	for (auto &entry : virtual_columns) {
+		if (entry.first >= MultiFileReader::COLUMN_IDENTIFIER_DECLARED_VIRTUAL_START) {
+			declared.emplace(entry.first, &entry.second);
+		}
+	}
+	if (declared.empty()) {
+		return Value();
+	}
+	vector<Value> names;
+	vector<Value> types;
+	for (auto &entry : declared) {
+		D_ASSERT(entry.first == MultiFileReader::COLUMN_IDENTIFIER_DECLARED_VIRTUAL_START + names.size());
+		names.emplace_back(entry.second->name.GetIdentifierName());
+		types.emplace_back(entry.second->type.ToString());
+	}
+	return Value::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR, std::move(names), std::move(types));
+}
+
 static auto CV2TableScanGetTableEntry(optional_ptr<const FunctionData> bind_data) -> optional_ptr<TableCatalogEntry>;
 
 class CV2TableFunction {
@@ -1184,6 +1207,16 @@ auto CV2BuildTableScanFunction(duckdb_v2_table_function_handle function, Databas
 	return Convert(function)->BuildTableScan(target, default_name);
 }
 
+auto CV2BuildTableFunctionInfo(duckdb_v2_table_function_handle function, DatabaseInstance &target)
+    -> unique_ptr<CreateTableFunctionInfo> {
+	auto &self = *Convert(function);
+	auto built = self.Build(target);
+	auto signature = built.GetSignature();
+	auto info = make_uniq<CreateTableFunctionInfo>(std::move(built));
+	self.docs.AddTo(signature, *info);
+	return info;
+}
+
 auto CV2IsReaderScanFunction(const TableFunction &function) -> bool {
 	return function.function_info && !function.function_info->Cast<CV2TableFunctionInfo>().reader_name.empty();
 }
@@ -1227,6 +1260,12 @@ static auto CV2BindTableScanReader(ClientContext &context, TableFunction &functi
 	if (input.options.find(Identifier("schema")) == input.options.end()) {
 		input.options[Identifier("schema")] = CV2TableSchemaOption(table);
 	}
+	if (input.options.find(Identifier("virtual_columns")) == input.options.end()) {
+		auto virtual_columns = CV2TableVirtualColumnsOption(table);
+		if (!virtual_columns.IsNull()) {
+			input.options[Identifier("virtual_columns")] = std::move(virtual_columns);
+		}
+	}
 	auto reader_function = CV2MakeReaderFunction(*bind.reader, function, info.file_type);
 	// statements that modify the table find it through the scan, e.g. a DELETE
 	list_data->table = table;
@@ -1254,6 +1293,16 @@ static auto CV2BindTableScanReader(ClientContext &context, TableFunction &functi
 	return result;
 }
 
+//! The virtual columns of a scan of a catalog table: those of the table, and the empty column of the function
+template <bool EMPTY>
+static auto CV2TableScanVirtualColumns(ClientContext &, optional_ptr<FunctionData> bind_data) -> virtual_column_map_t {
+	auto result = bind_data->Cast<CV2TableFunctionData>().table->GetVirtualColumns();
+	if (EMPTY) {
+		result.insert(make_pair(COLUMN_IDENTIFIER_EMPTY, TableColumn("", LogicalType::BOOLEAN)));
+	}
+	return result;
+}
+
 auto CV2BindTableScan(ClientContext &context, TableFunction &function, TableCatalogEntry &table,
                       CV2TableScanBindResult bind) -> unique_ptr<FunctionData> {
 	auto &info = function.function_info->Cast<CV2TableFunctionInfo>();
@@ -1269,6 +1318,9 @@ auto CV2BindTableScan(ClientContext &context, TableFunction &function, TableCata
 		return CV2BindTableScanReader(context, function, table, std::move(result), std::move(bind));
 	}
 	result->table = table;
+	// The function's own virtual columns would hide those of the table, such as its rowid
+	function.get_virtual_columns =
+	    info.scan.empty_column ? CV2TableScanVirtualColumns<true> : CV2TableScanVirtualColumns<false>;
 	for (auto &column : table.GetColumns().Logical()) {
 		result->column_types.push_back(column.Type());
 		result->column_names.push_back(column.Name());

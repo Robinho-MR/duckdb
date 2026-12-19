@@ -25777,6 +25777,21 @@ typedef enum DUCKDB_V2_VCATALOG_ENTRY_KIND {
 
 	//! A view, a query DuckDB runs in place of the reference to it.
 	DUCKDB_V2_VCATALOG_ENTRY_KIND_VIEW = 1,
+
+	/*!
+	 * A scalar function, see the notes of the vcatalog_function module. As the kind of a function lookup or listing,
+	 * the scalar functions and the macros.
+	 */
+	DUCKDB_V2_VCATALOG_ENTRY_KIND_SCALAR_FUNCTION = 4,
+
+	//! A table function. As the kind of a function lookup or listing, the table functions and the table macros.
+	DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE_FUNCTION = 5,
+
+	//! A macro, created with `CREATE MACRO ... AS <expression>`.
+	DUCKDB_V2_VCATALOG_ENTRY_KIND_MACRO = 6,
+
+	//! A table macro, created with `CREATE MACRO ... AS TABLE <query>`.
+	DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE_MACRO = 7,
 	DUCKDB_V2_VCATALOG_ENTRY_KIND_MAX_ENUM = 0x7FFFFFFF,
 } DUCKDB_V2_VCATALOG_ENTRY_KIND;
 
@@ -25869,8 +25884,8 @@ typedef struct _duckdb_v2_vcatalog_schema {
  * kind, see `duckdb_v2_vcatalog_entry_get_kind()`. Tables and views share a namespace, so they share a handle. Built
  * with `duckdb_v2_vcatalog_table_builder_build()` or `duckdb_v2_vcatalog_view_builder_build()`, handed to DuckDB by the
  * table find and list callbacks, and destroyed with `duckdb_v2_vcatalog_entry_destroy()` within the rules of the module
- * notes. It carries a name and the implementation's own state, and is immutable. Entry kinds added later, e.g. macros
- * or sequences, are handed out through the same handle.
+ * notes. It carries a name and the implementation's own state, and is immutable. The functions and macros of a schema
+ * are handed out through the same handle, see the vcatalog_function module.
  *
  * A table also carries its columns and the scan its rows are read with. A view carries a query, which DuckDB runs in
  * place of a statement's reference to the view: it binds the query every time, resolving unqualified names in the
@@ -26378,8 +26393,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_schema_list_callback(
  *
  * The callback resolves the name with `duckdb_v2_vcatalog_table_find_set_entry()`, or leaves it unresolved when the
  * schema has no such table or view. As for schemas, DuckDB keeps nothing between calls, so keep the callback fast.
- * DuckDB finds no other kinds of entries, such as functions or types, in the schemas of a vcatalog. Without a table
- * find callback, no table or view of a database of the type can be resolved by name.
+ * DuckDB finds functions and macros through the callbacks of the vcatalog_function module. Without a table find
+ * callback, no table or view of a database of the type can be resolved by name.
  *
  * history:
  * - unstable: v2.1.0
@@ -26744,6 +26759,48 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_get_path(duckdb_v2_vcatal
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_is_read_only(duckdb_v2_vcatalog_attach_info_handle info,
                                                                     bool *read_only, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves how many options were given to `ATTACH`, e.g. to pass on every option with a prefix to a database the
+ * vcatalog attaches in turn. The options DuckDB interprets itself, such as `TYPE` and `READ_ONLY`, are not counted.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The attach info handle.
+ * @param count Receives the number of options.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_get_option_count(duckdb_v2_vcatalog_attach_info_handle info,
+                                                                        idx_t *count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the name of an option given to `ATTACH`, by index, the options ordered by name. Its value is retrieved with
+ * `duckdb_v2_vcatalog_attach_get_option()`. Retrieving the name does not mark the option as recognized: an option whose
+ * value no call retrieves still fails the `ATTACH`. Fails if the index is out of bounds. The name is borrowed and valid
+ * only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The attach info handle.
+ * @param index The index of the option, in `[0, count)`.
+ * @param name Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_get_option_name(duckdb_v2_vcatalog_attach_info_handle info,
+                                                                       idx_t index, const char **name,
+                                                                       idx_t *name_length,
+                                                                       duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -27600,7 +27657,7 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_destroy(duckdb_v2_vcatalog
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
- * Retrieves the kind of the entry: a table or a view.
+ * Retrieves the kind of the entry: a table, a view, or a function or macro of the vcatalog_function module.
  *
  * history:
  * - unstable: v2.1.0
@@ -27746,6 +27803,55 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_get_column_type(duckdb_v2_
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_is_column_not_null(duckdb_v2_vcatalog_entry_handle entry,
                                                                          idx_t index, bool *not_null,
+                                                                         duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the comment of a table or a view, as set with `duckdb_v2_vcatalog_table_builder_set_comment()` or
+ * `duckdb_v2_vcatalog_view_builder_set_comment()`. An entry without a comment has none: `present` then receives false
+ * and `comment` is left untouched. The comment is borrowed and valid while the entry is.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param entry The entry.
+ * @param comment Receives a borrowed pointer to the comment, if present. Valid while the entry is.
+ * @param comment_length Receives the length of `*comment` in bytes, if present. `*comment` is not guaranteed to be
+ * null-terminated.
+ * @param present Receives whether there is a comment.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_get_comment(duckdb_v2_vcatalog_entry_handle entry,
+                                                                  const char **comment, idx_t *comment_length,
+                                                                  bool *present, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the comment of the column of a table at the given index, as set with
+ * `duckdb_v2_vcatalog_table_builder_set_column_comment()`. A column without a comment has none: `present` then receives
+ * false and `comment` is left untouched. Fails if the index is out of bounds, and for a view. The comment is borrowed
+ * and valid while the entry is.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param entry The entry.
+ * @param index The index of the column.
+ * @param comment Receives a borrowed pointer to the comment, if present. Valid while the entry is.
+ * @param comment_length Receives the length of `*comment` in bytes, if present. `*comment` is not guaranteed to be
+ * null-terminated.
+ * @param present Receives whether there is a comment.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_get_column_comment(duckdb_v2_vcatalog_entry_handle entry,
+                                                                         idx_t index, const char **comment,
+                                                                         idx_t *comment_length, bool *present,
                                                                          duckdb_v2_error_info_handle *err);
 #endif
 
@@ -28014,6 +28120,31 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_view_builder_set_state(duckdb_v2
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_view_builder_set_comment(duckdb_v2_vcatalog_view_builder_handle builder,
                                                                          const char *comment, idx_t comment_length,
                                                                          duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the comment of a column of the view being built, shown e.g. by `duckdb_columns()`. The column is named by the
+ * name the query of the view gives it, also when the view has an alias for it. DuckDB does not check the name against
+ * the query. Calling this again for the same column replaces its comment.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param builder The builder of the view.
+ * @param name The name of the column. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and must
+ * not be 0.
+ * @param comment The comment. Borrowed and copied.
+ * @param comment_length The length of `comment` in bytes. `comment` must be valid UTF-8, need not be null-terminated,
+ * and may be NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_view_builder_set_column_comment(
+    duckdb_v2_vcatalog_view_builder_handle builder, const char *name, idx_t name_length, const char *comment,
+    idx_t comment_length, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -28780,6 +28911,14 @@ typedef struct _duckdb_v2_vcatalog_table_alter_info {
 	void *internal_ptr;
 } * duckdb_v2_vcatalog_table_alter_info_handle;
 
+/*!
+ * A borrowed opaque handle to a `COMMENT ON` statement, received by the comment callback and valid only for the
+ * duration of that call. It tells the comment, and the column it is set on, if any.
+ */
+typedef struct _duckdb_v2_vcatalog_comment_info {
+	void *internal_ptr;
+} * duckdb_v2_vcatalog_comment_info_handle;
+
 /* --- Constants for vcatalog_alter --- */
 
 /* --- Function pointer typedefs for vcatalog_alter --- */
@@ -28790,6 +28929,13 @@ typedef void (*duckdb_v2_vcatalog_table_alter_callback_fn)(duckdb_v2_vcatalog_ta
                                                            duckdb_v2_vcatalog_entry_handle table,
                                                            duckdb_v2_context_handle context,
                                                            duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_vcatalog_comment_callback_fn)(duckdb_v2_vcatalog_comment_info_handle info,
+                                                       duckdb_v2_vcatalog_database_handle database,
+                                                       duckdb_v2_vcatalog_transaction_handle transaction,
+                                                       duckdb_v2_vcatalog_entry_handle entry,
+                                                       duckdb_v2_context_handle context,
+                                                       duckdb_v2_error_info_handle *err);
 
 /* --- Functions for vcatalog_alter --- */
 
@@ -29029,6 +29175,76 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_key(duckdb_v2_vc
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Sets the optional comment callback of the vcatalog, invoked for `COMMENT ON TABLE`, `COMMENT ON VIEW` and `COMMENT ON
+ * COLUMN` of a table or a view of a database of its type.
+ *
+ * The callback stores the comment in the backing store. The entry stays owned by the implementation, which keeps it
+ * alive as for an alteration: the find callbacks hand out the entry with its new comment from then on, built with
+ * `duckdb_v2_vcatalog_table_builder_set_comment()`, `duckdb_v2_vcatalog_table_builder_set_column_comment()`,
+ * `duckdb_v2_vcatalog_view_builder_set_comment()` or `duckdb_v2_vcatalog_view_builder_set_column_comment()`. DuckDB
+ * checks that the entry is of the kind the statement names and that the column exists. Without a comment callback,
+ * setting a comment fails as not supported.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_comment_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                                     duckdb_v2_vcatalog_comment_callback_fn callback,
+                                                                     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the name of the column the comment is set on, as the table names it, or for a view as its query names it,
+ * also when the view has an alias for it. A comment on the table or the view itself has none: `present` then receives
+ * false and `name` is left untouched. The name is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param name Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+ * @param present Receives whether the comment is set on a column.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_comment_get_column_name(duckdb_v2_vcatalog_comment_info_handle info,
+                                                                        const char **name, idx_t *name_length,
+                                                                        bool *present,
+                                                                        duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the comment to set. `COMMENT ON ... IS NULL` removes the comment: `present` then receives false and `text`
+ * is left untouched. The text is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param text Receives a borrowed pointer to the comment. Valid only for the duration of the callback.
+ * @param text_length Receives the length of `*text` in bytes. `*text` is not guaranteed to be null-terminated.
+ * @param present Receives whether there is a comment to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_comment_get_text(duckdb_v2_vcatalog_comment_info_handle info,
+                                                                 const char **text, idx_t *text_length, bool *present,
+                                                                 duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves how many options an alteration that sets or resets options of the table gives. Fails for the other kinds of
  * alterations.
  *
@@ -29175,6 +29391,586 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_transaction_modifies(
 #endif
 
 /* --- Struct definitions for vcatalog_database --- */
+
+/* ============================================================================
+ * MODULE: vcatalog_function
+ * ============================================================================ */
+
+/* --- Enums for vcatalog_function --- */
+
+/* --- Struct forward declarations for vcatalog_function --- */
+
+/* --- Types for vcatalog_function --- */
+
+/*!
+ * An owned opaque handle to a function or macro entry being built. Created with
+ * `duckdb_v2_vcatalog_function_builder_create_from_table_function()`,
+ * `duckdb_v2_vcatalog_function_builder_create_from_scalar_function()` or
+ * `duckdb_v2_vcatalog_function_builder_create_from_sql()`, configured with
+ * `duckdb_v2_vcatalog_function_builder_set_state()`, turned into an entry with
+ * `duckdb_v2_vcatalog_function_builder_build()`, and destroyed with `duckdb_v2_vcatalog_function_builder_destroy()`.
+ */
+typedef struct _duckdb_v2_vcatalog_function_builder {
+	void *internal_ptr;
+} * duckdb_v2_vcatalog_function_builder_handle;
+
+/*!
+ * A borrowed opaque handle to a request to find a function or macro of a schema by name, received by the function find
+ * callback and valid only for the duration of that call. It gives access to the name and the namespace, and reports the
+ * entry found.
+ */
+typedef struct _duckdb_v2_vcatalog_function_find_info {
+	void *internal_ptr;
+} * duckdb_v2_vcatalog_function_find_info_handle;
+
+/*!
+ * A borrowed opaque handle to the listing of the functions and macros of a schema, received by the function list
+ * callback and valid only for the duration of that call. It tells which namespace is listed, and receives the entries.
+ */
+typedef struct _duckdb_v2_vcatalog_function_list_info {
+	void *internal_ptr;
+} * duckdb_v2_vcatalog_function_list_info_handle;
+
+/*!
+ * A borrowed opaque handle to a macro to create, received by the macro create callback and valid only for the duration
+ * of that call. It gives access to the kind and the overloads of the macro, and reports the macro created.
+ */
+typedef struct _duckdb_v2_vcatalog_macro_create_info {
+	void *internal_ptr;
+} * duckdb_v2_vcatalog_macro_create_info_handle;
+
+/* --- Constants for vcatalog_function --- */
+
+/* --- Function pointer typedefs for vcatalog_function --- */
+
+typedef void (*duckdb_v2_vcatalog_function_find_callback_fn)(duckdb_v2_vcatalog_function_find_info_handle info,
+                                                             duckdb_v2_vcatalog_database_handle database,
+                                                             duckdb_v2_vcatalog_transaction_handle transaction,
+                                                             duckdb_v2_vcatalog_schema_handle schema,
+                                                             duckdb_v2_context_handle context,
+                                                             duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_vcatalog_function_list_callback_fn)(duckdb_v2_vcatalog_function_list_info_handle info,
+                                                             duckdb_v2_vcatalog_database_handle database,
+                                                             duckdb_v2_vcatalog_transaction_handle transaction,
+                                                             duckdb_v2_vcatalog_schema_handle schema,
+                                                             duckdb_v2_context_handle context,
+                                                             duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_vcatalog_macro_create_callback_fn)(
+    duckdb_v2_vcatalog_entry_create_info_handle info, duckdb_v2_vcatalog_macro_create_info_handle macro_info,
+    duckdb_v2_vcatalog_database_handle database, duckdb_v2_vcatalog_transaction_handle transaction,
+    duckdb_v2_vcatalog_schema_handle schema, duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_vcatalog_function_drop_callback_fn)(duckdb_v2_vcatalog_entry_drop_info_handle info,
+                                                             duckdb_v2_vcatalog_database_handle database,
+                                                             duckdb_v2_vcatalog_transaction_handle transaction,
+                                                             duckdb_v2_vcatalog_entry_handle function,
+                                                             duckdb_v2_context_handle context,
+                                                             duckdb_v2_error_info_handle *err);
+
+/* --- Functions for vcatalog_function --- */
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional function find callback of the vcatalog, invoked whenever DuckDB resolves the name of a function or
+ * macro in a schema of a database of its type: e.g. for `SELECT * FROM v.snapshots()`, `SELECT v.main.f(1)`, or an
+ * unqualified call while the schema is on the search path.
+ *
+ * The callback resolves the name with `duckdb_v2_vcatalog_function_find_set_entry()`, or leaves it unresolved when the
+ * schema has no such function. `duckdb_v2_vcatalog_function_find_get_kind()` tells which namespace is searched. DuckDB
+ * keeps nothing between calls, so keep the callback fast. Without a function find callback, no function or macro of a
+ * database of the type can be resolved.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_function_find_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_function_find_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional function list callback of the vcatalog, invoked whenever DuckDB lists the functions or macros of a
+ * schema of a database of its type: e.g. for `duckdb_functions()`. The callback adds the entries of the namespace
+ * `duckdb_v2_vcatalog_function_list_get_kind()` tells with `duckdb_v2_vcatalog_function_list_add_entry()`. Without one,
+ * the schemas list no functions.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_function_list_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_function_list_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional macro create callback of the vcatalog, invoked for `CREATE MACRO` and `CREATE MACRO ... AS TABLE`
+ * in a schema of a database of its type, once DuckDB has bound the macro to check it.
+ *
+ * The callback creates the macro, e.g. stores its definition, builds an entry for it, typically with
+ * `duckdb_v2_vcatalog_function_builder_create_from_sql()`, and reports it with
+ * `duckdb_v2_vcatalog_macro_create_set_entry()`. It is only invoked for a name the function find callback does not find
+ * in the namespace of the macro: DuckDB resolves `IF NOT EXISTS` itself, and `OR REPLACE` by dropping the existing
+ * entry first. Without a macro create callback, `CREATE MACRO` fails as not supported.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_macro_create_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_macro_create_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional function drop callback of the vcatalog, invoked for `DROP MACRO`, `DROP MACRO TABLE` and `DROP
+ * FUNCTION` of an entry the function find callback found in a schema of a database of its type, and for the entry
+ * `CREATE OR REPLACE MACRO` replaces. DuckDB resolves `IF EXISTS` itself, and checks that the kind of the entry is the
+ * one the statement drops. Without a function drop callback, dropping a function fails as not supported.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_function_drop_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_function_drop_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates a builder for a table function entry of the schema: the function, under its name, as a function of the schema
+ * rather than of the system catalog. It is called as any table function would be, e.g. `FROM db.schema.name(...)`, and
+ * binds, runs and reaches its user data as it would if registered with
+ * `duckdb_v2_connection_register_table_function()`. The function must have a name; it is copied, so the caller keeps
+ * owning it. Fails with `ERROR_INPUT_INVALID` when the function is not valid for registration. The caller owns the
+ * returned handle and must destroy it with `duckdb_v2_vcatalog_function_builder_destroy()`, also after building.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param schema The schema to build the entry in.
+ * @param function The table function. Borrowed and copied.
+ * @param builder On success, receives the newly created builder. Owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_function_builder_create_from_table_function(
+    duckdb_v2_vcatalog_schema_handle schema, duckdb_v2_table_function_handle function,
+    duckdb_v2_vcatalog_function_builder_handle *builder, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates a builder for a scalar function entry of the schema: the function, under its name, as a function of the
+ * schema rather than of the system catalog, called e.g. as `db.schema.name(...)`. It binds and runs as it would if
+ * registered with `duckdb_v2_connection_register_scalar_function()`. The function must have a name; it is copied, so
+ * the caller keeps owning it. Fails with `ERROR_INPUT_INVALID` when the function is not valid for registration. The
+ * caller owns the returned handle and must destroy it with `duckdb_v2_vcatalog_function_builder_destroy()`, also after
+ * building.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param schema The schema to build the entry in.
+ * @param function The scalar function. Borrowed and copied.
+ * @param builder On success, receives the newly created builder. Owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_function_builder_create_from_scalar_function(
+    duckdb_v2_vcatalog_schema_handle schema, duckdb_v2_scalar_function_handle function,
+    duckdb_v2_vcatalog_function_builder_handle *builder, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates a builder for a macro or table macro entry of the schema from a `CREATE MACRO` statement, e.g. `CREATE MACRO
+ * add_one(x) AS x + 1` or `CREATE MACRO snapshots() AS TABLE FROM ducklake_snapshots('lake')`, as a backing store that
+ * keeps the definitions of its macros has them, or as an implementation that provides macros of its own.
+ *
+ * The entry has the name, the overloads and the kind of the statement. A database or schema the statement qualifies the
+ * name with is ignored: the macro is one of the given schema. The statement is parsed with DuckDB's built-in grammar,
+ * without the syntax extensions add, and is not bound: an error in the body surfaces when the macro is called. Fails
+ * with `ERROR_INPUT_INVALID` when the statement does not parse, or is not a single `CREATE MACRO` statement. The caller
+ * owns the returned handle and must destroy it with `duckdb_v2_vcatalog_function_builder_destroy()`, also after
+ * building.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param schema The schema to build the entry in.
+ * @param sql The `CREATE MACRO` statement. Borrowed and copied.
+ * @param sql_length The length of `sql` in bytes. `sql` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param builder On success, receives the newly created builder. Owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_function_builder_create_from_sql(
+    duckdb_v2_vcatalog_schema_handle schema, const char *sql, idx_t sql_length,
+    duckdb_v2_vcatalog_function_builder_handle *builder, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys the function builder.
+ *
+ * Destroys a builder that was not built: building consumes the builder. Null-safe: passing a null pointer or null
+ * handle is a no-op. The handle is set to null on return to prevent double-destruction.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param builder The builder to destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_function_builder_destroy(duckdb_v2_vcatalog_function_builder_handle *builder);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the implementation's own state of the entry being built, retrievable from the entry via
+ * `duckdb_v2_vcatalog_entry_get_state()`.
+ *
+ * DuckDB never reads the state itself. The entry takes it over when built. The opaque handle bundles the pointer with
+ * an optional destructor, invoked once the entry is destroyed, or once the builder is destroyed without having been
+ * built. Calling this again replaces the previous state, destroying it.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param builder The builder to set the state of.
+ * @param data Opaque handle bundling the state pointer plus an optional destructor.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_function_builder_set_state(
+    duckdb_v2_vcatalog_function_builder_handle builder, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Builds a function or macro entry, of the kind the builder was created for: `VCATALOG_ENTRY_KIND_TABLE_FUNCTION`,
+ * `VCATALOG_ENTRY_KIND_SCALAR_FUNCTION`, `VCATALOG_ENTRY_KIND_MACRO` or `VCATALOG_ENTRY_KIND_TABLE_MACRO`. Building an
+ * entry does not make it visible: DuckDB only sees the entries the find and list callbacks hand it. The caller owns the
+ * returned handle and must destroy it with `duckdb_v2_vcatalog_entry_destroy()`, within the rules of the module notes
+ * of the vcatalog module, and before the schema.
+ *
+ * Building consumes the builder: the handle is destroyed and set to null on return, also on failure.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param builder The builder to build an entry from. Consumed.
+ * @param entry On success, receives the newly built entry. Owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_function_builder_build(duckdb_v2_vcatalog_function_builder_handle *builder,
+                                          duckdb_v2_vcatalog_entry_handle *entry, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the name to resolve, as written in the statement. The name is borrowed and valid only for the duration of
+ * the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The find info handle.
+ * @param name Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_function_find_get_name(duckdb_v2_vcatalog_function_find_info_handle info, const char **name,
+                                          idx_t *name_length, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the namespace DuckDB searches: `VCATALOG_ENTRY_KIND_SCALAR_FUNCTION` for a call in an expression, which a
+ * scalar function or a macro answers, or `VCATALOG_ENTRY_KIND_TABLE_FUNCTION` for a call in a `FROM` clause, which a
+ * table function or a table macro answers.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The find info handle.
+ * @param kind Receives the namespace searched.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_function_find_get_kind(duckdb_v2_vcatalog_function_find_info_handle info,
+                                          DUCKDB_V2_VCATALOG_ENTRY_KIND *kind, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reports the function or macro the name refers to.
+ *
+ * The entry must have been built in the schema it is searched for in, and belong to the namespace searched. It stays
+ * owned by the caller, which must keep it alive as the module notes of the vcatalog module describe. Calling this again
+ * replaces what was reported before. If the callback reports none, nothing is found.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The find info handle.
+ * @param entry The function or macro the name resolves to. Remains owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_function_find_set_entry(duckdb_v2_vcatalog_function_find_info_handle info,
+                                           duckdb_v2_vcatalog_entry_handle entry, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the namespace DuckDB lists: `VCATALOG_ENTRY_KIND_SCALAR_FUNCTION` for the scalar functions and macros, or
+ * `VCATALOG_ENTRY_KIND_TABLE_FUNCTION` for the table functions and table macros. Entries of the other namespace are
+ * skipped if added.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The list info handle.
+ * @param kind Receives the namespace listed.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_function_list_get_kind(duckdb_v2_vcatalog_function_list_info_handle info,
+                                          DUCKDB_V2_VCATALOG_ENTRY_KIND *kind, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Adds a function or macro of the schema to the listing. The entry must have been built in the schema listed. It stays
+ * owned by the caller. An entry added twice is listed once.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The list info handle.
+ * @param entry The function or macro to add. Remains owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_function_list_add_entry(duckdb_v2_vcatalog_function_list_info_handle info,
+                                           duckdb_v2_vcatalog_entry_handle entry, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the kind of the macro to create: `VCATALOG_ENTRY_KIND_MACRO` for `CREATE MACRO ... AS <expression>`, or
+ * `VCATALOG_ENTRY_KIND_TABLE_MACRO` for `CREATE MACRO ... AS TABLE <query>`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The macro create info handle.
+ * @param kind Receives the kind of the macro.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_macro_create_get_kind(duckdb_v2_vcatalog_macro_create_info_handle info,
+                                                                      DUCKDB_V2_VCATALOG_ENTRY_KIND *kind,
+                                                                      duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves how many overloads the macro has: one per definition the statement lists, e.g. two for `CREATE MACRO f(a)
+ * AS a, (a, b) AS a + b`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The macro create info handle.
+ * @param count Receives the number of overloads.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_macro_create_get_overload_count(
+    duckdb_v2_vcatalog_macro_create_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the body of an overload as SQL in DuckDB's dialect: the expression of a macro, or the query of a table
+ * macro. Fails if the index is out of bounds. The SQL is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The macro create info handle.
+ * @param overload The index of the overload.
+ * @param sql Receives a borrowed pointer to the SQL of the body. Valid only for the duration of the callback.
+ * @param sql_length Receives the length of `*sql` in bytes. `*sql` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_macro_create_get_body(duckdb_v2_vcatalog_macro_create_info_handle info,
+                                                                      idx_t overload, const char **sql,
+                                                                      idx_t *sql_length,
+                                                                      duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves how many parameters an overload has, those with a default included. Fails if the index is out of bounds.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The macro create info handle.
+ * @param overload The index of the overload.
+ * @param count Receives the number of parameters.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_macro_create_get_parameter_count(
+    duckdb_v2_vcatalog_macro_create_info_handle info, idx_t overload, idx_t *count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the name of a parameter of an overload. Fails if an index is out of bounds. The name is borrowed and valid
+ * only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The macro create info handle.
+ * @param overload The index of the overload.
+ * @param index The index of the parameter.
+ * @param name Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_macro_create_get_parameter_name(
+    duckdb_v2_vcatalog_macro_create_info_handle info, idx_t overload, idx_t index, const char **name,
+    idx_t *name_length, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the declared type of a parameter of an overload, as in `CREATE MACRO f(a INTEGER) AS a`. Fails if an index
+ * is out of bounds. `type` receives null for a parameter declared without a type. The caller owns the type and must
+ * destroy it with `duckdb_v2_logical_type_destroy()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The macro create info handle.
+ * @param overload The index of the overload.
+ * @param index The index of the parameter.
+ * @param type Receives the type of the parameter, or null when it has none. Owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_macro_create_get_parameter_type(
+    duckdb_v2_vcatalog_macro_create_info_handle info, idx_t overload, idx_t index, duckdb_v2_logical_type_handle *type,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the default of a parameter of an overload, as the SQL of its expression in DuckDB's dialect, as in `CREATE
+ * MACRO f(a, b := 1) AS a + b`. Fails if an index is out of bounds. A parameter without a default has none: `present`
+ * then receives false and `sql` is left untouched. The SQL is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The macro create info handle.
+ * @param overload The index of the overload.
+ * @param index The index of the parameter.
+ * @param sql Receives a borrowed pointer to the SQL of the default. Valid only for the duration of the callback.
+ * @param sql_length Receives the length of `*sql` in bytes. `*sql` is not guaranteed to be null-terminated.
+ * @param present Receives whether the parameter has a default.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_macro_create_get_parameter_default(
+    duckdb_v2_vcatalog_macro_create_info_handle info, idx_t overload, idx_t index, const char **sql, idx_t *sql_length,
+    bool *present, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reports the macro the callback created. The entry must have been built in the schema the macro is created in, and be
+ * of the kind of the macro. It stays owned by the caller. Calling this again replaces what was reported before. A
+ * callback that reports no error must report the macro.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The macro create info handle.
+ * @param entry The macro created. Remains owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_macro_create_set_entry(duckdb_v2_vcatalog_macro_create_info_handle info,
+                                                                       duckdb_v2_vcatalog_entry_handle entry,
+                                                                       duckdb_v2_error_info_handle *err);
+#endif
+
+/* --- Struct definitions for vcatalog_function --- */
 
 /* ============================================================================
  * MODULE: vcatalog_modify
@@ -29473,10 +30269,13 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_modify_combine_callbac
  * defined.
  *
  * A table whose scan function is in reader mode (see `duckdb_v2_table_function_set_file_reader()`) is scanned by the
- * reader, so its virtual columns are those of the reader: `filename` (VARCHAR), `file_row_number` (BIGINT) and
- * `file_index` (UBIGINT). The reader produces them, and the row identity can consist of them, e.g. to find the rows of
- * a delete in its files. The table is built with this index for them all the same. Building the table fails for any
- * other name or type, and for a table in reader mode with a `rowid`.
+ * reader, so `filename` (VARCHAR), `file_row_number` (BIGINT) and `file_index` (UBIGINT) are those of the reader. The
+ * reader produces them, and the row identity can consist of them, e.g. to find the rows of a delete in its files. Its
+ * other virtual columns are declared to the reader with its `virtual_columns` option, unless the scan gives that option
+ * itself, and the reader takes their values from the `column_values` of the files and its `computed_virtual_columns`
+ * option. The table is built with this index for them all the same. Building the table fails for one of the reader's
+ * names with another type, and for a table in reader mode with a `rowid` set by
+ * `duckdb_v2_vcatalog_table_builder_set_row_id()`.
  *
  * history:
  * - unstable: v2.1.0
