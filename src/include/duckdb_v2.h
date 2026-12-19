@@ -28506,6 +28506,25 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_create_get_name(duckdb_v2_
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves whether the statement is a `CREATE OR REPLACE`. An entry of that name that existed has already been dropped
+ * through the drop callback of its kind by the time the create callback runs, so the flag matters to a catalog that
+ * refuses replacing, or replaces differently, even when no entry existed.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The create info handle.
+ * @param replace Receives whether the statement replaces an entry of that name.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_create_is_replace(
+    duckdb_v2_vcatalog_entry_create_info_handle info, bool *replace, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Reports the schema the callback created.
  *
  * The schema must have been built in the database it is created in. It stays owned by the caller, which must keep it
