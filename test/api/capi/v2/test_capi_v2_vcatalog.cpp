@@ -102,11 +102,15 @@ struct VCatRecorder {
 	idx_t schema_creates = 0;
 	idx_t schema_drops = 0;
 	idx_t table_creates = 0;
+	//! IF NOT EXISTS creates of a table that exists, and the column count the last one asked for
+	idx_t table_create_exists = 0;
+	idx_t table_create_exists_columns = 0;
 	idx_t table_drops = 0;
 	idx_t view_creates = 0;
 	idx_t view_drops = 0;
 	//! The name the last create callback was given
 	std::string last_create;
+	bool last_create_replace = false;
 	//! The columns and constraints the last table create callback was given
 	std::string last_table_create;
 	//! The columns the table built by the last table create reports about itself
@@ -1299,7 +1303,8 @@ bool BeginCreate(duckdb_v2_vcatalog_entry_create_info_handle info, duckdb_v2_vca
 	idx_t text_length = 0;
 	if (!GetStates(database, recorder, state, guard, err) ||
 	    duckdb_v2_vcatalog_transaction_get_state(transaction, &transaction_state, err) != DUCKDB_V2_ERROR_NONE ||
-	    duckdb_v2_vcatalog_entry_create_get_name(info, &text, &text_length, err) != DUCKDB_V2_ERROR_NONE) {
+	    duckdb_v2_vcatalog_entry_create_get_name(info, &text, &text_length, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_entry_create_is_replace(info, &recorder->last_create_replace, err) != DUCKDB_V2_ERROR_NONE) {
 		return false;
 	}
 	name.assign(text, text_length);
@@ -1529,6 +1534,35 @@ DUCKDB_V2_ERROR DescribeClauses(duckdb_v2_vcatalog_table_create_info_handle tabl
 		duckdb_v2_value_destroy(&value);
 	}
 	return rc;
+}
+
+// A CREATE TABLE ... IF NOT EXISTS of a table that exists: refuses a column named `refused`, creates nothing
+void TableCreateExists(duckdb_v2_vcatalog_entry_create_info_handle info,
+                       duckdb_v2_vcatalog_table_create_info_handle table_info,
+                       duckdb_v2_vcatalog_database_handle database, duckdb_v2_vcatalog_transaction_handle,
+                       duckdb_v2_vcatalog_schema_handle, duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
+	VCatRecorder *recorder = nullptr;
+	RecorderLock guard;
+	CatalogState *state = nullptr;
+	idx_t column_count = 0;
+	if (!GetStates(database, recorder, state, guard, err) ||
+	    duckdb_v2_vcatalog_table_create_get_column_count(table_info, &column_count, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	recorder->table_create_exists++;
+	recorder->table_create_exists_columns = column_count;
+	for (idx_t i = 0; i < column_count; i++) {
+		const char *name = nullptr;
+		idx_t name_length = 0;
+		if (duckdb_v2_vcatalog_table_create_get_column_name(table_info, i, &name, &name_length, err) !=
+		    DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		if (std::string(name, name_length) == "refused") {
+			VCatalogFail(err, "column refused even though the table exists");
+			return;
+		}
+	}
 }
 
 void TableCreate(duckdb_v2_vcatalog_entry_create_info_handle info,
@@ -2122,6 +2156,8 @@ duckdb_v2_vcatalog_handle MakeVCatalog(duckdb_v2_factory_handle factory, std::st
 	REQUIRE(duckdb_v2_vcatalog_set_schema_create_callback(vcatalog, SchemaCreate, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_schema_drop_callback(vcatalog, SchemaDrop, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_table_create_callback(vcatalog, TableCreate, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_set_table_create_exists_callback(vcatalog, TableCreateExists, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_table_drop_callback(vcatalog, TableDrop, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_view_create_callback(vcatalog, ViewCreate, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_view_drop_callback(vcatalog, ViewDrop, nullptr) == DUCKDB_V2_ERROR_NONE);
@@ -2898,6 +2934,7 @@ TEST_CASE("V2 vcatalog: tables are created and dropped through their callbacks",
 	                     "DOUBLE CHECK (score > 0), UNIQUE (name, score))") == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(recorder.table_creates == 1);
 	REQUIRE(recorder.last_create == "c1");
+	REQUIRE_FALSE(recorder.last_create_replace);
 	CAPTURE(recorder.last_table_create);
 	// The columns, with their NOT NULL and default
 	REQUIRE(Contains(recorder.last_table_create, "id INTEGER"));
@@ -2930,11 +2967,29 @@ TEST_CASE("V2 vcatalog: tables are created and dropped through their callbacks",
 		REQUIRE(RunSql(conn, "CREATE TABLE IF NOT EXISTS v.main.c1 (i INTEGER)") == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(recorder.table_creates == 1);
 		REQUIRE(CountRows(conn, "SELECT * FROM pragma_table_info('v.main.c1')") == 3);
+		// The exists callback saw the skipped statement, and can still refuse it, CREATE TABLE AS included
+		REQUIRE(recorder.table_create_exists == 1);
+		REQUIRE(recorder.table_create_exists_columns == 1);
+		REQUIRE(Contains(ErrorText(conn, "CREATE TABLE IF NOT EXISTS v.main.c1 (i INTEGER, refused INTEGER)"),
+		                 "column refused even though the table exists"));
+		REQUIRE(Contains(ErrorText(conn, "CREATE TABLE IF NOT EXISTS v.main.c1 AS SELECT 1 AS refused"),
+		                 "column refused even though the table exists"));
+		REQUIRE(RunSql(conn, "CREATE TABLE IF NOT EXISTS v.main.c1 AS SELECT 1 AS a, 2 AS b") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.table_create_exists == 4);
+		REQUIRE(recorder.table_create_exists_columns == 2);
+		REQUIRE(recorder.table_creates == 1);
 	}
 	SECTION("OR REPLACE drops the table that exists first") {
 		REQUIRE(RunSql(conn, "CREATE OR REPLACE TABLE v.main.c1 (i INTEGER)") == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(recorder.table_drops == 1);
 		REQUIRE(recorder.table_creates == 2);
+		REQUIRE(recorder.last_create_replace);
+		// The callback is told of OR REPLACE when there was nothing to drop too
+		REQUIRE(RunSql(conn, "CREATE OR REPLACE TABLE v.main.c2 (i INTEGER)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.table_drops == 1);
+		REQUIRE(recorder.last_create_replace);
+		REQUIRE(RunSql(conn, "CREATE TABLE v.main.c3 (i INTEGER)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE_FALSE(recorder.last_create_replace);
 		REQUIRE(CountRows(conn, "SELECT * FROM pragma_table_info('v.main.c1')") == 1);
 		// A view is not replaced by a table
 		REQUIRE(Contains(ErrorText(conn, "CREATE OR REPLACE TABLE v.main.v1 (i INTEGER)"), "trying to replace"));
@@ -3147,6 +3202,7 @@ TEST_CASE("V2 vcatalog: CREATE and DROP need their callbacks", "[capi_v2][vcatal
 	REQUIRE(duckdb_v2_vcatalog_set_schema_create_callback(vcatalog, nullptr, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_schema_drop_callback(vcatalog, nullptr, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_table_create_callback(vcatalog, nullptr, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_set_table_create_exists_callback(vcatalog, nullptr, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_table_drop_callback(vcatalog, nullptr, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_view_create_callback(vcatalog, nullptr, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_view_drop_callback(vcatalog, nullptr, nullptr) == DUCKDB_V2_ERROR_NONE);
@@ -3307,6 +3363,7 @@ TEST_CASE("V2 vcatalog: create and drop arguments are checked", "[capi_v2][vcata
 	REQUIRE(duckdb_v2_vcatalog_set_schema_create_callback(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_view_drop_callback(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_entry_create_get_name(nullptr, &text, &length, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_entry_create_is_replace(nullptr, &flag, nullptr) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_transaction_get_state(nullptr, &state, nullptr) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_transaction_begin_is_auto_commit(nullptr, &flag, nullptr) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_schema_create_set_schema(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);

@@ -9246,6 +9246,9 @@ class VirtualCatalogCreateInput : public detail::VirtualCatalogInput {
 public:
 	/// The name of the entry to create. Borrowed, valid only for the call.
 	auto GetName() const -> std::string_view;
+	/// Whether the statement is a `CREATE OR REPLACE`. DuckDB has already dropped an existing entry of that name
+	/// through the drop callback of its kind.
+	auto IsReplace() const -> bool;
 
 protected:
 	VirtualCatalogCreateInput(void *info, void *transaction, void *context);
@@ -9671,6 +9674,10 @@ public:
 	/// find: DuckDB handles `IF NOT EXISTS` and `OR REPLACE` itself, the latter by dropping first. Fails as not
 	/// supported unless overridden.
 	virtual auto CreateTable(TableCreateInput &input) -> VirtualTableEntry &;
+	/// Called for `CREATE TABLE ... IF NOT EXISTS` (with or without `AS`) when `FindTable` finds the table, just
+	/// before DuckDB skips the statement: throw to refuse a definition the catalog could never create. Does nothing
+	/// unless overridden.
+	virtual auto CheckCreateTableExists(TableCreateInput &input) -> void;
 	/// Creates the view `CREATE VIEW` asks for and returns it: see `CreateTable`. `CREATE SECURE VIEW` is not
 	/// supported, and never reaches it.
 	virtual auto CreateView(ViewCreateInput &input) -> VirtualViewEntry &;
