@@ -269,6 +269,17 @@ static auto GetEntryState(CatalogEntry &entry) -> void * {
 	                           : GetState(entry.Cast<CV2VCatalogView>().state);
 }
 
+//! Evaluates a table option as COPY and ATTACH options are: a bare name follows table_function_identifier_conversion
+static Value BindTableOption(ClientContext &context, const string &name, const ParsedExpression &expression) {
+	auto binder = Binder::CreateBinder(context);
+	TableFunctionBinder option_binder(*binder, context, name);
+	auto bound = option_binder.Bind(expression);
+	if (bound->HasParameter()) {
+		throw ParameterNotResolvedException();
+	}
+	return ExpressionExecutor::EvaluateScalar(context, *bound, true);
+}
+
 //! Throws unless the entry was built in `schema`
 static void VerifyEntry(CatalogEntry &entry, const CV2VCatalogSchema &schema) {
 	if (IsTableEntry(entry)) {
@@ -1355,19 +1366,9 @@ public:
 			}
 			break;
 		case AlterTableType::SET_TABLE_OPTIONS:
-			// Evaluated as the named parameters of a table function are: a bare name is its text
 			for (auto &option : info.Cast<SetTableOptionsInfo>().table_options) {
-				Value value;
-				if (option.second) {
-					auto binder = Binder::CreateBinder(context);
-					TableFunctionBinder option_binder(*binder, context, option.first);
-					auto bound = option_binder.Bind(*option.second);
-					if (bound->HasParameter()) {
-						throw ParameterNotResolvedException();
-					}
-					value = ExpressionExecutor::EvaluateScalar(context, *bound, true);
-				}
-				options.emplace_back(option.first, std::move(value));
+				options.emplace_back(option.first,
+				                     option.second ? BindTableOption(context, option.first, *option.second) : Value());
 			}
 			break;
 		case AlterTableType::RESET_TABLE_OPTIONS:
