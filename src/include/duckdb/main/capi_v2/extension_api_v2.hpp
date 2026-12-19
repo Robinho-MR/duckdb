@@ -2432,6 +2432,9 @@ typedef struct {
 	(duckdb_v2_connection_handle conn, duckdb_v2_window_function_handle function, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_window_function)
 	(duckdb_v2_extension_handle extension, duckdb_v2_window_function_handle function, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_set_overlap_join)
+	(duckdb_v2_scalar_function_handle function, const char *box_function_name, idx_t box_function_name_length,
+	 idx_t expand_argument, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_window_function_create)
 	(duckdb_v2_factory_handle factory, duckdb_v2_window_function_handle *function, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR (*duckdb_v2_window_function_destroy)(duckdb_v2_window_function_handle *function);
@@ -3593,6 +3596,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_window_partition_get_input = duckdb_v2_window_partition_get_input;
 	result.duckdb_v2_connection_register_window_function = duckdb_v2_connection_register_window_function;
 	result.duckdb_v2_extension_register_window_function = duckdb_v2_extension_register_window_function;
+	result.duckdb_v2_scalar_function_set_overlap_join = duckdb_v2_scalar_function_set_overlap_join;
 	result.duckdb_v2_window_function_create = duckdb_v2_window_function_create;
 	result.duckdb_v2_window_function_destroy = duckdb_v2_window_function_destroy;
 	result.duckdb_v2_window_function_evaluate_get_bind_data = duckdb_v2_window_function_evaluate_get_bind_data;

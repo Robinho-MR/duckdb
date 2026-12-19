@@ -4295,6 +4295,12 @@ auto ScalarFunction::SetArgumentMonotonicity(idx_t index, FunctionMonotonicity v
 	return *this;
 }
 
+auto ScalarFunction::SetOverlapJoin(const std::string &box_function, idx_t expand_argument) & -> ScalarFunction & {
+	auto view = ToStr(box_function);
+	CheckedAPICall(duckdb_v2_scalar_function_set_overlap_join, handle(), view.data(), view.size(), expand_argument);
+	return *this;
+}
+
 auto ScalarFunction::BindInput::SetStability(FunctionStability value) -> void {
 	CheckedAPICall(duckdb_v2_scalar_function_bind_set_property,
 	               static_cast<duckdb_v2_scalar_function_bind_info_handle>(result),

@@ -2506,6 +2506,9 @@ typedef struct {
 	(duckdb_v2_connection_handle conn, duckdb_v2_window_function_handle function, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_window_function)
 	(duckdb_v2_extension_handle extension, duckdb_v2_window_function_handle function, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_set_overlap_join)
+	(duckdb_v2_scalar_function_handle function, const char *box_function_name, idx_t box_function_name_length,
+	 idx_t expand_argument, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_window_function_create)
 	(duckdb_v2_factory_handle factory, duckdb_v2_window_function_handle *function, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR (*duckdb_v2_window_function_destroy)(duckdb_v2_window_function_handle *function);
@@ -5794,6 +5797,9 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_extension_register_window_function duckdb_ext_api.duckdb_v2_extension_register_window_function
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_scalar_function_set_overlap_join duckdb_ext_api.duckdb_v2_scalar_function_set_overlap_join
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_window_function_create duckdb_ext_api.duckdb_v2_window_function_create

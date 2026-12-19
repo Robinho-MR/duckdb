@@ -20957,6 +20957,41 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_argument_monotonicity
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Declares the function an overlap predicate: `f(a, b, ...)` is only true where the box of `a` intersects the box of
+ * `b`, widened on every side by the value of the argument at `expand_argument`.
+ *
+ * A join whose condition calls the function with one key from each side, e.g. `ON f(l.x, r.y)`, is then planned as an
+ * overlap join, which indexes the boxes of the build side in an R-tree and evaluates the condition only on the pairs
+ * whose boxes intersect. The box of a key is computed by calling the scalar function `box_function_name`, looked up in
+ * the schema of this function, with the key: it must return `STRUCT(min_1, ..., min_k, max_1, ..., max_k)` of `FLOAT`
+ * or `DOUBLE`, and NULL for a key that matches nothing. A key without such a box function is not joined as an overlap
+ * join. Declaring a predicate that is true for keys whose boxes do not intersect produces wrong query results.
+ *
+ * The join is only planned as an overlap join when the argument at `expand_argument` is a constant non-negative number,
+ * e.g. the distance of a distance predicate. The keys are the first two arguments, so `expand_argument` 0 means the
+ * boxes are not widened.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to declare an overlap predicate.
+ * @param box_function_name The name of the box function.
+ * @param box_function_name_length The length of `box_function_name` in bytes. `box_function_name` must be valid UTF-8
+ * and need not be null-terminated.
+ * @param expand_argument The index of the argument the boxes are widened by, at least 2, or 0 for none.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_overlap_join(duckdb_v2_scalar_function_handle function,
+                                                                        const char *box_function_name,
+                                                                        idx_t box_function_name_length,
+                                                                        idx_t expand_argument,
+                                                                        duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Sets the optional resolve types callback of the scalar function.
  *
  * The resolve types callback is invoked during query planning for each call site of the function, before the arguments

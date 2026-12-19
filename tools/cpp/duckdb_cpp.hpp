@@ -4418,6 +4418,10 @@ public:
 	/// How the result changes with the argument at `index`. Defaults to `UNKNOWN`; a call can change it from the bind
 	/// callback with `BindInput::SetArgumentMonotonicity`.
 	auto SetArgumentMonotonicity(idx_t index, FunctionMonotonicity value) & -> ScalarFunction &;
+	/// Declares the function an overlap predicate: it is only true where `box_function(a)` intersects
+	/// `box_function(b)` for its first two arguments, widened by the constant argument at `expand_argument` (0: none).
+	/// Joins on it are then planned as overlap joins. Unstable API.
+	auto SetOverlapJoin(const std::string &box_function, idx_t expand_argument = 0) & -> ScalarFunction &;
 	/// Whether a `GEOMETRY` or `GEOGRAPHY` parameter declared without a CRS binds as the type of its argument, CRS
 	/// included, instead of casting the argument to the declared type. Defaults to `false`.
 	auto SetKeepArgumentTypeParameters(bool value = true) & -> ScalarFunction &;
