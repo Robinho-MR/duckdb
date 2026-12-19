@@ -3090,9 +3090,21 @@ public:
 
 	void SetWriteOption(const string &name_p, Value value) {
 		auto name = StringUtil::Lower(name_p);
-		if (name == "return_files" || name == "return_stats" || name == "return_column_types" ||
-		    name == "partition_path" || name == "format") {
+		if (name == "return_files" || name == "return_stats" || name == "return_column_types" || name == "format") {
 			throw InvalidInputException("The write option %s is not supported for the files of a modification", name_p);
+		}
+		if (name == "partition_path") {
+			// COPY takes PARTITION_PATH as an expression, so it comes as its SQL text
+			if (value.type().id() != LogicalTypeId::VARCHAR || value.IsNull()) {
+				throw InvalidInputException(
+				    "The write option PARTITION_PATH takes the SQL text of an expression, not %s", value.ToString());
+			}
+			auto expressions = Parser(context).ParseExpressionList(StringValue::Get(value));
+			if (expressions.size() != 1) {
+				throw ParserException("PARTITION_PATH is computed by exactly one expression: %s", value.ToString());
+			}
+			partition_path = std::move(expressions[0]);
+			return;
 		}
 		options[Identifier(name)].push_back(std::move(value));
 	}
@@ -3120,6 +3132,8 @@ public:
 	string path;
 	identifier_map_t<vector<Value>> options;
 	vector<pair<Identifier, unique_ptr<ParsedExpression>>> write_columns;
+	//! The directory of each partition, as COPY's PARTITION_PATH; hive directories when unset
+	unique_ptr<ParsedExpression> partition_path;
 	vector<OrderByNode> order_by;
 };
 
@@ -3230,6 +3244,9 @@ static CV2VCatalogPlannedWriteStage PlanWriteStage(ClientContext &context, Physi
 	copy_info->file_path = info.path;
 	copy_info->options = info.options;
 	copy_info->options[Identifier("return_stats")] = {Value::BOOLEAN(true)};
+	if (info.partition_path) {
+		copy_info->parsed_options[Identifier("partition_path")] = info.partition_path->Copy();
+	}
 	binder->CastCopyOptions(*copy_info, function);
 	auto stand_in_index = binder->GenerateTableIndex();
 	vector<unique_ptr<Expression>> stand_in_columns;
