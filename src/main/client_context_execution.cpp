@@ -271,6 +271,10 @@ const string &ClientContext::GetCurrentQuery() {
 	return active_query->query;
 }
 
+bool ClientContext::HasActiveQuery() const {
+	return active_query != nullptr;
+}
+
 bool ClientContext::ActiveQueryIsLastStatement() const {
 	return !active_query || !active_query->HasNextStatement();
 }

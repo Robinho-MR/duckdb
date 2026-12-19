@@ -644,3 +644,68 @@ TEST_CASE("Stable C++API: a scalar function maintains index keys without a conte
 	REQUIRE(get_context_threw);
 	REQUIRE(CollectBigints(conn.Execute("SELECT ctx_ten(i) FROM t ORDER BY i")) == std::vector<int64_t> {10, 20, 30});
 }
+
+namespace {
+
+// client_state(what): the client state of the context, read at exec
+void ClientStateExec(ScalarFunction::ExecInput &input) {
+	auto &context = input.GetContext();
+	const auto what = input.GetArg(0).GetView();
+	auto result = input.GetResult();
+	result.SetSize(input.GetRowCount());
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		const auto key = std::string(what.Data<varchar_t>()[what.SelAt(i)].view());
+		std::string text;
+		if (key == "query") {
+			text = context.GetQueryText();
+		} else if (key == "txid") {
+			text = std::to_string(context.GetTransactionId());
+		} else if (key == "database") {
+			text = context.GetDefaultDatabase();
+		} else {
+			auto part = key == "default" ? SearchPathPart::DEFAULT
+			            : key == "set"   ? SearchPathPart::SET
+			                             : SearchPathPart::FULL;
+			for (auto &entry : context.GetSearchPath(part)) {
+				text += (text.empty() ? "" : ",") + entry.catalog.value_or("NULL") + "." + entry.schema;
+			}
+		}
+		result.SetValue(i, Value::Create(context.GetFactory(), varchar_t(text)));
+	}
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: the context reports the client state", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	auto client_state = ScalarFunction::Create(factory);
+	client_state.SetName("client_state").SetExecCallback(ClientStateExec);
+	client_state.SetStability(FunctionStability::VOLATILE);
+	client_state.GetSignature()
+	    .AddParameter("what", factory.ParseType("VARCHAR"))
+	    .SetReturnType(factory.ParseType("VARCHAR"));
+	conn.Register(client_state);
+
+	const std::string query = "SELECT client_state('query')";
+	REQUIRE(CollectStrings(conn.Execute(query)) == std::vector<std::string> {query});
+	conn.Execute("BEGIN").Drain();
+	REQUIRE(CollectStrings(conn.Execute("SELECT client_state('txid')")) ==
+	        CollectStrings(conn.Execute("SELECT txid_current()::VARCHAR")));
+	conn.Execute("COMMIT").Drain();
+	REQUIRE(CollectStrings(conn.Execute("SELECT client_state('database')")) ==
+	        CollectStrings(conn.Execute("SELECT current_database()")));
+
+	conn.Execute("ATTACH ':memory:' AS other").Drain();
+	conn.Execute("CREATE SCHEMA other.s1").Drain();
+	conn.Execute("SET search_path = 'other.s1,main'").Drain();
+	REQUIRE(CollectStrings(conn.Execute("SELECT client_state('set')")) ==
+	        std::vector<std::string> {"other.s1,memory.main"});
+	auto full = CollectStrings(conn.Execute("SELECT client_state('full')"))[0];
+	REQUIRE(full.find("temp.main,other.s1,memory.main,NULL.main,system.main,system.pg_catalog") == 0);
+	conn.Execute("USE other").Drain();
+	REQUIRE(CollectStrings(conn.Execute("SELECT client_state('default')")) == std::vector<std::string> {"other.main"});
+	REQUIRE(CollectStrings(conn.Execute("SELECT client_state('database')")) == std::vector<std::string> {"other"});
+}
