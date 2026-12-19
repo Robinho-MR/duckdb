@@ -31,8 +31,13 @@ struct StoreObserved {
 	std::vector<std::string> sunk_columns;
 	//! The identity values the sink callback received, one entry per row
 	std::vector<std::string> sunk_identities;
+	//! The columns the last scan was asked for
+	std::vector<idx_t> scanned_columns;
 };
 StoreObserved store_observed;
+
+constexpr idx_t STORE_EMPTY_COLUMN =
+    TableFunction::VIRTUAL_COLUMN_START + static_cast<idx_t>(TableFunction::VirtualColumn::EMPTY);
 
 int64_t StoreQueryBigint(Connection &conn, const std::string &sql) {
 	auto result = conn.Execute(sql);
@@ -111,6 +116,7 @@ void StoreScanInitGlobal(TableFunction::InitGlobalInput &input) {
 	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
 		global.columns.push_back(input.GetColumnIndex(i));
 	}
+	store_observed.scanned_columns = global.columns;
 	input.SetGlobalState<StoreScanGlobal>(std::move(global));
 }
 
@@ -123,6 +129,10 @@ void StoreScanExec(TableFunction::ExecInput &input) {
 	for (idx_t c = 0; c < global.columns.size(); c++) {
 		auto vec = chunk.GetVector(c);
 		vec.SetSize(produced);
+		if (global.columns[c] == STORE_EMPTY_COLUMN) {
+			// Only the number of rows
+			continue;
+		}
 		auto *out = vec.GetDataMutable<int64_t>();
 		for (idx_t r = 0; r < produced; r++) {
 			auto value = data.Get(global.rows[global.position + r], global.columns[c]);
@@ -396,7 +406,7 @@ public:
 
 	static TableFunction MakeScan(Factory &factory) {
 		auto function = TableFunction::Create(factory);
-		function.SetProjectionPushdown(true);
+		function.SetProjectionPushdown(true).AddVirtualColumn(TableFunction::VirtualColumn::EMPTY);
 		function.SetInitGlobalCallback(StoreScanInitGlobal).SetExecCallback(StoreScanExec);
 		return function;
 	}
@@ -476,6 +486,13 @@ TEST_CASE("Stable C++API: virtual catalog modifies rows", "[cpp_api][cpp_api_vca
 		REQUIRE(StoreQueryBigint(conn, "SELECT count(*) FROM (SELECT * FROM store.items) WHERE qty > 0") == 3);
 		REQUIRE(StoreQueryBigint(conn, "SELECT count(*) FROM duckdb_columns() WHERE database_name = 'store' AND "
 		                               "table_name = 'items'") == 2);
+	}
+
+	SECTION("a scan reading no column reads the empty column of the function, not the row id") {
+		REQUIRE(StoreQueryBigint(conn, "SELECT count(*) FROM store.items") == 3);
+		REQUIRE(store_observed.scanned_columns == std::vector<idx_t> {STORE_EMPTY_COLUMN});
+		REQUIRE(StoreQueryBigint(conn, "SELECT max(rowid) FROM store.items") == 2);
+		REQUIRE(store_observed.scanned_columns == std::vector<idx_t> {VirtualTableInfo::ROW_ID_COLUMN});
 	}
 
 	SECTION("insert") {
