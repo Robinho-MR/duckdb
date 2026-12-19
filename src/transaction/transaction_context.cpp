@@ -117,6 +117,28 @@ void TransactionContext::Commit() {
 	if (!current_transaction) {
 		throw TransactionException("failed to commit: no transaction active");
 	}
+	// The last connection that owns the transaction runs the pre-commit, while the transaction is still open
+	if (!inherited && !current_transaction->HasOtherParticipants() &&
+	    !ValidChecker::IsInvalidated(*current_transaction)) {
+		ErrorData precommit_error;
+		try {
+			current_transaction->PreCommit(context);
+		} catch (std::exception &ex) {
+			precommit_error = ErrorData(ex);
+		}
+		if (precommit_error.HasError()) {
+			try {
+				Rollback(&precommit_error);
+			} catch (std::exception &) {
+				// the failed pre-commit is the error reported
+			}
+			if (Exception::InvalidatesDatabase(precommit_error.Type()) ||
+			    precommit_error.Type() == ExceptionType::INTERNAL) {
+				precommit_error.Throw();
+			}
+			throw TransactionException("Failed to commit: %s", precommit_error.RawMessage());
+		}
+	}
 	EndingTransaction ending_transaction(ending);
 	autocheckpoint_error = ErrorData();
 	const bool was_inherited = inherited;

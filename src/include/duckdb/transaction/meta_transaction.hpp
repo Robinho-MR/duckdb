@@ -67,6 +67,11 @@ public:
 	string ShareTransaction();
 	//! The identifier under which the transaction was shared (empty if not shared)
 	string GetShareId();
+	//! Whether another connection takes part in the transaction
+	bool HasOtherParticipants() {
+		lock_guard<mutex> guard(shared_lock);
+		return participants > 1;
+	}
 	//! Whether the transaction was shared with other connections, or a connection that inherited it is open
 	bool IsShared() {
 		lock_guard<mutex> guard(shared_lock);
@@ -102,6 +107,9 @@ public:
 	optional_ptr<Transaction> TryGetTransaction(AttachedDatabase &db);
 	void RemoveTransaction(AttachedDatabase &db);
 
+	//! Runs the pre-commit of every database the transaction wrote to, in reverse order of first use. Throws when one
+	//! fails.
+	void PreCommit(ClientContext &context);
 	ErrorData Commit(ClientContext &context);
 	void Rollback(ClientContext &context);
 	// Finalize the transaction after a COMMIT of ROLLBACK.

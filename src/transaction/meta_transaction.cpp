@@ -118,6 +118,31 @@ Transaction &Transaction::Get(ClientContext &context, Catalog &catalog) {
 	return Transaction::Get(context, catalog.GetAttached());
 }
 
+void MetaTransaction::PreCommit(ClientContext &context) {
+	// A copy: a pre-commit may run statements that use further databases
+	vector<reference<AttachedDatabase>> databases;
+	{
+		lock_guard<mutex> guard(lock);
+		databases = all_transactions;
+	}
+	for (idx_t i = databases.size(); i > 0; i--) {
+		auto &db = databases[i - 1].get();
+		optional_ptr<Transaction> transaction;
+		{
+			lock_guard<mutex> guard(lock);
+			auto entry = transactions.find(db);
+			if (entry == transactions.end() || entry->second.state != TransactionState::UNCOMMITTED) {
+				continue;
+			}
+			transaction = &entry->second.transaction;
+		}
+		if (transaction->IsReadOnly() || ValidChecker::IsInvalidated(db)) {
+			continue;
+		}
+		db.GetTransactionManager().PreCommitTransaction(context, *transaction);
+	}
+}
+
 ErrorData MetaTransaction::Commit(ClientContext &context) {
 	ErrorData error;
 #ifdef DEBUG

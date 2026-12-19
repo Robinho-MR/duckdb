@@ -7,8 +7,9 @@ module: vcatalog
 # State lives at three levels, each an opaque pointer bundled with an optional destructor:
 #   - The user data, set on the vcatalog and shared by every database attached with it. It lives as long as the
 #     instance does.
-#   - The catalog state, set by the attach callback for one attached database. It is destroyed when the database is
-#     detached, after every transaction state of that database.
+#   - The catalog state, set by the attach callback for one attached database. It is destroyed once the database is
+#     detached and no transaction uses it any longer, after every transaction state of that database, or when the
+#     instance closes.
 #   - The transaction state, set by the begin callback for one transaction on one attached database. It is destroyed
 #     once that transaction has been committed or rolled back.
 #
@@ -211,6 +212,11 @@ handles:
       A borrowed opaque handle to the listing of the tables and views of a schema, received by the table list callback
       and valid only for the duration of that call. It tells which kind of entry is listed, and receives them.
 
+  vcatalog_database_size_info:
+    description: |
+      A borrowed opaque handle to the size of a database being reported, received by the database size callback and
+      valid only for the duration of that call. It receives the size, see `[[vcatalog_database_size_set_bytes]]`.
+
 #-----------------------------------------------------------------------------------------------------------------------
 # Callbacks
 #-----------------------------------------------------------------------------------------------------------------------
@@ -242,6 +248,12 @@ callbacks:
       database:
         type: vcatalog_database
         description: Borrowed handle to the database the callback runs on.
+      context:
+        type: context
+        description: |
+          Borrowed handle to the context of the connection whose transaction begins, or null when no connection begins
+          it. It must not be used to run a statement on that connection, see
+          `[[vcatalog_set_transaction_begin_callback]]`.
       err:
         type: error_info
         indirection: 1
@@ -258,6 +270,11 @@ callbacks:
       database:
         type: vcatalog_database
         description: Borrowed handle to the database the callback runs on.
+      context:
+        type: context
+        description: |
+          Borrowed handle to the context of the connection whose transaction commits. Never null. Its transaction has
+          already ended, so it must not be used to run a statement on that connection.
       err:
         type: error_info
         indirection: 1
@@ -274,12 +291,38 @@ callbacks:
       database:
         type: vcatalog_database
         description: Borrowed handle to the database the callback runs on.
+      context:
+        type: context
+        description: |
+          Borrowed handle to the context of the connection whose transaction rolls back. Never null. Its transaction has
+          already ended, so it must not be used to run a statement on that connection.
       err:
         type: error_info
         indirection: 1
         description: |
           Borrowed error info handle to use to report errors that occur during the callback. A reported error is passed
           on, but does not stop the transaction from ending.
+    return_type: void
+
+  vcatalog_transaction_precommit_callback:
+    parameters:
+      transaction:
+        type: vcatalog_transaction
+        description: Borrowed handle to the transaction about to commit.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      context:
+        type: context
+        description: |
+          Borrowed handle to the context of the connection whose transaction commits. Never null. Its transaction is
+          still open: statements may run in it through a connection from `[[connection_create_in_transaction]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error aborts
+          the commit, after which the transaction is rolled back.
     return_type: void
 
   vcatalog_schema_find_callback:
@@ -532,6 +575,63 @@ callbacks:
           the statement dropping the view.
     return_type: void
 
+  vcatalog_detach_callback:
+    parameters:
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database being detached.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection detaching the database. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the `DETACH`, but the database is detached all the same.
+    return_type: void
+
+  vcatalog_checkpoint_callback:
+    parameters:
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database to checkpoint.
+      force:
+        type: bool
+        description: Whether the statement is `FORCE CHECKPOINT`.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection running the checkpoint. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the checkpoint statement.
+    return_type: void
+
+  vcatalog_database_size_callback:
+    parameters:
+      info:
+        type: vcatalog_database_size_info
+        description: Borrowed opaque handle to the size being reported.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      transaction:
+        type: vcatalog_transaction
+        description: Borrowed handle to the transaction the callback runs in.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection asking for the size. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement asking for the size.
+    return_type: void
+
   vcatalog_table_scan_bind_callback:
     parameters:
       info:
@@ -699,9 +799,13 @@ functions:
 
       A transaction touches a database the first time it looks up, reads or writes anything in it, or at `BEGIN` for
       every attached database when `immediate_transaction_mode` is set. The callback runs while DuckDB holds the lock of
-      the transaction, so it receives no context and must return quickly: set the transaction state via
+      the transaction, so it must return quickly: set the transaction state via
       `[[vcatalog_transaction_begin_set_transaction_state]]`, and defer work on the backing store, such as beginning a
       transaction of its own, to the first callback that needs it.
+
+      The callback receives the context of the connection whose transaction begins, or null when no connection begins
+      it. Through the context it may read settings, secrets and the state of the connection, and log, but it must not
+      run a statement on that connection: its transaction is still beginning. A connection of its own may.
 
       Reporting an error fails the statement that touched the database. Neither the commit nor the rollback callback is
       then invoked for the transaction, and a transaction state set before the error is destroyed.
@@ -728,10 +832,13 @@ functions:
       Sets the optional commit callback of the vcatalog, invoked when a transaction that began on a database of its type
       commits: at `COMMIT`, or at the end of a statement in auto-commit mode.
 
-      The callback receives no context: the connection's transaction has already ended when its databases commit.
-      Reporting an error fails the commit. The rollback callback is then invoked for the same transaction, and the error
-      is reported to the client. A transaction spanning several attached databases commits them one after the other;
-      once one of them fails, the remaining ones are rolled back instead of committed.
+      The callback receives the context of the connection, e.g. to read its settings or to log. The connection's
+      transaction has already ended when its databases commit, so the callback must not run a statement on that
+      connection: statements that belong to the commit run in the pre-commit callback, see
+      `[[vcatalog_set_transaction_precommit_callback]]`. Reporting an error fails the commit. The rollback callback is
+      then invoked for the same transaction, and the error is reported to the client. A transaction spanning several
+      attached databases commits them one after the other; once one of them fails, the remaining ones are rolled back
+      instead of committed.
 
       The transaction state is destroyed after the transaction ends, whether it committed or not.
     parameters:
@@ -760,9 +867,10 @@ functions:
       connection closes with the transaction still open. A statement that fails inside an explicit transaction only
       invalidates the transaction: the callback is invoked once the transaction ends.
 
-      The callback runs on cleanup paths, so it receives no context, and an error it reports is passed on but does not
-      stop the transaction from ending. After a failed commit it is invoked for the same transaction, so it must cope
-      with a transaction of the backing store that the failed commit already ended.
+      The callback receives the context of the connection, whose transaction has already ended, so it must not run a
+      statement on that connection. It runs on cleanup paths: an error it reports is passed on but does not stop the
+      transaction from ending. After a failed commit it is invoked for the same transaction, so it must cope with a
+      transaction of the backing store that the failed commit already ended.
 
       The transaction state is destroyed after the callback returns.
     parameters:
@@ -772,6 +880,41 @@ functions:
       callback:
         type: vcatalog_transaction_rollback_callback
         description: The rollback callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_transaction_precommit_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Sets the optional pre-commit callback of the vcatalog, invoked before a transaction that wrote to a database of
+      its type commits: at `COMMIT`, or at the end of a statement in auto-commit mode.
+
+      It is the last point at which the transaction is still open. The callback may run statements in the transaction
+      through a connection from `[[connection_create_in_transaction]]`, e.g. to read state the transaction wrote, to
+      call a function of another attached database, or to write the rest of what the commit needs to this database. It
+      must destroy that connection before it returns. Statements it runs may write to this database only: a transaction
+      writes to at most one attached database.
+
+      The callback runs before any database of the transaction commits, for each database the transaction wrote to, in
+      the reverse order of the databases' first use, as the commits do. A transaction that wrote to no database of the
+      type does not invoke it, nor does `ROLLBACK`, nor a `COMMIT` of a transaction a failed statement invalidated. In a
+      transaction several connections share, it is invoked once, by the last connection to commit; in one a connection
+      from `[[connection_create_in_transaction]]` takes part in, by the connection that owns it.
+
+      Reporting an error aborts the commit: no database of the transaction commits, the rollback callbacks are invoked
+      instead of the commit callbacks, and the error is reported to the client.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the pre-commit callback of.
+      callback:
+        type: vcatalog_transaction_precommit_callback
+        description: The pre-commit callback to set.
       err:
         type: error_info
         indirection: 1
@@ -1025,6 +1168,82 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_set_detach_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the optional detach callback of the vcatalog, invoked once when `DETACH`, or `ATTACH OR REPLACE` of its name,
+      detaches a database of its type, with the context of the connection doing so.
+
+      The database can no longer be found by name when the callback runs, but transactions of other connections that use
+      it may still be running: the catalog state is destroyed only once they have ended. The callback may run statements
+      on connections other than the one detaching, e.g. to detach a database the implementation attached for its own
+      use. It is not invoked when the instance closes, nor for an `ATTACH` that failed: release what the database holds
+      in the destructor of the catalog state.
+
+      Reporting an error fails the `DETACH`, but the database is detached all the same. Under `ATTACH OR REPLACE` the
+      error does not fail the statement: it is logged as a warning.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_detach_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_checkpoint_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the optional checkpoint callback of the vcatalog, invoked for `CHECKPOINT <database>` and
+      `FORCE CHECKPOINT <database>` of a database of its type, with the context of the connection running it.
+
+      What a checkpoint does is up to the implementation, e.g. compacting or flushing the backing store. The callback
+      runs in no transaction of the database, and transactions of other connections may use the database while it runs.
+      Reporting an error fails the statement. Without a checkpoint callback, a checkpoint succeeds and does nothing.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_checkpoint_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_database_size_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the optional database size callback of the vcatalog, invoked for `PRAGMA database_size` and
+      `pragma_database_size()` in the transaction of the connection on a database of its type.
+
+      The callback reports the size through the size info, e.g. via `[[vcatalog_database_size_set_bytes]]`. What it
+      leaves unset is reported as 0. Without a database size callback, every size of the database is reported as 0.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_database_size_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Attach Info
   #---------------------------------------------------------------------------------------------------------------------
@@ -1204,6 +1423,27 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_attach_set_read_only:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Marks the database being attached read-only, as if it had been attached with the `READ_ONLY` option, e.g. for a
+      database attached at a past version of the backing store.
+
+      Takes effect once the attach callback has returned successfully, and cannot be undone. Every transaction on the
+      database is then read-only, see `[[vcatalog_transaction_begin_is_read_only]]`, and DuckDB refuses statements that
+      write to it with its usual error. `[[vcatalog_attach_is_read_only]]` keeps reporting what the `ATTACH` asked for.
+    parameters:
+      info:
+        type: vcatalog_attach_info
+        description: The attach info handle.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Transaction Begin Info
   #---------------------------------------------------------------------------------------------------------------------
@@ -1244,6 +1484,28 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives whether the transaction commits automatically.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_transaction_begin_get_start_time:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves when the transaction of the connection began, the value `get_current_timestamp()` has in it, e.g. to
+      read the backing store as of that time. Every database a transaction touches receives the same start time.
+    parameters:
+      info:
+        type: vcatalog_transaction_begin_info
+        description: The begin info handle.
+      micros:
+        type: i64
+        indirection: 1
+        kind: OUT
+        description: Receives the start time, as a TIMESTAMP WITH TIME ZONE - microseconds since the epoch.
       err:
         type: error_info
         indirection: 1
@@ -1346,6 +1608,29 @@ functions:
         indirection: 2
         kind: OUT
         description: Receives the catalog state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Database Size Info
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_database_size_set_bytes:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the size of the database in bytes, reported as the `database_size` of `pragma_database_size()`. Calling this
+      again replaces the size.
+    parameters:
+      info:
+        type: vcatalog_database_size_info
+        description: The database size info handle.
+      bytes:
+        type: u64
+        description: The size of the database in bytes.
       err:
         type: error_info
         indirection: 1
