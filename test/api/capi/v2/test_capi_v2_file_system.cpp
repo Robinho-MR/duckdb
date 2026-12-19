@@ -1,6 +1,11 @@
 #include <filesystem>
 #include "test_capi_v2.hpp"
 
+#include "duckdb/common/base_file_system.hpp"
+#include "duckdb/common/multi_file/multi_file_list.hpp"
+#include "duckdb/common/virtual_file_system.hpp"
+#include "duckdb/main/capi_v2/capi_v2_internal.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <string>
@@ -799,6 +804,50 @@ std::vector<std::string> FsGlob(duckdb_v2_file_system_handle fs, const std::stri
 }
 
 } // namespace
+
+namespace {
+
+//! Lists only through the extended glob, under a parent whose plain glob returns the pattern, as httpfs does for s3://
+class LayeredGlobParent : public duckdb::BaseFileSystem {
+public:
+	duckdb::vector<duckdb::OpenFileInfo> Glob(duckdb::Context &, const duckdb::string &path) override {
+		return {duckdb::OpenFileInfo(path)};
+	}
+};
+
+class LayeredGlobFileSystem final : public LayeredGlobParent {
+public:
+	duckdb::string GetName() const override {
+		return "LayeredGlobFileSystem";
+	}
+	bool CanHandleFile(const duckdb::string &path) override {
+		return duckdb::StringUtil::StartsWith(path, "layeredglob://");
+	}
+	bool SupportsGlobExtended() const override {
+		return true;
+	}
+	duckdb::unique_ptr<duckdb::MultiFileList> GlobFilesExtended(duckdb::Context &, const duckdb::string &path,
+	                                                            const duckdb::FileGlobInput &) override {
+		duckdb::vector<duckdb::OpenFileInfo> result;
+		if (path == "layeredglob://bucket/*") {
+			result.emplace_back("layeredglob://bucket/a");
+			result.emplace_back("layeredglob://bucket/b");
+		}
+		return duckdb::make_uniq<duckdb::SimpleMultiFileList>(std::move(result));
+	}
+};
+
+} // namespace
+
+TEST_CASE("V2 file system: glob lists as glob() does", "[capi_v2][file_system]") {
+	EnvFixture fx;
+	auto &database = *duckdb::capiv2::Convert(fx.instance)->GetDatabase().instance;
+	duckdb::VirtualFileSystem::Get(database).RegisterSubSystem(duckdb::make_uniq<LayeredGlobFileSystem>());
+	auto fs = FsOf(fx.conn);
+	REQUIRE(FsGlob(fs, "layeredglob://bucket/*") ==
+	        std::vector<std::string> {"layeredglob://bucket/a", "layeredglob://bucket/b"});
+	REQUIRE(FsGlob(fs, "layeredglob://elsewhere/*").empty());
+}
 
 TEST_CASE("V2 file system: glob, move and remove", "[capi_v2][file_system]") {
 	EnvFixture fx;
