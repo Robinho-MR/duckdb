@@ -9156,6 +9156,201 @@ auto Context::SendHttpRequest(const HttpRequest &request) const -> HttpResponse 
 }
 
 //----------------------------------------------------------------------------------------------------------------------
+// HTTP Client
+//----------------------------------------------------------------------------------------------------------------------
+
+auto HttpClient::Params::SetRetries(uint64_t retries, uint64_t wait_ms, float backoff) -> void {
+	CheckedAPICall(duckdb_v2_http_client_params_set_retries, static_cast<duckdb_v2_http_client_params_handle>(impl),
+	               retries, wait_ms, backoff);
+}
+
+auto HttpClient::Params::SetKeepAlive(bool keep_alive) -> void {
+	CheckedAPICall(duckdb_v2_http_client_params_set_keep_alive, static_cast<duckdb_v2_http_client_params_handle>(impl),
+	               keep_alive);
+}
+
+auto HttpClient::Params::SetVerifyCertificate(bool verify) -> void {
+	CheckedAPICall(duckdb_v2_http_client_params_set_verify_certificate,
+	               static_cast<duckdb_v2_http_client_params_handle>(impl), verify);
+}
+
+namespace {
+
+auto RequestHandle(void *impl) -> duckdb_v2_http_client_request_handle {
+	return static_cast<duckdb_v2_http_client_request_handle>(impl);
+}
+
+auto ResponseHandle(void *impl) -> duckdb_v2_http_client_response_handle {
+	return static_cast<duckdb_v2_http_client_response_handle>(impl);
+}
+
+} // namespace
+
+auto HttpClient::Request::GetMethod() const -> HttpMethod {
+	DUCKDB_V2_HTTP_METHOD method;
+	CheckedAPICall(duckdb_v2_http_client_request_get_method, RequestHandle(impl), &method);
+	return static_cast<HttpMethod>(method);
+}
+
+auto HttpClient::Request::GetUrl() const -> std::string_view {
+	const char *url = nullptr;
+	idx_t length = 0;
+	CheckedAPICall(duckdb_v2_http_client_request_get_url, RequestHandle(impl), &url, &length);
+	return {url, length};
+}
+
+auto HttpClient::Request::GetHeaders() const -> std::vector<std::pair<std::string_view, std::string_view>> {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_http_client_request_get_header_count, RequestHandle(impl), &count);
+	std::vector<std::pair<std::string_view, std::string_view>> result;
+	result.reserve(count);
+	for (idx_t i = 0; i < count; i++) {
+		const char *name = nullptr;
+		const char *value = nullptr;
+		idx_t name_length = 0;
+		idx_t value_length = 0;
+		CheckedAPICall(duckdb_v2_http_client_request_get_header, RequestHandle(impl), i, &name, &name_length, &value,
+		               &value_length);
+		result.emplace_back(std::string_view(name, name_length), std::string_view(value, value_length));
+	}
+	return result;
+}
+
+auto HttpClient::Request::GetBody() const -> std::string_view {
+	const void *data = nullptr;
+	idx_t length = 0;
+	const char *content_type = nullptr;
+	idx_t content_type_length = 0;
+	CheckedAPICall(duckdb_v2_http_client_request_get_body, RequestHandle(impl), &data, &length, &content_type,
+	               &content_type_length);
+	return {static_cast<const char *>(data), length};
+}
+
+auto HttpClient::Request::GetContentType() const -> std::string_view {
+	const void *data = nullptr;
+	idx_t length = 0;
+	const char *content_type = nullptr;
+	idx_t content_type_length = 0;
+	CheckedAPICall(duckdb_v2_http_client_request_get_body, RequestHandle(impl), &data, &length, &content_type,
+	               &content_type_length);
+	return {content_type, content_type_length};
+}
+
+auto HttpClient::Request::GetFollowLocation() const -> bool {
+	bool follow = false;
+	CheckedAPICall(duckdb_v2_http_client_request_get_follow_location, RequestHandle(impl), &follow);
+	return follow;
+}
+
+auto HttpClient::Request::GetKeepAlive() const -> bool {
+	bool keep_alive = false;
+	CheckedAPICall(duckdb_v2_http_client_request_get_keep_alive, RequestHandle(impl), &keep_alive);
+	return keep_alive;
+}
+
+auto HttpClient::Request::GetVerifyCertificate() const -> std::optional<bool> {
+	bool decided = false;
+	bool verify = false;
+	CheckedAPICall(duckdb_v2_http_client_request_get_verify_certificate, RequestHandle(impl), &decided, &verify);
+	if (!decided) {
+		return std::nullopt;
+	}
+	return verify;
+}
+
+auto HttpClient::Response::SetStatus(int32_t status, std::string_view reason) -> void {
+	CheckedAPICall(duckdb_v2_http_client_response_set_status, ResponseHandle(impl), status, reason.data(),
+	               reason.size());
+}
+
+auto HttpClient::Response::AddHeader(std::string_view name, std::string_view value) -> void {
+	CheckedAPICall(duckdb_v2_http_client_response_add_header, ResponseHandle(impl), name.data(), name.size(),
+	               value.data(), value.size());
+}
+
+auto HttpClient::Response::WriteBody(std::string_view data) -> bool {
+	bool accepted = false;
+	CheckedAPICall(duckdb_v2_http_client_response_write_body, ResponseHandle(impl), data.data(), data.size(),
+	               &accepted);
+	return accepted;
+}
+
+auto HttpClient::Response::SetError(HttpRequestError error, std::string_view message) -> void {
+	CheckedAPICall(duckdb_v2_http_client_response_set_error, ResponseHandle(impl),
+	               static_cast<DUCKDB_V2_HTTP_REQUEST_ERROR>(error), message.data(), message.size());
+}
+
+namespace {
+
+auto HttpClientOf(void *user_data) -> HttpClient & {
+	return *static_cast<HttpClient *>(user_data);
+}
+
+void HttpClientParamsTrampoline(void *user_data, duckdb_v2_context_handle context, const char *url, idx_t url_length,
+                                duckdb_v2_http_client_params_handle params, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() {
+		auto wrapped = detail::HandleFactory::Make<HttpClient::Params>(static_cast<void *>(params));
+		if (!context) {
+			HttpClientOf(user_data).InitializeParams(nullptr, std::string_view(url, url_length), wrapped);
+			return;
+		}
+		auto ctx = detail::HandleFactory::Make<Context>(static_cast<void *>(context));
+		HttpClientOf(user_data).InitializeParams(&ctx, std::string_view(url, url_length), wrapped);
+	});
+}
+
+void HttpClientRequestTrampoline(void *user_data, duckdb_v2_context_handle context,
+                                 duckdb_v2_http_client_request_handle request,
+                                 duckdb_v2_http_client_response_handle response, duckdb_v2_error_info_handle *err) {
+	WithExceptionGuard(err, [&]() {
+		auto wrapped_request = detail::HandleFactory::Make<HttpClient::Request>(static_cast<void *>(request));
+		auto wrapped_response = detail::HandleFactory::Make<HttpClient::Response>(static_cast<void *>(response));
+		if (!context) {
+			HttpClientOf(user_data).Send(nullptr, wrapped_request, wrapped_response);
+			return;
+		}
+		auto ctx = detail::HandleFactory::Make<Context>(static_cast<void *>(context));
+		HttpClientOf(user_data).Send(&ctx, wrapped_request, wrapped_response);
+	});
+}
+
+// Destroys the C client handle however registration ends.
+struct HttpClientHandle {
+	duckdb_v2_http_client_handle client = nullptr;
+	~HttpClientHandle() {
+		duckdb_v2_http_client_destroy(&client);
+	}
+};
+
+// Builds the C client around the user's client, which it owns from here on, also when registration fails.
+void BuildHttpClient(HttpClientHandle &holder, Factory &factory, std::string_view name,
+                     std::unique_ptr<HttpClient> client) {
+	if (!client) {
+		throw InvalidInputException("an HTTP client is required");
+	}
+	CheckedAPICall(duckdb_v2_http_client_create, factory.handle(), name.data(), name.size(), &holder.client);
+	duckdb_v2_opaque opaque {client.release(), detail::TypedDelete<HttpClient>, nullptr};
+	CheckedAPICall(duckdb_v2_http_client_set_user_data, holder.client, &opaque);
+	CheckedAPICall(duckdb_v2_http_client_set_params_callback, holder.client, HttpClientParamsTrampoline);
+	CheckedAPICall(duckdb_v2_http_client_set_request_callback, holder.client, HttpClientRequestTrampoline);
+}
+
+} // namespace
+
+auto Extension::RegisterHttpClient(Factory &factory, std::string_view name, std::unique_ptr<HttpClient> client)
+    -> void {
+	HttpClientHandle holder;
+	BuildHttpClient(holder, factory, name, std::move(client));
+	CheckedAPICall(duckdb_v2_extension_register_http_client, handle(), holder.client);
+}
+
+auto Instance::RegisterHttpClient(std::string_view name, std::unique_ptr<HttpClient> client) -> void {
+	HttpClientHandle holder;
+	BuildHttpClient(holder, factory, name, std::move(client));
+	CheckedAPICall(duckdb_v2_instance_register_http_client, handle(), holder.client);
+}
+
+//----------------------------------------------------------------------------------------------------------------------
 // Context State
 //----------------------------------------------------------------------------------------------------------------------
 

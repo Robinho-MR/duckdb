@@ -72,6 +72,8 @@ static RequestType ConvertMethod(DUCKDB_V2_HTTP_METHOD method) {
 		return RequestType::DELETE_REQUEST;
 	case DUCKDB_V2_HTTP_METHOD_OPTIONS:
 		return RequestType::OPTIONS_REQUEST;
+	case DUCKDB_V2_HTTP_METHOD_PATCH:
+		return RequestType::PATCH_REQUEST;
 	default:
 		throw InvalidInputException("Unknown HTTP method.");
 	}
@@ -132,6 +134,12 @@ static unique_ptr<CV2HttpResponse> SendRequest(DatabaseInstance &db, optional_pt
 	}
 	case RequestType::DELETE_REQUEST: {
 		DeleteRequestInfo info(request.url, headers, *params);
+		info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+		response = http_util.Request(info, client);
+		break;
+	}
+	case RequestType::PATCH_REQUEST: {
+		PatchRequestInfo info(request.url, headers, *params, body, request.body.size(), request.content_type);
 		info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 		response = http_util.Request(info, client);
 		break;
