@@ -27,6 +27,11 @@ struct LakeObserved {
 	bool writes_files = false;
 	std::vector<VirtualTableModification::WrittenFile> files;
 	int live_modifications = 0;
+	//! Whether the begin callback chooses the path and the field ids of each execution, and how many it chose
+	bool begin_chooses_path = false;
+	int begin_paths = 0;
+	//! What setting a generic option in the begin callback threw
+	std::string begin_generic_option_error;
 };
 LakeObserved lake_observed;
 
@@ -94,10 +99,7 @@ public:
 		input.SetWriteOption("FIELD_IDS", Value::CreateStruct(factory, field_ids));
 	}
 
-	std::unique_ptr<VirtualTableModification> BeginModification(ModifyBeginInput &input) override {
-		lake_observed.writes_files = input.WritesFiles();
-		return std::make_unique<LakeModification>();
-	}
+	std::unique_ptr<VirtualTableModification> BeginModification(ModifyBeginInput &input) override;
 
 	std::string directory;
 	std::string format;
@@ -160,6 +162,27 @@ public:
 	std::string root;
 	std::map<std::string, std::unique_ptr<LakeTable>> tables;
 };
+
+std::unique_ptr<VirtualTableModification> LakeTable::BeginModification(ModifyBeginInput &input) {
+	lake_observed.writes_files = input.WritesFiles();
+	if (lake_observed.begin_chooses_path && input.WritesFiles()) {
+		auto &factory = input.GetContext().GetFactory();
+		auto n = ++lake_observed.begin_paths;
+		// A CREATE TABLE AS writes one file, an insert into events a partitioned directory
+		auto &root = static_cast<LakeSchema &>(GetSchema()).root;
+		auto single_file = GetName() != "events";
+		input.SetWritePath(root + "/begin_" + std::to_string(n) + (single_file ? ".parquet" : ""));
+		std::vector<std::pair<std::string, Value>> field_ids;
+		field_ids.emplace_back(single_file ? "a" : "id", Value::Create(factory, int32_t(100 + n)));
+		input.SetWriteOption("field_ids", Value::CreateStruct(factory, field_ids));
+		try {
+			input.SetWriteOption("PARTITION_BY", Value::Create(factory, varchar_t("part")));
+		} catch (std::exception &ex) {
+			lake_observed.begin_generic_option_error = ex.what();
+		}
+	}
+	return std::make_unique<LakeModification>();
+}
 
 class LakeTransaction final : public VirtualCatalogTransaction {
 public:
@@ -275,6 +298,34 @@ TEST_CASE("Stable C++API: virtual catalog inserts write files", "[cpp_api][cpp_a
 		// The table created writes its rows to files of its own
 		REQUIRE(LakeQueryBigint(conn, "INSERT INTO lake.created VALUES (1)") == 1);
 		REQUIRE(lake_observed.plans == 1);
+	}
+
+	SECTION("the begin callback chooses the path and the field ids of each execution") {
+		lake_observed.begin_chooses_path = true;
+		// The plan names created.parquet; the begin callback writes begin_1.parquet once the table exists
+		REQUIRE(LakeQueryBigint(conn, "CREATE TABLE lake.staged AS SELECT range AS a FROM range(4)") == 4);
+		REQUIRE(lake_observed.begin_paths == 1);
+		REQUIRE(lake_observed.begin_generic_option_error.find("no option of the copy function") != std::string::npos);
+		REQUIRE(lake_observed.files.size() == 1);
+		REQUIRE(lake_observed.files[0].path == lake_root + "/begin_1.parquet");
+		REQUIRE(LakeQueryBigint(conn, "SELECT sum(doubled)::BIGINT FROM read_parquet('" + lake_root +
+		                                  "/begin_1.parquet')") == 12);
+		REQUIRE(LakeQueryBigint(conn, "SELECT max(field_id)::BIGINT FROM parquet_schema('" + lake_root +
+		                                  "/begin_1.parquet')") == 101);
+
+		// A prepared insert writes each execution to the directory its begin chose, with its field ids
+		auto statements = conn.ParseSQL("INSERT INTO lake.events SELECT range, 'p0' FROM range(10)");
+		auto prepared = conn.Prepare(statements.Next());
+		for (int n = 2; n <= 3; n++) {
+			lake_observed.files.clear();
+			REQUIRE(prepared.Execute().FetchChunk().GetVector(0).GetValue(0).Get<int64_t>() == 10);
+			REQUIRE(lake_observed.begin_paths == n);
+			REQUIRE(lake_observed.files.size() == 1);
+			auto directory = lake_root + "/begin_" + std::to_string(n) + "/part=p0/";
+			REQUIRE(lake_observed.files[0].path.find(directory) == 0);
+			REQUIRE(LakeQueryBigint(conn, "SELECT max(field_id)::BIGINT FROM parquet_schema('" +
+			                                  lake_observed.files[0].path + "')") == 100 + n);
+		}
 	}
 
 	SECTION("the write stage fails the statement") {

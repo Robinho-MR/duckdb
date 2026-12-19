@@ -10316,6 +10316,17 @@ auto VirtualTableEntry::ModifyBeginInput::WritesFiles() const -> bool {
 	return writes_files;
 }
 
+auto VirtualTableEntry::ModifyBeginInput::SetWritePath(std::string_view path) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_begin_set_write_path,
+	               static_cast<duckdb_v2_vcatalog_table_modify_begin_info_handle>(info), path.data(), path.size());
+}
+
+auto VirtualTableEntry::ModifyBeginInput::SetWriteOption(std::string_view name, const Value &value) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_begin_set_write_option,
+	               static_cast<duckdb_v2_vcatalog_table_modify_begin_info_handle>(info), name.data(), name.size(),
+	               value.handle());
+}
+
 ModifyPlanInput::ModifyPlanInput(void *info, void *transaction, void *context)
     : VirtualCatalogInput(transaction, context), info(info) {
 }

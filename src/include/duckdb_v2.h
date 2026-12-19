@@ -26509,6 +26509,62 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_writes_files(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Sets the file or directory the modification writes its files to, in place of the path the plan callback gave
+ * `duckdb_v2_vcatalog_table_modify_plan_write_files()`, for this execution of the statement only.
+ *
+ * The begin callback runs once per execution, before any file is written, so this is where a path is chosen that is
+ * only known once the statement runs, e.g. the location of the table a `CREATE TABLE ... AS` creates, or a fresh
+ * directory for every execution of a prepared statement. A directory must stay a directory, and a file a file: the
+ * write options of the plan callback decided which. Fails with `ERROR_INPUT_INVALID` if the modification writes no
+ * files (see `duckdb_v2_vcatalog_table_modify_begin_writes_files()`) or the path is empty.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param path The file or directory to write. Borrowed and copied.
+ * @param path_length The length of `path` in bytes. `path` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_set_write_path(
+    duckdb_v2_vcatalog_table_modify_begin_info_handle info, const char *path, idx_t path_length,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets an option of the copy function that writes the files of the modification, for this execution of the statement
+ * only, e.g. the `FIELD_IDS` of parquet once the table a `CREATE TABLE ... AS` creates has its ids.
+ *
+ * The name is compared case-insensitively. The values set here for a name replace the values the plan callback set for
+ * it with `duckdb_v2_vcatalog_table_modify_plan_set_write_option()`; calling this again with the same name appends a
+ * value. Only the options of the copy function itself are accepted: the generic options of `COPY ... TO`, such as
+ * `PARTITION_BY` or `FILE_SIZE_BYTES`, shape the plan, and only the plan callback sets them. Fails with
+ * `ERROR_INPUT_INVALID` for a generic option, or if the modification writes no files. DuckDB binds the options before
+ * the first file is written, and fails the statement on an unknown option or a value of the wrong type.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param name The name of the option. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param option The value of the option. Borrowed and copied.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_set_write_option(
+    duckdb_v2_vcatalog_table_modify_begin_info_handle info, const char *name, idx_t name_length,
+    duckdb_v2_value_handle option, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves the state of the modification, as set by the begin callback.
  *
  * history:

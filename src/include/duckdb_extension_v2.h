@@ -2375,6 +2375,12 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_modify_plan_callback)
 	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_modify_plan_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_begin_set_write_option)
+	(duckdb_v2_vcatalog_table_modify_begin_info_handle info, const char *name, idx_t name_length,
+	 duckdb_v2_value_handle option, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_begin_set_write_path)
+	(duckdb_v2_vcatalog_table_modify_begin_info_handle info, const char *path, idx_t path_length,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_begin_writes_files)
 	(duckdb_v2_vcatalog_table_modify_begin_info_handle info, bool *writes_files, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_plan_add_write_column)
@@ -5422,6 +5428,14 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_set_table_modify_plan_callback                                                              \
 	duckdb_ext_api.duckdb_v2_vcatalog_set_table_modify_plan_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_begin_set_write_option                                                         \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_begin_set_write_option
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_begin_set_write_path                                                           \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_begin_set_write_path
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_table_modify_begin_writes_files                                                             \

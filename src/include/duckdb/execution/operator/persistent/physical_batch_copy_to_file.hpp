@@ -11,6 +11,7 @@
 #include "duckdb/common/enums/copy_overwrite_mode.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/filename_pattern.hpp"
+#include "duckdb/execution/operator/persistent/copy_to_file_initializer.hpp"
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/function/copy_function.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
@@ -30,8 +31,9 @@ public:
 	InsertionOrderPreservingMap<string> ParamsToString() const override;
 
 	CopyFunction function;
-	cow_ptr<FunctionData> bind_data;
-	string file_path;
+	//! The bind data and the path written. Replaced at the start of every execution when an initializer is set
+	mutable cow_ptr<FunctionData> bind_data;
+	mutable string file_path;
 	bool use_tmp_file;
 	CopyFunctionReturnType return_type;
 	//! The names and types of the copied query, for RETURN_COLUMN_TYPES
@@ -50,9 +52,14 @@ public:
 	FilenamePattern filename_pattern;
 	string file_extension;
 
+	//! Chooses the target of each execution, if set
+	unique_ptr<CopyToFileInitialization> initialization;
+
 	bool Rotate() const {
 		return file_size_bytes.IsValid() || batches_per_file.IsValid();
 	}
+	//! Lets `initializer` choose the target of each execution
+	void SetInitializer(ClientContext &context, CopyToFileInitializer &initializer);
 
 public:
 	// Source interface
