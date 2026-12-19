@@ -9387,6 +9387,9 @@ public:
 		/// schema, as in `<database>.<table>`. Defaults to `main`. The schema need not exist yet.
 		/// @throws InvalidInputException When the name is empty.
 		auto SetDefaultSchema(std::string_view name) -> void;
+		/// Leaves the database without a default schema, for a catalog with no schema to fall back on: a name with the
+		/// database but no schema refers to no schema, and `USE <database>` fails. `SetDefaultSchema` sets one again.
+		auto ClearDefaultSchema() -> void;
 
 		/// Sets the default table of the database: the one `FROM <database>` reads, as the `DEFAULT_TABLE` option of
 		/// `ATTACH` does (which takes precedence). An empty schema means `main`. The table need not exist yet.

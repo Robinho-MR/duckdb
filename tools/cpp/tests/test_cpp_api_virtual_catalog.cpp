@@ -249,7 +249,9 @@ public:
 			throw InvalidInputException("the mem database holds at most 1000 rows");
 		}
 		auto default_schema = input.GetOption("default_schema");
-		if (default_schema) {
+		if (default_schema && default_schema->ToText().empty()) {
+			input.ClearDefaultSchema();
+		} else if (default_schema) {
 			input.SetDefaultSchema(default_schema->ToText());
 		}
 		auto default_table = input.GetOption("single_table");
@@ -902,6 +904,12 @@ TEST_CASE("Stable C++API: virtual catalog attach failures", "[cpp_api][cpp_api_v
 	REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM other.numbers").Drain(),
 	                    Catch::Matchers::Contains("does not exist"));
 	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM other.main.numbers") == 3);
+
+	// A database without a default schema: a name needs its schema, and USE needs one too.
+	conn.Execute("ATTACH 'x' AS bare (TYPE vmem, default_schema '')").Drain();
+	REQUIRE_THROWS_WITH(conn.Execute("USE bare").Drain(), Catch::Matchers::Contains("No catalog + schema named"));
+	REQUIRE_THROWS(conn.Execute("SELECT * FROM bare.numbers").Drain());
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM bare.main.numbers") == 3);
 
 	// A database names its default table: the one a statement naming only the database reads.
 	conn.Execute("ATTACH 'x' AS single (TYPE vmem, single_table 'numbers')").Drain();

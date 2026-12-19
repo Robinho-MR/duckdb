@@ -299,7 +299,9 @@ void Attach(duckdb_v2_vcatalog_attach_info_handle info, duckdb_v2_vcatalog_datab
 		auto rc = duckdb_v2_value_get_varchar(default_schema, &text, &text_length, err);
 		if (rc == DUCKDB_V2_ERROR_NONE) {
 			recorder.default_schema.assign(text, text_length);
-			rc = duckdb_v2_vcatalog_attach_set_default_schema(info, text, text_length, err);
+			// An empty DEFAULT_SCHEMA asks for none
+			rc = text_length == 0 ? duckdb_v2_vcatalog_attach_clear_default_schema(info, err)
+			                      : duckdb_v2_vcatalog_attach_set_default_schema(info, text, text_length, err);
 		}
 		duckdb_v2_value_destroy(&default_schema);
 		if (rc != DUCKDB_V2_ERROR_NONE) {
@@ -2653,6 +2655,26 @@ TEST_CASE("V2 vcatalog: the attach callback sets the default schema", "[capi_v2]
 	REQUIRE(CountRows(conn, "SELECT * FROM pragma_table_info('d.only_here')") == 1);
 	REQUIRE(CountRows(conn, "SELECT * FROM pragma_table_info('d.main.t1')") == 2);
 	REQUIRE(Contains(ErrorText(conn, "SELECT * FROM pragma_table_info('d.t1')"), "does not exist"));
+}
+
+TEST_CASE("V2 vcatalog: the attach callback clears the default schema", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto conn = vfx.fx.conn;
+	REQUIRE(duckdb_v2_vcatalog_attach_clear_default_schema(nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
+
+	// Without a default schema, a name without a schema refers to none, and USE finds no schema to select
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS n (TYPE vtest, default_schema '')") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(Contains(ErrorText(conn, "USE n"), "No catalog + schema named \"n\" found"));
+	REQUIRE(RunSql(conn, "SELECT * FROM n.t1") != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(CountRows(conn, "SELECT * FROM pragma_table_info('n.main.t1')") == 2);
+	REQUIRE(RunSql(conn, "USE n.main") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(CountRows(conn, "SELECT * FROM pragma_table_info('t1')") == 2);
+	REQUIRE(RunSql(conn, "USE memory") == DUCKDB_V2_ERROR_NONE);
+
+	// Other databases keep theirs
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "USE v") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(CountRows(conn, "SELECT * FROM pragma_table_info('t1')") == 2);
 }
 
 TEST_CASE("V2 vcatalog: the attach callback sets the default table", "[capi_v2][vcatalog]") {
