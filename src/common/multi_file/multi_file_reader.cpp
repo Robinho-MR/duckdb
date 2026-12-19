@@ -135,6 +135,7 @@ void MultiFileReader::AddParameters(TableFunction &table_function, MultiFilePara
 			    .Add("file_row_number", LogicalType::BOOLEAN)
 			    .Add("column_statistics", LogicalTypeId::ANY)
 			    .Add("virtual_columns", LogicalTypeId::ANY)
+			    .Add("computed_virtual_columns", LogicalTypeId::ANY)
 			    .Add("cast_mode", LogicalType::VARCHAR);
 		}
 		options.Add("allow_empty", LogicalType::BOOLEAN);
@@ -557,6 +558,7 @@ bool MultiFileReader::IsOption(const Identifier &key) {
 	                                                     "schema",
 	                                                     "file_row_number",
 	                                                     "virtual_columns",
+	                                                     "computed_virtual_columns",
 	                                                     "cast_mode"};
 	return StaticStringSet(OPTION_NAMES).Contains(key);
 }
@@ -664,6 +666,8 @@ bool MultiFileReader::ParseOption(const Identifier &key, const Value &val, Multi
 		options.file_row_number = BooleanValue::Get(val);
 	} else if (key == "virtual_columns") {
 		options.SetVirtualColumns(context, val);
+	} else if (key == "computed_virtual_columns") {
+		options.SetComputedVirtualColumns(val);
 	} else if (key == "cast_mode") {
 		if (val.IsNull()) {
 			throw InvalidInputException("Cannot use NULL as argument for %s", key);
@@ -729,6 +733,7 @@ bool MultiFileReader::Bind(MultiFileOptions &options, MultiFileList &files, vect
 
 void MultiFileReader::BindOptions(MultiFileOptions &options, MultiFileList &files, vector<LogicalType> &return_types,
                                   vector<Identifier> &names, MultiFileReaderBindData &bind_data) {
+	options.VerifyComputedVirtualColumns();
 	const bool has_bound_schema = !options.bound_schema.empty();
 	if (has_bound_schema) {
 		// Roles bind directly to their final declared positions; the physical reader's schema is unchanged.
@@ -1790,6 +1795,106 @@ void MultiFileOptions::SetVirtualColumns(ClientContext &context, const Value &va
 		}
 		auto type = TransformStringToLogicalType(StringValue::Get(key_value[1]), context);
 		virtual_columns.emplace_back(Identifier(name), std::move(type));
+	}
+}
+
+void MultiFileOptions::SetComputedVirtualColumns(const Value &val) {
+	if (val.IsNull() || val.type().id() != LogicalTypeId::MAP ||
+	    MapType::KeyType(val.type()).id() != LogicalTypeId::VARCHAR ||
+	    MapType::ValueType(val.type()).id() != LogicalTypeId::STRUCT) {
+		throw InvalidInputException(
+		    "computed_virtual_columns must be a MAP of column name to STRUCT(add_file_row_number "
+		    "BOOLEAN, file_field_id INTEGER), not %s",
+		    val.IsNull() ? string("NULL") : val.type().ToString());
+	}
+	auto &struct_type = MapType::ValueType(val.type());
+	for (idx_t i = 0; i < StructType::GetChildCount(struct_type); i++) {
+		auto &name = StructType::GetChildName(struct_type, i).GetIdentifierName();
+		auto &type = StructType::GetChildType(struct_type, i);
+		if (StringUtil::CIEquals(name, "add_file_row_number") && type.id() == LogicalTypeId::BOOLEAN) {
+			continue;
+		}
+		if (StringUtil::CIEquals(name, "file_field_id") && type.IsIntegral()) {
+			continue;
+		}
+		throw InvalidInputException("computed_virtual_columns: a column has add_file_row_number (BOOLEAN) and "
+		                            "file_field_id (INTEGER), not %s %s",
+		                            name, type.ToString());
+	}
+	case_insensitive_set_t seen;
+	for (auto &entry : MapValue::GetChildren(val)) {
+		auto &key_value = StructValue::GetChildren(entry);
+		if (key_value[0].IsNull() || key_value[1].IsNull()) {
+			throw InvalidInputException("computed_virtual_columns cannot have a NULL column name or definition");
+		}
+		if (!seen.insert(StringValue::Get(key_value[0])).second) {
+			throw InvalidInputException("computed_virtual_columns names column \"%s\" more than once",
+			                            StringValue::Get(key_value[0]));
+		}
+	}
+	computed_virtual_columns = val;
+}
+
+bool MultiFileOptions::GetComputedVirtualColumn(const string &name, bool &add_file_row_number,
+                                                optional_idx &file_field_id) const {
+	if (computed_virtual_columns.IsNull()) {
+		return false;
+	}
+	auto &struct_type = MapType::ValueType(computed_virtual_columns.type());
+	for (auto &entry : MapValue::GetChildren(computed_virtual_columns)) {
+		auto &key_value = StructValue::GetChildren(entry);
+		if (!StringUtil::CIEquals(StringValue::Get(key_value[0]), name)) {
+			continue;
+		}
+		add_file_row_number = false;
+		file_field_id = optional_idx();
+		auto &fields = StructValue::GetChildren(key_value[1]);
+		for (idx_t i = 0; i < fields.size(); i++) {
+			if (fields[i].IsNull()) {
+				continue;
+			}
+			if (StringUtil::CIEquals(StructType::GetChildName(struct_type, i).GetIdentifierName(),
+			                         "add_file_row_number")) {
+				add_file_row_number = BooleanValue::Get(fields[i]);
+			} else {
+				auto field_id = fields[i].GetValue<int64_t>();
+				if (field_id < 0) {
+					throw InvalidInputException("computed_virtual_columns: the file_field_id of column \"%s\" cannot "
+					                            "be negative",
+					                            name);
+				}
+				file_field_id = NumericCast<idx_t>(field_id);
+			}
+		}
+		return true;
+	}
+	return false;
+}
+
+void MultiFileOptions::VerifyComputedVirtualColumns() const {
+	if (computed_virtual_columns.IsNull()) {
+		return;
+	}
+	for (auto &entry : MapValue::GetChildren(computed_virtual_columns)) {
+		auto &name = StringValue::Get(StructValue::GetChildren(entry)[0]);
+		optional_ptr<const MultiFileColumnDefinition> declared;
+		for (auto &column : virtual_columns) {
+			if (StringUtil::CIEquals(column.name.GetIdentifierName(), name)) {
+				declared = column;
+			}
+		}
+		if (!declared) {
+			throw BinderException(
+			    "computed_virtual_columns names column \"%s\", which virtual_columns does not declare", name);
+		}
+		bool add_file_row_number;
+		optional_idx file_field_id;
+		GetComputedVirtualColumn(name, add_file_row_number, file_field_id);
+		if (add_file_row_number && declared->type.id() != LogicalTypeId::BIGINT) {
+			throw BinderException("computed_virtual_columns: column \"%s\" adds the file row number, so it must be a "
+			                      "BIGINT, not %s",
+			                      name, declared->type.ToString());
+		}
 	}
 }
 
