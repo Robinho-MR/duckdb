@@ -41,6 +41,7 @@ add_library_unity(
   test_capi_v2_aggregate_window.cpp
   test_capi_v2_data_source.cpp
   test_capi_v2_scalar_function.cpp
+  test_capi_v2_context_client.cpp
   test_capi_v2_context_random.cpp
   test_capi_v2_secret.cpp
   test_capi_v2_object_cache.cpp

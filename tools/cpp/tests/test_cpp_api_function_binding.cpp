@@ -731,3 +731,159 @@ TEST_CASE("Stable C++API: the context draws from and seeds the client's random e
 	conn.Execute("SELECT seed_set(99)").Drain();
 	REQUIRE(CollectBigints(conn.Execute("SELECT (random() * 1000000000)::BIGINT")) == random_value);
 }
+
+namespace {
+
+// type_name(x): the name of the argument's type, folded to a constant at bind
+void TypeNameBind(ScalarFunction::BindInput &input) {
+	const auto type = input.GetArgType(0);
+	input.ReplaceWithConstant(Value::Create(input.GetContext().GetFactory(), varchar_t(type.ToText())));
+}
+
+// as_type(x, witness): x cast to the type of witness
+void AsTypeResolveTypes(ScalarFunction::ResolveTypesInput &input) {
+	input.SetReturnType(input.GetArgType(1));
+}
+
+void AsTypeBind(ScalarFunction::BindInput &input) {
+	input.ReplaceWithCast(0, input.GetArgType(1));
+}
+
+void TwiceBind(ScalarFunction::BindInput &input) {
+	input.ReplaceWithCast(0, input.GetArgType(0));
+	input.ReplaceCall("abs", {0});
+}
+
+void NotExecuted(ScalarFunction::ExecInput &) {
+	throw InvalidInputException("the call is replaced at bind and never executed");
+}
+
+// client_state(what): the client state of the context, read at exec
+void ClientStateExec(ScalarFunction::ExecInput &input) {
+	auto &context = input.GetContext();
+	const auto what = input.GetArg(0).GetView();
+	auto result = input.GetResult();
+	result.SetSize(input.GetRowCount());
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		const auto key = std::string(what.Data<varchar_t>()[what.SelAt(i)].view());
+		std::string text;
+		if (key == "query") {
+			text = context.GetQueryText();
+		} else if (key == "txid") {
+			text = std::to_string(context.GetTransactionId());
+		} else if (key == "database") {
+			text = context.GetDefaultDatabase();
+		} else {
+			auto part = key == "default" ? SearchPathPart::DEFAULT
+			            : key == "set"   ? SearchPathPart::SET
+			                             : SearchPathPart::FULL;
+			for (auto &entry : context.GetSearchPath(part)) {
+				text += (text.empty() ? "" : ",") + entry.catalog.value_or("NULL") + "." + entry.schema;
+			}
+		}
+		result.SetValue(i, Value::Create(context.GetFactory(), varchar_t(text)));
+	}
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a bind folds the call to a constant or a cast", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	auto type_name = ScalarFunction::Create(factory);
+	type_name.SetName("type_name").SetBindCallback(TypeNameBind).SetExecCallback(NotExecuted);
+	type_name.GetSignature()
+	    .AddParameter("x", factory.CreateType(LogicalTypeId::ANY))
+	    .SetReturnType(factory.ParseType("VARCHAR"));
+	conn.Register(type_name);
+	auto as_type = ScalarFunction::Create(factory);
+	as_type.SetName("as_type").SetResolveTypesCallback(AsTypeResolveTypes).SetBindCallback(AsTypeBind);
+	as_type.SetExecCallback(NotExecuted);
+	as_type.GetSignature()
+	    .AddParameter("x", factory.CreateType(LogicalTypeId::ANY))
+	    .AddParameter("witness", factory.CreateType(LogicalTypeId::ANY))
+	    .SetReturnType(factory.CreateType(LogicalTypeId::ANY));
+	conn.Register(as_type);
+	auto twice = ScalarFunction::Create(factory);
+	twice.SetName("twice").SetBindCallback(TwiceBind).SetExecCallback(NotExecuted);
+	twice.GetSignature().AddParameter("x", factory.ParseType("INTEGER")).SetReturnType(factory.ParseType("INTEGER"));
+	conn.Register(twice);
+
+	// the constant, also on a column, and where SQL requires a constant
+	REQUIRE(CollectStrings(conn.Execute("SELECT type_name(i) FROM range(3) t(i)")) ==
+	        std::vector<std::string> {"BIGINT", "BIGINT", "BIGINT"});
+	REQUIRE(CollectStrings(conn.Execute("SELECT type_name([{'a': 1}])")) ==
+	        std::vector<std::string> {"STRUCT(a INTEGER)[]"});
+	REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM range(10) GROUP BY type_name(range)")) ==
+	        std::vector<int64_t> {10});
+
+	// the cast: the result has the witness type, and a cast the engine lacks fails at bind
+	REQUIRE(CollectStrings(conn.Execute("SELECT typeof(as_type(42, NULL::VARCHAR)), as_type(42, NULL::VARCHAR)")) ==
+	        std::vector<std::string> {"VARCHAR"});
+	REQUIRE(CollectBigints(conn.Execute("SELECT as_type(i::INTEGER, 0::BIGINT) FROM range(2) t(i)")) ==
+	        std::vector<int64_t> {0, 1});
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT as_type([1], 0::INTEGER)").Drain(), Catch::Contains("Unimplemented"));
+
+	// a call is replaced once
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT twice(-3)").Drain(), Catch::Contains("already replaced"));
+}
+
+TEST_CASE("Stable C++API: the context reports the client state", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	auto client_state = ScalarFunction::Create(factory);
+	client_state.SetName("client_state").SetExecCallback(ClientStateExec);
+	client_state.SetStability(FunctionStability::VOLATILE);
+	client_state.GetSignature()
+	    .AddParameter("what", factory.ParseType("VARCHAR"))
+	    .SetReturnType(factory.ParseType("VARCHAR"));
+	conn.Register(client_state);
+
+	const std::string query = "SELECT client_state('query')";
+	REQUIRE(CollectStrings(conn.Execute(query)) == std::vector<std::string> {query});
+	conn.Execute("BEGIN").Drain();
+	REQUIRE(CollectStrings(conn.Execute("SELECT client_state('txid')")) ==
+	        CollectStrings(conn.Execute("SELECT txid_current()::VARCHAR")));
+	conn.Execute("COMMIT").Drain();
+	REQUIRE(CollectStrings(conn.Execute("SELECT client_state('database')")) ==
+	        CollectStrings(conn.Execute("SELECT current_database()")));
+
+	conn.Execute("ATTACH ':memory:' AS other").Drain();
+	conn.Execute("CREATE SCHEMA other.s1").Drain();
+	conn.Execute("SET search_path = 'other.s1,main'").Drain();
+	REQUIRE(CollectStrings(conn.Execute("SELECT client_state('set')")) ==
+	        std::vector<std::string> {"other.s1,memory.main"});
+	auto full = CollectStrings(conn.Execute("SELECT client_state('full')"))[0];
+	REQUIRE(full.find("temp.main,other.s1,memory.main,NULL.main,system.main,system.pg_catalog") == 0);
+	conn.Execute("USE other").Drain();
+	REQUIRE(CollectStrings(conn.Execute("SELECT client_state('default')")) == std::vector<std::string> {"other.main"});
+	REQUIRE(CollectStrings(conn.Execute("SELECT client_state('database')")) == std::vector<std::string> {"other"});
+}
+
+namespace {
+
+std::vector<LogicalType> ParseTypes(Factory &factory, const std::vector<std::string> &texts) {
+	std::vector<LogicalType> types;
+	for (auto &text : texts) {
+		types.push_back(factory.ParseType(text));
+	}
+	return types;
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: the common type of a set of types", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	REQUIRE(factory.CreateCommonType(ParseTypes(factory, {"INTEGER", "BIGINT"})).ToText() == "BIGINT");
+	REQUIRE(factory.CreateCommonType(ParseTypes(factory, {"DECIMAL(4,1)", "DECIMAL(5,4)"})).ToText() == "DECIMAL(7,4)");
+	REQUIRE(factory.CreateCommonType(ParseTypes(factory, {"VARCHAR"})).ToText() == "VARCHAR");
+	REQUIRE_THROWS(factory.CreateCommonType({}));
+	REQUIRE_THROWS(factory.CreateCommonType(ParseTypes(factory, {"INTEGER[]", "DATE"})));
+}

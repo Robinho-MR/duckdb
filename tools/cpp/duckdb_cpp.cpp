@@ -1551,6 +1551,18 @@ auto Factory::GetImplicitCastCost(const LogicalType &source, const LogicalType &
 	return cost;
 }
 
+auto Factory::CreateCommonType(const std::vector<LogicalType> &types) const -> LogicalType {
+	std::vector<duckdb_v2_logical_type_handle> handles;
+	handles.reserve(types.size());
+	for (auto &type : types) {
+		handles.push_back(type.handle());
+	}
+	duckdb_v2_logical_type_handle common = nullptr;
+	CheckedAPICall(duckdb_v2_factory_create_common_type, handle(), handles.data(), static_cast<idx_t>(handles.size()),
+	               &common);
+	return detail::HandleFactory::Make<LogicalType>(common);
+}
+
 auto Factory::ParseType(std::string_view text) const -> LogicalType {
 	duckdb_v2_logical_type_handle type = nullptr;
 	auto text_str = std::string_view(text.data(), text.size());
@@ -1562,6 +1574,51 @@ auto Context::ConnectInTransaction() const -> Connection {
 	duckdb_v2_connection_handle conn = nullptr;
 	CheckedAPICall(duckdb_v2_connection_create_in_transaction, handle(), &conn);
 	return detail::HandleFactory::Make<Connection>(conn, true);
+}
+
+auto Context::GetQueryText() const -> std::string {
+	duckdb_v2_value_handle text = nullptr;
+	CheckedAPICall(duckdb_v2_context_get_query_text, handle(), &text);
+	auto value = detail::HandleFactory::Make<Value>(text);
+	return std::string(value.Get<varchar_t>());
+}
+
+auto Context::GetTransactionId() const -> uint64_t {
+	uint64_t id = 0;
+	CheckedAPICall(duckdb_v2_context_get_transaction_id, handle(), &id);
+	return id;
+}
+
+auto Context::GetDefaultDatabase() const -> std::string {
+	duckdb_v2_value_handle name = nullptr;
+	CheckedAPICall(duckdb_v2_context_get_default_database, handle(), &name);
+	auto value = detail::HandleFactory::Make<Value>(name);
+	return std::string(value.Get<varchar_t>());
+}
+
+static_assert(static_cast<int>(SearchPathPart::DEFAULT) == DUCKDB_V2_SEARCH_PATH_DEFAULT &&
+                  static_cast<int>(SearchPathPart::SET) == DUCKDB_V2_SEARCH_PATH_SET &&
+                  static_cast<int>(SearchPathPart::FULL) == DUCKDB_V2_SEARCH_PATH_FULL,
+              "SearchPathPart must mirror DUCKDB_V2_SEARCH_PATH");
+
+auto Context::GetSearchPath(SearchPathPart part) const -> std::vector<SearchPathEntry> {
+	duckdb_v2_value_handle path = nullptr;
+	CheckedAPICall(duckdb_v2_context_get_search_path, handle(), static_cast<DUCKDB_V2_SEARCH_PATH>(part), &path);
+	auto value = detail::HandleFactory::Make<Value>(path);
+	std::vector<SearchPathEntry> result;
+	const auto count = value.GetChildCount();
+	result.reserve(count);
+	for (idx_t i = 0; i < count; i++) {
+		auto entry = value.GetChild(i);
+		auto catalog = entry.GetChild(0);
+		SearchPathEntry out;
+		if (!catalog.IsNull()) {
+			out.catalog = std::string(catalog.Get<varchar_t>());
+		}
+		out.schema = std::string(entry.GetChild(1).Get<varchar_t>());
+		result.push_back(std::move(out));
+	}
+	return result;
 }
 
 auto Context::NextRandomSeed() const -> uint64_t {
@@ -4188,6 +4245,16 @@ auto ScalarFunction::BindInput::ReplaceCall(const std::string &name, const std::
 	CheckedAPICall(duckdb_v2_scalar_function_bind_replace_call,
 	               static_cast<duckdb_v2_scalar_function_bind_info_handle>(result), name.data(), name.size(),
 	               arg_indices.data(), arg_indices.size());
+}
+
+auto ScalarFunction::BindInput::ReplaceWithConstant(const Value &value) -> void {
+	CheckedAPICall(duckdb_v2_scalar_function_bind_replace_with_constant,
+	               static_cast<duckdb_v2_scalar_function_bind_info_handle>(result), value.handle());
+}
+
+auto ScalarFunction::BindInput::ReplaceWithCast(idx_t index, const LogicalType &type) -> void {
+	CheckedAPICall(duckdb_v2_scalar_function_bind_replace_with_cast,
+	               static_cast<duckdb_v2_scalar_function_bind_info_handle>(result), index, type.handle());
 }
 
 auto ScalarFunction::SetStability(FunctionStability value) & -> ScalarFunction & {
