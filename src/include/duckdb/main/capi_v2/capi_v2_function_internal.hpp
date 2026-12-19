@@ -207,15 +207,27 @@ struct CV2TableScanBindResult {
 	bool cardinality_is_exact = false;
 	bool cardinality_set = false;
 	OrderPreservationType order_preservation = OrderPreservationType::INSERTION_ORDER;
+	//! For a scan function in reader mode: the reader, and the options the bind callback sets for it
+	shared_ptr<const TableFunction> reader;
+	named_argument_map_t reader_options;
 };
+
+//! Sets a named parameter of a multi-file reader, cast to the type the reader declares for it
+//! @throws InvalidInputException When the reader has no parameter of that name
+auto CV2SetReaderOption(const TableFunction &reader, named_argument_map_t &options, const string &name,
+                        const Value &value) -> void;
+//! The reader a scan function in reader mode lists the files of, looked up in the system catalog. Null for a scan
+//! function that is not in reader mode
+auto CV2LookupTableScanReader(ClientContext &context, const TableFunction &function) -> shared_ptr<const TableFunction>;
 
 //! Builds the function tables of `target` are scanned with: `function` without its bind callback, which the table
 //! stands in for. Named `default_name` unless `function` has a name.
 auto CV2BuildTableScanFunction(duckdb_v2_table_function_handle function, DatabaseInstance &target,
                                const Identifier &default_name) -> TableFunction;
-//! Binds a scan of `table` with a function built by CV2BuildTableScanFunction
-auto CV2BindTableScan(TableFunction &function, TableCatalogEntry &table, CV2TableScanBindResult result)
-    -> unique_ptr<FunctionData>;
+//! Binds a scan of `table` with a function built by CV2BuildTableScanFunction. In reader mode, this replaces `function`
+//! with the reader's scan of the files the function lists
+auto CV2BindTableScan(ClientContext &context, TableFunction &function, TableCatalogEntry &table,
+                      CV2TableScanBindResult result) -> unique_ptr<FunctionData>;
 //----------------------------------------------------------------------------------------------------------------------
 // Operators
 //----------------------------------------------------------------------------------------------------------------------

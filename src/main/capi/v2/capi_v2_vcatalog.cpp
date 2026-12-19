@@ -1310,6 +1310,8 @@ TableFunction CV2VCatalogTable::GetScanFunction(ClientContext &context, unique_p
 	}
 	auto &database = ParentCatalog().Cast<CV2VirtualCatalog>();
 	CV2VCatalogTableScanBindInfo info(Transaction::Get(context, database).Cast<CV2VCatalogTransaction>(), *this);
+	// a scan function in reader mode is bound with the reader registered when the table is scanned
+	info.result.reader = CV2LookupTableScanReader(context, *scan->function);
 	if (scan->bind_cb) {
 		auto bind_cb = scan->bind_cb;
 		InvokeCatalogCallback(context,
@@ -1319,7 +1321,7 @@ TableFunction CV2VCatalogTable::GetScanFunction(ClientContext &context, unique_p
 		                      });
 	}
 	auto function = *scan->function;
-	bind_data = CV2BindTableScan(function, *this, std::move(info.result));
+	bind_data = CV2BindTableScan(context, function, *this, std::move(info.result));
 	return function;
 }
 
@@ -2259,6 +2261,25 @@ duckdb_v2_vcatalog_table_scan_bind_set_order_preservation(duckdb_v2_vcatalog_tab
 	DUCKDB_CHECK_ARG(info);
 	return WithErrorHandler(err,
 	                        [&]() { Convert(info)->result.order_preservation = CV2ConvertOrderPreservation(order); });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_scan_bind_set_reader_option(duckdb_v2_vcatalog_table_scan_bind_info_handle info,
+                                                     const char *name, idx_t name_length, duckdb_v2_value_handle value,
+                                                     duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_STR_ARG(name, name_length);
+	DUCKDB_CHECK_ARG(value);
+	return WithErrorHandler(err, [&]() {
+		auto &result = Convert(info)->result;
+		if (!result.reader) {
+			throw duckdb::InvalidInputException(
+			    "Only a scan function that lists the files of a reader has reader options: see "
+			    "duckdb_v2_table_function_set_file_reader.");
+		}
+		CV2SetReaderOption(*result.reader, result.reader_options, duckdb::string(Convert(name, name_length)),
+		                   *Convert(value));
+	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_schema_create_callback(duckdb_v2_vcatalog_handle vcatalog,
