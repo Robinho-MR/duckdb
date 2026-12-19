@@ -10255,7 +10255,8 @@ public:
 			return static_cast<T *>(GetLocalStateInternal());
 		}
 		/// The batch index of the rows and the lowest batch index not complete yet, in a parallel modification
-		/// that preserves the order of its rows; none otherwise. Every batch index below the second is complete.
+		/// that preserves the order of its rows; none otherwise. Every batch index below the second is complete. The
+		/// second is read for each call: a batch sunk again after `AddTask` sees it advance.
 		auto GetBatchIndex() const -> std::optional<std::pair<idx_t, idx_t>>;
 		/// Adds a task to run before the modification takes this batch, e.g. to wait until the backing store can
 		/// take more rows. The batch counts as not taken: once the tasks have run, `Sink` is called again with the
