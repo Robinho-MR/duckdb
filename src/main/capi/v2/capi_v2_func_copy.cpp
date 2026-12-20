@@ -251,6 +251,7 @@ public:
 	bool out_has_footer_size = false;
 	idx_t out_footer_size_bytes = 0;
 	InsertionOrderPreservingMap<Value> out_extra_info;
+	case_insensitive_map_t<case_insensitive_map_t<Value>> out_column_statistics;
 };
 
 static auto Convert(duckdb_v2_copy_to_statistics_info_handle info) -> CV2CopyToStatisticsInfo * {
@@ -531,6 +532,12 @@ static auto CV2CopyToReportStatistics(ClientContext &context, const FunctionData
 	}
 	for (auto &entry : args.out_extra_info) {
 		gstate.written_statistics->extra_info.insert(entry.first, entry.second);
+	}
+	auto &column_statistics = gstate.written_statistics->column_statistics;
+	for (auto &column : args.out_column_statistics) {
+		for (auto &statistic : column.second) {
+			column_statistics[column.first][statistic.first] = statistic.second;
+		}
 	}
 }
 
@@ -1445,6 +1452,21 @@ DUCKDB_V2_ERROR duckdb_v2_copy_to_statistics_set_footer_size(duckdb_v2_copy_to_s
 	return WithErrorHandler(err, [&]() {
 		Convert(info)->out_has_footer_size = true;
 		Convert(info)->out_footer_size_bytes = footer_size_bytes;
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_copy_to_statistics_set_column_statistic(duckdb_v2_copy_to_statistics_info_handle info,
+                                                                  const char *column, idx_t column_length,
+                                                                  const char *name, idx_t name_length,
+                                                                  duckdb_v2_value_handle value,
+                                                                  duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(column);
+	DUCKDB_CHECK_ARG(name);
+	DUCKDB_CHECK_ARG(value);
+	return WithErrorHandler(err, [&]() {
+		auto &statistics = Convert(info)->out_column_statistics[duckdb::string(column, column_length)];
+		statistics[duckdb::string(name, name_length)] = *Convert(value);
 	});
 }
 

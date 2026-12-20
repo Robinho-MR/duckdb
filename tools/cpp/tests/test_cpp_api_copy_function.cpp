@@ -248,6 +248,14 @@ void ExtrasStatistics(CopyFunction::CopyToStatisticsInput &input) {
 	input.SetExtraInfo("blocks", 3);
 }
 
+void ColumnStatisticsReport(CopyFunction::CopyToStatisticsInput &input) {
+	input.SetRowCount(5);
+	auto &factory = input.GetContext().GetFactory();
+	input.SetColumnStatistic("i", "min", Value::Create(factory, int64_t(0)));
+	input.SetColumnStatistic("i", "max", Value::Create(factory, int64_t(4)));
+	input.SetColumnStatistic("\"s\".x", "null_count", Value::Create(factory, uint64_t(2)));
+}
+
 void ConstantFileSize(CopyFunction::CopyToFileSizeInput &input) {
 	input.SetFileSize(1000);
 }
@@ -850,6 +858,28 @@ TEST_CASE("Stable C++API: copy function registration validation", "[cpp_api]") {
 		REQUIRE_THROWS_MATCHES(conn.Register(function), InvalidInputException,
 		                       HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
 	}
+}
+
+TEST_CASE("Stable C++API: copy function reports column statistics", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto function = CopyFunction::Create(conn.GetFactory());
+	function.SetName("cpp_copy_column_stats")
+	    .SetCopyToBatchCallback(NoopBatch)
+	    .SetCopyToFlushCallback(NoopFlush)
+	    .SetCopyToStatisticsCallback(ColumnStatisticsReport);
+	conn.Register(function);
+
+	const auto path = duckdb::TestCreatePath("cpp_copy_column_stats.txt");
+	auto result = conn.Execute(
+	    "WITH s AS (" +
+	    CopyToStatement("SELECT r AS i FROM range(5) t(r)", path, "cpp_copy_column_stats", ", RETURN_STATS") +
+	    ") SELECT column_statistics['i']['min'] = '0' AND column_statistics['i']['max'] = '4' AND "
+	    "column_statistics['\"s\".x']['null_count'] = '2' FROM s");
+	auto chunk = result.FetchChunk();
+	REQUIRE(chunk);
+	REQUIRE(chunk.GetVector(0).GetView().Data<bool>()[0]);
+	result.Drain();
 }
 
 TEST_CASE("Stable C++API: copy function reports footer size, extra info and file size", "[cpp_api]") {

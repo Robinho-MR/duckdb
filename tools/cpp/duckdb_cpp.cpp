@@ -8266,6 +8266,13 @@ auto CopyFunction::CopyToStatisticsInput::SetExtraInfo(const std::string &name, 
 	               static_cast<duckdb_v2_copy_to_statistics_info_handle>(args), name.data(), name.size(), value);
 }
 
+auto CopyFunction::CopyToStatisticsInput::SetColumnStatistic(const std::string &column, const std::string &name,
+                                                             const Value &value) -> void {
+	CheckedAPICall(duckdb_v2_copy_to_statistics_set_column_statistic,
+	               static_cast<duckdb_v2_copy_to_statistics_info_handle>(args), column.data(), column.size(),
+	               name.data(), name.size(), value.handle());
+}
+
 auto CopyFunction::CopyToStatisticsInput::GetContext() -> Context & {
 	return context;
 }
