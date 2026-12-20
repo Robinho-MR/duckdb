@@ -29,6 +29,8 @@ struct LakeObserved {
 	bool writes_files = false;
 	std::vector<VirtualTableModification::WrittenFile> files;
 	int live_modifications = 0;
+	//! The PARTITION_PATH the plan of events names its directories with; hive directories when empty
+	std::string partition_path;
 };
 LakeObserved lake_observed;
 
@@ -91,6 +93,9 @@ public:
 			return;
 		}
 		input.SetWriteOption("PARTITION_BY", Value::Create(factory, varchar_t("part")));
+		if (!lake_observed.partition_path.empty()) {
+			input.SetWriteOption("PARTITION_PATH", Value::Create(factory, varchar_t(lake_observed.partition_path)));
+		}
 		std::vector<std::pair<std::string, Value>> field_ids;
 		field_ids.emplace_back("id", Value::Create(factory, int32_t(1)));
 		input.SetWriteOption("FIELD_IDS", Value::CreateStruct(factory, field_ids));
@@ -261,6 +266,21 @@ TEST_CASE("Stable C++API: virtual catalog inserts write files", "[cpp_api][cpp_a
 		REQUIRE(lake_observed.plans == 4);
 		REQUIRE(lake_observed.files.size() == 2);
 		REQUIRE(lake_observed.files[0].path != lake_observed.files[1].path);
+	}
+
+	SECTION("PARTITION_PATH names the partition directories") {
+		lake_observed.partition_path = "'dir_' || part";
+		REQUIRE(LakeQueryBigint(conn, "INSERT INTO lake.events SELECT range, 'p' || (range % 2) FROM range(10)") == 10);
+		REQUIRE(lake_observed.files.size() == 2);
+		for (auto &file : lake_observed.files) {
+			auto part = file.partition_keys.at("part");
+			REQUIRE(file.path.find(lake_root + "/events/dir_" + part + "/data_") == 0);
+			REQUIRE(file.row_count == 5);
+		}
+		// One over a column that is not a partition column fails the statement
+		lake_observed.partition_path = "'dir_' || id";
+		REQUIRE_THROWS_WITH(LakeQueryBigint(conn, "INSERT INTO lake.events VALUES (1, 'p0')"),
+		                    Catch::Contains("is not a PARTITION_BY column"));
 	}
 
 	SECTION("an insert action of MERGE INTO writes files") {

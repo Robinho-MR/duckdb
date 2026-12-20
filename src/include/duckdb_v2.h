@@ -30012,7 +30012,12 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_write_files(
  * `ENCRYPTION_CONFIG` of parquet. Options that name columns name write columns. Because the value is a value rather
  * than SQL text, a secret such as an encryption key appears in no query text. DuckDB checks the options once the plan
  * callback returns, and fails the statement on an unknown option or a value of the wrong type. `RETURN_STATS` is
- * implied; fails for `RETURN_FILES`, `RETURN_STATS`, `RETURN_COLUMN_TYPES`, `PARTITION_PATH` and `FORMAT`.
+ * implied; fails for `RETURN_FILES`, `RETURN_STATS`, `RETURN_COLUMN_TYPES` and `FORMAT`.
+ *
+ * `PARTITION_PATH`, which `COPY ... TO` takes as an expression, takes the SQL text of the expression as a `VARCHAR`,
+ * e.g. `'part-' || left(md5(region), 8)`: it names the directory of each partition from the partition columns, in place
+ * of the `column=value` directories of hive partitioning, while the partition values of each file still reach the sink
+ * callback. Setting it again replaces it. Fails if the text does not parse.
  *
  * history:
  * - unstable: v2.1.0
