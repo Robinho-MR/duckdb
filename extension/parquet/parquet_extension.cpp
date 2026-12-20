@@ -1127,12 +1127,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	ParquetPageIndexFunction page_index_fun;
 	loader.RegisterFunction(MultiFileReader::CreateFunctionSet(page_index_fun));
 
-	// variant_to_parquet_variant
-	loader.RegisterType("PARQUET_VARIANT", VariantColumnWriter::GetParquetVariantType());
-	loader.RegisterFunction(VariantColumnWriter::GetTransformFunction());
-
-	// bytes_to_variant
-	loader.RegisterFunction(VariantColumnWriter::GetBytesToVariantFunction());
+	// the type of variant_to_parquet_variant
+	loader.RegisterType("PARQUET_VARIANT", ParquetVariantConversion::GetParquetVariantType());
 
 	CopyFunction function("parquet");
 	function.copy_to_select = ParquetWriteSelect;

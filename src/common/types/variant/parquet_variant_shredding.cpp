@@ -1,11 +1,11 @@
 #include "duckdb/common/types/variant/parquet_variant_iterator.hpp"
-#include "reader/variant_column_reader.hpp"
 
 #include "duckdb/common/types/variant/variant_builder.hpp"
 #include "duckdb/function/variant/variant_shredding.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
+#include "duckdb/common/exception/binder_exception.hpp"
 
 #include <cstring>
 
@@ -359,7 +359,8 @@ struct ShreddedLeftoverSource {
 
 } // namespace
 
-void VariantColumnReader::Convert(Vector &metadata, Vector &group, Vector &result, idx_t count) {
+void ParquetVariantConversion::FromParquetVariant(Vector &metadata, Vector &group, Vector &result, idx_t count,
+                                                  Allocator &allocator, DataChunk &buffer) {
 	ParquetVariantIterator iterator(metadata, group);
 	auto &root_view = iterator.GetRootView();
 
@@ -370,8 +371,17 @@ void VariantColumnReader::Convert(Vector &metadata, Vector &group, Vector &resul
 	shredded_data_children.emplace_back("shredded", DeriveShredNodeType(root_view, root_plan));
 	auto shredded_data_type = LogicalType::STRUCT(std::move(shredded_data_children));
 
-	PrepareChunk(shredded_chunk, shredded_capacity, {shredded_data_type}, count);
-	auto &shredded_data = shredded_chunk.data[0];
+	bool needs_init = buffer.ColumnCount() != 1 || count > buffer.GetCapacity();
+	if (!needs_init) {
+		needs_init = buffer.data[0].GetType() != shredded_data_type;
+	}
+	if (needs_init) {
+		buffer.Destroy();
+		buffer.Initialize(allocator, {shredded_data_type}, count);
+	} else {
+		buffer.Reset();
+	}
+	auto &shredded_data = buffer.data[0];
 
 	auto &shredded_data_entries = StructVector::GetEntries(shredded_data);
 	auto &unshredded = shredded_data_entries[0];
@@ -400,6 +410,50 @@ void VariantColumnReader::Convert(Vector &metadata, Vector &group, Vector &resul
 
 	FlatVector::SetSize(shredded_data, count_t(count));
 	result.Shred(shredded_data, count);
+}
+
+LogicalType ParquetVariantConversion::TransformTypedValue(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::STRUCT: {
+		child_list_t<LogicalType> replaced_types;
+		for (auto &entry : StructType::GetChildTypes(type)) {
+			child_list_t<LogicalType> child_children;
+			child_children.emplace_back("value", LogicalType::BLOB);
+			if (entry.second.id() != LogicalTypeId::VARIANT && entry.second.id() != LogicalTypeId::SQLNULL) {
+				child_children.emplace_back("typed_value", TransformTypedValue(entry.second));
+			}
+			replaced_types.emplace_back(entry.first, LogicalType::STRUCT(child_children));
+		}
+		return LogicalType::STRUCT(replaced_types);
+	}
+	case LogicalTypeId::LIST: {
+		auto &child_type = ListType::GetChildType(type);
+		child_list_t<LogicalType> replaced_types;
+		replaced_types.emplace_back("value", LogicalType::BLOB);
+		if (child_type.id() != LogicalTypeId::VARIANT && child_type.id() != LogicalTypeId::SQLNULL) {
+			replaced_types.emplace_back("typed_value", TransformTypedValue(child_type));
+		}
+		return LogicalType::LIST(LogicalType::STRUCT(replaced_types));
+	}
+	case LogicalTypeId::UNION:
+	case LogicalTypeId::MAP:
+	case LogicalTypeId::VARIANT:
+	case LogicalTypeId::ARRAY:
+		throw BinderException("'%s' can't appear inside a 'typed_value' shredded type!", type.ToString());
+	default:
+		return type;
+	}
+}
+
+LogicalType ParquetVariantConversion::GetParquetVariantType(optional_ptr<const LogicalType> shredding) {
+	child_list_t<LogicalType> children;
+	children.emplace_back("metadata", LogicalType::BLOB);
+	children.emplace_back("value", LogicalType::BLOB);
+	// a VARIANT or NULL shredding type leaves the values unshredded
+	if (shredding && shredding->id() != LogicalTypeId::VARIANT && shredding->id() != LogicalTypeId::SQLNULL) {
+		children.emplace_back("typed_value", TransformTypedValue(*shredding));
+	}
+	return LogicalType::STRUCT(std::move(children)).WithAlias("PARQUET_VARIANT");
 }
 
 } // namespace duckdb

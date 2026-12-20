@@ -12,62 +12,12 @@
 #include "parquet_shredding.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/common/types/variant.hpp"
+#include "duckdb/common/types/variant/parquet_variant_iterator.hpp"
+#include "duckdb/common/types/variant/variant_shredding_analysis.hpp"
 #include "duckdb/function/scalar/nested_functions.hpp"
 #include "duckdb/function/scalar/variant_utils.hpp"
 
 namespace duckdb {
-
-using variant_type_map = array<idx_t, static_cast<uint8_t>(VariantLogicalType::ENUM_SIZE)>;
-
-struct ObjectAnalyzeData;
-struct ArrayAnalyzeData;
-
-struct VariantAnalyzeData {
-public:
-	VariantAnalyzeData();
-	~VariantAnalyzeData();
-
-public:
-	//! Map for every value what type it is
-	variant_type_map type_map = {};
-	uint32_t decimal_width;
-	uint32_t decimal_scale;
-	bool decimal_consistent = false;
-	idx_t total_count = 0;
-
-	//! Map for every decimal value what physical type it has
-	unique_ptr<ObjectAnalyzeData> object_data;
-	unique_ptr<ArrayAnalyzeData> array_data;
-};
-
-struct ObjectAnalyzeData {
-public:
-	ObjectAnalyzeData() {
-	}
-
-public:
-	VariantAnalyzeData &GetOrCreateField(const string_t &name) {
-		auto entry = fields.find(name);
-		if (entry != fields.end()) {
-			return entry->second;
-		}
-		return fields[field_names.AddBlob(name)];
-	}
-
-public:
-	case_insensitive_string_map_t<VariantAnalyzeData> fields;
-	//! Owns the keys of 'fields'
-	StringHeap field_names;
-};
-
-struct ArrayAnalyzeData {
-public:
-	ArrayAnalyzeData() {
-	}
-
-public:
-	VariantAnalyzeData child;
-};
 
 struct VariantAnalyzeSchemaState : public ParquetAnalyzeSchemaState {
 public:
@@ -112,19 +62,15 @@ public:
 		vector<unique_ptr<Expression>> arguments;
 		arguments.push_back(unique_ptr_cast<BoundReferenceExpression, Expression>(std::move(expr)));
 
-		BoundScalarFunction bound_func(GetTransformFunction(true));
+		BoundScalarFunction bound_func(GetTransformFunction());
 		bound_func.SetReturnType(TransformedType());
 
 		return make_uniq<BoundFunctionExpression>(std::move(bound_func), std::move(arguments), nullptr);
 	}
 
 public:
-	static LogicalType GetParquetVariantType(optional_ptr<LogicalType> shredding = nullptr);
-	static ScalarFunction GetTransformFunction(bool preserve_nulls = false);
-	//! 'variant_bytes_to_variant': decode a binary Variant value (metadata followed by value)
-	//! into a VARIANT. The inverse of 'variant_to_parquet_variant'.
-	static ScalarFunction GetBytesToVariantFunction();
-	static LogicalType TransformTypedValueRecursive(const LogicalType &type);
+	//! 'variant_to_parquet_variant' for the writer, which keeps a NULL VARIANT a NULL group
+	static ScalarFunction GetTransformFunction();
 
 private:
 	//! Whether the schema has been analyzed or explicitly specified
