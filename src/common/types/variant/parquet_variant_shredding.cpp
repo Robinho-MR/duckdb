@@ -359,7 +359,8 @@ struct ShreddedLeftoverSource {
 
 } // namespace
 
-void ParquetVariantConversion::FromParquetVariant(Vector &metadata, Vector &group, Vector &result, idx_t count) {
+void ParquetVariantConversion::FromParquetVariant(Vector &metadata, Vector &group, Vector &result, idx_t count,
+                                                  Allocator &allocator, DataChunk &buffer) {
 	ParquetVariantIterator iterator(metadata, group);
 	auto &root_view = iterator.GetRootView();
 
@@ -370,7 +371,17 @@ void ParquetVariantConversion::FromParquetVariant(Vector &metadata, Vector &grou
 	shredded_data_children.emplace_back("shredded", DeriveShredNodeType(root_view, root_plan));
 	auto shredded_data_type = LogicalType::STRUCT(std::move(shredded_data_children));
 
-	Vector shredded_data(shredded_data_type, count);
+	bool needs_init = buffer.ColumnCount() != 1 || count > buffer.GetCapacity();
+	if (!needs_init) {
+		needs_init = buffer.data[0].GetType() != shredded_data_type;
+	}
+	if (needs_init) {
+		buffer.Destroy();
+		buffer.Initialize(allocator, {shredded_data_type}, count);
+	} else {
+		buffer.Reset();
+	}
+	auto &shredded_data = buffer.data[0];
 
 	auto &shredded_data_entries = StructVector::GetEntries(shredded_data);
 	auto &unshredded = shredded_data_entries[0];

@@ -4,6 +4,7 @@
 #include <utility>
 #include <vector>
 
+#include "duckdb/common/allocator.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "reader/variant_column_reader.hpp"
 #include "duckdb/common/types/variant/parquet_variant_iterator.hpp"
@@ -195,7 +196,8 @@ idx_t VariantColumnReader::Read(ColumnReaderInput &input, Vector &result) {
 		}
 	}
 	// convert the actual columns
-	ParquetVariantConversion::FromParquetVariant(metadata_intermediate, intermediate_group, result, num_values);
+	ParquetVariantConversion::FromParquetVariant(metadata_intermediate, intermediate_group, result, num_values,
+	                                             BufferAllocator::Get(context), shredded_chunk);
 	if (index.IsPushdownExtract()) {
 		D_ASSERT(!extract_path.empty());
 		Vector extract_result(LogicalType::VARIANT(), num_values);

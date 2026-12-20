@@ -1,4 +1,5 @@
 #include "duckdb/function/scalar/variant_functions.hpp"
+#include "duckdb/common/allocator.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/optional_idx.hpp"
@@ -9,6 +10,7 @@
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
+#include "duckdb/execution/expression_executor_state.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_binder.hpp"
@@ -115,6 +117,20 @@ unique_ptr<FunctionData> BindFromParquetVariant(BindScalarFunctionInput &input) 
 	return make_uniq<FromParquetVariantData>(metadata_idx.GetIndex(), value_idx.GetIndex(), typed_value_idx);
 }
 
+struct FromParquetVariantState : public FunctionLocalState {
+	explicit FromParquetVariantState(ClientContext &context) : allocator(BufferAllocator::Get(context)) {
+	}
+
+	Allocator &allocator;
+	//! The converted data of the last call, which its result references
+	DataChunk buffer;
+};
+
+unique_ptr<FunctionLocalState> InitFromParquetVariant(ExpressionState &state, const BoundFunctionExpression &,
+                                                      optional_ptr<const FunctionData>) {
+	return make_uniq<FromParquetVariantState>(state.GetClientContext());
+}
+
 //! A copy of 'source' with the rows that are NULL in 'validity' set to NULL
 Vector NullCopy(const Vector &source, const ValidityMask &validity, idx_t count) {
 	Vector copy(source.GetType(), count);
@@ -160,7 +176,9 @@ void FromParquetVariantFunction(DataChunk &input, ExpressionState &state, Vector
 	}
 	FlatVector::SetSize(group, count_t(count));
 
-	ParquetVariantConversion::FromParquetVariant(entries[bind_data.metadata_idx], group, result, count);
+	auto &local_state = ExecuteFunctionState::GetFunctionState(state)->Cast<FromParquetVariantState>();
+	ParquetVariantConversion::FromParquetVariant(entries[bind_data.metadata_idx], group, result, count,
+	                                             local_state.allocator, local_state.buffer);
 }
 
 } // namespace
@@ -184,6 +202,7 @@ ScalarFunction VariantFromParquetVariantFun::GetFunction() {
 	ScalarFunction function("variant_from_parquet_variant", {}, LogicalType::VARIANT(), FromParquetVariantFunction,
 	                        BindFromParquetVariant);
 	function.GetSignature().AddParameter("parquet_variant", LogicalType::ANY);
+	function.SetInitStateCallback(InitFromParquetVariant);
 	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	// throws for values that are not valid Parquet Variant data
 	function.SetFallible();

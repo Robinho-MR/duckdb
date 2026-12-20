@@ -56,6 +56,9 @@ protected:
 
 	DataChunk intermediate_chunk;
 	idx_t intermediate_capacity = 0;
+
+	//! The converted data of the last read, which its result references
+	DataChunk shredded_chunk;
 };
 
 } // namespace duckdb

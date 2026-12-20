@@ -24,7 +24,9 @@ struct ObjectAnalyzeData;
 struct ArrayAnalyzeData;
 
 //! What the values at one position of a set of VARIANTs are: how many of each type, and what the objects and arrays
-//! hold. Built by VariantShreddingAnalysis to pick the type the values are shredded into
+//! hold. Built by VariantShreddingAnalysis to pick the type the values are shredded into. Its size depends on the shape
+//! of the values, not on their number: one entry per distinct object key at each position, at most 32 levels deep. It
+//! only grows with the number of values when their keys are unique to them
 struct VariantAnalyzeData {
 public:
 	DUCKDB_API VariantAnalyzeData();
