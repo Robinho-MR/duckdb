@@ -10387,6 +10387,10 @@ public:
 		/// one after the other on the calling thread when the statement runs synchronously. A task runs once, cannot
 		/// reach this input, and an exception it throws fails the statement.
 		auto AddTask(std::function<void()> task) -> void;
+		/// Whether the batch of an insert that writes files holds its rows instead of the files written: every column
+		/// of the table in table order. Only for an insert within `ModifyPlanInput::SetInlineRowLimit`, which writes
+		/// no file; those rows arrive after the file batches, before `Finalize`.
+		auto HoldsRows() const -> bool;
 		/// The files of the batch, when the insert writes files (`ModifyBeginInput::WritesFiles`).
 		/// @throws InvalidInputException When the batch does not hold the columns of written files, in their types.
 		auto GetWrittenFiles() const -> std::vector<WrittenFile>;
@@ -10467,6 +10471,12 @@ public:
 	auto AddWriteColumn(std::string_view name, std::string_view expression) -> void;
 	/// Sorts all rows of the insert before they are written, by an `ORDER BY` list over the columns of the table.
 	auto SetOrderBy(std::string_view order_by) -> void;
+	/// Lets an insert of at most `limit` rows write no file: `Sink` then receives the rows themselves, every column of
+	/// the table in table order, see `SinkInput::HoldsRows`. 0, the default, turns it off. Needs `WriteFiles`.
+	auto SetInlineRowLimit(idx_t limit) -> void;
+	/// The name of the table the rows are inserted into: the one `CREATE TABLE ... AS` creates, or the table of an
+	/// insert. Borrowed, valid only for the call.
+	auto GetTableName() const -> std::string_view;
 
 private:
 	ModifyPlanInput(void *info, void *transaction, void *context);

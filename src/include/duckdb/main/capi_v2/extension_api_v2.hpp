@@ -2754,6 +2754,13 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_create_exists_callback)
 	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_create_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_plan_get_table_name)
+	(duckdb_v2_vcatalog_table_modify_plan_info_handle info, const char **name, idx_t *name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_plan_set_inline_row_limit)
+	(duckdb_v2_vcatalog_table_modify_plan_info_handle info, idx_t limit, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_sink_holds_rows)
+	(duckdb_v2_vcatalog_table_modify_sink_info_handle info, bool *holds_rows, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3968,6 +3975,10 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_vcatalog_view_builder_set_column_comment = duckdb_v2_vcatalog_view_builder_set_column_comment;
 	result.duckdb_v2_vcatalog_entry_create_is_replace = duckdb_v2_vcatalog_entry_create_is_replace;
 	result.duckdb_v2_vcatalog_set_table_create_exists_callback = duckdb_v2_vcatalog_set_table_create_exists_callback;
+	result.duckdb_v2_vcatalog_table_modify_plan_get_table_name = duckdb_v2_vcatalog_table_modify_plan_get_table_name;
+	result.duckdb_v2_vcatalog_table_modify_plan_set_inline_row_limit =
+	    duckdb_v2_vcatalog_table_modify_plan_set_inline_row_limit;
+	result.duckdb_v2_vcatalog_table_modify_sink_holds_rows = duckdb_v2_vcatalog_table_modify_sink_holds_rows;
 	return result;
 }
 

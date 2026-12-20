@@ -11858,6 +11858,16 @@ auto ModifyPlanInput::SetOrderBy(std::string_view order_by) -> void {
 	               order_by.size());
 }
 
+auto ModifyPlanInput::SetInlineRowLimit(idx_t limit) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_plan_set_inline_row_limit,
+	               static_cast<duckdb_v2_vcatalog_table_modify_plan_info_handle>(info), limit);
+}
+
+auto ModifyPlanInput::GetTableName() const -> std::string_view {
+	return BorrowString(duckdb_v2_vcatalog_table_modify_plan_get_table_name,
+	                    static_cast<duckdb_v2_vcatalog_table_modify_plan_info_handle>(info));
+}
+
 auto VirtualTableEntry::ModifyBeginInput::IsReturning() const -> bool {
 	bool returning = false;
 	CheckedAPICall(duckdb_v2_vcatalog_table_modify_begin_is_returning,
@@ -11953,8 +11963,18 @@ static auto ReadMapValue(const Value &map, READ read_value) -> std::map<std::str
 	return result;
 }
 
+auto VirtualTableModification::SinkInput::HoldsRows() const -> bool {
+	bool holds_rows = false;
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_sink_holds_rows,
+	               static_cast<duckdb_v2_vcatalog_table_modify_sink_info_handle>(info), &holds_rows);
+	return holds_rows;
+}
+
 auto VirtualTableModification::SinkInput::GetWrittenFiles() const -> std::vector<WrittenFile> {
 	static constexpr idx_t WRITTEN_FILE_COLUMNS = 7;
+	if (HoldsRows()) {
+		throw InvalidInputException("The batch holds the rows of the insert, not the files it wrote");
+	}
 	auto chunk = GetChunk();
 	if (chunk.GetVectorCount() != WRITTEN_FILE_COLUMNS) {
 		throw InvalidInputException("The batch does not hold the files an insert wrote");

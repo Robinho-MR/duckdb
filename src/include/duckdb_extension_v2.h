@@ -2828,6 +2828,13 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_create_exists_callback)
 	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_create_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_plan_get_table_name)
+	(duckdb_v2_vcatalog_table_modify_plan_info_handle info, const char **name, idx_t *name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_plan_set_inline_row_limit)
+	(duckdb_v2_vcatalog_table_modify_plan_info_handle info, idx_t limit, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_sink_holds_rows)
+	(duckdb_v2_vcatalog_table_modify_sink_info_handle info, bool *holds_rows, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -6430,6 +6437,17 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_set_table_create_exists_callback                                                            \
 	duckdb_ext_api.duckdb_v2_vcatalog_set_table_create_exists_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_plan_get_table_name                                                            \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_plan_get_table_name
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_plan_set_inline_row_limit                                                      \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_plan_set_inline_row_limit
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_sink_holds_rows duckdb_ext_api.duckdb_v2_vcatalog_table_modify_sink_holds_rows
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION
