@@ -1211,3 +1211,50 @@ TEST_CASE("Stable C++API: custom virtual columns of a hive-partitioned multi-fil
 
 	std::filesystem::remove_all(directory);
 }
+
+TEST_CASE("Stable C++API: custom virtual columns of a multi-file scan with union_by_name", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	const auto directory = std::filesystem::temp_directory_path() / "cpp_api_custom_virtual_columns_union";
+	std::filesystem::remove_all(directory);
+	std::filesystem::create_directories(directory);
+	const auto first = (directory / "a.lines").string();
+	const auto second = (directory / "b.lines").string();
+	std::ofstream(first) << "x is a long line\ny is a long line\nz is a long line\n";
+	std::ofstream(second) << "p is a long line\nq is a long line\n";
+
+	auto single = TableFunction::Create(factory);
+	single.SetName("cpp_lines_pairs_union");
+	single.GetSignature().AddParameter("file", factory.CreateType(LogicalTypeId::ANY));
+	single.SetBindCallback(LinesBindFunction)
+	    .SetInitGlobalCallback(LinesInitGlobal)
+	    .SetExecCallback(LinesExec)
+	    .SetProjectionPushdown(true)
+	    .AddVirtualColumn(TableFunction::VirtualColumn::FILE_ROW_NUMBER)
+	    .AddCustomVirtualColumn(LINE_PAIR_COLUMN, "line_pair", factory.ParseType("BIGINT"));
+	conn.Register(single);
+	auto multi = MultiFileFunction::Create(factory);
+	multi.SetName("cpp_read_lines_pairs_union")
+	    .SetSingleFileFunction("cpp_lines_pairs_union")
+	    .SetReaderType("Lines")
+	    .SetFileExtension("lines");
+	conn.Register(multi);
+
+	// without a combine schema callback every file is bound on its own: the columns still come from the first file
+	const std::string files = "['" + first + "', '" + second + "']";
+	for (auto single_file : {false, true}) {
+		INFO(single_file);
+		const auto source = single_file ? "'" + first + "'" : files;
+		REQUIRE(CollectBigints(conn.Execute("SELECT max(line_pair) FROM cpp_read_lines_pairs_union(" + source +
+		                                    ", union_by_name = true)")) == std::vector<int64_t> {1});
+	}
+	REQUIRE(CollectStrings(conn.Execute("SELECT line || ':' || line_pair || ':' || file_row_number FROM "
+	                                    "cpp_read_lines_pairs_union(" +
+	                                    files + ", union_by_name = true) ORDER BY line")) ==
+	        std::vector<std::string> {"p is a long line:0:0", "q is a long line:0:1", "x is a long line:0:0",
+	                                  "y is a long line:0:1", "z is a long line:1:2"});
+
+	std::filesystem::remove_all(directory);
+}
