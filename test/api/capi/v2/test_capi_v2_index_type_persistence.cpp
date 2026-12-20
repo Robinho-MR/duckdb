@@ -1,5 +1,10 @@
 #include "test_capi_v2.hpp"
 
+#include "duckdb/execution/index/art/art.hpp"
+#include "duckdb/execution/index/index_type_set.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/main/settings.hpp"
+
 #include <algorithm>
 #include <cstring>
 #include <string>
@@ -37,6 +42,18 @@ struct StoredRecord {
 	//! The codes of duckdb_v2_index_info_get_context in and outside of the create callback
 	DUCKDB_V2_ERROR context_in_create = DUCKDB_V2_ERROR_INPUT_INVALID;
 	DUCKDB_V2_ERROR context_in_append = DUCKDB_V2_ERROR_NONE;
+	//! Whether the create callback leaves the storage of an index a C++ index type stored unread
+	bool ignore_legacy = false;
+	//! What the create callback saw of the storage of an index a C++ index type stored
+	idx_t legacy_restores = 0;
+	idx_t legacy_allocator_count = 0;
+	uint64_t legacy_root = 0;
+	idx_t legacy_root_segment_size = 0;
+	bool legacy_reader_is_null = false;
+	DUCKDB_V2_ERROR legacy_out_of_range = DUCKDB_V2_ERROR_NONE;
+	DUCKDB_V2_ERROR legacy_bad_pointer = DUCKDB_V2_ERROR_NONE;
+	//! The code of duckdb_v2_index_info_get_legacy_storage outside of the create callback
+	DUCKDB_V2_ERROR legacy_in_append = DUCKDB_V2_ERROR_NONE;
 };
 
 struct StoredIndex {
@@ -61,6 +78,55 @@ void Fail(duckdb_v2_error_info_handle *err, const char *text) {
 	duckdb_v2_error_info_set_text(*err, text, strlen(text));
 }
 
+// The allocator of an ART that holds nodes of a type, the highest byte of a pointer to them.
+idx_t ArtAllocatorOf(uint64_t pointer) {
+	switch ((pointer >> 56) & 0x7F) {
+	case 1: // prefix
+		return 0;
+	case 2: // leaf
+		return 1;
+	case 3: // node 4
+		return 2;
+	case 4: // node 16
+		return 3;
+	case 5: // node 48
+		return 4;
+	case 6: // node 256
+		return 5;
+	case 8: // node 7 leaf
+		return 6;
+	case 9: // node 15 leaf
+		return 7;
+	case 10: // node 256 leaf
+		return 8;
+	default:
+		return idx_t(-1);
+	}
+}
+
+// Records what the storage of an index a C++ index type stored holds. The stored index here is an ART, which this
+// index type cannot read: it checks the access to the storage and restores the index empty.
+void ReadLegacyStorage(StoredRecord &record, duckdb_v2_index_legacy_storage_handle storage) {
+	record.legacy_restores++;
+	duckdb_v2_index_legacy_storage_get_allocator_count(storage, &record.legacy_allocator_count, nullptr);
+	duckdb_v2_index_legacy_storage_get_root(storage, &record.legacy_root, nullptr);
+	const void *data = nullptr;
+	idx_t size = 0;
+	if (duckdb_v2_index_legacy_storage_get_segment(storage, ArtAllocatorOf(record.legacy_root), record.legacy_root,
+	                                               &data, &size, nullptr) == DUCKDB_V2_ERROR_NONE &&
+	    data) {
+		record.legacy_root_segment_size = size;
+	}
+	duckdb_v2_error_info_handle err = nullptr;
+	record.legacy_out_of_range = duckdb_v2_index_legacy_storage_get_segment(storage, record.legacy_allocator_count,
+	                                                                        record.legacy_root, &data, &size, &err);
+	duckdb_v2_error_info_destroy(&err);
+	// A buffer the allocator does not have
+	record.legacy_bad_pointer =
+	    duckdb_v2_index_legacy_storage_get_segment(storage, 0, 0x00000000FFFFFFF0ULL, &data, &size, &err);
+	duckdb_v2_error_info_destroy(&err);
+}
+
 // Reads exactly `size` bytes, returning false when the stream ends before.
 bool ReadExact(duckdb_v2_index_reader_handle reader, void *buffer, idx_t size) {
 	idx_t bytes_read = 0;
@@ -80,12 +146,22 @@ void StoredCreate(duckdb_v2_index_info_handle info, duckdb_v2_error_info_handle 
 	if (record.context_in_create == DUCKDB_V2_ERROR_NONE && !context) {
 		record.context_in_create = DUCKDB_V2_ERROR_INPUT_INVALID;
 	}
+	duckdb_v2_index_legacy_storage_handle legacy = nullptr;
+	if (!record.ignore_legacy && duckdb_v2_index_info_get_legacy_storage(info, &legacy, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
 	duckdb_v2_index_reader_handle reader = nullptr;
 	if (duckdb_v2_index_info_get_reader(info, &reader, err) != DUCKDB_V2_ERROR_NONE) {
 		return;
 	}
 	auto index = new StoredIndex();
 	duckdb_v2_index_info_set_state(info, index, nullptr);
+	if (legacy) {
+		record.legacy_reader_is_null = reader == nullptr;
+		index->restored = true;
+		ReadLegacyStorage(record, legacy);
+		return;
+	}
 	if (!reader) {
 		return;
 	}
@@ -151,6 +227,10 @@ void StoredAppend(duckdb_v2_index_info_handle info, duckdb_v2_data_chunk_handle 
 	duckdb_v2_error_info_handle context_err = nullptr;
 	RecordOf(info).context_in_append = duckdb_v2_index_info_get_context(info, &context, &context_err);
 	duckdb_v2_error_info_destroy(&context_err);
+	duckdb_v2_index_legacy_storage_handle legacy = nullptr;
+	duckdb_v2_error_info_handle legacy_err = nullptr;
+	RecordOf(info).legacy_in_append = duckdb_v2_index_info_get_legacy_storage(info, &legacy, &legacy_err);
+	duckdb_v2_error_info_destroy(&legacy_err);
 	auto &index = IndexOf(info);
 	for (auto &row : ReadRows(keys, row_ids)) {
 		index.rows.push_back(row);
@@ -537,6 +617,134 @@ TEST_CASE("V2 index type: a failing restore or serialize callback", "[capi_v2][i
 	}
 }
 
+// Stores an index as an index type of DuckDB's C++ API does, in several allocators: an ART registered under the name
+// of the index type. With `keep_wal`, the index is only in the write-ahead log.
+void WriteLegacyIndex(const std::string &path, bool keep_wal) {
+	auto config = duckdb::GetTestConfig();
+	if (keep_wal) {
+		config->options.checkpoint_wal_size = idx_t(-1);
+		config->SetOption(duckdb::CheckpointOnShutdownSetting::SettingIndex, duckdb::Value::BOOLEAN(false));
+	}
+	duckdb::DuckDB db(path, config.get());
+	auto index_type = duckdb::ART::GetARTIndexType();
+	index_type.name = "stored";
+	duckdb::DBConfig::GetConfig(*db.instance).GetIndexTypes().RegisterIndexType(index_type);
+	duckdb::Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE tbl AS SELECT i::INTEGER AS i FROM range(300000) t(i)"));
+	REQUIRE_NO_FAIL(con.Query("CREATE INDEX idx ON tbl USING stored (i)"));
+	if (!keep_wal) {
+		REQUIRE_NO_FAIL(con.Query("CHECKPOINT"));
+	}
+}
+
+void RequireLegacyRead(const StoredRecord &record) {
+	REQUIRE(record.legacy_restores == 1);
+	REQUIRE(record.restores == 0);
+	REQUIRE(record.legacy_reader_is_null);
+	REQUIRE(record.legacy_allocator_count > 1);
+	REQUIRE(record.legacy_root != 0);
+	REQUIRE(record.legacy_root_segment_size > 0);
+	REQUIRE(record.legacy_out_of_range == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(record.legacy_bad_pointer == DUCKDB_V2_ERROR_IO_GENERAL);
+}
+
+// The number of blocks of the default database in use, as a scalar subquery.
+constexpr const char *USED_BLOCKS =
+    "(SELECT total_blocks - free_blocks FROM pragma_database_size() WHERE database_name = current_database())";
+
+// The number of rows a query returns.
+idx_t CountRows(duckdb_v2_connection_handle conn, std::string_view sql) {
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(Query(conn, sql, &result, nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto rows = DrainRowCount(result);
+	duckdb_v2_result_destroy(&result);
+	return rows;
+}
+
+TEST_CASE("V2 index type: an index a C++ index type stored is restored from its storage", "[capi_v2][index_type]") {
+	auto path = FreshPath("v2_index_legacy.db");
+	WriteLegacyIndex(path, false);
+	{
+		// A read-only database keeps the index in its old layout.
+		StoredRecord record;
+		FileFixture fx(std::string(), &record);
+		ExecSQL(fx.conn, "ATTACH '" + path + "' AS ro (READ_ONLY)");
+		REQUIRE(fx.Probe() == std::vector<std::string> {"ro.idx rows=0 sum=0 restored=1 read_only"});
+		RequireLegacyRead(record);
+		REQUIRE(CountRows(fx.conn, "SELECT * FROM ro.tbl WHERE i = 7") == 1);
+		ExecSQL(fx.conn, "DETACH ro");
+		REQUIRE(record.destroys == 1);
+	}
+	{
+		StoredRecord record;
+		FileFixture fx(path, &record);
+		REQUIRE(fx.Probe() == std::vector<std::string> {"v2_index_legacy.idx rows=0 sum=0 restored=1"});
+		RequireLegacyRead(record);
+		REQUIRE(record.legacy_in_append == DUCKDB_V2_ERROR_NONE);
+		ExecSQL(fx.conn, "INSERT INTO tbl VALUES (-5)");
+		REQUIRE(record.legacy_in_append == DUCKDB_V2_ERROR_INPUT_INVALID);
+		ExecSQL(fx.conn, std::string("CREATE TEMPORARY TABLE before_checkpoint AS SELECT ") + USED_BLOCKS + " AS used");
+		// The restored index is written anew, and the blocks of its old layout are freed.
+		ExecSQL(fx.conn, "CHECKPOINT");
+		REQUIRE(record.serializes == 1);
+		REQUIRE(CountRows(fx.conn, std::string("SELECT * FROM before_checkpoint WHERE used > ") + USED_BLOCKS) == 1);
+	}
+	{
+		StoredRecord record;
+		FileFixture fx(path, &record);
+		REQUIRE(fx.Probe() == std::vector<std::string> {"v2_index_legacy.idx rows=1 sum=-5 restored=1"});
+		REQUIRE(record.restores == 1);
+		REQUIRE(record.legacy_restores == 0);
+	}
+}
+
+TEST_CASE("V2 index type: an index a C++ index type stored is replayed from the write-ahead log",
+          "[capi_v2][index_type]") {
+	SECTION("the index was created in the write-ahead log") {
+		auto path = FreshPath("v2_index_legacy_wal.db");
+		WriteLegacyIndex(path, true);
+		StoredRecord record;
+		FileFixture fx(path, &record);
+		REQUIRE(fx.Probe() == std::vector<std::string> {"v2_index_legacy_wal.idx rows=0 sum=0 restored=1"});
+		RequireLegacyRead(record);
+	}
+	SECTION("changes to a stored index are in the write-ahead log") {
+		auto path = FreshPath("v2_index_legacy_changes.db");
+		WriteLegacyIndex(path, false);
+		{
+			StoredRecord record;
+			FileFixture fx(path, &record);
+			fx.KeepWal();
+			ExecSQL(fx.conn, "INSERT INTO tbl VALUES (-1), (-2)");
+			RequireLegacyRead(record);
+		}
+		StoredRecord record;
+		FileFixture fx(path, &record);
+		// The old layout is restored again, and the changes of the write-ahead log reach it as appends.
+		REQUIRE(fx.Probe() == std::vector<std::string> {"v2_index_legacy_changes.idx rows=2 sum=-3 restored=1"});
+		RequireLegacyRead(record);
+		ExecSQL(fx.conn, "CHECKPOINT");
+		REQUIRE(record.serializes == 1);
+	}
+}
+
+TEST_CASE("V2 index type: an index type that does not read what a C++ index type stored", "[capi_v2][index_type]") {
+	auto path = FreshPath("v2_index_legacy_ignored.db");
+	WriteLegacyIndex(path, false);
+	StoredRecord record;
+	record.ignore_legacy = true;
+	FileFixture fx(path, &record);
+	std::string message;
+	REQUIRE(FailingSql(fx.conn, "PRAGMA stored_probe", message) == DUCKDB_V2_ERROR_IO_GENERAL);
+	REQUIRE(message.find("Drop the index and create it again") != std::string::npos);
+	// The state the create callback set was destroyed, and the index stays stored: it can be dropped.
+	REQUIRE(record.creates == 1);
+	REQUIRE(record.destroys == 1);
+	ExecSQL(fx.conn, "DROP INDEX idx");
+	REQUIRE(fx.Probe().empty());
+	ExecSQL(fx.conn, "INSERT INTO tbl VALUES (1)");
+}
+
 TEST_CASE("V2 index type: persistence argument checks", "[capi_v2][index_type]") {
 	EnvFixture fx;
 	REQUIRE(duckdb_v2_index_type_set_serialize_callback(nullptr, StoredSerialize, nullptr) ==
@@ -551,6 +759,17 @@ TEST_CASE("V2 index type: persistence argument checks", "[capi_v2][index_type]")
 	idx_t bytes_read = 0;
 	char buffer[4];
 	REQUIRE(duckdb_v2_index_reader_read(nullptr, buffer, sizeof(buffer), &bytes_read, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_index_legacy_storage_handle legacy = nullptr;
+	REQUIRE(duckdb_v2_index_info_get_legacy_storage(nullptr, &legacy, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	uint64_t root = 0;
+	REQUIRE(duckdb_v2_index_legacy_storage_get_root(nullptr, &root, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	idx_t allocator_count = 0;
+	REQUIRE(duckdb_v2_index_legacy_storage_get_allocator_count(nullptr, &allocator_count, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	const void *segment = nullptr;
+	idx_t segment_size = 0;
+	REQUIRE(duckdb_v2_index_legacy_storage_get_segment(nullptr, 0, 0, &segment, &segment_size, nullptr) ==
 	        DUCKDB_V2_ERROR_INPUT_INVALID);
 
 	// A serialize callback needs a create callback, like the other callbacks.

@@ -7896,6 +7896,19 @@ auto IndexType::CreateInput::GetReader() -> IndexReader * {
 	return reader.get();
 }
 
+auto IndexType::CreateInput::GetLegacyStorage() -> LegacyIndexStorage * {
+	if (!legacy_storage_fetched) {
+		duckdb_v2_index_legacy_storage_handle handle = nullptr;
+		CheckedAPICall(duckdb_v2_index_info_get_legacy_storage, static_cast<duckdb_v2_index_info_handle>(info),
+		               &handle);
+		if (handle) {
+			legacy_storage.reset(new LegacyIndexStorage(handle));
+		}
+		legacy_storage_fetched = true;
+	}
+	return legacy_storage.get();
+}
+
 auto IndexType::CreateInput::GetContext() -> Context & {
 	if (!context) {
 		duckdb_v2_context_handle handle = nullptr;
@@ -8017,6 +8030,31 @@ auto IndexReader::ReadHeader() -> uint32_t {
 		throw IOException("the stored stream of the index does not start with a header");
 	}
 	return Read<uint32_t>();
+}
+
+LegacyIndexStorage::LegacyIndexStorage(void *storage) : storage(storage) {
+}
+
+auto LegacyIndexStorage::GetRoot() const -> uint64_t {
+	uint64_t root = 0;
+	CheckedAPICall(duckdb_v2_index_legacy_storage_get_root, static_cast<duckdb_v2_index_legacy_storage_handle>(storage),
+	               &root);
+	return root;
+}
+
+auto LegacyIndexStorage::GetAllocatorCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_index_legacy_storage_get_allocator_count,
+	               static_cast<duckdb_v2_index_legacy_storage_handle>(storage), &count);
+	return count;
+}
+
+auto LegacyIndexStorage::GetSegment(idx_t allocator_index, uint64_t pointer) const -> std::string_view {
+	const void *data = nullptr;
+	idx_t size = 0;
+	CheckedAPICall(duckdb_v2_index_legacy_storage_get_segment,
+	               static_cast<duckdb_v2_index_legacy_storage_handle>(storage), allocator_index, pointer, &data, &size);
+	return std::string_view(static_cast<const char *>(data), size);
 }
 
 VisitedIndex::VisitedIndex(void *info, bool *stop) : info(info), stop(stop) {
