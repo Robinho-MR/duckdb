@@ -1733,6 +1733,69 @@ auto Extension::Register(LogType &log_type) -> void {
 	CheckedAPICall(duckdb_v2_extension_register_log_type, handle(), log_type.handle());
 }
 
+namespace {
+
+// An owned C provider handle whose user data is `provider`; destroyed when it goes out of scope.
+class CoordinateSystemProviderHandle {
+public:
+	explicit CoordinateSystemProviderHandle(std::unique_ptr<CoordinateSystemProvider> provider) {
+		if (!provider) {
+			throw InvalidInputException("the coordinate system provider is null");
+		}
+		CheckedAPICall(duckdb_v2_coordinate_system_provider_create, &handle);
+		CheckedAPICall(duckdb_v2_coordinate_system_provider_set_lookup_callback, handle, Lookup);
+		CheckedAPICall(duckdb_v2_coordinate_system_provider_set_list_callback, handle, List);
+		duckdb_v2_opaque opaque {provider.get(), detail::TypedDelete<CoordinateSystemProvider>, nullptr};
+		CheckedAPICall(duckdb_v2_coordinate_system_provider_set_user_data, handle, &opaque);
+		// The handle owns the provider now.
+		provider.release();
+	}
+	~CoordinateSystemProviderHandle() {
+		duckdb_v2_coordinate_system_provider_destroy(&handle);
+	}
+	CoordinateSystemProviderHandle(const CoordinateSystemProviderHandle &) = delete;
+	CoordinateSystemProviderHandle &operator=(const CoordinateSystemProviderHandle &) = delete;
+
+	duckdb_v2_coordinate_system_provider_handle handle = nullptr;
+
+private:
+	static void Lookup(duckdb_v2_coordinate_system_info_handle info, void *user_data, const char *name,
+	                   idx_t name_length, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			auto &provider = *static_cast<CoordinateSystemProvider *>(user_data);
+			const auto definition = provider.Lookup(std::string_view(name, name_length));
+			if (!definition) {
+				return;
+			}
+			CheckedAPICall(duckdb_v2_coordinate_system_info_set, info, definition->auth_name.data(),
+			               definition->auth_name.size(), definition->code.data(), definition->code.size(),
+			               definition->projjson.data(), definition->projjson.size(), definition->wkt2.data(),
+			               definition->wkt2.size());
+		});
+	}
+
+	static void List(duckdb_v2_coordinate_system_list_handle list, void *user_data, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			auto &provider = *static_cast<CoordinateSystemProvider *>(user_data);
+			for (const auto &name : provider.List()) {
+				CheckedAPICall(duckdb_v2_coordinate_system_list_add_name, list, name.data(), name.size());
+			}
+		});
+	}
+};
+
+} // namespace
+
+auto Instance::Register(std::unique_ptr<CoordinateSystemProvider> provider) -> void {
+	CoordinateSystemProviderHandle registration(std::move(provider));
+	CheckedAPICall(duckdb_v2_instance_register_coordinate_system_provider, handle(), registration.handle);
+}
+
+auto Extension::Register(std::unique_ptr<CoordinateSystemProvider> provider) -> void {
+	CoordinateSystemProviderHandle registration(std::move(provider));
+	CheckedAPICall(duckdb_v2_extension_register_coordinate_system_provider, handle(), registration.handle);
+}
+
 auto Instance::Register(IndexType &index_type) -> void {
 	index_type.PrepareRegistration();
 	CheckedAPICall(duckdb_v2_instance_register_index_type, handle(), index_type.handle());
@@ -2820,6 +2883,17 @@ void Value::GetDecimal(int128_t &out, uint32_t width, uint32_t scale) const {
 	out = FromC(payload);
 }
 
+auto Value::GetGeometry() const -> GeometryRef {
+	const auto id = GetLogicalType().GetTypeId();
+	if (id != LogicalTypeId::GEOMETRY && id != LogicalTypeId::GEOGRAPHY) {
+		throw InvalidInputException("Value::GetGeometry: the value is not a GEOMETRY or GEOGRAPHY");
+	}
+	const char *payload = nullptr;
+	idx_t payload_length = 0;
+	CheckedAPICall(duckdb_v2_value_get_blob, handle(), &payload, &payload_length);
+	return GeometryRef {std::string_view(payload, payload_length)};
+}
+
 auto Value::GetDecimal() const -> RuntimeDecimal {
 	duckdb_v2_hugeint_t payload {};
 	RuntimeDecimal result {};
@@ -3155,6 +3229,13 @@ auto Vector::GetLogicalType() const -> LogicalType {
 	duckdb_v2_logical_type_handle type = nullptr;
 	CheckedAPICall(duckdb_v2_vector_get_logical_type, handle(), &type);
 	return detail::HandleFactory::Make<LogicalType>(type);
+}
+
+auto detail::CheckGeometryVector(const Vector &vec) -> void {
+	const auto id = vec.GetLogicalType().GetTypeId();
+	if (id != LogicalTypeId::GEOMETRY && id != LogicalTypeId::GEOGRAPHY) {
+		throw InvalidInputException("the vector is not a GEOMETRY or GEOGRAPHY vector");
+	}
 }
 
 auto Vector::GetSize() const -> idx_t {

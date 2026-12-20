@@ -34,6 +34,11 @@ public:
 	virtual bool LockDuringCreate() const {
 		return false;
 	}
+	//! Whether CreateDefaultEntry can create entries GetDefaultEntries does not list, which keeps it called for names
+	//! not found once all listed entries were created
+	virtual bool CanCreateUnlistedEntries() const {
+		return false;
+	}
 };
 
 } // namespace duckdb

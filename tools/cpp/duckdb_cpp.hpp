@@ -113,6 +113,7 @@ class CastFunction;
 class PragmaFunction;
 class LogSink;
 class LogType;
+class CoordinateSystemProvider;
 class IndexType;
 class MacroFunction;
 class ReplacementScan;
@@ -1996,6 +1997,9 @@ public:
 	/// @throws InvalidInputException When the name is missing, or taken by a log type DuckDB provides itself or by
 	/// one registered before.
 	auto Register(LogType &log_type) -> void;
+	/// Registers the coordinate system provider, after any provider registered before: see `CoordinateSystemProvider`.
+	/// Not transactional; the provider lives as long as the database. Unstable API.
+	auto Register(std::unique_ptr<CoordinateSystemProvider> provider) -> void;
 	/// Registers the index type, making it known under its name to every connection. Not transactional; the index
 	/// type lives as long as the database. It has no behaviour yet: `duckdb_index_types()` lists it, and
 	/// `CREATE INDEX ... USING <name>` fails.
@@ -2204,6 +2208,9 @@ public:
 	/// @throws InvalidInputException When the name is missing, or taken by a log type DuckDB provides itself or by
 	/// one registered before.
 	auto Register(LogType &log_type) -> void;
+	/// Registers the coordinate system provider, after any provider registered before: see `CoordinateSystemProvider`.
+	/// Not transactional; the provider lives as long as the database. Unstable API.
+	auto Register(std::unique_ptr<CoordinateSystemProvider> provider) -> void;
 	/// Registers the secret function, defining its secret type when it is the type's first provider. Not
 	/// transactional; the function lives as long as the database. The function object remains valid; user data set via
 	/// `SetUserData` is consumed by the first registration.
@@ -2803,6 +2810,14 @@ struct uuid_t {
 	}
 };
 
+/// GEOMETRY or GEOGRAPHY: a geometry as well-known binary, borrowed. The engine keeps it little-endian ISO WKB in a
+/// normalized form (byte order 1 throughout, ISO type codes for Z / M / ZM, no SRID or EWKB flags), and a writer must
+/// write that form: a debug build verifies the results of scalar functions. The coordinate reference system is part of
+/// the type, not of the bytes. Unstable API.
+struct GeometryRef {
+	std::string_view wkb;
+};
+
 //----------------------------------------------------------------------------------------------------------------------
 // Value
 //----------------------------------------------------------------------------------------------------------------------
@@ -2874,6 +2889,11 @@ public:
 	/// @throws Exception When the value is NULL or not a DECIMAL, or when the backing integer of a DECIMAL wider than
 	/// 38 digits does not fit in 128 bits; `Get<bignum_t>()` reads the backing integer of any wide DECIMAL exactly.
 	auto GetDecimal() const -> RuntimeDecimal;
+
+	/// Reads a GEOMETRY or GEOGRAPHY value.
+	/// @return The WKB, borrowed from this value and valid as long as it is.
+	/// @throws Exception When the value is NULL or not a GEOMETRY or GEOGRAPHY.
+	auto GetGeometry() const -> GeometryRef;
 
 	/// A NULL of the given type.
 	/// @param factory The factory to create the value with.
@@ -3562,7 +3582,7 @@ public:
 
 	/// Borrows this vector's string heap, to write bytes whose placement is decided separately -- deduplicating,
 	/// scattering, reordering. For a straightforward fill prefer `AssignString`.
-	/// @return The heap. The vector must be of a string-backed type such as VARCHAR, BLOB, BIT or BIGNUM.
+	/// @return The heap. The vector must be of a string-backed type such as VARCHAR, BLOB, BIT, BIGNUM or GEOMETRY.
 	auto GetHeap() -> Arena;
 
 	/// Copies bytes into the vector's heap and places the string value with `SetString`.
@@ -8221,6 +8241,45 @@ private:
 };
 
 //----------------------------------------------------------------------------------------------------------------------
+// Coordinate System Provider
+//----------------------------------------------------------------------------------------------------------------------
+
+/// The definition a `CoordinateSystemProvider` resolves a name to. Any part may be empty. `auth_name` and `code`
+/// identify the coordinate system as `AUTH:CODE`, e.g. `EPSG` and `4326`; `projjson` and `wkt2` are its full definition
+/// in PROJJSON and WKT2:2019. Give at least one full definition: without one, DuckDB can only refer to the coordinate
+/// system by its name. Unstable API.
+struct CoordinateSystemDefinition {
+	std::string auth_name;
+	std::string code;
+	std::string projjson;
+	std::string wkt2;
+};
+
+/// Code of your own that resolves the names of coordinate systems, such as `EPSG:4326`, to their definitions: it makes
+/// `GEOMETRY('EPSG:4326')` bind and `duckdb_coordinate_systems()` list it. Register one with `Instance::Register` or
+/// `Extension::Register`.
+///
+/// A name is looked up in the coordinate systems DuckDB provides itself first, then in those resolved before, then in
+/// the registered providers in registration order. A resolved definition is kept for as long as the database lives, so
+/// a provider is asked for a name at most once. The methods are never called concurrently for one database. An
+/// exception a method throws fails the statement that looked the coordinate system up or listed them. Unstable API.
+class CoordinateSystemProvider {
+public:
+	virtual ~CoordinateSystemProvider() = default;
+
+	/// Resolves `name`, as written in the query. Called under the catalog lock: must not run queries.
+	/// @return The definition, or `std::nullopt` when the provider does not know the name.
+	virtual std::optional<CoordinateSystemDefinition> Lookup(std::string_view name) = 0;
+
+	/// The names of the coordinate systems the provider knows, for `duckdb_coordinate_systems()`. Each must resolve
+	/// through `Lookup`. Called under the catalog lock, like `Lookup`. Defaults to none: the coordinate systems of the
+	/// provider are then listed once they were looked up.
+	virtual std::vector<std::string> List() {
+		return {};
+	}
+};
+
+//----------------------------------------------------------------------------------------------------------------------
 // Log Sink
 //----------------------------------------------------------------------------------------------------------------------
 
@@ -10369,6 +10428,10 @@ inline auto ReadableView(const Vector &vec) -> VectorView {
 	return vec.GetView();
 }
 
+/// @internal
+/// Throws InvalidInputException unless the vector is a GEOMETRY or GEOGRAPHY vector.
+auto CheckGeometryVector(const Vector &vec) -> void;
+
 } // namespace detail
 
 /// Reads the rows of a vector as `T`, in the forms `ScalarExecutor` takes (see there). The primary template covers the
@@ -10416,6 +10479,33 @@ public:
 	}
 
 private:
+	VectorView view;
+};
+
+/// Reads the WKB of a GEOMETRY or GEOGRAPHY row in place.
+template <>
+class VectorReader<GeometryRef> {
+public:
+	/// @throws InvalidInputException Unless the vector is a GEOMETRY or GEOGRAPHY vector.
+	explicit VectorReader(const Vector &vec) : view(CheckedView(vec)) {
+	}
+	bool AllValid() const {
+		return view.AllValid();
+	}
+	bool IsValid(idx_t row) const {
+		return view.IsValid(row);
+	}
+	/// The WKB of a row, borrowed from the vector.
+	GeometryRef Get(idx_t row) const {
+		return GeometryRef {view.Data<blob_t>()[view.SelAt(row)].view()};
+	}
+
+private:
+	static auto CheckedView(const Vector &vec) -> VectorView {
+		detail::CheckGeometryVector(vec);
+		return detail::ReadableView(vec);
+	}
+
 	VectorView view;
 };
 
@@ -10572,6 +10662,42 @@ template <>
 class VectorWriter<std::string> : public VectorWriter<std::string_view> {
 public:
 	using VectorWriter<std::string_view>::VectorWriter;
+};
+
+/// Copies the WKB of a GEOMETRY or GEOGRAPHY row into the vector's heap. The bytes must be WKB in the engine's
+/// normalized form (see `GeometryRef`); they are not checked here.
+template <>
+class VectorWriter<GeometryRef> {
+public:
+	/// @throws InvalidInputException Unless the vector is a GEOMETRY or GEOGRAPHY vector.
+	VectorWriter(Vector &vec, idx_t count)
+	    : vec(vec), count(count), heap(CheckedHeap(vec)), data(vec.GetDataMutable<blob_t>()) {
+	}
+	void Set(idx_t row, GeometryRef value) {
+		data[row] = heap.AddBlob(value.wkb);
+	}
+	void SetNull(idx_t row) {
+		Mask().SetInvalid(row);
+	}
+
+private:
+	static auto CheckedHeap(Vector &vec) -> Arena {
+		detail::CheckGeometryVector(vec);
+		return vec.GetHeap();
+	}
+	ValidityMask &Mask() {
+		if (!mask.words) {
+			mask = vec.GetValidityMutable();
+			mask.SetAllValid(count);
+		}
+		return mask;
+	}
+
+	Vector &vec;
+	idx_t count;
+	Arena heap;
+	blob_t *data;
+	ValidityMask mask {nullptr};
 };
 
 template <class T>
