@@ -2,6 +2,8 @@
 #include "duckdb_cpp.hpp"
 #include "duckdb_v2.h"
 
+#include <atomic>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -435,4 +437,170 @@ TEST_CASE("Stable C++API: a pushed-down predicate checked against statistics", "
 	// The engine still applies the predicates, whatever the statistics of the function said
 	REQUIRE(CountOf(conn, "SELECT count(*) FROM cpp_stats_pair_check() WHERE b < 10") == 3);
 	REQUIRE(CountOf(conn, "SELECT count(*) FROM cpp_stats_pair_check() WHERE b > 40") == 0);
+}
+
+// ---------------------------------------------------------------------------
+// cpp_scan_filter(): "payload" VARCHAR and "k" BIGINT, 10 batches of 100 rows with k = 0..999. The global init keeps
+// the predicates of the scan, and exec skips a batch whose bounds of "k" they rule out.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr idx_t SF_BATCHES = 10;
+constexpr idx_t SF_BATCH_ROWS = 100;
+
+struct SfPredicate {
+	Expression expression;
+	idx_t column;
+};
+
+struct SfScan {
+	SfScan(std::vector<SfPredicate> predicates_p, std::vector<idx_t> columns_p)
+	    : predicates(std::move(predicates_p)), columns(std::move(columns_p)) {
+	}
+	std::atomic<idx_t> next_batch {0};
+	std::vector<SfPredicate> predicates;
+	std::vector<idx_t> columns;
+};
+
+std::atomic<idx_t> sf_batches_read {0};
+std::atomic<idx_t> sf_filters_seen {0};
+
+void SfBind(TableFunction::BindInput &input) {
+	auto &factory = input.GetContext().GetFactory();
+	input.AddResultColumn("payload", factory.ParseType("VARCHAR"));
+	input.AddResultColumn("k", factory.ParseType("BIGINT"));
+}
+
+void SfInitGlobal(TableFunction::InitGlobalInput &input) {
+	std::vector<idx_t> columns;
+	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+		columns.push_back(input.GetColumnIndex(i));
+	}
+	std::vector<SfPredicate> predicates;
+	for (idx_t i = 0; i < input.GetFilterCount(); i++) {
+		idx_t column = 0;
+		auto expression = input.GetFilter(i, column);
+		predicates.push_back({std::move(expression), column});
+		sf_filters_seen++;
+	}
+	REQUIRE_THROWS_WITH(
+	    [&]() {
+		    idx_t column = 0;
+		    input.GetFilter(input.GetFilterCount(), column);
+	    }(),
+	    Catch::Contains("out of bounds"));
+	input.SetGlobalState<SfScan>(std::move(predicates), std::move(columns));
+	input.SetMaxThreads(4);
+}
+
+Stats BigintStats(Factory &factory, int64_t min, int64_t max) {
+	auto stats = Stats::Create(factory, factory.ParseType("BIGINT"));
+	std::vector<std::pair<std::string, Value>> fields;
+	fields.emplace_back("min", Value::Create(factory, min));
+	fields.emplace_back("max", Value::Create(factory, max));
+	fields.emplace_back("has_null", Value::Create(factory, false));
+	stats.SetValue(Value::CreateStruct(factory, fields));
+	return stats;
+}
+
+bool SfRuledOut(Context &context, const SfScan &scan, idx_t batch) {
+	const auto first = static_cast<int64_t>(batch * SF_BATCH_ROWS);
+	for (auto &predicate : scan.predicates) {
+		if (scan.columns[predicate.column] != 1) {
+			continue;
+		}
+		auto stats = BigintStats(context.GetFactory(), first, first + static_cast<int64_t>(SF_BATCH_ROWS) - 1);
+		auto result = predicate.expression.CheckStatistics(context, stats);
+		if (result == FilterPropagateResult::ALWAYS_FALSE || result == FilterPropagateResult::FALSE_OR_NULL) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void SfExec(TableFunction::ExecInput &input) {
+	auto &scan = input.GetGlobalState<SfScan>();
+	auto chunk = input.GetOutputChunk();
+	while (true) {
+		auto batch = scan.next_batch++;
+		if (batch >= SF_BATCHES) {
+			chunk.GetVector(0).SetSize(0);
+			return;
+		}
+		if (SfRuledOut(input.GetContext(), scan, batch)) {
+			continue;
+		}
+		sf_batches_read++;
+		for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+			auto vec = chunk.GetVector(i);
+			const auto column = input.GetColumnIndex(i);
+			for (idx_t row = 0; row < SF_BATCH_ROWS; row++) {
+				const auto k = static_cast<int64_t>(batch * SF_BATCH_ROWS + row);
+				if (column == 0) {
+					vec.AssignString(row, "p" + std::to_string(k));
+				} else {
+					vec.GetDataMutable<int64_t>()[row] = k;
+				}
+			}
+			vec.SetSize(SF_BATCH_ROWS);
+		}
+		return;
+	}
+}
+
+void SfPushdown(TableFunction::FilterPushdownInput &) {
+}
+
+void RegisterScanFilter(Connection &conn, const std::string &name, bool projection_pushdown) {
+	auto function = TableFunction::Create(conn.GetFactory());
+	function.SetName(name)
+	    .SetBindCallback(SfBind)
+	    .SetInitGlobalCallback(SfInitGlobal)
+	    .SetExecCallback(SfExec)
+	    .SetFilterPushdownCallback(SfPushdown)
+	    .SetProjectionPushdown(projection_pushdown);
+	conn.Register(function);
+}
+
+void ResetScanFilter() {
+	sf_batches_read = 0;
+	sf_filters_seen = 0;
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: the global init keeps the predicates of the scan", "[cpp_api][scan_filters]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	conn.Execute("SET threads = 4").Drain();
+	RegisterScanFilter(conn, "cpp_scan_filter", true);
+	RegisterScanFilter(conn, "cpp_scan_filter_no_projection", false);
+
+	// The predicate on "k" rules out every batch but the last, which the function skips
+	ResetScanFilter();
+	REQUIRE(CountOf(conn, "SELECT count(payload) FROM cpp_scan_filter() WHERE k >= 950") == 50);
+	REQUIRE(sf_filters_seen >= 1);
+	REQUIRE(sf_batches_read == 1);
+
+	// The column of a predicate is its position in the scan's column list
+	ResetScanFilter();
+	REQUIRE(CountOf(conn, "SELECT count(k) FROM cpp_scan_filter() WHERE k < 100 AND payload IS NOT NULL") == 100);
+	REQUIRE(sf_batches_read == 1);
+
+	// Without predicates every batch is read
+	ResetScanFilter();
+	REQUIRE(CountOf(conn, "SELECT count(k) FROM cpp_scan_filter()") == 1000);
+	REQUIRE(sf_filters_seen == 0);
+	REQUIRE(sf_batches_read == SF_BATCHES);
+
+	// The engine applies every predicate to what the function produces, whatever it skipped
+	ResetScanFilter();
+	REQUIRE(CountOf(conn, "SELECT count(k) FROM cpp_scan_filter() WHERE k % 2 = 0 AND k >= 900") == 50);
+
+	// Without projection pushdown the function gets no predicates, and the engine applies them all
+	ResetScanFilter();
+	REQUIRE(CountOf(conn, "SELECT count(k) FROM cpp_scan_filter_no_projection() WHERE k >= 950") == 50);
+	REQUIRE(sf_filters_seen == 0);
+	REQUIRE(sf_batches_read == SF_BATCHES);
 }
