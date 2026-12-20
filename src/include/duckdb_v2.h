@@ -26491,8 +26491,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_set_state(
  * `MAP(VARCHAR, VARCHAR)` and `extra_info` `MAP(VARCHAR, VARIANT)`. The column count is then 7 and the identity count
  * 0, `duckdb_v2_vcatalog_table_modify_begin_set_column_type()` applies to these positions, e.g. to receive `extra_info`
  * as `MAP(VARCHAR, VARCHAR)`, and `duckdb_v2_vcatalog_table_modify_begin_get_column_index()` fails for them. The
- * statement reports the sum of the `count` of the files, unless the finalize callback sets another row count. A
- * partitioned write can report files of 0 rows, which the implementation may remove.
+ * statement reports the sum of the `count` of the files, unless the finalize callback sets another row count. DuckDB
+ * removes a file of 0 rows, e.g. of a rotated write without rows, instead of reporting it.
  *
  * history:
  * - unstable: v2.1.0
@@ -26546,6 +26546,27 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_sink_get_state(
 DUCKDB_C_API DUCKDB_V2_ERROR
 duckdb_v2_vcatalog_table_modify_sink_get_chunk(duckdb_v2_vcatalog_table_modify_sink_info_handle info,
                                                duckdb_v2_data_chunk_handle *chunk, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves whether the batch of an insert that writes files (see
+ * `duckdb_v2_vcatalog_table_modify_begin_writes_files()`) holds the rows of the insert instead of one row per file
+ * written: every column of the table in table order, in the types of the table. That is the case only for an insert of
+ * at most the rows of `duckdb_v2_vcatalog_table_modify_plan_set_inline_row_limit()`, which writes no file; such rows
+ * arrive after every file batch, before the finalize callback. False for every other batch.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param holds_rows Receives whether the batch holds rows.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_sink_holds_rows(
+    duckdb_v2_vcatalog_table_modify_sink_info_handle info, bool *holds_rows, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -26746,6 +26767,28 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_add_write_colu
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_set_order_by(
     duckdb_v2_vcatalog_table_modify_plan_info_handle info, const char *order_by, idx_t order_by_length,
     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Lets an insert of few rows skip the files: when the insert has at most `limit` rows, DuckDB writes no file and the
+ * sink callback receives the rows themselves, every column of the table in table order and in the types of the table,
+ * see `duckdb_v2_vcatalog_table_modify_sink_holds_rows()`. An insert of more rows writes all of them to files as
+ * declared. The rows are counted after the sort of `duckdb_v2_vcatalog_table_modify_plan_set_order_by()`, and arrive in
+ * its order. 0, the default, turns it off. Applies only to a write declared with
+ * `duckdb_v2_vcatalog_table_modify_plan_write_files()`; the statement fails once the plan callback returns otherwise.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param limit The highest number of rows the sink callback receives as rows, or 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_set_inline_row_limit(
+    duckdb_v2_vcatalog_table_modify_plan_info_handle info, idx_t limit, duckdb_v2_error_info_handle *err);
 #endif
 
 /* --- Struct definitions for vcatalog_modify --- */
