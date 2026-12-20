@@ -1968,6 +1968,16 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_secret_set_value)
 	(duckdb_v2_secret_handle secret, const char *key, idx_t key_length, duckdb_v2_value_handle value,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_partition_stats_add_partition)
+	(duckdb_v2_table_function_partition_stats_info_handle info, idx_t row_count, bool is_exact,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_partition_stats_get_bind_data)
+	(duckdb_v2_table_function_partition_stats_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_partition_stats_get_user_data)
+	(duckdb_v2_table_function_partition_stats_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_partition_stats_callback)
+	(duckdb_v2_table_function_handle function, duckdb_v2_table_function_partition_stats_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_to_string_callback)
 	(duckdb_v2_table_function_handle function, duckdb_v2_table_function_to_string_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
@@ -2350,6 +2360,13 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_context_crypto_cipher_create)
 	(duckdb_v2_context_handle context, DUCKDB_V2_CRYPTO_CIPHER cipher, DUCKDB_V2_CRYPTO_MODE mode, const uint8_t *key,
 	 idx_t key_length, duckdb_v2_crypto_cipher_handle *stream, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_crypto_hash)
+	(duckdb_v2_context_handle context, DUCKDB_V2_CRYPTO_HASH_FUNCTION function, const uint8_t *data, idx_t length,
+	 uint8_t *digest, idx_t digest_capacity, idx_t *digest_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_crypto_hmac)
+	(duckdb_v2_context_handle context, DUCKDB_V2_CRYPTO_HASH_FUNCTION function, const uint8_t *key, idx_t key_length,
+	 const uint8_t *data, idx_t length, uint8_t *mac, idx_t mac_capacity, idx_t *mac_length,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_context_crypto_random_bytes)
 	(duckdb_v2_context_handle context, uint8_t *data, idx_t length, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_file_compressor_compress_block)
@@ -2368,6 +2385,16 @@ typedef struct {
 	(duckdb_v2_table_function_bind_info_handle info, bool *multi_file_scan, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_is_schema_only)
 	(duckdb_v2_table_function_bind_info_handle info, bool *schema_only, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_partition_stats_get_file)
+	(duckdb_v2_table_function_partition_stats_info_handle info, duckdb_v2_value_handle *file,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_partition_stats_set_partition_data)
+	(duckdb_v2_table_function_partition_stats_info_handle info, void *data, duckdb_v2_opaque_destroy_fn destroy,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_stats_get_partition_data)
+	(duckdb_v2_table_function_stats_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_stats_set_min_max_exact)
+	(duckdb_v2_table_function_stats_info_handle info, bool exact, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3249,6 +3276,14 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_secret_is_key_redacted = duckdb_v2_secret_is_key_redacted;
 	result.duckdb_v2_secret_set_property = duckdb_v2_secret_set_property;
 	result.duckdb_v2_secret_set_value = duckdb_v2_secret_set_value;
+	result.duckdb_v2_table_function_partition_stats_add_partition =
+	    duckdb_v2_table_function_partition_stats_add_partition;
+	result.duckdb_v2_table_function_partition_stats_get_bind_data =
+	    duckdb_v2_table_function_partition_stats_get_bind_data;
+	result.duckdb_v2_table_function_partition_stats_get_user_data =
+	    duckdb_v2_table_function_partition_stats_get_user_data;
+	result.duckdb_v2_table_function_set_partition_stats_callback =
+	    duckdb_v2_table_function_set_partition_stats_callback;
 	result.duckdb_v2_table_function_set_to_string_callback = duckdb_v2_table_function_set_to_string_callback;
 	result.duckdb_v2_table_function_to_string_get_bind_data = duckdb_v2_table_function_to_string_get_bind_data;
 	result.duckdb_v2_table_function_to_string_get_user_data = duckdb_v2_table_function_to_string_get_user_data;
@@ -3416,6 +3451,8 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_table_function_bind_get_expected_column_type =
 	    duckdb_v2_table_function_bind_get_expected_column_type;
 	result.duckdb_v2_context_crypto_cipher_create = duckdb_v2_context_crypto_cipher_create;
+	result.duckdb_v2_context_crypto_hash = duckdb_v2_context_crypto_hash;
+	result.duckdb_v2_context_crypto_hmac = duckdb_v2_context_crypto_hmac;
 	result.duckdb_v2_context_crypto_random_bytes = duckdb_v2_context_crypto_random_bytes;
 	result.duckdb_v2_file_compressor_compress_block = duckdb_v2_file_compressor_compress_block;
 	result.duckdb_v2_file_compressor_set_level = duckdb_v2_file_compressor_set_level;
@@ -3424,6 +3461,11 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_table_function_bind_get_file_bind_data = duckdb_v2_table_function_bind_get_file_bind_data;
 	result.duckdb_v2_table_function_bind_is_multi_file_scan = duckdb_v2_table_function_bind_is_multi_file_scan;
 	result.duckdb_v2_table_function_bind_is_schema_only = duckdb_v2_table_function_bind_is_schema_only;
+	result.duckdb_v2_table_function_partition_stats_get_file = duckdb_v2_table_function_partition_stats_get_file;
+	result.duckdb_v2_table_function_partition_stats_set_partition_data =
+	    duckdb_v2_table_function_partition_stats_set_partition_data;
+	result.duckdb_v2_table_function_stats_get_partition_data = duckdb_v2_table_function_stats_get_partition_data;
+	result.duckdb_v2_table_function_stats_set_min_max_exact = duckdb_v2_table_function_stats_set_min_max_exact;
 	return result;
 }
 

@@ -387,6 +387,38 @@ static DatabaseInstance &GetInstance(duckdb_v2_instance_handle instance) {
 	return *Convert(instance)->GetDatabase().instance;
 }
 
+//! Hashes with the database's provider, returning the digest size
+static idx_t CV2Hash(DatabaseInstance &db, DUCKDB_V2_CRYPTO_HASH_FUNCTION function, const uint8_t *data, idx_t length,
+                     uint8_t *digest, idx_t digest_capacity) {
+	auto hash_function = ConvertHashFunction(function);
+	auto size = duckdb::CryptoHash::GetDigestSize(hash_function);
+	if (digest_capacity < size) {
+		throw duckdb::Exception(duckdb::ExceptionType::OBJECT_SIZE, "digest_capacity is smaller than the digest");
+	}
+	auto util = db.GetEncryptionUtil(true);
+	if (!util->SupportsHash(hash_function)) {
+		throw duckdb::NotImplementedException("The crypto provider does not support this hash function");
+	}
+	util->Hash(hash_function, NonNullBuffer(data), length, digest);
+	return size;
+}
+
+//! Computes an HMAC with the database's provider, returning the MAC size
+static idx_t CV2Hmac(DatabaseInstance &db, DUCKDB_V2_CRYPTO_HASH_FUNCTION function, const uint8_t *key,
+                     idx_t key_length, const uint8_t *data, idx_t length, uint8_t *mac, idx_t mac_capacity) {
+	auto hash_function = ConvertHashFunction(function);
+	auto size = duckdb::CryptoHash::GetDigestSize(hash_function);
+	if (mac_capacity < size) {
+		throw duckdb::Exception(duckdb::ExceptionType::OBJECT_SIZE, "mac_capacity is smaller than the MAC");
+	}
+	auto util = db.GetEncryptionUtil(true);
+	if (!util->SupportsHmac(hash_function)) {
+		throw duckdb::NotImplementedException("The crypto provider does not support HMAC with this hash function");
+	}
+	util->Hmac(hash_function, NonNullBuffer(key), key_length, NonNullBuffer(data), length, mac);
+	return size;
+}
+
 } // namespace duckdb::capiv2
 
 //----------------------------------------------------------------------------------------------------------------------
@@ -432,17 +464,23 @@ DUCKDB_V2_ERROR duckdb_v2_crypto_hash(duckdb_v2_instance_handle instance, DUCKDB
 	}
 	*digest_length = 0;
 	return WithErrorHandler(err, [&]() {
-		auto hash_function = ConvertHashFunction(function);
-		auto size = duckdb::CryptoHash::GetDigestSize(hash_function);
-		if (digest_capacity < size) {
-			throw duckdb::Exception(duckdb::ExceptionType::OBJECT_SIZE, "digest_capacity is smaller than the digest");
-		}
-		auto util = GetInstance(instance).GetEncryptionUtil(true);
-		if (!util->SupportsHash(hash_function)) {
-			throw duckdb::NotImplementedException("The crypto provider does not support this hash function");
-		}
-		util->Hash(hash_function, NonNullBuffer(data), length, digest);
-		*digest_length = size;
+		*digest_length = CV2Hash(GetInstance(instance), function, data, length, digest, digest_capacity);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_context_crypto_hash(duckdb_v2_context_handle context, DUCKDB_V2_CRYPTO_HASH_FUNCTION function,
+                                              const uint8_t *data, idx_t length, uint8_t *digest, idx_t digest_capacity,
+                                              idx_t *digest_length, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(context);
+	DUCKDB_CHECK_ARG(digest);
+	DUCKDB_CHECK_ARG(digest_length);
+	if (length > 0) {
+		DUCKDB_CHECK_ARG(data);
+	}
+	*digest_length = 0;
+	return WithErrorHandler(err, [&]() {
+		auto &db = duckdb::DatabaseInstance::GetDatabase(Convert(context)->context);
+		*digest_length = CV2Hash(db, function, data, length, digest, digest_capacity);
 	});
 }
 
@@ -461,17 +499,27 @@ DUCKDB_V2_ERROR duckdb_v2_crypto_hmac(duckdb_v2_instance_handle instance, DUCKDB
 	}
 	*mac_length = 0;
 	return WithErrorHandler(err, [&]() {
-		auto hash_function = ConvertHashFunction(function);
-		auto size = duckdb::CryptoHash::GetDigestSize(hash_function);
-		if (mac_capacity < size) {
-			throw duckdb::Exception(duckdb::ExceptionType::OBJECT_SIZE, "mac_capacity is smaller than the MAC");
-		}
-		auto util = GetInstance(instance).GetEncryptionUtil(true);
-		if (!util->SupportsHmac(hash_function)) {
-			throw duckdb::NotImplementedException("The crypto provider does not support HMAC with this hash function");
-		}
-		util->Hmac(hash_function, NonNullBuffer(key), key_length, NonNullBuffer(data), length, mac);
-		*mac_length = size;
+		*mac_length = CV2Hmac(GetInstance(instance), function, key, key_length, data, length, mac, mac_capacity);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_context_crypto_hmac(duckdb_v2_context_handle context, DUCKDB_V2_CRYPTO_HASH_FUNCTION function,
+                                              const uint8_t *key, idx_t key_length, const uint8_t *data, idx_t length,
+                                              uint8_t *mac, idx_t mac_capacity, idx_t *mac_length,
+                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(context);
+	DUCKDB_CHECK_ARG(mac);
+	DUCKDB_CHECK_ARG(mac_length);
+	if (key_length > 0) {
+		DUCKDB_CHECK_ARG(key);
+	}
+	if (length > 0) {
+		DUCKDB_CHECK_ARG(data);
+	}
+	*mac_length = 0;
+	return WithErrorHandler(err, [&]() {
+		auto &db = duckdb::DatabaseInstance::GetDatabase(Convert(context)->context);
+		*mac_length = CV2Hmac(db, function, key, key_length, data, length, mac, mac_capacity);
 	});
 }
 

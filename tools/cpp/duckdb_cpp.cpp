@@ -1632,6 +1632,36 @@ auto Context::RandomBytes(uint8_t *out, idx_t length) const -> void {
 	CheckedAPICall(duckdb_v2_context_crypto_random_bytes, handle(), out, length);
 }
 
+static_assert(static_cast<int>(CryptoHashFunction::MD5) == DUCKDB_V2_CRYPTO_HASH_MD5, "CryptoHashFunction mismatch");
+static_assert(static_cast<int>(CryptoHashFunction::SHA1) == DUCKDB_V2_CRYPTO_HASH_SHA1, "CryptoHashFunction mismatch");
+static_assert(static_cast<int>(CryptoHashFunction::SHA256) == DUCKDB_V2_CRYPTO_HASH_SHA256,
+              "CryptoHashFunction mismatch");
+
+auto Context::Hash(CryptoHashFunction function, const uint8_t *data, idx_t length) const -> std::vector<uint8_t> {
+	const auto c_function = static_cast<DUCKDB_V2_CRYPTO_HASH_FUNCTION>(function);
+	idx_t size = 0;
+	CheckedAPICall(duckdb_v2_crypto_hash_digest_size, c_function, &size);
+	std::vector<uint8_t> digest(size);
+	idx_t written = 0;
+	CheckedAPICall(duckdb_v2_context_crypto_hash, handle(), c_function, data, length, digest.data(), digest.size(),
+	               &written);
+	digest.resize(written);
+	return digest;
+}
+
+auto Context::Hmac(CryptoHashFunction function, const uint8_t *key, idx_t key_length, const uint8_t *data,
+                   idx_t length) const -> std::vector<uint8_t> {
+	const auto c_function = static_cast<DUCKDB_V2_CRYPTO_HASH_FUNCTION>(function);
+	idx_t size = 0;
+	CheckedAPICall(duckdb_v2_crypto_hash_digest_size, c_function, &size);
+	std::vector<uint8_t> mac(size);
+	idx_t written = 0;
+	CheckedAPICall(duckdb_v2_context_crypto_hmac, handle(), c_function, key, key_length, data, length, mac.data(),
+	               mac.size(), &written);
+	mac.resize(written);
+	return mac;
+}
+
 Cipher::Cipher(void *impl) : Handle(static_cast<duckdb_v2_crypto_cipher_handle>(impl)) {
 }
 
@@ -4176,7 +4206,28 @@ auto ToCValue(AggregateFunction::DistinctDependence value) -> DUCKDB_V2_FUNCTION
 // Statistics
 //----------------------------------------------------------------------------------------------------------------------
 
-Stats::Stats(void *impl) : detail::Handle<Stats>(impl) {
+Stats::Stats(void *impl, bool owned) : detail::Handle<Stats>(impl), owned(owned) {
+}
+
+Stats::~Stats() {
+	if (owned) {
+		auto _h = handle();
+		duckdb_v2_stats_destroy(&_h);
+	}
+}
+
+auto Stats::Create(Factory &factory, const LogicalType &type) -> Stats {
+	duckdb_v2_stats_handle stats = nullptr;
+	CheckedAPICall(duckdb_v2_stats_create, factory.handle(), type.handle(), &stats);
+	return Stats(stats, true);
+}
+
+auto Stats::Merge(const Stats &other) -> void {
+	CheckedAPICall(duckdb_v2_stats_merge, handle(), other.handle());
+}
+
+auto Stats::Assign(const Stats &other) -> void {
+	CheckedAPICall(duckdb_v2_stats_assign, handle(), other.handle());
 }
 
 auto Stats::CanHaveNull() const -> bool {
@@ -5334,6 +5385,7 @@ struct TableFunctionInfo {
 	TableFunction::StatsCallback stats_callback = nullptr;
 	TableFunction::MetricsCallback metrics_callback = nullptr;
 	TableFunction::ToStringCallback to_string_callback = nullptr;
+	TableFunction::PartitionStatsCallback partition_stats_callback = nullptr;
 	detail::UserData user_data;
 
 	TableFunctionInfo(TableFunction::BindCallback bind_callback, TableFunction::InitGlobalCallback init_global_callback,
@@ -5345,13 +5397,15 @@ struct TableFunctionInfo {
 	                  TableFunction::ClaimBatchCallback claim_batch_callback,
 	                  TableFunction::GetBindInfoCallback get_bind_info_callback,
 	                  TableFunction::StatsCallback stats_callback, TableFunction::MetricsCallback metrics_callback,
-	                  TableFunction::ToStringCallback to_string_callback, detail::UserData user_data)
+	                  TableFunction::ToStringCallback to_string_callback,
+	                  TableFunction::PartitionStatsCallback partition_stats_callback, detail::UserData user_data)
 	    : bind_callback(bind_callback), init_global_callback(init_global_callback),
 	      init_local_callback(init_local_callback), exec_callback(exec_callback), progress_callback(progress_callback),
 	      filter_pushdown_callback(filter_pushdown_callback), partition_data_callback(partition_data_callback),
 	      partitioning_callback(partitioning_callback), claim_batch_callback(claim_batch_callback),
 	      get_bind_info_callback(get_bind_info_callback), stats_callback(stats_callback),
-	      metrics_callback(metrics_callback), to_string_callback(to_string_callback), user_data(std::move(user_data)) {
+	      metrics_callback(metrics_callback), to_string_callback(to_string_callback),
+	      partition_stats_callback(partition_stats_callback), user_data(std::move(user_data)) {
 	}
 
 	bool operator==(const TableFunctionInfo &other) const {
@@ -5364,7 +5418,7 @@ struct TableFunctionInfo {
 		       claim_batch_callback == other.claim_batch_callback &&
 		       get_bind_info_callback == other.get_bind_info_callback && stats_callback == other.stats_callback &&
 		       metrics_callback == other.metrics_callback && to_string_callback == other.to_string_callback &&
-		       user_data.get() == other.user_data.get();
+		       partition_stats_callback == other.partition_stats_callback && user_data.get() == other.user_data.get();
 	}
 };
 
@@ -5856,6 +5910,31 @@ auto TableFunction::SetToStringCallback(ToStringCallback callback) & -> TableFun
 	return *this;
 }
 
+auto TableFunction::SetPartitionStatsCallback(PartitionStatsCallback callback) & -> TableFunction & {
+	if (!callback) {
+		CheckedAPICall(duckdb_v2_table_function_set_partition_stats_callback, handle(), nullptr);
+		partition_stats_callback = nullptr;
+		return *this;
+	}
+
+	static auto trampoline = [](duckdb_v2_table_function_partition_stats_info_handle info,
+	                            duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *user_data = nullptr;
+			CheckedAPICall(duckdb_v2_table_function_partition_stats_get_user_data, info, &user_data);
+			const auto &function = *static_cast<TableFunctionInfo *>(user_data);
+
+			auto input = detail::HandleFactory::Make<PartitionStatsInput>(static_cast<void *>(info),
+			                                                              static_cast<void *>(context));
+			function.partition_stats_callback(input);
+		});
+	};
+
+	CheckedAPICall(duckdb_v2_table_function_set_partition_stats_callback, handle(), trampoline);
+	partition_stats_callback = callback;
+	return *this;
+}
+
 auto TableFunction::PrepareRegistration() -> void {
 	if (has_operator) {
 		const char *scanning = init_global_callback       ? "an init global callback"
@@ -5866,6 +5945,7 @@ auto TableFunction::PrepareRegistration() -> void {
 		                       : partitioning_callback    ? "a partitioning callback"
 		                       : claim_batch_callback     ? "a claim batch callback"
 		                       : metrics_callback         ? "a metrics callback"
+		                       : partition_stats_callback ? "a partition stats callback"
 		                                                  : nullptr;
 		if (scanning) {
 			throw InvalidInputException(std::string("A table function with an operator cannot have ") + scanning);
@@ -5873,10 +5953,11 @@ auto TableFunction::PrepareRegistration() -> void {
 	}
 	// The callback table rides the C user_data slot so the trampolines can find
 	// it; the user's own data (SetUserData, moved out here) rides inside it.
-	auto info = std::unique_ptr<TableFunctionInfo>(new TableFunctionInfo(
-	    bind_callback, init_global_callback, init_local_callback, exec_callback, progress_callback,
-	    filter_pushdown_callback, partition_data_callback, partitioning_callback, claim_batch_callback,
-	    get_bind_info_callback, stats_callback, metrics_callback, to_string_callback, std::move(user_data)));
+	auto info = std::unique_ptr<TableFunctionInfo>(
+	    new TableFunctionInfo(bind_callback, init_global_callback, init_local_callback, exec_callback,
+	                          progress_callback, filter_pushdown_callback, partition_data_callback,
+	                          partitioning_callback, claim_batch_callback, get_bind_info_callback, stats_callback,
+	                          metrics_callback, to_string_callback, partition_stats_callback, std::move(user_data)));
 	duckdb_v2_opaque opaque {info.get(), detail::TypedDelete<TableFunctionInfo>,
 	                         detail::TypedEquals<TableFunctionInfo>};
 	CheckedAPICall(duckdb_v2_table_function_set_user_data, handle(), &opaque);
@@ -6522,6 +6603,42 @@ auto TableFunction::ToStringInput::Set(std::string_view key, std::string_view va
 	               static_cast<idx_t>(key.size()), value.data(), static_cast<idx_t>(value.size()));
 }
 
+void *TableFunction::PartitionStatsInput::GetBindDataInternal() const {
+	void *bind_data = nullptr;
+	CheckedAPICall(duckdb_v2_table_function_partition_stats_get_bind_data,
+	               static_cast<duckdb_v2_table_function_partition_stats_info_handle>(args), &bind_data);
+	return RequireTableBindData(bind_data);
+}
+
+void *TableFunction::PartitionStatsInput::GetUserDataInternal() const {
+	void *user_data = nullptr;
+	CheckedAPICall(duckdb_v2_table_function_partition_stats_get_user_data,
+	               static_cast<duckdb_v2_table_function_partition_stats_info_handle>(args), &user_data);
+	const auto &function = *static_cast<const TableFunctionInfo *>(user_data);
+	return RequireTableUserData(function.user_data);
+}
+
+auto TableFunction::PartitionStatsInput::AddPartition(idx_t row_count, bool is_exact) -> void {
+	CheckedAPICall(duckdb_v2_table_function_partition_stats_add_partition,
+	               static_cast<duckdb_v2_table_function_partition_stats_info_handle>(args), row_count, is_exact);
+}
+
+void TableFunction::PartitionStatsInput::SetPartitionDataInternal(void *data, void (*destroy)(void *)) {
+	CheckedAPICall(duckdb_v2_table_function_partition_stats_set_partition_data,
+	               static_cast<duckdb_v2_table_function_partition_stats_info_handle>(args), data, destroy);
+}
+
+auto TableFunction::PartitionStatsInput::GetFile() const -> Value {
+	duckdb_v2_value_handle file = nullptr;
+	CheckedAPICall(duckdb_v2_table_function_partition_stats_get_file,
+	               static_cast<duckdb_v2_table_function_partition_stats_info_handle>(args), &file);
+	return detail::HandleFactory::Make<Value>(file);
+}
+
+auto TableFunction::PartitionStatsInput::GetContext() -> Context & {
+	return context;
+}
+
 //----------------------------------------------------------------------------------------------------------------------
 // Operator
 //----------------------------------------------------------------------------------------------------------------------
@@ -7055,6 +7172,18 @@ auto TableFunction::StatsInput::GetContext() -> Context & {
 	return context;
 }
 
+void *TableFunction::StatsInput::GetPartitionDataInternal() const {
+	void *data = nullptr;
+	CheckedAPICall(duckdb_v2_table_function_stats_get_partition_data,
+	               static_cast<duckdb_v2_table_function_stats_info_handle>(args), &data);
+	return data;
+}
+
+auto TableFunction::StatsInput::SetMinMaxExact(bool exact) -> void {
+	CheckedAPICall(duckdb_v2_table_function_stats_set_min_max_exact,
+	               static_cast<duckdb_v2_table_function_stats_info_handle>(args), exact);
+}
+
 //----------------------------------------------------------------------------------------------------------------------
 // Bound Expression
 //----------------------------------------------------------------------------------------------------------------------
@@ -7115,6 +7244,25 @@ auto Expression::GetCastMode() const -> CastMode {
 	auto mode = DUCKDB_V2_CAST_MODE_NORMAL;
 	CheckedAPICall(duckdb_v2_expression_cast_get_mode, handle(), &mode);
 	return static_cast<CastMode>(mode);
+}
+
+// FilterPropagateResult mirrors FILTER_PROPAGATE_RESULT numerically; every member is pinned.
+static_assert(static_cast<int>(FilterPropagateResult::NO_PRUNING_POSSIBLE) ==
+                  DUCKDB_V2_FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE,
+              "FilterPropagateResult drifted");
+static_assert(static_cast<int>(FilterPropagateResult::ALWAYS_TRUE) == DUCKDB_V2_FILTER_PROPAGATE_RESULT_ALWAYS_TRUE,
+              "FilterPropagateResult drifted");
+static_assert(static_cast<int>(FilterPropagateResult::ALWAYS_FALSE) == DUCKDB_V2_FILTER_PROPAGATE_RESULT_ALWAYS_FALSE,
+              "FilterPropagateResult drifted");
+static_assert(static_cast<int>(FilterPropagateResult::TRUE_OR_NULL) == DUCKDB_V2_FILTER_PROPAGATE_RESULT_TRUE_OR_NULL,
+              "FilterPropagateResult drifted");
+static_assert(static_cast<int>(FilterPropagateResult::FALSE_OR_NULL) == DUCKDB_V2_FILTER_PROPAGATE_RESULT_FALSE_OR_NULL,
+              "FilterPropagateResult drifted");
+
+auto Expression::CheckStatistics(Context &context, const Stats &stats) const -> FilterPropagateResult {
+	auto result = DUCKDB_V2_FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE;
+	CheckedAPICall(duckdb_v2_expression_check_statistics, context.handle(), handle(), stats.handle(), &result);
+	return static_cast<FilterPropagateResult>(result);
 }
 
 //----------------------------------------------------------------------------------------------------------------------

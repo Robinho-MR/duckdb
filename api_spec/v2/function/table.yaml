@@ -130,6 +130,11 @@ handles:
       it combines the schemas of several files it bound. The callback receives this handle and can use it to read the
       bind data of each file and the columns they combine to by name, and to declare the combined columns and the bind
       data every file of the scan is bound with.
+  table_function_partition_stats_info:
+    description: |
+      A borrowed opaque handle to the arguments supplied to a table function when the query optimizer asks for the
+      partitions of a bound call. The "partition stats" callback receives this handle and can use it to report the
+      partitions the scan reads - e.g. the row groups or stripes of a file - and how many rows each holds.
 
   multi_file_function:
     description: |
@@ -242,6 +247,20 @@ callbacks:
       info:
         type: table_function_to_string_info
         description: Borrowed opaque handle providing access to the information available to the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to use to report errors that occur during the callback.
+    return_type: void
+
+  table_function_partition_stats_callback:
+    parameters:
+      info:
+        type: table_function_partition_stats_info
+        description: Borrowed opaque handle providing access to the information available to the callback.
+      context:
+        type: context
+        description: Borrowed handle to the context of the query being optimized.
       err:
         type: error_info
         indirection: 1
@@ -622,8 +641,11 @@ functions:
       the children of a nested column, ... Leaving the statistics unchanged tells the engine nothing about the column.
       The statistics must hold for every row the call produces: a bound that excludes a value the scan then produces
       leads to wrong results. A function without a stats callback gives the engine no statistics for its columns. The
-      callback is only asked about whole declared columns, never about virtual columns or about fields extracted from a
-      column.
+      callback is asked about whole declared columns and, for a function that produces it, about the `file_row_number`
+      virtual column (see `[[table_function_stats_get_column_index]]`), never about fields extracted from a column. It
+      is also asked about the columns of a partition the partition stats callback attached data to (see
+      `[[table_function_partition_stats_set_partition_data]]`); its statistics then describe the rows of that partition
+      only.
     parameters:
       function:
         type: table_function
@@ -1369,9 +1391,11 @@ functions:
     description: |
       Returns which declared column the statistics describe.
 
-      The result indexes the columns declared with `[[table_function_bind_add_result_column]]`, in declaration order. It
-      is never the index of a virtual column or of a field extracted from a column; the callback is not asked about
-      those.
+      The result indexes the columns declared with `[[table_function_bind_add_result_column]]`, in declaration order, or
+      is the index of the `file_row_number` virtual column, for a function that produces it
+      (`[[table_function_add_virtual_column]]`): the index the data source callbacks report for it (see e.g.
+      `[[data_source_exec_get_column_index]]`), a BIGINT column whose statistics the callback then narrows. It is never
+      the index of a field extracted from a column; the callback is not asked about those.
     parameters:
       info:
         type: table_function_stats_info
@@ -1381,6 +1405,49 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives the index of the declared column.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_stats_get_partition_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Retrieves the data the partition stats callback attached to the partition the statistics describe (see
+      `[[table_function_partition_stats_set_partition_data]]`), or null when they describe every row of the call.
+    parameters:
+      info:
+        type: table_function_stats_info
+        description: The stats info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the partition data pointer, or null.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_stats_set_min_max_exact:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Declares whether the minimum and the maximum of the statistics of a partition are values the partition holds,
+      rather than bounds around them. Only exact bounds let the optimizer answer `min()` / `max()` from them. Defaults
+      to false. Fails with `ERROR_INPUT_INVALID` when the statistics do not describe a partition.
+    parameters:
+      info:
+        type: table_function_stats_info
+        description: The stats info handle.
+      exact:
+        type: bool
+        description: Whether the bounds are exact.
       err:
         type: error_info
         indirection: 1
@@ -1771,14 +1838,14 @@ functions:
       `[[operator_destroy]]`; it may be handed to several functions. Calling this again replaces the operator.
 
       Registration rejects a function with an operator that also has a data source, or a callback that is part of
-      scanning: init global, init local, metrics, filter pushdown, partition data, partitioning and claim batch
-      callbacks, projection pushdown and virtual columns. The operator itself carries the init and finalize callbacks. A
-      progress callback is allowed: it receives the operator's global state. For `TABLE_OPERATOR_INPUT_TABLE`, the
-      signature must not declare positional parameters, since the table is the only positional argument; registration
-      adds it. It may declare named parameters, which are constant arguments of the call as usual. Such a function
-      cannot be overloaded, and its operator cannot have a finalize callback when it is called with a table that is
-      correlated with an outer query. For `TABLE_OPERATOR_INPUT_ARGUMENTS`, the operator cannot have a finalize
-      callback.
+      scanning: init global, init local, metrics, filter pushdown, partition data, partitioning, partition stats and
+      claim batch callbacks, projection pushdown and virtual columns. The operator itself carries the init and finalize
+      callbacks. A progress callback is allowed: it receives the operator's global state. For
+      `TABLE_OPERATOR_INPUT_TABLE`, the signature must not declare positional parameters, since the table is the only
+      positional argument; registration adds it. It may declare named parameters, which are constant arguments of the
+      call as usual. Such a function cannot be overloaded, and its operator cannot have a finalize callback when it is
+      called with a table that is correlated with an outer query. For `TABLE_OPERATOR_INPUT_ARGUMENTS`, the operator
+      cannot have a finalize callback.
     parameters:
       function:
         type: table_function
@@ -1789,6 +1856,182 @@ functions:
       input:
         type: TABLE_OPERATOR_INPUT
         description: Where the operator's input comes from.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Partition Stats Callback Functions
+  #---------------------------------------------------------------------------------------------------------------------
+  table_function_set_partition_stats_callback:
+    lifecycle:
+      - ["unstable", "v2.0.0", "2026-11-17"]
+    description: |
+      Sets the optional "partition stats" callback of the table function.
+
+      The query optimizer invokes the callback with the bind data of a bound call, before execution starts, to learn how
+      many rows the scan produces without running it. The callback reports the partitions of the scan, e.g. the row
+      groups or stripes of the file it reads, in scan order, with `[[table_function_partition_stats_add_partition]]`.
+      When every partition reports an exact row count, the optimizer answers e.g. `SELECT count(*)` of the whole call
+      from their sum, without scanning. Reporting no partitions, or leaving the callback unset, tells the optimizer
+      nothing.
+
+      The counts must be those of the rows the call produces: a count that differs from what the scan then produces
+      leads to wrong results. The engine applies the filters and samples of the query itself, so the callback reports
+      the rows before them; it is not invoked for a call that accepted a predicate through the filter pushdown callback
+      (see `[[table_function_set_filter_pushdown_callback]]`), whose rows the engine can no longer count. The callback
+      may be invoked more than once for the same bind data, so it should only report what the bind already determined.
+
+      A partition can carry the statistics of its columns: attach data to it with
+      `[[table_function_partition_stats_set_partition_data]]`, and the engine asks the stats callback (see
+      `[[table_function_set_stats_callback]]`) about a column of that partition when it needs to, with the data at hand
+      through `[[table_function_stats_get_partition_data]]`. That lets the optimizer answer e.g. `min()` / `max()` of a
+      column, or skip the partitions a filter rules out, without scanning.
+
+      A function wrapped in a multi-file function is asked about every file of the scan, one file per invocation:
+      `[[table_function_partition_stats_get_file]]` tells which. For a scan of a single file the bind data is that of
+      the file. For a scan of several files, the bind data is that of the file bound to find the schema of the scan, so
+      the file asked about is usually not the one the bind data describes: the callback must then answer only from what
+      it holds already (e.g. the footer of the file in its object cache, still valid for the file as the engine lists
+      it), without reading the file, and report no partitions when it cannot. The engine uses what it reports for such a
+      file only when the callback asked which file it is with `[[table_function_partition_stats_get_file]]`, so a
+      callback that only knows its bound file never misdescribes another. The scan has partitions only when every file
+      reports some. The column statistics of such a file describe the scan's columns when the file has the columns of
+      the bind data at the same positions, with the same names and types; the stats callback must check that and leave
+      the statistics of a column unknown otherwise. The engine leaves them out itself when the scan unions the columns
+      of its files by name, has a given schema or overrides a column by a hive partition.
+    parameters:
+      function:
+        type: table_function
+        description: The function to set the callback of.
+      callback:
+        type: table_function_partition_stats_callback
+        description: The "partition stats" callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_partition_stats_get_user_data:
+    lifecycle:
+      - ["unstable", "v2.0.0", "2026-11-17"]
+    description: Retrieves the user data set via `[[table_function_set_user_data]]`.
+    parameters:
+      info:
+        type: table_function_partition_stats_info
+        description: The partition stats info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the user data pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_partition_stats_get_bind_data:
+    lifecycle:
+      - ["unstable", "v2.0.0", "2026-11-17"]
+    description: Retrieves the bind data the function's bind callback set for the bound call being described.
+    parameters:
+      info:
+        type: table_function_partition_stats_info
+        description: The partition stats info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the bind data pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_partition_stats_add_partition:
+    lifecycle:
+      - ["unstable", "v2.0.0", "2026-11-17"]
+    description: |
+      Reports the next partition of the scan, in scan order, and how many rows it holds.
+
+      An exact count is a promise that the partition produces exactly that many rows; an estimate lets the optimizer
+      plan with the count, but not answer a query from it.
+    parameters:
+      info:
+        type: table_function_partition_stats_info
+        description: The partition stats info handle.
+      row_count:
+        type: idx
+        description: The number of rows of the partition.
+      is_exact:
+        type: bool
+        description: Whether the count is exact, rather than an estimate.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_partition_stats_set_partition_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Attaches data to the partition reported last with `[[table_function_partition_stats_add_partition]]`, so that the
+      engine can ask the stats callback about the columns of that partition: the callback receives the data through
+      `[[table_function_stats_get_partition_data]]`, e.g. the footer of a file and the index of its row group. Without
+      data, or without a stats callback, the engine knows only the row count of the partition.
+
+      The engine owns the data from the call on, also when the call fails, and destroys it with `destroy` once it no
+      longer needs the partition; that can be after the bind data of the call is gone, so the data must keep alive what
+      the stats callback reads. The stats callback then receives the bind data the partition was reported with. Fails
+      with `ERROR_INPUT_INVALID` when no partition was reported yet.
+    parameters:
+      info:
+        type: table_function_partition_stats_info
+        description: The partition stats info handle.
+      data:
+        type: void
+        indirection: 1
+        description: The data of the partition. Must not be null.
+      destroy:
+        type: opaque_destroy
+        description: Optional. Destroys the data; null when the data needs no cleanup.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_partition_stats_get_file:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Retrieves the file the call asks about, for a function wrapped in a multi-file function: the value the function
+      would be bound with for that file - its path as a VARCHAR, or a file struct with the options to open it with (as
+      the engine lists the file, e.g. with its `last_modified` time). See
+      `[[table_function_set_partition_stats_callback]]` for when it is not the file of the bind data. The value is owned
+      by the caller and must be destroyed via `[[value_destroy]]`. Fails with `ERROR_INPUT_INVALID` when the function is
+      not asked about a file of a multi-file function.
+    parameters:
+      info:
+        type: table_function_partition_stats_info
+        description: The partition stats info handle.
+      file:
+        type: value
+        indirection: 1
+        kind: OUT
+        description: Receives the owned file value.
       err:
         type: error_info
         indirection: 1

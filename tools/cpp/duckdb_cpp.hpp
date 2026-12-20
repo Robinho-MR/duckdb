@@ -152,6 +152,7 @@ class CryptoProvider;
 class Cipher;
 enum class CryptoCipher : uint8_t;
 enum class CryptoMode : uint8_t;
+enum class CryptoHashFunction : uint8_t;
 
 //----------------------------------------------------------------------------------------------------------------------
 // Internal Implementation Details
@@ -783,6 +784,18 @@ public:
 	/// belongs to, e.g. for IVs. Unstable API.
 	/// @throws Exception When the database has no provider DuckDB considers secure.
 	auto RandomBytes(uint8_t *out, idx_t length) const -> void;
+
+	/// Hashes `length` bytes with the crypto provider of the database this context belongs to. Unstable API.
+	/// @return The digest: 16 bytes for MD5, 20 for SHA-1, 32 for SHA-256.
+	/// @throws Exception When the provider does not support the hash function.
+	auto Hash(CryptoHashFunction function, const uint8_t *data, idx_t length) const -> std::vector<uint8_t>;
+
+	/// Computes the HMAC of `length` bytes under `key` with the crypto provider of the database this context belongs
+	/// to. Unstable API.
+	/// @return The MAC, as long as the digest of the hash function.
+	/// @throws Exception When the provider does not support HMAC with the hash function.
+	auto Hmac(CryptoHashFunction function, const uint8_t *key, idx_t key_length, const uint8_t *data,
+	          idx_t length) const -> std::vector<uint8_t>;
 
 	/// The factory values, types and data chunks are created through in this context.
 	auto GetFactory() -> Factory & {
@@ -1878,6 +1891,16 @@ enum class CryptoCipher : uint8_t {
 
 /// The direction of a cipher stream.
 enum class CryptoMode : uint8_t { ENCRYPT = 0, DECRYPT = 1 };
+
+/// A hash function.
+enum class CryptoHashFunction : uint8_t {
+	/// MD5, 16-byte digest. Not collision resistant; for legacy formats only.
+	MD5 = 0,
+	/// SHA-1, 20-byte digest. Not collision resistant; for legacy formats only.
+	SHA1 = 1,
+	/// SHA-256, 32-byte digest.
+	SHA256 = 2,
+};
 
 /// The cryptography DuckDB encrypts and decrypts with: database files, temporary files and Parquet encryption. The
 /// built-in provider only decrypts; writing encrypted data needs a provider DuckDB considers secure, which an
@@ -4426,9 +4449,21 @@ class Stats final : public detail::Handle<Stats> {
 	friend detail::HandleFactory;
 
 public:
-	Stats(Stats &&) noexcept = default;
-	Stats &operator=(Stats &&) noexcept = default;
-	~Stats() override = default;
+	/// Creates the statistics of a column of the given type, owned by the returned object. They start out unknown:
+	/// NULLs and non-NULL values may occur and there are no bounds. Narrow them with the setters, combine them with
+	/// `Merge`, and hand them to the engine with `Assign` on the statistics a stats callback receives. Unstable API.
+	static auto Create(Factory &factory, const LogicalType &type) -> Stats;
+
+	Stats(Stats &&other) noexcept {
+		std::swap(impl, other.impl);
+		std::swap(owned, other.owned);
+	}
+	Stats &operator=(Stats &&other) noexcept {
+		std::swap(impl, other.impl);
+		std::swap(owned, other.owned);
+		return *this;
+	}
+	~Stats() override;
 
 	/// Whether a value can be NULL. False guarantees every value is non-NULL.
 	auto CanHaveNull() const -> bool;
@@ -4459,8 +4494,19 @@ public:
 	/// convert, or the statistics are read-only, such as those of an argument.
 	auto SetValue(const Value &value) -> void;
 
+	/// Widens the statistics to hold for the values of `other` as well, e.g. to combine the statistics of the row
+	/// groups of a file into those of the file. Unstable API.
+	/// @throws InvalidInputException When the types differ, or the statistics are read-only.
+	auto Merge(const Stats &other) -> void;
+
+	/// Replaces the statistics with a copy of `other`, e.g. to hand statistics built with `Create` to the engine from
+	/// a stats callback. Unstable API.
+	/// @throws InvalidInputException When the types differ, or the statistics are read-only.
+	auto Assign(const Stats &other) -> void;
+
 private:
-	explicit Stats(void *impl);
+	explicit Stats(void *impl, bool owned = false);
+	bool owned = false;
 };
 
 //----------------------------------------------------------------------------------------------------------------------
@@ -5365,6 +5411,20 @@ enum class ExpressionType : uint8_t {
 	BOUND_COLUMN_REF = 228,
 };
 
+/// What checking a predicate against the statistics of its column found out (see `Expression::CheckStatistics`).
+enum class FilterPropagateResult : uint8_t {
+	/// The statistics do not decide the predicate.
+	NO_PRUNING_POSSIBLE = 0,
+	/// Every row passes the predicate.
+	ALWAYS_TRUE = 1,
+	/// No row passes the predicate.
+	ALWAYS_FALSE = 2,
+	/// Every row passes the predicate or evaluates it to NULL.
+	TRUE_OR_NULL = 3,
+	/// No row passes the predicate: each evaluates it to false or to NULL.
+	FALSE_OR_NULL = 4,
+};
+
 /// A node of a bound expression tree: an expression the engine has resolved every column and function of, handed
 /// to callbacks that may want to look inside a predicate (see `TableFunction::FilterPushdownInput`). Borrowed and
 /// read-only: valid only for the duration of the callback that handed it out, and the children obtained via
@@ -5406,6 +5466,13 @@ public:
 	/// Whether an `OPERATOR_CAST` node is a regular `CAST` or a `TRY_CAST`.
 	/// @throws InvalidInputException When the node is not a cast.
 	auto GetCastMode() const -> CastMode;
+
+	/// Checks the predicate against the statistics of the one column it reads: whether every row the statistics
+	/// describe passes it, none does, or the statistics do not tell. Every column reference of the predicate stands for
+	/// that column. A table function uses it to skip a row group or a file a pushed-down filter rules out. Unstable
+	/// API.
+	/// @throws InvalidInputException When the statistics are not of the type of the column the predicate reads.
+	auto CheckStatistics(Context &context, const Stats &stats) const -> FilterPropagateResult;
 
 private:
 	explicit Expression(void *impl);
@@ -5449,6 +5516,7 @@ public:
 	class StatsInput;
 	class MetricsInput;
 	class ToStringInput;
+	class PartitionStatsInput;
 
 	/// Whether, and how, the scan is partitioned by a set of columns. Reported from the partitioning callback.
 	enum class PartitionInfo : uint8_t {
@@ -5506,6 +5574,11 @@ public:
 	/// modify shared state without synchronization, and an error it throws there fails the query. Optional; unstable
 	/// API.
 	using ToStringCallback = void (*)(ToStringInput &input);
+	/// Called while the query is optimized, possibly more than once, with the bind data of a bound call; reports the
+	/// partitions of the scan (e.g. row groups) in scan order and how many rows each holds, which lets the optimizer
+	/// answer e.g. `count(*)` without scanning. Not called once the filter pushdown callback accepted a predicate.
+	/// Optional; unstable API.
+	using PartitionStatsCallback = void (*)(PartitionStatsInput &input);
 
 	/// A column a function can produce next to the columns it declares in bind: a query asks for it by name.
 	enum class VirtualColumn : uint8_t {
@@ -5641,6 +5714,10 @@ public:
 	/// Lets the function describe a bound call in query plans: see `ToStringCallback`. Unstable API.
 	auto SetToStringCallback(ToStringCallback callback) & -> TableFunction &;
 
+	/// Lets the function report the partitions of the scan and their row counts: see `PartitionStatsCallback`.
+	/// Unstable API.
+	auto SetPartitionStatsCallback(PartitionStatsCallback callback) & -> TableFunction &;
+
 	/// Where the input of the function's operator comes from; see `SetOperator`.
 	enum class OperatorInput : uint8_t {
 		/// The positional arguments of a call are the columns of the input, one row per set of arguments.
@@ -5686,6 +5763,7 @@ private:
 	StatsCallback stats_callback = nullptr;
 	MetricsCallback metrics_callback = nullptr;
 	ToStringCallback to_string_callback = nullptr;
+	PartitionStatsCallback partition_stats_callback = nullptr;
 	detail::UserData user_data;
 	//! The data source the function scans with, which holds the callbacks of the scan
 	std::shared_ptr<void> data_source;
@@ -6431,11 +6509,24 @@ public:
 			return *static_cast<T *>(GetUserDataInternal());
 		}
 
-		/// Which declared column (in `BindInput::AddResultColumn` order) the statistics describe.
+		/// Which declared column (in `BindInput::AddResultColumn` order) the statistics describe, or the index of the
+		/// `file_row_number` virtual column for a function that produces it (see `IsVirtualColumn`).
 		auto GetColumnIndex() const -> idx_t;
 
 		/// The statistics of the column, for the callback to narrow.
 		auto GetResultStats() const -> Stats;
+
+		/// The data the partition stats callback attached to the partition the statistics describe (see
+		/// `PartitionStatsInput::SetPartitionData`), or null when they describe every row of the call. Unstable API.
+		template <class T>
+		auto GetPartitionData() const -> const T * {
+			return static_cast<const T *>(GetPartitionDataInternal());
+		}
+
+		/// Declares whether the minimum and the maximum of the statistics of a partition are values the partition
+		/// holds, rather than bounds around them; only exact bounds answer `min()` / `max()`. Unstable API.
+		/// @throws InvalidInputException When the statistics do not describe a partition.
+		auto SetMinMaxExact(bool exact) -> void;
 
 		/// The query's context. Borrowed, valid only for the callback duration.
 		auto GetContext() -> Context &;
@@ -6449,6 +6540,7 @@ public:
 
 		void *GetBindDataInternal() const;
 		void *GetUserDataInternal() const;
+		void *GetPartitionDataInternal() const;
 	};
 
 	/// What the to string callback works with. Borrowed, valid only for the callback duration. Unstable API.
@@ -6483,6 +6575,66 @@ public:
 
 		void *GetBindDataInternal() const;
 		void *GetUserDataInternal() const;
+	};
+
+	/// What the partition stats callback works with. Borrowed, valid only for the callback duration. Unstable API.
+	///
+	/// The counts describe the rows the call produces, before the filters and samples of the query, which the engine
+	/// applies itself. A count that differs from what the scan then produces leads to wrong results.
+	class PartitionStatsInput {
+		friend detail::HandleFactory;
+
+	public:
+		/// The bind data set via `BindInput::SetBindData` for the bound call being described.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetBindData() const -> const T & {
+			return *static_cast<const T *>(GetBindDataInternal());
+		}
+
+		/// The user data set via `TableFunction::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+
+		/// Reports the next partition of the scan, in scan order, and how many rows it holds. Only exact counts let
+		/// the optimizer answer a query from them.
+		auto AddPartition(idx_t row_count, bool is_exact = true) -> void;
+
+		/// Attaches data of type `T`, constructed from `args`, to the partition reported last, so that the engine can
+		/// ask the stats callback about the columns of that partition (see `StatsInput::GetPartitionData`). The engine
+		/// owns it and deletes it once it no longer needs the partition, possibly after the bind data is gone, so it
+		/// must keep alive what the stats callback reads. Unstable API.
+		/// @throws InvalidInputException When no partition was reported yet.
+		template <class T, class... ARGS>
+		auto SetPartitionData(ARGS &&...args) -> void {
+			auto ptr = new T(std::forward<ARGS>(args)...);
+			SetPartitionDataInternal(ptr, detail::TypedDelete<T>);
+		}
+
+		/// The file the call asks about, for a function wrapped in a `MultiFileFunction`: the value the function is
+		/// bound with for that file. For a scan of several files it is usually not the file the bind data describes;
+		/// the callback must then answer without reading the file, and report no partitions when it cannot. Unstable
+		/// API.
+		/// @throws InvalidInputException When the function is not asked about a file of a multi-file function.
+		auto GetFile() const -> Value;
+
+		/// The query's context. Borrowed, valid only for the callback duration.
+		auto GetContext() -> Context &;
+
+	private:
+		PartitionStatsInput(void *args, void *context)
+		    : args(args), context(detail::HandleFactory::Make<Context>(context)) {
+		}
+
+		void *args;
+		Context context;
+
+		void *GetBindDataInternal() const;
+		void *GetUserDataInternal() const;
+		void SetPartitionDataInternal(void *data, void (*destroy)(void *));
 	};
 };
 

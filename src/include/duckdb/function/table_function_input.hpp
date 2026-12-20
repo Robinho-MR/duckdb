@@ -216,6 +216,11 @@ struct GetPartitionStatsInput {
 
 	const BoundTableFunction &table_function;
 	optional_ptr<const FunctionData> bind_data;
+	//! For a function wrapped in a multi-file function: the file asked about. It is not the file of the bind data
+	//! when the function reads per-file partition stats (TableFunctionMultiFileSettings::partition_stats_per_file)
+	optional_ptr<const OpenFileInfo> file;
+	//! Whether the bind data is that of the file asked about
+	bool file_is_bound = true;
 };
 
 struct TableFunctionGetBindInfoInput {
