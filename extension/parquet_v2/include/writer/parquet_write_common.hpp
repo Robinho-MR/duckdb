@@ -212,7 +212,8 @@ struct na_equal { // NOLINT: match the engine's naming
 		return val;
 	}
 	bool operator==(const na_equal &other) const {
-		return val == other.val || (std::isnan(val) && std::isnan(other.val));
+		return std::signbit(val) == std::signbit(other.val) &&
+		       (val == other.val || (std::isnan(val) && std::isnan(other.val)));
 	}
 	bool operator!=(const na_equal &other) const {
 		return !(*this == other);
@@ -225,10 +226,12 @@ using double_na_equal = na_equal<double>;
 template <class T>
 struct NumericLimits {
 	static constexpr T Minimum() {
-		return std::numeric_limits<T>::lowest();
+		return std::numeric_limits<T>::has_infinity ? -std::numeric_limits<T>::infinity()
+		                                            : std::numeric_limits<T>::lowest();
 	}
 	static constexpr T Maximum() {
-		return std::numeric_limits<T>::max();
+		return std::numeric_limits<T>::has_infinity ? std::numeric_limits<T>::infinity()
+		                                            : std::numeric_limits<T>::max();
 	}
 	static constexpr bool IsSigned() {
 		return std::is_signed<T>::value;
@@ -360,45 +363,15 @@ inline hash_t Hash(const string_t &value) {
 	return HashBytes(value.GetData(), value.GetSize());
 }
 
-//! An interval with its days and micros carried into months and days, as the engine compares intervals
-inline void NormalizeInterval(const interval_t &input, int64_t &months, int64_t &days, int64_t &micros) {
-	constexpr int64_t MICROS_PER_DAY = 86400000000LL;
-	constexpr int64_t DAYS_PER_MONTH = 30;
-	micros = input.micros;
-	int64_t carry_days = micros / MICROS_PER_DAY;
-	micros -= carry_days * MICROS_PER_DAY;
-	if (micros < 0) {
-		--carry_days;
-		micros += MICROS_PER_DAY;
-	}
-	days = input.days;
-	days += carry_days;
-	int64_t carry_months = days / DAYS_PER_MONTH;
-	days -= carry_months * DAYS_PER_MONTH;
-	if (days < 0) {
-		--carry_months;
-		days += DAYS_PER_MONTH;
-	}
-	months = input.months;
-	months += carry_months;
-}
-//! Intervals are equal when they are after normalizing, as INTERVAL 1 MONTH and INTERVAL 30 DAY are
+//! Dictionary keys: spellings that are equal only after normalizing stay distinct entries
 inline bool operator==(const interval_t &a, const interval_t &b) {
-	if (a.months == b.months && a.days == b.days && a.micros == b.micros) {
-		return true;
-	}
-	int64_t a_months, a_days, a_micros, b_months, b_days, b_micros;
-	NormalizeInterval(a, a_months, a_days, a_micros);
-	NormalizeInterval(b, b_months, b_days, b_micros);
-	return a_months == b_months && a_days == b_days && a_micros == b_micros;
+	return a.months == b.months && a.days == b.days && a.micros == b.micros;
 }
 inline bool operator!=(const interval_t &a, const interval_t &b) {
 	return !(a == b);
 }
 inline hash_t Hash(const interval_t &value) {
-	int64_t normalized[3];
-	NormalizeInterval(value, normalized[0], normalized[1], normalized[2]);
-	return HashBytes(normalized, sizeof(normalized));
+	return Hash(value.months) ^ Hash(value.days) ^ Hash(value.micros);
 }
 inline bool operator==(const dtime_tz_t &a, const dtime_tz_t &b) {
 	return a.GetBits() == b.GetBits();

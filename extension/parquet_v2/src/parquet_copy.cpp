@@ -79,27 +79,36 @@ bool IsSpace(char c) {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
 }
 
-//! Parses a size such as "64MB" or "1GiB", as the engine parses memory sizes
-idx_t ParseFormattedBytes(const string &name, const string &arg) {
+//! Parses a size such as "64MB" or "1GiB" as the engine's TryParseFormattedBytes, returning an error or ""
+string TryParseFormattedBytes(const string &arg, idx_t &result) {
 	idx_t idx = 0;
 	while (idx < arg.size() && IsSpace(arg[idx])) {
 		idx++;
 	}
 	const auto num_start = idx;
-	while (idx < arg.size() &&
-	       ((arg[idx] >= '0' && arg[idx] <= '9') || arg[idx] == '.' || arg[idx] == 'e' || arg[idx] == 'E')) {
+	while (idx < arg.size() && ((arg[idx] >= '0' && arg[idx] <= '9') || arg[idx] == '.' || arg[idx] == 'e' ||
+	                            arg[idx] == 'E' || arg[idx] == '-')) {
 		idx++;
 	}
 	if (idx == num_start) {
-		Throw<cxx::BinderException>("Copy option \"%s\" must be a valid size, not \"%s\"", Upper(name), arg);
+		return "Memory must have a number (e.g. 1GB)";
 	}
 	const auto number = arg.substr(num_start, idx - num_start);
+	char *end = nullptr;
+	errno = 0;
+	const auto limit = std::strtod(number.c_str(), &end);
+	if (!end || *end != '\0' || errno == ERANGE || std::isnan(limit) || std::isinf(limit)) {
+		return "Invalid memory limit: '" + number + "'";
+	}
 	while (idx < arg.size() && IsSpace(arg[idx])) {
 		idx++;
 	}
 	const auto unit_start = idx;
 	while (idx < arg.size() && !IsSpace(arg[idx])) {
 		idx++;
+	}
+	if (limit < 0) {
+		return "Memory cannot be negative";
 	}
 	const auto unit = StringUtil::Lower(arg.substr(unit_start, idx - unit_start));
 	uint64_t multiplier;
@@ -122,39 +131,59 @@ idx_t ParseFormattedBytes(const string &name, const string &arg) {
 	} else if (unit == "tib") {
 		multiplier = 1024ULL * 1024ULL * 1024ULL * 1024ULL;
 	} else {
-		Throw<cxx::BinderException>("Unknown unit for memory: '%s' (expected: KB, MB, GB, TB for 1000^i units or "
-		                            "KiB, MiB, GiB, TiB for 1024^i units)",
-		                            unit);
+		return "Unknown unit for memory: '" + unit +
+		       "' (expected: KB, MB, GB, TB for 1000^i units or KiB, MiB, GiB, TiB for 1024^i units)";
 	}
-	char *end = nullptr;
-	const auto value = std::strtod(number.c_str(), &end);
-	if (!end || *end != '\0') {
-		Throw<cxx::BinderException>("Invalid memory limit: '%s'", number);
+	// integer values are multiplied exactly - going through a double loses precision above 2^53
+	if (number.find_first_not_of("0123456789") == string::npos) {
+		errno = 0;
+		const auto integer_limit = std::strtoull(number.c_str(), nullptr, 10);
+		if (errno == ERANGE ||
+		    (integer_limit != 0 && multiplier > std::numeric_limits<uint64_t>::max() / integer_limit)) {
+			return "Memory value out of range: value is too large";
+		}
+		result = integer_limit * multiplier;
+		return string();
 	}
-	const auto bytes = value * static_cast<double>(multiplier);
+	const auto bytes = limit * static_cast<double>(multiplier);
 	if (!(bytes < 18446744073709551615.0)) {
-		Throw<cxx::BinderException>("Copy option \"%s\" must be a valid size, not \"%s\"", Upper(name), arg);
+		return "Memory value out of range: value is too large";
 	}
-	return static_cast<idx_t>(bytes);
+	result = static_cast<idx_t>(bytes);
+	return string();
 }
 
 idx_t ParseBytesArg(Factory &factory, const string &name, const Value &value) {
 	if (value.IsNull()) {
 		Throw<cxx::BinderException>("NULL is not supported as a valid option for COPY option \"%s\"", Upper(name));
 	}
+	bool valid = true;
+	idx_t result = 0;
 	if (value.GetLogicalType().GetTypeId() == LogicalTypeId::VARCHAR) {
-		auto text = value.ToText();
-		if (!text.empty() && (text[0] == '-' || text == "null" || text == "none")) {
-			Throw<cxx::BinderException>("Copy option \"%s\" must be a valid size, not \"%s\"", Upper(name), text);
+		// as the engine's ParseMemoryLimit: negative, "null" and "none" mean unlimited, which is not a size
+		const auto text = value.ToText();
+		if (text.empty() || text[0] == '-' || text == "null" || text == "none") {
+			valid = false;
+		} else {
+			const auto error = TryParseFormattedBytes(text, result);
+			if (error == "Memory cannot be negative") {
+				valid = false;
+			} else if (!error.empty()) {
+				Throw<cxx::InvalidInputException>("%s", error);
+			}
 		}
-		return ParseFormattedBytes(name, text);
+	} else {
+		try {
+			result = value.Cast(factory, factory.CreateType(LogicalTypeId::UBIGINT)).Get<uint64_t>();
+		} catch (std::exception &) {
+			Throw<cxx::BinderException>("Unable to parse bytes from \"%s\" for copy option \"%s\" ", value.ToText(),
+			                            Upper(name));
+		}
 	}
-	try {
-		return value.Cast(factory, factory.CreateType(LogicalTypeId::UBIGINT)).Get<uint64_t>();
-	} catch (std::exception &) {
-		Throw<cxx::BinderException>("Unable to parse bytes from \"%s\" for copy option \"%s\" ", value.ToText(),
-		                            Upper(name));
+	if (!valid || result == idx_t(-1)) {
+		Throw<cxx::BinderException>("Copy option \"%s\" must be a valid size, not \"%s\"", Upper(name), value.ToText());
 	}
+	return result;
 }
 
 CompressionCodec::type ParseCodec(const string &option_name, const Value &value) {
@@ -174,7 +203,8 @@ CompressionCodec::type ParseCodec(const string &option_name, const Value &value)
 		return CompressionCodec::LZ4_RAW;
 	}
 	Throw<cxx::BinderException>(
-	    "Expected %s argument to be any of [uncompressed, brotli, gzip, snappy, lz4, lz4_raw or zstd]", option_name);
+	    "Expected \"%s\" argument to be any of [uncompressed, brotli, gzip, snappy, lz4, lz4_raw or zstd]",
+	    option_name);
 }
 
 void ParquetWriteBind(CopyFunction::CopyToBindInput &input) {
@@ -220,7 +250,7 @@ void ParquetWriteBind(CopyFunction::CopyToBindInput &input) {
 				auto key = type.GetStructChildName(i);
 				auto child = value.GetChild(i);
 				if (child.IsNull()) {
-					Throw<cxx::BinderException>("kv_metadata value for key %s cannot be NULL", key);
+					Throw<cxx::BinderException>("kv_metadata value for key \"%s\" cannot be NULL", key);
 				}
 				// a blob is written as its raw bytes, anything else as its text
 				if (child.GetLogicalType().GetTypeId() == LogicalTypeId::BLOB) {
@@ -293,7 +323,45 @@ void ParquetWriteBind(CopyFunction::CopyToBindInput &input) {
 			}
 			// without GEOMETRY columns, which this writer does not write, the version changes nothing
 		} else if (option_name == "shredding") {
-			throw cxx::NotImplementedException("SHREDDING is not supported by this Parquet writer");
+			auto type = value.GetLogicalType();
+			if (type.GetTypeId() == LogicalTypeId::VARCHAR && StringUtil::CIEquals(value.ToText(), "auto")) {
+				throw cxx::NotImplementedException("The 'auto' option is not yet implemented for 'shredding'");
+			}
+			if (type.GetTypeId() != LogicalTypeId::STRUCT) {
+				throw cxx::BinderException("SHREDDING value should be a STRUCT of column names to types, i.e: {col1: "
+				                           "'INTEGER[]', col2: 'BOOLEAN'}");
+			}
+			string variant_names;
+			for (idx_t col_idx = 0; col_idx < column_count; col_idx++) {
+				if (bind_data.sql_types[col_idx].id() == LogicalTypeId::VARIANT) {
+					variant_names += (variant_names.empty() ? "" : ", ") + bind_data.column_names[col_idx];
+				}
+			}
+			for (idx_t i = 0; i < type.GetStructChildCount(); i++) {
+				const auto col_name = type.GetStructChildName(i);
+				bool found = false;
+				for (idx_t col_idx = 0; col_idx < column_count; col_idx++) {
+					found = found || (bind_data.sql_types[col_idx].id() == LogicalTypeId::VARIANT &&
+					                  StringUtil::CIEquals(bind_data.column_names[col_idx], col_name));
+				}
+				if (!found && variant_names.empty()) {
+					Throw<cxx::BinderException>("VARIANT by name \"%s\" specified in SHREDDING not found. There are "
+					                            "no VARIANT columns present.",
+					                            col_name);
+				}
+				if (!found) {
+					Throw<cxx::BinderException>(
+					    "VARIANT by name \"%s\" specified in SHREDDING not found. Consider using "
+					    "WRITE_PARTITION_COLUMNS if this column is a partition column. Available names of VARIANT "
+					    "columns: [%s]",
+					    col_name, variant_names);
+				}
+				if (value.GetChild(i).GetLogicalType().GetTypeId() != LogicalTypeId::VARCHAR) {
+					throw cxx::BinderException(
+					    "SHREDDING value should be of type VARCHAR, a stringified type to use for the column");
+				}
+			}
+			// VARIANT columns are rejected later, as this writer does not write them
 		} else if (option_name == "write_timestamp_as_int96") {
 			bind_data.write_timestamp_as_int96 = value.Get<bool>();
 		} else if (option_name == "timestamp_is_adjusted_to_utc") {

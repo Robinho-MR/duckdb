@@ -1151,17 +1151,14 @@ void ParquetWriter::PrepareRowGroup(cxx::ColumnDataCollection &buffer, PreparedR
 
 	result.fallback_filter_bytes_remaining = options.bloom_filter_fallback_size_threshold;
 	auto &states = result.states;
-	for (auto &column_writer : column_writers) {
-		states.push_back(column_writer->InitializeWriteState(row_group));
-		states.back()->fallback_filter_bytes_remaining = &result.fallback_filter_bytes_remaining;
-	}
 
 	std::vector<cxx::LogicalType> types;
 	for (auto &type : options.sql_types) {
 		types.push_back(type.Get().Copy());
 	}
-	// every pass scans every column: the collection scans whole chunks
-	auto scan = [&](const std::function<void(idx_t col_idx, const ColumnInput &input)> &callback) {
+	// the collection scans whole chunks, so each pass over a group of columns scans every column
+	auto scan = [&](idx_t begin, idx_t end,
+	                const std::function<void(idx_t col_idx, const ColumnInput &input)> &callback) {
 		auto shared = buffer.CreateSharedScanState();
 		auto worker = buffer.CreateWorkerScanState();
 		cxx::DataChunk chunk(factory, types);
@@ -1170,7 +1167,7 @@ void ParquetWriter::PrepareRowGroup(cxx::ColumnDataCollection &buffer, PreparedR
 			if (count == 0) {
 				continue;
 			}
-			for (idx_t col_idx = 0; col_idx < column_count; col_idx++) {
+			for (idx_t col_idx = begin; col_idx < end; col_idx++) {
 				auto vector = chunk.GetVector(col_idx);
 				if (IsNestedType(options.sql_types[col_idx].id())) {
 					FlattenNested(vector);
@@ -1181,37 +1178,45 @@ void ParquetWriter::PrepareRowGroup(cxx::ColumnDataCollection &buffer, PreparedR
 		}
 	};
 
-	bool needs_analyze = false;
-	for (auto &column_writer : column_writers) {
-		needs_analyze = needs_analyze || column_writer->HasAnalyze();
-	}
-	if (needs_analyze) {
-		scan([&](idx_t col_idx, const ColumnInput &input) {
-			auto &column_writer = *column_writers[col_idx];
-			if (column_writer.HasAnalyze()) {
-				column_writer.Analyze(*states[col_idx], nullptr, input);
-			}
-		});
-		for (idx_t col_idx = 0; col_idx < column_count; col_idx++) {
-			if (column_writers[col_idx]->HasAnalyze()) {
-				column_writers[col_idx]->FinalizeAnalyze(*states[col_idx]);
+	// columns are written in groups, so a group's folded Bloom filters give bytes back to later groups
+	static constexpr idx_t COLUMNS_PER_PASS = 8;
+	for (idx_t begin = 0; begin < column_count; begin += COLUMNS_PER_PASS) {
+		const auto end = MinValue<idx_t>(column_count, begin + COLUMNS_PER_PASS);
+		bool needs_analyze = false;
+		for (idx_t col_idx = begin; col_idx < end; col_idx++) {
+			states.push_back(column_writers[col_idx]->InitializeWriteState(row_group));
+			states.back()->fallback_filter_bytes_remaining = &result.fallback_filter_bytes_remaining;
+			needs_analyze = needs_analyze || column_writers[col_idx]->HasAnalyze();
+		}
+		if (needs_analyze) {
+			scan(begin, end, [&](idx_t col_idx, const ColumnInput &input) {
+				auto &column_writer = *column_writers[col_idx];
+				if (column_writer.HasAnalyze()) {
+					column_writer.Analyze(*states[col_idx], nullptr, input);
+				}
+			});
+			for (idx_t col_idx = begin; col_idx < end; col_idx++) {
+				if (column_writers[col_idx]->HasAnalyze()) {
+					column_writers[col_idx]->FinalizeAnalyze(*states[col_idx]);
+				}
 			}
 		}
-	}
 
-	// reserving these once at the start really pays off
-	for (auto &state : states) {
-		state->definition_levels.reserve(row_count);
-	}
-	scan([&](idx_t col_idx, const ColumnInput &input) {
-		column_writers[col_idx]->Prepare(*states[col_idx], nullptr, input, true);
-	});
-	for (idx_t col_idx = 0; col_idx < column_count; col_idx++) {
-		column_writers[col_idx]->BeginWrite(*states[col_idx]);
-	}
-	scan([&](idx_t col_idx, const ColumnInput &input) { column_writers[col_idx]->Write(*states[col_idx], input); });
-	for (idx_t col_idx = 0; col_idx < column_count; col_idx++) {
-		column_writers[col_idx]->PrepareWrite(*states[col_idx]);
+		// reserving these once at the start really pays off
+		for (idx_t col_idx = begin; col_idx < end; col_idx++) {
+			states[col_idx]->definition_levels.reserve(row_count);
+		}
+		scan(begin, end, [&](idx_t col_idx, const ColumnInput &input) {
+			column_writers[col_idx]->Prepare(*states[col_idx], nullptr, input, true);
+		});
+		for (idx_t col_idx = begin; col_idx < end; col_idx++) {
+			column_writers[col_idx]->BeginWrite(*states[col_idx]);
+		}
+		scan(begin, end,
+		     [&](idx_t col_idx, const ColumnInput &input) { column_writers[col_idx]->Write(*states[col_idx], input); });
+		for (idx_t col_idx = begin; col_idx < end; col_idx++) {
+			column_writers[col_idx]->PrepareWrite(*states[col_idx]);
+		}
 	}
 }
 

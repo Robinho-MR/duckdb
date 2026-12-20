@@ -172,7 +172,7 @@ string ParseEncryptionConfig(Context &context, const Value &config) {
 		auto name = type.GetStructChildName(i);
 		auto child = config.GetChild(i);
 		if ((name == "footer_key" || name == "footer_key_value") && child.IsNull()) {
-			Throw<cxx::BinderException>("Parquet encryption_config %s cannot be NULL", name);
+			Throw<cxx::BinderException>("Parquet encryption_config \"%s\" cannot be NULL", name);
 		}
 		if (name == "footer_key") {
 			auto key_name = CastToString(factory, child, LogicalTypeId::VARCHAR);
