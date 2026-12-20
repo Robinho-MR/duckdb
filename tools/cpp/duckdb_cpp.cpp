@@ -195,6 +195,10 @@ struct HandleTraits<LogSink> {
 	using handle = duckdb_v2_log_sink_handle;
 };
 template <>
+struct HandleTraits<LogType> {
+	using handle = duckdb_v2_log_type_handle;
+};
+template <>
 struct HandleTraits<IndexType> {
 	using handle = duckdb_v2_index_type_handle;
 };
@@ -1525,6 +1529,14 @@ auto Instance::Register(LogSink &log_sink) -> void {
 auto Extension::Register(LogSink &log_sink) -> void {
 	log_sink.PrepareRegistration();
 	CheckedAPICall(duckdb_v2_extension_register_log_sink, handle(), log_sink.handle());
+}
+
+auto Instance::Register(LogType &log_type) -> void {
+	CheckedAPICall(duckdb_v2_instance_register_log_type, handle(), log_type.handle());
+}
+
+auto Extension::Register(LogType &log_type) -> void {
+	CheckedAPICall(duckdb_v2_extension_register_log_type, handle(), log_type.handle());
 }
 
 auto Instance::Register(IndexType &index_type) -> void {
@@ -7854,6 +7866,31 @@ auto ReadLogEntryId(void *info, GETTER getter) -> std::optional<idx_t> {
 } // namespace
 
 LogSink::LogSink(void *impl) : detail::Handle<LogSink>(impl) {
+}
+
+LogType::LogType(void *impl) : detail::Handle<LogType>(impl) {
+}
+
+LogType::~LogType() {
+	auto _h = handle();
+	duckdb_v2_log_type_destroy(&_h);
+}
+
+auto LogType::Create(Factory &factory) -> LogType {
+	duckdb_v2_log_type_handle _h = nullptr;
+	CheckedAPICall(duckdb_v2_log_type_create, factory.handle(), &_h);
+	return detail::HandleFactory::Make<LogType>(_h);
+}
+
+auto LogType::SetName(const std::string &name) & -> LogType & {
+	auto view = ToStr(name);
+	CheckedAPICall(duckdb_v2_log_type_set_name, handle(), view.data(), view.size());
+	return *this;
+}
+
+auto LogType::SetLevel(LogLevel level) & -> LogType & {
+	CheckedAPICall(duckdb_v2_log_type_set_level, handle(), static_cast<DUCKDB_V2_LOG_LEVEL>(level));
+	return *this;
 }
 
 LogSink::~LogSink() {
