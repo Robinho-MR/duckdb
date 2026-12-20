@@ -37,7 +37,9 @@ functions:
 
       `compression` is a name as SQL options such as `COMPRESSION` take it: `auto` determines the codec from the
       extension of `path`, and `gzip`, `zstd` or the name of a codec an extension provides names it. If the file is not
-      compressed (`none`, or `auto` with an extension no codec claims) the call succeeds and `decompressor` is NULL.
+      compressed (`none`, or `auto` with an extension no codec claims) the call succeeds and `decompressor` is NULL. A
+      codec that only decompresses blocks of a known size, such as `snappy`, gives a decompressor for
+      `[[file_decompressor_decompress_block]]` only: decoding a stream with it fails.
     parameters:
       context:
         type: context
@@ -147,6 +149,46 @@ functions:
         indirection: 1
         description: Optional. On failure, receives an opaque info handle the caller must destroy via
           `[[error_info_destroy]]`. The error names the file, and says what is wrong with the data.
+    return_type: ERROR
+
+  file_decompressor_decompress_block:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Decompresses one complete block whose decompressed size is known, such as a page of a Parquet file, in one call.
+
+      `[in, in + in_size)` must be a complete compressed stream of the codec, and must decompress to exactly `out_size`
+      bytes, which are written to `out`: a block that decompresses to fewer or to more bytes fails, and `out` is then
+      unspecified. Uses the codec's function for blocks of a known size where it has one, and its stream decoder
+      otherwise. Independent of the stream state of the decompressor: it neither needs nor affects
+      `[[file_decompressor_start_stream]]`.
+    role: method
+    belongs_to: file_decompressor
+    parameters:
+      decompressor:
+        type: file_decompressor
+        description: The decompressor.
+      in:
+        type: u8
+        indirection: 1
+        const: true
+        description: The compressed block. Borrowed for the call.
+      in_size:
+        type: idx
+        description: The number of bytes in `in`.
+      out:
+        type: u8
+        indirection: 1
+        description: The buffer receiving the decompressed block.
+      out_size:
+        type: idx
+        description: The size the block decompresses to, which `out` must have room for.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`. The error says what is wrong with the data, e.g. that it decompressed to another
+          size.
     return_type: ERROR
 
   file_decompressor_is_finished:
@@ -346,7 +388,8 @@ functions:
       Creates a compressor for the compression of a file to write.
 
       `compression` and `path` select the codec as for `[[file_decompressor_create]]`. If the file is not to be
-      compressed the call succeeds and `compressor` is NULL. A codec that cannot compress fails.
+      compressed the call succeeds and `compressor` is NULL. A codec that cannot compress fails. A codec that only works
+      on blocks, such as `snappy`, can be named for `[[file_compressor_compress_block]]`.
     parameters:
       context:
         type: context
@@ -413,10 +456,65 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  file_compressor_set_level:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Sets the compression level the next compress calls use, e.g. 1 to 22 for `zstd`. Without it, the codec compresses
+      at its default level.
+
+      Fails if the codec takes no level. The level is handed to the codec as-is, which fails the compress calls if it is
+      out of the codec's range.
+    role: setter
+    belongs_to: file_compressor
+    parameters:
+      compressor:
+        type: file_compressor
+        description: The compressor.
+      level:
+        type: i32
+        description: The compression level.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  file_compressor_compress_block:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Compresses `data` as one block: a single complete stream, never split into frames, as a block of a file format
+      that stores its own blocks (e.g. a page of a Parquet file) must be. `[[file_decompressor_decompress_block]]` reads
+      it back. The result is read with `[[file_compressor_get_output]]`; its buffer belongs to the compressor and grows
+      to whatever size the codec produces, so the caller sets no bound on it.
+    role: method
+    belongs_to: file_compressor
+    parameters:
+      compressor:
+        type: file_compressor
+        description: The compressor.
+      data:
+        type: u8
+        indirection: 1
+        const: true
+        description: The bytes to compress. Borrowed for the call.
+      size:
+        type: idx
+        description: The number of bytes in `data`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   file_compressor_get_output:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-09"]
-    description: Returns the result of the last `[[file_compressor_compress]]` call.
+    description: |
+      Returns the result of the last `[[file_compressor_compress]]` or `[[file_compressor_compress_block]]` call.
     role: getter
     belongs_to: file_compressor
     parameters:

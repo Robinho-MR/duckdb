@@ -1770,6 +1770,18 @@ auto FileCompressor::Compress(const uint8_t *data, idx_t size) -> std::pair<cons
 	return {output, output_size};
 }
 
+auto FileCompressor::CompressBlock(const uint8_t *data, idx_t size) -> std::pair<const uint8_t *, idx_t> {
+	CheckedAPICall(duckdb_v2_file_compressor_compress_block, handle(), data, size);
+	const uint8_t *output = nullptr;
+	idx_t output_size = 0;
+	CheckedAPICall(duckdb_v2_file_compressor_get_output, handle(), &output, &output_size);
+	return {output, output_size};
+}
+
+auto FileCompressor::SetLevel(int32_t level) -> void {
+	CheckedAPICall(duckdb_v2_file_compressor_set_level, handle(), level);
+}
+
 FileDecompressor::FileDecompressor(void *impl) : detail::Handle<FileDecompressor>(impl) {
 }
 
@@ -1794,6 +1806,10 @@ auto FileDecompressor::IsFinished() const -> bool {
 	bool finished = false;
 	CheckedAPICall(duckdb_v2_file_decompressor_is_finished, handle(), &finished);
 	return finished;
+}
+
+auto FileDecompressor::DecompressBlock(const uint8_t *in, idx_t in_size, uint8_t *out, idx_t out_size) -> void {
+	CheckedAPICall(duckdb_v2_file_decompressor_decompress_block, handle(), in, in_size, out, out_size);
 }
 
 FileFrameScanner::FileFrameScanner(void *impl) : detail::Handle<FileFrameScanner>(impl) {
@@ -6382,6 +6398,27 @@ void *TableFunction::BindInput::GetExpectedBindDataInternal() const {
 	CheckedAPICall(duckdb_v2_table_function_bind_get_expected_bind_data,
 	               static_cast<duckdb_v2_table_function_bind_info_handle>(result), &bind_data);
 	return bind_data;
+}
+
+void *TableFunction::BindInput::GetFileBindDataInternal() const {
+	void *bind_data = nullptr;
+	CheckedAPICall(duckdb_v2_table_function_bind_get_file_bind_data,
+	               static_cast<duckdb_v2_table_function_bind_info_handle>(result), &bind_data);
+	return bind_data;
+}
+
+auto TableFunction::BindInput::IsSchemaOnly() const -> bool {
+	bool schema_only = false;
+	CheckedAPICall(duckdb_v2_table_function_bind_is_schema_only,
+	               static_cast<duckdb_v2_table_function_bind_info_handle>(result), &schema_only);
+	return schema_only;
+}
+
+auto TableFunction::BindInput::IsMultiFileScan() const -> bool {
+	bool multi_file_scan = false;
+	CheckedAPICall(duckdb_v2_table_function_bind_is_multi_file_scan,
+	               static_cast<duckdb_v2_table_function_bind_info_handle>(result), &multi_file_scan);
+	return multi_file_scan;
 }
 
 auto TableFunction::ClaimBatchInput::GetContext() -> Context & {

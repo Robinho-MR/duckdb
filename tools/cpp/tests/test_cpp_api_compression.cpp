@@ -214,3 +214,81 @@ TEST_CASE("Stable C++API: decompress a file in pieces", "[cpp_api]") {
 	conn.Execute("SELECT * FROM cpp_decompress_probe('" + plain + "')").Drain();
 	REQUIRE_FALSE(observed.decompressor_created);
 }
+
+namespace {
+
+struct BlockObserved {
+	std::vector<std::string> round_trips;
+	std::vector<std::string> short_errors;
+	std::vector<std::string> overflow_errors;
+	bool leveled_round_trip = false;
+};
+BlockObserved block_observed;
+
+std::string BlockErrorOf(FileDecompressor &decompressor, const std::string &block, idx_t out_size) {
+	std::vector<uint8_t> out(out_size);
+	try {
+		decompressor.DecompressBlock(reinterpret_cast<const uint8_t *>(block.data()), block.size(), out.data(),
+		                             out_size);
+	} catch (std::exception &ex) {
+		return ex.what();
+	}
+	return std::string();
+}
+
+// cpp_block_probe(): compresses and decompresses blocks of a known size. Produces no rows.
+void BlockProbeBind(TableFunction::BindInput &input) {
+	input.AddResultColumn("i", input.GetContext().GetFactory().ParseType("BIGINT"));
+	auto &context = input.GetContext();
+	std::string text;
+	for (int i = 0; i < 3000; i++) {
+		text += "value " + std::to_string(i % 41) + ";";
+	}
+	for (auto name : {"gzip", "ZSTD"}) {
+		auto compressor = context.CreateFileCompressor(name, "page.bin");
+		auto decompressor = context.CreateFileDecompressor(name, "page.bin");
+		if (!compressor || !decompressor) {
+			continue;
+		}
+		auto output = compressor->CompressBlock(reinterpret_cast<const uint8_t *>(text.data()), text.size());
+		const std::string block(reinterpret_cast<const char *>(output.first), output.second);
+		std::vector<uint8_t> out(text.size());
+		decompressor->DecompressBlock(output.first, output.second, out.data(), out.size());
+		if (std::string(reinterpret_cast<const char *>(out.data()), out.size()) == text) {
+			block_observed.round_trips.push_back(name);
+		}
+		block_observed.short_errors.push_back(BlockErrorOf(*decompressor, block, text.size() + 10));
+		block_observed.overflow_errors.push_back(BlockErrorOf(*decompressor, block, text.size() - 10));
+	}
+	auto zstd = context.CreateFileCompressor("zstd", "page.bin");
+	auto zstd_decompressor = context.CreateFileDecompressor("zstd", "page.bin");
+	if (zstd && zstd_decompressor) {
+		zstd->SetLevel(3);
+		auto output = zstd->CompressBlock(reinterpret_cast<const uint8_t *>(text.data()), text.size());
+		std::vector<uint8_t> out(text.size());
+		zstd_decompressor->DecompressBlock(output.first, output.second, out.data(), out.size());
+		block_observed.leveled_round_trip = std::string(reinterpret_cast<const char *>(out.data()), out.size()) == text;
+	}
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: compress and decompress blocks of a known size", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto function = TableFunction::Create(conn.GetFactory());
+	function.SetName("cpp_block_probe");
+	function.SetBindCallback(BlockProbeBind).SetExecCallback(ProbeExec);
+	conn.Register(function);
+
+	block_observed = BlockObserved {};
+	conn.Execute("SELECT * FROM cpp_block_probe()").Drain();
+	REQUIRE(block_observed.round_trips == std::vector<std::string> {"gzip", "ZSTD"});
+	REQUIRE(block_observed.short_errors.size() == 2);
+	for (idx_t i = 0; i < 2; i++) {
+		INFO("short: " << block_observed.short_errors[i] << " overflow: " << block_observed.overflow_errors[i]);
+		REQUIRE_FALSE(block_observed.short_errors[i].empty());
+		REQUIRE_FALSE(block_observed.overflow_errors[i].empty());
+	}
+	REQUIRE(block_observed.leveled_round_trip);
+}

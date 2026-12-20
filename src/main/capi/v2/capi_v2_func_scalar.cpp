@@ -406,6 +406,11 @@ void CV2ScalarInvoke(const BoundScalarFunction &function, optional_ptr<const Fun
 	args.input = &input;
 	args.function = &function;
 	args.result = &result;
+	// the executor sizes the result after the call: size it before, so the rows can be written cell by cell
+	if (result.GetVectorType() == VectorType::FLAT_VECTOR) {
+		result.Reserve(input.size());
+		FlatVector::SetSize(result, input.size());
+	}
 
 	auto err_ptr = Convert(&err);
 	// an index maintains its keys without a client context

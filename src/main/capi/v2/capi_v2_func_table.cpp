@@ -88,6 +88,12 @@ public:
 	bool out_require_rebind = false;
 	//! The bind data that determined the expected schema, if it came from this function
 	void *in_expected_bind_data = nullptr;
+	//! The bind data an earlier bind of the same file produced, if it was a bind of this function
+	void *in_file_bind_data = nullptr;
+	//! Whether the file is only bound to determine the schema of a multi-file scan
+	bool in_schema_only = false;
+	//! Whether the file is bound as part of a multi-file scan that reads several files
+	bool in_multi_file_scan = false;
 };
 
 static auto Convert(duckdb_v2_table_function_bind_info_handle info) -> CV2TableBindInfo * {
@@ -331,6 +337,15 @@ static auto CV2TableBind(ClientContext &context, TableFunctionBindInput &input, 
 		auto &expected = file_input.expected_bind_data->Cast<CV2TableFunctionData>();
 		args.in_expected_bind_data = expected.handle ? expected.handle->GetData() : nullptr;
 	}
+	if (file_input.file_bind_data) {
+		// only bind data of this same registered function is handed back: another one's has another layout
+		auto earlier = dynamic_cast<const CV2TableFunctionData *>(file_input.file_bind_data.get());
+		if (earlier && earlier->info.get() == &info && earlier->handle) {
+			args.in_file_bind_data = earlier->handle->GetData();
+		}
+	}
+	args.in_schema_only = file_input.schema_only;
+	args.in_multi_file_scan = file_input.multi_file_scan;
 
 	CV2ErrorInfo err = {};
 	auto err_ptr = Convert(&err);
@@ -1865,6 +1880,28 @@ duckdb_v2_table_function_bind_get_expected_bind_data(duckdb_v2_table_function_bi
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(data);
 	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_expected_bind_data; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_bind_get_file_bind_data(duckdb_v2_table_function_bind_info_handle info,
+                                                                 void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_file_bind_data; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_bind_is_schema_only(duckdb_v2_table_function_bind_info_handle info,
+                                                             bool *schema_only, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(schema_only);
+	return WithErrorHandler(err, [&]() { *schema_only = Convert(info)->in_schema_only; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_bind_is_multi_file_scan(duckdb_v2_table_function_bind_info_handle info,
+                                                                 bool *multi_file_scan,
+                                                                 duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(multi_file_scan);
+	return WithErrorHandler(err, [&]() { *multi_file_scan = Convert(info)->in_multi_file_scan; });
 }
 
 //----------------------------------------------------------------------------------------------------------------------

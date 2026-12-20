@@ -912,6 +912,11 @@ public:
 	/// Whether the stream was decoded to its end and verified.
 	auto IsFinished() const -> bool;
 
+	/// Decompresses one complete compressed block into exactly `out_size` bytes, independent of the stream. Works for
+	/// codecs that only decompress blocks of a known size (e.g. snappy).
+	/// @throws Exception If the block is invalid, or decompresses to fewer or more than `out_size` bytes.
+	auto DecompressBlock(const uint8_t *in, idx_t in_size, uint8_t *out, idx_t out_size) -> void;
+
 private:
 	explicit FileDecompressor(void *impl);
 };
@@ -938,6 +943,14 @@ public:
 	/// Compresses the data as a stream of its own and returns the compressed bytes, which stay valid until the next
 	/// call. The data is compressed as frames of the codec's frame size, which a reader can decompress in parallel.
 	auto Compress(const uint8_t *data, idx_t size) -> std::pair<const uint8_t *, idx_t>;
+
+	/// Compresses the data as one complete block, not split into frames, and returns the compressed bytes, which stay
+	/// valid until the next call. The compressor owns the output, which grows to the compressed size.
+	auto CompressBlock(const uint8_t *data, idx_t size) -> std::pair<const uint8_t *, idx_t>;
+
+	/// Compresses with the given level from now on.
+	/// @throws Exception If the codec takes no level.
+	auto SetLevel(int32_t level) -> void;
 
 private:
 	explicit FileCompressor(void *impl);
@@ -5676,6 +5689,26 @@ public:
 			return static_cast<const T *>(GetExpectedBindDataInternal());
 		}
 
+		/// The bind data an earlier bind of the same file produced, when a `MultiFileFunction` binds the file again:
+		/// a scan binds its first file once to determine its schema and again to read it. Take what the earlier bind
+		/// read from the file (e.g. its header) from here instead of reading it again. Null when the file was not
+		/// bound before, or not by this same registered function. Borrowed for the callback: copy or share what is
+		/// needed beyond it. Unstable API.
+		template <class T>
+		auto TryGetFileBindData() const -> const T * {
+			return static_cast<const T *>(GetFileBindDataInternal());
+		}
+
+		/// Whether a `MultiFileFunction` binds the file only to determine the schema of its scan: the file is not read
+		/// with this bind data, so the bind should not keep resources for reading it, such as an open file. False
+		/// outside of a multi-file scan. Unstable API.
+		auto IsSchemaOnly() const -> bool;
+
+		/// Whether the file is bound as part of a `MultiFileFunction` scan that reads several files: options that
+		/// describe the schema then describe the scan rather than this one file. False outside of a multi-file scan.
+		/// Unstable API.
+		auto IsMultiFileScan() const -> bool;
+
 	private:
 		BindInput(void *args, void *result, void *context) : FunctionBindInput(args, context), result(result) {
 		}
@@ -5684,6 +5717,7 @@ public:
 
 		void *GetUserDataInternal() const;
 		void *GetExpectedBindDataInternal() const;
+		void *GetFileBindDataInternal() const;
 	};
 
 	/// What the global init callback works with. Borrowed, valid only for the callback duration.
