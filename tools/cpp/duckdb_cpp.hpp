@@ -257,9 +257,6 @@ struct HandleFactory {
 /// Detaches what a virtual file system's callback returns, for the engine to take ownership of.
 struct VfsReport;
 
-template <class T>
-struct always_false : std::false_type {};
-
 /// @internal
 /// Deletes `ptr` as a `T *`: the destructor shape the C API's opaque data slots take.
 template <class T>
@@ -3208,22 +3205,10 @@ public:
 	/// Builds the type, by id when one was set and by name otherwise. The builder keeps its name, id and parameters, so
 	/// a later `Build` repeats the same type.
 	auto Build() -> LogicalType {
-		if constexpr (std::is_same_v<CTX, Connection>) {
-			if (type_id != LogicalTypeId::INVALID) {
-				return ctx.CreateType(type_id, params);
-			} else {
-				return ctx.CreateType(name, params);
-			}
-		} else if constexpr (std::is_same_v<CTX, Context>) {
-			if (type_id != LogicalTypeId::INVALID) {
-				return ctx.CreateType(type_id, params);
-			} else {
-				return ctx.CreateType(name, params);
-			}
-		} else {
-			static_assert(detail::always_false<CTX>::value, "TypeBuilder can only be used with Connection or Context");
-			return ctx.CreateType(name, params);
+		if (type_id != LogicalTypeId::INVALID) {
+			return ctx.CreateType(type_id, params);
 		}
+		return ctx.CreateType(name, params);
 	}
 
 private:
