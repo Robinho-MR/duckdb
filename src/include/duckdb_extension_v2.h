@@ -2042,6 +2042,16 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_secret_set_value)
 	(duckdb_v2_secret_handle secret, const char *key, idx_t key_length, duckdb_v2_value_handle value,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_partition_stats_add_partition)
+	(duckdb_v2_table_function_partition_stats_info_handle info, idx_t row_count, bool is_exact,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_partition_stats_get_bind_data)
+	(duckdb_v2_table_function_partition_stats_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_partition_stats_get_user_data)
+	(duckdb_v2_table_function_partition_stats_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_partition_stats_callback)
+	(duckdb_v2_table_function_handle function, duckdb_v2_table_function_partition_stats_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_to_string_callback)
 	(duckdb_v2_table_function_handle function, duckdb_v2_table_function_to_string_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
@@ -2442,6 +2452,16 @@ typedef struct {
 	(duckdb_v2_table_function_bind_info_handle info, bool *multi_file_scan, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_is_schema_only)
 	(duckdb_v2_table_function_bind_info_handle info, bool *schema_only, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_partition_stats_get_file)
+	(duckdb_v2_table_function_partition_stats_info_handle info, duckdb_v2_value_handle *file,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_partition_stats_set_partition_data)
+	(duckdb_v2_table_function_partition_stats_info_handle info, void *data, duckdb_v2_opaque_destroy_fn destroy,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_stats_get_partition_data)
+	(duckdb_v2_table_function_stats_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_stats_set_min_max_exact)
+	(duckdb_v2_table_function_stats_info_handle info, bool exact, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5047,6 +5067,22 @@ typedef struct {
 #define duckdb_v2_secret_set_value duckdb_ext_api.duckdb_v2_secret_set_value
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_partition_stats_add_partition                                                         \
+	duckdb_ext_api.duckdb_v2_table_function_partition_stats_add_partition
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_partition_stats_get_bind_data                                                         \
+	duckdb_ext_api.duckdb_v2_table_function_partition_stats_get_bind_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_partition_stats_get_user_data                                                         \
+	duckdb_ext_api.duckdb_v2_table_function_partition_stats_get_user_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_set_partition_stats_callback                                                          \
+	duckdb_ext_api.duckdb_v2_table_function_set_partition_stats_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_set_to_string_callback duckdb_ext_api.duckdb_v2_table_function_set_to_string_callback
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -5569,6 +5605,21 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_is_schema_only duckdb_ext_api.duckdb_v2_table_function_bind_is_schema_only
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_partition_stats_get_file                                                              \
+	duckdb_ext_api.duckdb_v2_table_function_partition_stats_get_file
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_partition_stats_set_partition_data                                                    \
+	duckdb_ext_api.duckdb_v2_table_function_partition_stats_set_partition_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_stats_get_partition_data                                                              \
+	duckdb_ext_api.duckdb_v2_table_function_stats_get_partition_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_stats_set_min_max_exact duckdb_ext_api.duckdb_v2_table_function_stats_set_min_max_exact
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

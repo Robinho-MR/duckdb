@@ -5449,6 +5449,7 @@ public:
 	class StatsInput;
 	class MetricsInput;
 	class ToStringInput;
+	class PartitionStatsInput;
 
 	/// Whether, and how, the scan is partitioned by a set of columns. Reported from the partitioning callback.
 	enum class PartitionInfo : uint8_t {
@@ -5506,6 +5507,11 @@ public:
 	/// modify shared state without synchronization, and an error it throws there fails the query. Optional; unstable
 	/// API.
 	using ToStringCallback = void (*)(ToStringInput &input);
+	/// Called while the query is optimized, possibly more than once, with the bind data of a bound call; reports the
+	/// partitions of the scan (e.g. row groups) in scan order and how many rows each holds, which lets the optimizer
+	/// answer e.g. `count(*)` without scanning. Not called once the filter pushdown callback accepted a predicate.
+	/// Optional; unstable API.
+	using PartitionStatsCallback = void (*)(PartitionStatsInput &input);
 
 	/// A column a function can produce next to the columns it declares in bind: a query asks for it by name.
 	enum class VirtualColumn : uint8_t {
@@ -5641,6 +5647,10 @@ public:
 	/// Lets the function describe a bound call in query plans: see `ToStringCallback`. Unstable API.
 	auto SetToStringCallback(ToStringCallback callback) & -> TableFunction &;
 
+	/// Lets the function report the partitions of the scan and their row counts: see `PartitionStatsCallback`.
+	/// Unstable API.
+	auto SetPartitionStatsCallback(PartitionStatsCallback callback) & -> TableFunction &;
+
 	/// Where the input of the function's operator comes from; see `SetOperator`.
 	enum class OperatorInput : uint8_t {
 		/// The positional arguments of a call are the columns of the input, one row per set of arguments.
@@ -5686,6 +5696,7 @@ private:
 	StatsCallback stats_callback = nullptr;
 	MetricsCallback metrics_callback = nullptr;
 	ToStringCallback to_string_callback = nullptr;
+	PartitionStatsCallback partition_stats_callback = nullptr;
 	detail::UserData user_data;
 	//! The data source the function scans with, which holds the callbacks of the scan
 	std::shared_ptr<void> data_source;
@@ -6437,6 +6448,18 @@ public:
 		/// The statistics of the column, for the callback to narrow.
 		auto GetResultStats() const -> Stats;
 
+		/// The data the partition stats callback attached to the partition the statistics describe (see
+		/// `PartitionStatsInput::SetPartitionData`), or null when they describe every row of the call. Unstable API.
+		template <class T>
+		auto GetPartitionData() const -> const T * {
+			return static_cast<const T *>(GetPartitionDataInternal());
+		}
+
+		/// Declares whether the minimum and the maximum of the statistics of a partition are values the partition
+		/// holds, rather than bounds around them; only exact bounds answer `min()` / `max()`. Unstable API.
+		/// @throws InvalidInputException When the statistics do not describe a partition.
+		auto SetMinMaxExact(bool exact) -> void;
+
 		/// The query's context. Borrowed, valid only for the callback duration.
 		auto GetContext() -> Context &;
 
@@ -6449,6 +6472,7 @@ public:
 
 		void *GetBindDataInternal() const;
 		void *GetUserDataInternal() const;
+		void *GetPartitionDataInternal() const;
 	};
 
 	/// What the to string callback works with. Borrowed, valid only for the callback duration. Unstable API.
@@ -6483,6 +6507,66 @@ public:
 
 		void *GetBindDataInternal() const;
 		void *GetUserDataInternal() const;
+	};
+
+	/// What the partition stats callback works with. Borrowed, valid only for the callback duration. Unstable API.
+	///
+	/// The counts describe the rows the call produces, before the filters and samples of the query, which the engine
+	/// applies itself. A count that differs from what the scan then produces leads to wrong results.
+	class PartitionStatsInput {
+		friend detail::HandleFactory;
+
+	public:
+		/// The bind data set via `BindInput::SetBindData` for the bound call being described.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetBindData() const -> const T & {
+			return *static_cast<const T *>(GetBindDataInternal());
+		}
+
+		/// The user data set via `TableFunction::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+
+		/// Reports the next partition of the scan, in scan order, and how many rows it holds. Only exact counts let
+		/// the optimizer answer a query from them.
+		auto AddPartition(idx_t row_count, bool is_exact = true) -> void;
+
+		/// Attaches data of type `T`, constructed from `args`, to the partition reported last, so that the engine can
+		/// ask the stats callback about the columns of that partition (see `StatsInput::GetPartitionData`). The engine
+		/// owns it and deletes it once it no longer needs the partition, possibly after the bind data is gone, so it
+		/// must keep alive what the stats callback reads. Unstable API.
+		/// @throws InvalidInputException When no partition was reported yet.
+		template <class T, class... ARGS>
+		auto SetPartitionData(ARGS &&...args) -> void {
+			auto ptr = new T(std::forward<ARGS>(args)...);
+			SetPartitionDataInternal(ptr, detail::TypedDelete<T>);
+		}
+
+		/// The file the call asks about, for a function wrapped in a `MultiFileFunction`: the value the function is
+		/// bound with for that file. For a scan of several files it is usually not the file the bind data describes;
+		/// the callback must then answer without reading the file, and report no partitions when it cannot. Unstable
+		/// API.
+		/// @throws InvalidInputException When the function is not asked about a file of a multi-file function.
+		auto GetFile() const -> Value;
+
+		/// The query's context. Borrowed, valid only for the callback duration.
+		auto GetContext() -> Context &;
+
+	private:
+		PartitionStatsInput(void *args, void *context)
+		    : args(args), context(detail::HandleFactory::Make<Context>(context)) {
+		}
+
+		void *args;
+		Context context;
+
+		void *GetBindDataInternal() const;
+		void *GetUserDataInternal() const;
+		void SetPartitionDataInternal(void *data, void (*destroy)(void *));
 	};
 };
 
