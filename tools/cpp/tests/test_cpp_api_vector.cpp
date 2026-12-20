@@ -15,6 +15,8 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <string>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // Stable C++ API tests: the vector read and write surface.
@@ -202,7 +204,7 @@ TEST_CASE("Stable C++API: VectorView NULL-aware read of a queried chunk", "[cpp_
 
 	auto result = conn.Execute("SELECT CASE WHEN i % 3 = 0 THEN NULL ELSE i END AS v FROM range(10) t(i)");
 	auto chunk = result.FetchChunk();
-	REQUIRE(chunk);
+	REQUIRE(static_cast<bool>(chunk));
 
 	auto vec = chunk.GetVector(0);
 	REQUIRE(vec.GetVectorType() == VectorType::FLAT);
@@ -347,7 +349,7 @@ TEST_CASE("Stable C++API: VectorView VARCHAR and BLOB reads via blob_t", "[cpp_a
 	const std::string long_str = "this string is comfortably longer than twelve bytes";
 	auto result = conn.Execute("SELECT v, v::BLOB AS b FROM (VALUES ('tiny'), ('" + long_str + "'), (NULL)) t(v)");
 	auto chunk = result.FetchChunk();
-	REQUIRE(chunk);
+	REQUIRE(static_cast<bool>(chunk));
 
 	auto view = chunk.GetVector(0).GetView();
 	REQUIRE(view.count == 3);
@@ -888,4 +890,115 @@ TEST_CASE("Stable C++API: vector logical type and chunk clear", "[cpp_api]") {
 	vec.SetSize(1);
 	vec.GetDataMutable<int32_t>()[0] = 9;
 	REQUIRE(vec.GetView().Data<int32_t>()[0] == 9);
+}
+
+namespace {
+
+// cpp_dict(): DICT_ROWS VARCHAR rows, row i holding value i % 3 of one dictionary ['apple', 'banana', NULL] that every
+// output chunk refers to
+constexpr int64_t DICT_ROWS = 6000;
+
+std::atomic<bool> dict_sealed_seen {false};
+
+auto FillDictionary(duckdb::cxx::Factory &factory) -> duckdb::cxx::VectorDictionary {
+	using namespace duckdb::cxx;
+	auto dictionary = VectorDictionary::Create(factory, factory.ParseType("VARCHAR"), 3);
+	auto values = dictionary.GetVector();
+	values.AssignString(0, "apple");
+	values.AssignString(1, "banana");
+	values.SetNull(2);
+	return dictionary;
+}
+
+struct DictGlobal {
+	explicit DictGlobal(duckdb::cxx::VectorDictionary dictionary_p) : dictionary(std::move(dictionary_p)) {
+	}
+	duckdb::cxx::VectorDictionary dictionary;
+	int64_t position = 0;
+};
+
+void DictBind(duckdb::cxx::TableFunction::BindInput &input) {
+	input.AddResultColumn("s", input.GetContext().GetFactory().ParseType("VARCHAR"));
+}
+
+void DictInitGlobal(duckdb::cxx::TableFunction::InitGlobalInput &input) {
+	input.SetGlobalState<DictGlobal>(FillDictionary(input.GetContext().GetFactory()));
+}
+
+void DictExec(duckdb::cxx::TableFunction::ExecInput &input) {
+	auto &global = input.GetGlobalState<DictGlobal>();
+	auto chunk = input.GetOutputChunk();
+	auto vec = chunk.GetVector(0);
+	auto count = std::min<int64_t>(static_cast<int64_t>(chunk.GetCapacity()), DICT_ROWS - global.position);
+	if (count <= 0) {
+		vec.SetSize(0);
+		return;
+	}
+	std::vector<uint32_t> indices(static_cast<size_t>(count));
+	for (int64_t i = 0; i < count; i++) {
+		indices[static_cast<size_t>(i)] = static_cast<uint32_t>((global.position + i) % 3);
+	}
+	vec.SetDictionary(global.dictionary, indices.data(), static_cast<idx_t>(count));
+	if (global.position == 0) {
+		try {
+			global.dictionary.GetVector();
+		} catch (std::exception &ex) {
+			dict_sealed_seen = std::string(ex.what()).find("in use") != std::string::npos;
+		}
+	}
+	global.position += count;
+}
+
+auto QueryCell(duckdb::cxx::Connection &conn, const std::string &sql) -> std::string {
+	auto result = conn.Execute(sql);
+	auto chunk = result.FetchChunk();
+	REQUIRE(static_cast<bool>(chunk));
+	return chunk.GetVector(0).GetValue(0).ToText();
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: vectors refer to the values of a shared dictionary", "[cpp_api]") {
+	using namespace duckdb::cxx;
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	auto function = TableFunction::Create(factory);
+	function.SetName("cpp_dict");
+	function.SetBindCallback(DictBind).SetInitGlobalCallback(DictInitGlobal).SetExecCallback(DictExec);
+	conn.Register(function);
+
+	dict_sealed_seen = false;
+	REQUIRE(QueryCell(conn, "SELECT count(*) FROM cpp_dict()") == std::to_string(DICT_ROWS));
+	REQUIRE(dict_sealed_seen);
+	REQUIRE(QueryCell(conn, "SELECT count(s) FROM cpp_dict()") == std::to_string(DICT_ROWS / 3 * 2));
+	REQUIRE(QueryCell(conn, "SELECT count(*) FROM cpp_dict() WHERE s = 'banana'") == std::to_string(DICT_ROWS / 3));
+	REQUIRE(QueryCell(conn, "SELECT string_agg(s || ':' || c, ',' ORDER BY s NULLS LAST) FROM (SELECT s, count(*) c "
+	                        "FROM cpp_dict() GROUP BY s)") == "apple:2000,banana:2000");
+	REQUIRE(QueryCell(conn, "SELECT min(vector_type(s)) FROM cpp_dict()") == "DICTIONARY_VECTOR");
+
+	// refusals, sealing and lifetime, on a vector of a chunk of our own
+	REQUIRE_THROWS_WITH(VectorDictionary::Create(factory, factory.ParseType("VARCHAR"), 0),
+	                    Catch::Contains("needs a value"));
+	std::vector<LogicalType> types;
+	types.push_back(factory.ParseType("VARCHAR"));
+	types.push_back(factory.ParseType("BIGINT"));
+	DataChunk chunk(factory, types);
+	auto strings = chunk.GetVector(0);
+	auto numbers = chunk.GetVector(1);
+	const uint32_t indices[] = {1, 0, 2, 1};
+	const uint32_t past_end[] = {0, 3};
+	{
+		auto dictionary = FillDictionary(factory);
+		REQUIRE_THROWS_WITH(numbers.SetDictionary(dictionary, indices, 4), Catch::Contains("type does not match"));
+		REQUIRE_THROWS_WITH(strings.SetDictionary(dictionary, past_end, 2), Catch::Contains("out of range"));
+		strings.SetDictionary(dictionary, indices, 4);
+		REQUIRE_THROWS_WITH(dictionary.GetVector(), Catch::Contains("in use"));
+	}
+	// the vector keeps the values alive after the dictionary is gone
+	REQUIRE(strings.GetValue(0).ToText() == "banana");
+	REQUIRE(strings.GetValue(1).ToText() == "apple");
+	REQUIRE(strings.GetValue(2).IsNull());
+	REQUIRE(strings.GetValue(3).ToText() == "banana");
 }

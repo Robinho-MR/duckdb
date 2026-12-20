@@ -2257,6 +2257,15 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vector_dictionary_create)
+	(duckdb_v2_factory_handle factory, duckdb_v2_logical_type_handle type, idx_t size,
+	 duckdb_v2_vector_dictionary_handle *dictionary, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_vector_dictionary_destroy)(duckdb_v2_vector_dictionary_handle *dictionary);
+	DUCKDB_V2_ERROR(*duckdb_v2_vector_dictionary_get_vector)
+	(duckdb_v2_vector_dictionary_handle dictionary, duckdb_v2_vector_handle *vector, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vector_set_dictionary)
+	(duckdb_v2_vector_handle vector, duckdb_v2_vector_dictionary_handle dictionary, const duckdb_v2_sel_t *indices,
+	 idx_t count, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3253,6 +3262,10 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	    duckdb_v2_table_function_bind_get_expected_column_name;
 	result.duckdb_v2_table_function_bind_get_expected_column_type =
 	    duckdb_v2_table_function_bind_get_expected_column_type;
+	result.duckdb_v2_vector_dictionary_create = duckdb_v2_vector_dictionary_create;
+	result.duckdb_v2_vector_dictionary_destroy = duckdb_v2_vector_dictionary_destroy;
+	result.duckdb_v2_vector_dictionary_get_vector = duckdb_v2_vector_dictionary_get_vector;
+	result.duckdb_v2_vector_set_dictionary = duckdb_v2_vector_set_dictionary;
 	return result;
 }
 
