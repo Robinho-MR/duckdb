@@ -308,8 +308,8 @@ static constexpr const char *METADATA_CACHE_TYPE = "parquet_v2_metadata";
 ParquetFile::ParquetFile(Context &context, const string &path_p, const ParquetOptions &options_p)
     : path(path_p), options(options_p) {
 	auto fs = context.GetFileSystem();
-	Open(context,
-	     make_uniq<cxx::FileHandle>(fs.OpenFile(path, {cxx::FileFlags::READ, cxx::FileFlags::PARALLEL_ACCESS})));
+	Open(context, make_uniq<cxx::FileHandle>(fs.OpenFile(path, {cxx::FileFlags::READ, cxx::FileFlags::PARALLEL_ACCESS,
+	                                                            cxx::FileFlags::EXTERNAL_FILE_CACHE})));
 }
 
 ParquetFile::ParquetFile(Context &context, const Value &file, const ParquetOptions &options_p)
@@ -325,8 +325,10 @@ ParquetFile::ParquetFile(Context &context, const Value &file, const ParquetOptio
 			                             : string(static_cast<string_view>(key->Get<varchar_t>()));
 		}
 	}
-	Open(context, make_uniq<cxx::FileHandle>(
-	                  fs.OpenFile(path, {cxx::FileFlags::READ, cxx::FileFlags::PARALLEL_ACCESS}, metadata.AsView())));
+	Open(context,
+	     make_uniq<cxx::FileHandle>(fs.OpenFile(
+	         path, {cxx::FileFlags::READ, cxx::FileFlags::PARALLEL_ACCESS, cxx::FileFlags::EXTERNAL_FILE_CACHE},
+	         metadata.AsView())));
 }
 
 void ParquetFile::Open(Context &context, unique_ptr<cxx::FileHandle> file_handle) {

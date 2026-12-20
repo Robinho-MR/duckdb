@@ -63,8 +63,9 @@ public:
 	virtual idx_t GroupRowsAvailable() const = 0;
 	//! The bytes of the file read since the last call
 	virtual idx_t TakeBytesRead() = 0;
-	//! The pages of the column chunk of the current row group, for SkipPages to jump over. Reset by BeginRowGroup
-	virtual void SetOffsetIndex(const ParquetOffsetIndex *offset_index) {
+	//! The pages of the column chunk of the current row group, for SkipPages to jump over, and the rows of the row
+	//! group that are read. Reset by BeginRowGroup
+	virtual void SetOffsetIndex(const ParquetOffsetIndex *offset_index, const vector<ParquetRowRange> &row_ranges) {
 	}
 	//! Skips at most count rows of a top-level column by jumping over whole pages, without reading them. Returns the
 	//! number of rows skipped; the others are skipped by reading them
@@ -119,9 +120,7 @@ public:
 		bytes_read = 0;
 		return result;
 	}
-	void SetOffsetIndex(const ParquetOffsetIndex *offset_index_p) override {
-		offset_index = max_repeat == 0 && !encrypted ? offset_index_p : nullptr;
-	}
+	void SetOffsetIndex(const ParquetOffsetIndex *offset_index_p, const vector<ParquetRowRange> &row_ranges) override;
 	idx_t SkipPages(ColumnReadContext &read_context, idx_t count) override;
 	idx_t PageRowsAvailable() const override {
 		return page_rows_available == 0 ? STANDARD_VECTOR_SIZE : page_rows_available;
@@ -158,6 +157,11 @@ protected:
 	bool has_dictionary = false;
 
 private:
+	//! Reads the bytes the next page needs, on the first read of the chunk deciding whether to read it whole
+	void LoadChunkBytes(ColumnReadContext &read_context);
+	//! Whether a chunk read page by page should be read whole instead: only once the cache holds several pieces of
+	//! it, a page that is read misses the cache, and the chunk fits a share of the memory limit
+	bool ShouldReadChunkWhole(ColumnReadContext &read_context) const;
 	void ReadNextPage(ColumnReadContext &read_context);
 	//! Reads the next page of the chunk: returns whether it is a data page with values to read
 	bool ReadPage(ColumnReadContext &read_context);
@@ -189,6 +193,16 @@ private:
 	idx_t bytes_read = 0;
 	//! The pages of the column chunk, when the page index rules out some of its rows
 	const ParquetOffsetIndex *offset_index = nullptr;
+	//! For each page of the offset index, whether it holds rows that are read
+	vector<bool> page_needed;
+	//! Where the column chunk lies in the file
+	idx_t chunk_start = 0;
+	idx_t chunk_size = 0;
+	//! Whether the first read of the chunk decided how to read it, and whether it reads it page by page
+	bool chunk_loaded = false;
+	bool read_by_page = false;
+	//! The context of the read in progress, for the buffers to allocate with
+	const Context *active_context = nullptr;
 
 	//! The state of the encryption of the column chunk: the ordinals its modules authenticate
 	bool encrypted = false;

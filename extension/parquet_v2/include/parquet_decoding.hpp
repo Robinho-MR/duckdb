@@ -23,25 +23,47 @@ constexpr idx_t DECODE_PADDING = 16;
 [[noreturn]] void ThrowOutOfBuffer();
 
 //! A reusable buffer whose contents are left uninitialized, so that a size from a corrupt file is not paid for in
-//! memory until the bytes are written. Only the DECODE_PADDING bytes past the end are zeroed.
+//! memory until the bytes are written. Only the DECODE_PADDING bytes past the end are zeroed. A large buffer is a
+//! buffer-managed block tagged PARQUET_READER, so it counts against memory_limit, allocated with the context the
+//! owner sets in its slot for the duration of a read.
 class DecodeBuffer {
 public:
+	//! Below this size a block costs more than its accounting is worth: such buffers are plain allocations
+	static constexpr idx_t MANAGED_SIZE_THRESHOLD = 131072;
+
+	//! Where the context of the current read is found
+	void SetContextSlot(const Context *const *slot) {
+		context_slot = slot;
+	}
+
 	//! Makes room for `size` bytes, discarding the contents
 	uint8_t *Resize(idx_t size) {
-		if (!data || size > capacity) {
-			data.reset(new uint8_t[size + DECODE_PADDING]);
-			capacity = size;
+		if (size >= MANAGED_SIZE_THRESHOLD && context_slot && *context_slot) {
+			heap.reset();
+			heap_capacity = 0;
+			current = managed.Resize(**context_slot, size + DECODE_PADDING);
+		} else {
+			managed.Reset();
+			if (!heap || size > heap_capacity) {
+				heap.reset();
+				heap.reset(new uint8_t[size + DECODE_PADDING]);
+				heap_capacity = size;
+			}
+			current = heap.get();
 		}
-		std::fill_n(data.get() + size, DECODE_PADDING, uint8_t(0));
-		return data.get();
+		std::fill_n(current + size, DECODE_PADDING, uint8_t(0));
+		return current;
 	}
 	uint8_t *Data() const {
-		return data.get();
+		return current;
 	}
 
 private:
-	unique_ptr<uint8_t[]> data;
-	idx_t capacity = 0;
+	const Context *const *context_slot = nullptr;
+	unique_ptr<uint8_t[]> heap;
+	idx_t heap_capacity = 0;
+	cxx::ManagedBuffer managed {cxx::MemoryTag::PARQUET_READER};
+	uint8_t *current = nullptr;
 };
 
 //! A view of bytes being decoded, which checks every read against its end

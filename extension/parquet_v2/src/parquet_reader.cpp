@@ -537,6 +537,122 @@ PrimitiveColumnReader::PrimitiveColumnReader(ParquetFile &file_p, const ParquetC
     : ColumnReader(file_p, schema_p, options_p) {
 	transport = file.CreateTransport();
 	protocol = make_uniq<ThriftFileProtocol>(transport);
+	for (auto buffer : {&delta_lengths, &delta_suffixes, &module_buffer, &decrypted_header, &decrypted_body,
+	                    &page_buffer, &compressed_buffer, &decoded_buffer, &dictionary_page_buffer}) {
+		buffer->SetContextSlot(&active_context);
+	}
+}
+
+void PrimitiveColumnReader::SetOffsetIndex(const ParquetOffsetIndex *offset_index_p,
+                                           const vector<ParquetRowRange> &row_ranges) {
+	offset_index = max_repeat == 0 && !encrypted ? offset_index_p : nullptr;
+	page_needed.clear();
+	if (!offset_index) {
+		return;
+	}
+	auto &locations = *offset_index;
+	const auto chunk_rows = static_cast<idx_t>(chunk->meta_data.num_values);
+	page_needed.resize(locations.size(), false);
+	for (idx_t page_idx = 0; page_idx < locations.size(); page_idx++) {
+		const auto begin = locations[page_idx].first_row_index;
+		const auto end = begin + PageRowCount(locations, page_idx, chunk_rows);
+		for (auto &range : row_ranges) {
+			if (range.begin < end && begin < range.end) {
+				page_needed[page_idx] = true;
+				break;
+			}
+		}
+	}
+}
+
+//! A chunk with at least this many small cached blocks may be read whole instead of page by page ...
+static constexpr idx_t WHOLE_CHUNK_AFTER_CACHED_BLOCKS = 4;
+//! ... when it is at most this share of the memory limit
+static constexpr idx_t WHOLE_CHUNK_MAX_MEMORY_SHARE = 4;
+
+//! The memory limit, from the setting as `duckdb_settings()` shows it (e.g. "8.0 MiB"); 0 when it cannot be read
+static idx_t MemoryLimit(Context &context) {
+	auto option = context.GetConfig().TryGetOption("memory_limit");
+	if (!option || option->value.IsNull()) {
+		return 0;
+	}
+	auto text = string(static_cast<string_view>(option->value.Get<cxx::varchar_t>()));
+	char *end = nullptr;
+	auto number = std::strtod(text.c_str(), &end);
+	if (end == text.c_str() || number < 0) {
+		return 0;
+	}
+	auto unit = string(end);
+	unit.erase(0, unit.find_first_not_of(' '));
+	static const std::pair<const char *, double> UNITS[] = {
+	    {"byte", 1.0},         {"bytes", 1.0},           {"KiB", 1024.0}, {"MiB", 1048576.0},
+	    {"GiB", 1073741824.0}, {"TiB", 1099511627776.0}, {"kB", 1000.0},  {"MB", 1000000.0},
+	    {"GB", 1000000000.0},  {"TB", 1000000000000.0}};
+	for (auto &entry : UNITS) {
+		if (unit == entry.first) {
+			return static_cast<idx_t>(number * entry.second);
+		}
+	}
+	return 0;
+}
+
+bool PrimitiveColumnReader::ShouldReadChunkWhole(ColumnReadContext &read_context) const {
+	if (transport->GetCacheState(chunk_start, chunk_size).cached_block_count < WHOLE_CHUNK_AFTER_CACHED_BLOCKS) {
+		return false;
+	}
+	auto &locations = *offset_index;
+	bool all_cached = true;
+	for (idx_t page_idx = 0; page_idx < locations.size() && all_cached; page_idx++) {
+		if (page_needed[page_idx]) {
+			all_cached = transport->GetCacheState(locations[page_idx].offset, locations[page_idx].compressed_page_size)
+			                 .fully_cached;
+		}
+	}
+	if (all_cached) {
+		// the pages need no I/O at all
+		return false;
+	}
+	return chunk_size <= MemoryLimit(read_context.context) / WHOLE_CHUNK_MAX_MEMORY_SHARE;
+}
+
+void PrimitiveColumnReader::LoadChunkBytes(ColumnReadContext &read_context) {
+	active_context = &read_context.context;
+	if (!chunk_loaded) {
+		chunk_loaded = true;
+		read_by_page = offset_index && !ShouldReadChunkWhole(read_context);
+		if (!read_by_page && chunk_size > 0) {
+			transport->Prefetch(read_context.context, chunk_start, chunk_size);
+			bytes_read += chunk_size;
+		}
+	}
+	if (!read_by_page || transport->GetPrefetched(read_offset, 1)) {
+		return;
+	}
+	// read by page: the bytes in front of the first data page (the dictionary), or a run of adjacent pages that are
+	// read
+	auto &locations = *offset_index;
+	if (read_offset < locations[0].offset) {
+		const auto size = locations[0].offset - read_offset;
+		transport->Prefetch(read_context.context, read_offset, size);
+		bytes_read += size;
+		return;
+	}
+	auto it =
+	    std::lower_bound(locations.begin(), locations.end(), read_offset,
+	                     [](const ParquetPageLocation &location, idx_t offset) { return location.offset < offset; });
+	if (it == locations.end() || it->offset != read_offset) {
+		// not where a page starts: read without prefetching
+		return;
+	}
+	auto page_idx = static_cast<idx_t>(it - locations.begin());
+	auto end = locations[page_idx].offset + locations[page_idx].compressed_page_size;
+	while (page_idx + 1 < locations.size() && page_needed[page_idx + 1] && locations[page_idx + 1].offset == end) {
+		page_idx++;
+		end += locations[page_idx].compressed_page_size;
+	}
+	end = std::min(end, file.GetFileSize());
+	transport->Prefetch(read_context.context, read_offset, end - read_offset);
+	bytes_read += end - read_offset;
 }
 
 PrimitiveColumnReader::~PrimitiveColumnReader() = default;
@@ -593,7 +709,7 @@ void PrimitiveColumnReader::BeginRowGroup(const RowGroup &row_group) {
 		read_offset = static_cast<idx_t>(meta.dictionary_page_offset);
 	}
 	// the chunk starts at the first of its pages
-	idx_t chunk_start = static_cast<idx_t>(meta.data_page_offset);
+	chunk_start = static_cast<idx_t>(meta.data_page_offset);
 	if (meta.__isset.dictionary_page_offset && meta.dictionary_page_offset >= 0) {
 		chunk_start = std::min(chunk_start, static_cast<idx_t>(meta.dictionary_page_offset));
 	}
@@ -602,12 +718,12 @@ void PrimitiveColumnReader::BeginRowGroup(const RowGroup &row_group) {
 	}
 	const auto file_size = file.GetFileSize();
 	chunk_start = std::min(chunk_start, file_size);
-	auto chunk_size = std::min(static_cast<idx_t>(meta.total_compressed_size), file_size - chunk_start);
+	chunk_size = std::min(static_cast<idx_t>(meta.total_compressed_size), file_size - chunk_start);
+	// the bytes are read by the first read, which knows whether the page index rules out pages
 	transport->ClearPrefetch();
-	if (chunk_size > 0) {
-		transport->Prefetch(chunk_start, chunk_size);
-		bytes_read += chunk_size;
-	}
+	chunk_loaded = false;
+	read_by_page = false;
+	page_needed.clear();
 	header_arena = make_uniq<duckdb_parquet::ParquetArena>();
 	rows_left_in_chunk = static_cast<idx_t>(meta.num_values);
 	page_rows_available = 0;
@@ -710,6 +826,7 @@ bool PrimitiveColumnReader::ReadPage(ColumnReadContext &read_context) {
 		Throw<cxx::InvalidInputException>("Failed to read file \"%s\": the column chunk ends before its values",
 		                                  FilePath());
 	}
+	LoadChunkBytes(read_context);
 	const auto header_offset = read_offset;
 	PageHeader page_header(*header_arena);
 	ReadPageHeader(read_context, page_header);
@@ -781,6 +898,7 @@ void PrimitiveColumnReader::VerifyPageAgainstOffsetIndex(idx_t header_offset, co
 }
 
 idx_t PrimitiveColumnReader::SkipPages(ColumnReadContext &read_context, idx_t count) {
+	active_context = &read_context.context;
 	if (!offset_index || page_rows_available != 0 || count == 0) {
 		// no page index, or still inside a page
 		return 0;
@@ -1127,6 +1245,7 @@ void PrimitiveColumnReader::ReadDictionaryIndexes(uint32_t *indexes, idx_t count
 
 idx_t PrimitiveColumnReader::Read(ColumnReadContext &read_context, idx_t count, uint8_t *define_out,
                                   uint8_t *repeat_out, cxx::Vector &result) {
+	active_context = &read_context.context;
 	if (count > rows_left_in_chunk) {
 		Throw<cxx::InvalidInputException>("Failed to read file \"%s\": the column chunk has fewer values than the row "
 		                                  "group has rows",

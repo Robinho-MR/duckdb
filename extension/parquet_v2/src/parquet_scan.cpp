@@ -477,7 +477,7 @@ void ParquetScanExec(TableFunction::ExecInput &input) {
 				if (local.row_group_plan && reader->Schema().children.empty()) {
 					auto entry = local.row_group_plan->offset_indexes.find(reader->Schema().column_index);
 					if (entry != local.row_group_plan->offset_indexes.end()) {
-						reader->SetOffsetIndex(&entry->second);
+						reader->SetOffsetIndex(&entry->second, local.row_group_plan->row_ranges);
 					}
 				}
 			}
