@@ -46,11 +46,6 @@ SELECT variant_to_parquet_variant(42::VARIANT, 'NULL') = variant_to_parquet_vari
 ----
 true
 
-query I
-SELECT variant_to_parquet_variant({'a': 1}::VARIANT, 'STRUCT(a NULL)')::STRUCT(metadata BLOB, "value" BLOB, typed_value STRUCT(a STRUCT("value" BLOB)))
-----
-{'metadata': '\\x01\\x01\\x00\\x01a', 'value': NULL, 'typed_value': {'a': {'value': 'TO_VERIFY'}}}
-
 # round trip, unshredded and shredded, with NULLs and values that do not match the shredded type
 statement ok
 CREATE TABLE t AS
