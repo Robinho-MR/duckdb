@@ -34,11 +34,10 @@ public:
 	GeometryStatsAccumulator(Factory &factory, const LogicalType &type);
 
 	void Append(const string_t &value);
+	//! Feeds the buffered values to geometry_stats, after which they need not stay alive
+	void Flush();
 	//! The geometry_stats struct of the values, NULL when there are none
 	cxx::Value Finish(Factory &factory);
-
-private:
-	void Flush();
 
 private:
 	cxx::ExpressionExecutor executor;
@@ -56,6 +55,12 @@ public:
 	             bool vector_can_span_multiple_pages) override;
 	void FinalizeWrite(ColumnWriterState &state) override;
 	idx_t FinalizeSchema(duckdb_parquet::SchemaElementList &schemas) override;
+	void FlushDictionary(PrimitiveColumnWriterState &state, ColumnWriterStatistics *stats) override;
+	//! As the C++ writer: a GEOMETRY column gets no fallback Bloom filter when its dictionary is abandoned
+	bool SupportsBloomFilterFallback() const override {
+		return Type().id() != LogicalTypeId::GEOMETRY &&
+		       StandardColumnWriter<string_t, string_t, ParquetGeometryOperator>::SupportsBloomFilterFallback();
+	}
 };
 
 } // namespace writer

@@ -75,6 +75,19 @@ void GeometryColumnWriter::Prepare(ColumnWriterState &state_p, ColumnWriterState
 	}
 }
 
+void GeometryColumnWriter::FlushDictionary(PrimitiveColumnWriterState &state_p, ColumnWriterStatistics *stats) {
+	if (!writer.WritePageIndex()) {
+		// as the C++ writer, the statistics of a dictionary-encoded chunk are those of its dictionary entries, in the
+		// order of the dictionary, which decides where a GEOGRAPHY extent wraps
+		auto &state = state_p.Cast<StandardColumnWriterState<string_t, string_t, ParquetGeometryOperator>>();
+		auto accumulator = make_uniq<GeometryStatsAccumulator>(writer.GetFactory(), Type());
+		state.dictionary.IterateValues([&](const string_t &value, const string_t &) { accumulator->Append(value); });
+		accumulator->Flush();
+		state.chunk_state = std::move(accumulator);
+	}
+	StandardColumnWriter::FlushDictionary(state_p, stats);
+}
+
 void GeometryColumnWriter::FinalizeWrite(ColumnWriterState &state_p) {
 	auto &state = state_p.Cast<PrimitiveColumnWriterState>();
 	if (state.chunk_state) {
