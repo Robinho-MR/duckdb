@@ -207,6 +207,10 @@ bool BoundCastInfo::IsNopCast() const {
 	return function == DefaultCasts::NopCast;
 }
 
+bool BoundCastInfo::IsReinterpretCast() const {
+	return function == DefaultCasts::ReinterpretCast;
+}
+
 bool BoundCastInfo::IsNullCast() const {
 	return function == DefaultCasts::TryVectorNullCast;
 }
