@@ -11765,6 +11765,19 @@ typedef enum DUCKDB_V2_COPY_OPTION_MODE {
 	DUCKDB_V2_COPY_OPTION_MODE_MAX_ENUM = 0x7FFFFFFF,
 } DUCKDB_V2_COPY_OPTION_MODE;
 
+//! The statement a `COPY ... TO` runs for, as the select callback (`duckdb_v2_copy_to_set_select_callback()`) reads it.
+typedef enum DUCKDB_V2_COPY_TO_KIND {
+	//! A `COPY ... TO` statement.
+	DUCKDB_V2_COPY_TO_KIND_FILE = 0,
+
+	/*!
+	 * One of the copies an `EXPORT DATABASE` statement writes, one per table, which `IMPORT DATABASE` reads back into
+	 * tables of the original types.
+	 */
+	DUCKDB_V2_COPY_TO_KIND_EXPORT_DATABASE = 1,
+	DUCKDB_V2_COPY_TO_KIND_MAX_ENUM = 0x7FFFFFFF,
+} DUCKDB_V2_COPY_TO_KIND;
+
 /* --- Struct forward declarations for copy --- */
 
 /* --- Types for copy --- */
@@ -11789,6 +11802,15 @@ typedef struct _duckdb_v2_copy_function {
 typedef struct _duckdb_v2_copy_to_bind_info {
 	void *internal_ptr;
 } * duckdb_v2_copy_to_bind_info_handle;
+
+/*!
+ * A borrowed opaque handle to the columns a `COPY ... TO` statement is about to write, supplied to the "select"
+ * callback of a copy function before the statement is bound. The callback can use it to read the names and types of the
+ * columns and to have the engine cast some of them to a type the function writes.
+ */
+typedef struct _duckdb_v2_copy_to_select_info {
+	void *internal_ptr;
+} * duckdb_v2_copy_to_select_info_handle;
 
 /*!
  * A borrowed opaque handle to the arguments supplied to a copy function during the "bind stats" phase of a `COPY ...
@@ -11859,6 +11881,10 @@ typedef struct _duckdb_v2_copy_to_statistics_info {
 
 typedef void (*duckdb_v2_copy_to_bind_callback_fn)(duckdb_v2_copy_to_bind_info_handle info,
                                                    duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_copy_to_select_callback_fn)(duckdb_v2_copy_to_select_info_handle info,
+                                                     duckdb_v2_context_handle context,
+                                                     duckdb_v2_error_info_handle *err);
 
 typedef void (*duckdb_v2_copy_to_bind_stats_callback_fn)(duckdb_v2_copy_to_bind_stats_info_handle info,
                                                          duckdb_v2_context_handle context,
@@ -12971,6 +12997,155 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_copy_function_add_option(duckdb_v2_copy_f
                                                                 duckdb_v2_logical_type_handle type,
                                                                 DUCKDB_V2_COPY_OPTION_MODE mode,
                                                                 duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional select callback of the `COPY ... TO` side.
+ *
+ * The select callback is invoked once for each `COPY ... TO` statement that uses the function, while it is bound and
+ * before the bind callback. It sees the columns of the query being written, and can have the engine cast any of them to
+ * another type via `duckdb_v2_copy_to_select_set_column_type()`, e.g. to write a type the format cannot hold as text.
+ * The casts run in a projection the engine adds on top of the query, in parallel with it, and the bind callback and
+ * every later phase then see the cast types. A `RETURN_COLUMN_TYPES` result still describes the query before the casts.
+ * When no column is cast, no projection is added.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_copy_to_set_select_callback(duckdb_v2_copy_function_handle function,
+                                                                   duckdb_v2_copy_to_select_callback_fn callback,
+                                                                   duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the user data set on the copy function via `duckdb_v2_copy_function_set_user_data()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The select info handle.
+ * @param data Receives the user data pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_copy_to_select_get_user_data(duckdb_v2_copy_to_select_info_handle info,
+                                                                    void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the statement the copy runs for: a `COPY ... TO`, or one table of an `EXPORT DATABASE`. A function can
+ * write a type differently for an export, whose files must read back into the original types, e.g. as text where the
+ * format's own type would lose precision for readers that do not support it fully.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The select info handle.
+ * @param kind Receives the kind of statement.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_copy_to_select_get_kind(duckdb_v2_copy_to_select_info_handle info,
+                                                               DUCKDB_V2_COPY_TO_KIND *kind,
+                                                               duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the number of columns being written.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The select info handle.
+ * @param count Receives the number of columns.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_copy_to_select_get_column_count(duckdb_v2_copy_to_select_info_handle info,
+                                                                       idx_t *count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the name of the column at the given index, as the file will name it. A cast keeps the name.
+ *
+ * Fails if the index is out of bounds. The returned string is not null-terminated and is borrowed; valid only for the
+ * duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The select info handle.
+ * @param index The index of the column to get the name of.
+ * @param name Receives a pointer to the borrowed name, not null-terminated.
+ * @param name_length Receives the length of the name in bytes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_copy_to_select_get_column_name(duckdb_v2_copy_to_select_info_handle info,
+                                                                      idx_t index, const char **name,
+                                                                      idx_t *name_length,
+                                                                      duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the type of the column at the given index, as the query produces it, before any cast this callback sets.
+ *
+ * Fails if the index is out of bounds. The returned type is owned by the caller and must be destroyed via
+ * `duckdb_v2_logical_type_destroy()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The select info handle.
+ * @param index The index of the column to get the type of.
+ * @param type Receives the column type. Owned by the caller; destroy via `duckdb_v2_logical_type_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_copy_to_select_get_column_type(duckdb_v2_copy_to_select_info_handle info,
+                                                                      idx_t index, duckdb_v2_logical_type_handle *type,
+                                                                      duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Has the engine cast the column at the given index to `type` before it is written, keeping the column's name.
+ *
+ * The cast is the one `CAST(column AS type)` performs: a value it cannot convert fails the statement, as it would in
+ * SQL, rather than becoming NULL. Setting a column again replaces its type; setting the type the column already has
+ * leaves it as it is. Fails if the index is out of bounds; the statement fails once the callback returns if no cast
+ * between the types exists.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The select info handle.
+ * @param index The index of the column to cast.
+ * @param type The type to cast the column to. Borrowed; the engine keeps a copy.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_copy_to_select_set_column_type(duckdb_v2_copy_to_select_info_handle info,
+                                                                      idx_t index, duckdb_v2_logical_type_handle type,
+                                                                      duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE

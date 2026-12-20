@@ -135,6 +135,8 @@ struct CopyToSelectInput {
 	identifier_map_t<vector<Value>> &options;
 	vector<unique_ptr<Expression>> select_list;
 	CopyToType copy_to_type;
+	//! The info of the function, if it has one
+	optional_ptr<CopyFunctionInfo> function_info;
 };
 
 struct CopyOption {

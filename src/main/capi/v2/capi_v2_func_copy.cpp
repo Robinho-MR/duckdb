@@ -8,6 +8,7 @@
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/function/copy_function.hpp"
 #include "duckdb/parser/parsed_data/create_copy_function_info.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
 
 #include <algorithm>
@@ -26,6 +27,7 @@ public:
 	duckdb_v2_copy_to_statistics_callback_fn to_statistics_cb = nullptr;
 	duckdb_v2_copy_to_file_size_callback_fn to_file_size_cb = nullptr;
 	duckdb_v2_copy_to_bind_stats_callback_fn to_bind_stats_cb = nullptr;
+	duckdb_v2_copy_to_select_callback_fn to_select_cb = nullptr;
 	// COPY ... FROM
 	//! The table function the COPY FROM side reads through
 	Identifier from_table_function;
@@ -36,7 +38,7 @@ public:
 
 	bool HasCopyTo() const {
 		return to_bind_cb || to_batch_size_cb || to_init_cb || to_batch_cb || to_flush_cb || to_finalize_cb ||
-		       to_statistics_cb || to_file_size_cb || to_bind_stats_cb;
+		       to_statistics_cb || to_file_size_cb || to_bind_stats_cb || to_select_cb;
 	}
 	bool HasCopyFrom() const {
 		return !from_table_function.empty();
@@ -126,6 +128,24 @@ static auto Convert(duckdb_v2_copy_to_bind_info_handle info) -> CV2CopyToBindInf
 }
 static auto Convert(CV2CopyToBindInfo *info) -> duckdb_v2_copy_to_bind_info_handle {
 	return reinterpret_cast<duckdb_v2_copy_to_bind_info_handle>(info);
+}
+
+class CV2CopyToSelectInfo {
+public:
+	void *in_user_data = nullptr;
+	CopyToType in_kind = CopyToType::COPY_TO_FILE;
+	vector<Identifier> in_names;
+	vector<LogicalType> in_types;
+
+	//! The type each column is cast to, INVALID where it is written as it is
+	vector<LogicalType> out_types;
+};
+
+static auto Convert(duckdb_v2_copy_to_select_info_handle info) -> CV2CopyToSelectInfo * {
+	return reinterpret_cast<CV2CopyToSelectInfo *>(info);
+}
+static auto Convert(CV2CopyToSelectInfo *info) -> duckdb_v2_copy_to_select_info_handle {
+	return reinterpret_cast<duckdb_v2_copy_to_select_info_handle>(info);
 }
 
 class CV2CopyToBindStatsInfo {
@@ -299,6 +319,48 @@ static auto CV2CopyToBind(ClientContext &context, CopyFunctionBindInput &input, 
 		err.ThrowAsException();
 	}
 	return std::move(result);
+}
+
+//! Runs the select callback, casting the columns it set a type for; no expressions when none changes
+static auto CV2CopyToSelect(CopyToSelectInput &input) -> vector<unique_ptr<Expression>> {
+	const auto &info = input.function_info->Cast<CV2CopyFunctionInfo>();
+	CV2CopyToSelectInfo args = {};
+	args.in_user_data = GetUserData(info);
+	args.in_kind = input.copy_to_type;
+	for (auto &expr : input.select_list) {
+		args.in_names.push_back(expr->GetAlias());
+		args.in_types.push_back(expr->GetReturnType());
+	}
+	args.out_types.resize(input.select_list.size(), LogicalType::INVALID);
+
+	CV2ErrorInfo err = {};
+	auto err_ptr = Convert(&err);
+	CV2CallbackContext callback_context(input.context);
+	info.to_select_cb(Convert(&args), Convert(&callback_context), &err_ptr);
+	if (err.HasError()) {
+		err.ThrowAsException();
+	}
+
+	bool any_cast = false;
+	for (idx_t i = 0; i < args.out_types.size(); i++) {
+		any_cast = any_cast || args.out_types[i].id() != LogicalTypeId::INVALID;
+	}
+	if (!any_cast) {
+		return {};
+	}
+	vector<unique_ptr<Expression>> result;
+	for (idx_t i = 0; i < input.select_list.size(); i++) {
+		auto &expr = input.select_list[i];
+		if (args.out_types[i].id() == LogicalTypeId::INVALID) {
+			result.push_back(std::move(expr));
+			continue;
+		}
+		auto alias = expr->GetAlias();
+		auto cast = BoundCastExpression::AddCastToType(input.context, std::move(expr), args.out_types[i], false);
+		cast->SetAlias(alias);
+		result.push_back(std::move(cast));
+	}
+	return result;
 }
 
 static auto CV2CopyToPropagateStatistics(CopyToPropagateStatsInput &input) -> void {
@@ -635,6 +697,9 @@ public:
 			if (function_info->to_statistics_cb) {
 				function.copy_to_get_written_statistics = CV2CopyToGetWrittenStatistics;
 			}
+			if (function_info->to_select_cb) {
+				function.copy_to_select = CV2CopyToSelect;
+			}
 			if (function_info->to_bind_stats_cb) {
 				function.copy_to_propagate_statistics = CV2CopyToPropagateStatistics;
 			}
@@ -866,6 +931,99 @@ DUCKDB_V2_ERROR duckdb_v2_copy_function_add_option(duckdb_v2_copy_function_handl
 			}
 		}
 		options.emplace_back(std::move(option_name), std::move(option));
+	});
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// COPY TO select
+//----------------------------------------------------------------------------------------------------------------------
+
+DUCKDB_V2_ERROR duckdb_v2_copy_to_set_select_callback(duckdb_v2_copy_function_handle function,
+                                                      duckdb_v2_copy_to_select_callback_fn callback,
+                                                      duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() { Convert(function)->info.to_select_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_copy_to_select_get_user_data(duckdb_v2_copy_to_select_info_handle info, void **data,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_user_data; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_copy_to_select_get_kind(duckdb_v2_copy_to_select_info_handle info,
+                                                  DUCKDB_V2_COPY_TO_KIND *kind, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(kind);
+	return WithErrorHandler(err, [&]() {
+		switch (Convert(info)->in_kind) {
+		case duckdb::CopyToType::COPY_TO_FILE:
+			*kind = DUCKDB_V2_COPY_TO_KIND_FILE;
+			break;
+		case duckdb::CopyToType::EXPORT_DATABASE:
+			*kind = DUCKDB_V2_COPY_TO_KIND_EXPORT_DATABASE;
+			break;
+		default:
+			throw duckdb::InternalException("Unknown CopyToType");
+		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_copy_to_select_get_column_count(duckdb_v2_copy_to_select_info_handle info, idx_t *count,
+                                                          duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(info)->in_types.size(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_copy_to_select_get_column_name(duckdb_v2_copy_to_select_info_handle info, idx_t index,
+                                                         const char **name, idx_t *name_length,
+                                                         duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(name);
+	DUCKDB_CHECK_ARG(name_length);
+	return WithErrorHandler(err, [&]() {
+		auto &names = Convert(info)->in_names;
+		if (index >= names.size()) {
+			throw duckdb::InvalidInputException("Index out of bounds in duckdb_v2_copy_to_select_get_column_name");
+		}
+		SetStringOut(name, name_length, names[index]);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_copy_to_select_get_column_type(duckdb_v2_copy_to_select_info_handle info, idx_t index,
+                                                         duckdb_v2_logical_type_handle *type,
+                                                         duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(type);
+	*type = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &types = Convert(info)->in_types;
+		if (index >= types.size()) {
+			throw duckdb::InvalidInputException("Index out of bounds in duckdb_v2_copy_to_select_get_column_type");
+		}
+		*type = Convert(types[index]);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_copy_to_select_set_column_type(duckdb_v2_copy_to_select_info_handle info, idx_t index,
+                                                         duckdb_v2_logical_type_handle type,
+                                                         duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(type);
+	return WithErrorHandler(err, [&]() {
+		auto &args = *Convert(info);
+		if (index >= args.in_types.size()) {
+			throw duckdb::InvalidInputException("Index out of bounds in duckdb_v2_copy_to_select_set_column_type");
+		}
+		auto type_ref = Convert(type);
+		const duckdb::LogicalType &new_type = *type_ref;
+		if (new_type.id() == duckdb::LogicalTypeId::INVALID) {
+			throw duckdb::InvalidInputException("Cannot cast a column to the INVALID type");
+		}
+		// the type the column already has needs no cast
+		args.out_types[index] = new_type == args.in_types[index] ? duckdb::LogicalType::INVALID : new_type;
 	});
 }
 

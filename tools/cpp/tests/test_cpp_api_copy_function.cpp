@@ -103,6 +103,17 @@ void SummaryBatchSize(CopyFunction::CopyToBatchSizeInput &input) {
 	input.SetTarget(100000);
 }
 
+// Writes every HUGEINT column as text, and records the kind of statement.
+std::atomic<int> select_kind {-1};
+void HugeintAsText(CopyFunction::CopyToSelectInput &input) {
+	select_kind = static_cast<int>(input.GetKind());
+	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+		if (input.GetColumnType(i).GetTypeId() == LogicalTypeId::HUGEINT) {
+			input.SetColumnType(i, input.GetContext().GetFactory().CreateType(LogicalTypeId::VARCHAR));
+		}
+	}
+}
+
 void SummaryInit(CopyFunction::CopyToInitInput &input) {
 	input.SetInitData<FileState>(FileState {input.GetFilePath(), input.GetBindData<idx_t>(), 0});
 }
@@ -358,6 +369,37 @@ TEST_CASE("Stable C++API: copy function writes through COPY TO", "[cpp_api]") {
 
 	// The bind -> init -> batch -> flush -> finalize chain observed 1 column and 5000 rows.
 	REQUIRE(ReadFile(path) == "1 5000");
+}
+
+TEST_CASE("Stable C++API: copy function casts columns in its select callback", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto function = CopyFunction::Create(conn.GetFactory());
+	function.SetName("cpp_copy_select")
+	    .SetCopyToSelectCallback(HugeintAsText)
+	    .SetCopyToBindCallback(SummaryBind)
+	    .SetCopyToInitCallback(SummaryInit)
+	    .SetCopyToBatchCallback(SummaryBatch)
+	    .SetCopyToFlushCallback(SummaryFlush)
+	    .SetCopyToFinalizeCallback(SummaryFinalize);
+	conn.Register(function);
+
+	const auto path = duckdb::TestCreatePath("cpp_copy_select.txt");
+	summary_seen.Reset();
+	select_kind = -1;
+	REQUIRE(conn.Execute(CopyToStatement("SELECT r::HUGEINT AS big FROM range(10) t(r)", path, "cpp_copy_select"))
+	            .Drain() == 10);
+	REQUIRE(select_kind.load() == static_cast<int>(CopyFunction::CopyToKind::FILE));
+	// the bind callback sees the cast column under its own name
+	REQUIRE(summary_seen.column_name == "big");
+	REQUIRE(summary_seen.column_type == LogicalTypeId::VARCHAR);
+	REQUIRE(ReadFile(path) == "1 10");
+
+	// a column of another type is written as it is
+	summary_seen.Reset();
+	REQUIRE(conn.Execute(CopyToStatement("SELECT r AS small FROM range(10) t(r)", path, "cpp_copy_select")).Drain() ==
+	        10);
+	REQUIRE(summary_seen.column_type == LogicalTypeId::BIGINT);
 }
 
 TEST_CASE("Stable C++API: copy function names its files with its extension", "[cpp_api]") {
