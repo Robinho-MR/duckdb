@@ -2639,6 +2639,276 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_state_profile_write(duckdb_v2_con
 /* --- Struct definitions for context state --- */
 
 /* ============================================================================
+ * MODULE: coordinate system
+ * ============================================================================ */
+
+/* --- Enums for coordinate system --- */
+
+/* --- Struct forward declarations for coordinate system --- */
+
+/* --- Types for coordinate system --- */
+
+/*!
+ * An owned opaque handle to a coordinate system provider being built. Created with
+ * `duckdb_v2_coordinate_system_provider_create()`, configured with
+ * `duckdb_v2_coordinate_system_provider_set_lookup_callback()` and the other setters, made available with
+ * `duckdb_v2_instance_register_coordinate_system_provider()` or
+ * `duckdb_v2_extension_register_coordinate_system_provider()`, and destroyed with
+ * `duckdb_v2_coordinate_system_provider_destroy()`.
+ */
+typedef struct _duckdb_v2_coordinate_system_provider {
+	void *internal_ptr;
+} * duckdb_v2_coordinate_system_provider_handle;
+
+/*!
+ * A borrowed opaque handle to the definition a lookup callback resolves a name to, set with
+ * `duckdb_v2_coordinate_system_info_set()`. Valid only for the duration of the callback.
+ */
+typedef struct _duckdb_v2_coordinate_system_info {
+	void *internal_ptr;
+} * duckdb_v2_coordinate_system_info_handle;
+
+/*!
+ * A borrowed opaque handle to the names a list callback reports, added with
+ * `duckdb_v2_coordinate_system_list_add_name()`. Valid only for the duration of the callback.
+ */
+typedef struct _duckdb_v2_coordinate_system_list {
+	void *internal_ptr;
+} * duckdb_v2_coordinate_system_list_handle;
+
+/* --- Constants for coordinate system --- */
+
+/* --- Function pointer typedefs for coordinate system --- */
+
+/*!
+ * Resolves the name of a coordinate system, such as `EPSG:4326`, to its definition.
+ *
+ * Set the definition with `duckdb_v2_coordinate_system_info_set()`; returning without setting it reports that the
+ * provider does not know the name. Called while DuckDB holds the lock of the catalog of coordinate systems: it must not
+ * run queries.
+ */
+typedef void (*duckdb_v2_coordinate_system_provider_lookup_callback_fn)(duckdb_v2_coordinate_system_info_handle info,
+                                                                        void *user_data, const char *name,
+                                                                        idx_t name_length,
+                                                                        duckdb_v2_error_info_handle *err);
+
+/*!
+ * Reports the names of the coordinate systems the provider knows, for `duckdb_coordinate_systems()`.
+ *
+ * Add each name with `duckdb_v2_coordinate_system_list_add_name()`. Every name added must resolve through the lookup
+ * callback. Called while DuckDB holds the lock of the catalog of coordinate systems: it must not run queries.
+ */
+typedef void (*duckdb_v2_coordinate_system_provider_list_callback_fn)(duckdb_v2_coordinate_system_list_handle list,
+                                                                      void *user_data,
+                                                                      duckdb_v2_error_info_handle *err);
+
+/* --- Functions for coordinate system --- */
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates a new coordinate system provider.
+ *
+ * The provider starts out empty: set at least a lookup callback, then make it available with
+ * `duckdb_v2_instance_register_coordinate_system_provider()` or
+ * `duckdb_v2_extension_register_coordinate_system_provider()`. It carries nothing tied to an instance, so it needs no
+ * factory. The caller owns the returned handle and must destroy it with
+ * `duckdb_v2_coordinate_system_provider_destroy()`, also after registration.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param provider On success, receives the newly created provider. Owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_coordinate_system_provider_create(
+    duckdb_v2_coordinate_system_provider_handle *provider, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets arbitrary user data on the provider.
+ *
+ * Associates an opaque pointer with the provider, handed to its callbacks. The opaque handle bundles the pointer with
+ * an optional destructor, invoked when the data is no longer needed: when the instance is destroyed if the provider was
+ * registered, else when the provider handle is.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param provider The provider to set the user data of.
+ * @param data Opaque handle bundling the user data pointer plus an optional destructor.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_coordinate_system_provider_set_user_data(
+    duckdb_v2_coordinate_system_provider_handle provider, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the lookup callback of the provider, which resolves the name of a coordinate system to its definition. A lookup
+ * callback must be set before registration.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param provider The provider to set the lookup callback of.
+ * @param callback The lookup callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_coordinate_system_provider_set_lookup_callback(
+    duckdb_v2_coordinate_system_provider_handle provider,
+    duckdb_v2_coordinate_system_provider_lookup_callback_fn callback, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional list callback of the provider, which reports the names of the coordinate systems it knows for
+ * `duckdb_coordinate_systems()`. Without one, the coordinate systems of the provider are listed once they were looked
+ * up.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param provider The provider to set the list callback of.
+ * @param callback The list callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_coordinate_system_provider_set_list_callback(
+    duckdb_v2_coordinate_system_provider_handle provider,
+    duckdb_v2_coordinate_system_provider_list_callback_fn callback, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the definition the lookup callback resolves the name to.
+ *
+ * All four parts are borrowed and copied, and any of them may be empty. `auth_name` and `code` identify the coordinate
+ * system as `AUTH:CODE`, e.g. `EPSG` and `4326`; `projjson` and `wkt2` are its full definition in PROJJSON and
+ * WKT2:2019. Give at least one full definition: without one, DuckDB can only refer to the coordinate system by its
+ * name. Calling this again replaces the previous definition.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The coordinate system info handle the lookup callback received.
+ * @param auth_name The authority, e.g. `EPSG`. Borrowed and copied.
+ * @param auth_name_length The length of `auth_name` in bytes. `auth_name` must be valid UTF-8, need not be
+ * null-terminated, and may be NULL only when this is 0.
+ * @param code The code within the authority, e.g. `4326`. Borrowed and copied.
+ * @param code_length The length of `code` in bytes. `code` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param projjson The PROJJSON definition. Borrowed and copied.
+ * @param projjson_length The length of `projjson` in bytes. `projjson` must be valid UTF-8, need not be
+ * null-terminated, and may be NULL only when this is 0.
+ * @param wkt2 The WKT2:2019 definition. Borrowed and copied.
+ * @param wkt2_length The length of `wkt2` in bytes. `wkt2` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_coordinate_system_info_set(duckdb_v2_coordinate_system_info_handle info,
+                                                                  const char *auth_name, idx_t auth_name_length,
+                                                                  const char *code, idx_t code_length,
+                                                                  const char *projjson, idx_t projjson_length,
+                                                                  const char *wkt2, idx_t wkt2_length,
+                                                                  duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Adds the name of a coordinate system the provider knows to the list the list callback reports.
+ *
+ * The name is borrowed and copied. It must resolve through the provider's lookup callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param list The coordinate system list handle the list callback received.
+ * @param name The name to add, e.g. `EPSG:4326`. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_coordinate_system_list_add_name(duckdb_v2_coordinate_system_list_handle list,
+                                                                       const char *name, idx_t name_length,
+                                                                       duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Registers the coordinate system provider on the instance, after any provider registered before.
+ *
+ * Registration is not transactional and requires a lookup callback. Its user data passes to the registered provider; a
+ * provider registered on several instances shares it between them, and it is freed with the last of them. The caller
+ * still owns the handle after registration and must destroy it with `duckdb_v2_coordinate_system_provider_destroy()`,
+ * which does not affect the registered provider.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param instance The instance to register on.
+ * @param provider The provider to register.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_instance_register_coordinate_system_provider(
+    duckdb_v2_instance_handle instance, duckdb_v2_coordinate_system_provider_handle provider,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Registers the coordinate system provider on the loading extension's instance, after any provider registered before.
+ *
+ * Use this from the extension's load callback. Registration follows the rules of
+ * `duckdb_v2_instance_register_coordinate_system_provider()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param extension The loading extension.
+ * @param provider The provider to register.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_extension_register_coordinate_system_provider(
+    duckdb_v2_extension_handle extension, duckdb_v2_coordinate_system_provider_handle provider,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys the coordinate system provider, releasing its resources.
+ *
+ * Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
+ * double-destruction. Destroying the handle after registration does not affect the registered provider.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param provider The provider to destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_coordinate_system_provider_destroy(duckdb_v2_coordinate_system_provider_handle *provider);
+#endif
+
+/* --- Struct definitions for coordinate system --- */
+
+/* ============================================================================
  * MODULE: crypto
  * ============================================================================ */
 

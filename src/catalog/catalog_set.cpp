@@ -650,7 +650,7 @@ SimilarCatalogEntry CatalogSet::SimilarEntry(CatalogTransaction transaction, con
 optional_ptr<CatalogEntry> CatalogSet::CreateDefaultEntry(CatalogTransaction transaction, const Identifier &name,
                                                           unique_lock<mutex> &read_lock) {
 	// no entry found with this name, check for defaults
-	if (!defaults || defaults->created_all_entries) {
+	if (!defaults || (defaults->created_all_entries && !defaults->CanCreateUnlistedEntries())) {
 		// no defaults either: return null
 		return nullptr;
 	}
@@ -884,6 +884,11 @@ void CatalogSet::SetDefaultGenerator(unique_ptr<DefaultGenerator> defaults_p) {
 		}
 	}
 	defaults = std::move(defaults_p);
+}
+
+void CatalogSet::WrapDefaultGenerator(const wrap_default_generator_t &wrap) {
+	lock_guard<mutex> lock(catalog_lock);
+	defaults = wrap(std::move(defaults));
 }
 
 void CatalogSet::Verify(Catalog &catalog_p) {
