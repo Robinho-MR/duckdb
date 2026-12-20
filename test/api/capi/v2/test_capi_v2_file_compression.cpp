@@ -452,4 +452,316 @@ TEST_CASE("V2 file compression: compress, scan the frames of and decompress a st
 	REQUIRE(codec_probe.destroy_resets_handles);
 }
 
+// ---------------------------------------------------------------------------
+// Blocks: one complete stream of a known decompressed size, as a Parquet page is, decompressed and compressed in one
+// call. Built-in codecs, the streaming xor codec, and "blockxor", a codec with only a sized decompress function.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// blockxor_decompress(data BLOB, decompressed_size UBIGINT) -> BLOB
+void BlockXorDecompressExec(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_context_handle,
+                            duckdb_v2_error_info_handle *err) {
+	duckdb_v2_vector_handle data = nullptr;
+	duckdb_v2_vector_handle result = nullptr;
+	duckdb_v2_arena_handle arena = nullptr;
+	idx_t count = 0;
+	duckdb_v2_vector_view data_view {};
+	void *result_raw = nullptr;
+	if (duckdb_v2_scalar_function_exec_get_arg(info, 0, &data, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_exec_get_result(info, &result, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_exec_get_row_count(info, &count, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_arena(result, &arena, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_view(data, &data_view, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_data_mutable(result, &result_raw, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto inputs = static_cast<const duckdb_v2_bytes *>(data_view.data);
+	auto outputs = static_cast<duckdb_v2_bytes *>(result_raw);
+	std::string buffer;
+	for (idx_t row = 0; row < count; row++) {
+		auto input = Convert(inputs[SelAt(data_view.sel, row)]);
+		buffer.assign(input.data(), input.size());
+		for (auto &c : buffer) {
+			c = static_cast<char>(static_cast<uint8_t>(c) ^ XOR_KEY);
+		}
+		DUCKDB_V2_ERROR rc;
+		// the size is not checked here: the caller checks that the block decompressed to the size it expects
+		outputs[row] = MakeString(arena, buffer.data(), buffer.size(), rc, err);
+		if (rc != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+	}
+}
+
+void RegisterBlockXorCodec(EnvFixture &fx) {
+	auto blob = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BLOB);
+	auto ubigint = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_UBIGINT);
+	duckdb_v2_scalar_function_handle function = nullptr;
+	REQUIRE(duckdb_v2_scalar_function_create(fx.factory, &function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	const std::string name = "blockxor_decompress";
+	const std::string schema = "compression";
+	REQUIRE(duckdb_v2_scalar_function_set_name(function, name.data(), name.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_schema(function, schema.data(), schema.size(), nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_function_signature_handle sig = nullptr;
+	REQUIRE(duckdb_v2_scalar_function_get_signature(function, &sig, nullptr) == DUCKDB_V2_ERROR_NONE);
+	const char *param_names[] = {"data", "decompressed_size"};
+	duckdb_v2_logical_type_handle param_types[] = {blob, ubigint};
+	for (idx_t i = 0; i < 2; i++) {
+		REQUIRE(duckdb_v2_function_signature_add_parameter(sig, param_names[i], strlen(param_names[i]), param_types[i],
+		                                                   nullptr, DUCKDB_V2_FUNCTION_PARAMETER_KIND_STANDARD,
+		                                                   nullptr) == DUCKDB_V2_ERROR_NONE);
+	}
+	REQUIRE(duckdb_v2_function_signature_set_return_type(sig, blob, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_exec_callback(function, BlockXorDecompressExec, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	const std::string codec = "blockxor";
+	duckdb_v2_value_handle codec_value = nullptr;
+	REQUIRE(duckdb_v2_value_create_varchar(fx.factory, codec.data(), codec.size(), &codec_value, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	const std::string codec_property = "duckdb.compression.codec";
+	REQUIRE(duckdb_v2_scalar_function_set_generic_property(function, codec_property.data(), codec_property.size(),
+	                                                       codec_value, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_scalar_function_destroy(&function);
+	duckdb_v2_value_destroy(&codec_value);
+	duckdb_v2_logical_type_destroy(&blob);
+	duckdb_v2_logical_type_destroy(&ubigint);
+}
+
+//! What happened to the blocks of one codec
+struct BlockOutcome {
+	bool created = false;
+	bool round_trip = false;
+	bool short_refused = false;
+	bool overflow_refused = false;
+	std::string short_message;
+	std::string overflow_message;
+	bool stream_refused = false;
+	std::string stream_message;
+	bool level_set = false;
+	bool leveled_round_trip = false;
+};
+
+struct BlockProbe {
+	BlockOutcome gzip;
+	BlockOutcome zstd;
+	BlockOutcome xor_codec;
+	BlockOutcome block_xor;
+	bool unknown_refused = false;
+	bool null_block_refused = false;
+	bool null_output_refused = false;
+	bool level_without_level_refused = false;
+	bool frames_stay_valid = false;
+};
+BlockProbe block_probe;
+
+std::string TakeMessage(duckdb_v2_error_info_handle &err) {
+	std::string message;
+	const char *text = nullptr;
+	idx_t length = 0;
+	if (err && duckdb_v2_error_info_get_text(err, &text, &length) == DUCKDB_V2_ERROR_NONE && text) {
+		message.assign(text, length);
+	}
+	duckdb_v2_error_info_destroy(&err);
+	return message;
+}
+
+//! Decompresses `block` with exactly, one fewer and one more byte than `text` has
+void CheckBlockSizes(duckdb_v2_file_decompressor_handle decompressor, const std::string &block, const std::string &text,
+                     BlockOutcome &outcome) {
+	auto in = reinterpret_cast<const uint8_t *>(block.data());
+	std::vector<uint8_t> out(text.size() + 1);
+	outcome.round_trip = duckdb_v2_file_decompressor_decompress_block(decompressor, in, block.size(), out.data(),
+	                                                                  text.size(), nullptr) == DUCKDB_V2_ERROR_NONE &&
+	                     std::string(reinterpret_cast<const char *>(out.data()), text.size()) == text;
+	duckdb_v2_error_info_handle refusal = nullptr;
+	outcome.short_refused =
+	    duckdb_v2_file_decompressor_decompress_block(decompressor, in, block.size(), out.data(), text.size() + 1,
+	                                                 &refusal) != DUCKDB_V2_ERROR_NONE;
+	outcome.short_message = TakeMessage(refusal);
+	outcome.overflow_refused =
+	    duckdb_v2_file_decompressor_decompress_block(decompressor, in, block.size(), out.data(), text.size() - 1,
+	                                                 &refusal) != DUCKDB_V2_ERROR_NONE;
+	outcome.overflow_message = TakeMessage(refusal);
+}
+
+//! Compresses the text as a block with the compression as named, then decompresses it
+void ProbeBuiltInBlocks(duckdb_v2_context_handle context, const std::string &compression, const std::string &text,
+                        int32_t level, BlockOutcome &outcome) {
+	const std::string path = "page.bin";
+	duckdb_v2_file_compressor_handle compressor = nullptr;
+	duckdb_v2_file_decompressor_handle decompressor = nullptr;
+	if (duckdb_v2_file_compressor_create(context, compression.data(), compression.size(), path.data(), path.size(),
+	                                     &compressor, nullptr) != DUCKDB_V2_ERROR_NONE ||
+	    !compressor ||
+	    duckdb_v2_file_decompressor_create(context, compression.data(), compression.size(), path.data(), path.size(),
+	                                       &decompressor, nullptr) != DUCKDB_V2_ERROR_NONE ||
+	    !decompressor) {
+		duckdb_v2_file_compressor_destroy(&compressor);
+		return;
+	}
+	outcome.created = true;
+	const uint8_t *output = nullptr;
+	idx_t output_size = 0;
+	if (duckdb_v2_file_compressor_compress_block(compressor, reinterpret_cast<const uint8_t *>(text.data()),
+	                                             text.size(), nullptr) == DUCKDB_V2_ERROR_NONE &&
+	    duckdb_v2_file_compressor_get_output(compressor, &output, &output_size, nullptr) == DUCKDB_V2_ERROR_NONE) {
+		CheckBlockSizes(decompressor, std::string(reinterpret_cast<const char *>(output), output_size), text, outcome);
+	}
+	outcome.level_set = duckdb_v2_file_compressor_set_level(compressor, level, nullptr) == DUCKDB_V2_ERROR_NONE;
+	if (outcome.level_set &&
+	    duckdb_v2_file_compressor_compress_block(compressor, reinterpret_cast<const uint8_t *>(text.data()),
+	                                             text.size(), nullptr) == DUCKDB_V2_ERROR_NONE &&
+	    duckdb_v2_file_compressor_get_output(compressor, &output, &output_size, nullptr) == DUCKDB_V2_ERROR_NONE) {
+		std::vector<uint8_t> out(text.size());
+		outcome.leveled_round_trip =
+		    duckdb_v2_file_decompressor_decompress_block(decompressor, output, output_size, out.data(), out.size(),
+		                                                 nullptr) == DUCKDB_V2_ERROR_NONE &&
+		    std::string(reinterpret_cast<const char *>(out.data()), out.size()) == text;
+	}
+	duckdb_v2_file_compressor_destroy(&compressor);
+	duckdb_v2_file_decompressor_destroy(&decompressor);
+}
+
+//! Decompresses an xor-encoded text as a block with the compression as named
+void ProbeXorBlocks(duckdb_v2_context_handle context, const std::string &compression, const std::string &text,
+                    BlockOutcome &outcome) {
+	const std::string path = "page.bin";
+	duckdb_v2_file_decompressor_handle decompressor = nullptr;
+	if (duckdb_v2_file_decompressor_create(context, compression.data(), compression.size(), path.data(), path.size(),
+	                                       &decompressor, nullptr) != DUCKDB_V2_ERROR_NONE ||
+	    !decompressor) {
+		return;
+	}
+	outcome.created = true;
+	std::string block = text;
+	for (auto &c : block) {
+		c = static_cast<char>(static_cast<uint8_t>(c) ^ XOR_KEY);
+	}
+	CheckBlockSizes(decompressor, block, text, outcome);
+	duckdb_v2_error_info_handle refusal = nullptr;
+	outcome.stream_refused = duckdb_v2_file_decompressor_start_stream(decompressor, &refusal) != DUCKDB_V2_ERROR_NONE;
+	outcome.stream_message = TakeMessage(refusal);
+	duckdb_v2_file_decompressor_destroy(&decompressor);
+}
+
+void BlockProbeBind(duckdb_v2_function_bind_info_handle, duckdb_v2_table_function_bind_info_handle result,
+                    duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_factory_handle factory = nullptr;
+	duckdb_v2_context_get_factory(context, &factory, nullptr);
+	duckdb_v2_logical_type_handle bigint = nullptr;
+	if (duckdb_v2_factory_create_type_from_id(factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT, nullptr, nullptr, nullptr, 0,
+	                                          &bigint, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto rc = duckdb_v2_table_function_bind_add_result_column(result, "i", 1, bigint, err);
+	duckdb_v2_logical_type_destroy(&bigint);
+	if (rc != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &probe = block_probe;
+	const auto text = CodecProbeText();
+	// names resolve as COPY takes them, whatever their case
+	ProbeBuiltInBlocks(context, "GZIP", text, 9, probe.gzip);
+	ProbeBuiltInBlocks(context, "Zstd", text, 19, probe.zstd);
+	ProbeXorBlocks(context, "XOR", text, probe.xor_codec);
+	ProbeXorBlocks(context, "BlockXor", text, probe.block_xor);
+
+	const std::string path = "page.bin";
+	const std::string unknown = "nosuchcodec";
+	duckdb_v2_file_decompressor_handle decompressor = nullptr;
+	duckdb_v2_error_info_handle refusal = nullptr;
+	probe.unknown_refused =
+	    duckdb_v2_file_decompressor_create(context, unknown.data(), unknown.size(), path.data(), path.size(),
+	                                       &decompressor, &refusal) != DUCKDB_V2_ERROR_NONE &&
+	    !decompressor;
+	duckdb_v2_error_info_destroy(&refusal);
+
+	const std::string gzip = "gzip";
+	duckdb_v2_file_compressor_handle compressor = nullptr;
+	if (duckdb_v2_file_decompressor_create(context, gzip.data(), gzip.size(), path.data(), path.size(), &decompressor,
+	                                       nullptr) == DUCKDB_V2_ERROR_NONE &&
+	    decompressor) {
+		uint8_t out[4];
+		probe.null_block_refused = duckdb_v2_file_decompressor_decompress_block(decompressor, nullptr, 4, out, 4,
+		                                                                        &refusal) != DUCKDB_V2_ERROR_NONE;
+		duckdb_v2_error_info_destroy(&refusal);
+		probe.null_output_refused = duckdb_v2_file_decompressor_decompress_block(decompressor, out, 4, nullptr, 4,
+		                                                                         &refusal) != DUCKDB_V2_ERROR_NONE;
+		duckdb_v2_error_info_destroy(&refusal);
+		duckdb_v2_file_decompressor_destroy(&decompressor);
+	}
+	// a compressor that wrote a block still writes the frames of a file
+	if (duckdb_v2_file_compressor_create(context, gzip.data(), gzip.size(), path.data(), path.size(), &compressor,
+	                                     nullptr) == DUCKDB_V2_ERROR_NONE &&
+	    compressor &&
+	    duckdb_v2_file_decompressor_create(context, gzip.data(), gzip.size(), path.data(), path.size(), &decompressor,
+	                                       nullptr) == DUCKDB_V2_ERROR_NONE &&
+	    decompressor) {
+		const uint8_t *output = nullptr;
+		idx_t output_size = 0;
+		bool finished = false;
+		if (duckdb_v2_file_compressor_compress_block(compressor, reinterpret_cast<const uint8_t *>(text.data()),
+		                                             text.size(), nullptr) == DUCKDB_V2_ERROR_NONE &&
+		    duckdb_v2_file_compressor_compress(compressor, reinterpret_cast<const uint8_t *>(text.data()), text.size(),
+		                                       nullptr) == DUCKDB_V2_ERROR_NONE &&
+		    duckdb_v2_file_compressor_get_output(compressor, &output, &output_size, nullptr) == DUCKDB_V2_ERROR_NONE) {
+			probe.frames_stay_valid =
+			    CodecDecodeAll(decompressor, std::string(reinterpret_cast<const char *>(output), output_size), 97,
+			                   finished) == text &&
+			    finished;
+		}
+	}
+	duckdb_v2_file_compressor_destroy(&compressor);
+	duckdb_v2_file_decompressor_destroy(&decompressor);
+}
+
+} // namespace
+
+TEST_CASE("V2 file compression: decompress and compress blocks of a known size", "[capi_v2][file_compression]") {
+	EnvFixture fx;
+	RegisterXorCodec(fx);
+	RegisterBlockXorCodec(fx);
+	duckdb_v2_table_function_handle function = nullptr;
+	REQUIRE(TestCreateTable(fx.factory, &function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_name(function, "block_probe", 11, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(function, BlockProbeBind, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_exec_callback(TestSourceOf(function), CodecProbeExec, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(TestRegisterTable(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	TestDestroyTable(&function);
+
+	block_probe = BlockProbe {};
+	REQUIRE(RunSql(fx.conn, "SELECT * FROM block_probe()") == DUCKDB_V2_ERROR_NONE);
+	auto &probe = block_probe;
+	for (auto outcome : {&probe.gzip, &probe.zstd, &probe.xor_codec, &probe.block_xor}) {
+		INFO("short: " << outcome->short_message << " overflow: " << outcome->overflow_message);
+		REQUIRE(outcome->created);
+		REQUIRE(outcome->round_trip);
+		REQUIRE(outcome->short_refused);
+		REQUIRE(outcome->overflow_refused);
+		REQUIRE_FALSE(outcome->short_message.empty());
+		REQUIRE_FALSE(outcome->overflow_message.empty());
+	}
+	// built-in codecs take a level
+	REQUIRE(probe.gzip.level_set);
+	REQUIRE(probe.gzip.leveled_round_trip);
+	REQUIRE(probe.zstd.level_set);
+	REQUIRE(probe.zstd.leveled_round_trip);
+	// the streaming codec decompresses a stream too, the block-only codec does not
+	REQUIRE_FALSE(probe.xor_codec.stream_refused);
+	REQUIRE(probe.block_xor.stream_refused);
+	REQUIRE(probe.block_xor.stream_message.find("only decompresses blocks") != std::string::npos);
+	REQUIRE(probe.unknown_refused);
+	REQUIRE(probe.null_block_refused);
+	REQUIRE(probe.null_output_refused);
+	REQUIRE(probe.frames_stay_valid);
+
+	// the stream decoder of the codec reports the size it found
+	REQUIRE(probe.xor_codec.short_message.find("instead of") != std::string::npos);
+	REQUIRE(probe.xor_codec.overflow_message.find("more than") != std::string::npos);
+}
+
 } // namespace test_capi_v2

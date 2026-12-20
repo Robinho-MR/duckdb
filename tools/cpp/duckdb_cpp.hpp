@@ -906,6 +906,11 @@ public:
 	/// Whether the stream was decoded to its end and verified.
 	auto IsFinished() const -> bool;
 
+	/// Decompresses one complete compressed block into exactly `out_size` bytes, independent of the stream. Works for
+	/// codecs that only decompress blocks of a known size (e.g. snappy).
+	/// @throws Exception If the block is invalid, or decompresses to fewer or more than `out_size` bytes.
+	auto DecompressBlock(const uint8_t *in, idx_t in_size, uint8_t *out, idx_t out_size) -> void;
+
 private:
 	explicit FileDecompressor(void *impl);
 };
@@ -932,6 +937,14 @@ public:
 	/// Compresses the data as a stream of its own and returns the compressed bytes, which stay valid until the next
 	/// call. The data is compressed as frames of the codec's frame size, which a reader can decompress in parallel.
 	auto Compress(const uint8_t *data, idx_t size) -> std::pair<const uint8_t *, idx_t>;
+
+	/// Compresses the data as one complete block, not split into frames, and returns the compressed bytes, which stay
+	/// valid until the next call. The compressor owns the output, which grows to the compressed size.
+	auto CompressBlock(const uint8_t *data, idx_t size) -> std::pair<const uint8_t *, idx_t>;
+
+	/// Compresses with the given level from now on.
+	/// @throws Exception If the codec takes no level.
+	auto SetLevel(int32_t level) -> void;
 
 private:
 	explicit FileCompressor(void *impl);
