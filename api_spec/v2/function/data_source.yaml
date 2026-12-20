@@ -616,6 +616,78 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  data_source_init_global_get_filter_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Returns the number of filter predicates the scan that is starting applies to a single column of its output.
+
+      These are the predicates the filter pushdown callback is offered as the scan starts (see
+      `[[table_function_set_filter_pushdown_callback]]`): the static predicates of the query and the dynamic ones the
+      engine derives while the query runs, such as the bound of an `ORDER BY ... LIMIT` or the keys of a hash join
+      build. They are only available to a function that has a filter pushdown callback and projection pushdown (see
+      `[[table_function_set_projection_pushdown]]`), and the count is `0` otherwise: the engine keys each predicate by a
+      position in the scan's column list, which only projection pushdown hands to the function. The engine applies every
+      one of them to the rows the function produces, so a function uses them only to skip what no row can match, e.g.
+      the row groups whose statistics rule a predicate out (see `[[expression_check_statistics]]`). Valid indices for
+      `[[data_source_init_global_get_filter]]` are `0` up to (but excluding) this count.
+    parameters:
+      info:
+        type: data_source_init_global_info
+        description: The global init info handle.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of predicates.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  data_source_init_global_get_filter:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Retrieves the filter predicate at the given index, and the column of the scan it applies to.
+
+      The predicate is a bound expression evaluating to `BOOLEAN` whose column references all refer to that column:
+      `[[expression_column_ref_get_index]]` yields its position in the scan's output, the index
+      `[[data_source_init_global_get_column_index]]` resolves. Unlike the predicates of the filter pushdown callback, it
+      is valid until the global state of the scan is destroyed, so the exec and claim callbacks of every thread may keep
+      using it. A dynamic predicate reads its current value whenever it is evaluated: checking it against the statistics
+      of a batch as the batch is claimed (`[[expression_check_statistics]]`) rules out what the query can no longer use,
+      e.g. the batches past the current bound of an `ORDER BY ... LIMIT`. Evaluating the same predicate from several
+      threads at once is safe, also while the engine changes the value of a dynamic predicate.
+
+      The predicates cannot be accepted: the engine keeps applying each of them to the rows the function produces, so a
+      function may skip rows no predicate can match but never has to. Fails if the index is out of bounds.
+    parameters:
+      info:
+        type: data_source_init_global_info
+        description: The global init info handle.
+      index:
+        type: idx
+        description: The index of the predicate to retrieve.
+      filter:
+        type: expression
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the borrowed predicate, valid until the global state of the scan is destroyed.
+      column:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the position, in the scan's output, of the column the predicate applies to.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   data_source_init_local_get_user_data:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-09-01"]

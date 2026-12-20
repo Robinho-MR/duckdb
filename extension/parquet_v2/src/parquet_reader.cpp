@@ -1286,6 +1286,8 @@ template <class P, class CONV>
 class TypedColumnReader : public PrimitiveColumnReader {
 public:
 	using OUT = typename CONV::OUT;
+	//! vector<bool> has no data(), so booleans are kept as bytes
+	using STORE_T = typename std::conditional<std::is_same<OUT, bool>::value, uint8_t, OUT>::type;
 
 	TypedColumnReader(ParquetFile &file, const ParquetColumnSchema &schema, const ParquetOptions &options)
 	    : PrimitiveColumnReader(file, schema, options) {
@@ -1310,8 +1312,15 @@ protected:
 
 	void ReadValues(idx_t count, const uint8_t *defines, idx_t valid_count, cxx::Vector &result,
 	                idx_t result_offset) override {
-		converted.resize(valid_count);
 		row_storage.clear();
+		if constexpr (DIRECT) {
+			if (!defines && encoding != PageEncoding::DECODED_STRINGS && encoding != PageEncoding::RLE_BOOLEAN) {
+				// every row is valid: decode straight into the result
+				ReadDirect(valid_count, result.GetDataMutable<OUT>() + result_offset);
+				return;
+			}
+		}
+		converted.resize(valid_count);
 		switch (encoding) {
 		case PageEncoding::DICTIONARY:
 			indexes.resize(valid_count);
@@ -1360,6 +1369,33 @@ protected:
 	}
 
 private:
+	//! The values are written to the result as they are converted, without a NULL to place
+	static constexpr bool DIRECT = std::is_same<STORE_T, OUT>::value && !std::is_same<OUT, string_view>::value &&
+	                               !std::is_same<OUT, Int96Struct>::value;
+
+	void ReadDirect(idx_t count, OUT *out) {
+		if (encoding == PageEncoding::DICTIONARY) {
+			indexes.resize(count);
+			ReadDictionaryIndexes(indexes.data(), count, dictionary.size());
+			auto dict = dictionary.data();
+			for (idx_t i = 0; i < count; i++) {
+				out[i] = dict[indexes[i]];
+			}
+			return;
+		}
+		D_ASSERT(encoding == PageEncoding::PLAIN);
+		if constexpr (std::is_same<CONV, Identity<P>>::value) {
+			PlainDecoder<P>::Decode(plain_values, plain_bit_pos, schema, out, count);
+		} else {
+			physical.resize(count);
+			PlainDecoder<P>::Decode(plain_values, plain_bit_pos, schema, physical.data(), count);
+			auto state = MakeState(row_storage);
+			for (idx_t i = 0; i < count; i++) {
+				out[i] = CONV::Convert(physical[i], state);
+			}
+		}
+	}
+
 	void WriteInt96Structs(cxx::Vector &result, idx_t offset, const Int96Struct *values, const uint8_t *defines,
 	                       idx_t count) {
 		auto date_vector = result.GetChild(0);
@@ -1386,8 +1422,7 @@ private:
 	}
 
 	bool is_json = false;
-	//! vector<bool> has no data(), so booleans are kept as bytes
-	using STORE = typename std::conditional<std::is_same<OUT, bool>::value, uint8_t, OUT>::type;
+	using STORE = STORE_T;
 	vector<STORE> dictionary;
 	std::deque<string> dictionary_storage;
 	vector<P> physical;

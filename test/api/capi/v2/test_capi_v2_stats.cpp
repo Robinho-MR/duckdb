@@ -1,5 +1,6 @@
 #include "test_capi_v2.hpp"
 
+#include <atomic>
 #include <cstring>
 #include <initializer_list>
 #include <string>
@@ -1967,6 +1968,337 @@ TEST_CASE("V2 stats: the output of stats() sets the statistics it shows", "[capi
 		duckdb_v2_stats_destroy(&stats);
 		duckdb_v2_value_destroy(&shown);
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Scan-lifetime filters: a table function of 10 batches of 100 rows (i = 0 .. 999) takes the predicates of the scan
+// at global init, keeps them, and checks them against the bounds of every batch as it reaches it. A batch they rule
+// out is skipped. The engine applies every predicate to what the function produces, so the results are those of a
+// full scan however much is skipped.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr idx_t SCAN_BATCHES = 10;
+constexpr idx_t SCAN_BATCH_ROWS = 100;
+
+struct ScanFilterMode {
+	// Whether the function skips the batches the predicates rule out
+	bool prune = true;
+	// The threads that may scan the function
+	idx_t max_threads = 1;
+};
+
+struct ScanFilterObserved {
+	std::atomic<idx_t> filter_count {0};
+	std::atomic<idx_t> skipped {0};
+	std::atomic<idx_t> produced {0};
+	std::atomic<idx_t> check_errors {0};
+	std::atomic<idx_t> column_mismatches {0};
+	DUCKDB_V2_ERROR out_of_bounds_rc = DUCKDB_V2_ERROR_NONE;
+};
+
+ScanFilterObserved g_sf;
+
+void ResetScanFilterObserved() {
+	g_sf.filter_count = 0;
+	g_sf.skipped = 0;
+	g_sf.produced = 0;
+	g_sf.check_errors = 0;
+	g_sf.column_mismatches = 0;
+	g_sf.out_of_bounds_rc = DUCKDB_V2_ERROR_NONE;
+}
+
+struct ScanFilterGlobal {
+	std::atomic<idx_t> next_batch {0};
+	std::vector<duckdb_v2_expression_handle> filters;
+	bool prune = true;
+};
+
+void DeleteScanFilterGlobal(void *p) {
+	delete static_cast<ScanFilterGlobal *>(p);
+}
+
+void ScanFilterBindCb(duckdb_v2_function_bind_info_handle, duckdb_v2_table_function_bind_info_handle result,
+                      duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_factory_handle factory = nullptr;
+	duckdb_v2_logical_type_handle integer = nullptr;
+	if (duckdb_v2_context_get_factory(context, &factory, err) == DUCKDB_V2_ERROR_NONE &&
+	    duckdb_v2_factory_create_type_from_id(factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER, nullptr, nullptr, nullptr, 0,
+	                                          &integer, err) == DUCKDB_V2_ERROR_NONE) {
+		duckdb_v2_table_function_bind_add_result_column(result, "i", 1, integer, err);
+		duckdb_v2_table_function_bind_set_cardinality(result, SCAN_BATCHES * SCAN_BATCH_ROWS, true, err);
+	}
+	duckdb_v2_logical_type_destroy(&integer);
+}
+
+void ScanFilterInitGlobalCb(duckdb_v2_data_source_init_global_info_handle info, duckdb_v2_context_handle,
+                            duckdb_v2_error_info_handle *err) {
+	void *user_data = nullptr;
+	idx_t count = 0;
+	if (duckdb_v2_data_source_init_global_get_user_data(info, &user_data, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_init_global_get_filter_count(info, &count, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &mode = *static_cast<ScanFilterMode *>(user_data);
+	auto global = new ScanFilterGlobal();
+	global->prune = mode.prune;
+	for (idx_t i = 0; i < count; i++) {
+		duckdb_v2_expression_handle filter = nullptr;
+		idx_t column = 999;
+		if (duckdb_v2_data_source_init_global_get_filter(info, i, &filter, &column, err) != DUCKDB_V2_ERROR_NONE) {
+			delete global;
+			return;
+		}
+		// the function has one column, at position 0 of the scan
+		if (column != 0) {
+			g_sf.column_mismatches++;
+		}
+		global->filters.push_back(filter);
+	}
+	g_sf.filter_count = count;
+	duckdb_v2_expression_handle past_end = nullptr;
+	idx_t past_end_column = 0;
+	g_sf.out_of_bounds_rc =
+	    duckdb_v2_data_source_init_global_get_filter(info, count, &past_end, &past_end_column, nullptr);
+	duckdb_v2_data_source_init_global_set_max_threads(info, mode.max_threads, err);
+	duckdb_v2_opaque state = {global, DeleteScanFilterGlobal, nullptr};
+	duckdb_v2_data_source_init_global_set_global_state(info, &state, err);
+}
+
+//! Whether the predicates the scan kept rule out every row of a batch, with their values at this point
+bool BatchRuledOut(duckdb_v2_context_handle context, const ScanFilterGlobal &global, idx_t batch) {
+	duckdb_v2_factory_handle factory = nullptr;
+	if (!global.prune || duckdb_v2_context_get_factory(context, &factory, nullptr) != DUCKDB_V2_ERROR_NONE) {
+		return false;
+	}
+	const auto min = static_cast<int32_t>(batch * SCAN_BATCH_ROWS);
+	auto stats = IntStats(factory, min, min + static_cast<int32_t>(SCAN_BATCH_ROWS) - 1, nullptr);
+	bool ruled_out = false;
+	for (auto filter : global.filters) {
+		DUCKDB_V2_FILTER_PROPAGATE_RESULT outcome = DUCKDB_V2_FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE;
+		if (duckdb_v2_expression_check_statistics(context, filter, stats, &outcome, nullptr) != DUCKDB_V2_ERROR_NONE) {
+			g_sf.check_errors++;
+			continue;
+		}
+		if (outcome == DUCKDB_V2_FILTER_PROPAGATE_RESULT_ALWAYS_FALSE ||
+		    outcome == DUCKDB_V2_FILTER_PROPAGATE_RESULT_FALSE_OR_NULL) {
+			ruled_out = true;
+			break;
+		}
+	}
+	duckdb_v2_stats_destroy(&stats);
+	return ruled_out;
+}
+
+void ScanFilterExecCb(duckdb_v2_data_source_exec_info_handle info, duckdb_v2_context_handle context,
+                      duckdb_v2_error_info_handle *err) {
+	void *global_ptr = nullptr;
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	duckdb_v2_vector_handle vec = nullptr;
+	if (duckdb_v2_data_source_exec_get_global_state(info, &global_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_exec_get_output_chunk(info, &chunk, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_chunk_get_vector(chunk, 0, &vec, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &global = *static_cast<ScanFilterGlobal *>(global_ptr);
+	while (true) {
+		auto batch = global.next_batch++;
+		if (batch >= SCAN_BATCHES) {
+			duckdb_v2_vector_set_size(vec, 0, err);
+			return;
+		}
+		if (BatchRuledOut(context, global, batch)) {
+			g_sf.skipped++;
+			continue;
+		}
+		void *raw = nullptr;
+		if (duckdb_v2_vector_set_size(vec, SCAN_BATCH_ROWS, err) != DUCKDB_V2_ERROR_NONE ||
+		    duckdb_v2_vector_get_data_mutable(vec, &raw, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		for (idx_t row = 0; row < SCAN_BATCH_ROWS; row++) {
+			static_cast<int32_t *>(raw)[row] = static_cast<int32_t>(batch * SCAN_BATCH_ROWS + row);
+		}
+		g_sf.produced++;
+		return;
+	}
+}
+
+void ScanFilterPushdownCb(duckdb_v2_table_function_filter_pushdown_info_handle, duckdb_v2_context_handle,
+                          duckdb_v2_error_info_handle *) {
+	// accepts nothing: the predicates are read at global init
+}
+
+void RegisterScanFilter(duckdb_v2_connection_handle conn, const char *name, ScanFilterMode *mode,
+                        bool with_pushdown = true, bool projection_pushdown = true) {
+	duckdb_v2_table_function_handle function = nullptr;
+	REQUIRE(TestCreateTable(FactoryOf(conn), &function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_name(function, name, std::strlen(name), nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_opaque user_data = {mode, nullptr, nullptr};
+	REQUIRE(duckdb_v2_table_function_set_user_data(function, &user_data, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(function, ScanFilterBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_init_global_callback(TestSourceOf(function), ScanFilterInitGlobalCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_exec_callback(TestSourceOf(function), ScanFilterExecCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_projection_pushdown(function, projection_pushdown, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	if (with_pushdown) {
+		REQUIRE(duckdb_v2_table_function_set_filter_pushdown_callback(function, ScanFilterPushdownCb, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+	}
+	REQUIRE(TestRegisterTable(conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	TestDestroyTable(&function);
+}
+
+} // namespace
+
+TEST_CASE("V2 scan filters: static predicates are kept for the whole scan", "[capi_v2][stats][scan_filters]") {
+	EnvFixture fx;
+	static ScanFilterMode mode;
+	RegisterScanFilter(fx.conn, "sf_static", &mode);
+
+	// i >= 950 rules out every batch but the last
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_static() WHERE i >= 950") == 50);
+	REQUIRE(g_sf.filter_count >= 1);
+	REQUIRE(g_sf.column_mismatches == 0);
+	REQUIRE(g_sf.check_errors == 0);
+	REQUIRE(g_sf.skipped == SCAN_BATCHES - 1);
+	REQUIRE(g_sf.out_of_bounds_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+
+	// IN: only the batches holding 205 and 950 can match
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT sum(i)::BIGINT FROM sf_static() WHERE i IN (205, 950)") == 1155);
+	REQUIRE(g_sf.skipped == SCAN_BATCHES - 2);
+
+	// OR: whatever the statistics can tell, the result is that of a full scan
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_static() WHERE i < 50 OR i > 960") == 89);
+	REQUIRE(g_sf.check_errors == 0);
+
+	// NULL: no batch holds a NULL, so IS NULL rules out all of them, IS NOT NULL none
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_static() WHERE i IS NULL") == 0);
+	REQUIRE(g_sf.produced + g_sf.skipped == SCAN_BATCHES);
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_static() WHERE i IS NOT NULL") == 1000);
+	REQUIRE(g_sf.skipped == 0);
+	// a NULL in an IN list matches nothing, the other candidates still do
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_static() WHERE i IN (NULL, 3)") == 1);
+
+	// without predicates there is nothing to get
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_static()") == 1000);
+	REQUIRE(g_sf.filter_count == 0);
+	REQUIRE(g_sf.out_of_bounds_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+}
+
+TEST_CASE("V2 scan filters: the engine applies every predicate", "[capi_v2][stats][scan_filters]") {
+	EnvFixture fx;
+	// a function that skips nothing produces every row: the engine still filters them
+	static ScanFilterMode no_prune {false};
+	RegisterScanFilter(fx.conn, "sf_no_prune", &no_prune);
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_no_prune() WHERE i >= 950") == 50);
+	REQUIRE(g_sf.produced == SCAN_BATCHES);
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_no_prune() WHERE i % 7 = 0 AND i < 500") == 72);
+
+	// a function without a filter pushdown callback is given no predicates
+	static ScanFilterMode mode;
+	RegisterScanFilter(fx.conn, "sf_no_pushdown", &mode, false);
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_no_pushdown() WHERE i >= 950") == 50);
+	REQUIRE(g_sf.filter_count == 0);
+	REQUIRE(g_sf.skipped == 0);
+
+	// nor is a function without projection pushdown
+	RegisterScanFilter(fx.conn, "sf_no_projection", &mode, true, false);
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_no_projection() WHERE i >= 950") == 50);
+	REQUIRE(g_sf.filter_count == 0);
+	REQUIRE(g_sf.skipped == 0);
+}
+
+TEST_CASE("V2 scan filters: dynamic predicates read their current value", "[capi_v2][stats][scan_filters]") {
+	EnvFixture fx;
+	StatsExec(fx.conn, "SET threads = 1");
+	static ScanFilterMode mode;
+	RegisterScanFilter(fx.conn, "sf_dynamic", &mode);
+
+	// ORDER BY ... LIMIT: once the first batch is read, the bound rules out every later batch
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT sum(i)::BIGINT FROM (SELECT i FROM sf_dynamic() ORDER BY i LIMIT 5)") == 10);
+	REQUIRE(g_sf.filter_count >= 1);
+	REQUIRE(g_sf.check_errors == 0);
+	// the bound is published as the Top-N sinks the batches it gets, so the batches read after that are skipped
+	REQUIRE(g_sf.skipped >= 1);
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT sum(i)::BIGINT FROM (SELECT i FROM sf_dynamic() ORDER BY i DESC LIMIT 2)") ==
+	        1997);
+
+	// a hash join: the keys of its build side are a predicate of the probe scan, known as the probe starts
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn,
+	                      "SELECT count(*) FROM sf_dynamic() s JOIN (VALUES (205), (207)) v(x) ON s.i = v.x") == 2);
+	REQUIRE(g_sf.check_errors == 0);
+	REQUIRE(g_sf.skipped == SCAN_BATCHES - 1);
+}
+
+TEST_CASE("V2 scan filters: threads check the predicates concurrently", "[capi_v2][stats][scan_filters]") {
+	EnvFixture fx;
+	StatsExec(fx.conn, "SET threads = 4");
+	static ScanFilterMode mode {true, 4};
+	RegisterScanFilter(fx.conn, "sf_threads", &mode);
+	for (idx_t round = 0; round < 20; round++) {
+		ResetScanFilterObserved();
+		REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_threads() WHERE i >= 950") == 50);
+		REQUIRE(g_sf.skipped == SCAN_BATCHES - 1);
+		REQUIRE(StatsQueryI64(fx.conn, "SELECT sum(i)::BIGINT FROM (SELECT i FROM sf_threads() ORDER BY i LIMIT 5)") ==
+		        10);
+		REQUIRE(StatsQueryI64(fx.conn,
+		                      "SELECT count(*) FROM sf_threads() s JOIN (VALUES (205), (207)) v(x) ON s.i = v.x") == 2);
+		REQUIRE(g_sf.check_errors == 0);
+	}
+}
+
+TEST_CASE("V2 scan filters: late materialization requires file_row_number", "[capi_v2][stats][scan_filters]") {
+	EnvFixture fx;
+	static ScanFilterMode mode;
+	for (bool with_row_number : {false, true}) {
+		duckdb_v2_table_function_handle function = nullptr;
+		REQUIRE(TestCreateTable(FactoryOf(fx.conn), &function, nullptr) == DUCKDB_V2_ERROR_NONE);
+		const char *name = with_row_number ? "sf_lm_row_number" : "sf_lm_no_row_number";
+		REQUIRE(duckdb_v2_table_function_set_name(function, name, std::strlen(name), nullptr) == DUCKDB_V2_ERROR_NONE);
+		duckdb_v2_opaque user_data = {&mode, nullptr, nullptr};
+		REQUIRE(duckdb_v2_table_function_set_user_data(function, &user_data, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_table_function_set_bind_callback(function, ScanFilterBindCb, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_data_source_set_exec_callback(TestSourceOf(function), ScanFilterExecCb, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_table_function_set_projection_pushdown(function, true, nullptr) == DUCKDB_V2_ERROR_NONE);
+		if (with_row_number) {
+			REQUIRE(duckdb_v2_table_function_add_virtual_column(
+			            function, DUCKDB_V2_TABLE_VIRTUAL_COLUMN_FILE_ROW_NUMBER, nullptr) == DUCKDB_V2_ERROR_NONE);
+		}
+		REQUIRE(duckdb_v2_table_function_set_late_materialization(function, true, nullptr) == DUCKDB_V2_ERROR_NONE);
+		duckdb_v2_error_info_handle err = nullptr;
+		auto rc = TestRegisterTable(fx.conn, function, &err);
+		if (with_row_number) {
+			REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
+		} else {
+			REQUIRE(rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+			const char *text = nullptr;
+			idx_t text_length = 0;
+			REQUIRE(duckdb_v2_error_info_get_text(err, &text, &text_length) == DUCKDB_V2_ERROR_NONE);
+			REQUIRE(std::string(text, text_length).find("file_row_number") != std::string::npos);
+		}
+		duckdb_v2_error_info_destroy(&err);
+		TestDestroyTable(&function);
+	}
+	REQUIRE(duckdb_v2_table_function_set_late_materialization(nullptr, true, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 }
 
 } // namespace test_capi_v2

@@ -2443,6 +2443,11 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_context_crypto_random_bytes)
 	(duckdb_v2_context_handle context, uint8_t *data, idx_t length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_data_source_init_global_get_filter)
+	(duckdb_v2_data_source_init_global_info_handle info, idx_t index, duckdb_v2_expression_handle *filter,
+	 idx_t *column, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_data_source_init_global_get_filter_count)
+	(duckdb_v2_data_source_init_global_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_file_compressor_compress_block)
 	(duckdb_v2_file_compressor_handle compressor, const uint8_t *data, idx_t size, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_file_compressor_set_level)
@@ -2465,6 +2470,8 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_partition_stats_set_partition_data)
 	(duckdb_v2_table_function_partition_stats_info_handle info, void *data, duckdb_v2_opaque_destroy_fn destroy,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_late_materialization)
+	(duckdb_v2_table_function_handle function, bool enable, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_stats_get_partition_data)
 	(duckdb_v2_table_function_stats_info_handle info, void **data, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_stats_set_min_max_exact)
@@ -5598,6 +5605,13 @@ typedef struct {
 #define duckdb_v2_context_crypto_random_bytes duckdb_ext_api.duckdb_v2_context_crypto_random_bytes
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_data_source_init_global_get_filter duckdb_ext_api.duckdb_v2_data_source_init_global_get_filter
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_data_source_init_global_get_filter_count                                                             \
+	duckdb_ext_api.duckdb_v2_data_source_init_global_get_filter_count
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_file_compressor_compress_block duckdb_ext_api.duckdb_v2_file_compressor_compress_block
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -5626,6 +5640,10 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_partition_stats_set_partition_data                                                    \
 	duckdb_ext_api.duckdb_v2_table_function_partition_stats_set_partition_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_set_late_materialization                                                              \
+	duckdb_ext_api.duckdb_v2_table_function_set_late_materialization
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_stats_get_partition_data                                                              \

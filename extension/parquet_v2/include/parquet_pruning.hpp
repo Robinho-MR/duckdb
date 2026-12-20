@@ -42,20 +42,45 @@ struct ParquetRowGroupPlan {
 	//! The rows that may match, when the page index ruled some out; the other rows are skipped
 	vector<ParquetRowRange> row_ranges;
 	bool page_index_active = false;
+	//! Whether the bloom filters and the page index, which are read from the file, are still to be checked (see
+	//! FinishParquetRowGroupPlan)
+	bool io_pending = false;
+	//! What the statistics found for each predicate, which the bloom filters build on
+	vector<cxx::FilterPropagateResult> statistics_results;
 	//! The pages of the column chunks (by leaf column ordinal) the scan reads, to jump over the pages skipped rows are
 	//! in
 	std::unordered_map<idx_t, ParquetOffsetIndex> offset_indexes;
 };
 
-//! What the predicates rule out of a file
-struct ParquetScanPlan {
-	vector<ParquetRowGroupPlan> row_groups;
+//! A predicate of the scan on a single column, valid until the global state of the scan is destroyed
+struct ParquetScanPredicate {
+	cxx::Expression expression;
+	//! The column of the file, or the virtual column, the predicate reads
+	idx_t column_id;
 };
 
-//! Plans the scan of a file with the predicates offered to the filter pushdown callback. Columns are those of the
-//! scan: `column_ids[i]` is the file column (or virtual column) the predicates refer to as column i
-std::shared_ptr<const ParquetScanPlan> PlanParquetScan(cxx::TableFunction::FilterPushdownInput &input,
-                                                       ParquetFile &file, const ParquetOptions &options);
+//! The predicates of a scan, and what planning a row group with them needs
+struct ParquetScanPredicates {
+	vector<ParquetScanPredicate> predicates;
+	//! The leaf column chunks the scan reads
+	vector<idx_t> scanned_column_chunks;
+	bool use_page_index = false;
+	idx_t interval_bloom_filter_version = 0;
+};
+
+//! The predicates of the scan that is starting, nullptr when there are none
+std::shared_ptr<const ParquetScanPredicates> GetParquetScanPredicates(cxx::TableFunction::InitGlobalInput &input,
+                                                                      ParquetFile &file);
+
+//! Plans the scan of a row group as it is claimed: the predicates are checked against its statistics, bloom filters
+//! and page index. A dynamic predicate is checked with its value at this point
+ParquetRowGroupPlan PlanParquetRowGroup(Context &context, ParquetFile &file, const ParquetOptions &options,
+                                        const ParquetScanPredicates &predicates, idx_t row_group_idx,
+                                        idx_t row_group_first_row);
+//! Completes a plan the statistics did not rule out with the bloom filters and the page index of the row group, which
+//! are read from the file: done as the row group is scanned rather than as it is claimed, which holds the scan's lock
+void FinishParquetRowGroupPlan(Context &context, ParquetFile &file, const ParquetOptions &options,
+                               const ParquetScanPredicates &predicates, idx_t row_group_idx, ParquetRowGroupPlan &plan);
 
 //! The rows of a page of a column chunk with `chunk_rows` rows
 idx_t PageRowCount(const ParquetOffsetIndex &offset_index, idx_t page_idx, idx_t chunk_rows);

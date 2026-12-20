@@ -5699,6 +5699,13 @@ public:
 	/// `VIRTUAL_COLUMN_START` plus the value of the column. Requires projection pushdown. Unstable API.
 	auto AddVirtualColumn(VirtualColumn column) & -> TableFunction &;
 
+	/// Declares whether the optimizer may read the rows of the function in two passes: first the columns that select
+	/// the rows plus `file_row_number`, then the other columns of the selected rows only, which the second scan is
+	/// offered as a predicate on `file_row_number` (see `InitGlobalInput::GetFilter`). Pays off only for a function
+	/// that skips what such a predicate rules out. Requires the `FILE_ROW_NUMBER` virtual column, whose value must be
+	/// the same in every scan of the same input. Unstable API.
+	auto SetLateMaterialization(bool enable) & -> TableFunction &;
+
 	/// Declares a virtual column of the function's own, e.g. the row group a row of a file was read from, which a query
 	/// asks for by name. Its column index (see `GetColumnIndex`) is `VIRTUAL_COLUMN_START` plus `id`: see
 	/// `IsCustomVirtualColumn` and `GetCustomVirtualColumnId`. Requires projection pushdown. Unstable API.
@@ -5916,6 +5923,18 @@ public:
 		/// identity without projection pushdown.
 		/// @throws InvalidInputException When the index is out of bounds.
 		auto GetColumnIndex(idx_t index) const -> idx_t;
+
+		/// How many predicates the scan applies to a single column of its output, static and dynamic ones (the bound
+		/// of an `ORDER BY ... LIMIT`, the keys of a hash join build). Only a function with a filter pushdown callback
+		/// gets them. The engine applies all of them to what the function produces. Unstable API.
+		auto GetFilterCount() const -> idx_t;
+		/// The predicate at `index`, valid until the global state is destroyed: claim and exec callbacks of every
+		/// thread may evaluate it, e.g. with `Expression::CheckStatistics`, and a dynamic predicate then reads its
+		/// current value. Evaluating it from several threads at once is safe. Unstable API.
+		/// @param index The predicate, in [0, GetFilterCount()).
+		/// @param column Receives the position, in the scan's output, of the column the predicate applies to.
+		/// @throws InvalidInputException When the index is out of bounds.
+		auto GetFilter(idx_t index, idx_t &column) const -> Expression;
 
 		/// The scan's context. Borrowed, valid only for the callback duration.
 		auto GetContext() -> Context &;
