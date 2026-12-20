@@ -115,6 +115,10 @@ struct VCatRecorder {
 	bool skip_create_report = false;
 	//! Whether a view could not be built without a query, or from SQL that is not what a view is made of
 	bool invalid_views_rejected = false;
+	idx_t cardinality_calls = 0;
+	//! Report no number of rows from the table cardinality callback
+	bool no_cardinality = false;
+	bool fail_cardinality = false;
 };
 
 using RecorderLock = std::unique_lock<std::recursive_mutex>;
@@ -1478,6 +1482,46 @@ void ViewDrop(duckdb_v2_vcatalog_entry_drop_info_handle info, duckdb_v2_vcatalog
 	VCatalogFail(err, "the view is built in");
 }
 
+// Reports 10 rows for the first table the find and list callbacks hand out, 20 for the second, and so on.
+void TableCardinality(duckdb_v2_vcatalog_database_handle database, duckdb_v2_vcatalog_transaction_handle transaction,
+                      duckdb_v2_vcatalog_entry_handle table, duckdb_v2_context_handle context, idx_t *cardinality,
+                      bool *present, duckdb_v2_error_info_handle *err) {
+	VCatRecorder *recorder = nullptr;
+	RecorderLock guard;
+	CatalogState *state = nullptr;
+	void *transaction_state = nullptr;
+	if (!GetStates(database, recorder, state, guard, err) ||
+	    duckdb_v2_vcatalog_transaction_get_state(transaction, &transaction_state, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	recorder->cardinality_calls++;
+	if (!context) {
+		recorder->contexts_seen = false;
+	}
+	if (!transaction_state || static_cast<TransactionState *>(transaction_state)->catalog != state) {
+		recorder->states_seen = false;
+	}
+	if (*cardinality != 0 || *present) {
+		recorder->states_seen = false;
+	}
+	if (recorder->fail_cardinality) {
+		VCatalogFail(err, "cardinality refused");
+		return;
+	}
+	if (recorder->no_cardinality) {
+		return;
+	}
+	for (idx_t i = 0; i < state->tables.size(); i++) {
+		if (state->tables[i] == table) {
+			*cardinality = 10 * (i + 1);
+			*present = true;
+			return;
+		}
+	}
+	// Not a table the find and list callbacks hand out
+	recorder->states_seen = false;
+}
+
 // A vcatalog with every callback set, recording into `recorder`.
 duckdb_v2_vcatalog_handle MakeVCatalog(duckdb_v2_factory_handle factory, std::string_view name,
                                        VCatRecorder *recorder) {
@@ -2478,6 +2522,53 @@ TEST_CASE("V2 vcatalog: create and drop arguments are checked", "[capi_v2][vcata
 	        DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_view_create_set_entry(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_entry_drop_is_cascade(nullptr, &flag, nullptr) != DUCKDB_V2_ERROR_NONE);
+}
+
+TEST_CASE("V2 vcatalog: duckdb_tables() reports the number of rows the cardinality callback reports",
+          "[capi_v2][vcatalog]") {
+	VCatRecorder recorder;
+	EnvFixture fx;
+	auto vcatalog = MakeVCatalog(fx.factory, TYPE_NAME, &recorder);
+	REQUIRE(duckdb_v2_vcatalog_set_table_cardinality_callback(vcatalog, TableCardinality, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RegisterVCatalog(fx.conn, vcatalog) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(fx.conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+	auto conn = fx.conn;
+
+	SECTION("the reported number of rows") {
+		REQUIRE(CountRows(conn, "SELECT * FROM duckdb_tables() WHERE database_name = 'v' AND estimated_size > 0 "
+		                        "AND estimated_size % 10 = 0") == 2);
+		REQUIRE(recorder.cardinality_calls > 0);
+		// Scans do not ask for it
+		auto calls = recorder.cardinality_calls;
+		REQUIRE(CountRows(conn, "SELECT * FROM v.main.t1") == 3);
+		REQUIRE(recorder.cardinality_calls == calls);
+	}
+	SECTION("no number of rows") {
+		recorder.no_cardinality = true;
+		REQUIRE(CountRows(conn, "SELECT * FROM duckdb_tables() WHERE database_name = 'v' AND estimated_size IS "
+		                        "NULL") == 2);
+		REQUIRE(recorder.cardinality_calls > 0);
+	}
+	SECTION("an error fails the statement") {
+		recorder.fail_cardinality = true;
+		REQUIRE(Contains(ErrorText(conn, "SELECT * FROM duckdb_tables() WHERE database_name = 'v'"),
+		                 "cardinality refused"));
+	}
+	REQUIRE(recorder.states_seen);
+	REQUIRE(recorder.contexts_seen);
+}
+
+TEST_CASE("V2 vcatalog: without a cardinality callback no number of rows is reported", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto conn = vfx.fx.conn;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(CountRows(conn, "SELECT * FROM duckdb_tables() WHERE database_name = 'v' AND estimated_size IS NULL") == 2);
+}
+
+TEST_CASE("V2 vcatalog: cardinality callback arguments are checked", "[capi_v2][vcatalog]") {
+	REQUIRE(duckdb_v2_vcatalog_set_table_cardinality_callback(nullptr, TableCardinality, nullptr) !=
+	        DUCKDB_V2_ERROR_NONE);
 }
 
 } // namespace test_capi_v2
