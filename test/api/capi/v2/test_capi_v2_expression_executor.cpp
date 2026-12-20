@@ -44,7 +44,7 @@ DUCKDB_V2_ERROR Create(duckdb_v2_factory_handle factory, const Inputs &inputs, s
 	                                            executor, err);
 }
 
-std::string ErrorText(duckdb_v2_error_info_handle err) {
+std::string ExecutorErrorText(duckdb_v2_error_info_handle err) {
 	const char *text = nullptr;
 	idx_t length = 0;
 	REQUIRE(duckdb_v2_error_info_get_text(err, &text, &length) == DUCKDB_V2_ERROR_NONE);
@@ -59,7 +59,7 @@ void RequireCreateFails(duckdb_v2_factory_handle factory, const Inputs &inputs, 
 	INFO(expression);
 	REQUIRE(Create(factory, inputs, expression, &executor, &err) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(executor == nullptr);
-	REQUIRE_THAT(ErrorText(err), Catch::Matchers::Contains(std::string(message)));
+	REQUIRE_THAT(ExecutorErrorText(err), Catch::Matchers::Contains(std::string(message)));
 	duckdb_v2_error_info_destroy(&err);
 }
 
@@ -296,7 +296,7 @@ TEST_CASE("V2 expression executor: chunks and results must match", "[capi_v2][ex
 	duckdb_v2_error_info_handle err = nullptr;
 	REQUIRE(duckdb_v2_expression_executor_execute(executor, bad.chunk, result.vector, &err) ==
 	        DUCKDB_V2_ERROR_TYPE_CONVERSION);
-	REQUIRE_THAT(ErrorText(err), Catch::Matchers::Contains("not a number"));
+	REQUIRE_THAT(ExecutorErrorText(err), Catch::Matchers::Contains("not a number"));
 	duckdb_v2_error_info_destroy(&err);
 
 	// a scalar executor neither updates nor finalizes
@@ -363,7 +363,7 @@ TEST_CASE("V2 expression executor: an aggregate state counts against the memory 
 		rc = duckdb_v2_expression_executor_update(executor, input.chunk, &err);
 	}
 	REQUIRE(rc == DUCKDB_V2_ERROR_RESOURCE_OUT_OF_MEMORY);
-	REQUIRE_THAT(ErrorText(err), Catch::Matchers::Contains("memory"));
+	REQUIRE_THAT(ExecutorErrorText(err), Catch::Matchers::Contains("memory"));
 	duckdb_v2_error_info_destroy(&err);
 	duckdb_v2_expression_executor_destroy(&executor);
 }
