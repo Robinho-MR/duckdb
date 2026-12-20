@@ -11,6 +11,7 @@
 #include "writer/parquet_writer.hpp"
 #include "writer/struct_column_writer.hpp"
 #include "writer/templated_column_writer.hpp"
+#include "writer/variant_column_writer.hpp"
 
 #include <cmath>
 #include <limits>
@@ -245,8 +246,17 @@ unique_ptr<ColumnWriter> ColumnWriter::CreateWriterRecursive(ParquetWriter &writ
 	};
 
 	const auto type_id = type.id();
-	if (type_id == LogicalTypeId::VARIANT || type_id == LogicalTypeId::GEOMETRY ||
-	    type_id == LogicalTypeId::GEOGRAPHY) {
+	if (type_id == LogicalTypeId::VARIANT) {
+		if (path_in_schema.size() != 1) {
+			throw NotImplementedException("ColumnWriter of type '%s' requires a transform, but is not a root column, "
+			                              "this isn't supported currently",
+			                              type.ToString());
+		}
+		auto variant_column = make_schema(type, max_define, max_repeat, null_type);
+		return make_uniq<VariantColumnWriter>(writer, std::move(variant_column), path_in_schema, child_field_ids,
+		                                      writer.GetShreddingType(name));
+	}
+	if (type_id == LogicalTypeId::GEOMETRY || type_id == LogicalTypeId::GEOGRAPHY) {
 		throw NotImplementedException("Writing %s columns to Parquet is not supported yet by this Parquet extension",
 		                              type.ToString());
 	}

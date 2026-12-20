@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <mutex>
 
 namespace duckdb {
 namespace parquet_v2 {
@@ -1659,6 +1660,56 @@ protected:
 //===--------------------------------------------------------------------===//
 // Nested readers
 //===--------------------------------------------------------------------===//
+//! Whether the values of a column are read in another type and converted: a VARIANT is read as its Parquet Variant
+//! struct and a GEOMETRY as its WKB, in the column or nested in it
+static bool IsConverted(const ParquetColumnSchema &schema) {
+	if (schema.schema_type != ParquetColumnSchemaType::COLUMN) {
+		return true;
+	}
+	for (auto &child : schema.children) {
+		if (IsConverted(child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! The type the values of a column are read in, before a conversion of the column (see IsConverted). Below a VARIANT
+//! the types are rebuilt from the leaves, whose binary columns are read as BLOB
+static LogicalType ReadType(Factory &factory, const ParquetColumnSchema &schema, bool in_variant = false) {
+	if (schema.children.empty() || (!in_variant && !IsConverted(schema))) {
+		return schema.GetType().Copy();
+	}
+	switch (schema.schema_type) {
+	case ParquetColumnSchemaType::GEOMETRY:
+		return ReadType(factory, schema.children[0], in_variant);
+	case ParquetColumnSchemaType::VARIANT:
+		in_variant = true;
+		break;
+	default:
+		switch (schema.TypeId()) {
+		case LogicalTypeId::LIST:
+			return Types::List(factory, ReadType(factory, schema.children[0], in_variant));
+		case LogicalTypeId::MAP: {
+			auto &entry = schema.children[0];
+			return Types::Map(factory, ReadType(factory, entry.children[0], in_variant),
+			                  ReadType(factory, entry.children[1], in_variant));
+		}
+		default:
+			break;
+		}
+	}
+	vector<LogicalType> child_types;
+	for (auto &child : schema.children) {
+		child_types.push_back(ReadType(factory, child, in_variant));
+	}
+	vector<std::pair<string, const LogicalType *>> children;
+	for (idx_t i = 0; i < schema.children.size(); i++) {
+		children.emplace_back(schema.children[i].name, &child_types[i]);
+	}
+	return Types::Struct(factory, children);
+}
+
 //! The bytes a value of a leaf column takes in a vector, or 0 for a string and for a column of only NULLs
 static idx_t FixedValueWidth(const ParquetColumnSchema &schema, bool &is_string) {
 	is_string = false;
@@ -1790,10 +1841,14 @@ static void AppendRange(const ParquetColumnSchema &schema, const cxx::Vector &so
 	if (count == 0) {
 		return;
 	}
+	if (schema.schema_type == ParquetColumnSchemaType::GEOMETRY) {
+		AppendRange(schema.children[0], source, start, count, target, offset);
+		return;
+	}
 	auto view = source.GetView();
 	AppendValidity(view, start, count, target, offset);
 	const auto type_id = schema.TypeId();
-	if (type_id == LogicalTypeId::STRUCT) {
+	if (type_id == LogicalTypeId::STRUCT || schema.schema_type == ParquetColumnSchemaType::VARIANT) {
 		if (schema.children.empty()) {
 			// an INT96 value read as a struct of a date and a time
 			const idx_t widths[] = {sizeof(int32_t), sizeof(int64_t)};
@@ -1883,8 +1938,8 @@ public:
 	ListColumnReader(Context &context, ParquetFile &file, const ParquetColumnSchema &schema,
 	                 const ParquetOptions &options, unique_ptr<ColumnReader> child_reader_p)
 	    : ColumnReader(file, schema, options), child_reader(std::move(child_reader_p)),
-	      child_chunk(context.GetFactory(), MakeTypes(schema)), child_defines(STANDARD_VECTOR_SIZE),
-	      child_repeats(STANDARD_VECTOR_SIZE) {
+	      child_chunk(context.GetFactory(), MakeTypes(context.GetFactory(), schema)),
+	      child_defines(STANDARD_VECTOR_SIZE), child_repeats(STANDARD_VECTOR_SIZE) {
 	}
 
 	void BeginRowGroup(const RowGroup &row_group) override {
@@ -1983,9 +2038,9 @@ public:
 	}
 
 private:
-	static vector<LogicalType> MakeTypes(const ParquetColumnSchema &schema) {
+	static vector<LogicalType> MakeTypes(Factory &factory, const ParquetColumnSchema &schema) {
 		vector<LogicalType> types;
-		types.push_back(schema.children[0].GetType().Copy());
+		types.push_back(ReadType(factory, schema.children[0]));
 		return types;
 	}
 
@@ -2226,22 +2281,146 @@ static unique_ptr<ColumnReader> CreateLeafReader(ParquetFile &file, const Parque
 	}
 }
 
-unique_ptr<ColumnReader> CreateColumnReader(Context &context, ParquetFile &file, const ParquetColumnSchema &schema,
-                                            const ParquetOptions &options) {
+//! Builds the SQL that converts a column read in its ReadType into its type, of which 'input' is the SQL
+static string ConversionExpression(const ParquetColumnSchema &schema, const string &input, idx_t depth) {
+	if (!IsConverted(schema)) {
+		return input;
+	}
 	switch (schema.schema_type) {
-	case ParquetColumnSchemaType::GEOMETRY:
-		ThrowUnsupported(schema, "GEOMETRY");
 	case ParquetColumnSchemaType::VARIANT:
-		ThrowUnsupported(schema, "VARIANT");
+		return "variant_from_parquet_variant(" + input + ")";
+	case ParquetColumnSchemaType::GEOMETRY:
+		// as the C++ reader: GEOGRAPHY additionally validates the coordinate ranges
+		return string(schema.TypeId() == LogicalTypeId::GEOGRAPHY ? "ST_GeogFromWKB(" : "ST_GeomFromWKB(") + input +
+		       ")";
 	default:
 		break;
+	}
+	const auto element = cxx::RenderQuotedIdentifier("__parquet_element_" + std::to_string(depth));
+	switch (schema.TypeId()) {
+	case LogicalTypeId::LIST:
+		return "list_transform(" + input + ", " + element + " -> " +
+		       ConversionExpression(schema.children[0], element, depth + 1) + ")";
+	case LogicalTypeId::MAP: {
+		auto &entry = schema.children[0];
+		auto key = ConversionExpression(entry.children[0], "struct_extract(" + element + ", 'key')", depth + 1);
+		auto value = ConversionExpression(entry.children[1], "struct_extract(" + element + ", 'value')", depth + 1);
+		return "map_from_entries(list_transform(map_entries(" + input + "), " + element + " -> {'key': " + key +
+		       ", 'value': " + value + "}))";
+	}
+	case LogicalTypeId::STRUCT: {
+		string fields;
+		for (auto &child : schema.children) {
+			if (!fields.empty()) {
+				fields += ", ";
+			}
+			auto field = "struct_extract(" + input + ", " + cxx::RenderStringLiteral(child.name) + ")";
+			fields += cxx::RenderQuotedIdentifier(child.name) + " := " + ConversionExpression(child, field, depth + 1);
+		}
+		return "CASE WHEN " + input + " IS NULL THEN NULL ELSE struct_pack(" + fields + ") END";
+	}
+	default:
+		Throw<cxx::InternalException>("Converting a Parquet column of type %s is not supported",
+		                              schema.GetType().ToText());
+	}
+}
+
+//! Binding an expression takes the catalog of the client, which the threads of a scan share
+static std::mutex &ConversionBindLock() {
+	static auto *lock = new std::mutex();
+	return *lock;
+}
+
+//! Reads a column that holds a VARIANT or a GEOMETRY in its ReadType, and converts it into its type with an
+//! expression: variant_from_parquet_variant for a VARIANT, ST_GeomFromWKB for a GEOMETRY
+class ConvertingColumnReader : public ColumnReader {
+public:
+	ConvertingColumnReader(Context &context, ParquetFile &file, const ParquetColumnSchema &schema,
+	                       const ParquetOptions &options, unique_ptr<ColumnReader> reader_p)
+	    : ColumnReader(file, schema, options), reader(std::move(reader_p)),
+	      read_chunk(context.GetFactory(), MakeTypes(ReadType(context.GetFactory(), schema))),
+	      executor(CreateExecutor(context, schema)) {
+		auto return_type = executor.GetReturnType();
+		if (!(return_type == schema.GetType())) {
+			// e.g. the CRS of a GEOMETRY, which ST_GeomFromWKB does not set
+			converted_chunk.emplace(context.GetFactory(), MakeTypes(std::move(return_type)));
+		}
+	}
+
+	void BeginRowGroup(const RowGroup &row_group) override {
+		reader->BeginRowGroup(row_group);
+	}
+	idx_t GroupRowsAvailable() const override {
+		return reader->GroupRowsAvailable();
+	}
+	idx_t TakeBytesRead() override {
+		return reader->TakeBytesRead();
+	}
+	void SetOffsetIndex(const ParquetOffsetIndex *offset_index, const vector<ParquetRowRange> &row_ranges) override {
+		reader->SetOffsetIndex(offset_index, row_ranges);
+	}
+	idx_t SkipPages(ColumnReadContext &read_context, idx_t count) override {
+		return reader->SkipPages(read_context, count);
+	}
+	idx_t PageRowsAvailable() const override {
+		return reader->PageRowsAvailable();
+	}
+
+	idx_t Read(ColumnReadContext &read_context, idx_t num_values, uint8_t *define_out, uint8_t *repeat_out,
+	           cxx::Vector &result) override {
+		read_chunk.Clear();
+		auto read_vector = read_chunk.GetVector(0);
+		auto count = reader->Read(read_context, num_values, define_out, repeat_out, read_vector);
+		read_vector.SetSize(count);
+		if (!converted_chunk) {
+			executor.Execute(read_chunk, result);
+			return count;
+		}
+		converted_chunk->Clear();
+		auto converted = converted_chunk->GetVector(0);
+		executor.Execute(read_chunk, converted);
+		converted.Cast(read_context.context.GetFactory(), result);
+		return count;
+	}
+
+private:
+	static vector<LogicalType> MakeTypes(LogicalType type) {
+		vector<LogicalType> types;
+		types.push_back(std::move(type));
+		return types;
+	}
+
+	static cxx::ExpressionExecutor CreateExecutor(Context &context, const ParquetColumnSchema &schema) {
+		static constexpr const char *INPUT_NAME = "__parquet_column";
+		auto &factory = context.GetFactory();
+		vector<LogicalType> types;
+		types.push_back(ReadType(factory, schema));
+		auto expression = ConversionExpression(schema, cxx::RenderQuotedIdentifier(INPUT_NAME), 0);
+		std::lock_guard<std::mutex> guard(ConversionBindLock());
+		return cxx::ExpressionExecutor::Create(factory, expression, {INPUT_NAME}, types);
+	}
+
+	unique_ptr<ColumnReader> reader;
+	cxx::DataChunk read_chunk;
+	std::optional<cxx::DataChunk> converted_chunk;
+	cxx::ExpressionExecutor executor;
+};
+
+//! The reader of a column in its ReadType
+static unique_ptr<ColumnReader> CreateReadTypeReader(Context &context, ParquetFile &file,
+                                                     const ParquetColumnSchema &schema, const ParquetOptions &options) {
+	if (schema.schema_type == ParquetColumnSchemaType::GEOMETRY) {
+		return CreateReadTypeReader(context, file, schema.children[0], options);
 	}
 	if (schema.children.empty()) {
 		return CreateLeafReader(file, schema, options);
 	}
 	vector<unique_ptr<ColumnReader>> children;
 	for (auto &child : schema.children) {
-		children.push_back(CreateColumnReader(context, file, child, options));
+		children.push_back(CreateReadTypeReader(context, file, child, options));
+	}
+	if (schema.schema_type == ParquetColumnSchemaType::VARIANT) {
+		return make_uniq<StructColumnReader>(file, schema, options, std::move(children));
 	}
 	switch (schema.TypeId()) {
 	case LogicalTypeId::LIST:
@@ -2256,6 +2435,15 @@ unique_ptr<ColumnReader> CreateColumnReader(Context &context, ParquetFile &file,
 	default:
 		throw cxx::InternalException("Unsupported schema type for schema with children");
 	}
+}
+
+unique_ptr<ColumnReader> CreateColumnReader(Context &context, ParquetFile &file, const ParquetColumnSchema &schema,
+                                            const ParquetOptions &options) {
+	auto reader = CreateReadTypeReader(context, file, schema, options);
+	if (!IsConverted(schema)) {
+		return reader;
+	}
+	return make_uniq<ConvertingColumnReader>(context, file, schema, options, std::move(reader));
 }
 
 } // namespace parquet_v2

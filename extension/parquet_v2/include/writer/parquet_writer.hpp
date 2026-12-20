@@ -138,6 +138,9 @@ struct ParquetWriterOptions {
 	TimeStampIsAdjustedToUTC timestamp_is_adjusted_to_utc = TimeStampIsAdjustedToUTC::AUTO;
 	//! Which columns should be marked as 'required' in the written parquet file
 	vector<bool> not_null_columns;
+	//! The SHREDDING type of a VARIANT column, by name: a VARIANT column without one is shredded into the type its
+	//! first row group suggests
+	vector<pair<string, string>> shredding_types;
 	//! The key-value metadata of the file
 	vector<pair<string, string>> kv_metadata;
 	//! Whether the statistics of the written file are gathered
@@ -169,6 +172,8 @@ public:
 
 	//! The factory of the callback running on this thread
 	Factory &GetFactory();
+	//! The SHREDDING type of the VARIANT column, none when it is picked from the values
+	std::optional<string> GetShreddingType(const string &column_name) const;
 	Allocator &GetAllocator() {
 		return allocator;
 	}
@@ -255,6 +260,12 @@ private:
 	//! Serializes a Thrift object into memory, unencrypted
 	unique_ptr<MemoryStream> Serialize(const duckdb_apache::thrift::TBase &object);
 	void InitializeColumnWriters();
+	//! Picks the shredding of the VARIANT columns that have none from the row group, and finalizes the schema
+	void AnalyzeVariantColumns(cxx::ColumnDataCollection &buffer);
+	//! The row group with its VARIANT columns converted into Parquet Variant groups
+	cxx::ColumnDataCollection TransformVariantColumns(cxx::ColumnDataCollection &buffer);
+	//! The type column col_idx is written as
+	cxx::LogicalType WrittenType(idx_t col_idx) const;
 	unique_ptr<cxx::FileCompressor> TakeCompressor();
 	void ReturnCompressor(unique_ptr<cxx::FileCompressor> compressor);
 
@@ -273,6 +284,8 @@ private:
 	duckdb_parquet::ParquetArena metadata_arena;
 	duckdb_parquet::FileMetaData file_meta_data;
 	std::mutex lock;
+	//! Whether a column writer converts its column: a VARIANT is written as a Parquet Variant group
+	bool has_variant_columns = false;
 	vector<unique_ptr<ColumnWriter>> column_writers;
 	vector<ParquetBloomFilterEntry> bloom_filters;
 	idx_t buffered_fallback_filter_bytes = 0;

@@ -46,6 +46,8 @@ struct ParquetWriteBindData {
 	writer::ChildFieldIDs field_ids;
 	int64_t compression_level = ZSTD_DEFAULT_LEVEL;
 	vector<bool> not_null_columns;
+	//! The SHREDDING type of VARIANT columns, by name
+	vector<pair<string, string>> shredding_types;
 	ParquetVersion parquet_version = ParquetVersion::V1;
 	bool write_timestamp_as_int96 = false;
 	TimeStampIsAdjustedToUTC timestamp_is_adjusted_to_utc = TimeStampIsAdjustedToUTC::AUTO;
@@ -356,12 +358,15 @@ void ParquetWriteBind(CopyFunction::CopyToBindInput &input) {
 					    "columns: [%s]",
 					    col_name, variant_names);
 				}
-				if (value.GetChild(i).GetLogicalType().GetTypeId() != LogicalTypeId::VARCHAR) {
+				auto child = value.GetChild(i);
+				if (child.GetLogicalType().GetTypeId() != LogicalTypeId::VARCHAR) {
 					throw cxx::BinderException(
 					    "SHREDDING value should be of type VARCHAR, a stringified type to use for the column");
 				}
+				// the type is validated as the writer converts the column into it
+				bind_data.shredding_types.emplace_back(col_name,
+				                                       string(static_cast<string_view>(child.Get<varchar_t>())));
 			}
-			// VARIANT columns are rejected later, as this writer does not write them
 		} else if (option_name == "write_timestamp_as_int96") {
 			bind_data.write_timestamp_as_int96 = value.Get<bool>();
 		} else if (option_name == "timestamp_is_adjusted_to_utc") {
@@ -548,6 +553,7 @@ void ParquetWriteInit(CopyFunction::CopyToInitInput &input) {
 	options.column_names = bind_data.column_names;
 	options.codec = bind_data.codec;
 	options.field_ids = bind_data.field_ids;
+	options.shredding_types = bind_data.shredding_types;
 	options.footer_key = bind_data.footer_key;
 	options.dictionary_size_limit = bind_data.dictionary_size_limit;
 	options.string_dictionary_page_size_limit = bind_data.string_dictionary_page_size_limit;

@@ -58,12 +58,17 @@ struct NamedParameter {
 	LogicalTypeId type;
 };
 
-constexpr NamedParameter NAMED_PARAMETERS[] = {
-    {"binary_as_string", LogicalTypeId::BOOLEAN}, {"debug_use_openssl", LogicalTypeId::BOOLEAN},
-    {"compression", LogicalTypeId::VARCHAR},      {"explicit_cardinality", LogicalTypeId::UBIGINT},
-    {"encryption_config", LogicalTypeId::ANY},    {"parquet_version", LogicalTypeId::VARCHAR},
-    {"can_have_nan", LogicalTypeId::BOOLEAN},     {"prefetch_strategy", LogicalTypeId::VARCHAR},
-    {"utf8_validation", LogicalTypeId::VARCHAR},  {"int96_as", LogicalTypeId::VARCHAR}};
+constexpr NamedParameter NAMED_PARAMETERS[] = {{"binary_as_string", LogicalTypeId::BOOLEAN},
+                                               {"debug_use_openssl", LogicalTypeId::BOOLEAN},
+                                               {"compression", LogicalTypeId::VARCHAR},
+                                               {"explicit_cardinality", LogicalTypeId::UBIGINT},
+                                               {"encryption_config", LogicalTypeId::ANY},
+                                               {"parquet_version", LogicalTypeId::VARCHAR},
+                                               {"can_have_nan", LogicalTypeId::BOOLEAN},
+                                               {"prefetch_strategy", LogicalTypeId::VARCHAR},
+                                               {"utf8_validation", LogicalTypeId::VARCHAR},
+                                               {"int96_as", LogicalTypeId::VARCHAR},
+                                               {"variant_legacy_encoding", LogicalTypeId::BOOLEAN}};
 
 std::optional<Value> GetNamedArgument(TableFunction::BindInput &input, const char *name) {
 	auto index = input.FindArg(name);
@@ -87,6 +92,9 @@ void ParseOptions(TableFunction::BindInput &input, ParquetOptions &options) {
 	}
 	if (auto value = GetNamedArgument(input, "can_have_nan")) {
 		options.can_have_nan = value->Get<bool>();
+	}
+	if (auto value = GetNamedArgument(input, "variant_legacy_encoding")) {
+		options.variant_legacy_encoding = value->Get<bool>();
 	}
 	if (auto value = GetNamedArgument(input, "encryption_config")) {
 		options.footer_key = ParseEncryptionConfig(input.GetContext(), *value);

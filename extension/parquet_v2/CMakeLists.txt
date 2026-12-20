@@ -41,7 +41,8 @@ set(PARQUET_V2_EXTENSION_FILES
     src/writer/parquet_write_common.cpp
     src/writer/parquet_writer.cpp
     src/writer/primitive_column_writer.cpp
-    src/writer/struct_column_writer.cpp)
+    src/writer/struct_column_writer.cpp
+    src/writer/variant_column_writer.cpp)
 
 # the generated thrift code has statics we do not control
 if(STATIC_LIFETIME_WARNINGS)

@@ -778,6 +778,29 @@ static bool IsVariantType(const vector<ParquetColumnSchema> &children) {
 
 static constexpr idx_t MAX_PARQUET_SCHEMA_DEPTH = 500;
 
+//! Reads the binary 'metadata' and 'value' columns of a VARIANT group as BLOB, also with binary_as_string: the
+//! encoded values are not strings
+static void ReadVariantBinaryAsBlob(Factory &factory, ParquetColumnSchema &group) {
+	for (auto &child : group.children) {
+		if (child.children.empty() && (child.name == "metadata" || child.name == "value")) {
+			if (child.TypeId() == LogicalTypeId::VARCHAR) {
+				child.type = Types::Make(factory, LogicalTypeId::BLOB);
+			}
+			continue;
+		}
+		if (child.name != "typed_value") {
+			continue;
+		}
+		if (child.TypeId() == LogicalTypeId::STRUCT) {
+			for (auto &field : child.children) {
+				ReadVariantBinaryAsBlob(factory, field);
+			}
+		} else if (child.TypeId() == LogicalTypeId::LIST && child.children.size() == 1) {
+			ReadVariantBinaryAsBlob(factory, child.children[0]);
+		}
+	}
+}
+
 static bool IsVariantBinaryColumn(const ParquetColumnSchema &schema) {
 	const auto is_binary = schema.TypeId() == LogicalTypeId::BLOB || schema.TypeId() == LogicalTypeId::VARCHAR;
 	return schema.children.empty() && schema.parquet_type == ParquetType::BYTE_ARRAY && is_binary &&
@@ -985,6 +1008,9 @@ ParquetColumnSchema ParquetFile::FinishSchemaElement(ParseSchemaFrame &frame, id
 		auto schema_type = is_variant ? ParquetColumnSchemaType::VARIANT : ParquetColumnSchemaType::COLUMN;
 		result = FromChildSchemas(s_ele.name, std::move(result_type), max_define, max_repeat, this_idx, next_file_idx,
 		                          std::move(child_schemas), schema_type);
+		if (is_variant && options.binary_as_string) {
+			ReadVariantBinaryAsBlob(factory, result);
+		}
 	} else if (child_schemas.empty()) {
 		Throw<cxx::InvalidInputException>("Failed to read Parquet file \"%s\": schema element has no children", path);
 	} else {

@@ -3,6 +3,7 @@
 #include "parquet_compression.hpp"
 #include "parquet_crypto.hpp"
 #include "writer/decimal_column_writer.hpp"
+#include "writer/variant_column_writer.hpp"
 
 #include "thrift/TBase.h"
 #include "thrift/protocol/TCompactProtocol.h"
@@ -1078,7 +1079,118 @@ ParquetWriter::ParquetWriter(Context &context, ParquetWriterOptions &&options_p)
 		stats_accumulator = make_uniq<ParquetStatsAccumulator>();
 	}
 	InitializeColumnWriters();
+	bool needs_analysis = false;
+	for (auto &column_writer : column_writers) {
+		if (column_writer->Type().id() == LogicalTypeId::VARIANT) {
+			has_variant_columns = true;
+			needs_analysis = needs_analysis || column_writer->Cast<VariantColumnWriter>().NeedsAnalysis();
+		}
+	}
+	if (!needs_analysis) {
+		InitializeSchemaElements();
+	}
+}
+
+std::optional<string> ParquetWriter::GetShreddingType(const string &column_name) const {
+	for (auto &entry : options.shredding_types) {
+		if (StringUtil::CIEquals(entry.first, column_name)) {
+			return entry.second;
+		}
+	}
+	return std::nullopt;
+}
+
+cxx::LogicalType ParquetWriter::WrittenType(idx_t col_idx) const {
+	auto &column_writer = *column_writers[col_idx];
+	if (column_writer.Type().id() == LogicalTypeId::VARIANT) {
+		return column_writer.Cast<VariantColumnWriter>().TransformedType().Get().Copy();
+	}
+	return options.sql_types[col_idx].Get().Copy();
+}
+
+//! The name of column col_idx in the expressions that convert the columns of a row group
+static string TransformInputName(idx_t col_idx) {
+	return "c" + std::to_string(col_idx);
+}
+
+void ParquetWriter::AnalyzeVariantColumns(cxx::ColumnDataCollection &buffer) {
+	// as the C++ writer: the first row group picks the shredding, which the schema of the file then keeps
+	lock_guard<mutex> glock(lock);
+	if (!file_meta_data.schema.empty()) {
+		return;
+	}
+	auto &factory = GetFactory();
+	for (idx_t col_idx = 0; col_idx < column_writers.size(); col_idx++) {
+		auto &column_writer = *column_writers[col_idx];
+		if (column_writer.Type().id() != LogicalTypeId::VARIANT ||
+		    !column_writer.Cast<VariantColumnWriter>().NeedsAnalysis()) {
+			continue;
+		}
+		vector<cxx::LogicalType> types;
+		types.push_back(options.sql_types[col_idx].Get().Copy());
+		auto executor = cxx::ExpressionExecutor::Create(factory, "variant_shredding_type(v)", {"v"}, types);
+		auto shared = buffer.CreateSharedScanState({col_idx});
+		auto worker = buffer.CreateWorkerScanState();
+		cxx::DataChunk chunk(factory, types);
+		while (buffer.Scan(shared, worker, chunk)) {
+			if (chunk.GetRowCount() != 0) {
+				executor.Update(chunk);
+			}
+		}
+		vector<cxx::LogicalType> result_types;
+		result_types.push_back(executor.GetReturnType());
+		cxx::DataChunk result_chunk(factory, result_types);
+		auto result = result_chunk.GetVector(0);
+		executor.Finalize(result);
+		auto shredding = result.GetValue(0);
+		column_writer.Cast<VariantColumnWriter>().SetShredding(
+		    shredding.IsNull() ? "VARIANT" : string(static_cast<string_view>(shredding.Get<varchar_t>())));
+	}
 	InitializeSchemaElements();
+}
+
+cxx::ColumnDataCollection ParquetWriter::TransformVariantColumns(cxx::ColumnDataCollection &buffer) {
+	auto &factory = GetFactory();
+	vector<string> names;
+	vector<cxx::LogicalType> input_types;
+	vector<cxx::LogicalType> written_types;
+	for (idx_t col_idx = 0; col_idx < column_writers.size(); col_idx++) {
+		names.push_back(TransformInputName(col_idx));
+		input_types.push_back(options.sql_types[col_idx].Get().Copy());
+		written_types.push_back(WrittenType(col_idx));
+	}
+	// an executor per VARIANT column, created for the row group: executors are not shared between threads
+	vector<std::optional<cxx::ExpressionExecutor>> executors(column_writers.size());
+	for (idx_t col_idx = 0; col_idx < column_writers.size(); col_idx++) {
+		if (column_writers[col_idx]->Type().id() != LogicalTypeId::VARIANT) {
+			continue;
+		}
+		auto &variant_writer = column_writers[col_idx]->Cast<VariantColumnWriter>();
+		executors[col_idx].emplace(cxx::ExpressionExecutor::Create(
+		    factory, variant_writer.TransformExpression(cxx::RenderQuotedIdentifier(names[col_idx])), names,
+		    input_types));
+	}
+	cxx::ColumnDataCollection result(factory, written_types);
+	auto shared = buffer.CreateSharedScanState();
+	auto worker = buffer.CreateWorkerScanState();
+	cxx::DataChunk input(factory, input_types);
+	cxx::DataChunk output(factory, written_types);
+	while (buffer.Scan(shared, worker, input)) {
+		if (input.GetRowCount() == 0) {
+			continue;
+		}
+		output.Clear();
+		for (idx_t col_idx = 0; col_idx < column_writers.size(); col_idx++) {
+			auto target = output.GetVector(col_idx);
+			if (executors[col_idx]) {
+				executors[col_idx]->Execute(input, target);
+			} else {
+				target.Reference(input.GetVector(col_idx));
+			}
+		}
+		result.Append(output);
+	}
+	return result;
 }
 
 ParquetWriter::~ParquetWriter() {
@@ -1142,7 +1254,13 @@ static bool IsNestedType(LogicalTypeId id) {
 
 void ParquetWriter::PrepareRowGroup(cxx::ColumnDataCollection &buffer, PreparedRowGroup &result) {
 	auto &factory = GetFactory();
-	const auto row_count = buffer.GetRowCount();
+	std::optional<cxx::ColumnDataCollection> transformed;
+	if (has_variant_columns) {
+		AnalyzeVariantColumns(buffer);
+		transformed.emplace(TransformVariantColumns(buffer));
+	}
+	auto &data = transformed ? *transformed : buffer;
+	const auto row_count = data.GetRowCount();
 	const auto column_count = column_writers.size();
 
 	auto &row_group = result.row_group;
@@ -1159,19 +1277,20 @@ void ParquetWriter::PrepareRowGroup(cxx::ColumnDataCollection &buffer, PreparedR
 		std::vector<cxx::LogicalType> types;
 		for (idx_t col_idx = begin; col_idx < end; col_idx++) {
 			column_ids.push_back(col_idx);
-			types.push_back(options.sql_types[col_idx].Get().Copy());
+			types.push_back(WrittenType(col_idx));
 		}
-		auto shared = buffer.CreateSharedScanState(column_ids);
-		auto worker = buffer.CreateWorkerScanState();
+		auto shared = data.CreateSharedScanState(column_ids);
+		auto worker = data.CreateWorkerScanState();
 		cxx::DataChunk chunk(factory, types);
-		while (buffer.Scan(shared, worker, chunk)) {
+		while (data.Scan(shared, worker, chunk)) {
 			const auto count = chunk.GetRowCount();
 			if (count == 0) {
 				continue;
 			}
 			for (idx_t col_idx = begin; col_idx < end; col_idx++) {
 				auto vector = chunk.GetVector(col_idx - begin);
-				if (IsNestedType(options.sql_types[col_idx].id())) {
+				if (IsNestedType(options.sql_types[col_idx].id()) ||
+				    options.sql_types[col_idx].id() == LogicalTypeId::VARIANT) {
 					FlattenNested(vector);
 				}
 				ColumnInput input(vector, count);
@@ -1341,6 +1460,16 @@ void ParquetWriter::FlushBloomFilters() {
 }
 
 void ParquetWriter::Finalize() {
+	if (file_meta_data.schema.empty()) {
+		// no row group picked the shredding: the VARIANT columns are not shredded
+		for (auto &column_writer : column_writers) {
+			if (column_writer->Type().id() == LogicalTypeId::VARIANT &&
+			    column_writer->Cast<VariantColumnWriter>().NeedsAnalysis()) {
+				column_writer->Cast<VariantColumnWriter>().SetShredding("VARIANT");
+			}
+		}
+		InitializeSchemaElements();
+	}
 	// the remaining bloom filters go right before the page index and the footer
 	FlushBloomFilters();
 
