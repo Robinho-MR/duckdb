@@ -53,6 +53,8 @@ public:
 	static constexpr const char *COLUMN_STATISTICS_OPTION = "column_statistics";
 	static constexpr const char *FIELD_IDS_OPTION = "field_ids";
 	static constexpr const char *REPLACE_FIELD_IDS_OPTION = "replace_field_ids";
+	//! Opt-in: the numeric bounds of the file's column_statistics are attained by the rows the scan reads from it
+	static constexpr const char *COLUMN_STATISTICS_EXACT_OPTION = "column_statistics_exact";
 
 public:
 	//! Whether the open options of the file have a (non-NULL) option of the given name
@@ -105,6 +107,14 @@ public:
 	//! One exact partition per file of the list, from their row counts - false if a file has no row count
 	DUCKDB_API static bool TryGetRowCountPartitionStats(const MultiFileList &files,
 	                                                    vector<PartitionStatistics> &result);
+	//! As above; when every file has exact column statistics and no filter query, each partition also describes the
+	//! columns (by the names and types of the scan) with the statistics of its file, which answer MIN and MAX
+	DUCKDB_API static bool TryGetRowCountPartitionStats(ClientContext &context, const MultiFileList &files,
+	                                                    const vector<Identifier> &names,
+	                                                    const vector<LogicalType> &types,
+	                                                    vector<PartitionStatistics> &result);
+	//! Whether the file declares its column statistics exact
+	DUCKDB_API static bool HasExactColumnStatistics(const OpenFileInfo &file);
 	//! The exact cardinality of the list from the row counts of its files, if they all have one and the list is
 	//! expanded up to max_files
 	DUCKDB_API static unique_ptr<NodeStatistics> TryGetRowCountCardinality(const MultiFileList &files, idx_t max_files);
