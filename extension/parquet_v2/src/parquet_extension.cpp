@@ -1,4 +1,5 @@
 #include "parquet_compression.hpp"
+#include "parquet_crypto.hpp"
 #include "parquet_metadata.hpp"
 #include "parquet_scan.hpp"
 #include "parquet_v2_common.hpp"
@@ -20,14 +21,6 @@ namespace {
 //===--------------------------------------------------------------------===//
 // Keys
 //===--------------------------------------------------------------------===//
-//! The keys registered with add_parquet_key, shared through the object cache
-struct ParquetKeys {
-	std::mutex lock;
-	std::map<string, string> keys;
-};
-
-constexpr const char *PARQUET_KEYS_TYPE = "parquet_keys";
-
 bool ValidKey(const string &key) {
 	return key.size() == 16 || key.size() == 24 || key.size() == 32;
 }
@@ -115,8 +108,7 @@ void AddParquetKey(PragmaFunction::ExecInput &input) {
 		}
 		key = std::move(decoded_key);
 	}
-	auto keys = context.GetObjectCache().GetOrCreate<ParquetKeys>(
-	    PARQUET_KEYS_TYPE, PARQUET_KEYS_TYPE, [](idx_t &) { return std::make_shared<ParquetKeys>(); });
+	auto keys = ParquetKeys::Get(context);
 	std::lock_guard<std::mutex> guard(keys->lock);
 	keys->keys[key_name] = std::move(key);
 }

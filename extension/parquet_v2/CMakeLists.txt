@@ -21,6 +21,7 @@ set(PARQUET_V2_INCLUDE_DIRS
 set(TP ${DUCKDB_MODULE_BASE_DIR}/third_party)
 set(PARQUET_V2_EXTENSION_FILES
     src/parquet_compression.cpp
+    src/parquet_crypto.cpp
     src/parquet_extension.cpp
     src/parquet_file.cpp
     src/parquet_metadata.cpp

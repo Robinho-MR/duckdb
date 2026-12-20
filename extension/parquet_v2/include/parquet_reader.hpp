@@ -4,7 +4,7 @@
 // parquet_reader.hpp
 //
 // Reads the values of the columns of a Parquet file: the pages of a column chunk, decompressed and decoded into the
-// vectors of a chunk. Reads the columns that are not nested.
+// vectors of a chunk, and the nested columns built from them through their repetition and definition levels.
 //
 //===----------------------------------------------------------------------===//
 
@@ -45,21 +45,27 @@ struct ColumnReadContext {
 	PageDecompressor &decompressor;
 };
 
-//! Reads the values of one column of a file, one row group at a time
+//! Reads the values of one column of a file, one row group at a time. A read produces one vector row per entry of
+//! the column: a row of the column at the top, an element of a list below a list
 class ColumnReader {
 public:
 	ColumnReader(ParquetFile &file, const ParquetColumnSchema &schema, const ParquetOptions &options);
 	virtual ~ColumnReader();
 
-	//! Starts reading the chunk of the column in a row group of the file
-	void BeginRowGroup(const RowGroup &row_group);
-	//! Reads the next count (at most STANDARD_VECTOR_SIZE) rows of the row group into the vector
-	void Read(ColumnReadContext &read_context, idx_t count, cxx::Vector &result);
+	//! Starts reading the chunks of the column in a row group of the file
+	virtual void BeginRowGroup(const RowGroup &row_group) = 0;
+	//! Reads at most num_values (at most STANDARD_VECTOR_SIZE) entries into the vector from its first row, and the
+	//! levels of each into define_out and repeat_out when they are set. Returns the number of entries read
+	virtual idx_t Read(ColumnReadContext &read_context, idx_t num_values, uint8_t *define_out, uint8_t *repeat_out,
+	                   cxx::Vector &result) = 0;
+	//! The entries of the current row group that are not read yet
+	virtual idx_t GroupRowsAvailable() const = 0;
 	//! The bytes of the file read since the last call
-	idx_t TakeBytesRead() {
-		auto result = bytes_read;
-		bytes_read = 0;
-		return result;
+	virtual idx_t TakeBytesRead() = 0;
+
+	//! Reads the next count rows of the row group of a top-level column. Returns the number of rows read
+	idx_t ReadRows(ColumnReadContext &read_context, idx_t count, cxx::Vector &result) {
+		return Read(read_context, count, nullptr, nullptr, result);
 	}
 
 	const ParquetColumnSchema &Schema() const {
@@ -68,13 +74,45 @@ public:
 	const string &FilePath() const {
 		return file.GetPath();
 	}
+	uint8_t MaxDefine() const {
+		return max_define;
+	}
+	uint8_t MaxRepeat() const {
+		return max_repeat;
+	}
+
+protected:
+	ParquetFile &file;
+	const ParquetColumnSchema &schema;
+	const ParquetOptions &options;
+	uint8_t max_define;
+	uint8_t max_repeat;
+};
+
+//! Reads the values of a leaf column: the pages of its column chunk
+class PrimitiveColumnReader : public ColumnReader {
+public:
+	PrimitiveColumnReader(ParquetFile &file, const ParquetColumnSchema &schema, const ParquetOptions &options);
+	~PrimitiveColumnReader() override;
+
+	void BeginRowGroup(const RowGroup &row_group) override;
+	idx_t Read(ColumnReadContext &read_context, idx_t num_values, uint8_t *define_out, uint8_t *repeat_out,
+	           cxx::Vector &result) override;
+	idx_t GroupRowsAvailable() const override {
+		return rows_left_in_chunk;
+	}
+	idx_t TakeBytesRead() override {
+		auto result = bytes_read;
+		bytes_read = 0;
+		return result;
+	}
 
 protected:
 	enum class PageEncoding : uint8_t { PLAIN, DICTIONARY, RLE_BOOLEAN, DECODED_STRINGS };
 
 	//! Converts the dictionary of the column chunk, PLAIN-encoded in the buffer
 	virtual void LoadDictionary(ByteBuffer &buffer, idx_t count) = 0;
-	//! Reads count rows of the current page, of which the defines (nullptr when all are valid) say which are NULL,
+	//! Reads count entries of the current page, of which the defines (nullptr when all are valid) say which are NULL,
 	//! into the result at the offset
 	virtual void ReadValues(idx_t count, const uint8_t *defines, idx_t valid_count, cxx::Vector &result,
 	                        idx_t result_offset) = 0;
@@ -86,11 +124,6 @@ protected:
 	void DecodeDeltaBinaryPacked(ByteBuffer &values);
 	void DecodeDeltaLengthByteArray(ByteBuffer &values);
 	void DecodeDeltaByteArray(ByteBuffer &values);
-
-	ParquetFile &file;
-	const ParquetColumnSchema &schema;
-	const ParquetOptions &options;
-	uint8_t max_define;
 
 	//! The values of the current page
 	PageEncoding encoding = PageEncoding::PLAIN;
@@ -110,6 +143,14 @@ private:
 	//! uncompressed
 	const_data_ptr_t ReadPageBody(ColumnReadContext &read_context, const PageHeader &page_header, DecodeBuffer &target);
 	void PrepareDataPage(ColumnReadContext &read_context, const PageHeader &page_header);
+	//! The encryption module at the offset of the file: from the prefetched chunk, or read into module_buffer
+	const_data_ptr_t ReadModule(idx_t offset, idx_t &module_size);
+	//! Reads the header of the next page at read_offset, decrypting it if the file is encrypted
+	void ReadPageHeader(ColumnReadContext &read_context, PageHeader &page_header);
+	//! The bytes of a page body in the file, with the framing of an encrypted one
+	idx_t OnDiskPageSize(const PageHeader &page_header) const;
+	//! The bytes of the (decrypted) body of a page, as compressed
+	idx_t PageBodySize(const PageHeader &page_header) const;
 
 	std::shared_ptr<ThriftFileTransport> transport;
 	unique_ptr<ThriftFileProtocol> protocol;
@@ -119,8 +160,18 @@ private:
 	idx_t rows_left_in_chunk = 0;
 	idx_t page_rows_available = 0;
 	RleBpDecoder defines_decoder;
+	RleBpDecoder repeats_decoder;
 	bool page_has_defines = false;
 	idx_t bytes_read = 0;
+
+	//! The state of the encryption of the column chunk: the ordinals its modules authenticate
+	bool encrypted = false;
+	int16_t row_group_ordinal = 0;
+	uint16_t page_ordinal = 0;
+	int16_t header_page_ordinal = -1;
+	DecodeBuffer module_buffer;
+	DecodeBuffer decrypted_header;
+	DecodeBuffer decrypted_body;
 
 	//! The buffers of the current page, and of the dictionary of the chunk
 	DecodeBuffer page_buffer;
@@ -130,8 +181,9 @@ private:
 	DecodeBuffer dictionary_page_buffer;
 };
 
-//! The reader of a column of the file. Throws for columns of types that are not read yet (nested ones)
-unique_ptr<ColumnReader> CreateColumnReader(ParquetFile &file, const ParquetColumnSchema &schema,
+//! The reader of a column of the file, and of the columns nested in it. Throws for the columns of types that are not
+//! read yet
+unique_ptr<ColumnReader> CreateColumnReader(Context &context, ParquetFile &file, const ParquetColumnSchema &schema,
                                             const ParquetOptions &options);
 
 } // namespace parquet_v2

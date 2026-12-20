@@ -41,6 +41,8 @@ struct ParquetOptions {
 	bool prefetching = true;
 	ParquetInt96As int96_as = ParquetInt96As::TIMESTAMP;
 	ParquetUtf8Validation utf8_validation = ParquetUtf8Validation::STRICT_UTF8;
+	//! The key the footer and the columns of an encrypted file are decrypted with
+	std::optional<string> footer_key;
 };
 
 enum class ParquetColumnSchemaType { COLUMN, VARIANT, GEOMETRY };
@@ -106,7 +108,11 @@ struct ParquetFileMetadata {
 	FileMetaData file_metadata;
 	unique_ptr<GeoParquetMetadata> geo_metadata;
 	idx_t footer_size = 0;
+	//! Whether the footer is encrypted, the unique identifier of the file its modules authenticate, and what tells the
+	//! key the footer was decrypted with apart from others
 	bool encrypted = false;
+	string file_aad;
+	string key_fingerprint;
 	//! What the cache entry is validated with
 	std::optional<cxx::timestamp_t> last_modified;
 	std::optional<string> version_tag;
@@ -128,6 +134,10 @@ public:
 	}
 	const string &GetPath() const {
 		return path;
+	}
+	//! The options the file was opened with, with the key it came with
+	const ParquetOptions &GetOptions() const {
+		return options;
 	}
 	idx_t GetFileSize() const {
 		return file_size;

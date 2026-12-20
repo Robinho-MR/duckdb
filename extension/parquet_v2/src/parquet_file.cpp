@@ -1,4 +1,6 @@
 #include "parquet_file.hpp"
+
+#include "parquet_crypto.hpp"
 #include "parquet_statistics.hpp"
 
 #include "yyjson.hpp"
@@ -217,8 +219,8 @@ static void ParseParquetFooter(const_data_ptr_t buffer, const string &file_path,
 	}
 }
 
-static std::shared_ptr<ParquetFileMetadata> LoadMetadata(cxx::FileHandle &handle, const string &path, idx_t file_size,
-                                                         const ParquetOptions &options) {
+static std::shared_ptr<ParquetFileMetadata> LoadMetadata(Context &context, cxx::FileHandle &handle, const string &path,
+                                                         idx_t file_size, const ParquetOptions &options) {
 	if (file_size < 12) {
 		Throw<cxx::InvalidInputException>("File '%s' too small to be a Parquet file", path);
 	}
@@ -244,8 +246,10 @@ static std::shared_ptr<ParquetFileMetadata> LoadMetadata(cxx::FileHandle &handle
 	idx_t footer_len;
 	bool footer_encrypted;
 	ParseParquetFooter(footer_tail, path, file_size, footer_len, footer_encrypted);
-	if (footer_encrypted) {
-		// without an encryption_config the footer cannot be decrypted
+	if (!footer_encrypted && options.footer_key) {
+		Throw<cxx::InvalidInputException>("File '%s' is not encrypted, but 'encryption_config' was set", path);
+	}
+	if (footer_encrypted && !options.footer_key) {
 		Throw<cxx::InvalidInputException>("File '%s' is encrypted, but 'encryption_config' was not set", path);
 	}
 	auto metadata_pos = file_size - (footer_len + 8);
@@ -259,7 +263,36 @@ static std::shared_ptr<ParquetFileMetadata> LoadMetadata(cxx::FileHandle &handle
 	ThriftFileProtocol protocol(transport, 0, static_cast<int32_t>(limit));
 
 	auto result = std::make_shared<ParquetFileMetadata>();
-	result->file_metadata.read(&protocol);
+	if (footer_encrypted) {
+		duckdb_parquet::FileCryptoMetaData crypto_metadata(result->arena);
+		crypto_metadata.read(&protocol);
+		if (crypto_metadata.encryption_algorithm.__isset.AES_GCM_CTR_V1) {
+			Throw<cxx::InvalidInputException>(
+			    "File '%s' is encrypted with AES_GCM_CTR_V1, but only AES_GCM_V1 is supported", path);
+		}
+		auto &file_aad = crypto_metadata.encryption_algorithm.AES_GCM_V1.aad_file_unique;
+		result->encrypted = true;
+		result->file_aad = string(file_aad.data(), file_aad.size());
+		result->key_fingerprint = ParquetCrypto::KeyFingerprint(context, *options.footer_key);
+		// the encrypted footer follows the crypto metadata, up to the footer length
+		auto module_pos = transport->GetLocation();
+		uint8_t length_prefix[ParquetCrypto::LENGTH_BYTES];
+		transport->read(length_prefix, ParquetCrypto::LENGTH_BYTES);
+		auto module_size = ParquetCrypto::ModuleSize(length_prefix);
+		if (module_pos + module_size > file_size - 8) {
+			Throw<cxx::DataCorruptionException>("Footer length error in file '%s'", path);
+		}
+		vector<uint8_t> module(module_size);
+		transport->SetLocation(module_pos);
+		transport->read(module.data(), static_cast<uint32_t>(module_size));
+		vector<uint8_t> plaintext(module_size - ParquetCrypto::FRAMING_BYTES);
+		auto aad = ParquetCrypto::ModuleAAD(result->file_aad, ParquetCrypto::FOOTER);
+		ParquetCrypto::DecryptModule(context, *options.footer_key, aad, module.data(), plaintext.data(),
+		                             plaintext.size());
+		ReadDecrypted(result->file_metadata, plaintext.data(), plaintext.size());
+	} else {
+		result->file_metadata.read(&protocol);
+	}
 	if (result->file_metadata.num_rows < 0) {
 		Throw<cxx::InvalidInputException>("Failed to read Parquet file \"%s\": has negative number of rows", path);
 	}
@@ -283,6 +316,14 @@ ParquetFile::ParquetFile(Context &context, const Value &file, const ParquetOptio
 	auto fs = context.GetFileSystem();
 	auto metadata = cxx::FileMetadata::Create();
 	metadata.SetValues(file);
+	// a lake format can hand the key of a file along with it
+	if (auto key = metadata.GetValue("encryption_key")) {
+		if (!key->IsNull()) {
+			auto is_blob = key->GetLogicalType().GetTypeId() == LogicalTypeId::BLOB;
+			options.footer_key = is_blob ? string(static_cast<string_view>(key->Get<blob_t>()))
+			                             : string(static_cast<string_view>(key->Get<varchar_t>()));
+		}
+	}
 	Open(context, make_uniq<cxx::FileHandle>(
 	                  fs.OpenFile(path, {cxx::FileFlags::READ, cxx::FileFlags::PARALLEL_ACCESS}, metadata.AsView())));
 }
@@ -296,43 +337,87 @@ void ParquetFile::Open(Context &context, unique_ptr<cxx::FileHandle> file_handle
 	factory = nullptr;
 }
 
+//! Whether a remote file system holds the path
+static bool IsRemoteFile(const string &path) {
+	auto separator = path.find("://");
+	return separator != string::npos && path.compare(0, separator, "file") != 0;
+}
+
+static string GetStringSetting(Context &context, const char *name) {
+	auto option = context.GetConfig().TryGetOption(name);
+	if (!option || option->value.IsNull()) {
+		return string();
+	}
+	return option->value.ToText();
+}
+
+//! Whether a cached footer is checked against the file, as the external file cache decides it for the file
+static bool ValidateCachedMetadata(Context &context, const string &path) {
+	const bool remote = IsRemoteFile(path);
+	if (!remote && !GetBooleanSetting(context, "cache_local_files", false)) {
+		// a file the external file cache does not hold is always checked
+		return true;
+	}
+	auto mode = StringUtil::Lower(GetStringSetting(context, "validate_external_file_cache"));
+	if (mode == "no_validation") {
+		return false;
+	}
+	if (mode == "validate_remote") {
+		return remote;
+	}
+	return true;
+}
+
 void ParquetFile::LoadFileMetadata(Context &context) {
 	if (!options.metadata_cache) {
-		metadata = LoadMetadata(*handle, path, file_size, options);
-		return;
+		metadata = LoadMetadata(context, *handle, path, file_size, options);
+	} else {
+		// the cached footer is valid while the file is unchanged
+		auto stat = handle->Stat();
+		auto last_modified = stat.GetLastModified();
+		auto version_tag = stat.GetVersionTag().value_or(string());
+		auto cache = context.GetObjectCache();
+		auto cached = cache.Get<ParquetFileMetadata>(METADATA_CACHE_TYPE, path);
+		auto is_valid = [&](const ParquetFileMetadata &entry) {
+			if (!ValidateCachedMetadata(context, path)) {
+				return true;
+			}
+			auto entry_version_tag = entry.version_tag.value_or(string());
+			if (!version_tag.empty() || !entry_version_tag.empty()) {
+				return version_tag == entry_version_tag;
+			}
+			if (!last_modified || !entry.last_modified || last_modified->micros != entry.last_modified->micros) {
+				return false;
+			}
+			// a coarse file system clock can miss a change made within the same tick
+			static constexpr int64_t LAST_MODIFIED_THRESHOLD = 10LL * 1000LL * 1000LL;
+			auto now = std::chrono::duration_cast<std::chrono::microseconds>(
+			               std::chrono::system_clock::now().time_since_epoch())
+			               .count();
+			return now >= last_modified->micros && now - last_modified->micros > LAST_MODIFIED_THRESHOLD;
+		};
+		if (cached && is_valid(*cached)) {
+			metadata = std::move(cached);
+		} else {
+			auto loaded = LoadMetadata(context, *handle, path, file_size, options);
+			loaded->last_modified = last_modified;
+			loaded->version_tag = version_tag;
+			cache.Put<ParquetFileMetadata>(METADATA_CACHE_TYPE, path, loaded);
+			metadata = std::move(loaded);
+		}
 	}
-	// the cached footer is valid while the file is unchanged
-	auto stat = handle->Stat();
-	auto last_modified = stat.GetLastModified();
-	auto version_tag = stat.GetVersionTag();
-	auto cache = context.GetObjectCache();
-	auto cached = cache.Get<ParquetFileMetadata>(METADATA_CACHE_TYPE, path);
-	auto is_valid = [&](const ParquetFileMetadata &entry) {
-		if (entry.file_size != file_size) {
-			return false;
+	// a cached footer may have been read with another encryption_config than this one
+	if (metadata->encrypted) {
+		if (!options.footer_key) {
+			Throw<cxx::InvalidInputException>("File '%s' is encrypted, but 'encryption_config' was not set", path);
 		}
-		if (version_tag || entry.version_tag) {
-			return version_tag == entry.version_tag;
+		if (metadata->key_fingerprint != ParquetCrypto::KeyFingerprint(context, *options.footer_key)) {
+			throw cxx::InvalidInputException(
+			    "Computed AES tag differs from read AES tag, are you using the right key?");
 		}
-		if (!last_modified || !entry.last_modified || last_modified->micros != entry.last_modified->micros) {
-			return false;
-		}
-		// a coarse file system clock can miss a change made within the same tick
-		static constexpr int64_t LAST_MODIFIED_THRESHOLD = 10LL * 1000LL * 1000LL;
-		auto now =
-		    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch())
-		        .count();
-		return now >= last_modified->micros && now - last_modified->micros > LAST_MODIFIED_THRESHOLD;
-	};
-	if (cached && is_valid(*cached)) {
-		metadata = std::move(cached);
-		return;
+	} else if (options.footer_key) {
+		Throw<cxx::InvalidInputException>("File '%s' is not encrypted, but 'encryption_config' was set", path);
 	}
-	auto loaded = LoadMetadata(*handle, path, file_size, options);
-	loaded->last_modified = last_modified;
-	loaded->version_tag = version_tag;
-	cache.Put<ParquetFileMetadata>(METADATA_CACHE_TYPE, path, loaded);
-	metadata = std::move(loaded);
 }
 
 //===--------------------------------------------------------------------===//

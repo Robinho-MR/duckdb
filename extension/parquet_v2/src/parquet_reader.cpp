@@ -1,6 +1,7 @@
 #include "parquet_reader.hpp"
 
 #include "parquet_compression.hpp"
+#include "parquet_crypto.hpp"
 #include "parquet_statistics.hpp"
 
 #include "yyjson.hpp"
@@ -250,6 +251,29 @@ struct ImpalaTimestampNsConvert {
 	}
 };
 
+//! An INT96 value read as STRUCT(date DATE, "time" TIME_NS)
+struct Int96Struct {
+	int32_t date;
+	int64_t time;
+};
+
+struct Int96StructConvert {
+	using OUT = Int96Struct;
+	static OUT Convert(const Int96 &input, ConvertState &) {
+		auto days = static_cast<int64_t>(input.value[2]) - JULIAN_TO_UNIX_EPOCH_DAYS;
+		// the Julian day is unsigned, so the day count can lie outside the finite DATE range
+		constexpr int64_t date_infinity = std::numeric_limits<int32_t>::max();
+		if (days <= -date_infinity || days >= date_infinity) {
+			throw cxx::InvalidInputException("Int96 timestamp is out of range");
+		}
+		auto nanos = Load<int64_t>(reinterpret_cast<const_data_ptr_t>(input.value));
+		if (nanos < 0 || nanos > NANOS_PER_DAY) {
+			ThrowInvalidTime(nanos);
+		}
+		return Int96Struct {static_cast<int32_t>(days), nanos};
+	}
+};
+
 //! Scales an epoch value up to a finer unit; infinities stay infinite
 template <int64_t FACTOR>
 struct TimestampScaleConvert {
@@ -492,19 +516,43 @@ struct VarcharConvert {
 // Column reader
 //===--------------------------------------------------------------------===//
 ColumnReader::ColumnReader(ParquetFile &file_p, const ParquetColumnSchema &schema_p, const ParquetOptions &options_p)
-    : file(file_p), schema(schema_p), options(options_p), max_define(static_cast<uint8_t>(schema_p.max_define)) {
-	transport = file.CreateTransport();
-	protocol = make_uniq<ThriftFileProtocol>(transport);
+    : file(file_p), schema(schema_p), options(options_p), max_define(static_cast<uint8_t>(schema_p.max_define)),
+      max_repeat(static_cast<uint8_t>(schema_p.max_repeat)) {
+	// the definition and repetition levels of a page are read into bytes
+	const idx_t max_level = std::numeric_limits<uint8_t>::max();
+	if (schema.max_define > max_level || schema.max_repeat > max_level) {
+		Throw<cxx::NotImplementedException>(
+		    "Failed to read file \"%s\": column \"%s\" is nested too deeply, it has definition level %llu and "
+		    "repetition level %llu and levels above %llu are not supported",
+		    file.GetPath(), schema.name, static_cast<unsigned long long>(schema.max_define),
+		    static_cast<unsigned long long>(schema.max_repeat), static_cast<unsigned long long>(max_level));
+	}
 }
 
 ColumnReader::~ColumnReader() = default;
 
-void ColumnReader::BeginRowGroup(const RowGroup &row_group) {
+PrimitiveColumnReader::PrimitiveColumnReader(ParquetFile &file_p, const ParquetColumnSchema &schema_p,
+                                             const ParquetOptions &options_p)
+    : ColumnReader(file_p, schema_p, options_p) {
+	transport = file.CreateTransport();
+	protocol = make_uniq<ThriftFileProtocol>(transport);
+}
+
+PrimitiveColumnReader::~PrimitiveColumnReader() = default;
+
+void PrimitiveColumnReader::BeginRowGroup(const RowGroup &row_group) {
 	if (schema.column_index >= row_group.columns.size()) {
 		Throw<cxx::InvalidInputException>("Failed to read file \"%s\": the row group has no column %llu", FilePath(),
 		                                  static_cast<unsigned long long>(schema.column_index));
 	}
 	chunk = &row_group.columns[schema.column_index];
+	encrypted = file.GetMetadata().encrypted;
+	if (chunk->__isset.crypto_metadata && !encrypted) {
+		throw cxx::InvalidInputException("File is encrypted but no file crypto metadata is set");
+	}
+	row_group_ordinal = row_group.ordinal;
+	page_ordinal = 0;
+	header_page_ordinal = -1;
 	if (!chunk->__isset.meta_data) {
 		Throw<cxx::InvalidInputException>("Failed to read file \"%s\": column chunk is missing its metadata",
 		                                  FilePath());
@@ -565,18 +613,34 @@ void ColumnReader::BeginRowGroup(const RowGroup &row_group) {
 	encoding = PageEncoding::PLAIN;
 }
 
-const_data_ptr_t ColumnReader::ReadPageBody(ColumnReadContext &read_context, const PageHeader &page_header,
-                                            DecodeBuffer &target) {
-	const auto compressed_size = static_cast<idx_t>(page_header.compressed_page_size);
+const_data_ptr_t PrimitiveColumnReader::ReadPageBody(ColumnReadContext &read_context, const PageHeader &page_header,
+                                                     DecodeBuffer &target) {
+	const auto compressed_size = PageBodySize(page_header);
 	const auto uncompressed_size = static_cast<idx_t>(page_header.uncompressed_page_size);
-	auto body = transport->GetPrefetched(read_offset, compressed_size);
-	if (!body) {
-		auto buffer = compressed_buffer.Resize(compressed_size);
-		transport->ReadAt(buffer, compressed_size, read_offset);
-		bytes_read += compressed_size;
-		body = buffer;
+	const_data_ptr_t body;
+	if (encrypted) {
+		idx_t module_size;
+		auto module = ReadModule(read_offset, module_size);
+		auto module_type = ParquetCrypto::GetModule(*chunk, page_header.type);
+		auto ordinal =
+		    ParquetCrypto::GetFinalPageOrdinal(*chunk, module_type, static_cast<uint16_t>(header_page_ordinal));
+		auto aad = ParquetCrypto::ModuleAAD(file.GetMetadata().file_aad, module_type, row_group_ordinal,
+		                                    static_cast<int16_t>(schema.column_index), ordinal);
+		auto plaintext = decrypted_body.Resize(compressed_size);
+		ParquetCrypto::DecryptModule(read_context.context, *file.GetOptions().footer_key, aad, module, plaintext,
+		                             compressed_size);
+		body = plaintext;
+		read_offset += module_size;
+	} else {
+		body = transport->GetPrefetched(read_offset, compressed_size);
+		if (!body) {
+			auto buffer = compressed_buffer.Resize(compressed_size);
+			transport->ReadAt(buffer, compressed_size, read_offset);
+			bytes_read += compressed_size;
+			body = buffer;
+		}
+		read_offset += compressed_size;
 	}
-	read_offset += compressed_size;
 	if (page_header.type == PageType::DATA_PAGE_V2) {
 		auto &v2 = page_header.data_page_header_v2;
 		if (v2.repetition_levels_byte_length < 0 || v2.definition_levels_byte_length < 0) {
@@ -639,16 +703,14 @@ const_data_ptr_t ColumnReader::ReadPageBody(ColumnReadContext &read_context, con
 	return output;
 }
 
-void ColumnReader::ReadNextPage(ColumnReadContext &read_context) {
+void PrimitiveColumnReader::ReadNextPage(ColumnReadContext &read_context) {
 	while (true) {
 		if (read_offset >= file.GetFileSize()) {
 			Throw<cxx::InvalidInputException>("Failed to read file \"%s\": the column chunk ends before its values",
 			                                  FilePath());
 		}
-		transport->SetLocation(read_offset);
 		PageHeader page_header(*header_arena);
-		page_header.read(protocol.get());
-		read_offset = transport->GetLocation();
+		ReadPageHeader(read_context, page_header);
 		if (page_header.compressed_page_size < 0 || page_header.uncompressed_page_size < 0) {
 			Throw<cxx::InvalidInputException>("Failed to read file \"%s\": Page sizes must be >= 0", FilePath());
 		}
@@ -682,13 +744,75 @@ void ColumnReader::ReadNextPage(ColumnReadContext &read_context) {
 		}
 		default:
 			// index pages and unknown pages are skipped
-			read_offset += static_cast<idx_t>(page_header.compressed_page_size);
+			read_offset += OnDiskPageSize(page_header);
 			continue;
 		}
 	}
 }
 
-void ColumnReader::PrepareDataPage(ColumnReadContext &read_context, const PageHeader &page_header) {
+const_data_ptr_t PrimitiveColumnReader::ReadModule(idx_t offset, idx_t &module_size) {
+	uint8_t length_prefix[ParquetCrypto::LENGTH_BYTES];
+	if (auto prefetched = transport->GetPrefetched(offset, ParquetCrypto::LENGTH_BYTES)) {
+		std::memcpy(length_prefix, prefetched, ParquetCrypto::LENGTH_BYTES);
+	} else {
+		transport->ReadAt(length_prefix, ParquetCrypto::LENGTH_BYTES, offset);
+		bytes_read += ParquetCrypto::LENGTH_BYTES;
+	}
+	module_size = ParquetCrypto::ModuleSize(length_prefix);
+	if (auto prefetched = transport->GetPrefetched(offset, module_size)) {
+		return prefetched;
+	}
+	auto buffer = module_buffer.Resize(module_size);
+	transport->ReadAt(buffer, module_size, offset);
+	bytes_read += module_size;
+	return buffer;
+}
+
+void PrimitiveColumnReader::ReadPageHeader(ColumnReadContext &read_context, PageHeader &page_header) {
+	if (!encrypted) {
+		transport->SetLocation(read_offset);
+		page_header.read(protocol.get());
+		read_offset = transport->GetLocation();
+		return;
+	}
+	// the header of every page is a module of its own, the ordinal of which counts the pages of the chunk
+	auto module_type = ParquetCrypto::GetModuleHeader(*chunk, page_ordinal);
+	header_page_ordinal = ParquetCrypto::GetFinalPageOrdinal(*chunk, module_type, page_ordinal);
+	auto aad = ParquetCrypto::ModuleAAD(file.GetMetadata().file_aad, module_type, row_group_ordinal,
+	                                    static_cast<int16_t>(schema.column_index), header_page_ordinal);
+	idx_t module_size;
+	auto module = ReadModule(read_offset, module_size);
+	const auto plaintext_size = module_size - ParquetCrypto::FRAMING_BYTES;
+	auto plaintext = decrypted_header.Resize(plaintext_size);
+	ParquetCrypto::DecryptModule(read_context.context, *file.GetOptions().footer_key, aad, module, plaintext,
+	                             plaintext_size);
+	ReadDecrypted(page_header, plaintext, plaintext_size);
+	read_offset += module_size;
+	page_ordinal++;
+}
+
+idx_t PrimitiveColumnReader::PageBodySize(const PageHeader &page_header) const {
+	auto size = static_cast<idx_t>(page_header.compressed_page_size);
+	if (encrypted && chunk->__isset.crypto_metadata && !file.GetMetadata().file_aad.empty()) {
+		// writers that authenticate the modules of a file (Arrow) count the framing of a body in its page size
+		if (size < ParquetCrypto::FRAMING_BYTES) {
+			Throw<cxx::DataCorruptionException>("Parquet file (%s) corrupted: compressed page size %d is smaller than "
+			                                    "the encryption framing",
+			                                    FilePath(), page_header.compressed_page_size);
+		}
+		size -= ParquetCrypto::FRAMING_BYTES;
+	}
+	return size;
+}
+
+idx_t PrimitiveColumnReader::OnDiskPageSize(const PageHeader &page_header) const {
+	if (!encrypted) {
+		return static_cast<idx_t>(page_header.compressed_page_size);
+	}
+	return PageBodySize(page_header) + ParquetCrypto::FRAMING_BYTES;
+}
+
+void PrimitiveColumnReader::PrepareDataPage(ColumnReadContext &read_context, const PageHeader &page_header) {
 	const bool is_v1 = page_header.type == PageType::DATA_PAGE;
 	if (is_v1 && !page_header.__isset.data_page_header) {
 		Throw<cxx::InvalidInputException>("Failed to read file \"%s\": Missing data page header from data page",
@@ -710,7 +834,13 @@ void ColumnReader::PrepareDataPage(ColumnReadContext &read_context, const PageHe
 	page_rows_available = static_cast<idx_t>(num_values);
 	auto page_encoding = is_v1 ? v1.encoding : v2.encoding;
 
-	if (!is_v1 && v2.repetition_levels_byte_length > 0) {
+	if (max_repeat > 0) {
+		uint32_t rep_length = is_v1 ? block.Read<uint32_t>() : static_cast<uint32_t>(v2.repetition_levels_byte_length);
+		block.Available(rep_length);
+		repeats_decoder =
+		    RleBpDecoder(block.GetCurrentLoc(), rep_length, DecodeUtils::ComputeBitWidthFromMaxValue(max_repeat));
+		block.Inc(rep_length);
+	} else if (!is_v1 && v2.repetition_levels_byte_length > 0) {
 		block.Inc(static_cast<idx_t>(v2.repetition_levels_byte_length));
 	}
 	page_has_defines = max_define > 0;
@@ -786,7 +916,7 @@ void ColumnReader::PrepareDataPage(ColumnReadContext &read_context, const PageHe
 	}
 }
 
-void ColumnReader::DecodeTransposed(ByteBuffer &values, idx_t width) {
+void PrimitiveColumnReader::DecodeTransposed(ByteBuffer &values, idx_t width) {
 	if (width == 0) {
 		throw cxx::InvalidInputException("BYTE_STREAM_SPLIT encoding requires a non-zero value width");
 	}
@@ -809,7 +939,7 @@ void ColumnReader::DecodeTransposed(ByteBuffer &values, idx_t width) {
 	encoding = PageEncoding::PLAIN;
 }
 
-void ColumnReader::DecodeDeltaBinaryPacked(ByteBuffer &values) {
+void PrimitiveColumnReader::DecodeDeltaBinaryPacked(ByteBuffer &values) {
 	DbpDecoder decoder(values.GetCurrentLoc(), values.GetRemaining());
 	// a page holds at most a value per row: values the header declares beyond that are never read
 	const auto count = std::min<idx_t>(decoder.TotalValues(), page_rows_available);
@@ -845,7 +975,7 @@ static const uint32_t *ReadDbpLengths(ByteBuffer &values, DecodeBuffer &buffer, 
 	return result;
 }
 
-void ColumnReader::DecodeDeltaLengthByteArray(ByteBuffer &values) {
+void PrimitiveColumnReader::DecodeDeltaLengthByteArray(ByteBuffer &values) {
 	if (schema.parquet_type != ParquetType::BYTE_ARRAY) {
 		throw cxx::InvalidInputException("Delta Length Byte Array encoding is only supported for string/blob data");
 	}
@@ -865,7 +995,7 @@ void ColumnReader::DecodeDeltaLengthByteArray(ByteBuffer &values) {
 	encoding = PageEncoding::DECODED_STRINGS;
 }
 
-void ColumnReader::DecodeDeltaByteArray(ByteBuffer &values) {
+void PrimitiveColumnReader::DecodeDeltaByteArray(ByteBuffer &values) {
 	if (schema.parquet_type != ParquetType::BYTE_ARRAY && schema.parquet_type != ParquetType::FIXED_LEN_BYTE_ARRAY) {
 		throw cxx::DataCorruptionException(
 		    "DELTA_BYTE_ARRAY encoding is only supported for BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY data");
@@ -917,7 +1047,7 @@ void ColumnReader::DecodeDeltaByteArray(ByteBuffer &values) {
 	encoding = PageEncoding::DECODED_STRINGS;
 }
 
-void ColumnReader::ReadDictionaryIndexes(uint32_t *indexes, idx_t count, idx_t dictionary_size) {
+void PrimitiveColumnReader::ReadDictionaryIndexes(uint32_t *indexes, idx_t count, idx_t dictionary_size) {
 	dictionary_indexes.GetBatch<uint32_t>(indexes, static_cast<uint32_t>(count));
 	for (idx_t i = 0; i < count; i++) {
 		if (indexes[i] >= dictionary_size) {
@@ -926,7 +1056,8 @@ void ColumnReader::ReadDictionaryIndexes(uint32_t *indexes, idx_t count, idx_t d
 	}
 }
 
-void ColumnReader::Read(ColumnReadContext &read_context, idx_t count, cxx::Vector &result) {
+idx_t PrimitiveColumnReader::Read(ColumnReadContext &read_context, idx_t count, uint8_t *define_out,
+                                  uint8_t *repeat_out, cxx::Vector &result) {
 	if (count > rows_left_in_chunk) {
 		Throw<cxx::InvalidInputException>("Failed to read file \"%s\": the column chunk has fewer values than the row "
 		                                  "group has rows",
@@ -940,32 +1071,43 @@ void ColumnReader::Read(ColumnReadContext &read_context, idx_t count, cxx::Vecto
 			ReadNextPage(read_context);
 		}
 		const auto read_now = std::min(count - read, page_rows_available);
+		if (max_repeat > 0) {
+			repeats_decoder.GetBatch<uint8_t>(repeat_out + read, static_cast<uint32_t>(read_now));
+		} else if (repeat_out) {
+			std::memset(repeat_out + read, 0, read_now);
+		}
 		const uint8_t *defines = nullptr;
 		idx_t valid_count = read_now;
-		if (page_has_defines) {
-			if (!defines_decoder.HasRepeatedBatch(static_cast<uint32_t>(read_now), max_define)) {
+		if (page_has_defines &&
+		    (max_repeat > 0 || !defines_decoder.HasRepeatedBatch(static_cast<uint32_t>(read_now), max_define))) {
+			uint8_t *target = define_out ? define_out + read : nullptr;
+			if (!target) {
 				defines_buffer.resize(read_now);
-				defines_decoder.GetBatch<uint8_t>(defines_buffer.data(), static_cast<uint32_t>(read_now));
-				defines = defines_buffer.data();
-				valid_count = 0;
+				target = defines_buffer.data();
+			}
+			defines_decoder.GetBatch<uint8_t>(target, static_cast<uint32_t>(read_now));
+			valid_count = 0;
+			for (idx_t i = 0; i < read_now; i++) {
+				valid_count += target[i] == max_define;
+			}
+			if (valid_count < read_now) {
+				defines = target;
+				if (!validity) {
+					validity = result.GetValidityMutable();
+					validity->SetAllValid(count);
+				}
 				for (idx_t i = 0; i < read_now; i++) {
-					valid_count += defines[i] == max_define;
-				}
-				if (valid_count < read_now) {
-					if (!validity) {
-						validity = result.GetValidityMutable();
-						validity->SetAllValid(count);
+					if (target[i] != max_define) {
+						validity->SetInvalid(read + i);
 					}
-					for (idx_t i = 0; i < read_now; i++) {
-						if (defines[i] != max_define) {
-							validity->SetInvalid(read + i);
-						}
-					}
-				} else {
-					defines = nullptr;
 				}
-			} else {
+			}
+		} else {
+			if (page_has_defines) {
 				defines_decoder.SkipRepeatedBatch(static_cast<uint32_t>(read_now));
+			}
+			if (define_out) {
+				std::memset(define_out + read, max_define, read_now);
 			}
 		}
 		ReadValues(read_now, defines, valid_count, result, read);
@@ -973,6 +1115,7 @@ void ColumnReader::Read(ColumnReadContext &read_context, idx_t count, cxx::Vecto
 		read += read_now;
 	}
 	rows_left_in_chunk -= count;
+	return count;
 }
 
 //===--------------------------------------------------------------------===//
@@ -1071,12 +1214,12 @@ static void WriteStrings(cxx::Vector &result, idx_t offset, const string_view *v
 }
 
 template <class P, class CONV>
-class TypedColumnReader : public ColumnReader {
+class TypedColumnReader : public PrimitiveColumnReader {
 public:
 	using OUT = typename CONV::OUT;
 
 	TypedColumnReader(ParquetFile &file, const ParquetColumnSchema &schema, const ParquetOptions &options)
-	    : ColumnReader(file, schema, options) {
+	    : PrimitiveColumnReader(file, schema, options) {
 		is_json = schema.GetType().GetTypeId() == LogicalTypeId::VARCHAR && schema.GetType().GetName() == "JSON";
 	}
 
@@ -1139,6 +1282,8 @@ protected:
 		}
 		if constexpr (std::is_same<OUT, string_view>::value) {
 			WriteStrings(result, result_offset, converted.data(), defines, max_define, count);
+		} else if constexpr (std::is_same<OUT, Int96Struct>::value) {
+			WriteInt96Structs(result, result_offset, converted.data(), defines, count);
 		} else {
 			auto out = result.GetDataMutable<OUT>() + result_offset;
 			ScatterValues<OUT>(converted.data(), defines, max_define, count, out);
@@ -1146,6 +1291,24 @@ protected:
 	}
 
 private:
+	void WriteInt96Structs(cxx::Vector &result, idx_t offset, const Int96Struct *values, const uint8_t *defines,
+	                       idx_t count) {
+		auto date_vector = result.GetChild(0);
+		auto time_vector = result.GetChild(1);
+		auto dates = date_vector.GetDataMutable<int32_t>() + offset;
+		auto times = time_vector.GetDataMutable<int64_t>() + offset;
+		idx_t value_idx = 0;
+		for (idx_t i = 0; i < count; i++) {
+			if (defines && defines[i] != max_define) {
+				result.SetNull(offset + i);
+				continue;
+			}
+			dates[i] = values[value_idx].date;
+			times[i] = values[value_idx].time;
+			value_idx++;
+		}
+	}
+
 	void ConvertPhysical(idx_t count) {
 		auto state = MakeState(row_storage);
 		for (idx_t i = 0; i < count; i++) {
@@ -1165,9 +1328,9 @@ private:
 };
 
 //! A column of only NULLs: its values are not read
-class NullColumnReader : public ColumnReader {
+class NullColumnReader : public PrimitiveColumnReader {
 public:
-	using ColumnReader::ColumnReader;
+	using PrimitiveColumnReader::PrimitiveColumnReader;
 
 protected:
 	void LoadDictionary(ByteBuffer &, idx_t) override {
@@ -1178,6 +1341,416 @@ protected:
 			validity.SetInvalid(result_offset + i);
 		}
 	}
+};
+
+//===--------------------------------------------------------------------===//
+// Nested readers
+//===--------------------------------------------------------------------===//
+//! The bytes a value of a leaf column takes in a vector, or 0 for a string and for a column of only NULLs
+static idx_t FixedValueWidth(const ParquetColumnSchema &schema, bool &is_string) {
+	is_string = false;
+	switch (schema.TypeId()) {
+	case LogicalTypeId::SQLNULL:
+		return 0;
+	case LogicalTypeId::BOOLEAN:
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::UTINYINT:
+		return 1;
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::USMALLINT:
+		return 2;
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::FLOAT:
+		return 4;
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::DOUBLE:
+	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIME_NS:
+	case LogicalTypeId::TIME_TZ:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
+		return 8;
+	case LogicalTypeId::UUID:
+	case LogicalTypeId::INTERVAL:
+	case LogicalTypeId::HUGEINT:
+	case LogicalTypeId::UHUGEINT:
+		return 16;
+	case LogicalTypeId::DECIMAL: {
+		auto size = DecimalStorageSize(schema.GetType().GetDecimalWidth());
+		is_string = size == 0;
+		return size;
+	}
+	case LogicalTypeId::VARCHAR:
+	case LogicalTypeId::BLOB:
+		is_string = true;
+		return 0;
+	default:
+		Throw<cxx::InternalException>("Copying a nested value of type %s is not supported", schema.GetType().ToText());
+	}
+}
+
+static bool HasInvalidRows(const cxx::VectorView &view, idx_t start, idx_t count) {
+	if (!view.validity) {
+		return false;
+	}
+	for (idx_t i = start; i < start + count; i++) {
+		if (!view.IsValid(i)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Copies the validity of rows [start, start + count) of a vector to the rows from offset of another
+static void AppendValidity(const cxx::VectorView &source, idx_t start, idx_t count, cxx::Vector &target, idx_t offset) {
+	if (!HasInvalidRows(source, start, count)) {
+		return;
+	}
+	auto validity = target.GetValidityMutable();
+	for (idx_t i = 0; i < count; i++) {
+		if (source.IsValid(start + i)) {
+			validity.SetValid(offset + i);
+		} else {
+			validity.SetInvalid(offset + i);
+		}
+	}
+}
+
+static void AppendFixed(const cxx::VectorView &source, idx_t start, idx_t count, idx_t width, cxx::Vector &target,
+                        idx_t offset) {
+	if (width == 0 || count == 0) {
+		return;
+	}
+	auto src = static_cast<const uint8_t *>(source.data);
+	auto dst = static_cast<uint8_t *>(target.GetDataMutable()) + offset * width;
+	if (!source.sel) {
+		std::memcpy(dst, src + start * width, count * width);
+		return;
+	}
+	for (idx_t i = 0; i < count; i++) {
+		std::memcpy(dst + i * width, src + source.SelAt(start + i) * width, width);
+	}
+}
+
+static void AppendStrings(const cxx::VectorView &source, idx_t start, idx_t count, cxx::Vector &target, idx_t offset) {
+	auto src = source.Data<blob_t>();
+	auto dst = target.GetDataMutable<blob_t>() + offset;
+	idx_t heap_size = 0;
+	for (idx_t i = 0; i < count; i++) {
+		auto row = source.SelAt(start + i);
+		if (source.RowIsValid(row) && !src[row].is_inlined()) {
+			heap_size += src[row].size();
+		}
+	}
+	char *heap = nullptr;
+	if (heap_size > 0) {
+		auto arena = target.GetHeap();
+		heap = reinterpret_cast<char *>(arena.Allocate(heap_size));
+	}
+	for (idx_t i = 0; i < count; i++) {
+		auto row = source.SelAt(start + i);
+		if (!source.RowIsValid(row)) {
+			dst[i] = blob_t();
+			continue;
+		}
+		auto &value = src[row];
+		if (value.is_inlined()) {
+			dst[i] = value;
+			continue;
+		}
+		std::memcpy(heap, value.data(), value.size());
+		dst[i] = blob_t(heap, value.size());
+		heap += value.size();
+	}
+}
+
+//! Copies rows [start, start + count) of a vector read for the column to the rows from offset of another, which it
+//! sizes to end there
+static void AppendRange(const ParquetColumnSchema &schema, const cxx::Vector &source, idx_t start, idx_t count,
+                        cxx::Vector &target, idx_t offset) {
+	target.SetSize(offset + count);
+	if (count == 0) {
+		return;
+	}
+	auto view = source.GetView();
+	AppendValidity(view, start, count, target, offset);
+	const auto type_id = schema.TypeId();
+	if (type_id == LogicalTypeId::STRUCT) {
+		if (schema.children.empty()) {
+			// an INT96 value read as a struct of a date and a time
+			const idx_t widths[] = {sizeof(int32_t), sizeof(int64_t)};
+			for (idx_t i = 0; i < 2; i++) {
+				auto source_child = source.GetChild(i);
+				auto target_child = target.GetChild(i);
+				auto child_view = source_child.GetView();
+				AppendValidity(child_view, start, count, target_child, offset);
+				AppendFixed(child_view, start, count, widths[i], target_child, offset);
+			}
+			return;
+		}
+		for (idx_t i = 0; i < schema.children.size(); i++) {
+			auto source_child = source.GetChild(i);
+			auto target_child = target.GetChild(i);
+			AppendRange(schema.children[i], source_child, start, count, target_child, offset);
+		}
+		return;
+	}
+	if (type_id == LogicalTypeId::LIST || type_id == LogicalTypeId::MAP) {
+		// the elements of the rows lie between the lowest and the highest element any row starts or ends at
+		auto entries = view.Data<cxx::list_entry_t>();
+		idx_t lowest = std::numeric_limits<idx_t>::max();
+		idx_t highest = 0;
+		for (idx_t i = 0; i < count; i++) {
+			auto row = view.SelAt(start + i);
+			if (!view.RowIsValid(row)) {
+				continue;
+			}
+			lowest = std::min<idx_t>(lowest, entries[row].offset);
+			highest = std::max<idx_t>(highest, entries[row].offset + entries[row].length);
+		}
+		auto target_child = target.GetChild(0);
+		// the elements are appended after the ones of the rows before, which this function sized the child to
+		const auto child_offset = offset == 0 ? 0 : target_child.GetSize();
+		auto target_entries = target.GetDataMutable<cxx::list_entry_t>() + offset;
+		for (idx_t i = 0; i < count; i++) {
+			auto row = view.SelAt(start + i);
+			if (!view.RowIsValid(row)) {
+				target_entries[i] = cxx::list_entry_t();
+				continue;
+			}
+			target_entries[i].offset = entries[row].offset - lowest + child_offset;
+			target_entries[i].length = entries[row].length;
+		}
+		if (lowest < highest) {
+			auto source_child = source.GetChild(0);
+			AppendRange(schema.children[0], source_child, lowest, highest - lowest, target_child, child_offset);
+		} else {
+			target_child.SetSize(child_offset);
+		}
+		return;
+	}
+	bool is_string;
+	auto width = FixedValueWidth(schema, is_string);
+	if (is_string) {
+		AppendStrings(view, start, count, target, offset);
+	} else {
+		AppendFixed(view, start, count, width, target, offset);
+	}
+}
+
+//! Whether the reader of a column reads as many entries as its parent has: not so for a list
+static bool HasExactRowCount(const ParquetColumnSchema &schema) {
+	switch (schema.TypeId()) {
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::MAP:
+		return false;
+	case LogicalTypeId::STRUCT:
+		if (schema.children.empty()) {
+			return true;
+		}
+		for (auto &child : schema.children) {
+			if (HasExactRowCount(child)) {
+				return true;
+			}
+		}
+		return false;
+	default:
+		return true;
+	}
+}
+
+//! Reads a LIST or MAP column: the entries of its child, collapsed into lists by their repetition levels
+class ListColumnReader : public ColumnReader {
+public:
+	ListColumnReader(Context &context, ParquetFile &file, const ParquetColumnSchema &schema,
+	                 const ParquetOptions &options, unique_ptr<ColumnReader> child_reader_p)
+	    : ColumnReader(file, schema, options), child_reader(std::move(child_reader_p)),
+	      child_chunk(context.GetFactory(), MakeTypes(schema)), child_defines(STANDARD_VECTOR_SIZE),
+	      child_repeats(STANDARD_VECTOR_SIZE) {
+	}
+
+	void BeginRowGroup(const RowGroup &row_group) override {
+		child_reader->BeginRowGroup(row_group);
+		overflow_count = 0;
+	}
+
+	idx_t GroupRowsAvailable() const override {
+		return child_reader->GroupRowsAvailable() + overflow_count;
+	}
+
+	idx_t TakeBytesRead() override {
+		return child_reader->TakeBytesRead();
+	}
+
+	idx_t Read(ColumnReadContext &read_context, idx_t num_values, uint8_t *define_out, uint8_t *repeat_out,
+	           cxx::Vector &result) override {
+		result.SetSize(num_values);
+		auto entries = result.GetDataMutable<cxx::list_entry_t>();
+		auto result_child = result.GetChild(0);
+		result_child.SetSize(0);
+		std::optional<cxx::ValidityMask> validity;
+		idx_t child_size = 0;
+		idx_t result_offset = 0;
+		bool finished = false;
+		while (!finished) {
+			idx_t start;
+			idx_t available;
+			if (overflow_count == 0) {
+				// the number of entries the lists hold is not known in advance: read up to a vector of them, and keep
+				// the ones beyond the lists of this read for the next one
+				child_chunk.Clear();
+				auto child_vector = child_chunk.GetVector(0);
+				auto to_read = std::min<idx_t>(STANDARD_VECTOR_SIZE, child_reader->GroupRowsAvailable());
+				start = 0;
+				available =
+				    child_reader->Read(read_context, to_read, child_defines.data(), child_repeats.data(), child_vector);
+			} else {
+				start = overflow_start;
+				available = overflow_count;
+				overflow_count = 0;
+			}
+			if (available == 0) {
+				break;
+			}
+			// only the entries repeated on this level are collapsed into lists, the others start a list, an empty one
+			// or a NULL
+			const auto end = start + available;
+			idx_t child_idx;
+			for (child_idx = start; child_idx < end; child_idx++) {
+				if (child_repeats[child_idx] == max_repeat) {
+					if (result_offset == 0) {
+						Throw<cxx::DataCorruptionException>(
+						    "Corrupt Parquet file: a value in list column \"%s\" repeats a list before any list "
+						    "started",
+						    schema.name);
+					}
+					entries[result_offset - 1].length++;
+					continue;
+				}
+				if (result_offset >= num_values) {
+					finished = true;
+					break;
+				}
+				const auto define = child_defines[child_idx];
+				if (define >= max_define) {
+					entries[result_offset] = cxx::list_entry_t {child_size + child_idx - start, 1};
+				} else if (define == max_define - 1) {
+					entries[result_offset] = cxx::list_entry_t {child_size + child_idx - start, 0};
+				} else {
+					if (!validity) {
+						validity = result.GetValidityMutable();
+						validity->SetAllValid(num_values);
+					}
+					validity->SetInvalid(result_offset);
+					entries[result_offset] = cxx::list_entry_t();
+				}
+				if (repeat_out) {
+					repeat_out[result_offset] = child_repeats[child_idx];
+				}
+				if (define_out) {
+					define_out[result_offset] = define;
+				}
+				result_offset++;
+			}
+			auto child_vector = child_chunk.GetVector(0);
+			AppendRange(schema.children[0], child_vector, start, child_idx - start, result_child, child_size);
+			child_size += child_idx - start;
+			if (child_idx < end && result_offset == num_values) {
+				overflow_start = child_idx;
+				overflow_count = end - child_idx;
+			}
+		}
+		result.SetSize(result_offset);
+		return result_offset;
+	}
+
+private:
+	static vector<LogicalType> MakeTypes(const ParquetColumnSchema &schema) {
+		vector<LogicalType> types;
+		types.push_back(schema.children[0].GetType().Copy());
+		return types;
+	}
+
+	unique_ptr<ColumnReader> child_reader;
+	//! The entries read from the child, of which the ones from overflow_start on belong to the next read
+	cxx::DataChunk child_chunk;
+	vector<uint8_t> child_defines;
+	vector<uint8_t> child_repeats;
+	idx_t overflow_start = 0;
+	idx_t overflow_count = 0;
+};
+
+//! Reads a STRUCT column: the columns of its fields, side by side
+class StructColumnReader : public ColumnReader {
+public:
+	StructColumnReader(ParquetFile &file, const ParquetColumnSchema &schema, const ParquetOptions &options,
+	                   vector<unique_ptr<ColumnReader>> child_readers_p)
+	    : ColumnReader(file, schema, options), child_readers(std::move(child_readers_p)) {
+	}
+
+	void BeginRowGroup(const RowGroup &row_group) override {
+		for (auto &child : child_readers) {
+			child->BeginRowGroup(row_group);
+		}
+	}
+
+	idx_t GroupRowsAvailable() const override {
+		for (idx_t i = 0; i < child_readers.size(); i++) {
+			if (HasExactRowCount(schema.children[i])) {
+				return child_readers[i]->GroupRowsAvailable();
+			}
+		}
+		return child_readers[0]->GroupRowsAvailable();
+	}
+
+	idx_t TakeBytesRead() override {
+		idx_t result = 0;
+		for (auto &child : child_readers) {
+			result += child->TakeBytesRead();
+		}
+		return result;
+	}
+
+	idx_t Read(ColumnReadContext &read_context, idx_t num_values, uint8_t *define_out, uint8_t *repeat_out,
+	           cxx::Vector &result) override {
+		if (!define_out) {
+			defines.resize(num_values);
+			define_out = defines.data();
+		}
+		std::memset(define_out, max_define, num_values);
+		std::optional<idx_t> read_count;
+		for (idx_t i = 0; i < child_readers.size(); i++) {
+			auto child_vector = result.GetChild(i);
+			auto child_count = child_readers[i]->Read(read_context, num_values, define_out, repeat_out, child_vector);
+			if (!read_count) {
+				read_count = child_count;
+			} else if (*read_count != child_count) {
+				throw cxx::InvalidInputException("Struct child row count mismatch");
+			}
+		}
+		const auto count = read_count ? *read_count : num_values;
+		result.SetSize(count);
+		std::optional<cxx::ValidityMask> validity;
+		for (idx_t i = 0; i < count; i++) {
+			if (define_out[i] < max_define) {
+				if (!validity) {
+					validity = result.GetValidityMutable();
+					validity->SetAllValid(count);
+				}
+				validity->SetInvalid(i);
+			}
+		}
+		return count;
+	}
+
+private:
+	vector<unique_ptr<ColumnReader>> child_readers;
+	vector<uint8_t> defines;
 };
 
 template <class P, class CONV>
@@ -1224,11 +1797,8 @@ static unique_ptr<ColumnReader> MakeDecimalBytes(ParquetFile &file, const Parque
 	}
 }
 
-unique_ptr<ColumnReader> CreateColumnReader(ParquetFile &file, const ParquetColumnSchema &schema,
-                                            const ParquetOptions &options) {
-	if (schema.schema_type != ParquetColumnSchemaType::COLUMN || !schema.children.empty() || schema.max_repeat > 0) {
-		ThrowUnsupported(schema, "nested");
-	}
+static unique_ptr<ColumnReader> CreateLeafReader(ParquetFile &file, const ParquetColumnSchema &schema,
+                                                 const ParquetOptions &options) {
 	const auto physical = schema.parquet_type;
 	const auto info = schema.type_info;
 	auto unexpected = [&]() -> unique_ptr<ColumnReader> {
@@ -1333,8 +1903,45 @@ unique_ptr<ColumnReader> CreateColumnReader(ParquetFile &file, const ParquetColu
 		return Make<string_view, UUIDConvert>(file, schema, options);
 	case LogicalTypeId::INTERVAL:
 		return Make<string_view, IntervalConvert>(file, schema, options);
+	case LogicalTypeId::STRUCT:
+		if (physical == ParquetType::INT96) {
+			return Make<Int96, Int96StructConvert>(file, schema, options);
+		}
+		return unexpected();
 	default:
-		ThrowUnsupported(schema, "nested or special");
+		ThrowUnsupported(schema, "special");
+	}
+}
+
+unique_ptr<ColumnReader> CreateColumnReader(Context &context, ParquetFile &file, const ParquetColumnSchema &schema,
+                                            const ParquetOptions &options) {
+	switch (schema.schema_type) {
+	case ParquetColumnSchemaType::GEOMETRY:
+		ThrowUnsupported(schema, "GEOMETRY");
+	case ParquetColumnSchemaType::VARIANT:
+		ThrowUnsupported(schema, "VARIANT");
+	default:
+		break;
+	}
+	if (schema.children.empty()) {
+		return CreateLeafReader(file, schema, options);
+	}
+	vector<unique_ptr<ColumnReader>> children;
+	for (auto &child : schema.children) {
+		children.push_back(CreateColumnReader(context, file, child, options));
+	}
+	switch (schema.TypeId()) {
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::MAP:
+		if (children.size() != 1) {
+			Throw<cxx::InternalException>("List column \"%s\" with %llu children", schema.name,
+			                              static_cast<unsigned long long>(children.size()));
+		}
+		return make_uniq<ListColumnReader>(context, file, schema, options, std::move(children[0]));
+	case LogicalTypeId::STRUCT:
+		return make_uniq<StructColumnReader>(file, schema, options, std::move(children));
+	default:
+		throw cxx::InternalException("Unsupported schema type for schema with children");
 	}
 }
 

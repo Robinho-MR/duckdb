@@ -1,5 +1,6 @@
 #include "parquet_scan.hpp"
 
+#include "parquet_crypto.hpp"
 #include "parquet_reader.hpp"
 
 #include <atomic>
@@ -59,8 +60,8 @@ void ParseOptions(TableFunction::BindInput &input, ParquetOptions &options) {
 	if (auto value = GetNamedArgument(input, "binary_as_string")) {
 		options.binary_as_string = value->Get<bool>();
 	}
-	if (GetNamedArgument(input, "encryption_config")) {
-		throw cxx::NotImplementedException("Reading encrypted Parquet files is not implemented yet");
+	if (auto value = GetNamedArgument(input, "encryption_config")) {
+		options.footer_key = ParseEncryptionConfig(input.GetContext(), *value);
 	}
 	if (auto value = GetNamedArgument(input, "prefetch_strategy")) {
 		auto strategy = StringUtil::Lower(GetString(*value));
@@ -111,7 +112,8 @@ void ParquetScanBind(TableFunction::BindInput &input) {
 	if (auto earlier = input.TryGetFileBindData<ParquetScanBindData>()) {
 		if (earlier->path == bind_data.path &&
 		    earlier->options.binary_as_string == bind_data.options.binary_as_string &&
-		    earlier->options.int96_as == bind_data.options.int96_as) {
+		    earlier->options.int96_as == bind_data.options.int96_as &&
+		    earlier->options.footer_key == bind_data.options.footer_key) {
 			bind_data.file = earlier->file;
 		}
 	}
@@ -119,9 +121,6 @@ void ParquetScanBind(TableFunction::BindInput &input) {
 		bind_data.file = std::make_shared<ParquetFile>(context, file_value, bind_data.options);
 	}
 	auto &file = *bind_data.file;
-	if (file.GetMetadata().encrypted) {
-		throw cxx::NotImplementedException("Reading encrypted Parquet files is not implemented yet");
-	}
 	for (auto &column : file.GetRootSchema().children) {
 		input.AddResultColumn(MaskInvalidUTF8(column.name), column.GetType());
 	}
@@ -185,7 +184,7 @@ void ParquetScanInitGlobal(TableFunction::InitGlobalInput &input) {
 		auto column_id = input.GetColumnIndex(i);
 		if (!TableFunction::IsVirtualColumn(column_id)) {
 			// fails for the columns that are not read yet, before the scan starts
-			CreateColumnReader(file, GetColumnSchema(file, column_id), bind_data.options);
+			CreateColumnReader(input.GetContext(), file, GetColumnSchema(file, column_id), bind_data.options);
 		}
 		column_ids.push_back(column_id);
 	}
@@ -210,8 +209,8 @@ void ParquetScanInitLocal(TableFunction::InitLocalInput &input) {
 			state.readers.push_back(nullptr);
 			continue;
 		}
-		state.readers.push_back(
-		    CreateColumnReader(*global.file, GetColumnSchema(*global.file, column_id), bind_data.options));
+		state.readers.push_back(CreateColumnReader(input.GetContext(), *global.file,
+		                                           GetColumnSchema(*global.file, column_id), bind_data.options));
 	}
 	input.SetLocalState<ParquetScanLocalState>(std::move(state));
 }
@@ -306,12 +305,27 @@ void ParquetScanExec(TableFunction::ExecInput &input) {
 		auto vector = chunk.GetVector(i);
 		auto &reader = local.readers[i];
 		if (reader) {
-			reader->Read(read_context, count, vector);
+			auto rows_read = reader->ReadRows(read_context, count, vector);
+			if (rows_read != count) {
+				Throw<cxx::InvalidInputException>(
+				    "Mismatch in parquet read for column %llu, expected %llu rows, got %llu",
+				    static_cast<unsigned long long>(global.column_ids[i]), static_cast<unsigned long long>(count),
+				    static_cast<unsigned long long>(rows_read));
+			}
 			bytes_read += reader->TakeBytesRead();
 			continue;
 		}
 		vector.SetSize(count);
-		if (TableFunction::GetVirtualColumn(global.column_ids[i]) == TableFunction::VirtualColumn::FILE_ROW_NUMBER) {
+		const auto column_id = global.column_ids[i];
+		if (TableFunction::IsCustomVirtualColumn(column_id)) {
+			// the only custom virtual column is file_row_group_number
+			auto data = vector.GetDataMutable<uint64_t>();
+			for (idx_t row = 0; row < count; row++) {
+				data[row] = local.row_group;
+			}
+			continue;
+		}
+		if (TableFunction::GetVirtualColumn(column_id) == TableFunction::VirtualColumn::FILE_ROW_NUMBER) {
 			auto data = vector.GetDataMutable<int64_t>();
 			const auto first = global.row_group_first_row[local.row_group] + local.row_in_group;
 			for (idx_t row = 0; row < count; row++) {
@@ -345,6 +359,63 @@ void ParquetScanMetrics(TableFunction::MetricsInput &input) {
 	input.SetMetric("operator.bytes_scanned", global->bytes_scanned_unreported.exchange(0));
 }
 
+//! The id of the file_row_group_number virtual column: the row group of the file a row is read from
+constexpr idx_t FILE_ROW_GROUP_NUMBER_ID = TableFunction::CUSTOM_VIRTUAL_COLUMN_START;
+
+//! The field id of a column, or of the element it is the only child of
+std::optional<int32_t> GetFieldId(const FileMetaData &metadata, const ParquetColumnSchema &schema) {
+	if (schema.schema_index && *schema.schema_index < metadata.schema.size()) {
+		auto &element = metadata.schema[*schema.schema_index];
+		if (element.__isset.field_id) {
+			return element.field_id;
+		}
+	}
+	if (schema.parent_schema_index && *schema.parent_schema_index < metadata.schema.size()) {
+		auto &parent = metadata.schema[*schema.parent_schema_index];
+		if (parent.__isset.field_id) {
+			return parent.field_id;
+		}
+	}
+	return std::nullopt;
+}
+
+void SetFieldIds(TableFunction::GetBindInfoInput &input, Factory &factory, const FileMetaData &metadata,
+                 idx_t column_index, const ParquetColumnSchema &schema, vector<idx_t> &path) {
+	if (auto field_id = GetFieldId(metadata, schema)) {
+		input.SetColumnIdentifier(column_index, path, Value::Create(factory, *field_id));
+	}
+	if (schema.schema_type != ParquetColumnSchemaType::COLUMN) {
+		return;
+	}
+	if (schema.TypeId() == LogicalTypeId::MAP) {
+		// the keys and the values are addressed by 0 and 1, the entry holding them is not addressed
+		auto &key_value = schema.children[0];
+		for (idx_t i = 0; i < key_value.children.size(); i++) {
+			path.push_back(i);
+			SetFieldIds(input, factory, metadata, column_index, key_value.children[i], path);
+			path.pop_back();
+		}
+		return;
+	}
+	for (idx_t i = 0; i < schema.children.size(); i++) {
+		path.push_back(i);
+		SetFieldIds(input, factory, metadata, column_index, schema.children[i], path);
+		path.pop_back();
+	}
+}
+
+//! Maps the columns of the file by their field ids when the scan asks for that
+void ParquetScanGetBindInfo(TableFunction::GetBindInfoInput &input) {
+	auto &bind_data = input.GetBindData<ParquetScanBindData>();
+	auto &factory = input.GetContext().GetFactory();
+	auto &metadata = bind_data.file->GetFileMetadata();
+	auto &columns = bind_data.file->GetRootSchema().children;
+	vector<idx_t> path;
+	for (idx_t i = 0; i < columns.size(); i++) {
+		SetFieldIds(input, factory, metadata, i, columns[i], path);
+	}
+}
+
 TableFunction CreateSingleFileFunction(Factory &factory) {
 	auto function = TableFunction::Create(factory);
 	function.SetName("read_single_parquet_file");
@@ -352,10 +423,9 @@ TableFunction CreateSingleFileFunction(Factory &factory) {
 	signature.AddParameter("file", factory.CreateType(LogicalTypeId::ANY), cxx::FunctionParameterKind::POSITIONAL_ONLY);
 	for (auto &parameter : NAMED_PARAMETERS) {
 		auto type = factory.CreateType(parameter.type);
-		// a value cannot have type ANY, and V2 cannot build an untyped NULL, so an ANY option defaults to a VARCHAR
-		// NULL
+		// a value cannot have type ANY: an ANY option defaults to an untyped NULL
 		auto null_type =
-		    factory.CreateType(parameter.type == LogicalTypeId::ANY ? LogicalTypeId::VARCHAR : parameter.type);
+		    parameter.type == LogicalTypeId::ANY ? factory.ParseType("\"NULL\"") : factory.CreateType(parameter.type);
 		signature.AddParameter(parameter.name, type, Value::CreateNull(factory, null_type),
 		                       cxx::FunctionParameterKind::NAMED_ONLY);
 	}
@@ -366,9 +436,12 @@ TableFunction CreateSingleFileFunction(Factory &factory) {
 	    .SetExecCallback(ParquetScanExec)
 	    .SetProgressCallback(ParquetScanProgress)
 	    .SetMetricsCallback(ParquetScanMetrics)
+	    .SetGetBindInfoCallback(ParquetScanGetBindInfo)
 	    .SetProjectionPushdown(true)
 	    .AddVirtualColumn(TableFunction::VirtualColumn::FILE_ROW_NUMBER)
-	    .AddVirtualColumn(TableFunction::VirtualColumn::EMPTY);
+	    .AddVirtualColumn(TableFunction::VirtualColumn::EMPTY)
+	    .AddCustomVirtualColumn(FILE_ROW_GROUP_NUMBER_ID, "file_row_group_number",
+	                            factory.CreateType(LogicalTypeId::UBIGINT));
 	return function;
 }
 
