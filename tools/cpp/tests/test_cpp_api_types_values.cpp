@@ -126,6 +126,39 @@ TEST_CASE("Stable C++API: CreateType named + positional params and the GetParam 
 
 	REQUIRE_THROWS_MATCHES(factory.CreateType("list", {}), Exception, HasErrorCode(DUCKDB_V2_ERROR_QUERY_BINDER));
 }
+
+TEST_CASE("Stable C++API: a factory's TypeBuilder composes nested types", "[cpp_api][types_values]") {
+	using namespace duckdb::cxx;
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	auto integer = factory.CreateType(LogicalTypeId::INTEGER);
+
+	// by id, with a positional type parameter
+	REQUIRE(factory.CreateType().SetTypeId(LogicalTypeId::LIST).AddParam(integer).Build() ==
+	        factory.ParseType("INTEGER[]"));
+	// by name, with named type parameters and a nested builder
+	auto composed = factory.CreateType()
+	                    .SetName("struct")
+	                    .AddParam("a", integer)
+	                    .AddParam("b",
+	                              [&](TypeBuilder<Factory> &child) {
+		                              child.SetTypeId(LogicalTypeId::LIST).AddParam(factory.ParseType("VARCHAR"));
+	                              })
+	                    .Build();
+	REQUIRE(composed == factory.ParseType("STRUCT(a INTEGER, b VARCHAR[])"));
+	// with a value parameter
+	REQUIRE(factory.CreateType().SetTypeId(LogicalTypeId::DECIMAL).AddParam(int32_t(18)).AddParam(int32_t(3)).Build() ==
+	        factory.ParseType("DECIMAL(18, 3)"));
+	// a builder keeps its parameters, so building again repeats the type
+	auto builder = factory.CreateType();
+	builder.SetTypeId(LogicalTypeId::LIST).AddParam(integer);
+	REQUIRE(builder.Build() == builder.Build());
+	// a list needs its child type
+	REQUIRE_THROWS_MATCHES(factory.CreateType().SetTypeId(LogicalTypeId::LIST).Build(), Exception,
+	                       HasErrorCode(DUCKDB_V2_ERROR_QUERY_BINDER));
+}
+
 TEST_CASE("Stable C++API: per-kind type getters are sugar over GetParam", "[cpp_api][types_values]") {
 	using namespace duckdb::cxx;
 	auto db = Instance(":memory:");
