@@ -1,0 +1,10 @@
+[
+    {
+        "name": "geometry_stats",
+        "parameters": "geom",
+        "description": "Returns the statistics of the geometries: their extent, the geometry types they hold, and whether they hold empty geometries or parts. An extent bound is +inf or -inf for a dimension no geometry has. Returns NULL when there are no non-NULL geometries.",
+        "example": "geometry_stats(geom)",
+        "categories": ["geometry"],
+        "type": "aggregate_function_set"
+    }
+]

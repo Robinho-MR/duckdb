@@ -1,4 +1,5 @@
 add_subdirectory(distributive)
+add_subdirectory(geometry)
 
 add_library_unity(duckdb_func_aggr OBJECT bignum_aggregates.cpp
                   sorted_aggregate_function.cpp)
