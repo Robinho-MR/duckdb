@@ -26,7 +26,7 @@ public:
 
 	uint32_t read(uint8_t *buf, uint32_t len) {
 		if (len > 0 && location >= prefetch_start && location + len <= prefetch_start + prefetch_len) {
-			std::memcpy(buf, prefetch_buffer.data() + (location - prefetch_start), len);
+			std::memcpy(buf, prefetch_buffer.get() + (location - prefetch_start), len);
 		} else {
 			ReadAt(buf, len, location);
 		}
@@ -39,16 +39,20 @@ public:
 
 	//! Reads [pos, pos + len) into memory, so reads inside it need no I/O
 	void Prefetch(idx_t pos, idx_t len) {
-		prefetch_buffer.assign(len + PREFETCH_PADDING, 0);
 		prefetch_len = 0;
 		prefetch_start = pos;
-		ReadAt(prefetch_buffer.data(), len, pos);
+		// the buffer is kept across column chunks: only the padding is zeroed, the rest is overwritten by the read
+		if (prefetch_capacity < len + PREFETCH_PADDING) {
+			prefetch_buffer.reset();
+			prefetch_capacity = len + PREFETCH_PADDING;
+			prefetch_buffer.reset(new uint8_t[prefetch_capacity]);
+		}
+		std::memset(prefetch_buffer.get() + len, 0, PREFETCH_PADDING);
+		ReadAt(prefetch_buffer.get(), len, pos);
 		prefetch_len = len;
 	}
 
 	void ClearPrefetch() {
-		prefetch_buffer.clear();
-		prefetch_buffer.shrink_to_fit();
 		prefetch_start = 0;
 		prefetch_len = 0;
 	}
@@ -57,7 +61,7 @@ public:
 	//! follow the prefetched range
 	const_data_ptr_t GetPrefetched(idx_t pos, idx_t len) const {
 		if (pos >= prefetch_start && pos + len <= prefetch_start + prefetch_len) {
-			return prefetch_buffer.data() + (pos - prefetch_start);
+			return prefetch_buffer.get() + (pos - prefetch_start);
 		}
 		return nullptr;
 	}
@@ -93,7 +97,8 @@ private:
 	string path;
 	idx_t file_size;
 	idx_t location = 0;
-	vector<uint8_t> prefetch_buffer;
+	std::unique_ptr<uint8_t[]> prefetch_buffer;
+	idx_t prefetch_capacity = 0;
 	idx_t prefetch_start = 0;
 	idx_t prefetch_len = 0;
 };

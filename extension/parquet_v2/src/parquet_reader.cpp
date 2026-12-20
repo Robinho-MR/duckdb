@@ -1286,6 +1286,8 @@ template <class P, class CONV>
 class TypedColumnReader : public PrimitiveColumnReader {
 public:
 	using OUT = typename CONV::OUT;
+	//! vector<bool> has no data(), so booleans are kept as bytes
+	using STORE_T = typename std::conditional<std::is_same<OUT, bool>::value, uint8_t, OUT>::type;
 
 	TypedColumnReader(ParquetFile &file, const ParquetColumnSchema &schema, const ParquetOptions &options)
 	    : PrimitiveColumnReader(file, schema, options) {
@@ -1306,12 +1308,51 @@ protected:
 		for (idx_t i = 0; i < count; i++) {
 			dictionary[i] = CONV::Convert(values[i], state);
 		}
+		output_dictionary.reset();
 	}
 
+public:
+	idx_t Read(ColumnReadContext &read_context, idx_t num_values, uint8_t *define_out, uint8_t *repeat_out,
+	           cxx::Vector &result) override {
+		if constexpr (DICTIONARY_OUTPUT) {
+			if (!define_out && !repeat_out && !is_json) {
+				// the rows of dictionary-encoded pages become indexes into the dictionary, which the vector refers to
+				collected_indexes.resize(num_values);
+				collecting = true;
+				auto read = PrimitiveColumnReader::Read(read_context, num_values, nullptr, nullptr, result);
+				if (collecting) {
+					collecting = false;
+					result.SetDictionary(GetOutputDictionary(read_context, result), collected_indexes.data(), read);
+				}
+				return read;
+			}
+		}
+		return PrimitiveColumnReader::Read(read_context, num_values, define_out, repeat_out, result);
+	}
+
+protected:
 	void ReadValues(idx_t count, const uint8_t *defines, idx_t valid_count, cxx::Vector &result,
 	                idx_t result_offset) override {
-		converted.resize(valid_count);
 		row_storage.clear();
+		if constexpr (DICTIONARY_OUTPUT) {
+			if (collecting) {
+				if (encoding == PageEncoding::DICTIONARY) {
+					CollectIndexes(count, defines, valid_count, result_offset);
+					return;
+				}
+				// a page that is not dictionary-encoded: the rows so far are written as strings, and so are the rest
+				collecting = false;
+				WriteCollected(result, result_offset);
+			}
+		}
+		if constexpr (DIRECT) {
+			if (!defines && encoding != PageEncoding::DECODED_STRINGS && encoding != PageEncoding::RLE_BOOLEAN) {
+				// every row is valid: decode straight into the result
+				ReadDirect(valid_count, result.GetDataMutable<OUT>() + result_offset);
+				return;
+			}
+		}
+		converted.resize(valid_count);
 		switch (encoding) {
 		case PageEncoding::DICTIONARY:
 			indexes.resize(valid_count);
@@ -1360,6 +1401,33 @@ protected:
 	}
 
 private:
+	//! The values are written to the result as they are converted, without a NULL to place
+	static constexpr bool DIRECT = std::is_same<STORE_T, OUT>::value && !std::is_same<OUT, string_view>::value &&
+	                               !std::is_same<OUT, Int96Struct>::value;
+
+	void ReadDirect(idx_t count, OUT *out) {
+		if (encoding == PageEncoding::DICTIONARY) {
+			indexes.resize(count);
+			ReadDictionaryIndexes(indexes.data(), count, dictionary.size());
+			auto dict = dictionary.data();
+			for (idx_t i = 0; i < count; i++) {
+				out[i] = dict[indexes[i]];
+			}
+			return;
+		}
+		D_ASSERT(encoding == PageEncoding::PLAIN);
+		if constexpr (std::is_same<CONV, Identity<P>>::value) {
+			PlainDecoder<P>::Decode(plain_values, plain_bit_pos, schema, out, count);
+		} else {
+			physical.resize(count);
+			PlainDecoder<P>::Decode(plain_values, plain_bit_pos, schema, physical.data(), count);
+			auto state = MakeState(row_storage);
+			for (idx_t i = 0; i < count; i++) {
+				out[i] = CONV::Convert(physical[i], state);
+			}
+		}
+	}
+
 	void WriteInt96Structs(cxx::Vector &result, idx_t offset, const Int96Struct *values, const uint8_t *defines,
 	                       idx_t count) {
 		auto date_vector = result.GetChild(0);
@@ -1385,9 +1453,66 @@ private:
 		}
 	}
 
+	//! VARCHAR rows of dictionary-encoded pages are produced as a dictionary vector
+	static constexpr bool DICTIONARY_OUTPUT = std::is_same<CONV, VarcharConvert>::value;
+
+	//! The dictionary index of each of the count rows at the offset; a NULL row gets the NULL entry after the values
+	void CollectIndexes(idx_t count, const uint8_t *defines, idx_t valid_count, idx_t offset) {
+		auto out = collected_indexes.data() + offset;
+		if (!defines) {
+			ReadDictionaryIndexes(out, count, dictionary.size());
+			return;
+		}
+		indexes.resize(valid_count);
+		ReadDictionaryIndexes(indexes.data(), valid_count, dictionary.size());
+		const auto null_index = static_cast<uint32_t>(dictionary.size());
+		idx_t value_idx = 0;
+		for (idx_t i = 0; i < count; i++) {
+			out[i] = defines[i] == max_define ? indexes[value_idx++] : null_index;
+		}
+	}
+
+	//! Writes the strings of the first count rows, collected as dictionary indexes, into the result
+	void WriteCollected(cxx::Vector &result, idx_t count) {
+		if (count == 0) {
+			return;
+		}
+		const auto null_index = static_cast<uint32_t>(dictionary.size());
+		converted.resize(count);
+		collected_defines.resize(count);
+		idx_t valid_count = 0;
+		for (idx_t i = 0; i < count; i++) {
+			const bool valid = collected_indexes[i] != null_index;
+			collected_defines[i] = valid ? max_define : 0;
+			if (valid) {
+				converted[valid_count++] = dictionary[collected_indexes[i]];
+			}
+		}
+		WriteStrings(result, 0, converted.data(), valid_count == count ? nullptr : collected_defines.data(), max_define,
+		             count);
+	}
+
+	//! The dictionary of the column chunk as the engine's, with a NULL entry after the values
+	cxx::VectorDictionary &GetOutputDictionary(ColumnReadContext &read_context, cxx::Vector &result) {
+		if (!output_dictionary) {
+			auto &factory = read_context.context.GetFactory();
+			output_dictionary.emplace(
+			    cxx::VectorDictionary::Create(factory, result.GetLogicalType(), dictionary.size() + 1));
+			auto values = output_dictionary->GetVector();
+			WriteStrings(values, 0, dictionary.data(), nullptr, max_define, dictionary.size());
+			values.SetNull(dictionary.size());
+		}
+		return *output_dictionary;
+	}
+
 	bool is_json = false;
-	//! vector<bool> has no data(), so booleans are kept as bytes
-	using STORE = typename std::conditional<std::is_same<OUT, bool>::value, uint8_t, OUT>::type;
+	//! Whether the rows of the current read are collected as dictionary indexes so far
+	bool collecting = false;
+	vector<uint32_t> collected_indexes;
+	vector<uint8_t> collected_defines;
+	//! The dictionary of the current column chunk as the engine's, made when a read first refers to it
+	std::optional<cxx::VectorDictionary> output_dictionary;
+	using STORE = STORE_T;
 	vector<STORE> dictionary;
 	std::deque<string> dictionary_storage;
 	vector<P> physical;

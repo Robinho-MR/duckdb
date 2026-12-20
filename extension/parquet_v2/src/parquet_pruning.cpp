@@ -15,11 +15,7 @@ using cxx::TableFunction;
 namespace {
 
 //! A predicate over a single column of the scan
-struct ScanPredicate {
-	Expression expression;
-	//! The column of the file, or the virtual column, the predicate reads
-	idx_t column_id;
-};
+using ScanPredicate = ParquetScanPredicate;
 
 //! The column reference indexes an expression contains
 void GatherColumnReferences(const Expression &expression, vector<idx_t> &result) {
@@ -480,20 +476,15 @@ idx_t PageRowCount(const ParquetOffsetIndex &offset_index, idx_t page_idx, idx_t
 	return end - begin;
 }
 
-std::shared_ptr<const ParquetScanPlan> PlanParquetScan(TableFunction::FilterPushdownInput &input, ParquetFile &file,
-                                                       const ParquetOptions &options) {
+std::shared_ptr<const ParquetScanPredicates> GetParquetScanPredicates(TableFunction::InitGlobalInput &input,
+                                                                      ParquetFile &file) {
 	auto &context = input.GetContext();
-	auto &factory = context.GetFactory();
 	auto &columns = file.GetRootSchema().children;
-	vector<ScanPredicate> predicates;
+	auto result = std::make_shared<ParquetScanPredicates>();
 	for (idx_t i = 0; i < input.GetFilterCount(); i++) {
-		auto expression = input.GetFilter(i);
-		vector<idx_t> references;
-		GatherColumnReferences(expression, references);
-		if (references.size() != 1) {
-			continue;
-		}
-		auto column_id = input.GetColumnIndex(references[0]);
+		idx_t column = 0;
+		auto expression = input.GetFilter(i, column);
+		auto column_id = input.GetColumnIndex(column);
 		if (TableFunction::IsVirtualColumn(column_id)) {
 			if (TableFunction::IsCustomVirtualColumn(column_id) ||
 			    TableFunction::GetVirtualColumn(column_id) != TableFunction::VirtualColumn::FILE_ROW_NUMBER) {
@@ -502,133 +493,142 @@ std::shared_ptr<const ParquetScanPlan> PlanParquetScan(TableFunction::FilterPush
 		} else if (column_id >= columns.size()) {
 			continue;
 		}
-		predicates.push_back({std::move(expression), column_id});
+		result->predicates.push_back({std::move(expression), column_id});
 	}
-	if (predicates.empty()) {
+	if (result->predicates.empty()) {
 		return nullptr;
 	}
-	// the leaf column chunks the scan reads
-	vector<idx_t> scanned_column_chunks;
 	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
 		auto column_id = input.GetColumnIndex(i);
 		if (!TableFunction::IsVirtualColumn(column_id) && column_id < columns.size()) {
-			GatherColumnChunks(columns[column_id], scanned_column_chunks);
+			GatherColumnChunks(columns[column_id], result->scanned_column_chunks);
 		}
 	}
-	const bool use_page_index =
+	result->use_page_index =
 	    GetBooleanSetting(context, "parquet_use_page_index", true) && !file.GetMetadata().encrypted;
-	const auto interval_bloom_filter_version = file.GetIntervalBloomFilterVersion();
+	result->interval_bloom_filter_version = file.GetIntervalBloomFilterVersion();
+	return result;
+}
 
-	auto &metadata = file.GetFileMetadata();
-	auto plan = std::make_shared<ParquetScanPlan>();
-	plan->row_groups.resize(metadata.row_groups.size());
-	idx_t first_row = 0;
-	for (idx_t row_group_idx = 0; row_group_idx < metadata.row_groups.size(); row_group_idx++) {
-		auto &group = metadata.row_groups[row_group_idx];
-		auto &row_group_plan = plan->row_groups[row_group_idx];
-		const auto row_group_first_row = first_row;
-		if (group.num_rows <= 0) {
-			continue;
-		}
-		first_row += static_cast<idx_t>(group.num_rows);
-		// the statistics of every filter column first
-		vector<FilterPropagateResult> results;
-		std::unordered_map<idx_t, std::optional<cxx::Stats>> column_stats;
-		for (auto &predicate : predicates) {
-			auto entry = column_stats.find(predicate.column_id);
-			if (entry == column_stats.end()) {
-				std::optional<cxx::Stats> stats;
-				if (TableFunction::IsVirtualColumn(predicate.column_id)) {
-					stats = GetRowNumberStats(factory, row_group_first_row, first_row);
-				} else {
-					auto &schema = columns[predicate.column_id];
-					if (auto row_group_stats = GetRowGroupColumnStats(factory, schema, group, options)) {
-						stats = ToStats(factory, schema, *row_group_stats);
-					}
-				}
-				entry = column_stats.emplace(predicate.column_id, std::move(stats)).first;
-			}
-			auto result = entry->second ? predicate.expression.CheckStatistics(context, *entry->second)
-			                            : FilterPropagateResult::NO_PRUNING_POSSIBLE;
-			if (RulesOut(result)) {
-				row_group_plan.skip = true;
-				break;
-			}
-			results.push_back(result);
-		}
-		if (row_group_plan.skip) {
-			continue;
-		}
-		// then the bloom filters of the columns the statistics could not rule out
-		for (idx_t i = 0; i < predicates.size() && !row_group_plan.skip; i++) {
-			auto &predicate = predicates[i];
-			if (results[i] != FilterPropagateResult::NO_PRUNING_POSSIBLE ||
-			    TableFunction::IsVirtualColumn(predicate.column_id)) {
-				continue;
-			}
-			auto &schema = columns[predicate.column_id];
-			if (schema.schema_type != ParquetColumnSchemaType::COLUMN || !schema.children.empty() ||
-			    schema.column_index >= group.columns.size()) {
-				continue;
-			}
-			if (schema.TypeId() == LogicalTypeId::VARCHAR &&
-			    options.utf8_validation != ParquetUtf8Validation::STRICT_UTF8) {
-				// a repaired value is not the value the bloom filter hashed
-				continue;
-			}
-			auto hash_strategy = GetBloomFilterHashStrategy(schema, interval_bloom_filter_version);
-			if (!hash_strategy || !HasBloomFilterConstants(predicate.expression, *hash_strategy)) {
-				continue;
-			}
-			auto &column_chunk = group.columns[schema.column_index];
-			if (!column_chunk.__isset.meta_data) {
-				continue;
-			}
-			auto bloom_filter = ReadBloomFilter(&context, file, column_chunk.meta_data, group.ordinal,
-			                                    static_cast<int16_t>(schema.column_index));
-			if (bloom_filter && ApplyBloomFilter(predicate.expression, *bloom_filter, schema, *hash_strategy)) {
-				row_group_plan.skip = true;
-			}
-		}
-		if (row_group_plan.skip || !use_page_index) {
-			continue;
-		}
-		// the statistics could not rule the row group out - the page index may still rule out pages
-		vector<PageIndexColumn> filter_columns;
-		for (auto &predicate : predicates) {
+ParquetRowGroupPlan PlanParquetRowGroup(Context &context, ParquetFile &file, const ParquetOptions &options,
+                                        const ParquetScanPredicates &scan, idx_t row_group_idx,
+                                        idx_t row_group_first_row) {
+	auto &factory = context.GetFactory();
+	auto &columns = file.GetRootSchema().children;
+	auto &predicates = scan.predicates;
+	auto &group = file.GetFileMetadata().row_groups[row_group_idx];
+	ParquetRowGroupPlan row_group_plan;
+	if (group.num_rows <= 0) {
+		return row_group_plan;
+	}
+	const auto first_row = row_group_first_row + static_cast<idx_t>(group.num_rows);
+	// the statistics of every filter column first
+	vector<FilterPropagateResult> results;
+	std::unordered_map<idx_t, std::optional<cxx::Stats>> column_stats;
+	for (auto &predicate : predicates) {
+		auto entry = column_stats.find(predicate.column_id);
+		if (entry == column_stats.end()) {
+			std::optional<cxx::Stats> stats;
 			if (TableFunction::IsVirtualColumn(predicate.column_id)) {
-				continue;
+				stats = GetRowNumberStats(factory, row_group_first_row, first_row);
+			} else {
+				auto &schema = columns[predicate.column_id];
+				if (auto row_group_stats = GetRowGroupColumnStats(factory, schema, group, options)) {
+					stats = ToStats(factory, schema, *row_group_stats);
+				}
 			}
-			auto &schema = columns[predicate.column_id];
-			if (schema.schema_type != ParquetColumnSchemaType::COLUMN || !schema.children.empty() ||
-			    schema.max_repeat != 0 || schema.column_index >= group.columns.size()) {
-				continue;
-			}
-			auto entry = std::find_if(filter_columns.begin(), filter_columns.end(),
-			                          [&](const PageIndexColumn &column) { return column.schema == &schema; });
-			if (entry == filter_columns.end()) {
-				filter_columns.push_back({&schema, {}});
-				entry = filter_columns.end() - 1;
-			}
-			entry->predicates.push_back(&predicate.expression);
+			entry = column_stats.emplace(predicate.column_id, std::move(stats)).first;
 		}
-		if (filter_columns.empty()) {
+		auto result = entry->second ? predicate.expression.CheckStatistics(context, *entry->second)
+		                            : FilterPropagateResult::NO_PRUNING_POSSIBLE;
+		if (RulesOut(result)) {
+			row_group_plan.skip = true;
+			return row_group_plan;
+		}
+		results.push_back(result);
+	}
+	row_group_plan.statistics_results = std::move(results);
+	row_group_plan.io_pending = !predicates.empty();
+	return row_group_plan;
+}
+
+void FinishParquetRowGroupPlan(Context &context, ParquetFile &file, const ParquetOptions &options,
+                               const ParquetScanPredicates &scan, idx_t row_group_idx,
+                               ParquetRowGroupPlan &row_group_plan) {
+	auto &columns = file.GetRootSchema().children;
+	auto &predicates = scan.predicates;
+	auto &group = file.GetFileMetadata().row_groups[row_group_idx];
+	row_group_plan.io_pending = false;
+	auto &results = row_group_plan.statistics_results;
+	// the bloom filters of the columns the statistics could not rule out
+	for (idx_t i = 0; i < predicates.size(); i++) {
+		auto &predicate = predicates[i];
+		if (results[i] != FilterPropagateResult::NO_PRUNING_POSSIBLE ||
+		    TableFunction::IsVirtualColumn(predicate.column_id)) {
 			continue;
 		}
-		try {
-			PlanPageIndex(context, file, options, group, filter_columns, scanned_column_chunks, row_group_plan);
-		} catch (const cxx::InterruptException &) {
-			throw;
-		} catch (const cxx::OutOfMemoryException &) {
-			throw;
-		} catch (const cxx::InternalException &) {
-			throw;
-		} catch (std::exception &) {
-			// a page index that cannot be read or evaluated is ignored: the row group is read as if it had none
-			row_group_plan = ParquetRowGroupPlan();
+		auto &schema = columns[predicate.column_id];
+		if (schema.schema_type != ParquetColumnSchemaType::COLUMN || !schema.children.empty() ||
+		    schema.column_index >= group.columns.size()) {
+			continue;
+		}
+		if (schema.TypeId() == LogicalTypeId::VARCHAR &&
+		    options.utf8_validation != ParquetUtf8Validation::STRICT_UTF8) {
+			// a repaired value is not the value the bloom filter hashed
+			continue;
+		}
+		auto hash_strategy = GetBloomFilterHashStrategy(schema, scan.interval_bloom_filter_version);
+		if (!hash_strategy || !HasBloomFilterConstants(predicate.expression, *hash_strategy)) {
+			continue;
+		}
+		auto &column_chunk = group.columns[schema.column_index];
+		if (!column_chunk.__isset.meta_data) {
+			continue;
+		}
+		auto bloom_filter = ReadBloomFilter(&context, file, column_chunk.meta_data, group.ordinal,
+		                                    static_cast<int16_t>(schema.column_index));
+		if (bloom_filter && ApplyBloomFilter(predicate.expression, *bloom_filter, schema, *hash_strategy)) {
+			row_group_plan.skip = true;
+			return;
 		}
 	}
-	return plan;
+	if (!scan.use_page_index) {
+		return;
+	}
+	// the statistics could not rule the row group out - the page index may still rule out pages
+	vector<PageIndexColumn> filter_columns;
+	for (auto &predicate : predicates) {
+		if (TableFunction::IsVirtualColumn(predicate.column_id)) {
+			continue;
+		}
+		auto &schema = columns[predicate.column_id];
+		if (schema.schema_type != ParquetColumnSchemaType::COLUMN || !schema.children.empty() ||
+		    schema.max_repeat != 0 || schema.column_index >= group.columns.size()) {
+			continue;
+		}
+		auto entry = std::find_if(filter_columns.begin(), filter_columns.end(),
+		                          [&](const PageIndexColumn &column) { return column.schema == &schema; });
+		if (entry == filter_columns.end()) {
+			filter_columns.push_back({&schema, {}});
+			entry = filter_columns.end() - 1;
+		}
+		entry->predicates.push_back(&predicate.expression);
+	}
+	if (filter_columns.empty()) {
+		return;
+	}
+	try {
+		PlanPageIndex(context, file, options, group, filter_columns, scan.scanned_column_chunks, row_group_plan);
+	} catch (const cxx::InterruptException &) {
+		throw;
+	} catch (const cxx::OutOfMemoryException &) {
+		throw;
+	} catch (const cxx::InternalException &) {
+		throw;
+	} catch (std::exception &) {
+		// a page index that cannot be read or evaluated is ignored: the row group is read as if it had none
+		row_group_plan = ParquetRowGroupPlan();
+	}
 }
 
 } // namespace parquet_v2
