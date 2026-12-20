@@ -1104,4 +1104,71 @@ TEST_CASE("V2 copy: bind stats null arguments", "[capi_v2][copy_function]") {
 	        DUCKDB_V2_ERROR_INPUT_INVALID);
 }
 
+// ===========================================================================
+// COPY TO statistics: per-column statistics in RETURN_STATS.
+// ===========================================================================
+
+namespace {
+
+std::atomic<DUCKDB_V2_ERROR> column_statistic_null_rc {DUCKDB_V2_ERROR_NONE};
+
+// Reports statistics of two columns, from values it destroys right after: the engine keeps copies.
+void ColumnStatistics(duckdb_v2_copy_to_statistics_info_handle info, duckdb_v2_context_handle context,
+                      duckdb_v2_error_info_handle *err) {
+	duckdb_v2_factory_handle factory = nullptr;
+	if (duckdb_v2_context_get_factory(context, &factory, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_copy_to_statistics_set_row_count(info, 3, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto set = [&](std::string_view column, std::string_view name, duckdb_v2_value_handle value) {
+		auto rc = duckdb_v2_copy_to_statistics_set_column_statistic(info, column.data(), column.size(), name.data(),
+		                                                            name.size(), value, err);
+		duckdb_v2_value_destroy(&value);
+		return rc == DUCKDB_V2_ERROR_NONE;
+	};
+	// the second report of a statistic replaces the first
+	if (!set("a", "min", MakeVarcharValue(factory, "zero")) || !set("a", "min", MakeInt64Value(factory, 1)) ||
+	    !set("a", "null_count", MakeInt64Value(factory, 0)) || !set("s.b", "max", MakeBoolValue(factory, true))) {
+		return;
+	}
+	column_statistic_null_rc =
+	    duckdb_v2_copy_to_statistics_set_column_statistic(info, "a", 1, "min", 3, nullptr, nullptr);
+}
+
+} // namespace
+
+TEST_CASE("V2 copy: COPY TO reports column statistics", "[capi_v2][copy_function]") {
+	EnvFixture fx;
+	auto function = MakeCopy(fx.conn, "column_stats_copy");
+	REQUIRE(duckdb_v2_copy_to_set_batch_callback(function, ToNoopBatch, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_copy_to_set_flush_callback(function, ToNoopFlush, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_copy_to_set_statistics_callback(function, ColumnStatistics, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_copy_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_copy_function_destroy(&function);
+
+	const auto path = duckdb::TestCreatePath("v2_copy_column_stats.out");
+	const auto copy = CopyToStatement("SELECT r AS a FROM range(3) t(r)", path, "column_stats_copy", ", RETURN_STATS");
+	auto matches = [&](const std::string &condition) {
+		duckdb_v2_result_handle result = nullptr;
+		REQUIRE(Query(fx.conn, "WITH s AS (" + copy + ") SELECT 1 FROM s WHERE " + condition, &result) ==
+		        DUCKDB_V2_ERROR_NONE);
+		auto rows = DrainRowCount(result);
+		duckdb_v2_result_destroy(&result);
+		return rows == 1;
+	};
+	// the values arrive rendered as text, keyed by the column keys as reported, in order
+	REQUIRE(matches("count = 3"));
+	REQUIRE(matches("column_statistics['a']['min'] = '1'"));
+	REQUIRE(matches("column_statistics['a']['null_count'] = '0'"));
+	REQUIRE(matches("column_statistics['s.b']['max'] = 'true'"));
+	REQUIRE(matches("map_keys(column_statistics) = ['a', 's.b']"));
+	REQUIRE(matches("map_keys(column_statistics['a']) = ['min', 'null_count']"));
+	REQUIRE(column_statistic_null_rc.load() == DUCKDB_V2_ERROR_INPUT_INVALID);
+}
+
+TEST_CASE("V2 copy: column statistic null arguments", "[capi_v2][copy_function]") {
+	REQUIRE(duckdb_v2_copy_to_statistics_set_column_statistic(nullptr, "a", 1, "b", 1, nullptr, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+}
+
 } // namespace test_capi_v2

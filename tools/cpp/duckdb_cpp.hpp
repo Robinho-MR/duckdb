@@ -7005,6 +7005,11 @@ public:
 		/// Reports a named unsigned integer in the extra information of the file. Setting a name again replaces it.
 		auto SetExtraInfo(const std::string &name, idx_t value) -> void;
 
+		/// Reports one named statistic of one column of the file, returned in the `column_statistics` of
+		/// `RETURN_STATS`; setting it again replaces it. The value is copied. The column key is free-form: lake
+		/// writers expect the dotted leaf paths the engine's Parquet writer uses (e.g. `s.a`). Unstable API.
+		auto SetColumnStatistic(const std::string &column, const std::string &name, const Value &value) -> void;
+
 		/// The query context. Borrowed, valid only for the callback duration.
 		auto GetContext() -> Context &;
 
