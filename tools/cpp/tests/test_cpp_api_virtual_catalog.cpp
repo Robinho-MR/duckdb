@@ -53,6 +53,9 @@ struct MemObserved {
 	std::vector<std::string> created_columns;
 	std::vector<std::string> built_columns;
 	std::vector<std::string> created_constraints;
+	std::vector<std::string> created_partition_keys;
+	std::vector<std::string> created_sort_keys;
+	std::vector<std::string> created_options;
 	std::string created_view_query;
 	std::vector<std::string> created_view_aliases;
 	int cascade_drops = 0;
@@ -350,6 +353,13 @@ VirtualTableEntry &MemSchema::CreateTable(TableCreateInput &input) {
 	for (idx_t i = 0; i < input.GetConstraintCount(); i++) {
 		observed.created_constraints.emplace_back(input.GetConstraint(i));
 	}
+	observed.created_partition_keys = input.GetKeys(TableClause::PARTITIONED_BY);
+	observed.created_sort_keys = input.GetKeys(TableClause::SORTED_BY);
+	observed.created_options.clear();
+	for (auto &option : input.GetOptions()) {
+		observed.created_options.push_back(option.first + "=" + option.second.ToText() + " " +
+		                                   option.second.GetLogicalType().ToText());
+	}
 	info.SetScanFunction(mem.scan);
 	// Created tables are empty: the scan function only writes BIGINT.
 	auto &slot = tables[name];
@@ -399,6 +409,14 @@ void RegisterMem(Connection &conn) {
 	observed = MemObserved();
 	auto catalog = VirtualCatalog::Create<MemDatabase>(conn.GetFactory(), "vmem");
 	catalog.SetUserData<MemUserData>(MemUserData {"shared"});
+	conn.Register(catalog);
+}
+
+//! The mem database, as a type whose tables take PARTITIONED BY and WITH, but not SORTED BY
+void RegisterMemWithClauses(Connection &conn) {
+	auto catalog = VirtualCatalog::Create<MemDatabase>(conn.GetFactory(), "vmem_clauses");
+	catalog.SetUserData<MemUserData>(MemUserData {"clauses"});
+	catalog.SetTableClauseSupported(TableClause::PARTITIONED_BY).SetTableClauseSupported(TableClause::WITH_OPTIONS);
 	conn.Register(catalog);
 }
 
@@ -729,6 +747,59 @@ TEST_CASE("Stable C++API: virtual catalog DDL", "[cpp_api][cpp_api_vcatalog]") {
 		conn.Execute("DROP VIEW mem.main.tripled").Drain();
 		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM mem.main.tripled").Drain(),
 		                    Catch::Matchers::Contains("does not exist"));
+	}
+}
+
+TEST_CASE("Stable C++API: virtual catalog CREATE TABLE clauses", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	RegisterMemWithClauses(conn);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem)").Drain();
+	conn.Execute("ATTACH 'y' AS clauses (TYPE vmem_clauses)").Drain();
+
+	SECTION("a vcatalog takes no clause by default") {
+		REQUIRE_THROWS_WITH(conn.Execute("CREATE TABLE mem.t (a INTEGER) PARTITIONED BY (a)").Drain(),
+		                    Catch::Matchers::Contains("PARTITIONED BY is not supported for tables in a vmem catalog"));
+		REQUIRE_THROWS_WITH(conn.Execute("CREATE TABLE mem.t (a INTEGER) SORTED BY (a)").Drain(),
+		                    Catch::Matchers::Contains("SORTED BY is not supported"));
+		REQUIRE_THROWS_WITH(conn.Execute("CREATE TABLE mem.t (a INTEGER) WITH ('x' = 1)").Drain(),
+		                    Catch::Matchers::Contains("WITH clause is not supported"));
+		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM mem.t").Drain(), Catch::Matchers::Contains("does not exist"));
+	}
+
+	SECTION("the create callback reads the clauses it takes") {
+		conn.Execute("CREATE TABLE clauses.t (a INTEGER, ts TIMESTAMP) PARTITIONED BY (a, year(ts)) "
+		             "WITH ('format-version' = 2, mode = 'fast', location = 'loc')")
+		    .Drain();
+		REQUIRE(observed.created_partition_keys == std::vector<std::string> {"a", "\"year\"(ts)"});
+		REQUIRE(observed.created_sort_keys.empty());
+		REQUIRE(observed.created_options ==
+		        std::vector<std::string> {"format-version=2 INTEGER", "location=loc VARCHAR", "mode=fast VARCHAR"});
+
+		conn.Execute("CREATE TABLE clauses.plain (a INTEGER)").Drain();
+		REQUIRE(observed.created_partition_keys.empty());
+		REQUIRE(observed.created_options.empty());
+	}
+
+	SECTION("a clause the vcatalog does not take still fails, before the table is created") {
+		REQUIRE_THROWS_WITH(conn.Execute("CREATE TABLE clauses.t (a INTEGER) PARTITIONED BY (a) SORTED BY (a)").Drain(),
+		                    Catch::Matchers::Contains("SORTED BY is not supported for tables in a vmem_clauses"));
+		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM clauses.t").Drain(),
+		                    Catch::Matchers::Contains("does not exist"));
+	}
+
+	SECTION("an option must be a constant") {
+		REQUIRE_THROWS(conn.Execute("CREATE TABLE clauses.t (a INTEGER) WITH (x = (SELECT 1))").Drain());
+	}
+
+	SECTION("a bare name follows table_function_identifier_conversion") {
+		conn.Execute("SET table_function_identifier_conversion = 'ENABLE_IMPLICIT_STRING'").Drain();
+		conn.Execute("CREATE TABLE clauses.t (a INTEGER) WITH (mode = fast)").Drain();
+		REQUIRE(observed.created_options == std::vector<std::string> {"mode=fast VARCHAR"});
+		conn.Execute("SET table_function_identifier_conversion = 'DISABLE_IMPLICIT_STRING'").Drain();
+		REQUIRE_THROWS_WITH(conn.Execute("CREATE TABLE clauses.u (a INTEGER) WITH (mode = fast)").Drain(),
+		                    Catch::Matchers::Contains("Deprecated implicit conversion of unbound identifiers"));
 	}
 }
 

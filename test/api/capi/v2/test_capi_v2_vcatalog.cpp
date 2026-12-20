@@ -1345,6 +1345,49 @@ bool ChecksColumnBounds(duckdb_v2_vcatalog_entry_handle table) {
 	       duckdb_v2_vcatalog_entry_is_column_not_null(table, count, &not_null, nullptr) != DUCKDB_V2_ERROR_NONE;
 }
 
+// Appends the keys and options of the table to create to `description`.
+DUCKDB_V2_ERROR DescribeClauses(duckdb_v2_vcatalog_table_create_info_handle table_info, std::string &description,
+                                duckdb_v2_error_info_handle *err) {
+	for (auto clause : {DUCKDB_V2_VCATALOG_TABLE_CLAUSE_PARTITIONED_BY, DUCKDB_V2_VCATALOG_TABLE_CLAUSE_SORTED_BY}) {
+		idx_t count = 0;
+		auto rc = duckdb_v2_vcatalog_table_create_get_key_count(table_info, clause, &count, err);
+		for (idx_t i = 0; i < count && rc == DUCKDB_V2_ERROR_NONE; i++) {
+			const char *sql = nullptr;
+			idx_t sql_length = 0;
+			rc = duckdb_v2_vcatalog_table_create_get_key(table_info, clause, i, &sql, &sql_length, err);
+			if (rc == DUCKDB_V2_ERROR_NONE) {
+				description +=
+				    (clause == DUCKDB_V2_VCATALOG_TABLE_CLAUSE_SORTED_BY ? " | SORTED " : " | PARTITIONED ") +
+				    std::string(sql, sql_length);
+			}
+		}
+		if (rc != DUCKDB_V2_ERROR_NONE) {
+			return rc;
+		}
+	}
+	idx_t option_count = 0;
+	auto rc = duckdb_v2_vcatalog_table_create_get_option_count(table_info, &option_count, err);
+	for (idx_t i = 0; i < option_count && rc == DUCKDB_V2_ERROR_NONE; i++) {
+		const char *name = nullptr;
+		idx_t name_length = 0;
+		duckdb_v2_value_handle value = nullptr;
+		rc = duckdb_v2_vcatalog_table_create_get_option(table_info, i, &name, &name_length, &value, err);
+		if (rc != DUCKDB_V2_ERROR_NONE) {
+			break;
+		}
+		const char *text = nullptr;
+		idx_t text_length = 0;
+		description += " | WITH " + std::string(name, name_length) + "=";
+		if (duckdb_v2_value_get_varchar(value, &text, &text_length, nullptr) == DUCKDB_V2_ERROR_NONE) {
+			description += std::string(text, text_length);
+		} else {
+			description += "<not text>";
+		}
+		duckdb_v2_value_destroy(&value);
+	}
+	return rc;
+}
+
 void TableCreate(duckdb_v2_vcatalog_entry_create_info_handle info,
                  duckdb_v2_vcatalog_table_create_info_handle table_info, duckdb_v2_vcatalog_database_handle database,
                  duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_schema_handle schema,
@@ -1377,6 +1420,9 @@ void TableCreate(duckdb_v2_vcatalog_entry_create_info_handle info,
 			description += " | " + std::string(sql, sql_length);
 			rc = duckdb_v2_vcatalog_table_builder_add_constraint(builder, sql, sql_length, err);
 		}
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = DescribeClauses(table_info, description, err);
 	}
 	duckdb_v2_vcatalog_entry_handle table = nullptr;
 	if (rc == DUCKDB_V2_ERROR_NONE) {
@@ -2310,6 +2356,52 @@ TEST_CASE("V2 vcatalog: tables are created and dropped through their callbacks",
 	}
 	REQUIRE(recorder.states_seen);
 	REQUIRE(recorder.contexts_seen);
+}
+
+TEST_CASE("V2 vcatalog: CREATE TABLE takes the clauses the vcatalog supports", "[capi_v2][vcatalog]") {
+	VCatRecorder recorder;
+	EnvFixture fx;
+	auto vcatalog = MakeVCatalog(fx.factory, TYPE_NAME, &recorder);
+	REQUIRE(duckdb_v2_vcatalog_set_table_clause_supported(vcatalog, DUCKDB_V2_VCATALOG_TABLE_CLAUSE_PARTITIONED_BY,
+	                                                      true, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_set_table_clause_supported(vcatalog, DUCKDB_V2_VCATALOG_TABLE_CLAUSE_WITH_OPTIONS, true,
+	                                                      nullptr) == DUCKDB_V2_ERROR_NONE);
+	// Supported, then no longer
+	REQUIRE(duckdb_v2_vcatalog_set_table_clause_supported(vcatalog, DUCKDB_V2_VCATALOG_TABLE_CLAUSE_SORTED_BY, true,
+	                                                      nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_set_table_clause_supported(vcatalog, DUCKDB_V2_VCATALOG_TABLE_CLAUSE_SORTED_BY, false,
+	                                                      nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_set_table_clause_supported(vcatalog, static_cast<DUCKDB_V2_VCATALOG_TABLE_CLAUSE>(9),
+	                                                      true, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RegisterVCatalog(fx.conn, vcatalog) == DUCKDB_V2_ERROR_NONE);
+	auto conn = fx.conn;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+
+	REQUIRE(RunSql(conn, "CREATE TABLE v.main.p (a INTEGER, ts TIMESTAMP) PARTITIONED BY (a, month(ts)) WITH "
+	                     "(location = 'there', mode = fast)") == DUCKDB_V2_ERROR_NONE);
+	CAPTURE(recorder.last_table_create);
+	REQUIRE(Contains(recorder.last_table_create, "| PARTITIONED a | PARTITIONED \"month\"(ts)"));
+	REQUIRE(Contains(recorder.last_table_create, "| WITH location=there | WITH mode=fast"));
+	REQUIRE(recorder.table_creates == 1);
+
+	// A clause the vcatalog does not take fails before the callback runs
+	REQUIRE(Contains(ErrorText(conn, "CREATE TABLE v.main.s (a INTEGER) SORTED BY (a)"),
+	                 "SORTED BY is not supported for tables in a vtest catalog"));
+	REQUIRE(recorder.table_creates == 1);
+	// An option is a constant
+	REQUIRE_FALSE(ErrorText(conn, "CREATE TABLE v.main.o (a INTEGER) WITH (x = (SELECT 1))").empty());
+	REQUIRE(recorder.table_creates == 1);
+}
+
+TEST_CASE("V2 vcatalog: CREATE TABLE refuses the clauses by default", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto conn = vfx.fx.conn;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(Contains(ErrorText(conn, "CREATE TABLE v.main.t (a INTEGER) PARTITIONED BY (a)"),
+	                 "PARTITIONED BY is not supported"));
+	REQUIRE(
+	    Contains(ErrorText(conn, "CREATE TABLE v.main.t (a INTEGER) WITH (x = 1)"), "WITH clause is not supported"));
+	REQUIRE(vfx.recorder.table_creates == 0);
 }
 
 TEST_CASE("V2 vcatalog: views are created and dropped through their callbacks", "[capi_v2][vcatalog]") {

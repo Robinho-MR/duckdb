@@ -8669,6 +8669,16 @@ class ModifyPlanInput;
 class VirtualScanFunction;
 class VirtualCatalog;
 
+/// A clause of `CREATE TABLE` that only some backing stores take, see `VirtualCatalog::SetTableClauseSupported`.
+enum class TableClause : uint8_t {
+	/// `PARTITIONED BY (...)`: keys, see `GetKeys` of the create input.
+	PARTITIONED_BY = 0,
+	/// `SORTED BY (...)`: keys, see `GetKeys` of the create input.
+	SORTED_BY = 1,
+	/// `WITH (name = value, ...)`: options, see `GetOptions` of the create input.
+	WITH_OPTIONS = 2,
+};
+
 namespace detail {
 struct VirtualCatalogAccess;
 
@@ -8786,6 +8796,11 @@ public:
 		static_assert(std::is_base_of<VirtualDatabase, DATABASE>::value, "DATABASE must derive from VirtualDatabase");
 		return CreateInternal(factory, name, AttachDatabase<DATABASE>);
 	}
+
+	/// Lets `CREATE TABLE` and `CREATE TABLE ... AS` take a clause: by default a statement with it fails as not
+	/// supported before `CreateTable` or `PlanCreateTableAs` runs. These read it from their input and throw for what
+	/// the backing store cannot do.
+	auto SetTableClauseSupported(TableClause clause, bool supported = true) & -> VirtualCatalog &;
 
 	/// Constructs user data of type `T`, shared by every database attached with the virtual catalog and freed at
 	/// database instance teardown; read it via `AttachInput::GetUserData<T>`. Consumed by registration.
@@ -9096,6 +9111,13 @@ public:
 		/// A constraint as SQL text, in DuckDB's dialect, e.g. `PRIMARY KEY(id)`. Borrowed, valid only for the call.
 		/// @param index Constraint index in [0, GetConstraintCount()).
 		auto GetConstraint(idx_t index) const -> std::string_view;
+		/// The keys of `PARTITIONED BY` or `SORTED BY` as SQL text, in DuckDB's dialect, e.g. `year(ts)`; empty without
+		/// the clause. DuckDB does not bind them.
+		/// @param clause `TableClause::PARTITIONED_BY` or `TableClause::SORTED_BY`.
+		auto GetKeys(TableClause clause) const -> std::vector<std::string>;
+		/// The options of `WITH (...)` by name, in the order of the names. A value is a constant DuckDB evaluated as a
+		/// named parameter of a table function: a bare name gives its text.
+		auto GetOptions() const -> std::vector<std::pair<std::string, Value>>;
 
 	private:
 		TableCreateInput(void *info, void *table_info, void *transaction, void *context)
@@ -9478,6 +9500,12 @@ public:
 	auto GetColumnName(idx_t index) const -> std::string_view;
 	/// An owned copy of the type of a column of the table `CREATE TABLE ... AS` creates.
 	auto GetColumnType(idx_t index) const -> LogicalType;
+	/// The keys of `PARTITIONED BY` or `SORTED BY` of the table `CREATE TABLE ... AS` creates, see
+	/// `VirtualSchemaEntry::TableCreateInput::GetKeys`.
+	auto GetKeys(TableClause clause) const -> std::vector<std::string>;
+	/// The options of `WITH (...)` of the table `CREATE TABLE ... AS` creates, see
+	/// `VirtualSchemaEntry::TableCreateInput::GetOptions`.
+	auto GetOptions() const -> std::vector<std::pair<std::string, Value>>;
 
 	/// Writes the rows to files with the copy function `format`, e.g. `parquet`, to `path`: a file, or a directory
 	/// when the write is partitioned or rotated.
