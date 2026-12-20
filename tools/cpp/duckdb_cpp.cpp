@@ -4176,7 +4176,28 @@ auto ToCValue(AggregateFunction::DistinctDependence value) -> DUCKDB_V2_FUNCTION
 // Statistics
 //----------------------------------------------------------------------------------------------------------------------
 
-Stats::Stats(void *impl) : detail::Handle<Stats>(impl) {
+Stats::Stats(void *impl, bool owned) : detail::Handle<Stats>(impl), owned(owned) {
+}
+
+Stats::~Stats() {
+	if (owned) {
+		auto _h = handle();
+		duckdb_v2_stats_destroy(&_h);
+	}
+}
+
+auto Stats::Create(Factory &factory, const LogicalType &type) -> Stats {
+	duckdb_v2_stats_handle stats = nullptr;
+	CheckedAPICall(duckdb_v2_stats_create, factory.handle(), type.handle(), &stats);
+	return Stats(stats, true);
+}
+
+auto Stats::Merge(const Stats &other) -> void {
+	CheckedAPICall(duckdb_v2_stats_merge, handle(), other.handle());
+}
+
+auto Stats::Assign(const Stats &other) -> void {
+	CheckedAPICall(duckdb_v2_stats_assign, handle(), other.handle());
 }
 
 auto Stats::CanHaveNull() const -> bool {
@@ -7193,6 +7214,25 @@ auto Expression::GetCastMode() const -> CastMode {
 	auto mode = DUCKDB_V2_CAST_MODE_NORMAL;
 	CheckedAPICall(duckdb_v2_expression_cast_get_mode, handle(), &mode);
 	return static_cast<CastMode>(mode);
+}
+
+// FilterPropagateResult mirrors FILTER_PROPAGATE_RESULT numerically; every member is pinned.
+static_assert(static_cast<int>(FilterPropagateResult::NO_PRUNING_POSSIBLE) ==
+                  DUCKDB_V2_FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE,
+              "FilterPropagateResult drifted");
+static_assert(static_cast<int>(FilterPropagateResult::ALWAYS_TRUE) == DUCKDB_V2_FILTER_PROPAGATE_RESULT_ALWAYS_TRUE,
+              "FilterPropagateResult drifted");
+static_assert(static_cast<int>(FilterPropagateResult::ALWAYS_FALSE) == DUCKDB_V2_FILTER_PROPAGATE_RESULT_ALWAYS_FALSE,
+              "FilterPropagateResult drifted");
+static_assert(static_cast<int>(FilterPropagateResult::TRUE_OR_NULL) == DUCKDB_V2_FILTER_PROPAGATE_RESULT_TRUE_OR_NULL,
+              "FilterPropagateResult drifted");
+static_assert(static_cast<int>(FilterPropagateResult::FALSE_OR_NULL) == DUCKDB_V2_FILTER_PROPAGATE_RESULT_FALSE_OR_NULL,
+              "FilterPropagateResult drifted");
+
+auto Expression::CheckStatistics(Context &context, const Stats &stats) const -> FilterPropagateResult {
+	auto result = DUCKDB_V2_FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE;
+	CheckedAPICall(duckdb_v2_expression_check_statistics, context.handle(), handle(), stats.handle(), &result);
+	return static_cast<FilterPropagateResult>(result);
 }
 
 //----------------------------------------------------------------------------------------------------------------------

@@ -3,6 +3,8 @@
 #include "duckdb_v2.h"
 
 #include <string>
+#include <utility>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // Stable C++ API tests: stats callbacks and Stats. The functions here produce data their stats callback denies: a
@@ -225,6 +227,73 @@ void RegisterPairValue(Connection &conn, const std::string &name) {
 	conn.Register(function);
 }
 
+// The statistics of an INTEGER column in [min, max] without NULLs, owned by the caller
+Stats IntegerStats(Factory &factory, int32_t min, int32_t max) {
+	auto stats = Stats::Create(factory, factory.ParseType("INTEGER"));
+	std::vector<std::pair<std::string, Value>> fields;
+	fields.emplace_back("min", Value::Create(factory, min));
+	fields.emplace_back("max", Value::Create(factory, max));
+	fields.emplace_back("has_null", Value::Create(factory, false));
+	stats.SetValue(Value::CreateStruct(factory, fields));
+	return stats;
+}
+
+// Combines [20, 25] and [22, 30] into [20, 30] for "b", built by the function and copied into the result
+void PairOwnedStats(TableFunction::StatsInput &input) {
+	if (input.GetColumnIndex() != 1) {
+		return;
+	}
+	auto &factory = input.GetContext().GetFactory();
+	auto fresh = Stats::Create(factory, factory.ParseType("INTEGER"));
+	REQUIRE(fresh.CanHaveNull());
+	REQUIRE(fresh.CanHaveValid());
+	auto combined = IntegerStats(factory, 20, 25);
+	combined.Merge(IntegerStats(factory, 22, 30));
+	// Moved statistics stay owned by the target
+	auto moved = std::move(combined);
+	REQUIRE_THROWS_WITH(moved.Merge(Stats::Create(factory, factory.ParseType("VARCHAR"))),
+	                    Catch::Contains("cannot merge statistics of type VARCHAR"));
+	input.GetResultStats().Assign(moved);
+	REQUIRE(!input.GetResultStats().CanHaveNull());
+}
+
+void RegisterPairOwned(Connection &conn, const std::string &name) {
+	auto function = TableFunction::Create(conn.GetFactory());
+	function.SetName(name)
+	    .SetBindCallback(PairBind)
+	    .SetInitGlobalCallback(PairInitGlobal)
+	    .SetExecCallback(PairExec)
+	    .SetStatsCallback(PairOwnedStats);
+	conn.Register(function);
+}
+
+// What checking the offered predicates against [20, 30] decided
+std::vector<FilterPropagateResult> check_results;
+bool check_type_mismatch_refused = false;
+
+void PairCheckPushdown(TableFunction::FilterPushdownInput &input) {
+	auto &factory = input.GetContext().GetFactory();
+	auto stats = IntegerStats(factory, 20, 30);
+	for (idx_t i = 0; i < input.GetFilterCount(); i++) {
+		auto filter = input.GetFilter(i);
+		check_results.push_back(filter.CheckStatistics(input.GetContext(), stats));
+		auto text = Stats::Create(factory, factory.ParseType("VARCHAR"));
+		REQUIRE_THROWS_WITH(filter.CheckStatistics(input.GetContext(), text),
+		                    Catch::Contains("the statistics are of type VARCHAR"));
+		check_type_mismatch_refused = true;
+	}
+}
+
+void RegisterPairCheck(Connection &conn, const std::string &name) {
+	auto function = TableFunction::Create(conn.GetFactory());
+	function.SetName(name)
+	    .SetBindCallback(PairBind)
+	    .SetInitGlobalCallback(PairInitGlobal)
+	    .SetExecCallback(PairExec)
+	    .SetFilterPushdownCallback(PairCheckPushdown);
+	conn.Register(function);
+}
+
 // Tables whose column statistics the engine knows from storage: "t" has no NULLs, "tn" has one.
 void CreateTables(Connection &conn) {
 	conn.Execute("CREATE TABLE t AS SELECT range::INTEGER AS i FROM range(3)").Drain();
@@ -331,4 +400,39 @@ TEST_CASE("Stable C++API: table stats callback sets min and max from a value", "
 	REQUIRE(CountOf(conn, "SELECT count(*) FROM cpp_stats_pair_value() WHERE b > 100") == 0);
 	// "a" is unknown, so its filter is evaluated
 	REQUIRE(CountOf(conn, "SELECT count(*) FROM cpp_stats_pair_value() WHERE a < 10") == 3);
+}
+
+TEST_CASE("Stable C++API: statistics built by a table function", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterPairOwned(conn, "cpp_stats_pair_owned");
+
+	// "b" is declared to lie in [20, 30], merged from two parts, so filters outside the range are pruned
+	REQUIRE(CountOf(conn, "SELECT count(*) FROM cpp_stats_pair_owned() WHERE b < 20") == 0);
+	REQUIRE(CountOf(conn, "SELECT count(*) FROM cpp_stats_pair_owned() WHERE b > 30") == 0);
+	REQUIRE(CountOf(conn, "SELECT count(*) FROM cpp_stats_pair_owned() WHERE b IS NULL") == 0);
+	REQUIRE(CountOf(conn, "SELECT count(*) FROM cpp_stats_pair_owned() WHERE a < 10") == 3);
+}
+
+TEST_CASE("Stable C++API: a pushed-down predicate checked against statistics", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterPairCheck(conn, "cpp_stats_pair_check");
+
+	auto check = [&](const std::string &predicate) {
+		check_results.clear();
+		check_type_mismatch_refused = false;
+		// The function applies no filter: the engine applies them all to the rows of 7
+		CountOf(conn, "SELECT count(*) FROM cpp_stats_pair_check() WHERE " + predicate);
+		REQUIRE(!check_results.empty());
+		REQUIRE(check_type_mismatch_refused);
+		return check_results.back();
+	};
+	REQUIRE(check("b < 10") == FilterPropagateResult::ALWAYS_FALSE);
+	REQUIRE(check("b > 40") == FilterPropagateResult::ALWAYS_FALSE);
+	REQUIRE(check("b = 25") == FilterPropagateResult::NO_PRUNING_POSSIBLE);
+	REQUIRE(check("b >= 0") == FilterPropagateResult::ALWAYS_TRUE);
+	// The engine still applies the predicates, whatever the statistics of the function said
+	REQUIRE(CountOf(conn, "SELECT count(*) FROM cpp_stats_pair_check() WHERE b < 10") == 3);
+	REQUIRE(CountOf(conn, "SELECT count(*) FROM cpp_stats_pair_check() WHERE b > 40") == 0);
 }

@@ -4426,9 +4426,21 @@ class Stats final : public detail::Handle<Stats> {
 	friend detail::HandleFactory;
 
 public:
-	Stats(Stats &&) noexcept = default;
-	Stats &operator=(Stats &&) noexcept = default;
-	~Stats() override = default;
+	/// Creates the statistics of a column of the given type, owned by the returned object. They start out unknown:
+	/// NULLs and non-NULL values may occur and there are no bounds. Narrow them with the setters, combine them with
+	/// `Merge`, and hand them to the engine with `Assign` on the statistics a stats callback receives. Unstable API.
+	static auto Create(Factory &factory, const LogicalType &type) -> Stats;
+
+	Stats(Stats &&other) noexcept {
+		std::swap(impl, other.impl);
+		std::swap(owned, other.owned);
+	}
+	Stats &operator=(Stats &&other) noexcept {
+		std::swap(impl, other.impl);
+		std::swap(owned, other.owned);
+		return *this;
+	}
+	~Stats() override;
 
 	/// Whether a value can be NULL. False guarantees every value is non-NULL.
 	auto CanHaveNull() const -> bool;
@@ -4459,8 +4471,19 @@ public:
 	/// convert, or the statistics are read-only, such as those of an argument.
 	auto SetValue(const Value &value) -> void;
 
+	/// Widens the statistics to hold for the values of `other` as well, e.g. to combine the statistics of the row
+	/// groups of a file into those of the file. Unstable API.
+	/// @throws InvalidInputException When the types differ, or the statistics are read-only.
+	auto Merge(const Stats &other) -> void;
+
+	/// Replaces the statistics with a copy of `other`, e.g. to hand statistics built with `Create` to the engine from
+	/// a stats callback. Unstable API.
+	/// @throws InvalidInputException When the types differ, or the statistics are read-only.
+	auto Assign(const Stats &other) -> void;
+
 private:
-	explicit Stats(void *impl);
+	explicit Stats(void *impl, bool owned = false);
+	bool owned = false;
 };
 
 //----------------------------------------------------------------------------------------------------------------------
@@ -5365,6 +5388,20 @@ enum class ExpressionType : uint8_t {
 	BOUND_COLUMN_REF = 228,
 };
 
+/// What checking a predicate against the statistics of its column found out (see `Expression::CheckStatistics`).
+enum class FilterPropagateResult : uint8_t {
+	/// The statistics do not decide the predicate.
+	NO_PRUNING_POSSIBLE = 0,
+	/// Every row passes the predicate.
+	ALWAYS_TRUE = 1,
+	/// No row passes the predicate.
+	ALWAYS_FALSE = 2,
+	/// Every row passes the predicate or evaluates it to NULL.
+	TRUE_OR_NULL = 3,
+	/// No row passes the predicate: each evaluates it to false or to NULL.
+	FALSE_OR_NULL = 4,
+};
+
 /// A node of a bound expression tree: an expression the engine has resolved every column and function of, handed
 /// to callbacks that may want to look inside a predicate (see `TableFunction::FilterPushdownInput`). Borrowed and
 /// read-only: valid only for the duration of the callback that handed it out, and the children obtained via
@@ -5406,6 +5443,13 @@ public:
 	/// Whether an `OPERATOR_CAST` node is a regular `CAST` or a `TRY_CAST`.
 	/// @throws InvalidInputException When the node is not a cast.
 	auto GetCastMode() const -> CastMode;
+
+	/// Checks the predicate against the statistics of the one column it reads: whether every row the statistics
+	/// describe passes it, none does, or the statistics do not tell. Every column reference of the predicate stands for
+	/// that column. A table function uses it to skip a row group or a file a pushed-down filter rules out. Unstable
+	/// API.
+	/// @throws InvalidInputException When the statistics are not of the type of the column the predicate reads.
+	auto CheckStatistics(Context &context, const Stats &stats) const -> FilterPropagateResult;
 
 private:
 	explicit Expression(void *impl);
