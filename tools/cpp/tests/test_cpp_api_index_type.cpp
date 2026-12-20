@@ -680,6 +680,59 @@ TEST_CASE("Stable C++API: an index type with an order strategy", "[cpp_api]") {
 	REQUIRE_FALSE(shared.row_filter_size.has_value());
 }
 
+TEST_CASE("Stable C++API: an order strategy answers a top-k per row of a LATERAL join", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	const auto integer = factory.ParseType("INTEGER");
+	{
+		auto function = ScalarFunction::Create(conn.GetFactory());
+		function.SetName("cpp_dist").SetExecCallback(CppDistExec);
+		function.GetSignature()
+		    .AddParameter("a", integer)
+		    .AddParameter("b", integer)
+		    .SetReturnType(factory.ParseType("DOUBLE"));
+		conn.Register(function);
+	}
+	{
+		auto index_type = IndexType::Create<NearestIndex>(db.GetFactory(), "cpp_nearest");
+		index_type.SetUserData<NearestShared>();
+		index_type.AddOrderStrategy(NEAREST_ASC, "cpp_dist").AddArgumentType(integer).AddArgumentType(integer);
+		db.Register(index_type);
+	}
+	// one thread: the counters of the index type are not synchronised
+	conn.Execute("SET threads = 1").Drain();
+	conn.Execute("CREATE TABLE tbl (k INTEGER, v INTEGER)").Drain();
+	conn.Execute("INSERT INTO tbl SELECT (i * 37) % 100, ((i * 37) % 100) * 10 FROM range(100) t(i)").Drain();
+	conn.Execute("CREATE TABLE plain AS SELECT * FROM tbl").Drain();
+	conn.Execute("CREATE TABLE q AS SELECT * FROM (VALUES (1, 42), (2, 7), (3, 42)) t(id, x)").Drain();
+	nearest_shared = nullptr;
+	conn.Execute("CREATE INDEX nearest_idx ON tbl USING cpp_nearest (k)").Drain();
+	REQUIRE(nearest_shared);
+	auto &shared = *nearest_shared;
+
+	const std::string lateral = "SELECT q.id * 10000 + s.v FROM q, LATERAL (SELECT v FROM %s ORDER BY cpp_dist(k, q.x) "
+	                            "LIMIT 2) s ORDER BY 1";
+	auto over = [&](const char *table) {
+		auto sql = lateral;
+		return sql.replace(sql.find("%s"), 2, table);
+	};
+	auto plan = conn.Execute("EXPLAIN " + over("tbl"));
+	std::string explain;
+	while (auto chunk = plan.FetchChunk()) {
+		auto view = chunk.GetVector(1).GetView();
+		for (idx_t i = 0; i < chunk.GetRowCount(); i++) {
+			explain += std::string(view.Data<varchar_t>()[view.SelAt(i)].view());
+		}
+	}
+	REQUIRE(explain.find("Index Order Join") != std::string::npos);
+	REQUIRE(CollectBoth(conn, over("tbl"), over("plain")) ==
+	        std::vector<int32_t> {10410, 10420, 20060, 20070, 30410, 30420});
+	// one search per distinct outer value
+	REQUIRE(shared.ordered_scans == 2);
+	REQUIRE(shared.last_limit == 2);
+}
+
 // ---------------------------------------------------------------------------
 // A stored index type: its class overrides Serialize, and its constructor
 // restores the index from the reader of a stored index.

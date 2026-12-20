@@ -71,6 +71,22 @@ public:
 	}
 };
 
+//! The bind data of an index order join: a table scan of the inner table that runs once per row of its input. The
+//! BoundReferenceExpressions of the order hint at and past `hint.columns.size()` stand for the input columns, which
+//! are the arguments of the order that come from the outer side of the join, in order.
+struct IndexOrderJoinBindData : public TableFunctionData {
+	IndexOrderJoinBindData(unique_ptr<TableScanBindData> scan_p, idx_t argument_count_p);
+
+	//! The scan of the inner table, with the order hint of the join
+	unique_ptr<TableScanBindData> scan;
+	//! The number of input columns that are arguments of the order
+	idx_t argument_count;
+
+public:
+	bool Equals(const FunctionData &other_p) const override;
+	unique_ptr<FunctionData> Copy() const override;
+};
+
 //! The table scan function represents a sequential or index scan over one of DuckDB's base tables.
 struct TableScanFunction {
 	static void RegisterFunction(BuiltinFunctions &set);
@@ -79,6 +95,9 @@ struct TableScanFunction {
 	static bool IsTableScan(const LogicalGet &get);
 	//! Whether the get is a table scan an index may answer in the order of a top-k query over it
 	static bool HasIndexOrderHint(const LogicalGet &get);
+	//! The table in-out function of an index order join: for each input row, it scans the inner table in the order of
+	//! the hint with the arguments of that row, as the table scan does with constants. Not callable from SQL.
+	static TableFunction GetIndexOrderJoinFunction();
 };
 
 } // namespace duckdb

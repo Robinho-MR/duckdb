@@ -35,6 +35,7 @@
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
@@ -941,131 +942,200 @@ static bool HasOrderedScanCallbacks(const IndexType &index_type) {
 	return IndexScan::HasScanCallbacks(index_type) && !index_type.order_strategies.empty();
 }
 
+namespace {
+
+//! Finds the rows of a top-k query over a table scan through an index with an order strategy. Set up once per scan
+//! and reusable for several orders over the same columns and filters, as an index order join does for each row.
+class IndexOrderScanner {
+public:
+	IndexOrderScanner(ClientContext &context_p, DataTable &storage_p, const TableScanBindData &bind_data,
+	                  const vector<ColumnIndex> &column_indexes_p, optional_ptr<TableFilterSet> filters_p)
+	    : context(context_p), storage(storage_p), column_indexes(column_indexes_p), filters(filters_p),
+	      columns(bind_data.table.Cast<DuckTableEntry>().GetColumns()),
+	      transaction(DuckTransaction::Get(context, storage.GetAttached())), fetch_state(context) {
+		auto &attached = storage.GetAttached();
+		if (attached.GetVacuumRebuildIndexThreshold() > 0 ||
+		    StorageCompatibility::FromDatabase(attached).CanPersistRowIdGaps()) {
+			vacuum_lock = DuckTransactionManager::Get(attached).SharedVacuumLock();
+		}
+		// the candidates are fetched with their row ids, which the filters keep or drop with the rest of the row
+		for (const auto &col_idx : column_indexes) {
+			storage_ids.push_back(bind_data.table.GetStorageIndex(col_idx));
+			if (col_idx.IsRowIdColumn()) {
+				fetch_types.emplace_back(LogicalType::ROW_TYPE);
+			} else if (col_idx.HasType()) {
+				fetch_types.emplace_back(col_idx.GetScanType());
+			} else {
+				fetch_types.push_back(columns.GetColumn(col_idx.ToLogical()).Type());
+			}
+		}
+		storage_ids.push_back(bind_data.table.GetStorageIndex(ColumnIndex(COLUMN_IDENTIFIER_ROW_ID)));
+		fetch_types.emplace_back(LogicalType::ROW_TYPE);
+		filter_state.Initialize(TableScanInput(storage_ids, filters), &context);
+		fetched.Initialize(context, fetch_types);
+	}
+
+	//! Whether the table has indexes an order strategy may answer
+	static bool HasOrderedIndexes(ClientContext &context, DataTable &storage) {
+		auto &info = storage.GetDataTableInfo();
+		auto &indexes = info->GetIndexes();
+		if (indexes.Empty()) {
+			return false;
+		}
+		auto &index_types = DBConfig::GetConfig(context).GetIndexTypes();
+		if (indexes.HasUnbound()) {
+			for (auto &registered_type : index_types.GetIndexTypes()) {
+				auto index_type = index_types.FindByName(registered_type.name);
+				if (index_type && HasOrderedScanCallbacks(*index_type)) {
+					info->BindIndexes(context, registered_type.name, true);
+				}
+			}
+		}
+		return true;
+	}
+
+	//! Collects the committed rows of the first `hint.limit` rows in the order of the hint that pass the filters.
+	//! Returns false if no index can tell them.
+	bool Scan(const IndexOrderHint &hint, unsafe_vector<row_t> &row_ids) {
+		auto filter = [&](const unsafe_vector<row_t> &candidates, unsafe_vector<row_t> &survivors) {
+			for (idx_t offset = 0; offset < candidates.size(); offset += STANDARD_VECTOR_SIZE) {
+				const auto count = MinValue<idx_t>(candidates.size() - offset, STANDARD_VECTOR_SIZE);
+				Fetch(candidates.data() + offset, count);
+				DuckIndexScanState::FilterFetchedRows(filter_state.GetFilterInfo(), fetched);
+				for (auto entry : fetched.data.back().Values<row_t>()) {
+					survivors.push_back(entry.GetValue());
+				}
+			}
+		};
+
+		// for an index that asks for them: the committed rows that pass the filters, from one scan of the table
+		index_prefilter_t prefilter;
+		if (filters && (filters->HasFilters() || filters->HasMultiColumnFilters())) {
+			prefilter = [&](unsafe_vector<row_t> &passing) {
+				if (!prefiltered) {
+					prefiltered = make_uniq<unsafe_vector<row_t>>();
+					Prefilter(*prefiltered);
+				}
+				passing = *prefiltered;
+			};
+		}
+
+		TableFilterSet no_filters;
+		const IndexScanTableInput scan_input {context,
+		                                      columns,
+		                                      column_indexes,
+		                                      filters ? *filters : no_filters,
+		                                      storage.GetTotalRows(),
+		                                      transaction.view.visibility_bound};
+		const auto allow_approximate = Settings::Get<EnableApproximateIndexScanSetting>(context);
+		auto &index_types = DBConfig::GetConfig(context).GetIndexTypes();
+		for (auto entry : storage.GetDataTableInfo()->GetIndexes().BuiltIndexEntries()) {
+			if (entry->GetBindState() != IndexBindState::BOUND ||
+			    !entry->AddedBefore(transaction.view.visibility_bound)) {
+				continue;
+			}
+			auto index_type = index_types.FindByName(entry->GetIndexType());
+			if (!index_type || !HasOrderedScanCallbacks(*index_type)) {
+				continue;
+			}
+			if (IndexScan::TryOrderedScan(scan_input, *index_type, *entry, hint, allow_approximate, filter, prefilter,
+			                              row_ids)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	//! Fetches the rows with the row ids into `fetched`: the columns of the scan, then the row id
+	void Fetch(const row_t *row_ids, idx_t count) {
+		Vector row_id_vector(LogicalType::ROW_TYPE, count);
+		{
+			auto writer = FlatVector::Writer<row_t>(row_id_vector, count);
+			for (idx_t i = 0; i < count; i++) {
+				writer.WriteValue(row_ids[i]);
+			}
+		}
+		fetched.Reset();
+		storage.Fetch(transaction, fetched, storage_ids, row_id_vector, count, fetch_state);
+	}
+
+	StorageLockKey TakeVacuumLock() {
+		return std::move(vacuum_lock);
+	}
+
+public:
+	//! The rows `Fetch` fetched last
+	DataChunk fetched;
+
+private:
+	//! Appends the row ids of the committed rows that pass the filters, in ascending order
+	void Prefilter(unsafe_vector<row_t> &passing) {
+		TableScanState prefilter_state;
+		storage.InitializeScan(context, transaction, prefilter_state, storage_ids, filters);
+		DataChunk scanned;
+		scanned.Initialize(context, fetch_types);
+		while (true) {
+			scanned.Reset();
+			if (!prefilter_state.table_state.Scan(transaction, scanned)) {
+				break;
+			}
+			// the scan may leave filters to its caller
+			scanned.Flatten();
+			DuckIndexScanState::FilterFetchedRows(filter_state.GetFilterInfo(), scanned);
+			for (auto entry : scanned.data.back().Values<row_t>()) {
+				passing.push_back(entry.GetValue());
+			}
+		}
+		std::sort(passing.begin(), passing.end());
+	}
+
+private:
+	ClientContext &context;
+	DataTable &storage;
+	const vector<ColumnIndex> &column_indexes;
+	optional_ptr<TableFilterSet> filters;
+	const ColumnList &columns;
+	DuckTransaction &transaction;
+	StorageLockKey vacuum_lock;
+	vector<StorageIndex> storage_ids;
+	vector<LogicalType> fetch_types;
+	TableScanState filter_state;
+	ColumnFetchState fetch_state;
+	//! The rows that pass the filters, once an index asked for them: the same for every order
+	unique_ptr<unsafe_vector<row_t>> prefiltered;
+};
+
+bool CanScanInIndexOrder(const TableScanBindData &bind_data, const vector<ColumnIndex> &column_indexes,
+                         optional_ptr<SampleOptions> sample_options) {
+	if (bind_data.partitions_to_scan || sample_options) {
+		return false;
+	}
+	for (const auto &column : column_indexes) {
+		if (column.IsVirtualColumn() && !column.IsRowIdColumn()) {
+			return false;
+		}
+	}
+	return true;
+}
+
+} // namespace
+
 //! Scans an index in the order of the hint until enough rows pass the filters, and returns an index scan of them.
 //! Returns nullptr if no index can tell those rows: the table is then scanned.
 static unique_ptr<GlobalTableFunctionState>
 TryIndexOrderScanInitGlobal(ClientContext &context, TableFunctionInitInput &input, DataTable &storage,
                             const TableScanBindData &bind_data, const IndexOrderHint &hint) {
-	if (bind_data.partitions_to_scan || input.sample_options) {
+	if (!CanScanInIndexOrder(bind_data, input.column_indexes, input.sample_options) ||
+	    !IndexOrderScanner::HasOrderedIndexes(context, storage)) {
 		return nullptr;
 	}
-	for (const auto &column : input.column_indexes) {
-		if (column.IsVirtualColumn() && !column.IsRowIdColumn()) {
-			return nullptr;
-		}
-	}
-	auto &info = storage.GetDataTableInfo();
-	auto &indexes = info->GetIndexes();
-	if (indexes.Empty()) {
-		return nullptr;
-	}
-	auto &index_types = DBConfig::GetConfig(context).GetIndexTypes();
-	if (indexes.HasUnbound()) {
-		for (auto &registered_type : index_types.GetIndexTypes()) {
-			auto index_type = index_types.FindByName(registered_type.name);
-			if (index_type && HasOrderedScanCallbacks(*index_type)) {
-				info->BindIndexes(context, registered_type.name, true);
-			}
-		}
-	}
-
-	StorageLockKey vacuum_lock;
-	auto &attached = storage.GetAttached();
-	if (attached.GetVacuumRebuildIndexThreshold() > 0 ||
-	    StorageCompatibility::FromDatabase(attached).CanPersistRowIdGaps()) {
-		vacuum_lock = DuckTransactionManager::Get(attached).SharedVacuumLock();
-	}
-
-	// the candidates are fetched with their row ids, which the filters keep or drop with the rest of the row
-	auto &duck_table = bind_data.table.Cast<DuckTableEntry>();
-	const auto &columns = duck_table.GetColumns();
-	vector<StorageIndex> storage_ids;
-	vector<LogicalType> fetch_types;
-	for (const auto &col_idx : input.column_indexes) {
-		storage_ids.push_back(bind_data.table.GetStorageIndex(col_idx));
-		if (col_idx.IsRowIdColumn()) {
-			fetch_types.emplace_back(LogicalType::ROW_TYPE);
-		} else if (col_idx.HasType()) {
-			fetch_types.emplace_back(col_idx.GetScanType());
-		} else {
-			fetch_types.push_back(columns.GetColumn(col_idx.ToLogical()).Type());
-		}
-	}
-	storage_ids.push_back(bind_data.table.GetStorageIndex(ColumnIndex(COLUMN_IDENTIFIER_ROW_ID)));
-	fetch_types.emplace_back(LogicalType::ROW_TYPE);
-	TableScanState filter_state;
-	filter_state.Initialize(TableScanInput(storage_ids, input.filters), &context);
-	DataChunk fetched;
-	fetched.Initialize(context, fetch_types);
-	ColumnFetchState fetch_state(context);
-	auto &transaction = DuckTransaction::Get(context, attached);
-	auto filter = [&](const unsafe_vector<row_t> &candidates, unsafe_vector<row_t> &survivors) {
-		for (idx_t offset = 0; offset < candidates.size(); offset += STANDARD_VECTOR_SIZE) {
-			const auto count = MinValue<idx_t>(candidates.size() - offset, STANDARD_VECTOR_SIZE);
-			Vector row_id_vector(LogicalType::ROW_TYPE, count);
-			{
-				auto writer = FlatVector::Writer<row_t>(row_id_vector, count);
-				for (idx_t i = 0; i < count; i++) {
-					writer.WriteValue(candidates[offset + i]);
-				}
-			}
-			fetched.Reset();
-			storage.Fetch(transaction, fetched, storage_ids, row_id_vector, count, fetch_state);
-			DuckIndexScanState::FilterFetchedRows(filter_state.GetFilterInfo(), fetched);
-			for (auto entry : fetched.data.back().Values<row_t>()) {
-				survivors.push_back(entry.GetValue());
-			}
-		}
-	};
-
-	// for an index that asks for them: the committed rows that pass the filters, from a scan of the table
-	index_prefilter_t prefilter;
-	if (input.filters && (input.filters->HasFilters() || input.filters->HasMultiColumnFilters())) {
-		prefilter = [&](unsafe_vector<row_t> &passing) {
-			TableScanState prefilter_state;
-			storage.InitializeScan(context, transaction, prefilter_state, storage_ids, input.filters);
-			DataChunk scanned;
-			scanned.Initialize(context, fetch_types);
-			while (true) {
-				scanned.Reset();
-				if (!prefilter_state.table_state.Scan(transaction, scanned)) {
-					break;
-				}
-				// the scan may leave filters to its caller
-				scanned.Flatten();
-				DuckIndexScanState::FilterFetchedRows(filter_state.GetFilterInfo(), scanned);
-				for (auto entry : scanned.data.back().Values<row_t>()) {
-					passing.push_back(entry.GetValue());
-				}
-			}
-			std::sort(passing.begin(), passing.end());
-		};
-	}
-
-	TableFilterSet no_filters;
-	const IndexScanTableInput scan_input {context,
-	                                      columns,
-	                                      input.column_indexes,
-	                                      input.filters ? *input.filters : no_filters,
-	                                      storage.GetTotalRows(),
-	                                      transaction.view.visibility_bound};
-	const auto allow_approximate = Settings::Get<EnableApproximateIndexScanSetting>(context);
+	IndexOrderScanner scanner(context, storage, bind_data, input.column_indexes, input.filters);
 	unsafe_vector<row_t> row_ids;
-	for (auto entry : indexes.BuiltIndexEntries()) {
-		if (entry->GetBindState() != IndexBindState::BOUND || !entry->AddedBefore(transaction.view.visibility_bound)) {
-			continue;
-		}
-		auto index_type = index_types.FindByName(entry->GetIndexType());
-		if (!index_type || !HasOrderedScanCallbacks(*index_type)) {
-			continue;
-		}
-		if (IndexScan::TryOrderedScan(scan_input, *index_type, *entry, hint, allow_approximate, filter, prefilter,
-		                              row_ids)) {
-			std::sort(row_ids.begin(), row_ids.end());
-			return DuckIndexScanInitGlobal(context, input, bind_data, std::move(row_ids), std::move(vacuum_lock));
-		}
+	if (!scanner.Scan(hint, row_ids)) {
+		return nullptr;
 	}
-	return nullptr;
+	std::sort(row_ids.begin(), row_ids.end());
+	return DuckIndexScanInitGlobal(context, input, bind_data, std::move(row_ids), scanner.TakeVacuumLock());
 }
 
 unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
@@ -1392,6 +1462,213 @@ static TableFunctionToSQLResult TableScanToSQL(ClientContext &, const LogicalGet
 	return {std::move(table), {}};
 }
 
+//===--------------------------------------------------------------------===//
+// Index order join
+//===--------------------------------------------------------------------===//
+IndexOrderJoinBindData::IndexOrderJoinBindData(unique_ptr<TableScanBindData> scan_p, idx_t argument_count_p)
+    : scan(std::move(scan_p)), argument_count(argument_count_p) {
+}
+
+bool IndexOrderJoinBindData::Equals(const FunctionData &other_p) const {
+	auto &other = other_p.Cast<IndexOrderJoinBindData>();
+	return argument_count == other.argument_count && scan->Equals(*other.scan);
+}
+
+unique_ptr<FunctionData> IndexOrderJoinBindData::Copy() const {
+	return make_uniq<IndexOrderJoinBindData>(unique_ptr_cast<FunctionData, TableScanBindData>(scan->Copy()),
+	                                         argument_count);
+}
+
+namespace {
+
+struct IndexOrderJoinLocalState : public LocalTableFunctionState {
+	IndexOrderJoinLocalState(const vector<ColumnIndex> &column_indexes_p, const vector<idx_t> &projection_ids_p,
+	                         optional_ptr<TableFilterSet> filters_p)
+	    : column_indexes(column_indexes_p), projection_ids(projection_ids_p), filters(filters_p) {
+	}
+
+	//! The columns, projection and filters of the scan of the inner table, as the operator holds them
+	vector<ColumnIndex> column_indexes;
+	vector<idx_t> projection_ids;
+	optional_ptr<TableFilterSet> filters;
+	//! Finds the rows of a row through the index; null when every row runs a table scan
+	unique_ptr<IndexOrderScanner> scanner;
+
+	//! Whether the rows of an input row are being produced
+	bool row_active = false;
+	//! The rows the index found for the input row, and how many of them were produced
+	unsafe_vector<row_t> row_ids;
+	idx_t row_offset = 0;
+	//! Otherwise, a table scan for the input row
+	unique_ptr<FunctionData> scan_bind_data;
+	unique_ptr<GlobalTableFunctionState> scan_global;
+	unique_ptr<LocalTableFunctionState> scan_local;
+	DataChunk scan_chunk;
+};
+
+unique_ptr<LocalTableFunctionState> IndexOrderJoinInitLocal(ExecutionContext &context, TableFunctionInitInput &input,
+                                                            GlobalTableFunctionState *) {
+	auto &bind_data = input.bind_data->Cast<IndexOrderJoinBindData>();
+	auto &scan_data = *bind_data.scan;
+	auto result = make_uniq<IndexOrderJoinLocalState>(input.column_indexes, input.projection_ids, input.filters);
+	auto &storage = scan_data.table.Cast<DuckTableEntry>().GetStorage();
+	// the index finds committed rows only: with rows the transaction added, every input row runs a table scan
+	auto local_table = LocalStorage::Get(context.client, scan_data.table.catalog).GetStorage(storage);
+	const bool has_local_rows = local_table && local_table->GetCollection().GetTotalRows() > 0;
+	if (!has_local_rows && CanScanInIndexOrder(scan_data, result->column_indexes, nullptr) &&
+	    IndexOrderScanner::HasOrderedIndexes(context.client, storage)) {
+		result->scanner =
+		    make_uniq<IndexOrderScanner>(context.client, storage, scan_data, result->column_indexes, result->filters);
+	}
+	return std::move(result);
+}
+
+//! The order hint of an input row: its values replace the arguments that come from the outer side
+unique_ptr<IndexOrderHint> BindRowHint(const IndexOrderHint &hint, DataChunk &input, bool &has_null) {
+	auto result = hint.Copy();
+	const auto column_count = hint.columns.size();
+	result->expression = ExpressionIterator::PreorderReplace<BoundReferenceExpression>(
+	    std::move(result->expression), [&](const BoundReferenceExpression &ref) -> unique_ptr<Expression> {
+		    if (ref.Index() < column_count) {
+			    return nullptr;
+		    }
+		    auto value = input.GetValue(ref.Index() - column_count, 0);
+		    has_null = has_null || value.IsNull();
+		    return make_uniq<BoundConstantExpression>(std::move(value));
+	    });
+	return result;
+}
+
+//! References the columns of `source` that the scan produces into the first columns of `output`
+void ReferenceScanOutput(DataChunk &source, const vector<idx_t> &projection_ids, idx_t column_count,
+                         DataChunk &output) {
+	for (idx_t col_idx = 0; col_idx < column_count; col_idx++) {
+		auto source_idx = projection_ids.empty() ? col_idx : projection_ids[col_idx];
+		output.data[col_idx].Reference(source.data[source_idx]);
+	}
+}
+
+void StartIndexOrderJoinRow(ExecutionContext &context, const IndexOrderJoinBindData &bind_data,
+                            IndexOrderJoinLocalState &state, DataChunk &input) {
+	auto &scan_data = *bind_data.scan;
+	bool has_null = false;
+	auto hint = BindRowHint(*scan_data.order_hint, input, has_null);
+	state.row_ids.clear();
+	state.row_offset = 0;
+	if (!has_null && state.scanner && state.scanner->Scan(*hint, state.row_ids)) {
+		return;
+	}
+	// a table scan of the whole table, which the query then ranks: in the order of the row if the index may still
+	// answer it with the rows the transaction added, else unordered
+	auto row_scan = unique_ptr_cast<FunctionData, TableScanBindData>(scan_data.Copy());
+	row_scan->order_hint = has_null || state.scanner ? nullptr : std::move(hint);
+	state.scan_bind_data = std::move(row_scan);
+	TableFunctionInitInput scan_input(state.scan_bind_data.get(), state.column_indexes, state.projection_ids,
+	                                  state.filters);
+	auto scan_function = TableScanFunction::GetFunction();
+	state.scan_global = scan_function.init_global(context.client, scan_input);
+	state.scan_local = scan_function.init_local(context, scan_input, state.scan_global.get());
+}
+
+OperatorResultType IndexOrderJoinFunction(ExecutionContext &context, TableFunctionInput &data, DataChunk &input,
+                                          DataChunk &output) {
+	auto &bind_data = data.bind_data->Cast<IndexOrderJoinBindData>();
+	auto &state = data.local_state->Cast<IndexOrderJoinLocalState>();
+	if (!state.row_active) {
+		StartIndexOrderJoinRow(context, bind_data, state, input);
+		state.row_active = true;
+	}
+	const auto scan_columns = state.projection_ids.empty() ? state.column_indexes.size() : state.projection_ids.size();
+	if (!state.scan_global) {
+		if (state.row_offset == state.row_ids.size()) {
+			state.row_active = false;
+			output.SetChildCardinality(0);
+			return OperatorResultType::NEED_MORE_INPUT;
+		}
+		const auto count = MinValue<idx_t>(state.row_ids.size() - state.row_offset, STANDARD_VECTOR_SIZE);
+		auto &scanner = *state.scanner;
+		scanner.Fetch(state.row_ids.data() + state.row_offset, count);
+		state.row_offset += count;
+		ReferenceScanOutput(scanner.fetched, state.projection_ids, scan_columns, output);
+		output.SetChildCardinality(scanner.fetched.size());
+		return OperatorResultType::HAVE_MORE_OUTPUT;
+	}
+	auto scan_function = TableScanFunction::GetFunction();
+	if (state.scan_chunk.ColumnCount() == 0) {
+		vector<LogicalType> types;
+		for (idx_t col_idx = 0; col_idx < scan_columns; col_idx++) {
+			types.push_back(output.data[col_idx].GetType());
+		}
+		state.scan_chunk.Initialize(context.client, types);
+	}
+	state.scan_chunk.Reset();
+	TableFunctionInput scan_input(state.scan_bind_data.get(), state.scan_local.get(), state.scan_global.get());
+	scan_function.function(context.client, scan_input, state.scan_chunk);
+	if (state.scan_chunk.size() == 0) {
+		state.scan_local.reset();
+		state.scan_global.reset();
+		state.scan_bind_data.reset();
+		state.row_active = false;
+		output.SetChildCardinality(0);
+		return OperatorResultType::NEED_MORE_INPUT;
+	}
+	ReferenceScanOutput(state.scan_chunk, vector<idx_t>(), scan_columns, output);
+	output.SetChildCardinality(state.scan_chunk.size());
+	return OperatorResultType::HAVE_MORE_OUTPUT;
+}
+
+InsertionOrderPreservingMap<string> IndexOrderJoinToString(TableFunctionToStringInput &input) {
+	auto &bind_data = input.bind_data->Cast<IndexOrderJoinBindData>();
+	auto &scan_data = *bind_data.scan;
+	InsertionOrderPreservingMap<string> result;
+	result["Table"] = scan_data.table.schema.GetQualifiedName(scan_data.table.name)
+	                      .ToString(QualifiedNameToStringMode::HIDE_DEFAULT_SCHEMA);
+	auto &hint = *scan_data.order_hint;
+	result["Index Order Join"] = hint.index_name + (hint.approximate ? " (approximate)" : "");
+	result["Limit"] = to_string(hint.limit);
+	return result;
+}
+
+void IndexOrderJoinDependency(LogicalDependencyList &entries, const FunctionData *bind_data_p) {
+	TableScanDependency(entries, bind_data_p->Cast<IndexOrderJoinBindData>().scan.get());
+}
+
+void IndexOrderJoinSerialize(Serializer &serializer, const optional_ptr<const FunctionData> bind_data_p,
+                             const BoundTableFunction &function) {
+	auto &bind_data = bind_data_p->Cast<IndexOrderJoinBindData>();
+	TableScanSerialize(serializer, bind_data.scan.get(), function);
+	serializer.WriteProperty(200, "argument_count", bind_data.argument_count);
+}
+
+unique_ptr<FunctionData> IndexOrderJoinDeserialize(Deserializer &deserializer, BoundTableFunction &function) {
+	auto scan = unique_ptr_cast<FunctionData, TableScanBindData>(TableScanDeserialize(deserializer, function));
+	auto argument_count = deserializer.ReadProperty<idx_t>(200, "argument_count");
+	if (!scan->order_hint) {
+		throw SerializationException("An index order join needs the order of its scan");
+	}
+	return make_uniq<IndexOrderJoinBindData>(std::move(scan), argument_count);
+}
+
+virtual_column_map_t IndexOrderJoinGetVirtualColumns(ClientContext &context, optional_ptr<FunctionData> bind_data_p) {
+	return TableScanGetVirtualColumns(context, bind_data_p->Cast<IndexOrderJoinBindData>().scan.get());
+}
+
+} // namespace
+
+TableFunction TableScanFunction::GetIndexOrderJoinFunction() {
+	// no bind: a call from SQL fails, as for seq_scan
+	TableFunction function("index_order_join", {}, nullptr);
+	function.in_out_function = IndexOrderJoinFunction;
+	function.init_local = IndexOrderJoinInitLocal;
+	function.to_string = IndexOrderJoinToString;
+	function.dependency = IndexOrderJoinDependency;
+	function.serialize = IndexOrderJoinSerialize;
+	function.deserialize = IndexOrderJoinDeserialize;
+	function.get_virtual_columns = IndexOrderJoinGetVirtualColumns;
+	function.projection_pushdown = true;
+	return function;
+}
+
 TableFunction TableScanFunction::GetFunction() {
 	TableFunction scan_function("seq_scan", {}, TableScanFunc);
 	scan_function.init_local = TableScanInitLocal;
@@ -1435,6 +1712,7 @@ void TableScanFunction::RegisterFunction(BuiltinFunctions &set) {
 	TableFunctionSet table_scan_set("seq_scan");
 	table_scan_set.AddFunction(GetFunction());
 	set.AddFunction(std::move(table_scan_set));
+	set.AddFunction(GetIndexOrderJoinFunction());
 }
 
 void BuiltinFunctions::RegisterTableScanFunctions() {

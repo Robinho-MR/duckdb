@@ -42,6 +42,13 @@ module: index type
 # `enable_approximate_index_scan` (default true) turns approximate strategies off. `EXPLAIN` shows the index as
 # `Index Order Scan` of the table scan.
 #
+# An order strategy also answers a top-k per row of another input: a `LATERAL` join such as
+# `FROM q, LATERAL (SELECT ... FROM t ORDER BY f(key, q.x) LIMIT k)`, and `min_by` / `max_by` with `k` grouped by
+# columns of `q` only over `FROM q, t`, where the arguments other than the key come from `q`. DuckDB then runs an
+# ordered scan for each row of `q`, with the values of that row as the constants, and treats it as above: a row whose
+# scan the index declines or ends early, or with a NULL argument, scans the table. The scan callbacks see an ordered
+# scan like any other; one query may start many of them. `EXPLAIN` shows the index as `Index Order Join`.
+#
 # The query need not spell `f` the way the strategy declares it: for a FLOAT or DOUBLE `f`, `f + c`, `c + f` and
 # `f - c` with a finite constant `c` order as `f`, and so do order-preserving casts of `f`. For approximate strategies,
 # `c - f` and `-f` also order as `f` in the other direction. They differ from that order only in where NaN sorts.
