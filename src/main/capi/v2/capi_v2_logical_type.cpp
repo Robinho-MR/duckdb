@@ -216,6 +216,10 @@ Value TypeParamValue(const LogicalType &type, idx_t index, std::string_view &out
 
 } // anonymous namespace
 
+bool ContainsAnyTypeV2(const LogicalType &type) {
+	return TypeVisitor::Contains(type, LogicalTypeId::ANY);
+}
+
 void CheckDecimalWidthV2(CV2Factory &factory, const LogicalType &type) {
 	auto context = factory.TryGetClientContext();
 	const uint32_t limit = context ? DecimalWidthLimit::FromSetting(context).width : Decimal::DEFAULT_MAX_WIDTH;

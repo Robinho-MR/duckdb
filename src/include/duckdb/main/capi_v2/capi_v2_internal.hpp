@@ -308,6 +308,10 @@ private:
 //! NotImplementedException when there is none. Defined in capi_v2_logical_type.cpp.
 auto ResolveCommonType(CV2Factory &factory, const vector<LogicalType> &types) -> LogicalType;
 
+//! Whether the type is ANY or holds it in a child, e.g. LIST(ANY). Such a type only fits a function signature: the
+//! surfaces that create data reject it. Defined in capi_v2_logical_type.cpp.
+bool ContainsAnyTypeV2(const LogicalType &type);
+
 //! Throws when the type holds a DECIMAL wider than the factory creates: the max_decimal_width setting of the factory's
 //! client, or the default of the setting for a factory without one. The cost of a wide decimal grows with its width,
 //! so a factory bounds the types and values it creates like a session bounds the ones it binds

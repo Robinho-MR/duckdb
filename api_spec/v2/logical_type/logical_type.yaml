@@ -155,9 +155,10 @@ functions:
       BLOB, BIT, BIGNUM, and UUID. ANY is accepted as well.
 
       ANY is a function-signature wildcard, constructible here so it can be passed to the function parameter and varargs
-      setters, as a fixed-arity ANY parameter or an ANY varargs type. Data-creating surfaces reject it: value and data
-      chunk creation, scalar and aggregate return types, table function result columns, cast source and target types,
-      and custom type registration.
+      setters, as a fixed-arity ANY parameter or an ANY varargs type. Wrapped by value_create_type, it is also a type
+      parameter, which builds signature types such as LIST(ANY) or MAP(ANY, ANY). Data-creating surfaces reject a type
+      that is or contains ANY: value and data chunk creation, scalar and aggregate return types, table function result
+      columns, cast source and target types, and custom type registration.
 
       With parameters, the id resolves to its canonical built-in type and binds through the same constructors as
       factory_create_type_from_name, so the parameterized kinds construct here too:

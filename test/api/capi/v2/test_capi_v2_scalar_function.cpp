@@ -838,6 +838,59 @@ void Const42Exec(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_cont
 
 } // namespace
 
+TEST_CASE("V2 scalar: a LIST(ANY) parameter binds lists of any child type", "[capi_v2][scalar_function]") {
+	EnvFixture fx;
+	auto integer = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
+	auto any = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_ANY);
+	// ANY crosses as a TYPE value, which makes it the child of a signature type
+	auto list_any = MakeListType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_ANY);
+
+	auto function = MakeScalar(fx.conn, "list_any_probe");
+	auto sig = SigOf(function);
+	SigParam(sig, "l", list_any);
+	REQUIRE(duckdb_v2_function_signature_set_return_type(sig, integer, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_exec_callback(function, Const42Exec, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_scalar_function_destroy(&function);
+
+	REQUIRE(QueryI32(fx.conn, "SELECT list_any_probe([1, 2])") == 42);
+	REQUIRE(QueryI32(fx.conn, "SELECT list_any_probe(['a', 'b'])") == 42);
+	REQUIRE(QueryI32(fx.conn, "SELECT list_any_probe([{'x': 1}])") == 42);
+	REQUIRE(QueryI32(fx.conn, "SELECT list_any_probe([[1.5]])") == 42);
+	// A value that is not a list does not bind
+	REQUIRE(RunSql(fx.conn, "SELECT list_any_probe(1)") != DUCKDB_V2_ERROR_NONE);
+
+	// LIST(ANY) is no return type
+	{
+		auto list_return = MakeScalar(fx.conn, "list_any_return");
+		auto return_sig = SigOf(list_return);
+		SigParam(return_sig, "x", integer);
+		REQUIRE(duckdb_v2_function_signature_set_return_type(return_sig, list_any, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_scalar_function_set_exec_callback(list_return, NoopExec, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, list_return, nullptr) ==
+		        DUCKDB_V2_ERROR_INPUT_INVALID);
+		duckdb_v2_scalar_function_destroy(&list_return);
+	}
+
+	// Data never takes a type holding ANY
+	duckdb_v2_value_handle value = nullptr;
+	REQUIRE(duckdb_v2_value_create_null(fx.factory, list_any, &value, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(value == nullptr);
+	REQUIRE(duckdb_v2_value_create_list(fx.factory, any, nullptr, 0, &value, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_value_create_list(fx.factory, list_any, nullptr, 0, &value, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	auto one = MakeInt32Value(fx.factory, 1);
+	REQUIRE(duckdb_v2_value_cast(fx.factory, one, list_any, &value, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_value_destroy(&one);
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	REQUIRE(duckdb_v2_data_chunk_create(fx.factory, &list_any, 1, &chunk, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(chunk == nullptr);
+
+	duckdb_v2_logical_type_destroy(&list_any);
+	duckdb_v2_logical_type_destroy(&any);
+	duckdb_v2_logical_type_destroy(&integer);
+}
+
 TEST_CASE("V2 scalar: function properties", "[capi_v2][scalar_function]") {
 	EnvFixture fx;
 	auto integer = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);

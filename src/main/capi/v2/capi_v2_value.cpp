@@ -89,17 +89,22 @@ duckdb_v2_value_handle Emit(Value value) {
 	return Convert(new Value(std::move(value)));
 }
 
-// Gate for the constructors that take a type rather than a payload. ANY is a
-// signature wildcard; a value carries data, so reject it.
+// Gate for the types that data takes. ANY is a signature wildcard, also as a
+// child such as LIST(ANY); data has a concrete type, so reject it.
+void RejectAnyType(const LogicalType &type) {
+	if (ContainsAnyTypeV2(type)) {
+		throw InvalidInputException("type cannot be or contain ANY");
+	}
+}
+
+// Gate for the constructors that take a type rather than a payload.
 LogicalType RequireValueType(duckdb_v2_logical_type_handle type) {
 	if (!type) {
 		throw InvalidInputException("logical type handle cannot be null");
 	}
 	auto lt_ref = Convert(type);
 	auto &lt = *lt_ref;
-	if (lt.id() == LogicalTypeId::ANY) {
-		throw InvalidInputException("type cannot be ANY");
-	}
+	RejectAnyType(lt);
 	return lt;
 }
 
@@ -609,7 +614,12 @@ DUCKDB_V2_ERROR duckdb_v2_value_create_type(duckdb_v2_factory_handle factory, du
 	DUCKDB_CHECK_ARG(factory);
 	DUCKDB_CHECK_ARG(out_value);
 	*out_value = nullptr;
-	return WithErrorHandler(err, [&]() { *out_value = Emit(duckdb::Value::TYPE(RequireValueType(in_type))); });
+	DUCKDB_CHECK_ARG(in_type);
+	return WithErrorHandler(err, [&]() {
+		// A TYPE value names a type rather than holding data of it, so it may name a signature type such as LIST(ANY)
+		auto type_ref = Convert(in_type);
+		*out_value = Emit(duckdb::Value::TYPE(*type_ref));
+	});
 }
 
 // ---------------------------------------------------------------------------
@@ -787,6 +797,7 @@ duckdb::LogicalType ResolveChildType(CV2Factory &factory, duckdb_v2_logical_type
                                      const duckdb::vector<duckdb::Value> &children, const char *what) {
 	if (declared) {
 		auto declared_type = Convert(declared);
+		RejectAnyType(*declared_type);
 		return *declared_type;
 	}
 	if (children.empty()) {
@@ -983,6 +994,7 @@ static void CastValueV2(CV2Factory &factory, duckdb_v2_value_handle value, duckd
 	// Non-strict, through the client's cast function set (registered custom
 	// casts included), or the built-in casts only. Cast failures propagate.
 	auto target = Convert(target_type);
+	RejectAnyType(*target);
 	auto context = factory.TryGetClientContext();
 	auto casted = context ? Convert(value)->CastAs(*context, *target) : Convert(value)->DefaultCastAs(*target);
 	*out_value = Convert(new duckdb::Value(std::move(casted)));
