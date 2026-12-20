@@ -20,8 +20,7 @@ void ParquetDecimalUtils::WriteWideDecimal(const cxx::bignum_t &value, idx_t byt
 	auto decoded = value.Decode();
 	auto &magnitude = decoded.magnitude;
 	if (magnitude.size() > byte_length) {
-		throw InternalException("Wide decimal of %llu bytes does not fit in %llu bytes", magnitude.size(),
-		                        byte_length);
+		throw InternalException("Wide decimal of %llu bytes does not fit in %llu bytes", magnitude.size(), byte_length);
 	}
 	// the magnitude, big-endian and padded with zeroes in front
 	std::memset(result, 0, byte_length);

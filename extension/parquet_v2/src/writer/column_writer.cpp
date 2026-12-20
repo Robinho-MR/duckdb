@@ -88,9 +88,8 @@ int ColumnWriterStatistics::CompareMax(const ColumnWriterStatistics &other) cons
 //===--------------------------------------------------------------------===//
 // ColumnWriter
 //===--------------------------------------------------------------------===//
-ParquetColumnSchema ParquetColumnSchema::FromLogicalType(const string &name, const LogicalType &type,
-                                                         idx_t max_define, idx_t max_repeat,
-                                                         FieldRepetitionType::type repetition) {
+ParquetColumnSchema ParquetColumnSchema::FromLogicalType(const string &name, const LogicalType &type, idx_t max_define,
+                                                         idx_t max_repeat, FieldRepetitionType::type repetition) {
 	ParquetColumnSchema result;
 	result.name = name;
 	result.type = type;
@@ -100,8 +99,7 @@ ParquetColumnSchema ParquetColumnSchema::FromLogicalType(const string &name, con
 	return result;
 }
 
-ColumnWriter::ColumnWriter(ParquetWriter &writer, ParquetColumnSchema &&column_schema_p,
-                           vector<string> schema_path_p)
+ColumnWriter::ColumnWriter(ParquetWriter &writer, ParquetColumnSchema &&column_schema_p, vector<string> schema_path_p)
     : writer(writer), column_schema(std::move(column_schema_p)), schema_path(std::move(schema_path_p)) {
 	can_have_nulls = column_schema.repetition_type == duckdb_parquet::FieldRepetitionType::OPTIONAL;
 }
@@ -296,8 +294,8 @@ unique_ptr<ColumnWriter> ColumnWriter::CreateWriterRecursive(ParquetWriter &writ
 			                                              key_value[i].first, child_field_ids, max_repeat + 1,
 			                                              max_define + 2, !is_key));
 		}
-		auto key_value_schema = ParquetColumnSchema::FromLogicalType("key_value", type, max_define + 1,
-		                                                             max_repeat + 1, FieldRepetitionType::REPEATED);
+		auto key_value_schema = ParquetColumnSchema::FromLogicalType("key_value", type, max_define + 1, max_repeat + 1,
+		                                                             FieldRepetitionType::REPEATED);
 		auto struct_writer = make_uniq<StructColumnWriter>(writer, std::move(key_value_schema), path_in_schema,
 		                                                   std::move(child_writers));
 		return make_uniq<ListColumnWriter>(writer, std::move(map_column), path_in_schema, std::move(struct_writer));

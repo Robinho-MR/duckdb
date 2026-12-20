@@ -366,8 +366,7 @@ public:
 	}
 
 	bool SupportsBloomFilterFallback() const override {
-		return !std::is_same<TGT, Int96>::value &&
-		       OP::template WritesBloomFilter<SRC, TGT>();
+		return !std::is_same<TGT, Int96>::value && OP::template WritesBloomFilter<SRC, TGT>();
 	}
 
 	bool HasDictionary(PrimitiveColumnWriterState &state_p) override {
@@ -394,9 +393,8 @@ public:
 		if (writer.EnableBloomFilters() && OP::template WritesBloomFilter<SRC, TGT>()) {
 			auto bloom_filter_entries =
 			    state.dictionary.GetSize() * OP::template BloomFilterEntriesPerValue<SRC, TGT>();
-			state.bloom_filter =
-			    ParquetBloomFilter::Create(writer.GetAllocator(), bloom_filter_entries,
-			                               writer.BloomFilterFalsePositiveRatio());
+			state.bloom_filter = ParquetBloomFilter::Create(writer.GetAllocator(), bloom_filter_entries,
+			                                                writer.BloomFilterFalsePositiveRatio());
 		}
 
 		// the chunk statistics are the merged page statistics when the page index is written

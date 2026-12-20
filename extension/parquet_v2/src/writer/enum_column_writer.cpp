@@ -54,8 +54,7 @@ EnumColumnWriter::EnumColumnWriter(ParquetWriter &writer, ParquetColumnSchema &&
 }
 
 unique_ptr<ColumnWriterState> EnumColumnWriter::InitializeWriteState(duckdb_parquet::RowGroup &row_group) {
-	auto result =
-	    make_uniq<EnumColumnWriterState>(writer, row_group, row_group.columns.size(), enum_values.size());
+	auto result = make_uniq<EnumColumnWriterState>(writer, row_group, row_group.columns.size(), enum_values.size());
 	RegisterToRowGroup(row_group);
 	return std::move(result);
 }

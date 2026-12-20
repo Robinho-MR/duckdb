@@ -45,8 +45,8 @@ static vector<pair<string, LogicalType>> GetChildNameToType(Factory &factory, co
 	return children;
 }
 
-void FieldID::GenerateFieldIDs(Factory &factory, ChildFieldIDs &field_ids, idx_t &field_id,
-                               const vector<string> &names, const vector<LogicalType> &sql_types) {
+void FieldID::GenerateFieldIDs(Factory &factory, ChildFieldIDs &field_ids, idx_t &field_id, const vector<string> &names,
+                               const vector<LogicalType> &sql_types) {
 	D_ASSERT(names.size() == sql_types.size());
 	for (idx_t col_idx = 0; col_idx < names.size(); col_idx++) {
 		auto inserted =

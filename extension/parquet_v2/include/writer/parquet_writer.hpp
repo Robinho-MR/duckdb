@@ -13,7 +13,6 @@
 #include "writer/parquet_field_id.hpp"
 #include "writer/parquet_write_stats.hpp"
 
-
 namespace duckdb_apache {
 namespace thrift {
 class TBase;

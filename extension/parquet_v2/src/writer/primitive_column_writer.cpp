@@ -18,7 +18,6 @@ constexpr const idx_t PrimitiveColumnWriter::MAX_UNCOMPRESSED_PAGE_SIZE;
 constexpr const idx_t PrimitiveColumnWriter::DEFAULT_DATA_PAGE_SIZE_LIMIT;
 constexpr const idx_t PrimitiveColumnWriter::MAX_UNCOMPRESSED_DICT_PAGE_SIZE;
 
-
 static PageWriteInformation CreateDictionaryPageWriteInformation(PrimitiveColumnWriterState &state,
                                                                  idx_t uncompressed_size, idx_t row_count) {
 	PageWriteInformation write_info(state.row_group.columns.get_allocator());
@@ -422,7 +421,6 @@ void PrimitiveColumnWriter::SetParquetStatistics(PrimitiveColumnWriterState &sta
 		column_chunk.meta_data.statistics.__isset.distinct_count = true;
 		column_chunk.meta_data.__isset.statistics = true;
 	}
-
 }
 
 void PrimitiveColumnWriter::PrepareWrite(ColumnWriterState &state_p) {
@@ -439,8 +437,8 @@ void PrimitiveColumnWriter::PrepareWrite(ColumnWriterState &state_p) {
 		D_ASSERT(!write_info.prepared_payload);
 
 		write_info.prepared_header = writer.PrepareWrite(write_info.page_header);
-		auto payload_buffer = make_uniq<PreparedBuffer>(std::move(write_info.temp_writer),
-		                                                std::move(write_info.compressed_buf), write_info.compressed_size);
+		auto payload_buffer = make_uniq<PreparedBuffer>(
+		    std::move(write_info.temp_writer), std::move(write_info.compressed_buf), write_info.compressed_size);
 		write_info.prepared_payload = writer.PrepareWriteData(std::move(payload_buffer));
 	}
 }

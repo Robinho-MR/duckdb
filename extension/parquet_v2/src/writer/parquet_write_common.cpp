@@ -304,8 +304,7 @@ unique_ptr<ChildColumnInput> ChildColumnInput::ArrayChild(const ColumnInput &inp
 			}
 		}
 	}
-	return make_uniq<ChildColumnInput>(input.vector.GetChild(0), input.count * array_size, std::move(rows),
-	                                   has_rows);
+	return make_uniq<ChildColumnInput>(input.vector.GetChild(0), input.count * array_size, std::move(rows), has_rows);
 }
 
 } // namespace writer

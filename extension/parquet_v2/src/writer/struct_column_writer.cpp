@@ -68,8 +68,7 @@ void StructColumnWriter::Prepare(ColumnWriterState &state_p, ColumnWriterState *
 		// propagate empty entries from the parent
 		if (state.is_empty.size() < parent->is_empty.size()) {
 			state.is_empty.insert(state.is_empty.end(),
-			                      parent->is_empty.begin() +
-			                          NumericCast<std::ptrdiff_t>(state.is_empty.size()),
+			                      parent->is_empty.begin() + NumericCast<std::ptrdiff_t>(state.is_empty.size()),
 			                      parent->is_empty.end());
 		}
 	}

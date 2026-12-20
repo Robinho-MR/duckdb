@@ -28,7 +28,8 @@ public:
 	unique_ptr<ColumnWriterPageState> InitializePageState(PrimitiveColumnWriterState &state, idx_t page_idx) override;
 	void FlushPageState(WriteStream &temp_writer, ColumnWriterPageState *state_p) override;
 
-	idx_t GetRowSize(const ColumnInput &input, const idx_t index, const PrimitiveColumnWriterState &state) const override;
+	idx_t GetRowSize(const ColumnInput &input, const idx_t index,
+	                 const PrimitiveColumnWriterState &state) const override;
 };
 
 } // namespace writer

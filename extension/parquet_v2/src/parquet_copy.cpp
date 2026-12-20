@@ -485,10 +485,11 @@ void ParquetWriteInit(CopyFunction::CopyToInitInput &input) {
 	options.string_dictionary_page_size_limit = bind_data.string_dictionary_page_size_limit;
 	// with the page index, pages follow the 1 MiB default of the other writers; without it the whole column chunk
 	// stays one page
-	options.data_page_size_limit = bind_data.data_page_size_limit != 0
-	                                   ? bind_data.data_page_size_limit
-	                                   : (bind_data.write_page_index ? PrimitiveColumnWriter::DEFAULT_DATA_PAGE_SIZE_LIMIT
-	                                                                 : PrimitiveColumnWriter::MAX_UNCOMPRESSED_PAGE_SIZE);
+	options.data_page_size_limit =
+	    bind_data.data_page_size_limit != 0
+	        ? bind_data.data_page_size_limit
+	        : (bind_data.write_page_index ? PrimitiveColumnWriter::DEFAULT_DATA_PAGE_SIZE_LIMIT
+	                                      : PrimitiveColumnWriter::MAX_UNCOMPRESSED_PAGE_SIZE);
 	options.enable_bloom_filters = bind_data.enable_bloom_filters;
 	options.write_page_index = bind_data.write_page_index;
 	options.bloom_filter_false_positive_ratio = bind_data.bloom_filter_false_positive_ratio;

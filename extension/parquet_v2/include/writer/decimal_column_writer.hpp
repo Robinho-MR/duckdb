@@ -32,7 +32,8 @@ public:
 	void WriteVector(WriteStream &temp_writer, ColumnWriterStatistics *stats_p, ColumnWriterPageState *page_state,
 	                 const ColumnInput &input, idx_t chunk_start, idx_t chunk_end) override;
 
-	idx_t GetRowSize(const ColumnInput &input, const idx_t index, const PrimitiveColumnWriterState &state) const override;
+	idx_t GetRowSize(const ColumnInput &input, const idx_t index,
+	                 const PrimitiveColumnWriterState &state) const override;
 };
 
 //! Writes wide decimals (width > 38, stored as BIGNUM blobs) as fixed-length big-endian two's complement values
@@ -48,7 +49,8 @@ public:
 	unique_ptr<ColumnWriterStatistics> InitializeStatsState() override;
 	void WriteVector(WriteStream &temp_writer, ColumnWriterStatistics *stats_p, ColumnWriterPageState *page_state,
 	                 const ColumnInput &input, idx_t chunk_start, idx_t chunk_end) override;
-	idx_t GetRowSize(const ColumnInput &input, const idx_t index, const PrimitiveColumnWriterState &state) const override;
+	idx_t GetRowSize(const ColumnInput &input, const idx_t index,
+	                 const PrimitiveColumnWriterState &state) const override;
 	bool HasConstantRowSize() const override {
 		return false;
 	}

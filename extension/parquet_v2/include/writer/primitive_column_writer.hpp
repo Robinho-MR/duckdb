@@ -122,7 +122,8 @@ protected:
 	virtual void FlushPageState(WriteStream &temp_writer, ColumnWriterPageState *state);
 
 	//! Retrieves the row size of a vector at the specified location. Only used for scalar types.
-	virtual idx_t GetRowSize(const ColumnInput &input, const idx_t index, const PrimitiveColumnWriterState &state) const;
+	virtual idx_t GetRowSize(const ColumnInput &input, const idx_t index,
+	                         const PrimitiveColumnWriterState &state) const;
 	//! Whether every value has the same size, so that GetRowSize of one value is the size of all
 	virtual bool HasConstantRowSize() const {
 		return true;

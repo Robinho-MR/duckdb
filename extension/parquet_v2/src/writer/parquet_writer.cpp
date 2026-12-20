@@ -355,7 +355,6 @@ void ParquetWriter::SetSchemaProperties(const LogicalType &duckdb_type, duckdb_p
 	}
 }
 
-
 //===--------------------------------------------------------------------===//
 // Writing
 //===--------------------------------------------------------------------===//
@@ -583,13 +582,13 @@ struct BaseNumericStatsUnifier : public ColumnStatsUnifier {
 		if (new_min.size() != sizeof(T) || new_max.size() != sizeof(T)) {
 			throw InternalException("Incorrect size for stats in UnifyMinMax");
 		}
-		if (!min_is_set || Load<T>(const_data_ptr_cast(new_min.data())) <
-		                       Load<T>(const_data_ptr_cast(global_min.data()))) {
+		if (!min_is_set ||
+		    Load<T>(const_data_ptr_cast(new_min.data())) < Load<T>(const_data_ptr_cast(global_min.data()))) {
 			global_min = new_min;
 			min_is_set = true;
 		}
-		if (!max_is_set || Load<T>(const_data_ptr_cast(new_max.data())) >
-		                       Load<T>(const_data_ptr_cast(global_max.data()))) {
+		if (!max_is_set ||
+		    Load<T>(const_data_ptr_cast(new_max.data())) > Load<T>(const_data_ptr_cast(global_max.data()))) {
 			global_max = new_max;
 			max_is_set = true;
 		}

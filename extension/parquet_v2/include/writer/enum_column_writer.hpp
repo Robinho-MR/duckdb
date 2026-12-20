@@ -39,7 +39,8 @@ public:
 
 	void FlushDictionary(PrimitiveColumnWriterState &state, ColumnWriterStatistics *stats_p) override;
 
-	idx_t GetRowSize(const ColumnInput &input, const idx_t index, const PrimitiveColumnWriterState &state) const override;
+	idx_t GetRowSize(const ColumnInput &input, const idx_t index,
+	                 const PrimitiveColumnWriterState &state) const override;
 
 private:
 	template <class T>
