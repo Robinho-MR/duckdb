@@ -6568,6 +6568,7 @@ class CopyFunction final : public detail::Handle<CopyFunction> {
 	friend class Extension;
 
 public:
+	class CopyToSelectInput;
 	class CopyToBindInput;
 	class CopyToBatchSizeInput;
 	class CopyToInitInput;
@@ -6577,6 +6578,10 @@ public:
 	class CopyToStatisticsInput;
 	class CopyToFileSizeInput;
 
+	/// Called once per `COPY ... TO` statement while it is bound, before the bind callback, to have the engine cast
+	/// columns to the types the function writes. Optional: without it, the columns are written as the query produces
+	/// them. Unstable API.
+	using CopyToSelectCallback = void (*)(CopyToSelectInput &input);
 	/// Called once per `COPY ... TO` statement while it is bound. Optional.
 	using CopyToBindCallback = void (*)(CopyToBindInput &input);
 	/// Called after bind, for a `COPY ... TO` statement that sets no `BATCH_SIZE` itself, to report how many rows a
@@ -6625,6 +6630,7 @@ public:
 		return *this;
 	}
 
+	auto SetCopyToSelectCallback(CopyToSelectCallback callback) & -> CopyFunction &;
 	auto SetCopyToBindCallback(CopyToBindCallback callback) & -> CopyFunction &;
 	auto SetCopyToBatchSizeCallback(CopyToBatchSizeCallback callback) & -> CopyFunction &;
 	auto SetCopyToInitCallback(CopyToInitCallback callback) & -> CopyFunction &;
@@ -6648,6 +6654,7 @@ private:
 
 	auto SetUserDataInternal(void *data, void (*destructor)(void *)) -> void;
 
+	CopyToSelectCallback copy_to_select_callback = nullptr;
 	CopyToBindCallback copy_to_bind_callback = nullptr;
 	CopyToBatchSizeCallback copy_to_batch_size_callback = nullptr;
 	CopyToInitCallback copy_to_init_callback = nullptr;
@@ -6659,6 +6666,60 @@ private:
 	detail::UserData user_data;
 
 public:
+	/// The statement a `COPY ... TO` runs for. Unstable API.
+	enum class CopyToKind : uint8_t {
+		/// A `COPY ... TO` statement.
+		FILE = 0,
+		/// One of the copies an `EXPORT DATABASE` writes, which `IMPORT DATABASE` reads back into the original types.
+		EXPORT_DATABASE = 1,
+	};
+
+	/// What the `COPY ... TO` select callback works with. Borrowed, valid only for the callback duration. Unstable
+	/// API.
+	class CopyToSelectInput {
+		friend detail::HandleFactory;
+
+	public:
+		/// The user data set via `CopyFunction::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+
+		/// Whether the copy is a `COPY ... TO` or one table of an `EXPORT DATABASE`.
+		auto GetKind() const -> CopyToKind;
+
+		/// How many columns are being written.
+		auto GetColumnCount() const -> idx_t;
+
+		/// One column's name, as the file will name it; a cast keeps it.
+		/// @throws InvalidInputException When the index is out of range.
+		auto GetColumnName(idx_t index) const -> std::string;
+
+		/// One column's type as the query produces it, before any cast set here.
+		/// @throws InvalidInputException When the index is out of range.
+		auto GetColumnType(idx_t index) const -> LogicalType;
+
+		/// Has the engine cast the column to `type` before it is written, as `CAST(column AS type)` does: a value the
+		/// cast cannot convert fails the statement. Setting the column's own type leaves it as it is.
+		/// @throws InvalidInputException When the index is out of range.
+		auto SetColumnType(idx_t index, const LogicalType &type) -> void;
+
+		/// The binding context. Borrowed, valid only for the callback duration.
+		auto GetContext() -> Context &;
+
+	private:
+		CopyToSelectInput(void *args, void *context)
+		    : args(args), context(detail::HandleFactory::Make<Context>(context)) {
+		}
+
+		void *args;
+		Context context;
+
+		void *GetUserDataInternal() const;
+	};
+
 	/// What the `COPY ... TO` bind callback works with. Borrowed, valid only for the callback duration.
 	class CopyToBindInput {
 		friend detail::HandleFactory;

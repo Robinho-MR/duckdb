@@ -16,6 +16,17 @@ enums:
       COPY_OPTION_MODE_READ_WRITE:
         value: 2
         description: The option applies to both `COPY ... FROM` and `COPY ... TO`.
+  COPY_TO_KIND:
+    description: |
+      The statement a `COPY ... TO` runs for, as the select callback (`[[copy_to_set_select_callback]]`) reads it.
+    values:
+      COPY_TO_KIND_FILE:
+        value: 0
+        description: A `COPY ... TO` statement.
+      COPY_TO_KIND_EXPORT_DATABASE:
+        value: 1
+        description: One of the copies an `EXPORT DATABASE` statement writes, one per table, which `IMPORT DATABASE`
+          reads back into tables of the original types.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Handles
@@ -34,6 +45,12 @@ handles:
       A borrowed opaque handle to the arguments supplied to a copy function during the query preparation "bind" phase of
       a `COPY ... TO` statement. The "bind" callback receives this handle and can use it to e.g. inspect the names and
       types of the columns being written, read the statement's options and initialize some constant state.
+
+  copy_to_select_info:
+    description: |
+      A borrowed opaque handle to the columns a `COPY ... TO` statement is about to write, supplied to the "select"
+      callback of a copy function before the statement is bound. The callback can use it to read the names and types of
+      the columns and to have the engine cast some of them to a type the function writes.
 
   copy_to_bind_stats_info:
     description: |
@@ -85,6 +102,20 @@ callbacks:
     parameters:
       info:
         type: copy_to_bind_info
+        description: Borrowed opaque handle providing access to the information available to the callback.
+      context:
+        type: context
+        description: Borrowed handle to the context of the query currently executing the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to use to report errors that occur during the callback.
+    return_type: void
+
+  copy_to_select_callback:
+    parameters:
+      info:
+        type: copy_to_select_info
         description: Borrowed opaque handle providing access to the information available to the callback.
       context:
         type: context
@@ -1502,6 +1533,185 @@ functions:
       mode:
         type: COPY_OPTION_MODE
         description: The statements the option applies to.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # COPY TO Select
+  #---------------------------------------------------------------------------------------------------------------------
+  copy_to_set_select_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Sets the optional select callback of the `COPY ... TO` side.
+
+      The select callback is invoked once for each `COPY ... TO` statement that uses the function, while it is bound and
+      before the bind callback. It sees the columns of the query being written, and can have the engine cast any of them
+      to another type via `[[copy_to_select_set_column_type]]`, e.g. to write a type the format cannot hold as text. The
+      casts run in a projection the engine adds on top of the query, in parallel with it, and the bind callback and
+      every later phase then see the cast types. A `RETURN_COLUMN_TYPES` result still describes the query before the
+      casts. When no column is cast, no projection is added.
+    parameters:
+      function:
+        type: copy_function
+        description: The function to set the callback of.
+      callback:
+        type: copy_to_select_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  copy_to_select_get_user_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: Retrieves the user data set on the copy function via `[[copy_function_set_user_data]]`.
+    parameters:
+      info:
+        type: copy_to_select_info
+        description: The select info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the user data pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  copy_to_select_get_kind:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Retrieves the statement the copy runs for: a `COPY ... TO`, or one table of an `EXPORT DATABASE`. A function can
+      write a type differently for an export, whose files must read back into the original types, e.g. as text where the
+      format's own type would lose precision for readers that do not support it fully.
+    parameters:
+      info:
+        type: copy_to_select_info
+        description: The select info handle.
+      kind:
+        type: COPY_TO_KIND
+        indirection: 1
+        kind: OUT
+        description: Receives the kind of statement.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  copy_to_select_get_column_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: Retrieves the number of columns being written.
+    parameters:
+      info:
+        type: copy_to_select_info
+        description: The select info handle.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of columns.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  copy_to_select_get_column_name:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Retrieves the name of the column at the given index, as the file will name it. A cast keeps the name.
+
+      Fails if the index is out of bounds. The returned string is not null-terminated and is borrowed; valid only for
+      the duration of the callback.
+    parameters:
+      info:
+        type: copy_to_select_info
+        description: The select info handle.
+      index:
+        type: idx
+        description: The index of the column to get the name of.
+      name:
+        type: char
+        const: true
+        indirection: 2
+        kind: OUT
+        description: Receives a pointer to the borrowed name, not null-terminated.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of the name in bytes.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  copy_to_select_get_column_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Retrieves the type of the column at the given index, as the query produces it, before any cast this callback sets.
+
+      Fails if the index is out of bounds. The returned type is owned by the caller and must be destroyed via
+      `[[logical_type_destroy]]`.
+    parameters:
+      info:
+        type: copy_to_select_info
+        description: The select info handle.
+      index:
+        type: idx
+        description: The index of the column to get the type of.
+      type:
+        type: logical_type
+        indirection: 1
+        kind: OUT
+        description: Receives the column type. Owned by the caller; destroy via `[[logical_type_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  copy_to_select_set_column_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Has the engine cast the column at the given index to `type` before it is written, keeping the column's name.
+
+      The cast is the one `CAST(column AS type)` performs: a value it cannot convert fails the statement, as it would in
+      SQL, rather than becoming NULL. Setting a column again replaces its type; setting the type the column already has
+      leaves it as it is. Fails if the index is out of bounds; the statement fails once the callback returns if no cast
+      between the types exists.
+    parameters:
+      info:
+        type: copy_to_select_info
+        description: The select info handle.
+      index:
+        type: idx
+        description: The index of the column to cast.
+      type:
+        type: logical_type
+        description: The type to cast the column to. Borrowed; the engine keeps a copy.
       err:
         type: error_info
         indirection: 1
