@@ -398,7 +398,8 @@ public:
 	//! Invokes the plan callback of an insert, and returns the write stage it declared, if any
 	unique_ptr<CV2VCatalogModifyPlanInfo> PlanWriteFiles(ClientContext &context, CV2VCatalogSchema &schema,
 	                                                     optional_ptr<CV2VCatalogTable> table,
-	                                                     optional_ptr<CV2VCatalogTableCreateInfo> create_info);
+	                                                     optional_ptr<CV2VCatalogTableCreateInfo> create_info,
+	                                                     const Identifier &table_name);
 	PhysicalOperator &PlanInsert(ClientContext &context, PhysicalPlanGenerator &planner, LogicalInsert &op,
 	                             optional_ptr<PhysicalOperator> plan) override;
 	PhysicalOperator &PlanDelete(ClientContext &context, PhysicalPlanGenerator &planner, LogicalDelete &op,
@@ -1718,6 +1719,8 @@ public:
 	ClientContext &context;
 	//! The table a CREATE TABLE AS creates
 	optional_ptr<CV2VCatalogTableCreateInfo> create_info;
+	//! The table the rows are inserted into, created or not
+	string table_name;
 	//! The copy function the rows are written with; none without a write stage
 	optional_ptr<CopyFunctionCatalogEntry> function;
 	string path;
@@ -2066,12 +2069,13 @@ void CV2VirtualCatalog::CheckModifiable(const char *statement) const {
 unique_ptr<CV2VCatalogModifyPlanInfo>
 CV2VirtualCatalog::PlanWriteFiles(ClientContext &context, CV2VCatalogSchema &schema,
                                   optional_ptr<CV2VCatalogTable> table,
-                                  optional_ptr<CV2VCatalogTableCreateInfo> create_info) {
+                                  optional_ptr<CV2VCatalogTableCreateInfo> create_info, const Identifier &table_name) {
 	auto plan_cb = definition.modify_plan_cb;
 	if (!plan_cb) {
 		return nullptr;
 	}
 	auto info = make_uniq<CV2VCatalogModifyPlanInfo>(context, create_info);
+	info->table_name = table_name.GetIdentifierName();
 	auto &transaction = GetTransaction(GetCatalogTransaction(context));
 	InvokeCatalogCallback(context, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
 		plan_cb(Convert(info.get()), Convert(this), Convert(&transaction), Convert(&schema),
@@ -2117,7 +2121,7 @@ PhysicalOperator &CV2VirtualCatalog::PlanInsert(ClientContext &context, Physical
 		throw InternalException("INSERT into a vcatalog table without a child plan");
 	}
 	auto &table = op.table.Cast<CV2VCatalogTable>();
-	auto write_stage = PlanWriteFiles(context, table.schema.Cast<CV2VCatalogSchema>(), table, nullptr);
+	auto write_stage = PlanWriteFiles(context, table.schema.Cast<CV2VCatalogSchema>(), table, nullptr, table.name);
 	auto &result = planner
 	                   .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
 	                                                 DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT)
@@ -2142,7 +2146,7 @@ PhysicalOperator &CV2VirtualCatalog::PlanCreateTableAs(ClientContext &context, P
 	auto &schema = op.schema.Cast<CV2VCatalogSchema>();
 	auto &create_table = op.info->Base();
 	CV2VCatalogTableCreateInfo create_info(schema, create_table);
-	auto write_stage = PlanWriteFiles(context, schema, nullptr, &create_info);
+	auto write_stage = PlanWriteFiles(context, schema, nullptr, &create_info, create_table.GetTableName());
 	auto &result = planner
 	                   .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
 	                                                 DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT)
@@ -3519,6 +3523,20 @@ duckdb_v2_vcatalog_table_modify_plan_add_write_column(duckdb_v2_vcatalog_table_m
 	return WithErrorHandler(err, [&]() {
 		Convert(info)->AddWriteColumn(duckdb::string(ConvertIdentifierName(name, name_length)),
 		                              duckdb::string(ConvertIdentifierName(expression, expression_length)));
+	});
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_plan_get_table_name(duckdb_v2_vcatalog_table_modify_plan_info_handle info,
+                                                    const char **name, idx_t *name_length,
+                                                    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(name);
+	DUCKDB_CHECK_ARG(name_length);
+	return WithErrorHandler(err, [&]() {
+		auto &table_name = Convert(info)->table_name;
+		*name = table_name.c_str();
+		*name_length = table_name.size();
 	});
 }
 

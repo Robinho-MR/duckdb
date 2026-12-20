@@ -695,6 +695,35 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_table_modify_plan_get_table_name:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Retrieves the name of the table the rows are inserted into: the table a `CREATE TABLE ... AS` creates, which does
+      not exist yet, or the table of an `INSERT` or an action of a `MERGE INTO`. The name is borrowed and valid only for
+      the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_table_modify_plan_info
+        description: The info handle.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_table_modify_plan_write_files:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-18"]

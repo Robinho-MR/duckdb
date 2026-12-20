@@ -2318,6 +2318,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_plan_write_files)
 	(duckdb_v2_vcatalog_table_modify_plan_info_handle info, const char *format, idx_t format_length, const char *path,
 	 idx_t path_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_plan_get_table_name)
+	(duckdb_v2_vcatalog_table_modify_plan_info_handle info, const char **name, idx_t *name_length,
+	 duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3345,6 +3348,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_vcatalog_table_modify_plan_set_write_option =
 	    duckdb_v2_vcatalog_table_modify_plan_set_write_option;
 	result.duckdb_v2_vcatalog_table_modify_plan_write_files = duckdb_v2_vcatalog_table_modify_plan_write_files;
+	result.duckdb_v2_vcatalog_table_modify_plan_get_table_name = duckdb_v2_vcatalog_table_modify_plan_get_table_name;
 	return result;
 }
 

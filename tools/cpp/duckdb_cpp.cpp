@@ -10379,6 +10379,11 @@ auto ModifyPlanInput::SetOrderBy(std::string_view order_by) -> void {
 	               order_by.size());
 }
 
+auto ModifyPlanInput::GetTableName() const -> std::string_view {
+	return BorrowString(duckdb_v2_vcatalog_table_modify_plan_get_table_name,
+	                    static_cast<duckdb_v2_vcatalog_table_modify_plan_info_handle>(info));
+}
+
 auto VirtualTableModification::Finalize(FinalizeInput &) -> void {
 }
 

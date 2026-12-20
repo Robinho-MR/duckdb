@@ -29,6 +29,7 @@ struct LakeObserved {
 	int live_modifications = 0;
 	//! The PARTITION_PATH the plan of events names its directories with; hive directories when empty
 	std::string partition_path;
+	std::string plan_table_name;
 };
 LakeObserved lake_observed;
 
@@ -82,6 +83,7 @@ public:
 		auto &factory = input.GetContext().GetFactory();
 		REQUIRE_FALSE(input.IsCreateTableAs());
 		REQUIRE_THROWS_WITH(input.GetColumnCount(), Catch::Contains("no CREATE TABLE AS"));
+		lake_observed.plan_table_name = std::string(input.GetTableName());
 		input.WriteFiles(format, directory);
 		input.SetWriteOption("FILENAME_PATTERN", Value::Create(factory, varchar_t("data_{uuidv7}")));
 		// Each insert adds files to the directory that earlier inserts wrote to
@@ -138,6 +140,7 @@ public:
 	void PlanCreateTableAs(ModifyPlanInput &input) override {
 		lake_observed.create_table_as_plans++;
 		REQUIRE(input.IsCreateTableAs());
+		lake_observed.plan_table_name = std::string(input.GetTableName());
 		lake_observed.create_table_as_columns.clear();
 		for (idx_t i = 0; i < input.GetColumnCount(); i++) {
 			lake_observed.create_table_as_columns += std::string(i ? " " : "") + std::string(input.GetColumnName(i)) +
@@ -289,6 +292,7 @@ TEST_CASE("Stable C++API: virtual catalog inserts write files", "[cpp_api][cpp_a
 		REQUIRE(lake_observed.create_table_as_plans == 1);
 		REQUIRE(lake_observed.plans == 0);
 		REQUIRE(lake_observed.create_table_as_columns == "a:BIGINT");
+		REQUIRE(lake_observed.plan_table_name == "created");
 		REQUIRE(lake_observed.files.size() == 1);
 		REQUIRE(LakeQueryBigint(conn, "SELECT sum(doubled)::BIGINT FROM read_parquet('" + lake_root +
 		                                  "/created.parquet')") == 12);

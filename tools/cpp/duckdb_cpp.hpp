@@ -9491,6 +9491,9 @@ public:
 	auto AddWriteColumn(std::string_view name, std::string_view expression) -> void;
 	/// Sorts all rows of the insert before they are written, by an `ORDER BY` list over the columns of the table.
 	auto SetOrderBy(std::string_view order_by) -> void;
+	/// The name of the table the rows are inserted into: the one `CREATE TABLE ... AS` creates, or the table of an
+	/// insert. Borrowed, valid only for the call.
+	auto GetTableName() const -> std::string_view;
 
 private:
 	ModifyPlanInput(void *info, void *transaction, void *context);

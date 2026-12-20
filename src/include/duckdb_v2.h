@@ -26605,6 +26605,27 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_get_create_inf
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves the name of the table the rows are inserted into: the table a `CREATE TABLE ... AS` creates, which does not
+ * exist yet, or the table of an `INSERT` or an action of a `MERGE INTO`. The name is borrowed and valid only for the
+ * duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param name Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_get_table_name(
+    duckdb_v2_vcatalog_table_modify_plan_info_handle info, const char **name, idx_t *name_length,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Declares that the insert writes its rows to files with a copy function, as `COPY ... TO path (FORMAT format)` does,
  * and that the sink callback receives one row of statistics per file written (see
  * `duckdb_v2_vcatalog_table_modify_begin_writes_files()`). Calling it again replaces the format and the path.

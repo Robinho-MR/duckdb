@@ -55,6 +55,8 @@ struct FileStore {
 	bool begin_checked = true;
 	idx_t begins_writing_files = 0;
 	idx_t rows_sunk = 0;
+	//! The table the plan callback named
+	std::string plan_table_name;
 	std::vector<WrittenFile> files;
 	idx_t finalizes = 0;
 	idx_t states_destroyed = 0;
@@ -368,6 +370,13 @@ void ModifyPlan(duckdb_v2_vcatalog_table_modify_plan_info_handle info, duckdb_v2
 		}
 		mode = store.mode;
 		path = store.path;
+		const char *table_name = nullptr;
+		idx_t table_name_length = 0;
+		if (duckdb_v2_vcatalog_table_modify_plan_get_table_name(info, &table_name, &table_name_length, err) !=
+		    DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		store.plan_table_name.assign(table_name, table_name_length);
 	}
 	std::string_view parquet = "parquet";
 	switch (mode) {
@@ -808,6 +817,7 @@ TEST_CASE("V2 vcatalog write files: encryption keys, CREATE TABLE AS and MERGE I
 		// Without httpfs, only the unsafe crypto module writes encrypted files
 		REQUIRE(RunSql(f.fx.conn, "SET force_mbedtls_unsafe = true") == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(Changed(f.fx.conn, "INSERT INTO db.events VALUES (1, 'a', 10), (2, 'b', 20)") == 2);
+		REQUIRE(f.store.plan_table_name == "events");
 		REQUIRE(f.store.files.size() == 1);
 		REQUIRE(f.store.files[0].count == 2);
 		REQUIRE(QueryBigint(f.fx.conn, "SELECT sum(val)::BIGINT FROM read_parquet('" + path +
@@ -821,6 +831,7 @@ TEST_CASE("V2 vcatalog write files: encryption keys, CREATE TABLE AS and MERGE I
 		REQUIRE(Changed(f.fx.conn, "CREATE TABLE db.copied AS SELECT range AS a, range * 2 AS b FROM range(5)") == 5);
 		REQUIRE(f.store.plan_table_checked);
 		REQUIRE(f.store.create_columns == "a b");
+		REQUIRE(f.store.plan_table_name == "copied");
 		REQUIRE(f.store.files.size() == 1);
 		REQUIRE(f.store.finalizes == 1);
 		REQUIRE(QueryBigint(f.fx.conn, "SELECT sum(b)::BIGINT FROM read_parquet('" + path + "')") == 20);
