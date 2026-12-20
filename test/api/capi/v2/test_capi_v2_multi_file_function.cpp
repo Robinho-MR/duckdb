@@ -491,7 +491,7 @@ TEST_CASE("V2 multi-file function: statistics of the file_row_number virtual col
 	auto count = [&](const std::string &predicate) {
 		row_number_stats_probe = RowNumberStatsProbe {};
 		return MultiFileQueryI64(fx.conn, "SELECT count(*)::BIGINT FROM read_mf_row_stats('" + path +
-		                                      "') WHERE file_row_number " + predicate);
+		                                      "', file_row_number = true) WHERE file_row_number " + predicate);
 	};
 	// The bounds rule these predicates out: the file is never scanned
 	REQUIRE(count("> 9") == 0);

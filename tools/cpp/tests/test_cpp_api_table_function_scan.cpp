@@ -1035,7 +1035,7 @@ TEST_CASE("Stable C++API: the stats callback describes the file_row_number virtu
 		row_number_stats_calls = 0;
 		lines_exec_calls = 0;
 		return CollectBigints(conn.Execute("SELECT count(*) FROM cpp_read_lines_row_number_stats('" + file +
-		                                   "') WHERE file_row_number " + predicate));
+		                                   "', file_row_number = true) WHERE file_row_number " + predicate));
 	};
 	// the bounds rule the predicates out: the file is not scanned
 	REQUIRE(count("> 2") == std::vector<int64_t> {0});
