@@ -6400,6 +6400,27 @@ void *TableFunction::BindInput::GetExpectedBindDataInternal() const {
 	return bind_data;
 }
 
+void *TableFunction::BindInput::GetFileBindDataInternal() const {
+	void *bind_data = nullptr;
+	CheckedAPICall(duckdb_v2_table_function_bind_get_file_bind_data,
+	               static_cast<duckdb_v2_table_function_bind_info_handle>(result), &bind_data);
+	return bind_data;
+}
+
+auto TableFunction::BindInput::IsSchemaOnly() const -> bool {
+	bool schema_only = false;
+	CheckedAPICall(duckdb_v2_table_function_bind_is_schema_only,
+	               static_cast<duckdb_v2_table_function_bind_info_handle>(result), &schema_only);
+	return schema_only;
+}
+
+auto TableFunction::BindInput::IsMultiFileScan() const -> bool {
+	bool multi_file_scan = false;
+	CheckedAPICall(duckdb_v2_table_function_bind_is_multi_file_scan,
+	               static_cast<duckdb_v2_table_function_bind_info_handle>(result), &multi_file_scan);
+	return multi_file_scan;
+}
+
 auto TableFunction::ClaimBatchInput::GetContext() -> Context & {
 	return context;
 }

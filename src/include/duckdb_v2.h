@@ -21540,6 +21540,68 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_bind_get_expected_bind_dat
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves the bind data an earlier bind of the same file produced, when the file is bound again as part of a
+ * multi-file scan (see `duckdb_v2_multi_file_function_create()`): a scan binds its first file once to determine its
+ * schema, and again to read it. The bind can then take what it read from the file (e.g. its footer) from there, instead
+ * of reading it a second time.
+ *
+ * Null when the file was not bound before, or when the earlier bind was not one of this same registered function. The
+ * data is borrowed: it stays valid for the duration of the callback. A bind that needs it for longer must copy it, or
+ * share what it holds.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The bind info handle.
+ * @param data Receives the bind data pointer, or null if there is none.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_bind_get_file_bind_data(
+    duckdb_v2_table_function_bind_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns whether the file is bound only to determine the schema of a multi-file scan (see
+ * `duckdb_v2_multi_file_function_create()`): the scan does not read the file with the resulting bind data, so the bind
+ * should not keep resources for reading it, such as an open file. False outside of a multi-file scan.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The bind info handle.
+ * @param schema_only Receives whether the bind only determines the schema.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_bind_is_schema_only(
+    duckdb_v2_table_function_bind_info_handle info, bool *schema_only, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns whether the file is bound as part of a multi-file scan that reads several files (see
+ * `duckdb_v2_multi_file_function_create()`). Options that describe the schema then describe the scan rather than this
+ * one file, so the bind should not hold the file to them exactly. False outside of a multi-file scan.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The bind info handle.
+ * @param multi_file_scan Receives whether the scan reads several files.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_bind_is_multi_file_scan(
+    duckdb_v2_table_function_bind_info_handle info, bool *multi_file_scan, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Sets the estimated number of rows the scan will produce.
  *
  * The estimate is a hint for the optimizer, not a limit: producing a different number of rows is not an error. Without
