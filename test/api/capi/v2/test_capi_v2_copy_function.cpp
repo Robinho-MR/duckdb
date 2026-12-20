@@ -1104,4 +1104,195 @@ TEST_CASE("V2 copy: bind stats null arguments", "[capi_v2][copy_function]") {
 	        DUCKDB_V2_ERROR_INPUT_INVALID);
 }
 
+// ===========================================================================
+// COPY TO select: the function has the engine cast columns before they are written.
+// ===========================================================================
+
+namespace {
+
+struct SelectProbe {
+	std::atomic<idx_t> calls {0};
+	void *user_data = nullptr;
+	DUCKDB_V2_COPY_TO_KIND kind = DUCKDB_V2_COPY_TO_KIND_FILE;
+	idx_t column_count = 0;
+	std::string names[2];
+	DUCKDB_V2_LOGICAL_TYPE_ID types[2] = {DUCKDB_V2_LOGICAL_TYPE_ID_INVALID, DUCKDB_V2_LOGICAL_TYPE_ID_INVALID};
+	DUCKDB_V2_ERROR oob_name_rc = DUCKDB_V2_ERROR_NONE;
+	DUCKDB_V2_ERROR oob_type_rc = DUCKDB_V2_ERROR_NONE;
+	DUCKDB_V2_ERROR oob_set_rc = DUCKDB_V2_ERROR_NONE;
+	DUCKDB_V2_ERROR null_type_rc = DUCKDB_V2_ERROR_NONE;
+	// What to cast: the column, and the type (owned by the test), or none
+	idx_t cast_column = 0;
+	duckdb_v2_logical_type_handle cast_type = nullptr;
+	// Also set the column's own type on the other column, which casts nothing
+	bool set_own_type = false;
+
+	void Reset() {
+		calls = 0;
+		user_data = nullptr;
+		kind = DUCKDB_V2_COPY_TO_KIND_FILE;
+		column_count = 0;
+		names[0].clear();
+		names[1].clear();
+		types[0] = types[1] = DUCKDB_V2_LOGICAL_TYPE_ID_INVALID;
+		oob_name_rc = oob_type_rc = oob_set_rc = null_type_rc = DUCKDB_V2_ERROR_NONE;
+		cast_column = 0;
+		cast_type = nullptr;
+		set_own_type = false;
+	}
+} select_probe;
+
+void SelectCallback(duckdb_v2_copy_to_select_info_handle info, duckdb_v2_context_handle,
+                    duckdb_v2_error_info_handle *err) {
+	select_probe.calls++;
+	if (duckdb_v2_copy_to_select_get_user_data(info, &select_probe.user_data, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_copy_to_select_get_kind(info, &select_probe.kind, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_copy_to_select_get_column_count(info, &select_probe.column_count, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	for (idx_t i = 0; i < select_probe.column_count && i < 2; i++) {
+		const char *name = nullptr;
+		idx_t name_length = 0;
+		duckdb_v2_logical_type_handle type = nullptr;
+		if (duckdb_v2_copy_to_select_get_column_name(info, i, &name, &name_length, err) != DUCKDB_V2_ERROR_NONE ||
+		    duckdb_v2_copy_to_select_get_column_type(info, i, &type, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		select_probe.names[i] = std::string(name, name_length);
+		auto rc = duckdb_v2_logical_type_get_id(type, &select_probe.types[i], err);
+		if (select_probe.set_own_type && i != select_probe.cast_column && rc == DUCKDB_V2_ERROR_NONE) {
+			rc = duckdb_v2_copy_to_select_set_column_type(info, i, type, err);
+		}
+		duckdb_v2_logical_type_destroy(&type);
+		if (rc != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+	}
+	const char *oob_name = nullptr;
+	idx_t oob_name_length = 0;
+	duckdb_v2_logical_type_handle oob_type = nullptr;
+	const auto count = select_probe.column_count;
+	select_probe.oob_name_rc =
+	    duckdb_v2_copy_to_select_get_column_name(info, count, &oob_name, &oob_name_length, nullptr);
+	select_probe.oob_type_rc = duckdb_v2_copy_to_select_get_column_type(info, count, &oob_type, nullptr);
+	select_probe.null_type_rc = duckdb_v2_copy_to_select_set_column_type(info, 0, nullptr, nullptr);
+	if (select_probe.cast_type) {
+		select_probe.oob_set_rc =
+		    duckdb_v2_copy_to_select_set_column_type(info, count, select_probe.cast_type, nullptr);
+		duckdb_v2_copy_to_select_set_column_type(info, select_probe.cast_column, select_probe.cast_type, err);
+	}
+}
+
+void FailingSelect(duckdb_v2_copy_to_select_info_handle, duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_error_info_set_code(*err, DUCKDB_V2_ERROR_IO_GENERAL);
+	std::string_view text_str = "copy to select failed on purpose";
+	duckdb_v2_error_info_set_text(*err, text_str.data(), text_str.size());
+}
+
+void RegisterSelectCopy(duckdb_v2_connection_handle conn, std::string_view name,
+                        duckdb_v2_copy_to_select_callback_fn callback) {
+	auto function = MakeCopy(conn, name);
+	duckdb_v2_opaque user_data = {&copy_user_marker, nullptr, nullptr};
+	REQUIRE(duckdb_v2_copy_function_set_user_data(function, &user_data, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_copy_to_set_select_callback(function, callback, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_copy_to_set_bind_callback(function, ProbeToBind, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_copy_to_set_batch_callback(function, ProbeToBatch, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_copy_to_set_flush_callback(function, ToNoopFlush, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_copy_function(conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_copy_function_destroy(&function);
+}
+
+} // namespace
+
+TEST_CASE("V2 copy: COPY TO select casts columns", "[capi_v2][copy_function]") {
+	EnvFixture fx;
+	RegisterSelectCopy(fx.conn, "select_copy", SelectCallback);
+	ExecSQL(fx.conn, "CREATE TABLE select_src AS SELECT r::HUGEINT AS h, r::VARCHAR AS v FROM range(3000) t(r)");
+	const auto path = duckdb::TestCreatePath("v2_copy_select.out");
+	auto varchar = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+	auto integer = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
+
+	// The callback sees the query's columns, with their aliases, and casts the first to VARCHAR: the bind callback
+	// sees the cast type under the same name.
+	select_probe.Reset();
+	select_probe.cast_type = varchar;
+	copy_to_probe.Reset();
+	const auto statement = CopyToStatement("SELECT h AS renamed, v FROM select_src", path, "select_copy");
+	REQUIRE(RunCopy(fx.conn, statement) == 3000);
+	REQUIRE(select_probe.calls.load() == 1);
+	REQUIRE(select_probe.user_data == &copy_user_marker);
+	REQUIRE(select_probe.kind == DUCKDB_V2_COPY_TO_KIND_FILE);
+	REQUIRE(select_probe.column_count == 2);
+	REQUIRE(select_probe.names[0] == "renamed");
+	REQUIRE(select_probe.names[1] == "v");
+	REQUIRE(select_probe.types[0] == DUCKDB_V2_LOGICAL_TYPE_ID_HUGEINT);
+	REQUIRE(select_probe.types[1] == DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+	REQUIRE(select_probe.oob_name_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(select_probe.oob_type_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(select_probe.oob_set_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(select_probe.null_type_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(copy_to_probe.column_names[0] == "renamed");
+	REQUIRE(copy_to_probe.column_names[1] == "v");
+	REQUIRE(copy_to_probe.column_types[0] == DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+	REQUIRE(copy_to_probe.column_types[1] == DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+	REQUIRE(copy_to_probe.rows.load() == 3000);
+	// the cast is planned as a projection on top of the query
+	const auto plain = CopyToStatement("SELECT * FROM select_src", path, "select_copy");
+	REQUIRE(ExplainPlan(fx.conn, plain).find("PROJECTION") != std::string::npos);
+
+	// Without a cast, or setting a column's own type, the columns are written as they are, with no projection.
+	select_probe.Reset();
+	select_probe.set_own_type = true;
+	select_probe.cast_column = 99;
+	copy_to_probe.Reset();
+	REQUIRE(RunCopy(fx.conn, plain) == 3000);
+	REQUIRE(copy_to_probe.column_types[0] == DUCKDB_V2_LOGICAL_TYPE_ID_HUGEINT);
+	REQUIRE(copy_to_probe.column_types[1] == DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+	REQUIRE(ExplainPlan(fx.conn, plain).find("PROJECTION") == std::string::npos);
+
+	// The cast is strict, as in SQL: a value it cannot convert fails the statement rather than becoming NULL.
+	select_probe.Reset();
+	select_probe.cast_column = 1;
+	select_probe.cast_type = integer;
+	ExecSQL(fx.conn, "INSERT INTO select_src VALUES (1, 'not a number')");
+	REQUIRE(RunFailingCopy(fx.conn, plain) == DUCKDB_V2_ERROR_TYPE_CONVERSION);
+
+	// An error of the callback fails the statement with its code.
+	RegisterSelectCopy(fx.conn, "failing_select_copy", FailingSelect);
+	REQUIRE(RunFailingCopy(fx.conn, CopyToStatement("SELECT 1 AS a", path, "failing_select_copy")) ==
+	        DUCKDB_V2_ERROR_IO_GENERAL);
+
+	duckdb_v2_logical_type_destroy(&varchar);
+	duckdb_v2_logical_type_destroy(&integer);
+}
+
+TEST_CASE("V2 copy: COPY TO select knows an export", "[capi_v2][copy_function]") {
+	EnvFixture fx;
+	RegisterSelectCopy(fx.conn, "export_copy", SelectCallback);
+	ExecSQL(fx.conn, "CREATE TABLE exported AS SELECT 1::HUGEINT AS h");
+	select_probe.Reset();
+	const auto dir = duckdb::TestCreatePath("v2_copy_select_export");
+	ExecSQL(fx.conn, "EXPORT DATABASE '" + dir + "' (FORMAT export_copy)");
+	REQUIRE(select_probe.calls.load() == 1);
+	REQUIRE(select_probe.kind == DUCKDB_V2_COPY_TO_KIND_EXPORT_DATABASE);
+	REQUIRE(select_probe.names[0] == "h");
+}
+
+TEST_CASE("V2 copy: select null arguments", "[capi_v2][copy_function]") {
+	REQUIRE(duckdb_v2_copy_to_set_select_callback(nullptr, SelectCallback, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	void *data = nullptr;
+	REQUIRE(duckdb_v2_copy_to_select_get_user_data(nullptr, &data, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	DUCKDB_V2_COPY_TO_KIND kind = DUCKDB_V2_COPY_TO_KIND_FILE;
+	REQUIRE(duckdb_v2_copy_to_select_get_kind(nullptr, &kind, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	idx_t count = 0;
+	REQUIRE(duckdb_v2_copy_to_select_get_column_count(nullptr, &count, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	const char *name = nullptr;
+	idx_t name_length = 0;
+	REQUIRE(duckdb_v2_copy_to_select_get_column_name(nullptr, 0, &name, &name_length, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_logical_type_handle type = nullptr;
+	REQUIRE(duckdb_v2_copy_to_select_get_column_type(nullptr, 0, &type, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_copy_to_select_set_column_type(nullptr, 0, nullptr, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+}
+
 } // namespace test_capi_v2

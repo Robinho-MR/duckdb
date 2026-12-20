@@ -7510,6 +7510,7 @@ namespace {
 // slot so the trampolines can find it; the user's own slot (SetUserData) rides
 // inside it. Owned by the registered function, freed at engine teardown.
 struct CopyFunctionInfo {
+	CopyFunction::CopyToSelectCallback copy_to_select_callback = nullptr;
 	CopyFunction::CopyToBindCallback copy_to_bind_callback = nullptr;
 	CopyFunction::CopyToBatchSizeCallback copy_to_batch_size_callback = nullptr;
 	CopyFunction::CopyToInitCallback copy_to_init_callback = nullptr;
@@ -7535,7 +7536,8 @@ struct CopyFunctionInfo {
 	}
 
 	bool operator==(const CopyFunctionInfo &other) const {
-		return copy_to_bind_callback == other.copy_to_bind_callback &&
+		return copy_to_select_callback == other.copy_to_select_callback &&
+		       copy_to_bind_callback == other.copy_to_bind_callback &&
 		       copy_to_batch_size_callback == other.copy_to_batch_size_callback &&
 		       copy_to_init_callback == other.copy_to_init_callback &&
 		       copy_to_batch_callback == other.copy_to_batch_callback &&
@@ -7612,6 +7614,31 @@ auto CopyFunction::SetFileExtension(const std::string &extension) & -> CopyFunct
 
 auto CopyFunction::SetUserDataInternal(void *data, void (*destructor)(void *)) -> void {
 	user_data = detail::UserData(data, destructor);
+}
+
+auto CopyFunction::SetCopyToSelectCallback(CopyToSelectCallback callback) & -> CopyFunction & {
+	if (!callback) {
+		CheckedAPICall(duckdb_v2_copy_to_set_select_callback, handle(), nullptr);
+		copy_to_select_callback = nullptr;
+		return *this;
+	}
+
+	static auto trampoline = [](duckdb_v2_copy_to_select_info_handle info, duckdb_v2_context_handle context,
+	                            duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *user_data = nullptr;
+			CheckedAPICall(duckdb_v2_copy_to_select_get_user_data, info, &user_data);
+			const auto &function = *static_cast<CopyFunctionInfo *>(user_data);
+
+			auto input =
+			    detail::HandleFactory::Make<CopyToSelectInput>(static_cast<void *>(info), static_cast<void *>(context));
+			function.copy_to_select_callback(input);
+		});
+	};
+
+	CheckedAPICall(duckdb_v2_copy_to_set_select_callback, handle(), trampoline);
+	copy_to_select_callback = callback;
+	return *this;
 }
 
 auto CopyFunction::SetCopyToBindCallback(CopyToBindCallback callback) & -> CopyFunction & {
@@ -7892,11 +7919,57 @@ auto CopyFunction::PrepareRegistration() -> void {
 	    copy_to_bind_callback, copy_to_batch_size_callback, copy_to_init_callback, copy_to_batch_callback,
 	    copy_to_flush_callback, copy_to_finalize_callback, copy_to_statistics_callback, std::move(user_data)));
 	info->copy_to_file_size_callback = copy_to_file_size_callback;
+	info->copy_to_select_callback = copy_to_select_callback;
 	info->copy_to_bind_stats_callback = copy_to_bind_stats_callback;
 	duckdb_v2_opaque opaque {info.get(), detail::TypedDelete<CopyFunctionInfo>, detail::TypedEquals<CopyFunctionInfo>};
 	CheckedAPICall(duckdb_v2_copy_function_set_user_data, handle(), &opaque);
 	// The function owns the table now.
 	info.release(); // NOLINT(bugprone-unused-return-value)
+}
+
+void *CopyFunction::CopyToSelectInput::GetUserDataInternal() const {
+	void *user_data = nullptr;
+	CheckedAPICall(duckdb_v2_copy_to_select_get_user_data, static_cast<duckdb_v2_copy_to_select_info_handle>(args),
+	               &user_data);
+	const auto &function = *static_cast<const CopyFunctionInfo *>(user_data);
+	return RequireCopyUserData(function.user_data);
+}
+
+auto CopyFunction::CopyToSelectInput::GetKind() const -> CopyToKind {
+	auto kind = DUCKDB_V2_COPY_TO_KIND_FILE;
+	CheckedAPICall(duckdb_v2_copy_to_select_get_kind, static_cast<duckdb_v2_copy_to_select_info_handle>(args), &kind);
+	return static_cast<CopyToKind>(kind);
+}
+
+auto CopyFunction::CopyToSelectInput::GetColumnCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_copy_to_select_get_column_count, static_cast<duckdb_v2_copy_to_select_info_handle>(args),
+	               &count);
+	return count;
+}
+
+auto CopyFunction::CopyToSelectInput::GetColumnName(idx_t index) const -> std::string {
+	const char *name = nullptr;
+	idx_t name_length = 0;
+	CheckedAPICall(duckdb_v2_copy_to_select_get_column_name, static_cast<duckdb_v2_copy_to_select_info_handle>(args),
+	               index, &name, &name_length);
+	return std::string(FromStr(name, name_length));
+}
+
+auto CopyFunction::CopyToSelectInput::GetColumnType(idx_t index) const -> LogicalType {
+	duckdb_v2_logical_type_handle type = nullptr;
+	CheckedAPICall(duckdb_v2_copy_to_select_get_column_type, static_cast<duckdb_v2_copy_to_select_info_handle>(args),
+	               index, &type);
+	return detail::HandleFactory::Make<LogicalType>(type);
+}
+
+auto CopyFunction::CopyToSelectInput::SetColumnType(idx_t index, const LogicalType &type) -> void {
+	CheckedAPICall(duckdb_v2_copy_to_select_set_column_type, static_cast<duckdb_v2_copy_to_select_info_handle>(args),
+	               index, type.handle());
+}
+
+auto CopyFunction::CopyToSelectInput::GetContext() -> Context & {
+	return context;
 }
 
 void *CopyFunction::CopyToBindInput::GetUserDataInternal() const {
