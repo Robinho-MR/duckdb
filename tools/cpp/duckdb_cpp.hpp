@@ -4297,6 +4297,9 @@ public:
 	/// Whether the function can raise a runtime error. Defaults to `FALLIBLE`; declaring `INFALLIBLE` promises the
 	/// callbacks never throw.
 	auto SetFallibility(FunctionFallibility value) & -> ScalarFunction &;
+	/// Sets a named property that other components read back, e.g. the `duckdb.compression.*` properties of the
+	/// functions of a codec. Setting a name again replaces its value. Unstable API.
+	auto SetGenericProperty(std::string_view name, const Value &value) & -> ScalarFunction &;
 	/// How the function interacts with collations on its arguments. Defaults to `PROPAGATE`.
 	auto SetCollationHandling(FunctionCollationHandling value) & -> ScalarFunction &;
 	/// How the result changes with the argument at `index`. Defaults to `UNKNOWN`; a call can change it from the bind
@@ -4691,6 +4694,9 @@ public:
 	/// Whether the function can raise a runtime error. Defaults to `FALLIBLE`; declaring `INFALLIBLE` promises the
 	/// callbacks never throw.
 	auto SetFallibility(FunctionFallibility value) & -> AggregateFunction &;
+	/// Sets a named property that other components read back, e.g. the `duckdb.compression.*` properties of the
+	/// functions of a codec. Setting a name again replaces its value. Unstable API.
+	auto SetGenericProperty(std::string_view name, const Value &value) & -> AggregateFunction &;
 	/// How the function interacts with collations on its arguments. Defaults to `PROPAGATE`.
 	auto SetCollationHandling(FunctionCollationHandling value) & -> AggregateFunction &;
 	/// Whether the result depends on the order in which rows are aggregated. Defaults to `DEPENDENT`.

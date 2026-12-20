@@ -4,7 +4,9 @@
 #include "test_cpp_api.hpp"
 #include "test_helpers.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <vector>
@@ -1105,4 +1107,72 @@ TEST_CASE("Stable C++API: scalar function in a system schema", "[cpp_api]") {
 	missing.SetName("cpp_in_missing_schema").SetSchema("no_such_schema").SetExecCallback(PlusOneExec);
 	missing.GetSignature().AddParameter("a", integer).SetReturnType(integer);
 	REQUIRE_THROWS(conn.Register(missing));
+}
+
+namespace {
+
+constexpr uint8_t XOR_KEY = 0x2A;
+
+// unxor(data, is_first, is_last, max_output): the stream decompress function of a codec that XORs every byte
+void UnxorExec(ScalarFunction::ExecInput &input) {
+	auto &factory = input.GetContext().GetFactory();
+	auto data = input.GetArg(0);
+	auto is_last = input.GetArg(2);
+	auto max_output = input.GetArg(3);
+	auto result = input.GetResult();
+	for (idx_t row = 0; row < input.GetRowCount(); row++) {
+		auto bytes = data.GetValue(row).Get<blob_t>();
+		auto in = static_cast<std::string_view>(bytes);
+		auto capacity = max_output.GetValue(row).Get<uint64_t>();
+		auto size = std::min<idx_t>(in.size(), capacity);
+		std::string out(in.substr(0, size));
+		for (auto &c : out) {
+			c = static_cast<char>(static_cast<uint8_t>(c) ^ XOR_KEY);
+		}
+		const bool finished = is_last.GetValue(row).Get<bool>() && size == in.size() && size < capacity;
+		std::vector<std::pair<std::string, Value>> fields;
+		fields.emplace_back("decompressed", Value::Create(factory, blob_t(out)));
+		fields.emplace_back("consumed", Value::Create(factory, static_cast<uint64_t>(size)));
+		fields.emplace_back("finished", Value::Create(factory, finished));
+		result.SetValue(row, Value::CreateStruct(factory, fields));
+	}
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: scalar function generic properties register a codec", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	const auto blob = factory.ParseType("BLOB");
+	const auto boolean = factory.ParseType("BOOLEAN");
+	const auto ubigint = factory.ParseType("UBIGINT");
+
+	auto function = ScalarFunction::Create(factory);
+	function.SetName("unxor").SetSchema("compression").SetExecCallback(UnxorExec);
+	function.GetSignature()
+	    .AddParameter("data", blob)
+	    .AddParameter("is_first", boolean)
+	    .AddParameter("is_last", boolean)
+	    .AddParameter("max_output", ubigint)
+	    .SetReturnType(factory.ParseType("STRUCT(decompressed BLOB, consumed UBIGINT, finished BOOLEAN)"));
+	// without the codec property the function is not part of a codec
+	function.SetGenericProperty("duckdb.compression.codec", Value::Create(factory, varchar_t("xor")));
+	std::vector<Value> extensions;
+	extensions.push_back(Value::Create(factory, varchar_t(".xor")));
+	function.SetGenericProperty("duckdb.compression.file_extensions", Value::CreateList(factory, extensions));
+	conn.Register(function);
+
+	const auto path = duckdb::TestCreatePath("cpp_api_generic_property.csv.xor");
+	std::string content = "a,b\n1,hello\n2,world\n";
+	for (auto &c : content) {
+		c = static_cast<char>(static_cast<uint8_t>(c) ^ XOR_KEY);
+	}
+	std::ofstream(path, std::ios::binary).write(content.data(), static_cast<std::streamsize>(content.size()));
+
+	// the file extension selects the codec, and so does its name
+	REQUIRE(CollectInts(conn.Execute("SELECT sum(a)::INTEGER FROM read_csv('" + path + "')")) ==
+	        std::vector<int32_t> {3});
+	REQUIRE(CollectInts(conn.Execute("SELECT count(*)::INTEGER FROM read_csv('" + path +
+	                                 "', compression = 'xor') WHERE b = 'world'")) == std::vector<int32_t> {1});
 }

@@ -4180,6 +4180,11 @@ auto ScalarFunction::SetFallibility(FunctionFallibility value) & -> ScalarFuncti
 	return *this;
 }
 
+auto ScalarFunction::SetGenericProperty(std::string_view name, const Value &value) & -> ScalarFunction & {
+	CheckedAPICall(duckdb_v2_scalar_function_set_generic_property, handle(), name.data(), name.size(), value.handle());
+	return *this;
+}
+
 auto ScalarFunction::SetCollationHandling(FunctionCollationHandling value) & -> ScalarFunction & {
 	CheckedAPICall(duckdb_v2_scalar_function_set_property, handle(), DUCKDB_V2_FUNCTION_PROPERTY_COLLATION_HANDLING,
 	               ToCValue(value));
@@ -4687,6 +4692,12 @@ auto AggregateFunction::SetNullHandling(FunctionNullHandling value) & -> Aggrega
 auto AggregateFunction::SetFallibility(FunctionFallibility value) & -> AggregateFunction & {
 	CheckedAPICall(duckdb_v2_aggregate_function_set_property, handle(), DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY,
 	               ToCValue(value));
+	return *this;
+}
+
+auto AggregateFunction::SetGenericProperty(std::string_view name, const Value &value) & -> AggregateFunction & {
+	CheckedAPICall(duckdb_v2_aggregate_function_set_generic_property, handle(), name.data(), name.size(),
+	               value.handle());
 	return *this;
 }
 
