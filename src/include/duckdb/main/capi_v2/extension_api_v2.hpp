@@ -2402,6 +2402,15 @@ typedef struct {
 	(duckdb_v2_table_function_stats_info_handle info, void **data, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_stats_set_min_max_exact)
 	(duckdb_v2_table_function_stats_info_handle info, bool exact, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vector_dictionary_create)
+	(duckdb_v2_factory_handle factory, duckdb_v2_logical_type_handle type, idx_t size,
+	 duckdb_v2_vector_dictionary_handle *dictionary, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_vector_dictionary_destroy)(duckdb_v2_vector_dictionary_handle *dictionary);
+	DUCKDB_V2_ERROR(*duckdb_v2_vector_dictionary_get_vector)
+	(duckdb_v2_vector_dictionary_handle dictionary, duckdb_v2_vector_handle *vector, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vector_set_dictionary)
+	(duckdb_v2_vector_handle vector, duckdb_v2_vector_dictionary_handle dictionary, const duckdb_v2_sel_t *indices,
+	 idx_t count, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3476,6 +3485,10 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_table_function_set_late_materialization = duckdb_v2_table_function_set_late_materialization;
 	result.duckdb_v2_table_function_stats_get_partition_data = duckdb_v2_table_function_stats_get_partition_data;
 	result.duckdb_v2_table_function_stats_set_min_max_exact = duckdb_v2_table_function_stats_set_min_max_exact;
+	result.duckdb_v2_vector_dictionary_create = duckdb_v2_vector_dictionary_create;
+	result.duckdb_v2_vector_dictionary_destroy = duckdb_v2_vector_dictionary_destroy;
+	result.duckdb_v2_vector_dictionary_get_vector = duckdb_v2_vector_dictionary_get_vector;
+	result.duckdb_v2_vector_set_dictionary = duckdb_v2_vector_set_dictionary;
 	return result;
 }
 
