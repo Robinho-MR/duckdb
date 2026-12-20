@@ -1,7 +1,12 @@
 #pragma once
 
+#ifdef DUCKDB_PARQUET_THRIFT_STANDALONE
+// provides duckdb_parquet::ParquetArena, an arena with AlignNext() and Allocate(size)
+#include "parquet_thrift_arena.hpp"
+#else
 #include "duckdb/storage/arena_allocator.hpp"
 #include "duckdb/common/vector.hpp"
+#endif
 #include "thrift/protocol/TProtocol.h"
 
 #include <functional>
@@ -9,6 +14,10 @@
 #include <string>
 
 namespace duckdb_parquet {
+
+#ifndef DUCKDB_PARQUET_THRIFT_STANDALONE
+using ParquetArena = duckdb::ArenaAllocator;
+#endif
 
 //! STL allocator that allocates from an ArenaAllocator. Memory is released when the arena is destroyed.
 //! Containers never propagate the allocator on assignment/swap, so assigning between two objects that live
@@ -28,7 +37,7 @@ public:
 	};
 
 public:
-	ParquetArenaAllocator(duckdb::ArenaAllocator &arena_p) noexcept : arena(arena_p) { // NOLINT: implicit conversion
+	ParquetArenaAllocator(ParquetArena &arena_p) noexcept : arena(arena_p) { // NOLINT: implicit conversion
 	}
 	template <class U>
 	ParquetArenaAllocator(const ParquetArenaAllocator<U> &other) noexcept // NOLINT: implicit conversion
@@ -45,7 +54,7 @@ public:
 	void deallocate(T *, std::size_t) noexcept { // NOLINT: match stl case
 	}
 
-	duckdb::ArenaAllocator &GetArena() const {
+	ParquetArena &GetArena() const {
 		return arena.get();
 	}
 
@@ -59,7 +68,7 @@ public:
 	}
 
 private:
-	std::reference_wrapper<duckdb::ArenaAllocator> arena;
+	std::reference_wrapper<ParquetArena> arena;
 };
 
 //! Nested containers/strings/structs are constructed with the arena of their parent
@@ -82,8 +91,13 @@ public:
 	}
 };
 
+#ifdef DUCKDB_PARQUET_THRIFT_STANDALONE
+template <class T>
+using ParquetVector = std::vector<T, ParquetAllocator<T>>;
+#else
 template <class T>
 using ParquetVector = duckdb::vector<T, true, ParquetAllocator<T>>;
+#endif
 
 class ColumnChunk;
 class SchemaElement;

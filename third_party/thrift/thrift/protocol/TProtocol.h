@@ -36,7 +36,7 @@
 #include <sys/types.h>
 #include <string>
 #include <map>
-#include "duckdb/common/vector.hpp"
+#include "thrift/thrift_vector.h"
 #include <climits>
 
 // Use this to get around strict aliasing rules.

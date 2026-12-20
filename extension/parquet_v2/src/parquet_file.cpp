@@ -1,0 +1,990 @@
+#include "parquet_file.hpp"
+#include "parquet_statistics.hpp"
+
+#include "yyjson.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <limits>
+#include <unordered_map>
+
+namespace duckdb {
+namespace parquet_v2 {
+
+using namespace duckdb_yyjson; // NOLINT
+
+//===--------------------------------------------------------------------===//
+// Options
+//===--------------------------------------------------------------------===//
+static bool GetBooleanSetting(Context &context, const char *name, bool default_value) {
+	auto option = context.GetConfig().TryGetOption(name);
+	if (!option || option->value.IsNull()) {
+		return default_value;
+	}
+	return option->value.Get<bool>();
+}
+
+ParquetOptions::ParquetOptions(Context &context) {
+	binary_as_string = GetBooleanSetting(context, "binary_as_string", false);
+	variant_legacy_encoding = GetBooleanSetting(context, "debug_delta_only_variant_encoding_enabled", false);
+	geoparquet_conversion = GetBooleanSetting(context, "enable_geoparquet_conversion", false);
+	metadata_cache = GetBooleanSetting(context, "parquet_metadata_cache", false);
+	prefetching = !GetBooleanSetting(context, "disable_parquet_prefetching", false);
+}
+
+//===--------------------------------------------------------------------===//
+// Types
+//===--------------------------------------------------------------------===//
+LogicalType Types::List(Factory &factory, const LogicalType &child) {
+	vector<cxx::TypeParam> params;
+	params.emplace_back(Value::Create(factory, child));
+	return factory.CreateType(LogicalTypeId::LIST, params);
+}
+
+LogicalType Types::Map(Factory &factory, const LogicalType &key, const LogicalType &value) {
+	vector<cxx::TypeParam> params;
+	params.emplace_back(Value::Create(factory, key));
+	params.emplace_back(Value::Create(factory, value));
+	return factory.CreateType(LogicalTypeId::MAP, params);
+}
+
+LogicalType Types::Struct(Factory &factory, const vector<std::pair<string, const LogicalType *>> &children) {
+	// a type parameter with an empty name is positional, so the field names go through a STRUCT value instead
+	vector<std::pair<string, Value>> fields;
+	fields.reserve(children.size());
+	for (auto &child : children) {
+		auto name = child.first;
+		if (!StringIsValidUTF8(name)) {
+			// a type name must be text; a corrupt file can hold any bytes, so mask the ones that are not ASCII
+			for (auto &c : name) {
+				if (static_cast<uint8_t>(c) >= 0x80) {
+					c = '?';
+				}
+			}
+		}
+		fields.emplace_back(std::move(name), Value::CreateNull(factory, *child.second));
+	}
+	return Value::CreateStruct(factory, fields).GetLogicalType();
+}
+
+LogicalType Types::Decimal(Factory &factory, uint32_t width, uint32_t scale) {
+	return factory.ParseType(Format("DECIMAL(%u, %u)", width, scale));
+}
+
+LogicalType Types::JSON(Factory &factory) {
+	return factory.CreateType(LogicalTypeId::VARCHAR).WithAlias(factory, "JSON");
+}
+
+static string SQLQuote(const string &text) {
+	string result = "'";
+	for (auto c : text) {
+		if (c == '\'') {
+			result += '\'';
+		}
+		result += c;
+	}
+	return result + "'";
+}
+
+LogicalType Types::Geometry(Factory &factory, bool is_geography, const string &crs) {
+	const char *name = is_geography ? "GEOGRAPHY" : "GEOMETRY";
+	if (!crs.empty()) {
+		// binding the type identifies the coordinate system; one that is not recognized is dropped
+		try {
+			return factory.ParseType(string(name) + "(" + SQLQuote(crs) + ")");
+		} catch (std::exception &) {
+		}
+	}
+	return factory.ParseType(name);
+}
+
+idx_t DecimalStorageSize(uint32_t width) {
+	if (width <= 4) {
+		return 2;
+	}
+	if (width <= 9) {
+		return 4;
+	}
+	if (width <= 18) {
+		return 8;
+	}
+	if (width <= 38) {
+		return 16;
+	}
+	return 0;
+}
+
+//===--------------------------------------------------------------------===//
+// GeoParquet metadata
+//===--------------------------------------------------------------------===//
+static unique_ptr<GeoParquetMetadata> TryReadGeoParquetMetadata(const FileMetaData &file_meta_data,
+                                                                const ParquetOptions &options) {
+	if (!options.geoparquet_conversion) {
+		return nullptr;
+	}
+	for (auto &kv : file_meta_data.key_value_metadata) {
+		if (kv.key != "geo") {
+			continue;
+		}
+		const auto geo_metadata = yyjson_read(kv.value.c_str(), kv.value.size(), 0);
+		if (!geo_metadata) {
+			return nullptr;
+		}
+		try {
+			const auto root = yyjson_doc_get_root(geo_metadata);
+			if (!yyjson_is_obj(root)) {
+				throw cxx::InvalidInputException("Geoparquet metadata is not an object");
+			}
+			auto result = make_uniq<GeoParquetMetadata>();
+			const auto version_val = yyjson_obj_get(root, "version");
+			if (!yyjson_is_str(version_val)) {
+				throw cxx::InvalidInputException("Geoparquet metadata does not have a version");
+			}
+			string version = yyjson_get_str(version_val);
+			if (StringUtil::StartsWith(version, "3")) {
+				Throw<cxx::InvalidInputException>("Geoparquet version %s is not supported", version);
+			}
+			const auto columns_val = yyjson_obj_get(root, "columns");
+			if (!yyjson_is_obj(columns_val)) {
+				throw cxx::InvalidInputException("Geoparquet metadata does not have a columns object");
+			}
+			yyjson_obj_iter iter = yyjson_obj_iter_with(columns_val);
+			yyjson_val *column_key;
+			while ((column_key = yyjson_obj_iter_next(&iter))) {
+				const auto column_val = yyjson_obj_iter_get_val(column_key);
+				const string column_name = yyjson_get_str(column_key);
+				auto &column = result->columns[column_name];
+				if (!yyjson_is_obj(column_val)) {
+					Throw<cxx::InvalidInputException>("Geoparquet column '%s' is not an object", column_name);
+				}
+				const auto encoding_val = yyjson_obj_get(column_val, "encoding");
+				if (!yyjson_is_str(encoding_val)) {
+					Throw<cxx::InvalidInputException>("Geoparquet column '%s' does not have an encoding", column_name);
+				}
+				const string encoding_str = yyjson_get_str(encoding_val);
+				static constexpr const char *ENCODINGS[] = {"WKB",        "point",           "linestring",  "polygon",
+				                                            "multipoint", "multilinestring", "multipolygon"};
+				if (std::find_if(std::begin(ENCODINGS), std::end(ENCODINGS),
+				                 [&](const char *e) { return encoding_str == e; }) == std::end(ENCODINGS)) {
+					Throw<cxx::InvalidInputException>("Geoparquet column '%s' has an unsupported encoding",
+					                                  column_name);
+				}
+				const auto geometry_types_val = yyjson_obj_get(column_val, "geometry_types");
+				if (!yyjson_is_arr(geometry_types_val)) {
+					Throw<cxx::InvalidInputException>("Geoparquet column '%s' does not have geometry types",
+					                                  column_name);
+				}
+				const auto edges_val = yyjson_obj_get(column_val, "edges");
+				if (edges_val && !yyjson_is_null(edges_val)) {
+					if (!yyjson_is_str(edges_val)) {
+						Throw<cxx::InvalidInputException>("Geoparquet column '%s' has invalid edges", column_name);
+					}
+					if (strcmp(yyjson_get_str(edges_val), "planar") != 0) {
+						column.is_geography = true;
+					}
+				}
+				const auto crs_val = yyjson_obj_get(column_val, "crs");
+				if (crs_val && !yyjson_is_null(crs_val)) {
+					if (!yyjson_is_obj(crs_val)) {
+						Throw<cxx::InvalidInputException>("Geoparquet column '%s' has invalid CRS", column_name);
+					}
+					size_t crs_json_len = 0;
+					const auto crs_json = yyjson_val_write(crs_val, 0, &crs_json_len);
+					column.projjson = string(crs_json, crs_json_len);
+					free(crs_json);
+				} else if (!crs_val) {
+					// GeoParquet's default: identified the same as its PROJJSON definition
+					column.projjson = "OGC:CRS84";
+				}
+			}
+			yyjson_doc_free(geo_metadata);
+			return result;
+		} catch (...) {
+			yyjson_doc_free(geo_metadata);
+			throw;
+		}
+	}
+	return nullptr;
+}
+
+//===--------------------------------------------------------------------===//
+// Footer
+//===--------------------------------------------------------------------===//
+static void ParseParquetFooter(const_data_ptr_t buffer, const string &file_path, idx_t file_size, idx_t &footer_len,
+                               bool &footer_encrypted) {
+	if (memcmp(buffer + 4, "PAR1", 4) == 0) {
+		footer_encrypted = false;
+	} else if (memcmp(buffer + 4, "PARE", 4) == 0) {
+		footer_encrypted = true;
+	} else {
+		Throw<cxx::InvalidInputException>("No magic bytes found at end of file '%s'", file_path);
+	}
+	footer_len = Load<uint32_t>(buffer);
+	if (footer_len == 0 || file_size < 12 + footer_len) {
+		Throw<cxx::DataCorruptionException>("Footer length error in file '%s'", file_path);
+	}
+}
+
+static std::shared_ptr<ParquetFileMetadata> LoadMetadata(cxx::FileHandle &handle, const string &path, idx_t file_size,
+                                                         const ParquetOptions &options) {
+	if (file_size < 12) {
+		Throw<cxx::InvalidInputException>("File '%s' too small to be a Parquet file", path);
+	}
+	auto transport = std::make_shared<ThriftFileTransport>(handle, path, file_size);
+	// read the end of the file in one go: the footer is likely in it
+	static constexpr idx_t ESTIMATED_FOOTER_RATIO = 1000;
+	static constexpr idx_t MIN_PREFETCH_SIZE = 16384;
+	static constexpr idx_t MAX_PREFETCH_SIZE = 262144;
+	idx_t prefetch_size = 8;
+	if (options.prefetching) {
+		prefetch_size = std::min(std::max(file_size / ESTIMATED_FOOTER_RATIO, MIN_PREFETCH_SIZE), MAX_PREFETCH_SIZE);
+		idx_t power = 1;
+		while (power < prefetch_size) {
+			power *= 2;
+		}
+		prefetch_size = std::min(power, file_size);
+	}
+	transport->Prefetch(file_size - prefetch_size, prefetch_size);
+	uint8_t footer_tail[8];
+	transport->SetLocation(file_size - 8);
+	transport->read(footer_tail, 8);
+
+	idx_t footer_len;
+	bool footer_encrypted;
+	ParseParquetFooter(footer_tail, path, file_size, footer_len, footer_encrypted);
+	if (footer_encrypted) {
+		// without an encryption_config the footer cannot be decrypted
+		Throw<cxx::InvalidInputException>("File '%s' is encrypted, but 'encryption_config' was not set", path);
+	}
+	auto metadata_pos = file_size - (footer_len + 8);
+	if (footer_len > prefetch_size - 8) {
+		transport->Prefetch(metadata_pos, footer_len);
+	}
+	transport->SetLocation(metadata_pos);
+
+	// a list cannot hold more elements than the footer has bytes
+	auto limit = std::min<idx_t>(footer_len, static_cast<idx_t>(std::numeric_limits<int32_t>::max()));
+	ThriftFileProtocol protocol(transport, 0, static_cast<int32_t>(limit));
+
+	auto result = std::make_shared<ParquetFileMetadata>();
+	result->file_metadata.read(&protocol);
+	if (result->file_metadata.num_rows < 0) {
+		Throw<cxx::InvalidInputException>("Failed to read Parquet file \"%s\": has negative number of rows", path);
+	}
+	result->footer_size = footer_len;
+	result->file_size = file_size;
+	result->geo_metadata = TryReadGeoParquetMetadata(result->file_metadata, options);
+	return result;
+}
+
+static constexpr const char *METADATA_CACHE_TYPE = "parquet_v2_metadata";
+
+ParquetFile::ParquetFile(Context &context, const string &path_p, const ParquetOptions &options_p)
+    : path(path_p), options(options_p) {
+	auto fs = context.GetFileSystem();
+	handle = make_uniq<cxx::FileHandle>(fs.OpenFile(path, {cxx::FileFlags::READ, cxx::FileFlags::PARALLEL_ACCESS}));
+	file_size = handle->Size();
+	LoadFileMetadata(context);
+	factory = &context.GetFactory();
+	ParseRootSchema();
+	factory = nullptr;
+}
+
+void ParquetFile::LoadFileMetadata(Context &context) {
+	if (!options.metadata_cache) {
+		metadata = LoadMetadata(*handle, path, file_size, options);
+		return;
+	}
+	// the cached footer is valid while the file is unchanged
+	auto stat = handle->Stat();
+	auto last_modified = stat.GetLastModified();
+	auto version_tag = stat.GetVersionTag();
+	auto cache = context.GetObjectCache();
+	auto cached = cache.Get<ParquetFileMetadata>(METADATA_CACHE_TYPE, path);
+	auto is_valid = [&](const ParquetFileMetadata &entry) {
+		if (entry.file_size != file_size) {
+			return false;
+		}
+		if (version_tag || entry.version_tag) {
+			return version_tag == entry.version_tag;
+		}
+		if (!last_modified || !entry.last_modified || last_modified->micros != entry.last_modified->micros) {
+			return false;
+		}
+		// a coarse file system clock can miss a change made within the same tick
+		static constexpr int64_t LAST_MODIFIED_THRESHOLD = 10LL * 1000LL * 1000LL;
+		auto now =
+		    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch())
+		        .count();
+		return now >= last_modified->micros && now - last_modified->micros > LAST_MODIFIED_THRESHOLD;
+	};
+	if (cached && is_valid(*cached)) {
+		metadata = std::move(cached);
+		return;
+	}
+	auto loaded = LoadMetadata(*handle, path, file_size, options);
+	loaded->last_modified = last_modified;
+	loaded->version_tag = version_tag;
+	cache.Put<ParquetFileMetadata>(METADATA_CACHE_TYPE, path, loaded);
+	metadata = std::move(loaded);
+}
+
+//===--------------------------------------------------------------------===//
+// Logical types
+//===--------------------------------------------------------------------===//
+static LogicalTypeId TimestampLogicalType(ParquetExtraTypeInfo type_info, bool adjusted_to_utc) {
+	if (type_info == ParquetExtraTypeInfo::UNIT_NS) {
+		return adjusted_to_utc ? LogicalTypeId::TIMESTAMP_TZ_NS : LogicalTypeId::TIMESTAMP_NS;
+	}
+	return adjusted_to_utc ? LogicalTypeId::TIMESTAMP_TZ : LogicalTypeId::TIMESTAMP;
+}
+
+static LogicalTypeId TimeLogicalType(ParquetExtraTypeInfo type_info, bool adjusted_to_utc) {
+	if (adjusted_to_utc) {
+		return LogicalTypeId::TIME_TZ;
+	}
+	return type_info == ParquetExtraTypeInfo::UNIT_NS ? LogicalTypeId::TIME_NS : LogicalTypeId::TIME;
+}
+
+LogicalType ParquetFile::DeriveLogicalType(Factory &factory, const SchemaElement &s_ele,
+                                           ParquetColumnSchema &schema) const {
+	auto make = [&](LogicalTypeId id) {
+		if (id == LogicalTypeId::SQLNULL) {
+			// the factory creates no NULL type from its id, but parses its name
+			return factory.ParseType("\"NULL\"");
+		}
+		return factory.CreateType(id);
+	};
+	if (s_ele.type == ParquetType::FIXED_LEN_BYTE_ARRAY && !s_ele.__isset.type_length) {
+		throw cxx::IOException("FIXED_LEN_BYTE_ARRAY requires length to be set");
+	}
+	if (s_ele.__isset.type_length) {
+		if (s_ele.type_length < 0) {
+			Throw<cxx::IOException>("Invalid negative type_length %d for column \"%s\"", s_ele.type_length,
+			                        string(s_ele.name));
+		}
+		schema.type_length = static_cast<uint32_t>(s_ele.type_length);
+	}
+	schema.parquet_type = s_ele.type;
+	if (s_ele.__isset.logicalType) {
+		if (s_ele.logicalType.__isset.UNKNOWN) {
+			return make(LogicalTypeId::SQLNULL);
+		} else if (s_ele.logicalType.__isset.UUID) {
+			if (s_ele.type == ParquetType::FIXED_LEN_BYTE_ARRAY) {
+				return make(LogicalTypeId::UUID);
+			}
+		} else if (s_ele.logicalType.__isset.FLOAT16) {
+			if (s_ele.type == ParquetType::FIXED_LEN_BYTE_ARRAY && s_ele.type_length == 2) {
+				schema.type_info = ParquetExtraTypeInfo::FLOAT16;
+				return make(LogicalTypeId::FLOAT);
+			}
+		} else if (s_ele.logicalType.__isset.TIMESTAMP) {
+			if (s_ele.logicalType.TIMESTAMP.unit.__isset.MILLIS) {
+				schema.type_info = ParquetExtraTypeInfo::UNIT_MS;
+			} else if (s_ele.logicalType.TIMESTAMP.unit.__isset.MICROS) {
+				schema.type_info = ParquetExtraTypeInfo::UNIT_MICROS;
+			} else if (s_ele.logicalType.TIMESTAMP.unit.__isset.NANOS) {
+				schema.type_info = ParquetExtraTypeInfo::UNIT_NS;
+			} else {
+				throw cxx::NotImplementedException("Unimplemented TIMESTAMP encoding - missing UNIT");
+			}
+			return make(TimestampLogicalType(schema.type_info, s_ele.logicalType.TIMESTAMP.isAdjustedToUTC));
+		} else if (s_ele.logicalType.__isset.TIME) {
+			if (s_ele.logicalType.TIME.unit.__isset.MILLIS) {
+				schema.type_info = ParquetExtraTypeInfo::UNIT_MS;
+			} else if (s_ele.logicalType.TIME.unit.__isset.MICROS) {
+				schema.type_info = ParquetExtraTypeInfo::UNIT_MICROS;
+			} else if (s_ele.logicalType.TIME.unit.__isset.NANOS) {
+				schema.type_info = ParquetExtraTypeInfo::UNIT_NS;
+			} else {
+				throw cxx::NotImplementedException("Unimplemented TIME encoding - missing UNIT");
+			}
+			return make(TimeLogicalType(schema.type_info, s_ele.logicalType.TIME.isAdjustedToUTC));
+		}
+	}
+	if (s_ele.__isset.converted_type) {
+		// Legacy NULL type, does no longer exist, but files are still around of course
+		if (static_cast<uint8_t>(s_ele.converted_type) == 24) {
+			return make(LogicalTypeId::SQLNULL);
+		}
+		auto require = [&](ParquetType::type expected, LogicalTypeId result, const char *message) {
+			if (s_ele.type != expected) {
+				throw cxx::IOException(message);
+			}
+			return make(result);
+		};
+		switch (s_ele.converted_type) {
+		case ConvertedType::INT_8:
+			return require(ParquetType::INT32, LogicalTypeId::TINYINT,
+			               "INT8 converted type can only be set for value of Type::INT32");
+		case ConvertedType::INT_16:
+			return require(ParquetType::INT32, LogicalTypeId::SMALLINT,
+			               "INT16 converted type can only be set for value of Type::INT32");
+		case ConvertedType::INT_32:
+			return require(ParquetType::INT32, LogicalTypeId::INTEGER,
+			               "INT32 converted type can only be set for value of Type::INT32");
+		case ConvertedType::INT_64:
+			return require(ParquetType::INT64, LogicalTypeId::BIGINT,
+			               "INT64 converted type can only be set for value of Type::INT32");
+		case ConvertedType::UINT_8:
+			return require(ParquetType::INT32, LogicalTypeId::UTINYINT,
+			               "UINT8 converted type can only be set for value of Type::INT32");
+		case ConvertedType::UINT_16:
+			return require(ParquetType::INT32, LogicalTypeId::USMALLINT,
+			               "UINT16 converted type can only be set for value of Type::INT32");
+		case ConvertedType::UINT_32:
+			return require(ParquetType::INT32, LogicalTypeId::UINTEGER,
+			               "UINT32 converted type can only be set for value of Type::INT32");
+		case ConvertedType::UINT_64:
+			return require(ParquetType::INT64, LogicalTypeId::UBIGINT,
+			               "UINT64 converted type can only be set for value of Type::INT64");
+		case ConvertedType::DATE:
+			return require(ParquetType::INT32, LogicalTypeId::DATE,
+			               "DATE converted type can only be set for value of Type::INT32");
+		case ConvertedType::TIMESTAMP_MICROS:
+			schema.type_info = ParquetExtraTypeInfo::UNIT_MICROS;
+			return require(ParquetType::INT64, LogicalTypeId::TIMESTAMP,
+			               "TIMESTAMP converted type can only be set for value of Type::INT64");
+		case ConvertedType::TIMESTAMP_MILLIS:
+			schema.type_info = ParquetExtraTypeInfo::UNIT_MS;
+			return require(ParquetType::INT64, LogicalTypeId::TIMESTAMP,
+			               "TIMESTAMP converted type can only be set for value of Type::INT64");
+		case ConvertedType::DECIMAL:
+			if (!s_ele.__isset.precision || !s_ele.__isset.scale) {
+				throw cxx::IOException("DECIMAL requires a length and scale specifier!");
+			}
+			if (s_ele.precision < 1 || s_ele.scale < 0 || s_ele.scale > s_ele.precision) {
+				Throw<cxx::IOException>("Invalid DECIMAL precision %d and scale %d", s_ele.precision, s_ele.scale);
+			}
+			schema.type_scale = static_cast<uint32_t>(s_ele.scale);
+			switch (s_ele.type) {
+			case ParquetType::BYTE_ARRAY:
+			case ParquetType::FIXED_LEN_BYTE_ARRAY:
+				schema.type_info = ParquetExtraTypeInfo::DECIMAL_BYTE_ARRAY;
+				break;
+			case ParquetType::INT32:
+				schema.type_info = ParquetExtraTypeInfo::DECIMAL_INT32;
+				break;
+			case ParquetType::INT64:
+				schema.type_info = ParquetExtraTypeInfo::DECIMAL_INT64;
+				break;
+			default:
+				throw cxx::IOException(
+				    "DECIMAL converted type can only be set for value of Type::(FIXED_LEN_)BYTE_ARRAY/INT32/INT64");
+			}
+			return Types::Decimal(factory, static_cast<uint32_t>(s_ele.precision), static_cast<uint32_t>(s_ele.scale));
+		case ConvertedType::UTF8:
+		case ConvertedType::ENUM:
+			switch (s_ele.type) {
+			case ParquetType::BYTE_ARRAY:
+			case ParquetType::FIXED_LEN_BYTE_ARRAY:
+				return make(LogicalTypeId::VARCHAR);
+			default:
+				throw cxx::IOException("UTF8 converted type can only be set for Type::(FIXED_LEN_)BYTE_ARRAY");
+			}
+		case ConvertedType::TIME_MILLIS:
+			schema.type_info = ParquetExtraTypeInfo::UNIT_MS;
+			return require(ParquetType::INT32, LogicalTypeId::TIME,
+			               "TIME_MILLIS converted type can only be set for value of Type::INT32");
+		case ConvertedType::TIME_MICROS:
+			schema.type_info = ParquetExtraTypeInfo::UNIT_MICROS;
+			return require(ParquetType::INT64, LogicalTypeId::TIME,
+			               "TIME_MICROS converted type can only be set for value of Type::INT64");
+		case ConvertedType::INTERVAL:
+			if (s_ele.type != ParquetType::FIXED_LEN_BYTE_ARRAY || s_ele.type_length != 12) {
+				throw cxx::DataCorruptionException(
+				    "INTERVAL converted type can only be set for value of Type::FIXED_LEN_BYTE_ARRAY of length 12");
+			}
+			return make(LogicalTypeId::INTERVAL);
+		case ConvertedType::JSON:
+			return Types::JSON(factory);
+		case ConvertedType::MAP:
+		case ConvertedType::MAP_KEY_VALUE:
+		case ConvertedType::LIST:
+		case ConvertedType::BSON:
+		default:
+			Throw<cxx::IOException>("Unsupported converted type (%d)", static_cast<int32_t>(s_ele.converted_type));
+		}
+	}
+	// no converted type set: use the default type for each physical type
+	switch (s_ele.type) {
+	case ParquetType::BOOLEAN:
+		return make(LogicalTypeId::BOOLEAN);
+	case ParquetType::INT32:
+		return make(LogicalTypeId::INTEGER);
+	case ParquetType::INT64:
+		return make(LogicalTypeId::BIGINT);
+	case ParquetType::INT96:
+		// the metadata functions read INT96 with the default int96_as, as a TIMESTAMP
+		schema.type_info = ParquetExtraTypeInfo::IMPALA_TIMESTAMP;
+		return make(LogicalTypeId::TIMESTAMP);
+	case ParquetType::FLOAT:
+		return make(LogicalTypeId::FLOAT);
+	case ParquetType::DOUBLE:
+		return make(LogicalTypeId::DOUBLE);
+	case ParquetType::BYTE_ARRAY:
+	case ParquetType::FIXED_LEN_BYTE_ARRAY:
+		if (options.binary_as_string) {
+			return make(LogicalTypeId::VARCHAR);
+		}
+		return make(LogicalTypeId::BLOB);
+	default:
+		return make(LogicalTypeId::INVALID);
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// Schema
+//===--------------------------------------------------------------------===//
+ParquetColumnSchema ParquetFile::ParseColumnSchema(const SchemaElement &s_ele, idx_t max_define, idx_t max_repeat,
+                                                   idx_t schema_index, idx_t column_index) {
+	ParquetColumnSchema res;
+	res.name = s_ele.name;
+	res.max_define = max_define;
+	res.max_repeat = max_repeat;
+	res.schema_index = schema_index;
+	res.column_index = column_index;
+	res.schema_type = ParquetColumnSchemaType::COLUMN;
+	res.type = DeriveLogicalType(*factory, s_ele, res);
+	return res;
+}
+
+ParquetColumnSchema ParquetFile::FromChildSchemas(const string &name, LogicalType type, idx_t max_define,
+                                                  idx_t max_repeat, idx_t schema_index, idx_t column_index,
+                                                  vector<ParquetColumnSchema> &&children,
+                                                  ParquetColumnSchemaType schema_type) {
+	ParquetColumnSchema res;
+	res.name = name;
+	res.max_define = max_define;
+	res.max_repeat = max_repeat;
+	res.schema_index = schema_index;
+	res.column_index = column_index;
+	res.schema_type = schema_type;
+	res.type = std::move(type);
+	res.children = std::move(children);
+	return res;
+}
+
+bool ParquetFile::IsGeometryType(const SchemaElement &s_ele, idx_t depth, string &crs, bool &is_geography) const {
+	is_geography = false;
+	const auto is_blob = s_ele.__isset.type && s_ele.type == ParquetType::BYTE_ARRAY;
+	if (!is_blob) {
+		return false;
+	}
+	if (s_ele.__isset.logicalType && s_ele.logicalType.__isset.GEOMETRY) {
+		if (s_ele.logicalType.GEOMETRY.__isset.crs) {
+			crs = s_ele.logicalType.GEOMETRY.crs;
+		}
+		return true;
+	}
+	if (s_ele.__isset.logicalType && s_ele.logicalType.__isset.GEOGRAPHY) {
+		is_geography = true;
+		if (s_ele.logicalType.GEOGRAPHY.__isset.crs) {
+			crs = s_ele.logicalType.GEOGRAPHY.crs;
+		}
+		return true;
+	}
+	// GeoParquet columns are at the root of the schema, and listed in the "geo" metadata
+	auto &geo_metadata = metadata->geo_metadata;
+	if (depth != 1 || !geo_metadata || !s_ele.__isset.type) {
+		return false;
+	}
+	auto entry = geo_metadata->columns.find(s_ele.name);
+	if (entry == geo_metadata->columns.end()) {
+		return false;
+	}
+	crs = entry->second.projjson;
+	is_geography = entry->second.is_geography;
+	return true;
+}
+
+static bool IsVariantType(const vector<ParquetColumnSchema> &children) {
+	if (children.size() < 2) {
+		return false;
+	}
+	// some writers mix up the order of 'metadata' and 'value'
+	if (children[0].name != "metadata" && children[1].name != "metadata") {
+		return false;
+	}
+	if (children[0].name != "value" && children[1].name != "value") {
+		return false;
+	}
+	if (children[0].parquet_type != ParquetType::BYTE_ARRAY) {
+		return false;
+	}
+	if (children[1].parquet_type != ParquetType::BYTE_ARRAY) {
+		return false;
+	}
+	if (children.size() == 3) {
+		auto &typed_value = children[2];
+		if (typed_value.name != "typed_value") {
+			return false;
+		}
+		throw cxx::NotImplementedException("Shredded Variants are not supported yet");
+	} else if (children.size() != 2) {
+		return false;
+	}
+	return true;
+}
+
+static constexpr idx_t MAX_PARQUET_SCHEMA_DEPTH = 500;
+
+static bool IsVariantBinaryColumn(const ParquetColumnSchema &schema) {
+	const auto is_binary = schema.TypeId() == LogicalTypeId::BLOB || schema.TypeId() == LogicalTypeId::VARCHAR;
+	return schema.children.empty() && schema.parquet_type == ParquetType::BYTE_ARRAY && is_binary &&
+	       schema.schema_type == ParquetColumnSchemaType::COLUMN;
+}
+
+static const ParquetColumnSchema *FindNonBinaryShreddedValue(const ParquetColumnSchema &typed_value) {
+	if (typed_value.TypeId() != LogicalTypeId::STRUCT && typed_value.TypeId() != LogicalTypeId::LIST) {
+		return nullptr;
+	}
+	for (auto &group : typed_value.children) {
+		for (auto &child : group.children) {
+			if (child.name == "value" && !IsVariantBinaryColumn(child)) {
+				return &child;
+			}
+			if (child.name == "typed_value") {
+				auto shredded_value = FindNonBinaryShreddedValue(child);
+				if (shredded_value) {
+					return shredded_value;
+				}
+			}
+		}
+	}
+	return nullptr;
+}
+
+struct ParquetFile::ParseSchemaFrame {
+	ParseSchemaFrame(idx_t schema_idx, idx_t depth, idx_t max_define, idx_t max_repeat,
+	                 FieldRepetitionType::type repetition_type, idx_t num_children)
+	    : schema_idx(schema_idx), depth(depth), max_define(max_define), max_repeat(max_repeat),
+	      repetition_type(repetition_type), num_children(num_children) {
+	}
+
+	idx_t schema_idx;
+	idx_t depth;
+	idx_t max_define;
+	idx_t max_repeat;
+	FieldRepetitionType::type repetition_type;
+	idx_t num_children;
+	vector<ParquetColumnSchema> child_schemas;
+};
+
+bool ParquetFile::ParseSchemaElement(idx_t depth, idx_t max_define, idx_t max_repeat, idx_t schema_idx,
+                                     idx_t &next_file_idx, vector<ParseSchemaFrame> &frames,
+                                     ParquetColumnSchema &result) {
+	auto &file_meta_data = GetFileMetadata();
+	auto &factory = *this->factory;
+	if (depth > MAX_PARQUET_SCHEMA_DEPTH) {
+		Throw<cxx::InvalidInputException>(
+		    "Malformed Parquet schema in file \"%s\": the schema is nested more than %llu levels deep", path,
+		    static_cast<unsigned long long>(MAX_PARQUET_SCHEMA_DEPTH));
+	}
+	if (schema_idx >= file_meta_data.schema.size()) {
+		Throw<cxx::InvalidInputException>("Malformed Parquet schema in file \"%s\": invalid schema index %llu", path,
+		                                  static_cast<unsigned long long>(schema_idx));
+	}
+	auto &s_ele = file_meta_data.schema[schema_idx];
+
+	auto repetition_type = FieldRepetitionType::REQUIRED;
+	if (s_ele.__isset.repetition_type && schema_idx > 0) {
+		repetition_type = s_ele.repetition_type;
+	}
+	if (repetition_type != FieldRepetitionType::REQUIRED) {
+		max_define++;
+	}
+	if (repetition_type == FieldRepetitionType::REPEATED) {
+		max_repeat++;
+	}
+
+	string crs;
+	bool is_geography = false;
+	if (IsGeometryType(s_ele, depth, crs, is_geography)) {
+		auto target_type = Types::Geometry(factory, is_geography, crs);
+		vector<ParquetColumnSchema> geometry_child;
+		geometry_child.emplace_back(ParseColumnSchema(s_ele, max_define, max_repeat, schema_idx, next_file_idx));
+		result = FromChildSchemas(s_ele.name, std::move(target_type), max_define, max_repeat, schema_idx,
+		                          next_file_idx++, std::move(geometry_child), ParquetColumnSchemaType::GEOMETRY);
+		return false;
+	}
+
+	// nodes without a type are groups; non-standard files may set both type and num_children
+	bool is_inner_node = !s_ele.__isset.type || (s_ele.__isset.num_children && s_ele.num_children > 0);
+	if (is_inner_node && s_ele.__isset.type) {
+		is_inner_node = s_ele.__isset.num_children && s_ele.num_children > 0;
+	}
+
+	if (is_inner_node) {
+		idx_t num_children = 0;
+		if (s_ele.__isset.num_children) {
+			if (s_ele.num_children < 0) {
+				Throw<cxx::InvalidInputException>(
+				    "Failed to read Parquet file \"%s\": schema element has negative number of children", path);
+			}
+			num_children = static_cast<idx_t>(s_ele.num_children);
+		}
+		frames.emplace_back(schema_idx, depth, max_define, max_repeat, repetition_type, num_children);
+		return true;
+	}
+	if (!s_ele.__isset.type) {
+		Throw<cxx::InvalidInputException>(
+		    "Node '%s' has neither num_children nor type set - this violates the Parquet spec (corrupted file)",
+		    string(s_ele.name));
+	}
+	result = ParseColumnSchema(s_ele, max_define, max_repeat, schema_idx, next_file_idx++);
+	if (s_ele.repetition_type == FieldRepetitionType::REPEATED) {
+		auto list_type = Types::List(factory, result.GetType());
+		vector<ParquetColumnSchema> list_child;
+		list_child.push_back(std::move(result));
+		result = FromChildSchemas(s_ele.name, std::move(list_type), max_define, max_repeat, schema_idx, next_file_idx,
+		                          std::move(list_child));
+	}
+	return false;
+}
+
+ParquetColumnSchema ParquetFile::FinishSchemaElement(ParseSchemaFrame &frame, idx_t next_file_idx) {
+	auto &file_meta_data = GetFileMetadata();
+	auto &factory = *this->factory;
+	const auto this_idx = frame.schema_idx;
+	const auto max_define = frame.max_define;
+	const auto max_repeat = frame.max_repeat;
+	auto &s_ele = file_meta_data.schema[this_idx];
+	auto &child_schemas = frame.child_schemas;
+
+	// rename children with case-insensitive duplicate names by appending _1, _2 etc.
+	std::unordered_map<string, idx_t> name_collision_count;
+	for (auto &child_schema : child_schemas) {
+		auto col_name = child_schema.name;
+		while (name_collision_count.find(StringUtil::Lower(col_name)) != name_collision_count.end()) {
+			auto &count = name_collision_count[StringUtil::Lower(col_name)];
+			count += 1;
+			col_name = col_name + "_" + std::to_string(count);
+		}
+		child_schema.name = col_name;
+		name_collision_count[StringUtil::Lower(col_name)] = 0;
+	}
+
+	bool is_repeated = frame.repetition_type == FieldRepetitionType::REPEATED;
+	const bool is_list = s_ele.__isset.converted_type && s_ele.converted_type == ConvertedType::LIST;
+	const bool is_map = s_ele.__isset.converted_type && s_ele.converted_type == ConvertedType::MAP;
+	bool is_map_kv = s_ele.__isset.converted_type && s_ele.converted_type == ConvertedType::MAP_KEY_VALUE;
+	bool is_variant = s_ele.__isset.logicalType && s_ele.logicalType.__isset.VARIANT == true;
+	if (!is_variant && options.variant_legacy_encoding && IsVariantType(child_schemas)) {
+		is_variant = true;
+	}
+	if (is_variant) {
+		if (child_schemas.size() < 2) {
+			Throw<cxx::DataCorruptionException>("Failed to read Parquet file \"%s\": VARIANT column \"%s\" must have "
+			                                    "a 'metadata' and a 'value' column",
+			                                    path, string(s_ele.name));
+		}
+		for (auto &child_schema : child_schemas) {
+			if (child_schema.name != "metadata" && child_schema.name != "value") {
+				if (FindNonBinaryShreddedValue(child_schema)) {
+					Throw<cxx::DataCorruptionException>(
+					    "Failed to read Parquet file \"%s\": the 'value' column of a shredded field of VARIANT "
+					    "column \"%s\" must be a binary BYTE_ARRAY column",
+					    path, string(s_ele.name));
+				}
+				continue;
+			}
+			if (!IsVariantBinaryColumn(child_schema)) {
+				Throw<cxx::DataCorruptionException>("Failed to read Parquet file \"%s\": the '%s' column of VARIANT "
+				                                    "column \"%s\" must be a binary BYTE_ARRAY column",
+				                                    path, child_schema.name, string(s_ele.name));
+			}
+		}
+	}
+
+	if (!is_map_kv && this_idx > 0) {
+		// a group whose parent is a MAP with one child holds the key/value pairs
+		auto &p_ele = file_meta_data.schema[this_idx - 1];
+		bool parent_is_map = p_ele.__isset.converted_type && p_ele.converted_type == ConvertedType::MAP;
+		bool parent_has_children = p_ele.__isset.num_children && p_ele.num_children == 1;
+		is_map_kv = parent_is_map && parent_has_children;
+	}
+
+	if (is_map_kv) {
+		if (child_schemas.size() != 2) {
+			throw cxx::IOException("MAP_KEY_VALUE requires two children");
+		}
+		if (!is_repeated) {
+			throw cxx::IOException("MAP_KEY_VALUE needs to be repeated");
+		}
+		auto result_type = Types::Map(factory, child_schemas[0].GetType(), child_schemas[1].GetType());
+		auto entry_type =
+		    Types::Struct(factory, {{"key", &child_schemas[0].GetType()}, {"value", &child_schemas[1].GetType()}});
+		vector<ParquetColumnSchema> map_children;
+		map_children.emplace_back(FromChildSchemas(s_ele.name, std::move(entry_type), max_define - 1, max_repeat - 1,
+		                                           this_idx, next_file_idx, std::move(child_schemas)));
+		return FromChildSchemas(s_ele.name, std::move(result_type), max_define, max_repeat, this_idx, next_file_idx,
+		                        std::move(map_children));
+	}
+	ParquetColumnSchema result;
+	if (child_schemas.size() > 1 || (!is_list && !is_map && !is_repeated)) {
+		LogicalType result_type = [&]() {
+			if (is_variant) {
+				return factory.ParseType("VARIANT");
+			}
+			vector<std::pair<string, const LogicalType *>> struct_types;
+			for (auto &child_schema : child_schemas) {
+				struct_types.emplace_back(child_schema.name, &child_schema.GetType());
+			}
+			return Types::Struct(factory, struct_types);
+		}();
+		auto schema_type = is_variant ? ParquetColumnSchemaType::VARIANT : ParquetColumnSchemaType::COLUMN;
+		result = FromChildSchemas(s_ele.name, std::move(result_type), max_define, max_repeat, this_idx, next_file_idx,
+		                          std::move(child_schemas), schema_type);
+	} else if (child_schemas.empty()) {
+		Throw<cxx::InvalidInputException>("Failed to read Parquet file \"%s\": schema element has no children", path);
+	} else {
+		// a group with a single child is pulled up
+		result = std::move(child_schemas[0]);
+		result.name = s_ele.name;
+	}
+	if (is_repeated) {
+		auto list_type = Types::List(factory, result.GetType());
+		vector<ParquetColumnSchema> list_child;
+		list_child.push_back(std::move(result));
+		result = FromChildSchemas(s_ele.name, std::move(list_type), max_define, max_repeat, this_idx, next_file_idx,
+		                          std::move(list_child));
+	}
+	result.parent_schema_index = this_idx;
+	return result;
+}
+
+ParquetColumnSchema ParquetFile::ParseSchemaTree(idx_t &next_schema_idx, idx_t &next_file_idx) {
+	vector<ParseSchemaFrame> frames;
+	ParquetColumnSchema root;
+	if (!ParseSchemaElement(0, 0, 0, next_schema_idx, next_file_idx, frames, root)) {
+		return root;
+	}
+	while (true) {
+		auto &frame = frames.back();
+		if (frame.child_schemas.size() < frame.num_children) {
+			next_schema_idx++;
+			ParquetColumnSchema child;
+			auto depth = frame.depth + 1;
+			auto max_define = frame.max_define;
+			auto max_repeat = frame.max_repeat;
+			// the frame may move when the child opens a frame of its own
+			if (!ParseSchemaElement(depth, max_define, max_repeat, next_schema_idx, next_file_idx, frames, child)) {
+				frames.back().child_schemas.push_back(std::move(child));
+			}
+			continue;
+		}
+		auto schema = FinishSchemaElement(frame, next_file_idx);
+		frames.pop_back();
+		if (frames.empty()) {
+			return schema;
+		}
+		frames.back().child_schemas.push_back(std::move(schema));
+	}
+}
+
+void ParquetFile::ParseRootSchema() {
+	auto &file_meta_data = GetFileMetadata();
+	if (file_meta_data.__isset.encryption_algorithm && file_meta_data.encryption_algorithm.__isset.AES_GCM_CTR_V1) {
+		Throw<cxx::InvalidInputException>(
+		    "File '%s' is encrypted with AES_GCM_CTR_V1, but only AES_GCM_V1 is supported", path);
+	}
+	if (file_meta_data.schema.size() < 2) {
+		Throw<cxx::InvalidInputException>(
+		    "Failed to read Parquet file '%s': Need at least one non-root column in the file", path);
+	}
+	if (file_meta_data.schema[0].num_children == 0) {
+		Throw<cxx::IOException>("Failed to read Parquet file \"%s\": root schema element has no children", path);
+	}
+	idx_t next_schema_idx = 0;
+	idx_t next_file_idx = 0;
+	auto root = ParseSchemaTree(next_schema_idx, next_file_idx);
+	if (root.TypeId() != LogicalTypeId::STRUCT) {
+		Throw<cxx::InvalidInputException>(
+		    "Failed to read Parquet file \"%s\": Root element of Parquet file must be a struct", path);
+	}
+	if (next_schema_idx != file_meta_data.schema.size() - 1) {
+		Throw<cxx::InvalidInputException>(
+		    "Failed to read Parquet file \"%s\": schema has elements that are not part of the schema tree", path);
+	}
+	if (!file_meta_data.row_groups.empty() && next_file_idx != file_meta_data.row_groups[0].columns.size()) {
+		Throw<cxx::InvalidInputException>("Failed to read Parquet file \"%s\": row group does not have enough columns",
+		                                  path);
+	}
+	root_schema = make_uniq<ParquetColumnSchema>(std::move(root));
+}
+
+idx_t ParquetFile::GetIntervalBloomFilterVersion() const {
+	return parquet_v2::GetIntervalBloomFilterVersion(GetFileMetadata());
+}
+
+//===--------------------------------------------------------------------===//
+// Strings
+//===--------------------------------------------------------------------===//
+static bool UTF8ExtraBytes(const char *s, idx_t len, idx_t &i, int nextra_bytes, int mask, int utf8char) {
+	if ((len - i) < static_cast<idx_t>(nextra_bytes + 1)) {
+		return false;
+	}
+	for (int j = 0; j < nextra_bytes; j++) {
+		int c = static_cast<unsigned char>(s[++i]);
+		if ((c & 0xC0) != 0x80) {
+			return false;
+		}
+		utf8char = (utf8char << 6) | (c & 0x3F);
+	}
+	if ((utf8char & mask) == 0) {
+		return false;
+	}
+	if (utf8char > 0x10FFFF) {
+		return false;
+	}
+	if ((utf8char & 0x1FFF800) == 0xD800) {
+		return false;
+	}
+	return true;
+}
+
+bool StringIsValidUTF8(const char *s, idx_t len) {
+	for (idx_t i = 0; i < len; i++) {
+		int c = static_cast<unsigned char>(s[i]);
+		if ((c & 0x80) == 0) {
+			continue;
+		}
+		bool valid;
+		if ((c & 0xE0) == 0xC0) {
+			valid = UTF8ExtraBytes(s, len, i, 1, 0x000780, c & 0x1F);
+		} else if ((c & 0xF0) == 0xE0) {
+			valid = UTF8ExtraBytes(s, len, i, 2, 0x00F800, c & 0x0F);
+		} else if ((c & 0xF8) == 0xF0) {
+			valid = UTF8ExtraBytes(s, len, i, 3, 0x1F0000, c & 0x07);
+		} else {
+			valid = false;
+		}
+		if (!valid) {
+			return false;
+		}
+	}
+	return true;
+}
+
+string BlobToString(const string &blob) {
+	static constexpr const char *HEX_TABLE = "0123456789ABCDEF";
+	string result;
+	result.reserve(blob.size());
+	for (auto ch : blob) {
+		auto c = static_cast<uint8_t>(ch);
+		if (c >= 32 && c <= 126 && c != '\\' && c != '\'' && c != '"') {
+			result += static_cast<char>(c);
+		} else {
+			result += '\\';
+			result += 'x';
+			result += HEX_TABLE[c >> 4];
+			result += HEX_TABLE[c & 0x0F];
+		}
+	}
+	return result;
+}
+
+} // namespace parquet_v2
+} // namespace duckdb

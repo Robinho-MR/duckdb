@@ -78,7 +78,7 @@ if(TARGET shell)
 endif()
 
 if(${ENABLE_UNITTEST_CPP_TESTS})
-  if(TARGET parquet_extension)
+  if(TARGET parquet_extension AND NOT DUCKDB_PARQUET_V2)
     duckdb_add_test_bundle(parquet_dbp_tests SOURCES
                            parquet/test_dbp_decoder.cpp)
     target_include_directories(
