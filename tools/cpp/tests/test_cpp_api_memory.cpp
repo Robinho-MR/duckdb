@@ -2,7 +2,10 @@
 #include "duckdb_cpp.hpp"
 #include "duckdb_v2.h"
 #include "test_cpp_api.hpp"
+#include "test_helpers.hpp"
 
+#include <cstring>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -104,7 +107,172 @@ void MetricsCb(TableFunction::MetricsInput &input) {
 	input.SetMetric("operator.bytes_scanned", 123);
 }
 
+// cpp_buffer(): runs `buffer_scenario` with the context of its bind, and produces no rows.
+std::function<void(const Context &)> buffer_scenario;
+
+void BufferBind(TableFunction::BindInput &input) {
+	input.AddResultColumn("i", input.GetContext().GetFactory().ParseType("BIGINT"));
+	if (buffer_scenario) {
+		buffer_scenario(input.GetContext());
+	}
+}
+
+void RegisterBuffer(Connection &conn) {
+	auto function = TableFunction::Create(conn.GetFactory());
+	function.SetName("cpp_buffer");
+	function.SetBindCallback(BufferBind).SetExecCallback(MetricsExec);
+	conn.Register(function);
+}
+
+int64_t TagUsage(Connection &conn, const std::string &tag) {
+	auto result = conn.Execute("SELECT coalesce(sum(memory_usage_bytes), 0)::BIGINT FROM duckdb_memory() "
+	                           "WHERE tag = '" +
+	                           tag + "'");
+	auto chunk = result.FetchChunk();
+	REQUIRE(chunk);
+	auto view = chunk.GetVector(0).GetView();
+	return view.Data<int64_t>()[view.SelAt(0)];
+}
+
+bool Matches(const uint8_t *data, idx_t size, idx_t location) {
+	for (idx_t i = 0; i < size; i++) {
+		if (data[i] != static_cast<uint8_t>((location + i) * 13)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 } // namespace
+
+TEST_CASE("Stable C++API: buffer blocks and ManagedBuffer", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	conn.Execute("SET threads = 1").Drain();
+	RegisterBuffer(conn);
+
+	std::unique_ptr<BufferBlock> kept;
+	std::vector<idx_t> capacities;
+	bool contents_kept = false;
+	bool rejected_tag = false;
+	std::vector<bool> checks;
+	buffer_scenario = [&](const Context &context) {
+		auto allocation = context.AllocateBuffer(MemoryTag::PARQUET_READER, 1000);
+		std::memset(allocation.pin.Data(), 7, 1000);
+		kept = std::unique_ptr<BufferBlock>(new BufferBlock(std::move(allocation.block)));
+
+		ManagedBuffer buffer(MemoryTag::PARQUET_READER);
+		checks.push_back(buffer.Data() == nullptr);
+		auto data = buffer.Resize(context, 1000);
+		capacities.push_back(buffer.Capacity());
+		std::memset(data, 5, 1000);
+		buffer.Unpin();
+		checks.push_back(buffer.Data() == nullptr);
+		buffer.Pin();
+		contents_kept = buffer.Data()[999] == 5;
+		// within the capacity of a pinned buffer, nothing is reallocated
+		checks.push_back(buffer.Resize(context, 10) == buffer.Data());
+		buffer.Resize(context, 5000);
+		capacities.push_back(buffer.Capacity());
+		buffer.Unpin();
+		buffer.Resize(context, 100);
+		capacities.push_back(buffer.Capacity());
+		buffer.Reset();
+		checks.push_back(buffer.Capacity() == 0);
+		try {
+			context.AllocateBuffer(MemoryTag::INVALID, 10);
+		} catch (InvalidInputException &) {
+			rejected_tag = true;
+		}
+	};
+	conn.Execute("SELECT * FROM cpp_buffer()").Drain();
+	buffer_scenario = nullptr;
+	REQUIRE(capacities == std::vector<idx_t> {1024, 8192, 128});
+	REQUIRE(contents_kept);
+	REQUIRE(rejected_tag);
+	REQUIRE(checks == std::vector<bool> {true, true, true, true});
+
+	// the block outlives its query; unpinned, it is still listed until it is destroyed
+	REQUIRE(kept);
+	{
+		auto pin = kept->Pin();
+		REQUIRE(pin.Size() >= 1000);
+		REQUIRE(pin.Data()[0] == 7);
+		REQUIRE(pin.Data()[999] == 7);
+		REQUIRE(TagUsage(conn, "PARQUET_READER") >= 1000);
+	}
+	kept.reset();
+	REQUIRE(TagUsage(conn, "PARQUET_READER") == 0);
+
+	// a block that does not fit fails with out of memory
+	conn.Execute("SET memory_limit = '20MB'").Drain();
+	buffer_scenario = [&](const Context &context) {
+		context.AllocateBuffer(MemoryTag::EXTENSION, 100000000);
+	};
+	REQUIRE_THROWS_MATCHES(conn.Execute("SELECT * FROM cpp_buffer()").Drain(), Exception,
+	                       HasErrorCode(DUCKDB_V2_ERROR_RESOURCE_OUT_OF_MEMORY));
+	buffer_scenario = nullptr;
+}
+
+TEST_CASE("Stable C++API: pinned file reads", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	conn.Execute("SET threads = 1").Drain();
+	conn.Execute("SET cache_local_files = true").Drain();
+	RegisterBuffer(conn);
+	auto fs = conn.GetFileSystem();
+	auto path = duckdb::TestCreatePath("cpp_pinned_read.bin");
+	constexpr idx_t FILE_SIZE = 1 << 20;
+	{
+		std::vector<uint8_t> bytes(FILE_SIZE);
+		for (idx_t i = 0; i < FILE_SIZE; i++) {
+			bytes[i] = static_cast<uint8_t>(i * 13);
+		}
+		auto file = fs.OpenFile(path, {FileFlags::WRITE, FileFlags::FILE_CREATE_NEW});
+		REQUIRE(file.Write(bytes.data(), bytes.size()) == bytes.size());
+	}
+
+	for (bool cached : {true, false}) {
+		std::vector<FileFlags> flags {FileFlags::READ};
+		if (cached) {
+			flags.push_back(FileFlags::EXTERNAL_FILE_CACHE);
+		}
+		auto file = fs.OpenFile(path, flags);
+		REQUIRE(!file.GetCacheState(0, 4096).fully_cached);
+
+		// two separate reads, then one across both: from the cache that may come back in several parts
+		auto first = file.ReadPinned(4096, 0, MemoryTag::PARQUET_READER);
+		auto second = file.ReadPinned(4096, 4096, MemoryTag::PARQUET_READER);
+		REQUIRE(first.Size() == 4096);
+		REQUIRE(second.Size() == 4096);
+		auto state = file.GetCacheState(0, 8192);
+		REQUIRE(state.fully_cached == cached);
+		REQUIRE((state.cached_block_count > 0) == cached);
+		auto both = file.ReadPinned(8192, 0, MemoryTag::PARQUET_READER);
+		REQUIRE(both.Size() == 8192);
+		REQUIRE(both.PartCount() >= 1);
+		if (!cached) {
+			REQUIRE(both.PartCount() == 1);
+		}
+		bool contiguous_ok = false;
+		buffer_scenario = [&](const Context &context) {
+			ManagedBuffer scratch(MemoryTag::PARQUET_READER);
+			contiguous_ok = Matches(both.Contiguous(context, scratch), 8192, 0);
+		};
+		conn.Execute("SELECT * FROM cpp_buffer()").Drain();
+		buffer_scenario = nullptr;
+		REQUIRE(contiguous_ok);
+		for (idx_t i = 0; i < both.PartCount(); i++) {
+			REQUIRE(both.GetPart(i).data != nullptr);
+		}
+		REQUIRE((TagUsage(conn, "PARQUET_READER") > 0) == !cached);
+
+		// the end of the file clamps the read
+		REQUIRE(file.ReadPinned(100, FILE_SIZE - 10, MemoryTag::PARQUET_READER).Size() == 10);
+		REQUIRE(file.ReadPinned(100, FILE_SIZE, MemoryTag::PARQUET_READER).PartCount() == 0);
+		REQUIRE_THROWS_MATCHES(both.GetPart(both.PartCount()), Exception, HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
+	}
+}
 
 TEST_CASE("Stable C++API: reserve memory", "[cpp_api]") {
 	auto db = Instance(":memory:");

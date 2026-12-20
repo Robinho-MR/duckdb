@@ -2406,6 +2406,27 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_buffer_block_destroy)(duckdb_v2_buffer_block_handle *block);
+	DUCKDB_V2_ERROR(*duckdb_v2_buffer_block_pin)
+	(duckdb_v2_buffer_block_handle block, duckdb_v2_buffer_pin_handle *pin, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_buffer_pin_destroy)(duckdb_v2_buffer_pin_handle *pin);
+	DUCKDB_V2_ERROR(*duckdb_v2_buffer_pin_get_data)
+	(duckdb_v2_buffer_pin_handle pin, void **data, idx_t *size, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_buffer_allocate)
+	(duckdb_v2_context_handle context, DUCKDB_V2_MEMORY_TAG tag, idx_t size, duckdb_v2_buffer_block_handle *block,
+	 duckdb_v2_buffer_pin_handle *pin, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_file_get_cache_state)
+	(duckdb_v2_file_handle file, idx_t location, idx_t size, idx_t *cached_block_count, bool *fully_cached,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_file_read_pinned)
+	(duckdb_v2_file_handle file, idx_t size, idx_t location, DUCKDB_V2_MEMORY_TAG tag,
+	 duckdb_v2_pinned_file_range_handle *range, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_pinned_file_range_destroy)(duckdb_v2_pinned_file_range_handle *range);
+	DUCKDB_V2_ERROR(*duckdb_v2_pinned_file_range_get_part)
+	(duckdb_v2_pinned_file_range_handle range, idx_t index, const void **data, idx_t *size,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_pinned_file_range_get_part_count)
+	(duckdb_v2_pinned_file_range_handle range, idx_t *count, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5481,6 +5502,36 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_get_expected_column_type                                                         \
 	duckdb_ext_api.duckdb_v2_table_function_bind_get_expected_column_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_buffer_block_destroy duckdb_ext_api.duckdb_v2_buffer_block_destroy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_buffer_block_pin duckdb_ext_api.duckdb_v2_buffer_block_pin
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_buffer_pin_destroy duckdb_ext_api.duckdb_v2_buffer_pin_destroy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_buffer_pin_get_data duckdb_ext_api.duckdb_v2_buffer_pin_get_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_context_buffer_allocate duckdb_ext_api.duckdb_v2_context_buffer_allocate
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_file_get_cache_state duckdb_ext_api.duckdb_v2_file_get_cache_state
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_file_read_pinned duckdb_ext_api.duckdb_v2_file_read_pinned
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_pinned_file_range_destroy duckdb_ext_api.duckdb_v2_pinned_file_range_destroy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_pinned_file_range_get_part duckdb_ext_api.duckdb_v2_pinned_file_range_get_part
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_pinned_file_range_get_part_count duckdb_ext_api.duckdb_v2_pinned_file_range_get_part_count
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

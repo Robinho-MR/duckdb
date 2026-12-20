@@ -58,6 +58,14 @@ CachingFileHandle *CachingFileSystemWrapper::GetCachingHandleIfPossible(FileHand
 	return wrapper.caching_handle.get();
 }
 
+optional_ptr<CachingFileHandle> CachingFileSystemWrapper::TryGetCachingHandle(FileHandle &handle) {
+	// the wrapper only hands out its own handles: the files it does not cache are opened by the underlying system
+	if (handle.file_system.GetName() != "CachingFileSystemWrapper") {
+		return nullptr;
+	}
+	return handle.Cast<CachingFileHandleWrapper>().caching_handle.get();
+}
+
 CachingFileSystemWrapper::~CachingFileSystemWrapper() {
 }
 
