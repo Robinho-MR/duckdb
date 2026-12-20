@@ -566,6 +566,37 @@ void AnyColumnBindCb(duckdb_v2_function_bind_info_handle info, duckdb_v2_table_f
 	(void)rc;
 }
 
+// The code the LIST(ANY) column declaration below returned.
+DUCKDB_V2_ERROR list_any_column_rc = DUCKDB_V2_ERROR_NONE;
+
+// A bind callback that tries to declare a LIST(ANY) column: ANY nested in a type is no more data than ANY itself.
+void ListAnyColumnBindCb(duckdb_v2_function_bind_info_handle, duckdb_v2_table_function_bind_info_handle result,
+                         duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_factory_handle factory = nullptr;
+	duckdb_v2_context_get_factory(context, &factory, nullptr);
+	auto any = MakeTypeInCallback(context, DUCKDB_V2_LOGICAL_TYPE_ID_ANY, err);
+	if (!any) {
+		return;
+	}
+	duckdb_v2_value_handle any_value = nullptr;
+	auto rc = duckdb_v2_value_create_type(factory, any, &any_value, err);
+	duckdb_v2_logical_type_destroy(&any);
+	if (rc != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_logical_type_handle list_any = nullptr;
+	rc = duckdb_v2_factory_create_type_from_id(factory, DUCKDB_V2_LOGICAL_TYPE_ID_LIST, nullptr, nullptr, &any_value, 1,
+	                                           &list_any, err);
+	duckdb_v2_value_destroy(&any_value);
+	if (rc != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	std::string_view name_str = "x";
+	list_any_column_rc =
+	    duckdb_v2_table_function_bind_add_result_column(result, name_str.data(), name_str.size(), list_any, err);
+	duckdb_v2_logical_type_destroy(&list_any);
+}
+
 // ---------------------------------------------------------------------------
 // Progress
 // ---------------------------------------------------------------------------
@@ -779,12 +810,24 @@ TEST_CASE("V2 table: bind and exec errors propagate to the result", "[capi_v2][t
 	REQUIRE(TestRegisterTable(fx.conn, any_column, nullptr) == DUCKDB_V2_ERROR_NONE);
 	TestDestroyTable(&any_column);
 
+	auto list_any_column = MakeTable(fx.conn, "list_any_column");
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(list_any_column, ListAnyColumnBindCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_exec_callback(TestSourceOf(list_any_column), RangeExecCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(TestRegisterTable(fx.conn, list_any_column, nullptr) == DUCKDB_V2_ERROR_NONE);
+	TestDestroyTable(&list_any_column);
+
 	REQUIRE(QueryError(fx.conn, "SELECT * FROM bad_bind()").find("bind refused") != std::string::npos);
 	REQUIRE(QueryError(fx.conn, "SELECT * FROM bad_exec()").find("exec refused") != std::string::npos);
 	REQUIRE(QueryError(fx.conn, "SELECT * FROM no_columns()").find("result columns") != std::string::npos);
 	// The ANY column is rejected where it is declared, and the bind callback ignores the failure,
 	// so the scan fails for having declared nothing.
 	REQUIRE_FALSE(QueryError(fx.conn, "SELECT * FROM any_column()").empty());
+	// A LIST(ANY) column is rejected the same way.
+	list_any_column_rc = DUCKDB_V2_ERROR_NONE;
+	REQUIRE_FALSE(QueryError(fx.conn, "SELECT * FROM list_any_column()").empty());
+	REQUIRE(list_any_column_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
 }
 
 // ===========================================================================

@@ -1285,3 +1285,40 @@ TEST_CASE("Stable C++API: scalar function generic properties register a codec", 
 	REQUIRE(CollectInts(conn.Execute("SELECT count(*)::INTEGER FROM read_csv('" + path +
 	                                 "', compression = 'xor') WHERE b = 'world'")) == std::vector<int32_t> {1});
 }
+
+namespace {
+
+void ListLengthExec(ScalarFunction::ExecInput &input) {
+	auto list = input.GetArg(0);
+	auto result = input.GetResult();
+	auto *out = result.GetDataMutable<int32_t>();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		out[i] = static_cast<int32_t>(list.GetValue(i).GetChildCount());
+	}
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a LIST(ANY) parameter binds lists of any child type", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	const auto any = factory.CreateType(LogicalTypeId::ANY);
+	std::vector<TypeParam> params;
+	params.emplace_back(Value::Create(factory, any));
+	const auto list_any = factory.CreateType(LogicalTypeId::LIST, params);
+	REQUIRE(list_any.ToText() == "ANY[]");
+
+	auto function = ScalarFunction::Create(factory);
+	function.SetName("cpp_list_any_length").SetExecCallback(ListLengthExec);
+	function.GetSignature().AddParameter("l", list_any).SetReturnType(factory.ParseType("INTEGER"));
+	conn.Register(function);
+
+	REQUIRE(CollectInts(conn.Execute("SELECT cpp_list_any_length([1, 2, 3])")) == std::vector<int32_t> {3});
+	REQUIRE(CollectInts(conn.Execute("SELECT cpp_list_any_length(['a'])")) == std::vector<int32_t> {1});
+	REQUIRE(CollectInts(conn.Execute("SELECT cpp_list_any_length([{'x': 1}, {'x': 2}])")) == std::vector<int32_t> {2});
+
+	// data never takes a type holding ANY
+	REQUIRE_THROWS_WITH(Value::CreateNull(factory, list_any), Catch::Contains("ANY"));
+	REQUIRE_THROWS_WITH(Value::CreateList(factory, list_any), Catch::Contains("ANY"));
+}

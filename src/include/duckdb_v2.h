@@ -14775,9 +14775,10 @@ typedef enum DUCKDB_V2_LOGICAL_TYPE_ID {
  * BIT, BIGNUM, and UUID. ANY is accepted as well.
  *
  * ANY is a function-signature wildcard, constructible here so it can be passed to the function parameter and varargs
- * setters, as a fixed-arity ANY parameter or an ANY varargs type. Data-creating surfaces reject it: value and data
- * chunk creation, scalar and aggregate return types, table function result columns, cast source and target types, and
- * custom type registration.
+ * setters, as a fixed-arity ANY parameter or an ANY varargs type. Wrapped by value_create_type, it is also a type
+ * parameter, which builds signature types such as LIST(ANY) or MAP(ANY, ANY). Data-creating surfaces reject a type that
+ * is or contains ANY: value and data chunk creation, scalar and aggregate return types, table function result columns,
+ * cast source and target types, and custom type registration.
  *
  * With parameters, the id resolves to its canonical built-in type and binds through the same constructors as
  * factory_create_type_from_name, so the parameterized kinds construct here too:
@@ -18020,7 +18021,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_value_get_type(duckdb_v2_value_handle val
 /*!
  * Creates a NULL value of the given logical type.
  *
- * The logical type is borrowed and copied into the value, so the caller can destroy it independently.
+ * The logical type is borrowed and copied into the value, so the caller can destroy it independently. A type that is or
+ * contains ANY, such as LIST(ANY), returns ERROR_INPUT_INVALID: ANY only fits a function signature.
  *
  * history:
  * - unstable: v2.0.0
@@ -18347,7 +18349,10 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_value_create_double(duckdb_v2_factory_han
 /*!
  * Creates a TYPE value from a logical type.
  *
- * The logical type is borrowed and copied into the value, so the caller can destroy it independently.
+ * The logical type is borrowed and copied into the value, so the caller can destroy it independently. A TYPE value
+ * names a type without holding data of it, so the type may be or contain ANY. That is how ANY becomes the child of a
+ * signature type: passed to factory_create_type_from_id or factory_create_type_from_name, it builds LIST(ANY), MAP(ANY,
+ * ANY) or a STRUCT with ANY fields, for the function parameter and varargs setters.
  *
  * history:
  * - unstable: v2.0.0
@@ -18709,7 +18714,7 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_value_create_bignum(duckdb_v2_factory_han
  * The child type is the common type of the elements, resolved by the same rule a SQL list literal follows, and every
  * element is cast to it; a set with no common type surfaces the cast error. Pass child_type to name the type instead,
  * which is also how an empty list is built: with child_type NULL, an empty element array has no type to resolve and
- * returns ERROR_INPUT_INVALID.
+ * returns ERROR_INPUT_INVALID. A child_type that is or contains ANY returns ERROR_INPUT_INVALID.
  *
  * The elements are borrowed and copied in, and a NULL element becomes a typed NULL. The type is rebuilt from its child,
  * so an alias on the outer LIST type is not preserved; value_cast is the alias-preserving path.
@@ -18820,7 +18825,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_value_create_tuple(duckdb_v2_factory_hand
  *
  * The key and value types are the common types of the keys and of the values, resolved as for value_create_list, and
  * every entry is cast to them. Pass key_type and value_type to name them instead, which is also how an empty map is
- * built: with both NULL, empty key and value arrays have no types to resolve and return ERROR_INPUT_INVALID.
+ * built: with both NULL, empty key and value arrays have no types to resolve and return ERROR_INPUT_INVALID. A key or
+ * value type that is or contains ANY returns ERROR_INPUT_INVALID.
  *
  * Keys and values are borrowed and copied in, and the two arrays must be the same length. Keys must be non-NULL and
  * unique; both are enforced.
@@ -18937,6 +18943,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_value_variant_to_value(duckdb_v2_value_ha
  *
  * A connection's or callback's factory casts with that client's cast functions and settings (e.g. TimeZone). An
  * instance's factory supports only the built-in casts, with default settings.
+ *
+ * A target type that is or contains ANY returns ERROR_INPUT_INVALID.
  *
  * The input value and target type are borrowed. The returned value is caller-owned; destroy it via value_destroy.
  *
