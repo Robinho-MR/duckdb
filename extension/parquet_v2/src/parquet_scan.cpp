@@ -103,7 +103,15 @@ void ParquetScanBind(TableFunction::BindInput &input) {
 	auto &context = input.GetContext();
 	auto file_value = input.GetConstantArgument(0);
 	if (file_value.IsNull()) {
-		throw cxx::BinderException("read_parquet requires a non-NULL file name");
+		throw cxx::BinderException("read_single_parquet_file requires a non-NULL file name");
+	}
+	auto file_type = file_value.GetLogicalType();
+	auto file_type_id = file_type.GetTypeId();
+	if (file_type_id != LogicalTypeId::VARCHAR && file_type_id != LogicalTypeId::STRUCT &&
+	    file_type_id != LogicalTypeId::VARIANT) {
+		throw cxx::BinderException(
+		    "read_single_parquet_file reads a single file - given as a VARCHAR path or as a file struct, not as " +
+		    file_type.ToText());
 	}
 	ParquetScanBindData bind_data(context);
 	ParseOptions(input, bind_data.options);
@@ -454,6 +462,8 @@ void RegisterParquetScan(Extension &extension, Factory &factory) {
 		multi.SetName(name).SetSingleFileFunction(single).SetReaderType("Parquet").SetFileExtension("parquet");
 		extension.Register(multi);
 	}
+	// the single-file reader the multi-file functions above are built on
+	extension.Register(single);
 }
 
 } // namespace parquet_v2
