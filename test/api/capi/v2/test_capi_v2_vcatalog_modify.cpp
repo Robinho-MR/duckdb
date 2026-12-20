@@ -51,6 +51,8 @@ struct ModStore {
 	bool fail_sink = false;
 	//! The row count finalize reports for a delete, if not zero
 	idx_t delete_row_count = 0;
+	//! The rows inserted into "nested", which the store only counts
+	idx_t nested_rows = 0;
 };
 
 struct CatalogState {
@@ -60,6 +62,8 @@ struct CatalogState {
 	//! "keyed", identified by (shard, k), and "by_rowid", identified by its row id
 	duckdb_v2_vcatalog_entry_handle keyed = nullptr;
 	duckdb_v2_vcatalog_entry_handle by_rowid = nullptr;
+	//! "nested" (s STRUCT(a BIGINT) NOT NULL, l BIGINT[] NOT NULL), only inserted into
+	duckdb_v2_vcatalog_entry_handle nested = nullptr;
 };
 
 void DestroyCatalogState(void *ptr) {
@@ -67,6 +71,7 @@ void DestroyCatalogState(void *ptr) {
 	duckdb_v2_vcatalog_scan_destroy(&state->scan);
 	duckdb_v2_vcatalog_entry_destroy(&state->keyed);
 	duckdb_v2_vcatalog_entry_destroy(&state->by_rowid);
+	duckdb_v2_vcatalog_entry_destroy(&state->nested);
 	duckdb_v2_vcatalog_schema_destroy(&state->schema);
 	delete state;
 }
@@ -277,6 +282,9 @@ duckdb_v2_vcatalog_entry_handle BuildTable(duckdb_v2_factory_handle factory, Cat
 	}
 	if (rc == DUCKDB_V2_ERROR_NONE && identity == Identity::ROW_ID) {
 		rc = duckdb_v2_vcatalog_table_builder_set_row_id(builder, true, err);
+		if (rc == DUCKDB_V2_ERROR_NONE) {
+			rc = duckdb_v2_vcatalog_table_builder_set_column_not_null(builder, 1, err);
+		}
 	}
 	if (rc == DUCKDB_V2_ERROR_NONE) {
 		rc = duckdb_v2_vcatalog_table_builder_set_scan(builder, state.scan, err);
@@ -288,6 +296,37 @@ duckdb_v2_vcatalog_entry_handle BuildTable(duckdb_v2_factory_handle factory, Cat
 	duckdb_v2_vcatalog_table_builder_destroy(&builder);
 	duckdb_v2_logical_type_destroy(&bigint);
 	duckdb_v2_logical_type_destroy(&integer);
+	return table;
+}
+
+duckdb_v2_vcatalog_entry_handle BuildNestedTable(duckdb_v2_factory_handle factory, CatalogState &state,
+                                                 duckdb_v2_error_info_handle *err) {
+	duckdb_v2_vcatalog_table_builder_handle builder = nullptr;
+	std::string_view name = "nested";
+	if (duckdb_v2_vcatalog_table_builder_create(state.schema, name.data(), name.size(), &builder, err) !=
+	    DUCKDB_V2_ERROR_NONE) {
+		return nullptr;
+	}
+	const std::pair<std::string_view, std::string_view> columns[] = {{"s", "STRUCT(a BIGINT)"}, {"l", "BIGINT[]"}};
+	auto rc = DUCKDB_V2_ERROR_NONE;
+	for (idx_t i = 0; i < 2 && rc == DUCKDB_V2_ERROR_NONE; i++) {
+		duckdb_v2_logical_type_handle type = nullptr;
+		rc = duckdb_v2_factory_create_type_from_text(factory, columns[i].second.data(), columns[i].second.size(), &type,
+		                                             err);
+		if (rc == DUCKDB_V2_ERROR_NONE) {
+			rc = duckdb_v2_vcatalog_table_builder_add_column(builder, columns[i].first.data(), columns[i].first.size(),
+			                                                 type, err);
+		}
+		if (rc == DUCKDB_V2_ERROR_NONE) {
+			rc = duckdb_v2_vcatalog_table_builder_set_column_not_null(builder, i, err);
+		}
+		duckdb_v2_logical_type_destroy(&type);
+	}
+	duckdb_v2_vcatalog_entry_handle table = nullptr;
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		duckdb_v2_vcatalog_table_builder_build(&builder, &table, err);
+	}
+	duckdb_v2_vcatalog_table_builder_destroy(&builder);
 	return table;
 }
 
@@ -338,7 +377,11 @@ bool EnsureCatalog(duckdb_v2_vcatalog_database_handle database, duckdb_v2_contex
 		return false;
 	}
 	state.by_rowid = BuildTable(factory, state, "by_rowid", Identity::ROW_ID, err);
-	return state.by_rowid != nullptr;
+	if (!state.by_rowid) {
+		return false;
+	}
+	state.nested = BuildNestedTable(factory, state, err);
+	return state.nested != nullptr;
 }
 
 void SchemaFind(duckdb_v2_vcatalog_schema_find_info_handle info, duckdb_v2_vcatalog_database_handle database,
@@ -384,6 +427,8 @@ void TableFind(duckdb_v2_vcatalog_table_find_info_handle info, duckdb_v2_vcatalo
 		duckdb_v2_vcatalog_table_find_set_entry(info, state->keyed, err);
 	} else if (table_name == "by_rowid") {
 		duckdb_v2_vcatalog_table_find_set_entry(info, state->by_rowid, err);
+	} else if (table_name == "nested") {
+		duckdb_v2_vcatalog_table_find_set_entry(info, state->nested, err);
 	}
 }
 
@@ -391,8 +436,9 @@ void TableList(duckdb_v2_vcatalog_table_list_info_handle info, duckdb_v2_vcatalo
                duckdb_v2_vcatalog_transaction_handle, duckdb_v2_vcatalog_schema_handle, duckdb_v2_context_handle,
                duckdb_v2_error_info_handle *err) {
 	auto state = GetState(database, err);
-	if (state && duckdb_v2_vcatalog_table_list_add_entry(info, state->keyed, err) == DUCKDB_V2_ERROR_NONE) {
-		duckdb_v2_vcatalog_table_list_add_entry(info, state->by_rowid, err);
+	if (state && duckdb_v2_vcatalog_table_list_add_entry(info, state->keyed, err) == DUCKDB_V2_ERROR_NONE &&
+	    duckdb_v2_vcatalog_table_list_add_entry(info, state->by_rowid, err) == DUCKDB_V2_ERROR_NONE) {
+		duckdb_v2_vcatalog_table_list_add_entry(info, state->nested, err);
 	}
 }
 
@@ -404,6 +450,8 @@ struct ModifyState {
 	std::vector<idx_t> columns;
 	std::vector<idx_t> identity;
 	idx_t affected = 0;
+	//! Whether the rows go to "nested", whose values keep their types
+	bool nested = false;
 };
 
 void DestroyModifyState(void *ptr) {
@@ -426,7 +474,7 @@ std::string RenderColumn(idx_t column, idx_t shard_column) {
 }
 
 void ModifyBegin(duckdb_v2_vcatalog_table_modify_begin_info_handle info, duckdb_v2_vcatalog_database_handle database,
-                 duckdb_v2_vcatalog_transaction_handle, duckdb_v2_vcatalog_entry_handle,
+                 duckdb_v2_vcatalog_transaction_handle, duckdb_v2_vcatalog_entry_handle table,
                  duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
 	auto catalog_state = GetState(database, err);
 	auto kind = DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT;
@@ -441,6 +489,7 @@ void ModifyBegin(duckdb_v2_vcatalog_table_modify_begin_info_handle info, duckdb_
 	}
 	auto &store = *catalog_state->store;
 	auto state = new ModifyState {&store, kind, {}, {}};
+	state->nested = table == catalog_state->nested;
 	std::string rendered = kind == DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT   ? "INSERT"
 	                       : kind == DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_UPDATE ? "UPDATE"
 	                                                                              : "DELETE";
@@ -454,8 +503,8 @@ void ModifyBegin(duckdb_v2_vcatalog_table_modify_begin_info_handle info, duckdb_
 		rendered += (position == column_count ? "|" : " ") + RenderColumn(column, store.shard_column);
 		(position < column_count ? state->columns : state->identity).push_back(column);
 		// Every value arrives as a BIGINT, the INTEGER column v included
-		if (duckdb_v2_vcatalog_table_modify_begin_set_column_type(info, position, bigint, err) !=
-		    DUCKDB_V2_ERROR_NONE) {
+		if (!state->nested && duckdb_v2_vcatalog_table_modify_begin_set_column_type(info, position, bigint, err) !=
+		                          DUCKDB_V2_ERROR_NONE) {
 			break;
 		}
 	}
@@ -521,6 +570,11 @@ void ModifySink(duckdb_v2_vcatalog_table_modify_sink_info_handle info, duckdb_v2
 	std::lock_guard<std::mutex> guard(store.lock);
 	if (store.fail_sink) {
 		Fail(err, "the store refused the rows");
+		return;
+	}
+	if (state.nested) {
+		store.nested_rows += size;
+		state.affected += size;
 		return;
 	}
 	for (idx_t r = 0; r < size; r++) {
@@ -981,6 +1035,44 @@ TEST_CASE("V2 vcatalog modify: the parallel functions check their arguments", "[
 	        DUCKDB_V2_ERROR_INPUT_INVALID);
 	REQUIRE(duckdb_v2_vcatalog_table_modify_combine_get_local_state(nullptr, &data, nullptr) ==
 	        DUCKDB_V2_ERROR_INPUT_INVALID);
+}
+
+TEST_CASE("V2 vcatalog modify: DuckDB enforces the NOT NULL columns of the table", "[capi_v2][vcatalog]") {
+	ModFixture f;
+	auto conn = f.fx.conn;
+	auto not_null = [&](std::string_view sql, std::string_view column) {
+		auto error = ErrorText(conn, sql);
+		CAPTURE(sql, error);
+		return error.find("NOT NULL constraint failed: " + std::string(column)) != std::string::npos;
+	};
+
+	SECTION("INSERT") {
+		REQUIRE(not_null("INSERT INTO db.by_rowid VALUES (4, NULL)", "by_rowid.v"));
+		REQUIRE(not_null("INSERT INTO db.by_rowid SELECT range, CASE WHEN range = 3000 THEN NULL ELSE 1 END FROM "
+		                 "range(5000)",
+		                 "by_rowid.v"));
+		// A NULL in a column without NOT NULL reaches the store, which refuses it itself
+		REQUIRE(ErrorText(conn, "INSERT INTO db.by_rowid VALUES (NULL, 4)").find("the store holds no NULL values") !=
+		        std::string::npos);
+	}
+	SECTION("UPDATE checks the columns it assigns") {
+		REQUIRE(not_null("UPDATE db.by_rowid SET v = NULL WHERE k = 1", "by_rowid.v"));
+		REQUIRE(Changed(conn, "UPDATE db.by_rowid SET k = k + 10 WHERE k = 1") == 1);
+	}
+	SECTION("MERGE INTO") {
+		REQUIRE(not_null("MERGE INTO db.by_rowid USING (SELECT 9 AS k, NULL::INTEGER AS v) s ON by_rowid.k = s.k "
+		                 "WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.v)",
+		                 "by_rowid.v"));
+		REQUIRE(not_null("MERGE INTO db.by_rowid USING (SELECT 1 AS k) s ON by_rowid.k = s.k WHEN MATCHED THEN "
+		                 "UPDATE SET v = NULL",
+		                 "by_rowid.v"));
+	}
+	SECTION("a NULL struct or list, but not a NULL inside one") {
+		REQUIRE(not_null("INSERT INTO db.nested VALUES (NULL, [1])", "nested.s"));
+		REQUIRE(not_null("INSERT INTO db.nested VALUES ({'a': 1}, NULL)", "nested.l"));
+		REQUIRE(Changed(conn, "INSERT INTO db.nested VALUES ({'a': NULL}, [NULL]), ({'a': 2}, [])") == 2);
+		REQUIRE(f.store.nested_rows == 2);
+	}
 }
 
 } // namespace vcatalog_modify

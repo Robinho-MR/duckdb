@@ -173,7 +173,7 @@ bool EnsureCatalog(duckdb_v2_vcatalog_database_handle database, duckdb_v2_contex
 	if (rc != DUCKDB_V2_ERROR_NONE) {
 		return false;
 	}
-	// events (id BIGINT, grp VARCHAR, val INTEGER), with a row id so that MERGE INTO can match its rows
+	// events (id BIGINT, grp VARCHAR NOT NULL, val INTEGER), with a row id so that MERGE INTO can match its rows
 	duckdb_v2_vcatalog_table_builder_handle builder = nullptr;
 	std::string_view name = "events";
 	if (duckdb_v2_vcatalog_table_builder_create(state.schema, name.data(), name.size(), &builder, err) !=
@@ -191,6 +191,9 @@ bool EnsureCatalog(duckdb_v2_vcatalog_database_handle database, duckdb_v2_contex
 			                                                 err);
 		}
 		duckdb_v2_logical_type_destroy(&type);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_table_builder_set_column_not_null(builder, 1, err);
 	}
 	if (rc == DUCKDB_V2_ERROR_NONE) {
 		rc = duckdb_v2_vcatalog_table_builder_set_row_id(builder, true, err);
@@ -972,6 +975,30 @@ TEST_CASE("V2 vcatalog write files: an inline row limit hands small inserts to t
 	REQUIRE(duckdb_v2_vcatalog_table_modify_plan_get_table_name(nullptr, nullptr, nullptr, nullptr) !=
 	        DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_table_modify_sink_holds_rows(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
+}
+
+TEST_CASE("V2 vcatalog write files: a NULL in a NOT NULL column fails before the write stage", "[capi_v2][vcatalog]") {
+	FilesFixture f;
+	static int section_run = 0;
+	auto dir = f.Path("vcatalog_write_not_null_" + std::to_string(section_run++));
+	auto not_null = [&](std::string_view sql) {
+		return ErrorText(f.fx.conn, sql).find("NOT NULL constraint failed: events.grp") != std::string::npos;
+	};
+
+	SECTION("rows written to files") {
+		f.Use(PlanMode::SINGLE_FILE, dir + ".parquet");
+		REQUIRE(not_null("INSERT INTO db.events VALUES (1, NULL, 10)"));
+		REQUIRE(not_null("MERGE INTO db.events USING (SELECT 1 AS id) s ON events.id = s.id WHEN NOT MATCHED THEN "
+		                 "INSERT VALUES (s.id, NULL, 1)"));
+	}
+	SECTION("rows held back for the sink") {
+		f.Use(PlanMode::INLINED, dir);
+		f.store.inline_limit = 5;
+		REQUIRE(not_null("INSERT INTO db.events VALUES (1, 'a', 10), (2, NULL, 20)"));
+		REQUIRE(f.store.held_values.empty());
+		REQUIRE(CountFiles(f, dir) == 0);
+	}
+	REQUIRE(f.store.files.empty());
 }
 
 TEST_CASE("V2 vcatalog write files: errors of the write stage fail the statement", "[capi_v2][vcatalog]") {
