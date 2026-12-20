@@ -25,6 +25,11 @@ using duckdb_parquet::FileMetaData;
 using duckdb_parquet::SchemaElement;
 using ParquetType = duckdb_parquet::Type;
 
+//! How an INT96 column is read
+enum class ParquetInt96As : uint8_t { TIMESTAMP, TIMESTAMP_NS, STRUCT };
+//! What reading a VARCHAR that is not valid UTF-8 does
+enum class ParquetUtf8Validation : uint8_t { STRICT_UTF8, REPLACE_UTF8, IGNORE_UTF8 };
+
 //! The settings a Parquet file is read with
 struct ParquetOptions {
 	explicit ParquetOptions(Context &context);
@@ -34,6 +39,8 @@ struct ParquetOptions {
 	bool geoparquet_conversion = true;
 	bool metadata_cache = false;
 	bool prefetching = true;
+	ParquetInt96As int96_as = ParquetInt96As::TIMESTAMP;
+	ParquetUtf8Validation utf8_validation = ParquetUtf8Validation::STRICT_UTF8;
 };
 
 enum class ParquetColumnSchemaType { COLUMN, VARIANT, GEOMETRY };
@@ -110,6 +117,8 @@ struct ParquetFileMetadata {
 class ParquetFile {
 public:
 	ParquetFile(Context &context, const string &path, const ParquetOptions &options);
+	//! Opens the file a multi-file scan passes, with what the scan knows about it
+	ParquetFile(Context &context, const Value &file, const ParquetOptions &options);
 
 	const FileMetaData &GetFileMetadata() const {
 		return metadata->file_metadata;
@@ -141,6 +150,7 @@ public:
 	idx_t GetIntervalBloomFilterVersion() const;
 
 private:
+	void Open(Context &context, unique_ptr<cxx::FileHandle> file_handle);
 	void LoadFileMetadata(Context &context);
 	void ParseRootSchema();
 	struct ParseSchemaFrame;

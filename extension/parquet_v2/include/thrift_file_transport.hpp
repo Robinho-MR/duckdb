@@ -25,7 +25,7 @@ public:
 	}
 
 	uint32_t read(uint8_t *buf, uint32_t len) {
-		if (len > 0 && location >= prefetch_start && location + len <= prefetch_start + prefetch_buffer.size()) {
+		if (len > 0 && location >= prefetch_start && location + len <= prefetch_start + prefetch_len) {
 			std::memcpy(buf, prefetch_buffer.data() + (location - prefetch_start), len);
 		} else {
 			ReadAt(buf, len, location);
@@ -34,22 +34,29 @@ public:
 		return len;
 	}
 
+	//! The zeroed bytes past the end of a prefetched range, so that its data can be decoded in place
+	static constexpr idx_t PREFETCH_PADDING = 16;
+
 	//! Reads [pos, pos + len) into memory, so reads inside it need no I/O
 	void Prefetch(idx_t pos, idx_t len) {
-		prefetch_buffer.resize(len);
+		prefetch_buffer.assign(len + PREFETCH_PADDING, 0);
+		prefetch_len = 0;
 		prefetch_start = pos;
 		ReadAt(prefetch_buffer.data(), len, pos);
+		prefetch_len = len;
 	}
 
 	void ClearPrefetch() {
 		prefetch_buffer.clear();
 		prefetch_buffer.shrink_to_fit();
 		prefetch_start = 0;
+		prefetch_len = 0;
 	}
 
-	//! The prefetched bytes at pos, or nullptr if [pos, pos + len) was not prefetched
+	//! The prefetched bytes at pos, or nullptr if [pos, pos + len) was not prefetched. PREFETCH_PADDING zeroed bytes
+	//! follow the prefetched range
 	const_data_ptr_t GetPrefetched(idx_t pos, idx_t len) const {
-		if (pos >= prefetch_start && pos + len <= prefetch_start + prefetch_buffer.size()) {
+		if (pos >= prefetch_start && pos + len <= prefetch_start + prefetch_len) {
 			return prefetch_buffer.data() + (pos - prefetch_start);
 		}
 		return nullptr;
@@ -88,6 +95,7 @@ private:
 	idx_t location = 0;
 	vector<uint8_t> prefetch_buffer;
 	idx_t prefetch_start = 0;
+	idx_t prefetch_len = 0;
 };
 
 using ThriftFileProtocol = duckdb_apache::thrift::protocol::TCompactProtocolT<ThriftFileTransport>;

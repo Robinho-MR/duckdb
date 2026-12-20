@@ -54,16 +54,7 @@ LogicalType Types::Struct(Factory &factory, const vector<std::pair<string, const
 	vector<std::pair<string, Value>> fields;
 	fields.reserve(children.size());
 	for (auto &child : children) {
-		auto name = child.first;
-		if (!StringIsValidUTF8(name)) {
-			// a type name must be text; a corrupt file can hold any bytes, so mask the ones that are not ASCII
-			for (auto &c : name) {
-				if (static_cast<uint8_t>(c) >= 0x80) {
-					c = '?';
-				}
-			}
-		}
-		fields.emplace_back(std::move(name), Value::CreateNull(factory, *child.second));
+		fields.emplace_back(MaskInvalidUTF8(child.first), Value::CreateNull(factory, *child.second));
 	}
 	return Value::CreateStruct(factory, fields).GetLogicalType();
 }
@@ -283,7 +274,21 @@ static constexpr const char *METADATA_CACHE_TYPE = "parquet_v2_metadata";
 ParquetFile::ParquetFile(Context &context, const string &path_p, const ParquetOptions &options_p)
     : path(path_p), options(options_p) {
 	auto fs = context.GetFileSystem();
-	handle = make_uniq<cxx::FileHandle>(fs.OpenFile(path, {cxx::FileFlags::READ, cxx::FileFlags::PARALLEL_ACCESS}));
+	Open(context,
+	     make_uniq<cxx::FileHandle>(fs.OpenFile(path, {cxx::FileFlags::READ, cxx::FileFlags::PARALLEL_ACCESS})));
+}
+
+ParquetFile::ParquetFile(Context &context, const Value &file, const ParquetOptions &options_p)
+    : path(cxx::GetFilePath(file)), options(options_p) {
+	auto fs = context.GetFileSystem();
+	auto metadata = cxx::FileMetadata::Create();
+	metadata.SetValues(file);
+	Open(context, make_uniq<cxx::FileHandle>(
+	                  fs.OpenFile(path, {cxx::FileFlags::READ, cxx::FileFlags::PARALLEL_ACCESS}, metadata.AsView())));
+}
+
+void ParquetFile::Open(Context &context, unique_ptr<cxx::FileHandle> file_handle) {
+	handle = std::move(file_handle);
 	file_size = handle->Size();
 	LoadFileMetadata(context);
 	factory = &context.GetFactory();
@@ -516,9 +521,15 @@ LogicalType ParquetFile::DeriveLogicalType(Factory &factory, const SchemaElement
 	case ParquetType::INT64:
 		return make(LogicalTypeId::BIGINT);
 	case ParquetType::INT96:
-		// the metadata functions read INT96 with the default int96_as, as a TIMESTAMP
 		schema.type_info = ParquetExtraTypeInfo::IMPALA_TIMESTAMP;
-		return make(LogicalTypeId::TIMESTAMP);
+		switch (options.int96_as) {
+		case ParquetInt96As::TIMESTAMP_NS:
+			return make(LogicalTypeId::TIMESTAMP_NS);
+		case ParquetInt96As::STRUCT:
+			return factory.ParseType("STRUCT(date DATE, \"time\" TIME_NS)");
+		default:
+			return make(LogicalTypeId::TIMESTAMP);
+		}
 	case ParquetType::FLOAT:
 		return make(LogicalTypeId::FLOAT);
 	case ParquetType::DOUBLE:

@@ -173,7 +173,8 @@ void DecompressSizedExec(ScalarFunction::ExecInput &input) {
 	result.SetSize(input.GetRowCount());
 	auto inputs = data.Data<blob_t>();
 	auto size_values = sizes.Data<uint64_t>();
-	string output;
+	auto heap = result.GetHeap();
+	auto out = result.GetDataMutable<cxx::blob_t>();
 	for (idx_t row = 0; row < input.GetRowCount(); row++) {
 		if (!data.IsValid(row) || !sizes.IsValid(row)) {
 			result.SetNull(row);
@@ -186,10 +187,10 @@ void DecompressSizedExec(ScalarFunction::ExecInput &input) {
 			    "Failed to decompress: the decompressed size %llu exceeds the maximum BLOB size",
 			    static_cast<unsigned long long>(size));
 		}
-		output.resize(size);
-		info.decompress_sized(reinterpret_cast<const_data_ptr_t>(in.data()), in.size(),
-		                      reinterpret_cast<data_ptr_t>(&output[0]), size);
-		result.AssignString(row, output);
+		// decompress straight into the result: its pages are only touched as the codec writes them
+		auto target = size == 0 ? nullptr : heap.Allocate(size);
+		info.decompress_sized(reinterpret_cast<const_data_ptr_t>(in.data()), in.size(), target, size);
+		out[row] = cxx::blob_t(reinterpret_cast<const char *>(target), static_cast<uint32_t>(size));
 	}
 }
 
@@ -276,6 +277,22 @@ void RegisterCodec(Extension &extension, Factory &factory, const string &name, c
 }
 
 } // namespace
+
+void DecompressPageBlock(const char *codec, const_data_ptr_t input, idx_t input_size, data_ptr_t output,
+                         idx_t output_size) {
+	const string name(codec);
+	if (name == "snappy") {
+		SnappyDecompressSized(input, input_size, output, output_size);
+	} else if (name == "lz4_raw") {
+		LZ4RawDecompressSized(input, input_size, output, output_size);
+	} else if (name == "lz4_hadoop") {
+		LZ4HadoopDecompressSized(input, input_size, output, output_size);
+	} else if (name == "brotli") {
+		BrotliDecompressSized(input, input_size, output, output_size);
+	} else {
+		Throw<cxx::InternalException>("Unknown page codec %s", name);
+	}
+}
 
 void RegisterCompressionFunctions(Extension &extension, Factory &factory) {
 	RegisterCodec(extension, factory, "snappy", CodecInfo {SnappyDecompressSized, SnappyCompress, 0}, false);

@@ -20,8 +20,13 @@ set(PARQUET_V2_INCLUDE_DIRS
 
 set(TP ${DUCKDB_MODULE_BASE_DIR}/third_party)
 set(PARQUET_V2_EXTENSION_FILES
-    src/parquet_compression.cpp src/parquet_extension.cpp src/parquet_file.cpp
-    src/parquet_metadata.cpp src/parquet_statistics.cpp)
+    src/parquet_compression.cpp
+    src/parquet_extension.cpp
+    src/parquet_file.cpp
+    src/parquet_metadata.cpp
+    src/parquet_reader.cpp
+    src/parquet_scan.cpp
+    src/parquet_statistics.cpp)
 
 # the generated thrift code has statics we do not control
 if(STATIC_LIFETIME_WARNINGS)

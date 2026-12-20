@@ -1,0 +1,1342 @@
+#include "parquet_reader.hpp"
+
+#include "parquet_compression.hpp"
+#include "parquet_statistics.hpp"
+
+#include "yyjson.hpp"
+
+#include <deque>
+
+namespace duckdb {
+namespace parquet_v2 {
+
+using namespace duckdb_yyjson; // NOLINT
+
+void ThrowOutOfBuffer() {
+	throw cxx::InvalidInputException("Out of buffer");
+}
+
+//! Rethrows the error of reading a file with the file named in its message
+[[noreturn]] static void RethrowForFile(const string &path, const std::exception &ex) {
+	auto cxx_exception = dynamic_cast<const cxx::Exception *>(&ex);
+	string message =
+	    cxx_exception && !cxx_exception->GetRawMessage().empty() ? cxx_exception->GetRawMessage() : string(ex.what());
+	message = Format("Failed to read file \"%s\": %s", path, message);
+	if (cxx_exception) {
+		throw cxx::Exception(cxx_exception->GetCode(), message, message);
+	}
+	throw cxx::InvalidInputException(message);
+}
+
+//===--------------------------------------------------------------------===//
+// Page decompression
+//===--------------------------------------------------------------------===//
+cxx::FileDecompressor &PageDecompressor::GetDecompressor(Context &context, const char *codec) {
+	auto entry = decompressors.find(codec);
+	if (entry != decompressors.end()) {
+		return entry->second;
+	}
+	auto decompressor = context.CreateFileDecompressor(codec, path);
+	if (!decompressor) {
+		Throw<cxx::InvalidInputException>("Failed to read file \"%s\": there is no function to decompress codec \"%s\"",
+		                                  path, codec);
+	}
+	return decompressors.emplace(codec, std::move(*decompressor)).first->second;
+}
+
+void PageDecompressor::Decompress(Context &context, CompressionCodec::type codec, const_data_ptr_t src, idx_t src_size,
+                                  data_ptr_t dst, idx_t dst_size) {
+	try {
+		switch (codec) {
+		case CompressionCodec::SNAPPY:
+			DecompressPageBlock("snappy", src, src_size, dst, dst_size);
+			return;
+		case CompressionCodec::LZ4_RAW:
+			DecompressPageBlock("lz4_raw", src, src_size, dst, dst_size);
+			return;
+		case CompressionCodec::LZ4:
+			try {
+				DecompressPageBlock("lz4_hadoop", src, src_size, dst, dst_size);
+			} catch (std::exception &) {
+				// early parquet-cpp writers used raw LZ4 under the legacy codec identifier
+				DecompressPageBlock("lz4_raw", src, src_size, dst, dst_size);
+			}
+			return;
+		case CompressionCodec::BROTLI:
+			DecompressPageBlock("brotli", src, src_size, dst, dst_size);
+			return;
+		case CompressionCodec::GZIP:
+			GetDecompressor(context, "gzip").DecompressBlock(src, src_size, dst, dst_size);
+			return;
+		case CompressionCodec::ZSTD:
+			GetDecompressor(context, "zstd").DecompressBlock(src, src_size, dst, dst_size);
+			return;
+		default:
+			break;
+		}
+	} catch (std::exception &ex) {
+		RethrowForFile(path, ex);
+	}
+	Throw<cxx::InvalidInputException>("Failed to read file \"%s\": Unsupported compression codec \"%s\". Supported "
+	                                  "options are uncompressed, brotli, gzip, lz4, lz4_raw, snappy or zstd",
+	                                  path, duckdb_parquet::to_string(codec));
+}
+
+//===--------------------------------------------------------------------===//
+// Value conversions
+//===--------------------------------------------------------------------===//
+struct Int96 {
+	uint32_t value[3];
+};
+
+static constexpr int64_t JULIAN_TO_UNIX_EPOCH_DAYS = 2440588LL;
+static constexpr int64_t MSECS_PER_DAY = 86400000LL;
+static constexpr int64_t MICROS_PER_DAY = MSECS_PER_DAY * 1000LL;
+static constexpr int64_t NANOS_PER_DAY = MICROS_PER_DAY * 1000LL;
+static constexpr int64_t TIMESTAMP_INFINITY = std::numeric_limits<int64_t>::max();
+static constexpr int64_t TIMESTAMP_NINFINITY = -std::numeric_limits<int64_t>::max();
+
+static bool TryMultiply(int64_t a, int64_t b, int64_t &result) {
+	constexpr auto max = std::numeric_limits<int64_t>::max();
+	constexpr auto min = std::numeric_limits<int64_t>::min();
+	if (a != 0 && b != 0) {
+		if ((a == -1 && b == min) || (b == -1 && a == min)) {
+			return false;
+		}
+		if (a > 0 ? (b > 0 ? a > max / b : b < min / a) : (b > 0 ? a < min / b : a < max / b)) {
+			return false;
+		}
+	}
+	result = a * b;
+	return true;
+}
+static bool TryAdd(int64_t a, int64_t b, int64_t &result) {
+	constexpr auto max = std::numeric_limits<int64_t>::max();
+	constexpr auto min = std::numeric_limits<int64_t>::min();
+	if ((b > 0 && a > max - b) || (b < 0 && a < min - b)) {
+		return false;
+	}
+	result = a + b;
+	return true;
+}
+static bool IsFinite(int64_t value) {
+	return value != TIMESTAMP_INFINITY && value != TIMESTAMP_NINFINITY;
+}
+
+//! What a conversion needs to know besides the value
+struct ConvertState {
+	const ParquetColumnSchema &schema;
+	const ParquetOptions &options;
+	const string &path;
+	bool is_json;
+	//! Backs the strings a conversion produces
+	std::deque<string> *storage;
+};
+
+template <class P>
+struct Identity {
+	using OUT = P;
+	static OUT Convert(const P &input, ConvertState &) {
+		return input;
+	}
+};
+
+template <class P, class T>
+struct CastTo {
+	using OUT = T;
+	static OUT Convert(const P &input, ConvertState &) {
+		return static_cast<T>(input);
+	}
+};
+
+struct BoolConvert {
+	using OUT = bool;
+	static OUT Convert(const uint8_t &input, ConvertState &) {
+		return input != 0;
+	}
+};
+
+[[noreturn]] static void ThrowInvalidTime(int64_t raw) {
+	Throw<cxx::InvalidInputException>("Invalid TIME value %lld in Parquet file - TIME values must be within a day",
+	                                  static_cast<long long>(raw));
+}
+
+template <class T>
+static T WrapTime(T raw, T day) {
+	if (raw == day) {
+		return raw;
+	}
+	const auto modulus = raw % day;
+	return modulus + (modulus < 0) * day;
+}
+
+static uint64_t TimeTzBits(int64_t micros) {
+	return cxx::dtime_tz_t(micros, 0).GetBits();
+}
+
+struct TimeMsConvert {
+	using OUT = int64_t;
+	static OUT Convert(const int32_t &input, ConvertState &) {
+		if (input < 0 || input > MSECS_PER_DAY) {
+			ThrowInvalidTime(input);
+		}
+		return static_cast<int64_t>(input) * 1000;
+	}
+};
+
+template <int64_t DAY>
+struct TimeConvert {
+	using OUT = int64_t;
+	static OUT Convert(const int64_t &input, ConvertState &) {
+		if (input < 0 || input > DAY) {
+			ThrowInvalidTime(input);
+		}
+		return input;
+	}
+};
+
+struct TimeTzMsConvert {
+	using OUT = uint64_t;
+	static OUT Convert(const int32_t &input, ConvertState &) {
+		return TimeTzBits(static_cast<int64_t>(WrapTime<int32_t>(input, static_cast<int32_t>(MSECS_PER_DAY))) * 1000);
+	}
+};
+
+struct TimeTzMicrosConvert {
+	using OUT = uint64_t;
+	static OUT Convert(const int64_t &input, ConvertState &) {
+		return TimeTzBits(WrapTime<int64_t>(input, MICROS_PER_DAY));
+	}
+};
+
+struct TimeTzNanosConvert {
+	using OUT = uint64_t;
+	static OUT Convert(const int64_t &input, ConvertState &) {
+		return TimeTzBits(WrapTime<int64_t>(input, NANOS_PER_DAY) / 1000);
+	}
+};
+
+struct ImpalaTimestampConvert {
+	using OUT = int64_t;
+	static OUT Convert(const Int96 &input, ConvertState &) {
+		auto days = static_cast<int64_t>(input.value[2]) - JULIAN_TO_UNIX_EPOCH_DAYS;
+		auto nanos = Load<int64_t>(reinterpret_cast<const_data_ptr_t>(input.value));
+		int64_t result;
+		if (!TryMultiply(days, MICROS_PER_DAY, result) || !TryAdd(result, nanos / 1000, result)) {
+			throw cxx::InvalidInputException("Int96 timestamp is out of range");
+		}
+		return result;
+	}
+};
+
+struct ImpalaTimestampNsConvert {
+	using OUT = int64_t;
+	static OUT Convert(const Int96 &input, ConvertState &) {
+		auto days = static_cast<int64_t>(input.value[2]) - JULIAN_TO_UNIX_EPOCH_DAYS;
+		auto nanos = Load<int64_t>(reinterpret_cast<const_data_ptr_t>(input.value));
+		int64_t day_nanos;
+		int64_t result;
+		if (days < 0) {
+			if (!TryMultiply(days + 1, NANOS_PER_DAY, day_nanos) || !TryAdd(nanos, -NANOS_PER_DAY, nanos) ||
+			    !TryAdd(day_nanos, nanos, result)) {
+				return TIMESTAMP_NINFINITY;
+			}
+			return result;
+		}
+		if (!TryMultiply(days, NANOS_PER_DAY, day_nanos) || !TryAdd(day_nanos, nanos, result)) {
+			return TIMESTAMP_INFINITY;
+		}
+		return result;
+	}
+};
+
+//! Scales an epoch value up to a finer unit; infinities stay infinite
+template <int64_t FACTOR>
+struct TimestampScaleConvert {
+	using OUT = int64_t;
+	static OUT Convert(const int64_t &input, ConvertState &) {
+		if (!IsFinite(input)) {
+			return input;
+		}
+		int64_t result;
+		if (!TryMultiply(input, FACTOR, result)) {
+			throw cxx::ConversionException("Could not convert Timestamp to a finer unit: value out of range");
+		}
+		return result;
+	}
+};
+
+template <class P, class T>
+struct DecimalIntConvert {
+	using OUT = T;
+	static OUT Convert(const P &input, ConvertState &) {
+		return static_cast<T>(input);
+	}
+};
+
+template <class P>
+struct DecimalIntConvert<P, cxx::int128_t> {
+	using OUT = cxx::int128_t;
+	static OUT Convert(const P &input, ConvertState &) {
+		cxx::int128_t result;
+		result.lower = static_cast<uint64_t>(static_cast<int64_t>(input));
+		result.upper = input < 0 ? -1 : 0;
+		return result;
+	}
+};
+
+//! A big-endian two's complement decimal of any length, in the little-endian storage type of the column
+template <class T>
+struct DecimalBytesConvert {
+	using OUT = T;
+	static OUT Convert(const string_view &input, ConvertState &) {
+		T result;
+		std::memset(&result, 0, sizeof(T));
+		const auto size = input.size();
+		if (size == 0) {
+			return result;
+		}
+		auto data = reinterpret_cast<const uint8_t *>(input.data());
+		const bool negative = (data[0] & 0x80) != 0;
+		const uint8_t sign_byte = negative ? 0xFF : 0x00;
+		uint8_t bytes[sizeof(T)];
+		for (idx_t i = 0; i < sizeof(T); i++) {
+			bytes[i] = i < size ? data[size - 1 - i] : sign_byte;
+		}
+		bool invalid = false;
+		for (idx_t i = sizeof(T); i < size; i++) {
+			invalid |= data[size - 1 - i] != sign_byte;
+		}
+		invalid |= ((bytes[sizeof(T) - 1] & 0x80) != 0) != negative;
+		if (invalid) {
+			throw cxx::DataCorruptionException("Invalid decimal encoding in Parquet file");
+		}
+		std::memcpy(&result, bytes, sizeof(T));
+		return result;
+	}
+};
+
+//! A wide decimal (more than 38 digits) is a BIGNUM blob of its backing integer
+static string_view EncodeWideDecimal(std::vector<uint8_t> magnitude, bool negative, ConvertState &state) {
+	idx_t start = 0;
+	while (start + 1 < magnitude.size() && magnitude[start] == 0) {
+		start++;
+	}
+	cxx::bignum_t::Decoded decoded;
+	decoded.magnitude.assign(magnitude.begin() + static_cast<std::ptrdiff_t>(start), magnitude.end());
+	if (decoded.magnitude.empty()) {
+		decoded.magnitude.push_back(0);
+	}
+	decoded.is_negative = negative && !(decoded.magnitude.size() == 1 && decoded.magnitude[0] == 0);
+	auto encoded = cxx::bignum_t::Encode(decoded);
+	state.storage->emplace_back(encoded.begin(), encoded.end());
+	return state.storage->back();
+}
+
+//! The magnitude of a big-endian two's complement number
+static std::vector<uint8_t> TwosComplementMagnitude(const uint8_t *data, idx_t size, bool &negative) {
+	std::vector<uint8_t> magnitude(data, data + size);
+	negative = size > 0 && (magnitude[0] & 0x80) != 0;
+	if (negative) {
+		for (auto &byte : magnitude) {
+			byte = static_cast<uint8_t>(~byte);
+		}
+		for (idx_t i = size; i > 0; i--) {
+			if (++magnitude[i - 1] != 0) {
+				break;
+			}
+		}
+	}
+	return magnitude;
+}
+
+struct WideDecimalBytesConvert {
+	using OUT = string_view;
+	static OUT Convert(const string_view &input, ConvertState &state) {
+		bool negative;
+		auto magnitude =
+		    TwosComplementMagnitude(reinterpret_cast<const uint8_t *>(input.data()), input.size(), negative);
+		return EncodeWideDecimal(std::move(magnitude), negative, state);
+	}
+};
+
+//! An INT32/INT64-backed decimal whose declared width is above 38
+template <class P>
+struct WideDecimalIntConvert {
+	using OUT = string_view;
+	static OUT Convert(const P &input, ConvertState &state) {
+		uint8_t bytes[sizeof(P)];
+		auto value = static_cast<uint64_t>(static_cast<int64_t>(input));
+		for (idx_t i = 0; i < sizeof(P); i++) {
+			bytes[sizeof(P) - 1 - i] = static_cast<uint8_t>(value >> (8 * i));
+		}
+		bool negative;
+		auto magnitude = TwosComplementMagnitude(bytes, sizeof(P), negative);
+		return EncodeWideDecimal(std::move(magnitude), negative, state);
+	}
+};
+
+static void CheckFixedLength(const string_view &input, idx_t expected, const char *type_name) {
+	if (input.size() != expected) {
+		Throw<cxx::InvalidInputException>("Invalid %s value of %llu bytes in Parquet file, expected %llu", type_name,
+		                                  static_cast<unsigned long long>(input.size()),
+		                                  static_cast<unsigned long long>(expected));
+	}
+}
+
+struct UUIDConvert {
+	using OUT = cxx::int128_t;
+	static OUT Convert(const string_view &input, ConvertState &) {
+		CheckFixedLength(input, 16, "UUID");
+		auto data = reinterpret_cast<const uint8_t *>(input.data());
+		uint64_t upper = 0;
+		uint64_t lower = 0;
+		for (idx_t i = 0; i < 8; i++) {
+			upper = (upper << 8) | data[i];
+			lower = (lower << 8) | data[i + 8];
+		}
+		cxx::int128_t result;
+		result.lower = lower;
+		result.upper = static_cast<int64_t>(upper ^ (uint64_t(1) << 63));
+		return result;
+	}
+};
+
+struct IntervalConvert {
+	using OUT = cxx::interval_t;
+	static OUT Convert(const string_view &input, ConvertState &) {
+		CheckFixedLength(input, 12, "INTERVAL");
+		auto data = reinterpret_cast<const_data_ptr_t>(input.data());
+		cxx::interval_t result;
+		result.months = static_cast<int32_t>(Load<uint32_t>(data));
+		result.days = static_cast<int32_t>(Load<uint32_t>(data + 4));
+		result.micros = static_cast<int64_t>(Load<uint32_t>(data + 8)) * 1000;
+		return result;
+	}
+};
+
+struct Float16Convert {
+	using OUT = float;
+	static OUT Convert(const string_view &input, ConvertState &) {
+		CheckFixedLength(input, 2, "FLOAT16");
+		return Float16ToFloat32(Load<uint16_t>(reinterpret_cast<const_data_ptr_t>(input.data())));
+	}
+};
+
+struct BlobConvert {
+	using OUT = string_view;
+	static OUT Convert(const string_view &input, ConvertState &) {
+		return input;
+	}
+};
+
+//! Replaces the bytes of invalid UTF-8 sequences with '?' (REPLACE) or drops them (IGNORE)
+static string RepairUTF8(const string_view &input, bool replace) {
+	string result;
+	result.reserve(input.size());
+	idx_t i = 0;
+	while (i < input.size()) {
+		auto c = static_cast<uint8_t>(input[i]);
+		idx_t length = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
+		if (length > 0 && i + length <= input.size() && StringIsValidUTF8(input.data() + i, length)) {
+			result.append(input.data() + i, length);
+			i += length;
+			continue;
+		}
+		// an invalid sequence: its first byte, and the continuation bytes that follow it
+		idx_t end = i + 1;
+		while (length > 1 && end < input.size() && end < i + length &&
+		       (static_cast<uint8_t>(input[end]) & 0xC0) == 0x80) {
+			end++;
+		}
+		if (replace) {
+			result.append(end - i, '?');
+		}
+		i = end;
+	}
+	return result;
+}
+
+struct VarcharConvert {
+	using OUT = string_view;
+	static OUT Convert(const string_view &input, ConvertState &state) {
+		if (state.is_json) {
+			yyjson_read_err error;
+			auto doc =
+			    yyjson_read_opts(const_cast<char *>(input.data()), input.size(), YYJSON_READ_NOFLAG, nullptr, &error);
+			if (!doc) {
+				Throw<cxx::InvalidInputException>("Invalid JSON found in Parquet file: %s", string(error.msg));
+			}
+			yyjson_doc_free(doc);
+			return input;
+		}
+		if (StringIsValidUTF8(input.data(), input.size())) {
+			return input;
+		}
+		switch (state.options.utf8_validation) {
+		case ParquetUtf8Validation::REPLACE_UTF8:
+			state.storage->push_back(RepairUTF8(input, true));
+			return state.storage->back();
+		case ParquetUtf8Validation::IGNORE_UTF8:
+			state.storage->push_back(RepairUTF8(input, false));
+			return state.storage->back();
+		default:
+			Throw<cxx::InvalidInputException>(
+			    "Invalid string encoding found in Parquet file \"%s\": value \"%s\" is not valid UTF8!", state.path,
+			    BlobToString(string(input)));
+		}
+	}
+};
+
+//===--------------------------------------------------------------------===//
+// Column reader
+//===--------------------------------------------------------------------===//
+ColumnReader::ColumnReader(ParquetFile &file_p, const ParquetColumnSchema &schema_p, const ParquetOptions &options_p)
+    : file(file_p), schema(schema_p), options(options_p), max_define(static_cast<uint8_t>(schema_p.max_define)) {
+	transport = file.CreateTransport();
+	protocol = make_uniq<ThriftFileProtocol>(transport);
+}
+
+ColumnReader::~ColumnReader() = default;
+
+void ColumnReader::BeginRowGroup(const RowGroup &row_group) {
+	if (schema.column_index >= row_group.columns.size()) {
+		Throw<cxx::InvalidInputException>("Failed to read file \"%s\": the row group has no column %llu", FilePath(),
+		                                  static_cast<unsigned long long>(schema.column_index));
+	}
+	chunk = &row_group.columns[schema.column_index];
+	if (!chunk->__isset.meta_data) {
+		Throw<cxx::InvalidInputException>("Failed to read file \"%s\": column chunk is missing its metadata",
+		                                  FilePath());
+	}
+	if (chunk->__isset.file_path) {
+		Throw<cxx::InvalidInputException>(
+		    "Failed to read file \"%s\": Only inlined data files are supported (no references)", FilePath());
+	}
+	auto &meta = chunk->meta_data;
+	if (meta.data_page_offset < 0 || meta.dictionary_page_offset < 0 || meta.index_page_offset < 0 ||
+	    meta.total_compressed_size < 0) {
+		Throw<cxx::DataCorruptionException>(
+		    "Failed to read file \"%s\": metadata is corrupt. Column chunk has a negative offset or size", FilePath());
+	}
+	if (meta.num_values < 0) {
+		Throw<cxx::DataCorruptionException>(
+		    "Failed to read file \"%s\": metadata is corrupt. Column has invalid number of values (%lld)", FilePath(),
+		    static_cast<long long>(meta.num_values));
+	}
+	if (schema.max_repeat == 0 && meta.num_values != row_group.num_rows) {
+		Throw<cxx::DataCorruptionException>(
+		    "Failed to read file \"%s\": metadata is corrupt. Column has %lld values but row group has %lld rows",
+		    FilePath(), static_cast<long long>(meta.num_values), static_cast<long long>(row_group.num_rows));
+	}
+	// a column without definition levels cannot hold NULL values
+	if (schema.max_define == 0 && meta.__isset.statistics && meta.statistics.__isset.null_count &&
+	    meta.statistics.null_count > 0) {
+		Throw<cxx::DataCorruptionException>("Failed to read file \"%s\": metadata is corrupt. Column \"%s\" cannot "
+		                                    "hold NULL values but its statistics count %lld NULL values",
+		                                    FilePath(), schema.name,
+		                                    static_cast<long long>(meta.statistics.null_count));
+	}
+	// sometimes there is an extra offset for the dictionary, sometimes it is wrong
+	read_offset = static_cast<idx_t>(meta.data_page_offset);
+	if (meta.__isset.dictionary_page_offset && meta.dictionary_page_offset >= 4) {
+		read_offset = static_cast<idx_t>(meta.dictionary_page_offset);
+	}
+	// the chunk starts at the first of its pages
+	idx_t chunk_start = static_cast<idx_t>(meta.data_page_offset);
+	if (meta.__isset.dictionary_page_offset && meta.dictionary_page_offset >= 0) {
+		chunk_start = std::min(chunk_start, static_cast<idx_t>(meta.dictionary_page_offset));
+	}
+	if (meta.__isset.index_page_offset && meta.index_page_offset >= 0) {
+		chunk_start = std::min(chunk_start, static_cast<idx_t>(meta.index_page_offset));
+	}
+	const auto file_size = file.GetFileSize();
+	chunk_start = std::min(chunk_start, file_size);
+	auto chunk_size = std::min(static_cast<idx_t>(meta.total_compressed_size), file_size - chunk_start);
+	transport->ClearPrefetch();
+	if (chunk_size > 0) {
+		transport->Prefetch(chunk_start, chunk_size);
+		bytes_read += chunk_size;
+	}
+	header_arena = make_uniq<duckdb_parquet::ParquetArena>();
+	rows_left_in_chunk = static_cast<idx_t>(meta.num_values);
+	page_rows_available = 0;
+	has_dictionary = false;
+	encoding = PageEncoding::PLAIN;
+}
+
+const_data_ptr_t ColumnReader::ReadPageBody(ColumnReadContext &read_context, const PageHeader &page_header,
+                                            DecodeBuffer &target) {
+	const auto compressed_size = static_cast<idx_t>(page_header.compressed_page_size);
+	const auto uncompressed_size = static_cast<idx_t>(page_header.uncompressed_page_size);
+	auto body = transport->GetPrefetched(read_offset, compressed_size);
+	if (!body) {
+		auto buffer = compressed_buffer.Resize(compressed_size);
+		transport->ReadAt(buffer, compressed_size, read_offset);
+		bytes_read += compressed_size;
+		body = buffer;
+	}
+	read_offset += compressed_size;
+	if (page_header.type == PageType::DATA_PAGE_V2) {
+		auto &v2 = page_header.data_page_header_v2;
+		if (v2.repetition_levels_byte_length < 0 || v2.definition_levels_byte_length < 0) {
+			Throw<cxx::InvalidInputException>(
+			    "Failed to read file \"%s\": header inconsistency, repetition_levels_byte_length and "
+			    "definition_levels_byte_length must be >= 0",
+			    FilePath());
+		}
+		const auto levels_size =
+		    static_cast<idx_t>(v2.repetition_levels_byte_length) + static_cast<idx_t>(v2.definition_levels_byte_length);
+		const bool uncompressed =
+		    (v2.__isset.is_compressed && !v2.is_compressed) || chunk->meta_data.codec == CompressionCodec::UNCOMPRESSED;
+		if (uncompressed) {
+			if (compressed_size != uncompressed_size) {
+				Throw<cxx::InvalidInputException>(
+				    "Parquet file (%s) corrupted: uncompressed page size mismatch (expected %d, actual: %d)",
+				    FilePath(), page_header.uncompressed_page_size, page_header.compressed_page_size);
+			}
+			return body;
+		}
+		if (levels_size > uncompressed_size) {
+			Throw<cxx::InvalidInputException>(
+			    "Failed to read file \"%s\": header inconsistency, uncompressed_page_size "
+			    "needs to be larger than repetition_levels_byte_length + "
+			    "definition_levels_byte_length",
+			    FilePath());
+		}
+		if (compressed_size < levels_size) {
+			Throw<cxx::InvalidInputException>("Failed to read file \"%s\": header inconsistency, compressed_page_size "
+			                                  "is smaller than repetition_levels_byte_length + "
+			                                  "definition_levels_byte_length",
+			                                  FilePath());
+		}
+		auto output = target.Resize(uncompressed_size);
+		std::memcpy(output, body, levels_size);
+		const auto compressed_values = compressed_size - levels_size;
+		if (compressed_values == 0 && uncompressed_size > levels_size) {
+			Throw<cxx::InvalidInputException>("Failed to read file \"%s\": header inconsistency, compressed_page_size "
+			                                  "is too small for the declared value region",
+			                                  FilePath());
+		}
+		if (compressed_values > 0) {
+			read_context.decompressor.Decompress(read_context.context, chunk->meta_data.codec, body + levels_size,
+			                                     compressed_values, output + levels_size,
+			                                     uncompressed_size - levels_size);
+		}
+		return output;
+	}
+	if (chunk->meta_data.codec == CompressionCodec::UNCOMPRESSED) {
+		if (compressed_size != uncompressed_size) {
+			Throw<cxx::InvalidInputException>(
+			    "Parquet file (%s) corrupted: uncompressed page size mismatch (expected %d, actual: %d)", FilePath(),
+			    page_header.uncompressed_page_size, page_header.compressed_page_size);
+		}
+		return body;
+	}
+	auto output = target.Resize(uncompressed_size);
+	read_context.decompressor.Decompress(read_context.context, chunk->meta_data.codec, body, compressed_size, output,
+	                                     uncompressed_size);
+	return output;
+}
+
+void ColumnReader::ReadNextPage(ColumnReadContext &read_context) {
+	while (true) {
+		if (read_offset >= file.GetFileSize()) {
+			Throw<cxx::InvalidInputException>("Failed to read file \"%s\": the column chunk ends before its values",
+			                                  FilePath());
+		}
+		transport->SetLocation(read_offset);
+		PageHeader page_header(*header_arena);
+		page_header.read(protocol.get());
+		read_offset = transport->GetLocation();
+		if (page_header.compressed_page_size < 0 || page_header.uncompressed_page_size < 0) {
+			Throw<cxx::InvalidInputException>("Failed to read file \"%s\": Page sizes must be >= 0", FilePath());
+		}
+		switch (page_header.type) {
+		case PageType::DATA_PAGE:
+		case PageType::DATA_PAGE_V2:
+			PrepareDataPage(read_context, page_header);
+			if (page_rows_available == 0) {
+				continue;
+			}
+			return;
+		case PageType::DICTIONARY_PAGE: {
+			auto body = ReadPageBody(read_context, page_header, dictionary_page_buffer);
+			if (body != dictionary_page_buffer.Data()) {
+				// the dictionary outlives the pages: keep a copy of what points into the prefetched chunk
+				const auto size = static_cast<idx_t>(page_header.uncompressed_page_size);
+				auto copy = dictionary_page_buffer.Resize(size);
+				std::memcpy(copy, body, size);
+				body = copy;
+			}
+			auto dictionary_size = page_header.dictionary_page_header.num_values;
+			if (dictionary_size < 0) {
+				Throw<cxx::InvalidInputException>(
+				    "Failed to read file \"%s\": Invalid dictionary page header (num_values < 0)", FilePath());
+			}
+			ByteBuffer buffer(body, static_cast<idx_t>(page_header.uncompressed_page_size));
+			plain_bit_pos = 0;
+			LoadDictionary(buffer, static_cast<idx_t>(dictionary_size));
+			has_dictionary = true;
+			continue;
+		}
+		default:
+			// index pages and unknown pages are skipped
+			read_offset += static_cast<idx_t>(page_header.compressed_page_size);
+			continue;
+		}
+	}
+}
+
+void ColumnReader::PrepareDataPage(ColumnReadContext &read_context, const PageHeader &page_header) {
+	const bool is_v1 = page_header.type == PageType::DATA_PAGE;
+	if (is_v1 && !page_header.__isset.data_page_header) {
+		Throw<cxx::InvalidInputException>("Failed to read file \"%s\": Missing data page header from data page",
+		                                  FilePath());
+	}
+	if (!is_v1 && !page_header.__isset.data_page_header_v2) {
+		Throw<cxx::InvalidInputException>("Failed to read file \"%s\": Missing data page header from data page v2",
+		                                  FilePath());
+	}
+	auto body = ReadPageBody(read_context, page_header, page_buffer);
+	ByteBuffer block(body, static_cast<idx_t>(page_header.uncompressed_page_size));
+	auto &v1 = page_header.data_page_header;
+	auto &v2 = page_header.data_page_header_v2;
+	auto num_values = is_v1 ? v1.num_values : v2.num_values;
+	if (num_values < 0) {
+		Throw<cxx::InvalidInputException>("Failed to read file \"%s\": Invalid data page header (num_values < 0)",
+		                                  FilePath());
+	}
+	page_rows_available = static_cast<idx_t>(num_values);
+	auto page_encoding = is_v1 ? v1.encoding : v2.encoding;
+
+	if (!is_v1 && v2.repetition_levels_byte_length > 0) {
+		block.Inc(static_cast<idx_t>(v2.repetition_levels_byte_length));
+	}
+	page_has_defines = max_define > 0;
+	if (page_has_defines) {
+		uint32_t def_length = is_v1 ? block.Read<uint32_t>() : static_cast<uint32_t>(v2.definition_levels_byte_length);
+		block.Available(def_length);
+		defines_decoder =
+		    RleBpDecoder(block.GetCurrentLoc(), def_length, DecodeUtils::ComputeBitWidthFromMaxValue(max_define));
+		block.Inc(def_length);
+	} else if (!is_v1 && v2.definition_levels_byte_length > 0) {
+		block.Inc(static_cast<idx_t>(v2.definition_levels_byte_length));
+	}
+
+	ByteBuffer values(block.GetCurrentLoc(), block.GetRemaining());
+	plain_bit_pos = 0;
+	switch (page_encoding) {
+	case Encoding::RLE_DICTIONARY:
+	case Encoding::PLAIN_DICTIONARY: {
+		if (!has_dictionary) {
+			Throw<cxx::InvalidInputException>("Failed to read file \"%s\": Parquet file is likely corrupted, missing "
+			                                  "dictionary",
+			                                  FilePath());
+		}
+		auto width = values.Read<uint8_t>();
+		dictionary_indexes = RleBpDecoder(values.GetCurrentLoc(), values.GetRemaining(), width);
+		encoding = PageEncoding::DICTIONARY;
+		break;
+	}
+	case Encoding::RLE:
+		if (schema.parquet_type != ParquetType::BOOLEAN) {
+			throw cxx::InvalidInputException("RLE encoding is only supported for boolean data");
+		}
+		values.Inc(sizeof(uint32_t));
+		boolean_values = RleBpDecoder(values.GetCurrentLoc(), values.GetRemaining(), 1);
+		encoding = PageEncoding::RLE_BOOLEAN;
+		break;
+	case Encoding::DELTA_BINARY_PACKED:
+		DecodeDeltaBinaryPacked(values);
+		break;
+	case Encoding::DELTA_LENGTH_BYTE_ARRAY:
+		DecodeDeltaLengthByteArray(values);
+		break;
+	case Encoding::DELTA_BYTE_ARRAY:
+		DecodeDeltaByteArray(values);
+		break;
+	case Encoding::BYTE_STREAM_SPLIT: {
+		idx_t width;
+		switch (schema.parquet_type) {
+		case ParquetType::FLOAT:
+		case ParquetType::INT32:
+			width = 4;
+			break;
+		case ParquetType::DOUBLE:
+		case ParquetType::INT64:
+			width = 8;
+			break;
+		case ParquetType::FIXED_LEN_BYTE_ARRAY:
+			width = schema.type_length;
+			break;
+		default:
+			throw cxx::InvalidInputException("BYTE_STREAM_SPLIT encoding is only supported for FLOAT, DOUBLE, INT32, "
+			                                 "INT64 or FIXED_LEN_BYTE_ARRAY data");
+		}
+		DecodeTransposed(values, width);
+		break;
+	}
+	case Encoding::PLAIN:
+		plain_values = values;
+		encoding = PageEncoding::PLAIN;
+		break;
+	default:
+		Throw<cxx::InvalidInputException>("Failed to read file \"%s\": Unsupported page encoding", FilePath());
+	}
+}
+
+void ColumnReader::DecodeTransposed(ByteBuffer &values, idx_t width) {
+	if (width == 0) {
+		throw cxx::InvalidInputException("BYTE_STREAM_SPLIT encoding requires a non-zero value width");
+	}
+	const auto size = values.GetRemaining();
+	if (size % width != 0) {
+		throw cxx::InvalidInputException("Data buffer size for the BYTE_STREAM_SPLIT encoding (" +
+		                                 std::to_string(size) + ") should be a multiple of the type size (" +
+		                                 std::to_string(width) + ")");
+	}
+	const auto count = size / width;
+	auto output = decoded_buffer.Resize(size);
+	auto src = values.GetCurrentLoc();
+	for (idx_t stream = 0; stream < width; stream++) {
+		auto stream_data = src + stream * count;
+		for (idx_t i = 0; i < count; i++) {
+			output[i * width + stream] = stream_data[i];
+		}
+	}
+	plain_values = ByteBuffer(output, size);
+	encoding = PageEncoding::PLAIN;
+}
+
+void ColumnReader::DecodeDeltaBinaryPacked(ByteBuffer &values) {
+	DbpDecoder decoder(values.GetCurrentLoc(), values.GetRemaining());
+	// a page holds at most a value per row: values the header declares beyond that are never read
+	const auto count = std::min<idx_t>(decoder.TotalValues(), page_rows_available);
+	idx_t width;
+	switch (schema.parquet_type) {
+	case ParquetType::INT32:
+		width = sizeof(int32_t);
+		decoder.GetBatch<int32_t>(reinterpret_cast<int32_t *>(decoded_buffer.Resize(count * width)), count);
+		break;
+	case ParquetType::INT64:
+		width = sizeof(int64_t);
+		decoder.GetBatch<int64_t>(reinterpret_cast<int64_t *>(decoded_buffer.Resize(count * width)), count);
+		break;
+	default:
+		throw cxx::InvalidInputException("DELTA_BINARY_PACKED should only be INT32 or INT64");
+	}
+	plain_values = ByteBuffer(decoded_buffer.Data(), count * width);
+	encoding = PageEncoding::PLAIN;
+}
+
+//! Reads the DELTA_BINARY_PACKED lengths that DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY pages start with
+static const uint32_t *ReadDbpLengths(ByteBuffer &values, DecodeBuffer &buffer, idx_t &count) {
+	DbpDecoder decoder(values.GetCurrentLoc(), values.GetRemaining());
+	count = decoder.TotalValues();
+	// the count is read from the file, so the buffer size can overflow on a corrupt input
+	if (count > std::numeric_limits<idx_t>::max() / sizeof(uint32_t)) {
+		throw cxx::InvalidInputException("DELTA_BYTE_ARRAY value count is too large - corrupt file?");
+	}
+	auto result = reinterpret_cast<uint32_t *>(buffer.Resize(count * sizeof(uint32_t)));
+	decoder.GetBatch<uint32_t>(result, count);
+	decoder.Finalize();
+	values.Inc(decoder.BytesConsumed());
+	return result;
+}
+
+void ColumnReader::DecodeDeltaLengthByteArray(ByteBuffer &values) {
+	if (schema.parquet_type != ParquetType::BYTE_ARRAY) {
+		throw cxx::InvalidInputException("Delta Length Byte Array encoding is only supported for string/blob data");
+	}
+	idx_t count;
+	auto lengths = ReadDbpLengths(values, delta_lengths, count);
+	idx_t total_length = 0;
+	for (idx_t i = 0; i < count; i++) {
+		total_length += lengths[i];
+	}
+	values.Available(total_length);
+	decoded_strings.resize(count);
+	for (idx_t i = 0; i < count; i++) {
+		decoded_strings[i] = string_view(reinterpret_cast<const char *>(values.GetCurrentLoc()), lengths[i]);
+		values.UnsafeInc(lengths[i]);
+	}
+	decoded_string_offset = 0;
+	encoding = PageEncoding::DECODED_STRINGS;
+}
+
+void ColumnReader::DecodeDeltaByteArray(ByteBuffer &values) {
+	if (schema.parquet_type != ParquetType::BYTE_ARRAY && schema.parquet_type != ParquetType::FIXED_LEN_BYTE_ARRAY) {
+		throw cxx::DataCorruptionException(
+		    "DELTA_BYTE_ARRAY encoding is only supported for BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY data");
+	}
+	idx_t count, suffix_count;
+	auto prefixes = ReadDbpLengths(values, delta_lengths, count);
+	auto suffixes = ReadDbpLengths(values, delta_suffixes, suffix_count);
+	if (suffix_count != count) {
+		throw cxx::InvalidInputException("DELTA_BYTE_ARRAY - prefix and suffix counts are different - corrupt file?");
+	}
+	const bool is_fixed_len = schema.parquet_type == ParquetType::FIXED_LEN_BYTE_ARRAY;
+	const auto fixed_len = is_fixed_len ? static_cast<idx_t>(schema.type_length) : 0;
+	idx_t total = 0;
+	for (idx_t i = 0; i < count; i++) {
+		// the lengths are read from the file - add them as idx_t so the sum cannot wrap around
+		const auto len = static_cast<idx_t>(prefixes[i]) + static_cast<idx_t>(suffixes[i]);
+		if (len >= std::numeric_limits<uint32_t>::max()) {
+			throw cxx::InvalidInputException("DELTA_BYTE_ARRAY - value length is out of range - corrupt file?");
+		}
+		if (is_fixed_len && len != fixed_len) {
+			throw cxx::InvalidInputException(
+			    "DELTA_BYTE_ARRAY on FIXED_LEN_BYTE_ARRAY: decoded length does not match type length");
+		}
+		if (total + len < total) {
+			throw cxx::InvalidInputException("DELTA_BYTE_ARRAY - total length is too large - corrupt file?");
+		}
+		total += len;
+	}
+	auto output = reinterpret_cast<char *>(decoded_buffer.Resize(total));
+	decoded_strings.resize(count);
+	idx_t offset = 0;
+	string_view previous;
+	for (idx_t i = 0; i < count; i++) {
+		const idx_t prefix = prefixes[i];
+		const idx_t suffix = suffixes[i];
+		if (prefix > previous.size()) {
+			throw cxx::InvalidInputException("DELTA_BYTE_ARRAY - prefix is out of range - corrupt file?");
+		}
+		auto target = output + offset;
+		values.Available(suffix);
+		std::memmove(target, previous.data(), prefix);
+		std::memcpy(target + prefix, values.GetCurrentLoc(), suffix);
+		values.UnsafeInc(suffix);
+		decoded_strings[i] = string_view(target, prefix + suffix);
+		previous = decoded_strings[i];
+		offset += prefix + suffix;
+	}
+	decoded_string_offset = 0;
+	encoding = PageEncoding::DECODED_STRINGS;
+}
+
+void ColumnReader::ReadDictionaryIndexes(uint32_t *indexes, idx_t count, idx_t dictionary_size) {
+	dictionary_indexes.GetBatch<uint32_t>(indexes, static_cast<uint32_t>(count));
+	for (idx_t i = 0; i < count; i++) {
+		if (indexes[i] >= dictionary_size) {
+			throw cxx::InvalidInputException("Parquet file is likely corrupted, dictionary offset out of range");
+		}
+	}
+}
+
+void ColumnReader::Read(ColumnReadContext &read_context, idx_t count, cxx::Vector &result) {
+	if (count > rows_left_in_chunk) {
+		Throw<cxx::InvalidInputException>("Failed to read file \"%s\": the column chunk has fewer values than the row "
+		                                  "group has rows",
+		                                  FilePath());
+	}
+	result.SetSize(count);
+	idx_t read = 0;
+	std::optional<cxx::ValidityMask> validity;
+	while (read < count) {
+		if (page_rows_available == 0) {
+			ReadNextPage(read_context);
+		}
+		const auto read_now = std::min(count - read, page_rows_available);
+		const uint8_t *defines = nullptr;
+		idx_t valid_count = read_now;
+		if (page_has_defines) {
+			if (!defines_decoder.HasRepeatedBatch(static_cast<uint32_t>(read_now), max_define)) {
+				defines_buffer.resize(read_now);
+				defines_decoder.GetBatch<uint8_t>(defines_buffer.data(), static_cast<uint32_t>(read_now));
+				defines = defines_buffer.data();
+				valid_count = 0;
+				for (idx_t i = 0; i < read_now; i++) {
+					valid_count += defines[i] == max_define;
+				}
+				if (valid_count < read_now) {
+					if (!validity) {
+						validity = result.GetValidityMutable();
+						validity->SetAllValid(count);
+					}
+					for (idx_t i = 0; i < read_now; i++) {
+						if (defines[i] != max_define) {
+							validity->SetInvalid(read + i);
+						}
+					}
+				} else {
+					defines = nullptr;
+				}
+			} else {
+				defines_decoder.SkipRepeatedBatch(static_cast<uint32_t>(read_now));
+			}
+		}
+		ReadValues(read_now, defines, valid_count, result, read);
+		page_rows_available -= read_now;
+		read += read_now;
+	}
+	rows_left_in_chunk -= count;
+}
+
+//===--------------------------------------------------------------------===//
+// Typed readers
+//===--------------------------------------------------------------------===//
+//! Decodes PLAIN values of the physical type P
+template <class P>
+struct PlainDecoder {
+	static void Decode(ByteBuffer &buffer, uint8_t &, const ParquetColumnSchema &, P *out, idx_t count) {
+		buffer.Available(count * sizeof(P));
+		std::memcpy(out, buffer.GetCurrentLoc(), count * sizeof(P));
+		buffer.UnsafeInc(count * sizeof(P));
+	}
+};
+
+//! Booleans are bit-packed
+template <>
+struct PlainDecoder<uint8_t> {
+	static void Decode(ByteBuffer &buffer, uint8_t &bit_pos, const ParquetColumnSchema &, uint8_t *out, idx_t count) {
+		DecodeUtils::BitUnpack<uint8_t>(buffer, bit_pos, out, count, 1);
+	}
+};
+
+template <>
+struct PlainDecoder<string_view> {
+	static void Decode(ByteBuffer &buffer, uint8_t &, const ParquetColumnSchema &schema, string_view *out,
+	                   idx_t count) {
+		if (schema.parquet_type == ParquetType::FIXED_LEN_BYTE_ARRAY) {
+			const idx_t length = schema.type_length;
+			buffer.Available(count * length);
+			for (idx_t i = 0; i < count; i++) {
+				out[i] = string_view(reinterpret_cast<const char *>(buffer.GetCurrentLoc()), length);
+				buffer.UnsafeInc(length);
+			}
+			return;
+		}
+		for (idx_t i = 0; i < count; i++) {
+			auto length = buffer.Read<uint32_t>();
+			buffer.Available(length);
+			out[i] = string_view(reinterpret_cast<const char *>(buffer.GetCurrentLoc()), length);
+			buffer.UnsafeInc(length);
+		}
+	}
+};
+
+//! Places the values of the rows that are valid
+template <class T, class S>
+static void ScatterValues(const S *values, const uint8_t *defines, uint8_t max_define, idx_t count, T *out) {
+	if (!defines) {
+		std::copy(values, values + count, out);
+		return;
+	}
+	idx_t value_idx = 0;
+	for (idx_t i = 0; i < count; i++) {
+		if (defines[i] == max_define) {
+			out[i] = static_cast<T>(values[value_idx++]);
+		}
+	}
+}
+
+//! Writes strings to rows of a VARCHAR or BLOB vector, the ones that are not inlined copied into its heap
+static void WriteStrings(cxx::Vector &result, idx_t offset, const string_view *values, const uint8_t *defines,
+                         uint8_t max_define, idx_t count) {
+	auto out = result.GetDataMutable<cxx::blob_t>() + offset;
+	idx_t heap_size = 0;
+	idx_t valid_count = 0;
+	for (idx_t i = 0; i < count; i++) {
+		if (defines && defines[i] != max_define) {
+			continue;
+		}
+		auto &value = values[valid_count++];
+		if (value.size() > cxx::blob_t::INLINE_LENGTH) {
+			heap_size += value.size();
+		}
+	}
+	char *heap = nullptr;
+	if (heap_size > 0) {
+		auto arena = result.GetHeap();
+		heap = reinterpret_cast<char *>(arena.Allocate(heap_size));
+	}
+	idx_t value_idx = 0;
+	for (idx_t i = 0; i < count; i++) {
+		if (defines && defines[i] != max_define) {
+			out[i] = cxx::blob_t();
+			continue;
+		}
+		auto &value = values[value_idx++];
+		if (value.size() > cxx::blob_t::INLINE_LENGTH) {
+			std::memcpy(heap, value.data(), value.size());
+			out[i] = cxx::blob_t(heap, static_cast<uint32_t>(value.size()));
+			heap += value.size();
+		} else {
+			out[i] = cxx::blob_t(value.data(), static_cast<uint32_t>(value.size()));
+		}
+	}
+}
+
+template <class P, class CONV>
+class TypedColumnReader : public ColumnReader {
+public:
+	using OUT = typename CONV::OUT;
+
+	TypedColumnReader(ParquetFile &file, const ParquetColumnSchema &schema, const ParquetOptions &options)
+	    : ColumnReader(file, schema, options) {
+		is_json = schema.GetType().GetTypeId() == LogicalTypeId::VARCHAR && schema.GetType().GetName() == "JSON";
+	}
+
+protected:
+	ConvertState MakeState(std::deque<string> &storage) {
+		return ConvertState {schema, options, FilePath(), is_json, &storage};
+	}
+
+	void LoadDictionary(ByteBuffer &buffer, idx_t count) override {
+		dictionary_storage.clear();
+		vector<P> values(count);
+		PlainDecoder<P>::Decode(buffer, plain_bit_pos, schema, values.data(), count);
+		dictionary.resize(count);
+		auto state = MakeState(dictionary_storage);
+		for (idx_t i = 0; i < count; i++) {
+			dictionary[i] = CONV::Convert(values[i], state);
+		}
+	}
+
+	void ReadValues(idx_t count, const uint8_t *defines, idx_t valid_count, cxx::Vector &result,
+	                idx_t result_offset) override {
+		converted.resize(valid_count);
+		row_storage.clear();
+		switch (encoding) {
+		case PageEncoding::DICTIONARY:
+			indexes.resize(valid_count);
+			ReadDictionaryIndexes(indexes.data(), valid_count, dictionary.size());
+			for (idx_t i = 0; i < valid_count; i++) {
+				converted[i] = dictionary[indexes[i]];
+			}
+			break;
+		case PageEncoding::DECODED_STRINGS:
+			if constexpr (std::is_same<P, string_view>::value) {
+				if (decoded_string_offset + valid_count > decoded_strings.size()) {
+					ThrowOutOfBuffer();
+				}
+				auto state = MakeState(row_storage);
+				for (idx_t i = 0; i < valid_count; i++) {
+					converted[i] = CONV::Convert(decoded_strings[decoded_string_offset + i], state);
+				}
+				decoded_string_offset += valid_count;
+				break;
+			} else {
+				throw cxx::InternalException("Decoded strings for a column that holds no strings");
+			}
+		case PageEncoding::RLE_BOOLEAN:
+			if constexpr (std::is_same<P, uint8_t>::value) {
+				physical.resize(valid_count);
+				boolean_values.GetBatch<uint8_t>(physical.data(), static_cast<uint32_t>(valid_count));
+				ConvertPhysical(valid_count);
+				break;
+			} else {
+				throw cxx::InternalException("RLE booleans for a column that holds no booleans");
+			}
+		case PageEncoding::PLAIN:
+			physical.resize(valid_count);
+			PlainDecoder<P>::Decode(plain_values, plain_bit_pos, schema, physical.data(), valid_count);
+			ConvertPhysical(valid_count);
+			break;
+		}
+		if constexpr (std::is_same<OUT, string_view>::value) {
+			WriteStrings(result, result_offset, converted.data(), defines, max_define, count);
+		} else {
+			auto out = result.GetDataMutable<OUT>() + result_offset;
+			ScatterValues<OUT>(converted.data(), defines, max_define, count, out);
+		}
+	}
+
+private:
+	void ConvertPhysical(idx_t count) {
+		auto state = MakeState(row_storage);
+		for (idx_t i = 0; i < count; i++) {
+			converted[i] = CONV::Convert(physical[i], state);
+		}
+	}
+
+	bool is_json = false;
+	//! vector<bool> has no data(), so booleans are kept as bytes
+	using STORE = typename std::conditional<std::is_same<OUT, bool>::value, uint8_t, OUT>::type;
+	vector<STORE> dictionary;
+	std::deque<string> dictionary_storage;
+	vector<P> physical;
+	vector<STORE> converted;
+	vector<uint32_t> indexes;
+	std::deque<string> row_storage;
+};
+
+//! A column of only NULLs: its values are not read
+class NullColumnReader : public ColumnReader {
+public:
+	using ColumnReader::ColumnReader;
+
+protected:
+	void LoadDictionary(ByteBuffer &, idx_t) override {
+	}
+	void ReadValues(idx_t count, const uint8_t *, idx_t, cxx::Vector &result, idx_t result_offset) override {
+		auto validity = result.GetValidityMutable();
+		for (idx_t i = 0; i < count; i++) {
+			validity.SetInvalid(result_offset + i);
+		}
+	}
+};
+
+template <class P, class CONV>
+static unique_ptr<ColumnReader> Make(ParquetFile &file, const ParquetColumnSchema &schema,
+                                     const ParquetOptions &options) {
+	return make_uniq<TypedColumnReader<P, CONV>>(file, schema, options);
+}
+
+[[noreturn]] static void ThrowUnsupported(const ParquetColumnSchema &schema, const char *what) {
+	Throw<cxx::NotImplementedException>("Reading the %s column \"%s\" of type %s from Parquet is not implemented yet",
+	                                    what, schema.name, schema.GetType().ToText());
+}
+
+template <class P>
+static unique_ptr<ColumnReader> MakeDecimalInt(ParquetFile &file, const ParquetColumnSchema &schema,
+                                               const ParquetOptions &options) {
+	switch (DecimalStorageSize(schema.GetType().GetDecimalWidth())) {
+	case 2:
+		return Make<P, DecimalIntConvert<P, int16_t>>(file, schema, options);
+	case 4:
+		return Make<P, DecimalIntConvert<P, int32_t>>(file, schema, options);
+	case 8:
+		return Make<P, DecimalIntConvert<P, int64_t>>(file, schema, options);
+	case 16:
+		return Make<P, DecimalIntConvert<P, cxx::int128_t>>(file, schema, options);
+	default:
+		return Make<P, WideDecimalIntConvert<P>>(file, schema, options);
+	}
+}
+
+static unique_ptr<ColumnReader> MakeDecimalBytes(ParquetFile &file, const ParquetColumnSchema &schema,
+                                                 const ParquetOptions &options) {
+	switch (DecimalStorageSize(schema.GetType().GetDecimalWidth())) {
+	case 2:
+		return Make<string_view, DecimalBytesConvert<int16_t>>(file, schema, options);
+	case 4:
+		return Make<string_view, DecimalBytesConvert<int32_t>>(file, schema, options);
+	case 8:
+		return Make<string_view, DecimalBytesConvert<int64_t>>(file, schema, options);
+	case 16:
+		return Make<string_view, DecimalBytesConvert<cxx::int128_t>>(file, schema, options);
+	default:
+		return Make<string_view, WideDecimalBytesConvert>(file, schema, options);
+	}
+}
+
+unique_ptr<ColumnReader> CreateColumnReader(ParquetFile &file, const ParquetColumnSchema &schema,
+                                            const ParquetOptions &options) {
+	if (schema.schema_type != ParquetColumnSchemaType::COLUMN || !schema.children.empty() || schema.max_repeat > 0) {
+		ThrowUnsupported(schema, "nested");
+	}
+	const auto physical = schema.parquet_type;
+	const auto info = schema.type_info;
+	auto unexpected = [&]() -> unique_ptr<ColumnReader> {
+		Throw<cxx::NotImplementedException>("Reading the column \"%s\" of type %s stored as Parquet type %s is not "
+		                                    "implemented",
+		                                    schema.name, schema.GetType().ToText(),
+		                                    duckdb_parquet::to_string(physical));
+	};
+	switch (schema.TypeId()) {
+	case LogicalTypeId::SQLNULL:
+		return make_uniq<NullColumnReader>(file, schema, options);
+	case LogicalTypeId::BOOLEAN:
+		return Make<uint8_t, BoolConvert>(file, schema, options);
+	case LogicalTypeId::TINYINT:
+		return Make<int32_t, CastTo<int32_t, int8_t>>(file, schema, options);
+	case LogicalTypeId::SMALLINT:
+		return Make<int32_t, CastTo<int32_t, int16_t>>(file, schema, options);
+	case LogicalTypeId::INTEGER:
+		return Make<int32_t, Identity<int32_t>>(file, schema, options);
+	case LogicalTypeId::BIGINT:
+		return Make<int64_t, Identity<int64_t>>(file, schema, options);
+	case LogicalTypeId::UTINYINT:
+		return Make<int32_t, CastTo<int32_t, uint8_t>>(file, schema, options);
+	case LogicalTypeId::USMALLINT:
+		return Make<int32_t, CastTo<int32_t, uint16_t>>(file, schema, options);
+	case LogicalTypeId::UINTEGER:
+		return Make<int32_t, CastTo<int32_t, uint32_t>>(file, schema, options);
+	case LogicalTypeId::UBIGINT:
+		return Make<int64_t, CastTo<int64_t, uint64_t>>(file, schema, options);
+	case LogicalTypeId::FLOAT:
+		if (info == ParquetExtraTypeInfo::FLOAT16) {
+			return Make<string_view, Float16Convert>(file, schema, options);
+		}
+		return Make<float, Identity<float>>(file, schema, options);
+	case LogicalTypeId::DOUBLE:
+		return Make<double, Identity<double>>(file, schema, options);
+	case LogicalTypeId::DATE:
+		return Make<int32_t, Identity<int32_t>>(file, schema, options);
+	case LogicalTypeId::TIME:
+		if (info == ParquetExtraTypeInfo::UNIT_MS) {
+			return Make<int32_t, TimeMsConvert>(file, schema, options);
+		}
+		return Make<int64_t, TimeConvert<MICROS_PER_DAY>>(file, schema, options);
+	case LogicalTypeId::TIME_NS:
+		return Make<int64_t, TimeConvert<NANOS_PER_DAY>>(file, schema, options);
+	case LogicalTypeId::TIME_TZ:
+		switch (info) {
+		case ParquetExtraTypeInfo::UNIT_MS:
+			return Make<int32_t, TimeTzMsConvert>(file, schema, options);
+		case ParquetExtraTypeInfo::UNIT_NS:
+			return Make<int64_t, TimeTzNanosConvert>(file, schema, options);
+		default:
+			return Make<int64_t, TimeTzMicrosConvert>(file, schema, options);
+		}
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		switch (info) {
+		case ParquetExtraTypeInfo::IMPALA_TIMESTAMP:
+			return Make<Int96, ImpalaTimestampConvert>(file, schema, options);
+		case ParquetExtraTypeInfo::UNIT_MS:
+			return Make<int64_t, TimestampScaleConvert<1000>>(file, schema, options);
+		default:
+			return Make<int64_t, Identity<int64_t>>(file, schema, options);
+		}
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
+		switch (info) {
+		case ParquetExtraTypeInfo::IMPALA_TIMESTAMP:
+			return Make<Int96, ImpalaTimestampNsConvert>(file, schema, options);
+		case ParquetExtraTypeInfo::UNIT_MS:
+			return Make<int64_t, TimestampScaleConvert<1000000>>(file, schema, options);
+		case ParquetExtraTypeInfo::UNIT_MICROS:
+			return Make<int64_t, TimestampScaleConvert<1000>>(file, schema, options);
+		default:
+			return Make<int64_t, Identity<int64_t>>(file, schema, options);
+		}
+	case LogicalTypeId::VARCHAR:
+		if (physical != ParquetType::BYTE_ARRAY && physical != ParquetType::FIXED_LEN_BYTE_ARRAY) {
+			return unexpected();
+		}
+		return Make<string_view, VarcharConvert>(file, schema, options);
+	case LogicalTypeId::BLOB:
+		if (physical != ParquetType::BYTE_ARRAY && physical != ParquetType::FIXED_LEN_BYTE_ARRAY) {
+			return unexpected();
+		}
+		return Make<string_view, BlobConvert>(file, schema, options);
+	case LogicalTypeId::DECIMAL:
+		switch (info) {
+		case ParquetExtraTypeInfo::DECIMAL_INT32:
+			return MakeDecimalInt<int32_t>(file, schema, options);
+		case ParquetExtraTypeInfo::DECIMAL_INT64:
+			return MakeDecimalInt<int64_t>(file, schema, options);
+		case ParquetExtraTypeInfo::DECIMAL_BYTE_ARRAY:
+			return MakeDecimalBytes(file, schema, options);
+		default:
+			return unexpected();
+		}
+	case LogicalTypeId::UUID:
+		if (physical != ParquetType::FIXED_LEN_BYTE_ARRAY) {
+			return unexpected();
+		}
+		return Make<string_view, UUIDConvert>(file, schema, options);
+	case LogicalTypeId::INTERVAL:
+		return Make<string_view, IntervalConvert>(file, schema, options);
+	default:
+		ThrowUnsupported(schema, "nested or special");
+	}
+}
+
+} // namespace parquet_v2
+} // namespace duckdb

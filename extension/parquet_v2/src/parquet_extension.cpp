@@ -1,5 +1,6 @@
 #include "parquet_compression.hpp"
 #include "parquet_metadata.hpp"
+#include "parquet_scan.hpp"
 #include "parquet_v2_common.hpp"
 
 #include "duckdb_cpp_extension.hpp"
@@ -226,6 +227,7 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 
 	RegisterMetadataFunctions(extension, factory);
 	RegisterCompressionFunctions(extension, factory);
+	RegisterParquetScan(extension, factory);
 
 	auto parquet_key = PragmaFunction::Create(factory);
 	parquet_key.SetName("add_parquet_key").SetExecCallback(AddParquetKey);

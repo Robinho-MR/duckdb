@@ -173,6 +173,19 @@ inline bool StringIsValidUTF8(const string &str) {
 	return StringIsValidUTF8(str.data(), str.size());
 }
 
+//! A name from the file as text: a corrupt file can hold any bytes, so the ones that are not ASCII are masked when
+//! the name is not valid UTF-8
+inline string MaskInvalidUTF8(string name) {
+	if (!StringIsValidUTF8(name)) {
+		for (auto &c : name) {
+			if (static_cast<uint8_t>(c) >= 0x80) {
+				c = '?';
+			}
+		}
+	}
+	return name;
+}
+
 //! A blob rendered as text the way the engine casts a BLOB to VARCHAR: printable ASCII as-is, other bytes as \xAB
 string BlobToString(const string &blob);
 
