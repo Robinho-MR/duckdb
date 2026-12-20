@@ -542,6 +542,76 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  context_crypto_random_bytes:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Fills `data` with cryptographically secure random bytes from the crypto provider of the context's database, e.g.
+      for IVs. Like `[[crypto_random_bytes]]`, for the callbacks of an extension, which have a context rather than an
+      instance.
+
+      Fails when the database has no provider DuckDB considers secure for writing; see the module notes.
+    parameters:
+      context:
+        type: context
+        description: "The context whose database's provider to use."
+      data:
+        type: u8
+        indirection: 1
+        kind: OUT
+        description: "Receives the random bytes."
+      length:
+        type: idx
+        description: "The number of bytes to produce."
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  context_crypto_cipher_create:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Creates a streaming cipher on the crypto provider of the context's database. Like `[[crypto_cipher_create]]`, for
+      the callbacks of an extension, which have a context rather than an instance.
+
+      The key is copied and wiped when the cipher is destroyed. Encrypting requires a provider DuckDB considers secure
+      for writing; decrypting does not. The cipher must be initialized with `[[crypto_cipher_init]]` before use.
+    role: constructor
+    belongs_to: crypto_cipher
+    parameters:
+      context:
+        type: context
+        description: "The context whose database's provider to use."
+      cipher:
+        type: CRYPTO_CIPHER
+        description: "The cipher."
+      mode:
+        type: CRYPTO_MODE
+        description: "Whether to encrypt or decrypt."
+      key:
+        type: u8
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The key. Borrowed and copied."
+      key_length:
+        type: idx
+        description: "The key length in bytes: 16, 24 or 32."
+      stream:
+        type: crypto_cipher
+        indirection: 1
+        kind: OUT
+        description: "On success, receives the new cipher. Owned by the caller."
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   crypto_cipher_init:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-11-17"]

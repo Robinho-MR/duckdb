@@ -180,6 +180,104 @@ TEST_CASE("V2 crypto: AES-GCM round trip with AAD", "[capi_v2][crypto]") {
 	}
 }
 
+namespace {
+
+//! What a callback with a context decrypts, and what it finds
+struct ContextCryptoCase {
+	Bytes key;
+	Bytes iv;
+	Bytes aad;
+	Bytes ciphertext;
+	Bytes tag;
+	Bytes decrypted;
+	std::string finalize_error;
+	Bytes random;
+};
+
+void ContextCryptoInit(duckdb_v2_context_handle context, void *user_data, duckdb_v2_context_state_handle,
+                       duckdb_v2_error_info_handle *err) {
+	auto &test = *static_cast<ContextCryptoCase *>(user_data);
+	duckdb_v2_crypto_cipher_handle stream = nullptr;
+	if (duckdb_v2_context_crypto_cipher_create(context, DUCKDB_V2_CRYPTO_CIPHER_AES_GCM, DUCKDB_V2_CRYPTO_MODE_DECRYPT,
+	                                           test.key.data(), test.key.size(), &stream,
+	                                           err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	test.decrypted.assign(test.ciphertext.size(), 0);
+	idx_t written = 0;
+	if (duckdb_v2_crypto_cipher_init(stream, test.iv.data(), test.iv.size(), test.aad.data(), test.aad.size(), err) ==
+	        DUCKDB_V2_ERROR_NONE &&
+	    duckdb_v2_crypto_cipher_update(stream, test.ciphertext.data(), test.ciphertext.size(), test.decrypted.data(),
+	                                   test.decrypted.size(), &written, err) == DUCKDB_V2_ERROR_NONE) {
+		test.decrypted.resize(written);
+		duckdb_v2_error_info_handle finalize_err = nullptr;
+		if (duckdb_v2_crypto_cipher_finalize(stream, test.tag.data(), test.tag.size(), &finalize_err) !=
+		    DUCKDB_V2_ERROR_NONE) {
+			const char *text = nullptr;
+			idx_t length = 0;
+			duckdb_v2_error_info_get_text(finalize_err, &text, &length);
+			test.finalize_error = std::string(text, length);
+			duckdb_v2_error_info_destroy(&finalize_err);
+		}
+	}
+	duckdb_v2_crypto_cipher_destroy(&stream);
+	if (!test.random.empty()) {
+		duckdb_v2_context_crypto_random_bytes(context, test.random.data(), test.random.size(), err);
+	}
+}
+
+//! Runs the case in a callback with a context, under a key of its own
+DUCKDB_V2_ERROR RunInContext(EnvFixture &fx, const std::string &key, ContextCryptoCase &test) {
+	return duckdb_v2_connection_get_or_create_state(fx.conn, key.data(), key.size(), ContextCryptoInit, &test, nullptr,
+	                                                nullptr);
+}
+
+} // namespace
+
+TEST_CASE("V2 crypto: a callback decrypts through its context", "[capi_v2][crypto]") {
+	EnvFixture fx;
+	AllowBuiltInWrites(fx);
+	ContextCryptoCase test;
+	test.key = KEY_256;
+	test.iv = Bytes(12, 9);
+	test.aad = ToBytes("module aad");
+	auto plaintext = ToBytes("a footer written by another writer");
+	Bytes unused;
+	REQUIRE(RunAes(fx.instance, DUCKDB_V2_CRYPTO_CIPHER_AES_GCM, DUCKDB_V2_CRYPTO_MODE_ENCRYPT, test.key, test.iv,
+	               test.aad, plaintext, test.ciphertext, test.tag) == DUCKDB_V2_ERROR_NONE);
+
+	REQUIRE(RunInContext(fx, "context_crypto_ok", test) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(test.decrypted == plaintext);
+	REQUIRE(test.finalize_error.empty());
+
+	// A wrong key fails the tag check, with the message of the built-in provider
+	test.key = KEY_128;
+	REQUIRE(RunInContext(fx, "context_crypto_wrong_key", test) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE_THAT(test.finalize_error, Catch::Contains("Computed AES tag differs from read AES tag, are you using the "
+	                                                  "right key?"));
+
+	// A key of an unsupported length fails the callback
+	test.key = Bytes(15, 1);
+	REQUIRE(RunInContext(fx, "context_crypto_bad_key", test) == DUCKDB_V2_ERROR_INPUT_INVALID);
+
+	// Random bytes come from the provider too
+	test.key = KEY_256;
+	test.random.assign(32, 0);
+	REQUIRE(RunInContext(fx, "context_crypto_random", test) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(test.random != Bytes(32, 0));
+}
+
+TEST_CASE("V2 crypto: context functions reject invalid arguments", "[capi_v2][crypto]") {
+	duckdb_v2_crypto_cipher_handle stream = nullptr;
+	uint8_t data[4] = {0};
+	REQUIRE(duckdb_v2_context_crypto_cipher_create(nullptr, DUCKDB_V2_CRYPTO_CIPHER_AES_GCM,
+	                                               DUCKDB_V2_CRYPTO_MODE_DECRYPT, KEY_128.data(), KEY_128.size(),
+	                                               &stream, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(stream == nullptr);
+	REQUIRE(duckdb_v2_context_crypto_random_bytes(nullptr, data, sizeof(data), nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+}
+
 TEST_CASE("V2 crypto: AES-CTR round trip, in-place and in chunks", "[capi_v2][crypto]") {
 	EnvFixture fx;
 	AllowBuiltInWrites(fx);

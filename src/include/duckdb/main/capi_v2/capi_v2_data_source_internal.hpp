@@ -47,6 +47,13 @@ public:
 };
 
 //! What the table function decided at plan time that changes how its scan runs
+//! A virtual column a function declared itself
+struct CV2CustomVirtualColumn {
+	idx_t id;
+	Identifier name;
+	LogicalType type;
+};
+
 class CV2ScanOptions {
 public:
 	//! Whether the scan only produces the columns the query reads
@@ -56,6 +63,11 @@ public:
 	//! The callback that is offered the filters of the query, and the user data it receives
 	duckdb_v2_table_function_filter_pushdown_callback_fn filter_pushdown_cb = nullptr;
 	shared_ptr<CV2UserData> user_data;
+	//! The virtual columns the function declared itself. The scan identifies each by 2^63 plus its id.
+	vector<CV2CustomVirtualColumn> custom_virtual_columns;
+
+	//! The type of the custom virtual column the scan identifies by `column`, if there is one
+	auto GetCustomVirtualColumnType(column_t column) const -> optional_ptr<const LogicalType>;
 
 	//! Whether the scan sees the filters of the query: there is a filter pushdown callback and projection pushdown
 	bool ReadsFilters() const {
@@ -132,6 +144,17 @@ inline auto Convert(duckdb_v2_table_function_filter_pushdown_info_handle info) -
 }
 inline auto Convert(CV2TableFilterPushdownInfo *info) -> duckdb_v2_table_function_filter_pushdown_info_handle {
 	return reinterpret_cast<duckdb_v2_table_function_filter_pushdown_info_handle>(info);
+}
+
+//! Virtual columns are told apart from declared ones in the column lists of the scan by this plus their value in the
+//! public enum, or their id for the ones a function declared itself
+static constexpr column_t CV2_VIRTUAL_COLUMN_START = UINT64_C(9223372036854775808);
+//! The ids a function may give the virtual columns it declares itself are less than this
+static constexpr idx_t CV2_CUSTOM_VIRTUAL_COLUMN_END = UINT64_C(4294967296);
+//! Whether a column index of the scan stands for a virtual column a function declared itself
+inline auto CV2IsCustomVirtualColumn(column_t column) -> bool {
+	return column >= CV2_VIRTUAL_COLUMN_START + DUCKDB_V2_TABLE_VIRTUAL_COLUMN_CUSTOM_START &&
+	       column < CV2_VIRTUAL_COLUMN_START + CV2_CUSTOM_VIRTUAL_COLUMN_END;
 }
 
 //! The index the function sees for a column of the scan. A virtual column of a function wrapped in a multi-file

@@ -243,6 +243,10 @@ struct HandleTraits<ObjectCache> {
 	using handle = duckdb_v2_object_cache_handle;
 };
 template <>
+struct HandleTraits<Cipher> {
+	using handle = duckdb_v2_crypto_cipher_handle;
+};
+template <>
 struct HandleTraits<FileHandle> {
 	using handle = duckdb_v2_file_handle;
 };
@@ -1598,6 +1602,56 @@ auto Instance::RegisterCryptoProvider(std::unique_ptr<CryptoProvider> provider) 
 	ProviderHandle holder;
 	BuildProvider(holder, factory, std::move(provider));
 	CheckedAPICall(duckdb_v2_instance_register_crypto_provider, handle(), holder.provider);
+}
+
+static_assert(static_cast<int>(CryptoCipher::AES_GCM) == DUCKDB_V2_CRYPTO_CIPHER_AES_GCM, "CryptoCipher mismatch");
+static_assert(static_cast<int>(CryptoCipher::AES_CTR) == DUCKDB_V2_CRYPTO_CIPHER_AES_CTR, "CryptoCipher mismatch");
+static_assert(static_cast<int>(CryptoMode::ENCRYPT) == DUCKDB_V2_CRYPTO_MODE_ENCRYPT, "CryptoMode mismatch");
+static_assert(static_cast<int>(CryptoMode::DECRYPT) == DUCKDB_V2_CRYPTO_MODE_DECRYPT, "CryptoMode mismatch");
+
+auto Instance::CreateCipher(CryptoCipher cipher, CryptoMode mode, const uint8_t *key, idx_t key_length) const
+    -> Cipher {
+	duckdb_v2_crypto_cipher_handle stream = nullptr;
+	CheckedAPICall(duckdb_v2_crypto_cipher_create, handle(), static_cast<DUCKDB_V2_CRYPTO_CIPHER>(cipher),
+	               static_cast<DUCKDB_V2_CRYPTO_MODE>(mode), key, key_length, &stream);
+	return detail::HandleFactory::Make<Cipher>(stream);
+}
+
+auto Instance::RandomBytes(uint8_t *out, idx_t length) const -> void {
+	CheckedAPICall(duckdb_v2_crypto_random_bytes, handle(), out, length);
+}
+
+auto Context::CreateCipher(CryptoCipher cipher, CryptoMode mode, const uint8_t *key, idx_t key_length) const -> Cipher {
+	duckdb_v2_crypto_cipher_handle stream = nullptr;
+	CheckedAPICall(duckdb_v2_context_crypto_cipher_create, handle(), static_cast<DUCKDB_V2_CRYPTO_CIPHER>(cipher),
+	               static_cast<DUCKDB_V2_CRYPTO_MODE>(mode), key, key_length, &stream);
+	return detail::HandleFactory::Make<Cipher>(stream);
+}
+
+auto Context::RandomBytes(uint8_t *out, idx_t length) const -> void {
+	CheckedAPICall(duckdb_v2_context_crypto_random_bytes, handle(), out, length);
+}
+
+Cipher::Cipher(void *impl) : Handle(static_cast<duckdb_v2_crypto_cipher_handle>(impl)) {
+}
+
+Cipher::~Cipher() {
+	auto stream = handle();
+	duckdb_v2_crypto_cipher_destroy(&stream);
+}
+
+auto Cipher::Init(const uint8_t *iv, idx_t iv_length, const uint8_t *aad, idx_t aad_length) -> void {
+	CheckedAPICall(duckdb_v2_crypto_cipher_init, handle(), iv, iv_length, aad, aad_length);
+}
+
+auto Cipher::Update(const uint8_t *in, idx_t in_length, uint8_t *out, idx_t out_capacity) -> idx_t {
+	idx_t written = 0;
+	CheckedAPICall(duckdb_v2_crypto_cipher_update, handle(), in, in_length, out, out_capacity, &written);
+	return written;
+}
+
+auto Cipher::Finalize(uint8_t *tag, idx_t tag_length) -> void {
+	CheckedAPICall(duckdb_v2_crypto_cipher_finalize, handle(), tag, tag_length);
 }
 
 auto Connection::Register(ReplacementScan &replacement_scan) -> void {
@@ -5731,6 +5785,24 @@ auto TableFunction::GetVirtualColumn(idx_t column_index) -> VirtualColumn {
 auto TableFunction::AddVirtualColumn(VirtualColumn column) & -> TableFunction & {
 	CheckedAPICall(duckdb_v2_table_function_add_virtual_column, handle(),
 	               static_cast<DUCKDB_V2_TABLE_VIRTUAL_COLUMN>(column));
+	return *this;
+}
+
+static_assert(TableFunction::CUSTOM_VIRTUAL_COLUMN_START == DUCKDB_V2_TABLE_VIRTUAL_COLUMN_CUSTOM_START,
+              "TableFunction::CUSTOM_VIRTUAL_COLUMN_START mismatch");
+
+auto TableFunction::GetCustomVirtualColumnId(idx_t column_index) -> idx_t {
+	if (!IsCustomVirtualColumn(column_index)) {
+		throw InvalidInputException("The column index " + std::to_string(column_index) +
+		                            " does not stand for a custom virtual column");
+	}
+	return column_index - VIRTUAL_COLUMN_START;
+}
+
+auto TableFunction::AddCustomVirtualColumn(idx_t id, const std::string &name,
+                                           const LogicalType &type) & -> TableFunction & {
+	CheckedAPICall(duckdb_v2_table_function_add_custom_virtual_column, handle(), id, name.data(),
+	               static_cast<idx_t>(name.size()), type.handle());
 	return *this;
 }
 
