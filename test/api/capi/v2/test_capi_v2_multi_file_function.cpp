@@ -233,6 +233,131 @@ DUCKDB_V2_ERROR RegisterMultiFile(EnvFixture &fx, std::string_view name, std::st
 	return rc;
 }
 
+// ---------------------------------------------------------------------------
+// mf_nested_file(file): one row with c STRUCT(names VARCHAR[]). A file whose path contains "with_ids" holds
+// {'names': [c]} and reports field ids for c, its list and the elements of the list; any other holds {'names': [a, b]}.
+// ---------------------------------------------------------------------------
+
+constexpr const char *NESTED_FILE_TYPE = "STRUCT(names VARCHAR[])";
+
+struct MultiFileNestedBind {
+	bool with_ids = false;
+};
+
+void DeleteMultiFileNestedBind(void *ptr) {
+	delete static_cast<MultiFileNestedBind *>(ptr);
+}
+
+void MultiFileNestedBindCb(duckdb_v2_function_bind_info_handle info, duckdb_v2_table_function_bind_info_handle result,
+                           duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_factory_handle factory = nullptr;
+	duckdb_v2_context_get_factory(context, &factory, nullptr);
+	duckdb_v2_value_handle file = nullptr;
+	if (duckdb_v2_function_bind_get_arg_value(info, 0, &file, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	// the file is a path or a file struct: either way its text holds the path
+	duckdb_v2_logical_type_handle varchar = nullptr;
+	duckdb_v2_value_handle text = nullptr;
+	auto rc = duckdb_v2_factory_create_type_from_id(factory, DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR, nullptr, nullptr,
+	                                                nullptr, 0, &varchar, err);
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_value_cast(factory, file, varchar, &text, err);
+	}
+	duckdb_v2_logical_type_destroy(&varchar);
+	duckdb_v2_value_destroy(&file);
+	if (rc != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	const char *chars = nullptr;
+	idx_t length = 0;
+	rc = duckdb_v2_value_get_varchar(text, &chars, &length, err);
+	auto bind = new MultiFileNestedBind {};
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		bind->with_ids = std::string(chars, length).find("with_ids") != std::string::npos;
+	}
+	duckdb_v2_value_destroy(&text);
+	duckdb_v2_opaque bind_data = {bind, DeleteMultiFileNestedBind, nullptr};
+	if (rc != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_function_bind_set_bind_data(info, &bind_data, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_logical_type_handle type = nullptr;
+	std::string_view type_text = NESTED_FILE_TYPE;
+	if (duckdb_v2_factory_create_type_from_text(factory, type_text.data(), type_text.size(), &type, err) !=
+	    DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	std::string_view column = "c";
+	duckdb_v2_table_function_bind_add_result_column(result, column.data(), column.size(), type, err);
+	duckdb_v2_logical_type_destroy(&type);
+}
+
+void MultiFileNestedBindInfoCb(duckdb_v2_table_function_get_bind_info_info_handle info,
+                               duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	void *bind_ptr = nullptr;
+	if (duckdb_v2_table_function_get_bind_info_get_bind_data(info, &bind_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    !static_cast<MultiFileNestedBind *>(bind_ptr)->with_ids) {
+		return;
+	}
+	duckdb_v2_factory_handle factory = nullptr;
+	duckdb_v2_context_get_factory(context, &factory, nullptr);
+	const idx_t path[] = {0, 0};
+	for (idx_t depth = 0; depth <= 2; depth++) {
+		duckdb_v2_value_handle field_id = nullptr;
+		if (duckdb_v2_value_create_int(factory, static_cast<int32_t>(depth + 1), &field_id, err) !=
+		    DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		auto rc = duckdb_v2_table_function_get_bind_info_set_column_identifier(info, 0, path, depth, field_id, err);
+		duckdb_v2_value_destroy(&field_id);
+		if (rc != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+	}
+}
+
+void MultiFileNestedExecCb(duckdb_v2_data_source_exec_info_handle info, duckdb_v2_context_handle context,
+                           duckdb_v2_error_info_handle *err) {
+	void *bind_ptr = nullptr;
+	void *global_ptr = nullptr;
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	if (duckdb_v2_data_source_exec_get_bind_data(info, &bind_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_exec_get_global_state(info, &global_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_exec_get_output_chunk(info, &chunk, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &global = *static_cast<MultiFileRowsGlobal *>(global_ptr);
+	if (global.position > 0) {
+		return;
+	}
+	global.position = 1;
+	duckdb_v2_factory_handle factory = nullptr;
+	duckdb_v2_context_get_factory(context, &factory, nullptr);
+	duckdb_v2_logical_type_handle type = nullptr;
+	std::string_view type_text = NESTED_FILE_TYPE;
+	if (duckdb_v2_factory_create_type_from_text(factory, type_text.data(), type_text.size(), &type, err) !=
+	    DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	std::string_view text =
+	    static_cast<MultiFileNestedBind *>(bind_ptr)->with_ids ? "{'names': [c]}" : "{'names': [a, b]}";
+	duckdb_v2_value_handle varchar = nullptr;
+	duckdb_v2_value_handle value = nullptr;
+	auto rc = duckdb_v2_value_create_varchar(factory, text.data(), text.size(), &varchar, err);
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_value_cast(factory, varchar, type, &value, err);
+	}
+	duckdb_v2_value_destroy(&varchar);
+	duckdb_v2_logical_type_destroy(&type);
+	duckdb_v2_vector_handle vec = nullptr;
+	if (rc == DUCKDB_V2_ERROR_NONE && duckdb_v2_data_chunk_get_vector(chunk, 0, &vec, err) == DUCKDB_V2_ERROR_NONE &&
+	    duckdb_v2_vector_set_size(vec, 1, err) == DUCKDB_V2_ERROR_NONE) {
+		duckdb_v2_vector_set_value(vec, 0, value, err);
+	}
+	duckdb_v2_value_destroy(&value);
+}
+
 } // namespace
 
 // ===========================================================================
@@ -386,6 +511,66 @@ TEST_CASE("V2 multi-file function: COPY FROM through a multi-file function", "[c
 
 	// A table function that does not exist is refused at registration.
 	REQUIRE(make_copy("mf_copy_missing", "no_such_reader") != DUCKDB_V2_ERROR_NONE);
+}
+
+// ===========================================================================
+// A schema maps the elements of a LIST whatever it calls them, in files with and without field ids.
+// ===========================================================================
+
+TEST_CASE("V2 multi-file function: a schema maps the elements of a nested LIST", "[capi_v2][multi_file_function]") {
+	EnvFixture fx;
+	duckdb_v2_table_function_handle single = nullptr;
+	REQUIRE(TestCreateTable(fx.factory, &single, nullptr) == DUCKDB_V2_ERROR_NONE);
+	std::string_view name = "mf_nested_file";
+	REQUIRE(duckdb_v2_table_function_set_name(single, name.data(), name.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_function_signature_handle sig = nullptr;
+	REQUIRE(duckdb_v2_table_function_get_signature(single, &sig, nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto any = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_ANY);
+	std::string_view file_ident = "file";
+	REQUIRE(duckdb_v2_function_signature_add_parameter(sig, file_ident.data(), file_ident.size(), any, nullptr,
+	                                                   DUCKDB_V2_FUNCTION_PARAMETER_KIND_STANDARD,
+	                                                   nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_logical_type_destroy(&any);
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(single, MultiFileNestedBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_get_bind_info_callback(single, MultiFileNestedBindInfoCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_init_global_callback(TestSourceOf(single), MultiFileRowsInitGlobalCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_exec_callback(TestSourceOf(single), MultiFileNestedExecCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(TestRegisterTable(fx.conn, single, nullptr) == DUCKDB_V2_ERROR_NONE);
+	TestDestroyTable(&single);
+	std::string message;
+	auto rc = RegisterMultiFile(fx, "read_mf_nested", "mf_nested_file", message);
+	INFO(message);
+	REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
+
+	auto plain = duckdb::TestCreatePath("v2_multi_file_nested_plain.txt");
+	auto with_ids = duckdb::TestCreatePath("v2_multi_file_nested_with_ids.txt");
+	for (auto &path : {plain, with_ids}) {
+		std::ofstream file(path);
+		file << "contents\n";
+	}
+	const std::string files = "['" + plain + "', '" + with_ids + "']";
+	// [a, b] counts 10 and [c] counts 1: a list element that is not mapped would read as NULL
+	const std::string count = "SELECT (count(*) FILTER (c.names = ['a', 'b']) * 10 + count(*) FILTER (c.names = "
+	                          "['c']))::BIGINT FROM read_mf_nested(" +
+	                          files;
+	REQUIRE(MultiFileQueryI64(fx.conn, count + ")") == 11);
+	for (auto element : {"list", "array", "element"}) {
+		INFO(element);
+		const std::string schema =
+		    ", schema = MAP {'c': {name: 'c', type: 'STRUCT(names VARCHAR[])', default_value: NULL, children: MAP {"
+		    "'names': {name: 'names', type: 'VARCHAR[]', default_value: NULL, children: MAP {'" +
+		    std::string(element) + "': {name: 'element', type: 'VARCHAR', default_value: NULL, children: NULL}}}}}})";
+		REQUIRE(MultiFileQueryI64(fx.conn, count + schema) == 11);
+	}
+	// by field id, only the file with field ids has the column: the other gets the default
+	const std::string id_schema =
+	    ", schema = MAP {1: {name: 'c', type: 'STRUCT(names VARCHAR[])', default_value: {'names': ['a', 'b']}, "
+	    "children: MAP {2: {name: 'names', type: 'VARCHAR[]', default_value: NULL, children: MAP {"
+	    "3: {name: 'element', type: 'VARCHAR', default_value: NULL, children: NULL}}}}}})";
+	REQUIRE(MultiFileQueryI64(fx.conn, count + id_schema) == 11);
 }
 
 } // namespace test_capi_v2

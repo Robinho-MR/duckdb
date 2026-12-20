@@ -131,15 +131,19 @@ void TableFunctionFileReader::BindFunction(ClientContext &context, const TableFu
 		TableFunctionGetBindInfoInput bind_info_input(context, bind_data.get());
 		bind_info = function.get_bind_info(bind_info_input);
 	}
-	if (settings.get_file_columns && bind_data) {
+	const bool describes_columns = settings.get_file_columns && bind_data;
+	if (describes_columns) {
 		// the function describes the columns of its file itself - names and types alone would lose their nested
 		// structure and the identifiers that map the files of a scan onto one another
 		columns = settings.get_file_columns(context, *bind_data);
-	} else if (bind_info && !bind_info->column_identifiers.empty()) {
+	} else {
+		// every nested field gets a definition, so a schema can map the elements of a LIST or MAP onto it
 		columns.clear();
 		for (idx_t i = 0; i < names.size(); i++) {
 			columns.push_back(MultiFileColumnDefinition::CreateNested(names[i], types[i]));
 		}
+	}
+	if (!describes_columns && bind_info) {
 		for (auto &entry : bind_info->column_identifiers) {
 			if (entry.column_index >= columns.size()) {
 				throw InternalException("Table function %s attached an identifier to column %llu of file \"%s\", but "
@@ -148,8 +152,6 @@ void TableFunctionFileReader::BindFunction(ClientContext &context, const TableFu
 			}
 			columns[entry.column_index].ResolveChildPath(entry.child_path).identifier = entry.identifier;
 		}
-	} else {
-		columns = MultiFileColumnDefinition::ColumnsFromNamesAndTypes(names, types);
 	}
 	metadata.clear();
 	if (bind_info) {
