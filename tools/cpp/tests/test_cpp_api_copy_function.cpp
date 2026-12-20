@@ -864,3 +864,112 @@ TEST_CASE("Stable C++API: copy function reports footer size, extra info and file
 	                    Catch::Contains("FILE_SIZE_BYTES not implemented"));
 	REQUIRE_NOTHROW(conn.Execute(sized("cpp_copy_sized")).Drain());
 }
+
+TEST_CASE("Stable C++API: copy function declares its options", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	conn.Execute("SET threads = 1").Drain();
+
+	auto &factory = conn.GetFactory();
+	auto function = CopyFunction::Create(factory);
+	function.SetName("cpp_copy_declared")
+	    .SetCopyToBindCallback(SummaryBind)
+	    .SetCopyToBatchSizeCallback(SummaryBatchSize)
+	    .SetCopyToInitCallback(SummaryInit)
+	    .SetCopyToBatchCallback(SummaryBatch)
+	    .SetCopyToFlushCallback(SummaryFlush)
+	    .SetCopyToFinalizeCallback(SummaryFinalize)
+	    .AddOption("tag", factory.CreateType(LogicalTypeId::VARCHAR), CopyFunction::OptionMode::WRITE)
+	    .AddOption("level", factory.CreateType(LogicalTypeId::INTEGER), CopyFunction::OptionMode::READ_WRITE)
+	    .AddOption("skip_rows", factory.CreateType(LogicalTypeId::INTEGER), CopyFunction::OptionMode::READ);
+	conn.Register(function);
+
+	const auto path = duckdb::TestCreatePath("cpp_copy_declared.txt");
+	const auto source = "SELECT r AS i FROM range(10) t(r)";
+	summary_seen.Reset();
+	// the values are cast to the declared types, and the names match case-insensitively
+	REQUIRE(conn.Execute(CopyToStatement(source, path, "cpp_copy_declared", ", Tag 'x', LEVEL '7'")).Drain() == 10);
+	REQUIRE(summary_seen.options == "level=7\ntag=x\n");
+
+	// an undeclared option, and one only declared for reading, are rejected
+	REQUIRE_THROWS_WITH(conn.Execute(CopyToStatement(source, path, "cpp_copy_declared", ", UNDECLARED 1")).Drain(),
+	                    Catch::Contains("Unrecognized option"));
+	REQUIRE_THROWS_WITH(conn.Execute(CopyToStatement(source, path, "cpp_copy_declared", ", SKIP_ROWS 1")).Drain(),
+	                    Catch::Contains("only for reading"));
+	// a value that does not cast to the declared type fails the statement
+	REQUIRE_THROWS(conn.Execute(CopyToStatement(source, path, "cpp_copy_declared", ", LEVEL 'high'")).Drain());
+}
+
+// What the bind stats callback saw: the column count, whether each column can be NULL, and the bind data
+struct {
+	std::atomic<idx_t> calls {0};
+	idx_t column_count = 0;
+	std::vector<bool> can_have_null;
+	idx_t bind_data = 0;
+
+	void Reset() {
+		calls = 0;
+		column_count = 0;
+		can_have_null.clear();
+		bind_data = 0;
+	}
+} bind_stats_seen;
+
+void RecordBindStats(CopyFunction::CopyToBindStatsInput &input) {
+	bind_stats_seen.calls++;
+	bind_stats_seen.column_count = input.GetColumnCount();
+	bind_stats_seen.can_have_null.clear();
+	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+		bind_stats_seen.can_have_null.push_back(input.GetColumnStats(i).CanHaveNull());
+	}
+	// the bind data is writable: what the statistics show can be kept in it
+	auto &bind_data = input.GetBindData<idx_t>();
+	bind_stats_seen.bind_data = bind_data;
+	bind_data = 1;
+}
+
+// Asks for one batch, without checking the bind data the bind stats callback may have rewritten.
+void BindStatsBatchSize(CopyFunction::CopyToBatchSizeInput &input) {
+	input.SetTarget(100000);
+}
+
+void FailBindStats(CopyFunction::CopyToBindStatsInput &input) {
+	throw InvalidInputException("bind stats callback failed");
+}
+
+TEST_CASE("Stable C++API: copy function reads the statistics of its columns", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	conn.Execute("SET threads = 1").Drain();
+	conn.Execute("CREATE TABLE stats_src(a INTEGER NOT NULL, b INTEGER)").Drain();
+	conn.Execute("INSERT INTO stats_src VALUES (3, 10), (5, NULL), (9, 40)").Drain();
+
+	auto make = [&](const std::string &name, CopyFunction::CopyToBindStatsCallback callback) {
+		auto function = CopyFunction::Create(conn.GetFactory());
+		function.SetName(name)
+		    .SetCopyToBindCallback(SummaryBind)
+		    .SetCopyToBatchSizeCallback(BindStatsBatchSize)
+		    .SetCopyToInitCallback(SummaryInit)
+		    .SetCopyToBatchCallback(SummaryBatch)
+		    .SetCopyToFlushCallback(SummaryFlush)
+		    .SetCopyToFinalizeCallback(SummaryFinalize)
+		    .SetCopyToBindStatsCallback(callback);
+		conn.Register(function);
+	};
+	make("cpp_copy_bind_stats", RecordBindStats);
+	make("cpp_copy_failing_stats", FailBindStats);
+
+	const auto path = duckdb::TestCreatePath("cpp_copy_bind_stats.txt");
+	bind_stats_seen.Reset();
+	summary_seen.Reset();
+	REQUIRE(conn.Execute(CopyToStatement("SELECT a, b FROM stats_src", path, "cpp_copy_bind_stats")).Drain() == 3);
+	REQUIRE(bind_stats_seen.calls.load() >= 1);
+	REQUIRE(bind_stats_seen.column_count == 2);
+	REQUIRE(bind_stats_seen.can_have_null == std::vector<bool> {false, true});
+	// the first call saw the bind data the bind set (the column count); later ones see what the callback wrote
+	REQUIRE((bind_stats_seen.bind_data == 2 || bind_stats_seen.bind_data == 1));
+
+	REQUIRE_THROWS_WITH(
+	    conn.Execute(CopyToStatement("SELECT a FROM stats_src", path, "cpp_copy_failing_stats")).Drain(),
+	    Catch::Contains("bind stats callback failed"));
+}

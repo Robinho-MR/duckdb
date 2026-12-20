@@ -7203,6 +7203,7 @@ public:
 	class CopyToFinalizeInput;
 	class CopyToStatisticsInput;
 	class CopyToFileSizeInput;
+	class CopyToBindStatsInput;
 
 	/// Called once per `COPY ... TO` statement while it is bound. Optional.
 	using CopyToBindCallback = void (*)(CopyToBindInput &input);
@@ -7224,6 +7225,16 @@ public:
 	/// Called while writing a file to learn its current size, which `FILE_SIZE_BYTES` uses to rotate to a new file;
 	/// must call `SetFileSize`. Optional: without it, `FILE_SIZE_BYTES` is rejected. Unstable API.
 	using CopyToFileSizeCallback = void (*)(CopyToFileSizeInput &input);
+	/// Called while a `COPY ... TO` statement is optimized, once the statistics of the columns being written are
+	/// known, to keep what they show in the bind data. May be called more than once. Optional. Unstable API.
+	using CopyToBindStatsCallback = void (*)(CopyToBindStatsInput &input);
+
+	/// The statements an option of a copy function applies to.
+	enum class OptionMode : uint8_t {
+		READ = 0,
+		WRITE = 1,
+		READ_WRITE = 2,
+	};
 
 	CopyFunction(CopyFunction &&) noexcept = default;
 	CopyFunction &operator=(CopyFunction &&) noexcept = default;
@@ -7267,6 +7278,10 @@ public:
 	/// is a list even when it has one value, an option given several values is a list of them, and a bare option means
 	/// `true` (for a parameter of type ANY of a `MultiFileFunction`, the empty list). Unstable API.
 	auto SetCopyFromTableFunction(const std::string &name) & -> CopyFunction &;
+	/// Declares an option of the function. Once one is declared, undeclared options are rejected, and values are cast
+	/// to the declared type (ANY keeps them as they are). Unstable API.
+	auto AddOption(const std::string &name, const LogicalType &type, OptionMode mode) & -> CopyFunction &;
+	auto SetCopyToBindStatsCallback(CopyToBindStatsCallback callback) & -> CopyFunction &;
 
 private:
 	explicit CopyFunction(void *impl);
@@ -7283,6 +7298,7 @@ private:
 	CopyToFinalizeCallback copy_to_finalize_callback = nullptr;
 	CopyToStatisticsCallback copy_to_statistics_callback = nullptr;
 	CopyToFileSizeCallback copy_to_file_size_callback = nullptr;
+	CopyToBindStatsCallback copy_to_bind_stats_callback = nullptr;
 	detail::UserData user_data;
 
 public:
@@ -7683,6 +7699,35 @@ public:
 
 		void *GetBindDataInternal() const;
 		void *GetInitDataInternal() const;
+		void *GetUserDataInternal() const;
+	};
+
+	/// What the bind stats callback reads: the statistics of the columns being written.
+	class CopyToBindStatsInput {
+		friend detail::HandleFactory;
+
+	public:
+		/// The bind data, which the callback may update with what the statistics show.
+		template <class T>
+		auto GetBindData() const -> T & {
+			return *static_cast<T *>(GetBindDataInternal());
+		}
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+		auto GetColumnCount() const -> idx_t;
+		/// The borrowed, read-only statistics of a column; valid for the duration of the callback.
+		auto GetColumnStats(idx_t index) const -> Stats;
+		auto GetContext() -> Context &;
+
+	private:
+		CopyToBindStatsInput(void *args, void *context)
+		    : args(args), context(detail::HandleFactory::Make<Context>(context)) {
+		}
+		void *args;
+		Context context;
+		void *GetBindDataInternal() const;
 		void *GetUserDataInternal() const;
 	};
 };
