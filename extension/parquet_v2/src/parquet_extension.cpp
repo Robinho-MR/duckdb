@@ -231,6 +231,11 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	signature.AddParameter("key", varchar, cxx::FunctionParameterKind::POSITIONAL_ONLY);
 	extension.Register(parquet_key);
 
+	// the type of variant_to_parquet_variant
+	auto parquet_variant = cxx::CustomType::Create(factory);
+	parquet_variant.SetName("PARQUET_VARIANT").SetBaseType(factory.ParseType("STRUCT(metadata BLOB, \"value\" BLOB)"));
+	extension.Register(parquet_variant);
+
 	auto replacement = ReplacementScan::Create(factory);
 	replacement.SetCallback(ParquetScanReplacement);
 	extension.Register(replacement);
