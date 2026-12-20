@@ -63,6 +63,10 @@ static void ApplyFileFlag(FileOpenFlags &flags, DUCKDB_V2_FILE_FLAG flag) {
 	case DUCKDB_V2_FILE_FLAG_DISABLE_LOGGING:
 		flags |= FileOpenFlags::FILE_FLAGS_DISABLE_LOGGING;
 		break;
+	case DUCKDB_V2_FILE_FLAG_EXACT_READS:
+		// only read by the external file cache, so without it the flag has no effect
+		flags.SetRequestSizing(RequestSizing::BY_READER);
+		break;
 	default:
 		// Includes FILE_FLAG_INVALID, which names no behaviour.
 		throw InvalidInputException("'%d' is not a file flag.", static_cast<int>(flag));

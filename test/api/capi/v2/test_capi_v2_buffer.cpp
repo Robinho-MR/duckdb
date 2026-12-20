@@ -156,11 +156,15 @@ std::string WriteTestFile(duckdb_v2_connection_handle conn, const std::string &n
 	return path;
 }
 
-duckdb_v2_file_handle OpenForRead(duckdb_v2_connection_handle conn, const std::string &path, bool cached) {
+duckdb_v2_file_handle OpenForRead(duckdb_v2_connection_handle conn, const std::string &path, bool cached,
+                                  bool exact = false) {
 	auto fs = FileSystemOf(conn);
 	std::vector<DUCKDB_V2_FILE_FLAG> flags {DUCKDB_V2_FILE_FLAG_READ};
 	if (cached) {
 		flags.push_back(DUCKDB_V2_FILE_FLAG_EXTERNAL_FILE_CACHE);
+	}
+	if (exact) {
+		flags.push_back(DUCKDB_V2_FILE_FLAG_EXACT_READS);
 	}
 	duckdb_v2_file_handle file = nullptr;
 	REQUIRE(duckdb_v2_file_system_open(fs, path.data(), path.size(), flags.data(), flags.size(), nullptr, &file,
@@ -417,7 +421,32 @@ TEST_CASE("V2 buffer: pinned reads of a cached file", "[capi_v2][memory]") {
 	REQUIRE(duckdb_v2_file_get_cache_state(file, 1000, 100000, &cached_blocks, &fully_cached, nullptr) ==
 	        DUCKDB_V2_ERROR_NONE);
 	REQUIRE(fully_cached);
-	REQUIRE(cached_blocks >= 1);
+	// the cache rounds reads out to its block grid, so its blocks are all of the maximum size and none is small
+	REQUIRE(cached_blocks == 0);
+	duckdb_v2_pinned_file_range_handle small = nullptr;
+	REQUIRE(duckdb_v2_file_read_pinned(file, 4000, 2 * MiB, DUCKDB_V2_MEMORY_TAG_PARQUET_READER, &small, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RangeMatches(small, 2 * MiB, 4000));
+	duckdb_v2_pinned_file_range_destroy(&small);
+	REQUIRE(duckdb_v2_file_get_cache_state(file, 2 * MiB, 4000, &cached_blocks, &fully_cached, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(fully_cached);
+	REQUIRE(cached_blocks == 0);
+	// with exact reads it keeps the range asked for, a small block
+	auto exact = OpenForRead(fx.conn, path, true, true);
+	REQUIRE(duckdb_v2_file_read_pinned(exact, 4000, 2 * MiB + 100000, DUCKDB_V2_MEMORY_TAG_PARQUET_READER, &small,
+	                                   nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RangeMatches(small, 2 * MiB + 100000, 4000));
+	duckdb_v2_pinned_file_range_destroy(&small);
+	REQUIRE(duckdb_v2_file_get_cache_state(exact, 2 * MiB + 100000, 4000, &cached_blocks, &fully_cached, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(fully_cached);
+	REQUIRE(cached_blocks == 1);
+	// what the cache holds is shared between the handles of the file
+	REQUIRE(duckdb_v2_file_get_cache_state(file, 2 * MiB + 100000, 4000, &cached_blocks, &fully_cached, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(cached_blocks == 1);
+	duckdb_v2_file_destroy(&exact);
 	// a range of no bytes of a cached file is cached
 	REQUIRE(duckdb_v2_file_get_cache_state(file, 0, 0, &cached_blocks, &fully_cached, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(fully_cached);
@@ -462,10 +491,11 @@ TEST_CASE("V2 buffer: pinned reads of an uncached file", "[capi_v2][memory]") {
 	ExecSQL(fx.conn, "SET threads=1");
 	auto path = WriteTestFile(fx.conn, "v2_buffer_uncached.bin", MiB);
 
-	for (bool cached_flag : {false, true}) {
-		// with the flag, a local file is still not cached while cache_local_files is off
+	for (idx_t variant = 0; variant < 3; variant++) {
+		// with the cache flag, a local file is still not cached while cache_local_files is off; exact reads without
+		// the cache flag change nothing
 		ExecSQL(fx.conn, "SET cache_local_files=false");
-		auto file = OpenForRead(fx.conn, path, cached_flag);
+		auto file = OpenForRead(fx.conn, path, variant == 1, variant == 2);
 		duckdb_v2_pinned_file_range_handle range = nullptr;
 		REQUIRE(duckdb_v2_file_read_pinned(file, 200000, 500, DUCKDB_V2_MEMORY_TAG_CSV_READER, &range, nullptr) ==
 		        DUCKDB_V2_ERROR_NONE);
