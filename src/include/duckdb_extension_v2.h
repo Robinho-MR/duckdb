@@ -2367,6 +2367,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_using_expression)
 	(duckdb_v2_vcatalog_table_alter_info_handle info, const char **sql, idx_t *sql_length, bool *present,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_view_alter_callback)
+	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_view_alter_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5377,6 +5380,9 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_table_alter_get_using_expression                                                            \
 	duckdb_ext_api.duckdb_v2_vcatalog_table_alter_get_using_expression
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_set_view_alter_callback duckdb_ext_api.duckdb_v2_vcatalog_set_view_alter_callback
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION
