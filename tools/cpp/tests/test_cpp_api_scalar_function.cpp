@@ -1229,8 +1229,10 @@ void UnxorExec(ScalarFunction::ExecInput &input) {
 	auto is_last = input.GetArg(2);
 	auto max_output = input.GetArg(3);
 	auto result = input.GetResult();
+	result.SetSize(input.GetRowCount());
 	for (idx_t row = 0; row < input.GetRowCount(); row++) {
-		auto bytes = data.GetValue(row).Get<blob_t>();
+		auto data_value = data.GetValue(row);
+		auto bytes = data_value.Get<blob_t>();
 		auto in = static_cast<std::string_view>(bytes);
 		auto capacity = max_output.GetValue(row).Get<uint64_t>();
 		auto size = std::min<idx_t>(in.size(), capacity);
