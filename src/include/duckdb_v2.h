@@ -1248,7 +1248,9 @@ typedef struct _duckdb_v2_file_compressor {
  *
  * `compression` is a name as SQL options such as `COMPRESSION` take it: `auto` determines the codec from the extension
  * of `path`, and `gzip`, `zstd` or the name of a codec an extension provides names it. If the file is not compressed
- * (`none`, or `auto` with an extension no codec claims) the call succeeds and `decompressor` is NULL.
+ * (`none`, or `auto` with an extension no codec claims) the call succeeds and `decompressor` is NULL. A codec that only
+ * decompresses blocks of a known size, such as `snappy`, gives a decompressor for
+ * `duckdb_v2_file_decompressor_decompress_block()` only: decoding a stream with it fails.
  *
  * history:
  * - unstable: v2.1.0
@@ -1322,6 +1324,34 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_decompressor_decode(duckdb_v2_file_d
                                                                 const uint8_t *in, idx_t in_size, uint8_t *out,
                                                                 idx_t out_capacity, bool is_last, idx_t *consumed,
                                                                 idx_t *written, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Decompresses one complete block whose decompressed size is known, such as a page of a Parquet file, in one call.
+ *
+ * `[in, in + in_size)` must be a complete compressed stream of the codec, and must decompress to exactly `out_size`
+ * bytes, which are written to `out`: a block that decompresses to fewer or to more bytes fails, and `out` is then
+ * unspecified. Uses the codec's function for blocks of a known size where it has one, and its stream decoder otherwise.
+ * Independent of the stream state of the decompressor: it neither needs nor affects
+ * `duckdb_v2_file_decompressor_start_stream()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param decompressor The decompressor.
+ * @param in The compressed block. Borrowed for the call.
+ * @param in_size The number of bytes in `in`.
+ * @param out The buffer receiving the decompressed block.
+ * @param out_size The size the block decompresses to, which `out` must have room for.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`. The error says what is wrong with the data, e.g. that it decompressed to another
+ * size.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_decompressor_decompress_block(
+    duckdb_v2_file_decompressor_handle decompressor, const uint8_t *in, idx_t in_size, uint8_t *out, idx_t out_size,
+    duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -1473,7 +1503,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_frame_scanner_destroy(duckdb_v2_file
  * Creates a compressor for the compression of a file to write.
  *
  * `compression` and `path` select the codec as for `duckdb_v2_file_decompressor_create()`. If the file is not to be
- * compressed the call succeeds and `compressor` is NULL. A codec that cannot compress fails.
+ * compressed the call succeeds and `compressor` is NULL. A codec that cannot compress fails. A codec that only works on
+ * blocks, such as `snappy`, can be named for `duckdb_v2_file_compressor_compress_block()`.
  *
  * history:
  * - unstable: v2.1.0
@@ -1522,7 +1553,51 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_compressor_compress(duckdb_v2_file_c
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
- * Returns the result of the last `duckdb_v2_file_compressor_compress()` call.
+ * Sets the compression level the next compress calls use, e.g. 1 to 22 for `zstd`. Without it, the codec compresses at
+ * its default level.
+ *
+ * Fails if the codec takes no level. The level is handed to the codec as-is, which fails the compress calls if it is
+ * out of the codec's range.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param compressor The compressor.
+ * @param level The compression level.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_compressor_set_level(duckdb_v2_file_compressor_handle compressor,
+                                                                 int32_t level, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Compresses `data` as one block: a single complete stream, never split into frames, as a block of a file format that
+ * stores its own blocks (e.g. a page of a Parquet file) must be. `duckdb_v2_file_decompressor_decompress_block()` reads
+ * it back. The result is read with `duckdb_v2_file_compressor_get_output()`; its buffer belongs to the compressor and
+ * grows to whatever size the codec produces, so the caller sets no bound on it.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param compressor The compressor.
+ * @param data The bytes to compress. Borrowed for the call.
+ * @param size The number of bytes in `data`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_compressor_compress_block(duckdb_v2_file_compressor_handle compressor,
+                                                                      const uint8_t *data, idx_t size,
+                                                                      duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the result of the last `duckdb_v2_file_compressor_compress()` or `duckdb_v2_file_compressor_compress_block()`
+ * call.
  *
  * history:
  * - unstable: v2.1.0

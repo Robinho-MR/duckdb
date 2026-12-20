@@ -2347,6 +2347,13 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_file_compressor_compress_block)
+	(duckdb_v2_file_compressor_handle compressor, const uint8_t *data, idx_t size, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_file_compressor_set_level)
+	(duckdb_v2_file_compressor_handle compressor, int32_t level, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_file_decompressor_decompress_block)
+	(duckdb_v2_file_decompressor_handle decompressor, const uint8_t *in, idx_t in_size, uint8_t *out, idx_t out_size,
+	 duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3394,6 +3401,9 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	    duckdb_v2_table_function_bind_get_expected_column_name;
 	result.duckdb_v2_table_function_bind_get_expected_column_type =
 	    duckdb_v2_table_function_bind_get_expected_column_type;
+	result.duckdb_v2_file_compressor_compress_block = duckdb_v2_file_compressor_compress_block;
+	result.duckdb_v2_file_compressor_set_level = duckdb_v2_file_compressor_set_level;
+	result.duckdb_v2_file_decompressor_decompress_block = duckdb_v2_file_decompressor_decompress_block;
 	return result;
 }
 
