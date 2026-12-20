@@ -63,7 +63,7 @@ TableFunctionFileReader::TableFunctionFileReader(TableFunction function_p, OpenF
                                                  TableFunctionMultiFileSettings settings_p)
     : BaseFileReader(std::move(file_p)), function(std::move(function_p)),
       named_parameters(std::move(named_parameters_p)), settings(std::move(settings_p)), file_is_assigned(false),
-      exhausted(false) {
+      admitted_threads(0), exhausted(false) {
 }
 
 TableFunctionFileReader::~TableFunctionFileReader() = default;
@@ -355,13 +355,20 @@ bool TableFunctionFileReader::TryInitializeScan(ClientContext &context, GlobalTa
 			return false;
 		}
 		lstate.local_state = nullptr;
-	} else if (lstate.reader.get() != this && !(settings.reuses_local_state && lstate.local_state)) {
-		// we are moving to a new file - initialize a local state for it, unless the function carries what it has
-		// learned so far over to the next file in the one it already has
-		TableFunctionFileInitInput file_input;
-		auto init_input = GetInitInput(file_input);
-		ExecutionContext execution_context(context, lstate.thread_context, nullptr);
-		lstate.local_state = function.init_local(execution_context, init_input, global_state.get());
+	} else if (lstate.reader.get() != this) {
+		if (!settings.claim_batch && admitted_threads.fetch_add(1) >= MaxThreads(context, gstate).GetIndex()) {
+			// every thread that enters the file scans it until it ends - admit no more than the function allows, and
+			// let the others move on to the next file
+			return false;
+		}
+		if (!(settings.reuses_local_state && lstate.local_state)) {
+			// we are moving to a new file - initialize a local state for it, unless the function carries what it has
+			// learned so far over to the next file in the one it already has
+			TableFunctionFileInitInput file_input;
+			auto init_input = GetInitInput(file_input);
+			ExecutionContext execution_context(context, lstate.thread_context, nullptr);
+			lstate.local_state = function.init_local(execution_context, init_input, global_state.get());
+		}
 	}
 	lstate.reader = shared_from_this();
 	if (settings.claim_batch) {
