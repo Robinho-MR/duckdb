@@ -5513,6 +5513,13 @@ public:
 	/// `VIRTUAL_COLUMN_START` plus the value of the column. Requires projection pushdown. Unstable API.
 	auto AddVirtualColumn(VirtualColumn column) & -> TableFunction &;
 
+	/// Declares whether the optimizer may read the rows of the function in two passes: first the columns that select
+	/// the rows plus `file_row_number`, then the other columns of the selected rows only, which the second scan is
+	/// offered as a predicate on `file_row_number` (see `InitGlobalInput::GetFilter`). Pays off only for a function
+	/// that skips what such a predicate rules out. Requires the `FILE_ROW_NUMBER` virtual column, whose value must be
+	/// the same in every scan of the same input. Unstable API.
+	auto SetLateMaterialization(bool enable) & -> TableFunction &;
+
 	/// Lets the function report what the scan did: see `MetricsCallback`. Unstable API.
 	auto SetMetricsCallback(MetricsCallback callback) & -> TableFunction &;
 

@@ -21099,6 +21099,37 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_set_projection_pushdown(du
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Sets whether the optimizer may read the rows of the function in two passes. Defaults to false.
+ *
+ * With late materialization, a query that only keeps a few of the rows it reads, such as `SELECT * FROM f(...) ORDER BY
+ * x LIMIT 10`, first scans the function for the columns that select the rows plus the row number `file_row_number`
+ * (`TABLE_VIRTUAL_COLUMN_FILE_ROW_NUMBER` of `DUCKDB_V2_TABLE_VIRTUAL_COLUMN`), then scans it once more for the other
+ * columns of the selected rows only, joining both on the row number. The second scan is offered the selected row
+ * numbers as a filter predicate on `file_row_number` (see `duckdb_v2_data_source_init_global_get_filter()`), so it pays
+ * off only for a function that can skip, from that predicate, what holds none of them - e.g. through the statistics of
+ * the row groups it reads. A function that would read everything once more is slower with it, hence the opt-in.
+ *
+ * The function must produce `file_row_number` (see `duckdb_v2_table_function_add_virtual_column()`), and the row number
+ * of a row must be the same in every scan of the same input. A function wrapped in a multi-file function (see
+ * `duckdb_v2_multi_file_function_set_single_file_table_function()`) identifies a row by its file and its row number in
+ * that file. Registration fails when the function enables late materialization without producing `file_row_number`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to configure.
+ * @param enable Whether the optimizer may read the rows of the function in two passes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_set_late_materialization(duckdb_v2_table_function_handle function,
+                                                                               bool enable,
+                                                                               duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Declares that the table function can produce the given virtual column.
  *
  * A virtual column is not one of the columns declared in bind: the query asks for it by name, and the function only
