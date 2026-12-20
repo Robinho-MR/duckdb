@@ -320,6 +320,11 @@ static auto CV2AggregateFinalize(Vector &state, AggregateFinalizeInputData &fina
 	args.state_count = count;
 	args.result = &result;
 	args.result_offset = offset;
+	// some callers size the result only after finalizing: size it before, so the rows can be written cell by cell
+	if (result.GetVectorType() == VectorType::FLAT_VECTOR && result.size() < offset + count) {
+		result.Reserve(offset + count);
+		FlatVector::SetSize(result, offset + count);
+	}
 
 	CV2ErrorInfo err = {};
 	auto err_ptr = Convert(&err);
