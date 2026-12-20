@@ -7,6 +7,7 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // Stable C++ API tests: CryptoProvider. A toy XOR cipher, so that the plumbing
@@ -127,6 +128,10 @@ struct DecryptCase {
 	std::vector<uint8_t> ciphertext;
 	std::vector<uint8_t> tag;
 	std::vector<uint8_t> random;
+	// Digests the bind computes through the context: SHA-256 of "abc", MD5 of nothing
+	std::vector<uint8_t> sha256;
+	std::vector<uint8_t> md5;
+	std::vector<uint8_t> hmac;
 };
 
 DecryptCase decrypt_case;
@@ -151,6 +156,13 @@ void DecryptBindFunction(TableFunction::BindInput &input) {
 	if (!test.random.empty()) {
 		context.RandomBytes(test.random.data(), test.random.size());
 	}
+	const uint8_t abc[] = {'a', 'b', 'c'};
+	test.sha256 = context.Hash(CryptoHashFunction::SHA256, abc, sizeof(abc));
+	test.md5 = context.Hash(CryptoHashFunction::MD5, nullptr, 0);
+	const std::string hmac_key = "key";
+	const std::string hmac_data = "The quick brown fox jumps over the lazy dog";
+	test.hmac = context.Hmac(CryptoHashFunction::SHA256, reinterpret_cast<const uint8_t *>(hmac_key.data()),
+	                         hmac_key.size(), reinterpret_cast<const uint8_t *>(hmac_data.data()), hmac_data.size());
 	input.AddResultColumn("plaintext", context.GetFactory().ParseType("VARCHAR"));
 	input.SetBindData<DecryptBind>(DecryptBind {plaintext});
 }
@@ -220,6 +232,19 @@ TEST_CASE("Stable C++API: a callback decrypts through its context with the built
 
 	// decrypting needs no secure provider
 	REQUIRE(QueryDecrypt(conn) == "a page of a file");
+	// hashing too
+	const std::vector<uint8_t> abc_sha256 {0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40,
+	                                       0xde, 0x5d, 0xae, 0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17,
+	                                       0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad};
+	REQUIRE(decrypt_case.sha256 == abc_sha256);
+	const std::vector<uint8_t> empty_md5 {0xd4, 0x1d, 0x8c, 0xd9, 0x8f, 0x00, 0xb2, 0x04,
+	                                      0xe9, 0x80, 0x09, 0x98, 0xec, 0xf8, 0x42, 0x7e};
+	REQUIRE(decrypt_case.md5 == empty_md5);
+	// and HMACs
+	const std::vector<uint8_t> fox_hmac_sha256 {0xf7, 0xbc, 0x83, 0xf4, 0x30, 0x53, 0x84, 0x24, 0xb1, 0x32, 0x98,
+	                                            0xe6, 0xaa, 0x6f, 0xb1, 0x43, 0xef, 0x4d, 0x59, 0xa1, 0x49, 0x46,
+	                                            0x17, 0x59, 0x97, 0x47, 0x9d, 0xbc, 0x2d, 0x1a, 0x3c, 0xd8};
+	REQUIRE(decrypt_case.hmac == fox_hmac_sha256);
 
 	// a wrong key fails the tag check, with the message of the provider
 	decrypt_case.key.assign(32, 0x25);

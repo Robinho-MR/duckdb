@@ -570,6 +570,104 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  context_crypto_hash:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Hashes `data` with the crypto provider of the context's database. Like `[[crypto_hash]]`, for the callbacks of an
+      extension, which have a context rather than an instance.
+
+      Fails if the provider does not support the function; see `[[crypto_supports_hash]]`. The built-in provider
+      supports every `CRYPTO_HASH_FUNCTION`.
+    parameters:
+      context:
+        type: context
+        description: "The context whose database's provider to use."
+      function:
+        type: CRYPTO_HASH_FUNCTION
+        description: "The hash function."
+      data:
+        type: u8
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The bytes to hash. May be null if `length` is 0."
+      length:
+        type: idx
+        description: "The number of bytes."
+      digest:
+        type: u8
+        indirection: 1
+        kind: OUT
+        description: "Receives the digest."
+      digest_capacity:
+        type: idx
+        description: "The capacity of `digest`, at least `[[crypto_hash_digest_size]]`."
+      digest_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: "Receives the number of digest bytes written."
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  context_crypto_hmac:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Computes the HMAC of `data` under `key` with the crypto provider of the context's database. Like
+      `[[crypto_hmac]]`, for the callbacks of an extension, which have a context rather than an instance.
+
+      Fails if the provider does not support the function; see `[[crypto_supports_hmac]]`.
+    parameters:
+      context:
+        type: context
+        description: "The context whose database's provider to use."
+      function:
+        type: CRYPTO_HASH_FUNCTION
+        description: "The hash function."
+      key:
+        type: u8
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The HMAC key."
+      key_length:
+        type: idx
+        description: "The key length in bytes."
+      data:
+        type: u8
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The bytes to authenticate. May be null if `length` is 0."
+      length:
+        type: idx
+        description: "The number of bytes."
+      mac:
+        type: u8
+        indirection: 1
+        kind: OUT
+        description: "Receives the MAC."
+      mac_capacity:
+        type: idx
+        description: "The capacity of `mac`, at least `[[crypto_hash_digest_size]]`."
+      mac_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: "Receives the number of MAC bytes written."
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   context_crypto_cipher_create:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-20"]

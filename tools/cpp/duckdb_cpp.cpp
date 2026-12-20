@@ -1632,6 +1632,36 @@ auto Context::RandomBytes(uint8_t *out, idx_t length) const -> void {
 	CheckedAPICall(duckdb_v2_context_crypto_random_bytes, handle(), out, length);
 }
 
+static_assert(static_cast<int>(CryptoHashFunction::MD5) == DUCKDB_V2_CRYPTO_HASH_MD5, "CryptoHashFunction mismatch");
+static_assert(static_cast<int>(CryptoHashFunction::SHA1) == DUCKDB_V2_CRYPTO_HASH_SHA1, "CryptoHashFunction mismatch");
+static_assert(static_cast<int>(CryptoHashFunction::SHA256) == DUCKDB_V2_CRYPTO_HASH_SHA256,
+              "CryptoHashFunction mismatch");
+
+auto Context::Hash(CryptoHashFunction function, const uint8_t *data, idx_t length) const -> std::vector<uint8_t> {
+	const auto c_function = static_cast<DUCKDB_V2_CRYPTO_HASH_FUNCTION>(function);
+	idx_t size = 0;
+	CheckedAPICall(duckdb_v2_crypto_hash_digest_size, c_function, &size);
+	std::vector<uint8_t> digest(size);
+	idx_t written = 0;
+	CheckedAPICall(duckdb_v2_context_crypto_hash, handle(), c_function, data, length, digest.data(), digest.size(),
+	               &written);
+	digest.resize(written);
+	return digest;
+}
+
+auto Context::Hmac(CryptoHashFunction function, const uint8_t *key, idx_t key_length, const uint8_t *data,
+                   idx_t length) const -> std::vector<uint8_t> {
+	const auto c_function = static_cast<DUCKDB_V2_CRYPTO_HASH_FUNCTION>(function);
+	idx_t size = 0;
+	CheckedAPICall(duckdb_v2_crypto_hash_digest_size, c_function, &size);
+	std::vector<uint8_t> mac(size);
+	idx_t written = 0;
+	CheckedAPICall(duckdb_v2_context_crypto_hmac, handle(), c_function, key, key_length, data, length, mac.data(),
+	               mac.size(), &written);
+	mac.resize(written);
+	return mac;
+}
+
 Cipher::Cipher(void *impl) : Handle(static_cast<duckdb_v2_crypto_cipher_handle>(impl)) {
 }
 

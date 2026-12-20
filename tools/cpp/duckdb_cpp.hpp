@@ -152,6 +152,7 @@ class CryptoProvider;
 class Cipher;
 enum class CryptoCipher : uint8_t;
 enum class CryptoMode : uint8_t;
+enum class CryptoHashFunction : uint8_t;
 
 //----------------------------------------------------------------------------------------------------------------------
 // Internal Implementation Details
@@ -783,6 +784,18 @@ public:
 	/// belongs to, e.g. for IVs. Unstable API.
 	/// @throws Exception When the database has no provider DuckDB considers secure.
 	auto RandomBytes(uint8_t *out, idx_t length) const -> void;
+
+	/// Hashes `length` bytes with the crypto provider of the database this context belongs to. Unstable API.
+	/// @return The digest: 16 bytes for MD5, 20 for SHA-1, 32 for SHA-256.
+	/// @throws Exception When the provider does not support the hash function.
+	auto Hash(CryptoHashFunction function, const uint8_t *data, idx_t length) const -> std::vector<uint8_t>;
+
+	/// Computes the HMAC of `length` bytes under `key` with the crypto provider of the database this context belongs
+	/// to. Unstable API.
+	/// @return The MAC, as long as the digest of the hash function.
+	/// @throws Exception When the provider does not support HMAC with the hash function.
+	auto Hmac(CryptoHashFunction function, const uint8_t *key, idx_t key_length, const uint8_t *data,
+	          idx_t length) const -> std::vector<uint8_t>;
 
 	/// The factory values, types and data chunks are created through in this context.
 	auto GetFactory() -> Factory & {
@@ -1878,6 +1891,16 @@ enum class CryptoCipher : uint8_t {
 
 /// The direction of a cipher stream.
 enum class CryptoMode : uint8_t { ENCRYPT = 0, DECRYPT = 1 };
+
+/// A hash function.
+enum class CryptoHashFunction : uint8_t {
+	/// MD5, 16-byte digest. Not collision resistant; for legacy formats only.
+	MD5 = 0,
+	/// SHA-1, 20-byte digest. Not collision resistant; for legacy formats only.
+	SHA1 = 1,
+	/// SHA-256, 32-byte digest.
+	SHA256 = 2,
+};
 
 /// The cryptography DuckDB encrypts and decrypts with: database files, temporary files and Parquet encryption. The
 /// built-in provider only decrypts; writing encrypted data needs a provider DuckDB considers secure, which an
