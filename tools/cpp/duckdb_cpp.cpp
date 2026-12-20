@@ -5842,6 +5842,11 @@ auto TableFunction::SetProjectionPushdown(bool enable) & -> TableFunction & {
 	return *this;
 }
 
+auto TableFunction::SetLateMaterialization(bool enable) & -> TableFunction & {
+	CheckedAPICall(duckdb_v2_table_function_set_late_materialization, handle(), enable);
+	return *this;
+}
+
 static_assert(static_cast<uint8_t>(TableFunction::VirtualColumn::FILE_ROW_NUMBER) ==
                   DUCKDB_V2_TABLE_VIRTUAL_COLUMN_FILE_ROW_NUMBER,
               "TableFunction::VirtualColumn::FILE_ROW_NUMBER mismatch");

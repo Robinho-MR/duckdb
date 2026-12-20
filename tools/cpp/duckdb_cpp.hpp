@@ -5731,6 +5731,13 @@ public:
 	/// `VIRTUAL_COLUMN_START` plus the value of the column. Requires projection pushdown. Unstable API.
 	auto AddVirtualColumn(VirtualColumn column) & -> TableFunction &;
 
+	/// Declares whether the optimizer may read the rows of the function in two passes: first the columns that select
+	/// the rows plus `file_row_number`, then the other columns of the selected rows only, which the second scan is
+	/// offered as a predicate on `file_row_number` (see `InitGlobalInput::GetFilter`). Pays off only for a function
+	/// that skips what such a predicate rules out. Requires the `FILE_ROW_NUMBER` virtual column, whose value must be
+	/// the same in every scan of the same input. Unstable API.
+	auto SetLateMaterialization(bool enable) & -> TableFunction &;
+
 	/// Declares a virtual column of the function's own, e.g. the row group a row of a file was read from, which a query
 	/// asks for by name. Its column index (see `GetColumnIndex`) is `VIRTUAL_COLUMN_START` plus `id`: see
 	/// `IsCustomVirtualColumn` and `GetCustomVirtualColumnId`. Requires projection pushdown. Unstable API.

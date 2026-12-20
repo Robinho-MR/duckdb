@@ -2396,6 +2396,8 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_partition_stats_set_partition_data)
 	(duckdb_v2_table_function_partition_stats_info_handle info, void *data, duckdb_v2_opaque_destroy_fn destroy,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_late_materialization)
+	(duckdb_v2_table_function_handle function, bool enable, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_stats_get_partition_data)
 	(duckdb_v2_table_function_stats_info_handle info, void **data, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_stats_set_min_max_exact)
@@ -3480,6 +3482,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_table_function_partition_stats_get_file = duckdb_v2_table_function_partition_stats_get_file;
 	result.duckdb_v2_table_function_partition_stats_set_partition_data =
 	    duckdb_v2_table_function_partition_stats_set_partition_data;
+	result.duckdb_v2_table_function_set_late_materialization = duckdb_v2_table_function_set_late_materialization;
 	result.duckdb_v2_table_function_stats_get_partition_data = duckdb_v2_table_function_stats_get_partition_data;
 	result.duckdb_v2_table_function_stats_set_min_max_exact = duckdb_v2_table_function_stats_set_min_max_exact;
 	result.duckdb_v2_vector_dictionary_create = duckdb_v2_vector_dictionary_create;

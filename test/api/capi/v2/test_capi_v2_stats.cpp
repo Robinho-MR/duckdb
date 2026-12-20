@@ -2264,4 +2264,41 @@ TEST_CASE("V2 scan filters: threads check the predicates concurrently", "[capi_v
 	}
 }
 
+TEST_CASE("V2 scan filters: late materialization requires file_row_number", "[capi_v2][stats][scan_filters]") {
+	EnvFixture fx;
+	static ScanFilterMode mode;
+	for (bool with_row_number : {false, true}) {
+		duckdb_v2_table_function_handle function = nullptr;
+		REQUIRE(TestCreateTable(FactoryOf(fx.conn), &function, nullptr) == DUCKDB_V2_ERROR_NONE);
+		const char *name = with_row_number ? "sf_lm_row_number" : "sf_lm_no_row_number";
+		REQUIRE(duckdb_v2_table_function_set_name(function, name, std::strlen(name), nullptr) == DUCKDB_V2_ERROR_NONE);
+		duckdb_v2_opaque user_data = {&mode, nullptr, nullptr};
+		REQUIRE(duckdb_v2_table_function_set_user_data(function, &user_data, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_table_function_set_bind_callback(function, ScanFilterBindCb, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_data_source_set_exec_callback(TestSourceOf(function), ScanFilterExecCb, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_table_function_set_projection_pushdown(function, true, nullptr) == DUCKDB_V2_ERROR_NONE);
+		if (with_row_number) {
+			REQUIRE(duckdb_v2_table_function_add_virtual_column(
+			            function, DUCKDB_V2_TABLE_VIRTUAL_COLUMN_FILE_ROW_NUMBER, nullptr) == DUCKDB_V2_ERROR_NONE);
+		}
+		REQUIRE(duckdb_v2_table_function_set_late_materialization(function, true, nullptr) == DUCKDB_V2_ERROR_NONE);
+		duckdb_v2_error_info_handle err = nullptr;
+		auto rc = TestRegisterTable(fx.conn, function, &err);
+		if (with_row_number) {
+			REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
+		} else {
+			REQUIRE(rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+			const char *text = nullptr;
+			idx_t text_length = 0;
+			REQUIRE(duckdb_v2_error_info_get_text(err, &text, &text_length) == DUCKDB_V2_ERROR_NONE);
+			REQUIRE(std::string(text, text_length).find("file_row_number") != std::string::npos);
+		}
+		duckdb_v2_error_info_destroy(&err);
+		TestDestroyTable(&function);
+	}
+	REQUIRE(duckdb_v2_table_function_set_late_materialization(nullptr, true, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+}
+
 } // namespace test_capi_v2
