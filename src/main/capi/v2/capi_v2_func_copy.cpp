@@ -134,7 +134,7 @@ class CV2CopyToSelectInfo {
 public:
 	void *in_user_data = nullptr;
 	CopyToType in_kind = CopyToType::COPY_TO_FILE;
-	vector<string> in_names;
+	vector<Identifier> in_names;
 	vector<LogicalType> in_types;
 
 	//! The type each column is cast to, INVALID where it is written as it is
@@ -995,8 +995,7 @@ DUCKDB_V2_ERROR duckdb_v2_copy_to_select_get_column_name(duckdb_v2_copy_to_selec
 		if (index >= names.size()) {
 			throw duckdb::InvalidInputException("Index out of bounds in duckdb_v2_copy_to_select_get_column_name");
 		}
-		*name = names[index].c_str();
-		*name_length = names[index].size();
+		SetStringOut(name, name_length, names[index]);
 	});
 }
 
