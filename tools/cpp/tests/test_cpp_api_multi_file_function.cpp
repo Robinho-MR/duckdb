@@ -7,6 +7,7 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -311,4 +312,280 @@ TEST_CASE("Stable C++API: multi-file function refusals", "[cpp_api][multi_file]"
 	REQUIRE(CollectKvRow(conn.Execute("SELECT * FROM cpp_kv_direct('x_y.kv')"), 2) == std::vector<int64_t> {1, 1});
 	REQUIRE(binds_without_expected == 1);
 	REQUIRE(binds_with_expected == 0);
+}
+
+// ---------------------------------------------------------------------------
+// Late materialization and scan-lifetime filters. Every file "<seed>.lm" holds 1000 rows in 10 batches of 100: k =
+// seed * 1000 + row, and a payload. The single-file function produces file_row_number, keeps the predicates of the
+// scan from its global init and skips a batch whose row numbers or values they rule out.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr idx_t LM_BATCHES = 10;
+constexpr idx_t LM_BATCH_ROWS = 100;
+
+struct LmBind {
+	int64_t seed = 0;
+};
+
+struct LmPredicate {
+	Expression expression;
+	idx_t column;
+};
+
+struct LmScan {
+	LmScan(std::vector<LmPredicate> predicates_p, std::vector<idx_t> columns_p)
+	    : predicates(std::move(predicates_p)), columns(std::move(columns_p)) {
+	}
+	std::atomic<idx_t> next_batch {0};
+	std::vector<LmPredicate> predicates;
+	std::vector<idx_t> columns;
+};
+
+std::atomic<idx_t> lm_batches_read {0};
+std::atomic<idx_t> lm_batches_skipped {0};
+std::atomic<idx_t> lm_filters_seen {0};
+
+void LmBindCallback(TableFunction::BindInput &input) {
+	auto path = fs::path(GetFilePath(input.GetConstantArgument(0)));
+	LmBind bind;
+	bind.seed = std::stoll(path.stem().string());
+	auto &factory = input.GetContext().GetFactory();
+	input.AddResultColumn("k", factory.ParseType("BIGINT"));
+	input.AddResultColumn("payload", factory.ParseType("VARCHAR"));
+	input.SetBindData<LmBind>(bind);
+}
+
+void LmInitGlobal(TableFunction::InitGlobalInput &input) {
+	std::vector<idx_t> columns;
+	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+		columns.push_back(input.GetColumnIndex(i));
+	}
+	std::vector<LmPredicate> predicates;
+	for (idx_t i = 0; i < input.GetFilterCount(); i++) {
+		idx_t column = 0;
+		auto expression = input.GetFilter(i, column);
+		predicates.push_back({std::move(expression), column});
+		lm_filters_seen++;
+	}
+	input.SetGlobalState<LmScan>(std::move(predicates), std::move(columns));
+	input.SetMaxThreads(4);
+}
+
+Stats BigintStats(Factory &factory, int64_t min, int64_t max) {
+	auto stats = Stats::Create(factory, factory.ParseType("BIGINT"));
+	std::vector<std::pair<std::string, Value>> fields;
+	fields.emplace_back("min", Value::Create(factory, min));
+	fields.emplace_back("max", Value::Create(factory, max));
+	fields.emplace_back("has_null", Value::Create(factory, false));
+	stats.SetValue(Value::CreateStruct(factory, fields));
+	return stats;
+}
+
+//! Whether the predicates rule out a batch, checked against the bounds of the column each applies to
+bool LmRuledOut(Context &context, const LmScan &scan, const LmBind &bind, idx_t batch) {
+	auto &factory = context.GetFactory();
+	const auto first_row = static_cast<int64_t>(batch * LM_BATCH_ROWS);
+	const auto last_row = first_row + static_cast<int64_t>(LM_BATCH_ROWS) - 1;
+	for (auto &predicate : scan.predicates) {
+		auto column = scan.columns[predicate.column];
+		std::optional<Stats> stats;
+		if (TableFunction::IsVirtualColumn(column) &&
+		    TableFunction::GetVirtualColumn(column) == TableFunction::VirtualColumn::FILE_ROW_NUMBER) {
+			stats = BigintStats(factory, first_row, last_row);
+		} else if (column == 0) {
+			stats = BigintStats(factory, bind.seed * 1000 + first_row, bind.seed * 1000 + last_row);
+		} else {
+			continue;
+		}
+		auto result = predicate.expression.CheckStatistics(context, *stats);
+		if (result == FilterPropagateResult::ALWAYS_FALSE || result == FilterPropagateResult::FALSE_OR_NULL) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void LmExec(TableFunction::ExecInput &input) {
+	const auto &bind = input.GetBindData<LmBind>();
+	auto &scan = input.GetGlobalState<LmScan>();
+	auto chunk = input.GetOutputChunk();
+	while (true) {
+		auto batch = scan.next_batch++;
+		if (batch >= LM_BATCHES) {
+			chunk.GetVector(0).SetSize(0);
+			return;
+		}
+		if (LmRuledOut(input.GetContext(), scan, bind, batch)) {
+			lm_batches_skipped++;
+			continue;
+		}
+		lm_batches_read++;
+		for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+			auto vec = chunk.GetVector(i);
+			auto column = input.GetColumnIndex(i);
+			for (idx_t row = 0; row < LM_BATCH_ROWS; row++) {
+				const auto file_row = static_cast<int64_t>(batch * LM_BATCH_ROWS + row);
+				if (column == 1) {
+					vec.AssignString(row, "p" + std::to_string(bind.seed * 1000 + file_row));
+				} else if (column == 0) {
+					vec.GetDataMutable<int64_t>()[row] = bind.seed * 1000 + file_row;
+				} else {
+					vec.GetDataMutable<int64_t>()[row] = file_row;
+				}
+			}
+			vec.SetSize(LM_BATCH_ROWS);
+		}
+		return;
+	}
+}
+
+void LmPushdown(TableFunction::FilterPushdownInput &) {
+}
+
+void RegisterLm(Connection &conn, bool late_materialization) {
+	auto &factory = conn.GetFactory();
+	auto single = TableFunction::Create(factory);
+	single.SetName(late_materialization ? "cpp_lm_single" : "cpp_nolm_single");
+	single.WithSignature([&](FunctionSignature &sig) {
+		sig.AddParameter("file", factory.CreateType(LogicalTypeId::ANY), FunctionParameterKind::POSITIONAL_ONLY);
+	});
+	single.SetBindCallback(LmBindCallback)
+	    .SetInitGlobalCallback(LmInitGlobal)
+	    .SetExecCallback(LmExec)
+	    .SetFilterPushdownCallback(LmPushdown)
+	    .SetProjectionPushdown(true)
+	    .AddVirtualColumn(TableFunction::VirtualColumn::FILE_ROW_NUMBER)
+	    .SetLateMaterialization(late_materialization);
+	auto multi = MultiFileFunction::Create(factory);
+	multi.SetSingleFileFunction(single);
+	multi.SetName(late_materialization ? "cpp_lm" : "cpp_nolm").SetFileExtension("lm");
+	conn.Register(multi);
+}
+
+//! A directory of the files <seed>.lm, possibly in hive partitions, that is removed again
+class LmFiles {
+public:
+	explicit LmFiles(const std::vector<std::string> &names) {
+		static std::atomic<int> counter {0};
+		std::random_device random;
+		directory = fs::temp_directory_path() / ("cpp_api_lm_" + std::to_string(counter++) + "_" +
+		                                         std::to_string(random()) + std::to_string(random()));
+		for (auto &name : names) {
+			auto path = directory / name;
+			fs::create_directories(path.parent_path());
+			std::ofstream(path) << "x";
+		}
+	}
+	~LmFiles() {
+		std::error_code ignored;
+		fs::remove_all(directory, ignored);
+	}
+	std::string Glob(const std::string &pattern) const {
+		return (directory / pattern).string();
+	}
+
+private:
+	fs::path directory;
+};
+
+std::vector<std::string> CollectText(QueryResult result) {
+	std::vector<std::string> rows;
+	while (auto chunk = result.FetchChunk()) {
+		for (idx_t row = 0; row < chunk.GetRowCount(); row++) {
+			std::string line;
+			for (idx_t c = 0; c < chunk.GetVectorCount(); c++) {
+				line += chunk.GetVector(c).GetValue(row).ToText() + "|";
+			}
+			rows.push_back(line);
+		}
+	}
+	return rows;
+}
+
+bool PlanHasSemiJoin(Connection &conn, const std::string &sql) {
+	auto rows = CollectText(conn.Execute("EXPLAIN " + sql));
+	for (auto &row : rows) {
+		if (row.find("SEMI") != std::string::npos) {
+			return true;
+		}
+	}
+	return false;
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: late materialization reads the selected rows once more", "[cpp_api][multi_file]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	conn.Execute("SET threads = 4").Drain();
+	RegisterLm(conn, true);
+	RegisterLm(conn, false);
+	LmFiles files({"3.lm", "1.lm", "2.lm"});
+	auto glob = files.Glob("*.lm");
+
+	for (auto query : {"SELECT * FROM %s ORDER BY k DESC LIMIT 3", "SELECT * FROM %s ORDER BY k LIMIT 4",
+	                   "SELECT * FROM %s WHERE k % 97 = 0 ORDER BY k DESC LIMIT 5"}) {
+		auto with = std::string(query).replace(std::string(query).find("%s"), 2, "cpp_lm('" + glob + "')");
+		auto without = std::string(query).replace(std::string(query).find("%s"), 2, "cpp_nolm('" + glob + "')");
+		INFO(with);
+		REQUIRE(PlanHasSemiJoin(conn, with));
+		REQUIRE_FALSE(PlanHasSemiJoin(conn, without));
+		lm_batches_read = 0;
+		lm_batches_skipped = 0;
+		auto expected = CollectText(conn.Execute(without));
+		auto without_read = lm_batches_read.load();
+		lm_batches_read = 0;
+		lm_batches_skipped = 0;
+		REQUIRE(CollectText(conn.Execute(with)) == expected);
+		// the second scan is offered the selected row numbers, and skips the batches that hold none of them
+		REQUIRE(lm_batches_skipped > 0);
+		REQUIRE(lm_batches_read <= without_read + LM_BATCHES);
+	}
+	// the selected rows are those of the right files after the files are pruned, too
+	auto pruned = "SELECT * FROM cpp_lm('" + glob + "') WHERE k >= 2000 ORDER BY k LIMIT 2";
+	REQUIRE(CollectText(conn.Execute(pruned)) ==
+	        CollectText(conn.Execute("SELECT * FROM cpp_nolm('" + glob + "') WHERE k >= 2000 ORDER BY k LIMIT 2")));
+}
+
+TEST_CASE("Stable C++API: late materialization keeps the file of a row across hive and union_by_name scans",
+          "[cpp_api][multi_file]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	conn.Execute("SET threads = 4").Drain();
+	RegisterLm(conn, true);
+	RegisterLm(conn, false);
+	LmFiles files({"part=a/5.lm", "part=b/4.lm", "part=b/6.lm", "part=c/7.lm"});
+	auto glob = files.Glob("*/*.lm");
+	for (auto options : {", hive_partitioning = true", ", union_by_name = true", ""}) {
+		for (auto filter : {"", " WHERE part = 'b'", " WHERE part <> 'a'"}) {
+			if (std::string(options).find("hive") == std::string::npos && std::string(filter).size() > 0) {
+				continue;
+			}
+			auto query = std::string("SELECT * FROM %s") + filter + " ORDER BY k DESC LIMIT 3";
+			auto with = query;
+			with.replace(with.find("%s"), 2, "cpp_lm('" + glob + "'" + options + ")");
+			auto without = query;
+			without.replace(without.find("%s"), 2, "cpp_nolm('" + glob + "'" + options + ")");
+			INFO(with);
+			REQUIRE(CollectText(conn.Execute(with)) == CollectText(conn.Execute(without)));
+		}
+	}
+}
+
+TEST_CASE("Stable C++API: late materialization requires file_row_number", "[cpp_api][multi_file]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	auto single = TableFunction::Create(factory);
+	single.SetName("cpp_lm_no_row_number");
+	single.WithSignature([&](FunctionSignature &sig) {
+		sig.AddParameter("file", factory.CreateType(LogicalTypeId::ANY), FunctionParameterKind::POSITIONAL_ONLY);
+	});
+	single.SetBindCallback(LmBindCallback)
+	    .SetExecCallback(LmExec)
+	    .SetProjectionPushdown(true)
+	    .SetLateMaterialization(true);
+	REQUIRE_THROWS_WITH(conn.Register(single), Catch::Contains("file_row_number"));
 }
