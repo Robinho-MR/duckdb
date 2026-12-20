@@ -337,4 +337,38 @@ TEST_CASE("V2 custom option: registration is not transactional", "[capi_v2][cust
 	REQUIRE(ReadOption(fx.config, "kept") == 1);
 }
 
+TEST_CASE("V2 custom option: debug and deprecated options are listed on request", "[capi_v2][custom_option]") {
+	EnvFixture fx;
+	auto debug = MakeOption(fx.factory, "v2_debug_option", true, nullptr);
+	REQUIRE(duckdb_v2_custom_option_set_debug(debug, true, nullptr) == DUCKDB_V2_ERROR_NONE);
+	RegisterOption(fx.conn, debug);
+	auto deprecated = MakeOption(fx.factory, "v2_deprecated_option", true, nullptr);
+	REQUIRE(duckdb_v2_custom_option_set_deprecated(deprecated, true, nullptr) == DUCKDB_V2_ERROR_NONE);
+	RegisterOption(fx.conn, deprecated);
+	// Set and then unset: the flag is a plain setter
+	auto plain = MakeOption(fx.factory, "v2_plain_option", true, nullptr);
+	REQUIRE(duckdb_v2_custom_option_set_debug(plain, true, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_custom_option_set_debug(plain, false, nullptr) == DUCKDB_V2_ERROR_NONE);
+	RegisterOption(fx.conn, plain);
+
+	// The statement fails when the option is not listed the expected number of times
+	auto expect = [&](const std::string &filter, const std::string &name, int count) {
+		auto sql = "SELECT CASE WHEN count(*) = " + std::to_string(count) +
+		           " THEN 1 ELSE error('unexpected count') END FROM duckdb_settings(" + filter + ") WHERE name = '" +
+		           name + "'";
+		return RunSql(fx.conn, sql) == DUCKDB_V2_ERROR_NONE;
+	};
+	REQUIRE(expect("", "v2_plain_option", 1));
+	REQUIRE(expect("", "v2_debug_option", 0));
+	REQUIRE(expect("", "v2_deprecated_option", 0));
+	REQUIRE(expect("debug := true", "v2_debug_option", 1));
+	REQUIRE(expect("deprecated := true", "v2_deprecated_option", 1));
+	// They can still be set like any other option
+	REQUIRE(RunSql(fx.conn, "SET v2_debug_option = 3") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(ReadOption(fx.config, "v2_debug_option") == 3);
+
+	REQUIRE(duckdb_v2_custom_option_set_debug(nullptr, true, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_custom_option_set_deprecated(nullptr, true, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+}
+
 } // namespace test_capi_v2
