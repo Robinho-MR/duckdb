@@ -23,11 +23,11 @@ SELECT variant_shredding_type(NULL::VARIANT) FROM range(0)
 ----
 NULL
 
-# only NULLs
+# only NULLs: shredded on INTEGER, as the Parquet writer does
 query I
 SELECT variant_shredding_type(NULL::VARIANT) FROM range(3)
 ----
-VARIANT
+INTEGER
 
 # per group, and the same over parallel partial aggregates
 query II
@@ -44,9 +44,9 @@ STRUCT(k BIGINT)
 
 # the result is accepted as the shredding of variant_to_parquet_variant
 query I
-SELECT get_type(variant_to_parquet_variant({'a': 1}::VARIANT, 'STRUCT(a INTEGER)'))
+SELECT variant_to_parquet_variant({'a': 1}::VARIANT, 'STRUCT(a INTEGER)')::STRUCT(metadata BLOB, "value" BLOB, typed_value STRUCT(a STRUCT("value" BLOB, typed_value INTEGER)))
 ----
-STRUCT(metadata BLOB, "value" BLOB, typed_value STRUCT(a STRUCT("value" BLOB, typed_value INTEGER)))
+{'metadata': '\\x01\\x01\\x00\\x01a', 'value': NULL, 'typed_value': {'a': {'value': NULL, 'typed_value': 1}}}
 
 query I
 SELECT variant_shredding_type(v) FROM (VALUES ({'it''s': 1}::VARIANT)) t(v)

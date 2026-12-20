@@ -66,7 +66,7 @@ void VariantColumnWriter::CreateChildWriters() {
 	auto &factory = writer.GetFactory();
 	// the layout variant_to_parquet_variant converts into, which also validates the shredding type
 	vector<cxx::LogicalType> input_types;
-	input_types.push_back(factory.CreateType(LogicalTypeId::VARIANT));
+	input_types.push_back(Type().Get().Copy());
 	auto executor = cxx::ExpressionExecutor::Create(factory, TransformExpression("v"), {"v"}, input_types);
 	transformed_type = LogicalType(executor.GetReturnType());
 

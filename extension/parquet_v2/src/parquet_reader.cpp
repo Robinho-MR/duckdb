@@ -2412,6 +2412,14 @@ static unique_ptr<ColumnReader> CreateReadTypeReader(Context &context, ParquetFi
 		children.push_back(CreateReadTypeReader(context, file, child, options));
 	}
 	if (schema.schema_type == ParquetColumnSchemaType::VARIANT) {
+		auto &kids = schema.children;
+		const bool has_layout = kids.size() >= 2 && ((kids[0].name == "metadata" && kids[1].name == "value") ||
+		                                             (kids[1].name == "metadata" && kids[0].name == "value"));
+		if (!has_layout) {
+			Throw<cxx::DataCorruptionException>("Failed to read file \"%s\": the Variant column must have 'metadata' "
+			                                    "and 'value' as the first two columns",
+			                                    file.GetPath());
+		}
 		return make_uniq<StructColumnReader>(file, schema, options, std::move(children));
 	}
 	switch (schema.TypeId()) {

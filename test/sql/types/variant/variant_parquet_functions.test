@@ -6,7 +6,7 @@
 query I
 SELECT get_type(variant_to_parquet_variant(42::VARIANT))
 ----
-STRUCT(metadata BLOB, "value" BLOB)
+PARQUET_VARIANT
 
 query I
 SELECT variant_from_parquet_variant(variant_to_parquet_variant(42::VARIANT))
@@ -20,9 +20,9 @@ SELECT variant_bytes_to_variant('\x01\x00\x00\x0C\x2A'::BLOB)
 
 # shredded into an explicit type
 query I
-SELECT get_type(variant_to_parquet_variant({'a': 1}::VARIANT, 'STRUCT(a INTEGER)'))
+SELECT variant_to_parquet_variant({'a': 1}::VARIANT, 'STRUCT(a INTEGER)')::STRUCT(metadata BLOB, "value" BLOB, typed_value STRUCT(a STRUCT("value" BLOB, typed_value INTEGER)))
 ----
-STRUCT(metadata BLOB, "value" BLOB, typed_value STRUCT(a STRUCT("value" BLOB, typed_value INTEGER)))
+{'metadata': '\\x01\\x01\\x00\\x01a', 'value': NULL, 'typed_value': {'a': {'value': NULL, 'typed_value': 1}}}
 
 statement error
 SELECT variant_to_parquet_variant(42::VARIANT, 'MAP(VARCHAR, INTEGER)')
@@ -40,15 +40,35 @@ SELECT CASE
 	ELSE i::VARIANT
 END AS v, i FROM range(5000) t(i)
 
-foreach shredding VARIANT INTEGER 'STRUCT(a BIGINT, b VARCHAR)' 'STRUCT(a VARCHAR, c BIGINT[])' BIGINT[]
-
 query I
 SELECT count(*) FROM t
-WHERE variant_from_parquet_variant(variant_to_parquet_variant(v, '${shredding}')) IS DISTINCT FROM v
+WHERE variant_from_parquet_variant(variant_to_parquet_variant(v, 'VARIANT')) IS DISTINCT FROM v
 ----
 0
 
-endloop
+query I
+SELECT count(*) FROM t
+WHERE variant_from_parquet_variant(variant_to_parquet_variant(v, 'INTEGER')) IS DISTINCT FROM v
+----
+0
+
+query I
+SELECT count(*) FROM t
+WHERE variant_from_parquet_variant(variant_to_parquet_variant(v, 'STRUCT(a BIGINT, b VARCHAR)')) IS DISTINCT FROM v
+----
+0
+
+query I
+SELECT count(*) FROM t
+WHERE variant_from_parquet_variant(variant_to_parquet_variant(v, 'STRUCT(a VARCHAR, c BIGINT[])')) IS DISTINCT FROM v
+----
+0
+
+query I
+SELECT count(*) FROM t
+WHERE variant_from_parquet_variant(variant_to_parquet_variant(v, 'BIGINT[]')) IS DISTINCT FROM v
+----
+0
 
 query I
 SELECT count(*) FROM t WHERE variant_from_parquet_variant(variant_to_parquet_variant(v)) IS DISTINCT FROM v
@@ -101,8 +121,14 @@ SELECT variant_from_parquet_variant({'metadata': '\x01\x00\x00'::BLOB, 'value': 
 ----
 variant_from_parquet_variant expects a STRUCT(metadata BLOB, value BLOB[, typed_value])
 
+# the metadata is read when a value needs it, as the keys of an object do
+query I
+SELECT variant_from_parquet_variant({'metadata': '\x01\x01\x00\x01a'::BLOB, 'value': '\x02\x01\x00\x00\x02\x0C\x2A'::BLOB})
+----
+{'a': 42}
+
 statement error
-SELECT variant_from_parquet_variant({'metadata': NULL::BLOB, 'value': '\x0C\x2A'::BLOB})
+SELECT variant_from_parquet_variant({'metadata': NULL::BLOB, 'value': '\x02\x01\x00\x00\x02\x0C\x2A'::BLOB})
 ----
 VARIANT metadata cannot be NULL
 

@@ -4,6 +4,7 @@
 
 #include "xxhash64.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -704,9 +705,283 @@ static Value StatsStruct(Factory &factory, StatsFields fields) {
 	return Value::CreateStruct(factory, fields);
 }
 
+//===--------------------------------------------------------------------===//
+// GEOMETRY statistics
+//===--------------------------------------------------------------------===//
+//! The name stats() gives a WKB geometry type code, nothing for a code outside the geometry types
+static std::optional<string> GeometryTypeName(int32_t wkb_type) {
+	static constexpr const char *GEOMETRY_NAMES[] = {
+	    "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon", "geometrycollection"};
+	static constexpr const char *VERTEX_SUFFIXES[] = {"", "_z", "_m", "_zm"};
+	const auto vertex_idx = wkb_type / 1000;
+	const auto geometry_idx = wkb_type % 1000;
+	if (vertex_idx < 0 || vertex_idx > 3 || geometry_idx < 1 || geometry_idx > 7) {
+		return std::nullopt;
+	}
+	return string(GEOMETRY_NAMES[geometry_idx - 1]) + VERTEX_SUFFIXES[vertex_idx];
+}
+
+//! The extent and types of the geospatial statistics of a chunk, as the C++ reader takes them
+static void AddGeometryStats(Factory &factory, bool is_geography, const duckdb_parquet::GeospatialStatistics &stats,
+                             StatsFields &result) {
+	if (stats.__isset.bbox) {
+		auto &bbox = stats.bbox;
+		StatsFields extent;
+		// a box whose X wraps across the antimeridian is valid only for GEOGRAPHY, whose X must lie in [-180, 180]
+		const bool valid_x =
+		    is_geography ? bbox.xmin >= -180.0 && bbox.xmin <= 180.0 && bbox.xmax >= -180.0 && bbox.xmax <= 180.0
+		                 : bbox.xmin <= bbox.xmax;
+		auto add_range = [&](const char *min_name, const char *max_name, double min, double max) {
+			extent.emplace_back(min_name, Value::Create(factory, min));
+			extent.emplace_back(max_name, Value::Create(factory, max));
+		};
+		if (valid_x) {
+			add_range("x_min", "x_max", bbox.xmin, bbox.xmax);
+		}
+		if (bbox.ymin <= bbox.ymax) {
+			add_range("y_min", "y_max", bbox.ymin, bbox.ymax);
+		}
+		if (bbox.__isset.zmin && bbox.__isset.zmax && bbox.zmin <= bbox.zmax) {
+			add_range("z_min", "z_max", bbox.zmin, bbox.zmax);
+		}
+		if (bbox.__isset.mmin && bbox.__isset.mmax && bbox.mmin <= bbox.mmax) {
+			add_range("m_min", "m_max", bbox.mmin, bbox.mmax);
+		}
+		if (!extent.empty()) {
+			result.emplace_back("extent", Value::CreateStruct(factory, extent));
+		}
+	}
+	// types that are set but empty still mean any type
+	if (stats.__isset.geospatial_types && !stats.geospatial_types.empty()) {
+		vector<Value> types;
+		for (auto &wkb_type : stats.geospatial_types) {
+			auto name = GeometryTypeName(wkb_type);
+			if (!name) {
+				throw cxx::DataCorruptionException("Invalid geometry type in Parquet file");
+			}
+			types.push_back(Value::Create(factory, varchar_t(*name)));
+		}
+		result.emplace_back("types", Value::CreateList(factory, types));
+	}
+}
+
+static std::optional<RowGroupColumnStats> GetGeometryStats(Factory &factory, const ParquetColumnSchema &schema,
+                                                           const duckdb_parquet::RowGroup &row_group) {
+	auto &blob = schema.children[0];
+	if (blob.column_index >= row_group.columns.size()) {
+		return std::nullopt;
+	}
+	auto &column_chunk = row_group.columns[blob.column_index];
+	ValidateColumnMetadata(blob, column_chunk, row_group.num_rows);
+	if (!column_chunk.__isset.meta_data) {
+		return std::nullopt;
+	}
+	auto &metadata = column_chunk.meta_data;
+	const bool is_geography = schema.TypeId() == LogicalTypeId::GEOGRAPHY;
+	// as the C++ reader: GEOGRAPHY statistics count only alongside the regular ones
+	const bool has_geo_stats =
+	    !is_geography && metadata.__isset.geospatial_statistics && metadata.geospatial_statistics.__isset.bbox;
+	if (!metadata.__isset.statistics && !has_geo_stats) {
+		return std::nullopt;
+	}
+	ValidateNullCount(blob, column_chunk);
+	auto bounds = ParquetStatsBounds::FromStatistics(metadata.statistics);
+	if (bounds.null_count && *bounds.null_count == metadata.num_values) {
+		StatsFields fields;
+		fields.emplace_back("has_null", Value::Create(factory, *bounds.null_count > 0));
+		fields.emplace_back("has_no_null", Value::Create(factory, false));
+		return RowGroupColumnStats {StatsStruct(factory, std::move(fields)), true};
+	}
+	StatsFields fields;
+	if (metadata.__isset.geospatial_statistics) {
+		AddGeometryStats(factory, is_geography, metadata.geospatial_statistics, fields);
+	}
+	if (bounds.null_count && *bounds.null_count == 0) {
+		fields.emplace_back("has_null", Value::Create(factory, false));
+	}
+	return RowGroupColumnStats {StatsStruct(factory, std::move(fields)), false};
+}
+
+//===--------------------------------------------------------------------===//
+// VARIANT statistics
+//===--------------------------------------------------------------------===//
+//! The value and typed_value columns of a group of a shredded VARIANT
+struct VariantShreddedGroup {
+	const ParquetColumnSchema &value;
+	const ParquetColumnSchema &typed_value;
+};
+
+static std::optional<VariantShreddedGroup> GetShreddedGroup(const ParquetColumnSchema &group) {
+	const ParquetColumnSchema *value = nullptr;
+	const ParquetColumnSchema *typed_value = nullptr;
+	for (auto &child : group.children) {
+		if (child.name == "value") {
+			value = &child;
+		} else if (child.name == "typed_value") {
+			typed_value = &child;
+		}
+	}
+	if (!value || !typed_value || !value->children.empty()) {
+		return std::nullopt;
+	}
+	return VariantShreddedGroup {*value, *typed_value};
+}
+
+//! The chunk of a leaf column, if it has statistics
+static const duckdb_parquet::ColumnChunk *GetLeafChunk(const ParquetColumnSchema &leaf,
+                                                       const duckdb_parquet::RowGroup &row_group) {
+	if (!leaf.children.empty() || leaf.column_index >= row_group.columns.size()) {
+		return nullptr;
+	}
+	auto &chunk = row_group.columns[leaf.column_index];
+	if (!chunk.__isset.meta_data || !chunk.meta_data.__isset.statistics) {
+		return nullptr;
+	}
+	return &chunk;
+}
+
+//! Whether no value of a group falls back to the generic layout, as the C++ reader decides it from the statistics
+//! of its value column (all NULL, or only VARIANT NULLs) and of a primitive typed_value (no NULL)
+static bool IsFullyShredded(const VariantShreddedGroup &group, const duckdb_parquet::RowGroup &row_group) {
+	if (group.typed_value.children.empty()) {
+		auto typed_chunk = GetLeafChunk(group.typed_value, row_group);
+		if (typed_chunk) {
+			auto typed_bounds = ParquetStatsBounds::FromStatistics(typed_chunk->meta_data.statistics);
+			if (typed_bounds.null_count && *typed_bounds.null_count == 0) {
+				return true;
+			}
+		}
+	}
+	auto value_chunk = GetLeafChunk(group.value, row_group);
+	if (!value_chunk) {
+		return false;
+	}
+	auto bounds = ParquetStatsBounds::FromStatistics(value_chunk->meta_data.statistics);
+	if (bounds.null_count && *bounds.null_count == value_chunk->meta_data.num_values) {
+		return true;
+	}
+	const bool use_deprecated = CanUseDeprecatedMinMax(group.value, bounds);
+	auto &min = PickStringBound(bounds.min_value, bounds.min, use_deprecated, false, bounds.is_min_value_exact);
+	auto &max = PickStringBound(bounds.max_value, bounds.max, use_deprecated, false, bounds.is_max_value_exact);
+	auto is_variant_null = [](const std::optional<string> &bound) {
+		return bound && bound->size() == 1 && (*bound)[0] == '\0';
+	};
+	return is_variant_null(min) && is_variant_null(max);
+}
+
+//! Renders a group of the shredded layout for the fully or the partially shredded tree of stats(), as
+//! VariantStats::ToStruct does: a group is in the tree when it and the groups above it are (not) fully shredded
+static std::optional<Value> RenderShreddedGroup(Factory &factory, const VariantShreddedGroup &group,
+                                                const duckdb_parquet::RowGroup &row_group,
+                                                const ParquetOptions &options, bool fully_shredded) {
+	if (IsFullyShredded(group, row_group) != fully_shredded) {
+		return std::nullopt;
+	}
+	auto &typed_value = group.typed_value;
+	switch (typed_value.TypeId()) {
+	case LogicalTypeId::LIST: {
+		auto element = GetShreddedGroup(typed_value.children[0]);
+		if (!element) {
+			return std::nullopt;
+		}
+		auto child = RenderShreddedGroup(factory, *element, row_group, options, fully_shredded);
+		if (!child) {
+			return std::nullopt;
+		}
+		StatsFields list;
+		list.emplace_back("child_stats", std::move(*child));
+		return StatsStruct(factory, std::move(list));
+	}
+	case LogicalTypeId::STRUCT: {
+		vector<const ParquetColumnSchema *> fields;
+		for (auto &field : typed_value.children) {
+			fields.push_back(&field);
+		}
+		std::sort(fields.begin(), fields.end(),
+		          [](const ParquetColumnSchema *a, const ParquetColumnSchema *b) { return a->name < b->name; });
+		StatsFields result;
+		for (auto field : fields) {
+			auto field_group = GetShreddedGroup(*field);
+			if (!field_group) {
+				continue;
+			}
+			auto child = RenderShreddedGroup(factory, *field_group, row_group, options, fully_shredded);
+			if (child) {
+				result.emplace_back(field->name, std::move(*child));
+			}
+		}
+		if (result.empty()) {
+			return std::nullopt;
+		}
+		return Value::CreateStruct(factory, result);
+	}
+	default:
+		break;
+	}
+	StatsFields stats;
+	stats.emplace_back("type", Value::Create(factory, varchar_t(typed_value.GetType().ToText())));
+	if (auto leaf = GetRowGroupColumnStats(factory, typed_value, row_group, options)) {
+		stats.emplace_back("stats", std::move(leaf->value));
+	} else {
+		StatsFields unknown;
+		unknown.emplace_back("has_null", Value::Create(factory, true));
+		unknown.emplace_back("has_no_null", Value::Create(factory, true));
+		stats.emplace_back("stats", StatsStruct(factory, std::move(unknown)));
+	}
+	return StatsStruct(factory, std::move(stats));
+}
+
+//! Checks that every group below a typed_value has its value and typed_value columns, as the C++ reader requires to
+//! describe the shredding at all
+static bool HasShreddedLayout(const ParquetColumnSchema &typed_value) {
+	switch (typed_value.TypeId()) {
+	case LogicalTypeId::LIST: {
+		auto element = GetShreddedGroup(typed_value.children[0]);
+		return element && HasShreddedLayout(element->typed_value);
+	}
+	case LogicalTypeId::STRUCT:
+		for (auto &field : typed_value.children) {
+			auto group = GetShreddedGroup(field);
+			if (!group || !HasShreddedLayout(group->typed_value)) {
+				return false;
+			}
+		}
+		return true;
+	default:
+		return typed_value.children.empty();
+	}
+}
+
+static std::optional<RowGroupColumnStats> GetVariantStats(Factory &factory, const ParquetColumnSchema &schema,
+                                                          const duckdb_parquet::RowGroup &row_group,
+                                                          const ParquetOptions &options) {
+	if (schema.children.size() != 3 || schema.children[0].name != "metadata" || schema.children[1].name != "value") {
+		return std::nullopt;
+	}
+	auto group = GetShreddedGroup(schema);
+	if (!group || !HasShreddedLayout(group->typed_value)) {
+		return std::nullopt;
+	}
+	StatsFields fields;
+	fields.emplace_back("shredding_state", Value::Create(factory, varchar_t("SHREDDED")));
+	if (auto fully = RenderShreddedGroup(factory, *group, row_group, options, true)) {
+		fields.emplace_back("fully_shredded", std::move(*fully));
+	}
+	if (auto partially = RenderShreddedGroup(factory, *group, row_group, options, false)) {
+		fields.emplace_back("partially_shredded", std::move(*partially));
+	}
+	return RowGroupColumnStats {StatsStruct(factory, std::move(fields)), false};
+}
+
 std::optional<RowGroupColumnStats> GetRowGroupColumnStats(Factory &factory, const ParquetColumnSchema &schema,
                                                           const duckdb_parquet::RowGroup &row_group,
                                                           const ParquetOptions &options) {
+	if (schema.schema_type == ParquetColumnSchemaType::GEOMETRY) {
+		return GetGeometryStats(factory, schema, row_group);
+	}
+	if (schema.schema_type == ParquetColumnSchemaType::VARIANT) {
+		return GetVariantStats(factory, schema, row_group, options);
+	}
 	auto type_id = schema.TypeId();
 	if (type_id == LogicalTypeId::ARRAY || schema.schema_type != ParquetColumnSchemaType::COLUMN) {
 		return std::nullopt;
