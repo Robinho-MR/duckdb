@@ -650,6 +650,80 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  table_function_bind_get_file_bind_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Retrieves the bind data an earlier bind of the same file produced, when the file is bound again as part of a
+      multi-file scan (see `[[multi_file_function_create]]`): a scan binds its first file once to determine its schema,
+      and again to read it. The bind can then take what it read from the file (e.g. its footer) from there, instead of
+      reading it a second time.
+
+      Null when the file was not bound before, or when the earlier bind was not one of this same registered function.
+      The data is borrowed: it stays valid for the duration of the callback. A bind that needs it for longer must copy
+      it, or share what it holds.
+    parameters:
+      info:
+        type: table_function_bind_info
+        description: The bind info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the bind data pointer, or null if there is none.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_bind_is_schema_only:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Returns whether the file is bound only to determine the schema of a multi-file scan (see
+      `[[multi_file_function_create]]`): the scan does not read the file with the resulting bind data, so the bind
+      should not keep resources for reading it, such as an open file. False outside of a multi-file scan.
+    parameters:
+      info:
+        type: table_function_bind_info
+        description: The bind info handle.
+      schema_only:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the bind only determines the schema.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_bind_is_multi_file_scan:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Returns whether the file is bound as part of a multi-file scan that reads several files (see
+      `[[multi_file_function_create]]`). Options that describe the schema then describe the scan rather than this one
+      file, so the bind should not hold the file to them exactly. False outside of a multi-file scan.
+    parameters:
+      info:
+        type: table_function_bind_info
+        description: The bind info handle.
+      multi_file_scan:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the scan reads several files.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   table_function_bind_set_cardinality:
     lifecycle:
       - ["unstable", "v2.0.0", "2026-09-01"]

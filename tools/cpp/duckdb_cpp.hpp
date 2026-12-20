@@ -5601,6 +5601,26 @@ public:
 			return static_cast<const T *>(GetExpectedBindDataInternal());
 		}
 
+		/// The bind data an earlier bind of the same file produced, when a `MultiFileFunction` binds the file again:
+		/// a scan binds its first file once to determine its schema and again to read it. Take what the earlier bind
+		/// read from the file (e.g. its header) from here instead of reading it again. Null when the file was not
+		/// bound before, or not by this same registered function. Borrowed for the callback: copy or share what is
+		/// needed beyond it. Unstable API.
+		template <class T>
+		auto TryGetFileBindData() const -> const T * {
+			return static_cast<const T *>(GetFileBindDataInternal());
+		}
+
+		/// Whether a `MultiFileFunction` binds the file only to determine the schema of its scan: the file is not read
+		/// with this bind data, so the bind should not keep resources for reading it, such as an open file. False
+		/// outside of a multi-file scan. Unstable API.
+		auto IsSchemaOnly() const -> bool;
+
+		/// Whether the file is bound as part of a `MultiFileFunction` scan that reads several files: options that
+		/// describe the schema then describe the scan rather than this one file. False outside of a multi-file scan.
+		/// Unstable API.
+		auto IsMultiFileScan() const -> bool;
+
 	private:
 		BindInput(void *args, void *result, void *context) : FunctionBindInput(args, context), result(result) {
 		}
@@ -5609,6 +5629,7 @@ public:
 
 		void *GetUserDataInternal() const;
 		void *GetExpectedBindDataInternal() const;
+		void *GetFileBindDataInternal() const;
 	};
 
 	/// What the global init callback works with. Borrowed, valid only for the callback duration.

@@ -39,6 +39,12 @@ std::atomic<int> oob_rc_count {0};
 std::atomic<bool> combine_union_by_name {false};
 std::atomic<bool> combine_saw_user_data {false};
 int kv_user_data_tag = 0;
+//! The file bind context the binds saw: how often a bind had to "parse" its file, and how often it took the result
+//! of an earlier bind of the same file instead
+std::atomic<int> file_parses {0};
+std::atomic<int> file_reuses {0};
+std::atomic<int> schema_only_binds {0};
+std::atomic<int> multi_file_binds {0};
 
 void ResetObserved() {
 	combine_union_by_name = false;
@@ -49,6 +55,10 @@ void ResetObserved() {
 	combine_files = 0;
 	combine_by_name_columns = 0;
 	oob_rc_count = 0;
+	file_parses = 0;
+	file_reuses = 0;
+	schema_only_binds = 0;
+	multi_file_binds = 0;
 }
 
 void KvBindCb(duckdb_v2_function_bind_info_handle info, duckdb_v2_table_function_bind_info_handle result,
@@ -65,6 +75,22 @@ void KvBindCb(duckdb_v2_function_bind_info_handle info, duckdb_v2_table_function
 	if (rc != DUCKDB_V2_ERROR_NONE) {
 		return;
 	}
+
+	void *file_data = nullptr;
+	bool schema_only = false;
+	bool multi_file_scan = false;
+	if (duckdb_v2_table_function_bind_get_file_bind_data(result, &file_data, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_table_function_bind_is_schema_only(result, &schema_only, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_table_function_bind_is_multi_file_scan(result, &multi_file_scan, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	if (file_data && static_cast<KvBind *>(file_data)->stem == stem) {
+		file_reuses++;
+	} else {
+		file_parses++;
+	}
+	schema_only_binds += schema_only ? 1 : 0;
+	multi_file_binds += multi_file_scan ? 1 : 0;
 
 	auto bind = new KvBind {stem, {}};
 	duckdb_v2_opaque bind_data = {bind, DeleteKvBind, nullptr};
@@ -386,6 +412,35 @@ TEST_CASE("V2 multi-file: the combine schema callback declares the schema of the
 	REQUIRE(combine_saw_user_data);
 }
 
+TEST_CASE("V2 multi-file: a file bound for the schema is not parsed again", "[capi_v2][multi_file_function]") {
+	EnvFixture fx;
+	RegisterKv(fx, false);
+	KvFiles files;
+	auto glob = files.Glob();
+	auto single = glob.substr(0, glob.size() - 4) + "b.kv";
+
+	// the schema-only bind parses the file; a bind of it for the scan takes the earlier bind data
+	ResetObserved();
+	REQUIRE(MultiFileQueryI64(fx.conn, "SELECT sum(b)::BIGINT FROM c_kv('" + single + "')") == 1);
+	REQUIRE(file_parses == 1);
+	REQUIRE(schema_only_binds >= 1);
+	REQUIRE(multi_file_binds == 0);
+
+	// with several files, the files after the first have no earlier bind data: each is parsed once
+	ResetObserved();
+	REQUIRE(MultiFileQueryI64(fx.conn, "SELECT count(*) FROM c_kv('" + glob + "')") == 3);
+	REQUIRE(file_parses == 3);
+	REQUIRE(multi_file_binds >= 3);
+
+	// outside of a multi-file scan there is no file bind context
+	ResetObserved();
+	REQUIRE(MultiFileQueryI64(fx.conn, "SELECT count(*) FROM c_kv_single('" + single + "')") == 1);
+	REQUIRE(file_parses == 1);
+	REQUIRE(file_reuses == 0);
+	REQUIRE(schema_only_binds == 0);
+	REQUIRE(multi_file_binds == 0);
+}
+
 TEST_CASE("V2 multi-file: combine schema argument validation", "[capi_v2][multi_file_function]") {
 	EnvFixture fx;
 	duckdb_v2_multi_file_function_handle function = nullptr;
@@ -404,6 +459,10 @@ TEST_CASE("V2 multi-file: combine schema argument validation", "[capi_v2][multi_
 	void *data = nullptr;
 	REQUIRE(duckdb_v2_table_function_bind_get_expected_column_count(nullptr, &count, nullptr) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_table_function_bind_get_expected_bind_data(nullptr, &data, nullptr) != DUCKDB_V2_ERROR_NONE);
+	bool flag = false;
+	REQUIRE(duckdb_v2_table_function_bind_get_file_bind_data(nullptr, &data, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_bind_is_schema_only(nullptr, &flag, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_bind_is_multi_file_scan(nullptr, &flag, nullptr) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_multi_file_function_combine_schema_get_file_count(nullptr, &count, nullptr) !=
 	        DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_multi_file_function_combine_schema_get_user_data(nullptr, &data, nullptr) !=
