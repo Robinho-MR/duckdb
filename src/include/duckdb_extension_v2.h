@@ -2446,9 +2446,18 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_buffer_block_destroy)(duckdb_v2_buffer_block_handle *block);
+	DUCKDB_V2_ERROR(*duckdb_v2_buffer_block_pin)
+	(duckdb_v2_buffer_block_handle block, duckdb_v2_buffer_pin_handle *pin, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_buffer_pin_destroy)(duckdb_v2_buffer_pin_handle *pin);
+	DUCKDB_V2_ERROR(*duckdb_v2_buffer_pin_get_data)
+	(duckdb_v2_buffer_pin_handle pin, void **data, idx_t *size, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_column_data_collection_shared_scan_state_create_projected)
 	(duckdb_v2_column_data_collection_handle collection, const idx_t *column_ids, idx_t column_id_count,
 	 duckdb_v2_column_data_collection_shared_scan_state_handle *out_state, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_buffer_allocate)
+	(duckdb_v2_context_handle context, DUCKDB_V2_MEMORY_TAG tag, idx_t size, duckdb_v2_buffer_block_handle *block,
+	 duckdb_v2_buffer_pin_handle *pin, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_context_crypto_cipher_create)
 	(duckdb_v2_context_handle context, DUCKDB_V2_CRYPTO_CIPHER cipher, DUCKDB_V2_CRYPTO_MODE mode, const uint8_t *key,
 	 idx_t key_length, duckdb_v2_crypto_cipher_handle *stream, duckdb_v2_error_info_handle *err);
@@ -2473,6 +2482,18 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_file_decompressor_decompress_block)
 	(duckdb_v2_file_decompressor_handle decompressor, const uint8_t *in, idx_t in_size, uint8_t *out, idx_t out_size,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_file_get_cache_state)
+	(duckdb_v2_file_handle file, idx_t location, idx_t size, idx_t *cached_block_count, bool *fully_cached,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_file_read_pinned)
+	(duckdb_v2_file_handle file, idx_t size, idx_t location, DUCKDB_V2_MEMORY_TAG tag,
+	 duckdb_v2_pinned_file_range_handle *range, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_pinned_file_range_destroy)(duckdb_v2_pinned_file_range_handle *range);
+	DUCKDB_V2_ERROR(*duckdb_v2_pinned_file_range_get_part)
+	(duckdb_v2_pinned_file_range_handle range, idx_t index, const void **data, idx_t *size,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_pinned_file_range_get_part_count)
+	(duckdb_v2_pinned_file_range_handle range, idx_t *count, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_add_custom_virtual_column)
 	(duckdb_v2_table_function_handle function, idx_t id, const char *name, idx_t name_length,
 	 duckdb_v2_logical_type_handle type, duckdb_v2_error_info_handle *err);
@@ -5638,8 +5659,23 @@ typedef struct {
 	duckdb_ext_api.duckdb_v2_table_function_bind_get_expected_column_type
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_buffer_block_destroy duckdb_ext_api.duckdb_v2_buffer_block_destroy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_buffer_block_pin duckdb_ext_api.duckdb_v2_buffer_block_pin
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_buffer_pin_destroy duckdb_ext_api.duckdb_v2_buffer_pin_destroy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_buffer_pin_get_data duckdb_ext_api.duckdb_v2_buffer_pin_get_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_column_data_collection_shared_scan_state_create_projected                                            \
 	duckdb_ext_api.duckdb_v2_column_data_collection_shared_scan_state_create_projected
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_context_buffer_allocate duckdb_ext_api.duckdb_v2_context_buffer_allocate
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_context_crypto_cipher_create duckdb_ext_api.duckdb_v2_context_crypto_cipher_create
@@ -5668,6 +5704,21 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_file_decompressor_decompress_block duckdb_ext_api.duckdb_v2_file_decompressor_decompress_block
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_file_get_cache_state duckdb_ext_api.duckdb_v2_file_get_cache_state
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_file_read_pinned duckdb_ext_api.duckdb_v2_file_read_pinned
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_pinned_file_range_destroy duckdb_ext_api.duckdb_v2_pinned_file_range_destroy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_pinned_file_range_get_part duckdb_ext_api.duckdb_v2_pinned_file_range_get_part
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_pinned_file_range_get_part_count duckdb_ext_api.duckdb_v2_pinned_file_range_get_part_count
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_add_custom_virtual_column                                                             \

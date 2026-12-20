@@ -136,6 +136,10 @@ class SecretFunction;
 class ContextState;
 class Context;
 class MemoryReservation;
+class BufferBlock;
+class BufferPin;
+struct BufferAllocation;
+class PinnedFileRange;
 class FileDecompressor;
 class FileCompressor;
 class FileFrameScanner;
@@ -154,6 +158,27 @@ class Cipher;
 enum class CryptoCipher : uint8_t;
 enum class CryptoMode : uint8_t;
 enum class CryptoHashFunction : uint8_t;
+
+/// What a buffer-managed block holds: the `tag` it is listed under in `duckdb_memory()`. Unstable API.
+enum class MemoryTag : uint8_t {
+	INVALID = 0,
+	BASE_TABLE = 1,
+	HASH_TABLE = 2,
+	PARQUET_READER = 3,
+	CSV_READER = 4,
+	ORDER_BY = 5,
+	ART_INDEX = 6,
+	COLUMN_DATA = 7,
+	METADATA = 8,
+	OVERFLOW_STRINGS = 9,
+	IN_MEMORY_TABLE = 10,
+	ALLOCATOR = 11,
+	EXTENSION = 12,
+	TRANSACTION = 13,
+	EXTERNAL_FILE_CACHE = 14,
+	WINDOW = 15,
+	OBJECT_CACHE = 16,
+};
 
 //----------------------------------------------------------------------------------------------------------------------
 // Internal Implementation Details
@@ -750,6 +775,14 @@ public:
 	/// @throws Exception With the out of memory error code when the memory does not fit within the memory limit.
 	auto ReserveMemory(idx_t size) const -> MemoryReservation;
 
+	/// Allocates a block of at least `size` bytes in the buffer manager of the database, pinned. Unlike a
+	/// reservation, the block is memory DuckDB owns: while it is not pinned it may be written to the temporary
+	/// directory, and pinning it again reads it back. Unstable API.
+	/// @param tag The tag `duckdb_memory()` lists the block under.
+	/// @return The block and a pin of it. Both may outlive the context, but not the database.
+	/// @throws Exception With the out of memory error code when the block does not fit within the memory limit.
+	auto AllocateBuffer(MemoryTag tag, idx_t size) const -> BufferAllocation;
+
 	/// A decompressor of the compression of a file, to decompress its bytes yourself. Unstable API.
 	/// @param compression As the file system takes it: `auto` finds the codec by the extension
 	/// of `path`.
@@ -909,6 +942,136 @@ public:
 
 private:
 	explicit MemoryReservation(void *impl);
+};
+
+/// A pin of a `BufferBlock`: while it lives, the block stays in memory at `Data()`. Unstable API.
+class BufferPin final : public detail::Handle<BufferPin> {
+	friend detail::HandleFactory;
+
+public:
+	BufferPin(BufferPin &&) noexcept = default;
+	BufferPin &operator=(BufferPin &&) noexcept = default;
+
+	~BufferPin() override;
+
+	/// The block's bytes, writable and valid while the pin lives.
+	auto Data() const -> uint8_t *;
+
+	/// The number of bytes the block holds, at least the size it was allocated with.
+	auto Size() const -> idx_t;
+
+private:
+	explicit BufferPin(void *impl);
+};
+
+/// A block of memory managed by DuckDB's buffer manager, from `Context::AllocateBuffer`. Its contents survive being
+/// unpinned; a pin keeps the block alive. A block may be pinned from several threads at once, and may be kept
+/// across queries and connections, but must be destroyed before its database is. Unstable API.
+class BufferBlock final : public detail::Handle<BufferBlock> {
+	friend detail::HandleFactory;
+
+public:
+	BufferBlock(BufferBlock &&) noexcept = default;
+	BufferBlock &operator=(BufferBlock &&) noexcept = default;
+
+	~BufferBlock() override;
+
+	/// Pins the block, reading it back from the temporary directory if it was written there.
+	/// @throws Exception With the out of memory error code when the block does not fit within the memory limit.
+	auto Pin() const -> BufferPin;
+
+private:
+	explicit BufferBlock(void *impl);
+};
+
+/// A block and a pin of it, as `Context::AllocateBuffer` returns them.
+struct BufferAllocation {
+	BufferBlock block;
+	BufferPin pin;
+};
+
+/// A growable buffer in buffer-managed memory, for buffers reused across reads: it grows to the next power of two and
+/// releases the old block before allocating the new one. It is pinned after `Resize` until `Unpin`, and its contents
+/// survive `Unpin` and `Pin`. Unstable API.
+class ManagedBuffer {
+public:
+	explicit ManagedBuffer(MemoryTag tag) : tag(tag) {
+	}
+
+	/// Makes room for at least `size` bytes and pins the buffer. The contents are kept only when it is pinned and
+	/// already large enough.
+	/// @return The buffer's bytes.
+	auto Resize(const Context &context, idx_t size) -> uint8_t *;
+
+	/// Pins the buffer again after `Unpin`. A no-op while it is pinned or before the first `Resize`.
+	void Pin();
+
+	/// Lets the buffer manager write the buffer to the temporary directory until the next `Pin`.
+	void Unpin();
+
+	/// Frees the buffer.
+	void Reset();
+
+	/// The buffer's bytes while it is pinned, or nullptr.
+	auto Data() const -> uint8_t * {
+		return data;
+	}
+
+	/// The number of bytes the buffer can hold without growing.
+	auto Capacity() const -> idx_t {
+		return capacity;
+	}
+
+private:
+	MemoryTag tag;
+	std::unique_ptr<BufferBlock> block;
+	std::unique_ptr<BufferPin> pin;
+	uint8_t *data = nullptr;
+	idx_t capacity = 0;
+};
+
+/// One part of a `PinnedFileRange`.
+struct PinnedFilePart {
+	const uint8_t *data = nullptr;
+	idx_t size = 0;
+};
+
+/// Bytes of a file read by `FileHandle::ReadPinned`, in one or more parts that follow each other in the file. Parts
+/// read through the external file cache are the cache's own blocks, kept pinned (and counted against
+/// `memory_limit`) while the range lives; they must not be written to. Must be destroyed before the database is.
+/// Unstable API.
+class PinnedFileRange final : public detail::Handle<PinnedFileRange> {
+	friend detail::HandleFactory;
+
+public:
+	PinnedFileRange(PinnedFileRange &&) noexcept = default;
+	PinnedFileRange &operator=(PinnedFileRange &&) noexcept = default;
+
+	~PinnedFileRange() override;
+
+	/// The number of parts, 0 for a range of no bytes.
+	auto PartCount() const -> idx_t;
+
+	/// The part at `index`, in `[0, PartCount())`.
+	auto GetPart(idx_t index) const -> PinnedFilePart;
+
+	/// The number of bytes read, the sum of the parts' sizes.
+	auto Size() const -> idx_t;
+
+	/// The bytes as one contiguous run: the part itself when there is one, else a copy into `scratch`.
+	/// @return The bytes, valid while both the range and `scratch` live and `scratch` is not resized.
+	auto Contiguous(const Context &context, ManagedBuffer &scratch) const -> const uint8_t *;
+
+private:
+	explicit PinnedFileRange(void *impl);
+};
+
+/// What `FileHandle::GetCacheState` reports about a range of a file.
+struct FileCacheState {
+	/// The number of small cache blocks overlapping the range whose bytes the cache still holds.
+	idx_t cached_block_count = 0;
+	/// Whether reading the range needs no I/O.
+	bool fully_cached = false;
 };
 
 /// The progress of one `FileDecompressor::Decode` call.
@@ -8239,6 +8402,10 @@ enum class FileFlags : uint8_t {
 	/// Do not log the file's operations to the `FileSystem` log, as for the engine's own log files. A file system that
 	/// forwards to another passes it on. Unstable API.
 	DISABLE_LOGGING = 12,
+	/// A modifier on `EXTERNAL_FILE_CACHE`, and a no-op without it: the cache keeps the ranges the reader asks for,
+	/// rather than rounding each read out to its block grid, as the engine's Parquet reader does. For readers that
+	/// read a page at a time and use `FileHandle::GetCacheState` to decide when to read more at once. Unstable API.
+	EXACT_READS = 13,
 };
 
 /// What a path refers to, as a stat or a listing reports it. Unstable API.
@@ -8493,6 +8660,15 @@ public:
 	/// `FileFlags::PARALLEL_ACCESS` and the threads write disjoint ranges. Unstable API.
 	/// @return How many bytes were written.
 	auto WriteAt(const void *buffer, idx_t size, idx_t location) -> idx_t;
+
+	/// Reads up to `size` bytes from `location` into memory managed by DuckDB, like `ReadAt` but without a copy into a
+	/// buffer of yours. A file opened with `FileFlags::EXTERNAL_FILE_CACHE` whose reads the cache serves hands out the
+	/// cache's blocks; any other file is read into a block of `tag`. Unstable API.
+	auto ReadPinned(idx_t size, idx_t location, MemoryTag tag) -> PinnedFileRange;
+
+	/// How much of `[location, location + size)` the external file cache holds. Advisory: other readers change the
+	/// cache concurrently. A file not read through the cache reports nothing cached. Unstable API.
+	auto GetCacheState(idx_t location, idx_t size) const -> FileCacheState;
 
 private:
 	explicit FileHandle(void *impl);

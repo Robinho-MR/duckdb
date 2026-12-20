@@ -6,6 +6,10 @@
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/open_file_info.hpp"
 #include "duckdb/main/context.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
+#include "duckdb/storage/external_file_cache/caching_file_system.hpp"
+#include "duckdb/storage/external_file_cache/caching_file_system_wrapper.hpp"
+#include "duckdb/storage/external_file_cache/file_buffer_handle_group.hpp"
 
 namespace duckdb::capiv2 {
 
@@ -58,6 +62,10 @@ static void ApplyFileFlag(FileOpenFlags &flags, DUCKDB_V2_FILE_FLAG flag) {
 		break;
 	case DUCKDB_V2_FILE_FLAG_DISABLE_LOGGING:
 		flags |= FileOpenFlags::FILE_FLAGS_DISABLE_LOGGING;
+		break;
+	case DUCKDB_V2_FILE_FLAG_EXACT_READS:
+		// only read by the external file cache, so without it the flag has no effect
+		flags.SetRequestSizing(RequestSizing::BY_READER);
 		break;
 	default:
 		// Includes FILE_FLAG_INVALID, which names no behaviour.
@@ -411,6 +419,47 @@ void RequireSeekable(CV2File &f, const char *what) {
 	}
 }
 
+//! A positional read as `[[file_read_at]]` documents it: the number of bytes read, fewer only at the end of the file.
+idx_t ReadAt(CV2File &f, void *buffer, idx_t buffer_size, idx_t location) {
+	// Reading a file that cannot seek would move its position.
+	RequireSeekable(f, "read");
+	// A registered file system reads like pread, and says where the file ends without being asked its size.
+	if (auto read = TryReadVirtualFileAt(f.Handle(), buffer, buffer_size, location)) {
+		return *read;
+	}
+	// The engine's positional read is all or nothing, so a read crossing the end of the file is clamped to it.
+	auto count = buffer_size;
+	if (count > duckdb::NumericLimits<idx_t>::Maximum() - location || location + count > f.known_size) {
+		// The file may have grown since it last reported its size.
+		count = ClampToEnd(f, buffer_size, location);
+	}
+	if (count > 0) {
+		try {
+			f.Handle().Read(f.query, buffer, count, location);
+		} catch (duckdb::IOException &) {
+			// The file may have shrunk since, through another handle: retry once up to where it ends now.
+			auto clamped = ClampToEnd(f, buffer_size, location);
+			if (clamped >= count) {
+				throw;
+			}
+			count = clamped;
+			if (count > 0) {
+				f.Handle().Read(f.query, buffer, count, location);
+			}
+		}
+	}
+	if (count == 0 && buffer_size > 0 && f.known_size == 0) {
+		// A special file, such as one in /proc, reports a size of 0 whatever it holds.
+		count = ReadThroughPosition(f, buffer, buffer_size, location);
+	}
+	return count;
+}
+
+//! Bytes of a file pinned in the buffer manager: the cache's own blocks, or a block read into.
+struct CV2PinnedFileRange {
+	duckdb::FileBufferHandleGroup group;
+};
+
 } // namespace
 
 DUCKDB_V2_ERROR duckdb_v2_file_read_at(duckdb_v2_file_handle file, void *buffer, idx_t buffer_size, idx_t location,
@@ -419,42 +468,99 @@ DUCKDB_V2_ERROR duckdb_v2_file_read_at(duckdb_v2_file_handle file, void *buffer,
 	DUCKDB_CHECK_ARG(buffer);
 	DUCKDB_CHECK_ARG(bytes_read);
 	*bytes_read = 0;
+	return WithErrorHandler(err, [&]() { *bytes_read = ReadAt(*Convert(file), buffer, buffer_size, location); });
+}
+
+static auto Convert(duckdb_v2_pinned_file_range_handle range) -> CV2PinnedFileRange * {
+	return reinterpret_cast<CV2PinnedFileRange *>(range);
+}
+static auto Convert(CV2PinnedFileRange *range) -> duckdb_v2_pinned_file_range_handle {
+	return reinterpret_cast<duckdb_v2_pinned_file_range_handle>(range);
+}
+
+DUCKDB_V2_ERROR duckdb_v2_file_read_pinned(duckdb_v2_file_handle file, idx_t size, idx_t location,
+                                           DUCKDB_V2_MEMORY_TAG tag, duckdb_v2_pinned_file_range_handle *range,
+                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(range);
+	*range = nullptr;
+	DUCKDB_CHECK_ARG(file);
 	return WithErrorHandler(err, [&]() {
+		auto engine_tag = duckdb::capiv2::ConvertMemoryTag(tag);
 		auto &f = *Convert(file);
-		// Reading a file that cannot seek would move its position.
 		RequireSeekable(f, "read");
-		// A registered file system reads like pread, and says where the file ends without being asked its size.
-		if (auto read = TryReadVirtualFileAt(f.Handle(), buffer, buffer_size, location)) {
-			*bytes_read = *read;
-			return;
-		}
-		// The engine's positional read is all or nothing, so a read crossing the end of the file is clamped to it.
-		auto count = buffer_size;
-		if (count > duckdb::NumericLimits<idx_t>::Maximum() - location || location + count > f.known_size) {
-			// The file may have grown since it last reported its size.
-			count = ClampToEnd(f, buffer_size, location);
-		}
-		if (count > 0) {
-			try {
-				f.Handle().Read(f.query, buffer, count, location);
-			} catch (duckdb::IOException &) {
-				// The file may have shrunk since, through another handle: retry once up to where it ends now.
-				auto clamped = ClampToEnd(f, buffer_size, location);
-				if (clamped >= count) {
-					throw;
-				}
-				count = clamped;
-				if (count > 0) {
-					f.Handle().Read(f.query, buffer, count, location);
-				}
+		auto result = duckdb::make_uniq<CV2PinnedFileRange>();
+		auto caching_handle = duckdb::CachingFileSystemWrapper::TryGetCachingHandle(f.Handle());
+		if (caching_handle && caching_handle->ReadsAreCached()) {
+			// the cache reads whole requests only, so a read crossing the end of the file is clamped to it
+			auto file_size = caching_handle->GetFileSize();
+			auto count = location >= file_size ? 0 : duckdb::MinValue<idx_t>(size, file_size - location);
+			if (count > 0) {
+				result->group = caching_handle->Read(count, location);
+			}
+		} else if (size > 0) {
+			auto &buffer_manager = duckdb::BufferManager::GetBufferManager(f.query.GetDatabase());
+			auto handle = buffer_manager.Allocate(f.query, engine_tag, size, false);
+			auto count = ReadAt(f, handle.GetDataMutable(), size, location);
+			if (count > 0) {
+				duckdb::vector<duckdb::FileBufferHandleGroup::MemoryHandle> parts;
+				parts.push_back({std::move(handle), 0, count});
+				result->group = duckdb::FileBufferHandleGroup(std::move(parts));
 			}
 		}
-		if (count == 0 && buffer_size > 0 && f.known_size == 0) {
-			// A special file, such as one in /proc, reports a size of 0 whatever it holds.
-			count = ReadThroughPosition(f, buffer, buffer_size, location);
-		}
-		*bytes_read = count;
+		*range = Convert(result.release());
 	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_file_get_cache_state(duckdb_v2_file_handle file, idx_t location, idx_t size,
+                                               idx_t *cached_block_count, bool *fully_cached,
+                                               duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(cached_block_count);
+	DUCKDB_CHECK_ARG(fully_cached);
+	*cached_block_count = 0;
+	*fully_cached = false;
+	DUCKDB_CHECK_ARG(file);
+	return WithErrorHandler(err, [&]() {
+		auto caching_handle = duckdb::CachingFileSystemWrapper::TryGetCachingHandle(Convert(file)->Handle());
+		if (!caching_handle) {
+			return;
+		}
+		*cached_block_count = caching_handle->CountCachedBlocks(location, size);
+		*fully_cached = caching_handle->IsCached(location, size);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_pinned_file_range_get_part_count(duckdb_v2_pinned_file_range_handle range, idx_t *count,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(count);
+	*count = 0;
+	DUCKDB_CHECK_ARG(range);
+	return WithErrorHandler(err, [&]() { *count = Convert(range)->group.GetHandles().size(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_pinned_file_range_get_part(duckdb_v2_pinned_file_range_handle range, idx_t index,
+                                                     const void **data, idx_t *size, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(data);
+	DUCKDB_CHECK_ARG(size);
+	*data = nullptr;
+	*size = 0;
+	DUCKDB_CHECK_ARG(range);
+	return WithErrorHandler(err, [&]() {
+		auto &parts = Convert(range)->group.GetHandles();
+		if (index >= parts.size()) {
+			throw duckdb::InvalidInputException("Index out of bounds in pinned_file_range_get_part");
+		}
+		auto &part = parts[index];
+		*data = part.handle.Ptr() + part.start_offset;
+		*size = part.length;
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_pinned_file_range_destroy(duckdb_v2_pinned_file_range_handle *range) {
+	if (range && *range) {
+		delete Convert(*range);
+		*range = nullptr;
+	}
+	return DUCKDB_V2_ERROR_NONE;
 }
 
 DUCKDB_V2_ERROR duckdb_v2_file_write_at(duckdb_v2_file_handle file, const void *buffer, idx_t buffer_size,
