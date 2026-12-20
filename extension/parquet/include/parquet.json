@@ -155,6 +155,13 @@
         "type": "ParquetInt96AsOption",
         "default": "ParquetInt96AsOption::TIMESTAMP",
         "property": "parquet_options.int96_as"
+      },
+      {
+        "id": 111,
+        "name": "variant_legacy_encoding",
+        "type": "bool",
+        "default": "false",
+        "property": "parquet_options.variant_legacy_encoding"
       }
     ],
     "pointer_type": "none"
