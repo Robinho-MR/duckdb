@@ -293,6 +293,45 @@ functions:
           error_info_destroy.
     return_type: ERROR
 
+  column_data_collection_shared_scan_state_create_projected:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Initializes a shared scan state that reads only some of the collection's columns.
+
+      Like column_data_collection_shared_scan_state_create, but a scan with this state produces only the columns in
+      `column_ids`, in that order: the output chunk's column count and types must equal those columns. A column may be
+      listed more than once. The columns that are not listed are not read, which a client cannot achieve by scanning
+      every column and ignoring some of them. An empty list, or an id that is not below the collection's column count,
+      is rejected with ERROR_INPUT_INVALID. The ids are borrowed and copied. Caller owns the returned state and must
+      destroy it via column_data_collection_shared_scan_state_destroy when done.
+    parameters:
+      collection:
+        type: column_data_collection
+        description: The collection to prepare for shared scanning.
+      column_ids:
+        type: idx
+        indirection: 1
+        const: true
+        kind: IN
+        description: An array of `column_id_count` indexes of the collection's columns, in the order the scan produces
+          them.
+      column_id_count:
+        type: idx
+        description: The number of entries in `column_ids`.
+      out_state:
+        type: column_data_collection_shared_scan_state
+        indirection: 1
+        kind: OUT
+        description: Receives the new shared scan state handle.
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          error_info_destroy.
+    return_type: ERROR
+
   column_data_collection_shared_scan_state_destroy:
     lifecycle:
       - ["unstable", "v2.0.0", "2026-08-04"]
@@ -359,8 +398,8 @@ functions:
       worker-local state for individual progress tracking.
 
       Retrieves the next chunk of data from the collection based on the provided shared scan state and worker-local scan
-      state. The output chunk's column count and types must equal the collection's exactly; a mismatch is rejected with
-      INVALID_INPUT.
+      state. The output chunk's column count and types must equal the columns the shared state scans exactly: all of the
+      collection's columns, or the projected ones. A mismatch is rejected with INVALID_INPUT.
 
       The scan is zero-copy where possible: the output chunk's vectors may reference the collection's buffers, kept
       alive by the worker scan state. The chunk's data is therefore only valid until the next scan call with the same
