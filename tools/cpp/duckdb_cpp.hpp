@@ -5698,7 +5698,8 @@ enum class ExpressionExecutorKind : uint8_t {
 /// A SQL expression over named input columns, bound once and evaluated on data chunks of those columns: a scalar
 /// expression row by row, or a single top-level aggregate call such as `max(x + 1)` over the rows of every update.
 /// The text is SQL, so values written into it must be SQL literals: render strings with `RenderStringLiteral` and
-/// names with `RenderQuotedIdentifier`, never splice raw text. Not thread-safe, and valid only as long as the client
+/// names with `RenderQuotedIdentifier`, never splice raw text. Not thread-safe, though executors can be created on
+/// several threads of one client at once. Valid only as long as the client
 /// of the factory it was created with. Unstable API.
 class ExpressionExecutor final : public detail::Handle<ExpressionExecutor> {
 	friend detail::HandleFactory;

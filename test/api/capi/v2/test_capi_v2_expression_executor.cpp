@@ -1,6 +1,8 @@
 #include "test_capi_v2.hpp"
 
+#include <atomic>
 #include <string>
+#include <thread>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -182,6 +184,34 @@ TEST_CASE("V2 expression executor: a scalar expression over the input columns", 
 	REQUIRE(Execute(fx.factory, executor, input) ==
 	        std::vector<std::string> {"{'it''s': 1}", "{'it''s': NULL}", "{'it''s': 3}"});
 	duckdb_v2_expression_executor_destroy(&executor);
+}
+
+TEST_CASE("V2 expression executor: created on several threads of one client", "[capi_v2][expression_executor]") {
+	EnvFixture fx;
+	Inputs inputs(fx.factory);
+	// the binds of one client take turns; Catch's assertions are not thread-safe, so the threads only count
+	std::atomic<idx_t> created {0};
+	std::atomic<idx_t> failed {0};
+	std::vector<std::thread> threads;
+	for (idx_t t = 0; t < 4; t++) {
+		threads.emplace_back([&]() {
+			for (idx_t i = 0; i < 25; i++) {
+				duckdb_v2_expression_executor_handle executor = nullptr;
+				if (Create(fx.factory, inputs, "list_transform([a, 2], x -> x * a) || [length(b)]", &executor) ==
+				    DUCKDB_V2_ERROR_NONE) {
+					created++;
+				} else {
+					failed++;
+				}
+				duckdb_v2_expression_executor_destroy(&executor);
+			}
+		});
+	}
+	for (auto &thread : threads) {
+		thread.join();
+	}
+	REQUIRE(failed == 0);
+	REQUIRE(created == 100);
 }
 
 TEST_CASE("V2 expression executor: constant and dictionary inputs", "[capi_v2][expression_executor]") {

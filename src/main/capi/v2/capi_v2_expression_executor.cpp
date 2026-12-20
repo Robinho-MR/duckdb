@@ -8,6 +8,8 @@
 #include "duckdb/execution/operator/aggregate/ungrouped_aggregate_state.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp"
+#include "duckdb/main/context.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
@@ -84,6 +86,12 @@ private:
 	const ParsedExpression &root;
 	bool inside_aggregate = false;
 };
+
+//! Serializes the binds of the executors of a client
+struct ExpressionExecutorBindLock : public ClientContextState {
+	mutex lock;
+};
+constexpr const char *BIND_LOCK_KEY = "capi_v2_expression_executor_bind";
 
 //! Parses the text of exactly one expression, with nothing around it
 unique_ptr<ParsedExpression> ParseExpression(ClientContext &context, const string &text) {
@@ -224,6 +232,10 @@ DUCKDB_V2_ERROR duckdb_v2_expression_executor_create(duckdb_v2_factory_handle fa
 			    });
 			result->expression = std::move(bound);
 		};
+		// a client binds on one thread at a time, so executors created on the threads of a scan bind in turn
+		auto bind_lock =
+		    context.GetContext().GetRegisteredState().GetOrCreate<ExpressionExecutorBindLock>(BIND_LOCK_KEY);
+		lock_guard<mutex> guard(bind_lock->lock);
 		if (context.HasActiveTransaction()) {
 			bind();
 		} else {

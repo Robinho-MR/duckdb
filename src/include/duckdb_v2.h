@@ -4200,7 +4200,8 @@ typedef struct _duckdb_v2_expression_executor {
  * input columns: `input_names[i]` is the name of column `i` of the chunks the executor is given, of type
  * `input_types[i]`. Names are matched like column names in a query, case-insensitively; a name used twice is ambiguous
  * and fails the call. The expression is bound with the functions, casts and settings of the client of the factory,
- * extension functions included, inside a transaction of its own when that client has none active.
+ * extension functions included, inside a transaction of its own when that client has none active. Creating executors on
+ * several threads of one client is safe: their binds run one at a time.
  *
  * The expression is either scalar or a single aggregate call at its top, such as `sum(a * 2)`; see
  * `EXPRESSION_EXECUTOR_KIND` and `duckdb_v2_expression_executor_get_kind()`. An aggregate call takes neither
