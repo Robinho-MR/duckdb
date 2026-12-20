@@ -3,6 +3,7 @@
 #include "duckdb/common/reference_map.hpp"
 #include "duckdb/execution/operator/join/join_filter_pushdown.hpp"
 #include "duckdb/execution/operator/join/physical_comparison_join.hpp"
+#include "duckdb/execution/operator/join/physical_overlap_join.hpp"
 #include "duckdb/function/aggregate/distributive_functions.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/function/builtin_function_lookup.hpp"
@@ -13,6 +14,7 @@
 #include "duckdb/optimizer/filter_combiner.hpp"
 #include "duckdb/optimizer/filter_pushdown.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/optimizer/statistics_propagator.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -1618,6 +1620,85 @@ void JoinFilterPushdownOptimizer::GenerateLeftJoinAlternatives(LogicalFilter &fi
 	}
 }
 
+//! Sets up an overlap join to push the bounds of its build side into the scans of its probe side
+static void GenerateOverlapJoinFilters(ClientContext &context, LogicalAnyJoin &join) {
+	if ((join.join_type != JoinType::INNER && join.join_type != JoinType::RIGHT) || join.condition->IsVolatile() ||
+	    !Settings::Get<EnableOverlapJoinSetting>(context)) {
+		return;
+	}
+	unordered_set<TableIndex> left_bindings;
+	unordered_set<TableIndex> right_bindings;
+	LogicalJoin::GetTableReferences(*join.children[0], left_bindings);
+	LogicalJoin::GetTableReferences(*join.children[1], right_bindings);
+	auto get_side = [&](const Expression &expr) {
+		return JoinSide::GetJoinSide(expr, left_bindings, right_bindings);
+	};
+	auto build_key = [](const Expression &key) {
+		return key.Copy();
+	};
+	auto plan = PhysicalOverlapJoin::PlanCondition(context, *join.condition, get_side, build_key);
+	if (!plan || (!plan->match.info->filter_function && plan->match.info->filter_function_name.empty())) {
+		return;
+	}
+	reference<const Expression> probe_key_ref = *plan->match.predicate.get().GetChildren()[plan->match.probe_argument];
+	// A cast that keeps the value, e.g. one that only changes a type modifier, does not change the bounds: filter the
+	// value under it
+	while (BoundCastExpression::IsCast(probe_key_ref.get())) {
+		auto &cast = probe_key_ref.get().Cast<BoundFunctionExpression>();
+		auto &child = BoundCastExpression::Child(cast);
+		auto &bound_cast = BoundCastExpression::GetBoundCast(cast);
+		if (BoundCastExpression::IsTryCast(cast) || child.GetReturnType().id() != cast.GetReturnType().id() ||
+		    (!bound_cast.IsNopCast() && !bound_cast.IsReinterpretCast())) {
+			break;
+		}
+		probe_key_ref = child;
+	}
+	auto &probe_key = probe_key_ref.get();
+	JoinFilterPushdownBinding binding;
+	binding.join_filter_idx = 0;
+	if (!binding.Pushdown(probe_key)) {
+		return;
+	}
+	vector<JoinFilterPushdownBinding> columns;
+	columns.push_back(std::move(binding));
+	vector<PushdownFilterTarget> targets;
+	JoinFilterPushdownOptimizer::GetPushdownFilterTargets(*join.children[0], columns, targets);
+
+	auto pushdown = make_uniq<OverlapJoinPushdownInfo>();
+	pushdown->conjunct_index = plan->conjunct_index;
+	pushdown->probe_argument = plan->match.probe_argument;
+	for (auto &target : targets) {
+		for (auto &column : target.columns) {
+			if (column.mode != JoinFilterPushdownMode::RECONSTRUCT_EXPRESSION) {
+				continue;
+			}
+			auto key = column.input_expression ? column.input_expression->Copy()
+			                                   : make_uniq<BoundReferenceExpression>(column.storage_type, idx_t(0));
+			if (key->GetReturnType() != probe_key.GetReturnType()) {
+				continue;
+			}
+			auto filter =
+			    PhysicalOverlapJoin::BindFilter(context, plan->match, std::move(key), plan->build_box->GetReturnType());
+			if (!filter) {
+				continue;
+			}
+			auto &get = target.get;
+			if (!get.dynamic_filters) {
+				get.dynamic_filters = make_shared_ptr<DynamicTableFilterSet>();
+			}
+			OverlapJoinPushdownTarget pushdown_target;
+			pushdown_target.dynamic_filters = get.dynamic_filters;
+			pushdown_target.column_index = column.probe_column_index.column_index;
+			pushdown_target.column_type = column.storage_type;
+			pushdown_target.filter = std::move(filter);
+			pushdown->targets.push_back(std::move(pushdown_target));
+		}
+	}
+	if (!pushdown->targets.empty()) {
+		join.overlap_pushdown = std::move(pushdown);
+	}
+}
+
 void JoinFilterPushdownOptimizer::VisitOperator(LogicalOperator &op) {
 	if (op.type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE) {
 		// Runtime filters disable build-side reuse across recursive iterations.
@@ -1627,6 +1708,8 @@ void JoinFilterPushdownOptimizer::VisitOperator(LogicalOperator &op) {
 	if (op.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 		// A multi-key LEFT join cannot generate direct filters, including when it contributes to a disjunction.
 		GenerateJoinFilters(op.Cast<LogicalComparisonJoin>());
+	} else if (op.type == LogicalOperatorType::LOGICAL_ANY_JOIN) {
+		GenerateOverlapJoinFilters(optimizer.GetContext(), op.Cast<LogicalAnyJoin>());
 	} else if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
 		GenerateLeftJoinAlternatives(op.Cast<LogicalFilter>());
 	}

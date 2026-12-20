@@ -15796,6 +15796,34 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_overlap_join(duckdb_v
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Lets the overlap joins on the function push the bounds of their build side into the scans of their probe side, see
+ * `duckdb_v2_scalar_function_set_overlap_join()`.
+ *
+ * `filter_function_name` names a scalar function, looked up in the schema of this function, that takes a key and a box
+ * of the type the box function returns, and returns `BOOLEAN`: true for every key whose box intersects the given box.
+ * An INNER or RIGHT overlap join whose probe key is a column of a scan pushes `filter(column, bounds)` into the scan as
+ * an optional filter, which the scan can use to skip data, e.g. through the statistics of the column or an index. A
+ * filter that is false for a key whose box intersects the given box produces wrong query results. Fails unless the
+ * function was declared an overlap predicate.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The overlap predicate to set the filter function of.
+ * @param filter_function_name The name of the filter function.
+ * @param filter_function_name_length The length of `filter_function_name` in bytes. `filter_function_name` must be
+ * valid UTF-8 and need not be null-terminated.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_overlap_join_pushdown(
+    duckdb_v2_scalar_function_handle function, const char *filter_function_name, idx_t filter_function_name_length,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Sets the optional resolve types callback of the scalar function.
  *
  * The resolve types callback is invoked during query planning for each call site of the function, before the arguments

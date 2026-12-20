@@ -4,6 +4,7 @@
 #include "test_cpp_api.hpp"
 
 #include <atomic>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -172,6 +173,76 @@ void RangeBoxExec(ScalarFunction::ExecInput &input) {
 		lo[i] = x.Data<double>()[x.SelAt(i)];
 		hi[i] = lo[i];
 	}
+}
+
+// in_range(x, box) = box.lo <= x <= box.hi
+void InRangeExec(ScalarFunction::ExecInput &input) {
+	auto x = input.GetArg(0).GetView();
+	auto box = input.GetArg(1);
+	box.Flatten();
+	auto lo = box.GetChild(0).GetView();
+	auto hi = box.GetChild(1).GetView();
+	auto out = input.GetResult().GetDataMutable<bool>();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		const auto value = x.Data<double>()[x.SelAt(i)];
+		out[i] = lo.Data<double>()[lo.SelAt(i)] <= value && value <= hi.Data<double>()[hi.SelAt(i)];
+	}
+}
+
+// The x coordinate of a point, in the little-endian WKB form a GEOMETRY holds
+double PointX(const VectorView &view, idx_t row) {
+	auto wkb = view.Data<blob_t>()[view.SelAt(row)].view();
+	double x = 0;
+	REQUIRE(wkb.size() >= 13);
+	std::memcpy(&x, wkb.data() + 5, sizeof(x));
+	return x;
+}
+
+// point_near(a, b, d) = |a.x - b.x| <= d
+void PointNearExec(ScalarFunction::ExecInput &input) {
+	auto a = input.GetArg(0).GetView();
+	auto b = input.GetArg(1).GetView();
+	auto d = input.GetArg(2).GetView();
+	auto out = input.GetResult().GetDataMutable<bool>();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		const auto distance = PointX(a, i) - PointX(b, i);
+		const auto max_distance = d.Data<double>()[d.SelAt(i)];
+		out[i] = distance <= max_distance && -distance <= max_distance;
+	}
+}
+
+// point_box(p) = {'lo': p.x, 'hi': p.x}
+void PointBoxExec(ScalarFunction::ExecInput &input) {
+	auto p = input.GetArg(0).GetView();
+	auto result = input.GetResult();
+	auto lo = result.GetChild(0).GetDataMutable<double>();
+	auto hi = result.GetChild(1).GetDataMutable<double>();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		lo[i] = PointX(p, i);
+		hi[i] = lo[i];
+	}
+}
+
+// point_in_box(p, box) = box.lo <= p.x <= box.hi
+void PointInBoxExec(ScalarFunction::ExecInput &input) {
+	auto p = input.GetArg(0).GetView();
+	auto box = input.GetArg(1);
+	box.Flatten();
+	auto lo = box.GetChild(0).GetView();
+	auto hi = box.GetChild(1).GetView();
+	auto out = input.GetResult().GetDataMutable<bool>();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		const auto x = PointX(p, i);
+		out[i] = lo.Data<double>()[lo.SelAt(i)] <= x && x <= hi.Data<double>()[hi.SelAt(i)];
+	}
+}
+
+std::string Analyze(Connection &conn, const std::string &sql) {
+	std::string plan;
+	for (auto &line : CollectStrings(conn.Execute("EXPLAIN ANALYZE " + sql), 1)) {
+		plan += line;
+	}
+	return plan;
 }
 
 void CountForeverExec(ScalarFunction::ExecInput &input) {
@@ -347,13 +418,18 @@ TEST_CASE("Stable C++API: a join on a declared overlap predicate", "[cpp_api]") 
 	range_box.SetName("range_box").SetExecCallback(RangeBoxExec);
 	range_box.GetSignature().AddParameter("x", dbl).SetReturnType(box);
 	conn.Register(range_box);
+	auto in_range = ScalarFunction::Create(factory);
+	in_range.SetName("in_range").SetExecCallback(InRangeExec);
+	in_range.GetSignature().AddParameter("x", dbl).AddParameter("box", box).SetReturnType(factory.ParseType("BOOLEAN"));
+	conn.Register(in_range);
 
 	auto near = ScalarFunction::Create(factory);
 	near.SetName("near").SetExecCallback(NearExec);
 	near.GetSignature().AddParameter("a", dbl).AddParameter("b", dbl).AddParameter("d", dbl).SetReturnType(
 	    factory.ParseType("BOOLEAN"));
+	REQUIRE_THROWS_WITH(near.SetOverlapJoinPushdown("in_range"), Catch::Contains("not an overlap predicate"));
 	REQUIRE_THROWS_WITH(near.SetOverlapJoin("range_box", 1), Catch::Contains("at least 2"));
-	near.SetOverlapJoin("range_box", 2);
+	near.SetOverlapJoin("range_box", 2).SetOverlapJoinPushdown("in_range");
 	conn.Register(near);
 
 	conn.Execute("CREATE TABLE probe AS SELECT i::DOUBLE AS x FROM range(10000) t(i)").Drain();
@@ -363,10 +439,59 @@ TEST_CASE("Stable C++API: a join on a declared overlap predicate", "[cpp_api]") 
 	REQUIRE(CollectBigints(conn.Execute(join)) == std::vector<int64_t> {500});
 	const std::string left_join = "SELECT count(*) FROM probe LEFT JOIN build ON near(x, y, 2)";
 	REQUIRE(CollectBigints(conn.Execute(left_join)) == std::vector<int64_t> {10000});
+	// the bounds of the build side are pushed into the scan of the probe side, as an optional filter
+	REQUIRE(Analyze(conn, join).find("in_range") != std::string::npos);
 
 	conn.Execute("SET enable_overlap_join = false").Drain();
 	REQUIRE(Plan(conn, join).find("Overlap Join") == std::string::npos);
 	REQUIRE(CollectBigints(conn.Execute(join)) == std::vector<int64_t> {500});
+}
+
+TEST_CASE("Stable C++API: an overlap join pushes its bounds under a cast that keeps the value", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	auto geometry = factory.ParseType("GEOMETRY");
+	auto box = factory.ParseType("STRUCT(lo DOUBLE, hi DOUBLE)");
+
+	auto point_box = ScalarFunction::Create(factory);
+	point_box.SetName("point_box").SetExecCallback(PointBoxExec);
+	point_box.GetSignature().AddParameter("p", geometry).SetReturnType(box);
+	conn.Register(point_box);
+	auto point_in_box = ScalarFunction::Create(factory);
+	point_in_box.SetName("point_in_box").SetExecCallback(PointInBoxExec);
+	point_in_box.GetSignature()
+	    .AddParameter("p", geometry)
+	    .AddParameter("box", box)
+	    .SetReturnType(factory.ParseType("BOOLEAN"));
+	conn.Register(point_in_box);
+	auto point_near = ScalarFunction::Create(factory);
+	point_near.SetName("point_near").SetExecCallback(PointNearExec);
+	point_near.GetSignature()
+	    .AddParameter("a", geometry)
+	    .AddParameter("b", geometry)
+	    .AddParameter("d", factory.ParseType("DOUBLE"))
+	    .SetReturnType(factory.ParseType("BOOLEAN"));
+	point_near.SetOverlapJoin("point_box", 2).SetOverlapJoinPushdown("point_in_box");
+	conn.Register(point_near);
+
+	conn.Execute("CREATE TABLE probe AS SELECT ('POINT(' || i || ' 0)')::GEOMETRY('OGC:CRS84') AS p FROM range(10000) "
+	             "t(i)")
+	    .Drain();
+	conn.Execute("CREATE TABLE build AS SELECT ('POINT(' || (i * 10) || ' 0)')::GEOMETRY('OGC:CRS84') AS p "
+	             "FROM range(100, 200) t(i)")
+	    .Drain();
+	// The cast only drops the coordinate system: the bounds of the build side still filter the probe column
+	const std::string join =
+	    "SELECT count(*) FROM probe JOIN build ON point_near(probe.p::GEOMETRY, build.p::GEOMETRY, 2)";
+	REQUIRE(Plan(conn, join).find("Overlap Join") != std::string::npos);
+	REQUIRE(CollectBigints(conn.Execute(join)) == std::vector<int64_t> {500});
+	REQUIRE(Analyze(conn, join).find("point_in_box") != std::string::npos);
+	// A cast that changes the value is not looked through
+	const std::string text_join =
+	    "SELECT count(*) FROM probe JOIN build ON point_near(probe.p::VARCHAR::GEOMETRY, build.p::GEOMETRY, 2)";
+	REQUIRE(CollectBigints(conn.Execute(text_join)) == std::vector<int64_t> {500});
+	REQUIRE(Analyze(conn, text_join).find("point_in_box") == std::string::npos);
 }
 
 TEST_CASE("Stable C++API: a table in-out function on an operator, with progress", "[cpp_api]") {

@@ -202,6 +202,8 @@ public:
 		return function;
 	}
 	bool IsNopCast() const;
+	//! Whether the cast reinterprets the bytes of the value as the target type, e.g. one that only changes a modifier
+	bool IsReinterpretCast() const;
 	//! Whether this is the fallback cast used when no cast exists between the types
 	//! It throws for any non-NULL value, regardless of the types involved
 	bool IsNullCast() const;

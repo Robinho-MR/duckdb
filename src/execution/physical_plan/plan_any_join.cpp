@@ -37,13 +37,19 @@ PhysicalOperator &PhysicalPlanGenerator::CreatePlan(LogicalAnyJoin &op) {
 		};
 		auto plan = PhysicalOverlapJoin::PlanCondition(context, *op.condition, get_side, build_key);
 		if (plan) {
+			// the pushdown was set up on the conjunct the join is planned on
+			auto &pushdown = op.overlap_pushdown;
+			if (pushdown && (pushdown->conjunct_index != plan->conjunct_index ||
+			                 pushdown->probe_argument != plan->match.probe_argument)) {
+				pushdown.reset();
+			}
 			const auto expand = plan->match.expand;
 			auto &left = CreatePlanRecursive(*op.children[0]);
 			auto &right = CreatePlanRecursive(*op.children[1]);
 			auto pruned = ExtractPrunedJoinProjection(op, left, right, true, true);
 			auto &join = Make<PhysicalOverlapJoin>(op, left, right, std::move(op.condition), op.join_type,
 			                                       op.estimated_cardinality, std::move(plan->probe_box),
-			                                       std::move(plan->build_box), expand);
+			                                       std::move(plan->build_box), expand, std::move(pushdown));
 			return RestorePrunedJoinProjection(op, join, std::move(pruned));
 		}
 	}
