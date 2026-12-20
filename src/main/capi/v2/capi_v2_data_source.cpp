@@ -28,11 +28,16 @@ public:
 		return max_threads;
 	}
 
-	shared_ptr<CV2UserData> handle = make_shared_ptr<CV2UserData>();
 	idx_t max_threads = 1;
 
 	// The declared column each vector of the output chunk stands for, kept here so the exec callback can ask.
 	vector<column_t> scan_columns;
+	//! The predicates the scan applies to a single column of its output, and the position of that column, for as long
+	//! as the scan runs (see duckdb_v2_data_source_init_global_get_filter). Destroyed after the function's state.
+	vector<unique_ptr<Expression>> filters;
+	vector<idx_t> filter_columns;
+	//! Declared after the predicates, so that the function's state, which may refer to them, is destroyed first
+	shared_ptr<CV2UserData> handle = make_shared_ptr<CV2UserData>();
 };
 
 class CV2DataSourceLocalState final : public LocalTableFunctionState {
@@ -124,6 +129,8 @@ public:
 	void *in_user_data = nullptr;
 	void *in_bind_data = nullptr;
 	const vector<column_t> *in_scan_columns = nullptr;
+	const vector<unique_ptr<Expression>> *in_filters = nullptr;
+	const vector<idx_t> *in_filter_columns = nullptr;
 
 	duckdb_v2_opaque out_global_state = {};
 	idx_t out_max_threads = 1;
@@ -398,7 +405,7 @@ static auto CV2TableFilters(const TableFunctionInitInput &input) -> vector<pair<
 //! not: the optimizer asks the wrapper. The engine applies the filters to what the function produces, so accepting a
 //! predicate has no effect here.
 static auto CV2TableOfferFilters(ClientContext &context, const CV2DataSourceBindData &bind_data,
-                                 const TableFunctionInitInput &input) -> void {
+                                 const TableFunctionInitInput &input, CV2DataSourceGlobalState &global_state) -> void {
 	const auto &scan = *bind_data.scan;
 	const auto &file_input = TableFunctionFileInitInput::Get(input);
 	auto filters = CV2TableFilters(input);
@@ -417,8 +424,9 @@ static auto CV2TableOfferFilters(ClientContext &context, const CV2DataSourceBind
 	}
 	// A table filter refers to the one column it applies to by a physical reference; the callback is offered column
 	// references, like at optimization time, which it resolves through the column list
-	vector<unique_ptr<Expression>> predicates;
+	auto &predicates = global_state.filters;
 	for (auto &entry : filters) {
+		global_state.filter_columns.push_back(entry.first);
 		auto predicate = entry.second->Copy();
 		ExpressionIterator::EnumerateExpression(predicate, [&](unique_ptr<Expression> &child) {
 			if (child->GetExpressionClass() == ExpressionClass::BOUND_REF) {
@@ -456,7 +464,7 @@ auto CV2DataSourceInitGlobal(ClientContext &context, TableFunctionInitInput &inp
 	auto result = make_uniq<CV2DataSourceGlobalState>();
 	result->scan_columns = CV2TableScanColumns(bind_data, input);
 	if (bind_data.scan->ReadsFilters()) {
-		CV2TableOfferFilters(context, bind_data, input);
+		CV2TableOfferFilters(context, bind_data, input, *result);
 	}
 	if (!info.init_global_cb) {
 		return std::move(result);
@@ -466,6 +474,8 @@ auto CV2DataSourceInitGlobal(ClientContext &context, TableFunctionInitInput &inp
 	args.in_user_data = info.user_data ? info.user_data->GetData() : nullptr;
 	args.in_bind_data = bind_data.handle ? bind_data.handle->GetData() : nullptr;
 	args.in_scan_columns = &result->scan_columns;
+	args.in_filters = &result->filters;
+	args.in_filter_columns = &result->filter_columns;
 
 	CV2ErrorInfo err = {};
 	auto err_ptr = Convert(&err);
@@ -1020,6 +1030,30 @@ duckdb_v2_data_source_init_global_get_column_index(duckdb_v2_data_source_init_gl
 			    "Index out of bounds in duckdb_v2_data_source_init_global_get_column_index");
 		}
 		*column_index = columns[index];
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_data_source_init_global_get_filter_count(duckdb_v2_data_source_init_global_info_handle info,
+                                                                   idx_t *count, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(info)->in_filters->size(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_data_source_init_global_get_filter(duckdb_v2_data_source_init_global_info_handle info,
+                                                             idx_t index, duckdb_v2_expression_handle *filter,
+                                                             idx_t *column, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(filter);
+	DUCKDB_CHECK_ARG(column);
+	*filter = nullptr;
+	return WithErrorHandler(err, [&]() {
+		const auto &args = *Convert(info);
+		if (index >= args.in_filters->size()) {
+			throw duckdb::InvalidInputException("Index out of bounds in duckdb_v2_data_source_init_global_get_filter");
+		}
+		*filter = Convert((*args.in_filters)[index].get());
+		*column = (*args.in_filter_columns)[index];
 	});
 }
 
