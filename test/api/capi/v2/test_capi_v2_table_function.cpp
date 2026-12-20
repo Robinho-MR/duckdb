@@ -2514,4 +2514,92 @@ TEST_CASE("V2 table: stability property", "[capi_v2][table_function]") {
 	duckdb_v2_logical_type_destroy(&bigint);
 }
 
+// ---------------------------------------------------------------------------
+// An ANY option with a NULL default: a value cannot have type ANY, so the default is a NULL of a concrete type
+// ---------------------------------------------------------------------------
+
+struct AnyOptionSeen {
+	bool found = false;
+	bool is_null = false;
+	DUCKDB_V2_LOGICAL_TYPE_ID type_id = DUCKDB_V2_LOGICAL_TYPE_ID_INVALID;
+};
+AnyOptionSeen any_option_seen;
+
+void AnyOptionBindCb(duckdb_v2_function_bind_info_handle info, duckdb_v2_table_function_bind_info_handle result,
+                     duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	any_option_seen = AnyOptionSeen();
+	std::string_view name = "config";
+	idx_t index = 0;
+	if (duckdb_v2_function_bind_get_arg_index(info, name.data(), name.size(), &index, &any_option_seen.found, err) !=
+	        DUCKDB_V2_ERROR_NONE ||
+	    !any_option_seen.found) {
+		return;
+	}
+	duckdb_v2_value_handle value = nullptr;
+	if (duckdb_v2_function_bind_get_arg_value(info, index, &value, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_logical_type_handle type = nullptr;
+	auto rc = duckdb_v2_value_is_null(value, &any_option_seen.is_null, err);
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_value_get_logical_type(value, &type, err);
+	}
+	duckdb_v2_value_destroy(&value);
+	if (rc != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_logical_type_get_id(type, &any_option_seen.type_id, nullptr);
+	duckdb_v2_logical_type_destroy(&type);
+	RangeBindCb(info, result, context, err);
+}
+
+TEST_CASE("V2 table: a named ANY parameter defaults to a NULL of a concrete type", "[capi_v2][table]") {
+	EnvFixture fx;
+	// neither an untyped NULL nor a NULL of type ANY can be built
+	duckdb_v2_logical_type_handle sql_null = nullptr;
+	REQUIRE(duckdb_v2_factory_create_type_from_id(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_SQLNULL, nullptr, nullptr,
+	                                              nullptr, 0, &sql_null, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	auto any = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_ANY);
+	duckdb_v2_value_handle any_null = nullptr;
+	REQUIRE(duckdb_v2_value_create_null(fx.factory, any, &any_null, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+
+	auto bigint = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
+	auto varchar = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+	duckdb_v2_value_handle varchar_null = nullptr;
+	REQUIRE(duckdb_v2_value_create_null(fx.factory, varchar, &varchar_null, nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto function = MakeTable(fx.conn, "any_option_range");
+	auto sig = SigOf(function);
+	TableSigParam(sig, "n", bigint);
+	std::string_view config = "config";
+	REQUIRE(duckdb_v2_function_signature_add_parameter(sig, config.data(), config.size(), any, varchar_null,
+	                                                   DUCKDB_V2_FUNCTION_PARAMETER_KIND_NAMED_ONLY,
+	                                                   nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(function, AnyOptionBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_init_global_callback(TestSourceOf(function), RangeInitGlobalCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_exec_callback(TestSourceOf(function), RangeExecCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(TestRegisterTable(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	TestDestroyTable(&function);
+	duckdb_v2_value_destroy(&varchar_null);
+	duckdb_v2_logical_type_destroy(&varchar);
+	duckdb_v2_logical_type_destroy(&bigint);
+	duckdb_v2_logical_type_destroy(&any);
+
+	// omitted, the option still arrives: as its NULL default
+	REQUIRE(QueryI64(fx.conn, "SELECT count(*) FROM any_option_range(3)") == 3);
+	REQUIRE(any_option_seen.found);
+	REQUIRE(any_option_seen.is_null);
+	// passed, it arrives with the type it was given, not cast to the type of the default
+	REQUIRE(QueryI64(fx.conn, "SELECT count(*) FROM any_option_range(2, config := {'k': 1})") == 2);
+	REQUIRE(any_option_seen.found);
+	REQUIRE_FALSE(any_option_seen.is_null);
+	REQUIRE(any_option_seen.type_id == DUCKDB_V2_LOGICAL_TYPE_ID_STRUCT);
+	REQUIRE(QueryI64(fx.conn, "SELECT count(*) FROM any_option_range(1, config := 42)") == 1);
+	REQUIRE(any_option_seen.type_id == DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
+	// the catalog shows the parameter as ANY: the type of the default does not leak
+	REQUIRE(QueryI64(fx.conn, "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'any_option_range' "
+	                          "AND list_contains(parameter_types, 'ANY')") == 1);
+}
+
 } // namespace test_capi_v2
