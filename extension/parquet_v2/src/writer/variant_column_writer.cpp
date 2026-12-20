@@ -57,6 +57,17 @@ string VariantColumnWriter::TransformExpression(const string &input) const {
 	return "CASE WHEN " + input + " IS NULL THEN NULL ELSE " + conversion + " END";
 }
 
+string VariantColumnWriter::TransformedTypeText() const {
+	string result = "STRUCT(";
+	bool first = true;
+	for (auto &child : GetNamedChildTypes(writer.GetFactory(), transformed_type)) {
+		result += first ? "" : ", ";
+		result += cxx::RenderQuotedIdentifier(child.first) + " " + child.second.ToString();
+		first = false;
+	}
+	return result + ")";
+}
+
 void VariantColumnWriter::SetShredding(string shredding_p) {
 	shredding = std::move(shredding_p);
 	CreateChildWriters();

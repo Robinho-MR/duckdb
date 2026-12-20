@@ -372,9 +372,11 @@ void ParquetWriteBind(CopyFunction::CopyToBindInput &input) {
 					throw cxx::BinderException(
 					    "SHREDDING value should be of type VARCHAR, a stringified type to use for the column");
 				}
-				// the type is validated as the writer converts the column into it
-				bind_data.shredding_types.emplace_back(col_name,
-				                                       string(static_cast<string_view>(child.Get<varchar_t>())));
+				// the type is validated as the writer converts the column into it; a NULL is the NULL type, which
+				// leaves the column unshredded, as in the C++ writer
+				bind_data.shredding_types.emplace_back(
+				    col_name,
+				    child.IsNull() ? string("NULL") : string(static_cast<string_view>(child.Get<varchar_t>())));
 			}
 		} else if (option_name == "write_timestamp_as_int96") {
 			bind_data.write_timestamp_as_int96 = value.Get<bool>();

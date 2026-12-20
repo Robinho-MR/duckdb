@@ -41,6 +41,8 @@ public:
 	const LogicalType &TransformedType() const {
 		return transformed_type;
 	}
+	//! The TransformedType as STRUCT text, without its PARQUET_VARIANT alias
+	string TransformedTypeText() const;
 	//! The SQL that converts the VARIANT 'input' into the TransformedType
 	string TransformExpression(const string &input) const;
 

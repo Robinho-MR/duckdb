@@ -552,6 +552,8 @@ struct ColumnStatsUnifier {
 	virtual ~ColumnStatsUnifier() = default;
 
 	string column_name;
+	//! The layout of the VARIANT the column is the 'metadata' of, as the C++ writer reports it
+	string variant_type;
 	string global_min;
 	string global_max;
 	idx_t null_count = 0;
@@ -899,6 +901,10 @@ static void GetStatsUnifier(const ColumnWriter &column_writer, ParquetStatsAccum
 	if (children.empty()) {
 		auto unifier = GetBaseStatsUnifier(schema.type);
 		unifier->column_name = std::move(base_name);
+		auto parent = column_writer.parent;
+		if (parent && parent->Type().id() == LogicalTypeId::VARIANT && schema.name == "metadata") {
+			unifier->variant_type = parent->Cast<VariantColumnWriter>().TransformedTypeText();
+		}
 		accumulator.stats_unifiers.push_back(std::move(unifier));
 		return;
 	}
@@ -1321,6 +1327,9 @@ void ParquetWriter::GatherWrittenStatistics() {
 		}
 		if (stats_unifier->geo_stats) {
 			AddGeometryWrittenStatistics(*stats_unifier->geo_stats, column_stats);
+		}
+		if (!stats_unifier->variant_type.empty()) {
+			column_stats.push_back(TextStatistic("variant_type", stats_unifier->variant_type));
 		}
 		written_stats.column_statistics.emplace_back(stats_unifier->column_name, std::move(column_stats));
 	}
