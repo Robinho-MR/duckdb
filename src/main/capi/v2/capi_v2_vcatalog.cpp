@@ -56,6 +56,7 @@ struct CV2VCatalogDefinition {
 	duckdb_v2_vcatalog_table_create_callback_fn table_create_cb = nullptr;
 	duckdb_v2_vcatalog_table_drop_callback_fn table_drop_cb = nullptr;
 	duckdb_v2_vcatalog_table_alter_callback_fn table_alter_cb = nullptr;
+	duckdb_v2_vcatalog_view_alter_callback_fn view_alter_cb = nullptr;
 	duckdb_v2_vcatalog_view_create_callback_fn view_create_cb = nullptr;
 	duckdb_v2_vcatalog_view_drop_callback_fn view_drop_cb = nullptr;
 	shared_ptr<CV2UserData> user_data;
@@ -330,6 +331,7 @@ public:
 	                                      CreateViewInfo &info);
 	void DropTableOrView(ClientContext &context, CV2VCatalogSchema &schema, DropInfo &info);
 	void AlterTable(CatalogTransaction transaction, CV2VCatalogSchema &schema, AlterTableInfo &info);
+	void AlterView(CatalogTransaction transaction, CV2VCatalogSchema &schema, AlterViewInfo &info);
 
 	PhysicalOperator &PlanCreateTableAs(ClientContext &context, PhysicalPlanGenerator &planner, LogicalCreateTable &op,
 	                                    PhysicalOperator &plan) override {
@@ -1774,11 +1776,53 @@ void CV2VirtualCatalog::AlterTable(CatalogTransaction transaction, CV2VCatalogSc
 	                      });
 }
 
-void CV2VCatalogSchema::Alter(CatalogTransaction transaction, AlterInfo &info) {
-	if (info.type != AlterType::ALTER_TABLE) {
-		ThrowNotSupported("Altering entries other than tables");
+void CV2VirtualCatalog::AlterView(CatalogTransaction transaction, CV2VCatalogSchema &schema, AlterViewInfo &info) {
+	if (info.alter_view_type != AlterViewType::RENAME_VIEW) {
+		throw NotImplementedException("This ALTER VIEW is not supported in %s databases", definition.name);
 	}
-	ParentCatalog().Cast<CV2VirtualCatalog>().AlterTable(transaction, *this, info.Cast<AlterTableInfo>());
+	auto alter_cb = definition.view_alter_cb;
+	if (!alter_cb) {
+		throw NotImplementedException("Altering views is not supported in %s databases", definition.name);
+	}
+	auto &name = info.GetQualifiedName().Name();
+	auto entry = ResolveTable(transaction, schema, name.GetIdentifierName());
+	if (!entry) {
+		if (info.if_not_found == OnEntryNotFound::RETURN_NULL) {
+			return;
+		}
+		throw CatalogException::MissingEntry(CatalogType::VIEW_ENTRY, name, string());
+	}
+	if (entry->type != CatalogType::VIEW_ENTRY) {
+		throw CatalogException("Existing object %s is of type %s, trying to alter type %s", name,
+		                       CatalogTypeToString(entry->type), CatalogTypeToString(CatalogType::VIEW_ENTRY));
+	}
+	auto &rename = info.Cast<RenameViewInfo>();
+	auto existing = ResolveTable(transaction, schema, rename.new_view_name.GetIdentifierName());
+	// a rename that only changes the case of the name finds the view itself
+	if (existing && existing.get() != entry.get() && existing->name != entry->name) {
+		throw CatalogException("Could not rename %s to %s: another entry with this name already exists!", name,
+		                       rename.new_view_name);
+	}
+	// described as the rename of a table, the only alteration the two share
+	RenameTableInfo table_rename(info.GetAlterEntryData(), rename.new_view_name);
+	CV2VCatalogAlterInfo alter_info(transaction.GetContext(), table_rename);
+	auto &vcatalog_transaction = GetTransaction(transaction);
+	InvokeCatalogCallback(transaction.GetContext(),
+	                      [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		                      alter_cb(Convert(&alter_info), Convert(this), Convert(&vcatalog_transaction),
+		                               Convert(entry.get()), context, err);
+	                      });
+}
+
+void CV2VCatalogSchema::Alter(CatalogTransaction transaction, AlterInfo &info) {
+	auto &catalog = ParentCatalog().Cast<CV2VirtualCatalog>();
+	if (info.type == AlterType::ALTER_TABLE) {
+		catalog.AlterTable(transaction, *this, info.Cast<AlterTableInfo>());
+	} else if (info.type == AlterType::ALTER_VIEW) {
+		catalog.AlterView(transaction, *this, info.Cast<AlterViewInfo>());
+	} else {
+		ThrowNotSupported("Altering entries other than tables and views");
+	}
 }
 
 //----------------------------------------------------------------------------------------------------------------------
@@ -2793,6 +2837,13 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_alter_callback(duckdb_v2_vcatalog_h
                                                             duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(vcatalog);
 	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.table_alter_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_view_alter_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                           duckdb_v2_vcatalog_view_alter_callback_fn callback,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.view_alter_cb = callback; });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_kind(duckdb_v2_vcatalog_table_alter_info_handle info,
