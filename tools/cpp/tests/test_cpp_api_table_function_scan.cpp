@@ -5,11 +5,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -977,4 +979,122 @@ TEST_CASE("Stable C++API: table function blocks its scan on tasks", "[cpp_api]")
 		// an exception a task throws fails the query
 		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM cpp_tasks(3, 2)").Drain(), Catch::Contains("the task threw"));
 	}
+}
+
+namespace {
+
+// cpp_cap_file(file): CAP_ROWS rows 0..CAP_ROWS-1 per file. Every thread that scans a file gets a local state of its
+// own, and the most local states one file had is recorded.
+constexpr int64_t CAP_ROWS = 5000;
+
+struct CapGlobal {
+	explicit CapGlobal(bool wait_for_company_p) : wait_for_company(wait_for_company_p) {
+	}
+	std::atomic<int64_t> position {0};
+	std::atomic<idx_t> local_states {0};
+	//! Whether a thread waits a while for a second one to join the file, so that a cap above 1 is reached
+	const bool wait_for_company;
+};
+
+std::atomic<idx_t> cap_max_local_states {0};
+
+void CapBind(TableFunction::BindInput &input) {
+	input.AddResultColumn("v", input.GetContext().GetFactory().ParseType("BIGINT"));
+}
+
+void CapInitGlobalDefault(TableFunction::InitGlobalInput &input) {
+	input.SetGlobalState<CapGlobal>(false);
+}
+
+void CapInitGlobalFour(TableFunction::InitGlobalInput &input) {
+	input.SetGlobalState<CapGlobal>(true);
+	input.SetMaxThreads(4);
+}
+
+void CapInitLocal(TableFunction::InitLocalInput &input) {
+	auto count = input.GetGlobalState<CapGlobal>().local_states.fetch_add(1) + 1;
+	auto seen = cap_max_local_states.load();
+	while (count > seen && !cap_max_local_states.compare_exchange_weak(seen, count)) {
+	}
+}
+
+void CapExec(TableFunction::ExecInput &input) {
+	auto &global = input.GetGlobalState<CapGlobal>();
+	if (global.wait_for_company) {
+		// bounded: a scan that only ever gets one thread still finishes
+		for (idx_t i = 0; i < 2000 && global.local_states.load() < 2; i++) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+	}
+	auto chunk = input.GetOutputChunk();
+	const auto capacity = static_cast<int64_t>(chunk.GetCapacity());
+	auto start = global.position.fetch_add(capacity);
+	const int64_t produced = start < CAP_ROWS ? std::min(capacity, CAP_ROWS - start) : 0;
+	auto vec = chunk.GetVector(0);
+	auto out = vec.GetDataMutable<int64_t>();
+	for (int64_t i = 0; i < produced; i++) {
+		out[i] = start + i;
+	}
+	vec.SetSize(static_cast<idx_t>(produced));
+}
+
+void RegisterCap(Connection &conn, const std::string &name, TableFunction::InitGlobalCallback init_global) {
+	auto &factory = conn.GetFactory();
+	auto single = TableFunction::Create(factory);
+	single.SetName(name + "_file");
+	single.GetSignature().AddParameter("file", factory.CreateType(LogicalTypeId::ANY));
+	single.SetBindCallback(CapBind)
+	    .SetInitGlobalCallback(init_global)
+	    .SetInitLocalCallback(CapInitLocal)
+	    .SetExecCallback(CapExec)
+	    .SetProjectionPushdown(true);
+	conn.Register(single);
+	auto multi = MultiFileFunction::Create(factory);
+	multi.SetName(name).SetSingleFileFunction(name + "_file").SetReaderType("Cap").SetFileExtension("cap");
+	conn.Register(multi);
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a multi-file scan lets at most max_threads threads into a file", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	conn.Execute("SET threads = 8").Drain();
+	RegisterCap(conn, "cpp_cap_default", CapInitGlobalDefault);
+	RegisterCap(conn, "cpp_cap_four", CapInitGlobalFour);
+
+	const auto directory = std::filesystem::temp_directory_path() / "cpp_api_multi_file_max_threads";
+	std::filesystem::create_directories(directory);
+	constexpr int64_t FILES = 8;
+	for (int64_t i = 0; i < FILES; i++) {
+		std::ofstream((directory / (std::to_string(i) + ".cap")).string()) << "x";
+	}
+	const auto glob = (directory / "*.cap").string();
+	const auto single = (directory / "0.cap").string();
+	const int64_t file_sum = CAP_ROWS * (CAP_ROWS - 1) / 2;
+
+	for (idx_t round = 0; round < 10; round++) {
+		// with the default of one thread, each file is scanned once, by one thread, and every file is scanned
+		cap_max_local_states = 0;
+		REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM cpp_cap_default('" + glob + "')")) ==
+		        std::vector<int64_t> {FILES * CAP_ROWS});
+		REQUIRE(CollectBigints(conn.Execute("SELECT sum(v)::BIGINT FROM cpp_cap_default('" + glob + "')")) ==
+		        std::vector<int64_t> {FILES * file_sum});
+		REQUIRE(CollectBigints(conn.Execute("SELECT sum(v)::BIGINT FROM cpp_cap_default('" + single + "')")) ==
+		        std::vector<int64_t> {file_sum});
+		REQUIRE(cap_max_local_states == 1);
+	}
+
+	// with four threads allowed, a file gets more than one of them, but never more than four
+	cap_max_local_states = 0;
+	REQUIRE(CollectBigints(conn.Execute("SELECT sum(v)::BIGINT FROM cpp_cap_four('" + single + "')")) ==
+	        std::vector<int64_t> {file_sum});
+	REQUIRE(cap_max_local_states >= 2);
+	REQUIRE(cap_max_local_states <= 4);
+	cap_max_local_states = 0;
+	REQUIRE(CollectBigints(conn.Execute("SELECT sum(v)::BIGINT FROM cpp_cap_four('" + glob + "')")) ==
+	        std::vector<int64_t> {FILES * file_sum});
+	REQUIRE(cap_max_local_states <= 4);
+
+	std::filesystem::remove_all(directory);
 }

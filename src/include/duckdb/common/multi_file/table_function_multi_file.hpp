@@ -352,6 +352,8 @@ private:
 	idx_t collected_file_total = 0;
 	//! Set when the wrapped function has no local state - only a single thread can scan the file in that case
 	atomic<bool> file_is_assigned;
+	//! How many threads have entered the file to scan it without claiming batches; at most MaxThreads are admitted
+	atomic<idx_t> admitted_threads;
 	//! Set when the wrapped function has emitted its last chunk for this file
 	atomic<bool> exhausted;
 };
