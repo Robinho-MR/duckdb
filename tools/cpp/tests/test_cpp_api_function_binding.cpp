@@ -4,7 +4,9 @@
 #include "test_cpp_api.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <string>
+#include <thread>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -203,6 +205,14 @@ void CountForeverExec(ScalarFunction::ExecInput &input) {
 	}
 }
 
+void WaitForeverExec(ScalarFunction::ExecInput &input) {
+	// a blocking wait, e.g. on a remote server, checks for interrupts now and then
+	while (true) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		input.GetContext().InterruptCheck();
+	}
+}
+
 //----------------------------------------------------------------------------------------------------------------------
 // In-out table functions
 //----------------------------------------------------------------------------------------------------------------------
@@ -396,6 +406,24 @@ TEST_CASE("Stable C++API: a join on a declared overlap predicate", "[cpp_api]") 
 	conn.Execute("SET enable_overlap_join = false").Drain();
 	REQUIRE(Plan(conn, join).find("Overlap Join") == std::string::npos);
 	REQUIRE(CollectBigints(conn.Execute(join)) == std::vector<int64_t> {500});
+}
+
+TEST_CASE("Stable C++API: a callback that checks rarely sees the deadline on its next check", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	auto forever = ScalarFunction::Create(factory);
+	forever.SetName("wait_forever").SetExecCallback(WaitForeverExec);
+	forever.SetStability(FunctionStability::VOLATILE);
+	forever.GetSignature().SetReturnType(factory.ParseType("BIGINT"));
+	conn.Register(forever);
+	conn.Execute("SET max_execution_time = 200").Drain();
+	auto start = std::chrono::steady_clock::now();
+	REQUIRE_THROWS_AS(conn.Execute("SELECT wait_forever()").Drain(), InterruptException);
+	auto elapsed = std::chrono::steady_clock::now() - start;
+	// one check every 20 ms: the deadline must not wait for hundreds of checks
+	REQUIRE(elapsed < std::chrono::seconds(3));
 }
 
 TEST_CASE("Stable C++API: a table in-out function on an operator, with progress", "[cpp_api]") {
