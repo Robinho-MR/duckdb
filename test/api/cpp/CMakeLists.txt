@@ -23,6 +23,7 @@ add_library(
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_object_cache.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_crypto_provider.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_coordinate_system.cpp
+  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_expression_executor.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_custom_option.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_file_system.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_function_binding.cpp

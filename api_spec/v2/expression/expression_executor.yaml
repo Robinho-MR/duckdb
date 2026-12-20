@@ -1,0 +1,279 @@
+module: expression executor
+#
+# Evaluating a SQL expression on the rows of a data chunk. An extension that needs a conversion the engine has as a
+# function, but that no C function exposes on its own, writes it as an expression over the columns of its chunk and lets
+# the engine run it: a column reader that decodes a value with a SQL function, a writer that transforms a column before
+# it writes it, a casting or extracting step whose shape is only known at run time.
+#
+# An executor is created from the text of one expression and the names and types of its input columns. The text is
+# bound once, at creation, with the functions, casts and settings of the client of the factory, and then evaluated on
+# any number of chunks of those columns. Two kinds of expression are accepted:
+#
+# - a scalar expression, evaluated row by row: `[[expression_executor_execute]]` produces one result row per input row;
+# - a single call of an aggregate function at the top of the expression, such as `count(x)` or `max(x + 1)`:
+#   `[[expression_executor_update]]` feeds it chunks of rows and `[[expression_executor_finalize]]` produces its result.
+#
+# The text is SQL, so values written into it are SQL literals: quote a string with single quotes and double every
+# single quote inside it (`'it''s'`), and an identifier with double quotes. Never splice a raw string into the
+# expression; the C++ API renders literals with `RenderStringLiteral`.
+#
+# An executor is not thread-safe: use one per thread. It keeps the client of its factory alive and must not outlive the
+# connection or the callback it was created in: it runs with that client's settings, and functions that need the
+# running query (e.g. reading its parameters) are only available while the query runs.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Enums
+#-----------------------------------------------------------------------------------------------------------------------
+enums:
+  EXPRESSION_EXECUTOR_KIND:
+    description: |
+      The kind of expression an executor evaluates, which decides the functions it can be used with. See
+      `[[expression_executor_get_kind]]`.
+    values:
+      EXPRESSION_EXECUTOR_KIND_SCALAR:
+        value: 0
+        description: A scalar expression, evaluated with `[[expression_executor_execute]]`.
+      EXPRESSION_EXECUTOR_KIND_AGGREGATE:
+        value: 1
+        description: A single top-level aggregate call, evaluated with `[[expression_executor_update]]` and
+          `[[expression_executor_finalize]]`.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Handles
+#-----------------------------------------------------------------------------------------------------------------------
+handles:
+  expression_executor:
+    description: |
+      An owned, bound SQL expression over named input columns, ready to be evaluated on data chunks of those columns.
+      Created with `[[expression_executor_create]]` and destroyed with `[[expression_executor_destroy]]`. Not
+      thread-safe, and valid only as long as the client of the factory it was created with.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Functions
+#-----------------------------------------------------------------------------------------------------------------------
+functions:
+  expression_executor_create:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Parses and binds a SQL expression over named input columns, and creates an executor that evaluates it.
+
+      `expression` is the text of one expression, e.g. `a + b` or `CAST(v AS INTEGER)`. Its column references name the
+      input columns: `input_names[i]` is the name of column `i` of the chunks the executor is given, of type
+      `input_types[i]`. Names are matched like column names in a query, case-insensitively; a name used twice is
+      ambiguous and fails the call. The expression is bound with the functions, casts and settings of the client of the
+      factory, extension functions included, inside a transaction of its own when that client has none active.
+
+      The expression is either scalar or a single aggregate call at its top, such as `sum(a * 2)`; see
+      `EXPRESSION_EXECUTOR_KIND` and `[[expression_executor_get_kind]]`. An aggregate call takes neither `DISTINCT`,
+      `FILTER` nor `ORDER BY`, and its arguments are scalar. Fails with `ERROR_INPUT_INVALID` for a factory without a
+      client (an instance factory), and with the parser's or the binder's error for text that is not a single
+      expression, that references a column that is not an input, or that contains a subquery, a window function, a
+      prepared statement parameter, a nested aggregate, or an aggregate below the top of the expression.
+
+      Literal values are written into the text as SQL literals, quoted (see the module description). The caller owns the
+      returned executor and destroys it with `[[expression_executor_destroy]]`.
+    role: constructor
+    belongs_to: expression_executor
+    parameters:
+      factory:
+        type: factory
+        description: The factory of the client to bind and run the expression with. A connection's or a callback's.
+      expression:
+        type: char
+        indirection: 1
+        const: true
+        description: The text of the expression. Not necessarily null-terminated.
+      expression_length:
+        type: idx
+        description: The length of `expression` in bytes.
+      input_names:
+        type: readonly_char_ptr
+        indirection: 1
+        kind: IN
+        description: An array of `input_count` column names. May be null when `input_count` is 0.
+      input_name_lengths:
+        type: idx
+        indirection: 1
+        const: true
+        kind: IN
+        description: The byte lengths of the entries of `input_names`. May be null when `input_count` is 0.
+      input_types:
+        type: logical_type
+        indirection: 1
+        const: true
+        description: An array of `input_count` column types. Borrowed and copied. May be null when `input_count` is 0.
+      input_count:
+        type: idx
+        description: The number of input columns.
+      executor:
+        type: expression_executor
+        indirection: 1
+        kind: OUT
+        description: On success, receives the new executor. Owned by the caller.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  expression_executor_destroy:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Destroys an executor created with `[[expression_executor_create]]`, and the state of an aggregate it has not
+      finalized.
+
+      Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
+      double-destruction.
+    role: destructor
+    belongs_to: expression_executor
+    parameters:
+      executor:
+        type: expression_executor
+        indirection: 1
+        description: The executor to destroy.
+    return_type: ERROR
+
+  expression_executor_get_kind:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Returns whether the executor evaluates a scalar expression or a single aggregate call.
+    role: getter
+    belongs_to: expression_executor
+    parameters:
+      executor:
+        type: expression_executor
+        description: The executor.
+      kind:
+        type: EXPRESSION_EXECUTOR_KIND
+        indirection: 1
+        kind: OUT
+        description: Receives the kind.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  expression_executor_get_return_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Returns the type of the values the expression produces.
+
+      The result vector given to `[[expression_executor_execute]]` or `[[expression_executor_finalize]]` must have this
+      type. The returned type is owned by the caller and destroyed via `[[logical_type_destroy]]`.
+    role: getter
+    belongs_to: expression_executor
+    parameters:
+      executor:
+        type: expression_executor
+        description: The executor.
+      type:
+        type: logical_type
+        indirection: 1
+        kind: OUT
+        description: Receives the owned type.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  expression_executor_execute:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Evaluates a scalar expression on every row of a chunk.
+
+      `input` holds the input columns of the executor, in order and of the types it was created with, in any vector
+      representation. `result` must have the type `[[expression_executor_get_return_type]]` returns. It is replaced by
+      the result, as `[[vector_reference]]` would, and takes the size of the chunk: data and views taken from it
+      beforehand do not survive the call. An error the expression raises, such as a failed cast, fails the call with
+      that error, and the contents of `result` are unspecified.
+
+      Fails with `ERROR_INPUT_INVALID` for an aggregate executor, for a chunk whose columns do not match the inputs, and
+      for a result vector of another type.
+    role: method
+    belongs_to: expression_executor
+    parameters:
+      executor:
+        type: expression_executor
+        description: The executor.
+      input:
+        type: data_chunk
+        description: The input rows. Borrowed for the call only.
+      result:
+        type: vector
+        description: The vector to write the result into, typically a vector of a data chunk of the caller or the result
+          vector of a callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  expression_executor_update:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Adds the rows of a chunk to the aggregate an executor computes.
+
+      `input` holds the input columns of the executor, in order and of the types it was created with, in any vector
+      representation. The arguments of the aggregate are evaluated on its rows and accumulated into the state of the
+      executor, which lives until `[[expression_executor_finalize]]` or `[[expression_executor_destroy]]`. Memory the
+      state grows into is allocated through the memory manager of the database, counted against its memory limit.
+
+      Fails with `ERROR_INPUT_INVALID` for a scalar executor and for a chunk whose columns do not match the inputs. An
+      error the arguments raise fails the call with that error; the rows of the chunk are then accumulated in part or
+      not at all.
+    role: method
+    belongs_to: expression_executor
+    parameters:
+      executor:
+        type: expression_executor
+        description: The aggregate executor.
+      input:
+        type: data_chunk
+        description: The input rows. Borrowed for the call only.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  expression_executor_finalize:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Produces the result of the aggregate an executor computes over the rows of every update since it was created or
+      last finalized, and resets it.
+
+      `result` must have the type `[[expression_executor_get_return_type]]` returns. It is replaced by a vector of one
+      row, the result of the aggregate, as `[[vector_reference]]` would. Finalizing resets the executor: the state is
+      discarded and the next update starts a new aggregate, so finalizing twice in a row gives the result of the
+      aggregate over no rows the second time, e.g. `0` for `count(x)` and NULL for `sum(x)`.
+
+      Fails with `ERROR_INPUT_INVALID` for a scalar executor and for a result vector of another type.
+    role: method
+    belongs_to: expression_executor
+    parameters:
+      executor:
+        type: expression_executor
+        description: The aggregate executor.
+      result:
+        type: vector
+        description: The vector to write the result into.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR

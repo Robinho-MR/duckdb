@@ -2447,6 +2447,25 @@ typedef struct {
 	 idx_t *column, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_data_source_init_global_get_filter_count)
 	(duckdb_v2_data_source_init_global_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_create)
+	(duckdb_v2_factory_handle factory, const char *expression, idx_t expression_length, const char *const *input_names,
+	 const idx_t *input_name_lengths, const duckdb_v2_logical_type_handle *input_types, idx_t input_count,
+	 duckdb_v2_expression_executor_handle *executor, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_expression_executor_destroy)(duckdb_v2_expression_executor_handle *executor);
+	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_execute)
+	(duckdb_v2_expression_executor_handle executor, duckdb_v2_data_chunk_handle input, duckdb_v2_vector_handle result,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_finalize)
+	(duckdb_v2_expression_executor_handle executor, duckdb_v2_vector_handle result, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_get_kind)
+	(duckdb_v2_expression_executor_handle executor, DUCKDB_V2_EXPRESSION_EXECUTOR_KIND *kind,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_get_return_type)
+	(duckdb_v2_expression_executor_handle executor, duckdb_v2_logical_type_handle *type,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_update)
+	(duckdb_v2_expression_executor_handle executor, duckdb_v2_data_chunk_handle input,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_file_compressor_compress_block)
 	(duckdb_v2_file_compressor_handle compressor, const uint8_t *data, idx_t size, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_file_compressor_set_level)
@@ -3591,6 +3610,13 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_copy_to_statistics_set_column_statistic = duckdb_v2_copy_to_statistics_set_column_statistic;
 	result.duckdb_v2_data_source_init_global_get_filter = duckdb_v2_data_source_init_global_get_filter;
 	result.duckdb_v2_data_source_init_global_get_filter_count = duckdb_v2_data_source_init_global_get_filter_count;
+	result.duckdb_v2_expression_executor_create = duckdb_v2_expression_executor_create;
+	result.duckdb_v2_expression_executor_destroy = duckdb_v2_expression_executor_destroy;
+	result.duckdb_v2_expression_executor_execute = duckdb_v2_expression_executor_execute;
+	result.duckdb_v2_expression_executor_finalize = duckdb_v2_expression_executor_finalize;
+	result.duckdb_v2_expression_executor_get_kind = duckdb_v2_expression_executor_get_kind;
+	result.duckdb_v2_expression_executor_get_return_type = duckdb_v2_expression_executor_get_return_type;
+	result.duckdb_v2_expression_executor_update = duckdb_v2_expression_executor_update;
 	result.duckdb_v2_file_compressor_compress_block = duckdb_v2_file_compressor_compress_block;
 	result.duckdb_v2_file_compressor_set_level = duckdb_v2_file_compressor_set_level;
 	result.duckdb_v2_file_decompressor_decompress_block = duckdb_v2_file_decompressor_decompress_block;

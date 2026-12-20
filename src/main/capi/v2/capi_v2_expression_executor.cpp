@@ -1,0 +1,366 @@
+#include "duckdb/main/capi_v2/capi_v2_internal.hpp"
+
+#include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
+#include "duckdb/common/allocator.hpp"
+#include "duckdb/storage/arena_allocator.hpp"
+#include "duckdb/common/vector/flat_vector.hpp"
+#include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/execution/operator/aggregate/ungrouped_aggregate_state.hpp"
+#include "duckdb/function/function_binder.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_binder.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+
+namespace duckdb::capiv2 {
+namespace {
+
+//! Binds an expression over the input columns of an executor: a scalar expression, or one aggregate call at its root
+class ChunkExpressionBinder final : public ExpressionBinder {
+public:
+	ChunkExpressionBinder(Binder &binder, ClientContext &context, const ParsedExpression &root)
+	    : ExpressionBinder(binder, context), root(root) {
+	}
+
+protected:
+	BindResult BindExpression(const ParsedExpression &expr, idx_t depth, bool root_expression) override {
+		switch (expr.GetExpressionClass()) {
+		case ExpressionClass::SUBQUERY:
+			return BindResult("subqueries are not allowed in an executor expression");
+		case ExpressionClass::PARAMETER:
+			return BindResult("prepared statement parameters are not allowed in an executor expression");
+		case ExpressionClass::WINDOW:
+			return BindResult("window functions are not allowed in an executor expression");
+		default:
+			return ExpressionBinder::BindExpression(expr, depth, root_expression);
+		}
+	}
+
+	BindResult BindAggregate(const FunctionExpression &aggr, AggregateFunctionCatalogEntry &function,
+	                         idx_t depth) override {
+		if (&aggr != &root || inside_aggregate) {
+			return BindResult(UnsupportedAggregateMessage());
+		}
+		if (aggr.Distinct() || aggr.Filter() || (aggr.OrderBy() && !aggr.OrderBy()->orders.empty()) ||
+		    aggr.ExportState()) {
+			return BindResult("the aggregate of an executor expression takes no DISTINCT, FILTER, ORDER BY or "
+			                  "EXPORT_STATE");
+		}
+		inside_aggregate = true;
+		ErrorData error;
+		vector<pair<Identifier, unique_ptr<Expression>>> arguments;
+		for (auto &argument : aggr.GetArguments()) {
+			auto bound = BindChild(argument.GetExpression(), 0, error, argument.GetName());
+			arguments.emplace_back(aggr.IsLegacyFunctionCall() ? Identifier() : argument.GetName(), std::move(bound));
+		}
+		inside_aggregate = false;
+		if (error.HasError()) {
+			return BindResult(std::move(error));
+		}
+		FunctionBinder function_binder(binder);
+		auto bound = function_binder.BindAggregateFunction(function, std::move(arguments), error);
+		if (!bound) {
+			error.AddQueryLocation(aggr);
+			error.Throw();
+		}
+		if (!bound->Function().CanAggregate()) {
+			return BindResult(StringUtil::Format("function %s can only be used as a window function", function.name));
+		}
+		return BindResult(std::move(bound));
+	}
+
+	string UnsupportedAggregateMessage() override {
+		return "an executor expression takes an aggregate only as a single call at its top";
+	}
+
+private:
+	const ParsedExpression &root;
+	bool inside_aggregate = false;
+};
+
+//! Parses the text of exactly one expression, with nothing around it
+unique_ptr<ParsedExpression> ParseExpression(ClientContext &context, const string &text) {
+	Parser parser(context);
+	parser.ParseQuery("SELECT " + text);
+	if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
+		throw ParserException("Expected a single expression, found \"%s\"", text);
+	}
+	auto &node = parser.statements[0]->Cast<SelectStatement>().node;
+	if (node->type != QueryNodeType::SELECT_NODE) {
+		throw ParserException("Expected a single expression, found \"%s\"", text);
+	}
+	auto &select = node->Cast<SelectNode>();
+	if (select.select_list.size() != 1 || !select.modifiers.empty() || select.where_clause ||
+	    !select.groups.group_expressions.empty() || select.having || select.qualify || select.sample ||
+	    (select.from_table && select.from_table->type != TableReferenceType::EMPTY_FROM) ||
+	    node->cte_map.map.size() != 0) {
+		throw ParserException("Expected a single expression, found \"%s\"", text);
+	}
+	return std::move(select.select_list[0]);
+}
+
+} // namespace
+
+//! A bound expression over the input columns, evaluated on chunks of them
+struct CV2ExpressionExecutor {
+	shared_ptr<ClientContext> context;
+	vector<LogicalType> input_types;
+	unique_ptr<Expression> expression;
+	//! Scalar: the expression. Aggregate: its arguments
+	unique_ptr<ExpressionExecutor> executor;
+	//! Aggregate only: the aggregate expression, its state and the arguments evaluated per chunk
+	vector<unique_ptr<Expression>> aggregates;
+	unique_ptr<UngroupedAggregateState> state;
+	unique_ptr<ArenaAllocator> allocator;
+	DataChunk arguments;
+	Vector repeated_state {LogicalType::POINTER};
+
+	bool IsAggregate() const {
+		return expression->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE;
+	}
+	const LogicalType &ReturnType() const {
+		return expression->GetReturnType();
+	}
+
+	void ResetAggregate() {
+		state.reset();
+		allocator = make_uniq<ArenaAllocator>(BufferAllocator::Get(*context));
+		state = make_uniq<UngroupedAggregateState>(aggregates);
+	}
+
+	void CheckInput(const DataChunk &input, const char *function) const {
+		if (input.ColumnCount() != input_types.size()) {
+			throw InvalidInputException("%s: the chunk has %llu columns, the executor takes %llu", function,
+			                            input.ColumnCount(), input_types.size());
+		}
+		for (idx_t i = 0; i < input_types.size(); i++) {
+			if (input.data[i].GetType() != input_types[i]) {
+				throw InvalidInputException("%s: column %llu of the chunk is %s, the executor takes %s", function, i,
+				                            input.data[i].GetType().ToString(), input_types[i].ToString());
+			}
+		}
+	}
+
+	void CheckResult(const Vector &result, const char *function) const {
+		if (result.GetType() != ReturnType()) {
+			throw InvalidInputException("%s: the result vector is %s, the expression returns %s", function,
+			                            result.GetType().ToString(), ReturnType().ToString());
+		}
+	}
+};
+
+inline auto Convert(duckdb_v2_expression_executor_handle executor) -> CV2ExpressionExecutor * {
+	return reinterpret_cast<CV2ExpressionExecutor *>(executor);
+}
+
+inline auto Convert(CV2ExpressionExecutor *executor) -> duckdb_v2_expression_executor_handle {
+	return reinterpret_cast<duckdb_v2_expression_executor_handle>(executor);
+}
+
+} // namespace duckdb::capiv2
+
+using namespace duckdb;
+using namespace duckdb::capiv2;
+
+DUCKDB_V2_ERROR duckdb_v2_expression_executor_create(duckdb_v2_factory_handle factory, const char *expression,
+                                                     idx_t expression_length, const char *const *input_names,
+                                                     const idx_t *input_name_lengths,
+                                                     const duckdb_v2_logical_type_handle *input_types,
+                                                     idx_t input_count, duckdb_v2_expression_executor_handle *executor,
+                                                     duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(factory);
+	DUCKDB_CHECK_STR_ARG(expression, expression_length);
+	DUCKDB_CHECK_ARG(executor);
+	*executor = nullptr;
+	if (input_count > 0) {
+		DUCKDB_CHECK_ARG(input_names);
+		DUCKDB_CHECK_ARG(input_name_lengths);
+		DUCKDB_CHECK_ARG(input_types);
+	}
+	return WithErrorHandler(err, [&]() {
+		auto client = Convert(factory)->TryGetClientContext();
+		if (!client) {
+			throw InvalidInputException(
+			    "duckdb_v2_expression_executor_create: the factory has no client, use a connection's or a callback's");
+		}
+		auto result = make_uniq<CV2ExpressionExecutor>();
+		result->context = client->shared_from_this();
+		vector<Identifier> names;
+		for (idx_t i = 0; i < input_count; i++) {
+			if (!input_types[i]) {
+				throw InvalidInputException("duckdb_v2_expression_executor_create: input type %llu is null", i);
+			}
+			if (!input_names[i] && input_name_lengths[i] > 0) {
+				throw InvalidInputException("duckdb_v2_expression_executor_create: input name %llu is null", i);
+			}
+			names.emplace_back(string(input_names[i] ? input_names[i] : "", input_name_lengths[i]));
+			auto type_ref = Convert(input_types[i]);
+			result->input_types.push_back(*type_ref);
+		}
+		const string text(expression ? expression : "", expression_length);
+		auto &context = *client;
+		auto bind = [&]() {
+			auto parsed = ParseExpression(context, text);
+			auto binder = Binder::CreateBinder(context);
+			auto table_index = binder->GenerateTableIndex();
+			binder->bind_context.AddGenericBinding(table_index, Identifier("input"), names, result->input_types);
+			ChunkExpressionBinder expression_binder(*binder, context, *parsed);
+			auto bound = expression_binder.Bind(*parsed);
+			// the column references of the inputs become references to the columns of the chunk
+			bound = ExpressionIterator::PreorderReplace<BoundColumnRefExpression>(
+			    std::move(bound), [&](const BoundColumnRefExpression &ref) -> unique_ptr<Expression> {
+				    auto &binding = ref.Binding();
+				    if (ref.Depth() != 0 || binding.table_index != table_index) {
+					    throw BinderException("the executor expression references a column that is not an input");
+				    }
+				    return make_uniq<BoundReferenceExpression>(ref.GetReturnType(), binding.column_index.GetIndex());
+			    });
+			result->expression = std::move(bound);
+		};
+		if (context.HasActiveTransaction()) {
+			bind();
+		} else {
+			context.RunFunctionInTransaction(bind);
+		}
+		if (result->IsAggregate()) {
+			auto &aggregate = result->expression->Cast<BoundAggregateExpression>();
+			result->executor = make_uniq<ExpressionExecutor>(context);
+			vector<LogicalType> argument_types;
+			for (auto &child : aggregate.GetChildren()) {
+				result->executor->AddExpression(*child);
+				argument_types.push_back(child->GetReturnType());
+			}
+			if (!argument_types.empty()) {
+				result->arguments.Initialize(BufferAllocator::Get(context), argument_types);
+			}
+			result->aggregates.push_back(result->expression->Copy());
+			result->ResetAggregate();
+		} else {
+			result->executor = make_uniq<ExpressionExecutor>(context, *result->expression);
+		}
+		*executor = Convert(result.release());
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_expression_executor_destroy(duckdb_v2_expression_executor_handle *executor) {
+	return WithErrorHandler(nullptr, [&]() {
+		if (!executor || !*executor) {
+			return;
+		}
+		delete Convert(*executor);
+		*executor = nullptr;
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_expression_executor_get_kind(duckdb_v2_expression_executor_handle executor,
+                                                       DUCKDB_V2_EXPRESSION_EXECUTOR_KIND *kind,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(executor);
+	DUCKDB_CHECK_ARG(kind);
+	return WithErrorHandler(err, [&]() {
+		*kind = Convert(executor)->IsAggregate() ? DUCKDB_V2_EXPRESSION_EXECUTOR_KIND_AGGREGATE
+		                                         : DUCKDB_V2_EXPRESSION_EXECUTOR_KIND_SCALAR;
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_expression_executor_get_return_type(duckdb_v2_expression_executor_handle executor,
+                                                              duckdb_v2_logical_type_handle *type,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(executor);
+	DUCKDB_CHECK_ARG(type);
+	*type = nullptr;
+	return WithErrorHandler(err, [&]() { *type = capiv2::Convert(LogicalType(Convert(executor)->ReturnType())); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_expression_executor_execute(duckdb_v2_expression_executor_handle executor,
+                                                      duckdb_v2_data_chunk_handle input, duckdb_v2_vector_handle result,
+                                                      duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(executor);
+	DUCKDB_CHECK_ARG(input);
+	DUCKDB_CHECK_ARG(result);
+	return WithErrorHandler(err, [&]() {
+		auto &exec = *Convert(executor);
+		static constexpr const char *NAME = "duckdb_v2_expression_executor_execute";
+		if (exec.IsAggregate()) {
+			throw InvalidInputException("%s: the executor computes an aggregate, use update and finalize", NAME);
+		}
+		auto &chunk = *Convert(input);
+		auto &target = *Convert(result);
+		exec.CheckInput(chunk, NAME);
+		exec.CheckResult(target, NAME);
+		// a fresh result, so stale validity or data in the target cannot leak into it
+		Vector computed(exec.ReturnType(), chunk.size());
+		exec.executor->ExecuteExpression(chunk, computed);
+		target.Reference(computed);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_expression_executor_update(duckdb_v2_expression_executor_handle executor,
+                                                     duckdb_v2_data_chunk_handle input,
+                                                     duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(executor);
+	DUCKDB_CHECK_ARG(input);
+	return WithErrorHandler(err, [&]() {
+		auto &exec = *Convert(executor);
+		static constexpr const char *NAME = "duckdb_v2_expression_executor_update";
+		if (!exec.IsAggregate()) {
+			throw InvalidInputException("%s: the executor computes a scalar expression, use execute", NAME);
+		}
+		auto &chunk = *Convert(input);
+		exec.CheckInput(chunk, NAME);
+		const auto count = chunk.size();
+		if (count == 0) {
+			return;
+		}
+		auto &state = *exec.state;
+		auto &function = state.functions[0];
+		Vector *argument_data = nullptr;
+		if (exec.arguments.ColumnCount() > 0) {
+			exec.arguments.Reset();
+			exec.executor->Execute(chunk, exec.arguments);
+			argument_data = exec.arguments.data.data();
+		}
+		AggregateInputData input_data(function, state.bind_data[0].get(), *exec.allocator);
+		const auto state_pointer = CastPointerToValue(state.aggregate_data[0].get());
+		{
+			auto writer = FlatVector::Writer<uintptr_t>(exec.repeated_state, count);
+			for (idx_t i = 0; i < count; i++) {
+				writer.WriteValue(state_pointer);
+			}
+		}
+		function.GetStateUpdateCallback()(argument_data, input_data, exec.arguments.ColumnCount(), exec.repeated_state,
+		                                  count);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_expression_executor_finalize(duckdb_v2_expression_executor_handle executor,
+                                                       duckdb_v2_vector_handle result,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(executor);
+	DUCKDB_CHECK_ARG(result);
+	return WithErrorHandler(err, [&]() {
+		auto &exec = *Convert(executor);
+		static constexpr const char *NAME = "duckdb_v2_expression_executor_finalize";
+		if (!exec.IsAggregate()) {
+			throw InvalidInputException("%s: the executor computes a scalar expression, use execute", NAME);
+		}
+		auto &target = *Convert(result);
+		exec.CheckResult(target, NAME);
+		auto &state = *exec.state;
+		auto &function = state.functions[0];
+		Vector state_vector(Value::POINTER(CastPointerToValue(state.aggregate_data[0].get())), count_t(1));
+		Vector computed(exec.ReturnType(), 1);
+		AggregateFinalizeInputData input_data(function, state.bind_data[0].get(), *exec.allocator);
+		function.GetStateFinalizeCallback()(state_vector, input_data, computed, 1, 0);
+		FlatVector::SetSize(computed, count_t(1));
+		target.Reference(computed);
+		exec.ResetAggregate();
+	});
+}

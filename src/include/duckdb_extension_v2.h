@@ -2521,6 +2521,25 @@ typedef struct {
 	 idx_t *column, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_data_source_init_global_get_filter_count)
 	(duckdb_v2_data_source_init_global_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_create)
+	(duckdb_v2_factory_handle factory, const char *expression, idx_t expression_length, const char *const *input_names,
+	 const idx_t *input_name_lengths, const duckdb_v2_logical_type_handle *input_types, idx_t input_count,
+	 duckdb_v2_expression_executor_handle *executor, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_expression_executor_destroy)(duckdb_v2_expression_executor_handle *executor);
+	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_execute)
+	(duckdb_v2_expression_executor_handle executor, duckdb_v2_data_chunk_handle input, duckdb_v2_vector_handle result,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_finalize)
+	(duckdb_v2_expression_executor_handle executor, duckdb_v2_vector_handle result, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_get_kind)
+	(duckdb_v2_expression_executor_handle executor, DUCKDB_V2_EXPRESSION_EXECUTOR_KIND *kind,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_get_return_type)
+	(duckdb_v2_expression_executor_handle executor, duckdb_v2_logical_type_handle *type,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_update)
+	(duckdb_v2_expression_executor_handle executor, duckdb_v2_data_chunk_handle input,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_file_compressor_compress_block)
 	(duckdb_v2_file_compressor_handle compressor, const uint8_t *data, idx_t size, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_file_compressor_set_level)
@@ -5798,6 +5817,27 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_data_source_init_global_get_filter_count                                                             \
 	duckdb_ext_api.duckdb_v2_data_source_init_global_get_filter_count
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_expression_executor_create duckdb_ext_api.duckdb_v2_expression_executor_create
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_expression_executor_destroy duckdb_ext_api.duckdb_v2_expression_executor_destroy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_expression_executor_execute duckdb_ext_api.duckdb_v2_expression_executor_execute
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_expression_executor_finalize duckdb_ext_api.duckdb_v2_expression_executor_finalize
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_expression_executor_get_kind duckdb_ext_api.duckdb_v2_expression_executor_get_kind
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_expression_executor_get_return_type duckdb_ext_api.duckdb_v2_expression_executor_get_return_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_expression_executor_update duckdb_ext_api.duckdb_v2_expression_executor_update
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_file_compressor_compress_block duckdb_ext_api.duckdb_v2_file_compressor_compress_block
