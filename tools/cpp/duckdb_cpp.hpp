@@ -144,6 +144,9 @@ class Extension;
 class Stats;
 class ObjectCache;
 class CryptoProvider;
+class Cipher;
+enum class CryptoCipher : uint8_t;
+enum class CryptoMode : uint8_t;
 
 //----------------------------------------------------------------------------------------------------------------------
 // Internal Implementation Details
@@ -737,6 +740,19 @@ public:
 
 	/// The object cache of the database this context belongs to. Borrowed, and valid only while the context is.
 	auto GetObjectCache() const -> ObjectCache;
+
+	/// Creates a stream of a cipher on the crypto provider of the database this context belongs to, e.g. to decrypt
+	/// what a file holds. Decrypting works with the built-in provider; encrypting needs a provider DuckDB considers
+	/// secure (see `CryptoProvider`). Unstable API.
+	/// @param key The key, 16, 24 or 32 bytes. Copied, and wiped when the cipher is destroyed.
+	/// @throws InvalidInputException When the key length is not supported.
+	/// @throws Exception When the database has no provider that may encrypt.
+	auto CreateCipher(CryptoCipher cipher, CryptoMode mode, const uint8_t *key, idx_t key_length) const -> Cipher;
+
+	/// Fills `out` with cryptographically secure random bytes from the crypto provider of the database this context
+	/// belongs to, e.g. for IVs. Unstable API.
+	/// @throws Exception When the database has no provider DuckDB considers secure.
+	auto RandomBytes(uint8_t *out, idx_t length) const -> void;
 
 	/// The factory values, types and data chunks are created through in this context.
 	auto GetFactory() -> Factory & {
@@ -1664,6 +1680,12 @@ public:
 	/// @throws InvalidInputException When the provider is null.
 	/// @throws Exception When the database already has a provider.
 	auto RegisterCryptoProvider(std::unique_ptr<CryptoProvider> provider) -> void;
+	/// Creates a stream of a cipher on the crypto provider of this database; see `Context::CreateCipher`. Unstable
+	/// API.
+	auto CreateCipher(CryptoCipher cipher, CryptoMode mode, const uint8_t *key, idx_t key_length) const -> Cipher;
+	/// Fills `out` with cryptographically secure random bytes from the crypto provider of this database; see
+	/// `Context::RandomBytes`. Unstable API.
+	auto RandomBytes(uint8_t *out, idx_t length) const -> void;
 
 	/// The file system of this database, with its GLOBAL settings and secrets. Borrowed, and valid only while the
 	/// instance is.
@@ -1730,6 +1752,36 @@ public:
 	    -> std::unique_ptr<Cipher> = 0;
 	/// Fills a buffer with cryptographically secure random bytes.
 	virtual void RandomBytes(uint8_t *out, idx_t length) = 0;
+};
+
+/// A stream of a cipher on the crypto provider of a database, created with `Context::CreateCipher` or
+/// `Instance::CreateCipher`: initialized once with `Init`, fed with `Update`, and completed with `Finalize`. Once a
+/// call fails in the provider, every later call throws. Not safe for concurrent use. Unstable API.
+class Cipher final : public detail::Handle<Cipher> {
+	friend detail::HandleFactory;
+
+public:
+	Cipher(Cipher &&) noexcept = default;
+	Cipher &operator=(Cipher &&) noexcept = default;
+	/// Wipes the copy of the key.
+	~Cipher() override;
+
+	/// Starts the stream: AES-GCM takes a 12-byte IV and optional additional authenticated data, AES-CTR a 16-byte IV
+	/// and none. May be called once.
+	/// @throws InvalidInputException When the IV length does not fit the cipher, or on a second call.
+	auto Init(const uint8_t *iv, idx_t iv_length, const uint8_t *aad = nullptr, idx_t aad_length = 0) -> void;
+	/// Processes the next bytes of the stream; `in` and `out` may be the same buffer. A decrypted AES-GCM stream must
+	/// not be trusted before `Finalize` succeeds.
+	/// @param out_capacity At least `in_length`.
+	/// @return The number of bytes written to `out`.
+	auto Update(const uint8_t *in, idx_t in_length, uint8_t *out, idx_t out_capacity) -> idx_t;
+	/// Completes the stream. AES-GCM encryption writes the 16-byte tag to `tag`; decryption verifies it, and throws
+	/// when it does not match, e.g. for a wrong key. AES-CTR takes no tag: `tag` null and `tag_length` 0.
+	/// @throws InvalidInputException When the tag does not match, or its length does not fit the cipher.
+	auto Finalize(uint8_t *tag, idx_t tag_length) -> void;
+
+private:
+	explicit Cipher(void *impl);
 };
 
 /// The extension being loaded, handed to its load entry point.
