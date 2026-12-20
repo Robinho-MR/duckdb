@@ -306,7 +306,7 @@ unique_ptr<ColumnWriter> ColumnWriter::CreateWriterRecursive(ClientContext &cont
 		if (is_shredded) {
 			auto &typed_value_type = shredding_type->type;
 			child_types.emplace_back("typed_value",
-			                         VariantColumnWriter::TransformTypedValueRecursive(typed_value_type));
+			                         ParquetVariantConversion::TransformTypedValue(typed_value_type));
 		}
 
 		//! Construct the column schema

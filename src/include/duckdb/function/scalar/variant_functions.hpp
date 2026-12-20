@@ -135,4 +135,34 @@ struct VariantKeysFun {
 	static ScalarFunctionSet GetFunctions();
 };
 
+struct VariantToParquetVariantFun {
+	static constexpr const char *Name = "variant_to_parquet_variant";
+	static constexpr const char *Parameters = "variant::VARIANT\001variant::VARIANT,shredding::VARCHAR";
+	static constexpr const char *Description = "Encodes the `variant` as a Parquet Variant: a `STRUCT(metadata BLOB, value BLOB)` in the binary Variant encoding of the Parquet specification.\001Encodes the `variant` as a Parquet Variant shredded into the type `shredding`: the values that have that type are stored in a `typed_value` field, the others in the binary `value` field.";
+	static constexpr const char *Example = "variant_to_parquet_variant(42::VARIANT)\001variant_to_parquet_variant({'a': 42}::VARIANT, 'STRUCT(a INTEGER)')";
+	static constexpr const char *Categories = "variant\001variant";
+
+	static ScalarFunctionSet GetFunctions();
+};
+
+struct VariantFromParquetVariantFun {
+	static constexpr const char *Name = "variant_from_parquet_variant";
+	static constexpr const char *Parameters = "parquet_variant";
+	static constexpr const char *Description = "Decodes a Parquet Variant, a `STRUCT(metadata BLOB, value BLOB[, typed_value])` that may be shredded, into a VARIANT. The inverse of `variant_to_parquet_variant`.";
+	static constexpr const char *Example = "variant_from_parquet_variant(variant_to_parquet_variant(42::VARIANT))";
+	static constexpr const char *Categories = "variant";
+
+	static ScalarFunction GetFunction();
+};
+
+struct VariantBytesToVariantFun {
+	static constexpr const char *Name = "variant_bytes_to_variant";
+	static constexpr const char *Parameters = "blob";
+	static constexpr const char *Description = "Decodes a binary Parquet Variant value, the metadata followed by the value, into a VARIANT.";
+	static constexpr const char *Example = "variant_bytes_to_variant('\\x01\\x00\\x00\\x0C\\x2A'::BLOB)";
+	static constexpr const char *Categories = "variant";
+
+	static ScalarFunction GetFunction();
+};
+
 } // namespace duckdb

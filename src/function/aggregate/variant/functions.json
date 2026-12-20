@@ -1,0 +1,10 @@
+[
+    {
+        "name": "variant_shredding_type",
+        "parameters": "variant",
+        "description": "Returns the type the VARIANT values are best shredded into, as accepted by the Parquet SHREDDING option, or 'VARIANT' when they are not worth shredding. Returns NULL when there are no rows.",
+        "example": "variant_shredding_type(v)",
+        "categories": ["variant"],
+        "type": "aggregate_function"
+    }
+]

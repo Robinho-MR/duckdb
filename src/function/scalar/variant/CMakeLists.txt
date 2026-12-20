@@ -11,6 +11,7 @@ add_library_unity(
   variant_keys.cpp
   variant_typeof.cpp
   variant_normalize.cpp
+  variant_parquet.cpp
   variant_path_function.cpp
   variant_structure.cpp
   variant_type.cpp

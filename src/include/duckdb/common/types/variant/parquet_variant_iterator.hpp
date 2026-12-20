@@ -21,6 +21,8 @@
 namespace duckdb {
 
 struct VariantBuilder;
+class Allocator;
+class DataChunk;
 
 //! A "group" in the Parquet shredded VARIANT layout: STRUCT(value BLOB, [typed_value <T>]).
 //! The recursive view builds the (type-specific) VectorIterators of the group tree once, so each layer
@@ -266,6 +268,18 @@ public:
 	//! struct<metadata BLOB, value BLOB[, typed_value ...]>. This is 'variant_to_parquet_variant's
 	//! conversion, and also the storage of the arrow.parquet.variant canonical extension type.
 	DUCKDB_API static void ToParquetVariant(const Vector &variant, idx_t count, Vector &result);
+
+	//! Convert Parquet Variant values - the 'metadata' blobs and the STRUCT(value BLOB[, typed_value ...]) 'group' -
+	//! into the VARIANT 'result'. This is 'variant_from_parquet_variant's conversion. 'buffer' holds the converted data
+	//! 'result' references, and is reused by the next call (allocated with 'allocator' when it does not fit)
+	DUCKDB_API static void FromParquetVariant(Vector &metadata, Vector &group, Vector &result, idx_t count,
+	                                          Allocator &allocator, DataChunk &buffer);
+
+	//! The Parquet Variant layout struct<metadata BLOB, value BLOB[, typed_value ...]>, with the 'typed_value' of
+	//! 'shredding' (none for no, a VARIANT or a NULL 'shredding')
+	DUCKDB_API static LogicalType GetParquetVariantType(optional_ptr<const LogicalType> shredding = nullptr);
+	//! The 'typed_value' column of shredded 'type': every OBJECT field and ARRAY element is a (value, typed_value)
+	DUCKDB_API static LogicalType TransformTypedValue(const LogicalType &type);
 };
 
 } // namespace duckdb
