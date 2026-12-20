@@ -634,7 +634,9 @@ StatsFields TransformParquetStatistics(Factory &factory, const ParquetColumnSche
 	case LogicalTypeId::BLOB:
 	case LogicalTypeId::VARCHAR: {
 		const bool is_varchar = schema.TypeId() == LogicalTypeId::VARCHAR;
-		if (is_varchar && options.utf8_validation != ParquetUtf8Validation::STRICT_UTF8) {
+		// JSON is validated but never repaired, so its bounds hold
+		const bool is_json = is_varchar && schema.GetType().GetName() == "JSON";
+		if (is_varchar && !is_json && options.utf8_validation != ParquetUtf8Validation::STRICT_UTF8) {
 			// a repaired value can lie below the minimum or above the maximum of the stored bytes
 			break;
 		}
