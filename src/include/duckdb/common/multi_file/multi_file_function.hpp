@@ -129,12 +129,14 @@ public:
 		MultiFileReader::AddParameters(*this, parameters);
 	}
 
-	//! The partitions of the scan from the row counts the open options of its files give - empty if they do not
+	//! The partitions of the scan from the row counts (and exact column statistics) the open options of its files
+	//! give - empty if they do not
 	static vector<PartitionStatistics> MultiFileGetPartitionStats(ClientContext &context,
 	                                                              GetPartitionStatsInput &input) {
 		vector<PartitionStatistics> result;
 		auto &bind_data = input.bind_data->Cast<MultiFileBindData>();
-		MultiFileFileValues::TryGetRowCountPartitionStats(*bind_data.file_list, result);
+		MultiFileFileValues::TryGetRowCountPartitionStats(context, *bind_data.file_list, bind_data.names,
+		                                                  bind_data.types, result);
 		return result;
 	}
 
