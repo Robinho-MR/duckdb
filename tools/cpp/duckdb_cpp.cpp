@@ -2820,6 +2820,17 @@ void Value::GetDecimal(int128_t &out, uint32_t width, uint32_t scale) const {
 	out = FromC(payload);
 }
 
+auto Value::GetGeometry() const -> GeometryRef {
+	const auto id = GetLogicalType().GetTypeId();
+	if (id != LogicalTypeId::GEOMETRY && id != LogicalTypeId::GEOGRAPHY) {
+		throw InvalidInputException("Value::GetGeometry: the value is not a GEOMETRY or GEOGRAPHY");
+	}
+	const char *payload = nullptr;
+	idx_t payload_length = 0;
+	CheckedAPICall(duckdb_v2_value_get_blob, handle(), &payload, &payload_length);
+	return GeometryRef {std::string_view(payload, payload_length)};
+}
+
 auto Value::GetDecimal() const -> RuntimeDecimal {
 	duckdb_v2_hugeint_t payload {};
 	RuntimeDecimal result {};
@@ -3155,6 +3166,13 @@ auto Vector::GetLogicalType() const -> LogicalType {
 	duckdb_v2_logical_type_handle type = nullptr;
 	CheckedAPICall(duckdb_v2_vector_get_logical_type, handle(), &type);
 	return detail::HandleFactory::Make<LogicalType>(type);
+}
+
+auto detail::CheckGeometryVector(const Vector &vec) -> void {
+	const auto id = vec.GetLogicalType().GetTypeId();
+	if (id != LogicalTypeId::GEOMETRY && id != LogicalTypeId::GEOGRAPHY) {
+		throw InvalidInputException("the vector is not a GEOMETRY or GEOGRAPHY vector");
+	}
 }
 
 auto Vector::GetSize() const -> idx_t {

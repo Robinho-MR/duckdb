@@ -2803,6 +2803,14 @@ struct uuid_t {
 	}
 };
 
+/// GEOMETRY or GEOGRAPHY: a geometry as well-known binary, borrowed. The engine keeps it little-endian ISO WKB in a
+/// normalized form (byte order 1 throughout, ISO type codes for Z / M / ZM, no SRID or EWKB flags), and a writer must
+/// write that form: a debug build verifies the results of scalar functions. The coordinate reference system is part of
+/// the type, not of the bytes. Unstable API.
+struct GeometryRef {
+	std::string_view wkb;
+};
+
 //----------------------------------------------------------------------------------------------------------------------
 // Value
 //----------------------------------------------------------------------------------------------------------------------
@@ -2874,6 +2882,11 @@ public:
 	/// @throws Exception When the value is NULL or not a DECIMAL, or when the backing integer of a DECIMAL wider than
 	/// 38 digits does not fit in 128 bits; `Get<bignum_t>()` reads the backing integer of any wide DECIMAL exactly.
 	auto GetDecimal() const -> RuntimeDecimal;
+
+	/// Reads a GEOMETRY or GEOGRAPHY value.
+	/// @return The WKB, borrowed from this value and valid as long as it is.
+	/// @throws Exception When the value is NULL or not a GEOMETRY or GEOGRAPHY.
+	auto GetGeometry() const -> GeometryRef;
 
 	/// A NULL of the given type.
 	/// @param factory The factory to create the value with.
@@ -3562,7 +3575,7 @@ public:
 
 	/// Borrows this vector's string heap, to write bytes whose placement is decided separately -- deduplicating,
 	/// scattering, reordering. For a straightforward fill prefer `AssignString`.
-	/// @return The heap. The vector must be of a string-backed type such as VARCHAR, BLOB, BIT or BIGNUM.
+	/// @return The heap. The vector must be of a string-backed type such as VARCHAR, BLOB, BIT, BIGNUM or GEOMETRY.
 	auto GetHeap() -> Arena;
 
 	/// Copies bytes into the vector's heap and places the string value with `SetString`.
@@ -10369,6 +10382,10 @@ inline auto ReadableView(const Vector &vec) -> VectorView {
 	return vec.GetView();
 }
 
+/// @internal
+/// Throws InvalidInputException unless the vector is a GEOMETRY or GEOGRAPHY vector.
+auto CheckGeometryVector(const Vector &vec) -> void;
+
 } // namespace detail
 
 /// Reads the rows of a vector as `T`, in the forms `ScalarExecutor` takes (see there). The primary template covers the
@@ -10416,6 +10433,33 @@ public:
 	}
 
 private:
+	VectorView view;
+};
+
+/// Reads the WKB of a GEOMETRY or GEOGRAPHY row in place.
+template <>
+class VectorReader<GeometryRef> {
+public:
+	/// @throws InvalidInputException Unless the vector is a GEOMETRY or GEOGRAPHY vector.
+	explicit VectorReader(const Vector &vec) : view(CheckedView(vec)) {
+	}
+	bool AllValid() const {
+		return view.AllValid();
+	}
+	bool IsValid(idx_t row) const {
+		return view.IsValid(row);
+	}
+	/// The WKB of a row, borrowed from the vector.
+	GeometryRef Get(idx_t row) const {
+		return GeometryRef {view.Data<blob_t>()[view.SelAt(row)].view()};
+	}
+
+private:
+	static auto CheckedView(const Vector &vec) -> VectorView {
+		detail::CheckGeometryVector(vec);
+		return detail::ReadableView(vec);
+	}
+
 	VectorView view;
 };
 
@@ -10572,6 +10616,42 @@ template <>
 class VectorWriter<std::string> : public VectorWriter<std::string_view> {
 public:
 	using VectorWriter<std::string_view>::VectorWriter;
+};
+
+/// Copies the WKB of a GEOMETRY or GEOGRAPHY row into the vector's heap. The bytes must be WKB in the engine's
+/// normalized form (see `GeometryRef`); they are not checked here.
+template <>
+class VectorWriter<GeometryRef> {
+public:
+	/// @throws InvalidInputException Unless the vector is a GEOMETRY or GEOGRAPHY vector.
+	VectorWriter(Vector &vec, idx_t count)
+	    : vec(vec), count(count), heap(CheckedHeap(vec)), data(vec.GetDataMutable<blob_t>()) {
+	}
+	void Set(idx_t row, GeometryRef value) {
+		data[row] = heap.AddBlob(value.wkb);
+	}
+	void SetNull(idx_t row) {
+		Mask().SetInvalid(row);
+	}
+
+private:
+	static auto CheckedHeap(Vector &vec) -> Arena {
+		detail::CheckGeometryVector(vec);
+		return vec.GetHeap();
+	}
+	ValidityMask &Mask() {
+		if (!mask.words) {
+			mask = vec.GetValidityMutable();
+			mask.SetAllValid(count);
+		}
+		return mask;
+	}
+
+	Vector &vec;
+	idx_t count;
+	Arena heap;
+	blob_t *data;
+	ValidityMask mask {nullptr};
 };
 
 template <class T>

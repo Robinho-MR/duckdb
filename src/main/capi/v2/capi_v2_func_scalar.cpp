@@ -3,12 +3,17 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/common/limits.hpp"
+#include "duckdb/common/types/geometry.hpp"
+#include "duckdb/common/types/string_heap.hpp"
+#include "duckdb/common/vector/vector_iterator.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/optimizer/statistics_propagator.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+
+#include <cstring>
 
 namespace duckdb::capiv2 {
 
@@ -427,6 +432,33 @@ static auto CV2ScalarInit(ExpressionState &state, const BoundFunctionExpression 
 	                          state.HasClientContext() ? &state.GetClientContext() : nullptr);
 }
 
+#ifdef DEBUG
+//! Throws unless every valid row of a GEOMETRY or GEOGRAPHY result is WKB in the engine's normalized form
+static void VerifyGeometryResult(const BoundScalarFunction &function, const DataChunk &input, const Vector &result) {
+	const auto id = result.GetType().id();
+	if ((id != LogicalTypeId::GEOMETRY && id != LogicalTypeId::GEOGRAPHY) || result.size() != input.size()) {
+		return;
+	}
+	const auto vector_type = result.GetVectorType();
+	if (vector_type != VectorType::FLAT_VECTOR && vector_type != VectorType::CONSTANT_VECTOR &&
+	    vector_type != VectorType::DICTIONARY_VECTOR) {
+		return;
+	}
+	StringHeap heap;
+	for (auto entry : result.ValidValues<string_t>()) {
+		const auto &wkb = entry.GetValue();
+		string_t normalized;
+		if (!Geometry::FromBinary(wkb, normalized, heap, false) || normalized.GetSize() != wkb.GetSize() ||
+		    memcmp(normalized.GetData(), wkb.GetData(), wkb.GetSize()) != 0) {
+			throw InvalidInputException(
+			    "Scalar function %s wrote a %s in row %llu that is not little-endian ISO WKB in "
+			    "the engine's normalized form",
+			    function.GetName(), result.GetType().ToString(), entry.GetIndex());
+		}
+	}
+}
+#endif
+
 static auto CV2ScalarExec(DataChunk &input, ExpressionState &state, Vector &result) -> void {
 	auto &expr = state.expr.Cast<BoundFunctionExpression>();
 	CV2ErrorInfo err = {};
@@ -436,6 +468,9 @@ static auto CV2ScalarExec(DataChunk &input, ExpressionState &state, Vector &resu
 		err.ThrowAsException();
 	}
 	FlatVector::DropAllValidMasks(result);
+#ifdef DEBUG
+	VerifyGeometryResult(expr.Function(), input, result);
+#endif
 }
 
 static auto CV2ScalarStats(ClientContext &context, FunctionStatisticsInput &input) -> unique_ptr<BaseStatistics> {

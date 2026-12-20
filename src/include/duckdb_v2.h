@@ -10355,8 +10355,15 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vector_get_logical_type(duckdb_v2_vector_
  *
  * Populates out_view with borrowed pointers, valid until the owning chunk is destroyed. view.data addresses the
  * vector's elements, to be cast to the layout its logical type implies: a typed leaf array for the primitives,
- * hugeint_t / uhugeint_t / interval_t for those kinds, bytes for VARCHAR / BLOB / BIT / BIGNUM, list_entry for LIST and
- * MAP, and nothing at all for ARRAY / STRUCT / UNION, whose data lives in their children.
+ * hugeint_t / uhugeint_t / interval_t for those kinds, bytes for VARCHAR / BLOB / BIT / BIGNUM / GEOMETRY / GEOGRAPHY,
+ * list_entry for LIST and MAP, and nothing at all for ARRAY / STRUCT / UNION, whose data lives in their children.
+ *
+ * A GEOMETRY or GEOGRAPHY element holds the geometry as well-known binary (WKB) in the form the engine normalizes it
+ * to: little-endian (byte order 1) in every nested geometry, ISO type codes (Z adds 1000, M 2000, ZM 3000), no SRID and
+ * no EWKB flags, and no trailing bytes. The coordinate reference system is part of the logical type only. Such a vector
+ * is written like a BLOB one, through vector_get_data_mutable and vector_get_arena, and a writer must write that
+ * normalized form: debug builds verify the GEOMETRY and GEOGRAPHY results of scalar functions. To produce it from other
+ * WKB, cast a BLOB to GEOMETRY, which normalizes.
  *
  * DECIMAL and ENUM are typed leaf arrays too, over a storage tier that follows from the type; both mappings are
  * contract. A DECIMAL of width `<= 4` stores int16, `<= 9` int32, `<= 18` int64, and `<= 38` int128, boundaries
@@ -10429,7 +10436,7 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vector_set_size(duckdb_v2_vector_handle v
  *
  * The total fallback reader. It reads any logical row of any vector representation without flattening — FLAT, CONSTANT,
  * DICTIONARY, and the compressed kinds the view getter rejects — and covers every type kind, including those with no
- * committed view layout (today VARIANT and GEOMETRY), where it is the only way to reach a cell.
+ * committed view layout (today VARIANT), where it is the only way to reach a cell.
  *
  * Each call allocates one owned value, which makes this a single-cell bridge rather than a per-row loop primitive; use
  * vector_get_view on hot paths. The row index is logical and bounds-checked against vector_get_size. The returned value
@@ -10453,10 +10460,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vector_get_value(duckdb_v2_vector_handle 
 /*!
  * Writes one cell of a FLAT vector from a value.
  *
- * The total fallback writer. It covers every type kind, including those with no committed view layout (today VARIANT
- * and GEOMETRY), where it is the only way to write a cell. The value is borrowed and copied in, then cast to the
- * vector's type through the non-strict default cast; a cast failure surfaces from the call. A NULL value clears the
- * row's validity.
+ * The total fallback writer. It covers every type kind, including those with no committed view layout (today VARIANT),
+ * where it is the only way to write a cell. The value is borrowed and copied in, then cast to the vector's type through
+ * the non-strict default cast; a cast failure surfaces from the call. A NULL value clears the row's validity.
  *
  * Requires a FLAT vector: constant, dictionary, and compressed representations are not row-addressable, so call
  * vector_flatten first. Each call performs one value write, which makes this a single-cell bridge rather than a per-row
@@ -10793,9 +10799,10 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vector_constant_set_valid(duckdb_v2_vecto
 /*!
  * Borrows a string-backed vector's arena for writing.
  *
- * Allocates the arena on first use. Valid for VARCHAR, BLOB, BIT, and BIGNUM vectors, and returns ERROR_INPUT_INVALID
- * for anything else. This call is the single string-ness check, which is why arena_allocate itself performs none. The
- * arena is borrowed — never destroy it — and stays valid until the vector is flattened, reallocated, or destroyed.
+ * Allocates the arena on first use. Valid for VARCHAR, BLOB, BIT, BIGNUM, GEOMETRY and GEOGRAPHY vectors, and returns
+ * ERROR_INPUT_INVALID for anything else. This call is the single string-ness check, which is why arena_allocate itself
+ * performs none. The arena is borrowed — never destroy it — and stays valid until the vector is flattened, reallocated,
+ * or destroyed.
  *
  * history:
  * - unstable: v2.0.0
@@ -18685,8 +18692,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_value_get_varchar(duckdb_v2_value_handle 
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
- * Returns the value as a byte string: a BLOB, or the storage bytes of a BIT, a BIGNUM, or a DECIMAL wider than 38
- * digits (the BIGNUM storage of its unscaled value, for bignum_decode).
+ * Returns the value as a byte string: a BLOB, the WKB of a GEOMETRY or GEOGRAPHY in the normalized form vector_get_view
+ * describes, or the storage bytes of a BIT, a BIGNUM, or a DECIMAL wider than 38 digits (the BIGNUM storage of its
+ * unscaled value, for bignum_decode).
  *
  * The string is borrowed from the value and stays valid until the value is destroyed. That borrow is why this getter
  * does not convert: a converted copy would not outlive the call. A value of any other type id, and a NULL value, return
