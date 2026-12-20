@@ -50,6 +50,9 @@ struct PreparedRowGroup {
 	duckdb_parquet::RowGroup row_group;
 	vector<unique_ptr<ColumnWriterState>> states;
 	idx_t fallback_filter_bytes_remaining = 0;
+	//! The shredding of each column the states were written with, set when the file has VARIANT columns: a row
+	//! group can be flushed into another file than the one it was prepared for
+	vector<std::optional<string>> variant_shredding;
 };
 
 struct ParquetBloomFilterEntry {
@@ -287,6 +290,8 @@ private:
 	void InitializeColumnWriters();
 	//! Picks the shredding of the VARIANT columns that have none from the row group, and finalizes the schema
 	void AnalyzeVariantColumns(cxx::ColumnDataCollection &buffer);
+	//! Picks the shredding of a file from the first row group flushed into it, when it was prepared for another file
+	void InitializeFromPreparedRowGroup(const PreparedRowGroup &prepared);
 	//! The row group with its VARIANT columns converted into Parquet Variant groups
 	cxx::ColumnDataCollection TransformVariantColumns(cxx::ColumnDataCollection &buffer);
 	//! The type column col_idx is written as

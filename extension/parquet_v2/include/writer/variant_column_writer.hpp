@@ -33,6 +33,10 @@ public:
 	}
 	//! Sets the type the values are shredded into, as variant_shredding_type gives it
 	void SetShredding(string shredding_p);
+	//! The type the values are shredded into, unset until it is picked
+	const std::optional<string> &Shredding() const {
+		return shredding;
+	}
 	//! The type the column is converted into: STRUCT(metadata BLOB, value BLOB[, typed_value])
 	const LogicalType &TransformedType() const {
 		return transformed_type;

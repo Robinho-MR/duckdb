@@ -1593,6 +1593,11 @@ void ParquetWriter::PrepareRowGroup(cxx::ColumnDataCollection &buffer, PreparedR
 	if (has_variant_columns) {
 		AnalyzeVariantColumns(buffer);
 		transformed.emplace(TransformVariantColumns(buffer));
+		for (auto &column_writer : column_writers) {
+			result.variant_shredding.push_back(column_writer->Type().id() == LogicalTypeId::VARIANT
+			                                       ? column_writer->Cast<VariantColumnWriter>().Shredding()
+			                                       : std::nullopt);
+		}
 	}
 	auto &data = transformed ? *transformed : buffer;
 	const auto row_count = data.GetRowCount();
@@ -1722,6 +1727,31 @@ static void ValidateColumnOffsets(const string &filename, idx_t file_length, con
 	}
 }
 
+void ParquetWriter::InitializeFromPreparedRowGroup(const PreparedRowGroup &prepared) {
+	auto &shredding = prepared.variant_shredding;
+	if (shredding.empty()) {
+		return;
+	}
+	D_ASSERT(shredding.size() == column_writers.size());
+	const bool initialize = file_meta_data.schema.empty();
+	for (idx_t col_idx = 0; col_idx < column_writers.size(); col_idx++) {
+		auto &column_writer = *column_writers[col_idx];
+		if (column_writer.Type().id() != LogicalTypeId::VARIANT) {
+			continue;
+		}
+		auto &variant_writer = column_writer.Cast<VariantColumnWriter>();
+		if (initialize && variant_writer.NeedsAnalysis()) {
+			variant_writer.SetShredding(*shredding[col_idx]);
+		} else if (variant_writer.Shredding() != shredding[col_idx]) {
+			throw InternalException(
+			    "A row group prepared with another VARIANT shredding was flushed into a Parquet file");
+		}
+	}
+	if (initialize) {
+		InitializeSchemaElements();
+	}
+}
+
 void ParquetWriter::FlushRowGroup(PreparedRowGroup &prepared) {
 	lock_guard<mutex> glock(lock);
 	auto &row_group = prepared.row_group;
@@ -1729,6 +1759,7 @@ void ParquetWriter::FlushRowGroup(PreparedRowGroup &prepared) {
 	if (states.empty()) {
 		throw InternalException("Attempting to flush a row group with no rows");
 	}
+	InitializeFromPreparedRowGroup(prepared);
 	row_group.file_offset = NumericCast<int64_t>(total_written);
 	for (idx_t col_idx = 0; col_idx < states.size(); col_idx++) {
 		auto write_state = std::move(states[col_idx]);
