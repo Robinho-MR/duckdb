@@ -822,8 +822,8 @@ functions:
       `MAP(VARCHAR, VARCHAR)` and `extra_info` `MAP(VARCHAR, VARIANT)`. The column count is then 7 and the identity
       count 0, `[[vcatalog_table_modify_begin_set_column_type]]` applies to these positions, e.g. to receive
       `extra_info` as `MAP(VARCHAR, VARCHAR)`, and `[[vcatalog_table_modify_begin_get_column_index]]` fails for them.
-      The statement reports the sum of the `count` of the files, unless the finalize callback sets another row count. A
-      partitioned write can report files of 0 rows, which the implementation may remove.
+      The statement reports the sum of the `count` of the files, unless the finalize callback sets another row count.
+      DuckDB removes a file of 0 rows, e.g. of a rotated write without rows, instead of reporting it.
     parameters:
       info:
         type: vcatalog_table_modify_begin_info
@@ -1144,6 +1144,32 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_table_modify_sink_holds_rows:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Retrieves whether the batch of an insert that writes files (see `[[vcatalog_table_modify_begin_writes_files]]`)
+      holds the rows of the insert instead of one row per file written: every column of the table in table order, in the
+      types of the table. That is the case only for an insert of at most the rows of
+      `[[vcatalog_table_modify_plan_set_inline_row_limit]]`, which writes no file; such rows arrive after every file
+      batch, before the finalize callback, and in a parallel modification on one thread with a local state of its own.
+      False for every other batch.
+    parameters:
+      info:
+        type: vcatalog_table_modify_sink_info
+        description: The info handle.
+      holds_rows:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the batch holds rows.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_table_modify_sink_add_task:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-17"]
@@ -1289,6 +1315,35 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_table_modify_plan_get_table_name:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Retrieves the name of the table the rows are inserted into: the table a `CREATE TABLE ... AS` creates, which does
+      not exist yet, or the table of an `INSERT` or an action of a `MERGE INTO`. The name is borrowed and valid only for
+      the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_table_modify_plan_info
+        description: The info handle.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_table_modify_plan_write_files:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-18"]
@@ -1346,8 +1401,13 @@ functions:
       `FIELD_IDS`, `COMPRESSION` or `ENCRYPTION_CONFIG` of parquet. Options that name columns name write columns.
       Because the value is a value rather than SQL text, a secret such as an encryption key appears in no query text.
       DuckDB checks the options once the plan callback returns, and fails the statement on an unknown option or a value
-      of the wrong type. `RETURN_STATS` is implied; fails for `RETURN_FILES`, `RETURN_STATS`, `RETURN_COLUMN_TYPES`,
-      `PARTITION_PATH` and `FORMAT`.
+      of the wrong type. `RETURN_STATS` is implied; fails for `RETURN_FILES`, `RETURN_STATS`, `RETURN_COLUMN_TYPES` and
+      `FORMAT`.
+
+      `PARTITION_PATH`, which `COPY ... TO` takes as an expression, takes the SQL text of the expression as a `VARCHAR`,
+      e.g. `'part-' || left(md5(region), 8)`: it names the directory of each partition from the partition columns, in
+      place of the `column=value` directories of hive partitioning, while the partition values of each file still reach
+      the sink callback. Setting it again replaces it. Fails if the text does not parse.
     parameters:
       info:
         type: vcatalog_table_modify_plan_info
@@ -1443,6 +1503,30 @@ functions:
         type: idx
         description: The length of `order_by` in bytes. `order_by` must be valid UTF-8, need not be null-terminated, and
           may be NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_plan_set_inline_row_limit:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Lets an insert of few rows skip the files: when the insert has at most `limit` rows, DuckDB writes no file and the
+      sink callback receives the rows themselves, every column of the table in table order and in the types of the
+      table, see `[[vcatalog_table_modify_sink_holds_rows]]`. An insert of more rows writes all of them to files as
+      declared. The rows are counted after the sort of `[[vcatalog_table_modify_plan_set_order_by]]`, and arrive in its
+      order. 0, the default, turns it off. Applies only to a write declared with
+      `[[vcatalog_table_modify_plan_write_files]]`; the statement fails once the plan callback returns otherwise.
+    parameters:
+      info:
+        type: vcatalog_table_modify_plan_info
+        description: The info handle.
+      limit:
+        type: idx
+        description: The highest number of rows the sink callback receives as rows, or 0.
       err:
         type: error_info
         indirection: 1
