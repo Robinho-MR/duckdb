@@ -1109,6 +1109,33 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_column_data_collection_shared_scan_state_
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Initializes a shared scan state that reads only some of the collection's columns.
+ *
+ * Like column_data_collection_shared_scan_state_create, but a scan with this state produces only the columns in
+ * `column_ids`, in that order: the output chunk's column count and types must equal those columns. A column may be
+ * listed more than once. The columns that are not listed are not read, which a client cannot achieve by scanning every
+ * column and ignoring some of them. An empty list, or an id that is not below the collection's column count, is
+ * rejected with ERROR_INPUT_INVALID. The ids are borrowed and copied. Caller owns the returned state and must destroy
+ * it via column_data_collection_shared_scan_state_destroy when done.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param collection The collection to prepare for shared scanning.
+ * @param column_ids An array of `column_id_count` indexes of the collection's columns, in the order the scan produces
+ * them.
+ * @param column_id_count The number of entries in `column_ids`.
+ * @param out_state Receives the new shared scan state handle.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via error_info_destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_column_data_collection_shared_scan_state_create_projected(
+    duckdb_v2_column_data_collection_handle collection, const idx_t *column_ids, idx_t column_id_count,
+    duckdb_v2_column_data_collection_shared_scan_state_handle *out_state, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Destroys a shared scan state handle.
  *
  * Cleans up any resources associated with the shared scan state. After this call, the state handle must not be used
@@ -1168,8 +1195,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_column_data_collection_worker_scan_state_
  * worker-local state for individual progress tracking.
  *
  * Retrieves the next chunk of data from the collection based on the provided shared scan state and worker-local scan
- * state. The output chunk's column count and types must equal the collection's exactly; a mismatch is rejected with
- * INVALID_INPUT.
+ * state. The output chunk's column count and types must equal the columns the shared state scans exactly: all of the
+ * collection's columns, or the projected ones. A mismatch is rejected with INVALID_INPUT.
  *
  * The scan is zero-copy where possible: the output chunk's vectors may reference the collection's buffers, kept alive
  * by the worker scan state. The chunk's data is therefore only valid until the next scan call with the same worker

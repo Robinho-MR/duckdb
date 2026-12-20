@@ -3700,6 +3700,13 @@ auto ColumnDataCollection::CreateSharedScanState() const -> SharedScanState {
 	return detail::HandleFactory::Make<SharedScanState>(state);
 }
 
+auto ColumnDataCollection::CreateSharedScanState(const std::vector<idx_t> &column_ids) const -> SharedScanState {
+	duckdb_v2_column_data_collection_shared_scan_state_handle state = nullptr;
+	CheckedAPICall(duckdb_v2_column_data_collection_shared_scan_state_create_projected, handle(), column_ids.data(),
+	               column_ids.size(), &state);
+	return detail::HandleFactory::Make<SharedScanState>(state);
+}
+
 auto ColumnDataCollection::CreateWorkerScanState() const -> WorkerScanState {
 	duckdb_v2_column_data_collection_worker_scan_state_handle state = nullptr;
 	CheckedAPICall(duckdb_v2_column_data_collection_worker_scan_state_create, handle(), &state);
