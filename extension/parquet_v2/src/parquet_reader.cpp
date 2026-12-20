@@ -2298,13 +2298,13 @@ static string ConversionExpression(const ParquetColumnSchema &schema, const stri
 	const auto element = cxx::RenderQuotedIdentifier("__parquet_element_" + std::to_string(depth));
 	switch (schema.TypeId()) {
 	case LogicalTypeId::LIST:
-		return "list_transform(" + input + ", " + element + " -> " +
+		return "list_transform(" + input + ", lambda " + element + ": " +
 		       ConversionExpression(schema.children[0], element, depth + 1) + ")";
 	case LogicalTypeId::MAP: {
 		auto &entry = schema.children[0];
 		auto key = ConversionExpression(entry.children[0], "struct_extract(" + element + ", 'key')", depth + 1);
 		auto value = ConversionExpression(entry.children[1], "struct_extract(" + element + ", 'value')", depth + 1);
-		return "map_from_entries(list_transform(map_entries(" + input + "), " + element + " -> {'key': " + key +
+		return "map_from_entries(list_transform(map_entries(" + input + "), lambda " + element + ": {'key': " + key +
 		       ", 'value': " + value + "}))";
 	}
 	case LogicalTypeId::STRUCT: {

@@ -175,7 +175,7 @@ TEST_CASE("V2 expression executor: a scalar expression over the input columns", 
 	REQUIRE(Create(fx.factory, inputs, "b || 'it''s'", &executor) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(Execute(fx.factory, executor, input) == std::vector<std::string> {"xit's", "yit's", "NULL"});
 	duckdb_v2_expression_executor_destroy(&executor);
-	REQUIRE(Create(fx.factory, inputs, "list_transform([1, 2], x -> x * a)", &executor) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(Create(fx.factory, inputs, "list_transform([1, 2], lambda x: x * a)", &executor) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(Execute(fx.factory, executor, input) == std::vector<std::string> {"[1, 2]", "[NULL, NULL]", "[3, 6]"});
 	duckdb_v2_expression_executor_destroy(&executor);
 
@@ -197,7 +197,7 @@ TEST_CASE("V2 expression executor: created on several threads of one client", "[
 		threads.emplace_back([&]() {
 			for (idx_t i = 0; i < 25; i++) {
 				duckdb_v2_expression_executor_handle executor = nullptr;
-				if (Create(fx.factory, inputs, "list_transform([a, 2], x -> x * a) || [length(b)]", &executor) ==
+				if (Create(fx.factory, inputs, "list_transform([a, 2], lambda x: x * a) || [length(b)]", &executor) ==
 				    DUCKDB_V2_ERROR_NONE) {
 					created++;
 				} else {
@@ -256,10 +256,10 @@ TEST_CASE("V2 expression executor: what an expression may not contain", "[capi_v
 	RequireCreateFails(fx.factory, inputs, "1; DROP TABLE x", "single expression");
 	RequireCreateFails(fx.factory, inputs, "a +", "syntax error");
 
-	// an input name used twice is ambiguous
+	// an input name used twice fails
 	Inputs twice(fx.factory);
 	twice.names = {"a", "A"};
-	RequireCreateFails(fx.factory, twice, "a", "mbiguous");
+	RequireCreateFails(fx.factory, twice, "a", "duplicate column name");
 
 	// an instance factory has no client to bind with
 	duckdb_v2_factory_handle instance_factory = nullptr;
@@ -275,7 +275,7 @@ TEST_CASE("V2 expression executor: what an expression may not contain", "[capi_v
 TEST_CASE("V2 expression executor: chunks and results must match", "[capi_v2][expression_executor]") {
 	EnvFixture fx;
 	Inputs inputs(fx.factory);
-	InputChunk input(fx.factory, inputs, {"1", "x"}, {"7", "8"});
+	InputChunk input(fx.factory, inputs, {"1", "2"}, {"7", "8"});
 	duckdb_v2_expression_executor_handle executor = nullptr;
 	REQUIRE(Create(fx.factory, inputs, "CAST(b AS INTEGER)", &executor) == DUCKDB_V2_ERROR_NONE);
 
