@@ -2378,6 +2378,9 @@ typedef struct {
 	DUCKDB_V2_ERROR (*duckdb_v2_buffer_pin_destroy)(duckdb_v2_buffer_pin_handle *pin);
 	DUCKDB_V2_ERROR(*duckdb_v2_buffer_pin_get_data)
 	(duckdb_v2_buffer_pin_handle pin, void **data, idx_t *size, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_column_data_collection_shared_scan_state_create_projected)
+	(duckdb_v2_column_data_collection_handle collection, const idx_t *column_ids, idx_t column_id_count,
+	 duckdb_v2_column_data_collection_shared_scan_state_handle *out_state, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_context_buffer_allocate)
 	(duckdb_v2_context_handle context, DUCKDB_V2_MEMORY_TAG tag, idx_t size, duckdb_v2_buffer_block_handle *block,
 	 duckdb_v2_buffer_pin_handle *pin, duckdb_v2_error_info_handle *err);
@@ -3533,6 +3536,8 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_buffer_block_pin = duckdb_v2_buffer_block_pin;
 	result.duckdb_v2_buffer_pin_destroy = duckdb_v2_buffer_pin_destroy;
 	result.duckdb_v2_buffer_pin_get_data = duckdb_v2_buffer_pin_get_data;
+	result.duckdb_v2_column_data_collection_shared_scan_state_create_projected =
+	    duckdb_v2_column_data_collection_shared_scan_state_create_projected;
 	result.duckdb_v2_context_buffer_allocate = duckdb_v2_context_buffer_allocate;
 	result.duckdb_v2_context_crypto_cipher_create = duckdb_v2_context_crypto_cipher_create;
 	result.duckdb_v2_context_crypto_hash = duckdb_v2_context_crypto_hash;

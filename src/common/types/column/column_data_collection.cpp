@@ -1944,7 +1944,10 @@ void ColumnDataCollection::InitializeScan(ColumnDataParallelScanState &state, ve
 
 bool ColumnDataCollection::Scan(ColumnDataParallelScanState &state, ColumnDataLocalScanState &lstate,
                                 DataChunk &result) const {
-	D_ASSERT(result.GetTypes() == types);
+	D_ASSERT(result.ColumnCount() == state.scan_state.column_ids.size());
+	for (idx_t i = 0; i < state.scan_state.column_ids.size(); i++) {
+		D_ASSERT(result.GetTypes()[i] == types[state.scan_state.column_ids[i]]);
+	}
 	result.Reset();
 
 	idx_t chunk_index;

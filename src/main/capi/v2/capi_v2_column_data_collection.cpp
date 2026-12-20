@@ -59,12 +59,11 @@ static void CreateColumnDataCollection(DatabaseInstance &db, const duckdb_v2_log
 
 // The engine append/scan only D_ASSERT the chunk against the collection's
 // types; validate here so a mismatch is refused before anything is copied.
-static void VerifyChunkTypes(const ColumnDataCollection &collection, const DataChunk &chunk,
-                             const char *function_name) {
-	auto &types = collection.Types();
+static void VerifyChunkTypes(const vector<LogicalType> &types, const DataChunk &chunk, const char *function_name,
+                             const char *what) {
 	if (chunk.ColumnCount() != types.size()) {
-		throw InvalidInputException("%s: chunk column count %llu does not match the collection's column count %llu",
-		                            function_name, chunk.ColumnCount(), types.size());
+		throw InvalidInputException("%s: chunk column count %llu does not match the %s column count %llu",
+		                            function_name, chunk.ColumnCount(), what, types.size());
 	}
 	for (idx_t i = 0; i < types.size(); i++) {
 		if (chunk.data[i].GetType() != types[i]) {
@@ -72,6 +71,11 @@ static void VerifyChunkTypes(const ColumnDataCollection &collection, const DataC
 			                            types[i].ToString(), chunk.data[i].GetType().ToString());
 		}
 	}
+}
+
+static void VerifyChunkTypes(const ColumnDataCollection &collection, const DataChunk &chunk,
+                             const char *function_name) {
+	VerifyChunkTypes(collection.Types(), chunk, function_name, "collection's");
 }
 
 } // namespace capiv2
@@ -197,6 +201,34 @@ DUCKDB_V2_ERROR duckdb_v2_column_data_collection_shared_scan_state_create(
 	});
 }
 
+DUCKDB_V2_ERROR duckdb_v2_column_data_collection_shared_scan_state_create_projected(
+    duckdb_v2_column_data_collection_handle collection, const idx_t *column_ids, idx_t column_id_count,
+    duckdb_v2_column_data_collection_shared_scan_state_handle *out_state, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(collection);
+	DUCKDB_CHECK_ARG(out_state);
+	*out_state = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &cdc = *Convert(collection);
+		if (column_id_count == 0 || !column_ids) {
+			throw duckdb::InvalidInputException(
+			    "duckdb_v2_column_data_collection_shared_scan_state_create_projected: no columns to scan");
+		}
+		duckdb::vector<duckdb::column_t> projection;
+		for (idx_t i = 0; i < column_id_count; i++) {
+			if (column_ids[i] >= cdc.ColumnCount()) {
+				throw duckdb::InvalidInputException(
+				    "duckdb_v2_column_data_collection_shared_scan_state_create_projected: "
+				    "column id %llu is out of range for a collection of %llu columns",
+				    column_ids[i], cdc.ColumnCount());
+			}
+			projection.push_back(column_ids[i]);
+		}
+		auto state = duckdb::make_uniq<duckdb::ColumnDataParallelScanState>();
+		cdc.InitializeScan(*state, std::move(projection), duckdb::ColumnDataScanProperties::ALLOW_ZERO_COPY);
+		*out_state = Convert(state.release());
+	});
+}
+
 DUCKDB_V2_ERROR duckdb_v2_column_data_collection_shared_scan_state_destroy(
     duckdb_v2_column_data_collection_shared_scan_state_handle *state) {
 	return WithErrorHandler(nullptr, [&]() {
@@ -243,7 +275,12 @@ duckdb_v2_column_data_collection_scan(duckdb_v2_column_data_collection_handle co
 	return WithErrorHandler(err, [&]() {
 		auto &cdc = *Convert(collection);
 		auto &chunk = *Convert(out_chunk);
-		VerifyChunkTypes(cdc, chunk, "duckdb_v2_column_data_collection_scan");
+		auto &state = *Convert(shared_state);
+		duckdb::vector<duckdb::LogicalType> scanned_types;
+		for (auto column_id : state.scan_state.column_ids) {
+			scanned_types.push_back(cdc.Types()[column_id]);
+		}
+		VerifyChunkTypes(scanned_types, chunk, "duckdb_v2_column_data_collection_scan", "scanned");
 		*did_produce_chunk = cdc.Scan(*Convert(shared_state), *Convert(worker_state), chunk);
 	});
 }
