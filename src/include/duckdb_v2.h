@@ -20706,7 +20706,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_set_partitioning_callback(
  * of the children of a nested column, ... Leaving the statistics unchanged tells the engine nothing about the column.
  * The statistics must hold for every row the call produces: a bound that excludes a value the scan then produces leads
  * to wrong results. A function without a stats callback gives the engine no statistics for its columns. The callback is
- * only asked about whole declared columns, never about virtual columns or about fields extracted from a column.
+ * asked about whole declared columns and, for a function that produces it, about the `file_row_number` virtual column
+ * (see `duckdb_v2_table_function_stats_get_column_index()`), never about fields extracted from a column.
  *
  * history:
  * - unstable: v2.0.0
@@ -21222,8 +21223,10 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_stats_get_bind_data(
  * Returns which declared column the statistics describe.
  *
  * The result indexes the columns declared with `duckdb_v2_table_function_bind_add_result_column()`, in declaration
- * order. It is never the index of a virtual column or of a field extracted from a column; the callback is not asked
- * about those.
+ * order, or is the index of the `file_row_number` virtual column, for a function that produces it
+ * (`duckdb_v2_table_function_add_virtual_column()`): the index the data source callbacks report for it (see e.g.
+ * `duckdb_v2_data_source_exec_get_column_index()`), a BIGINT column whose statistics the callback then narrows. It is
+ * never the index of a field extracted from a column; the callback is not asked about those.
  *
  * history:
  * - unstable: v2.0.0
