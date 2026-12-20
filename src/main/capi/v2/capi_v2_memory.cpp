@@ -1,6 +1,8 @@
 #include "duckdb/main/capi_v2/capi_v2_internal.hpp"
 
 #include "duckdb/storage/buffer_manager.hpp"
+#include "duckdb/storage/buffer/block_handle.hpp"
+#include "duckdb/storage/buffer/buffer_handle.hpp"
 
 namespace duckdb {
 namespace capiv2 {
@@ -45,6 +47,78 @@ static auto Convert(CV2MemoryReservation *reservation) -> duckdb_v2_memory_reser
 	return reinterpret_cast<duckdb_v2_memory_reservation_handle>(reservation);
 }
 
+//! Mapped by name: the V2 values are fixed, while the engine's may be reordered.
+MemoryTag ConvertMemoryTag(DUCKDB_V2_MEMORY_TAG tag) {
+	switch (tag) {
+	case DUCKDB_V2_MEMORY_TAG_BASE_TABLE:
+		return MemoryTag::BASE_TABLE;
+	case DUCKDB_V2_MEMORY_TAG_HASH_TABLE:
+		return MemoryTag::HASH_TABLE;
+	case DUCKDB_V2_MEMORY_TAG_PARQUET_READER:
+		return MemoryTag::PARQUET_READER;
+	case DUCKDB_V2_MEMORY_TAG_CSV_READER:
+		return MemoryTag::CSV_READER;
+	case DUCKDB_V2_MEMORY_TAG_ORDER_BY:
+		return MemoryTag::ORDER_BY;
+	case DUCKDB_V2_MEMORY_TAG_ART_INDEX:
+		return MemoryTag::ART_INDEX;
+	case DUCKDB_V2_MEMORY_TAG_COLUMN_DATA:
+		return MemoryTag::COLUMN_DATA;
+	case DUCKDB_V2_MEMORY_TAG_METADATA:
+		return MemoryTag::METADATA;
+	case DUCKDB_V2_MEMORY_TAG_OVERFLOW_STRINGS:
+		return MemoryTag::OVERFLOW_STRINGS;
+	case DUCKDB_V2_MEMORY_TAG_IN_MEMORY_TABLE:
+		return MemoryTag::IN_MEMORY_TABLE;
+	case DUCKDB_V2_MEMORY_TAG_ALLOCATOR:
+		return MemoryTag::ALLOCATOR;
+	case DUCKDB_V2_MEMORY_TAG_EXTENSION:
+		return MemoryTag::EXTENSION;
+	case DUCKDB_V2_MEMORY_TAG_TRANSACTION:
+		return MemoryTag::TRANSACTION;
+	case DUCKDB_V2_MEMORY_TAG_EXTERNAL_FILE_CACHE:
+		return MemoryTag::EXTERNAL_FILE_CACHE;
+	case DUCKDB_V2_MEMORY_TAG_WINDOW:
+		return MemoryTag::WINDOW;
+	case DUCKDB_V2_MEMORY_TAG_OBJECT_CACHE:
+		return MemoryTag::OBJECT_CACHE;
+	default:
+		// Includes MEMORY_TAG_INVALID, which names no tag.
+		throw InvalidInputException("'%d' is not a memory tag.", static_cast<int>(tag));
+	}
+}
+
+//! A block of the buffer manager of a database, freed once neither the handle nor a pin holds it.
+struct CV2BufferBlock {
+	CV2BufferBlock(BufferManager &buffer_manager, shared_ptr<BlockHandle> block)
+	    : buffer_manager(buffer_manager), block(std::move(block)) {
+	}
+
+	BufferManager &buffer_manager;
+	shared_ptr<BlockHandle> block;
+};
+
+//! A pin of a block: its BufferHandle keeps the block in memory and alive.
+struct CV2BufferPin {
+	explicit CV2BufferPin(BufferHandle handle) : handle(std::move(handle)) {
+	}
+
+	BufferHandle handle;
+};
+
+static auto Convert(duckdb_v2_buffer_block_handle block) -> CV2BufferBlock * {
+	return reinterpret_cast<CV2BufferBlock *>(block);
+}
+static auto Convert(CV2BufferBlock *block) -> duckdb_v2_buffer_block_handle {
+	return reinterpret_cast<duckdb_v2_buffer_block_handle>(block);
+}
+static auto Convert(duckdb_v2_buffer_pin_handle pin) -> CV2BufferPin * {
+	return reinterpret_cast<CV2BufferPin *>(pin);
+}
+static auto Convert(CV2BufferPin *pin) -> duckdb_v2_buffer_pin_handle {
+	return reinterpret_cast<duckdb_v2_buffer_pin_handle>(pin);
+}
+
 } // namespace capiv2
 } // namespace duckdb
 
@@ -87,6 +161,70 @@ DUCKDB_V2_ERROR duckdb_v2_memory_reservation_destroy(duckdb_v2_memory_reservatio
 	if (reservation && *reservation) {
 		delete Convert(*reservation);
 		*reservation = nullptr;
+	}
+	return DUCKDB_V2_ERROR_NONE;
+}
+
+DUCKDB_V2_ERROR duckdb_v2_context_buffer_allocate(duckdb_v2_context_handle context, DUCKDB_V2_MEMORY_TAG tag,
+                                                  idx_t size, duckdb_v2_buffer_block_handle *block,
+                                                  duckdb_v2_buffer_pin_handle *pin, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(block);
+	DUCKDB_CHECK_ARG(pin);
+	*block = nullptr;
+	*pin = nullptr;
+	DUCKDB_CHECK_ARG(context);
+	return WithErrorHandler(err, [&]() {
+		auto engine_tag = ConvertMemoryTag(tag);
+		auto &ctx = *Convert(context);
+		auto &buffer_manager = duckdb::BufferManager::GetBufferManager(ctx.factory.GetDatabase());
+		// spilled to the temporary directory rather than dropped, so the contents survive being unpinned
+		auto handle = buffer_manager.Allocate(ctx.context.GetContext(), engine_tag, size, false);
+		auto result_block = duckdb::make_uniq<CV2BufferBlock>(buffer_manager, handle.GetBlockHandle());
+		auto result_pin = duckdb::make_uniq<CV2BufferPin>(std::move(handle));
+		*block = Convert(result_block.release());
+		*pin = Convert(result_pin.release());
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_buffer_block_pin(duckdb_v2_buffer_block_handle block, duckdb_v2_buffer_pin_handle *pin,
+                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(pin);
+	*pin = nullptr;
+	DUCKDB_CHECK_ARG(block);
+	return WithErrorHandler(err, [&]() {
+		auto &b = *Convert(block);
+		auto block_handle = b.block;
+		auto result = duckdb::make_uniq<CV2BufferPin>(b.buffer_manager.Pin(block_handle));
+		*pin = Convert(result.release());
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_buffer_pin_get_data(duckdb_v2_buffer_pin_handle pin, void **data, idx_t *size,
+                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(data);
+	DUCKDB_CHECK_ARG(size);
+	*data = nullptr;
+	*size = 0;
+	DUCKDB_CHECK_ARG(pin);
+	return WithErrorHandler(err, [&]() {
+		auto &handle = Convert(pin)->handle;
+		*data = handle.GetDataMutable();
+		*size = handle.GetFileBuffer().Size();
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_buffer_pin_destroy(duckdb_v2_buffer_pin_handle *pin) {
+	if (pin && *pin) {
+		delete Convert(*pin);
+		*pin = nullptr;
+	}
+	return DUCKDB_V2_ERROR_NONE;
+}
+
+DUCKDB_V2_ERROR duckdb_v2_buffer_block_destroy(duckdb_v2_buffer_block_handle *block) {
+	if (block && *block) {
+		delete Convert(*block);
+		*block = nullptr;
 	}
 	return DUCKDB_V2_ERROR_NONE;
 }

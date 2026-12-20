@@ -275,6 +275,18 @@ struct HandleTraits<MemoryReservation> {
 	using handle = duckdb_v2_memory_reservation_handle;
 };
 template <>
+struct HandleTraits<BufferBlock> {
+	using handle = duckdb_v2_buffer_block_handle;
+};
+template <>
+struct HandleTraits<BufferPin> {
+	using handle = duckdb_v2_buffer_pin_handle;
+};
+template <>
+struct HandleTraits<PinnedFileRange> {
+	using handle = duckdb_v2_pinned_file_range_handle;
+};
+template <>
 struct HandleTraits<FileDecompressor> {
 	using handle = duckdb_v2_file_decompressor_handle;
 };
@@ -1809,6 +1821,15 @@ auto Context::ReserveMemory(idx_t size) const -> MemoryReservation {
 	return detail::HandleFactory::Make<MemoryReservation>(_h);
 }
 
+auto Context::AllocateBuffer(MemoryTag tag, idx_t size) const -> BufferAllocation {
+	duckdb_v2_buffer_block_handle block = nullptr;
+	duckdb_v2_buffer_pin_handle pin = nullptr;
+	CheckedAPICall(duckdb_v2_context_buffer_allocate, handle(), static_cast<DUCKDB_V2_MEMORY_TAG>(tag), size, &block,
+	               &pin);
+	return BufferAllocation {detail::HandleFactory::Make<BufferBlock>(block),
+	                         detail::HandleFactory::Make<BufferPin>(pin)};
+}
+
 auto Context::CreateFileDecompressor(std::string_view compression, std::string_view path) const
     -> std::optional<FileDecompressor> {
 	duckdb_v2_file_decompressor_handle _h = nullptr;
@@ -1943,6 +1964,134 @@ auto MemoryReservation::GetSize() const -> idx_t {
 
 auto MemoryReservation::Resize(idx_t size) -> void {
 	CheckedAPICall(duckdb_v2_memory_reservation_resize, handle(), size);
+}
+
+BufferPin::BufferPin(void *impl) : detail::Handle<BufferPin>(impl) {
+}
+
+BufferPin::~BufferPin() {
+	auto _h = handle();
+	duckdb_v2_buffer_pin_destroy(&_h);
+}
+
+auto BufferPin::Data() const -> uint8_t * {
+	void *data = nullptr;
+	idx_t size = 0;
+	CheckedAPICall(duckdb_v2_buffer_pin_get_data, handle(), &data, &size);
+	return static_cast<uint8_t *>(data);
+}
+
+auto BufferPin::Size() const -> idx_t {
+	void *data = nullptr;
+	idx_t size = 0;
+	CheckedAPICall(duckdb_v2_buffer_pin_get_data, handle(), &data, &size);
+	return size;
+}
+
+BufferBlock::BufferBlock(void *impl) : detail::Handle<BufferBlock>(impl) {
+}
+
+BufferBlock::~BufferBlock() {
+	auto _h = handle();
+	duckdb_v2_buffer_block_destroy(&_h);
+}
+
+auto BufferBlock::Pin() const -> BufferPin {
+	duckdb_v2_buffer_pin_handle pin = nullptr;
+	CheckedAPICall(duckdb_v2_buffer_block_pin, handle(), &pin);
+	return detail::HandleFactory::Make<BufferPin>(pin);
+}
+
+auto ManagedBuffer::Resize(const Context &context, idx_t size) -> uint8_t * {
+	if (pin && size <= capacity) {
+		return data;
+	}
+	// an unpinned buffer is allocated fresh rather than read back, as its contents are discarded anyway
+	idx_t new_capacity = 1;
+	while (new_capacity < size) {
+		new_capacity <<= 1;
+	}
+	// released before allocating, so the old and the new block are not counted at once
+	Reset();
+	auto allocation = context.AllocateBuffer(tag, new_capacity);
+	block = std::unique_ptr<BufferBlock>(new BufferBlock(std::move(allocation.block)));
+	pin = std::unique_ptr<BufferPin>(new BufferPin(std::move(allocation.pin)));
+	data = pin->Data();
+	capacity = new_capacity;
+	return data;
+}
+
+void ManagedBuffer::Pin() {
+	if (!block || pin) {
+		return;
+	}
+	pin = std::unique_ptr<BufferPin>(new BufferPin(block->Pin()));
+	data = pin->Data();
+}
+
+void ManagedBuffer::Unpin() {
+	pin.reset();
+	data = nullptr;
+}
+
+void ManagedBuffer::Reset() {
+	pin.reset();
+	block.reset();
+	data = nullptr;
+	capacity = 0;
+}
+
+PinnedFileRange::PinnedFileRange(void *impl) : detail::Handle<PinnedFileRange>(impl) {
+}
+
+PinnedFileRange::~PinnedFileRange() {
+	auto _h = handle();
+	duckdb_v2_pinned_file_range_destroy(&_h);
+}
+
+auto PinnedFileRange::PartCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_pinned_file_range_get_part_count, handle(), &count);
+	return count;
+}
+
+auto PinnedFileRange::GetPart(idx_t index) const -> PinnedFilePart {
+	const void *data = nullptr;
+	idx_t size = 0;
+	CheckedAPICall(duckdb_v2_pinned_file_range_get_part, handle(), index, &data, &size);
+	return PinnedFilePart {static_cast<const uint8_t *>(data), size};
+}
+
+auto PinnedFileRange::Size() const -> idx_t {
+	idx_t total = 0;
+	auto count = PartCount();
+	for (idx_t i = 0; i < count; i++) {
+		total += GetPart(i).size;
+	}
+	return total;
+}
+
+auto PinnedFileRange::Contiguous(const Context &context, ManagedBuffer &scratch) const -> const uint8_t * {
+	auto count = PartCount();
+	if (count == 0) {
+		return nullptr;
+	}
+	if (count == 1) {
+		return GetPart(0).data;
+	}
+	std::vector<PinnedFilePart> parts;
+	idx_t total = 0;
+	for (idx_t i = 0; i < count; i++) {
+		parts.push_back(GetPart(i));
+		total += parts.back().size;
+	}
+	auto target = scratch.Resize(context, total);
+	idx_t offset = 0;
+	for (auto &part : parts) {
+		std::memcpy(target + offset, part.data, part.size);
+		offset += part.size;
+	}
+	return target;
 }
 
 auto Connection::GetFileSystem() const -> FileSystem {
@@ -8760,6 +8909,20 @@ auto FileHandle::ReadAt(void *buffer, idx_t size, idx_t location) -> idx_t {
 	idx_t bytes_read = 0;
 	CheckedAPICall(duckdb_v2_file_read_at, handle(), buffer, size, location, &bytes_read);
 	return bytes_read;
+}
+
+auto FileHandle::ReadPinned(idx_t size, idx_t location, MemoryTag tag) -> PinnedFileRange {
+	duckdb_v2_pinned_file_range_handle range = nullptr;
+	CheckedAPICall(duckdb_v2_file_read_pinned, handle(), size, location, static_cast<DUCKDB_V2_MEMORY_TAG>(tag),
+	               &range);
+	return detail::HandleFactory::Make<PinnedFileRange>(range);
+}
+
+auto FileHandle::GetCacheState(idx_t location, idx_t size) const -> FileCacheState {
+	FileCacheState state;
+	CheckedAPICall(duckdb_v2_file_get_cache_state, handle(), location, size, &state.cached_block_count,
+	               &state.fully_cached);
+	return state;
 }
 
 auto FileHandle::WriteAt(const void *buffer, idx_t size, idx_t location) -> idx_t {

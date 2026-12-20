@@ -5,12 +5,110 @@ module: memory
 # An extension allocates its own memory (e.g. the buffers of a file reader), which DuckDB cannot see. Reserving that
 # memory makes it count against `memory_limit` and show up under the `EXTENSION` tag of `duckdb_memory()`, so that
 # DuckDB evicts what it can to make room for it, and fails the query with an out of memory error when it cannot.
+#
+# An extension can also let DuckDB allocate the memory: a buffer-managed block counts against `memory_limit` under the
+# tag the extension gives it, and can be written to the temporary directory while it is not pinned.
+#-----------------------------------------------------------------------------------------------------------------------
+# Enums
+#-----------------------------------------------------------------------------------------------------------------------
+enums:
+  MEMORY_TAG:
+    description: |
+      What a buffer-managed block holds, which is the `tag` it is listed under in `duckdb_memory()`. The values are
+      fixed by this API: they are mapped onto the engine's own tags by name, so the numbers never change.
+    values:
+      MEMORY_TAG_INVALID:
+        value: 0
+        description: Not a tag. The zero value, so that an uninitialized variable names no tag; passing it is an error.
+      MEMORY_TAG_BASE_TABLE:
+        value: 1
+        description: Blocks of the persistent tables of a database.
+      MEMORY_TAG_HASH_TABLE:
+        value: 2
+        description: Hash tables of joins and aggregates.
+      MEMORY_TAG_PARQUET_READER:
+        value: 3
+        description: Buffers of the Parquet reader.
+      MEMORY_TAG_CSV_READER:
+        value: 4
+        description: Buffers of the CSV reader.
+      MEMORY_TAG_ORDER_BY:
+        value: 5
+        description: Sorting.
+      MEMORY_TAG_ART_INDEX:
+        value: 6
+        description: ART indexes.
+      MEMORY_TAG_COLUMN_DATA:
+        value: 7
+        description: Column data collections.
+      MEMORY_TAG_METADATA:
+        value: 8
+        description: Metadata of the database file.
+      MEMORY_TAG_OVERFLOW_STRINGS:
+        value: 9
+        description: Strings stored outside their vectors.
+      MEMORY_TAG_IN_MEMORY_TABLE:
+        value: 10
+        description: Tables of in-memory databases.
+      MEMORY_TAG_ALLOCATOR:
+        value: 11
+        description: Memory of the buffer allocator.
+      MEMORY_TAG_EXTENSION:
+        value: 12
+        description: Memory of extensions that has no more specific tag; `[[context_reserve_memory]]` reserves under it.
+      MEMORY_TAG_TRANSACTION:
+        value: 13
+        description: Transaction-local storage.
+      MEMORY_TAG_EXTERNAL_FILE_CACHE:
+        value: 14
+        description: The external file cache.
+      MEMORY_TAG_WINDOW:
+        value: 15
+        description: Window functions.
+      MEMORY_TAG_OBJECT_CACHE:
+        value: 16
+        description: The object cache.
+
 handles:
+  buffer_block:
+    description: |
+      An owned opaque handle to a block of memory managed by DuckDB's buffer manager, allocated with
+      `[[context_buffer_allocate]]` and destroyed with `[[buffer_block_destroy]]`.
+
+      Unlike a reservation, a block is memory DuckDB allocates and owns. While it is pinned its bytes stay in memory at
+      a fixed address. While nothing pins it, DuckDB may write it to the temporary directory to make room, and reads it
+      back when it is pinned again; its contents are kept either way. A pinned block counts against `memory_limit` under
+      its tag in `duckdb_memory()`, an unpinned one only for as long as it is still in memory.
+
+      A block belongs to the database of the context it was allocated in, not to that context: it may be kept after the
+      query, the context and the connection it was allocated through are gone - in a function's bind data or global
+      state, say, or across queries - and must be destroyed before the database is closed. Pinning one block from
+      several threads at once is safe; each pin is a handle of its own.
+
+  buffer_pin:
+    description: |
+      An owned opaque handle that keeps a block in memory, from `[[context_buffer_allocate]]` or `[[buffer_block_pin]]`,
+      and destroyed with `[[buffer_pin_destroy]]`. Its data is valid until the pin is destroyed, and is not to be used
+      by one thread while another destroys the pin. The pin keeps its block alive: the block may be destroyed first.
+      Like its block, a pin must be destroyed before the database is closed.
+
   memory_reservation:
     description: |
       An owned opaque handle to memory reserved with `[[context_reserve_memory]]`. The reservation is released with
       `[[memory_reservation_destroy]]`. It belongs to the database of the context it was reserved in, and must be
       destroyed before that database is.
+
+  pinned_file_range:
+    description: |
+      An owned opaque handle to bytes of a file read by `[[file_read_pinned]]`, held in memory managed by DuckDB's
+      buffer manager and destroyed with `[[pinned_file_range_destroy]]`. The bytes are split into one or more parts,
+      read in order with `[[pinned_file_range_get_part]]`.
+
+      Parts of a file read through the external file cache are borrowed from the cache: they are the cache's own blocks,
+      shared with every other reader of those bytes, and must not be written to. Holding the range keeps those blocks
+      pinned, so they count against `memory_limit` and the cache cannot evict them until the range is destroyed. Any
+      other part is a block of its own, tagged as `[[file_read_pinned]]` was asked to. The range does not need the file
+      to stay open, but must be destroyed before the database is closed.
 
 functions:
   context_reserve_memory:
@@ -103,4 +201,292 @@ functions:
         type: memory_reservation
         description: The reservation to destroy.
         indirection: 1
+    return_type: ERROR
+
+  context_buffer_allocate:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Allocates a block of at least `size` bytes in the buffer manager of the database of the context, and pins it.
+
+      Use a block, rather than memory of your own with a `[[context_reserve_memory]]` reservation, for buffers that may
+      be set aside between uses: an unpinned block can be written to the temporary directory when memory is needed,
+      which a reservation, which only accounts for memory, cannot. If the block does not fit in `memory_limit`, the
+      buffer manager first evicts what it can, and fails with an out of memory error when that is not enough; the call
+      then fails with that error and allocates nothing. The contents of a new block are undefined.
+    parameters:
+      context:
+        type: context
+        description: The context whose database to allocate in. The block outlives it, see `[[buffer_block]]`.
+      tag:
+        type: MEMORY_TAG
+        description: What the block holds, under which `duckdb_memory()` lists it. `MEMORY_TAG_INVALID` or a value that
+          is not a tag is an error.
+      size:
+        type: idx
+        description: The number of bytes the block must hold at least. May be 0.
+      block:
+        type: buffer_block
+        indirection: 1
+        kind: OUT
+        description: On success, receives the block. Owned by the caller; destroy via `[[buffer_block_destroy]]`.
+      pin:
+        type: buffer_pin
+        indirection: 1
+        kind: OUT
+        description: On success, receives a pin of the block. Owned by the caller; destroy via `[[buffer_pin_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  buffer_block_pin:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Pins the block, reading it back from the temporary directory if it was written there.
+
+      A block may be pinned several times, from several threads; it stays in memory until all its pins are destroyed.
+      Reading the block back needs memory, and the call fails with an out of memory error when it does not fit, as
+      `[[context_buffer_allocate]]` does.
+    role: method
+    belongs_to: buffer_block
+    parameters:
+      block:
+        type: buffer_block
+        description: The block to pin.
+      pin:
+        type: buffer_pin
+        indirection: 1
+        kind: OUT
+        description: On success, receives the pin. Owned by the caller; destroy via `[[buffer_pin_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  buffer_pin_get_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Returns the address and size of the pinned block's data.
+
+      The data is writable, valid until the pin is destroyed, and keeps what was written to it across unpinning and
+      pinning again. Another pin of the same block may see it at another address.
+    role: getter
+    belongs_to: buffer_pin
+    parameters:
+      pin:
+        type: buffer_pin
+        description: The pin to query.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the address of the data.
+      size:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of bytes the block holds, at least the size it was allocated with.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  buffer_pin_destroy:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Destroys the pin. Once a block has no pins, it may be written to the temporary directory.
+
+      Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
+      double-destruction.
+    role: destructor
+    belongs_to: buffer_pin
+    parameters:
+      pin:
+        type: buffer_pin
+        indirection: 1
+        description: The pin to destroy.
+    return_type: ERROR
+
+  buffer_block_destroy:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Destroys the handle to the block. The block itself is freed once its pins are destroyed too, and its memory and
+      any copy in the temporary directory are released then.
+
+      Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
+      double-destruction.
+    role: destructor
+    belongs_to: buffer_block
+    parameters:
+      block:
+        type: buffer_block
+        indirection: 1
+        description: The block to destroy.
+    return_type: ERROR
+
+  file_read_pinned:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Reads from a fixed offset into memory managed by DuckDB, without moving the file's position.
+
+      Reads up to `size` bytes starting at `location`, as `[[file_read_at]]` does: fewer bytes only at the end of the
+      file, and none at or past it. Where `[[file_read_at]]` copies into a buffer of the caller, this hands out the
+      memory the bytes were read into. For a file opened with `FILE_FLAG_EXTERNAL_FILE_CACHE` whose reads the cache
+      serves, that is the cache's own blocks, with no copy, and bytes the cache already holds are not read again. Any
+      other file is read into a block of `tag`. Either way the bytes count against `memory_limit` while the range is
+      held. The same rules as `[[file_read_at]]` apply to the file and to reading from several threads.
+
+      An exception, for performance: only the engine can hand out its cache's blocks without copying them.
+    role: method
+    belongs_to: file
+    parameters:
+      file:
+        type: file
+        description: The file to read from.
+      size:
+        type: idx
+        description: The maximum number of bytes to read.
+      location:
+        type: idx
+        description: The absolute byte offset to read from, measured from the start of the file.
+      tag:
+        type: MEMORY_TAG
+        description: The tag of a block the bytes are read into when the cache does not serve them. Must be a tag, also
+          when the cache serves them.
+      range:
+        type: pinned_file_range
+        indirection: 1
+        kind: OUT
+        description: On success, receives the bytes read. Owned by the caller; destroy via
+          `[[pinned_file_range_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  file_get_cache_state:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Reports how much of a range of the file the external file cache holds, without reading anything.
+
+      Meant for a reader deciding how much to read at once, e.g. a whole column chunk rather than its pages once the
+      cache holds several pieces of it. The answer is advisory: other readers fill and evict the cache concurrently, so
+      it may be out of date by the time the call returns. A file that is not read through the cache reports no cached
+      blocks and not cached.
+    role: getter
+    belongs_to: file
+    parameters:
+      file:
+        type: file
+        description: The file to query.
+      location:
+        type: idx
+        description: The absolute byte offset the range starts at.
+      size:
+        type: idx
+        description: The number of bytes in the range.
+      cached_block_count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of the cache's small blocks that overlap the range and whose bytes it still
+          holds.
+      fully_cached:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the cache holds every byte of the range, so that reading it needs no I/O. True for
+          an empty range of a cached file.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  pinned_file_range_get_part_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: Returns the number of parts the bytes of the range are split into, 0 for a range of no bytes.
+    role: getter
+    belongs_to: pinned_file_range
+    parameters:
+      range:
+        type: pinned_file_range
+        description: The range to query.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of parts.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  pinned_file_range_get_part:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Returns the bytes of one part of the range. The parts follow each other in the file, and their sizes add up to the
+      number of bytes read. The bytes are valid until the range is destroyed and must not be written to.
+    role: getter
+    belongs_to: pinned_file_range
+    parameters:
+      range:
+        type: pinned_file_range
+        description: The range to query.
+      index:
+        type: idx
+        description: The index of the part, in `[0, count)`. An index out of range is an error.
+      data:
+        type: void
+        indirection: 2
+        const: true
+        kind: OUT
+        description: Receives the address of the part's bytes.
+      size:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of bytes in the part.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  pinned_file_range_destroy:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Destroys the range, unpinning the cache blocks it borrowed and freeing the blocks of its own.
+
+      Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
+      double-destruction.
+    role: destructor
+    belongs_to: pinned_file_range
+    parameters:
+      range:
+        type: pinned_file_range
+        indirection: 1
+        description: The range to destroy.
     return_type: ERROR
