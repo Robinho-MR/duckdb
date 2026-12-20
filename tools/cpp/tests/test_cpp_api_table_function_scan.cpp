@@ -1181,7 +1181,7 @@ void KvBindFunction(TableFunction::BindInput &input) {
 	while (std::getline(file, line)) {
 		std::vector<int64_t> row;
 		for (auto &part : SplitKv(line)) {
-			auto value = std::stoll(part);
+			int64_t value = std::stoll(part);
 			summary->min[row.size()] = std::min(summary->min[row.size()], value);
 			summary->max[row.size()] = std::max(summary->max[row.size()], value);
 			row.push_back(value);
