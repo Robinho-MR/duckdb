@@ -2245,6 +2245,11 @@ auto LibraryVersion() -> std::string;
 /// @param name The name to render.
 auto RenderQuotedIdentifier(std::string_view name) -> std::string;
 
+/// Renders text as a SQL string literal: single-quoted, with interior single quotes doubled. Use it for every value
+/// embedded in SQL text, such as the text of an `ExpressionExecutor`, rather than quoting by hand.
+/// @param text The text to render.
+auto RenderStringLiteral(std::string_view text) -> std::string;
+
 //----------------------------------------------------------------------------------------------------------------------
 // Logical Type
 //----------------------------------------------------------------------------------------------------------------------
@@ -5680,6 +5685,56 @@ public:
 
 private:
 	explicit Expression(void *impl);
+};
+
+/// The kind of expression an `ExpressionExecutor` evaluates.
+enum class ExpressionExecutorKind : uint8_t {
+	/// A scalar expression, evaluated with `Execute`.
+	SCALAR = 0,
+	/// A single top-level aggregate call, evaluated with `Update` and `Finalize`.
+	AGGREGATE = 1,
+};
+
+/// A SQL expression over named input columns, bound once and evaluated on data chunks of those columns: a scalar
+/// expression row by row, or a single top-level aggregate call such as `max(x + 1)` over the rows of every update.
+/// The text is SQL, so values written into it must be SQL literals: render strings with `RenderStringLiteral` and
+/// names with `RenderQuotedIdentifier`, never splice raw text. Not thread-safe, though executors can be created on
+/// several threads of one client at once. Valid only as long as the client
+/// of the factory it was created with. Unstable API.
+class ExpressionExecutor final : public detail::Handle<ExpressionExecutor> {
+	friend detail::HandleFactory;
+
+public:
+	/// Parses and binds `expression`, whose column references name the input columns: `names[i]` of type `types[i]`.
+	/// @throws InvalidInputException When the factory has no client, or the names and types differ in number.
+	/// @throws Exception The parser's or the binder's error, e.g. for a column that is not an input, a subquery, or an
+	/// aggregate below the top of the expression.
+	static auto Create(Factory &factory, std::string_view expression, const std::vector<std::string> &names,
+	                   const std::vector<LogicalType> &types) -> ExpressionExecutor;
+
+	ExpressionExecutor(ExpressionExecutor &&) noexcept = default;
+	ExpressionExecutor &operator=(ExpressionExecutor &&) noexcept = default;
+	~ExpressionExecutor() override;
+
+	/// Whether the expression is scalar or a single aggregate call.
+	auto GetKind() const -> ExpressionExecutorKind;
+	/// The type of the values the expression produces, the type of the result vectors.
+	auto GetReturnType() const -> LogicalType;
+	/// Evaluates a scalar expression on every row of `input`. `result` is replaced by the result and takes the size of
+	/// the chunk.
+	/// @throws InvalidInputException For an aggregate, a chunk that does not match the inputs or a result of another
+	/// type.
+	auto Execute(DataChunk &input, Vector &result) -> void;
+	/// Adds the rows of `input` to the aggregate.
+	/// @throws InvalidInputException For a scalar expression or a chunk that does not match the inputs.
+	auto Update(DataChunk &input) -> void;
+	/// Writes the aggregate over the rows of every update since the last finalize into `result`, a vector of one row,
+	/// and resets the aggregate: finalizing again right away gives the aggregate over no rows.
+	/// @throws InvalidInputException For a scalar expression or a result of another type.
+	auto Finalize(Vector &result) -> void;
+
+private:
+	explicit ExpressionExecutor(void *impl);
 };
 
 //----------------------------------------------------------------------------------------------------------------------
