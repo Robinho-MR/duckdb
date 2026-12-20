@@ -20,7 +20,19 @@ namespace test_capi_v2 {
 // Named, so the unity build does not mix these helpers with those of the other vcatalog tests.
 namespace vcatalog_write_files {
 
-enum class PlanMode { ROWS, PARTITIONED, SINGLE_FILE, ENCRYPTED, UNKNOWN_FORMAT, BAD_OPTION, BAD_COLUMN };
+enum class PlanMode {
+	ROWS,
+	PARTITIONED,
+	PARTITION_PATH,
+	SINGLE_FILE,
+	ENCRYPTED,
+	UNKNOWN_FORMAT,
+	BAD_OPTION,
+	BAD_COLUMN,
+	BAD_PARTITION_PATH,
+	INLINED,
+	INLINED_WITHOUT_FILES
+};
 
 constexpr const char *ENCRYPTION_KEY = "0123456789112345";
 
@@ -45,6 +57,12 @@ struct FileStore {
 	bool begin_checked = true;
 	idx_t begins_writing_files = 0;
 	idx_t rows_sunk = 0;
+	//! For PlanMode::INLINED: the limit, the table the plan callback named, and the rows the sink received as rows
+	idx_t inline_limit = 0;
+	std::string plan_table_name;
+	std::vector<int32_t> held_values;
+	//! Whether a batch that held rows did not have the columns of the table, or a file batch claimed to hold rows
+	bool holds_rows_checked = true;
 	std::vector<WrittenFile> files;
 	idx_t finalizes = 0;
 	idx_t states_destroyed = 0;
@@ -367,6 +385,13 @@ void ModifyPlan(duckdb_v2_vcatalog_table_modify_plan_info_handle info, duckdb_v2
 		}
 		mode = store.mode;
 		path = store.path;
+		const char *table_name = nullptr;
+		idx_t table_name_length = 0;
+		if (duckdb_v2_vcatalog_table_modify_plan_get_table_name(info, &table_name, &table_name_length, err) !=
+		    DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		store.plan_table_name.assign(table_name, table_name_length);
 	}
 	std::string_view parquet = "parquet";
 	switch (mode) {
@@ -393,6 +418,41 @@ void ModifyPlan(duckdb_v2_vcatalog_table_modify_plan_info_handle info, duckdb_v2
 	case PlanMode::SINGLE_FILE:
 		duckdb_v2_vcatalog_table_modify_plan_write_files(info, parquet.data(), parquet.size(), path.data(), path.size(),
 		                                                 err);
+		return;
+	case PlanMode::PARTITION_PATH:
+	case PlanMode::BAD_PARTITION_PATH: {
+		// Partitioned by grp into directories named by an expression, not grp=<value>; without PARTITION_BY it fails
+		auto rc = duckdb_v2_vcatalog_table_modify_plan_write_files(info, parquet.data(), parquet.size(), path.data(),
+		                                                           path.size(), err);
+		if (rc == DUCKDB_V2_ERROR_NONE && mode == PlanMode::PARTITION_PATH) {
+			rc = SetOption(info, "PARTITION_BY", VarcharValue(factory, "grp"), err);
+		}
+		if (rc == DUCKDB_V2_ERROR_NONE && mode == PlanMode::PARTITION_PATH) {
+			rc = SetOption(info, "WRITE_PARTITION_COLUMNS", ValueFromText(factory, "BOOLEAN", "true"), err);
+		}
+		if (rc == DUCKDB_V2_ERROR_NONE) {
+			SetOption(info, "PARTITION_PATH", VarcharValue(factory, "'part-' || upper(grp)"), err);
+		}
+		return;
+	}
+	case PlanMode::INLINED: {
+		// Rotated files in a directory, the rows sorted by val descending, and small inserts held back as rows
+		auto rc = duckdb_v2_vcatalog_table_modify_plan_write_files(info, parquet.data(), parquet.size(), path.data(),
+		                                                           path.size(), err);
+		if (rc == DUCKDB_V2_ERROR_NONE) {
+			rc = SetOption(info, "file_size_bytes", BigintValue(factory, 1000000), err);
+		}
+		if (rc == DUCKDB_V2_ERROR_NONE) {
+			std::string_view order_by = "val DESC";
+			rc = duckdb_v2_vcatalog_table_modify_plan_set_order_by(info, order_by.data(), order_by.size(), err);
+		}
+		if (rc == DUCKDB_V2_ERROR_NONE) {
+			duckdb_v2_vcatalog_table_modify_plan_set_inline_row_limit(info, store.inline_limit, err);
+		}
+		return;
+	}
+	case PlanMode::INLINED_WITHOUT_FILES:
+		duckdb_v2_vcatalog_table_modify_plan_set_inline_row_limit(info, 5, err);
 		return;
 	case PlanMode::ENCRYPTED: {
 		if (duckdb_v2_vcatalog_table_modify_plan_write_files(info, parquet.data(), parquet.size(), path.data(),
@@ -591,8 +651,30 @@ void ModifySink(duckdb_v2_vcatalog_table_modify_sink_info_handle info, duckdb_v2
 	    duckdb_v2_data_chunk_get_vector_count(chunk, &column_count, err) != DUCKDB_V2_ERROR_NONE) {
 		return;
 	}
+	bool holds_rows = false;
+	if (duckdb_v2_vcatalog_table_modify_sink_holds_rows(info, &holds_rows, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
 	auto &store = *state->store;
 	std::lock_guard<std::mutex> guard(store.lock);
+	if (holds_rows) {
+		// every column of the table, in table order
+		if (column_count != 3) {
+			store.holds_rows_checked = false;
+			return;
+		}
+		duckdb_v2_vector_handle vec = nullptr;
+		duckdb_v2_vector_view view {};
+		if (duckdb_v2_data_chunk_get_vector(chunk, 2, &vec, err) != DUCKDB_V2_ERROR_NONE ||
+		    duckdb_v2_vector_flatten(vec, err) != DUCKDB_V2_ERROR_NONE ||
+		    duckdb_v2_vector_get_view(vec, &view, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		for (idx_t r = 0; r < size; r++) {
+			store.held_values.push_back(static_cast<const int32_t *>(view.data)[SelAt(view.sel, r)]);
+		}
+		return;
+	}
 	if (column_count != 7) {
 		store.rows_sunk += size;
 		return;
@@ -804,6 +886,34 @@ TEST_CASE("V2 vcatalog write files: a partitioned and rotated parquet write", "[
 	                                   "y.filename AND x.lo <= y.hi AND y.lo <= x.hi") == 0);
 }
 
+TEST_CASE("V2 vcatalog write files: a partition path names the partition directories", "[capi_v2][vcatalog]") {
+	FilesFixture f;
+	auto dir = f.Path("vcatalog_write_partition_path");
+	f.Use(PlanMode::PARTITION_PATH, dir);
+	REQUIRE(Changed(f.fx.conn, "INSERT INTO db.events SELECT range, 'g' || (range % 3), range::INTEGER "
+	                           "FROM range(30)") == 30);
+	REQUIRE(f.store.files.size() == 3);
+	uint64_t total = 0;
+	for (auto &file : f.store.files) {
+		total += file.count;
+		// The directory is the expression's, and the sink still gets the partition values
+		auto separator = file.path.find_last_of("/\\");
+		REQUIRE(separator != std::string::npos);
+		auto directory = file.path.substr(0, separator);
+		auto partition = directory.substr(directory.find_last_of("/\\") + 1);
+		REQUIRE(file.path.find(dir) == 0);
+		REQUIRE(file.partition_keys.size() == std::string("{grp=g0}").size());
+		REQUIRE(partition == "part-G" + file.partition_keys.substr(6, 1));
+		REQUIRE(file.count == 10);
+	}
+	REQUIRE(total == 30);
+	// The files hold the rows of their partition
+	REQUIRE(QueryBigint(f.fx.conn, "SELECT count(*) FROM read_parquet(" + FileList(f.store) +
+	                                   ", filename = true) WHERE upper(grp) <> regexp_extract(filename, "
+	                                   "'part-(G\\d)', 1)") == 0);
+	REQUIRE(f.store.finalizes == 1);
+}
+
 TEST_CASE("V2 vcatalog write files: encryption keys, CREATE TABLE AS and MERGE INTO", "[capi_v2][vcatalog]") {
 	FilesFixture f;
 
@@ -813,6 +923,7 @@ TEST_CASE("V2 vcatalog write files: encryption keys, CREATE TABLE AS and MERGE I
 		// Without httpfs, only the unsafe crypto module writes encrypted files
 		REQUIRE(RunSql(f.fx.conn, "SET force_mbedtls_unsafe = true") == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(Changed(f.fx.conn, "INSERT INTO db.events VALUES (1, 'a', 10), (2, 'b', 20)") == 2);
+		REQUIRE(f.store.plan_table_name == "events");
 		REQUIRE(f.store.files.size() == 1);
 		REQUIRE(f.store.files[0].count == 2);
 		REQUIRE(QueryBigint(f.fx.conn, "SELECT sum(val)::BIGINT FROM read_parquet('" + path +
@@ -826,6 +937,7 @@ TEST_CASE("V2 vcatalog write files: encryption keys, CREATE TABLE AS and MERGE I
 		REQUIRE(Changed(f.fx.conn, "CREATE TABLE db.copied AS SELECT range AS a, range * 2 AS b FROM range(5)") == 5);
 		REQUIRE(f.store.plan_table_checked);
 		REQUIRE(f.store.create_columns == "a b");
+		REQUIRE(f.store.plan_table_name == "copied");
 		REQUIRE(f.store.files.size() == 1);
 		REQUIRE(f.store.finalizes == 1);
 		REQUIRE(QueryBigint(f.fx.conn, "SELECT sum(b)::BIGINT FROM read_parquet('" + path + "')") == 20);
@@ -931,6 +1043,78 @@ TEST_CASE("V2 vcatalog write files: the begin callback chooses the path of each 
 	        DUCKDB_V2_ERROR_NONE);
 }
 
+//! The number of files in a directory of the test
+int64_t CountFiles(FilesFixture &f, const std::string &dir) {
+	return QueryBigint(f.fx.conn, "SELECT count(*) FROM glob('" + dir + "/**')");
+}
+
+TEST_CASE("V2 vcatalog write files: an inline row limit hands small inserts to the sink as rows",
+          "[capi_v2][vcatalog]") {
+	FilesFixture f;
+	// each section writes to a directory of its own: a write stage does not write to a directory with files
+	static int section_run = 0;
+	auto dir = f.Path("vcatalog_write_inlined_" + std::to_string(section_run++));
+	f.Use(PlanMode::INLINED, dir);
+	f.store.inline_limit = 5;
+
+	SECTION("an insert within the limit writes no file") {
+		REQUIRE(Changed(f.fx.conn, "INSERT INTO db.events VALUES (1, 'a', 10), (2, 'b', 30), (3, 'c', 20)") == 3);
+		REQUIRE(f.store.plan_table_name == "events");
+		REQUIRE(f.store.files.empty());
+		REQUIRE(f.store.held_values == std::vector<int32_t> {30, 20, 10});
+		REQUIRE(f.store.finalizes == 1);
+		REQUIRE(CountFiles(f, dir) == 0);
+	}
+	SECTION("exactly the limit is held back") {
+		REQUIRE(Changed(f.fx.conn, "INSERT INTO db.events SELECT range, 'g', range::INTEGER FROM range(5)") == 5);
+		REQUIRE(f.store.held_values.size() == 5);
+		REQUIRE(f.store.files.empty());
+		REQUIRE(CountFiles(f, dir) == 0);
+	}
+	SECTION("an insert above the limit writes every row") {
+		REQUIRE(Changed(f.fx.conn, "INSERT INTO db.events SELECT range, 'g', range::INTEGER FROM range(6)") == 6);
+		REQUIRE(f.store.held_values.empty());
+		REQUIRE(f.store.files.size() == 1);
+		REQUIRE(f.store.files[0].count == 6);
+		REQUIRE(QueryBigint(f.fx.conn, "SELECT sum(val)::BIGINT FROM read_parquet(" + FileList(f.store) + ")") == 15);
+	}
+	SECTION("a large insert on many threads writes every row, including those held back first") {
+		REQUIRE(RunSql(f.fx.conn, "SET threads = 4") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(Changed(f.fx.conn, "INSERT INTO db.events SELECT range, 'g', range::INTEGER FROM range(300000)") ==
+		        300000);
+		REQUIRE(f.store.held_values.empty());
+		uint64_t total = 0;
+		for (auto &file : f.store.files) {
+			total += file.count;
+		}
+		REQUIRE(total == 300000);
+		REQUIRE(QueryBigint(f.fx.conn, "SELECT count(DISTINCT id) FROM read_parquet(" + FileList(f.store) + ")") ==
+		        300000);
+	}
+	SECTION("an insert without rows reports and leaves no file") {
+		REQUIRE(Changed(f.fx.conn, "INSERT INTO db.events SELECT range, 'g', 1 FROM range(0)") == 0);
+		REQUIRE(f.store.files.empty());
+		REQUIRE(f.store.held_values.empty());
+		REQUIRE(CountFiles(f, dir) == 0);
+	}
+	SECTION("CREATE TABLE AS names the table it creates") {
+		REQUIRE(Changed(f.fx.conn, "CREATE TABLE db.small AS SELECT 1::BIGINT AS id, 'x' AS grp, 7 AS val") == 1);
+		REQUIRE(f.store.plan_table_name == "small");
+		REQUIRE(f.store.held_values == std::vector<int32_t> {7});
+		REQUIRE(CountFiles(f, dir) == 0);
+	}
+	SECTION("a limit without a write stage fails the statement") {
+		f.Use(PlanMode::INLINED_WITHOUT_FILES, dir);
+		REQUIRE(ErrorText(f.fx.conn, "INSERT INTO db.events VALUES (1, 'a', 10)").find("inline row limit") !=
+		        std::string::npos);
+	}
+	REQUIRE(f.store.holds_rows_checked);
+	REQUIRE(duckdb_v2_vcatalog_table_modify_plan_set_inline_row_limit(nullptr, 1, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_table_modify_plan_get_table_name(nullptr, nullptr, nullptr, nullptr) !=
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_table_modify_sink_holds_rows(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
+}
+
 TEST_CASE("V2 vcatalog write files: errors of the write stage fail the statement", "[capi_v2][vcatalog]") {
 	FilesFixture f;
 	auto path = f.Path("vcatalog_write_errors.parquet");
@@ -943,6 +1127,10 @@ TEST_CASE("V2 vcatalog write files: errors of the write stage fail the statement
 	f.Use(PlanMode::BAD_COLUMN, path);
 	REQUIRE(ErrorText(f.fx.conn, "INSERT INTO db.events VALUES (1, 'a', 10)").find("no_such_column") !=
 	        std::string::npos);
+	f.Use(PlanMode::BAD_PARTITION_PATH, path);
+	REQUIRE(ErrorText(f.fx.conn, "INSERT INTO db.events VALUES (1, 'a', 10)")
+	            .find("PARTITION_PATH requires "
+	                  "PARTITION_BY") != std::string::npos);
 	REQUIRE(f.store.begins_writing_files == 0);
 	REQUIRE(f.store.states_destroyed == 0);
 
