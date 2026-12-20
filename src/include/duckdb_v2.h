@@ -5358,6 +5358,16 @@ typedef struct _duckdb_v2_index_reader {
 	void *internal_ptr;
 } * duckdb_v2_index_reader_handle;
 
+/*!
+ * A borrowed opaque handle to an index that an index type of the C++ API stored, before the index type moved to the C
+ * API, in a layout other than one stream. Obtained in the create callback from
+ * `duckdb_v2_index_info_get_legacy_storage()` and valid only for the duration of that call. Read with
+ * `duckdb_v2_index_legacy_storage_get_segment()`.
+ */
+typedef struct _duckdb_v2_index_legacy_storage {
+	void *internal_ptr;
+} * duckdb_v2_index_legacy_storage_handle;
+
 /* --- Constants for index type --- */
 
 /* --- Function pointer typedefs for index type --- */
@@ -6200,6 +6210,40 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_info_get_reader(duckdb_v2_index_inf
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves an index that an index type of the C++ API stored, for the create callback to restore the index from when
+ * the index type moved to the C API.
+ *
+ * A C++ index type stores an index in fixed-size allocators: each allocator is a set of segments of one size, and a
+ * pointer of 64 bits names a segment by its allocator buffer and offset, its highest byte left to the index type. An
+ * index stored in one allocator, as a chain of segments that each start with the pointer to the next one, is also read
+ * as a stream through `duckdb_v2_index_info_get_reader()`. Any other layout, e.g. a tree whose nodes point to each
+ * other across several allocators, can only be read by following the stored pointers: the create callback reads it
+ * here, from the root, with `duckdb_v2_index_legacy_storage_get_segment()`, and keeps what it needs, since the segments
+ * are only valid during the call. DuckDB writes the index anew through the serialize callback at the next checkpoint,
+ * after which the old segments are freed. The index cannot be stored before: in a read-only database it stays in the
+ * old layout.
+ *
+ * Valid in the create callback only: in every other callback it fails with `ERROR_INPUT_INVALID`. `storage` receives
+ * null unless the index is stored in that layout; then `duckdb_v2_index_info_get_reader()` gives null. If the create
+ * callback does not retrieve the storage of such an index, loading the index fails, and the index must be dropped and
+ * created again.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The index info handle.
+ * @param storage Receives the borrowed storage, or null. Valid only for the duration of the create callback.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_info_get_legacy_storage(duckdb_v2_index_info_handle info,
+                                                                     duckdb_v2_index_legacy_storage_handle *storage,
+                                                                     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves the context of the statement that creates or loads the index, e.g. to read a setting that decides whether
  * the index type accepts it.
  *
@@ -6264,6 +6308,68 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_writer_write(duckdb_v2_index_writer
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_reader_read(duckdb_v2_index_reader_handle reader, void *buffer,
                                                          idx_t buffer_size, idx_t *bytes_read,
                                                          duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the root pointer the C++ index type stored with an index, e.g. the pointer to the root node of a tree, with
+ * the index type's own bits in its highest byte. 0 when the index type stored none, e.g. for an empty index.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param storage The stored index.
+ * @param root Receives the root pointer.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_legacy_storage_get_root(duckdb_v2_index_legacy_storage_handle storage,
+                                                                     uint64_t *root, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves how many allocators the C++ index type stored an index in, in the order it created them.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param storage The stored index.
+ * @param count Receives the number of allocators.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_legacy_storage_get_allocator_count(
+    duckdb_v2_index_legacy_storage_handle storage, idx_t *count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves a segment of an allocator of a stored index, by the pointer the C++ index type stored, e.g. the root
+ * pointer or a pointer inside another segment. The highest byte of the pointer is ignored.
+ *
+ * Fails with `ERROR_INPUT_INVALID` when `allocator_index` is out of range, and with `ERROR_IO_GENERAL` when the pointer
+ * names no segment of the allocator, e.g. in a corrupt index; `data` and `size` are then left untouched.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param storage The stored index.
+ * @param allocator_index The index of the allocator, in `[0, count)` for the count of
+ * `duckdb_v2_index_legacy_storage_get_allocator_count()`.
+ * @param pointer The pointer to the segment.
+ * @param data Receives the bytes of the segment. Read-only, and valid only for the duration of the create callback.
+ * @param size Receives the size of a segment of the allocator, in bytes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_index_legacy_storage_get_segment(duckdb_v2_index_legacy_storage_handle storage,
+                                                                        idx_t allocator_index, uint64_t pointer,
+                                                                        const void **data, idx_t *size,
+                                                                        duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
