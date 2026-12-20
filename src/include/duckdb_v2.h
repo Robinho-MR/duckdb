@@ -9700,6 +9700,26 @@ typedef struct duckdb_v2_interval_t duckdb_v2_interval_t;
 
 /* --- Types for vector --- */
 
+/*!
+ * An owned set of values that vectors refer to by index, without a copy of the values per vector.
+ *
+ * A producer that reads dictionary-encoded data (a dictionary page of a column file, an Arrow dictionary array) creates
+ * one with `duckdb_v2_vector_dictionary_create()`, writes the values once through
+ * `duckdb_v2_vector_dictionary_get_vector()`, and makes each output vector refer to it with
+ * `duckdb_v2_vector_set_dictionary()`. Every vector made from the same dictionary shares its identity, so the engine
+ * can work on the values once rather than once per row and keep what it learned across the vectors: a hash aggregate or
+ * a hash join over a dictionary column then hashes and looks up each distinct value once, and a filter is evaluated
+ * once per value.
+ *
+ * The values are written first and then used: the first `duckdb_v2_vector_set_dictionary()` seals the dictionary, and
+ * its values cannot be written afterwards. The caller owns the handle and destroys it with
+ * `duckdb_v2_vector_dictionary_destroy()`; the vectors that refer to it keep the values alive for as long as they need
+ * them.
+ */
+typedef struct _duckdb_v2_vector_dictionary {
+	void *internal_ptr;
+} * duckdb_v2_vector_dictionary_handle;
+
 /* --- Constants for vector --- */
 
 /* --- Function pointer typedefs for vector --- */
@@ -9970,6 +9990,107 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vector_cast(duckdb_v2_factory_handle fact
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vector_reference(duckdb_v2_vector_handle vector, duckdb_v2_vector_handle source,
                                                         duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates a dictionary of `size` values of the given type, to be shared by vectors (see
+ * `duckdb_v2_vector_set_dictionary()`).
+ *
+ * The values start out NULL-free and unset: write them through the vector `duckdb_v2_vector_dictionary_get_vector()`
+ * returns, before the dictionary is first used. A NULL is a value of the dictionary like any other, written as an
+ * invalid entry, since a vector that refers to a dictionary has no validity of its own. The dictionary has an identity
+ * of its own, which every vector made from it carries. The caller owns the returned handle and must destroy it with
+ * `duckdb_v2_vector_dictionary_destroy()`. Fails with `ERROR_INPUT_INVALID` for a size of `0`, or for a STRUCT type,
+ * which cannot be a dictionary.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param factory The factory to create the dictionary through.
+ * @param type The type of the values. Borrowed and copied.
+ * @param size The number of values. Must be at least 1.
+ * @param dictionary On success, receives the new dictionary. Owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vector_dictionary_create(duckdb_v2_factory_handle factory,
+                                                                duckdb_v2_logical_type_handle type, idx_t size,
+                                                                duckdb_v2_vector_dictionary_handle *dictionary,
+                                                                duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys a dictionary created with `duckdb_v2_vector_dictionary_create()`.
+ *
+ * The vectors that refer to it are not affected: they keep its values alive for as long as they need them. Null-safe:
+ * passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent double-destruction.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param dictionary The dictionary to destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vector_dictionary_destroy(duckdb_v2_vector_dictionary_handle *dictionary);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the flat vector holding the values of a dictionary, to write them.
+ *
+ * The vector has the dictionary's type and size, and is written like any flat vector: through
+ * `duckdb_v2_vector_get_data_mutable()` (with string bytes from `duckdb_v2_vector_get_arena()`),
+ * `duckdb_v2_vector_set_value()` and its validity. It is borrowed and valid until the dictionary is destroyed. The
+ * values are written before the dictionary is first used: once `duckdb_v2_vector_set_dictionary()` has made a vector
+ * refer to it, the engine may already rely on the values, and this fails with `ERROR_INPUT_INVALID` ("the dictionary is
+ * in use").
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param dictionary The dictionary whose values to write.
+ * @param vector Receives the borrowed vector of the values, valid until the dictionary is destroyed.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vector_dictionary_get_vector(duckdb_v2_vector_dictionary_handle dictionary,
+                                                                    duckdb_v2_vector_handle *vector,
+                                                                    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Makes a vector refer to the values of a dictionary: row `i` of the vector holds value `indices[i]`.
+ *
+ * Nothing is copied but the indices: the vector shares the values with every other vector made from the dictionary, and
+ * keeps them alive while it needs them. Handing out the same dictionary for consecutive output chunks lets the engine
+ * reuse what it computed for its values, e.g. their hashes in an aggregate or a join, so a producer makes one
+ * dictionary per dictionary it reads, not one per chunk. The vector's size becomes `count`. The first call seals the
+ * dictionary: its values cannot be written afterwards (see `duckdb_v2_vector_dictionary_get_vector()`).
+ *
+ * Fails with `ERROR_INPUT_INVALID` when the dictionary's type differs from the vector's, or when an index is not below
+ * the dictionary's size. The indices are checked in every build: an index past the values would read memory that is not
+ * part of them, and the check, one maximum over the indices, costs little next to decoding them.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vector The vector to make refer to the dictionary.
+ * @param dictionary The dictionary whose values the vector refers to. Its type must equal the vector's.
+ * @param indices The index into the dictionary of each row, `count` of them. Borrowed and copied.
+ * @param count The number of rows, which becomes the vector's size. At most the vector's capacity.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vector_set_dictionary(duckdb_v2_vector_handle vector,
+                                                             duckdb_v2_vector_dictionary_handle dictionary,
+                                                             const duckdb_v2_sel_t *indices, idx_t count,
+                                                             duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
