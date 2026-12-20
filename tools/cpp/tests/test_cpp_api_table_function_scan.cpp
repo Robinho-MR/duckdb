@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -167,8 +168,7 @@ struct LinesGlobal {
 
 // How often the exec callback of cpp_lines was called, over all files
 std::atomic<idx_t> lines_exec_calls {0};
-// The id of the line_pair custom virtual column a variant of cpp_lines declares
-constexpr idx_t LINE_PAIR_COLUMN = TableFunction::CUSTOM_VIRTUAL_COLUMN_START + 7;
+std::atomic<idx_t> lines_empty_columns {0};
 
 void LinesBindFunction(TableFunction::BindInput &input) {
 	input.AddResultColumn("line", input.GetContext().GetFactory().ParseType("VARCHAR"));
@@ -176,6 +176,27 @@ void LinesBindFunction(TableFunction::BindInput &input) {
 	std::ifstream file(GetFilePath(input.GetConstantArgument(0)));
 	std::string line;
 	while (std::getline(file, line)) {
+		bind.lines.push_back(line);
+	}
+	input.SetBindData<LinesBind>(std::move(bind));
+}
+
+// Like cpp_lines, but opens the file through the file system with what the multi-file reader knew about it
+void LinesThroughFsBindFunction(TableFunction::BindInput &input) {
+	input.AddResultColumn("line", input.GetContext().GetFactory().ParseType("VARCHAR"));
+	auto file = input.GetConstantArgument(0);
+	auto metadata = FileMetadata::Create();
+	metadata.SetValues(file);
+	auto handle = input.GetContext().GetFileSystem().OpenFile(GetFilePath(file), {FileFlags::READ}, metadata.AsView());
+	std::string contents;
+	char buffer[256];
+	while (auto read = handle.Read(buffer, sizeof(buffer))) {
+		contents.append(buffer, read);
+	}
+	LinesBind bind;
+	std::istringstream stream(contents);
+	std::string line;
+	while (std::getline(stream, line)) {
 		bind.lines.push_back(line);
 	}
 	input.SetBindData<LinesBind>(std::move(bind));
@@ -199,19 +220,13 @@ void LinesExec(TableFunction::ExecInput &input) {
 		auto vector = chunk.GetVector(v);
 		vector.SetSize(count);
 		const auto column = input.GetColumnIndex(v);
-		if (TableFunction::IsCustomVirtualColumn(column)) {
-			// the line_pair custom virtual column: which pair of lines of its file the line is in
-			if (TableFunction::GetCustomVirtualColumnId(column) != LINE_PAIR_COLUMN) {
-				throw InvalidInputException("unexpected custom virtual column");
-			}
-			auto *data = vector.GetDataMutable<int64_t>();
-			for (idx_t row = 0; row < count; row++) {
-				data[row] = static_cast<int64_t>((start + row) / 2);
-			}
-			continue;
-		}
 		if (TableFunction::IsVirtualColumn(column)) {
 			// exec runs on worker threads, where Catch assertions are not thread-safe: fail the query instead
+			if (TableFunction::GetVirtualColumn(column) == TableFunction::VirtualColumn::EMPTY) {
+				// only the size of the vector counts
+				lines_empty_columns++;
+				continue;
+			}
 			if (TableFunction::GetVirtualColumn(column) != TableFunction::VirtualColumn::FILE_ROW_NUMBER) {
 				throw InvalidInputException("unexpected virtual column");
 			}
@@ -406,7 +421,8 @@ TEST_CASE("Stable C++API: table function virtual columns", "[cpp_api]") {
 	    .SetInitGlobalCallback(LinesInitGlobal)
 	    .SetExecCallback(LinesExec)
 	    .SetProjectionPushdown(true)
-	    .AddVirtualColumn(TableFunction::VirtualColumn::FILE_ROW_NUMBER);
+	    .AddVirtualColumn(TableFunction::VirtualColumn::FILE_ROW_NUMBER)
+	    .AddVirtualColumn(TableFunction::VirtualColumn::EMPTY);
 	conn.Register(single);
 
 	auto multi = MultiFileFunction::Create(factory);
@@ -414,8 +430,11 @@ TEST_CASE("Stable C++API: table function virtual columns", "[cpp_api]") {
 	conn.Register(multi);
 
 	const std::string files = "['" + first + "', '" + second + "']";
+	lines_empty_columns = 0;
 	REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM cpp_read_lines(" + files + ")")) ==
 	        std::vector<int64_t> {5});
+	// a query reading no column is served by the empty column
+	REQUIRE(lines_empty_columns.load() > 0);
 	REQUIRE(CollectStrings(conn.Execute("SELECT line || ':' || file_row_number FROM cpp_read_lines(" + files +
 	                                    ") ORDER BY line")) ==
 	        std::vector<std::string> {"p is a long line:0", "q is a long line:1", "x is a long line:0",
@@ -429,6 +448,40 @@ TEST_CASE("Stable C++API: table function virtual columns", "[cpp_api]") {
 	// Not selected by default
 	auto described = conn.Execute("SELECT * FROM cpp_read_lines('" + first + "')");
 	REQUIRE(described.FetchChunk().GetVectorCount() == 1);
+
+	std::filesystem::remove_all(directory);
+}
+
+TEST_CASE("Stable C++API: a multi-file function opens local files with what the glob knew", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	const auto directory = std::filesystem::temp_directory_path() / "cpp_api_multi_file_set_values";
+	std::filesystem::create_directories(directory);
+	// Binary, so that Windows writes no CRLF: the file system hands over the bytes as they are.
+	std::ofstream((directory / "a.lines").string(), std::ios::binary) << "x is a long line\ny is a long line\n";
+	std::ofstream((directory / "b.lines").string(), std::ios::binary) << "z is a long line\n";
+
+	auto single = TableFunction::Create(factory);
+	single.SetName("cpp_lines_fs");
+	single.GetSignature().AddParameter("file", factory.CreateType(LogicalTypeId::ANY));
+	single.SetBindCallback(LinesThroughFsBindFunction)
+	    .SetInitGlobalCallback(LinesInitGlobal)
+	    .SetExecCallback(LinesExec);
+	conn.Register(single);
+	auto multi = MultiFileFunction::Create(factory);
+	multi.SetName("cpp_read_lines_fs").SetSingleFileFunction("cpp_lines_fs").SetReaderType("Lines");
+	conn.Register(multi);
+
+	// A glob of the local file system hands each file over with its version tag, which is a BLOB.
+	const auto pattern = (directory / "*.lines").string();
+	REQUIRE(CollectStrings(conn.Execute("SELECT line FROM cpp_read_lines_fs('" + pattern + "') ORDER BY line")) ==
+	        std::vector<std::string> {"x is a long line", "y is a long line", "z is a long line"});
+	// A single path is globbed too.
+	const auto single_file = (directory / "b.lines").string();
+	REQUIRE(CollectStrings(conn.Execute("SELECT line FROM cpp_read_lines_fs('" + single_file + "')")) ==
+	        std::vector<std::string> {"z is a long line"});
 
 	std::filesystem::remove_all(directory);
 }
@@ -689,171 +742,239 @@ TEST_CASE("Stable C++API: multi-file function uses the stats callback of its tab
 
 namespace {
 
-// cpp_blocks(n): cpp_hint's rows, with the custom virtual columns "block" (the row divided by 5) and "label"
-constexpr idx_t BLOCK_COLUMN = TableFunction::CUSTOM_VIRTUAL_COLUMN_START;
-constexpr idx_t LABEL_COLUMN = TableFunction::CUSTOM_VIRTUAL_COLUMN_END - 1;
-
-void BlocksExec(TableFunction::ExecInput &input) {
-	auto &bind = input.GetBindData<HintBind>();
-	auto &global = input.GetGlobalState<HintGlobal>();
-	auto chunk = input.GetOutputChunk();
-	const auto produced = std::min<int64_t>(std::min<int64_t>(bind.count - global.position, 5),
-	                                        static_cast<int64_t>(chunk.GetCapacity()));
-	const auto count = static_cast<idx_t>(std::max<int64_t>(produced, 0));
-	for (idx_t v = 0; v < input.GetColumnCount(); v++) {
-		auto vector = chunk.GetVector(v);
-		vector.SetSize(count);
-		const auto column = input.GetColumnIndex(v);
-		if (TableFunction::IsCustomVirtualColumn(column) &&
-		    TableFunction::GetCustomVirtualColumnId(column) == LABEL_COLUMN) {
-			for (idx_t row = 0; row < count; row++) {
-				vector.AssignString(row, "label of a row, longer than inlined " +
-				                             std::to_string(global.position + static_cast<int64_t>(row)));
-			}
-			continue;
-		}
-		auto *data = vector.GetDataMutable<int64_t>();
-		for (idx_t row = 0; row < count; row++) {
-			const auto value = global.position + static_cast<int64_t>(row);
-			if (TableFunction::IsCustomVirtualColumn(column)) {
-				if (TableFunction::GetCustomVirtualColumnId(column) != BLOCK_COLUMN) {
-					throw InvalidInputException("unexpected custom virtual column");
-				}
-				data[row] = value / 5;
-			} else {
-				data[row] = column == 0 ? value : 2 * value;
-			}
+std::vector<std::string> CollectExplainValues(QueryResult result) {
+	std::vector<std::string> out;
+	while (auto chunk = result.FetchChunk()) {
+		auto view = chunk.GetVector(1).GetView();
+		for (idx_t i = 0; i < chunk.GetRowCount(); i++) {
+			REQUIRE(view.IsValid(i));
+			out.emplace_back(view.Data<varchar_t>()[view.SelAt(i)].view());
 		}
 	}
-	global.position += static_cast<int64_t>(count);
+	return out;
 }
 
-auto MakeBlocksFunction(Connection &conn, const std::string &name) -> TableFunction {
+std::atomic<idx_t> to_string_calls {0};
+
+void HintToString(TableFunction::ToStringInput &input) {
+	to_string_calls++;
+	auto &bind = input.GetBindData<HintBind>();
+	input.Set("Remote Table", "remote.rows_" + std::to_string(bind.count));
+	input.Set("Mode", "first");
+	// Setting a key again replaces its value, in place
+	input.Set("Mode", "streaming");
+}
+
+void FailingToString(TableFunction::ToStringInput &) {
+	throw InvalidInputException("cannot describe the scan");
+}
+
+void EmptyKeyToString(TableFunction::ToStringInput &input) {
+	input.Set("", "nothing");
+}
+
+void RegisterToStringFunction(Connection &conn, const std::string &name, TableFunction::ToStringCallback callback) {
 	auto &factory = conn.GetFactory();
 	auto function = TableFunction::Create(factory);
 	function.SetName(name);
 	function.GetSignature().AddParameter("n", factory.ParseType("BIGINT"));
 	function.SetBindCallback(HintBindFunction)
 	    .SetInitGlobalCallback(HintInitGlobal)
-	    .SetExecCallback(BlocksExec)
-	    .SetProjectionPushdown(true);
-	return function;
+	    .SetExecCallback(HintExec)
+	    .SetToStringCallback(callback);
+	conn.Register(function);
 }
 
 } // namespace
 
-TEST_CASE("Stable C++API: table function custom virtual columns", "[cpp_api]") {
+TEST_CASE("Stable C++API: table function describes its scan in the query plan", "[cpp_api]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
-	auto &factory = conn.GetFactory();
+	RegisterToStringFunction(conn, "cpp_described", HintToString);
+	RegisterToStringFunction(conn, "cpp_describe_fails", FailingToString);
+	RegisterToStringFunction(conn, "cpp_describe_empty_key", EmptyKeyToString);
 
-	auto function = MakeBlocksFunction(conn, "cpp_blocks");
-	function.AddCustomVirtualColumn(BLOCK_COLUMN, "block", factory.ParseType("BIGINT"))
-	    .AddCustomVirtualColumn(LABEL_COLUMN, "label", factory.ParseType("VARCHAR"));
-	conn.Register(function);
+	// The physical plan shows what the callback reports instead of the name of the function
+	to_string_calls = 0;
+	auto plan = CollectExplainValues(conn.Execute("EXPLAIN SELECT i FROM cpp_described(7) WHERE j > 2"));
+	REQUIRE(plan.size() == 1);
+	auto &text = plan[0];
+	REQUIRE(text.find("Remote Table") != std::string::npos);
+	REQUIRE(text.find("remote.rows_7") != std::string::npos);
+	REQUIRE(text.find("streaming") != std::string::npos);
+	REQUIRE(text.find("first") == std::string::npos);
+	REQUIRE(text.find("CPP_DESCRIBED") == std::string::npos);
+	REQUIRE(to_string_calls > 0);
 
-	REQUIRE(CollectBigints(conn.Execute("SELECT block FROM cpp_blocks(12) ORDER BY i")) ==
-	        std::vector<int64_t> {0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2});
-	REQUIRE(CollectBigints(conn.Execute("SELECT j FROM cpp_blocks(12) WHERE block = 2 ORDER BY j")) ==
-	        std::vector<int64_t> {20, 22});
-	REQUIRE(CollectStrings(conn.Execute("SELECT label FROM cpp_blocks(12) WHERE i = 7")) ==
-	        std::vector<std::string> {"label of a row, longer than inlined 7"});
-	REQUIRE(CollectBigints(conn.Execute("SELECT count(DISTINCT label) + max(block) FROM cpp_blocks(12)")) ==
-	        std::vector<int64_t> {14});
+	// The logical plans show it too
+	conn.Execute("SET explain_output = 'all'").Drain();
+	auto plans = CollectExplainValues(conn.Execute("EXPLAIN SELECT i FROM cpp_described(3)"));
+	REQUIRE(plans.size() == 3);
+	for (auto &entry : plans) {
+		REQUIRE(entry.find("remote.rows_3") != std::string::npos);
+	}
+	conn.Execute("SET explain_output = 'physical_only'").Drain();
 
-	// Not selected by default
+	// The scan itself is unaffected (assertion builds also render plans while executing, so calls are not counted)
+	REQUIRE(CollectSortedBigints(conn.Execute("SELECT i FROM cpp_described(3)")) == std::vector<int64_t> {0, 1, 2});
+
+	// The errors of the callback fail the EXPLAIN
+	REQUIRE_THROWS_WITH(conn.Execute("EXPLAIN SELECT * FROM cpp_describe_fails(3)").Drain(),
+	                    Catch::Contains("cannot describe the scan"));
+	REQUIRE_THROWS_WITH(conn.Execute("EXPLAIN SELECT * FROM cpp_describe_empty_key(3)").Drain(),
+	                    Catch::Contains("the key cannot be empty"));
+}
+
+namespace {
+
+void UserDataToString(TableFunction::ToStringInput &input) {
+	input.Set("Server", input.GetUserData<std::string>());
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: table function to string callback with user data, profiling and no callback", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterToStringFunction(conn, "cpp_described", HintToString);
+	RegisterToStringFunction(conn, "cpp_describe_fails", FailingToString);
+	RegisterToStringFunction(conn, "cpp_not_described", nullptr);
 	{
-		auto described = conn.Execute("SELECT * FROM cpp_blocks(3)");
-		REQUIRE(described.FetchChunk().GetVectorCount() == 2);
+		auto &factory = conn.GetFactory();
+		auto function = TableFunction::Create(factory);
+		function.SetName("cpp_described_by_user_data");
+		function.GetSignature().AddParameter("n", factory.ParseType("BIGINT"));
+		function.SetBindCallback(HintBindFunction)
+		    .SetInitGlobalCallback(HintInitGlobal)
+		    .SetExecCallback(HintExec)
+		    .SetToStringCallback(UserDataToString)
+		    .SetUserData<std::string>("db.example.com");
+		conn.Register(function);
 	}
 
-	// A declared column of the same name hides it
-	auto hidden = MakeBlocksFunction(conn, "cpp_blocks_hidden");
-	hidden.AddCustomVirtualColumn(BLOCK_COLUMN, "j", factory.ParseType("BIGINT"));
-	conn.Register(hidden);
-	REQUIRE(CollectBigints(conn.Execute("SELECT j FROM cpp_blocks_hidden(3) ORDER BY j")) ==
-	        std::vector<int64_t> {0, 2, 4});
+	// Without the callback the physical plan shows the default Function entry
+	auto plain = CollectExplainValues(conn.Execute("EXPLAIN SELECT * FROM cpp_not_described(3)"));
+	REQUIRE(plain.size() == 1);
+	REQUIRE(plain[0].find("Function") != std::string::npos);
+	REQUIRE(plain[0].find("CPP_NOT_DESCRIBED") != std::string::npos);
+
+	// The callback reads the user data
+	auto with_user_data = CollectExplainValues(conn.Execute("EXPLAIN SELECT * FROM cpp_described_by_user_data(3)"));
+	REQUIRE(with_user_data.size() == 1);
+	REQUIRE(with_user_data[0].find("db.example.com") != std::string::npos);
+
+	// EXPLAIN ANALYZE runs the query with profiling and shows the reported pairs
+	auto analyzed = CollectExplainValues(conn.Execute("EXPLAIN ANALYZE SELECT * FROM cpp_described(3)"));
+	REQUIRE(analyzed.size() == 1);
+	REQUIRE(analyzed[0].find("remote.rows_3") != std::string::npos);
+
+	// With profiling enabled the callback runs while the query executes, so its errors fail the query
+	conn.Execute("SET enable_profiling = 'no_output'").Drain();
+	REQUIRE(CollectSortedBigints(conn.Execute("SELECT i FROM cpp_described(2)")) == std::vector<int64_t> {0, 1});
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT i FROM cpp_describe_fails(2)").Drain(),
+	                    Catch::Contains("cannot describe the scan"));
 }
 
-TEST_CASE("Stable C++API: table function custom virtual column refusals", "[cpp_api]") {
+namespace {
+
+// cpp_tasks(count, mode): one row per call. Before each row the scan blocks: with mode 0 on Yield(), with mode 1 on a
+// task computing the next value, with mode 2 on a task that throws.
+struct TasksBind {
+	int64_t count;
+	int64_t mode;
+};
+struct TasksGlobal {
+	int64_t next = 0;
+	bool blocked = false;
+	// Written by the task, read by the next call
+	std::atomic<int64_t> computed {-1};
+};
+
+std::atomic<int64_t> tasks_exec_calls {0};
+
+void TasksBindFunction(TableFunction::BindInput &input) {
+	auto &factory = input.GetContext().GetFactory();
+	input.AddResultColumn("v", factory.ParseType("BIGINT"));
+	input.SetBindData<TasksBind>(
+	    TasksBind {input.GetConstantArgument(0).Get<int64_t>(), input.GetConstantArgument(1).Get<int64_t>()});
+}
+
+void TasksInitGlobal(TableFunction::InitGlobalInput &input) {
+	input.SetGlobalState<TasksGlobal>();
+}
+
+void TasksExec(TableFunction::ExecInput &input) {
+	const auto &bind = input.GetBindData<TasksBind>();
+	auto &global = input.GetGlobalState<TasksGlobal>();
+	tasks_exec_calls++;
+	auto vec = input.GetOutputChunk().GetVector(0);
+	if (global.next >= bind.count) {
+		vec.SetSize(0);
+		input.SetResult(ScanResult::FINISHED);
+		return;
+	}
+	if (!global.blocked) {
+		global.blocked = true;
+		vec.SetSize(0);
+		switch (bind.mode) {
+		case 0:
+			input.Yield();
+			break;
+		case 1: {
+			auto value = global.next * 10;
+			auto &computed = global.computed;
+			input.AddTask([value, &computed]() { computed = value; });
+			break;
+		}
+		default:
+			input.AddTask([]() { throw InvalidInputException("the task threw"); });
+			break;
+		}
+		return;
+	}
+	global.blocked = false;
+	auto value = global.next;
+	if (bind.mode == 1) {
+		// the task ran before this call
+		value = global.computed.exchange(-1);
+	}
+	global.next++;
+	vec.GetDataMutable<int64_t>()[0] = value;
+	vec.SetSize(1);
+	input.SetResult(ScanResult::HAVE_MORE_OUTPUT);
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: table function blocks its scan on tasks", "[cpp_api]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
 	auto &factory = conn.GetFactory();
-	auto bigint = factory.ParseType("BIGINT");
+	const auto bigint = factory.ParseType("BIGINT");
 
-	auto function = MakeBlocksFunction(conn, "cpp_blocks_refused");
-	REQUIRE_THROWS_AS(function.AddCustomVirtualColumn(TableFunction::CUSTOM_VIRTUAL_COLUMN_START - 1, "a", bigint),
-	                  InvalidInputException);
-	REQUIRE_THROWS_AS(function.AddCustomVirtualColumn(TableFunction::CUSTOM_VIRTUAL_COLUMN_END, "a", bigint),
-	                  InvalidInputException);
-	REQUIRE_THROWS_AS(function.AddCustomVirtualColumn(BLOCK_COLUMN, "", bigint), InvalidInputException);
-	REQUIRE_THROWS_AS(function.AddCustomVirtualColumn(BLOCK_COLUMN, "a", factory.CreateType(LogicalTypeId::ANY)),
-	                  InvalidInputException);
-	function.AddCustomVirtualColumn(BLOCK_COLUMN, "a", bigint);
-	REQUIRE_THROWS_AS(function.AddCustomVirtualColumn(BLOCK_COLUMN, "b", bigint), InvalidInputException);
-	REQUIRE_THROWS_AS(function.AddCustomVirtualColumn(BLOCK_COLUMN + 1, "a", bigint), InvalidInputException);
+	auto function = TableFunction::Create(factory);
+	function.SetName("cpp_tasks").WithSignature([&](FunctionSignature &sig) {
+		sig.AddParameter("count", bigint);
+		sig.AddParameter("mode", bigint);
+	});
+	function.SetBindCallback(TasksBindFunction).SetInitGlobalCallback(TasksInitGlobal).SetExecCallback(TasksExec);
+	conn.Register(function);
 
-	// Like the built-in virtual columns, they need projection pushdown
-	auto without_projection = MakeBlocksFunction(conn, "cpp_blocks_no_projection");
-	without_projection.SetProjectionPushdown(false).AddCustomVirtualColumn(BLOCK_COLUMN, "block", bigint);
-	REQUIRE_THROWS_AS(conn.Register(without_projection), InvalidInputException);
+	for (auto strategy : {"DEFAULT", "SYNCHRONOUS"}) {
+		INFO(strategy);
+		conn.Execute(std::string("SET debug_physical_table_scan_execution_strategy=") + strategy).Drain();
 
-	// They cannot take the name of the built-in one next to it
-	auto clash = MakeBlocksFunction(conn, "cpp_blocks_clash");
-	clash.AddCustomVirtualColumn(BLOCK_COLUMN, "file_row_number", bigint)
-	    .AddVirtualColumn(TableFunction::VirtualColumn::FILE_ROW_NUMBER);
-	REQUIRE_THROWS_AS(conn.Register(clash), InvalidInputException);
+		// an empty batch after Yield does not end the scan: the rows after it are still produced
+		tasks_exec_calls = 0;
+		REQUIRE(CollectBigints(conn.Execute("SELECT * FROM cpp_tasks(3, 0)")) == std::vector<int64_t> {0, 1, 2});
+		// three blocked calls, three producing a row, and the one declaring the scan finished
+		REQUIRE(tasks_exec_calls == 7);
 
-	REQUIRE(TableFunction::IsCustomVirtualColumn(TableFunction::VIRTUAL_COLUMN_START + BLOCK_COLUMN));
-	REQUIRE_FALSE(TableFunction::IsCustomVirtualColumn(TableFunction::VIRTUAL_COLUMN_START));
-	REQUIRE_FALSE(TableFunction::IsCustomVirtualColumn(BLOCK_COLUMN));
-	REQUIRE(TableFunction::GetCustomVirtualColumnId(TableFunction::VIRTUAL_COLUMN_START + LABEL_COLUMN) ==
-	        LABEL_COLUMN);
-	REQUIRE_THROWS_AS(TableFunction::GetCustomVirtualColumnId(TableFunction::VIRTUAL_COLUMN_START),
-	                  InvalidInputException);
-}
+		// a task runs before the next call, which reads what it computed
+		REQUIRE(CollectBigints(conn.Execute("SELECT * FROM cpp_tasks(3, 1)")) == std::vector<int64_t> {0, 10, 20});
+		REQUIRE(CollectBigints(conn.Execute("SELECT * FROM cpp_tasks(0, 1)")).empty());
 
-TEST_CASE("Stable C++API: multi-file function produces the custom virtual columns of its files", "[cpp_api]") {
-	auto db = Instance(":memory:");
-	auto conn = db.Connect();
-	auto &factory = conn.GetFactory();
-
-	const auto directory = std::filesystem::temp_directory_path() / "cpp_api_custom_virtual_columns";
-	std::filesystem::create_directories(directory);
-	const auto first = (directory / "a.lines").string();
-	const auto second = (directory / "b.lines").string();
-	std::ofstream(first) << "x is a long line\ny is a long line\nz is a long line\n";
-	std::ofstream(second) << "p is a long line\nq is a long line\n";
-
-	auto single = TableFunction::Create(factory);
-	single.SetName("cpp_lines_pairs");
-	single.GetSignature().AddParameter("file", factory.CreateType(LogicalTypeId::ANY));
-	single.SetBindCallback(LinesBindFunction)
-	    .SetInitGlobalCallback(LinesInitGlobal)
-	    .SetExecCallback(LinesExec)
-	    .SetProjectionPushdown(true)
-	    .AddVirtualColumn(TableFunction::VirtualColumn::FILE_ROW_NUMBER)
-	    .AddCustomVirtualColumn(LINE_PAIR_COLUMN, "line_pair", factory.ParseType("BIGINT"));
-	conn.Register(single);
-
-	auto multi = MultiFileFunction::Create(factory);
-	multi.SetName("cpp_read_lines_pairs")
-	    .SetSingleFileFunction("cpp_lines_pairs")
-	    .SetReaderType("Lines")
-	    .SetFileExtension("lines");
-	conn.Register(multi);
-
-	const std::string files = "['" + first + "', '" + second + "']";
-	REQUIRE(CollectStrings(conn.Execute("SELECT line || ':' || line_pair || ':' || file_row_number FROM "
-	                                    "cpp_read_lines_pairs(" +
-	                                    files + ") ORDER BY line")) ==
-	        std::vector<std::string> {"p is a long line:0:0", "q is a long line:0:1", "x is a long line:0:0",
-	                                  "y is a long line:0:1", "z is a long line:1:2"});
-	REQUIRE(CollectStrings(conn.Execute("SELECT line FROM cpp_read_lines_pairs(" + files + ") WHERE line_pair = 1")) ==
-	        std::vector<std::string> {"z is a long line"});
-	// On a single file, through the function itself
-	REQUIRE(CollectBigints(conn.Execute("SELECT line_pair FROM cpp_lines_pairs('" + first + "') ORDER BY line")) ==
-	        std::vector<int64_t> {0, 0, 1});
-
-	std::filesystem::remove_all(directory);
+		// an exception a task throws fails the query
+		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM cpp_tasks(3, 2)").Drain(), Catch::Contains("the task threw"));
+	}
 }
