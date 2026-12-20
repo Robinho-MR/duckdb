@@ -2467,6 +2467,24 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_context_crypto_random_bytes)
 	(duckdb_v2_context_handle context, uint8_t *data, idx_t length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_copy_to_select_get_column_count)
+	(duckdb_v2_copy_to_select_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_copy_to_select_get_column_name)
+	(duckdb_v2_copy_to_select_info_handle info, idx_t index, const char **name, idx_t *name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_copy_to_select_get_column_type)
+	(duckdb_v2_copy_to_select_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_copy_to_select_get_kind)
+	(duckdb_v2_copy_to_select_info_handle info, DUCKDB_V2_COPY_TO_KIND *kind, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_copy_to_select_get_user_data)
+	(duckdb_v2_copy_to_select_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_copy_to_select_set_column_type)
+	(duckdb_v2_copy_to_select_info_handle info, idx_t index, duckdb_v2_logical_type_handle type,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_copy_to_set_select_callback)
+	(duckdb_v2_copy_function_handle function, duckdb_v2_copy_to_select_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_data_source_init_global_get_filter)
 	(duckdb_v2_data_source_init_global_info_handle info, idx_t index, duckdb_v2_expression_handle *filter,
 	 idx_t *column, duckdb_v2_error_info_handle *err);
@@ -5681,6 +5699,27 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_context_crypto_random_bytes duckdb_ext_api.duckdb_v2_context_crypto_random_bytes
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_copy_to_select_get_column_count duckdb_ext_api.duckdb_v2_copy_to_select_get_column_count
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_copy_to_select_get_column_name duckdb_ext_api.duckdb_v2_copy_to_select_get_column_name
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_copy_to_select_get_column_type duckdb_ext_api.duckdb_v2_copy_to_select_get_column_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_copy_to_select_get_kind duckdb_ext_api.duckdb_v2_copy_to_select_get_kind
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_copy_to_select_get_user_data duckdb_ext_api.duckdb_v2_copy_to_select_get_user_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_copy_to_select_set_column_type duckdb_ext_api.duckdb_v2_copy_to_select_set_column_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_copy_to_set_select_callback duckdb_ext_api.duckdb_v2_copy_to_set_select_callback
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_data_source_init_global_get_filter duckdb_ext_api.duckdb_v2_data_source_init_global_get_filter
