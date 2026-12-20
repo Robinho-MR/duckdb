@@ -2272,6 +2272,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_copy_to_statistics_set_column_statistic)
+	(duckdb_v2_copy_to_statistics_info_handle info, const char *column, idx_t column_length, const char *name,
+	 idx_t name_length, duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3274,6 +3277,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	    duckdb_v2_table_function_bind_get_expected_column_name;
 	result.duckdb_v2_table_function_bind_get_expected_column_type =
 	    duckdb_v2_table_function_bind_get_expected_column_type;
+	result.duckdb_v2_copy_to_statistics_set_column_statistic = duckdb_v2_copy_to_statistics_set_column_statistic;
 	return result;
 }
 

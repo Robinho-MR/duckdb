@@ -12942,6 +12942,37 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_copy_to_statistics_set_extra_info(duckdb_
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Reports one named statistic of one column of the written file. The statistics are returned in the `column_statistics`
+ * map of `RETURN_STATS`, a map from column to a map from statistic name to the value rendered as text, which the engine
+ * orders by column and by name. Setting the same statistic of a column again replaces its value.
+ *
+ * The column key is free-form and up to the writer: the engine neither checks nor interprets it, nor the statistic
+ * names. Writers whose statistics a lake format reads (DuckLake, Iceberg, Delta) should follow the engine's Parquet
+ * writer, which keys a column by its dotted path from the top-level column, each name quoted as a SQL identifier where
+ * needed and list levels left out (e.g. `s.a` for field `a` of the struct column `s`, and `l` for the elements of the
+ * list column `l`), and names its statistics `null_count`, `num_values`, `min`, `max`, `min_is_exact`, `max_is_exact`,
+ * `column_size_bytes`, `has_nan` and `nan_count`, among others.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The statistics info handle.
+ * @param column The key of the column. Copied.
+ * @param column_length The length of the column key in bytes.
+ * @param name The name of the statistic. Copied.
+ * @param name_length The length of the name in bytes.
+ * @param value The value of the statistic. Borrowed; the engine keeps a copy, so the caller still owns and destroys it.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_copy_to_statistics_set_column_statistic(
+    duckdb_v2_copy_to_statistics_info_handle info, const char *column, idx_t column_length, const char *name,
+    idx_t name_length, duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Declares an option of the copy function.
  *
  * The engine validates the options of a `COPY` statement against the declared ones: an option that is not declared, or
