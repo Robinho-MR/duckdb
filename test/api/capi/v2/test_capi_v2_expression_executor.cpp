@@ -214,6 +214,21 @@ TEST_CASE("V2 expression executor: created on several threads of one client", "[
 	REQUIRE(created == 100);
 }
 
+TEST_CASE("V2 expression executor: constant and sequence inputs", "[capi_v2][expression_executor]") {
+	EnvFixture fx;
+	Inputs inputs(fx.factory);
+	InputChunk input(fx.factory, inputs, {"1", "2", "3"}, {"x", "y", "z"});
+	REQUIRE(duckdb_v2_vector_make_sequence(input.a, 10, 5, 3, nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto p = MakeVarcharValue(fx.factory, "p");
+	REQUIRE(duckdb_v2_vector_make_constant(input.b, p, 3, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_value_destroy(&p);
+
+	duckdb_v2_expression_executor_handle executor = nullptr;
+	REQUIRE(Create(fx.factory, inputs, "b || a", &executor) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(Execute(fx.factory, executor, input) == std::vector<std::string> {"p10", "p15", "p20"});
+	duckdb_v2_expression_executor_destroy(&executor);
+}
+
 TEST_CASE("V2 expression executor: constant and dictionary inputs", "[capi_v2][expression_executor]") {
 	EnvFixture fx;
 	Inputs inputs(fx.factory);
