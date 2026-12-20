@@ -917,4 +917,20 @@ TEST_CASE("V2 index type: what an index order join does not match", "[capi_v2][i
 	duckdb_v2_result_destroy(&result);
 }
 
+TEST_CASE("V2 index type: an ordered scan with a long IN list", "[capi_v2][index_type]") {
+	NearestFixture n;
+	auto &conn = n.fx.conn;
+	// a long IN list of constants becomes a SEMI join with the constants: the scan applies it as a filter
+	const std::string in_list = "v IN (400, 410, 430, 440, 450, 460, 470, 480, 490, 500, 10, NULL, 400)";
+	const auto sql = "SELECT v FROM tbl WHERE " + in_list + " ORDER BY test_dist(k, 42) LIMIT 3";
+	REQUIRE(ExplainMentions(conn, sql, "Index Order Scan"));
+	REQUIRE(QueryBoth(conn, sql) == std::vector<int32_t> {410, 430, 400});
+	REQUIRE(n.record.ordered_inits == 1);
+	REQUIRE(QueryBoth(conn, "SELECT unnest(min_by(v, test_dist(k, 42), 2)) FROM tbl WHERE " + in_list) ==
+	        std::vector<int32_t> {410, 430});
+	REQUIRE(n.record.ordered_inits == 2);
+	// fewer rows match than the limit: the table is scanned
+	REQUIRE(QueryBoth(conn, "SELECT v FROM tbl WHERE " + in_list + " ORDER BY test_dist(k, 42) LIMIT 20").size() == 11);
+}
+
 } // namespace test_capi_v2
