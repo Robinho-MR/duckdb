@@ -869,28 +869,47 @@ static bool IsFullyShredded(const VariantShreddedGroup &group, const duckdb_parq
 	return is_variant_null(min) && is_variant_null(max);
 }
 
-//! Renders a group of the shredded layout for the fully or the partially shredded tree of stats(), as
-//! VariantStats::ToStruct does: a group is in the tree when it and the groups above it are (not) fully shredded
-static std::optional<Value> RenderShreddedGroup(Factory &factory, const VariantShreddedGroup &group,
-                                                const duckdb_parquet::RowGroup &row_group,
-                                                const ParquetOptions &options, bool fully_shredded) {
-	if (IsFullyShredded(group, row_group) != fully_shredded) {
-		return std::nullopt;
-	}
+//! The renderings of a layout node in the fully and the partially shredded tree of stats()
+struct ShreddedTrees {
+	std::optional<Value> fully;
+	std::optional<Value> partially;
+};
+
+//! Renders a group of the shredded layout as VariantStats::SetFromStruct reads it: a group is in the fully shredded
+//! tree when it and the groups above it are fully shredded, otherwise in the partially shredded one. A fully shredded
+//! LIST or OBJECT with partially shredded children is in both trees, where a NULL child of the fully shredded one is
+//! described by the partially shredded one.
+static ShreddedTrees RenderShreddedGroup(Factory &factory, const VariantShreddedGroup &group,
+                                         const duckdb_parquet::RowGroup &row_group, const ParquetOptions &options,
+                                         bool parent_fully = true) {
+	const bool fully = parent_fully && IsFullyShredded(group, row_group);
+	ShreddedTrees result;
+	auto null_value = [&]() {
+		return Value::CreateNull(factory, factory.CreateType(LogicalTypeId::VARCHAR));
+	};
 	auto &typed_value = group.typed_value;
 	switch (typed_value.TypeId()) {
 	case LogicalTypeId::LIST: {
 		auto element = GetShreddedGroup(typed_value.children[0]);
 		if (!element) {
-			return std::nullopt;
+			return result;
 		}
-		auto child = RenderShreddedGroup(factory, *element, row_group, options, fully_shredded);
-		if (!child) {
-			return std::nullopt;
+		auto child = RenderShreddedGroup(factory, *element, row_group, options, fully);
+		if (!child.fully && !child.partially) {
+			return result;
 		}
-		StatsFields list;
-		list.emplace_back("child_stats", std::move(*child));
-		return StatsStruct(factory, std::move(list));
+		auto list = [&](std::optional<Value> &child_value) {
+			StatsFields fields;
+			fields.emplace_back("child_stats", child_value ? std::move(*child_value) : null_value());
+			return StatsStruct(factory, std::move(fields));
+		};
+		if (fully) {
+			result.fully = list(child.fully);
+		}
+		if (child.partially) {
+			result.partially = list(child.partially);
+		}
+		return result;
 	}
 	case LogicalTypeId::STRUCT: {
 		vector<const ParquetColumnSchema *> fields;
@@ -899,21 +918,30 @@ static std::optional<Value> RenderShreddedGroup(Factory &factory, const VariantS
 		}
 		std::sort(fields.begin(), fields.end(),
 		          [](const ParquetColumnSchema *a, const ParquetColumnSchema *b) { return a->name < b->name; });
-		StatsFields result;
+		StatsFields fully_fields;
+		StatsFields partially_fields;
 		for (auto field : fields) {
 			auto field_group = GetShreddedGroup(*field);
 			if (!field_group) {
 				continue;
 			}
-			auto child = RenderShreddedGroup(factory, *field_group, row_group, options, fully_shredded);
-			if (child) {
-				result.emplace_back(field->name, std::move(*child));
+			auto child = RenderShreddedGroup(factory, *field_group, row_group, options, fully);
+			if (child.fully) {
+				fully_fields.emplace_back(field->name, std::move(*child.fully));
+			} else if (fully && child.partially) {
+				fully_fields.emplace_back(field->name, null_value());
+			}
+			if (child.partially) {
+				partially_fields.emplace_back(field->name, std::move(*child.partially));
 			}
 		}
-		if (result.empty()) {
-			return std::nullopt;
+		if (!fully_fields.empty()) {
+			result.fully = Value::CreateStruct(factory, fully_fields);
 		}
-		return Value::CreateStruct(factory, result);
+		if (!partially_fields.empty()) {
+			result.partially = Value::CreateStruct(factory, partially_fields);
+		}
+		return result;
 	}
 	default:
 		break;
@@ -928,7 +956,8 @@ static std::optional<Value> RenderShreddedGroup(Factory &factory, const VariantS
 		unknown.emplace_back("has_no_null", Value::Create(factory, true));
 		stats.emplace_back("stats", StatsStruct(factory, std::move(unknown)));
 	}
-	return StatsStruct(factory, std::move(stats));
+	(fully ? result.fully : result.partially) = StatsStruct(factory, std::move(stats));
+	return result;
 }
 
 //! Checks that every group below a typed_value has its value and typed_value columns, as the C++ reader requires to
@@ -964,11 +993,12 @@ static std::optional<RowGroupColumnStats> GetVariantStats(Factory &factory, cons
 	}
 	StatsFields fields;
 	fields.emplace_back("shredding_state", Value::Create(factory, varchar_t("SHREDDED")));
-	if (auto fully = RenderShreddedGroup(factory, *group, row_group, options, true)) {
-		fields.emplace_back("fully_shredded", std::move(*fully));
+	auto trees = RenderShreddedGroup(factory, *group, row_group, options);
+	if (trees.fully) {
+		fields.emplace_back("fully_shredded", std::move(*trees.fully));
 	}
-	if (auto partially = RenderShreddedGroup(factory, *group, row_group, options, false)) {
-		fields.emplace_back("partially_shredded", std::move(*partially));
+	if (trees.partially) {
+		fields.emplace_back("partially_shredded", std::move(*trees.partially));
 	}
 	return RowGroupColumnStats {StatsStruct(factory, std::move(fields)), false};
 }
