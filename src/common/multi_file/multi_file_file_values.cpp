@@ -531,10 +531,14 @@ private:
 
 bool MultiFileFileValues::TryGetRowCountPartitionStats(ClientContext &context, const MultiFileList &files,
                                                        const vector<Identifier> &names,
-                                                       const vector<LogicalType> &types,
+                                                       const vector<LogicalType> &types, bool filtered,
                                                        vector<PartitionStatistics> &result) {
 	if (!TryGetRowCountPartitionStats(files, result)) {
 		return false;
+	}
+	if (filtered) {
+		// the bounds describe every row of the files, not those a filter keeps
+		return true;
 	}
 	// the statistics answer MIN and MAX only when those of every file are exact for the rows the scan reads
 	for (auto &file : files.Files()) {
@@ -543,7 +547,7 @@ bool MultiFileFileValues::TryGetRowCountPartitionStats(ClientContext &context, c
 			return true;
 		}
 	}
-	// one partition of every row: a filter is answered from the bounds only when it holds for all of them
+	// one partition of every row, so that a file without bounds for a column leaves the scan without them
 	PartitionStatistics partition;
 	partition.row_start = 0;
 	partition.count = 0;

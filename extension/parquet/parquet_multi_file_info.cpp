@@ -290,7 +290,8 @@ static vector<PartitionStatistics> ParquetMultiFileGetPartitionStats(ClientConte
 	auto &bind_data = input.bind_data->Cast<MultiFileBindData>();
 	vector<PartitionStatistics> row_count_partitions;
 	if (MultiFileFileValues::TryGetRowCountPartitionStats(context, *bind_data.file_list, bind_data.names,
-	                                                      bind_data.types, row_count_partitions)) {
+	                                                      bind_data.types, bind_data.has_pushed_filters,
+	                                                      row_count_partitions)) {
 		// the files give the number of rows the scan reads from them in their open options
 		return row_count_partitions;
 	}
