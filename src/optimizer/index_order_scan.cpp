@@ -3,6 +3,7 @@
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/execution/index/bound_index.hpp"
 #include "duckdb/execution/index/index_scan.hpp"
 #include "duckdb/execution/index/index_type_set.hpp"
@@ -14,9 +15,12 @@
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_column_data_get.hpp"
+#include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_cross_product.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
@@ -44,12 +48,20 @@ bool AnyOrderedIndexType(ClientContext &context) {
 	return false;
 }
 
+//! Whether the operator is a filter that filters nothing, e.g. after its conditions were pushed down
+bool IsEmptyFilter(const LogicalOperator &op) {
+	return op.type == LogicalOperatorType::LOGICAL_FILTER && op.expressions.empty() && op.children.size() == 1;
+}
+
 //! Rewrites an expression over the output of `child` into one over the output of the first operator below it that is
-//! not a projection, which it returns. Returns nullptr if the expression does not resolve.
+//! not a projection or an empty filter, which it returns. Returns nullptr if the expression does not resolve.
 unique_ptr<Expression> ResolveThroughProjections(const Expression &expr, LogicalOperator &child,
                                                  optional_ptr<LogicalOperator> &below) {
 	auto result = expr.Copy();
 	reference<LogicalOperator> current = child;
+	while (IsEmptyFilter(current.get())) {
+		current = *current.get().children[0];
+	}
 	while (current.get().type == LogicalOperatorType::LOGICAL_PROJECTION) {
 		auto &projection = current.get().Cast<LogicalProjection>();
 		bool resolved = true;
@@ -67,16 +79,93 @@ unique_ptr<Expression> ResolveThroughProjections(const Expression &expr, Logical
 			return nullptr;
 		}
 		current = *current.get().children[0];
+		while (IsEmptyFilter(current.get())) {
+			current = *current.get().children[0];
+		}
 	}
 	below = &current.get();
 	return result;
 }
 
-//! Rewrites an expression over the output of `child` into one over the table scan below it, through projections only
-unique_ptr<Expression> ResolveToGet(const Expression &expr, LogicalOperator &child, optional_ptr<LogicalGet> &get) {
+//! A constant IN list that a SEMI join of the table scan with a constant collection applies: "column IN (values)"
+struct ConstantInList {
+	//! The filter over the column of the scan, with the values of the collection that are not NULL
+	unique_ptr<Expression> filter;
+};
+
+//! Matches a SEMI join of a table scan with a one-column constant collection on the equality of a column of the scan
+//! with the column of the collection, as DuckDB plans a long IN list of constants. Returns the scan.
+optional_ptr<LogicalOperator> MatchConstantInList(LogicalOperator &op, ConstantInList &in_list) {
+	if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		return nullptr;
+	}
+	auto &join = op.Cast<LogicalComparisonJoin>();
+	if (join.join_type != JoinType::SEMI || join.conditions.size() != 1 || join.children.size() != 2) {
+		return nullptr;
+	}
+	auto &condition = join.conditions[0];
+	if (!condition.IsComparison() || condition.GetComparisonType() != ExpressionType::COMPARE_EQUAL) {
+		return nullptr;
+	}
+	// the constants may come through projections
+	optional_ptr<LogicalOperator> constants;
+	auto rhs = ResolveThroughProjections(condition.GetRHS(), *join.children[1], constants);
+	if (join.children[0]->type != LogicalOperatorType::LOGICAL_GET || !rhs ||
+	    constants->type != LogicalOperatorType::LOGICAL_CHUNK_GET) {
+		return nullptr;
+	}
+	auto &get = join.children[0]->Cast<LogicalGet>();
+	auto &chunk_get = constants->Cast<LogicalColumnDataGet>();
+	if (condition.GetLHS().GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+	    rhs->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+		return nullptr;
+	}
+	auto &probe = condition.GetLHS().Cast<BoundColumnRefExpression>();
+	auto &constant = rhs->Cast<BoundColumnRefExpression>();
+	if (probe.Binding().table_index != get.table_index || constant.Binding().table_index != chunk_get.table_index ||
+	    probe.GetReturnType() != constant.GetReturnType()) {
+		return nullptr;
+	}
+	if (!chunk_get.collection || chunk_get.collection->ColumnCount() != 1 || chunk_get.GetColumnIds().size() != 1 ||
+	    chunk_get.GetColumnIds()[0] != 0 || constant.Binding().column_index.GetIndex() != 0 ||
+	    chunk_get.collection->Types()[0] != constant.GetReturnType()) {
+		return nullptr;
+	}
+	vector<unique_ptr<Expression>> children;
+	children.push_back(probe.Copy());
+	for (auto &chunk : chunk_get.collection->Chunks()) {
+		for (idx_t row_idx = 0; row_idx < chunk.size(); row_idx++) {
+			auto value = chunk.GetValue(0, row_idx);
+			if (!value.IsNull()) {
+				children.push_back(make_uniq<BoundConstantExpression>(std::move(value)));
+			}
+		}
+	}
+	if (children.size() < 2) {
+		return nullptr;
+	}
+	in_list.filter =
+	    make_uniq<BoundOperatorExpression>(ExpressionType::COMPARE_IN, LogicalType::BOOLEAN, std::move(children));
+	return &get;
+}
+
+//! Rewrites an expression over the output of `child` into one over the table scan below it, through projections and
+//! a constant IN list, which `in_list` receives
+unique_ptr<Expression> ResolveToGet(const Expression &expr, LogicalOperator &child, optional_ptr<LogicalGet> &get,
+                                    ConstantInList &in_list) {
 	optional_ptr<LogicalOperator> below;
 	auto result = ResolveThroughProjections(expr, child, below);
-	if (!result || below->type != LogicalOperatorType::LOGICAL_GET) {
+	if (!result) {
+		return nullptr;
+	}
+	if (below->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		// a SEMI join passes the columns of the scan through
+		below = MatchConstantInList(*below, in_list);
+		if (!below) {
+			return nullptr;
+		}
+	}
+	if (below->type != LogicalOperatorType::LOGICAL_GET) {
 		return nullptr;
 	}
 	auto &scan = below->Cast<LogicalGet>();
@@ -359,7 +448,8 @@ bool IndexOrderScan::TryAttach(LogicalOperator &child, const Expression &order, 
 		return false;
 	}
 	optional_ptr<LogicalGet> get_ptr;
-	auto resolved = ResolveToGet(order, child, get_ptr);
+	ConstantInList in_list;
+	auto resolved = ResolveToGet(order, child, get_ptr, in_list);
 	if (!resolved || !get_ptr) {
 		return false;
 	}
@@ -370,6 +460,14 @@ bool IndexOrderScan::TryAttach(LogicalOperator &child, const Expression &order, 
 	auto hint = MakeHint(*resolved, get, descending, limit);
 	if (!hint || !FindOrderedIndex(context, get, *hint)) {
 		return false;
+	}
+	if (in_list.filter) {
+		// the scan applies the IN list too, so the first k rows it finds pass the join; the join stays as a recheck
+		auto filter = get.BindPushdownExpression(context, *in_list.filter);
+		if (!filter) {
+			return false;
+		}
+		get.table_filters.PushFilter(std::move(filter));
 	}
 	get.bind_data.write().Cast<TableScanBindData>().order_hint = std::move(hint);
 	return true;
