@@ -7,6 +7,8 @@
 
 #include "yyjson.hpp"
 
+#include <unordered_map>
+
 #include "thrift/TBase.h"
 #include "thrift/protocol/TCompactProtocol.h"
 #include "thrift/transport/TBufferTransports.h"
@@ -1212,12 +1214,25 @@ void ParquetWriter::WriteGeoParquetMetadata() {
 		const GeoParquetColumnStats *column;
 		GeometryStatsSummary summary;
 	};
+	// the C++ writer emits the columns in the order of a hash map they are inserted in as they are first flushed
+	std::unordered_map<string, idx_t> emit_order;
+	for (idx_t i = 0; i < geoparquet_columns.size(); i++) {
+		emit_order.emplace(geoparquet_columns[i].name, i);
+	}
 	vector<GeoColumn> columns;
-	for (auto &column : geoparquet_columns) {
+	optional_ptr<const string> primary;
+	idx_t primary_idx = 0;
+	for (auto &order : emit_order) {
+		auto &column = geoparquet_columns[order.second];
 		auto summary = GeometryStatsSummary::FromValue(column.stats.GetValue());
 		// GeoParquet has no M coordinates: those columns are left out
 		if (summary.bounds.HasM()) {
 			continue;
+		}
+		// the first column flushed is the primary one
+		if (!primary || order.second < primary_idx) {
+			primary = &column.name;
+			primary_idx = order.second;
 		}
 		columns.push_back(GeoColumn {&column, std::move(summary)});
 	}
@@ -1229,11 +1244,8 @@ void ParquetWriter::WriteGeoParquetMetadata() {
 	yyjson_mut_doc_set_root(doc, root);
 	const auto version = options.geoparquet_version;
 	yyjson_mut_obj_add_strcpy(doc, root, "version", version == GeoParquetVersion::V2 ? "2.0.0" : "1.0.0");
-	// the first column flushed is the primary one
-	auto &primary = columns[0].column->name;
-	yyjson_mut_obj_add_strncpy(doc, root, "primary_column", primary.c_str(), primary.size());
+	yyjson_mut_obj_add_strncpy(doc, root, "primary_column", primary->c_str(), primary->size());
 	auto json_columns = yyjson_mut_obj_add_obj(doc, root, "columns");
-	// in the order the columns were first flushed (the C++ writer uses the order of its hash map)
 	for (auto &entry : columns) {
 		auto &column = *entry.column;
 		auto column_json = yyjson_mut_obj_add_obj(doc, json_columns, column.name.c_str());
