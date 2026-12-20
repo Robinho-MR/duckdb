@@ -2428,6 +2428,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_file_decompressor_decompress_block)
 	(duckdb_v2_file_decompressor_handle decompressor, const uint8_t *in, idx_t in_size, uint8_t *out, idx_t out_size,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_add_custom_virtual_column)
+	(duckdb_v2_table_function_handle function, idx_t id, const char *name, idx_t name_length,
+	 duckdb_v2_logical_type_handle type, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_file_bind_data)
 	(duckdb_v2_table_function_bind_info_handle info, void **data, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_is_multi_file_scan)
@@ -5542,6 +5545,10 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_file_decompressor_decompress_block duckdb_ext_api.duckdb_v2_file_decompressor_decompress_block
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_add_custom_virtual_column                                                             \
+	duckdb_ext_api.duckdb_v2_table_function_add_custom_virtual_column
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_get_file_bind_data duckdb_ext_api.duckdb_v2_table_function_bind_get_file_bind_data

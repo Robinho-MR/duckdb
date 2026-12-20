@@ -302,9 +302,14 @@ static auto Convert(CV2TablePartitionDataInfo *info) -> duckdb_v2_data_source_pa
 	return reinterpret_cast<duckdb_v2_data_source_partition_data_info_handle>(info);
 }
 
-//! Virtual columns are told apart from declared ones in the column lists of the scan by this plus their value in the
-//! public enum
-static constexpr column_t CV2_VIRTUAL_COLUMN_START = UINT64_C(9223372036854775808);
+auto CV2ScanOptions::GetCustomVirtualColumnType(column_t column) const -> optional_ptr<const LogicalType> {
+	for (auto &custom : custom_virtual_columns) {
+		if (CV2_VIRTUAL_COLUMN_START + custom.id == column) {
+			return &custom.type;
+		}
+	}
+	return nullptr;
+}
 
 //! The index the scan's column lists hold for a virtual column of the engine, which is invalid if there is no such
 //! virtual column
@@ -314,6 +319,10 @@ static auto CV2VirtualColumnIndex(column_t engine_id) -> column_t {
 	}
 	if (engine_id == COLUMN_IDENTIFIER_EMPTY) {
 		return CV2_VIRTUAL_COLUMN_START + DUCKDB_V2_TABLE_VIRTUAL_COLUMN_EMPTY;
+	}
+	if (CV2IsCustomVirtualColumn(engine_id)) {
+		// the engine identifies a virtual column a function declared itself by the index the function sees for it
+		return engine_id;
 	}
 	throw InternalException("Unsupported virtual column %llu in a table function scan", engine_id);
 }
@@ -500,8 +509,13 @@ static auto CV2TableInitConvertedColumns(ClientContext &context, const CV2DataSo
 		if (!IsVirtualColumn(column)) {
 			file_types.push_back(bind_data.column_types[column]);
 		} else {
-			file_types.push_back(column == CV2VirtualColumnIndex(COLUMN_IDENTIFIER_EMPTY) ? LogicalType::BOOLEAN
-			                                                                              : LogicalType::BIGINT);
+			auto custom_type = bind_data.scan->GetCustomVirtualColumnType(column);
+			if (custom_type) {
+				file_types.push_back(*custom_type);
+			} else {
+				file_types.push_back(column == CV2VirtualColumnIndex(COLUMN_IDENTIFIER_EMPTY) ? LogicalType::BOOLEAN
+				                                                                              : LogicalType::BIGINT);
+			}
 		}
 	}
 	for (auto &entry : *expression_map) {
