@@ -1,0 +1,111 @@
+# name: test/sql/types/variant/variant_parquet_functions.test
+# description: Converting VARIANT to and from the Parquet Variant encoding
+# group: [variant]
+
+# unshredded
+query I
+SELECT get_type(variant_to_parquet_variant(42::VARIANT))
+----
+STRUCT(metadata BLOB, "value" BLOB)
+
+query I
+SELECT variant_from_parquet_variant(variant_to_parquet_variant(42::VARIANT))
+----
+42
+
+query I
+SELECT variant_bytes_to_variant('\x01\x00\x00\x0C\x2A'::BLOB)
+----
+42
+
+# shredded into an explicit type
+query I
+SELECT get_type(variant_to_parquet_variant({'a': 1}::VARIANT, 'STRUCT(a INTEGER)'))
+----
+STRUCT(metadata BLOB, "value" BLOB, typed_value STRUCT(a STRUCT("value" BLOB, typed_value INTEGER)))
+
+statement error
+SELECT variant_to_parquet_variant(42::VARIANT, 'MAP(VARCHAR, INTEGER)')
+----
+can't appear inside a 'typed_value' shredded type
+
+# round trip, unshredded and shredded, with NULLs and values that do not match the shredded type
+statement ok
+CREATE TABLE t AS
+SELECT CASE
+	WHEN i % 5 = 0 THEN NULL
+	WHEN i % 5 = 1 THEN {'a': i, 'b': 'x' || i::VARCHAR}::VARIANT
+	WHEN i % 5 = 2 THEN {'a': 'str', 'c': [i, NULL]}::VARIANT
+	WHEN i % 5 = 3 THEN [i, i + 1]::VARIANT
+	ELSE i::VARIANT
+END AS v, i FROM range(5000) t(i)
+
+foreach shredding VARIANT INTEGER 'STRUCT(a BIGINT, b VARCHAR)' 'STRUCT(a VARCHAR, c BIGINT[])' BIGINT[]
+
+query I
+SELECT count(*) FROM t
+WHERE variant_from_parquet_variant(variant_to_parquet_variant(v, '${shredding}')) IS DISTINCT FROM v
+----
+0
+
+endloop
+
+query I
+SELECT count(*) FROM t WHERE variant_from_parquet_variant(variant_to_parquet_variant(v)) IS DISTINCT FROM v
+----
+0
+
+# a NULL parquet variant is a NULL VARIANT, whatever its fields hold
+query I
+SELECT variant_from_parquet_variant(NULL::STRUCT(metadata BLOB, value BLOB))
+----
+NULL
+
+query I
+SELECT variant_from_parquet_variant(CASE WHEN i = 0 THEN NULL ELSE p END)
+FROM (SELECT variant_to_parquet_variant(42::VARIANT) AS p, i FROM range(2) t(i))
+ORDER BY i
+----
+NULL
+42
+
+# missing value and typed_value is a NULL VARIANT
+query I
+SELECT variant_from_parquet_variant({'metadata': '\x01\x00\x00'::BLOB, 'value': NULL::BLOB})
+----
+NULL
+
+# the fields are matched by name
+query I
+SELECT variant_from_parquet_variant({'value': '\x0C\x2A'::BLOB, 'metadata': '\x01\x00\x00'::BLOB})
+----
+42
+
+query I
+SELECT variant_from_parquet_variant({'metadata': '\x01\x00\x00'::BLOB, 'value': NULL::BLOB, 'typed_value': 7})
+----
+7
+
+statement error
+SELECT variant_from_parquet_variant(42)
+----
+variant_from_parquet_variant expects a STRUCT(metadata BLOB, value BLOB[, typed_value])
+
+statement error
+SELECT variant_from_parquet_variant({'metadata': '\x01\x00\x00'::BLOB, 'typed_value': 7})
+----
+variant_from_parquet_variant expects a STRUCT(metadata BLOB, value BLOB[, typed_value])
+
+statement error
+SELECT variant_from_parquet_variant({'metadata': '\x01\x00\x00'::BLOB, 'value': NULL::BLOB, 'other': 7})
+----
+variant_from_parquet_variant expects a STRUCT(metadata BLOB, value BLOB[, typed_value])
+
+statement error
+SELECT variant_from_parquet_variant({'metadata': NULL::BLOB, 'value': '\x0C\x2A'::BLOB})
+----
+VARIANT metadata cannot be NULL
+
+statement error
+SELECT variant_bytes_to_variant('\x01'::BLOB)
+----

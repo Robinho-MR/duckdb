@@ -1,6 +1,7 @@
 #include "duckdb/function/function_list.hpp"
 
 #include "duckdb/function/aggregate/distributive_functions.hpp"
+#include "duckdb/function/aggregate/variant_functions.hpp"
 #include "duckdb/function/scalar/compressed_materialization_functions.hpp"
 #include "duckdb/function/scalar/date_functions.hpp"
 #include "duckdb/function/scalar/generic_functions.hpp"
@@ -279,14 +280,18 @@ static const StaticFunctionDefinition function[] = {
 	DUCKDB_SCALAR_FUNCTION_ALIAS(UcaseFun),
 	DUCKDB_SCALAR_FUNCTION(UpperFun),
 	DUCKDB_SCALAR_FUNCTION_SET(VariantArrayLengthFun),
+	DUCKDB_SCALAR_FUNCTION(VariantBytesToVariantFun),
 	DUCKDB_SCALAR_FUNCTION(VariantComparatorFun),
 	DUCKDB_SCALAR_FUNCTION_SET(VariantContainsFun),
 	DUCKDB_SCALAR_FUNCTION_SET(VariantExistsFun),
 	DUCKDB_SCALAR_FUNCTION_SET(VariantExtractFun),
 	DUCKDB_SCALAR_FUNCTION_SET(VariantExtractStringFun),
+	DUCKDB_SCALAR_FUNCTION(VariantFromParquetVariantFun),
 	DUCKDB_SCALAR_FUNCTION_SET(VariantKeysFun),
 	DUCKDB_SCALAR_FUNCTION(VariantNormalizeFun),
+	DUCKDB_AGGREGATE_FUNCTION(VariantShreddingTypeFun),
 	DUCKDB_SCALAR_FUNCTION(VariantStructureFun),
+	DUCKDB_SCALAR_FUNCTION_SET(VariantToParquetVariantFun),
 	DUCKDB_SCALAR_FUNCTION_SET(VariantTypeFun),
 	DUCKDB_SCALAR_FUNCTION(VariantTypeofFun),
 	DUCKDB_SCALAR_FUNCTION_SET(VariantValueFun),

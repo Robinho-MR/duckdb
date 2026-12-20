@@ -397,5 +397,61 @@
 			}
 		],
 		"type": "scalar_function_set"
+	},
+	{
+		"name": "variant_to_parquet_variant",
+		"variants": [
+			{
+				"parameters": [
+					{
+						"name": "variant",
+						"type": "VARIANT"
+					}
+				],
+				"description": "Encodes the `variant` as a Parquet Variant: a `STRUCT(metadata BLOB, value BLOB)` in the binary Variant encoding of the Parquet specification.",
+				"example": "variant_to_parquet_variant(42::VARIANT)",
+				"categories": [
+					"variant"
+				]
+			},
+			{
+				"parameters": [
+					{
+						"name": "variant",
+						"type": "VARIANT"
+					},
+					{
+						"name": "shredding",
+						"type": "VARCHAR"
+					}
+				],
+				"description": "Encodes the `variant` as a Parquet Variant shredded into the type `shredding`: the values that have that type are stored in a `typed_value` field, the others in the binary `value` field.",
+				"example": "variant_to_parquet_variant({'a': 42}::VARIANT, 'STRUCT(a INTEGER)')",
+				"categories": [
+					"variant"
+				]
+			}
+		],
+		"type": "scalar_function_set"
+	},
+	{
+		"name": "variant_from_parquet_variant",
+		"parameters": "parquet_variant",
+		"description": "Decodes a Parquet Variant, a `STRUCT(metadata BLOB, value BLOB[, typed_value])` that may be shredded, into a VARIANT. The inverse of `variant_to_parquet_variant`.",
+		"example": "variant_from_parquet_variant(variant_to_parquet_variant(42::VARIANT))",
+		"categories": [
+			"variant"
+		],
+		"type": "scalar_function"
+	},
+	{
+		"name": "variant_bytes_to_variant",
+		"parameters": "blob",
+		"description": "Decodes a binary Parquet Variant value, the metadata followed by the value, into a VARIANT.",
+		"example": "variant_bytes_to_variant('\\x01\\x00\\x00\\x0C\\x2A'::BLOB)",
+		"categories": [
+			"variant"
+		],
+		"type": "scalar_function"
 	}
 ]
