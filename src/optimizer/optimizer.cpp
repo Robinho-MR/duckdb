@@ -521,7 +521,7 @@ void Optimizer::RunBuiltInOptimizers() {
 
 	// let an index with an order strategy answer a top-k query over a table scan
 	RunOptimizer(OptimizerType::INDEX_ORDER_SCAN, [&]() {
-		IndexOrderScan index_order_scan(context);
+		IndexOrderScan index_order_scan(context, binder);
 		index_order_scan.Optimize(*plan);
 	});
 
@@ -578,6 +578,12 @@ void Optimizer::RunBuiltInOptimizers() {
 	RunOptimizer(OptimizerType::COMMON_AGGREGATE, [&]() {
 		CommonAggregateOptimizer common_aggregate;
 		common_aggregate.VisitOperator(*plan);
+	});
+
+	// let an index with an order strategy answer a top-k per row of another input, e.g. of a LATERAL join
+	RunOptimizer(OptimizerType::INDEX_ORDER_SCAN, [&]() {
+		IndexOrderScan index_order_scan(context, binder);
+		index_order_scan.OptimizeJoins(*plan);
 	});
 
 	// statistics propagation removes filters, join conditions and aggregate children that it proves redundant.
