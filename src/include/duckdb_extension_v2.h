@@ -2341,6 +2341,16 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_partition_stats_get_file)
+	(duckdb_v2_table_function_partition_stats_info_handle info, duckdb_v2_value_handle *file,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_partition_stats_set_partition_data)
+	(duckdb_v2_table_function_partition_stats_info_handle info, void *data, duckdb_v2_opaque_destroy_fn destroy,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_stats_get_partition_data)
+	(duckdb_v2_table_function_stats_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_stats_set_min_max_exact)
+	(duckdb_v2_table_function_stats_info_handle info, bool exact, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5324,6 +5334,21 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_get_expected_column_type                                                         \
 	duckdb_ext_api.duckdb_v2_table_function_bind_get_expected_column_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_partition_stats_get_file                                                              \
+	duckdb_ext_api.duckdb_v2_table_function_partition_stats_get_file
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_partition_stats_set_partition_data                                                    \
+	duckdb_ext_api.duckdb_v2_table_function_partition_stats_set_partition_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_stats_get_partition_data                                                              \
+	duckdb_ext_api.duckdb_v2_table_function_stats_get_partition_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_stats_set_min_max_exact duckdb_ext_api.duckdb_v2_table_function_stats_set_min_max_exact
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

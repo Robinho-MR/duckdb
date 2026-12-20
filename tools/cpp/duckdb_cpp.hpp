@@ -6057,6 +6057,18 @@ public:
 		/// The statistics of the column, for the callback to narrow.
 		auto GetResultStats() const -> Stats;
 
+		/// The data the partition stats callback attached to the partition the statistics describe (see
+		/// `PartitionStatsInput::SetPartitionData`), or null when they describe every row of the call. Unstable API.
+		template <class T>
+		auto GetPartitionData() const -> const T * {
+			return static_cast<const T *>(GetPartitionDataInternal());
+		}
+
+		/// Declares whether the minimum and the maximum of the statistics of a partition are values the partition
+		/// holds, rather than bounds around them; only exact bounds answer `min()` / `max()`. Unstable API.
+		/// @throws InvalidInputException When the statistics do not describe a partition.
+		auto SetMinMaxExact(bool exact) -> void;
+
 		/// The query's context. Borrowed, valid only for the callback duration.
 		auto GetContext() -> Context &;
 
@@ -6069,6 +6081,7 @@ public:
 
 		void *GetBindDataInternal() const;
 		void *GetUserDataInternal() const;
+		void *GetPartitionDataInternal() const;
 	};
 
 	/// What the metrics callback works with. Borrowed, valid only for the callback duration. Unstable API.
@@ -6182,6 +6195,24 @@ public:
 		/// the optimizer answer a query from them.
 		auto AddPartition(idx_t row_count, bool is_exact = true) -> void;
 
+		/// Attaches data of type `T`, constructed from `args`, to the partition reported last, so that the engine can
+		/// ask the stats callback about the columns of that partition (see `StatsInput::GetPartitionData`). The engine
+		/// owns it and deletes it once it no longer needs the partition, possibly after the bind data is gone, so it
+		/// must keep alive what the stats callback reads. Unstable API.
+		/// @throws InvalidInputException When no partition was reported yet.
+		template <class T, class... ARGS>
+		auto SetPartitionData(ARGS &&...args) -> void {
+			auto ptr = new T(std::forward<ARGS>(args)...);
+			SetPartitionDataInternal(ptr, detail::TypedDelete<T>);
+		}
+
+		/// The file the call asks about, for a function wrapped in a `MultiFileFunction`: the value the function is
+		/// bound with for that file. For a scan of several files it is usually not the file the bind data describes;
+		/// the callback must then answer without reading the file, and report no partitions when it cannot. Unstable
+		/// API.
+		/// @throws InvalidInputException When the function is not asked about a file of a multi-file function.
+		auto GetFile() const -> Value;
+
 		/// The query's context. Borrowed, valid only for the callback duration.
 		auto GetContext() -> Context &;
 
@@ -6195,6 +6226,7 @@ public:
 
 		void *GetBindDataInternal() const;
 		void *GetUserDataInternal() const;
+		void SetPartitionDataInternal(void *data, void (*destroy)(void *));
 	};
 };
 

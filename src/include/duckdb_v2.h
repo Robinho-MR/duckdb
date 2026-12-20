@@ -20719,7 +20719,10 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_set_partitioning_callback(
  * of the children of a nested column, ... Leaving the statistics unchanged tells the engine nothing about the column.
  * The statistics must hold for every row the call produces: a bound that excludes a value the scan then produces leads
  * to wrong results. A function without a stats callback gives the engine no statistics for its columns. The callback is
- * only asked about whole declared columns, never about virtual columns or about fields extracted from a column.
+ * only asked about whole declared columns, never about virtual columns or about fields extracted from a column. It is
+ * also asked about the columns of a partition the partition stats callback attached data to (see
+ * `duckdb_v2_table_function_partition_stats_set_partition_data()`); its statistics then describe the rows of that
+ * partition only.
  *
  * history:
  * - unstable: v2.0.0
@@ -21253,6 +21256,43 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_stats_get_column_index(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves the data the partition stats callback attached to the partition the statistics describe (see
+ * `duckdb_v2_table_function_partition_stats_set_partition_data()`), or null when they describe every row of the call.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The stats info handle.
+ * @param data Receives the partition data pointer, or null.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_stats_get_partition_data(
+    duckdb_v2_table_function_stats_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Declares whether the minimum and the maximum of the statistics of a partition are values the partition holds, rather
+ * than bounds around them. Only exact bounds let the optimizer answer `min()` / `max()` from them. Defaults to false.
+ * Fails with `ERROR_INPUT_INVALID` when the statistics do not describe a partition.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The stats info handle.
+ * @param exact Whether the bounds are exact.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_stats_set_min_max_exact(
+    duckdb_v2_table_function_stats_info_handle info, bool exact, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves the statistics of the column, for the callback to narrow.
  *
  * The statistics start out unknown, with every kind of value possible, and are of the column's type as the bind
@@ -21603,9 +21643,27 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_set_operator(duckdb_v2_tab
  * The counts must be those of the rows the call produces: a count that differs from what the scan then produces leads
  * to wrong results. The engine applies the filters and samples of the query itself, so the callback reports the rows
  * before them; it is not invoked for a call that accepted a predicate through the filter pushdown callback (see
- * `duckdb_v2_table_function_set_filter_pushdown_callback()`), whose rows the engine can no longer count. A function
- * wrapped in a multi-file function is asked about the file of a scan of a single file. The callback may be invoked more
- * than once for the same bind data, so it should only report what the bind already determined.
+ * `duckdb_v2_table_function_set_filter_pushdown_callback()`), whose rows the engine can no longer count. The callback
+ * may be invoked more than once for the same bind data, so it should only report what the bind already determined.
+ *
+ * A partition can carry the statistics of its columns: attach data to it with
+ * `duckdb_v2_table_function_partition_stats_set_partition_data()`, and the engine asks the stats callback (see
+ * `duckdb_v2_table_function_set_stats_callback()`) about a column of that partition when it needs to, with the data at
+ * hand through `duckdb_v2_table_function_stats_get_partition_data()`. That lets the optimizer answer e.g. `min()` /
+ * `max()` of a column, or skip the partitions a filter rules out, without scanning.
+ *
+ * A function wrapped in a multi-file function is asked about every file of the scan, one file per invocation:
+ * `duckdb_v2_table_function_partition_stats_get_file()` tells which. For a scan of a single file the bind data is that
+ * of the file. For a scan of several files, the bind data is that of the file bound to find the schema of the scan, so
+ * the file asked about is usually not the one the bind data describes: the callback must then answer only from what it
+ * holds already (e.g. the footer of the file in its object cache, still valid for the file as the engine lists it),
+ * without reading the file, and report no partitions when it cannot. The engine uses what it reports for such a file
+ * only when the callback asked which file it is with `duckdb_v2_table_function_partition_stats_get_file()`, so a
+ * callback that only knows its bound file never misdescribes another. The scan has partitions only when every file
+ * reports some. The column statistics of such a file describe the scan's columns when the file has the columns of the
+ * bind data at the same positions, with the same names and types; the stats callback must check that and leave the
+ * statistics of a column unknown otherwise. The engine leaves them out itself when the scan unions the columns of its
+ * files by name, has a given schema or overrides a column by a hive partition.
  *
  * history:
  * - unstable: v2.0.0
@@ -21675,6 +21733,56 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_partition_stats_get_bind_d
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_partition_stats_add_partition(
     duckdb_v2_table_function_partition_stats_info_handle info, idx_t row_count, bool is_exact,
     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Attaches data to the partition reported last with `duckdb_v2_table_function_partition_stats_add_partition()`, so that
+ * the engine can ask the stats callback about the columns of that partition: the callback receives the data through
+ * `duckdb_v2_table_function_stats_get_partition_data()`, e.g. the footer of a file and the index of its row group.
+ * Without data, or without a stats callback, the engine knows only the row count of the partition.
+ *
+ * The engine owns the data from the call on, also when the call fails, and destroys it with `destroy` once it no longer
+ * needs the partition; that can be after the bind data of the call is gone, so the data must keep alive what the stats
+ * callback reads. The stats callback then receives the bind data the partition was reported with. Fails with
+ * `ERROR_INPUT_INVALID` when no partition was reported yet.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The partition stats info handle.
+ * @param data The data of the partition. Must not be null.
+ * @param destroy Optional. Destroys the data; null when the data needs no cleanup.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_partition_stats_set_partition_data(
+    duckdb_v2_table_function_partition_stats_info_handle info, void *data, duckdb_v2_opaque_destroy_fn destroy,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the file the call asks about, for a function wrapped in a multi-file function: the value the function would
+ * be bound with for that file - its path as a VARCHAR, or a file struct with the options to open it with (as the engine
+ * lists the file, e.g. with its `last_modified` time). See `duckdb_v2_table_function_set_partition_stats_callback()`
+ * for when it is not the file of the bind data. The value is owned by the caller and must be destroyed via
+ * `duckdb_v2_value_destroy()`. Fails with `ERROR_INPUT_INVALID` when the function is not asked about a file of a
+ * multi-file function.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The partition stats info handle.
+ * @param file Receives the owned file value.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_table_function_partition_stats_get_file(duckdb_v2_table_function_partition_stats_info_handle info,
+                                                  duckdb_v2_value_handle *file, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE

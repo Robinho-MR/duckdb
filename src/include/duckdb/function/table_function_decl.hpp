@@ -33,6 +33,7 @@ struct TableFunctionToStringInput;
 struct TableFunctionGetPartitionInput;
 struct TableFunctionGetStatisticsInput;
 struct GetPartitionStatsInput;
+struct OpenFileInfo;
 struct TableFunctionGetBindInfoInput;
 struct TableFunctionGetMetricsInput;
 enum class TablePartitionInfo : uint8_t;

@@ -6191,6 +6191,18 @@ auto TableFunction::PartitionStatsInput::AddPartition(idx_t row_count, bool is_e
 	               static_cast<duckdb_v2_table_function_partition_stats_info_handle>(args), row_count, is_exact);
 }
 
+void TableFunction::PartitionStatsInput::SetPartitionDataInternal(void *data, void (*destroy)(void *)) {
+	CheckedAPICall(duckdb_v2_table_function_partition_stats_set_partition_data,
+	               static_cast<duckdb_v2_table_function_partition_stats_info_handle>(args), data, destroy);
+}
+
+auto TableFunction::PartitionStatsInput::GetFile() const -> Value {
+	duckdb_v2_value_handle file = nullptr;
+	CheckedAPICall(duckdb_v2_table_function_partition_stats_get_file,
+	               static_cast<duckdb_v2_table_function_partition_stats_info_handle>(args), &file);
+	return detail::HandleFactory::Make<Value>(file);
+}
+
 auto TableFunction::PartitionStatsInput::GetContext() -> Context & {
 	return context;
 }
@@ -6625,6 +6637,18 @@ auto TableFunction::StatsInput::GetResultStats() const -> Stats {
 
 auto TableFunction::StatsInput::GetContext() -> Context & {
 	return context;
+}
+
+void *TableFunction::StatsInput::GetPartitionDataInternal() const {
+	void *data = nullptr;
+	CheckedAPICall(duckdb_v2_table_function_stats_get_partition_data,
+	               static_cast<duckdb_v2_table_function_stats_info_handle>(args), &data);
+	return data;
+}
+
+auto TableFunction::StatsInput::SetMinMaxExact(bool exact) -> void {
+	CheckedAPICall(duckdb_v2_table_function_stats_set_min_max_exact,
+	               static_cast<duckdb_v2_table_function_stats_info_handle>(args), exact);
 }
 
 //----------------------------------------------------------------------------------------------------------------------
