@@ -872,6 +872,19 @@ static unique_ptr<ColumnStatsUnifier> GetBaseStatsUnifier(const LogicalType &typ
 	}
 }
 
+//! Always double-quoted, as the C++ writer names the columns of the written statistics
+static string AlwaysQuotedIdentifier(const string &name) {
+	string result = "\"";
+	for (auto c : name) {
+		if (c == '"') {
+			result += '"';
+		}
+		result += c;
+	}
+	result += '"';
+	return result;
+}
+
 static void GetStatsUnifier(const ColumnWriter &column_writer, ParquetStatsAccumulator &accumulator,
                             string base_name = string()) {
 	auto &schema = column_writer.Schema();
@@ -879,7 +892,7 @@ static void GetStatsUnifier(const ColumnWriter &column_writer, ParquetStatsAccum
 		if (!base_name.empty()) {
 			base_name += ".";
 		}
-		base_name += cxx::RenderQuotedIdentifier(schema.name);
+		base_name += AlwaysQuotedIdentifier(schema.name);
 	}
 
 	auto &children = column_writer.ChildWriters();
