@@ -771,4 +771,150 @@ TEST_CASE("V2 index type: a scan of filters has no order and no limit", "[capi_v
 	REQUIRE_FALSE(n.record.filter_has_limit);
 }
 
+// ---------------------------------------------------------------------------
+// The order strategy per row of another input: a LATERAL top-k, or a min_by
+// with k grouped by the columns of the outer side, becomes an index order join.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// `q` (id, x): the outer rows, with a repeated and a NULL x. One thread, as the record is not synchronised.
+void CreateOuterTable(duckdb_v2_connection_handle conn) {
+	ExecSQL(conn, "SET threads = 1");
+	ExecSQL(conn, "CREATE TABLE q AS SELECT * FROM (VALUES (1, 42), (2, 7), (3, 42), (4, 98)) t(id, x)");
+}
+
+std::string Lateral(const std::string &inner) {
+	return "SELECT q.id * 10000 + s.v FROM q, LATERAL (" + inner + ") s ORDER BY 1";
+}
+
+} // namespace
+
+TEST_CASE("V2 index type: an order strategy answers a LATERAL top-k per row", "[capi_v2][index_type]") {
+	NearestFixture n;
+	auto &conn = n.fx.conn;
+	CreateOuterTable(conn);
+	const auto sql = Lateral("SELECT v FROM tbl ORDER BY test_dist(k, q.x) LIMIT 2");
+	REQUIRE(ExplainMentions(conn, sql, "Index Order Join"));
+	REQUIRE(ExplainMentions(conn, sql, "nearest_idx"));
+	REQUIRE(QueryBoth(conn, sql) == std::vector<int32_t> {10410, 10420, 20060, 20070, 30410, 30420, 40970, 40980});
+	// one ordered scan per distinct outer value, each asked for the limit
+	REQUIRE(n.record.ordered_inits == 3);
+	REQUIRE(n.record.limit == 2);
+	REQUIRE(n.record.order_count == 1);
+
+	// LIMIT 1, the key as the second argument, an expression of the outer side, and descending order
+	REQUIRE(QueryBoth(conn, Lateral("SELECT v FROM tbl ORDER BY test_dist(k, q.x) LIMIT 1")) ==
+	        std::vector<int32_t> {10420, 20070, 30420, 40980});
+	REQUIRE(QueryBoth(conn, Lateral("SELECT v FROM tbl ORDER BY test_dist(q.x, k) LIMIT 1")) ==
+	        std::vector<int32_t> {10420, 20070, 30420, 40980});
+	REQUIRE(n.record.strategy_id == NEAREST_KEY_SECOND);
+	REQUIRE(QueryBoth(conn, Lateral("SELECT v FROM tbl ORDER BY test_dist(k, q.x + q.id) LIMIT 1")) ==
+	        std::vector<int32_t> {10430, 20090, 30450, 40990});
+	const auto descending = Lateral("SELECT v FROM tbl ORDER BY test_dist(k, q.x) DESC LIMIT 1");
+	REQUIRE(ExplainMentions(conn, descending, "Index Order Join"));
+	REQUIRE(QueryBoth(conn, descending) == std::vector<int32_t> {10990, 20990, 30990, 40000});
+	REQUIRE(n.record.strategy_id == NEAREST_DESC);
+
+	// both plans of the dependent join
+	ExecSQL(conn, "SET delim_join_as_cte = false");
+	REQUIRE(ExplainMentions(conn, sql, "Index Order Join"));
+	REQUIRE(QueryBoth(conn, sql) == std::vector<int32_t> {10410, 10420, 20060, 20070, 30410, 30420, 40970, 40980});
+	ExecSQL(conn, "RESET delim_join_as_cte");
+
+	// min_by with k grouped by the outer side
+	const auto grouped = "SELECT q.id * 10000 + list_sum(min_by(v, test_dist(k, q.x), 3))::INTEGER FROM q, tbl "
+	                     "GROUP BY q.id ORDER BY 1";
+	REQUIRE(ExplainMentions(conn, grouped, "Index Order Join"));
+	REQUIRE(QueryBoth(conn, grouped) == std::vector<int32_t> {11260, 20210, 31260, 42940});
+
+	// turned off with the ordered scan
+	ExecSQL(conn, "SET disabled_optimizers = 'index_order_scan'");
+	REQUIRE_FALSE(ExplainMentions(conn, sql, "Index Order Join"));
+	ExecSQL(conn, "RESET disabled_optimizers");
+}
+
+TEST_CASE("V2 index type: an index order join falls back to scanning the table", "[capi_v2][index_type]") {
+	NearestFixture n;
+	auto &conn = n.fx.conn;
+	CreateOuterTable(conn);
+
+	// the filters of the inner table, with and without the row filter
+	for (bool row_filter : {false, true}) {
+		n.record.request_row_filter = row_filter;
+		REQUIRE(QueryBoth(conn, Lateral("SELECT v FROM tbl WHERE v % 20 = 0 ORDER BY test_dist(k, q.x) LIMIT 2")) ==
+		        std::vector<int32_t> {10400, 10420, 20060, 20080, 30400, 30420, 40960, 40980});
+	}
+	n.record.request_row_filter = false;
+
+	// fewer rows in the index pass than the limit: every outer row scans the table, the row with a NULL key included
+	const auto inits = n.record.ordered_inits;
+	const auto few = Lateral("SELECT v FROM tbl WHERE v > 950 OR k IS NULL ORDER BY test_dist(k, q.x) LIMIT 10");
+	REQUIRE(ExplainMentions(conn, few, "Index Order Join"));
+	REQUIRE(QueryBoth(conn, few).size() == 20);
+	REQUIRE(n.record.ordered_inits == inits + 3);
+	REQUIRE(QueryBoth(conn, "SELECT count(*)::INTEGER FROM q, LATERAL (SELECT v FROM tbl WHERE v > 950 OR k IS NULL "
+	                        "ORDER BY test_dist(k, q.x) LIMIT 10) s WHERE s.v = -1") == std::vector<int32_t> {4});
+
+	// a NULL outer value: every row of the table ranks the same, the index is not asked
+	ExecSQL(conn, "INSERT INTO q VALUES (5, NULL)");
+	const auto null_inits = n.record.ordered_inits;
+	const auto with_null = "SELECT count(*)::INTEGER FROM q, LATERAL (SELECT v FROM tbl ORDER BY test_dist(k, q.x) "
+	                       "LIMIT 2) s";
+	REQUIRE(ExplainMentions(conn, with_null, "Index Order Join"));
+	REQUIRE(QueryInts(conn, with_null) == std::vector<int32_t> {10});
+	REQUIRE(n.record.ordered_inits == null_inits + 3);
+	ExecSQL(conn, "DELETE FROM q WHERE id = 5");
+
+	// declined scans
+	n.record.decline = true;
+	REQUIRE(QueryBoth(conn, Lateral("SELECT v FROM tbl ORDER BY test_dist(k, q.x) LIMIT 2")) ==
+	        std::vector<int32_t> {10410, 10420, 20060, 20070, 30410, 30420, 40970, 40980});
+	n.record.decline = false;
+
+	// rows the transaction added or deleted
+	ExecSQL(conn, "BEGIN");
+	ExecSQL(conn, "INSERT INTO tbl VALUES (42, 4242), (7, 707)");
+	ExecSQL(conn, "INSERT INTO plain VALUES (42, 4242), (7, 707)");
+	ExecSQL(conn, "DELETE FROM tbl WHERE k = 98");
+	ExecSQL(conn, "DELETE FROM plain WHERE k = 98");
+	REQUIRE(QueryBoth(conn, Lateral("SELECT v FROM tbl ORDER BY test_dist(k, q.x) LIMIT 2")) ==
+	        std::vector<int32_t> {10420, 14242, 20070, 20707, 30420, 34242, 40970, 40990});
+	ExecSQL(conn, "ROLLBACK");
+	ExecSQL(conn, "BEGIN");
+	ExecSQL(conn, "DELETE FROM tbl WHERE k = 42");
+	ExecSQL(conn, "DELETE FROM plain WHERE k = 42");
+	REQUIRE(QueryBoth(conn, Lateral("SELECT v FROM tbl ORDER BY test_dist(k, q.x) LIMIT 2")) ==
+	        std::vector<int32_t> {10410, 10430, 20060, 20070, 30410, 30430, 40970, 40980});
+	ExecSQL(conn, "ROLLBACK");
+}
+
+TEST_CASE("V2 index type: what an index order join does not match", "[capi_v2][index_type]") {
+	NearestFixture n;
+	auto &conn = n.fx.conn;
+	CreateOuterTable(conn);
+	// a condition between the sides other than the order
+	const auto correlated = Lateral("SELECT v FROM tbl WHERE v > q.id * 100 ORDER BY test_dist(k, q.x) LIMIT 2");
+	REQUIRE_FALSE(ExplainMentions(conn, correlated, "Index Order Join"));
+	REQUIRE(QueryBoth(conn, correlated) ==
+	        std::vector<int32_t> {10410, 10420, 20210, 20220, 30410, 30420, 40970, 40980});
+	// groups that read the inner side
+	const auto inner_groups = "SELECT list_sum(min_by(v, test_dist(k, q.x), 2))::INTEGER FROM q, tbl GROUP BY v % 2 "
+	                          "ORDER BY 1";
+	REQUIRE_FALSE(ExplainMentions(conn, inner_groups, "Index Order Join"));
+	// an order that reads the inner side elsewhere than the key
+	const auto other_column = Lateral("SELECT v FROM tbl ORDER BY test_dist(k, q.x + v) LIMIT 1");
+	REQUIRE_FALSE(ExplainMentions(conn, other_column, "Index Order Join"));
+	// the join function cannot be called
+	duckdb_v2_result_handle result = nullptr;
+	duckdb_v2_error_info_handle err = nullptr;
+	REQUIRE(Query(conn, "SELECT * FROM index_order_join()", &result, &err) != DUCKDB_V2_ERROR_NONE);
+	const char *text = nullptr;
+	idx_t length = 0;
+	duckdb_v2_error_info_get_text(err, &text, &length);
+	REQUIRE(std::string(text, length).find("Cannot call function") != std::string::npos);
+	duckdb_v2_error_info_destroy(&err);
+	duckdb_v2_result_destroy(&result);
+}
+
 } // namespace test_capi_v2
