@@ -2411,6 +2411,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_copy_to_set_select_callback)
 	(duckdb_v2_copy_function_handle function, duckdb_v2_copy_to_select_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_copy_to_statistics_set_column_statistic)
+	(duckdb_v2_copy_to_statistics_info_handle info, const char *column, idx_t column_length, const char *name,
+	 idx_t name_length, duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_data_source_init_global_get_filter)
 	(duckdb_v2_data_source_init_global_info_handle info, idx_t index, duckdb_v2_expression_handle *filter,
 	 idx_t *column, duckdb_v2_error_info_handle *err);
@@ -3542,6 +3545,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_copy_to_select_get_user_data = duckdb_v2_copy_to_select_get_user_data;
 	result.duckdb_v2_copy_to_select_set_column_type = duckdb_v2_copy_to_select_set_column_type;
 	result.duckdb_v2_copy_to_set_select_callback = duckdb_v2_copy_to_set_select_callback;
+	result.duckdb_v2_copy_to_statistics_set_column_statistic = duckdb_v2_copy_to_statistics_set_column_statistic;
 	result.duckdb_v2_data_source_init_global_get_filter = duckdb_v2_data_source_init_global_get_filter;
 	result.duckdb_v2_data_source_init_global_get_filter_count = duckdb_v2_data_source_init_global_get_filter_count;
 	result.duckdb_v2_file_compressor_compress_block = duckdb_v2_file_compressor_compress_block;
