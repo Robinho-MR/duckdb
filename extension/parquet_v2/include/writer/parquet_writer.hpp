@@ -75,6 +75,18 @@ enum class ParquetVersion : uint8_t {
 	V2 = 2, //! Includes the encodings above
 };
 
+//! The GeoParquet metadata written for the GEOMETRY and GEOGRAPHY columns
+enum class GeoParquetVersion : uint8_t {
+	//! No metadata; the columns are Parquet geometry types
+	NONE,
+	//! GeoParquet 1.0 metadata; the columns are plain BLOBs
+	V1,
+	//! GeoParquet 2.0 metadata; the columns are Parquet geometry types
+	V2,
+	//! GeoParquet 1.0 metadata; the columns are Parquet geometry types
+	BOTH
+};
+
 enum class TimeStampIsAdjustedToUTC : uint8_t {
 	//! true if TZ, false if not
 	AUTO,
@@ -97,6 +109,8 @@ struct ParquetWrittenStatistics {
 		std::optional<string> text;
 		std::optional<idx_t> number;
 		std::optional<bool> boolean;
+		std::optional<double> real;
+		std::optional<vector<string>> text_list;
 	};
 	vector<pair<string, vector<ColumnStatistic>>> column_statistics;
 };
@@ -141,6 +155,8 @@ struct ParquetWriterOptions {
 	//! The SHREDDING type of a VARIANT column, by name: a VARIANT column without one is shredded into the type its
 	//! first row group suggests
 	vector<pair<string, string>> shredding_types;
+	//! The GeoParquet metadata to write
+	GeoParquetVersion geoparquet_version = GeoParquetVersion::V1;
 	//! The key-value metadata of the file
 	vector<pair<string, string>> kv_metadata;
 	//! Whether the statistics of the written file are gathered
@@ -229,6 +245,13 @@ public:
 	const ParquetWrittenStatistics &GetWrittenStatistics() const {
 		return written_stats;
 	}
+	GeoParquetVersion GetGeoParquetVersion() const {
+		return options.geoparquet_version;
+	}
+	//! Adds the geometry_stats of a column chunk to the chunk's geospatial statistics, the GeoParquet metadata and
+	//! the written statistics; called while the row group is flushed
+	void AddGeometryStats(idx_t col_idx, const string &column_name, const LogicalType &type,
+	                      const cxx::Value &geometry_stats, duckdb_parquet::ColumnChunk &column_chunk);
 
 	//! Compresses a page with the codec of the file
 	AllocatedData CompressPage(const_data_ptr_t data, idx_t size, size_t &compressed_size);
@@ -252,6 +275,8 @@ public:
 
 private:
 	void GatherWrittenStatistics();
+	//! Adds the "geo" key with the GeoParquet metadata of the geometry columns
+	void WriteGeoParquetMetadata();
 	void FlushBloomFilters();
 	void InitializeSchemaElements();
 	void FlushWriteBuffer();
@@ -292,6 +317,17 @@ private:
 	vector<ParquetPageIndexEntry> page_indexes;
 	unique_ptr<ParquetStatsAccumulator> stats_accumulator;
 	ParquetWrittenStatistics written_stats;
+	//! Whether enable_geoparquet_conversion was set when the file was opened
+	bool geoparquet_conversion = false;
+	//! The GeoParquet metadata of each geometry column, in the order the columns were first flushed
+	struct GeoParquetColumnStats {
+		string name;
+		bool is_geography;
+		//! The coordinate system as PROJJSON (or, for V2, as the type defines it), empty for the default
+		string crs;
+		cxx::Stats stats;
+	};
+	vector<GeoParquetColumnStats> geoparquet_columns;
 };
 
 } // namespace writer

@@ -1,0 +1,44 @@
+# name: test/sql/types/geo/geometry_stats_aggregate.test
+# description: The geometry_stats aggregate
+# group: [geo]
+
+query I
+SELECT geometry_stats(g) FROM (VALUES ('POINT (1 2)'::GEOMETRY), ('LINESTRING (0 0, 3 4)'::GEOMETRY), (NULL)) t(g)
+----
+PLACEHOLDER
+
+query I
+SELECT geometry_stats(g) FROM (VALUES ('POINT Z (1 2 3)'::GEOMETRY), ('POINT EMPTY'::GEOMETRY), ('MULTIPOINT M ((1 1 5), (2 2 6))'::GEOMETRY)) t(g)
+----
+PLACEHOLDER
+
+query I
+SELECT geometry_stats(g) FROM (SELECT 'POINT (1 2)'::GEOMETRY g) WHERE false
+----
+NULL
+
+query I
+SELECT geometry_stats(NULL::GEOMETRY) FROM range(3)
+----
+NULL
+
+query II
+SELECT i % 2 AS k, geometry_stats(('POINT (' || i || ' ' || -i || ')')::GEOMETRY).extent.x_max FROM range(100000) t(i) GROUP BY k ORDER BY k
+----
+0	99998.0
+1	99999.0
+
+query I
+SELECT geometry_stats(g).extent FROM (VALUES ('POINT (170 0)'::GEOGRAPHY), ('POINT (-170 0)'::GEOGRAPHY)) t(g)
+----
+PLACEHOLDER
+
+query I
+SELECT geometry_stats(g).types FROM (VALUES ('POLYGON ((0 0, 1 0, 1 1, 0 0))'::GEOMETRY('OGC:CRS84'))) t(g)
+----
+PLACEHOLDER
+
+statement error
+SELECT geometry_stats(42)
+----
+No function matches

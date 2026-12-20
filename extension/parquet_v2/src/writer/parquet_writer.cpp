@@ -5,6 +5,8 @@
 #include "writer/decimal_column_writer.hpp"
 #include "writer/variant_column_writer.hpp"
 
+#include "yyjson.hpp"
+
 #include "thrift/TBase.h"
 #include "thrift/protocol/TCompactProtocol.h"
 #include "thrift/transport/TBufferTransports.h"
@@ -20,6 +22,7 @@ using duckdb_parquet::ConvertedType;
 using duckdb_parquet::FileCryptoMetaData;
 using ParquetRowGroup = duckdb_parquet::RowGroup;
 using duckdb_parquet::Type;
+using namespace duckdb_yyjson; // NOLINT
 
 //===--------------------------------------------------------------------===//
 // Thrift
@@ -112,6 +115,8 @@ bool ParquetWriter::TryGetParquetType(const LogicalType &duckdb_type, optional_p
 	case LogicalTypeId::ENUM:
 	case LogicalTypeId::BLOB:
 	case LogicalTypeId::VARCHAR:
+	case LogicalTypeId::GEOMETRY:
+	case LogicalTypeId::GEOGRAPHY:
 		parquet_type = Type::BYTE_ARRAY;
 		break;
 	case LogicalTypeId::TIME:
@@ -560,6 +565,8 @@ struct ColumnStatsUnifier {
 	idx_t column_size_bytes = 0;
 	bool can_have_nan = false;
 	idx_t nan_count = 0;
+	//! The geometry statistics of a GEOMETRY or GEOGRAPHY column
+	std::optional<cxx::Stats> geo_stats;
 
 	virtual void UnifyMinMax(const string &new_min, const string &new_max) = 0;
 	virtual string StatsToString(Factory &factory, const string &stats) = 0;
@@ -957,6 +964,315 @@ static ParquetWrittenStatistics::ColumnStatistic TextStatistic(string name, stri
 	return result;
 }
 
+//===--------------------------------------------------------------------===//
+// Geometry statistics
+//===--------------------------------------------------------------------===//
+//! The field of a STRUCT value, NULL when it has no field of that name
+static std::optional<cxx::Value> GetStructField(const cxx::Value &value, const char *name) {
+	if (value.IsNull()) {
+		return std::nullopt;
+	}
+	auto type = value.GetLogicalType();
+	for (idx_t i = 0; i < type.GetStructChildCount(); i++) {
+		if (type.GetStructChildName(i) == name) {
+			auto field = value.GetChild(i);
+			if (field.IsNull()) {
+				return std::nullopt;
+			}
+			return field;
+		}
+	}
+	return std::nullopt;
+}
+
+//! The extent of geometry statistics, as GeometryExtent holds it: +inf/-inf for a dimension without values
+struct GeometryBounds {
+	double x_min = std::numeric_limits<double>::infinity();
+	double x_max = -std::numeric_limits<double>::infinity();
+	double y_min = std::numeric_limits<double>::infinity();
+	double y_max = -std::numeric_limits<double>::infinity();
+	double z_min = std::numeric_limits<double>::infinity();
+	double z_max = -std::numeric_limits<double>::infinity();
+	double m_min = std::numeric_limits<double>::infinity();
+	double m_max = -std::numeric_limits<double>::infinity();
+
+	bool HasXY() const {
+		return std::isfinite(x_min) && std::isfinite(x_max) && std::isfinite(y_min) && std::isfinite(y_max);
+	}
+	bool HasZ() const {
+		return std::isfinite(z_min) && std::isfinite(z_max);
+	}
+	bool HasM() const {
+		return std::isfinite(m_min) && std::isfinite(m_max);
+	}
+};
+
+//! The extent and type names (as stats() gives them: 'point', 'linestring_z', ...) of geometry statistics
+struct GeometryStatsSummary {
+	GeometryBounds bounds;
+	vector<string> types;
+
+	static GeometryStatsSummary FromValue(const cxx::Value &value) {
+		GeometryStatsSummary result;
+		if (auto extent = GetStructField(value, "extent")) {
+			auto read = [&](const char *name, double &target) {
+				if (auto bound = GetStructField(*extent, name)) {
+					target = bound->Get<double>();
+				}
+			};
+			read("x_min", result.bounds.x_min);
+			read("x_max", result.bounds.x_max);
+			read("y_min", result.bounds.y_min);
+			read("y_max", result.bounds.y_max);
+			read("z_min", result.bounds.z_min);
+			read("z_max", result.bounds.z_max);
+			read("m_min", result.bounds.m_min);
+			read("m_max", result.bounds.m_max);
+		}
+		if (auto types = GetStructField(value, "types")) {
+			for (idx_t i = 0; i < types->GetChildCount(); i++) {
+				result.types.emplace_back(static_cast<string_view>(types->GetChild(i).Get<varchar_t>()));
+			}
+		}
+		return result;
+	}
+};
+
+static constexpr const char *GEOMETRY_TYPE_NAMES[] = {
+    "unknown", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon", "geometrycollection"};
+static constexpr const char *GEOMETRY_TYPE_TITLES[] = {
+    "Unknown", "Point", "LineString", "Polygon", "MultiPoint", "MultiLineString", "MultiPolygon", "GeometryCollection"};
+static constexpr const char *VERTEX_SUFFIXES[] = {"", "_z", "_m", "_zm"};
+static constexpr const char *VERTEX_TITLES[] = {"", " Z", " M", " ZM"};
+
+//! The geometry and vertex index of a stats() type name, as GeometryTypeSet numbers them
+static bool ParseGeometryTypeName(const string &name, idx_t &geometry_idx, idx_t &vertex_idx) {
+	for (idx_t v = 0; v < 4; v++) {
+		for (idx_t g = 0; g < 8; g++) {
+			if (name == string(GEOMETRY_TYPE_NAMES[g]) + VERTEX_SUFFIXES[v]) {
+				geometry_idx = g;
+				vertex_idx = v;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static void SetGeospatialStatistics(const GeometryStatsSummary &summary,
+                                    duckdb_parquet::GeospatialStatistics &geospatial) {
+	auto &bounds = summary.bounds;
+	if (bounds.HasXY()) {
+		geospatial.__isset.bbox = true;
+		geospatial.bbox.xmin = bounds.x_min;
+		geospatial.bbox.xmax = bounds.x_max;
+		geospatial.bbox.ymin = bounds.y_min;
+		geospatial.bbox.ymax = bounds.y_max;
+		if (bounds.HasZ()) {
+			geospatial.bbox.__isset.zmin = true;
+			geospatial.bbox.__isset.zmax = true;
+			geospatial.bbox.zmin = bounds.z_min;
+			geospatial.bbox.zmax = bounds.z_max;
+		}
+		if (bounds.HasM()) {
+			geospatial.bbox.__isset.mmin = true;
+			geospatial.bbox.__isset.mmax = true;
+			geospatial.bbox.mmin = bounds.m_min;
+			geospatial.bbox.mmax = bounds.m_max;
+		}
+	}
+	geospatial.__isset.geospatial_types = true;
+	for (auto &name : summary.types) {
+		idx_t geometry_idx;
+		idx_t vertex_idx;
+		// the WKB codes of the types, which leave out the unknown type
+		if (ParseGeometryTypeName(name, geometry_idx, vertex_idx) && geometry_idx > 0) {
+			geospatial.geospatial_types.push_back(static_cast<int32_t>(geometry_idx + vertex_idx * 1000));
+		}
+	}
+}
+
+static ParquetWrittenStatistics::ColumnStatistic RealStatistic(string name, double real) {
+	ParquetWrittenStatistics::ColumnStatistic result;
+	result.name = std::move(name);
+	result.real = real;
+	return result;
+}
+
+static void AddGeometryWrittenStatistics(const cxx::Stats &stats,
+                                         vector<ParquetWrittenStatistics::ColumnStatistic> &result) {
+	auto summary = GeometryStatsSummary::FromValue(stats.GetValue());
+	auto &bounds = summary.bounds;
+	if (bounds.HasXY()) {
+		result.push_back(RealStatistic("bbox_xmin", bounds.x_min));
+		result.push_back(RealStatistic("bbox_xmax", bounds.x_max));
+		result.push_back(RealStatistic("bbox_ymin", bounds.y_min));
+		result.push_back(RealStatistic("bbox_ymax", bounds.y_max));
+		if (bounds.HasZ()) {
+			result.push_back(RealStatistic("bbox_zmin", bounds.z_min));
+			result.push_back(RealStatistic("bbox_zmax", bounds.z_max));
+		}
+		if (bounds.HasM()) {
+			result.push_back(RealStatistic("bbox_mmin", bounds.m_min));
+			result.push_back(RealStatistic("bbox_mmax", bounds.m_max));
+		}
+	}
+	if (!summary.types.empty()) {
+		ParquetWrittenStatistics::ColumnStatistic types;
+		types.name = "geo_types";
+		types.text_list = summary.types;
+		result.push_back(std::move(types));
+	}
+}
+
+//! The coordinate system of a GeoParquet column: PROJJSON, nothing for the default OGC:CRS84, or for V2 the
+//! definition as it is. The C++ writer also converts other definitions to PROJJSON, which needs a conversion the
+//! C API does not have
+static string GeoParquetCRS(const LogicalType &type, const string &column_name, GeoParquetVersion version) {
+	auto &cxx_type = type.Get();
+	if (cxx_type.GetParamCount() == 0) {
+		return string();
+	}
+	auto param = cxx_type.GetParam(0);
+	if (param.GetValue().IsNull()) {
+		return string();
+	}
+	string definition(static_cast<string_view>(param.GetValue().Get<varchar_t>()));
+	if (StringUtil::CIEquals(definition, "OGC:CRS84")) {
+		return string();
+	}
+	auto first = definition.find_first_not_of(" \t\r\n");
+	if (first != string::npos && definition[first] == '{') {
+		return definition;
+	}
+	if (version != GeoParquetVersion::V2) {
+		Throw<cxx::InvalidInputException>("Cannot write GeoParquet V1 metadata for column '%s': GeoParquet V1 only "
+		                                  "supports PROJJSON CRS definitions",
+		                                  column_name);
+	}
+	return definition;
+}
+
+void ParquetWriter::AddGeometryStats(idx_t col_idx, const string &column_name, const LogicalType &type,
+                                     const cxx::Value &geometry_stats, duckdb_parquet::ColumnChunk &column_chunk) {
+	auto &factory = GetFactory();
+	auto stats = cxx::Stats::Create(factory, type.Get());
+	stats.SetValue(geometry_stats);
+	const auto version = options.geoparquet_version;
+	if (version == GeoParquetVersion::NONE || version == GeoParquetVersion::BOTH || version == GeoParquetVersion::V2) {
+		column_chunk.meta_data.__isset.geospatial_statistics = true;
+		SetGeospatialStatistics(GeometryStatsSummary::FromValue(geometry_stats),
+		                        column_chunk.meta_data.geospatial_statistics);
+	}
+	if (version == GeoParquetVersion::V1 || version == GeoParquetVersion::BOTH || version == GeoParquetVersion::V2) {
+		auto entry = std::find_if(geoparquet_columns.begin(), geoparquet_columns.end(),
+		                          [&](const GeoParquetColumnStats &column) { return column.name == column_name; });
+		if (entry == geoparquet_columns.end()) {
+			auto column_stats = cxx::Stats::Create(factory, type.Get());
+			column_stats.Assign(stats);
+			geoparquet_columns.push_back(GeoParquetColumnStats {column_name, type.id() == LogicalTypeId::GEOGRAPHY,
+			                                                    GeoParquetCRS(type, column_name, version),
+			                                                    std::move(column_stats)});
+		} else {
+			entry->stats.Merge(stats);
+		}
+	}
+	if (stats_accumulator) {
+		auto &unifier = *stats_accumulator->stats_unifiers[col_idx];
+		if (!unifier.geo_stats) {
+			unifier.geo_stats = cxx::Stats::Create(factory, type.Get());
+			unifier.geo_stats->Assign(stats);
+		} else {
+			unifier.geo_stats->Merge(stats);
+		}
+	}
+}
+
+void ParquetWriter::WriteGeoParquetMetadata() {
+	struct GeoColumn {
+		const GeoParquetColumnStats *column;
+		GeometryStatsSummary summary;
+	};
+	vector<GeoColumn> columns;
+	for (auto &column : geoparquet_columns) {
+		auto summary = GeometryStatsSummary::FromValue(column.stats.GetValue());
+		// GeoParquet has no M coordinates: those columns are left out
+		if (summary.bounds.HasM()) {
+			continue;
+		}
+		columns.push_back(GeoColumn {&column, std::move(summary)});
+	}
+	if (columns.empty()) {
+		return;
+	}
+	auto doc = yyjson_mut_doc_new(nullptr);
+	auto root = yyjson_mut_obj(doc);
+	yyjson_mut_doc_set_root(doc, root);
+	const auto version = options.geoparquet_version;
+	yyjson_mut_obj_add_strcpy(doc, root, "version", version == GeoParquetVersion::V2 ? "2.0.0" : "1.0.0");
+	// the first column flushed is the primary one
+	auto &primary = columns[0].column->name;
+	yyjson_mut_obj_add_strncpy(doc, root, "primary_column", primary.c_str(), primary.size());
+	auto json_columns = yyjson_mut_obj_add_obj(doc, root, "columns");
+	// in the order the columns were first flushed (the C++ writer uses the order of its hash map)
+	for (auto &entry : columns) {
+		auto &column = *entry.column;
+		auto column_json = yyjson_mut_obj_add_obj(doc, json_columns, column.name.c_str());
+		yyjson_mut_obj_add_str(doc, column_json, "encoding", "WKB");
+		auto geometry_types = yyjson_mut_obj_add_arr(doc, column_json, "geometry_types");
+		for (auto &name : entry.summary.types) {
+			idx_t geometry_idx;
+			idx_t vertex_idx;
+			if (ParseGeometryTypeName(name, geometry_idx, vertex_idx)) {
+				auto title = string(GEOMETRY_TYPE_TITLES[geometry_idx]) + VERTEX_TITLES[vertex_idx];
+				yyjson_mut_arr_add_strcpy(doc, geometry_types, title.c_str());
+			}
+		}
+		if (column.is_geography) {
+			yyjson_mut_obj_add_str(doc, column_json, "edges", "spherical");
+		}
+		auto &bounds = entry.summary.bounds;
+		if (bounds.HasXY()) {
+			auto bbox = yyjson_mut_obj_add_arr(doc, column_json, "bbox");
+			yyjson_mut_arr_add_real(doc, bbox, bounds.x_min);
+			yyjson_mut_arr_add_real(doc, bbox, bounds.y_min);
+			if (bounds.HasZ()) {
+				yyjson_mut_arr_add_real(doc, bbox, bounds.z_min);
+			}
+			yyjson_mut_arr_add_real(doc, bbox, bounds.x_max);
+			yyjson_mut_arr_add_real(doc, bbox, bounds.y_max);
+			if (bounds.HasZ()) {
+				yyjson_mut_arr_add_real(doc, bbox, bounds.z_max);
+			}
+		}
+		if (!column.crs.empty()) {
+			auto crs_doc = yyjson_read(column.crs.c_str(), column.crs.size(), 0);
+			if (crs_doc) {
+				auto crs_val = yyjson_val_mut_copy(doc, yyjson_doc_get_root(crs_doc));
+				yyjson_mut_obj_add(column_json, yyjson_mut_strcpy(doc, "crs"), crs_val);
+				yyjson_doc_free(crs_doc);
+			} else if (version != GeoParquetVersion::V2) {
+				yyjson_mut_doc_free(doc);
+				Throw<SerializationException>("Failed to parse CRS PROJJSON for column '%s'", column.name);
+			}
+		}
+	}
+	yyjson_write_err err;
+	size_t len;
+	char *json = yyjson_mut_write_opts(doc, 0, nullptr, &len, &err);
+	if (!json) {
+		yyjson_mut_doc_free(doc);
+		Throw<SerializationException>("Failed to write JSON string: %s", err.msg);
+	}
+	file_meta_data.key_value_metadata.emplace_back();
+	auto &kv = file_meta_data.key_value_metadata.back();
+	kv.__set_key("geo");
+	kv.__set_value(string(json, len));
+	file_meta_data.__isset.key_value_metadata = true;
+	free(json);
+	yyjson_mut_doc_free(doc);
+}
+
 void ParquetWriter::GatherWrittenStatistics() {
 	auto &factory = GetFactory();
 	written_stats.row_count = NumericCast<idx_t>(file_meta_data.num_rows);
@@ -989,6 +1305,9 @@ void ParquetWriter::GatherWrittenStatistics() {
 		if (stats_unifier->can_have_nan) {
 			column_stats.push_back(BooleanStatistic("has_nan", stats_unifier->nan_count != 0));
 			column_stats.push_back(NumberStatistic("nan_count", stats_unifier->nan_count));
+		}
+		if (stats_unifier->geo_stats) {
+			AddGeometryWrittenStatistics(*stats_unifier->geo_stats, column_stats);
 		}
 		written_stats.column_statistics.emplace_back(stats_unifier->column_name, std::move(column_stats));
 	}
@@ -1033,6 +1352,9 @@ static string CreatedBy() {
 ParquetWriter::ParquetWriter(Context &context, ParquetWriterOptions &&options_p)
     : options(std::move(options_p)), file_meta_data(metadata_arena) {
 	auto &factory = context.GetFactory();
+	auto geoparquet_option = context.GetConfig().TryGetOption("enable_geoparquet_conversion");
+	geoparquet_conversion =
+	    geoparquet_option && !geoparquet_option->value.IsNull() && geoparquet_option->value.Get<bool>();
 	fs = make_uniq<cxx::FileSystem>(context.GetFileSystem());
 	std::vector<cxx::FileFlags> flags {cxx::FileFlags::WRITE, cxx::FileFlags::FILE_CREATE_NEW};
 	// checking a remote path costs a request, so a remote output is opened like one that may exist
@@ -1495,6 +1817,9 @@ void ParquetWriter::Finalize() {
 	}
 	page_indexes.clear();
 
+	if (geoparquet_conversion && options.geoparquet_version != GeoParquetVersion::NONE) {
+		WriteGeoParquetMetadata();
+	}
 	const auto metadata_start_offset = total_written;
 	if (options.footer_key) {
 		// the crypto metadata is written unencrypted

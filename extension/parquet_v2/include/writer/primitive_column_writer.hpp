@@ -52,6 +52,19 @@ struct PageWriteInformation {
 	unique_ptr<PreparedBuffer> prepared_payload;
 };
 
+//! What a column writer keeps about a column chunk besides its pages
+class ColumnChunkState {
+public:
+	virtual ~ColumnChunkState() = default;
+
+public:
+	template <class TARGET>
+	TARGET &Cast() {
+		D_ASSERT(dynamic_cast<TARGET *>(this));
+		return reinterpret_cast<TARGET &>(*this);
+	}
+};
+
 class PrimitiveColumnWriterState : public ColumnWriterState {
 public:
 	PrimitiveColumnWriterState(ParquetWriter &writer_p, duckdb_parquet::RowGroup &row_group, idx_t col_idx)
@@ -66,6 +79,7 @@ public:
 	vector<PageInformation> page_info;
 	vector<PageWriteInformation> write_info;
 	unique_ptr<ColumnWriterStatistics> stats_state;
+	unique_ptr<ColumnChunkState> chunk_state;
 	idx_t current_page = 0;
 	//! Whether every data page starts at a row boundary, which the page index requires
 	bool pages_start_at_rows = true;

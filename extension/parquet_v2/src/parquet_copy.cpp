@@ -9,6 +9,7 @@ namespace parquet_v2 {
 
 using cxx::CopyFunction;
 using writer::FieldID;
+using writer::GeoParquetVersion;
 using writer::ParquetVersion;
 using writer::ParquetWriter;
 using writer::ParquetWriterOptions;
@@ -49,6 +50,7 @@ struct ParquetWriteBindData {
 	//! The SHREDDING type of VARIANT columns, by name
 	vector<pair<string, string>> shredding_types;
 	ParquetVersion parquet_version = ParquetVersion::V1;
+	GeoParquetVersion geoparquet_version = GeoParquetVersion::V1;
 	bool write_timestamp_as_int96 = false;
 	TimeStampIsAdjustedToUTC timestamp_is_adjusted_to_utc = TimeStampIsAdjustedToUTC::AUTO;
 };
@@ -320,10 +322,17 @@ void ParquetWriteBind(CopyFunction::CopyToBindInput &input) {
 			}
 		} else if (option_name == "geoparquet_version") {
 			const auto version = Upper(OptionText(value));
-			if (version != "NONE" && version != "V1" && version != "V2" && version != "BOTH") {
+			if (version == "NONE") {
+				bind_data.geoparquet_version = GeoParquetVersion::NONE;
+			} else if (version == "V1") {
+				bind_data.geoparquet_version = GeoParquetVersion::V1;
+			} else if (version == "V2") {
+				bind_data.geoparquet_version = GeoParquetVersion::V2;
+			} else if (version == "BOTH") {
+				bind_data.geoparquet_version = GeoParquetVersion::BOTH;
+			} else {
 				throw cxx::BinderException("Expected geoparquet_version 'NONE', 'V1' or 'BOTH'");
 			}
-			// without GEOMETRY columns, which this writer does not write, the version changes nothing
 		} else if (option_name == "shredding") {
 			auto type = value.GetLogicalType();
 			if (type.GetTypeId() == LogicalTypeId::VARCHAR && StringUtil::CIEquals(value.ToText(), "auto")) {
@@ -427,7 +436,7 @@ bool IsTypeNotSupported(const LogicalType &type) {
 	case LogicalTypeId::VARIANT:
 	case LogicalTypeId::GEOMETRY:
 	case LogicalTypeId::GEOGRAPHY:
-		// not cast: the writer rejects them, as it does not write them (yet)
+		// written as they are
 		return false;
 	default:
 		break;
@@ -570,6 +579,7 @@ void ParquetWriteInit(CopyFunction::CopyToInitInput &input) {
 	options.bloom_filter_fallback_size_threshold = bind_data.bloom_filter_fallback_size_threshold;
 	options.compression_level = bind_data.compression_level;
 	options.parquet_version = bind_data.parquet_version;
+	options.geoparquet_version = bind_data.geoparquet_version;
 	options.write_timestamp_as_int96 = bind_data.write_timestamp_as_int96;
 	options.timestamp_is_adjusted_to_utc = bind_data.timestamp_is_adjusted_to_utc;
 	options.not_null_columns = bind_data.not_null_columns;
@@ -632,6 +642,16 @@ void ParquetWriteStatistics(CopyFunction::CopyToStatisticsInput &input) {
 				                         Value::Create(factory, static_cast<uint64_t>(*statistic.number)));
 			} else if (statistic.boolean) {
 				input.SetColumnStatistic(column.first, statistic.name, Value::Create(factory, *statistic.boolean));
+			} else if (statistic.real) {
+				input.SetColumnStatistic(column.first, statistic.name, Value::Create(factory, *statistic.real));
+			} else if (statistic.text_list) {
+				vector<Value> values;
+				for (auto &text : *statistic.text_list) {
+					values.push_back(Value::Create(factory, varchar_t(text)));
+				}
+				auto list = values.empty() ? Value::CreateList(factory, factory.CreateType(LogicalTypeId::VARCHAR))
+				                           : Value::CreateList(factory, values);
+				input.SetColumnStatistic(column.first, statistic.name, list);
 			}
 		}
 	}

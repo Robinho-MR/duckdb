@@ -1,6 +1,7 @@
 #include "duckdb/function/function_list.hpp"
 
 #include "duckdb/function/aggregate/distributive_functions.hpp"
+#include "duckdb/function/aggregate/geometry_functions.hpp"
 #include "duckdb/function/aggregate/variant_functions.hpp"
 #include "duckdb/function/scalar/compressed_materialization_functions.hpp"
 #include "duckdb/function/scalar/date_functions.hpp"
@@ -178,6 +179,7 @@ static const StaticFunctionDefinition function[] = {
 	DUCKDB_AGGREGATE_FUNCTION_SET(FirstFun),
 	DUCKDB_WINDOW_FUNCTION(FirstValueFun),
 	DUCKDB_SCALAR_FUNCTION_SET(FmodFun),
+	DUCKDB_AGGREGATE_FUNCTION_SET(GeometryStatsFun),
 	DUCKDB_SCALAR_FUNCTION(GetVariableFun),
 	DUCKDB_SCALAR_FUNCTION(HasErrorFun),
 	DUCKDB_SCALAR_FUNCTION(HashFun),

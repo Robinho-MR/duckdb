@@ -109,6 +109,7 @@ template <class EXCEPTION, class... ARGS>
 //! The error codes of the C API (duckdb_v2.h) for kinds of errors the C++ API has no exception class for
 enum class ErrorCode : int {
 	QUERY_PARSER = 5001,
+	DATABASE_SERIALIZATION = 6007,
 };
 
 //! A "Parser Error: ..."
@@ -116,6 +117,14 @@ class ParserException : public cxx::Exception {
 public:
 	explicit ParserException(const string &message)
 	    : cxx::Exception(static_cast<int>(ErrorCode::QUERY_PARSER), message, message) {
+	}
+};
+
+//! A "Serialization Error: ..."
+class SerializationException : public cxx::Exception {
+public:
+	explicit SerializationException(const string &message)
+	    : cxx::Exception(static_cast<int>(ErrorCode::DATABASE_SERIALIZATION), message, message) {
 	}
 };
 

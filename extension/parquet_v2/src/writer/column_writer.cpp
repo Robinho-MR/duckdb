@@ -4,6 +4,7 @@
 #include "writer/boolean_column_writer.hpp"
 #include "writer/decimal_column_writer.hpp"
 #include "writer/enum_column_writer.hpp"
+#include "writer/geometry_column_writer.hpp"
 #include "writer/list_column_writer.hpp"
 #include "writer/parquet_field_id.hpp"
 #include "writer/parquet_write_operators.hpp"
@@ -257,8 +258,8 @@ unique_ptr<ColumnWriter> ColumnWriter::CreateWriterRecursive(ParquetWriter &writ
 		                                      writer.GetShreddingType(name));
 	}
 	if (type_id == LogicalTypeId::GEOMETRY || type_id == LogicalTypeId::GEOGRAPHY) {
-		throw NotImplementedException("Writing %s columns to Parquet is not supported yet by this Parquet extension",
-		                              type.ToString());
+		return make_uniq<GeometryColumnWriter>(writer, make_schema(type, max_define, max_repeat, null_type),
+		                                       path_in_schema);
 	}
 
 	auto &factory = writer.GetFactory();

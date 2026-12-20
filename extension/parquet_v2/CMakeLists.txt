@@ -35,6 +35,7 @@ set(PARQUET_V2_EXTENSION_FILES
     src/writer/column_writer.cpp
     src/writer/decimal_column_writer.cpp
     src/writer/enum_column_writer.cpp
+    src/writer/geometry_column_writer.cpp
     src/writer/list_column_writer.cpp
     src/writer/parquet_bloom_filter.cpp
     src/writer/parquet_field_id.cpp
