@@ -3,14 +3,18 @@
 #include "duckdb/catalog/catalog_entry/duck_index_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/decimal.hpp"
 #include "duckdb/execution/index/bound_index.hpp"
+#include "duckdb/execution/index/fixed_size_allocator.hpp"
 #include "duckdb/execution/index/index_lock.hpp"
 #include "duckdb/execution/index/index_type.hpp"
 #include "duckdb/execution/index/index_type_set.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/storage/checkpoint/table_index_writer.hpp"
 #include "duckdb/storage/storage_manager.hpp"
+#include "duckdb/storage/table_io_manager.hpp"
 #include "duckdb/storage/table/data_table_info.hpp"
 #include "duckdb/storage/table/index_entry.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
@@ -34,6 +38,7 @@ public:
 	duckdb_v2_index_type_clear_callback_fn clear_cb = nullptr;
 	duckdb_v2_index_type_size_callback_fn size_cb = nullptr;
 	duckdb_v2_index_type_vacuum_callback_fn vacuum_cb = nullptr;
+	duckdb_v2_index_type_serialize_callback_fn serialize_cb = nullptr;
 	duckdb_v2_index_type_scan_init_callback_fn scan_init_cb = nullptr;
 	duckdb_v2_index_type_scan_callback_fn scan_cb = nullptr;
 	shared_ptr<CV2UserData> user_data;
@@ -54,12 +59,130 @@ struct CV2IndexTableNames {
 	Identifier table;
 };
 
+//! The option of the storage information that holds the length of the stream of an index
+static constexpr const char *STREAM_SIZE_OPTION = "capi_v2_stream_size";
+
+//! An index is stored as a stream of bytes in a chain of fixed-size segments, each starting with the pointer to the
+//! next one
+static idx_t StreamSegmentDataSize(const FixedSizeAllocator &allocator) {
+	return allocator.GetSegmentSize() - sizeof(idx_t);
+}
+
+//! Appends a stream to a new chain of segments
+class CV2IndexStreamWriter {
+public:
+	explicit CV2IndexStreamWriter(FixedSizeAllocator &allocator_p)
+	    : allocator(allocator_p), data_size(StreamSegmentDataSize(allocator_p)) {
+		root = NewSegment();
+		current = root;
+	}
+
+	void Write(const_data_ptr_t data, idx_t size) {
+		while (size > 0) {
+			if (position == data_size) {
+				auto next = NewSegment();
+				Store<idx_t>(next.Get(), allocator.Get(current, true));
+				current = next;
+				position = 0;
+			}
+			auto count = MinValue(size, data_size - position);
+			memcpy(allocator.Get(current, true) + sizeof(idx_t) + position, data, count);
+			data += count;
+			size -= count;
+			position += count;
+			total_size += count;
+		}
+	}
+
+	IndexPointer GetRoot() const {
+		return root;
+	}
+	idx_t GetSize() const {
+		return total_size;
+	}
+
+private:
+	IndexPointer NewSegment() {
+		auto segment = allocator.New();
+		Store<idx_t>(0, allocator.Get(segment, true));
+		return segment;
+	}
+
+private:
+	FixedSizeAllocator &allocator;
+	const idx_t data_size;
+	IndexPointer root;
+	IndexPointer current;
+	idx_t position = 0;
+	idx_t total_size = 0;
+};
+
+//! Reads a stream from its chain of segments
+class CV2IndexStreamReader {
+public:
+	//! Without a size, the stream runs to the end of the chain
+	CV2IndexStreamReader(FixedSizeAllocator &allocator_p, IndexPointer root, optional_idx size_p)
+	    : allocator(allocator_p), data_size(StreamSegmentDataSize(allocator_p)), current(root), size(size_p) {
+	}
+
+	idx_t Read(data_ptr_t buffer, idx_t count) {
+		idx_t read = 0;
+		while (read < count) {
+			if (size.IsValid() && offset == size.GetIndex()) {
+				break;
+			}
+			if (position == data_size) {
+				auto next = Load<idx_t>(allocator.Get(current, false));
+				if (next == 0) {
+					if (size.IsValid()) {
+						throw IOException("The stored stream of an index ends before its recorded size");
+					}
+					break;
+				}
+				current.Set(next);
+				position = 0;
+			}
+			auto available = data_size - position;
+			if (size.IsValid()) {
+				available = MinValue(available, size.GetIndex() - offset);
+			}
+			auto chunk = MinValue(count - read, available);
+			memcpy(buffer + read, allocator.Get(current, false) + sizeof(idx_t) + position, chunk);
+			read += chunk;
+			position += chunk;
+			offset += chunk;
+		}
+		return read;
+	}
+
+private:
+	FixedSizeAllocator &allocator;
+	const idx_t data_size;
+	IndexPointer current;
+	optional_idx size;
+	idx_t position = 0;
+	idx_t offset = 0;
+};
+
+static auto Convert(duckdb_v2_index_writer_handle writer) -> CV2IndexStreamWriter * {
+	return reinterpret_cast<CV2IndexStreamWriter *>(writer);
+}
+static auto Convert(CV2IndexStreamWriter *writer) -> duckdb_v2_index_writer_handle {
+	return reinterpret_cast<duckdb_v2_index_writer_handle>(writer);
+}
+static auto Convert(duckdb_v2_index_reader_handle reader) -> CV2IndexStreamReader * {
+	return reinterpret_cast<CV2IndexStreamReader *>(reader);
+}
+static auto Convert(CV2IndexStreamReader *reader) -> duckdb_v2_index_reader_handle {
+	return reinterpret_cast<duckdb_v2_index_reader_handle>(reader);
+}
+
 //! One index as its callbacks see it
 struct CV2IndexInfo {
 	CV2IndexInfo(const CV2IndexTypeInfo &type_info, const Identifier &name, const vector<LogicalType> &key_types,
-	             const CV2IndexOptions &options, void *state, bool read_only)
+	             const CV2IndexOptions &options, void *state, bool read_only, bool stored)
 	    : user_data(type_info.GetUserData()), name(name), key_types(key_types), options(options), state(state),
-	      read_only(read_only) {
+	      read_only(read_only), stored(stored) {
 	}
 
 	void *user_data;
@@ -69,10 +192,15 @@ struct CV2IndexInfo {
 	const CV2IndexOptions &options;
 	void *state;
 	bool read_only;
+	bool stored;
 	//! Only known while the index is visited
 	optional_ptr<const CV2IndexTableNames> table_names;
 	//! Only the create callback sets the state
 	bool can_set_state = false;
+	//! The stream the create callback restores a stored index from
+	optional_ptr<CV2IndexStreamReader> reader;
+	//! The context of the statement that creates or loads the index, in the create callback
+	optional_ptr<CV2CallbackContext> context;
 	//! Whether the create callback set the state
 	bool state_was_set = false;
 };
@@ -111,9 +239,12 @@ public:
 	}
 
 	//! Runs the create callback. The state it set is destroyed with the index, also when the callback fails.
-	void Create() {
+	void Create(ClientContext &context, optional_ptr<CV2IndexStreamReader> reader = nullptr) {
 		auto index_info = GetInfo();
 		index_info.can_set_state = true;
+		index_info.reader = reader;
+		CV2CallbackContext callback_context(context);
+		index_info.context = &callback_context;
 		CV2ErrorInfo err = {};
 		auto err_ptr = Convert(&err);
 		info.create_cb(Convert(&index_info), &err_ptr);
@@ -123,6 +254,55 @@ public:
 			err.ThrowAsException();
 		}
 		created = true;
+	}
+
+	//! Creates a new index, which is written when it is first stored
+	void CreateNew(ClientContext &context) {
+		storage_version = db.GetStorageManager().GetStorageVersion();
+		Create(context);
+	}
+
+	//! Restores a stored index through the create callback, taking over the blocks of its storage
+	void Restore(ClientContext &context, const IndexStorageInfo &storage_info) {
+		if (storage_info.allocator_infos.size() != 1 || storage_info.root_block_ptr.IsValid()) {
+			throw IOException("Cannot load index \"%s\": it was not stored by index type \"%s\"", name, index_type);
+		}
+		auto &allocator_info = storage_info.allocator_infos[0];
+		auto &block_manager = table_io_manager.GetIndexBlockManager();
+		if (allocator_info.segment_size <= sizeof(idx_t) ||
+		    allocator_info.segment_size > block_manager.GetBlockSize() - sizeof(validity_t)) {
+			throw IOException("Cannot load index \"%s\": its stored stream has an invalid segment size", name);
+		}
+		optional_idx size;
+		auto size_entry = storage_info.options.find(STREAM_SIZE_OPTION);
+		if (size_entry != storage_info.options.end()) {
+			size = size_entry->second.GetValue<uint64_t>();
+		}
+		auto version_entry = storage_info.options.find("storage_version");
+		if (version_entry != storage_info.options.end()) {
+			storage_version = static_cast<StorageVersion>(version_entry->second.GetValue<uint64_t>());
+		}
+		IndexPointer root;
+		root.Set(storage_info.root);
+
+		// The stream is read through an allocator of its own, which is disowned afterwards: until the bind
+		// completes, the blocks belong to the unbound index, and reading pins every segment.
+		auto read_allocator = MakeStreamAllocator(allocator_info.segment_size);
+		try {
+			read_allocator->Init(allocator_info);
+			CV2IndexStreamReader reader(*read_allocator, root, size);
+			Create(context, reader);
+		} catch (...) {
+			read_allocator->DisownBuffers();
+			throw;
+		}
+		read_allocator->DisownBuffers();
+
+		stream = MakeStreamAllocator(allocator_info.segment_size);
+		stream->Init(allocator_info);
+		stream_root = root;
+		stream_size = size;
+		dirty = false;
 	}
 
 public:
@@ -140,6 +320,7 @@ public:
 
 	ErrorData Insert(IndexLock &l, DataChunk &keys, Vector &row_ids) override {
 		l.AssertHeld(*this);
+		dirty = true;
 		try {
 			InvokeWithRows(info.append_cb, keys, row_ids);
 		} catch (std::exception &ex) {
@@ -155,6 +336,7 @@ public:
 	idx_t TryDelete(IndexLock &l, DataChunk &entries, Vector &row_ids, optional_ptr<SelectionVector> deleted_sel,
 	                optional_ptr<SelectionVector>) override {
 		l.AssertHeld(*this);
+		dirty = true;
 		DataChunk keys;
 		InitializeExpressionChunk(keys, entries.size());
 		ExecuteExpressions(entries, keys);
@@ -170,6 +352,9 @@ public:
 
 	void ResetStorage(IndexLock &l) override {
 		l.AssertHeld(*this);
+		// The stored stream no longer describes the index: its blocks are freed
+		stream.reset();
+		dirty = true;
 		auto index_info = GetInfo();
 		// Clearing runs where nothing can fail, so a reported error is dropped
 		CV2ErrorInfo err = {};
@@ -207,6 +392,7 @@ public:
 		if (!info.vacuum_cb) {
 			return;
 		}
+		dirty = true;
 		auto index_info = GetInfo();
 		CV2ErrorInfo err = {};
 		auto err_ptr = Convert(&err);
@@ -214,6 +400,37 @@ public:
 		if (err.HasError()) {
 			err.ThrowAsException();
 		}
+	}
+
+	void DisownStorage(IndexLock &l) override {
+		l.AssertHeld(*this);
+		if (stream) {
+			stream->DisownBuffers();
+			stream.reset();
+		}
+		dirty = true;
+	}
+
+	IndexCheckpointResult Checkpoint(PartialBlockManager &partial_block_manager, const StorageVersion) override {
+		IndexLock l(*this);
+		if (dirty || !stream) {
+			WriteStream();
+		}
+		stream = stream->Persist(partial_block_manager);
+		auto storage_info = GetStorageInfo();
+		storage_info.allocator_infos.push_back(stream->GetInfo());
+		return {make_shared_ptr<IndexStorageInfo>(std::move(storage_info)), nullptr};
+	}
+
+	IndexStorageInfo SerializeToWAL(const StorageVersion) override {
+		IndexLock l(*this);
+		if (dirty || !stream) {
+			WriteStream();
+		}
+		auto storage_info = GetStorageInfo();
+		storage_info.buffers.push_back(stream->InitSerializationToWAL());
+		storage_info.allocator_infos.push_back(stream->GetInfo());
+		return storage_info;
 	}
 
 	// Nothing of the index lives in DuckDB: there is nothing to verify
@@ -232,10 +449,59 @@ public:
 	}
 
 	CV2IndexInfo GetInfo() const {
-		return CV2IndexInfo(info, name, logical_types, options, state, db.IsReadOnly());
+		return CV2IndexInfo(info, name, logical_types, options, state, db.IsReadOnly(),
+		                    !db.GetStorageManager().InMemory());
 	}
 
 private:
+	unsafe_unique_ptr<FixedSizeAllocator> MakeStreamAllocator(idx_t segment_size) {
+		return make_unsafe_uniq<FixedSizeAllocator>(segment_size, table_io_manager.GetIndexBlockManager(),
+		                                            MemoryTag::EXTENSION);
+	}
+
+	//! Writes the index anew through the serialize callback
+	void WriteStream() {
+		if (!info.serialize_cb) {
+			throw InternalException("Index type \"%s\" stores an index without a serialize callback", index_type);
+		}
+		auto &block_manager = table_io_manager.GetIndexBlockManager();
+		auto new_stream = MakeStreamAllocator(block_manager.GetBlockSize() - sizeof(validity_t));
+		CV2IndexStreamWriter writer(*new_stream);
+		auto index_info = GetInfo();
+		CV2ErrorInfo err = {};
+		auto err_ptr = Convert(&err);
+		info.serialize_cb(Convert(&index_info), Convert(&writer), &err_ptr);
+		if (err.HasError()) {
+			err.ThrowAsException();
+		}
+		stream = std::move(new_stream);
+		stream_root = writer.GetRoot();
+		stream_size = writer.GetSize();
+		dirty = false;
+	}
+
+	//! The storage information of the stream, without its allocator
+	IndexStorageInfo GetStorageInfo() const {
+		IndexStorageInfo storage_info(name);
+		storage_info.root = stream_root.Get();
+		if (stream_size.IsValid()) {
+			storage_info.options[STREAM_SIZE_OPTION] = Value::UBIGINT(stream_size.GetIndex());
+		}
+		if (storage_version == StorageVersion::INVALID) {
+			return storage_info;
+		}
+		// As for an ART: the version the keys are bound in, and from wide decimals on the types of the keys
+		storage_info.options["storage_version"] = Value::UBIGINT(static_cast<uint64_t>(storage_version));
+		if (!StorageManager::IsPriorToVersion(Decimal::WIDE_VERSION_ADDED, storage_version)) {
+			vector<Value> key_types;
+			for (auto &type : logical_types) {
+				key_types.push_back(Value::TYPE(type));
+			}
+			storage_info.options["key_types"] = Value::LIST(LogicalType::TYPE(), std::move(key_types));
+		}
+		return storage_info;
+	}
+
 	//! Passes the rows that have no NULL key to an append or delete callback
 	template <class FUN>
 	void InvokeWithRows(FUN callback, DataChunk &keys, Vector &row_ids) {
@@ -302,6 +568,14 @@ private:
 	bool has_state = false;
 	//! Whether the create callback succeeded
 	bool created = false;
+	//! The stream the index was last stored as, if any
+	unsafe_unique_ptr<FixedSizeAllocator> stream;
+	IndexPointer stream_root;
+	//! The length of the stream; unknown for a stream that runs to the end of its chain
+	optional_idx stream_size;
+	//! Whether the index changed since it was last stored
+	bool dirty = true;
+	StorageVersion storage_version = StorageVersion::INVALID;
 };
 
 static unique_ptr<BoundIndex> CV2CreateIndex(CreateIndexInput &input) {
@@ -313,8 +587,8 @@ static unique_ptr<BoundIndex> CV2CreateIndex(CreateIndexInput &input) {
 		throw NotImplementedException(
 		    "Index type \"%s\" cannot enforce a constraint: create the index without UNIQUE or PRIMARY KEY", info.name);
 	}
-	if (!input.db.GetStorageManager().InMemory()) {
-		throw NotImplementedException("Index type \"%s\" cannot be stored yet: create the index on a table of an "
+	if (!info.serialize_cb && !input.db.GetStorageManager().InMemory()) {
+		throw NotImplementedException("Index type \"%s\" cannot be stored: create the index on a table of an "
 		                              "in-memory database or on a temporary table",
 		                              info.name);
 	}
@@ -328,7 +602,11 @@ static unique_ptr<BoundIndex> CV2CreateIndex(CreateIndexInput &input) {
 		          return StringUtil::CILessThan(a.first, b.first);
 	          });
 	auto index = make_uniq<CV2BoundIndex>(input, input.index_info, std::move(options));
-	index->Create();
+	if (input.storage_info.IsValid()) {
+		index->Restore(input.context, input.storage_info);
+	} else {
+		index->CreateNew(input.context);
+	}
 	return std::move(index);
 }
 
@@ -479,7 +757,7 @@ public:
 		}
 		if (!info.create_cb) {
 			if (info.destroy_cb || info.append_cb || info.delete_cb || info.clear_cb || info.size_cb ||
-			    info.vacuum_cb || any_scan_cb) {
+			    info.vacuum_cb || info.serialize_cb || any_scan_cb) {
 				throw InvalidInputException(
 				    "A create callback must be set for an index type that has other callbacks.");
 			}
@@ -691,6 +969,13 @@ DUCKDB_V2_ERROR duckdb_v2_index_type_set_vacuum_callback(duckdb_v2_index_type_ha
 	return WithErrorHandler(err, [&]() { Convert(type)->info.vacuum_cb = callback; });
 }
 
+DUCKDB_V2_ERROR duckdb_v2_index_type_set_serialize_callback(duckdb_v2_index_type_handle type,
+                                                            duckdb_v2_index_type_serialize_callback_fn callback,
+                                                            duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(type);
+	return WithErrorHandler(err, [&]() { Convert(type)->info.serialize_cb = callback; });
+}
+
 DUCKDB_V2_ERROR duckdb_v2_index_type_add_strategy(duckdb_v2_index_type_handle type, DUCKDB_V2_INDEX_STRATEGY_KIND kind,
                                                   idx_t strategy_id, duckdb_v2_index_strategy_handle *out_strategy,
                                                   duckdb_v2_error_info_handle *err) {
@@ -897,6 +1182,69 @@ DUCKDB_V2_ERROR duckdb_v2_index_info_is_read_only(duckdb_v2_index_info_handle in
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(read_only);
 	return WithErrorHandler(err, [&]() { *read_only = Convert(info)->read_only; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_index_info_is_stored(duckdb_v2_index_info_handle info, bool *stored,
+                                               duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(stored);
+	return WithErrorHandler(err, [&]() { *stored = Convert(info)->stored; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_index_info_get_reader(duckdb_v2_index_info_handle info, duckdb_v2_index_reader_handle *reader,
+                                                duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(reader);
+	*reader = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &index_info = *Convert(info);
+		if (!index_info.can_set_state) {
+			throw duckdb::InvalidInputException("The stream of a stored index can only be read by the create callback");
+		}
+		if (index_info.reader) {
+			*reader = Convert(index_info.reader.get());
+		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_index_info_get_context(duckdb_v2_index_info_handle info, duckdb_v2_context_handle *context,
+                                                 duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(context);
+	*context = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &index_info = *Convert(info);
+		if (!index_info.context) {
+			throw duckdb::InvalidInputException("The context of an index is only known in its create callback");
+		}
+		*context = Convert(static_cast<CV2Context *>(index_info.context.get()));
+	});
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Streams
+//----------------------------------------------------------------------------------------------------------------------
+
+DUCKDB_V2_ERROR duckdb_v2_index_writer_write(duckdb_v2_index_writer_handle writer, const void *data, idx_t size,
+                                             duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(writer);
+	if (size > 0) {
+		DUCKDB_CHECK_ARG(data);
+	}
+	return WithErrorHandler(err, [&]() { Convert(writer)->Write(static_cast<duckdb::const_data_ptr_t>(data), size); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_index_reader_read(duckdb_v2_index_reader_handle reader, void *buffer, idx_t buffer_size,
+                                            idx_t *bytes_read, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(reader);
+	DUCKDB_CHECK_ARG(bytes_read);
+	if (buffer_size > 0) {
+		DUCKDB_CHECK_ARG(buffer);
+	}
+	return WithErrorHandler(err, [&]() {
+		*bytes_read = 0;
+		*bytes_read = Convert(reader)->Read(static_cast<duckdb::data_ptr_t>(buffer), buffer_size);
+	});
 }
 
 //----------------------------------------------------------------------------------------------------------------------

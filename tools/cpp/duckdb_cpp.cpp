@@ -7806,6 +7806,14 @@ struct IndexTypeAccess {
 		WithExceptionGuard(err, [&]() { RequireIndex(info).Vacuum(); });
 	}
 
+	static void Serialize(duckdb_v2_index_info_handle info, duckdb_v2_index_writer_handle writer,
+	                      duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			IndexWriter index_writer(writer);
+			RequireIndex(info).Serialize(index_writer);
+		});
+	}
+
 	static void Visit(duckdb_v2_index_info_handle info, void *user_data, bool *stop, duckdb_v2_error_info_handle *err) {
 		WithExceptionGuard(err, [&]() {
 			auto &visit = *static_cast<const std::function<void(VisitedIndex &)> *>(user_data);
@@ -7831,7 +7839,8 @@ auto IndexType::Create(Factory &factory) -> IndexType {
 	return detail::HandleFactory::Make<IndexType>(_h);
 }
 
-auto IndexType::CreateInternal(Factory &factory, const std::string &name, CreateFunction create) -> IndexType {
+auto IndexType::CreateInternal(Factory &factory, const std::string &name, CreateFunction create, bool serializable)
+    -> IndexType {
 	using detail::IndexTypeAccess;
 
 	auto result = Create(factory);
@@ -7845,6 +7854,9 @@ auto IndexType::CreateInternal(Factory &factory, const std::string &name, Create
 	CheckedAPICall(duckdb_v2_index_type_set_clear_callback, _h, IndexTypeAccess::Clear);
 	CheckedAPICall(duckdb_v2_index_type_set_size_callback, _h, IndexTypeAccess::Size);
 	CheckedAPICall(duckdb_v2_index_type_set_vacuum_callback, _h, IndexTypeAccess::Vacuum);
+	if (serializable) {
+		CheckedAPICall(duckdb_v2_index_type_set_serialize_callback, _h, IndexTypeAccess::Serialize);
+	}
 	return result;
 }
 
@@ -7868,6 +7880,29 @@ auto IndexType::PrepareRegistration() -> void {
 }
 
 IndexType::CreateInput::CreateInput(void *info, void *user_data) : info(info), user_data(user_data) {
+}
+
+IndexType::CreateInput::~CreateInput() = default;
+
+auto IndexType::CreateInput::GetReader() -> IndexReader * {
+	if (!reader_fetched) {
+		duckdb_v2_index_reader_handle handle = nullptr;
+		CheckedAPICall(duckdb_v2_index_info_get_reader, static_cast<duckdb_v2_index_info_handle>(info), &handle);
+		if (handle) {
+			reader.reset(new IndexReader(handle));
+		}
+		reader_fetched = true;
+	}
+	return reader.get();
+}
+
+auto IndexType::CreateInput::GetContext() -> Context & {
+	if (!context) {
+		duckdb_v2_context_handle handle = nullptr;
+		CheckedAPICall(duckdb_v2_index_info_get_context, static_cast<duckdb_v2_index_info_handle>(info), &handle);
+		context.emplace(detail::HandleFactory::Make<Context>(handle));
+	}
+	return *context;
 }
 
 auto IndexType::CreateInput::GetName() const -> std::string_view {
@@ -7931,11 +7966,57 @@ auto IndexType::CreateInput::IsReadOnly() const -> bool {
 	return read_only;
 }
 
+auto IndexType::CreateInput::IsStored() const -> bool {
+	bool stored = false;
+	CheckedAPICall(duckdb_v2_index_info_is_stored, static_cast<duckdb_v2_index_info_handle>(info), &stored);
+	return stored;
+}
+
 auto IndexType::CreateInput::GetUserDataInternal() const -> void * {
 	if (!user_data) {
 		throw InvalidInputException("the index type has no user data");
 	}
 	return user_data;
+}
+
+auto Index::Serialize(IndexWriter &) const -> void {
+	throw NotImplementedException("the index class does not override Index::Serialize");
+}
+
+IndexWriter::IndexWriter(void *writer) : writer(writer) {
+}
+
+auto IndexWriter::Write(const void *data, idx_t size) -> void {
+	CheckedAPICall(duckdb_v2_index_writer_write, static_cast<duckdb_v2_index_writer_handle>(writer), data, size);
+}
+
+auto IndexWriter::WriteHeader(uint32_t version) -> void {
+	Write(HEADER_MAGIC);
+	Write(version);
+}
+
+IndexReader::IndexReader(void *reader) : reader(reader) {
+}
+
+auto IndexReader::Read(void *buffer, idx_t size) -> idx_t {
+	idx_t bytes_read = 0;
+	CheckedAPICall(duckdb_v2_index_reader_read, static_cast<duckdb_v2_index_reader_handle>(reader), buffer, size,
+	               &bytes_read);
+	return bytes_read;
+}
+
+auto IndexReader::ReadExact(void *buffer, idx_t size) -> void {
+	if (Read(buffer, size) != size) {
+		throw IOException("the stored stream of the index ended early");
+	}
+}
+
+auto IndexReader::ReadHeader() -> uint32_t {
+	uint32_t magic = 0;
+	if (Read(&magic, sizeof(magic)) != sizeof(magic) || magic != IndexWriter::HEADER_MAGIC) {
+		throw IOException("the stored stream of the index does not start with a header");
+	}
+	return Read<uint32_t>();
 }
 
 VisitedIndex::VisitedIndex(void *info, bool *stop) : info(info), stop(stop) {

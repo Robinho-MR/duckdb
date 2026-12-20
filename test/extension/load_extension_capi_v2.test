@@ -64,7 +64,7 @@ SELECT * FROM cpp_demo_numbers(3, step := 5);
 # The untyped parameter reports no type, as it does for a macro created in SQL
 query IIII
 SELECT function_type, description, parameters, parameter_types FROM duckdb_functions()
-WHERE function_name LIKE 'cpp_demo%' ORDER BY function_name;
+WHERE function_name LIKE 'cpp_demo%' AND function_type LIKE '%macro' ORDER BY function_name;
 ----
 table_macro	NULL	[count, step]	[BIGINT, BIGINT]
 macro	Shifts x by shift, then scales it by factor	[x, shift, factor]	[INTEGER, NULL, INTEGER]
