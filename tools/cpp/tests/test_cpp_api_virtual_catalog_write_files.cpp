@@ -36,6 +36,9 @@ struct LakeObserved {
 	std::string begin_generic_option_error;
 	//! The PARTITION_PATH the plan of events names its directories with; hive directories when empty
 	std::string partition_path;
+	std::string plan_table_name;
+	//! The ids of the rows the sink received as rows, within the inline row limit
+	std::vector<int64_t> held_ids;
 };
 LakeObserved lake_observed;
 
@@ -69,6 +72,15 @@ public:
 	}
 
 	void Sink(SinkInput &input) override {
+		if (input.HoldsRows()) {
+			auto chunk = input.GetChunk();
+			REQUIRE(chunk.GetVectorCount() == 2);
+			for (idx_t row = 0; row < chunk.GetRowCount(); row++) {
+				lake_observed.held_ids.push_back(chunk.GetVector(0).GetValue(row).Get<int64_t>());
+			}
+			REQUIRE_THROWS_WITH(input.GetWrittenFiles(), Catch::Contains("holds the rows"));
+			return;
+		}
 		for (auto &file : input.GetWrittenFiles()) {
 			lake_observed.files.push_back(std::move(file));
 		}
@@ -89,7 +101,15 @@ public:
 		auto &factory = input.GetContext().GetFactory();
 		REQUIRE_FALSE(input.IsCreateTableAs());
 		REQUIRE_THROWS_WITH(input.GetColumnCount(), Catch::Contains("no CREATE TABLE AS"));
+		lake_observed.plan_table_name = std::string(input.GetTableName());
 		input.WriteFiles(format, directory);
+		if (GetName() == "small") {
+			// Inserts of up to 3 rows reach the sink as rows; rotated files otherwise
+			input.SetWriteOption("FILE_SIZE_BYTES", Value::Create(factory, int64_t(1000000)));
+			input.SetOrderBy("id DESC");
+			input.SetInlineRowLimit(3);
+			return;
+		}
 		input.SetWriteOption("FILENAME_PATTERN", Value::Create(factory, varchar_t("data_{uuidv7}")));
 		// Each insert adds files to the directory that earlier inserts wrote to
 		input.SetWriteOption("OVERWRITE_OR_IGNORE", Value::Create(factory, true));
@@ -126,6 +146,11 @@ public:
 		broken_info.AddColumn("id", factory.ParseType("BIGINT"));
 		broken_info.SetScanFunction(scan);
 		tables["broken"] = std::make_unique<LakeTable>(*this, broken_info, this->root + "/broken", "no_such_format");
+		VirtualTableInfo small_info("small");
+		small_info.AddColumn("id", factory.ParseType("BIGINT"));
+		small_info.AddColumn("label", factory.ParseType("VARCHAR"));
+		small_info.SetScanFunction(scan);
+		tables["small"] = std::make_unique<LakeTable>(*this, small_info, this->root + "/small", "parquet");
 	}
 
 	VirtualCatalogEntry *FindTable(TableFindInput &input) override {
@@ -142,6 +167,7 @@ public:
 	void PlanCreateTableAs(ModifyPlanInput &input) override {
 		lake_observed.create_table_as_plans++;
 		REQUIRE(input.IsCreateTableAs());
+		lake_observed.plan_table_name = std::string(input.GetTableName());
 		lake_observed.create_table_as_columns.clear();
 		for (idx_t i = 0; i < input.GetColumnCount(); i++) {
 			lake_observed.create_table_as_columns += std::string(i ? " " : "") + std::string(input.GetColumnName(i)) +
@@ -320,6 +346,7 @@ TEST_CASE("Stable C++API: virtual catalog inserts write files", "[cpp_api][cpp_a
 		REQUIRE(lake_observed.create_table_as_plans == 1);
 		REQUIRE(lake_observed.plans == 0);
 		REQUIRE(lake_observed.create_table_as_columns == "a:BIGINT");
+		REQUIRE(lake_observed.plan_table_name == "created");
 		REQUIRE(lake_observed.files.size() == 1);
 		REQUIRE(LakeQueryBigint(conn, "SELECT sum(doubled)::BIGINT FROM read_parquet('" + lake_root +
 		                                  "/created.parquet')") == 12);
@@ -365,6 +392,19 @@ TEST_CASE("Stable C++API: virtual catalog inserts write files", "[cpp_api][cpp_a
 		REQUIRE_THROWS_WITH(conn.Execute("CREATE TABLE lake.sorted SORTED BY (a) AS SELECT 1 AS a").Drain(),
 		                    Catch::Contains("SORTED BY is not supported"));
 		REQUIRE(lake_observed.create_table_as_plans == 1);
+	}
+
+	SECTION("an inline row limit hands small inserts to the sink as rows") {
+		REQUIRE(LakeQueryBigint(conn, "INSERT INTO lake.small VALUES (1, 'a'), (3, 'c'), (2, 'b')") == 3);
+		REQUIRE(lake_observed.plan_table_name == "small");
+		REQUIRE(lake_observed.held_ids == std::vector<int64_t> {3, 2, 1});
+		REQUIRE(lake_observed.files.empty());
+		REQUIRE(LakeQueryBigint(conn, "SELECT count(*) FROM glob('" + lake_root + "/small/**')") == 0);
+		REQUIRE(LakeQueryBigint(conn, "INSERT INTO lake.small SELECT range, 'x' FROM range(4)") == 4);
+		REQUIRE(lake_observed.held_ids.size() == 3);
+		REQUIRE(lake_observed.files.size() == 1);
+		REQUIRE(lake_observed.files[0].row_count == 4);
+		REQUIRE(lake_observed.live_modifications == 0);
 	}
 
 	SECTION("the write stage fails the statement") {
