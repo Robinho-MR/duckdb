@@ -398,7 +398,8 @@ public:
 	//! Invokes the plan callback of an insert, and returns the write stage it declared, if any
 	unique_ptr<CV2VCatalogModifyPlanInfo> PlanWriteFiles(ClientContext &context, CV2VCatalogSchema &schema,
 	                                                     optional_ptr<CV2VCatalogTable> table,
-	                                                     optional_ptr<CV2VCatalogTableCreateInfo> create_info);
+	                                                     optional_ptr<CV2VCatalogTableCreateInfo> create_info,
+	                                                     const Identifier &table_name);
 	PhysicalOperator &PlanInsert(ClientContext &context, PhysicalPlanGenerator &planner, LogicalInsert &op,
 	                             optional_ptr<PhysicalOperator> plan) override;
 	PhysicalOperator &PlanDelete(ClientContext &context, PhysicalPlanGenerator &planner, LogicalDelete &op,
@@ -1640,6 +1641,8 @@ public:
 	void *state;
 	optional_ptr<DataChunk> chunk;
 	optional_idx row_count;
+	//! Whether the chunk holds the rows of an insert that writes files, rather than the files written
+	bool holds_rows = false;
 };
 
 static auto Convert(duckdb_v2_vcatalog_table_modify_sink_info_handle info) -> CV2VCatalogModifyInfo * {
@@ -1718,6 +1721,10 @@ public:
 	ClientContext &context;
 	//! The table a CREATE TABLE AS creates
 	optional_ptr<CV2VCatalogTableCreateInfo> create_info;
+	//! The table the rows are inserted into, created or not
+	string table_name;
+	//! An insert of at most this many rows writes no file: the sink receives the rows. 0 for none.
+	idx_t inline_row_limit = 0;
 	//! The copy function the rows are written with; none without a write stage
 	optional_ptr<CopyFunctionCatalogEntry> function;
 	string path;
@@ -1744,11 +1751,160 @@ static void ResolveInputReferences(TableIndex index, const vector<LogicalType> &
 	resolver.VisitExpression(&expr);
 }
 
+//! Holds back the rows of an insert of at most `limit` rows, which then reach the sink as rows instead of files. Once
+//! the insert has more rows, the rows held back and all later ones pass on to the write.
+class PhysicalVCatalogInlineRows final : public PhysicalOperator {
+public:
+	PhysicalVCatalogInlineRows(PhysicalPlan &physical_plan, PhysicalOperator &child, idx_t limit)
+	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, child.GetTypes(),
+	                       child.estimated_cardinality),
+	      limit(limit) {
+		children.push_back(child);
+	}
+
+	const idx_t limit;
+
+	enum class Phase : uint8_t { HOLDING, EMITTING_HELD, PASSING };
+
+	class LocalState final : public OperatorState {
+	public:
+		Phase phase = Phase::HOLDING;
+		unique_ptr<ColumnDataCollection> held;
+		ColumnDataScanState scan_state;
+	};
+
+	class GlobalState final : public GlobalOperatorState {
+	public:
+		mutex lock;
+		idx_t row_count = 0;
+		//! The rows every thread held back, while the insert has at most `limit` rows
+		unique_ptr<ColumnDataCollection> held;
+
+		bool Stopped(idx_t limit) const {
+			return row_count > limit;
+		}
+	};
+
+	string GetName() const override {
+		return "INLINE_ROWS";
+	}
+
+	bool ParallelOperator() const override {
+		return true;
+	}
+
+	bool RequiresFinalExecute() const override {
+		return true;
+	}
+
+	unique_ptr<OperatorState> GetOperatorState(ExecutionContext &context) const override {
+		return make_uniq<LocalState>();
+	}
+
+	unique_ptr<GlobalOperatorState> GetGlobalOperatorState(ClientContext &context) const override {
+		return make_uniq<GlobalState>();
+	}
+
+	//! The rows held back for the sink once the insert completed; null when they were written
+	optional_ptr<ColumnDataCollection> GetHeldRows() const {
+		if (!op_state) {
+			return nullptr;
+		}
+		auto &gstate = op_state->Cast<GlobalState>();
+		lock_guard<mutex> guard(gstate.lock);
+		if (gstate.Stopped(limit) || !gstate.held || gstate.held->Count() == 0) {
+			return nullptr;
+		}
+		return gstate.held.get();
+	}
+
+	OperatorResultType Execute(ExecutionContext &context, DataChunk &input, DataChunk &chunk,
+	                           GlobalOperatorState &gstate_p, OperatorState &state_p) const override {
+		auto &state = state_p.Cast<LocalState>();
+		auto &gstate = gstate_p.Cast<GlobalState>();
+		if (state.phase == Phase::PASSING) {
+			chunk.Reference(input);
+			return OperatorResultType::NEED_MORE_INPUT;
+		}
+		if (state.phase == Phase::EMITTING_HELD) {
+			state.held->Scan(state.scan_state, chunk);
+			if (chunk.size() == 0) {
+				state.held.reset();
+				state.phase = Phase::PASSING;
+			}
+			// the input is processed once the rows held back are out
+			return OperatorResultType::HAVE_MORE_OUTPUT;
+		}
+		bool stopped;
+		{
+			lock_guard<mutex> guard(gstate.lock);
+			gstate.row_count += input.size();
+			stopped = gstate.Stopped(limit);
+			if (stopped && gstate.held) {
+				// another thread's rows held back pass on through this one
+				if (!state.held) {
+					state.held = std::move(gstate.held);
+				} else {
+					state.held->Combine(*gstate.held);
+					gstate.held.reset();
+				}
+			}
+		}
+		if (stopped) {
+			if (state.held) {
+				state.held->InitializeScan(state.scan_state);
+				state.phase = Phase::EMITTING_HELD;
+			} else {
+				state.phase = Phase::PASSING;
+			}
+			return OperatorResultType::HAVE_MORE_OUTPUT;
+		}
+		if (!state.held) {
+			state.held = make_uniq<ColumnDataCollection>(context.client, types);
+		}
+		state.held->Append(input);
+		return OperatorResultType::NEED_MORE_INPUT;
+	}
+
+	OperatorFinalizeResultType FinalExecute(ExecutionContext &context, DataChunk &chunk, GlobalOperatorState &gstate_p,
+	                                        OperatorState &state_p) const override {
+		auto &state = state_p.Cast<LocalState>();
+		auto &gstate = gstate_p.Cast<GlobalState>();
+		if (state.phase == Phase::EMITTING_HELD) {
+			state.held->Scan(state.scan_state, chunk);
+			if (chunk.size() != 0) {
+				return OperatorFinalizeResultType::HAVE_MORE_OUTPUT;
+			}
+			state.held.reset();
+			state.phase = Phase::PASSING;
+			return OperatorFinalizeResultType::FINISHED;
+		}
+		if (!state.held) {
+			return OperatorFinalizeResultType::FINISHED;
+		}
+		lock_guard<mutex> guard(gstate.lock);
+		if (gstate.Stopped(limit)) {
+			// the insert turned out larger after this thread held its rows back: they are written after all
+			state.held->InitializeScan(state.scan_state);
+			state.phase = Phase::EMITTING_HELD;
+			return OperatorFinalizeResultType::HAVE_MORE_OUTPUT;
+		}
+		if (!gstate.held) {
+			gstate.held = std::move(state.held);
+		} else {
+			gstate.held->Combine(*state.held);
+			state.held.reset();
+		}
+		return OperatorFinalizeResultType::FINISHED;
+	}
+};
+
 //! Plans the files an insert writes, below the modification: sorting the rows, computing the write columns, and the
 //! copy with RETURN_STATS, which emits one row per file written
 static PhysicalOperator &PlanWriteStage(ClientContext &context, PhysicalPlanGenerator &planner,
                                         CV2VCatalogModifyPlanInfo &info, const Identifier &table_name,
-                                        const vector<Identifier> &input_names, PhysicalOperator &input) {
+                                        const vector<Identifier> &input_names, PhysicalOperator &input,
+                                        optional_ptr<PhysicalVCatalogInlineRows> &inline_rows) {
 	D_ASSERT(info.function);
 	auto &function = info.function->function;
 	auto binder = Binder::CreateBinder(context);
@@ -1772,6 +1928,12 @@ static PhysicalOperator &PlanWriteStage(ClientContext &context, PhysicalPlanGene
 		                                          std::move(projections), plan.get().estimated_cardinality);
 		order.children.push_back(plan);
 		plan = order;
+	}
+	if (info.inline_row_limit > 0) {
+		auto &held = planner.Make<PhysicalVCatalogInlineRows>(plan.get(), info.inline_row_limit)
+		                 .Cast<PhysicalVCatalogInlineRows>();
+		inline_rows = held;
+		plan = held;
 	}
 	auto names = input_names;
 	auto types = input_types;
@@ -1885,6 +2047,8 @@ public:
 	vector<idx_t> identity_columns;
 	//! Whether the input is the statistics of the files a write stage below wrote, one row per file
 	bool writes_files = false;
+	//! Holds back the rows of a small insert that writes files, which the sink then receives as rows
+	optional_ptr<PhysicalVCatalogInlineRows> inline_rows;
 
 public:
 	//! Makes the copy of a write stage the input: the sink receives the statistics of the files it writes
@@ -1990,10 +2154,13 @@ public:
 		if (!gstate.begun) {
 			Begin(context.client, gstate);
 		}
-		auto count = input_chunk.size();
-		if (count == 0 || !gstate.table) {
+		if (input_chunk.size() == 0 || !gstate.table) {
 			return SinkResultType::NEED_MORE_INPUT;
 		}
+		if (writes_files && !RemoveEmptyFiles(context.client, input_chunk)) {
+			return SinkResultType::NEED_MORE_INPUT;
+		}
+		auto count = input_chunk.size();
 		auto &chunk = gstate.chunk;
 		chunk.Reset();
 		for (idx_t i = 0; i < chunk.ColumnCount(); i++) {
@@ -2028,11 +2195,76 @@ public:
 		return SinkResultType::NEED_MORE_INPUT;
 	}
 
+	//! Removes the files of 0 rows a write stage reports, e.g. the one a rotated write without rows opens, from the
+	//! disk and from the chunk. Returns whether files remain.
+	static bool RemoveEmptyFiles(ClientContext &context, DataChunk &chunk) {
+		SelectionVector remaining(chunk.size());
+		idx_t remaining_count = 0;
+		auto paths = chunk.data[0].Values<string_t>();
+		auto counts = chunk.data[1].Values<uint64_t>();
+		for (idx_t row = 0; row < chunk.size(); row++) {
+			auto row_count = counts[row];
+			if (row_count.IsValid() && row_count.GetValue() == 0 && paths[row].IsValid()) {
+				FileSystem::GetFileSystem(context).TryRemoveFile(paths[row].GetValue().GetString());
+				continue;
+			}
+			remaining.set_index(remaining_count++, row);
+		}
+		if (remaining_count == chunk.size()) {
+			return true;
+		}
+		chunk.Slice(remaining, remaining_count);
+		return remaining_count > 0;
+	}
+
+	//! Hands the rows of an insert small enough to write no file to the sink callback, as rows, on this thread
+	void SinkHeldRows(ClientContext &context, CV2VCatalogModifyGlobalState &gstate, ColumnDataCollection &held) const {
+		auto &transaction = catalog.GetTransaction(catalog.GetCatalogTransaction(context));
+		auto table_entry = Convert(static_cast<CatalogEntry *>(gstate.table.get()));
+		vector<LogicalType> row_types;
+		for (auto &column : gstate.table->GetColumns().Physical()) {
+			row_types.push_back(column.Type());
+		}
+		DataChunk rows;
+		rows.Initialize(Allocator::Get(context), row_types);
+		ColumnDataScanState scan_state;
+		held.InitializeScan(scan_state);
+		DataChunk chunk;
+		held.InitializeScanChunk(scan_state, chunk);
+		auto sink_cb = catalog.definition.modify_sink_cb;
+		while (held.Scan(scan_state, chunk)) {
+			rows.Reset();
+			for (idx_t i = 0; i < rows.ColumnCount(); i++) {
+				if (chunk.data[i].GetType() == row_types[i]) {
+					rows.data[i].Reference(chunk.data[i]);
+				} else {
+					VectorOperations::Cast(context, chunk.data[i], rows.data[i], chunk.size());
+				}
+			}
+			rows.SetCardinalityUnsafe(chunk.size());
+			CV2VCatalogModifyInfo info(GetState(gstate.state));
+			info.chunk = rows;
+			info.holds_rows = true;
+			InvokeCatalogCallback(context,
+			                      [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
+				                      sink_cb(ConvertToSinkInfo(&info), Convert(&catalog), Convert(&transaction),
+				                              table_entry, callback_context, err);
+			                      });
+			gstate.row_count += chunk.size();
+		}
+	}
+
 	SinkFinalizeType Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
 	                          OperatorSinkFinalizeInput &input) const override {
 		auto &gstate = input.global_state.Cast<CV2VCatalogModifyGlobalState>();
 		if (!gstate.begun) {
 			Begin(context, gstate);
+		}
+		if (inline_rows && gstate.table) {
+			auto held = inline_rows->GetHeldRows();
+			if (held) {
+				SinkHeldRows(context, gstate, *held);
+			}
 		}
 		auto finalize_cb = catalog.definition.modify_finalize_cb;
 		if (finalize_cb && gstate.table) {
@@ -2066,18 +2298,22 @@ void CV2VirtualCatalog::CheckModifiable(const char *statement) const {
 unique_ptr<CV2VCatalogModifyPlanInfo>
 CV2VirtualCatalog::PlanWriteFiles(ClientContext &context, CV2VCatalogSchema &schema,
                                   optional_ptr<CV2VCatalogTable> table,
-                                  optional_ptr<CV2VCatalogTableCreateInfo> create_info) {
+                                  optional_ptr<CV2VCatalogTableCreateInfo> create_info, const Identifier &table_name) {
 	auto plan_cb = definition.modify_plan_cb;
 	if (!plan_cb) {
 		return nullptr;
 	}
 	auto info = make_uniq<CV2VCatalogModifyPlanInfo>(context, create_info);
+	info->table_name = table_name.GetIdentifierName();
 	auto &transaction = GetTransaction(GetCatalogTransaction(context));
 	InvokeCatalogCallback(context, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
 		plan_cb(Convert(info.get()), Convert(this), Convert(&transaction), Convert(&schema),
 		        table ? Convert(static_cast<CatalogEntry *>(table.get())) : nullptr, callback_context, err);
 	});
 	if (!info->function) {
+		if (info->inline_row_limit > 0) {
+			throw InvalidInputException("An inline row limit applies only to an insert that writes files");
+		}
 		return nullptr;
 	}
 	return info;
@@ -2117,7 +2353,7 @@ PhysicalOperator &CV2VirtualCatalog::PlanInsert(ClientContext &context, Physical
 		throw InternalException("INSERT into a vcatalog table without a child plan");
 	}
 	auto &table = op.table.Cast<CV2VCatalogTable>();
-	auto write_stage = PlanWriteFiles(context, table.schema.Cast<CV2VCatalogSchema>(), table, nullptr);
+	auto write_stage = PlanWriteFiles(context, table.schema.Cast<CV2VCatalogSchema>(), table, nullptr, table.name);
 	auto &result = planner
 	                   .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
 	                                                 DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT)
@@ -2125,7 +2361,8 @@ PhysicalOperator &CV2VirtualCatalog::PlanInsert(ClientContext &context, Physical
 	result.table = table;
 	if (write_stage) {
 		auto names = StringsToIdentifiers(table.GetColumns().GetColumnNames());
-		result.AttachWriteStage(PlanWriteStage(context, planner, *write_stage, table.name, names, *plan));
+		result.AttachWriteStage(
+		    PlanWriteStage(context, planner, *write_stage, table.name, names, *plan, result.inline_rows));
 		return result;
 	}
 	for (idx_t i = 0; i < table.GetColumns().LogicalColumnCount(); i++) {
@@ -2142,7 +2379,7 @@ PhysicalOperator &CV2VirtualCatalog::PlanCreateTableAs(ClientContext &context, P
 	auto &schema = op.schema.Cast<CV2VCatalogSchema>();
 	auto &create_table = op.info->Base();
 	CV2VCatalogTableCreateInfo create_info(schema, create_table);
-	auto write_stage = PlanWriteFiles(context, schema, nullptr, &create_info);
+	auto write_stage = PlanWriteFiles(context, schema, nullptr, &create_info, create_table.GetTableName());
 	auto &result = planner
 	                   .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
 	                                                 DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT)
@@ -2150,8 +2387,8 @@ PhysicalOperator &CV2VirtualCatalog::PlanCreateTableAs(ClientContext &context, P
 	result.create_schema = schema;
 	if (write_stage) {
 		auto names = StringsToIdentifiers(create_table.columns.GetColumnNames());
-		result.AttachWriteStage(
-		    PlanWriteStage(context, planner, *write_stage, create_table.GetTableName(), names, plan));
+		result.AttachWriteStage(PlanWriteStage(context, planner, *write_stage, create_table.GetTableName(), names, plan,
+		                                       result.inline_rows));
 		result.create_info = std::move(op.info);
 		return result;
 	}
@@ -3425,6 +3662,13 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_set_state(duckdb_v2_vcatal
 	return WithErrorHandler(err, [&]() { SetState(Convert(info)->state, *data); });
 }
 
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_sink_holds_rows(duckdb_v2_vcatalog_table_modify_sink_info_handle info,
+                                                                bool *holds_rows, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(holds_rows);
+	return WithErrorHandler(err, [&]() { *holds_rows = Convert(info)->holds_rows; });
+}
+
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_sink_get_state(duckdb_v2_vcatalog_table_modify_sink_info_handle info,
                                                                void **data, duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(info);
@@ -3520,6 +3764,27 @@ duckdb_v2_vcatalog_table_modify_plan_add_write_column(duckdb_v2_vcatalog_table_m
 		Convert(info)->AddWriteColumn(duckdb::string(ConvertIdentifierName(name, name_length)),
 		                              duckdb::string(ConvertIdentifierName(expression, expression_length)));
 	});
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_plan_get_table_name(duckdb_v2_vcatalog_table_modify_plan_info_handle info,
+                                                    const char **name, idx_t *name_length,
+                                                    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(name);
+	DUCKDB_CHECK_ARG(name_length);
+	return WithErrorHandler(err, [&]() {
+		auto &table_name = Convert(info)->table_name;
+		*name = table_name.c_str();
+		*name_length = table_name.size();
+	});
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_plan_set_inline_row_limit(duckdb_v2_vcatalog_table_modify_plan_info_handle info,
+                                                          idx_t limit, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() { Convert(info)->inline_row_limit = limit; });
 }
 
 DUCKDB_V2_ERROR
