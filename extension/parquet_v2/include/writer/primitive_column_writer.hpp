@@ -8,28 +8,16 @@
 
 #pragma once
 
-#include <stddef.h>
-#include <stdint.h>
-#include <string>
-
-#include "column_writer.hpp"
-#include "duckdb/common/serializer/async_file_writer.hpp"
+#include "writer/column_writer.hpp"
 #include "writer/parquet_write_stats.hpp"
-#include "duckdb/common/serializer/memory_stream.hpp"
-#include "parquet_statistics.hpp"
-#include "duckdb/common/allocator.hpp"
-#include "duckdb/common/optional_idx.hpp"
-#include "duckdb/common/string.hpp"
-#include "duckdb/common/typedefs.hpp"
-#include "duckdb/common/unique_ptr.hpp"
-#include "duckdb/common/vector.hpp"
-#include "parquet_types.h"
 
 namespace duckdb {
+namespace parquet_v2 {
+namespace writer {
+
 class ParquetWriter;
-class Vector;
 class WriteStream;
-struct ParquetColumnSchema;
+class PreparedBuffer;
 struct PrimitiveDictionaryTargetData;
 struct ParquetPageIndexEntry;
 
@@ -60,8 +48,8 @@ struct PageWriteInformation {
 	size_t compressed_size;
 	data_ptr_t compressed_data;
 	AllocatedData compressed_buf;
-	unique_ptr<AsyncWriteBuffer> prepared_header;
-	unique_ptr<AsyncWriteBuffer> prepared_payload;
+	unique_ptr<PreparedBuffer> prepared_header;
+	unique_ptr<PreparedBuffer> prepared_payload;
 };
 
 class PrimitiveColumnWriterState : public ColumnWriterState {
@@ -89,7 +77,7 @@ public:
 //! Base class for writing non-compound types (ex. numerics, strings)
 class PrimitiveColumnWriter : public ColumnWriter {
 public:
-	PrimitiveColumnWriter(ParquetWriter &writer, ParquetColumnSchema &&column_schema, vector<Identifier> schema_path);
+	PrimitiveColumnWriter(ParquetWriter &writer, ParquetColumnSchema &&column_schema, vector<string> schema_path);
 	~PrimitiveColumnWriter() override = default;
 
 	//! We limit the uncompressed page size to 100MB
@@ -107,10 +95,10 @@ public:
 
 public:
 	unique_ptr<ColumnWriterState> InitializeWriteState(duckdb_parquet::RowGroup &row_group) override;
-	void Prepare(ColumnWriterState &state, ColumnWriterState *parent, Vector &vector, idx_t count,
+	void Prepare(ColumnWriterState &state, ColumnWriterState *parent, const ColumnInput &input,
 	             bool vector_can_span_multiple_pages) override;
 	void BeginWrite(ColumnWriterState &state) override;
-	void Write(ColumnWriterState &state, Vector &vector, idx_t count) override;
+	void Write(ColumnWriterState &state, const ColumnInput &input) override;
 	void PrepareWrite(ColumnWriterState &state) override;
 	void FinalizeWrite(ColumnWriterState &state) override;
 	idx_t FinalizeSchema(duckdb_parquet::SchemaElementList &schemas) override;
@@ -134,10 +122,14 @@ protected:
 	virtual void FlushPageState(WriteStream &temp_writer, ColumnWriterPageState *state);
 
 	//! Retrieves the row size of a vector at the specified location. Only used for scalar types.
-	virtual idx_t GetRowSize(const Vector &vector, const idx_t index, const PrimitiveColumnWriterState &state) const;
+	virtual idx_t GetRowSize(const ColumnInput &input, const idx_t index, const PrimitiveColumnWriterState &state) const;
+	//! Whether every value has the same size, so that GetRowSize of one value is the size of all
+	virtual bool HasConstantRowSize() const {
+		return true;
+	}
 	//! Writes a (subset of a) vector to the specified serializer. Only used for scalar types.
 	virtual void WriteVector(WriteStream &temp_writer, ColumnWriterStatistics *stats, ColumnWriterPageState *page_state,
-	                         Vector &vector, idx_t chunk_start, idx_t chunk_end) = 0;
+	                         const ColumnInput &input, idx_t chunk_start, idx_t chunk_end) = 0;
 
 	virtual bool HasDictionary(PrimitiveColumnWriterState &state_p) {
 		return false;
@@ -158,4 +150,6 @@ protected:
 	void FinalizePageIndex(PrimitiveColumnWriterState &state, ParquetPageIndexEntry &page_index);
 };
 
+} // namespace writer
+} // namespace parquet_v2
 } // namespace duckdb

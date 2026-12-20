@@ -294,6 +294,20 @@ void DecompressPageBlock(const char *codec, const_data_ptr_t input, idx_t input_
 	}
 }
 
+void CompressPageBlock(const char *codec, const_data_ptr_t input, idx_t input_size, string &output) {
+	const string name(codec);
+	output.clear();
+	if (name == "snappy") {
+		SnappyCompress(input, input_size, 0, output);
+	} else if (name == "lz4_raw") {
+		LZ4RawCompress(input, input_size, 0, output);
+	} else if (name == "brotli") {
+		BrotliCompress(input, input_size, BROTLI_DEFAULT_QUALITY, output);
+	} else {
+		Throw<cxx::InternalException>("Unknown page codec %s", name);
+	}
+}
+
 void RegisterCompressionFunctions(Extension &extension, Factory &factory) {
 	RegisterCodec(extension, factory, "snappy", CodecInfo {SnappyDecompressSized, SnappyCompress, 0}, false);
 	RegisterCodec(extension, factory, "lz4_raw", CodecInfo {LZ4RawDecompressSized, LZ4RawCompress, 0}, false);

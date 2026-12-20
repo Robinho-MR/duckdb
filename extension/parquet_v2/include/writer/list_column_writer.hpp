@@ -8,9 +8,11 @@
 
 #pragma once
 
-#include "column_writer.hpp"
+#include "writer/column_writer.hpp"
 
 namespace duckdb {
+namespace parquet_v2 {
+namespace writer {
 
 class ListColumnWriterState : public ColumnWriterState {
 public:
@@ -30,7 +32,7 @@ public:
 
 class ListColumnWriter : public ColumnWriter {
 public:
-	ListColumnWriter(ParquetWriter &writer, ParquetColumnSchema &&column_schema, vector<Identifier> schema_path_p,
+	ListColumnWriter(ParquetWriter &writer, ParquetColumnSchema &&column_schema, vector<string> schema_path_p,
 	                 unique_ptr<ColumnWriter> child_writer_p)
 	    : ColumnWriter(writer, std::move(column_schema), std::move(schema_path_p)) {
 		child_writers.push_back(std::move(child_writer_p));
@@ -40,13 +42,13 @@ public:
 public:
 	unique_ptr<ColumnWriterState> InitializeWriteState(duckdb_parquet::RowGroup &row_group) override;
 	bool HasAnalyze() override;
-	void Analyze(ColumnWriterState &state, ColumnWriterState *parent, Vector &vector, idx_t count) override;
+	void Analyze(ColumnWriterState &state, ColumnWriterState *parent, const ColumnInput &input) override;
 	void FinalizeAnalyze(ColumnWriterState &state) override;
-	void Prepare(ColumnWriterState &state, ColumnWriterState *parent, Vector &vector, idx_t count,
+	void Prepare(ColumnWriterState &state, ColumnWriterState *parent, const ColumnInput &input,
 	             bool vector_can_span_multiple_pages) override;
 
 	void BeginWrite(ColumnWriterState &state) override;
-	void Write(ColumnWriterState &state, Vector &vector, idx_t count) override;
+	void Write(ColumnWriterState &state, const ColumnInput &input) override;
 	void PrepareWrite(ColumnWriterState &state) override;
 	void FinalizeWrite(ColumnWriterState &state) override;
 	idx_t FinalizeSchema(duckdb_parquet::SchemaElementList &schemas) override;
@@ -56,4 +58,6 @@ protected:
 	const ColumnWriter &GetChildWriter() const;
 };
 
+} // namespace writer
+} // namespace parquet_v2
 } // namespace duckdb

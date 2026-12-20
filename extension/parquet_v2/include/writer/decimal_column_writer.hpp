@@ -8,42 +8,37 @@
 
 #pragma once
 
-#include <string>
-
 #include "writer/primitive_column_writer.hpp"
-#include "duckdb/common/string.hpp"
-#include "duckdb/common/typedefs.hpp"
-#include "duckdb/common/unique_ptr.hpp"
-#include "duckdb/common/vector.hpp"
-#include "writer/parquet_write_stats.hpp"
 
 namespace duckdb {
-class ColumnWriterPageState;
-class ParquetWriter;
-class Vector;
-class WriteStream;
-struct ParquetColumnSchema;
+namespace parquet_v2 {
+namespace writer {
+
+struct ParquetDecimalUtils {
+	//! The byte length of a wide decimal (width > 38) of the given width
+	static idx_t WideDecimalByteLength(uint32_t width);
+	//! Writes a BIGNUM as a big-endian two's complement value of byte_length bytes
+	static void WriteWideDecimal(const cxx::bignum_t &value, idx_t byte_length, data_ptr_t result);
+};
 
 class FixedDecimalColumnWriter : public PrimitiveColumnWriter {
 public:
-	FixedDecimalColumnWriter(ParquetWriter &writer, ParquetColumnSchema &&column_schema,
-	                         vector<Identifier> schema_path_p);
+	FixedDecimalColumnWriter(ParquetWriter &writer, ParquetColumnSchema &&column_schema, vector<string> schema_path_p);
 	~FixedDecimalColumnWriter() override = default;
 
 public:
 	unique_ptr<ColumnWriterStatistics> InitializeStatsState() override;
 
 	void WriteVector(WriteStream &temp_writer, ColumnWriterStatistics *stats_p, ColumnWriterPageState *page_state,
-	                 Vector &input_column, idx_t chunk_start, idx_t chunk_end) override;
+	                 const ColumnInput &input, idx_t chunk_start, idx_t chunk_end) override;
 
-	idx_t GetRowSize(const Vector &vector, const idx_t index, const PrimitiveColumnWriterState &state) const override;
+	idx_t GetRowSize(const ColumnInput &input, const idx_t index, const PrimitiveColumnWriterState &state) const override;
 };
 
 //! Writes wide decimals (width > 38, stored as BIGNUM blobs) as fixed-length big-endian two's complement values
 class WideDecimalColumnWriter : public PrimitiveColumnWriter {
 public:
-	WideDecimalColumnWriter(ParquetWriter &writer, ParquetColumnSchema &&column_schema,
-	                        vector<Identifier> schema_path_p);
+	WideDecimalColumnWriter(ParquetWriter &writer, ParquetColumnSchema &&column_schema, vector<string> schema_path_p);
 	~WideDecimalColumnWriter() override = default;
 
 	//! The byte length of every value, derived from the width of the decimal
@@ -52,8 +47,13 @@ public:
 public:
 	unique_ptr<ColumnWriterStatistics> InitializeStatsState() override;
 	void WriteVector(WriteStream &temp_writer, ColumnWriterStatistics *stats_p, ColumnWriterPageState *page_state,
-	                 Vector &input_column, idx_t chunk_start, idx_t chunk_end) override;
-	idx_t GetRowSize(const Vector &vector, const idx_t index, const PrimitiveColumnWriterState &state) const override;
+	                 const ColumnInput &input, idx_t chunk_start, idx_t chunk_end) override;
+	idx_t GetRowSize(const ColumnInput &input, const idx_t index, const PrimitiveColumnWriterState &state) const override;
+	bool HasConstantRowSize() const override {
+		return false;
+	}
 };
 
+} // namespace writer
+} // namespace parquet_v2
 } // namespace duckdb

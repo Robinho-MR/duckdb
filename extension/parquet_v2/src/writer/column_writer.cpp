@@ -1,58 +1,28 @@
-#include "column_writer.hpp"
-#include "duckdb/common/types/decimal.hpp"
+#include "writer/column_writer.hpp"
 
-#include <cmath>
-#include <limits>
-#include <type_traits>
-#include <unordered_map>
-#include <utility>
-
-#include "duckdb/common/types/interval_no_normalize.hpp"
-#include "parquet_writer.hpp"
 #include "writer/array_column_writer.hpp"
 #include "writer/boolean_column_writer.hpp"
 #include "writer/decimal_column_writer.hpp"
 #include "writer/enum_column_writer.hpp"
 #include "writer/list_column_writer.hpp"
-#include "writer/struct_column_writer.hpp"
-#include "writer/variant_column_writer.hpp"
-#include "writer/templated_column_writer.hpp"
-#include "duckdb/common/exception.hpp"
-#include "duckdb/common/serializer/memory_stream.hpp"
-#include "duckdb/common/allocator.hpp"
-#include "duckdb/common/hugeint.hpp"
-#include "duckdb/common/limits.hpp"
-#include "duckdb/common/numeric_utils.hpp"
-#include "duckdb/common/types/datetime.hpp"
-#include "duckdb/common/types/double_na_equal.hpp"
-#include "duckdb/common/types/hash.hpp"
-#include "duckdb/common/types/interval.hpp"
-#include "duckdb/common/types/string_type.hpp"
-#include "duckdb/common/types/validity_mask.hpp"
-#include "duckdb/common/uhugeint.hpp"
-#include "parquet_compression.hpp"
-#include "parquet_field_id.hpp"
-#include "parquet_shredding.hpp"
-#include "parquet_timestamp.hpp"
-#include "parquet_types.h"
+#include "writer/parquet_field_id.hpp"
 #include "writer/parquet_write_operators.hpp"
 #include "writer/parquet_write_stats.hpp"
+#include "writer/parquet_writer.hpp"
+#include "writer/struct_column_writer.hpp"
+#include "writer/templated_column_writer.hpp"
+
+#include <cmath>
+#include <limits>
+#include <type_traits>
+#include <utility>
 
 namespace duckdb {
-class ClientContext;
-struct GeometryStatsData;
-
-using namespace duckdb_parquet; // NOLINT
+namespace parquet_v2 {
+namespace writer {
 
 using duckdb_parquet::CompressionCodec;
-using duckdb_parquet::ConvertedType;
-using duckdb_parquet::Encoding;
 using duckdb_parquet::FieldRepetitionType;
-using duckdb_parquet::FileMetaData;
-using duckdb_parquet::PageHeader;
-using duckdb_parquet::PageType;
-using ParquetRowGroup = duckdb_parquet::RowGroup;
-using duckdb_parquet::Type;
 
 constexpr uint16_t ColumnWriter::PARQUET_DEFINE_VALID;
 
@@ -102,18 +72,6 @@ bool ColumnWriterStatistics::MaxIsExact() {
 	return true;
 }
 
-bool ColumnWriterStatistics::HasGeoStats() {
-	return false;
-}
-
-optional_ptr<GeometryStatsData> ColumnWriterStatistics::GetGeoStats() {
-	return nullptr;
-}
-
-void ColumnWriterStatistics::WriteGeoStats(duckdb_parquet::GeospatialStatistics &stats) {
-	D_ASSERT(false); // this should never be called
-}
-
 void ColumnWriterStatistics::Merge(const ColumnWriterStatistics &other) {
 	// an accumulator that tracks statistics must fold them in, or the column chunk statistics would be lost
 	D_ASSERT(!HasStats());
@@ -130,8 +88,20 @@ int ColumnWriterStatistics::CompareMax(const ColumnWriterStatistics &other) cons
 //===--------------------------------------------------------------------===//
 // ColumnWriter
 //===--------------------------------------------------------------------===//
+ParquetColumnSchema ParquetColumnSchema::FromLogicalType(const string &name, const LogicalType &type,
+                                                         idx_t max_define, idx_t max_repeat,
+                                                         FieldRepetitionType::type repetition) {
+	ParquetColumnSchema result;
+	result.name = name;
+	result.type = type;
+	result.max_define = max_define;
+	result.max_repeat = max_repeat;
+	result.repetition_type = repetition;
+	return result;
+}
+
 ColumnWriter::ColumnWriter(ParquetWriter &writer, ParquetColumnSchema &&column_schema_p,
-                           vector<Identifier> schema_path_p)
+                           vector<string> schema_path_p)
     : writer(writer), column_schema(std::move(column_schema_p)), schema_path(std::move(schema_path_p)) {
 	can_have_nulls = column_schema.repetition_type == duckdb_parquet::FieldRepetitionType::OPTIONAL;
 }
@@ -157,24 +127,6 @@ void ColumnWriter::DecrementMaxDefineRecursive() {
 	}
 }
 
-bool ColumnWriter::TryExportPreparedShreddingType(ShreddingType &result) const {
-	bool has_shredding = false;
-	auto writer_shredding_type = ShreddingType(Type());
-	for (auto &child_writer : ChildWriters()) {
-		ShreddingType child_shredding_type;
-		if (!child_writer->TryExportPreparedShreddingType(child_shredding_type)) {
-			continue;
-		}
-		writer_shredding_type.AddChild(Identifier(child_writer->Schema().name), std::move(child_shredding_type));
-		has_shredding = true;
-	}
-	if (!has_shredding) {
-		return false;
-	}
-	result = std::move(writer_shredding_type);
-	return true;
-}
-
 ColumnWriterState::~ColumnWriterState() {
 }
 
@@ -194,15 +146,9 @@ void ColumnWriter::CompressPage(MemoryStream &temp_writer, size_t &compressed_si
 		PageHeaderSize(compressed_size, "compressed");
 		return;
 	}
-	auto compressor = writer.TakePageCompressor();
-	auto compressed = compressor->Compress(temp_writer.GetData(), temp_writer.GetPosition());
-	compressed_size = compressed.GetSize();
+	compressed_buf = writer.CompressPage(temp_writer.GetData(), temp_writer.GetPosition(), compressed_size);
 	PageHeaderSize(compressed_size, "compressed");
-	compressed_buf = BufferAllocator::Get(writer.GetContext()).Allocate(MaxValue<idx_t>(compressed_size, 1));
-	memcpy(compressed_buf.get(), compressed.GetData(), compressed_size);
 	compressed_data = compressed_buf.get();
-	compressor->Release();
-	writer.ReturnPageCompressor(std::move(compressor));
 }
 
 void ColumnWriter::HandleRepeatLevels(ColumnWriterState &state, ColumnWriterState *parent, idx_t count) const {
@@ -218,8 +164,9 @@ void ColumnWriter::HandleRepeatLevels(ColumnWriterState &state, ColumnWriterStat
 	                               parent->repetition_levels.end());
 }
 
-void ColumnWriter::HandleDefineLevels(ColumnWriterState &state, ColumnWriterState *parent, const ValidityMask &validity,
-                                      const idx_t count, const uint16_t define_value, const uint16_t null_value) const {
+void ColumnWriter::HandleDefineLevels(ColumnWriterState &state, ColumnWriterState *parent, const ColumnInput &input,
+                                      const uint16_t define_value, const uint16_t null_value) const {
+	const auto count = input.count;
 	if (parent) {
 		// parent node: inherit definition level from the parent
 		idx_t vector_index = 0;
@@ -229,7 +176,7 @@ void ColumnWriter::HandleDefineLevels(ColumnWriterState &state, ColumnWriterStat
 				//! Inherit nulls from parent
 				state.definition_levels.push_back(parent->definition_levels[current_index]);
 				state.parent_null_count++;
-			} else if (validity.RowIsValid(vector_index)) {
+			} else if (input.RowIsValid(vector_index)) {
 				//! Produce a non-null define
 				state.definition_levels.push_back(define_value);
 			} else {
@@ -249,11 +196,11 @@ void ColumnWriter::HandleDefineLevels(ColumnWriterState &state, ColumnWriterStat
 	}
 
 	// no parent: set definition levels only from this validity mask
-	if (validity.CannotHaveNull()) {
+	if (input.CannotHaveNull()) {
 		state.definition_levels.insert(state.definition_levels.end(), count, define_value);
 	} else {
 		for (idx_t i = 0; i < count; i++) {
-			const auto is_null = !validity.RowIsValid(i);
+			const auto is_null = !input.RowIsValid(i);
 			state.definition_levels.emplace_back(is_null ? null_value : define_value);
 			state.null_count += is_null;
 		}
@@ -266,15 +213,16 @@ void ColumnWriter::HandleDefineLevels(ColumnWriterState &state, ColumnWriterStat
 //===--------------------------------------------------------------------===//
 // Create Column Writer
 //===--------------------------------------------------------------------===//
+static bool IsStructLike(LogicalTypeId id) {
+	return id == LogicalTypeId::STRUCT || id == LogicalTypeId::TUPLE || id == LogicalTypeId::UNION;
+}
 
-unique_ptr<ColumnWriter> ColumnWriter::CreateWriterRecursive(ClientContext &context, ParquetWriter &writer,
-                                                             vector<Identifier> path_in_schema, const LogicalType &type,
-                                                             const Identifier &name, bool allow_geometry,
+unique_ptr<ColumnWriter> ColumnWriter::CreateWriterRecursive(ParquetWriter &writer, vector<string> path_in_schema,
+                                                             const LogicalType &type, const string &name,
                                                              optional_ptr<const ChildFieldIDs> field_ids,
-                                                             optional_ptr<const ShreddingType> shredding_types,
                                                              idx_t max_repeat, idx_t max_define, bool can_have_nulls) {
 	const bool parquet_write_timestamp_as_int96 = writer.WriteTimestampAsInt96();
-	path_in_schema.emplace_back(name);
+	path_in_schema.push_back(name);
 
 	if (!can_have_nulls) {
 		max_define--;
@@ -283,164 +231,80 @@ unique_ptr<ColumnWriter> ColumnWriter::CreateWriterRecursive(ClientContext &cont
 
 	optional_ptr<const FieldID> field_id;
 	optional_ptr<const ChildFieldIDs> child_field_ids;
-	optional_ptr<const ShreddingType> shredding_type;
 	if (field_ids) {
-		auto field_id_it = field_ids->ids->find(name);
-		if (field_id_it != field_ids->ids->end()) {
-			field_id = &field_id_it->second;
+		field_id = field_ids->Find(name);
+		if (field_id) {
 			child_field_ids = &field_id->child_field_ids;
 		}
 	}
-	if (shredding_types) {
-		shredding_type = shredding_types->GetChild(name);
-	}
-
-	if (type.id() == LogicalTypeId::VARIANT) {
-		const bool is_shredded = shredding_type && shredding_type->type.id() != LogicalTypeId::SQLNULL &&
-		                         shredding_type->type.id() != LogicalTypeId::ANY;
-
-		//! Build the child types for the Parquet VARIANT
-		child_list_t<LogicalType> child_types;
-		child_types.emplace_back("metadata", LogicalType::BLOB);
-		child_types.emplace_back("value", LogicalType::BLOB);
-		if (is_shredded) {
-			auto &typed_value_type = shredding_type->type;
-			child_types.emplace_back("typed_value",
-			                         VariantColumnWriter::TransformTypedValueRecursive(typed_value_type));
-		}
-
-		//! Construct the column schema
-		auto variant_column =
-		    ParquetColumnSchema::FromLogicalType(name, type, max_define, max_repeat, 0, null_type, allow_geometry);
+	auto make_schema = [&](const LogicalType &schema_type, idx_t schema_define, idx_t schema_repeat,
+	                       FieldRepetitionType::type repetition) {
+		auto schema = ParquetColumnSchema::FromLogicalType(name, schema_type, schema_define, schema_repeat, repetition);
 		if (field_id && field_id->set) {
-			variant_column.field_id = field_id->field_id;
+			schema.field_id = NumericCast<idx_t>(field_id->field_id);
 		}
-		vector<unique_ptr<ColumnWriter>> child_writers;
-		child_writers.reserve(child_types.size());
+		return schema;
+	};
 
-		//! Then construct the child writers for the Parquet VARIANT
-		for (auto &entry : child_types) {
-			auto &child_name = entry.first;
-			auto &child_type = entry.second;
-			optional_ptr<const ShreddingType> child_shredding;
-			bool is_optional;
-			if (child_name == "metadata") {
-				is_optional = false;
-			} else if (child_name == "value") {
-				if (is_shredded) {
-					//! When shredding the variant, the 'value' becomes optional
-					is_optional = true;
-				} else {
-					is_optional = false;
-				}
-			} else {
-				D_ASSERT(child_name == "typed_value");
-				//! Only set shredding for the 'typed_value', just in case there's a child by the name of 'metadata' or
-				//! 'value'
-				child_shredding = shredding_type;
-				is_optional = true;
-			}
-
-			child_writers.push_back(CreateWriterRecursive(context, writer, path_in_schema, child_type, child_name,
-			                                              allow_geometry, child_field_ids, child_shredding, max_repeat,
-			                                              max_define + 1, is_optional));
-		}
-		return make_uniq<VariantColumnWriter>(writer, std::move(variant_column), path_in_schema,
-		                                      std::move(child_writers), !shredding_type);
+	const auto type_id = type.id();
+	if (type_id == LogicalTypeId::VARIANT || type_id == LogicalTypeId::GEOMETRY ||
+	    type_id == LogicalTypeId::GEOGRAPHY) {
+		throw NotImplementedException("Writing %s columns to Parquet is not supported yet by this Parquet extension",
+		                              type.ToString());
 	}
 
-	if (StructType::IsStruct(type.id()) || type.id() == LogicalTypeId::UNION) {
-		if (StructType::IsStruct(type.id()) && StructType::GetChildTypes(type).empty()) {
+	auto &factory = writer.GetFactory();
+	if (IsStructLike(type_id)) {
+		auto child_types = GetNamedChildTypes(factory, type);
+		if (type_id == LogicalTypeId::STRUCT && child_types.empty()) {
 			throw InvalidInputException("Empty STRUCT columns are not supported in the Parquet format");
 		}
-		auto struct_column =
-		    ParquetColumnSchema::FromLogicalType(name, type, max_define, max_repeat, 0, null_type, allow_geometry);
-		if (field_id && field_id->set) {
-			struct_column.field_id = field_id->field_id;
-		}
-
-		// construct the child schemas recursively
-		// only STRUCT members keep their names (an empty name included) - TUPLE and UNION members get positional ones
-		auto child_types =
-		    type.id() == LogicalTypeId::STRUCT ? StructType::GetChildTypes(type) : TupleType::NamedChildren(type);
+		auto struct_column = make_schema(type, max_define, max_repeat, null_type);
 		vector<unique_ptr<ColumnWriter>> child_writers;
 		child_writers.reserve(child_types.size());
-		for (idx_t child_idx = 0; child_idx < child_types.size(); child_idx++) {
-			auto &child_name = child_types[child_idx].first;
-			auto &child_type = child_types[child_idx].second;
-			child_writers.push_back(CreateWriterRecursive(context, writer, path_in_schema, child_type, child_name,
-			                                              allow_geometry, child_field_ids, shredding_type, max_repeat,
-			                                              max_define + 1, true));
+		for (auto &child : child_types) {
+			child_writers.push_back(CreateWriterRecursive(writer, path_in_schema, child.second, child.first,
+			                                              child_field_ids, max_repeat, max_define + 1, true));
 		}
 		return make_uniq<StructColumnWriter>(writer, std::move(struct_column), path_in_schema,
 		                                     std::move(child_writers));
 	}
 
-	if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::ARRAY) {
-		auto is_list = type.id() == LogicalTypeId::LIST;
-		auto &child_type = is_list ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
-
+	if (type_id == LogicalTypeId::LIST || type_id == LogicalTypeId::ARRAY) {
+		auto child_type = GetNamedChildTypes(factory, type)[0].second;
 		path_in_schema.push_back("list");
-		auto child_writer =
-		    CreateWriterRecursive(context, writer, path_in_schema, child_type, "element", allow_geometry,
-		                          child_field_ids, shredding_type, max_repeat + 1, max_define + 2, true);
-
-		auto list_column =
-		    ParquetColumnSchema::FromLogicalType(name, type, max_define, max_repeat, 0, null_type, allow_geometry);
-		if (field_id && field_id->set) {
-			list_column.field_id = field_id->field_id;
-		}
-
-		if (is_list) {
+		auto child_writer = CreateWriterRecursive(writer, path_in_schema, child_type, "element", child_field_ids,
+		                                          max_repeat + 1, max_define + 2, true);
+		auto list_column = make_schema(type, max_define, max_repeat, null_type);
+		if (type_id == LogicalTypeId::LIST) {
 			return make_uniq<ListColumnWriter>(writer, std::move(list_column), path_in_schema, std::move(child_writer));
-		} else {
-			return make_uniq<ArrayColumnWriter>(writer, std::move(list_column), path_in_schema,
-			                                    std::move(child_writer));
 		}
+		return make_uniq<ArrayColumnWriter>(writer, std::move(list_column), path_in_schema, std::move(child_writer));
 	}
 
-	if (type.id() == LogicalTypeId::MAP) {
+	if (type_id == LogicalTypeId::MAP) {
 		path_in_schema.push_back("key_value");
-
-		// construct the child types recursively
-		auto key_value = LogicalType::GetNamedChildTypes(type);
-		auto key_value_type = LogicalType::STRUCT(key_value);
-
-		auto map_column =
-		    ParquetColumnSchema::FromLogicalType(name, type, max_define, max_repeat, 0, null_type, allow_geometry);
-		if (field_id && field_id->set) {
-			map_column.field_id = field_id->field_id;
-		}
+		auto key_value = GetNamedChildTypes(factory, type);
+		auto map_column = make_schema(type, max_define, max_repeat, null_type);
 
 		vector<unique_ptr<ColumnWriter>> child_writers;
 		child_writers.reserve(2);
 		for (idx_t i = 0; i < 2; i++) {
 			// key needs to be marked as REQUIRED
-			bool is_key = i == 0;
-			auto &child_name = key_value[i].first;
-			auto &child_type = key_value[i].second;
-			auto child_writer =
-			    CreateWriterRecursive(context, writer, path_in_schema, child_type, child_name, allow_geometry,
-			                          child_field_ids, shredding_type, max_repeat + 1, max_define + 2, !is_key);
-
-			child_writers.push_back(std::move(child_writer));
+			const bool is_key = i == 0;
+			child_writers.push_back(CreateWriterRecursive(writer, path_in_schema, key_value[i].second,
+			                                              key_value[i].first, child_field_ids, max_repeat + 1,
+			                                              max_define + 2, !is_key));
 		}
-
-		auto key_value_schema =
-		    ParquetColumnSchema::FromLogicalType("key_value", key_value_type, max_define + 1, max_repeat + 1, 0,
-		                                         FieldRepetitionType::REPEATED, allow_geometry);
+		auto key_value_schema = ParquetColumnSchema::FromLogicalType("key_value", type, max_define + 1,
+		                                                             max_repeat + 1, FieldRepetitionType::REPEATED);
 		auto struct_writer = make_uniq<StructColumnWriter>(writer, std::move(key_value_schema), path_in_schema,
 		                                                   std::move(child_writers));
 		return make_uniq<ListColumnWriter>(writer, std::move(map_column), path_in_schema, std::move(struct_writer));
 	}
 
-	auto schema =
-	    ParquetColumnSchema::FromLogicalType(name, type, max_define, max_repeat, 0, null_type, allow_geometry);
-	if (field_id && field_id->set) {
-		schema.field_id = field_id->field_id;
-	}
-
-	switch (type.id()) {
+	auto schema = make_schema(type, max_define, max_repeat, null_type);
+	switch (type_id) {
 	case LogicalTypeId::BOOLEAN:
 		return make_uniq<BooleanColumnWriter>(writer, std::move(schema), path_in_schema);
 	case LogicalTypeId::TINYINT:
@@ -524,12 +388,6 @@ unique_ptr<ColumnWriter> ColumnWriter::CreateWriterRecursive(ClientContext &cont
 	case LogicalTypeId::BLOB:
 		return make_uniq<StandardColumnWriter<string_t, string_t, ParquetBlobOperator>>(writer, std::move(schema),
 		                                                                                path_in_schema);
-	case LogicalTypeId::GEOMETRY:
-		return make_uniq<StandardColumnWriter<string_t, string_t, ParquetGeometryOperator>>(writer, std::move(schema),
-		                                                                                    path_in_schema);
-	case LogicalTypeId::GEOGRAPHY:
-		return make_uniq<StandardColumnWriter<string_t, string_t, ParquetGeographyOperator>>(writer, std::move(schema),
-		                                                                                     path_in_schema);
 	case LogicalTypeId::VARCHAR:
 		return make_uniq<StandardColumnWriter<string_t, string_t, ParquetStringOperator>>(writer, std::move(schema),
 		                                                                                  path_in_schema);
@@ -537,8 +395,7 @@ unique_ptr<ColumnWriter> ColumnWriter::CreateWriterRecursive(ClientContext &cont
 		return make_uniq<StandardColumnWriter<hugeint_t, ParquetUUIDTargetType, ParquetUUIDOperator>>(
 		    writer, std::move(schema), path_in_schema);
 	case LogicalTypeId::INTERVAL:
-		return make_uniq<
-		    StandardColumnWriter<interval_no_normalize, ParquetIntervalTargetType, ParquetIntervalOperator>>(
+		return make_uniq<StandardColumnWriter<interval_t, ParquetIntervalTargetType, ParquetIntervalOperator>>(
 		    writer, std::move(schema), path_in_schema);
 	case LogicalTypeId::ENUM:
 		return make_uniq<EnumColumnWriter>(writer, std::move(schema), path_in_schema);
@@ -550,67 +407,6 @@ unique_ptr<ColumnWriter> ColumnWriter::CreateWriterRecursive(ClientContext &cont
 	}
 }
 
-template <>
-struct NumericLimits<float_na_equal> {
-	static constexpr float Minimum() {
-		return NumericLimits<float>::Minimum();
-	};
-	static constexpr float Maximum() {
-		return NumericLimits<float>::Maximum();
-	};
-	static constexpr bool IsSigned() {
-		return std::is_signed<float>::value;
-	}
-	static constexpr bool IsIntegral() {
-		return std::is_integral<float>::value;
-	}
-};
-
-template <>
-struct NumericLimits<double_na_equal> {
-	static constexpr double Minimum() {
-		return NumericLimits<double>::Minimum();
-	};
-	static constexpr double Maximum() {
-		return NumericLimits<double>::Maximum();
-	};
-	static constexpr bool IsSigned() {
-		return std::is_signed<double>::value;
-	}
-	static constexpr bool IsIntegral() {
-		return std::is_integral<double>::value;
-	}
-};
-
-template <>
-hash_t Hash(ParquetIntervalTargetType val) {
-	return Hash(const_char_ptr_cast(val.bytes), ParquetIntervalTargetType::PARQUET_INTERVAL_SIZE);
-}
-
-template <>
-hash_t Hash(ParquetUUIDTargetType val) {
-	return Hash(const_char_ptr_cast(val.bytes), ParquetUUIDTargetType::PARQUET_UUID_SIZE);
-}
-
-template <>
-hash_t Hash(ParquetHugeintDecimalTargetType val) {
-	return Hash(const_char_ptr_cast(val.bytes), ParquetHugeintDecimalTargetType::PARQUET_SIZE);
-}
-
-template <>
-hash_t Hash(float_na_equal val) {
-	if (std::isnan(val.val)) {
-		return Hash<float>(std::numeric_limits<float>::quiet_NaN());
-	}
-	return Hash<float>(val.val);
-}
-
-template <>
-hash_t Hash(double_na_equal val) {
-	if (std::isnan(val.val)) {
-		return Hash<double>(std::numeric_limits<double>::quiet_NaN());
-	}
-	return Hash<double>(val.val);
-}
-
+} // namespace writer
+} // namespace parquet_v2
 } // namespace duckdb

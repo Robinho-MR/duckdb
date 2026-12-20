@@ -1,52 +1,49 @@
+//===----------------------------------------------------------------------===//
+//                         DuckDB
+//
+// writer/parquet_field_id.hpp
+//
+//
+//===----------------------------------------------------------------------===//
+
 #pragma once
 
-#include <stdint.h>
-#include <string>
-#include <unordered_set>
-
-#include "duckdb/common/serializer/buffered_file_writer.hpp"
-#include "duckdb/common/case_insensitive_map.hpp"
-#include "duckdb/common/string.hpp"
-#include "duckdb/common/typedefs.hpp"
-#include "duckdb/common/types.hpp"
-#include "duckdb/common/types/value.hpp"
-#include "duckdb/common/unique_ptr.hpp"
-#include "duckdb/common/vector.hpp"
+#include "writer/parquet_write_common.hpp"
 
 namespace duckdb {
+namespace parquet_v2 {
+namespace writer {
 
 struct FieldID;
-class Deserializer;
-class Serializer;
 
+//! The field ids of the columns or of the fields of a nested column, by case-insensitive name
 struct ChildFieldIDs {
 	ChildFieldIDs();
-	ChildFieldIDs Copy() const;
-	unique_ptr<identifier_map_t<FieldID>> ids;
+	ChildFieldIDs(const ChildFieldIDs &other);
+	ChildFieldIDs &operator=(const ChildFieldIDs &other);
 
-	void Serialize(Serializer &serializer) const;
-	static ChildFieldIDs Deserialize(Deserializer &source);
+	std::map<string, FieldID> ids;
+
+	optional_ptr<const FieldID> Find(const string &name) const;
 };
 
 struct FieldID {
 public:
-	static constexpr const auto DUCKDB_FIELD_ID = "__duckdb_field_id";
+	static constexpr const char *DUCKDB_FIELD_ID = "__duckdb_field_id";
 	FieldID();
 	explicit FieldID(int32_t field_id);
-	FieldID Copy() const;
 	bool set;
 	int32_t field_id;
 	ChildFieldIDs child_field_ids;
 
-	void Serialize(Serializer &serializer) const;
-	static FieldID Deserialize(Deserializer &source);
-
 public:
-	static void GenerateFieldIDs(ChildFieldIDs &field_ids, idx_t &field_id, const vector<Identifier> &names,
-	                             const vector<LogicalType> &sql_types);
+	static void GenerateFieldIDs(Factory &factory, ChildFieldIDs &field_ids, idx_t &field_id,
+	                             const vector<string> &names, const vector<LogicalType> &sql_types);
 	static void GetFieldIDs(Context &context, const Value &field_ids_value, ChildFieldIDs &field_ids,
 	                        unordered_set<uint32_t> &unique_field_ids,
-	                        const case_insensitive_map_t<LogicalType> &name_to_type_map);
+	                        const vector<pair<string, LogicalType>> &name_to_type);
 };
 
+} // namespace writer
+} // namespace parquet_v2
 } // namespace duckdb

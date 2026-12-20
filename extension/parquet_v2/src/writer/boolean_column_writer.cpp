@@ -1,17 +1,10 @@
 #include "writer/boolean_column_writer.hpp"
 
-#include <stdint.h>
-#include <utility>
-
-#include "duckdb/common/helper.hpp"
-#include "duckdb/common/serializer/write_stream.hpp"
-#include "duckdb/common/types/validity_mask.hpp"
-#include "duckdb/common/vector/flat_vector.hpp"
-#include "parquet_column_schema.hpp"
+#include "writer/parquet_writer.hpp"
 
 namespace duckdb {
-class ParquetWriter;
-class Vector;
+namespace parquet_v2 {
+namespace writer {
 
 class BooleanStatisticsState : public ColumnWriterStatistics {
 public:
@@ -64,7 +57,7 @@ public:
 };
 
 BooleanColumnWriter::BooleanColumnWriter(ParquetWriter &writer, ParquetColumnSchema &&column_schema,
-                                         vector<Identifier> schema_path_p)
+                                         vector<string> schema_path_p)
     : PrimitiveColumnWriter(writer, std::move(column_schema), std::move(schema_path_p)) {
 }
 
@@ -73,17 +66,14 @@ unique_ptr<ColumnWriterStatistics> BooleanColumnWriter::InitializeStatsState() {
 }
 
 void BooleanColumnWriter::WriteVector(WriteStream &temp_writer, ColumnWriterStatistics *stats_p,
-                                      ColumnWriterPageState *state_p, Vector &input_column, idx_t chunk_start,
+                                      ColumnWriterPageState *state_p, const ColumnInput &input, idx_t chunk_start,
                                       idx_t chunk_end) {
 	auto &stats = stats_p->Cast<BooleanStatisticsState>();
 	auto &state = state_p->Cast<BooleanWriterPageState>();
-	const auto &mask = FlatVector::Validity(input_column);
-
-	const auto *const ptr = FlatVector::GetData<bool>(input_column);
-	if (stats.max && !stats.min && mask.CannotHaveNull()) {
+	if (stats.max && !stats.min && input.CannotHaveNull()) {
 		// Fast path: stats have already been set, and there's no NULLs
 		for (idx_t r = chunk_start; r < chunk_end; r++) {
-			const auto &val = ptr[r];
+			const uint8_t val = input.Value<bool>(r);
 			state.byte |= val << state.byte_pos;
 			if (++state.byte_pos == 8) {
 				temp_writer.Write(state.byte);
@@ -93,10 +83,10 @@ void BooleanColumnWriter::WriteVector(WriteStream &temp_writer, ColumnWriterStat
 		}
 	} else {
 		for (idx_t r = chunk_start; r < chunk_end; r++) {
-			if (!mask.RowIsValid(r)) {
+			if (!input.RowIsValid(r)) {
 				continue;
 			}
-			const auto &val = ptr[r];
+			const auto val = input.Value<bool>(r);
 
 			stats.max |= val;
 			stats.min &= val;
@@ -125,9 +115,11 @@ void BooleanColumnWriter::FlushPageState(WriteStream &temp_writer, ColumnWriterP
 	}
 }
 
-idx_t BooleanColumnWriter::GetRowSize(const Vector &vector, const idx_t index,
+idx_t BooleanColumnWriter::GetRowSize(const ColumnInput &input, const idx_t index,
                                       const PrimitiveColumnWriterState &state) const {
 	return sizeof(bool);
 }
 
+} // namespace writer
+} // namespace parquet_v2
 } // namespace duckdb

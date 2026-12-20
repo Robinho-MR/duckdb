@@ -1,24 +1,15 @@
-#include <stdint.h>
-
-#include "duckdb/common/vector/array_vector.hpp"
 #include "writer/array_column_writer.hpp"
-#include "column_writer.hpp"
-#include "duckdb/common/typedefs.hpp"
-#include "duckdb/common/types.hpp"
-#include "duckdb/common/types/validity_mask.hpp"
-#include "duckdb/common/types/vector.hpp"
-#include "duckdb/common/unique_ptr.hpp"
-#include "duckdb/common/vector.hpp"
-#include "duckdb/common/vector/flat_vector.hpp"
-#include "writer/list_column_writer.hpp"
+
+#include "writer/parquet_writer.hpp"
 
 namespace duckdb {
+namespace parquet_v2 {
+namespace writer {
 
-void ArrayColumnWriter::Analyze(ColumnWriterState &state_p, ColumnWriterState *parent, Vector &vector, idx_t count) {
+void ArrayColumnWriter::Analyze(ColumnWriterState &state_p, ColumnWriterState *parent, const ColumnInput &input) {
 	auto &state = state_p.Cast<ListColumnWriterState>();
-	auto &array_child = ArrayVector::GetChildMutable(vector);
-	auto array_size = ArrayType::GetSize(vector.GetType());
-	GetChildWriter().Analyze(*state.child_state, &state_p, array_child, array_size * count);
+	auto child = ChildColumnInput::ArrayChild(input, Type().Get().GetArraySize());
+	GetChildWriter().Analyze(*state.child_state, &state_p, child->Get());
 }
 
 void ArrayColumnWriter::WriteArrayState(ListColumnWriterState &state, idx_t array_size, uint16_t first_repeat_level,
@@ -37,12 +28,11 @@ void ArrayColumnWriter::WriteArrayState(ListColumnWriterState &state, idx_t arra
 	}
 }
 
-void ArrayColumnWriter::Prepare(ColumnWriterState &state_p, ColumnWriterState *parent, Vector &vector, idx_t count,
+void ArrayColumnWriter::Prepare(ColumnWriterState &state_p, ColumnWriterState *parent, const ColumnInput &input,
                                 bool vector_can_span_multiple_pages) {
 	auto &state = state_p.Cast<ListColumnWriterState>();
-
-	auto array_size = ArrayType::GetSize(vector.GetType());
-	auto &validity = FlatVector::ValidityMutable(vector);
+	const auto count = input.count;
+	const auto array_size = Type().Get().GetArraySize();
 
 	// write definition levels and repeats
 	// the main difference between this and ListColumnWriter::Prepare is that we need to make sure to write out
@@ -60,7 +50,7 @@ void ArrayColumnWriter::Prepare(ColumnWriterState &state_p, ColumnWriterState *p
 		    parent && !parent->repetition_levels.empty() ? parent->repetition_levels[parent_index] : MaxRepeat();
 		if (parent && parent->definition_levels[parent_index] != PARQUET_DEFINE_VALID) {
 			WriteArrayState(state, array_size, first_repeat_level, parent->definition_levels[parent_index]);
-		} else if (validity.RowIsValid(vector_index)) {
+		} else if (input.RowIsValid(vector_index)) {
 			state.num_values++;
 			// push the repetition levels
 			WriteArrayState(state, array_size, first_repeat_level, PARQUET_DEFINE_VALID);
@@ -74,17 +64,18 @@ void ArrayColumnWriter::Prepare(ColumnWriterState &state_p, ColumnWriterState *p
 	}
 	state.parent_index += vcount;
 
-	auto &array_child = ArrayVector::GetChildMutable(vector);
+	auto child = ChildColumnInput::ArrayChild(input, array_size);
 	// The elements of a single array should not span multiple Parquet pages
 	// So, we force the entire vector to fit on a single page by setting "vector_can_span_multiple_pages=false"
-	GetChildWriter().Prepare(*state.child_state, &state_p, array_child, count * array_size, false);
+	GetChildWriter().Prepare(*state.child_state, &state_p, child->Get(), false);
 }
 
-void ArrayColumnWriter::Write(ColumnWriterState &state_p, Vector &vector, idx_t count) {
+void ArrayColumnWriter::Write(ColumnWriterState &state_p, const ColumnInput &input) {
 	auto &state = state_p.Cast<ListColumnWriterState>();
-	auto array_size = ArrayType::GetSize(vector.GetType());
-	auto &array_child = ArrayVector::GetChildMutable(vector);
-	GetChildWriter().Write(*state.child_state, array_child, count * array_size);
+	auto child = ChildColumnInput::ArrayChild(input, Type().Get().GetArraySize());
+	GetChildWriter().Write(*state.child_state, child->Get());
 }
 
+} // namespace writer
+} // namespace parquet_v2
 } // namespace duckdb

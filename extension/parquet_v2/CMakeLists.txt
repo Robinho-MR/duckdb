@@ -6,7 +6,7 @@ project(ParquetV2Extension)
 # (tools/cpp/duckdb_cpp.hpp): it includes nothing of the engine. Built as the
 # parquet extension when DUCKDB_PARQUET_V2 is set.
 
-set_extension_version_sources(parquet)
+set_extension_version_sources(parquet src/writer/parquet_writer.cpp)
 
 set(PARQUET_V2_INCLUDE_DIRS
     ${CMAKE_CURRENT_LIST_DIR}/include
@@ -21,6 +21,7 @@ set(PARQUET_V2_INCLUDE_DIRS
 set(TP ${DUCKDB_MODULE_BASE_DIR}/third_party)
 set(PARQUET_V2_EXTENSION_FILES
     src/parquet_compression.cpp
+    src/parquet_copy.cpp
     src/parquet_crypto.cpp
     src/parquet_extension.cpp
     src/parquet_file.cpp
@@ -28,7 +29,19 @@ set(PARQUET_V2_EXTENSION_FILES
     src/parquet_pruning.cpp
     src/parquet_reader.cpp
     src/parquet_scan.cpp
-    src/parquet_statistics.cpp)
+    src/parquet_statistics.cpp
+    src/writer/array_column_writer.cpp
+    src/writer/boolean_column_writer.cpp
+    src/writer/column_writer.cpp
+    src/writer/decimal_column_writer.cpp
+    src/writer/enum_column_writer.cpp
+    src/writer/list_column_writer.cpp
+    src/writer/parquet_bloom_filter.cpp
+    src/writer/parquet_field_id.cpp
+    src/writer/parquet_write_common.cpp
+    src/writer/parquet_writer.cpp
+    src/writer/primitive_column_writer.cpp
+    src/writer/struct_column_writer.cpp)
 
 # the generated thrift code has statics we do not control
 if(STATIC_LIFETIME_WARNINGS)

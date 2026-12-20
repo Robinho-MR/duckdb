@@ -240,6 +240,74 @@ void FlattenNested(const cxx::Vector &vector) {
 	}
 }
 
+static bool IsNestedTypeId(LogicalTypeId id) {
+	switch (id) {
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::TUPLE:
+	case LogicalTypeId::UNION:
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::ARRAY:
+	case LogicalTypeId::MAP:
+		return true;
+	default:
+		return false;
+	}
+}
+
+ChildColumnInput::ChildColumnInput(cxx::Vector child, idx_t count, std::vector<idx_t> rows_p, bool has_rows)
+    : vector(std::move(child)), rows(std::move(rows_p)) {
+	if (IsNestedTypeId(vector.GetLogicalType().GetTypeId())) {
+		FlattenNested(vector);
+	}
+	input = make_uniq<ColumnInput>(vector, count, has_rows ? rows.data() : nullptr);
+}
+
+unique_ptr<ChildColumnInput> ChildColumnInput::StructChild(const ColumnInput &input, idx_t child_idx) {
+	// the struct is flat: a row of a member is the row of the struct
+	std::vector<idx_t> rows;
+	const bool has_rows = input.rows || input.view.sel;
+	if (has_rows) {
+		rows.resize(input.count);
+		for (idx_t i = 0; i < input.count; i++) {
+			rows[i] = input.Element(i);
+		}
+	}
+	return make_uniq<ChildColumnInput>(input.vector.GetChild(child_idx), input.count, std::move(rows), has_rows);
+}
+
+unique_ptr<ChildColumnInput> ChildColumnInput::ListChild(const ColumnInput &input) {
+	std::vector<idx_t> rows;
+	bool consecutive = true;
+	for (idx_t i = 0; i < input.count; i++) {
+		if (!input.RowIsValid(i)) {
+			continue;
+		}
+		const auto &entry = input.Value<list_entry_t>(i);
+		consecutive = consecutive && entry.offset == rows.size();
+		for (idx_t k = 0; k < entry.length; k++) {
+			rows.push_back(entry.offset + k);
+		}
+	}
+	const auto count = rows.size();
+	return make_uniq<ChildColumnInput>(input.vector.GetChild(0), count, std::move(rows), !consecutive);
+}
+
+unique_ptr<ChildColumnInput> ChildColumnInput::ArrayChild(const ColumnInput &input, idx_t array_size) {
+	std::vector<idx_t> rows;
+	const bool has_rows = input.rows || input.view.sel;
+	if (has_rows) {
+		rows.reserve(input.count * array_size);
+		for (idx_t i = 0; i < input.count; i++) {
+			const auto element = input.Element(i);
+			for (idx_t k = 0; k < array_size; k++) {
+				rows.push_back(element * array_size + k);
+			}
+		}
+	}
+	return make_uniq<ChildColumnInput>(input.vector.GetChild(0), input.count * array_size, std::move(rows),
+	                                   has_rows);
+}
+
 } // namespace writer
 } // namespace parquet_v2
 } // namespace duckdb

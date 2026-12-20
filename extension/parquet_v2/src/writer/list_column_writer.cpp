@@ -1,30 +1,10 @@
-#include <stdint.h>
-#include <string>
-#include <utility>
-
-#include "duckdb/common/vector/list_vector.hpp"
 #include "writer/list_column_writer.hpp"
-#include "column_writer.hpp"
-#include "duckdb/common/assert.hpp"
-#include "duckdb/common/exception.hpp"
-#include "duckdb/common/helper.hpp"
-#include "duckdb/common/numeric_utils.hpp"
-#include "duckdb/common/optional_idx.hpp"
-#include "duckdb/common/typedefs.hpp"
-#include "duckdb/common/types.hpp"
-#include "duckdb/common/types/selection_vector.hpp"
-#include "duckdb/common/types/validity_mask.hpp"
-#include "duckdb/common/types/vector.hpp"
-#include "duckdb/common/unique_ptr.hpp"
-#include "duckdb/common/vector.hpp"
-#include "duckdb/common/vector/flat_vector.hpp"
-#include "parquet_column_schema.hpp"
-#include "parquet_writer.hpp"
-#include "parquet_types.h"
+
+#include "writer/parquet_writer.hpp"
 
 namespace duckdb {
-
-using namespace duckdb_parquet; // NOLINT
+namespace parquet_v2 {
+namespace writer {
 
 using duckdb_parquet::ConvertedType;
 using duckdb_parquet::FieldRepetitionType;
@@ -38,11 +18,10 @@ unique_ptr<ColumnWriterState> ListColumnWriter::InitializeWriteState(duckdb_parq
 bool ListColumnWriter::HasAnalyze() {
 	return GetChildWriter().HasAnalyze();
 }
-void ListColumnWriter::Analyze(ColumnWriterState &state_p, ColumnWriterState *parent, Vector &vector, idx_t count) {
+void ListColumnWriter::Analyze(ColumnWriterState &state_p, ColumnWriterState *parent, const ColumnInput &input) {
 	auto &state = state_p.Cast<ListColumnWriterState>();
-	auto &list_child = ListVector::GetChildMutable(vector);
-	auto list_count = ListVector::GetListSize(vector);
-	GetChildWriter().Analyze(*state.child_state, &state_p, list_child, list_count);
+	auto child = ChildColumnInput::ListChild(input);
+	GetChildWriter().Analyze(*state.child_state, &state_p, child->Get());
 }
 
 void ListColumnWriter::FinalizeAnalyze(ColumnWriterState &state_p) {
@@ -50,46 +29,10 @@ void ListColumnWriter::FinalizeAnalyze(ColumnWriterState &state_p) {
 	GetChildWriter().FinalizeAnalyze(*state.child_state);
 }
 
-static idx_t GetConsecutiveChildList(Vector &list, Vector &result, idx_t offset, idx_t count) {
-	// returns a consecutive child list that fully flattens and repeats all required elements
-	auto &validity = FlatVector::ValidityMutable(list);
-	auto list_entries = FlatVector::GetData<list_entry_t>(list);
-	bool is_consecutive = true;
-	idx_t total_length = 0;
-	for (idx_t c = offset; c < offset + count; c++) {
-		if (!validity.RowIsValid(c)) {
-			continue;
-		}
-		if (list_entries[c].offset != total_length) {
-			is_consecutive = false;
-		}
-		total_length += list_entries[c].length;
-	}
-	if (is_consecutive) {
-		// already consecutive - leave it as-is
-		return total_length;
-	}
-	SelectionVector sel(total_length);
-	idx_t index = 0;
-	for (idx_t c = offset; c < offset + count; c++) {
-		if (!validity.RowIsValid(c)) {
-			continue;
-		}
-		for (idx_t k = 0; k < list_entries[c].length; k++) {
-			sel.set_index(index++, list_entries[c].offset + k);
-		}
-	}
-	result.Slice(sel, total_length);
-	result.Flatten();
-	return total_length;
-}
-
-void ListColumnWriter::Prepare(ColumnWriterState &state_p, ColumnWriterState *parent, Vector &vector, idx_t count,
+void ListColumnWriter::Prepare(ColumnWriterState &state_p, ColumnWriterState *parent, const ColumnInput &input,
                                bool vector_can_span_multiple_pages) {
 	auto &state = state_p.Cast<ListColumnWriterState>();
-
-	auto list_data = FlatVector::GetData<list_entry_t>(vector);
-	auto &validity = FlatVector::ValidityMutable(vector);
+	const auto count = input.count;
 
 	// write definition levels and repeats
 	idx_t start = 0;
@@ -109,10 +52,11 @@ void ListColumnWriter::Prepare(ColumnWriterState &state_p, ColumnWriterState *pa
 			state.definition_levels.push_back(parent->definition_levels[parent_index]);
 			state.repetition_levels.push_back(first_repeat_level);
 			state.is_empty.push_back(true);
-		} else if (validity.RowIsValid(vector_index)) {
+		} else if (input.RowIsValid(vector_index)) {
+			const auto &list_entry = input.Value<list_entry_t>(vector_index);
 			state.num_values++;
 			// push the repetition levels
-			if (list_data[vector_index].length == 0) {
+			if (list_entry.length == 0) {
 				state.definition_levels.push_back(MaxDefine());
 				state.is_empty.push_back(true);
 			} else {
@@ -120,7 +64,7 @@ void ListColumnWriter::Prepare(ColumnWriterState &state_p, ColumnWriterState *pa
 				state.is_empty.push_back(false);
 			}
 			state.repetition_levels.push_back(first_repeat_level);
-			for (idx_t k = 1; k < list_data[vector_index].length; k++) {
+			for (idx_t k = 1; k < list_entry.length; k++) {
 				state.repetition_levels.push_back(MaxRepeat() + 1);
 				state.definition_levels.push_back(PARQUET_DEFINE_VALID);
 				state.is_empty.push_back(false);
@@ -139,12 +83,10 @@ void ListColumnWriter::Prepare(ColumnWriterState &state_p, ColumnWriterState *pa
 	}
 	state.parent_index += vcount;
 
-	auto &list_child = ListVector::GetChildMutable(vector);
-	Vector child_list(Vector::Ref(list_child));
-	auto child_length = GetConsecutiveChildList(vector, child_list, 0, count);
+	auto child = ChildColumnInput::ListChild(input);
 	// The elements of a single list should not span multiple Parquet pages
 	// So, we force the entire vector to fit on a single page by setting "vector_can_span_multiple_pages=false"
-	GetChildWriter().Prepare(*state.child_state, &state_p, child_list, child_length, false);
+	GetChildWriter().Prepare(*state.child_state, &state_p, child->Get(), false);
 }
 
 void ListColumnWriter::BeginWrite(ColumnWriterState &state_p) {
@@ -152,13 +94,10 @@ void ListColumnWriter::BeginWrite(ColumnWriterState &state_p) {
 	GetChildWriter().BeginWrite(*state.child_state);
 }
 
-void ListColumnWriter::Write(ColumnWriterState &state_p, Vector &vector, idx_t count) {
+void ListColumnWriter::Write(ColumnWriterState &state_p, const ColumnInput &input) {
 	auto &state = state_p.Cast<ListColumnWriterState>();
-
-	auto &list_child = ListVector::GetChildMutable(vector);
-	Vector child_list(Vector::Ref(list_child));
-	auto child_length = GetConsecutiveChildList(vector, child_list, 0, count);
-	GetChildWriter().Write(*state.child_state, child_list, child_length);
+	auto child = ChildColumnInput::ListChild(input);
+	GetChildWriter().Write(*state.child_state, child->Get());
 }
 
 void ListColumnWriter::PrepareWrite(ColumnWriterState &state_p) {
@@ -186,7 +125,7 @@ idx_t ListColumnWriter::FinalizeSchema(duckdb_parquet::SchemaElementList &schema
 	idx_t schema_idx = schemas.size();
 
 	auto &schema = column_schema;
-	schema.SetSchemaIndex(schema_idx);
+	schema.schema_index = schema_idx;
 
 	auto null_type = schema.repetition_type;
 	auto &name = schema.name;
@@ -228,4 +167,6 @@ idx_t ListColumnWriter::FinalizeSchema(duckdb_parquet::SchemaElementList &schema
 	return GetChildWriter().FinalizeSchema(schemas);
 }
 
+} // namespace writer
+} // namespace parquet_v2
 } // namespace duckdb

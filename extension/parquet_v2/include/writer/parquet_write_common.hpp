@@ -360,6 +360,53 @@ inline hash_t Hash(const string_t &value) {
 	return HashBytes(value.GetData(), value.GetSize());
 }
 
+//! An interval with its days and micros carried into months and days, as the engine compares intervals
+inline void NormalizeInterval(const interval_t &input, int64_t &months, int64_t &days, int64_t &micros) {
+	constexpr int64_t MICROS_PER_DAY = 86400000000LL;
+	constexpr int64_t DAYS_PER_MONTH = 30;
+	micros = input.micros;
+	int64_t carry_days = micros / MICROS_PER_DAY;
+	micros -= carry_days * MICROS_PER_DAY;
+	if (micros < 0) {
+		--carry_days;
+		micros += MICROS_PER_DAY;
+	}
+	days = input.days;
+	days += carry_days;
+	int64_t carry_months = days / DAYS_PER_MONTH;
+	days -= carry_months * DAYS_PER_MONTH;
+	if (days < 0) {
+		--carry_months;
+		days += DAYS_PER_MONTH;
+	}
+	months = input.months;
+	months += carry_months;
+}
+//! Intervals are equal when they are after normalizing, as INTERVAL 1 MONTH and INTERVAL 30 DAY are
+inline bool operator==(const interval_t &a, const interval_t &b) {
+	if (a.months == b.months && a.days == b.days && a.micros == b.micros) {
+		return true;
+	}
+	int64_t a_months, a_days, a_micros, b_months, b_days, b_micros;
+	NormalizeInterval(a, a_months, a_days, a_micros);
+	NormalizeInterval(b, b_months, b_days, b_micros);
+	return a_months == b_months && a_days == b_days && a_micros == b_micros;
+}
+inline bool operator!=(const interval_t &a, const interval_t &b) {
+	return !(a == b);
+}
+inline hash_t Hash(const interval_t &value) {
+	int64_t normalized[3];
+	NormalizeInterval(value, normalized[0], normalized[1], normalized[2]);
+	return HashBytes(normalized, sizeof(normalized));
+}
+inline bool operator==(const dtime_tz_t &a, const dtime_tz_t &b) {
+	return a.GetBits() == b.GetBits();
+}
+inline bool operator!=(const dtime_tz_t &a, const dtime_tz_t &b) {
+	return a.GetBits() != b.GetBits();
+}
+
 //===--------------------------------------------------------------------===//
 // Memory
 //===--------------------------------------------------------------------===//
@@ -498,6 +545,7 @@ enum class PhysicalType : uint8_t { INT16, INT32, INT64, INT128, VARCHAR, OTHER 
 //! A copyable LogicalType, as the engine's
 class LogicalType {
 public:
+	LogicalType() = default;
 	LogicalType(const cxx::LogicalType &type) // NOLINT: allow implicit conversion
 	    : type(std::make_shared<cxx::LogicalType>(type.Copy())) {
 	}
@@ -557,6 +605,30 @@ public:
 
 //! Makes a nested vector flat, so that its rows are its children's rows
 void FlattenNested(const cxx::Vector &vector);
+
+//! The input of a child of a nested input, which owns the child vector and the rows of the child it reads
+class ChildColumnInput {
+public:
+	ChildColumnInput(cxx::Vector child, idx_t count, std::vector<idx_t> rows, bool has_rows);
+	ChildColumnInput(const ChildColumnInput &) = delete;
+	ChildColumnInput &operator=(const ChildColumnInput &) = delete;
+
+	const ColumnInput &Get() const {
+		return *input;
+	}
+
+	//! A member of a STRUCT (or TUPLE or UNION): the rows of the struct
+	static unique_ptr<ChildColumnInput> StructChild(const ColumnInput &input, idx_t child_idx);
+	//! The elements of a LIST (or MAP): the elements of its valid rows, in order
+	static unique_ptr<ChildColumnInput> ListChild(const ColumnInput &input);
+	//! The elements of an ARRAY: every row has array_size of them, NULL rows included
+	static unique_ptr<ChildColumnInput> ArrayChild(const ColumnInput &input, idx_t array_size);
+
+private:
+	cxx::Vector vector;
+	std::vector<idx_t> rows;
+	unique_ptr<ColumnInput> input;
+};
 
 } // namespace writer
 } // namespace parquet_v2

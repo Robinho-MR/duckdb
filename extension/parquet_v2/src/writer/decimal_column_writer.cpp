@@ -1,34 +1,50 @@
 #include "writer/decimal_column_writer.hpp"
-#include "parquet_decimal_utils.hpp"
-#include "duckdb/common/types/decimal.hpp"
-#include "duckdb/common/types/string_type.hpp"
 
-#include <stdint.h>
-#include <utility>
-
-#include "duckdb/common/helper.hpp"
-#include "duckdb/common/hugeint.hpp"
-#include "duckdb/common/limits.hpp"
-#include "duckdb/common/operator/comparison_operators.hpp"
-#include "duckdb/common/serializer/write_stream.hpp"
-#include "duckdb/common/types/validity_mask.hpp"
-#include "duckdb/common/vector/flat_vector.hpp"
-#include "parquet_column_schema.hpp"
+#include "writer/parquet_writer.hpp"
 
 namespace duckdb {
-class ColumnWriterPageState;
-class ParquetWriter;
-class Vector;
+namespace parquet_v2 {
+namespace writer {
 
-static void WriteParquetDecimal(hugeint_t input, data_ptr_t result) {
-	bool positive = input >= 0;
-	// numbers are stored as two's complement so some muckery is required
-	if (!positive) {
-		input = NumericLimits<hugeint_t>::Maximum() + input + 1;
+idx_t ParquetDecimalUtils::WideDecimalByteLength(uint32_t width) {
+	// a decimal of "width" digits needs log2(10^width) bits plus a sign bit
+	const auto required_bytes =
+	    static_cast<idx_t>(std::ceil((static_cast<double>(width) * 3.3219280948873626 + 1) / 8.0));
+	// The length is rounded up to a multiple of 8 bytes, which the Parquet format allows (the length only has to be
+	// large enough for the precision). DuckDB 1.x reads a decimal of more than 38 digits as a DOUBLE with a decoder
+	// that misreads the trailing partial 8-byte chunk of any other length, without an error
+	return (required_bytes + 7) / 8 * 8;
+}
+
+void ParquetDecimalUtils::WriteWideDecimal(const cxx::bignum_t &value, idx_t byte_length, data_ptr_t result) {
+	auto decoded = value.Decode();
+	auto &magnitude = decoded.magnitude;
+	if (magnitude.size() > byte_length) {
+		throw InternalException("Wide decimal of %llu bytes does not fit in %llu bytes", magnitude.size(),
+		                        byte_length);
 	}
-	uint64_t high_bytes = uint64_t(input.upper);
-	uint64_t low_bytes = input.lower;
+	// the magnitude, big-endian and padded with zeroes in front
+	std::memset(result, 0, byte_length);
+	std::memcpy(result + byte_length - magnitude.size(), magnitude.data(), magnitude.size());
+	if (!decoded.is_negative) {
+		return;
+	}
+	// two's complement: invert and add one
+	bool carry = true;
+	for (idx_t i = byte_length; i > 0; i--) {
+		auto byte = static_cast<uint8_t>(~result[i - 1]);
+		if (carry) {
+			byte++;
+			carry = byte == 0;
+		}
+		result[i - 1] = byte;
+	}
+}
 
+//! A HUGEINT as 16 big-endian bytes, which is its two's complement
+static void WriteParquetDecimal(const hugeint_t &input, data_ptr_t result) {
+	const auto high_bytes = static_cast<uint64_t>(input.upper);
+	const auto low_bytes = input.lower;
 	for (idx_t i = 0; i < sizeof(uint64_t); i++) {
 		auto shift_count = (sizeof(uint64_t) - i - 1) * 8;
 		result[i] = (high_bytes >> shift_count) & 0xFF;
@@ -37,35 +53,36 @@ static void WriteParquetDecimal(hugeint_t input, data_ptr_t result) {
 		auto shift_count = (sizeof(uint64_t) - i - 1) * 8;
 		result[sizeof(uint64_t) + i] = (low_bytes >> shift_count) & 0xFF;
 	}
-	if (!positive) {
-		result[0] |= 0x80;
-	}
 }
 
 class FixedDecimalStatistics : public ColumnWriterStatistics {
 public:
-	FixedDecimalStatistics() : min(NumericLimits<hugeint_t>::Maximum()), max(NumericLimits<hugeint_t>::Minimum()) {
-	}
-
-	hugeint_t min;
-	hugeint_t max;
+	bool has_stats = false;
+	hugeint_t min {};
+	hugeint_t max {};
 
 public:
-	string GetStats(hugeint_t &input) {
+	string GetStats(const hugeint_t &input) {
 		data_t buffer[16];
 		WriteParquetDecimal(input, buffer);
 		return string(const_char_ptr_cast(buffer), 16);
 	}
 
 	bool HasStats() override {
-		return min <= max;
+		return has_stats;
 	}
 
 	void Update(const hugeint_t &val) {
-		if (LessThan::Operation(val, min)) {
+		if (!has_stats) {
+			min = val;
+			max = val;
+			has_stats = true;
+			return;
+		}
+		if (val < min) {
 			min = val;
 		}
-		if (GreaterThan::Operation(val, max)) {
+		if (val > max) {
 			max = val;
 		}
 	}
@@ -85,7 +102,7 @@ public:
 
 	void Merge(const ColumnWriterStatistics &other_p) override {
 		auto &other = other_p.Cast<FixedDecimalStatistics>();
-		if (!(other.min <= other.max)) {
+		if (!other.has_stats) {
 			return;
 		}
 		Update(other.min);
@@ -102,7 +119,7 @@ public:
 };
 
 FixedDecimalColumnWriter::FixedDecimalColumnWriter(ParquetWriter &writer, ParquetColumnSchema &&column_schema,
-                                                   vector<Identifier> schema_path_p)
+                                                   vector<string> schema_path_p)
     : PrimitiveColumnWriter(writer, std::move(column_schema), std::move(schema_path_p)) {
 }
 
@@ -111,23 +128,21 @@ unique_ptr<ColumnWriterStatistics> FixedDecimalColumnWriter::InitializeStatsStat
 }
 
 void FixedDecimalColumnWriter::WriteVector(WriteStream &temp_writer, ColumnWriterStatistics *stats_p,
-                                           ColumnWriterPageState *page_state, Vector &input_column, idx_t chunk_start,
-                                           idx_t chunk_end) {
-	auto &mask = FlatVector::ValidityMutable(input_column);
-	auto *ptr = FlatVector::GetData<hugeint_t>(input_column);
+                                           ColumnWriterPageState *page_state, const ColumnInput &input,
+                                           idx_t chunk_start, idx_t chunk_end) {
 	auto &stats = stats_p->Cast<FixedDecimalStatistics>();
-
 	data_t temp_buffer[16];
 	for (idx_t r = chunk_start; r < chunk_end; r++) {
-		if (mask.RowIsValid(r)) {
-			stats.Update(ptr[r]);
-			WriteParquetDecimal(ptr[r], temp_buffer);
+		if (input.RowIsValid(r)) {
+			const auto &value = input.Value<hugeint_t>(r);
+			stats.Update(value);
+			WriteParquetDecimal(value, temp_buffer);
 			temp_writer.WriteData(temp_buffer, 16);
 		}
 	}
 }
 
-idx_t FixedDecimalColumnWriter::GetRowSize(const Vector &vector, const idx_t index,
+idx_t FixedDecimalColumnWriter::GetRowSize(const ColumnInput &input, const idx_t index,
                                            const PrimitiveColumnWriterState &state) const {
 	return sizeof(hugeint_t);
 }
@@ -149,24 +164,25 @@ public:
 public:
 	string GetStats(const string &blob) {
 		string result(byte_length, '\0');
-		ParquetDecimalUtils::WriteWideDecimal(bignum_t(string_t(blob)), byte_length, data_ptr_cast(&result[0]));
+		const cxx::bignum_t value(blob.data(), static_cast<uint32_t>(blob.size()));
+		ParquetDecimalUtils::WriteWideDecimal(value, byte_length, data_ptr_cast(&result[0]));
 		return result;
 	}
 	bool HasStats() override {
 		return has_stats;
 	}
-	void Update(const bignum_t &val) {
+	void Update(const string_t &val) {
 		if (!has_stats) {
-			min = val.data.GetString();
-			max = val.data.GetString();
+			min = val.GetString();
+			max = val.GetString();
 			has_stats = true;
 			return;
 		}
-		if (LessThan::Operation(val.data, string_t(min))) {
-			min = val.data.GetString();
+		if (val < string_t(min)) {
+			min = val.GetString();
 		}
-		if (GreaterThan::Operation(val.data, string_t(max))) {
-			max = val.data.GetString();
+		if (val > string_t(max)) {
+			max = val.GetString();
 		}
 	}
 	string GetMin() override {
@@ -184,9 +200,9 @@ public:
 };
 
 WideDecimalColumnWriter::WideDecimalColumnWriter(ParquetWriter &writer, ParquetColumnSchema &&column_schema,
-                                                 vector<Identifier> schema_path_p)
+                                                 vector<string> schema_path_p)
     : PrimitiveColumnWriter(writer, std::move(column_schema), std::move(schema_path_p)),
-      byte_length(ParquetDecimalUtils::WideDecimalByteLength(DecimalType::GetWidth(Schema().type))) {
+      byte_length(ParquetDecimalUtils::WideDecimalByteLength(Schema().type.Get().GetDecimalWidth())) {
 }
 
 unique_ptr<ColumnWriterStatistics> WideDecimalColumnWriter::InitializeStatsState() {
@@ -194,24 +210,26 @@ unique_ptr<ColumnWriterStatistics> WideDecimalColumnWriter::InitializeStatsState
 }
 
 void WideDecimalColumnWriter::WriteVector(WriteStream &temp_writer, ColumnWriterStatistics *stats_p,
-                                          ColumnWriterPageState *page_state, Vector &input_column, idx_t chunk_start,
-                                          idx_t chunk_end) {
-	auto &mask = FlatVector::ValidityMutable(input_column);
-	auto *ptr = FlatVector::GetData<bignum_t>(input_column);
+                                          ColumnWriterPageState *page_state, const ColumnInput &input,
+                                          idx_t chunk_start, idx_t chunk_end) {
 	auto &stats = stats_p->Cast<WideDecimalStatistics>();
 	vector<data_t> temp_buffer(byte_length);
 	for (idx_t r = chunk_start; r < chunk_end; r++) {
-		if (mask.RowIsValid(r)) {
-			stats.Update(ptr[r]);
-			ParquetDecimalUtils::WriteWideDecimal(ptr[r], byte_length, temp_buffer.data());
+		if (input.RowIsValid(r)) {
+			const auto &value = input.Value<string_t>(r);
+			stats.Update(value);
+			const cxx::bignum_t bignum(value.GetData(), static_cast<uint32_t>(value.GetSize()));
+			ParquetDecimalUtils::WriteWideDecimal(bignum, byte_length, temp_buffer.data());
 			temp_writer.WriteData(temp_buffer.data(), byte_length);
 		}
 	}
 }
 
-idx_t WideDecimalColumnWriter::GetRowSize(const Vector &vector, const idx_t index,
+idx_t WideDecimalColumnWriter::GetRowSize(const ColumnInput &input, const idx_t index,
                                           const PrimitiveColumnWriterState &state) const {
 	return byte_length;
 }
 
+} // namespace writer
+} // namespace parquet_v2
 } // namespace duckdb
