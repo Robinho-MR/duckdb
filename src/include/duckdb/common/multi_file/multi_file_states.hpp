@@ -93,6 +93,8 @@ struct MultiFileBindData : public TableFunctionData {
 	//! Bound file descriptions, retained independently of consumable readers.
 	//! Contains the first file or all files opened for schema discovery.
 	vector<shared_ptr<BaseUnionData>> union_readers;
+	//! Whether filters were pushed into the scan
+	bool has_pushed_filters = false;
 
 	void Initialize(shared_ptr<BaseFileReader> reader) {
 		initial_reader = std::move(reader);

@@ -17,6 +17,7 @@
 #include "duckdb/planner/table_filter.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
+#include "duckdb/storage/statistics/numeric_stats.hpp"
 
 namespace duckdb {
 
@@ -549,17 +550,13 @@ bool MultiFileFileValues::HasExactColumnStatistics(const OpenFileInfo &file) {
 
 namespace {
 
-//! The columns of a scan, shared by the partitions of its files
-struct ScanColumns {
-	vector<Identifier> names;
-	vector<LogicalType> types;
-};
-
-//! The statistics a file gives for the columns of the scan in its open options, which the file declares exact
+//! The statistics the files of a scan give for its columns in their open options, which every file declares exact:
+//! the scan as one partition, as the bounds describe a column across all of its rows
 class FileValuesPartitionRowGroup final : public PartitionRowGroup {
 public:
-	FileValuesPartitionRowGroup(ClientContext &context, OpenFileInfo file, shared_ptr<const ScanColumns> columns)
-	    : context(context), file(std::move(file)), columns(std::move(columns)) {
+	FileValuesPartitionRowGroup(ClientContext &context, vector<OpenFileInfo> files, vector<Identifier> names,
+	                            vector<LogicalType> types)
+	    : context(context), files(std::move(files)), names(std::move(names)), types(std::move(types)) {
 	}
 
 	unique_ptr<BaseStatistics> GetColumnStatistics(const StorageIndex &storage_index) override {
@@ -568,14 +565,28 @@ public:
 			return nullptr;
 		}
 		auto index = column.GetIndex();
-		return MultiFileFileValues::GetColumnStatistics(context, file, columns->names[index], columns->types[index]);
+		unique_ptr<BaseStatistics> result;
+		for (auto &file : files) {
+			if (MultiFileFileValues::HasColumnValue(file, names[index])) {
+				// the scan produces the value the file gives, not the column of the file
+				return nullptr;
+			}
+			auto stats = MultiFileFileValues::GetColumnStatistics(context, file, names[index], types[index]);
+			if (!stats || !NumericStats::HasMinMax(*stats)) {
+				// a file without bounds for the column, e.g. one of only NULLs: the column has none
+				return nullptr;
+			}
+			if (!result) {
+				result = std::move(stats);
+			} else {
+				result->Merge(*stats);
+			}
+		}
+		return result;
 	}
 
 	bool MinMaxIsExact(const StorageIndex &storage_index) override {
-		// column_statistics give a minimum and a maximum only for numeric columns
-		auto column = GetColumn(storage_index);
-		return column.IsValid() &&
-		       BaseStatistics::GetStatsType(columns->types[column.GetIndex()]) == StatisticsType::NUMERIC_STATS;
+		return GetColumn(storage_index).IsValid();
 	}
 
 	bool HasPendingWrites() override {
@@ -583,32 +594,35 @@ public:
 	}
 
 private:
-	//! The column of the scan the index names, unless the file's statistics do not describe it
+	//! The column of the scan the index names, if the statistics can bound it: column_statistics give a minimum and
+	//! a maximum only for numeric columns
 	optional_idx GetColumn(const StorageIndex &storage_index) const {
 		auto index = storage_index.GetPrimaryIndex();
-		if (storage_index.HasChildren() || index >= columns->names.size()) {
-			return optional_idx();
-		}
-		if (MultiFileFileValues::HasColumnValue(file, columns->names[index])) {
-			// the scan produces the value the file gives, not the column of the file
+		if (storage_index.HasChildren() || index >= names.size() ||
+		    BaseStatistics::GetStatsType(types[index]) != StatisticsType::NUMERIC_STATS) {
 			return optional_idx();
 		}
 		return index;
 	}
 
 	ClientContext &context;
-	OpenFileInfo file;
-	shared_ptr<const ScanColumns> columns;
+	vector<OpenFileInfo> files;
+	vector<Identifier> names;
+	vector<LogicalType> types;
 };
 
 } // namespace
 
 bool MultiFileFileValues::TryGetRowCountPartitionStats(ClientContext &context, const MultiFileList &files,
                                                        const vector<Identifier> &names,
-                                                       const vector<LogicalType> &types,
+                                                       const vector<LogicalType> &types, bool filtered,
                                                        vector<PartitionStatistics> &result) {
 	if (!TryGetRowCountPartitionStats(files, result)) {
 		return false;
+	}
+	if (filtered) {
+		// the bounds describe every row of the files, not those a filter keeps
+		return true;
 	}
 	// the statistics answer MIN and MAX only when those of every file are exact for the rows the scan reads
 	for (auto &file : files.Files()) {
@@ -617,14 +631,22 @@ bool MultiFileFileValues::TryGetRowCountPartitionStats(ClientContext &context, c
 			return true;
 		}
 	}
-	auto columns = make_shared_ptr<ScanColumns>();
-	columns->names = names;
-	columns->types = types;
-	idx_t file_idx = 0;
-	for (auto &file : files.Files()) {
-		D_ASSERT(file_idx < result.size());
-		result[file_idx++].partition_row_group = make_shared_ptr<FileValuesPartitionRowGroup>(context, file, columns);
+	// one partition of every row, so that a file without bounds for a column leaves the scan without them
+	PartitionStatistics partition;
+	partition.row_start = 0;
+	partition.count = 0;
+	partition.count_type = CountType::COUNT_EXACT;
+	for (auto &file_partition : result) {
+		if (partition.count + file_partition.count < partition.count) {
+			// the row counts overflow: the files stay partitions of their own, without bounds
+			return true;
+		}
+		partition.count += file_partition.count;
 	}
+	partition.partition_row_group =
+	    make_shared_ptr<FileValuesPartitionRowGroup>(context, files.GetAllFiles(), names, types);
+	result.clear();
+	result.push_back(std::move(partition));
 	return true;
 }
 
