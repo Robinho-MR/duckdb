@@ -156,7 +156,7 @@ TEST_CASE("Stable C++API: a factory's TypeBuilder composes nested types", "[cpp_
 	REQUIRE(builder.Build() == builder.Build());
 	// a list needs its child type
 	REQUIRE_THROWS_MATCHES(factory.CreateType().SetTypeId(LogicalTypeId::LIST).Build(), Exception,
-	                       HasErrorCode(DUCKDB_V2_ERROR_QUERY_BINDER));
+	                       HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
 }
 
 TEST_CASE("Stable C++API: per-kind type getters are sugar over GetParam", "[cpp_api][types_values]") {

@@ -1000,6 +1000,11 @@ void RecordBindStats(CopyFunction::CopyToBindStatsInput &input) {
 	bind_data = 1;
 }
 
+// Asks for one batch, without checking the bind data the bind stats callback may have rewritten.
+void BindStatsBatchSize(CopyFunction::CopyToBatchSizeInput &input) {
+	input.SetTarget(100000);
+}
+
 void FailBindStats(CopyFunction::CopyToBindStatsInput &input) {
 	throw InvalidInputException("bind stats callback failed");
 }
@@ -1015,7 +1020,7 @@ TEST_CASE("Stable C++API: copy function reads the statistics of its columns", "[
 		auto function = CopyFunction::Create(conn.GetFactory());
 		function.SetName(name)
 		    .SetCopyToBindCallback(SummaryBind)
-		    .SetCopyToBatchSizeCallback(SummaryBatchSize)
+		    .SetCopyToBatchSizeCallback(BindStatsBatchSize)
 		    .SetCopyToInitCallback(SummaryInit)
 		    .SetCopyToBatchCallback(SummaryBatch)
 		    .SetCopyToFlushCallback(SummaryFlush)
