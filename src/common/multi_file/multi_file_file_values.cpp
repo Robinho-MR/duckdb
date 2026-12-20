@@ -4,6 +4,7 @@
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
+#include "duckdb/common/multi_file/table_function_query_filter.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/partition_stats.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -529,6 +530,101 @@ bool MultiFileFileValues::PruneFiles(ClientContext &context, const MultiFileOpti
 	}
 	info.extra_info.filtered_files = remaining_files.size();
 	files = std::move(remaining_files);
+	return true;
+}
+
+bool MultiFileFileValues::HasExactColumnStatistics(const OpenFileInfo &file) {
+	if (!HasOption(file, COLUMN_STATISTICS_EXACT_OPTION)) {
+		return false;
+	}
+	auto &value = GetOption(file, COLUMN_STATISTICS_EXACT_OPTION);
+	string error;
+	auto exact = UnpackVariant(value).DefaultTryCastAs(LogicalType::BOOLEAN, &error);
+	if (!exact || exact->IsNull()) {
+		throw InvalidInputException("The %s of file \"%s\" must be a boolean, not %s", COLUMN_STATISTICS_EXACT_OPTION,
+		                            file.path, value.ToSQLString());
+	}
+	return BooleanValue::Get(*exact);
+}
+
+namespace {
+
+//! The columns of a scan, shared by the partitions of its files
+struct ScanColumns {
+	vector<Identifier> names;
+	vector<LogicalType> types;
+};
+
+//! The statistics a file gives for the columns of the scan in its open options, which the file declares exact
+class FileValuesPartitionRowGroup final : public PartitionRowGroup {
+public:
+	FileValuesPartitionRowGroup(ClientContext &context, OpenFileInfo file, shared_ptr<const ScanColumns> columns)
+	    : context(context), file(std::move(file)), columns(std::move(columns)) {
+	}
+
+	unique_ptr<BaseStatistics> GetColumnStatistics(const StorageIndex &storage_index) override {
+		auto column = GetColumn(storage_index);
+		if (!column.IsValid()) {
+			return nullptr;
+		}
+		auto index = column.GetIndex();
+		return MultiFileFileValues::GetColumnStatistics(context, file, columns->names[index], columns->types[index]);
+	}
+
+	bool MinMaxIsExact(const StorageIndex &storage_index) override {
+		// column_statistics give a minimum and a maximum only for numeric columns
+		auto column = GetColumn(storage_index);
+		return column.IsValid() &&
+		       BaseStatistics::GetStatsType(columns->types[column.GetIndex()]) == StatisticsType::NUMERIC_STATS;
+	}
+
+	bool HasPendingWrites() override {
+		return false;
+	}
+
+private:
+	//! The column of the scan the index names, unless the file's statistics do not describe it
+	optional_idx GetColumn(const StorageIndex &storage_index) const {
+		auto index = storage_index.GetPrimaryIndex();
+		if (storage_index.HasChildren() || index >= columns->names.size()) {
+			return optional_idx();
+		}
+		if (MultiFileFileValues::HasColumnValue(file, columns->names[index])) {
+			// the scan produces the value the file gives, not the column of the file
+			return optional_idx();
+		}
+		return index;
+	}
+
+	ClientContext &context;
+	OpenFileInfo file;
+	shared_ptr<const ScanColumns> columns;
+};
+
+} // namespace
+
+bool MultiFileFileValues::TryGetRowCountPartitionStats(ClientContext &context, const MultiFileList &files,
+                                                       const vector<Identifier> &names,
+                                                       const vector<LogicalType> &types,
+                                                       vector<PartitionStatistics> &result) {
+	if (!TryGetRowCountPartitionStats(files, result)) {
+		return false;
+	}
+	// the statistics answer MIN and MAX only when those of every file are exact for the rows the scan reads
+	for (auto &file : files.Files()) {
+		if (!HasOption(file, COLUMN_STATISTICS_OPTION) || !HasExactColumnStatistics(file) ||
+		    TableFunctionQueryFilter::HasFilterQuery(file)) {
+			return true;
+		}
+	}
+	auto columns = make_shared_ptr<ScanColumns>();
+	columns->names = names;
+	columns->types = types;
+	idx_t file_idx = 0;
+	for (auto &file : files.Files()) {
+		D_ASSERT(file_idx < result.size());
+		result[file_idx++].partition_row_group = make_shared_ptr<FileValuesPartitionRowGroup>(context, file, columns);
+	}
 	return true;
 }
 

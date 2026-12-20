@@ -1,0 +1,167 @@
+# name: test/sql/multi_file/multi_file_exact_file_statistics.test
+# description: Test that exact per-file column statistics answer MIN and MAX, and when they are refused
+# group: [multi_file]
+
+require parquet
+
+statement ok
+COPY (SELECT i + 5 AS i, (i + 5)::VARCHAR AS s, NULL::BIGINT AS n FROM range(10) t(i)) TO '{TEST_DIR}/exact_stats_1.parquet'
+
+statement ok
+COPY (SELECT i + 20 AS i, (i + 20)::VARCHAR AS s, NULL::BIGINT AS n FROM range(10) t(i)) TO '{TEST_DIR}/exact_stats_2.parquet'
+
+# MIN, MAX and count(*) come from the exact statistics and row counts of the files
+query III
+SELECT min(i), max(i), count(*) FROM read_parquet([
+	{'filename': '{TEST_DIR}/exact_stats_1.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'i': MAP {'min': '5', 'max': '14', 'null_count': '0', 'count': '10'}}},
+	{'filename': '{TEST_DIR}/exact_stats_2.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'i': MAP {'min': '20', 'max': '29', 'null_count': '0', 'count': '10'}}}
+])
+----
+5	29	20
+
+query II
+EXPLAIN ANALYZE SELECT min(i), max(i), count(*) FROM read_parquet([
+	{'filename': '{TEST_DIR}/exact_stats_1.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'i': MAP {'min': '5', 'max': '14', 'null_count': '0', 'count': '10'}}},
+	{'filename': '{TEST_DIR}/exact_stats_2.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'i': MAP {'min': '20', 'max': '29', 'null_count': '0', 'count': '10'}}}
+])
+----
+analyzed_plan	<!REGEX>:.*READ_PARQUET.*
+
+# a filter that the statistics prove true for some files and false for the others keeps the answer from statistics:
+# the claimed minimum 16 of the second file, which holds 20 to 29, shows it
+query I
+SELECT min(i) FROM read_parquet([
+	{'filename': '{TEST_DIR}/exact_stats_1.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'i': MAP {'min': '5', 'max': '14', 'null_count': '0', 'count': '10'}}},
+	{'filename': '{TEST_DIR}/exact_stats_2.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'i': MAP {'min': '16', 'max': '100', 'null_count': '0', 'count': '10'}}}
+]) WHERE i >= 15
+----
+16
+
+# In the cases below, the statistics claim a minimum of 0 and a maximum of 100, which the files do not hold:
+# a refused answer from statistics reads the files and gives their real minimum 5 and maximum 29
+
+# exact statistics answer MIN and MAX: the claimed bounds show they were used
+query II
+SELECT min(i), max(i) FROM read_parquet([
+	{'filename': '{TEST_DIR}/exact_stats_1.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'i': MAP {'min': '0', 'max': '100'}}},
+	{'filename': '{TEST_DIR}/exact_stats_2.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'i': MAP {'min': '0', 'max': '100'}}}
+])
+----
+0	100
+
+# one file without exact statistics: the files are read
+query II
+SELECT min(i), max(i) FROM read_parquet([
+	{'filename': '{TEST_DIR}/exact_stats_1.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'i': MAP {'min': '0', 'max': '100'}}},
+	{'filename': '{TEST_DIR}/exact_stats_2.parquet', 'row_count': 10,
+	 'column_statistics': MAP {'i': MAP {'min': '0', 'max': '100'}}}
+])
+----
+5	29
+
+# a file whose statistics are declared inexact
+query II
+SELECT min(i), max(i) FROM read_parquet([
+	{'filename': '{TEST_DIR}/exact_stats_1.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'i': MAP {'min': '0', 'max': '100'}}},
+	{'filename': '{TEST_DIR}/exact_stats_2.parquet', 'row_count': 10, 'column_statistics_exact': false,
+	 'column_statistics': MAP {'i': MAP {'min': '0', 'max': '100'}}}
+])
+----
+5	29
+
+# a file without statistics for the column
+query II
+SELECT min(i), max(i) FROM read_parquet([
+	{'filename': '{TEST_DIR}/exact_stats_1.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'i': MAP {'min': '0', 'max': '100'}}},
+	{'filename': '{TEST_DIR}/exact_stats_2.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'s': MAP {'min': '20', 'max': '29'}}}
+])
+----
+5	29
+
+# a file without a row count
+query II
+SELECT min(i), max(i) FROM read_parquet([
+	{'filename': '{TEST_DIR}/exact_stats_1.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'i': MAP {'min': '0', 'max': '100'}}},
+	{'filename': '{TEST_DIR}/exact_stats_2.parquet', 'column_statistics_exact': true,
+	 'column_statistics': MAP {'i': MAP {'min': '0', 'max': '100'}}}
+])
+----
+5	29
+
+# a file with a filter query: its statistics describe the file, not the rows the query keeps (22 to 24)
+query II
+SELECT min(i), max(i) FROM read_parquet([
+	{'filename': '{TEST_DIR}/exact_stats_1.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'i': MAP {'min': '0', 'max': '100'}}},
+	{'filename': '{TEST_DIR}/exact_stats_2.parquet', 'row_count': 3, 'column_statistics_exact': true,
+	 'filter_query': 'SELECT 2::BIGINT, 5::BIGINT, NULL::BIT',
+	 'column_statistics': MAP {'i': MAP {'min': '0', 'max': '100'}}}
+])
+----
+5	24
+
+# a file that gives a value for the column: the scan produces the value (7), not the column of the file
+query II
+SELECT min(i), max(i) FROM read_parquet([
+	{'filename': '{TEST_DIR}/exact_stats_1.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'i': MAP {'min': '0', 'max': '100'}}},
+	{'filename': '{TEST_DIR}/exact_stats_2.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_values': {'i': 7},
+	 'column_statistics': MAP {'i': MAP {'min': '0', 'max': '100'}}}
+])
+----
+5	14
+
+# a VARCHAR column: column_statistics give no string bounds, so MIN and MAX are read
+query II
+SELECT min(s), max(s) FROM read_parquet([
+	{'filename': '{TEST_DIR}/exact_stats_1.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'s': MAP {'min': '0', 'max': '99'}}},
+	{'filename': '{TEST_DIR}/exact_stats_2.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'s': MAP {'min': '0', 'max': '99'}}}
+])
+----
+10	9
+
+# an all-NULL column has no bounds: MIN and MAX are NULL
+query III
+SELECT min(n), max(n), count(*) FROM read_parquet([
+	{'filename': '{TEST_DIR}/exact_stats_1.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'n': MAP {'null_count': '10', 'count': '10'}}},
+	{'filename': '{TEST_DIR}/exact_stats_2.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'n': MAP {'null_count': '10', 'count': '10'}}}
+])
+----
+NULL	NULL	20
+
+# an all-NULL file next to one with values: the MIN is that of the file with values
+query I
+SELECT min(n) FROM read_parquet([
+	{'filename': '{TEST_DIR}/exact_stats_1.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'n': MAP {'null_count': '10', 'count': '10'}}},
+	{'filename': '{TEST_DIR}/exact_stats_2.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'n': MAP {'min': '3', 'max': '4', 'null_count': '0', 'count': '10'}}}
+])
+----
+NULL
+
+statement error
+SELECT min(i) FROM read_parquet([
+	{'filename': '{TEST_DIR}/exact_stats_1.parquet', 'row_count': 10, 'column_statistics_exact': 'perhaps',
+	 'column_statistics': MAP {'i': MAP {'min': '0', 'max': '100'}}}
+])
+----
+<REGEX>:Invalid Input Error:.*column_statistics_exact of file .* must be a boolean.*
