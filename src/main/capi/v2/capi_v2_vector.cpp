@@ -138,6 +138,100 @@ DUCKDB_V2_ERROR duckdb_v2_vector_reference(duckdb_v2_vector_handle vector, duckd
 }
 
 // ---------------------------------------------------------------------------
+// Dictionaries
+// ---------------------------------------------------------------------------
+
+DUCKDB_V2_ERROR duckdb_v2_vector_dictionary_create(duckdb_v2_factory_handle factory, duckdb_v2_logical_type_handle type,
+                                                   idx_t size, duckdb_v2_vector_dictionary_handle *dictionary,
+                                                   duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(factory);
+	DUCKDB_CHECK_ARG(type);
+	DUCKDB_CHECK_ARG(dictionary);
+	*dictionary = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto type_ref = Convert(type);
+		const auto &logical_type = *type_ref;
+		if (size == 0) {
+			throw duckdb::InvalidInputException("duckdb_v2_vector_dictionary_create: a dictionary needs a value");
+		}
+		if (logical_type.id() == duckdb::LogicalTypeId::INVALID ||
+		    logical_type.InternalType() == duckdb::PhysicalType::STRUCT) {
+			throw duckdb::InvalidInputException("duckdb_v2_vector_dictionary_create: %s cannot be a dictionary",
+			                                    logical_type.ToString());
+		}
+		auto entry = duckdb::DictionaryVector::CreateReusableDictionary(logical_type, size);
+		*dictionary = Convert(new CV2VectorDictionary(std::move(entry)));
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vector_dictionary_destroy(duckdb_v2_vector_dictionary_handle *dictionary) {
+	return WithErrorHandler(nullptr, [&]() {
+		if (!dictionary || !*dictionary) {
+			return;
+		}
+		delete Convert(*dictionary);
+		*dictionary = nullptr;
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vector_dictionary_get_vector(duckdb_v2_vector_dictionary_handle dictionary,
+                                                       duckdb_v2_vector_handle *vector,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(dictionary);
+	DUCKDB_CHECK_ARG(vector);
+	*vector = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &handle = *Convert(dictionary);
+		if (handle.sealed.load()) {
+			throw duckdb::InvalidInputException(
+			    "duckdb_v2_vector_dictionary_get_vector: the dictionary is in use, its values cannot be written");
+		}
+		*vector = Convert(&handle.entry->data);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vector_set_dictionary(duckdb_v2_vector_handle vector,
+                                                duckdb_v2_vector_dictionary_handle dictionary,
+                                                const duckdb_v2_sel_t *indices, idx_t count,
+                                                duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vector);
+	DUCKDB_CHECK_ARG(dictionary);
+	if (count > 0) {
+		DUCKDB_CHECK_ARG(indices);
+	}
+	return WithErrorHandler(err, [&]() {
+		auto *vec = Convert(vector);
+		auto &handle = *Convert(dictionary);
+		auto &values = handle.entry->data;
+		if (vec->GetType() != values.GetType()) {
+			throw duckdb::InvalidInputException(
+			    "duckdb_v2_vector_set_dictionary: the dictionary's type does not match the vector's logical type");
+		}
+		if (count > STANDARD_VECTOR_SIZE) {
+			throw duckdb::InvalidInputException(
+			    "duckdb_v2_vector_set_dictionary: %llu rows exceed the vector's capacity",
+			    static_cast<unsigned long long>(count));
+		}
+		// an index past the values would read memory that is not theirs
+		duckdb_v2_sel_t max_index = 0;
+		for (idx_t i = 0; i < count; i++) {
+			max_index = duckdb::MaxValue<duckdb_v2_sel_t>(max_index, indices[i]);
+		}
+		if (count > 0 && max_index >= values.size()) {
+			throw duckdb::InvalidInputException(
+			    "duckdb_v2_vector_set_dictionary: index %llu is out of range for a dictionary of %llu values",
+			    static_cast<unsigned long long>(max_index), static_cast<unsigned long long>(values.size()));
+		}
+		handle.sealed = true;
+		duckdb::SelectionVector sel(count);
+		if (count > 0) {
+			std::memcpy(sel.data(), indices, count * sizeof(duckdb_v2_sel_t));
+		}
+		vec->Dictionary(handle.entry, sel, count);
+	});
+}
+
+// ---------------------------------------------------------------------------
 // The view-getter
 // ---------------------------------------------------------------------------
 

@@ -107,6 +107,10 @@ struct HandleTraits<Vector> {
 	using handle = duckdb_v2_vector_handle;
 };
 template <>
+struct HandleTraits<VectorDictionary> {
+	using handle = duckdb_v2_vector_dictionary_handle;
+};
+template <>
 struct HandleTraits<Arena> {
 	using handle = duckdb_v2_arena_handle;
 };
@@ -2952,6 +2956,30 @@ auto Vector::Flatten() const -> void {
 
 auto Vector::Reference(const Vector &source) -> void {
 	CheckedAPICall(duckdb_v2_vector_reference, handle(), source.handle());
+}
+
+auto Vector::SetDictionary(const VectorDictionary &dictionary, const uint32_t *indices, idx_t count) -> void {
+	CheckedAPICall(duckdb_v2_vector_set_dictionary, handle(), dictionary.handle(), indices, count);
+}
+
+VectorDictionary::VectorDictionary(void *impl) : detail::Handle<VectorDictionary>(impl) {
+}
+
+VectorDictionary::~VectorDictionary() {
+	auto dictionary = handle();
+	duckdb_v2_vector_dictionary_destroy(&dictionary);
+}
+
+auto VectorDictionary::Create(Factory &factory, const LogicalType &type, idx_t size) -> VectorDictionary {
+	duckdb_v2_vector_dictionary_handle dictionary = nullptr;
+	CheckedAPICall(duckdb_v2_vector_dictionary_create, factory.handle(), type.handle(), size, &dictionary);
+	return VectorDictionary(dictionary);
+}
+
+auto VectorDictionary::GetVector() -> Vector {
+	duckdb_v2_vector_handle vector = nullptr;
+	CheckedAPICall(duckdb_v2_vector_dictionary_get_vector, handle(), &vector);
+	return detail::HandleFactory::Make<Vector>(vector);
 }
 
 auto Vector::Cast(Factory &factory, Vector &target) const -> void {

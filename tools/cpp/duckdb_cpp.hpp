@@ -86,6 +86,7 @@ class Signature;
 class LogicalType;
 class Value;
 class Vector;
+class VectorDictionary;
 class VariantNode;
 class VariantReader;
 class VariantWriter;
@@ -3329,6 +3330,13 @@ public:
 	/// @throws InvalidInputException When the source's type does not match the vector's.
 	auto Reference(const Vector &source) -> void;
 
+	/// Makes the vector refer to the values of a dictionary: row `i` holds value `indices[i]`, and its size becomes
+	/// `count`. Only the indices are copied, and handing out the same dictionary for consecutive chunks lets the
+	/// engine reuse what it computed for its values. The first call seals the dictionary. Unstable API.
+	/// @throws InvalidInputException When the types differ, `count` exceeds a chunk, or an index is not below the
+	/// dictionary's size.
+	auto SetDictionary(const VectorDictionary &dictionary, const uint32_t *indices, idx_t count) -> void;
+
 	/// Casts every row into `target`, like SQL `CAST`, from this vector's type to the target's. `target` is replaced
 	/// by the result, taking this vector's size; pointers and views taken from it beforehand do not survive this.
 	/// A connection's or callback's factory casts with that client's cast functions and settings, an
@@ -3432,6 +3440,30 @@ private:
 	/// @internal Throws `InvalidInputException` if [start, start + count) is not writable: a CONSTANT vector has a
 	/// single element, so only index 0 may be written.
 	auto CheckWriteRange(idx_t start, idx_t count) const -> void;
+};
+
+/// Values that vectors refer to by index (see `Vector::SetDictionary`), e.g. the dictionary of a dictionary-encoded
+/// column chunk: written once through `GetVector`, then shared by every vector made from it, which lets the engine
+/// hash, look up or filter each distinct value once. Owned; the vectors referring to it keep the values alive.
+/// Unstable API.
+class VectorDictionary final : public detail::Handle<VectorDictionary> {
+	friend detail::HandleFactory;
+
+public:
+	/// Creates a dictionary of `size` values of `type`.
+	/// @throws InvalidInputException When `size` is 0 or the type is a STRUCT.
+	static auto Create(Factory &factory, const LogicalType &type, idx_t size) -> VectorDictionary;
+
+	VectorDictionary(VectorDictionary &&) noexcept = default;
+	VectorDictionary &operator=(VectorDictionary &&) noexcept = default;
+	~VectorDictionary() override;
+
+	/// The flat vector of the values, to write them before the dictionary is first used.
+	/// @throws InvalidInputException When a vector already refers to the dictionary, which seals its values.
+	auto GetVector() -> Vector;
+
+private:
+	explicit VectorDictionary(void *impl);
 };
 
 //----------------------------------------------------------------------------------------------------------------------
