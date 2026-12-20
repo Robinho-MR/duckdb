@@ -86,6 +86,7 @@ class Signature;
 class LogicalType;
 class Value;
 class Vector;
+class VectorDictionary;
 class VariantNode;
 class VariantReader;
 class VariantWriter;
@@ -3329,6 +3330,13 @@ public:
 	/// @throws InvalidInputException When the source's type does not match the vector's.
 	auto Reference(const Vector &source) -> void;
 
+	/// Makes the vector refer to the values of a dictionary: row `i` holds value `indices[i]`, and its size becomes
+	/// `count`. Only the indices are copied, and handing out the same dictionary for consecutive chunks lets the
+	/// engine reuse what it computed for its values. The first call seals the dictionary. Unstable API.
+	/// @throws InvalidInputException When the types differ, `count` exceeds a chunk, or an index is not below the
+	/// dictionary's size.
+	auto SetDictionary(const VectorDictionary &dictionary, const uint32_t *indices, idx_t count) -> void;
+
 	/// Casts every row into `target`, like SQL `CAST`, from this vector's type to the target's. `target` is replaced
 	/// by the result, taking this vector's size; pointers and views taken from it beforehand do not survive this.
 	/// A connection's or callback's factory casts with that client's cast functions and settings, an
@@ -3432,6 +3440,30 @@ private:
 	/// @internal Throws `InvalidInputException` if [start, start + count) is not writable: a CONSTANT vector has a
 	/// single element, so only index 0 may be written.
 	auto CheckWriteRange(idx_t start, idx_t count) const -> void;
+};
+
+/// Values that vectors refer to by index (see `Vector::SetDictionary`), e.g. the dictionary of a dictionary-encoded
+/// column chunk: written once through `GetVector`, then shared by every vector made from it, which lets the engine
+/// hash, look up or filter each distinct value once. Owned; the vectors referring to it keep the values alive.
+/// Unstable API.
+class VectorDictionary final : public detail::Handle<VectorDictionary> {
+	friend detail::HandleFactory;
+
+public:
+	/// Creates a dictionary of `size` values of `type`.
+	/// @throws InvalidInputException When `size` is 0 or the type is a STRUCT.
+	static auto Create(Factory &factory, const LogicalType &type, idx_t size) -> VectorDictionary;
+
+	VectorDictionary(VectorDictionary &&) noexcept = default;
+	VectorDictionary &operator=(VectorDictionary &&) noexcept = default;
+	~VectorDictionary() override;
+
+	/// The flat vector of the values, to write them before the dictionary is first used.
+	/// @throws InvalidInputException When a vector already refers to the dictionary, which seals its values.
+	auto GetVector() -> Vector;
+
+private:
+	explicit VectorDictionary(void *impl);
 };
 
 //----------------------------------------------------------------------------------------------------------------------
@@ -5699,6 +5731,13 @@ public:
 	/// `VIRTUAL_COLUMN_START` plus the value of the column. Requires projection pushdown. Unstable API.
 	auto AddVirtualColumn(VirtualColumn column) & -> TableFunction &;
 
+	/// Declares whether the optimizer may read the rows of the function in two passes: first the columns that select
+	/// the rows plus `file_row_number`, then the other columns of the selected rows only, which the second scan is
+	/// offered as a predicate on `file_row_number` (see `InitGlobalInput::GetFilter`). Pays off only for a function
+	/// that skips what such a predicate rules out. Requires the `FILE_ROW_NUMBER` virtual column, whose value must be
+	/// the same in every scan of the same input. Unstable API.
+	auto SetLateMaterialization(bool enable) & -> TableFunction &;
+
 	/// Declares a virtual column of the function's own, e.g. the row group a row of a file was read from, which a query
 	/// asks for by name. Its column index (see `GetColumnIndex`) is `VIRTUAL_COLUMN_START` plus `id`: see
 	/// `IsCustomVirtualColumn` and `GetCustomVirtualColumnId`. Requires projection pushdown. Unstable API.
@@ -5916,6 +5955,18 @@ public:
 		/// identity without projection pushdown.
 		/// @throws InvalidInputException When the index is out of bounds.
 		auto GetColumnIndex(idx_t index) const -> idx_t;
+
+		/// How many predicates the scan applies to a single column of its output, static and dynamic ones (the bound
+		/// of an `ORDER BY ... LIMIT`, the keys of a hash join build). Only a function with a filter pushdown callback
+		/// gets them. The engine applies all of them to what the function produces. Unstable API.
+		auto GetFilterCount() const -> idx_t;
+		/// The predicate at `index`, valid until the global state is destroyed: claim and exec callbacks of every
+		/// thread may evaluate it, e.g. with `Expression::CheckStatistics`, and a dynamic predicate then reads its
+		/// current value. Evaluating it from several threads at once is safe. Unstable API.
+		/// @param index The predicate, in [0, GetFilterCount()).
+		/// @param column Receives the position, in the scan's output, of the column the predicate applies to.
+		/// @throws InvalidInputException When the index is out of bounds.
+		auto GetFilter(idx_t index, idx_t &column) const -> Expression;
 
 		/// The scan's context. Borrowed, valid only for the callback duration.
 		auto GetContext() -> Context &;

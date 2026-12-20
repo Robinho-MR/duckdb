@@ -107,6 +107,10 @@ struct HandleTraits<Vector> {
 	using handle = duckdb_v2_vector_handle;
 };
 template <>
+struct HandleTraits<VectorDictionary> {
+	using handle = duckdb_v2_vector_dictionary_handle;
+};
+template <>
 struct HandleTraits<Arena> {
 	using handle = duckdb_v2_arena_handle;
 };
@@ -2952,6 +2956,30 @@ auto Vector::Flatten() const -> void {
 
 auto Vector::Reference(const Vector &source) -> void {
 	CheckedAPICall(duckdb_v2_vector_reference, handle(), source.handle());
+}
+
+auto Vector::SetDictionary(const VectorDictionary &dictionary, const uint32_t *indices, idx_t count) -> void {
+	CheckedAPICall(duckdb_v2_vector_set_dictionary, handle(), dictionary.handle(), indices, count);
+}
+
+VectorDictionary::VectorDictionary(void *impl) : detail::Handle<VectorDictionary>(impl) {
+}
+
+VectorDictionary::~VectorDictionary() {
+	auto dictionary = handle();
+	duckdb_v2_vector_dictionary_destroy(&dictionary);
+}
+
+auto VectorDictionary::Create(Factory &factory, const LogicalType &type, idx_t size) -> VectorDictionary {
+	duckdb_v2_vector_dictionary_handle dictionary = nullptr;
+	CheckedAPICall(duckdb_v2_vector_dictionary_create, factory.handle(), type.handle(), size, &dictionary);
+	return VectorDictionary(dictionary);
+}
+
+auto VectorDictionary::GetVector() -> Vector {
+	duckdb_v2_vector_handle vector = nullptr;
+	CheckedAPICall(duckdb_v2_vector_dictionary_get_vector, handle(), &vector);
+	return detail::HandleFactory::Make<Vector>(vector);
 }
 
 auto Vector::Cast(Factory &factory, Vector &target) const -> void {
@@ -5814,6 +5842,11 @@ auto TableFunction::SetProjectionPushdown(bool enable) & -> TableFunction & {
 	return *this;
 }
 
+auto TableFunction::SetLateMaterialization(bool enable) & -> TableFunction & {
+	CheckedAPICall(duckdb_v2_table_function_set_late_materialization, handle(), enable);
+	return *this;
+}
+
 static_assert(static_cast<uint8_t>(TableFunction::VirtualColumn::FILE_ROW_NUMBER) ==
                   DUCKDB_V2_TABLE_VIRTUAL_COLUMN_FILE_ROW_NUMBER,
               "TableFunction::VirtualColumn::FILE_ROW_NUMBER mismatch");
@@ -6084,6 +6117,20 @@ auto TableFunction::InitGlobalInput::GetColumnCount() const -> idx_t {
 	CheckedAPICall(duckdb_v2_data_source_init_global_get_column_count,
 	               static_cast<duckdb_v2_data_source_init_global_info_handle>(args), &count);
 	return count;
+}
+
+auto TableFunction::InitGlobalInput::GetFilterCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_data_source_init_global_get_filter_count,
+	               static_cast<duckdb_v2_data_source_init_global_info_handle>(args), &count);
+	return count;
+}
+
+auto TableFunction::InitGlobalInput::GetFilter(idx_t index, idx_t &column) const -> Expression {
+	duckdb_v2_expression_handle filter = nullptr;
+	CheckedAPICall(duckdb_v2_data_source_init_global_get_filter,
+	               static_cast<duckdb_v2_data_source_init_global_info_handle>(args), index, &filter, &column);
+	return detail::HandleFactory::Make<Expression>(static_cast<void *>(filter));
 }
 
 auto TableFunction::InitGlobalInput::GetColumnIndex(idx_t index) const -> idx_t {

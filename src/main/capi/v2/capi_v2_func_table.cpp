@@ -155,6 +155,8 @@ public:
 	shared_ptr<CV2UserData> user_data = nullptr;
 	//! Whether the function can produce the file_row_number virtual column
 	bool file_row_number = false;
+	//! Whether the optimizer may read the rows in two passes, identifying them by their file_row_number
+	bool late_materialization = false;
 	//! How the scan runs, as decided at plan time
 	CV2ScanOptions scan;
 	//! The data source the function scans with. The bind data of a call refers to it, which the function outlives.
@@ -938,6 +940,16 @@ static auto CV2TableGetPartitionInfo(ClientContext &context, TableFunctionPartit
 	return args.out_partition_info;
 }
 
+//! A function with late materialization identifies its rows by their file_row_number
+static auto CV2TableGetRowIdColumns(ClientContext &, optional_ptr<const FunctionData>) -> vector<column_t> {
+	return {MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER};
+}
+
+//! The multi-file scan identifies a row by its file and its row number in that file
+static auto CV2MultiFileGetRowIdColumns(ClientContext &, optional_ptr<const FunctionData>) -> vector<column_t> {
+	return {MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX, MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER};
+}
+
 //! Registered only for functions that declared virtual columns, which is all there is to know
 template <bool FILE_ROW_NUMBER, bool EMPTY>
 static auto CV2TableGetVirtualColumns(ClientContext &, optional_ptr<FunctionData>) -> virtual_column_map_t {
@@ -1047,6 +1059,10 @@ private:
 			throw InvalidInputException(
 			    "A table function that produces a virtual column requires projection pushdown.");
 		}
+		if (info.late_materialization && !info.file_row_number) {
+			throw InvalidInputException("A table function with late materialization must produce the file_row_number "
+			                            "virtual column, which identifies its rows.");
+		}
 		for (auto &column : info.scan.custom_virtual_columns) {
 			if (info.file_row_number && column.name == Identifier("file_row_number")) {
 				throw InvalidInputException("A table function cannot declare a virtual column named file_row_number "
@@ -1119,6 +1135,10 @@ private:
 		}
 		if (info.partition_stats_cb) {
 			function.get_partition_stats = CV2TableGetPartitionStats;
+		}
+		if (info.late_materialization) {
+			function.late_materialization = true;
+			function.get_row_id_columns = CV2TableGetRowIdColumns;
 		}
 
 		// a function registered through the C API makes no stability promise unless one was declared
@@ -1296,7 +1316,12 @@ public:
 			settings.combine_schema = CV2TableCombineSchema;
 			settings.combine_schema_info = make_shared_ptr<CV2CombineSchemaCallbackInfo>(combine_schema_cb, user_data);
 		}
+		const bool late_materialization = single_file.late_materialization;
 		auto function = TableFunctionMultiFileWrapper::CreateFunctionSet(std::move(single_file), name, settings);
+		if (late_materialization) {
+			function.ApplyToFunctions(
+			    [](TableFunction &overload) { overload.get_row_id_columns = CV2MultiFileGetRowIdColumns; });
+		}
 		return function;
 	}
 
@@ -1428,6 +1453,12 @@ DUCKDB_V2_ERROR duckdb_v2_table_function_set_projection_pushdown(duckdb_v2_table
                                                                  duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(function);
 	return WithErrorHandler(err, [&]() { Convert(function)->info.scan.projection_pushdown = enable; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_set_late_materialization(duckdb_v2_table_function_handle function, bool enable,
+                                                                  duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() { Convert(function)->info.late_materialization = enable; });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_table_function_add_virtual_column(duckdb_v2_table_function_handle function,

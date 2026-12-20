@@ -1,7 +1,10 @@
 #include "test_capi_v2.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <fstream>
 #include <string>
+#include <thread>
 
 // ---------------------------------------------------------------------------
 // V2 multi-file function tests: wrap a single-file table function in a
@@ -208,6 +211,133 @@ void RegisterRowsFile(EnvFixture &fx, std::string_view name, std::string_view pa
 	TestDestroyTable(&single);
 	duckdb_v2_value_destroy(&two);
 	duckdb_v2_logical_type_destroy(&bigint);
+	duckdb_v2_logical_type_destroy(&any);
+}
+
+// ---------------------------------------------------------------------------
+// mf_cap_file(file): CAP_ROWS rows 0..CAP_ROWS-1 per file, scanned by at most `max_threads` threads (0 = the default).
+// Each thread that scans a file gets a local state of its own, and the most local states a file had is recorded.
+// ---------------------------------------------------------------------------
+
+constexpr int64_t CAP_ROWS = 5000;
+
+struct CapMode {
+	idx_t max_threads = 0;
+	//! Whether a thread waits a while for a second one to join the file, so that a cap above 1 is reached
+	bool wait_for_company = false;
+};
+
+struct CapGlobal {
+	std::atomic<int64_t> position {0};
+	std::atomic<idx_t> local_states {0};
+	bool wait_for_company = false;
+};
+
+std::atomic<idx_t> cap_max_local_states {0};
+
+void DeleteCapGlobal(void *ptr) {
+	delete static_cast<CapGlobal *>(ptr);
+}
+
+void CapBindCb(duckdb_v2_function_bind_info_handle, duckdb_v2_table_function_bind_info_handle result,
+               duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_factory_handle factory = nullptr;
+	duckdb_v2_context_get_factory(context, &factory, nullptr);
+	duckdb_v2_logical_type_handle bigint = nullptr;
+	if (duckdb_v2_factory_create_type_from_id(factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT, nullptr, nullptr, nullptr, 0,
+	                                          &bigint, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	std::string_view column = "v";
+	duckdb_v2_table_function_bind_add_result_column(result, column.data(), column.size(), bigint, err);
+	duckdb_v2_logical_type_destroy(&bigint);
+}
+
+void CapInitGlobalCb(duckdb_v2_data_source_init_global_info_handle info, duckdb_v2_context_handle,
+                     duckdb_v2_error_info_handle *err) {
+	void *user_data = nullptr;
+	if (duckdb_v2_data_source_init_global_get_user_data(info, &user_data, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &mode = *static_cast<CapMode *>(user_data);
+	auto global = new CapGlobal();
+	global->wait_for_company = mode.wait_for_company;
+	duckdb_v2_opaque state = {global, DeleteCapGlobal, nullptr};
+	if (duckdb_v2_data_source_init_global_set_global_state(info, &state, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	if (mode.max_threads > 0) {
+		duckdb_v2_data_source_init_global_set_max_threads(info, mode.max_threads, err);
+	}
+}
+
+void CapInitLocalCb(duckdb_v2_data_source_init_local_info_handle info, duckdb_v2_context_handle,
+                    duckdb_v2_error_info_handle *err) {
+	void *global_ptr = nullptr;
+	if (duckdb_v2_data_source_init_local_get_global_state(info, &global_ptr, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto count = static_cast<CapGlobal *>(global_ptr)->local_states.fetch_add(1) + 1;
+	auto seen = cap_max_local_states.load();
+	while (count > seen && !cap_max_local_states.compare_exchange_weak(seen, count)) {
+	}
+}
+
+void CapExecCb(duckdb_v2_data_source_exec_info_handle info, duckdb_v2_context_handle,
+               duckdb_v2_error_info_handle *err) {
+	void *global_ptr = nullptr;
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	duckdb_v2_vector_handle vec = nullptr;
+	void *raw = nullptr;
+	idx_t capacity = 0;
+	if (duckdb_v2_data_source_exec_get_global_state(info, &global_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_exec_get_output_chunk(info, &chunk, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_chunk_get_vector(chunk, 0, &vec, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_data_mutable(vec, &raw, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_chunk_get_capacity(chunk, &capacity, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &global = *static_cast<CapGlobal *>(global_ptr);
+	if (global.wait_for_company) {
+		// bounded: a scan that only ever gets one thread still finishes
+		for (idx_t i = 0; i < 2000 && global.local_states.load() < 2; i++) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+	}
+	auto start = global.position.fetch_add(static_cast<int64_t>(capacity));
+	int64_t produced = 0;
+	if (start < CAP_ROWS) {
+		produced = std::min<int64_t>(static_cast<int64_t>(capacity), CAP_ROWS - start);
+	}
+	auto out = static_cast<int64_t *>(raw);
+	for (int64_t i = 0; i < produced; i++) {
+		out[i] = start + i;
+	}
+	duckdb_v2_vector_set_size(vec, static_cast<idx_t>(produced), err);
+}
+
+void RegisterCapFile(EnvFixture &fx, std::string_view name, CapMode *mode) {
+	auto any = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_ANY);
+	duckdb_v2_table_function_handle single = nullptr;
+	REQUIRE(TestCreateTable(fx.factory, &single, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_name(single, name.data(), name.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_function_signature_handle sig = nullptr;
+	REQUIRE(duckdb_v2_table_function_get_signature(single, &sig, nullptr) == DUCKDB_V2_ERROR_NONE);
+	std::string_view file_ident = "file";
+	REQUIRE(duckdb_v2_function_signature_add_parameter(sig, file_ident.data(), file_ident.size(), any, nullptr,
+	                                                   DUCKDB_V2_FUNCTION_PARAMETER_KIND_STANDARD,
+	                                                   nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_opaque user_data = {mode, nullptr, nullptr};
+	REQUIRE(duckdb_v2_table_function_set_user_data(single, &user_data, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(single, CapBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_projection_pushdown(single, true, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_init_global_callback(TestSourceOf(single), CapInitGlobalCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_init_local_callback(TestSourceOf(single), CapInitLocalCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_exec_callback(TestSourceOf(single), CapExecCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(TestRegisterTable(fx.conn, single, nullptr) == DUCKDB_V2_ERROR_NONE);
+	TestDestroyTable(&single);
 	duckdb_v2_logical_type_destroy(&any);
 }
 
@@ -788,6 +918,58 @@ TEST_CASE("V2 multi-file function: statistics of the file_row_number virtual col
 	// A predicate the bounds allow is left to the scan
 	REQUIRE(count("> 3") == 0);
 	REQUIRE(row_number_stats_probe.exec_calls > 0);
+}
+
+// ===========================================================================
+// A file is scanned by no more threads than the function allows, and every file is scanned.
+// ===========================================================================
+
+TEST_CASE("V2 multi-file function: a file is scanned by at most max_threads threads",
+          "[capi_v2][multi_file_function]") {
+	EnvFixture fx;
+	ExecSQL(fx.conn, "SET threads = 8");
+	static CapMode default_mode;
+	static CapMode four {4, true};
+	RegisterCapFile(fx, "mf_cap_default_file", &default_mode);
+	RegisterCapFile(fx, "mf_cap_four_file", &four);
+	std::string message;
+	REQUIRE(RegisterMultiFile(fx, "read_mf_cap_default", "mf_cap_default_file", message) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RegisterMultiFile(fx, "read_mf_cap_four", "mf_cap_four_file", message) == DUCKDB_V2_ERROR_NONE);
+
+	constexpr idx_t FILES = 8;
+	for (idx_t i = 0; i < FILES; i++) {
+		std::ofstream file(duckdb::TestCreatePath("v2_mf_cap_" + std::to_string(i) + ".txt"));
+		file << "contents\n";
+	}
+	const auto glob = duckdb::TestCreatePath("v2_mf_cap_*.txt");
+	const auto single = duckdb::TestCreatePath("v2_mf_cap_0.txt");
+	const int64_t file_sum = CAP_ROWS * (CAP_ROWS - 1) / 2;
+
+	for (idx_t round = 0; round < 10; round++) {
+		// with the default of one thread, every file is scanned exactly once, by a single thread, and the threads
+		// that find a file taken move on to the others
+		cap_max_local_states = 0;
+		REQUIRE(MultiFileQueryI64(fx.conn, "SELECT count(*) FROM read_mf_cap_default('" + glob + "')") ==
+		        static_cast<int64_t>(FILES) * CAP_ROWS);
+		REQUIRE(cap_max_local_states == 1);
+		REQUIRE(MultiFileQueryI64(fx.conn, "SELECT sum(v)::BIGINT FROM read_mf_cap_default('" + glob + "')") ==
+		        static_cast<int64_t>(FILES) * file_sum);
+		REQUIRE(cap_max_local_states == 1);
+		// a single file whose one slot is taken is still scanned to the end
+		REQUIRE(MultiFileQueryI64(fx.conn, "SELECT sum(v)::BIGINT FROM read_mf_cap_default('" + single + "')") ==
+		        file_sum);
+		REQUIRE(cap_max_local_states == 1);
+	}
+
+	// with four threads allowed, a file gets more than one of them, but never more than four
+	cap_max_local_states = 0;
+	REQUIRE(MultiFileQueryI64(fx.conn, "SELECT sum(v)::BIGINT FROM read_mf_cap_four('" + single + "')") == file_sum);
+	REQUIRE(cap_max_local_states >= 2);
+	REQUIRE(cap_max_local_states <= 4);
+	cap_max_local_states = 0;
+	REQUIRE(MultiFileQueryI64(fx.conn, "SELECT sum(v)::BIGINT FROM read_mf_cap_four('" + glob + "')") ==
+	        static_cast<int64_t>(FILES) * file_sum);
+	REQUIRE(cap_max_local_states <= 4);
 }
 
 } // namespace test_capi_v2

@@ -10352,6 +10352,26 @@ typedef struct duckdb_v2_interval_t duckdb_v2_interval_t;
 
 /* --- Types for vector --- */
 
+/*!
+ * An owned set of values that vectors refer to by index, without a copy of the values per vector.
+ *
+ * A producer that reads dictionary-encoded data (a dictionary page of a column file, an Arrow dictionary array) creates
+ * one with `duckdb_v2_vector_dictionary_create()`, writes the values once through
+ * `duckdb_v2_vector_dictionary_get_vector()`, and makes each output vector refer to it with
+ * `duckdb_v2_vector_set_dictionary()`. Every vector made from the same dictionary shares its identity, so the engine
+ * can work on the values once rather than once per row and keep what it learned across the vectors: a hash aggregate or
+ * a hash join over a dictionary column then hashes and looks up each distinct value once, and a filter is evaluated
+ * once per value.
+ *
+ * The values are written first and then used: the first `duckdb_v2_vector_set_dictionary()` seals the dictionary, and
+ * its values cannot be written afterwards. The caller owns the handle and destroys it with
+ * `duckdb_v2_vector_dictionary_destroy()`; the vectors that refer to it keep the values alive for as long as they need
+ * them.
+ */
+typedef struct _duckdb_v2_vector_dictionary {
+	void *internal_ptr;
+} * duckdb_v2_vector_dictionary_handle;
+
 /* --- Constants for vector --- */
 
 /* --- Function pointer typedefs for vector --- */
@@ -10622,6 +10642,107 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vector_cast(duckdb_v2_factory_handle fact
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vector_reference(duckdb_v2_vector_handle vector, duckdb_v2_vector_handle source,
                                                         duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates a dictionary of `size` values of the given type, to be shared by vectors (see
+ * `duckdb_v2_vector_set_dictionary()`).
+ *
+ * The values start out NULL-free and unset: write them through the vector `duckdb_v2_vector_dictionary_get_vector()`
+ * returns, before the dictionary is first used. A NULL is a value of the dictionary like any other, written as an
+ * invalid entry, since a vector that refers to a dictionary has no validity of its own. The dictionary has an identity
+ * of its own, which every vector made from it carries. The caller owns the returned handle and must destroy it with
+ * `duckdb_v2_vector_dictionary_destroy()`. Fails with `ERROR_INPUT_INVALID` for a size of `0`, or for a STRUCT type,
+ * which cannot be a dictionary.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param factory The factory to create the dictionary through.
+ * @param type The type of the values. Borrowed and copied.
+ * @param size The number of values. Must be at least 1.
+ * @param dictionary On success, receives the new dictionary. Owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vector_dictionary_create(duckdb_v2_factory_handle factory,
+                                                                duckdb_v2_logical_type_handle type, idx_t size,
+                                                                duckdb_v2_vector_dictionary_handle *dictionary,
+                                                                duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys a dictionary created with `duckdb_v2_vector_dictionary_create()`.
+ *
+ * The vectors that refer to it are not affected: they keep its values alive for as long as they need them. Null-safe:
+ * passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent double-destruction.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param dictionary The dictionary to destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vector_dictionary_destroy(duckdb_v2_vector_dictionary_handle *dictionary);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the flat vector holding the values of a dictionary, to write them.
+ *
+ * The vector has the dictionary's type and size, and is written like any flat vector: through
+ * `duckdb_v2_vector_get_data_mutable()` (with string bytes from `duckdb_v2_vector_get_arena()`),
+ * `duckdb_v2_vector_set_value()` and its validity. It is borrowed and valid until the dictionary is destroyed. The
+ * values are written before the dictionary is first used: once `duckdb_v2_vector_set_dictionary()` has made a vector
+ * refer to it, the engine may already rely on the values, and this fails with `ERROR_INPUT_INVALID` ("the dictionary is
+ * in use").
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param dictionary The dictionary whose values to write.
+ * @param vector Receives the borrowed vector of the values, valid until the dictionary is destroyed.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vector_dictionary_get_vector(duckdb_v2_vector_dictionary_handle dictionary,
+                                                                    duckdb_v2_vector_handle *vector,
+                                                                    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Makes a vector refer to the values of a dictionary: row `i` of the vector holds value `indices[i]`.
+ *
+ * Nothing is copied but the indices: the vector shares the values with every other vector made from the dictionary, and
+ * keeps them alive while it needs them. Handing out the same dictionary for consecutive output chunks lets the engine
+ * reuse what it computed for its values, e.g. their hashes in an aggregate or a join, so a producer makes one
+ * dictionary per dictionary it reads, not one per chunk. The vector's size becomes `count`. The first call seals the
+ * dictionary: its values cannot be written afterwards (see `duckdb_v2_vector_dictionary_get_vector()`).
+ *
+ * Fails with `ERROR_INPUT_INVALID` when the dictionary's type differs from the vector's, or when an index is not below
+ * the dictionary's size. The indices are checked in every build: an index past the values would read memory that is not
+ * part of them, and the check, one maximum over the indices, costs little next to decoding them.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vector The vector to make refer to the dictionary.
+ * @param dictionary The dictionary whose values the vector refers to. Its type must equal the vector's.
+ * @param indices The index into the dictionary of each row, `count` of them. Borrowed and copied.
+ * @param count The number of rows, which becomes the vector's size. At most the vector's capacity.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vector_set_dictionary(duckdb_v2_vector_handle vector,
+                                                             duckdb_v2_vector_dictionary_handle dictionary,
+                                                             const duckdb_v2_sel_t *indices, idx_t count,
+                                                             duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -21503,6 +21624,37 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_set_projection_pushdown(du
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Sets whether the optimizer may read the rows of the function in two passes. Defaults to false.
+ *
+ * With late materialization, a query that only keeps a few of the rows it reads, such as `SELECT * FROM f(...) ORDER BY
+ * x LIMIT 10`, first scans the function for the columns that select the rows plus the row number `file_row_number`
+ * (`TABLE_VIRTUAL_COLUMN_FILE_ROW_NUMBER` of `DUCKDB_V2_TABLE_VIRTUAL_COLUMN`), then scans it once more for the other
+ * columns of the selected rows only, joining both on the row number. The second scan is offered the selected row
+ * numbers as a filter predicate on `file_row_number` (see `duckdb_v2_data_source_init_global_get_filter()`), so it pays
+ * off only for a function that can skip, from that predicate, what holds none of them - e.g. through the statistics of
+ * the row groups it reads. A function that would read everything once more is slower with it, hence the opt-in.
+ *
+ * The function must produce `file_row_number` (see `duckdb_v2_table_function_add_virtual_column()`), and the row number
+ * of a row must be the same in every scan of the same input. A function wrapped in a multi-file function (see
+ * `duckdb_v2_multi_file_function_set_single_file_table_function()`) identifies a row by its file and its row number in
+ * that file. Registration fails when the function enables late materialization without producing `file_row_number`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to configure.
+ * @param enable Whether the optimizer may read the rows of the function in two passes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_set_late_materialization(duckdb_v2_table_function_handle function,
+                                                                               bool enable,
+                                                                               duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Declares that the table function can produce the given virtual column.
  *
  * A virtual column is not one of the columns declared in bind: the query asks for it by name, and the function only
@@ -24386,6 +24538,65 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_init_global_get_column_count(
 DUCKDB_C_API DUCKDB_V2_ERROR
 duckdb_v2_data_source_init_global_get_column_index(duckdb_v2_data_source_init_global_info_handle info, idx_t index,
                                                    idx_t *column_index, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the number of filter predicates the scan that is starting applies to a single column of its output.
+ *
+ * These are the predicates the filter pushdown callback is offered as the scan starts (see
+ * `duckdb_v2_table_function_set_filter_pushdown_callback()`): the static predicates of the query and the dynamic ones
+ * the engine derives while the query runs, such as the bound of an `ORDER BY ... LIMIT` or the keys of a hash join
+ * build. They are only available to a function that has a filter pushdown callback and projection pushdown (see
+ * `duckdb_v2_table_function_set_projection_pushdown()`), and the count is `0` otherwise: the engine keys each predicate
+ * by a position in the scan's column list, which only projection pushdown hands to the function. The engine applies
+ * every one of them to the rows the function produces, so a function uses them only to skip what no row can match, e.g.
+ * the row groups whose statistics rule a predicate out (see `duckdb_v2_expression_check_statistics()`). Valid indices
+ * for `duckdb_v2_data_source_init_global_get_filter()` are `0` up to (but excluding) this count.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The global init info handle.
+ * @param count Receives the number of predicates.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_init_global_get_filter_count(
+    duckdb_v2_data_source_init_global_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the filter predicate at the given index, and the column of the scan it applies to.
+ *
+ * The predicate is a bound expression evaluating to `BOOLEAN` whose column references all refer to that column:
+ * `duckdb_v2_expression_column_ref_get_index()` yields its position in the scan's output, the index
+ * `duckdb_v2_data_source_init_global_get_column_index()` resolves. Unlike the predicates of the filter pushdown
+ * callback, it is valid until the global state of the scan is destroyed, so the exec and claim callbacks of every
+ * thread may keep using it. A dynamic predicate reads its current value whenever it is evaluated: checking it against
+ * the statistics of a batch as the batch is claimed (`duckdb_v2_expression_check_statistics()`) rules out what the
+ * query can no longer use, e.g. the batches past the current bound of an `ORDER BY ... LIMIT`. Evaluating the same
+ * predicate from several threads at once is safe, also while the engine changes the value of a dynamic predicate.
+ *
+ * The predicates cannot be accepted: the engine keeps applying each of them to the rows the function produces, so a
+ * function may skip rows no predicate can match but never has to. Fails if the index is out of bounds.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The global init info handle.
+ * @param index The index of the predicate to retrieve.
+ * @param filter Receives the borrowed predicate, valid until the global state of the scan is destroyed.
+ * @param column Receives the position, in the scan's output, of the column the predicate applies to.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_init_global_get_filter(
+    duckdb_v2_data_source_init_global_info_handle info, idx_t index, duckdb_v2_expression_handle *filter, idx_t *column,
+    duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
