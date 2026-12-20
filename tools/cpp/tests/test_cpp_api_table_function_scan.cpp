@@ -957,6 +957,62 @@ void TasksExec(TableFunction::ExecInput &input) {
 	input.SetResult(ScanResult::HAVE_MORE_OUTPUT);
 }
 
+// ---------------------------------------------------------------------------
+// cpp_nested_file(file): one row with column c. The file holds the type of c, the text of its value, and optionally
+// the field ids of c and of the elements of its list, which the get bind info callback reports.
+// ---------------------------------------------------------------------------
+
+struct NestedFileBind {
+	std::string type;
+	std::string value;
+	std::vector<int32_t> field_ids;
+};
+struct NestedFileGlobal {
+	bool done = false;
+};
+
+void NestedFileBindFunction(TableFunction::BindInput &input) {
+	NestedFileBind bind;
+	std::ifstream file(GetFilePath(input.GetConstantArgument(0)));
+	std::getline(file, bind.type);
+	std::getline(file, bind.value);
+	int32_t field_id;
+	while (file >> field_id) {
+		bind.field_ids.push_back(field_id);
+	}
+	input.AddResultColumn("c", input.GetContext().GetFactory().ParseType(bind.type));
+	input.SetBindData<NestedFileBind>(std::move(bind));
+}
+
+void NestedFileGetBindInfo(TableFunction::GetBindInfoInput &input) {
+	auto &bind = input.GetBindData<NestedFileBind>();
+	auto &factory = input.GetContext().GetFactory();
+	if (bind.field_ids.size() >= 1) {
+		input.SetColumnIdentifier(0, Value::Create(factory, bind.field_ids[0]));
+	}
+	if (bind.field_ids.size() >= 2) {
+		input.SetColumnIdentifier(0, {0}, Value::Create(factory, bind.field_ids[1]));
+	}
+}
+
+void NestedFileInitGlobal(TableFunction::InitGlobalInput &input) {
+	input.SetGlobalState<NestedFileGlobal>();
+}
+
+void NestedFileExec(TableFunction::ExecInput &input) {
+	auto &bind = input.GetBindData<NestedFileBind>();
+	auto &global = input.GetGlobalState<NestedFileGlobal>();
+	if (global.done) {
+		return;
+	}
+	global.done = true;
+	auto &factory = input.GetContext().GetFactory();
+	auto value = Value::Create(factory, varchar_t(bind.value)).Cast(factory, factory.ParseType(bind.type));
+	auto vector = input.GetOutputChunk().GetVector(0);
+	vector.SetSize(1);
+	vector.SetValue(0, value);
+}
+
 } // namespace
 
 TEST_CASE("Stable C++API: table function blocks its scan on tasks", "[cpp_api]") {
@@ -1255,6 +1311,79 @@ TEST_CASE("Stable C++API: custom virtual columns of a multi-file scan with union
 	                                    files + ", union_by_name = true) ORDER BY line")) ==
 	        std::vector<std::string> {"p is a long line:0:0", "q is a long line:0:1", "x is a long line:0:0",
 	                                  "y is a long line:0:1", "z is a long line:1:2"});
+
+	std::filesystem::remove_all(directory);
+}
+
+TEST_CASE("Stable C++API: a schema maps the nested fields of the files of a multi-file function", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	const auto directory = std::filesystem::temp_directory_path() / "cpp_api_multi_file_nested_schema";
+	std::filesystem::create_directories(directory);
+	const auto plain = (directory / "plain.nested").string();
+	const auto with_ids = (directory / "with_ids.nested").string();
+	const auto map_file = (directory / "map.nested").string();
+	const auto list_file = (directory / "list.nested").string();
+	const std::string struct_type = "STRUCT(names VARCHAR[], items STRUCT(x INTEGER, y VARCHAR)[])";
+	std::ofstream(plain) << struct_type << "\n{'names': [a, b], 'items': [{'x': 1, 'y': p}, {'x': 2, 'y': q}]}\n";
+	std::ofstream(with_ids) << "INTEGER[]\n[5, 6]\n7 8\n";
+	std::ofstream(map_file) << "MAP(VARCHAR, INTEGER[])\n{k=[1, 2]}\n";
+	std::ofstream(list_file) << "INTEGER[]\n[3]\n";
+
+	auto single = TableFunction::Create(factory);
+	single.SetName("cpp_nested_file");
+	single.GetSignature().AddParameter("file", factory.CreateType(LogicalTypeId::ANY));
+	single.SetBindCallback(NestedFileBindFunction)
+	    .SetGetBindInfoCallback(NestedFileGetBindInfo)
+	    .SetInitGlobalCallback(NestedFileInitGlobal)
+	    .SetExecCallback(NestedFileExec);
+	conn.Register(single);
+	auto multi = MultiFileFunction::Create(factory);
+	multi.SetName("cpp_read_nested").SetSingleFileFunction("cpp_nested_file").SetReaderType("Nested");
+	conn.Register(multi);
+
+	// The keys of the elements of a list are not part of the logical type: whatever the schema calls them, they map
+	// onto the elements of the file, here inside a STRUCT and inside the STRUCT elements of a LIST
+	for (auto element : {"list", "array", "element"}) {
+		INFO(element);
+		const std::string schema =
+		    "{'c': {name: 'c', type: '" + struct_type +
+		    "', default_value: NULL, children: MAP {"
+		    "'names': {name: 'names', type: 'VARCHAR[]', default_value: NULL, children: MAP {'" +
+		    element +
+		    "': {name: 'element', type: 'VARCHAR', default_value: NULL, children: NULL}}}, "
+		    "'items': {name: 'items', type: 'STRUCT(x INTEGER, y VARCHAR)[]', default_value: NULL, children: MAP {'" +
+		    element +
+		    "': {name: 'element', type: 'STRUCT(x INTEGER, y VARCHAR)', default_value: NULL, children: MAP {"
+		    "'x': {name: 'x', type: 'INTEGER', default_value: NULL, children: NULL}, "
+		    "'y': {name: 'y', type: 'VARCHAR', default_value: NULL, children: NULL}}}}}}}}";
+		REQUIRE(CollectStrings(conn.Execute("SELECT c::VARCHAR FROM cpp_read_nested('" + plain + "', schema = MAP " +
+		                                    schema + ")")) ==
+		        std::vector<std::string> {"{'names': [a, b], 'items': [{'x': 1, 'y': p}, {'x': 2, 'y': q}]}"});
+	}
+
+	// The values of a MAP, and the elements of a root LIST, in a scan where one file has field ids and one has none
+	REQUIRE(CollectStrings(conn.Execute(
+	            "SELECT c::VARCHAR FROM cpp_read_nested('" + map_file +
+	            "', schema = MAP {'c': {name: 'c', type: 'MAP(VARCHAR, INTEGER[])', default_value: NULL, children: "
+	            "MAP {'key': {name: 'key', type: 'VARCHAR', default_value: NULL, children: NULL}, "
+	            "'value': {name: 'value', type: 'INTEGER[]', default_value: NULL, children: MAP {"
+	            "'bag': {name: 'element', type: 'INTEGER', default_value: NULL, children: NULL}}}}}})")) ==
+	        std::vector<std::string> {"{k=[1, 2]}"});
+	const std::string list_schema =
+	    "{'c': {name: 'c', type: 'INTEGER[]', default_value: NULL, children: MAP {"
+	    "'array': {name: 'element', type: 'INTEGER', default_value: NULL, children: NULL}}}}";
+	REQUIRE(CollectStrings(conn.Execute("SELECT c::VARCHAR FROM cpp_read_nested(['" + with_ids + "', '" + list_file +
+	                                    "'], schema = MAP " + list_schema + ") ORDER BY ALL")) ==
+	        std::vector<std::string> {"[3]", "[5, 6]"});
+	// By field id, the file without field ids gets the default
+	const std::string id_schema = "{7: {name: 'c', type: 'INTEGER[]', default_value: [42], children: MAP {"
+	                              "8: {name: 'element', type: 'INTEGER', default_value: NULL, children: NULL}}}}";
+	REQUIRE(CollectStrings(conn.Execute("SELECT c::VARCHAR FROM cpp_read_nested(['" + with_ids + "', '" + list_file +
+	                                    "'], schema = MAP " + id_schema + ") ORDER BY ALL")) ==
+	        std::vector<std::string> {"[42]", "[5, 6]"});
 
 	std::filesystem::remove_all(directory);
 }
