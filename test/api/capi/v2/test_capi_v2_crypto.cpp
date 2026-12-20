@@ -196,6 +196,9 @@ struct ContextCryptoCase {
 	Bytes context_digest;
 	//! What hashing into a buffer shorter than the digest returns
 	DUCKDB_V2_ERROR short_digest_rc = DUCKDB_V2_ERROR_NONE;
+	//! HMAC-SHA-256 of the ciphertext under the key through the context, and what a short buffer returns
+	Bytes context_mac;
+	DUCKDB_V2_ERROR short_mac_rc = DUCKDB_V2_ERROR_NONE;
 };
 
 void ContextCryptoInit(duckdb_v2_context_handle context, void *user_data, duckdb_v2_context_state_handle,
@@ -238,6 +241,16 @@ void ContextCryptoInit(duckdb_v2_context_handle context, void *user_data, duckdb
 	uint8_t short_digest[16];
 	test.short_digest_rc = duckdb_v2_context_crypto_hash(context, DUCKDB_V2_CRYPTO_HASH_SHA256, nullptr, 0,
 	                                                     short_digest, sizeof(short_digest), &digest_length, nullptr);
+	test.context_mac.assign(32, 0);
+	idx_t mac_length = 0;
+	if (duckdb_v2_context_crypto_hmac(context, DUCKDB_V2_CRYPTO_HASH_SHA256, test.key.data(), test.key.size(),
+	                                  test.ciphertext.data(), test.ciphertext.size(), test.context_mac.data(),
+	                                  test.context_mac.size(), &mac_length, err) == DUCKDB_V2_ERROR_NONE) {
+		test.context_mac.resize(mac_length);
+	}
+	test.short_mac_rc =
+	    duckdb_v2_context_crypto_hmac(context, DUCKDB_V2_CRYPTO_HASH_SHA256, test.key.data(), test.key.size(), nullptr,
+	                                  0, short_digest, sizeof(short_digest), &mac_length, nullptr);
 }
 
 //! Runs the case in a callback with a context, under a key of its own
@@ -272,6 +285,15 @@ TEST_CASE("V2 crypto: a callback decrypts through its context", "[capi_v2][crypt
 	REQUIRE(instance_digest_length == 32);
 	REQUIRE(test.context_digest == instance_digest);
 	REQUIRE(test.short_digest_rc == DUCKDB_V2_ERROR_INPUT_OBJECT_SIZE);
+	// and computes HMACs like the instance
+	Bytes instance_mac(32, 0);
+	idx_t instance_mac_length = 0;
+	REQUIRE(duckdb_v2_crypto_hmac(fx.instance, DUCKDB_V2_CRYPTO_HASH_SHA256, test.key.data(), test.key.size(),
+	                              test.ciphertext.data(), test.ciphertext.size(), instance_mac.data(),
+	                              instance_mac.size(), &instance_mac_length, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(instance_mac_length == 32);
+	REQUIRE(test.context_mac == instance_mac);
+	REQUIRE(test.short_mac_rc == DUCKDB_V2_ERROR_INPUT_OBJECT_SIZE);
 
 	// A wrong key fails the tag check, with the message of the built-in provider
 	test.key = KEY_128;
@@ -302,6 +324,9 @@ TEST_CASE("V2 crypto: context functions reject invalid arguments", "[capi_v2][cr
 	idx_t digest_length = 7;
 	REQUIRE(duckdb_v2_context_crypto_hash(nullptr, DUCKDB_V2_CRYPTO_HASH_SHA256, data, sizeof(data), data, sizeof(data),
 	                                      &digest_length, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	idx_t mac_length = 7;
+	REQUIRE(duckdb_v2_context_crypto_hmac(nullptr, DUCKDB_V2_CRYPTO_HASH_SHA256, data, sizeof(data), data, sizeof(data),
+	                                      data, sizeof(data), &mac_length, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 }
 
 TEST_CASE("V2 crypto: AES-CTR round trip, in-place and in chunks", "[capi_v2][crypto]") {

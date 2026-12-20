@@ -760,6 +760,13 @@ public:
 	/// @throws Exception When the provider does not support the hash function.
 	auto Hash(CryptoHashFunction function, const uint8_t *data, idx_t length) const -> std::vector<uint8_t>;
 
+	/// Computes the HMAC of `length` bytes under `key` with the crypto provider of the database this context belongs
+	/// to. Unstable API.
+	/// @return The MAC, as long as the digest of the hash function.
+	/// @throws Exception When the provider does not support HMAC with the hash function.
+	auto Hmac(CryptoHashFunction function, const uint8_t *key, idx_t key_length, const uint8_t *data,
+	          idx_t length) const -> std::vector<uint8_t>;
+
 	/// The factory values, types and data chunks are created through in this context.
 	auto GetFactory() -> Factory & {
 		return factory;

@@ -2484,6 +2484,36 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_crypto_hash(duckdb_v2_context_han
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Computes the HMAC of `data` under `key` with the crypto provider of the context's database. Like
+ * `duckdb_v2_crypto_hmac()`, for the callbacks of an extension, which have a context rather than an instance.
+ *
+ * Fails if the provider does not support the function; see `duckdb_v2_crypto_supports_hmac()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param context The context whose database's provider to use.
+ * @param function The hash function.
+ * @param key The HMAC key.
+ * @param key_length The key length in bytes.
+ * @param data The bytes to authenticate. May be null if `length` is 0.
+ * @param length The number of bytes.
+ * @param mac Receives the MAC.
+ * @param mac_capacity The capacity of `mac`, at least `duckdb_v2_crypto_hash_digest_size()`.
+ * @param mac_length Receives the number of MAC bytes written.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_crypto_hmac(duckdb_v2_context_handle context,
+                                                           DUCKDB_V2_CRYPTO_HASH_FUNCTION function, const uint8_t *key,
+                                                           idx_t key_length, const uint8_t *data, idx_t length,
+                                                           uint8_t *mac, idx_t mac_capacity, idx_t *mac_length,
+                                                           duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Creates a streaming cipher on the crypto provider of the context's database. Like `duckdb_v2_crypto_cipher_create()`,
  * for the callbacks of an extension, which have a context rather than an instance.
  *
