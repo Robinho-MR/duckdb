@@ -107,12 +107,12 @@ public:
 	//! One exact partition per file of the list, from their row counts - false if a file has no row count
 	DUCKDB_API static bool TryGetRowCountPartitionStats(const MultiFileList &files,
 	                                                    vector<PartitionStatistics> &result);
-	//! As above; when every file has exact column statistics and no filter query, the scan is one partition that
-	//! describes the columns (by the names and types of the scan) with the statistics of the files, which answer MIN
-	//! and MAX
+	//! As above; when the scan is not filtered and every file has exact column statistics and no filter query, the
+	//! scan is one partition that describes the columns (by the names and types of the scan) with the statistics of
+	//! the files, which answer MIN and MAX
 	DUCKDB_API static bool TryGetRowCountPartitionStats(ClientContext &context, const MultiFileList &files,
 	                                                    const vector<Identifier> &names,
-	                                                    const vector<LogicalType> &types,
+	                                                    const vector<LogicalType> &types, bool filtered,
 	                                                    vector<PartitionStatistics> &result);
 	//! Whether the file declares its column statistics exact
 	DUCKDB_API static bool HasExactColumnStatistics(const OpenFileInfo &file);

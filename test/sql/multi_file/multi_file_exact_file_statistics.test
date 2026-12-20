@@ -31,8 +31,8 @@ EXPLAIN ANALYZE SELECT min(i), max(i), count(*) FROM read_parquet([
 ----
 analyzed_plan	<!REGEX>:.*READ_PARQUET.*
 
-# the bounds describe the scan as a whole: a filter that holds for only some of its rows is not answered from them,
-# so the claimed minimum 16 of the second file, which holds 20 to 29, is not the answer
+# the bounds describe every row of the files, not those a filter keeps: a filtered scan reads the files, so the
+# claimed minimum 16 of the second file, which holds 20 to 29, is not the answer
 query I
 SELECT min(i) FROM read_parquet([
 	{'filename': '{TEST_DIR}/exact_stats_1.parquet', 'row_count': 10, 'column_statistics_exact': true,
@@ -57,16 +57,26 @@ SELECT min(i), max(i) FROM read_parquet([
 ----
 0	100
 
-# a filter the bounds prove true for every row keeps the answer from them
-query I
-SELECT min(i) FROM read_parquet([
+# a filtered aggregate is not answered from the statistics, even when the bounds prove the filter true for every row
+query II
+SELECT min(i), count(*) FROM read_parquet([
 	{'filename': '{TEST_DIR}/exact_stats_1.parquet', 'row_count': 10, 'column_statistics_exact': true,
 	 'column_statistics': MAP {'i': MAP {'min': '0', 'max': '100'}}},
 	{'filename': '{TEST_DIR}/exact_stats_2.parquet', 'row_count': 10, 'column_statistics_exact': true,
 	 'column_statistics': MAP {'i': MAP {'min': '0', 'max': '100'}}}
 ]) WHERE i >= 0
 ----
-0
+5	20
+
+query II
+EXPLAIN ANALYZE SELECT min(i), count(*) FROM read_parquet([
+	{'filename': '{TEST_DIR}/exact_stats_1.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'i': MAP {'min': '0', 'max': '100'}}},
+	{'filename': '{TEST_DIR}/exact_stats_2.parquet', 'row_count': 10, 'column_statistics_exact': true,
+	 'column_statistics': MAP {'i': MAP {'min': '0', 'max': '100'}}}
+]) WHERE i >= 0
+----
+analyzed_plan	<REGEX>:.*READ_PARQUET.*
 
 # one file without exact statistics: the files are read
 query II
