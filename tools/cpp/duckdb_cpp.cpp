@@ -6114,6 +6114,20 @@ auto TableFunction::InitGlobalInput::GetColumnCount() const -> idx_t {
 	return count;
 }
 
+auto TableFunction::InitGlobalInput::GetFilterCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_data_source_init_global_get_filter_count,
+	               static_cast<duckdb_v2_data_source_init_global_info_handle>(args), &count);
+	return count;
+}
+
+auto TableFunction::InitGlobalInput::GetFilter(idx_t index, idx_t &column) const -> Expression {
+	duckdb_v2_expression_handle filter = nullptr;
+	CheckedAPICall(duckdb_v2_data_source_init_global_get_filter,
+	               static_cast<duckdb_v2_data_source_init_global_info_handle>(args), index, &filter, &column);
+	return detail::HandleFactory::Make<Expression>(static_cast<void *>(filter));
+}
+
 auto TableFunction::InitGlobalInput::GetColumnIndex(idx_t index) const -> idx_t {
 	idx_t column_index = 0;
 	CheckedAPICall(duckdb_v2_data_source_init_global_get_column_index,

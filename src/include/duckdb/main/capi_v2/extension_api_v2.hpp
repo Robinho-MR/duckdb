@@ -2369,6 +2369,11 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_context_crypto_random_bytes)
 	(duckdb_v2_context_handle context, uint8_t *data, idx_t length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_data_source_init_global_get_filter)
+	(duckdb_v2_data_source_init_global_info_handle info, idx_t index, duckdb_v2_expression_handle *filter,
+	 idx_t *column, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_data_source_init_global_get_filter_count)
+	(duckdb_v2_data_source_init_global_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_file_compressor_compress_block)
 	(duckdb_v2_file_compressor_handle compressor, const uint8_t *data, idx_t size, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_file_compressor_set_level)
@@ -3463,6 +3468,8 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_context_crypto_hash = duckdb_v2_context_crypto_hash;
 	result.duckdb_v2_context_crypto_hmac = duckdb_v2_context_crypto_hmac;
 	result.duckdb_v2_context_crypto_random_bytes = duckdb_v2_context_crypto_random_bytes;
+	result.duckdb_v2_data_source_init_global_get_filter = duckdb_v2_data_source_init_global_get_filter;
+	result.duckdb_v2_data_source_init_global_get_filter_count = duckdb_v2_data_source_init_global_get_filter_count;
 	result.duckdb_v2_file_compressor_compress_block = duckdb_v2_file_compressor_compress_block;
 	result.duckdb_v2_file_compressor_set_level = duckdb_v2_file_compressor_set_level;
 	result.duckdb_v2_file_decompressor_decompress_block = duckdb_v2_file_decompressor_decompress_block;

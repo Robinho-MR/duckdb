@@ -24511,6 +24511,65 @@ duckdb_v2_data_source_init_global_get_column_index(duckdb_v2_data_source_init_gl
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Returns the number of filter predicates the scan that is starting applies to a single column of its output.
+ *
+ * These are the predicates the filter pushdown callback is offered as the scan starts (see
+ * `duckdb_v2_table_function_set_filter_pushdown_callback()`): the static predicates of the query and the dynamic ones
+ * the engine derives while the query runs, such as the bound of an `ORDER BY ... LIMIT` or the keys of a hash join
+ * build. They are only available to a function that has a filter pushdown callback and projection pushdown (see
+ * `duckdb_v2_table_function_set_projection_pushdown()`), and the count is `0` otherwise: the engine keys each predicate
+ * by a position in the scan's column list, which only projection pushdown hands to the function. The engine applies
+ * every one of them to the rows the function produces, so a function uses them only to skip what no row can match, e.g.
+ * the row groups whose statistics rule a predicate out (see `duckdb_v2_expression_check_statistics()`). Valid indices
+ * for `duckdb_v2_data_source_init_global_get_filter()` are `0` up to (but excluding) this count.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The global init info handle.
+ * @param count Receives the number of predicates.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_init_global_get_filter_count(
+    duckdb_v2_data_source_init_global_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the filter predicate at the given index, and the column of the scan it applies to.
+ *
+ * The predicate is a bound expression evaluating to `BOOLEAN` whose column references all refer to that column:
+ * `duckdb_v2_expression_column_ref_get_index()` yields its position in the scan's output, the index
+ * `duckdb_v2_data_source_init_global_get_column_index()` resolves. Unlike the predicates of the filter pushdown
+ * callback, it is valid until the global state of the scan is destroyed, so the exec and claim callbacks of every
+ * thread may keep using it. A dynamic predicate reads its current value whenever it is evaluated: checking it against
+ * the statistics of a batch as the batch is claimed (`duckdb_v2_expression_check_statistics()`) rules out what the
+ * query can no longer use, e.g. the batches past the current bound of an `ORDER BY ... LIMIT`. Evaluating the same
+ * predicate from several threads at once is safe, also while the engine changes the value of a dynamic predicate.
+ *
+ * The predicates cannot be accepted: the engine keeps applying each of them to the rows the function produces, so a
+ * function may skip rows no predicate can match but never has to. Fails if the index is out of bounds.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The global init info handle.
+ * @param index The index of the predicate to retrieve.
+ * @param filter Receives the borrowed predicate, valid until the global state of the scan is destroyed.
+ * @param column Receives the position, in the scan's output, of the column the predicate applies to.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_init_global_get_filter(
+    duckdb_v2_data_source_init_global_info_handle info, idx_t index, duckdb_v2_expression_handle *filter, idx_t *column,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves the user data set via `duckdb_v2_data_source_set_user_data()`, or the user data of the table function or
  * copy function that scans it when the data source has none or its pointer is null.
  *

@@ -5949,6 +5949,18 @@ public:
 		/// @throws InvalidInputException When the index is out of bounds.
 		auto GetColumnIndex(idx_t index) const -> idx_t;
 
+		/// How many predicates the scan applies to a single column of its output, static and dynamic ones (the bound
+		/// of an `ORDER BY ... LIMIT`, the keys of a hash join build). Only a function with a filter pushdown callback
+		/// gets them. The engine applies all of them to what the function produces. Unstable API.
+		auto GetFilterCount() const -> idx_t;
+		/// The predicate at `index`, valid until the global state is destroyed: claim and exec callbacks of every
+		/// thread may evaluate it, e.g. with `Expression::CheckStatistics`, and a dynamic predicate then reads its
+		/// current value. Evaluating it from several threads at once is safe. Unstable API.
+		/// @param index The predicate, in [0, GetFilterCount()).
+		/// @param column Receives the position, in the scan's output, of the column the predicate applies to.
+		/// @throws InvalidInputException When the index is out of bounds.
+		auto GetFilter(idx_t index, idx_t &column) const -> Expression;
+
 		/// The scan's context. Borrowed, valid only for the callback duration.
 		auto GetContext() -> Context &;
 
