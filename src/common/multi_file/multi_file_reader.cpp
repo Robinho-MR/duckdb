@@ -76,6 +76,7 @@ unique_ptr<FunctionData> MultiFileBindData::Copy() const {
 	result->names = names;
 	result->virtual_columns = virtual_columns;
 	result->table_columns = table_columns;
+	result->has_pushed_filters = has_pushed_filters;
 	return std::move(result);
 }
 

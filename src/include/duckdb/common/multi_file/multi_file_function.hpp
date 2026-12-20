@@ -137,7 +137,7 @@ public:
 		vector<PartitionStatistics> result;
 		auto &bind_data = input.bind_data->Cast<MultiFileBindData>();
 		MultiFileFileValues::TryGetRowCountPartitionStats(context, *bind_data.file_list, bind_data.names,
-		                                                  bind_data.types, result);
+		                                                  bind_data.types, bind_data.has_pushed_filters, result);
 		return result;
 	}
 
@@ -1512,6 +1512,7 @@ public:
 	                                           optional_ptr<const FunctionData> bind_data_p,
 	                                           vector<unique_ptr<Expression>> &filters) {
 		auto &data = get.bind_data.write().Cast<MultiFileBindData>();
+		data.has_pushed_filters |= !filters.empty();
 
 		MultiFilePushdownInfo info(get.table_index, data.names, get.GetColumnIds(), get.extra_info);
 		info.get = get;
