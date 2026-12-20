@@ -217,9 +217,6 @@ TEST_CASE("Stable C++API: buffer blocks and ManagedBuffer", "[cpp_api]") {
 TEST_CASE("Stable C++API: pinned file reads", "[cpp_api]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
-	conn.Execute("SET threads = 1").Drain();
-	conn.Execute("SET cache_local_files = true").Drain();
-	RegisterBuffer(conn);
 	auto fs = conn.GetFileSystem();
 	auto path = duckdb::TestCreatePath("cpp_pinned_read.bin");
 	constexpr idx_t FILE_SIZE = 1 << 20;
@@ -232,12 +229,24 @@ TEST_CASE("Stable C++API: pinned file reads", "[cpp_api]") {
 		REQUIRE(file.Write(bytes.data(), bytes.size()) == bytes.size());
 	}
 
-	for (bool cached : {true, false}) {
+	// cached with exact reads, cached on the cache's block grid, and not cached
+	for (idx_t variant = 0; variant < 3; variant++) {
+		const bool cached = variant < 2;
+		const bool exact = variant == 0;
 		std::vector<FileFlags> flags {FileFlags::READ};
 		if (cached) {
 			flags.push_back(FileFlags::EXTERNAL_FILE_CACHE);
 		}
-		auto file = fs.OpenFile(path, flags);
+		if (exact) {
+			flags.push_back(FileFlags::EXACT_READS);
+		}
+		// a new database each time, so that nothing is cached yet
+		auto variant_db = Instance(":memory:");
+		auto variant_conn = variant_db.Connect();
+		variant_conn.Execute("SET threads = 1").Drain();
+		variant_conn.Execute("SET cache_local_files = true").Drain();
+		RegisterBuffer(variant_conn);
+		auto file = variant_conn.GetFileSystem().OpenFile(path, flags);
 		REQUIRE(!file.GetCacheState(0, 4096).fully_cached);
 
 		// two separate reads, then one across both: from the cache that may come back in several parts
@@ -247,7 +256,8 @@ TEST_CASE("Stable C++API: pinned file reads", "[cpp_api]") {
 		REQUIRE(second.Size() == 4096);
 		auto state = file.GetCacheState(0, 8192);
 		REQUIRE(state.fully_cached == cached);
-		REQUIRE((state.cached_block_count > 0) == cached);
+		// only reads kept as asked for leave blocks smaller than the cache's maximum
+		REQUIRE((state.cached_block_count > 0) == exact);
 		auto both = file.ReadPinned(8192, 0, MemoryTag::PARQUET_READER);
 		REQUIRE(both.Size() == 8192);
 		REQUIRE(both.PartCount() >= 1);
@@ -259,13 +269,13 @@ TEST_CASE("Stable C++API: pinned file reads", "[cpp_api]") {
 			ManagedBuffer scratch(MemoryTag::PARQUET_READER);
 			contiguous_ok = Matches(both.Contiguous(context, scratch), 8192, 0);
 		};
-		conn.Execute("SELECT * FROM cpp_buffer()").Drain();
+		variant_conn.Execute("SELECT * FROM cpp_buffer()").Drain();
 		buffer_scenario = nullptr;
 		REQUIRE(contiguous_ok);
 		for (idx_t i = 0; i < both.PartCount(); i++) {
 			REQUIRE(both.GetPart(i).data != nullptr);
 		}
-		REQUIRE((TagUsage(conn, "PARQUET_READER") > 0) == !cached);
+		REQUIRE((TagUsage(variant_conn, "PARQUET_READER") > 0) == !cached);
 
 		// the end of the file clamps the read
 		REQUIRE(file.ReadPinned(100, FILE_SIZE - 10, MemoryTag::PARQUET_READER).Size() == 10);

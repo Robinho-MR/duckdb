@@ -7952,6 +7952,10 @@ enum class FileFlags : uint8_t {
 	/// Do not log the file's operations to the `FileSystem` log, as for the engine's own log files. A file system that
 	/// forwards to another passes it on. Unstable API.
 	DISABLE_LOGGING = 12,
+	/// A modifier on `EXTERNAL_FILE_CACHE`, and a no-op without it: the cache keeps the ranges the reader asks for,
+	/// rather than rounding each read out to its block grid, as the engine's Parquet reader does. For readers that
+	/// read a page at a time and use `FileHandle::GetCacheState` to decide when to read more at once. Unstable API.
+	EXACT_READS = 13,
 };
 
 /// What a path refers to, as a stat or a listing reports it. Unstable API.

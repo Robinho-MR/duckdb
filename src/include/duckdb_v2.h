@@ -3891,6 +3891,16 @@ typedef enum DUCKDB_V2_FILE_FLAG {
 	 * forwards to another passes it on.
 	 */
 	DUCKDB_V2_FILE_FLAG_DISABLE_LOGGING = 12,
+
+	/*!
+	 * A modifier on `FILE_FLAG_EXTERNAL_FILE_CACHE`, and a no-op without it: the cache keeps the ranges the reader asks
+	 * for, rather than rounding each read out to its block grid. This is the engine's `BY_READER` request sizing, which
+	 * its Parquet reader uses. Meant for a reader that reads a page at a time and, from the number of small blocks the
+	 * cache holds (`duckdb_v2_file_get_cache_state()`), decides when to read a larger range at once. The
+	 * `external_file_cache_request_sizing` setting overrides it. Like `FILE_FLAG_EXTERNAL_FILE_CACHE`, it concerns the
+	 * cache only, and is not passed on to the file system that opens the file.
+	 */
+	DUCKDB_V2_FILE_FLAG_EXACT_READS = 13,
 	DUCKDB_V2_FILE_FLAG_MAX_ENUM = 0x7FFFFFFF,
 } DUCKDB_V2_FILE_FLAG;
 
@@ -15437,7 +15447,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_read_pinned(duckdb_v2_file_handle fi
  * @param location The absolute byte offset the range starts at.
  * @param size The number of bytes in the range.
  * @param cached_block_count Receives the number of the cache's small blocks that overlap the range and whose bytes it
- * still holds.
+ * still holds. A block is small when it is smaller than the cache's maximum block size
+ * (`external_file_cache_local_max_block_size` or `external_file_cache_remote_max_block_size`), so the pieces a large
+ * read is split into do not count. Many small blocks are what makes reading the range at once cheaper.
  * @param fully_cached Receives whether the cache holds every byte of the range, so that reading it needs no I/O. True
  * for an empty range of a cached file.
  * @param err Optional. On failure, receives an opaque info handle the caller must destroy via

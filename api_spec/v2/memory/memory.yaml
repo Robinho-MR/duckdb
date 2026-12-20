@@ -405,7 +405,9 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives the number of the cache's small blocks that overlap the range and whose bytes it still
-          holds.
+          holds. A block is small when it is smaller than the cache's maximum block size
+          (`external_file_cache_local_max_block_size` or `external_file_cache_remote_max_block_size`), so the pieces a
+          large read is split into do not count. Many small blocks are what makes reading the range at once cheaper.
       fully_cached:
         type: bool
         indirection: 1
