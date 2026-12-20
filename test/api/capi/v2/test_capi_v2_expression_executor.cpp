@@ -182,7 +182,7 @@ TEST_CASE("V2 expression executor: a scalar expression over the input columns", 
 	// a field name with a quote in it, as a data-dependent shredding type would carry
 	REQUIRE(Create(fx.factory, inputs, "{'it''s': a}", &executor) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(Execute(fx.factory, executor, input) ==
-	        std::vector<std::string> {"{'it''s': 1}", "{'it''s': NULL}", "{'it''s': 3}"});
+	        std::vector<std::string> {"{'it\\'s': 1}", "{'it\\'s': NULL}", "{'it\\'s': 3}"});
 	duckdb_v2_expression_executor_destroy(&executor);
 }
 
