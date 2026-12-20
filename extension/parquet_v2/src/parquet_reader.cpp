@@ -8,7 +8,6 @@
 
 #include <algorithm>
 #include <deque>
-#include <mutex>
 
 namespace duckdb {
 namespace parquet_v2 {
@@ -2325,12 +2324,6 @@ static string ConversionExpression(const ParquetColumnSchema &schema, const stri
 	}
 }
 
-//! Binding an expression takes the catalog of the client, which the threads of a scan share
-static std::mutex &ConversionBindLock() {
-	static auto *lock = new std::mutex();
-	return *lock;
-}
-
 //! Reads a column that holds a VARIANT or a GEOMETRY in its ReadType, and converts it into its type with an
 //! expression: variant_from_parquet_variant for a VARIANT, ST_GeomFromWKB for a GEOMETRY
 class ConvertingColumnReader : public ColumnReader {
@@ -2396,7 +2389,6 @@ private:
 		vector<LogicalType> types;
 		types.push_back(ReadType(factory, schema));
 		auto expression = ConversionExpression(schema, cxx::RenderQuotedIdentifier(INPUT_NAME), 0);
-		std::lock_guard<std::mutex> guard(ConversionBindLock());
 		return cxx::ExpressionExecutor::Create(factory, expression, {INPUT_NAME}, types);
 	}
 
