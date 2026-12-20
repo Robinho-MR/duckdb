@@ -2555,7 +2555,8 @@ void AnyOptionBindCb(duckdb_v2_function_bind_info_handle info, duckdb_v2_table_f
 
 TEST_CASE("V2 table: a named ANY parameter defaults to a NULL of a concrete type", "[capi_v2][table]") {
 	EnvFixture fx;
-	// neither an untyped NULL nor a NULL of type ANY can be built
+	// a NULL of type ANY cannot be built, and SQLNULL is not created from its id: an untyped NULL default uses the
+	// type parsed from "NULL" instead, while this test uses a VARCHAR NULL
 	duckdb_v2_logical_type_handle sql_null = nullptr;
 	REQUIRE(duckdb_v2_factory_create_type_from_id(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_SQLNULL, nullptr, nullptr,
 	                                              nullptr, 0, &sql_null, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
