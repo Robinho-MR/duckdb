@@ -6442,7 +6442,8 @@ public:
 			return *static_cast<T *>(GetUserDataInternal());
 		}
 
-		/// Which declared column (in `BindInput::AddResultColumn` order) the statistics describe.
+		/// Which declared column (in `BindInput::AddResultColumn` order) the statistics describe, or the index of the
+		/// `file_row_number` virtual column for a function that produces it (see `IsVirtualColumn`).
 		auto GetColumnIndex() const -> idx_t;
 
 		/// The statistics of the column, for the callback to narrow.
