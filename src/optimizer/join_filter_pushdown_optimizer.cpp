@@ -1640,7 +1640,20 @@ static void GenerateOverlapJoinFilters(ClientContext &context, LogicalAnyJoin &j
 	if (!plan || (!plan->match.info->filter_function && plan->match.info->filter_function_name.empty())) {
 		return;
 	}
-	auto &probe_key = *plan->match.predicate.get().GetChildren()[plan->match.probe_argument];
+	reference<const Expression> probe_key_ref = *plan->match.predicate.get().GetChildren()[plan->match.probe_argument];
+	// A cast that keeps the value, e.g. one that only changes a type modifier, does not change the bounds: filter the
+	// value under it
+	while (BoundCastExpression::IsCast(probe_key_ref.get())) {
+		auto &cast = probe_key_ref.get().Cast<BoundFunctionExpression>();
+		auto &child = BoundCastExpression::Child(cast);
+		auto &bound_cast = BoundCastExpression::GetBoundCast(cast);
+		if (BoundCastExpression::IsTryCast(cast) || child.GetReturnType().id() != cast.GetReturnType().id() ||
+		    (!bound_cast.IsNopCast() && !bound_cast.IsReinterpretCast())) {
+			break;
+		}
+		probe_key_ref = child;
+	}
+	auto &probe_key = probe_key_ref.get();
 	JoinFilterPushdownBinding binding;
 	binding.join_filter_idx = 0;
 	if (!binding.Pushdown(probe_key)) {
