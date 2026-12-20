@@ -2525,6 +2525,16 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_window_function_set_user_data)
 	(duckdb_v2_window_function_handle function, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_info_get_legacy_storage)
+	(duckdb_v2_index_info_handle info, duckdb_v2_index_legacy_storage_handle *storage,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_legacy_storage_get_allocator_count)
+	(duckdb_v2_index_legacy_storage_handle storage, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_legacy_storage_get_root)
+	(duckdb_v2_index_legacy_storage_handle storage, uint64_t *root, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_index_legacy_storage_get_segment)
+	(duckdb_v2_index_legacy_storage_handle storage, idx_t allocator_index, uint64_t pointer, const void **data,
+	 idx_t *size, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3644,6 +3654,10 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_window_function_set_name = duckdb_v2_window_function_set_name;
 	result.duckdb_v2_window_function_set_option = duckdb_v2_window_function_set_option;
 	result.duckdb_v2_window_function_set_user_data = duckdb_v2_window_function_set_user_data;
+	result.duckdb_v2_index_info_get_legacy_storage = duckdb_v2_index_info_get_legacy_storage;
+	result.duckdb_v2_index_legacy_storage_get_allocator_count = duckdb_v2_index_legacy_storage_get_allocator_count;
+	result.duckdb_v2_index_legacy_storage_get_root = duckdb_v2_index_legacy_storage_get_root;
+	result.duckdb_v2_index_legacy_storage_get_segment = duckdb_v2_index_legacy_storage_get_segment;
 	return result;
 }
 

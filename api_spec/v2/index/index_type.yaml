@@ -171,6 +171,12 @@ handles:
       A borrowed opaque handle to the stream a stored index was written as, obtained in the create callback from
       `[[index_info_get_reader]]` and valid only for the duration of that call. Read with `[[index_reader_read]]`.
 
+  index_legacy_storage:
+    description: |
+      A borrowed opaque handle to an index that an index type of the C++ API stored, before the index type moved to the
+      C API, in a layout other than one stream. Obtained in the create callback from `[[index_info_get_legacy_storage]]`
+      and valid only for the duration of that call. Read with `[[index_legacy_storage_get_segment]]`.
+
 #-----------------------------------------------------------------------------------------------------------------------
 # Callbacks
 #-----------------------------------------------------------------------------------------------------------------------
@@ -1662,6 +1668,43 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  index_info_get_legacy_storage:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Retrieves an index that an index type of the C++ API stored, for the create callback to restore the index from
+      when the index type moved to the C API.
+
+      A C++ index type stores an index in fixed-size allocators: each allocator is a set of segments of one size, and a
+      pointer of 64 bits names a segment by its allocator buffer and offset, its highest byte left to the index type. An
+      index stored in one allocator, as a chain of segments that each start with the pointer to the next one, is also
+      read as a stream through `[[index_info_get_reader]]`. Any other layout, e.g. a tree whose nodes point to each
+      other across several allocators, can only be read by following the stored pointers: the create callback reads it
+      here, from the root, with `[[index_legacy_storage_get_segment]]`, and keeps what it needs, since the segments are
+      only valid during the call. DuckDB writes the index anew through the serialize callback at the next checkpoint,
+      after which the old segments are freed. The index cannot be stored before: in a read-only database it stays in the
+      old layout.
+
+      Valid in the create callback only: in every other callback it fails with `ERROR_INPUT_INVALID`. `storage` receives
+      null unless the index is stored in that layout; then `[[index_info_get_reader]]` gives null. If the create
+      callback does not retrieve the storage of such an index, loading the index fails, and the index must be dropped
+      and created again.
+    parameters:
+      info:
+        type: index_info
+        description: The index info handle.
+      storage:
+        type: index_legacy_storage
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the borrowed storage, or null. Valid only for the duration of the create callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   index_info_get_context:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-17"]
@@ -1745,6 +1788,88 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives how many bytes were read, fewer than `buffer_size` only at the end of the stream.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_legacy_storage_get_root:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Retrieves the root pointer the C++ index type stored with an index, e.g. the pointer to the root node of a tree,
+      with the index type's own bits in its highest byte. 0 when the index type stored none, e.g. for an empty index.
+    parameters:
+      storage:
+        type: index_legacy_storage
+        description: The stored index.
+      root:
+        type: u64
+        indirection: 1
+        kind: OUT
+        description: Receives the root pointer.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_legacy_storage_get_allocator_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Retrieves how many allocators the C++ index type stored an index in, in the order it created them.
+    parameters:
+      storage:
+        type: index_legacy_storage
+        description: The stored index.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of allocators.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  index_legacy_storage_get_segment:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Retrieves a segment of an allocator of a stored index, by the pointer the C++ index type stored, e.g. the root
+      pointer or a pointer inside another segment. The highest byte of the pointer is ignored.
+
+      Fails with `ERROR_INPUT_INVALID` when `allocator_index` is out of range, and with `ERROR_IO_GENERAL` when the
+      pointer names no segment of the allocator, e.g. in a corrupt index; `data` and `size` are then left untouched.
+    parameters:
+      storage:
+        type: index_legacy_storage
+        description: The stored index.
+      allocator_index:
+        type: idx
+        description: The index of the allocator, in `[0, count)` for the count of
+          `[[index_legacy_storage_get_allocator_count]]`.
+      pointer:
+        type: u64
+        description: The pointer to the segment.
+      data:
+        type: void
+        const: true
+        indirection: 2
+        kind: OUT
+        description: Receives the bytes of the segment. Read-only, and valid only for the duration of the create
+          callback.
+      size:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the size of a segment of the allocator, in bytes.
       err:
         type: error_info
         indirection: 1

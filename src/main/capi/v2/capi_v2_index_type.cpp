@@ -198,6 +198,54 @@ private:
 	idx_t offset = 0;
 };
 
+//! An index a C++ index type stored in several allocators, read by following the pointers it stored
+class CV2IndexLegacyStorage {
+public:
+	CV2IndexLegacyStorage(const vector<unsafe_unique_ptr<FixedSizeAllocator>> &allocators_p, idx_t root_p)
+	    : allocators(allocators_p), root(root_p) {
+	}
+
+	idx_t GetRoot() const {
+		return root;
+	}
+	idx_t GetAllocatorCount() const {
+		return allocators.size();
+	}
+	const_data_ptr_t GetSegment(idx_t allocator_index, idx_t pointer, idx_t &size) const {
+		if (allocator_index >= allocators.size()) {
+			throw InvalidInputException("Allocator %llu of a stored index is out of range: it has %llu",
+			                            allocator_index, allocators.size());
+		}
+		auto &allocator = *allocators[allocator_index];
+		IndexPointer segment;
+		segment.Set(pointer);
+		segment.SetMetadata(0);
+		data_ptr_t data;
+		try {
+			data = allocator.Get(segment, false);
+		} catch (std::exception &ex) {
+			ErrorData error(ex);
+			throw IOException("Cannot read a stored index: %s", error.RawMessage());
+		}
+		size = allocator.GetSegmentSize();
+		return data;
+	}
+
+	//! Whether the create callback asked for the storage
+	bool retrieved = false;
+
+private:
+	const vector<unsafe_unique_ptr<FixedSizeAllocator>> &allocators;
+	const idx_t root;
+};
+
+static auto Convert(duckdb_v2_index_legacy_storage_handle storage) -> CV2IndexLegacyStorage * {
+	return reinterpret_cast<CV2IndexLegacyStorage *>(storage);
+}
+static auto Convert(CV2IndexLegacyStorage *storage) -> duckdb_v2_index_legacy_storage_handle {
+	return reinterpret_cast<duckdb_v2_index_legacy_storage_handle>(storage);
+}
+
 static auto Convert(duckdb_v2_index_writer_handle writer) -> CV2IndexStreamWriter * {
 	return reinterpret_cast<CV2IndexStreamWriter *>(writer);
 }
@@ -235,6 +283,8 @@ struct CV2IndexInfo {
 	bool can_set_state = false;
 	//! The stream the create callback restores a stored index from
 	optional_ptr<CV2IndexStreamReader> reader;
+	//! The storage of an index a C++ index type stored in several allocators, which the create callback restores from
+	optional_ptr<CV2IndexLegacyStorage> legacy_storage;
 	//! The context of the statement that creates or loads the index, in the create callback
 	optional_ptr<CV2CallbackContext> context;
 	//! Whether the create callback set the state
@@ -276,11 +326,13 @@ public:
 
 	//! Runs the create callback. The state it set is destroyed with the index, also when the callback fails.
 	void Create(ClientContext &context, optional_ptr<CV2IndexStreamReader> reader = nullptr,
-	            optional_ptr<CV2IndexBuildInfo> build_info = nullptr) {
+	            optional_ptr<CV2IndexBuildInfo> build_info = nullptr,
+	            optional_ptr<CV2IndexLegacyStorage> legacy_storage = nullptr) {
 		auto index_info = GetInfo();
 		index_info.can_set_state = true;
 		index_info.build_info = build_info;
 		index_info.reader = reader;
+		index_info.legacy_storage = legacy_storage;
 		CV2CallbackContext callback_context(context);
 		index_info.context = &callback_context;
 		CV2ErrorInfo err = {};
@@ -294,6 +346,45 @@ public:
 		created = true;
 	}
 
+	//! Restores an index a C++ index type stored in several allocators. It keeps their blocks until it is written anew
+	//! in a stream.
+	void RestoreLegacy(ClientContext &context, const IndexStorageInfo &storage_info) {
+		auto &block_manager = table_io_manager.GetIndexBlockManager();
+		for (auto &allocator_info : storage_info.allocator_infos) {
+			if (allocator_info.segment_size == 0 ||
+			    allocator_info.segment_size > block_manager.GetBlockSize() - sizeof(validity_t)) {
+				throw IOException("Cannot load index \"%s\": an allocator it was stored in has an invalid segment size",
+				                  name);
+			}
+		}
+		auto version_entry = storage_info.options.find("storage_version");
+		if (version_entry != storage_info.options.end()) {
+			storage_version = static_cast<StorageVersion>(version_entry->second.GetValue<uint64_t>());
+		}
+		// As for a stream, the blocks are read through allocators of their own, which are disowned afterwards
+		auto read_allocators = MakeLegacyAllocators(storage_info);
+		auto disown = [&]() {
+			for (auto &allocator : read_allocators) {
+				allocator->DisownBuffers();
+			}
+		};
+		CV2IndexLegacyStorage legacy(read_allocators, storage_info.root);
+		try {
+			Create(context, nullptr, nullptr, legacy);
+		} catch (...) {
+			disown();
+			throw;
+		}
+		disown();
+		if (!legacy.retrieved) {
+			throw IOException("Cannot load index \"%s\": it was stored in a layout of an earlier version of index type "
+			                  "\"%s\" that it cannot read. Drop the index and create it again",
+			                  name, index_type);
+		}
+		legacy_allocators = MakeLegacyAllocators(storage_info);
+		dirty = true;
+	}
+
 	//! Creates a new index, which is written when it is first stored
 	void CreateNew(ClientContext &context, optional_ptr<CV2IndexBuildInfo> build_info = nullptr) {
 		storage_version = db.GetStorageManager().GetStorageVersion();
@@ -302,8 +393,12 @@ public:
 
 	//! Restores a stored index through the create callback, taking over the blocks of its storage
 	void Restore(ClientContext &context, const IndexStorageInfo &storage_info) {
-		if (storage_info.allocator_infos.size() != 1 || storage_info.root_block_ptr.IsValid()) {
+		if (storage_info.allocator_infos.empty() || storage_info.root_block_ptr.IsValid()) {
 			throw IOException("Cannot load index \"%s\": it was not stored by index type \"%s\"", name, index_type);
+		}
+		if (storage_info.allocator_infos.size() > 1) {
+			RestoreLegacy(context, storage_info);
+			return;
 		}
 		auto &allocator_info = storage_info.allocator_infos[0];
 		auto &block_manager = table_io_manager.GetIndexBlockManager();
@@ -392,6 +487,7 @@ public:
 		l.AssertHeld(*this);
 		// The stored stream no longer describes the index: its blocks are freed
 		stream.reset();
+		legacy_allocators.clear();
 		dirty = true;
 		auto index_info = GetInfo();
 		// Clearing runs where nothing can fail, so a reported error is dropped
@@ -446,6 +542,10 @@ public:
 			stream->DisownBuffers();
 			stream.reset();
 		}
+		for (auto &allocator : legacy_allocators) {
+			allocator->DisownBuffers();
+		}
+		legacy_allocators.clear();
 		dirty = true;
 	}
 
@@ -497,6 +597,15 @@ private:
 		                                            MemoryTag::EXTENSION);
 	}
 
+	vector<unsafe_unique_ptr<FixedSizeAllocator>> MakeLegacyAllocators(const IndexStorageInfo &storage_info) {
+		vector<unsafe_unique_ptr<FixedSizeAllocator>> allocators;
+		for (auto &allocator_info : storage_info.allocator_infos) {
+			allocators.push_back(MakeStreamAllocator(allocator_info.segment_size));
+			allocators.back()->Init(allocator_info);
+		}
+		return allocators;
+	}
+
 	//! Writes the index anew through the serialize callback
 	void WriteStream() {
 		if (!info.serialize_cb) {
@@ -515,6 +624,8 @@ private:
 		stream = std::move(new_stream);
 		stream_root = writer.GetRoot();
 		stream_size = writer.GetSize();
+		// The index no longer lives in the layout it was restored from: those blocks are freed
+		legacy_allocators.clear();
 		dirty = false;
 	}
 
@@ -608,6 +719,8 @@ private:
 	bool created = false;
 	//! The stream the index was last stored as, if any
 	unsafe_unique_ptr<FixedSizeAllocator> stream;
+	//! The allocators a C++ index type stored the index in, until it is written as a stream
+	vector<unsafe_unique_ptr<FixedSizeAllocator>> legacy_allocators;
 	IndexPointer stream_root;
 	//! The length of the stream; unknown for a stream that runs to the end of its chain
 	optional_idx stream_size;
@@ -1499,6 +1612,25 @@ DUCKDB_V2_ERROR duckdb_v2_index_info_get_reader(duckdb_v2_index_info_handle info
 	});
 }
 
+DUCKDB_V2_ERROR duckdb_v2_index_info_get_legacy_storage(duckdb_v2_index_info_handle info,
+                                                        duckdb_v2_index_legacy_storage_handle *storage,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(storage);
+	*storage = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &index_info = *Convert(info);
+		if (!index_info.can_set_state) {
+			throw duckdb::InvalidInputException(
+			    "The storage of a stored index can only be read by the create callback");
+		}
+		if (index_info.legacy_storage) {
+			index_info.legacy_storage->retrieved = true;
+			*storage = Convert(index_info.legacy_storage.get());
+		}
+	});
+}
+
 DUCKDB_V2_ERROR duckdb_v2_index_info_get_context(duckdb_v2_index_info_handle info, duckdb_v2_context_handle *context,
                                                  duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(info);
@@ -1536,6 +1668,34 @@ DUCKDB_V2_ERROR duckdb_v2_index_reader_read(duckdb_v2_index_reader_handle reader
 	return WithErrorHandler(err, [&]() {
 		*bytes_read = 0;
 		*bytes_read = Convert(reader)->Read(static_cast<duckdb::data_ptr_t>(buffer), buffer_size);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_index_legacy_storage_get_root(duckdb_v2_index_legacy_storage_handle storage, uint64_t *root,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(storage);
+	DUCKDB_CHECK_ARG(root);
+	return WithErrorHandler(err, [&]() { *root = Convert(storage)->GetRoot(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_index_legacy_storage_get_allocator_count(duckdb_v2_index_legacy_storage_handle storage,
+                                                                   idx_t *count, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(storage);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(storage)->GetAllocatorCount(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_index_legacy_storage_get_segment(duckdb_v2_index_legacy_storage_handle storage,
+                                                           idx_t allocator_index, uint64_t pointer, const void **data,
+                                                           idx_t *size, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(storage);
+	DUCKDB_CHECK_ARG(data);
+	DUCKDB_CHECK_ARG(size);
+	return WithErrorHandler(err, [&]() {
+		idx_t segment_size = 0;
+		auto segment = Convert(storage)->GetSegment(allocator_index, pointer, segment_size);
+		*data = segment;
+		*size = segment_size;
 	});
 }
 

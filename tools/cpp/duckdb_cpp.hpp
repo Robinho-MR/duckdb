@@ -125,6 +125,7 @@ class IndexScanInit;
 class IndexScan;
 class IndexWriter;
 class IndexReader;
+class LegacyIndexStorage;
 class VisitedIndex;
 struct IndexVisitFilter;
 class MacroFunction;
@@ -8553,6 +8554,12 @@ public:
 		/// The stream a stored index was written as by `Index::Serialize`, to restore it from, positioned at its
 		/// start; nullptr for an index that `CREATE INDEX` creates. Borrowed, valid only for the constructor.
 		auto GetReader() -> IndexReader *;
+		/// An index an earlier version of the index type stored through DuckDB's C++ index API in several
+		/// fixed-size allocators, which only following its stored pointers can read; nullptr for any other index.
+		/// DuckDB writes the restored index anew through `Index::Serialize` at the next checkpoint. When a stored
+		/// index has such a storage and the constructor does not fetch it, loading the index fails. Borrowed, valid
+		/// only for the constructor.
+		auto GetLegacyStorage() -> LegacyIndexStorage *;
 		/// The context of the statement that creates the index, or that first needs a stored one, e.g. to read a
 		/// setting. Borrowed, valid only for the constructor; it must not run SQL.
 		auto GetContext() -> Context &;
@@ -8576,6 +8583,8 @@ public:
 		void *user_data;
 		std::unique_ptr<IndexReader> reader;
 		bool reader_fetched = false;
+		std::unique_ptr<LegacyIndexStorage> legacy_storage;
+		bool legacy_storage_fetched = false;
 		std::optional<Context> context;
 	};
 };
@@ -8775,6 +8784,30 @@ private:
 	explicit IndexReader(void *reader);
 
 	void *reader;
+};
+
+/// An index an earlier version of an index type stored through DuckDB's C++ index API, given by
+/// `IndexType::CreateInput::GetLegacyStorage`. Each allocator holds segments of one size; a 64-bit pointer names a
+/// segment, its highest byte left to the index type. Borrowed, valid only for the constructor of the index, as are the
+/// segments it returns.
+class LegacyIndexStorage {
+	friend class IndexType::CreateInput;
+
+public:
+	/// The root pointer stored with the index, with the index type's bits in its highest byte; 0 when there is none.
+	auto GetRoot() const -> uint64_t;
+	/// The number of allocators, in the order the index type created them.
+	auto GetAllocatorCount() const -> idx_t;
+	/// The bytes of the segment `pointer` names in allocator `allocator_index`; the highest byte of the pointer is
+	/// ignored.
+	/// @throws InvalidInputException When `allocator_index` is out of range.
+	/// @throws IOException When the pointer names no segment of the allocator.
+	auto GetSegment(idx_t allocator_index, uint64_t pointer) const -> std::string_view;
+
+private:
+	explicit LegacyIndexStorage(void *storage);
+
+	void *storage;
 };
 
 /// An index of a user-defined index type: derive from it, and name the class in `IndexType::Create<INDEX>`. Never

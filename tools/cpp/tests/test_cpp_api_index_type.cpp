@@ -4,6 +4,10 @@
 #include "test_cpp_api.hpp"
 #include "test_helpers.hpp"
 
+#include "duckdb/execution/index/art/art.hpp"
+#include "duckdb/execution/index/index_type_set.hpp"
+#include "duckdb/main/config.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <optional>
@@ -887,4 +891,111 @@ TEST_CASE("Stable C++API: a stored index type", "[cpp_api]") {
 		shared.write_version = 1;
 		database.conn.Execute("DROP INDEX idx").Drain();
 	}
+}
+
+namespace {
+
+struct LegacyShared {
+	idx_t legacy_restores = 0;
+	idx_t restores = 0;
+	idx_t serializes = 0;
+	uint64_t root = 0;
+	idx_t allocator_count = 0;
+	idx_t root_segment_size = 0;
+};
+
+LegacyShared *legacy_shared = nullptr;
+
+// The allocator of an ART that holds the nodes a pointer of the given highest byte points to.
+idx_t ArtAllocator(uint64_t pointer) {
+	static constexpr idx_t ALLOCATORS[] = {idx_t(-1), 0, 1, 2, 3, 4, 5, idx_t(-1), 6, 7, 8};
+	auto type = (pointer >> 56) & 0x7F;
+	return type < sizeof(ALLOCATORS) / sizeof(ALLOCATORS[0]) ? ALLOCATORS[type] : idx_t(-1);
+}
+
+// Restores an index an ART stored under its name, as an index type of the C++ engine API would have: it only checks
+// the access to the storage and starts empty, as it cannot read an ART.
+class LegacyIndex : public Index {
+public:
+	explicit LegacyIndex(IndexType::CreateInput &input) : shared(*legacy_shared) {
+		auto legacy = input.GetLegacyStorage();
+		REQUIRE(input.GetLegacyStorage() == legacy);
+		if (legacy) {
+			REQUIRE(input.GetReader() == nullptr);
+			shared.legacy_restores++;
+			shared.root = legacy->GetRoot();
+			shared.allocator_count = legacy->GetAllocatorCount();
+			shared.root_segment_size = legacy->GetSegment(ArtAllocator(shared.root), shared.root).size();
+			REQUIRE_THROWS_MATCHES(legacy->GetSegment(shared.allocator_count, shared.root), Exception,
+			                       HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
+			REQUIRE_THROWS_MATCHES(legacy->GetSegment(0, 0x00000000FFFFFFF0ULL), Exception,
+			                       HasErrorCode(DUCKDB_V2_ERROR_IO_GENERAL));
+			return;
+		}
+		if (auto reader = input.GetReader()) {
+			shared.restores++;
+			REQUIRE(reader->ReadHeader() == 1);
+			count = reader->Read<uint64_t>();
+		}
+	}
+
+	auto Append(const DataChunk &keys, const Vector &) -> void override {
+		count += keys.GetRowCount();
+	}
+	auto Delete(const DataChunk &keys, const Vector &) -> void override {
+		count -= keys.GetRowCount();
+	}
+	auto Clear() -> void override {
+		count = 0;
+	}
+	auto Serialize(IndexWriter &writer) const -> void override {
+		shared.serializes++;
+		writer.WriteHeader(1);
+		writer.Write(count);
+	}
+
+	LegacyShared &shared;
+	uint64_t count = 0;
+};
+
+} // namespace
+
+TEST_CASE("Stable C++API: an index an index type of the engine API stored", "[cpp_api]") {
+	LegacyShared shared;
+	legacy_shared = &shared;
+	auto path = duckdb::TestCreatePath("cpp_api_legacy_index.db");
+	duckdb::DeleteDatabase(path);
+	{
+		// An ART under the name of the index type stores the index as an index type of the engine API does
+		duckdb::DuckDB db(path);
+		auto index_type = duckdb::ART::GetARTIndexType();
+		index_type.name = "cpp_legacy";
+		duckdb::DBConfig::GetConfig(*db.instance).GetIndexTypes().RegisterIndexType(index_type);
+		duckdb::Connection con(db);
+		REQUIRE_NO_FAIL(con.Query("CREATE TABLE tbl AS SELECT i::INTEGER AS i FROM range(1000) t(i)"));
+		REQUIRE_NO_FAIL(con.Query("CREATE INDEX idx ON tbl USING cpp_legacy (i)"));
+	}
+	{
+		Instance db(path);
+		auto index_type = IndexType::Create<LegacyIndex>(db.GetFactory(), "cpp_legacy");
+		db.Register(index_type);
+		auto conn = db.Connect();
+		conn.Execute("INSERT INTO tbl VALUES (-1)").Drain();
+		REQUIRE(shared.legacy_restores == 1);
+		REQUIRE(shared.root != 0);
+		REQUIRE(shared.allocator_count > 1);
+		REQUIRE(shared.root_segment_size > 0);
+		conn.Execute("CHECKPOINT").Drain();
+		REQUIRE(shared.serializes == 1);
+	}
+	{
+		Instance db(path);
+		auto index_type = IndexType::Create<LegacyIndex>(db.GetFactory(), "cpp_legacy");
+		db.Register(index_type);
+		auto conn = db.Connect();
+		conn.Execute("INSERT INTO tbl VALUES (-2)").Drain();
+		REQUIRE(shared.legacy_restores == 1);
+		REQUIRE(shared.restores == 1);
+	}
+	legacy_shared = nullptr;
 }
