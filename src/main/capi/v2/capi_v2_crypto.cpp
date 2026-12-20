@@ -4,6 +4,7 @@
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/no_destructor.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/database.hpp"
 
 namespace duckdb::capiv2 {
 
@@ -500,7 +501,7 @@ DUCKDB_V2_ERROR duckdb_v2_context_crypto_random_bytes(duckdb_v2_context_handle c
 	DUCKDB_CHECK_ARG(context);
 	DUCKDB_CHECK_ARG(data);
 	return WithErrorHandler(
-	    err, [&]() { CV2RandomBytes(DatabaseInstance::GetDatabase(Convert(context)->context), data, length); });
+	    err, [&]() { CV2RandomBytes(duckdb::DatabaseInstance::GetDatabase(Convert(context)->context), data, length); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_context_crypto_cipher_create(duckdb_v2_context_handle context, DUCKDB_V2_CRYPTO_CIPHER cipher,
@@ -512,7 +513,7 @@ DUCKDB_V2_ERROR duckdb_v2_context_crypto_cipher_create(duckdb_v2_context_handle 
 	DUCKDB_CHECK_ARG(stream);
 	*stream = nullptr;
 	return WithErrorHandler(err, [&]() {
-		auto &db = DatabaseInstance::GetDatabase(Convert(context)->context);
+		auto &db = duckdb::DatabaseInstance::GetDatabase(Convert(context)->context);
 		auto result = duckdb::make_uniq<CV2Cipher>(db, cipher, mode, key, key_length);
 		*stream = Convert(result.release());
 	});
