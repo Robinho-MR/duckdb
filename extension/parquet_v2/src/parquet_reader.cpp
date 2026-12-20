@@ -539,7 +539,7 @@ PrimitiveColumnReader::PrimitiveColumnReader(ParquetFile &file_p, const ParquetC
 	protocol = make_uniq<ThriftFileProtocol>(transport);
 	for (auto buffer : {&delta_lengths, &delta_suffixes, &module_buffer, &decrypted_header, &decrypted_body,
 	                    &page_buffer, &compressed_buffer, &decoded_buffer, &dictionary_page_buffer}) {
-		buffer->SetContextSlot(&active_context);
+		buffer->SetContextSlot(&active_context, small_buffers);
 	}
 }
 

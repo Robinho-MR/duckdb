@@ -22,30 +22,56 @@ constexpr idx_t DECODE_PADDING = 16;
 
 [[noreturn]] void ThrowOutOfBuffer();
 
+//! Accounts the plain allocations of the small buffers of a reader against memory_limit, with one reservation
+class SmallBufferAccount {
+public:
+	//! Changes the accounted bytes from `old_bytes` to `new_bytes`. Growing can fail with an out of memory error
+	void Change(const Context &context, idx_t old_bytes, idx_t new_bytes) {
+		const auto target = total - old_bytes + new_bytes;
+		if (!reservation) {
+			reservation.reset(new cxx::MemoryReservation(context.ReserveMemory(target)));
+		} else {
+			reservation->Resize(target);
+		}
+		total = target;
+	}
+
+private:
+	idx_t total = 0;
+	unique_ptr<cxx::MemoryReservation> reservation;
+};
+
 //! A reusable buffer whose contents are left uninitialized, so that a size from a corrupt file is not paid for in
 //! memory until the bytes are written. Only the DECODE_PADDING bytes past the end are zeroed. A large buffer is a
-//! buffer-managed block tagged PARQUET_READER, so it counts against memory_limit, allocated with the context the
-//! owner sets in its slot for the duration of a read.
+//! buffer-managed block tagged PARQUET_READER; a small one a plain allocation reserved through the owner's account.
+//! Either is allocated with the context the owner sets in its slot for the duration of a read.
 class DecodeBuffer {
 public:
-	//! Below this size a block costs more than its accounting is worth: such buffers are plain allocations
+	//! Below this size a block costs more than its evictability is worth: such buffers are plain allocations
 	static constexpr idx_t MANAGED_SIZE_THRESHOLD = 131072;
 
-	//! Where the context of the current read is found
-	void SetContextSlot(const Context *const *slot) {
+	//! Where the context of the current read is found, and the account of the small buffers. Both outlive the buffer
+	void SetContextSlot(const Context *const *slot, SmallBufferAccount &account_p) {
 		context_slot = slot;
+		account = &account_p;
 	}
 
 	//! Makes room for `size` bytes, discarding the contents
 	uint8_t *Resize(idx_t size) {
-		if (size >= MANAGED_SIZE_THRESHOLD && context_slot && *context_slot) {
-			heap.reset();
-			heap_capacity = 0;
-			current = managed.Resize(**context_slot, size + DECODE_PADDING);
+		const Context *context = context_slot ? *context_slot : nullptr;
+		if (size >= MANAGED_SIZE_THRESHOLD && context) {
+			ReleaseHeap(*context);
+			current = managed.Resize(*context, size + DECODE_PADDING);
 		} else {
 			managed.Reset();
 			if (!heap || size > heap_capacity) {
+				const auto old_bytes = heap ? heap_capacity + DECODE_PADDING : 0;
 				heap.reset();
+				if (context) {
+					// reserved before it is allocated, so a buffer over the limit fails before the memory is used
+					account->Change(*context, old_bytes, size + DECODE_PADDING);
+					accounted = size + DECODE_PADDING;
+				}
 				heap.reset(new uint8_t[size + DECODE_PADDING]);
 				heap_capacity = size;
 			}
@@ -59,9 +85,21 @@ public:
 	}
 
 private:
+	void ReleaseHeap(const Context &context) {
+		if (accounted) {
+			account->Change(context, accounted, 0);
+			accounted = 0;
+		}
+		heap.reset();
+		heap_capacity = 0;
+	}
+
 	const Context *const *context_slot = nullptr;
+	SmallBufferAccount *account = nullptr;
 	unique_ptr<uint8_t[]> heap;
 	idx_t heap_capacity = 0;
+	//! The bytes of heap reserved through the account
+	idx_t accounted = 0;
 	cxx::ManagedBuffer managed {cxx::MemoryTag::PARQUET_READER};
 	uint8_t *current = nullptr;
 };

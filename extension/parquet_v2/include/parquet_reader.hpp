@@ -203,6 +203,8 @@ private:
 	bool read_by_page = false;
 	//! The context of the read in progress, for the buffers to allocate with
 	const Context *active_context = nullptr;
+	//! The reservation of the small buffers of the reader, which only touch it when they resize
+	SmallBufferAccount small_buffers;
 
 	//! The state of the encryption of the column chunk: the ordinals its modules authenticate
 	bool encrypted = false;
