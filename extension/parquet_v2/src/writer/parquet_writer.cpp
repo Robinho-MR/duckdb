@@ -1152,14 +1152,16 @@ void ParquetWriter::PrepareRowGroup(cxx::ColumnDataCollection &buffer, PreparedR
 	result.fallback_filter_bytes_remaining = options.bloom_filter_fallback_size_threshold;
 	auto &states = result.states;
 
-	std::vector<cxx::LogicalType> types;
-	for (auto &type : options.sql_types) {
-		types.push_back(type.Get().Copy());
-	}
-	// the collection scans whole chunks, so each pass over a group of columns scans every column
+	// each pass scans only its own group of columns
 	auto scan = [&](idx_t begin, idx_t end,
 	                const std::function<void(idx_t col_idx, const ColumnInput &input)> &callback) {
-		auto shared = buffer.CreateSharedScanState();
+		std::vector<idx_t> column_ids;
+		std::vector<cxx::LogicalType> types;
+		for (idx_t col_idx = begin; col_idx < end; col_idx++) {
+			column_ids.push_back(col_idx);
+			types.push_back(options.sql_types[col_idx].Get().Copy());
+		}
+		auto shared = buffer.CreateSharedScanState(column_ids);
 		auto worker = buffer.CreateWorkerScanState();
 		cxx::DataChunk chunk(factory, types);
 		while (buffer.Scan(shared, worker, chunk)) {
@@ -1168,7 +1170,7 @@ void ParquetWriter::PrepareRowGroup(cxx::ColumnDataCollection &buffer, PreparedR
 				continue;
 			}
 			for (idx_t col_idx = begin; col_idx < end; col_idx++) {
-				auto vector = chunk.GetVector(col_idx);
+				auto vector = chunk.GetVector(col_idx - begin);
 				if (IsNestedType(options.sql_types[col_idx].id())) {
 					FlattenNested(vector);
 				}
