@@ -22,6 +22,31 @@ namespace {
 //===--------------------------------------------------------------------===//
 // variant_to_parquet_variant
 //===--------------------------------------------------------------------===//
+//! The types a VARIANT can be shredded on in the Parquet Variant encoding
+void VerifyShreddingType(const LogicalType &type) {
+	if (type.id() == LogicalTypeId::VARIANT) {
+		return;
+	}
+	if (!type.IsNested()) {
+		// these have no typed_value representation, or one that would lose their alias
+		if (type.HasAlias() || type.id() == LogicalTypeId::BIT || type.id() == LogicalTypeId::BIGNUM) {
+			throw BinderException("VARIANT cannot be shredded on type %s in Parquet", type.ToString());
+		}
+		return;
+	}
+	switch (type.id()) {
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::LIST:
+		for (auto &entry : LogicalType::GetNamedChildTypes(type)) {
+			VerifyShreddingType(entry.second);
+		}
+		return;
+	default:
+		throw BinderException("VARIANT can only be shredded on LIST/STRUCT/ANY/non-nested type, not %s",
+		                      type.ToString());
+	}
+}
+
 unique_ptr<FunctionData> BindToParquetVariant(BindScalarFunctionInput &input) {
 	auto &context = input.GetClientContext();
 	auto &bound_function = input.GetBoundFunction();
@@ -34,6 +59,7 @@ unique_ptr<FunctionData> BindToParquetVariant(BindScalarFunctionInput &input) {
 	// the shredding type is bound within the decimal width limit of the bind
 	const auto decimal_width_limit = input.GetDecimalWidthLimit();
 	auto shredded_type = TransformStringToLogicalType(type_str.GetValue<string>(), context, &decimal_width_limit);
+	VerifyShreddingType(shredded_type);
 	bound_function.SetReturnType(ParquetVariantConversion::GetParquetVariantType(shredded_type));
 	return nullptr;
 }

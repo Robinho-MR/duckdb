@@ -276,7 +276,7 @@ public:
 	                                          Allocator &allocator, DataChunk &buffer);
 
 	//! The Parquet Variant layout struct<metadata BLOB, value BLOB[, typed_value ...]>, with the 'typed_value' of
-	//! 'shredding' (none for no or a VARIANT 'shredding')
+	//! 'shredding' (none for no, a VARIANT or a NULL 'shredding')
 	DUCKDB_API static LogicalType GetParquetVariantType(optional_ptr<const LogicalType> shredding = nullptr);
 	//! The 'typed_value' column of shredded 'type': every OBJECT field and ARRAY element is a (value, typed_value)
 	DUCKDB_API static LogicalType TransformTypedValue(const LogicalType &type);

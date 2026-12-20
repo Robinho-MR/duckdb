@@ -27,7 +27,29 @@ SELECT variant_to_parquet_variant({'a': 1}::VARIANT, 'STRUCT(a INTEGER)')::STRUC
 statement error
 SELECT variant_to_parquet_variant(42::VARIANT, 'MAP(VARCHAR, INTEGER)')
 ----
-can't appear inside a 'typed_value' shredded type
+Binder Error: VARIANT can only be shredded on LIST/STRUCT/ANY/non-nested type, not MAP(VARCHAR, INTEGER)
+
+# types without a typed_value representation in Parquet
+statement error
+SELECT variant_to_parquet_variant(42::VARIANT, 'BIT')
+----
+Binder Error: VARIANT cannot be shredded on type BIT in Parquet
+
+statement error
+SELECT variant_to_parquet_variant(42::VARIANT, 'STRUCT(a BIGNUM)')
+----
+Binder Error: VARIANT cannot be shredded on type BIGNUM in Parquet
+
+# a NULL shredding type leaves the value unshredded, like VARIANT
+query I
+SELECT variant_to_parquet_variant(42::VARIANT, 'NULL') = variant_to_parquet_variant(42::VARIANT, 'VARIANT')
+----
+true
+
+query I
+SELECT variant_to_parquet_variant({'a': 1}::VARIANT, 'STRUCT(a NULL)')::STRUCT(metadata BLOB, "value" BLOB, typed_value STRUCT(a STRUCT("value" BLOB)))
+----
+{'metadata': '\\x01\\x01\\x00\\x01a', 'value': NULL, 'typed_value': {'a': {'value': 'TO_VERIFY'}}}
 
 # round trip, unshredded and shredded, with NULLs and values that do not match the shredded type
 statement ok

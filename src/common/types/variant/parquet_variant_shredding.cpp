@@ -449,7 +449,8 @@ LogicalType ParquetVariantConversion::GetParquetVariantType(optional_ptr<const L
 	child_list_t<LogicalType> children;
 	children.emplace_back("metadata", LogicalType::BLOB);
 	children.emplace_back("value", LogicalType::BLOB);
-	if (shredding && shredding->id() != LogicalTypeId::VARIANT) {
+	// a VARIANT or NULL shredding type leaves the values unshredded
+	if (shredding && shredding->id() != LogicalTypeId::VARIANT && shredding->id() != LogicalTypeId::SQLNULL) {
 		children.emplace_back("typed_value", TransformTypedValue(*shredding));
 	}
 	return LogicalType::STRUCT(std::move(children)).WithAlias("PARQUET_VARIANT");
