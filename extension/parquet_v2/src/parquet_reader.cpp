@@ -6,6 +6,7 @@
 
 #include "yyjson.hpp"
 
+#include <algorithm>
 #include <deque>
 
 namespace duckdb {
@@ -546,6 +547,7 @@ void PrimitiveColumnReader::BeginRowGroup(const RowGroup &row_group) {
 		                                  static_cast<unsigned long long>(schema.column_index));
 	}
 	chunk = &row_group.columns[schema.column_index];
+	offset_index = nullptr;
 	encrypted = file.GetMetadata().encrypted;
 	if (chunk->__isset.crypto_metadata && !encrypted) {
 		throw cxx::InvalidInputException("File is encrypted but no file crypto metadata is set");
@@ -703,51 +705,118 @@ const_data_ptr_t PrimitiveColumnReader::ReadPageBody(ColumnReadContext &read_con
 	return output;
 }
 
+bool PrimitiveColumnReader::ReadPage(ColumnReadContext &read_context) {
+	if (read_offset >= file.GetFileSize()) {
+		Throw<cxx::InvalidInputException>("Failed to read file \"%s\": the column chunk ends before its values",
+		                                  FilePath());
+	}
+	const auto header_offset = read_offset;
+	PageHeader page_header(*header_arena);
+	ReadPageHeader(read_context, page_header);
+	if (page_header.compressed_page_size < 0 || page_header.uncompressed_page_size < 0) {
+		Throw<cxx::InvalidInputException>("Failed to read file \"%s\": Page sizes must be >= 0", FilePath());
+	}
+	switch (page_header.type) {
+	case PageType::DATA_PAGE:
+	case PageType::DATA_PAGE_V2:
+		if (offset_index) {
+			VerifyPageAgainstOffsetIndex(header_offset, page_header);
+		}
+		PrepareDataPage(read_context, page_header);
+		return page_rows_available != 0;
+	case PageType::DICTIONARY_PAGE: {
+		auto body = ReadPageBody(read_context, page_header, dictionary_page_buffer);
+		if (body != dictionary_page_buffer.Data()) {
+			// the dictionary outlives the pages: keep a copy of what points into the prefetched chunk
+			const auto size = static_cast<idx_t>(page_header.uncompressed_page_size);
+			auto copy = dictionary_page_buffer.Resize(size);
+			std::memcpy(copy, body, size);
+			body = copy;
+		}
+		auto dictionary_size = page_header.dictionary_page_header.num_values;
+		if (dictionary_size < 0) {
+			Throw<cxx::InvalidInputException>(
+			    "Failed to read file \"%s\": Invalid dictionary page header (num_values < 0)", FilePath());
+		}
+		ByteBuffer buffer(body, static_cast<idx_t>(page_header.uncompressed_page_size));
+		plain_bit_pos = 0;
+		LoadDictionary(buffer, static_cast<idx_t>(dictionary_size));
+		has_dictionary = true;
+		return false;
+	}
+	default:
+		// index pages and unknown pages are skipped
+		read_offset += OnDiskPageSize(page_header);
+		return false;
+	}
+}
+
 void PrimitiveColumnReader::ReadNextPage(ColumnReadContext &read_context) {
-	while (true) {
-		if (read_offset >= file.GetFileSize()) {
-			Throw<cxx::InvalidInputException>("Failed to read file \"%s\": the column chunk ends before its values",
-			                                  FilePath());
-		}
-		PageHeader page_header(*header_arena);
-		ReadPageHeader(read_context, page_header);
-		if (page_header.compressed_page_size < 0 || page_header.uncompressed_page_size < 0) {
-			Throw<cxx::InvalidInputException>("Failed to read file \"%s\": Page sizes must be >= 0", FilePath());
-		}
-		switch (page_header.type) {
-		case PageType::DATA_PAGE:
-		case PageType::DATA_PAGE_V2:
-			PrepareDataPage(read_context, page_header);
-			if (page_rows_available == 0) {
-				continue;
-			}
-			return;
-		case PageType::DICTIONARY_PAGE: {
-			auto body = ReadPageBody(read_context, page_header, dictionary_page_buffer);
-			if (body != dictionary_page_buffer.Data()) {
-				// the dictionary outlives the pages: keep a copy of what points into the prefetched chunk
-				const auto size = static_cast<idx_t>(page_header.uncompressed_page_size);
-				auto copy = dictionary_page_buffer.Resize(size);
-				std::memcpy(copy, body, size);
-				body = copy;
-			}
-			auto dictionary_size = page_header.dictionary_page_header.num_values;
-			if (dictionary_size < 0) {
-				Throw<cxx::InvalidInputException>(
-				    "Failed to read file \"%s\": Invalid dictionary page header (num_values < 0)", FilePath());
-			}
-			ByteBuffer buffer(body, static_cast<idx_t>(page_header.uncompressed_page_size));
-			plain_bit_pos = 0;
-			LoadDictionary(buffer, static_cast<idx_t>(dictionary_size));
-			has_dictionary = true;
-			continue;
-		}
-		default:
-			// index pages and unknown pages are skipped
-			read_offset += OnDiskPageSize(page_header);
-			continue;
+	while (!ReadPage(read_context)) {
+	}
+}
+
+void PrimitiveColumnReader::VerifyPageAgainstOffsetIndex(idx_t header_offset, const PageHeader &page_header) const {
+	// the page index is only used for non-repeated columns, whose pages hold one value per row
+	auto &locations = *offset_index;
+	auto it =
+	    std::lower_bound(locations.begin(), locations.end(), header_offset,
+	                     [](const ParquetPageLocation &location, idx_t offset) { return location.offset < offset; });
+	if (it == locations.end() || it->offset != header_offset) {
+		return;
+	}
+	const auto page_idx = static_cast<idx_t>(it - locations.begin());
+	const auto index_rows = PageRowCount(locations, page_idx, static_cast<idx_t>(chunk->meta_data.num_values));
+	const auto page_values = page_header.type == PageType::DATA_PAGE
+	                             ? static_cast<idx_t>(page_header.data_page_header.num_values)
+	                             : static_cast<idx_t>(page_header.data_page_header_v2.num_values);
+	if (page_values != index_rows) {
+		Throw<cxx::InvalidInputException>(
+		    "Failed to read file \"%s\": the OffsetIndex of column \"%s\" is corrupt. Page %llu should hold %llu rows "
+		    "according to the index, but holds %llu values. The file can be read without its page index: SET "
+		    "parquet_use_page_index = false",
+		    FilePath(), schema.name, static_cast<unsigned long long>(page_idx),
+		    static_cast<unsigned long long>(index_rows), static_cast<unsigned long long>(page_values));
+	}
+}
+
+idx_t PrimitiveColumnReader::SkipPages(ColumnReadContext &read_context, idx_t count) {
+	if (!offset_index || page_rows_available != 0 || count == 0) {
+		// no page index, or still inside a page
+		return 0;
+	}
+	auto &locations = *offset_index;
+	while (read_offset < locations[0].offset) {
+		// read the dictionary page (and anything else in front of the first data page) before jumping
+		if (ReadPage(read_context)) {
+			// a data page where the OffsetIndex has none: leave the page index alone
+			return 0;
 		}
 	}
+	// a non-repeated column has one value per row: the value count tells the row the next page starts at
+	const auto chunk_rows = static_cast<idx_t>(chunk->meta_data.num_values);
+	const auto current_row = chunk_rows - rows_left_in_chunk;
+	const auto target_row = current_row + count;
+	if (target_row >= chunk_rows) {
+		// everything that is left is skipped: move past the last page
+		auto &last = locations.back();
+		read_offset = last.offset + last.compressed_page_size;
+		rows_left_in_chunk = 0;
+		return count;
+	}
+	// the last page that starts at or before the target row
+	auto it =
+	    std::upper_bound(locations.begin(), locations.end(), target_row,
+	                     [](idx_t row, const ParquetPageLocation &location) { return row < location.first_row_index; });
+	auto &target_page = *(it - 1);
+	if (target_page.first_row_index <= current_row) {
+		// the target lies in the page that starts here - read its header as usual
+		return 0;
+	}
+	read_offset = target_page.offset;
+	const auto skipped = target_page.first_row_index - current_row;
+	rows_left_in_chunk -= skipped;
+	return skipped;
 }
 
 const_data_ptr_t PrimitiveColumnReader::ReadModule(idx_t offset, idx_t &module_size) {

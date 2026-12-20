@@ -1,0 +1,635 @@
+#include "parquet_pruning.hpp"
+
+#include "parquet_statistics.hpp"
+
+#include <algorithm>
+
+namespace duckdb {
+namespace parquet_v2 {
+
+using cxx::Expression;
+using cxx::ExpressionType;
+using cxx::FilterPropagateResult;
+using cxx::TableFunction;
+
+namespace {
+
+//! A predicate over a single column of the scan
+struct ScanPredicate {
+	Expression expression;
+	//! The column of the file, or the virtual column, the predicate reads
+	idx_t column_id;
+};
+
+//! The column reference indexes an expression contains
+void GatherColumnReferences(const Expression &expression, vector<idx_t> &result) {
+	if (expression.GetType() == ExpressionType::BOUND_COLUMN_REF) {
+		auto index = expression.GetColumnIndex();
+		if (std::find(result.begin(), result.end(), index) == result.end()) {
+			result.push_back(index);
+		}
+		return;
+	}
+	for (idx_t i = 0; i < expression.GetChildCount(); i++) {
+		GatherColumnReferences(expression.GetChild(i), result);
+	}
+}
+
+bool GetBooleanSetting(Context &context, const char *name, bool default_value) {
+	auto option = context.GetConfig().TryGetOption(name);
+	if (!option || option->value.IsNull()) {
+		return default_value;
+	}
+	return option->value.Get<bool>();
+}
+
+bool RulesOut(FilterPropagateResult result) {
+	return result == FilterPropagateResult::ALWAYS_FALSE || result == FilterPropagateResult::FALSE_OR_NULL;
+}
+
+//===--------------------------------------------------------------------===//
+// Bloom filters
+//===--------------------------------------------------------------------===//
+bool IsBloomFilterColumn(const Expression &expression, ParquetBloomFilterHashStrategy hash_strategy) {
+	if (expression.GetType() == ExpressionType::BOUND_COLUMN_REF) {
+		return true;
+	}
+	if (hash_strategy != ParquetBloomFilterHashStrategy::NORMALIZED_INTERVAL_V1 ||
+	    expression.GetType() != ExpressionType::BOUND_FUNCTION || expression.GetChildCount() != 1 ||
+	    expression.GetFunctionName() != "normalized_interval") {
+		return false;
+	}
+	return expression.GetChild(0).GetType() == ExpressionType::BOUND_COLUMN_REF;
+}
+
+//! The constant an equality with the column compares to, if the expression is one
+std::optional<Value> GetBloomFilterConstant(const Expression &expression,
+                                            ParquetBloomFilterHashStrategy hash_strategy) {
+	auto type = expression.GetType();
+	if ((type != ExpressionType::COMPARE_EQUAL && type != ExpressionType::COMPARE_NOT_DISTINCT_FROM) ||
+	    expression.GetChildCount() != 2) {
+		return std::nullopt;
+	}
+	auto left = expression.GetChild(0);
+	auto right = expression.GetChild(1);
+	std::optional<Expression> column;
+	std::optional<Expression> constant;
+	if (IsBloomFilterColumn(left, hash_strategy) && right.GetType() == ExpressionType::VALUE_CONSTANT) {
+		column = std::move(left);
+		constant = std::move(right);
+	} else if (IsBloomFilterColumn(right, hash_strategy) && left.GetType() == ExpressionType::VALUE_CONSTANT) {
+		column = std::move(right);
+		constant = std::move(left);
+	} else {
+		return std::nullopt;
+	}
+	auto value = constant->GetConstantValue();
+	if (value.IsNull() || !(column->GetReturnType() == value.GetLogicalType())) {
+		return std::nullopt;
+	}
+	return value;
+}
+
+//! The candidates of an IN over the column, if the expression is one
+std::optional<vector<Value>> GetBloomFilterInConstants(const Expression &expression,
+                                                       ParquetBloomFilterHashStrategy hash_strategy) {
+	if (expression.GetType() != ExpressionType::COMPARE_IN || expression.GetChildCount() <= 1) {
+		return std::nullopt;
+	}
+	auto column = expression.GetChild(0);
+	if (!IsBloomFilterColumn(column, hash_strategy)) {
+		return std::nullopt;
+	}
+	auto column_type = column.GetReturnType();
+	vector<Value> result;
+	for (idx_t i = 1; i < expression.GetChildCount(); i++) {
+		auto child = expression.GetChild(i);
+		if (child.GetType() != ExpressionType::VALUE_CONSTANT) {
+			return std::nullopt;
+		}
+		auto value = child.GetConstantValue();
+		if (!value.IsNull() && !(column_type == value.GetLogicalType())) {
+			return std::nullopt;
+		}
+		result.push_back(std::move(value));
+	}
+	return result;
+}
+
+bool HasBloomFilterConstants(const Expression &expression, ParquetBloomFilterHashStrategy hash_strategy) {
+	if (GetBloomFilterConstant(expression, hash_strategy) || GetBloomFilterInConstants(expression, hash_strategy)) {
+		return true;
+	}
+	switch (expression.GetType()) {
+	case ExpressionType::CONJUNCTION_AND:
+		for (idx_t i = 0; i < expression.GetChildCount(); i++) {
+			if (HasBloomFilterConstants(expression.GetChild(i), hash_strategy)) {
+				return true;
+			}
+		}
+		return false;
+	case ExpressionType::CONJUNCTION_OR:
+		for (idx_t i = 0; i < expression.GetChildCount(); i++) {
+			if (!HasBloomFilterConstants(expression.GetChild(i), hash_strategy)) {
+				return false;
+			}
+		}
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool ApplyBloomFilter(const Expression &expression, const ParquetBloomFilter &bloom_filter,
+                      const ParquetColumnSchema &schema, ParquetBloomFilterHashStrategy hash_strategy) {
+	if (auto constant = GetBloomFilterConstant(expression, hash_strategy)) {
+		return BloomFilterExcludes(bloom_filter, schema, hash_strategy, *constant);
+	}
+	if (auto constants = GetBloomFilterInConstants(expression, hash_strategy)) {
+		// an IN is ruled out only when every candidate is absent
+		for (auto &constant : *constants) {
+			if (!constant.IsNull() && !BloomFilterExcludes(bloom_filter, schema, hash_strategy, constant)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	switch (expression.GetType()) {
+	case ExpressionType::CONJUNCTION_AND:
+		for (idx_t i = 0; i < expression.GetChildCount(); i++) {
+			if (ApplyBloomFilter(expression.GetChild(i), bloom_filter, schema, hash_strategy)) {
+				return true;
+			}
+		}
+		return false;
+	case ExpressionType::CONJUNCTION_OR:
+		for (idx_t i = 0; i < expression.GetChildCount(); i++) {
+			if (!ApplyBloomFilter(expression.GetChild(i), bloom_filter, schema, hash_strategy)) {
+				return false;
+			}
+		}
+		return true;
+	default:
+		return false;
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// Page index
+//===--------------------------------------------------------------------===//
+bool HasColumnIndex(const duckdb_parquet::ColumnChunk &column_chunk) {
+	return column_chunk.__isset.column_index_offset && column_chunk.__isset.column_index_length &&
+	       column_chunk.column_index_offset > 0 && column_chunk.column_index_length > 0;
+}
+
+bool HasOffsetIndex(const duckdb_parquet::ColumnChunk &column_chunk) {
+	return column_chunk.__isset.offset_index_offset && column_chunk.__isset.offset_index_length &&
+	       column_chunk.offset_index_offset > 0 && column_chunk.offset_index_length > 0;
+}
+
+void ValidateIndexLocation(const ThriftFileTransport &transport, int64_t offset, int32_t length,
+                           const char *index_name) {
+	if (offset < 0 || length <= 0 || static_cast<idx_t>(offset) + static_cast<idx_t>(length) > transport.GetSize()) {
+		Throw<cxx::InvalidInputException>(
+		    "Parquet file is corrupt: %s at offset %lld with length %d lies outside the file", index_name,
+		    static_cast<long long>(offset), length);
+	}
+}
+
+bool OffsetIndexIsValid(const duckdb_parquet::OffsetIndex &offset_index, idx_t row_group_num_rows, idx_t file_size,
+                        const duckdb_parquet::ColumnChunk &column_chunk) {
+	auto &locations = offset_index.page_locations;
+	if (locations.empty() || locations[0].first_row_index != 0 || !column_chunk.__isset.meta_data) {
+		return false;
+	}
+	// every page has to lie inside the byte range of its own column chunk
+	auto &meta = column_chunk.meta_data;
+	int64_t chunk_begin = meta.data_page_offset;
+	if (meta.__isset.dictionary_page_offset && meta.dictionary_page_offset >= 4) {
+		chunk_begin = std::min(chunk_begin, meta.dictionary_page_offset);
+	}
+	if (chunk_begin < 0 || meta.total_compressed_size < 0) {
+		return false;
+	}
+	const auto chunk_end = static_cast<idx_t>(chunk_begin) + static_cast<idx_t>(meta.total_compressed_size);
+	for (idx_t page_idx = 0; page_idx < locations.size(); page_idx++) {
+		auto &location = locations[page_idx];
+		if (location.offset <= 0 || location.compressed_page_size <= 0 || location.first_row_index < 0) {
+			return false;
+		}
+		const auto offset = static_cast<idx_t>(location.offset);
+		const auto end = offset + static_cast<idx_t>(location.compressed_page_size);
+		if (end > file_size || offset < static_cast<idx_t>(chunk_begin) || end > chunk_end) {
+			return false;
+		}
+		if (static_cast<idx_t>(location.first_row_index) >= row_group_num_rows) {
+			return false;
+		}
+		if (page_idx > 0) {
+			// pages are stored in row order, so both the rows and the bytes have to increase
+			auto &previous = locations[page_idx - 1];
+			if (location.first_row_index <= previous.first_row_index) {
+				return false;
+			}
+			if (offset < static_cast<idx_t>(previous.offset) + static_cast<idx_t>(previous.compressed_page_size)) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+bool ColumnIndexIsValid(const duckdb_parquet::ColumnIndex &column_index, idx_t page_count) {
+	if (column_index.null_pages.size() != page_count || column_index.min_values.size() != page_count ||
+	    column_index.max_values.size() != page_count) {
+		return false;
+	}
+	return !column_index.__isset.null_counts || column_index.null_counts.size() == page_count;
+}
+
+ParquetOffsetIndex ConvertOffsetIndex(const duckdb_parquet::OffsetIndex &offset_index) {
+	ParquetOffsetIndex result;
+	for (auto &location : offset_index.page_locations) {
+		result.push_back({static_cast<idx_t>(location.offset), static_cast<idx_t>(location.compressed_page_size),
+		                  static_cast<idx_t>(location.first_row_index)});
+	}
+	return result;
+}
+
+//! Which pages of a column chunk may hold a row the predicates of the column match
+vector<bool> FilterPages(Context &context, const ParquetColumnSchema &schema,
+                         const duckdb_parquet::ColumnIndex &column_index, const vector<const Expression *> &predicates,
+                         const ParquetOptions &options, bool can_have_nan) {
+	auto &factory = context.GetFactory();
+	const auto page_count = column_index.null_pages.size();
+	vector<bool> result(page_count, true);
+	const bool has_null_count = column_index.__isset.null_counts;
+	for (idx_t page_idx = 0; page_idx < page_count; page_idx++) {
+		StatsFields fields;
+		if (column_index.null_pages[page_idx]) {
+			// a page that holds only NULL values
+			fields.emplace_back("has_null", Value::Create(factory, true));
+			fields.emplace_back("has_no_null", Value::Create(factory, false));
+		} else {
+			// the bounds of a page are stored like the bounds of a column chunk, but may be truncated
+			ParquetStatsBounds bounds;
+			bounds.min_value = string(column_index.min_values[page_idx]);
+			bounds.max_value = string(column_index.max_values[page_idx]);
+			if (has_null_count) {
+				bounds.null_count = column_index.null_counts[page_idx];
+			}
+			fields = TransformParquetStatistics(factory, schema, bounds, options, can_have_nan, nullptr);
+			if (has_null_count && column_index.null_counts[page_idx] == 0) {
+				fields.emplace_back("has_null", Value::Create(factory, false));
+			}
+		}
+		auto stats = ToStats(factory, schema, RowGroupColumnStats {Value::CreateStruct(factory, fields), false});
+		for (auto predicate : predicates) {
+			if (RulesOut(predicate->CheckStatistics(context, stats))) {
+				result[page_idx] = false;
+				break;
+			}
+		}
+	}
+	return result;
+}
+
+vector<ParquetRowRange> PagesToRowRanges(const ParquetOffsetIndex &offset_index, const vector<bool> &page_may_match,
+                                         idx_t row_group_num_rows) {
+	vector<ParquetRowRange> result;
+	for (idx_t page_idx = 0; page_idx < offset_index.size(); page_idx++) {
+		if (!page_may_match[page_idx]) {
+			continue;
+		}
+		const auto begin = offset_index[page_idx].first_row_index;
+		const auto end = begin + PageRowCount(offset_index, page_idx, row_group_num_rows);
+		if (!result.empty() && result.back().end == begin) {
+			// consecutive pages form one range
+			result.back().end = end;
+		} else {
+			result.push_back({begin, end});
+		}
+	}
+	return result;
+}
+
+vector<ParquetRowRange> IntersectRowRanges(const vector<ParquetRowRange> &left, const vector<ParquetRowRange> &right) {
+	vector<ParquetRowRange> result;
+	idx_t left_idx = 0;
+	idx_t right_idx = 0;
+	while (left_idx < left.size() && right_idx < right.size()) {
+		auto &l = left[left_idx];
+		auto &r = right[right_idx];
+		const auto begin = std::max(l.begin, r.begin);
+		const auto end = std::min(l.end, r.end);
+		if (begin < end) {
+			result.push_back({begin, end});
+		}
+		// advance the range that ends first
+		if (l.end < r.end) {
+			left_idx++;
+		} else {
+			right_idx++;
+		}
+	}
+	return result;
+}
+
+//! The leaf column chunks a column of the file reads
+void GatherColumnChunks(const ParquetColumnSchema &schema, vector<idx_t> &result) {
+	if (schema.children.empty()) {
+		result.push_back(schema.column_index);
+		return;
+	}
+	for (auto &child : schema.children) {
+		GatherColumnChunks(child, result);
+	}
+}
+
+//! The predicates of a column whose pages the page index describes
+struct PageIndexColumn {
+	const ParquetColumnSchema *schema;
+	vector<const Expression *> predicates;
+};
+
+//! Rules out the pages of a row group the page index proves hold no match (PreparePageIndex)
+void PlanPageIndex(Context &context, ParquetFile &file, const ParquetOptions &options,
+                   const duckdb_parquet::RowGroup &group, const vector<PageIndexColumn> &filter_columns,
+                   const vector<idx_t> &scanned_column_chunks, ParquetRowGroupPlan &plan) {
+	const auto row_group_num_rows = static_cast<idx_t>(group.num_rows);
+	auto transport = file.CreateTransport();
+	auto &trans = *transport;
+	ThriftFileProtocol protocol(transport);
+	const auto file_size = trans.GetSize();
+
+	vector<const PageIndexColumn *> indexed_columns;
+	idx_t column_index_begin = std::numeric_limits<idx_t>::max();
+	idx_t column_index_end = 0;
+	for (auto &filter_column : filter_columns) {
+		auto &column_chunk = group.columns[filter_column.schema->column_index];
+		if (!HasColumnIndex(column_chunk) || !HasOffsetIndex(column_chunk)) {
+			continue;
+		}
+		const auto begin = static_cast<idx_t>(column_chunk.column_index_offset);
+		column_index_begin = std::min(column_index_begin, begin);
+		column_index_end = std::max(column_index_end, begin + static_cast<idx_t>(column_chunk.column_index_length));
+		indexed_columns.push_back(&filter_column);
+	}
+	if (indexed_columns.empty()) {
+		return;
+	}
+	idx_t offset_index_end = 0;
+	for (auto column_chunk_idx : scanned_column_chunks) {
+		auto &column_chunk = group.columns[column_chunk_idx];
+		if (HasOffsetIndex(column_chunk)) {
+			offset_index_end = std::max(offset_index_end, static_cast<idx_t>(column_chunk.offset_index_offset) +
+			                                                  static_cast<idx_t>(column_chunk.offset_index_length));
+		}
+	}
+	if (column_index_end > file_size || offset_index_end > file_size) {
+		Throw<cxx::InvalidInputException>(
+		    "Failed to read file \"%s\": metadata is corrupt. Page index lies outside the file", file.GetPath());
+	}
+	trans.Prefetch(column_index_begin, column_index_end - column_index_begin);
+
+	duckdb_parquet::ParquetArena arena;
+	vector<vector<bool>> page_may_match(indexed_columns.size());
+	bool any_page_pruned = false;
+	for (idx_t i = 0; i < indexed_columns.size(); i++) {
+		auto &schema = *indexed_columns[i]->schema;
+		auto &column_chunk = group.columns[schema.column_index];
+		duckdb_parquet::ColumnIndex column_index(arena);
+		ValidateIndexLocation(trans, column_chunk.column_index_offset, column_chunk.column_index_length, "ColumnIndex");
+		trans.SetLocation(static_cast<idx_t>(column_chunk.column_index_offset));
+		column_index.read(&protocol);
+		if (!ColumnIndexIsValid(column_index, column_index.null_pages.size())) {
+			continue;
+		}
+		bool can_have_nan = options.can_have_nan;
+		if (column_chunk.__isset.meta_data && column_chunk.meta_data.__isset.statistics) {
+			can_have_nan =
+			    StatsCanHaveNaN(ParquetStatsBounds::FromStatistics(column_chunk.meta_data.statistics), can_have_nan);
+		}
+		page_may_match[i] =
+		    FilterPages(context, schema, column_index, indexed_columns[i]->predicates, options, can_have_nan);
+		for (auto may_match : page_may_match[i]) {
+			any_page_pruned = any_page_pruned || !may_match;
+		}
+	}
+	trans.ClearPrefetch();
+	if (!any_page_pruned) {
+		// every page may match: the OffsetIndex is not needed
+		return;
+	}
+
+	for (auto column_chunk_idx : scanned_column_chunks) {
+		auto &column_chunk = group.columns[column_chunk_idx];
+		if (!HasOffsetIndex(column_chunk) || plan.offset_indexes.count(column_chunk_idx)) {
+			continue;
+		}
+		duckdb_parquet::OffsetIndex offset_index(arena);
+		ValidateIndexLocation(trans, column_chunk.offset_index_offset, column_chunk.offset_index_length, "OffsetIndex");
+		trans.SetLocation(static_cast<idx_t>(column_chunk.offset_index_offset));
+		offset_index.read(&protocol);
+		if (!OffsetIndexIsValid(offset_index, row_group_num_rows, file_size, column_chunk)) {
+			continue;
+		}
+		plan.offset_indexes.emplace(column_chunk_idx, ConvertOffsetIndex(offset_index));
+	}
+
+	// the rows that may match are the rows of the pages that may match, intersected over the filter columns
+	bool first = true;
+	vector<ParquetRowRange> row_ranges;
+	for (idx_t i = 0; i < indexed_columns.size(); i++) {
+		auto entry = plan.offset_indexes.find(indexed_columns[i]->schema->column_index);
+		if (entry == plan.offset_indexes.end() || page_may_match[i].size() != entry->second.size()) {
+			continue;
+		}
+		auto column_ranges = PagesToRowRanges(entry->second, page_may_match[i], row_group_num_rows);
+		row_ranges = first ? std::move(column_ranges) : IntersectRowRanges(row_ranges, column_ranges);
+		first = false;
+	}
+	if (first) {
+		plan.offset_indexes.clear();
+		return;
+	}
+	idx_t rows_kept = 0;
+	for (auto &range : row_ranges) {
+		rows_kept += range.end - range.begin;
+	}
+	if (rows_kept == row_group_num_rows) {
+		plan.offset_indexes.clear();
+		return;
+	}
+	plan.rows_skipped_by_pages = row_group_num_rows - rows_kept;
+	if (row_ranges.empty()) {
+		// no page of the row group can hold a match
+		plan.skip = true;
+		plan.offset_indexes.clear();
+		return;
+	}
+	plan.row_ranges = std::move(row_ranges);
+	plan.page_index_active = true;
+}
+
+} // namespace
+
+idx_t PageRowCount(const ParquetOffsetIndex &offset_index, idx_t page_idx, idx_t chunk_rows) {
+	const auto begin = offset_index[page_idx].first_row_index;
+	const auto end = page_idx + 1 < offset_index.size() ? offset_index[page_idx + 1].first_row_index : chunk_rows;
+	return end - begin;
+}
+
+std::shared_ptr<const ParquetScanPlan> PlanParquetScan(TableFunction::FilterPushdownInput &input, ParquetFile &file,
+                                                       const ParquetOptions &options) {
+	auto &context = input.GetContext();
+	auto &factory = context.GetFactory();
+	auto &columns = file.GetRootSchema().children;
+	vector<ScanPredicate> predicates;
+	for (idx_t i = 0; i < input.GetFilterCount(); i++) {
+		auto expression = input.GetFilter(i);
+		vector<idx_t> references;
+		GatherColumnReferences(expression, references);
+		if (references.size() != 1) {
+			continue;
+		}
+		auto column_id = input.GetColumnIndex(references[0]);
+		if (TableFunction::IsVirtualColumn(column_id)) {
+			if (TableFunction::IsCustomVirtualColumn(column_id) ||
+			    TableFunction::GetVirtualColumn(column_id) != TableFunction::VirtualColumn::FILE_ROW_NUMBER) {
+				continue;
+			}
+		} else if (column_id >= columns.size()) {
+			continue;
+		}
+		predicates.push_back({std::move(expression), column_id});
+	}
+	if (predicates.empty()) {
+		return nullptr;
+	}
+	// the leaf column chunks the scan reads
+	vector<idx_t> scanned_column_chunks;
+	for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+		auto column_id = input.GetColumnIndex(i);
+		if (!TableFunction::IsVirtualColumn(column_id) && column_id < columns.size()) {
+			GatherColumnChunks(columns[column_id], scanned_column_chunks);
+		}
+	}
+	const bool use_page_index =
+	    GetBooleanSetting(context, "parquet_use_page_index", true) && !file.GetMetadata().encrypted;
+	const auto interval_bloom_filter_version = file.GetIntervalBloomFilterVersion();
+
+	auto &metadata = file.GetFileMetadata();
+	auto plan = std::make_shared<ParquetScanPlan>();
+	plan->row_groups.resize(metadata.row_groups.size());
+	idx_t first_row = 0;
+	for (idx_t row_group_idx = 0; row_group_idx < metadata.row_groups.size(); row_group_idx++) {
+		auto &group = metadata.row_groups[row_group_idx];
+		auto &row_group_plan = plan->row_groups[row_group_idx];
+		const auto row_group_first_row = first_row;
+		if (group.num_rows <= 0) {
+			continue;
+		}
+		first_row += static_cast<idx_t>(group.num_rows);
+		// the statistics of every filter column first
+		vector<FilterPropagateResult> results;
+		std::unordered_map<idx_t, std::optional<cxx::Stats>> column_stats;
+		for (auto &predicate : predicates) {
+			auto entry = column_stats.find(predicate.column_id);
+			if (entry == column_stats.end()) {
+				std::optional<cxx::Stats> stats;
+				if (TableFunction::IsVirtualColumn(predicate.column_id)) {
+					stats = GetRowNumberStats(factory, row_group_first_row, first_row);
+				} else {
+					auto &schema = columns[predicate.column_id];
+					if (auto row_group_stats = GetRowGroupColumnStats(factory, schema, group, options)) {
+						stats = ToStats(factory, schema, *row_group_stats);
+					}
+				}
+				entry = column_stats.emplace(predicate.column_id, std::move(stats)).first;
+			}
+			auto result = entry->second ? predicate.expression.CheckStatistics(context, *entry->second)
+			                            : FilterPropagateResult::NO_PRUNING_POSSIBLE;
+			if (RulesOut(result)) {
+				row_group_plan.skip = true;
+				break;
+			}
+			results.push_back(result);
+		}
+		if (row_group_plan.skip) {
+			continue;
+		}
+		// then the bloom filters of the columns the statistics could not rule out
+		for (idx_t i = 0; i < predicates.size() && !row_group_plan.skip; i++) {
+			auto &predicate = predicates[i];
+			if (results[i] != FilterPropagateResult::NO_PRUNING_POSSIBLE ||
+			    TableFunction::IsVirtualColumn(predicate.column_id)) {
+				continue;
+			}
+			auto &schema = columns[predicate.column_id];
+			if (schema.schema_type != ParquetColumnSchemaType::COLUMN || !schema.children.empty() ||
+			    schema.column_index >= group.columns.size()) {
+				continue;
+			}
+			if (schema.TypeId() == LogicalTypeId::VARCHAR &&
+			    options.utf8_validation != ParquetUtf8Validation::STRICT_UTF8) {
+				// a repaired value is not the value the bloom filter hashed
+				continue;
+			}
+			auto hash_strategy = GetBloomFilterHashStrategy(schema, interval_bloom_filter_version);
+			if (!hash_strategy || !HasBloomFilterConstants(predicate.expression, *hash_strategy)) {
+				continue;
+			}
+			auto &column_chunk = group.columns[schema.column_index];
+			if (!column_chunk.__isset.meta_data) {
+				continue;
+			}
+			auto bloom_filter = ReadBloomFilter(&context, file, column_chunk.meta_data, group.ordinal,
+			                                    static_cast<int16_t>(schema.column_index));
+			if (bloom_filter && ApplyBloomFilter(predicate.expression, *bloom_filter, schema, *hash_strategy)) {
+				row_group_plan.skip = true;
+			}
+		}
+		if (row_group_plan.skip || !use_page_index) {
+			continue;
+		}
+		// the statistics could not rule the row group out - the page index may still rule out pages
+		vector<PageIndexColumn> filter_columns;
+		for (auto &predicate : predicates) {
+			if (TableFunction::IsVirtualColumn(predicate.column_id)) {
+				continue;
+			}
+			auto &schema = columns[predicate.column_id];
+			if (schema.schema_type != ParquetColumnSchemaType::COLUMN || !schema.children.empty() ||
+			    schema.max_repeat != 0 || schema.column_index >= group.columns.size()) {
+				continue;
+			}
+			auto entry = std::find_if(filter_columns.begin(), filter_columns.end(),
+			                          [&](const PageIndexColumn &column) { return column.schema == &schema; });
+			if (entry == filter_columns.end()) {
+				filter_columns.push_back({&schema, {}});
+				entry = filter_columns.end() - 1;
+			}
+			entry->predicates.push_back(&predicate.expression);
+		}
+		if (filter_columns.empty()) {
+			continue;
+		}
+		try {
+			PlanPageIndex(context, file, options, group, filter_columns, scanned_column_chunks, row_group_plan);
+		} catch (const cxx::InterruptException &) {
+			throw;
+		} catch (const cxx::OutOfMemoryException &) {
+			throw;
+		} catch (const cxx::InternalException &) {
+			throw;
+		} catch (std::exception &) {
+			// a page index that cannot be read or evaluated is ignored: the row group is read as if it had none
+			row_group_plan = ParquetRowGroupPlan();
+		}
+	}
+	return plan;
+}
+
+} // namespace parquet_v2
+} // namespace duckdb

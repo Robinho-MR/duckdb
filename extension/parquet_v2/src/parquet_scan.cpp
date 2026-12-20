@@ -1,9 +1,12 @@
 #include "parquet_scan.hpp"
 
 #include "parquet_crypto.hpp"
+#include "parquet_pruning.hpp"
 #include "parquet_reader.hpp"
+#include "parquet_statistics.hpp"
 
 #include <atomic>
+#include <mutex>
 
 namespace duckdb {
 namespace parquet_v2 {
@@ -16,6 +19,12 @@ namespace {
 //===--------------------------------------------------------------------===//
 // Bind
 //===--------------------------------------------------------------------===//
+//! What the predicates of a scan rule out of its file, planned when they are offered as the scan starts
+struct ParquetScanPlanSlot {
+	std::mutex lock;
+	std::shared_ptr<const ParquetScanPlan> plan;
+};
+
 //! The file a call reads, and how
 struct ParquetScanBindData {
 	explicit ParquetScanBindData(Context &context) : options(context) {
@@ -25,6 +34,7 @@ struct ParquetScanBindData {
 	string path;
 	std::shared_ptr<ParquetFile> file;
 	idx_t row_count = 0;
+	std::shared_ptr<ParquetScanPlanSlot> plan = std::make_shared<ParquetScanPlanSlot>();
 };
 
 //! The named parameters of a scan, as the multi-file reader passes them to every file it reads
@@ -59,6 +69,9 @@ string GetString(const Value &value) {
 void ParseOptions(TableFunction::BindInput &input, ParquetOptions &options) {
 	if (auto value = GetNamedArgument(input, "binary_as_string")) {
 		options.binary_as_string = value->Get<bool>();
+	}
+	if (auto value = GetNamedArgument(input, "can_have_nan")) {
+		options.can_have_nan = value->Get<bool>();
 	}
 	if (auto value = GetNamedArgument(input, "encryption_config")) {
 		options.footer_key = ParseEncryptionConfig(input.GetContext(), *value);
@@ -143,9 +156,10 @@ void ParquetScanBind(TableFunction::BindInput &input) {
 //===--------------------------------------------------------------------===//
 struct ParquetScanGlobalState {
 	ParquetScanGlobalState(std::shared_ptr<ParquetFile> file_p, vector<idx_t> column_ids_p,
-	                       vector<idx_t> row_group_first_row_p, idx_t total_rows_p)
+	                       vector<idx_t> row_group_first_row_p, idx_t total_rows_p,
+	                       std::shared_ptr<const ParquetScanPlan> plan_p)
 	    : file(std::move(file_p)), column_ids(std::move(column_ids_p)),
-	      row_group_first_row(std::move(row_group_first_row_p)), total_rows(total_rows_p) {
+	      row_group_first_row(std::move(row_group_first_row_p)), total_rows(total_rows_p), plan(std::move(plan_p)) {
 	}
 
 	std::shared_ptr<ParquetFile> file;
@@ -158,6 +172,8 @@ struct ParquetScanGlobalState {
 	std::atomic<idx_t> row_groups_scanned_unreported {0};
 	std::atomic<idx_t> bytes_scanned_unreported {0};
 	idx_t total_rows = 0;
+	//! What the predicates rule out, nullptr when nothing is ruled out
+	std::shared_ptr<const ParquetScanPlan> plan;
 };
 
 struct ParquetScanLocalState {
@@ -166,7 +182,12 @@ struct ParquetScanLocalState {
 
 	//! The reader of each column of the output chunk, nullptr for a virtual column
 	vector<unique_ptr<ColumnReader>> readers;
+	//! What rows that are skipped without jumping over their pages are read into
+	std::optional<cxx::DataChunk> scratch;
 	PageDecompressor decompressor;
+	//! The page index plan of the claimed row group, nullptr when it reads every row
+	const ParquetRowGroupPlan *row_group_plan = nullptr;
+	idx_t row_range = 0;
 	//! The row group this thread claimed
 	idx_t row_group = 0;
 	idx_t rows_left = 0;
@@ -204,8 +225,42 @@ void ParquetScanInitGlobal(TableFunction::InitGlobalInput &input) {
 		first_row += row_group.num_rows < 0 ? 0 : static_cast<idx_t>(row_group.num_rows);
 	}
 	input.SetMaxThreads(std::max<idx_t>(row_groups.size(), 1));
+	std::shared_ptr<const ParquetScanPlan> plan;
+	{
+		std::lock_guard<std::mutex> guard(bind_data.plan->lock);
+		plan = std::move(bind_data.plan->plan);
+	}
 	input.SetGlobalState<ParquetScanGlobalState>(bind_data.file, std::move(column_ids), std::move(row_group_first_row),
-	                                             first_row);
+	                                             first_row, std::move(plan));
+}
+
+//! Plans which row groups and pages the predicates of the scan rule out, as the scan of the file starts
+void ParquetScanFilterPushdown(TableFunction::FilterPushdownInput &input) {
+	auto &bind_data = input.GetBindData<ParquetScanBindData>();
+	auto plan = PlanParquetScan(input, *bind_data.file, bind_data.options);
+	std::lock_guard<std::mutex> guard(bind_data.plan->lock);
+	bind_data.plan->plan = std::move(plan);
+}
+
+//! Logs an event of the scan the way the C++ reader logs it: a PhysicalOperator entry of the ParquetReader class
+void LogScanEvent(Context &context, const char *event, const vector<std::pair<string, string>> &info) {
+	auto &factory = context.GetFactory();
+	auto varchar = factory.CreateType(LogicalTypeId::VARCHAR);
+	auto text = [&](const string &value) {
+		return Value::Create(factory, varchar_t(value));
+	};
+	vector<std::pair<Value, Value>> entries;
+	for (auto &entry : info) {
+		entries.emplace_back(text(entry.first), text(entry.second));
+	}
+	vector<std::pair<string, Value>> fields;
+	fields.emplace_back("operator_type", text("TABLE_SCAN"));
+	fields.emplace_back("parameters", Value::CreateMap(factory, varchar, varchar));
+	fields.emplace_back("class", text("ParquetReader"));
+	fields.emplace_back("event", text(event));
+	fields.emplace_back("info", entries.empty() ? Value::CreateMap(factory, varchar, varchar)
+	                                            : Value::CreateMap(factory, entries));
+	context.Log(cxx::LogLevel::LOG_DEBUG, Value::CreateStruct(factory, fields).ToText(), "PhysicalOperator");
 }
 
 void ParquetScanInitLocal(TableFunction::InitLocalInput &input) {
@@ -219,6 +274,17 @@ void ParquetScanInitLocal(TableFunction::InitLocalInput &input) {
 		}
 		state.readers.push_back(CreateColumnReader(input.GetContext(), *global.file,
 		                                           GetColumnSchema(*global.file, column_id), bind_data.options));
+	}
+	if (global.plan) {
+		// rows the page index rules out are read into a scratch chunk where their pages cannot be jumped over
+		auto &factory = input.GetContext().GetFactory();
+		vector<LogicalType> types;
+		for (auto column_id : global.column_ids) {
+			types.push_back(TableFunction::IsVirtualColumn(column_id)
+			                    ? factory.CreateType(LogicalTypeId::BIGINT)
+			                    : GetColumnSchema(*global.file, column_id).GetType().Copy());
+		}
+		state.scratch.emplace(factory, types);
 	}
 	input.SetLocalState<ParquetScanLocalState>(std::move(state));
 }
@@ -242,10 +308,28 @@ void ParquetScanClaimBatch(TableFunction::ClaimBatchInput &input) {
 		if (num_rows == 0) {
 			continue;
 		}
+		const ParquetRowGroupPlan *plan = global.plan ? &global.plan->row_groups[row_group] : nullptr;
+		auto &path = global.file->GetPath();
+		if (plan && plan->rows_skipped_by_pages) {
+			LogScanEvent(input.GetContext(), "SkipPages",
+			             {{"file", path},
+			              {"row_group_id", std::to_string(row_group)},
+			              {"rows_skipped", std::to_string(*plan->rows_skipped_by_pages)},
+			              {"rows_total", std::to_string(num_rows)}});
+		}
+		const bool skip = plan && plan->skip;
+		LogScanEvent(input.GetContext(), skip ? "SkipRowGroup" : "ReadRowGroup",
+		             {{"file", path}, {"row_group_id", std::to_string(row_group)}});
+		if (skip) {
+			global.rows_read += static_cast<idx_t>(num_rows);
+			continue;
+		}
 		local.row_group = row_group;
 		local.rows_left = static_cast<idx_t>(num_rows);
 		local.row_in_group = 0;
 		local.begin_row_group = true;
+		local.row_group_plan = plan && plan->page_index_active ? plan : nullptr;
+		local.row_range = 0;
 		global.row_groups_scanned_unreported++;
 		input.SetClaimed(true);
 		return;
@@ -268,6 +352,45 @@ void ValidateRowGroupRowCount(const string &path, const duckdb_parquet::RowGroup
 			Throw<cxx::DataCorruptionException>(
 			    "Failed to read file \"%s\": metadata is corrupt. Column has %lld values but row group has %lld rows",
 			    path, static_cast<long long>(column.meta_data.num_values), static_cast<long long>(group.num_rows));
+		}
+	}
+}
+
+idx_t TakeBytesRead(ParquetScanLocalState &local) {
+	idx_t bytes_read = 0;
+	for (auto &reader : local.readers) {
+		if (reader) {
+			bytes_read += reader->TakeBytesRead();
+		}
+	}
+	return bytes_read;
+}
+
+//! Skips the next count rows of the claimed row group in every column: jumping over the pages that hold them where
+//! the page index allows it, reading them otherwise
+void SkipRows(ColumnReadContext &read_context, ParquetScanLocalState &local, idx_t count) {
+	for (idx_t i = 0; i < local.readers.size(); i++) {
+		auto &reader = local.readers[i];
+		if (!reader) {
+			continue;
+		}
+		auto remaining = count;
+		while (remaining > 0) {
+			remaining -= reader->SkipPages(read_context, remaining);
+			if (remaining == 0) {
+				break;
+			}
+			const auto read_now =
+			    std::min(remaining, std::min<idx_t>(reader->PageRowsAvailable(), STANDARD_VECTOR_SIZE));
+			local.scratch->Clear();
+			auto vector = local.scratch->GetVector(i);
+			auto rows_read = reader->ReadRows(read_context, read_now, vector);
+			if (rows_read != read_now) {
+				Throw<cxx::InvalidInputException>("Mismatch in parquet read, expected %llu rows, got %llu",
+				                                  static_cast<unsigned long long>(read_now),
+				                                  static_cast<unsigned long long>(rows_read));
+			}
+			remaining -= read_now;
 		}
 	}
 }
@@ -298,6 +421,12 @@ void ParquetScanExec(TableFunction::ExecInput &input) {
 			if (reader) {
 				reader->BeginRowGroup(row_group);
 				reads_a_column = true;
+				if (local.row_group_plan && reader->Schema().children.empty()) {
+					auto entry = local.row_group_plan->offset_indexes.find(reader->Schema().column_index);
+					if (entry != local.row_group_plan->offset_indexes.end()) {
+						reader->SetOffsetIndex(&entry->second);
+					}
+				}
 			}
 		}
 		if (!reads_a_column) {
@@ -306,8 +435,33 @@ void ParquetScanExec(TableFunction::ExecInput &input) {
 		}
 		local.begin_row_group = false;
 	}
-	const auto count = std::min<idx_t>(local.rows_left, std::min<idx_t>(chunk.GetCapacity(), STANDARD_VECTOR_SIZE));
 	ColumnReadContext read_context {input.GetContext(), local.decompressor};
+	auto count = std::min<idx_t>(local.rows_left, std::min<idx_t>(chunk.GetCapacity(), STANDARD_VECTOR_SIZE));
+	if (local.row_group_plan) {
+		// only the rows of the pages the page index did not rule out are produced
+		auto &ranges = local.row_group_plan->row_ranges;
+		while (local.row_range < ranges.size() && ranges[local.row_range].end <= local.row_in_group) {
+			local.row_range++;
+		}
+		idx_t skip = local.rows_left;
+		if (local.row_range < ranges.size()) {
+			auto begin = ranges[local.row_range].begin;
+			skip = std::min(local.rows_left, begin > local.row_in_group ? begin - local.row_in_group : 0);
+		}
+		if (skip > 0) {
+			SkipRows(read_context, local, skip);
+			local.rows_left -= skip;
+			local.row_in_group += skip;
+			global.rows_read += skip;
+			global.bytes_scanned_unreported += TakeBytesRead(local);
+		}
+		if (local.rows_left == 0) {
+			chunk.GetVector(0).SetSize(0);
+			return;
+		}
+		// stay within the range, so that no page that was ruled out is read
+		count = std::min(count, ranges[local.row_range].end - local.row_in_group);
+	}
 	idx_t bytes_read = 0;
 	for (idx_t i = 0; i < local.readers.size(); i++) {
 		auto vector = chunk.GetVector(i);
@@ -424,6 +578,140 @@ void ParquetScanGetBindInfo(TableFunction::GetBindInfoInput &input) {
 	}
 }
 
+//===--------------------------------------------------------------------===//
+// Statistics
+//===--------------------------------------------------------------------===//
+//! A file whose row groups are partitions of a scan, kept alive for as long as the engine keeps their data
+struct ParquetPartitionFile {
+	ParquetPartitionFile(std::shared_ptr<ParquetFile> file_p, ParquetOptions options_p)
+	    : file(std::move(file_p)), options(std::move(options_p)) {
+	}
+
+	std::shared_ptr<ParquetFile> file;
+	ParquetOptions options;
+	//! The first row of every row group, within the file
+	vector<idx_t> row_group_first_row;
+};
+
+//! A row group of a file, as a partition of a scan
+struct ParquetPartitionData {
+	std::shared_ptr<const ParquetPartitionFile> file;
+	idx_t row_group;
+};
+
+//! Whether the bounds of a column in a row group are values the row group holds, as the C++ reader decides it
+bool MinMaxIsExact(const ParquetColumnSchema &schema, const duckdb_parquet::RowGroup &row_group,
+                   const ParquetOptions &options) {
+	// row_group.columns is indexed by leaf column, so only leaf columns map to a column chunk
+	if (schema.schema_type != ParquetColumnSchemaType::COLUMN || !schema.children.empty() ||
+	    schema.column_index >= row_group.columns.size()) {
+		return false;
+	}
+	auto &column_chunk = row_group.columns[schema.column_index];
+	if (!column_chunk.__isset.meta_data || !column_chunk.meta_data.__isset.statistics) {
+		return false;
+	}
+	auto &stats = column_chunk.meta_data.statistics;
+	if (!stats.__isset.is_min_value_exact || !stats.__isset.is_max_value_exact) {
+		return false;
+	}
+	const auto type_id = schema.TypeId();
+	const bool is_floating_point = type_id == LogicalTypeId::FLOAT || type_id == LogicalTypeId::DOUBLE;
+	if (is_floating_point && options.can_have_nan && !stats.__isset.nan_count) {
+		// the max is replaced by NaN as an upper bound, as the stored max leaves out NaN values
+		return false;
+	}
+	return stats.is_min_value_exact && stats.is_max_value_exact;
+}
+
+bool IsFileRowNumber(idx_t column_index) {
+	return TableFunction::IsVirtualColumn(column_index) &&
+	       TableFunction::GetVirtualColumn(column_index) == TableFunction::VirtualColumn::FILE_ROW_NUMBER;
+}
+
+//! The statistics of a column of the file, or of a row group of it when the engine asks about a partition
+void ParquetScanStats(TableFunction::StatsInput &input) {
+	auto &factory = input.GetContext().GetFactory();
+	const auto column_index = input.GetColumnIndex();
+	auto result = input.GetResultStats();
+	if (auto partition = input.GetPartitionData<ParquetPartitionData>()) {
+		auto &file = *partition->file;
+		auto &row_group = file.file->GetFileMetadata().row_groups[partition->row_group];
+		auto first_row = file.row_group_first_row[partition->row_group];
+		if (IsFileRowNumber(column_index)) {
+			auto num_rows = row_group.num_rows < 0 ? 0 : static_cast<idx_t>(row_group.num_rows);
+			result.Assign(GetRowNumberStats(factory, first_row, first_row + num_rows));
+			input.SetMinMaxExact(true);
+			return;
+		}
+		if (TableFunction::IsVirtualColumn(column_index)) {
+			return;
+		}
+		auto &schema = GetColumnSchema(*file.file, column_index);
+		auto stats = GetRowGroupColumnStats(factory, schema, row_group, file.options);
+		if (!stats) {
+			return;
+		}
+		result.Assign(ToStats(factory, schema, *stats));
+		input.SetMinMaxExact(!stats->empty && MinMaxIsExact(schema, row_group, file.options));
+		return;
+	}
+	auto &bind_data = input.GetBindData<ParquetScanBindData>();
+	auto &file = *bind_data.file;
+	if (IsFileRowNumber(column_index)) {
+		result.Assign(GetRowNumberStats(factory, 0, bind_data.row_count));
+		return;
+	}
+	if (TableFunction::IsVirtualColumn(column_index)) {
+		return;
+	}
+	auto stats =
+	    GetFileColumnStats(factory, GetColumnSchema(file, column_index), file.GetFileMetadata(), bind_data.options);
+	if (stats) {
+		result.Assign(*stats);
+	}
+}
+
+//! The row groups of a file as partitions: of the bound file, or of another file of the scan whose metadata is cached
+void ParquetScanPartitionStats(TableFunction::PartitionStatsInput &input) {
+	auto &bind_data = input.GetBindData<ParquetScanBindData>();
+	auto &context = input.GetContext();
+	std::optional<Value> file_value;
+	try {
+		file_value = input.GetFile();
+	} catch (const cxx::InvalidInputException &) {
+		// a direct call of the single-file function: it describes the bound file
+	}
+	std::shared_ptr<ParquetFile> file;
+	if (!file_value || cxx::GetFilePath(*file_value) == bind_data.path) {
+		file = bind_data.file;
+	} else {
+		auto metadata = ParquetFile::GetCachedMetadata(context, *file_value, bind_data.options);
+		if (!metadata) {
+			// the file would have to be read to tell
+			return;
+		}
+		file = std::make_shared<ParquetFile>(context, cxx::GetFilePath(*file_value), bind_data.options,
+		                                     std::move(metadata));
+	}
+	auto partition_file = std::make_shared<ParquetPartitionFile>(file, bind_data.options);
+	auto &row_groups = file->GetFileMetadata().row_groups;
+	idx_t first_row = 0;
+	for (auto &row_group : row_groups) {
+		if (row_group.num_rows < 0) {
+			// a corrupt row count is reported by the scan
+			return;
+		}
+		partition_file->row_group_first_row.push_back(first_row);
+		first_row += static_cast<idx_t>(row_group.num_rows);
+	}
+	std::shared_ptr<const ParquetPartitionFile> shared_file = std::move(partition_file);
+	for (idx_t i = 0; i < row_groups.size(); i++) {
+		input.AddPartition(static_cast<idx_t>(row_groups[i].num_rows));
+		input.SetPartitionData<ParquetPartitionData>(ParquetPartitionData {shared_file, i});
+	}
+}
+
 TableFunction CreateSingleFileFunction(Factory &factory) {
 	auto function = TableFunction::Create(factory);
 	function.SetName("read_single_parquet_file");
@@ -445,6 +733,9 @@ TableFunction CreateSingleFileFunction(Factory &factory) {
 	    .SetProgressCallback(ParquetScanProgress)
 	    .SetMetricsCallback(ParquetScanMetrics)
 	    .SetGetBindInfoCallback(ParquetScanGetBindInfo)
+	    .SetFilterPushdownCallback(ParquetScanFilterPushdown)
+	    .SetStatsCallback(ParquetScanStats)
+	    .SetPartitionStatsCallback(ParquetScanPartitionStats)
 	    .SetProjectionPushdown(true)
 	    .AddVirtualColumn(TableFunction::VirtualColumn::FILE_ROW_NUMBER)
 	    .AddVirtualColumn(TableFunction::VirtualColumn::EMPTY)

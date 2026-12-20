@@ -130,16 +130,17 @@ void ParquetCrypto::DecryptModule(Context &context, const string &key, const str
 }
 
 string ParquetCrypto::KeyFingerprint(Context &context, const string &key) {
-	// the keystream of the key at a fixed nonce: AES is a pseudorandom function of the key
-	static constexpr idx_t FINGERPRINT_BYTES = 32;
-	auto cipher = context.CreateCipher(cxx::CryptoCipher::AES_GCM, cxx::CryptoMode::DECRYPT,
-	                                   reinterpret_cast<const uint8_t *>(key.data()), key.size());
-	const uint8_t nonce[NONCE_BYTES] = {};
-	cipher.Init(nonce, NONCE_BYTES);
-	const uint8_t zeros[FINGERPRINT_BYTES] = {};
-	uint8_t fingerprint[FINGERPRINT_BYTES];
-	cipher.Update(zeros, FINGERPRINT_BYTES, fingerprint, FINGERPRINT_BYTES);
-	return string(reinterpret_cast<const char *>(fingerprint), FINGERPRINT_BYTES);
+	// the hex digits of the SHA-256 of the key, as the C++ reader tells keys apart
+	auto digest =
+	    context.Hash(cxx::CryptoHashFunction::SHA256, reinterpret_cast<const uint8_t *>(key.data()), key.size());
+	static constexpr const char *HEX_DIGITS = "0123456789abcdef";
+	string result;
+	result.reserve(digest.size() * 2);
+	for (auto byte : digest) {
+		result += HEX_DIGITS[byte >> 4];
+		result += HEX_DIGITS[byte & 0xF];
+	}
+	return result;
 }
 
 //===--------------------------------------------------------------------===//

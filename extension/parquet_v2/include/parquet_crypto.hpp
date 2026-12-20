@@ -37,6 +37,8 @@ struct ParquetCrypto {
 	static constexpr int8_t DICTIONARY_PAGE_HEADER = 5;
 	static constexpr int8_t COLUMN_INDEX = 6;
 	static constexpr int8_t OFFSET_INDEX = 7;
+	static constexpr int8_t BLOOM_FILTER_HEADER = 8;
+	static constexpr int8_t BLOOM_FILTER_BITSET = 9;
 
 	//! The module of the header of the page_ordinal-th page of a column chunk
 	static int8_t GetModuleHeader(const duckdb_parquet::ColumnChunk &chunk, uint16_t page_ordinal);

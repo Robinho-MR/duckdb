@@ -39,6 +39,8 @@ struct ParquetOptions {
 	bool geoparquet_conversion = true;
 	bool metadata_cache = false;
 	bool prefetching = true;
+	//! Whether a floating point column without a nan_count can hold NaN, which its bounds leave out
+	bool can_have_nan = false;
 	ParquetInt96As int96_as = ParquetInt96As::TIMESTAMP;
 	ParquetUtf8Validation utf8_validation = ParquetUtf8Validation::STRICT_UTF8;
 	//! The key the footer and the columns of an encrypted file are decrypted with
@@ -125,6 +127,14 @@ public:
 	ParquetFile(Context &context, const string &path, const ParquetOptions &options);
 	//! Opens the file a multi-file scan passes, with what the scan knows about it
 	ParquetFile(Context &context, const Value &file, const ParquetOptions &options);
+	//! Describes a file from its cached footer, without opening it: only its metadata and schema can be used
+	ParquetFile(Context &context, const string &path, const ParquetOptions &options,
+	            std::shared_ptr<const ParquetFileMetadata> metadata);
+
+	//! The cached footer of the file a multi-file scan passes, when what the scan knows about the file shows it is
+	//! valid and it was read with the key of the options
+	static std::shared_ptr<const ParquetFileMetadata> GetCachedMetadata(Context &context, const Value &file,
+	                                                                    const ParquetOptions &options);
 
 	const FileMetaData &GetFileMetadata() const {
 		return metadata->file_metadata;

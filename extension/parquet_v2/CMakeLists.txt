@@ -25,6 +25,7 @@ set(PARQUET_V2_EXTENSION_FILES
     src/parquet_extension.cpp
     src/parquet_file.cpp
     src/parquet_metadata.cpp
+    src/parquet_pruning.cpp
     src/parquet_reader.cpp
     src/parquet_scan.cpp
     src/parquet_statistics.cpp)

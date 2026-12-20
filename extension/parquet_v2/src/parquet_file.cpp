@@ -33,6 +33,7 @@ ParquetOptions::ParquetOptions(Context &context) {
 	geoparquet_conversion = GetBooleanSetting(context, "enable_geoparquet_conversion", false);
 	metadata_cache = GetBooleanSetting(context, "parquet_metadata_cache", false);
 	prefetching = !GetBooleanSetting(context, "disable_parquet_prefetching", false);
+	can_have_nan = GetBooleanSetting(context, "parquet_can_have_nan", false);
 }
 
 //===--------------------------------------------------------------------===//
@@ -368,6 +369,27 @@ static bool ValidateCachedMetadata(Context &context, const string &path) {
 	return true;
 }
 
+//! Whether a cached footer still describes the file, which was last modified then and has that version tag
+static bool CachedMetadataIsValid(Context &context, const string &path, const ParquetFileMetadata &entry,
+                                  const std::optional<cxx::timestamp_t> &last_modified, const string &version_tag) {
+	if (!ValidateCachedMetadata(context, path)) {
+		return true;
+	}
+	auto entry_version_tag = entry.version_tag.value_or(string());
+	if (!version_tag.empty() || !entry_version_tag.empty()) {
+		return version_tag == entry_version_tag;
+	}
+	if (!last_modified || !entry.last_modified || last_modified->micros != entry.last_modified->micros) {
+		return false;
+	}
+	// a coarse file system clock can miss a change made within the same tick
+	static constexpr int64_t LAST_MODIFIED_THRESHOLD = 10LL * 1000LL * 1000LL;
+	auto now =
+	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch())
+	        .count();
+	return now >= last_modified->micros && now - last_modified->micros > LAST_MODIFIED_THRESHOLD;
+}
+
 void ParquetFile::LoadFileMetadata(Context &context) {
 	if (!options.metadata_cache) {
 		metadata = LoadMetadata(context, *handle, path, file_size, options);
@@ -378,25 +400,7 @@ void ParquetFile::LoadFileMetadata(Context &context) {
 		auto version_tag = stat.GetVersionTag().value_or(string());
 		auto cache = context.GetObjectCache();
 		auto cached = cache.Get<ParquetFileMetadata>(METADATA_CACHE_TYPE, path);
-		auto is_valid = [&](const ParquetFileMetadata &entry) {
-			if (!ValidateCachedMetadata(context, path)) {
-				return true;
-			}
-			auto entry_version_tag = entry.version_tag.value_or(string());
-			if (!version_tag.empty() || !entry_version_tag.empty()) {
-				return version_tag == entry_version_tag;
-			}
-			if (!last_modified || !entry.last_modified || last_modified->micros != entry.last_modified->micros) {
-				return false;
-			}
-			// a coarse file system clock can miss a change made within the same tick
-			static constexpr int64_t LAST_MODIFIED_THRESHOLD = 10LL * 1000LL * 1000LL;
-			auto now = std::chrono::duration_cast<std::chrono::microseconds>(
-			               std::chrono::system_clock::now().time_since_epoch())
-			               .count();
-			return now >= last_modified->micros && now - last_modified->micros > LAST_MODIFIED_THRESHOLD;
-		};
-		if (cached && is_valid(*cached)) {
+		if (cached && CachedMetadataIsValid(context, path, *cached, last_modified, version_tag)) {
 			metadata = std::move(cached);
 		} else {
 			auto loaded = LoadMetadata(context, *handle, path, file_size, options);
@@ -418,6 +422,48 @@ void ParquetFile::LoadFileMetadata(Context &context) {
 	} else if (options.footer_key) {
 		Throw<cxx::InvalidInputException>("File '%s' is not encrypted, but 'encryption_config' was set", path);
 	}
+}
+
+ParquetFile::ParquetFile(Context &context, const string &path_p, const ParquetOptions &options_p,
+                         std::shared_ptr<const ParquetFileMetadata> metadata_p)
+    : path(path_p), options(options_p), metadata(std::move(metadata_p)) {
+	file_size = metadata->file_size;
+	factory = &context.GetFactory();
+	ParseRootSchema();
+	factory = nullptr;
+}
+
+std::shared_ptr<const ParquetFileMetadata> ParquetFile::GetCachedMetadata(Context &context, const Value &file,
+                                                                          const ParquetOptions &options) {
+	if (!options.metadata_cache) {
+		return nullptr;
+	}
+	auto path = cxx::GetFilePath(file);
+	auto cached = context.GetObjectCache().Get<ParquetFileMetadata>(METADATA_CACHE_TYPE, path);
+	if (!cached) {
+		return nullptr;
+	}
+	// what the file list knows about the file tells whether the footer is still valid, without opening the file
+	auto file_metadata = cxx::FileMetadata::Create();
+	file_metadata.SetValues(file);
+	auto last_modified = file_metadata.GetLastModified();
+	auto version_tag = file_metadata.GetVersionTag().value_or(string());
+	if (ValidateCachedMetadata(context, path) && !last_modified && version_tag.empty()) {
+		return nullptr;
+	}
+	if (!CachedMetadataIsValid(context, path, *cached, last_modified, version_tag)) {
+		return nullptr;
+	}
+	// a footer decrypted with another key than this scan has does not describe what the scan reads
+	if (cached->encrypted) {
+		if (!options.footer_key ||
+		    cached->key_fingerprint != ParquetCrypto::KeyFingerprint(context, *options.footer_key)) {
+			return nullptr;
+		}
+	} else if (options.footer_key) {
+		return nullptr;
+	}
+	return cached;
 }
 
 //===--------------------------------------------------------------------===//

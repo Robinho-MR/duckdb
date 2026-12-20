@@ -1,8 +1,11 @@
 #include "parquet_statistics.hpp"
 
+#include "parquet_crypto.hpp"
+
 #include "xxhash64.hpp"
 
 #include <cmath>
+#include <cstring>
 
 namespace duckdb {
 namespace parquet_v2 {
@@ -461,6 +464,345 @@ Value ConvertStatsToVarchar(Factory &factory, const ParquetColumnSchema &schema,
 }
 
 //===--------------------------------------------------------------------===//
+// Column statistics
+//===--------------------------------------------------------------------===//
+ParquetStatsBounds ParquetStatsBounds::FromStatistics(const duckdb_parquet::Statistics &statistics) {
+	ParquetStatsBounds result;
+	if (statistics.__isset.min_value) {
+		result.min_value = string(statistics.min_value);
+	}
+	if (statistics.__isset.max_value) {
+		result.max_value = string(statistics.max_value);
+	}
+	if (statistics.__isset.min) {
+		result.min = string(statistics.min);
+	}
+	if (statistics.__isset.max) {
+		result.max = string(statistics.max);
+	}
+	result.is_min_value_exact = statistics.__isset.is_min_value_exact && statistics.is_min_value_exact;
+	result.is_max_value_exact = statistics.__isset.is_max_value_exact && statistics.is_max_value_exact;
+	if (statistics.__isset.null_count) {
+		result.null_count = statistics.null_count;
+	}
+	if (statistics.__isset.nan_count) {
+		result.nan_count = statistics.nan_count;
+	}
+	return result;
+}
+
+//! The deprecated min/max fields are bounds under a signed comparison of the bytes. For BYTE_ARRAY and
+//! FIXED_LEN_BYTE_ARRAY columns that is not the order of the values, so these bounds can only be used when equal
+static bool CanUseDeprecatedMinMax(const ParquetColumnSchema &schema, const ParquetStatsBounds &bounds) {
+	if (schema.parquet_type != ParquetType::BYTE_ARRAY && schema.parquet_type != ParquetType::FIXED_LEN_BYTE_ARRAY) {
+		return true;
+	}
+	return bounds.min && bounds.max && *bounds.min == *bounds.max;
+}
+
+//! A statistics value as a value of the column type, nothing when it is NULL or does not convert
+static std::optional<Value> ConvertBound(Factory &factory, const ParquetColumnSchema &schema, const string &stats) {
+	auto value = ConvertStatsValue(factory, schema, stats);
+	if (!value) {
+		return std::nullopt;
+	}
+	try {
+		return value->Cast(factory, schema.GetType());
+	} catch (std::exception &) {
+		return std::nullopt;
+	}
+}
+
+//! The bound of a column: the bound, or the deprecated bound where it can be used
+static const std::optional<string> &PickBound(const std::optional<string> &bound,
+                                              const std::optional<string> &deprecated, bool use_deprecated) {
+	static const std::optional<string> NONE;
+	if (bound) {
+		return bound;
+	}
+	return use_deprecated ? deprecated : NONE;
+}
+
+static void AddNumericBounds(Factory &factory, const ParquetColumnSchema &schema, const ParquetStatsBounds &bounds,
+                             bool with_max, StatsFields &result) {
+	const bool use_deprecated = CanUseDeprecatedMinMax(schema, bounds);
+	auto &min = PickBound(bounds.min_value, bounds.min, use_deprecated);
+	if (min) {
+		if (auto value = ConvertBound(factory, schema, *min)) {
+			result.emplace_back("min", std::move(*value));
+		}
+	}
+	if (!with_max) {
+		return;
+	}
+	auto &max = PickBound(bounds.max_value, bounds.max, use_deprecated);
+	if (max) {
+		if (auto value = ConvertBound(factory, schema, *max)) {
+			result.emplace_back("max", std::move(*value));
+		}
+	}
+}
+
+static Value NaNValue(Factory &factory, const ParquetColumnSchema &schema) {
+	if (schema.TypeId() == LogicalTypeId::FLOAT) {
+		return Value::Create(factory, std::numeric_limits<float>::quiet_NaN());
+	}
+	return Value::Create(factory, std::numeric_limits<double>::quiet_NaN());
+}
+
+bool StatsCanHaveNaN(const ParquetStatsBounds &bounds, bool can_have_nan) {
+	if (bounds.nan_count) {
+		return *bounds.nan_count != 0;
+	}
+	return can_have_nan;
+}
+
+//! Exact string bounds have to be valid, as they may be emitted; truncated ones can be cut within a character
+static bool StringBoundIsValid(const string &bound, bool is_varchar, bool exact) {
+	return !exact || !is_varchar || StringIsValidUTF8(bound);
+}
+
+static const std::optional<string> &PickStringBound(const std::optional<string> &bound,
+                                                    const std::optional<string> &deprecated, bool use_deprecated,
+                                                    bool is_varchar, bool exact) {
+	static const std::optional<string> NONE;
+	if (bound && StringBoundIsValid(*bound, is_varchar, exact)) {
+		return bound;
+	}
+	if (use_deprecated && deprecated && StringBoundIsValid(*deprecated, is_varchar, exact)) {
+		return deprecated;
+	}
+	return NONE;
+}
+
+StatsFields TransformParquetStatistics(Factory &factory, const ParquetColumnSchema &schema,
+                                       const ParquetStatsBounds &bounds, const ParquetOptions &options,
+                                       bool can_have_nan, const duckdb_parquet::ColumnChunk *column_chunk) {
+	StatsFields result;
+	// INT96 has no defined sort order: unless the file declares INT96_TIMESTAMP_ORDER, its statistics bound the
+	// values by byte comparison, so they are ignored
+	if (schema.parquet_type == ParquetType::INT96) {
+		return result;
+	}
+	switch (schema.TypeId()) {
+	case LogicalTypeId::BOOLEAN:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIME_NS:
+	case LogicalTypeId::TIME_TZ:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
+	case LogicalTypeId::TIMESTAMP_SEC:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::UUID:
+		AddNumericBounds(factory, schema, bounds, true, result);
+		break;
+	case LogicalTypeId::DECIMAL:
+		// a decimal wider than 38 digits is a BIGNUM blob, whose bounds are not described
+		if (DecimalStorageSize(schema.GetType().GetDecimalWidth()) != 0) {
+			AddNumericBounds(factory, schema, bounds, true, result);
+		}
+		break;
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE: {
+		const bool all_nan = column_chunk && bounds.nan_count && bounds.null_count && *bounds.nan_count > 0 &&
+		                     *bounds.nan_count == column_chunk->meta_data.num_values - *bounds.null_count;
+		if (all_nan) {
+			result.emplace_back("min", NaNValue(factory, schema));
+			result.emplace_back("max", NaNValue(factory, schema));
+			break;
+		}
+		if (StatsCanHaveNaN(bounds, can_have_nan)) {
+			// NaN compares above every value and is left out of the bounds: there is no upper bound but NaN
+			AddNumericBounds(factory, schema, bounds, false, result);
+			result.emplace_back("max", NaNValue(factory, schema));
+			break;
+		}
+		AddNumericBounds(factory, schema, bounds, true, result);
+		break;
+	}
+	case LogicalTypeId::BLOB:
+	case LogicalTypeId::VARCHAR: {
+		const bool is_varchar = schema.TypeId() == LogicalTypeId::VARCHAR;
+		if (is_varchar && options.utf8_validation != ParquetUtf8Validation::STRICT_UTF8) {
+			// a repaired value can lie below the minimum or above the maximum of the stored bytes
+			break;
+		}
+		const bool use_deprecated = CanUseDeprecatedMinMax(schema, bounds);
+		auto &min =
+		    PickStringBound(bounds.min_value, bounds.min, use_deprecated, is_varchar, bounds.is_min_value_exact);
+		auto &max =
+		    PickStringBound(bounds.max_value, bounds.max, use_deprecated, is_varchar, bounds.is_max_value_exact);
+		// the bounds are taken as the bytes they are
+		if (min) {
+			result.emplace_back("min", Value::Create(factory, blob_t(*min)));
+		}
+		if (max) {
+			result.emplace_back("max", Value::Create(factory, blob_t(*max)));
+		}
+		break;
+	}
+	default:
+		break;
+	}
+	return result;
+}
+
+static void ValidateNullCount(const ParquetColumnSchema &schema, const duckdb_parquet::ColumnChunk &column) {
+	if (schema.max_define != 0 || !column.__isset.meta_data || !column.meta_data.__isset.statistics) {
+		return;
+	}
+	auto &statistics = column.meta_data.statistics;
+	if (!statistics.__isset.null_count || statistics.null_count <= 0) {
+		return;
+	}
+	// the column has no definition levels, so its values cannot be NULL
+	Throw<cxx::DataCorruptionException>("Parquet metadata is corrupt. Column \"%s\" cannot hold NULL values but its "
+	                                    "statistics count %lld NULL values",
+	                                    schema.name, static_cast<long long>(statistics.null_count));
+}
+
+//! The checks the C++ reader makes on the metadata of a column chunk before trusting its statistics
+static void ValidateColumnMetadata(const ParquetColumnSchema &schema, const duckdb_parquet::ColumnChunk &column,
+                                   int64_t row_group_num_rows) {
+	if (row_group_num_rows < 0) {
+		Throw<cxx::InvalidInputException>("Parquet metadata is corrupt. Row group has invalid number of rows (%lld)",
+		                                  static_cast<long long>(row_group_num_rows));
+	}
+	if (!column.__isset.meta_data) {
+		return;
+	}
+	auto &metadata = column.meta_data;
+	if (metadata.data_page_offset < 0 || metadata.dictionary_page_offset < 0 || metadata.index_page_offset < 0 ||
+	    metadata.total_compressed_size < 0) {
+		Throw<cxx::DataCorruptionException>("Parquet metadata is corrupt. Column chunk has a negative offset or size");
+	}
+	if (metadata.num_values < 0) {
+		Throw<cxx::DataCorruptionException>("Parquet metadata is corrupt. Column has invalid number of values (%lld)",
+		                                    static_cast<long long>(metadata.num_values));
+	}
+	if (schema.max_repeat == 0 && metadata.num_values != row_group_num_rows) {
+		Throw<cxx::DataCorruptionException>(
+		    "Parquet metadata is corrupt. Column has %lld values but row group has %lld rows",
+		    static_cast<long long>(metadata.num_values), static_cast<long long>(row_group_num_rows));
+	}
+}
+
+static Value StatsStruct(Factory &factory, StatsFields fields) {
+	return Value::CreateStruct(factory, fields);
+}
+
+std::optional<RowGroupColumnStats> GetRowGroupColumnStats(Factory &factory, const ParquetColumnSchema &schema,
+                                                          const duckdb_parquet::RowGroup &row_group,
+                                                          const ParquetOptions &options) {
+	auto type_id = schema.TypeId();
+	if (type_id == LogicalTypeId::ARRAY || schema.schema_type != ParquetColumnSchemaType::COLUMN) {
+		return std::nullopt;
+	}
+	if (type_id == LogicalTypeId::LIST || type_id == LogicalTypeId::MAP) {
+		StatsFields fields;
+		if (auto child = GetRowGroupColumnStats(factory, schema.children[0], row_group, options)) {
+			fields.emplace_back("child_stats", std::move(child->value));
+		}
+		return RowGroupColumnStats {StatsStruct(factory, std::move(fields)), false};
+	}
+	if (type_id == LogicalTypeId::STRUCT) {
+		auto &type = schema.GetType();
+		StatsFields children;
+		for (idx_t i = 0; i < schema.children.size(); i++) {
+			if (auto child = GetRowGroupColumnStats(factory, schema.children[i], row_group, options)) {
+				children.emplace_back(type.GetStructChildName(i), std::move(child->value));
+			}
+		}
+		StatsFields fields;
+		if (!children.empty()) {
+			fields.emplace_back("child_stats", StatsStruct(factory, std::move(children)));
+		}
+		return RowGroupColumnStats {StatsStruct(factory, std::move(fields)), false};
+	}
+	if (!schema.children.empty() || schema.column_index >= row_group.columns.size()) {
+		return std::nullopt;
+	}
+	auto &column_chunk = row_group.columns[schema.column_index];
+	ValidateColumnMetadata(schema, column_chunk, row_group.num_rows);
+	if (!column_chunk.__isset.meta_data || !column_chunk.meta_data.__isset.statistics) {
+		return std::nullopt;
+	}
+	ValidateNullCount(schema, column_chunk);
+	auto &metadata = column_chunk.meta_data;
+	auto bounds = ParquetStatsBounds::FromStatistics(metadata.statistics);
+	if (bounds.null_count && *bounds.null_count == metadata.num_values) {
+		// only NULLs, or no values at all
+		StatsFields fields;
+		fields.emplace_back("has_null", Value::Create(factory, *bounds.null_count > 0));
+		fields.emplace_back("has_no_null", Value::Create(factory, false));
+		return RowGroupColumnStats {StatsStruct(factory, std::move(fields)), true};
+	}
+	auto fields = TransformParquetStatistics(factory, schema, bounds, options, options.can_have_nan, &column_chunk);
+	if (bounds.null_count && *bounds.null_count == 0) {
+		fields.emplace_back("has_null", Value::Create(factory, false));
+	}
+	return RowGroupColumnStats {StatsStruct(factory, std::move(fields)), false};
+}
+
+cxx::Stats ToStats(Factory &factory, const ParquetColumnSchema &schema, const RowGroupColumnStats &stats) {
+	auto result = cxx::Stats::Create(factory, schema.GetType());
+	result.SetValue(stats.value);
+	return result;
+}
+
+std::optional<cxx::Stats> GetFileColumnStats(Factory &factory, const ParquetColumnSchema &schema,
+                                             const FileMetaData &metadata, const ParquetOptions &options) {
+	std::optional<cxx::Stats> result;
+	// a row group without values only adds whether NULLs occur, its bounds are not those of any value
+	std::optional<cxx::Stats> empty;
+	for (auto &row_group : metadata.row_groups) {
+		auto stats = GetRowGroupColumnStats(factory, schema, row_group, options);
+		if (!stats) {
+			return std::nullopt;
+		}
+		auto &target = stats->empty ? empty : result;
+		auto row_group_stats = ToStats(factory, schema, *stats);
+		if (!target) {
+			target = std::move(row_group_stats);
+		} else {
+			target->Merge(row_group_stats);
+		}
+	}
+	if (!result) {
+		return empty;
+	}
+	if (empty && empty->CanHaveNull()) {
+		result->SetCanHaveNull(true);
+	}
+	return result;
+}
+
+cxx::Stats GetRowNumberStats(Factory &factory, idx_t first_row, idx_t end_row) {
+	auto result = cxx::Stats::Create(factory, factory.CreateType(LogicalTypeId::BIGINT));
+	StatsFields fields;
+	if (end_row > first_row) {
+		fields.emplace_back("min", Value::Create(factory, static_cast<int64_t>(first_row)));
+		fields.emplace_back("max", Value::Create(factory, static_cast<int64_t>(end_row - 1)));
+	} else {
+		fields.emplace_back("has_no_null", Value::Create(factory, false));
+	}
+	fields.emplace_back("has_null", Value::Create(factory, false));
+	result.SetValue(StatsStruct(factory, std::move(fields)));
+	return result;
+}
+
+//===--------------------------------------------------------------------===//
 // Bloom filters
 //===--------------------------------------------------------------------===//
 static constexpr const char *INTERVAL_BLOOM_FILTER_KEY = "duckdb.interval_bloom_filter";
@@ -753,9 +1095,7 @@ static std::optional<uint64_t> ValueXXH64(const Value &constant, const ParquetCo
 }
 
 namespace {
-struct BloomBlock {
-	uint32_t block[8];
-};
+using BloomBlock = ParquetBloomFilter::Block;
 
 bool BloomFilterCheck(const vector<BloomBlock> &blocks, uint64_t x) {
 	static constexpr uint32_t SALT[8] = {0x47b6137bU, 0x44974d91U, 0x8824ad5bU, 0xa2b7289dU,
@@ -798,64 +1138,121 @@ static bool ConstantExcluded(const Value &constant, const vector<BloomBlock> &bl
 	return hash && !BloomFilterCheck(blocks, *hash);
 }
 
-bool BloomFilterExcludes(ParquetFile &file, const duckdb_parquet::ColumnMetaData &column_meta_data,
-                         const ParquetColumnSchema &schema, ParquetBloomFilterHashStrategy hash_strategy,
-                         const Value &constant) {
-	if (constant.IsNull() || !column_meta_data.__isset.bloom_filter_offset ||
-	    column_meta_data.bloom_filter_offset <= 0) {
-		return false;
+std::optional<ParquetBloomFilter> ReadBloomFilter(Context *context, ParquetFile &file,
+                                                  const duckdb_parquet::ColumnMetaData &column_meta_data,
+                                                  int16_t row_group_ordinal, int16_t column_ordinal) {
+	if (!column_meta_data.__isset.bloom_filter_offset || column_meta_data.bloom_filter_offset <= 0) {
+		return std::nullopt;
 	}
-	if (file.GetMetadata().encrypted) {
-		return false;
+	const bool encrypted = file.GetMetadata().encrypted;
+	if (encrypted && (!context || !file.GetOptions().footer_key)) {
+		// the bloom filter modules cannot be decrypted
+		return std::nullopt;
 	}
 	auto transport = file.CreateTransport();
 	auto file_size = transport->GetSize();
 	auto bloom_filter_start = static_cast<idx_t>(column_meta_data.bloom_filter_offset);
 	if (bloom_filter_start >= file_size) {
-		return false;
+		return std::nullopt;
 	}
 	idx_t bloom_filter_length = 0;
 	if (column_meta_data.__isset.bloom_filter_length) {
 		if (column_meta_data.bloom_filter_length <= 0) {
-			return false;
+			return std::nullopt;
 		}
 		bloom_filter_length = static_cast<idx_t>(column_meta_data.bloom_filter_length);
 		if (bloom_filter_length > file_size || bloom_filter_start > file_size - bloom_filter_length) {
-			return false;
+			return std::nullopt;
 		}
 		transport->Prefetch(bloom_filter_start, bloom_filter_length);
 	}
 	transport->SetLocation(bloom_filter_start);
-	ThriftFileProtocol protocol(transport);
 
 	duckdb_parquet::BloomFilterHeader filter_header;
-	filter_header.read(&protocol);
+	// an encrypted header and bitset are modules of their own, framed by their length, nonce and tag
+	auto read_module = [&](int8_t module_type, idx_t offset, vector<uint8_t> &plaintext) {
+		uint8_t length_prefix[ParquetCrypto::LENGTH_BYTES];
+		transport->ReadAt(length_prefix, ParquetCrypto::LENGTH_BYTES, offset);
+		auto module_size = ParquetCrypto::ModuleSize(length_prefix);
+		if (module_size < ParquetCrypto::FRAMING_BYTES || module_size > file_size || offset > file_size - module_size) {
+			Throw<cxx::InvalidInputException>("Failed to read file \"%s\": bloom filter module lies outside the file",
+			                                  file.GetPath());
+		}
+		vector<uint8_t> module(module_size);
+		transport->ReadAt(module.data(), module_size, offset);
+		plaintext.resize(module_size - ParquetCrypto::FRAMING_BYTES);
+		auto aad =
+		    ParquetCrypto::ModuleAAD(file.GetMetadata().file_aad, module_type, row_group_ordinal, column_ordinal);
+		ParquetCrypto::DecryptModule(*context, *file.GetOptions().footer_key, aad, module.data(), plaintext.data(),
+		                             plaintext.size());
+		return module_size;
+	};
+	idx_t bloom_filter_data_start;
+	if (encrypted) {
+		vector<uint8_t> plaintext;
+		auto module_size = read_module(ParquetCrypto::BLOOM_FILTER_HEADER, bloom_filter_start, plaintext);
+		ReadDecrypted(filter_header, plaintext.data(), plaintext.size());
+		bloom_filter_data_start = bloom_filter_start + module_size;
+	} else {
+		ThriftFileProtocol protocol(transport);
+		filter_header.read(&protocol);
+		bloom_filter_data_start = transport->GetLocation();
+	}
 	if (!filter_header.algorithm.__isset.BLOCK || !filter_header.compression.__isset.UNCOMPRESSED ||
 	    !filter_header.hash.__isset.XXHASH) {
-		return false;
+		return std::nullopt;
 	}
 	if (filter_header.numBytes <= 0) {
-		return false;
+		return std::nullopt;
 	}
-	auto bloom_filter_data_start = transport->GetLocation();
 	auto bloom_filter_data_size = static_cast<idx_t>(filter_header.numBytes);
-	if (bloom_filter_data_size % sizeof(BloomBlock) != 0) {
-		return false;
+	if (bloom_filter_data_size % sizeof(ParquetBloomFilter::Block) != 0) {
+		return std::nullopt;
 	}
-	if (bloom_filter_data_start < bloom_filter_start || bloom_filter_data_size > file_size ||
-	    bloom_filter_data_start > file_size - bloom_filter_data_size) {
-		return false;
+	const idx_t on_disk_size =
+	    encrypted ? bloom_filter_data_size + ParquetCrypto::FRAMING_BYTES : bloom_filter_data_size;
+	if (bloom_filter_data_start < bloom_filter_start || on_disk_size > file_size ||
+	    bloom_filter_data_start > file_size - on_disk_size) {
+		return std::nullopt;
 	}
 	if (bloom_filter_length > 0) {
 		auto bloom_filter_header_size = bloom_filter_data_start - bloom_filter_start;
 		if (bloom_filter_header_size > bloom_filter_length ||
-		    bloom_filter_data_size != bloom_filter_length - bloom_filter_header_size) {
-			return false;
+		    on_disk_size != bloom_filter_length - bloom_filter_header_size) {
+			return std::nullopt;
 		}
 	}
-	vector<BloomBlock> blocks(bloom_filter_data_size / sizeof(BloomBlock));
-	transport->read(reinterpret_cast<uint8_t *>(blocks.data()), static_cast<uint32_t>(bloom_filter_data_size));
-	return ConstantExcluded(constant, blocks, schema, hash_strategy);
+	ParquetBloomFilter result;
+	result.blocks.resize(bloom_filter_data_size / sizeof(ParquetBloomFilter::Block));
+	if (encrypted) {
+		vector<uint8_t> plaintext;
+		read_module(ParquetCrypto::BLOOM_FILTER_BITSET, bloom_filter_data_start, plaintext);
+		if (plaintext.size() != bloom_filter_data_size) {
+			return std::nullopt;
+		}
+		std::memcpy(result.blocks.data(), plaintext.data(), bloom_filter_data_size);
+	} else {
+		transport->ReadAt(result.blocks.data(), bloom_filter_data_size, bloom_filter_data_start);
+	}
+	return result;
+}
+
+bool BloomFilterExcludes(const ParquetBloomFilter &bloom_filter, const ParquetColumnSchema &schema,
+                         ParquetBloomFilterHashStrategy hash_strategy, const Value &constant) {
+	if (constant.IsNull()) {
+		return false;
+	}
+	return ConstantExcluded(constant, bloom_filter.blocks, schema, hash_strategy);
+}
+
+bool BloomFilterExcludes(ParquetFile &file, const duckdb_parquet::ColumnMetaData &column_meta_data,
+                         const ParquetColumnSchema &schema, ParquetBloomFilterHashStrategy hash_strategy,
+                         const Value &constant) {
+	if (constant.IsNull()) {
+		return false;
+	}
+	auto bloom_filter = ReadBloomFilter(nullptr, file, column_meta_data, -1, -1);
+	return bloom_filter && BloomFilterExcludes(*bloom_filter, schema, hash_strategy, constant);
 }
 
 } // namespace parquet_v2

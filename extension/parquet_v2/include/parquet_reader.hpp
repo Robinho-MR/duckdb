@@ -12,6 +12,7 @@
 
 #include "parquet_decoding.hpp"
 #include "parquet_file.hpp"
+#include "parquet_pruning.hpp"
 
 namespace duckdb {
 namespace parquet_v2 {
@@ -62,6 +63,18 @@ public:
 	virtual idx_t GroupRowsAvailable() const = 0;
 	//! The bytes of the file read since the last call
 	virtual idx_t TakeBytesRead() = 0;
+	//! The pages of the column chunk of the current row group, for SkipPages to jump over. Reset by BeginRowGroup
+	virtual void SetOffsetIndex(const ParquetOffsetIndex *offset_index) {
+	}
+	//! Skips at most count rows of a top-level column by jumping over whole pages, without reading them. Returns the
+	//! number of rows skipped; the others are skipped by reading them
+	virtual idx_t SkipPages(ColumnReadContext &read_context, idx_t count) {
+		return 0;
+	}
+	//! The rows that can be read before the next page starts, when known
+	virtual idx_t PageRowsAvailable() const {
+		return STANDARD_VECTOR_SIZE;
+	}
 
 	//! Reads the next count rows of the row group of a top-level column. Returns the number of rows read
 	idx_t ReadRows(ColumnReadContext &read_context, idx_t count, cxx::Vector &result) {
@@ -106,6 +119,13 @@ public:
 		bytes_read = 0;
 		return result;
 	}
+	void SetOffsetIndex(const ParquetOffsetIndex *offset_index_p) override {
+		offset_index = max_repeat == 0 && !encrypted ? offset_index_p : nullptr;
+	}
+	idx_t SkipPages(ColumnReadContext &read_context, idx_t count) override;
+	idx_t PageRowsAvailable() const override {
+		return page_rows_available == 0 ? STANDARD_VECTOR_SIZE : page_rows_available;
+	}
 
 protected:
 	enum class PageEncoding : uint8_t { PLAIN, DICTIONARY, RLE_BOOLEAN, DECODED_STRINGS };
@@ -139,6 +159,10 @@ protected:
 
 private:
 	void ReadNextPage(ColumnReadContext &read_context);
+	//! Reads the next page of the chunk: returns whether it is a data page with values to read
+	bool ReadPage(ColumnReadContext &read_context);
+	//! Fails when the data page at the offset holds another number of values than the OffsetIndex promises
+	void VerifyPageAgainstOffsetIndex(idx_t header_offset, const PageHeader &page_header) const;
 	//! The body of a page, decompressed if needed. Points into the prefetched chunk when the page is stored
 	//! uncompressed
 	const_data_ptr_t ReadPageBody(ColumnReadContext &read_context, const PageHeader &page_header, DecodeBuffer &target);
@@ -163,6 +187,8 @@ private:
 	RleBpDecoder repeats_decoder;
 	bool page_has_defines = false;
 	idx_t bytes_read = 0;
+	//! The pages of the column chunk, when the page index rules out some of its rows
+	const ParquetOffsetIndex *offset_index = nullptr;
 
 	//! The state of the encryption of the column chunk: the ordinals its modules authenticate
 	bool encrypted = false;
