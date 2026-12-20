@@ -955,7 +955,8 @@ struct NestedFileBind {
 	std::vector<int32_t> field_ids;
 };
 struct NestedFileGlobal {
-	bool done = false;
+	//! Several threads can scan the same file, and only one of them produces its row
+	std::atomic<bool> done {false};
 };
 
 void NestedFileBindFunction(TableFunction::BindInput &input) {
@@ -989,10 +990,9 @@ void NestedFileInitGlobal(TableFunction::InitGlobalInput &input) {
 void NestedFileExec(TableFunction::ExecInput &input) {
 	auto &bind = input.GetBindData<NestedFileBind>();
 	auto &global = input.GetGlobalState<NestedFileGlobal>();
-	if (global.done) {
+	if (global.done.exchange(true)) {
 		return;
 	}
-	global.done = true;
 	auto &factory = input.GetContext().GetFactory();
 	auto value = Value::Create(factory, varchar_t(bind.value)).Cast(factory, factory.ParseType(bind.type));
 	auto vector = input.GetOutputChunk().GetVector(0);
