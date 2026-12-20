@@ -47,6 +47,11 @@ public:
 		return result;
 	}
 
+	//! The bytes the arena holds
+	size_t AllocationSize() const {
+		return allocated;
+	}
+
 private:
 	void NewBlock(size_t min_size) {
 		size_t block_size = next_block_size;
@@ -61,6 +66,7 @@ private:
 			throw std::bad_alloc();
 		}
 		blocks.push_back(block);
+		allocated += block_size;
 		capacity = block_size;
 		position = 0;
 	}
@@ -68,6 +74,7 @@ private:
 	std::vector<void *> blocks;
 	size_t capacity = 0;
 	size_t position = 0;
+	size_t allocated = 0;
 	size_t next_block_size = INITIAL_BLOCK_SIZE;
 };
 

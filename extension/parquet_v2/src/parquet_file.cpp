@@ -410,7 +410,9 @@ void ParquetFile::LoadFileMetadata(Context &context) {
 			auto loaded = LoadMetadata(context, *handle, path, file_size, options);
 			loaded->last_modified = last_modified;
 			loaded->version_tag = version_tag;
-			cache.Put<ParquetFileMetadata>(METADATA_CACHE_TYPE, path, loaded);
+			// accounted like the C++ reader: the struct plus the arena the footer was parsed into
+			const auto cache_size = sizeof(ParquetFileMetadata) + loaded->arena.AllocationSize();
+			cache.Put<ParquetFileMetadata>(METADATA_CACHE_TYPE, path, loaded, cache_size);
 			metadata = std::move(loaded);
 		}
 	}

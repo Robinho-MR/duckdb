@@ -947,7 +947,7 @@ static cxx::interval_t NormalizeInterval(const cxx::interval_t &input) {
 	return result;
 }
 
-static std::optional<uint64_t> TryHashNormalizedInterval(const cxx::interval_t &interval) {
+std::optional<uint64_t> TryHashNormalizedInterval(const cxx::interval_t &interval) {
 	const auto normalized = NormalizeInterval(interval);
 	const auto days = int64_t(normalized.days) + normalized.micros / MICROS_PER_DAY;
 	const auto micros = normalized.micros % MICROS_PER_DAY;

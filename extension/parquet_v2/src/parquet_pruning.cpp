@@ -374,10 +374,12 @@ void PlanPageIndex(Context &context, ParquetFile &file, const ParquetOptions &op
 	if (indexed_columns.empty()) {
 		return;
 	}
+	idx_t offset_index_begin = std::numeric_limits<idx_t>::max();
 	idx_t offset_index_end = 0;
 	for (auto column_chunk_idx : scanned_column_chunks) {
 		auto &column_chunk = group.columns[column_chunk_idx];
 		if (HasOffsetIndex(column_chunk)) {
+			offset_index_begin = std::min(offset_index_begin, static_cast<idx_t>(column_chunk.offset_index_offset));
 			offset_index_end = std::max(offset_index_end, static_cast<idx_t>(column_chunk.offset_index_offset) +
 			                                                  static_cast<idx_t>(column_chunk.offset_index_length));
 		}
@@ -418,6 +420,10 @@ void PlanPageIndex(Context &context, ParquetFile &file, const ParquetOptions &op
 		return;
 	}
 
+	// the OffsetIndexes are read with one read, not with the small reads of the Thrift parser
+	if (offset_index_end > 0) {
+		trans.Prefetch(offset_index_begin, offset_index_end - offset_index_begin);
+	}
 	for (auto column_chunk_idx : scanned_column_chunks) {
 		auto &column_chunk = group.columns[column_chunk_idx];
 		if (!HasOffsetIndex(column_chunk) || plan.offset_indexes.count(column_chunk_idx)) {
