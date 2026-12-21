@@ -141,3 +141,72 @@ TEST_CASE("Stable C++API: a registered log type can be enabled", "[cpp_api]") {
 	auto unnamed = LogType::Create(db.GetFactory());
 	REQUIRE_THROWS(db.Register(unnamed));
 }
+
+TEST_CASE("Stable C++API: a log type with a message type parses its entries", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = db.GetFactory();
+
+	auto log_type = LogType::Create(factory);
+	log_type.SetName("CppStructuredLogType").SetMessageType(factory.ParseType("STRUCT(name VARCHAR, n BIGINT)"));
+	auto plain = LogType::Create(factory);
+	REQUIRE_THROWS_WITH(plain.SetMessageType(factory.ParseType("VARCHAR")), Catch::Contains("must be a STRUCT"));
+	REQUIRE_THROWS_WITH(plain.SetMessageType(factory.ParseType("BIGINT[]")), Catch::Contains("must be a STRUCT"));
+	db.Register(log_type);
+	conn.Execute("CALL enable_logging('CppStructuredLogType')").Drain();
+
+	std::vector<std::pair<std::string, Value>> fields;
+	fields.emplace_back("name", Value::Create(factory, varchar_t("it's")));
+	fields.emplace_back("n", Value::Create(factory, static_cast<int64_t>(7)));
+	auto entry = Value::CreateStruct(factory, fields);
+	conn.Log(LogLevel::LOG_INFO, entry.ToText(), "CppStructuredLogType");
+	auto result =
+	    conn.Execute("SELECT count(*) FROM duckdb_logs_parsed('CppStructuredLogType') WHERE name = 'it''s' AND n = 7");
+	auto chunk = result.FetchChunk();
+	auto view = chunk.GetVector(0).GetView();
+	REQUIRE(view.Data<int64_t>()[view.SelAt(0)] == 1);
+}
+
+namespace {
+
+struct CppShouldLogSeen {
+	bool at_level = false;
+	bool below_level = true;
+};
+
+// The answers of the registered option, latched so the test can read them after the user data moved into the option.
+CppShouldLogSeen *cpp_should_log_seen = nullptr;
+
+void RecordCppShouldLog(CustomOption::UpdateInput &input) {
+	auto &seen = input.GetUserData<CppShouldLogSeen>();
+	cpp_should_log_seen = &seen;
+	seen.at_level = input.GetContext().ShouldLog(LogLevel::LOG_INFO, "CppGatedLogType");
+	seen.below_level = input.GetContext().ShouldLog(LogLevel::LOG_DEBUG, "CppGatedLogType");
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a context reports whether an entry would be recorded", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = db.GetFactory();
+	auto log_type = LogType::Create(factory);
+	log_type.SetName("CppGatedLogType");
+	db.Register(log_type);
+
+	// The answers are read in the update callback of an option, which runs with a context
+	auto option = CustomOption::Create(factory);
+	option.SetName("cpp_gated_option").SetType(factory.ParseType("BIGINT")).SetUserData<CppShouldLogSeen>();
+	option.SetUpdateCallback(RecordCppShouldLog);
+	conn.Register(option);
+
+	conn.Execute("SET cpp_gated_option = 1").Drain();
+	REQUIRE(cpp_should_log_seen);
+	REQUIRE(!cpp_should_log_seen->at_level);
+
+	conn.Execute("CALL enable_logging('CppGatedLogType')").Drain();
+	conn.Execute("SET cpp_gated_option = 2").Drain();
+	REQUIRE(cpp_should_log_seen->at_level);
+	REQUIRE(!cpp_should_log_seen->below_level);
+	cpp_should_log_seen = nullptr;
+}
