@@ -1076,4 +1076,331 @@ TEST_CASE("V2 multi-file function: virtual columns with an explicit schema", "[c
 	                          "SELECT count(*) FROM (DESCRIBE SELECT v, filename FROM " + plain + schema + "))") == 2);
 }
 
+namespace {
+
+// ---------------------------------------------------------------------------
+// mf_sched_file(file): SCHED_BATCHES claimed batches of SCHED_ROWS rows per file, v = batch * SCHED_ROWS + row. With a
+// schedule I/O callback, the batch is only "loaded" once the task the callback added has run.
+// ---------------------------------------------------------------------------
+
+constexpr int64_t SCHED_BATCHES = 4;
+constexpr int64_t SCHED_ROWS = 1000;
+
+struct SchedMode {
+	bool fail_task = false;
+};
+
+struct SchedCounters {
+	std::atomic<idx_t> claims {0};
+	std::atomic<idx_t> schedule_calls {0};
+	std::atomic<idx_t> rescheduled {0};
+	std::atomic<idx_t> tasks_run {0};
+	std::atomic<idx_t> tasks_created {0};
+	std::atomic<idx_t> tasks_destroyed {0};
+	std::atomic<idx_t> execs_before_load {0};
+	std::atomic<idx_t> locals_created {0};
+	std::atomic<idx_t> locals_destroyed {0};
+	std::atomic<idx_t> scheduled_unscanned {0};
+
+	void Reset() {
+		for (auto *counter : {&claims, &schedule_calls, &rescheduled, &tasks_run, &tasks_created, &tasks_destroyed,
+		                      &execs_before_load, &locals_created, &locals_destroyed, &scheduled_unscanned}) {
+			*counter = 0;
+		}
+	}
+};
+SchedCounters sched;
+
+struct SchedGlobal {
+	std::atomic<int64_t> next_batch {0};
+};
+
+struct SchedLocal {
+	int64_t batch = -1;
+	int64_t produced = 0;
+	bool scheduled = false;
+	bool scanned = false;
+	std::atomic<bool> loaded {false};
+
+	//! Called when the local state moves on from its batch
+	void EndBatch() {
+		if (batch >= 0 && scheduled && !scanned) {
+			sched.scheduled_unscanned++;
+		}
+		batch = -1;
+		produced = 0;
+		scheduled = false;
+		scanned = false;
+		loaded = false;
+	}
+};
+
+struct SchedTask {
+	SchedLocal *local;
+	bool fail;
+};
+
+void DeleteSchedGlobal(void *ptr) {
+	delete static_cast<SchedGlobal *>(ptr);
+}
+void DeleteSchedLocal(void *ptr) {
+	auto local = static_cast<SchedLocal *>(ptr);
+	local->EndBatch();
+	sched.locals_destroyed++;
+	delete local;
+}
+void DeleteSchedTask(void *ptr) {
+	sched.tasks_destroyed++;
+	delete static_cast<SchedTask *>(ptr);
+}
+
+void SchedInitGlobalCb(duckdb_v2_data_source_init_global_info_handle info, duckdb_v2_context_handle,
+                       duckdb_v2_error_info_handle *err) {
+	duckdb_v2_opaque state = {new SchedGlobal(), DeleteSchedGlobal, nullptr};
+	duckdb_v2_data_source_init_global_set_global_state(info, &state, err);
+}
+
+void SchedInitLocalCb(duckdb_v2_data_source_init_local_info_handle info, duckdb_v2_context_handle,
+                      duckdb_v2_error_info_handle *err) {
+	sched.locals_created++;
+	duckdb_v2_opaque state = {new SchedLocal(), DeleteSchedLocal, nullptr};
+	duckdb_v2_data_source_init_local_set_local_state(info, &state, err);
+}
+
+void SchedClaimCb(duckdb_v2_data_source_claim_batch_info_handle info, duckdb_v2_context_handle,
+                  duckdb_v2_error_info_handle *err) {
+	void *global_ptr = nullptr;
+	void *local_ptr = nullptr;
+	if (duckdb_v2_data_source_claim_batch_get_global_state(info, &global_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_claim_batch_get_local_state(info, &local_ptr, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &local = *static_cast<SchedLocal *>(local_ptr);
+	local.EndBatch();
+	auto batch = static_cast<SchedGlobal *>(global_ptr)->next_batch.fetch_add(1);
+	if (batch >= SCHED_BATCHES) {
+		return;
+	}
+	sched.claims++;
+	local.batch = batch;
+	duckdb_v2_data_source_claim_batch_set_claimed(info, true, err);
+}
+
+void SchedTaskCb(void *data, duckdb_v2_error_info_handle *err) {
+	auto &task = *static_cast<SchedTask *>(data);
+	if (task.fail) {
+		SetErrorInfo(err, DUCKDB_V2_ERROR_IO_GENERAL, "the schedule I/O task failed on purpose");
+		return;
+	}
+	sched.tasks_run++;
+	task.local->loaded = true;
+}
+
+void SchedScheduleIOCb(duckdb_v2_data_source_schedule_io_info_handle info, duckdb_v2_context_handle,
+                       duckdb_v2_error_info_handle *err) {
+	void *user_data = nullptr;
+	void *local_ptr = nullptr;
+	void *global_ptr = nullptr;
+	if (duckdb_v2_data_source_schedule_io_get_user_data(info, &user_data, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_schedule_io_get_local_state(info, &local_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_schedule_io_get_global_state(info, &global_ptr, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &local = *static_cast<SchedLocal *>(local_ptr);
+	sched.schedule_calls++;
+	if (local.scheduled || local.batch < 0 || !global_ptr) {
+		sched.rescheduled++;
+	}
+	local.scheduled = true;
+	sched.tasks_created++;
+	duckdb_v2_opaque task = {new SchedTask {&local, static_cast<SchedMode *>(user_data)->fail_task}, DeleteSchedTask,
+	                         nullptr};
+	duckdb_v2_data_source_schedule_io_add_task(info, SchedTaskCb, &task, err);
+}
+
+void SchedExecCb(duckdb_v2_data_source_exec_info_handle info, duckdb_v2_context_handle,
+                 duckdb_v2_error_info_handle *err) {
+	void *local_ptr = nullptr;
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	duckdb_v2_vector_handle vec = nullptr;
+	void *raw = nullptr;
+	idx_t capacity = 0;
+	if (duckdb_v2_data_source_exec_get_local_state(info, &local_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_exec_get_output_chunk(info, &chunk, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_chunk_get_vector(chunk, 0, &vec, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_data_mutable(vec, &raw, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_chunk_get_capacity(chunk, &capacity, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &local = *static_cast<SchedLocal *>(local_ptr);
+	if (local.scheduled && !local.loaded) {
+		sched.execs_before_load++;
+	}
+	local.scanned = true;
+	auto produced = std::min<int64_t>(static_cast<int64_t>(capacity), SCHED_ROWS - local.produced);
+	auto out = static_cast<int64_t *>(raw);
+	for (int64_t i = 0; i < produced; i++) {
+		out[i] = local.batch * SCHED_ROWS + local.produced + i;
+	}
+	local.produced += produced;
+	duckdb_v2_vector_set_size(vec, static_cast<idx_t>(produced), err);
+}
+
+// Registers mf_sched_file under `name`; without `schedule_io` it only claims its batches.
+void RegisterSchedFile(EnvFixture &fx, std::string_view name, SchedMode *mode, bool schedule_io, bool claim = true) {
+	auto any = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_ANY);
+	duckdb_v2_table_function_handle single = nullptr;
+	REQUIRE(TestCreateTable(fx.factory, &single, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_name(single, name.data(), name.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_function_signature_handle sig = nullptr;
+	REQUIRE(duckdb_v2_table_function_get_signature(single, &sig, nullptr) == DUCKDB_V2_ERROR_NONE);
+	std::string_view file_ident = "file";
+	REQUIRE(duckdb_v2_function_signature_add_parameter(sig, file_ident.data(), file_ident.size(), any, nullptr,
+	                                                   DUCKDB_V2_FUNCTION_PARAMETER_KIND_STANDARD,
+	                                                   nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_opaque user_data = {mode, nullptr, nullptr};
+	REQUIRE(duckdb_v2_table_function_set_user_data(single, &user_data, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(single, CapBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_projection_pushdown(single, true, nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto source = TestSourceOf(single);
+	REQUIRE(duckdb_v2_data_source_set_init_global_callback(source, SchedInitGlobalCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_init_local_callback(source, SchedInitLocalCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_exec_callback(source, SchedExecCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	if (claim) {
+		REQUIRE(duckdb_v2_data_source_set_claim_batch_callback(source, SchedClaimCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	}
+	if (schedule_io) {
+		REQUIRE(duckdb_v2_data_source_set_schedule_io_callback(source, SchedScheduleIOCb, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+	}
+	std::string message;
+	duckdb_v2_error_info_handle err = nullptr;
+	auto rc = TestRegisterTable(fx.conn, single, &err);
+	if (err) {
+		const char *text = nullptr;
+		idx_t text_length = 0;
+		duckdb_v2_error_info_get_text(err, &text, &text_length);
+		message = std::string(text, text_length);
+		duckdb_v2_error_info_destroy(&err);
+	}
+	TestDestroyTable(&single);
+	duckdb_v2_logical_type_destroy(&any);
+	INFO(message);
+	if (claim) {
+		REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
+	} else {
+		REQUIRE(rc != DUCKDB_V2_ERROR_NONE);
+		REQUIRE_THAT(message, Catch::Contains("must also have a claim batch callback"));
+	}
+}
+
+// Runs a query to its end, returning the text of the error it failed with, or "" when it succeeded
+std::string SchedQueryError(duckdb_v2_connection_handle conn, const std::string &sql) {
+	duckdb_v2_result_handle result = nullptr;
+	duckdb_v2_error_info_handle err = nullptr;
+	auto rc = Query(conn, sql, &result, &err);
+	auto status = DUCKDB_V2_RESULT_STEP_STATUS_WAITING;
+	while (rc == DUCKDB_V2_ERROR_NONE) {
+		duckdb_v2_data_chunk_handle chunk = nullptr;
+		rc = duckdb_v2_result_step(result, &chunk, &status, &err);
+		if (chunk) {
+			duckdb_v2_data_chunk_destroy(&chunk);
+		}
+		if (rc != DUCKDB_V2_ERROR_NONE || status == DUCKDB_V2_RESULT_STEP_STATUS_FINISHED ||
+		    status == DUCKDB_V2_RESULT_STEP_STATUS_CANCELLED) {
+			break;
+		}
+		if (status == DUCKDB_V2_RESULT_STEP_STATUS_WAITING) {
+			rc = duckdb_v2_result_wait(result, &err);
+		}
+	}
+	duckdb_v2_result_destroy(&result);
+	std::string message;
+	if (rc != DUCKDB_V2_ERROR_NONE) {
+		message = "failed";
+		if (err) {
+			const char *text = nullptr;
+			idx_t text_length = 0;
+			duckdb_v2_error_info_get_text(err, &text, &text_length);
+			message = std::string(text, text_length);
+		}
+	}
+	if (err) {
+		duckdb_v2_error_info_destroy(&err);
+	}
+	return message;
+}
+
+} // namespace
+
+TEST_CASE("V2 multi-file function: a schedule I/O callback loads a batch before it is scanned",
+          "[capi_v2][multi_file_function]") {
+	EnvFixture fx;
+	ExecSQL(fx.conn, "SET threads = 4");
+	static SchedMode normal;
+	static SchedMode failing {true};
+	RegisterSchedFile(fx, "mf_sched_file", &normal, true);
+	RegisterSchedFile(fx, "mf_sched_fail_file", &failing, true);
+	RegisterSchedFile(fx, "mf_sched_plain_file", &normal, false);
+	// a schedule I/O callback needs a claim batch callback
+	RegisterSchedFile(fx, "mf_sched_unclaimed_file", &normal, true, false);
+	std::string message;
+	REQUIRE(RegisterMultiFile(fx, "read_mf_sched", "mf_sched_file", message) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RegisterMultiFile(fx, "read_mf_sched_fail", "mf_sched_fail_file", message) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RegisterMultiFile(fx, "read_mf_sched_plain", "mf_sched_plain_file", message) == DUCKDB_V2_ERROR_NONE);
+
+	constexpr idx_t FILES = 8;
+	for (idx_t i = 0; i < FILES; i++) {
+		std::ofstream file(duckdb::TestCreatePath("v2_mf_sched_" + std::to_string(i) + ".txt"));
+		file << "contents\n";
+	}
+	const auto glob = duckdb::TestCreatePath("v2_mf_sched_*.txt");
+	const int64_t file_rows = SCHED_BATCHES * SCHED_ROWS;
+	const int64_t file_sum = file_rows * (file_rows - 1) / 2;
+	const auto sum_sql = [&](const char *function) {
+		return std::string("SELECT sum(v)::BIGINT FROM ") + function + "('" + glob + "')";
+	};
+	const auto count_sql = [&](const char *function) {
+		return std::string("SELECT count(*) FROM ") + function + "('" + glob + "')";
+	};
+
+	// without the callback, and with read-ahead on and off, the scan produces the same rows
+	REQUIRE(MultiFileQueryI64(fx.conn, sum_sql("read_mf_sched_plain")) == static_cast<int64_t>(FILES) * file_sum);
+	for (auto depth : {"-1", "8", "0"}) {
+		INFO("read_ahead_depth " << depth);
+		ExecSQL(fx.conn, std::string("SET read_ahead_depth = ") + depth);
+		for (idx_t round = 0; round < 5; round++) {
+			sched.Reset();
+			REQUIRE(MultiFileQueryI64(fx.conn, sum_sql("read_mf_sched")) == static_cast<int64_t>(FILES) * file_sum);
+			REQUIRE(MultiFileQueryI64(fx.conn, count_sql("read_mf_sched")) == static_cast<int64_t>(FILES) * file_rows);
+			// every batch is scheduled at most once, after it was claimed, and its tasks run before it is scanned
+			REQUIRE(sched.claims == 2 * FILES * SCHED_BATCHES);
+			REQUIRE(sched.schedule_calls <= sched.claims);
+			REQUIRE(sched.rescheduled == 0);
+			REQUIRE(sched.execs_before_load == 0);
+			REQUIRE(sched.tasks_run == sched.schedule_calls);
+			REQUIRE(sched.tasks_destroyed == sched.tasks_created);
+			REQUIRE(sched.locals_destroyed == sched.locals_created);
+		}
+	}
+	ExecSQL(fx.conn, "RESET read_ahead_depth");
+
+	// a task that fails fails the query with its error
+	REQUIRE_THAT(SchedQueryError(fx.conn, sum_sql("read_mf_sched_fail")),
+	             Catch::Contains("the schedule I/O task failed on purpose"));
+
+	// a LIMIT that stops the scan early leaves no task or local state behind, also of batches scheduled but never
+	// scanned
+	for (idx_t round = 0; round < 10; round++) {
+		sched.Reset();
+		REQUIRE(MultiFileQueryI64(fx.conn,
+		                          "SELECT count(*) FROM (SELECT v FROM read_mf_sched('" + glob + "') LIMIT 1)") == 1);
+		REQUIRE(sched.execs_before_load == 0);
+		REQUIRE(sched.tasks_destroyed == sched.tasks_created);
+		// how many batches were scheduled ahead without being scanned depends on timing, so it is only reported
+		INFO("batches scheduled but never scanned: " << sched.scheduled_unscanned.load());
+		REQUIRE(sched.locals_destroyed == sched.locals_created);
+	}
+}
+
 } // namespace test_capi_v2

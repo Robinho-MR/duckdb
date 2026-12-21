@@ -698,3 +698,158 @@ TEST_CASE("Stable C++API: late materialization requires file_row_number", "[cpp_
 	    .SetLateMaterialization(true);
 	REQUIRE_THROWS_WITH(conn.Register(single), Catch::Contains("file_row_number"));
 }
+
+// ---------------------------------------------------------------------------
+// Read-ahead: every file "<n>.sched" holds SCHED_BATCHES claimed batches of SCHED_ROWS rows, v = batch * SCHED_ROWS +
+// row. The schedule I/O callback adds a task that "loads" the batch, and the exec callback records whether it ran
+// before the batch was scanned.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr int64_t SCHED_BATCHES = 4;
+constexpr int64_t SCHED_ROWS = 1000;
+
+std::atomic<idx_t> sched_schedule_calls {0};
+std::atomic<idx_t> sched_tasks_run {0};
+std::atomic<idx_t> sched_execs_before_load {0};
+std::atomic<idx_t> sched_locals_alive {0};
+std::atomic<bool> sched_fail {false};
+
+struct SchedScan {
+	std::atomic<int64_t> next_batch {0};
+};
+
+struct SchedLocal {
+	SchedLocal() {
+		sched_locals_alive++;
+	}
+	~SchedLocal() {
+		sched_locals_alive--;
+	}
+	int64_t batch = -1;
+	int64_t produced = 0;
+	bool scheduled = false;
+	std::atomic<bool> loaded {false};
+};
+
+void SchedBind(TableFunction::BindInput &input) {
+	input.AddResultColumn("v", input.GetContext().GetFactory().ParseType("BIGINT"));
+}
+
+void SchedInitGlobal(TableFunction::InitGlobalInput &input) {
+	input.SetGlobalState<SchedScan>();
+}
+
+void SchedInitLocal(TableFunction::InitLocalInput &input) {
+	input.SetLocalState<SchedLocal>();
+}
+
+void SchedClaim(TableFunction::ClaimBatchInput &input) {
+	auto &local = input.GetLocalState<SchedLocal>();
+	local.batch = input.GetGlobalState<SchedScan>().next_batch++;
+	local.produced = 0;
+	local.scheduled = false;
+	local.loaded = false;
+	input.SetClaimed(local.batch < SCHED_BATCHES);
+}
+
+void SchedScheduleIO(TableFunction::ScheduleIOInput &input) {
+	sched_schedule_calls++;
+	auto &local = input.GetLocalState<SchedLocal>();
+	local.scheduled = true;
+	input.AddTask([&local]() {
+		if (sched_fail) {
+			throw IOException("the schedule I/O task failed on purpose");
+		}
+		sched_tasks_run++;
+		local.loaded = true;
+	});
+}
+
+void SchedExec(TableFunction::ExecInput &input) {
+	auto &local = input.GetLocalState<SchedLocal>();
+	if (local.scheduled && !local.loaded) {
+		sched_execs_before_load++;
+	}
+	auto chunk = input.GetOutputChunk();
+	auto vec = chunk.GetVector(0);
+	auto produced = std::min<int64_t>(static_cast<int64_t>(chunk.GetCapacity()), SCHED_ROWS - local.produced);
+	auto data = vec.GetDataMutable<int64_t>();
+	for (int64_t i = 0; i < produced; i++) {
+		data[i] = local.batch * SCHED_ROWS + local.produced + i;
+	}
+	local.produced += produced;
+	vec.SetSize(static_cast<idx_t>(produced));
+}
+
+void RegisterSched(Connection &conn) {
+	auto &factory = conn.GetFactory();
+	auto single = TableFunction::Create(factory);
+	single.SetName("cpp_sched_single");
+	single.WithSignature([&](FunctionSignature &sig) {
+		sig.AddParameter("file", factory.CreateType(LogicalTypeId::ANY), FunctionParameterKind::POSITIONAL_ONLY);
+	});
+	single.SetBindCallback(SchedBind)
+	    .SetInitGlobalCallback(SchedInitGlobal)
+	    .SetInitLocalCallback(SchedInitLocal)
+	    .SetClaimBatchCallback(SchedClaim)
+	    .SetScheduleIOCallback(SchedScheduleIO)
+	    .SetExecCallback(SchedExec)
+	    .SetProjectionPushdown(true);
+	auto multi = MultiFileFunction::Create(factory);
+	multi.SetSingleFileFunction(single);
+	multi.SetName("cpp_sched").SetFileExtension("sched");
+	conn.Register(multi);
+}
+
+int64_t SchedScalar(Connection &conn, const std::string &sql) {
+	auto rows = CollectText(conn.Execute(sql));
+	REQUIRE(rows.size() == 1);
+	return std::stoll(rows[0]);
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a schedule I/O callback loads a batch before it is scanned", "[cpp_api][multi_file]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	conn.Execute("SET threads = 4").Drain();
+	RegisterSched(conn);
+	LmFiles files({"0.sched", "1.sched", "2.sched", "3.sched", "4.sched", "5.sched"});
+	const auto sql = "SELECT sum(v)::BIGINT FROM cpp_sched('" + files.Glob("*.sched") + "')";
+	const int64_t file_rows = SCHED_BATCHES * SCHED_ROWS;
+	const int64_t expected = 6 * (file_rows * (file_rows - 1) / 2);
+
+	for (auto depth : {"-1", "0"}) {
+		INFO("read_ahead_depth " << depth);
+		conn.Execute(std::string("SET read_ahead_depth = ") + depth).Drain();
+		sched_schedule_calls = 0;
+		sched_tasks_run = 0;
+		sched_execs_before_load = 0;
+		REQUIRE(SchedScalar(conn, sql) == expected);
+		REQUIRE(sched_execs_before_load == 0);
+		REQUIRE(sched_tasks_run == sched_schedule_calls);
+		REQUIRE(sched_schedule_calls <= 6 * SCHED_BATCHES);
+		REQUIRE(sched_locals_alive == 0);
+	}
+	conn.Execute("RESET read_ahead_depth").Drain();
+
+	// an exception thrown by a task fails the query with its message
+	sched_fail = true;
+	REQUIRE_THROWS_WITH(SchedScalar(conn, sql), Catch::Contains("the schedule I/O task failed on purpose"));
+	sched_fail = false;
+
+	// a LIMIT that stops the scan early leaves no local state behind
+	REQUIRE(SchedScalar(conn, "SELECT count(*) FROM (SELECT v FROM cpp_sched('" + files.Glob("*.sched") +
+	                              "') LIMIT 1)") == 1);
+	REQUIRE(sched_locals_alive == 0);
+	REQUIRE(sched_execs_before_load == 0);
+
+	// a schedule I/O callback needs a claim batch callback
+	auto &factory = conn.GetFactory();
+	auto unclaimed = TableFunction::Create(factory);
+	unclaimed.SetName("cpp_sched_unclaimed");
+	unclaimed.SetBindCallback(SchedBind).SetExecCallback(SchedExec).SetScheduleIOCallback(SchedScheduleIO);
+	REQUIRE_THROWS_WITH(conn.Register(unclaimed), Catch::Contains("must also have a claim batch callback"));
+}

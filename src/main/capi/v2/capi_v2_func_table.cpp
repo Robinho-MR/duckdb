@@ -1295,6 +1295,7 @@ private:
 		reject(info.partition_stats_cb, "a partition stats callback");
 		reject(info.projection_expression_cb, "a projection expression callback");
 		reject(info.source.claim_batch_cb, "a claim batch callback");
+		reject(info.source.schedule_io_cb, "a schedule I/O callback");
 		reject(info.scan.projection_pushdown, "projection pushdown");
 		reject(info.file_row_number || info.scan.empty_column || !info.scan.custom_virtual_columns.empty(),
 		       "virtual columns");
@@ -1421,6 +1422,13 @@ public:
 			// the multi-file scan claims the batches of a C API function that scans one batch at a time
 			if (single_file_info.source.claim_batch_cb) {
 				settings.claim_batch = CV2DataSourceClaimBatch;
+			}
+			// with a schedule I/O callback the multi-file scan claims batches ahead and schedules their I/O
+			if (single_file_info.source.schedule_io_cb) {
+				settings.schedule_io = CV2DataSourceScheduleIO;
+				settings.supports_read_ahead = [](optional_ptr<const FunctionData>) {
+					return true;
+				};
 			}
 			// a partition stats callback is told which file it describes, and reports none for a file it cannot
 			settings.partition_stats_per_file = single_file_info.partition_stats_cb != nullptr;
