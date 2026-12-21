@@ -709,6 +709,9 @@ namespace {
 
 constexpr int64_t SCHED_BATCHES = 4;
 constexpr int64_t SCHED_ROWS = 1000;
+//! What every task claims to read, and what every batch claims is resident, for the read-ahead budget
+constexpr idx_t SCHED_TASK_BYTES = idx_t(48) << 20;
+constexpr idx_t SCHED_RESIDENT_BYTES = idx_t(16) << 20;
 
 std::atomic<idx_t> sched_schedule_calls {0};
 std::atomic<idx_t> sched_tasks_run {0};
@@ -758,13 +761,16 @@ void SchedScheduleIO(TableFunction::ScheduleIOInput &input) {
 	sched_schedule_calls++;
 	auto &local = input.GetLocalState<SchedLocal>();
 	local.scheduled = true;
-	input.AddTask([&local]() {
-		if (sched_fail) {
-			throw IOException("the schedule I/O task failed on purpose");
-		}
-		sched_tasks_run++;
-		local.loaded = true;
-	});
+	input.AddTask(
+	    [&local]() {
+		    if (sched_fail) {
+			    throw IOException("the schedule I/O task failed on purpose");
+		    }
+		    sched_tasks_run++;
+		    local.loaded = true;
+	    },
+	    SCHED_TASK_BYTES);
+	input.AddResidentSize(SCHED_RESIDENT_BYTES);
 }
 
 void SchedExec(TableFunction::ExecInput &input) {
@@ -833,7 +839,17 @@ TEST_CASE("Stable C++API: a schedule I/O callback loads a batch before it is sca
 		REQUIRE(sched_schedule_calls <= 6 * SCHED_BATCHES);
 		REQUIRE(sched_locals_alive == 0);
 	}
+	// the read-ahead charges the bytes the batches declared to its budget
+	conn.Execute("SET async_threads = 2").Drain();
+	conn.Execute("SET read_ahead_depth = 4").Drain();
+	conn.Execute("CALL enable_logging('ReadAheadBudget')").Drain();
+	REQUIRE(SchedScalar(conn, sql) == expected);
+	conn.Execute("CALL disable_logging()").Drain();
+	REQUIRE(
+	    SchedScalar(conn, "SELECT (max(pending_bytes) >= " + std::to_string(SCHED_TASK_BYTES + SCHED_RESIDENT_BYTES) +
+	                          ")::BIGINT FROM duckdb_logs_parsed('ReadAheadBudget')") == 1);
 	conn.Execute("RESET read_ahead_depth").Drain();
+	conn.Execute("RESET async_threads").Drain();
 
 	// an exception thrown by a task fails the query with its message
 	sched_fail = true;

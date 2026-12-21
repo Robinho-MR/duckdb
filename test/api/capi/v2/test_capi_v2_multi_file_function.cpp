@@ -1085,6 +1085,8 @@ namespace {
 
 constexpr int64_t SCHED_BATCHES = 4;
 constexpr int64_t SCHED_ROWS = 1000;
+//! What every task claims to read, for the read-ahead budget
+constexpr idx_t SCHED_IO_SIZE = 1 << 20;
 
 struct SchedMode {
 	bool fail_task = false;
@@ -1215,7 +1217,7 @@ void SchedScheduleIOCb(duckdb_v2_data_source_schedule_io_info_handle info, duckd
 	sched.tasks_created++;
 	duckdb_v2_opaque task = {new SchedTask {&local, static_cast<SchedMode *>(user_data)->fail_task}, DeleteSchedTask,
 	                         nullptr};
-	duckdb_v2_data_source_schedule_io_add_task(info, SchedTaskCb, &task, err);
+	duckdb_v2_data_source_schedule_io_add_task(info, SchedTaskCb, &task, SCHED_IO_SIZE, err);
 }
 
 void SchedExecCb(duckdb_v2_data_source_exec_info_handle info, duckdb_v2_context_handle,

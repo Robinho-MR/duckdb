@@ -6876,12 +6876,17 @@ void *TableFunction::ScheduleIOInput::GetUserDataInternal() const {
 	return RequireTableUserData(function.user_data);
 }
 
-auto TableFunction::ScheduleIOInput::AddTask(std::function<void()> task) -> void {
+auto TableFunction::ScheduleIOInput::AddTask(std::function<void()> task, idx_t io_size) -> void {
 	duckdb_v2_opaque data {new std::function<void()>(std::move(task)), detail::TypedDelete<std::function<void()>>,
 	                       nullptr};
 	// the call takes the data over, also when it fails
 	CheckedAPICall(duckdb_v2_data_source_schedule_io_add_task,
-	               static_cast<duckdb_v2_data_source_schedule_io_info_handle>(args), RunScanTask, &data);
+	               static_cast<duckdb_v2_data_source_schedule_io_info_handle>(args), RunScanTask, &data, io_size);
+}
+
+auto TableFunction::ScheduleIOInput::AddResidentSize(idx_t size) -> void {
+	CheckedAPICall(duckdb_v2_data_source_schedule_io_add_resident_size,
+	               static_cast<duckdb_v2_data_source_schedule_io_info_handle>(args), size);
 }
 
 auto TableFunction::ScheduleIOInput::GetContext() -> Context & {

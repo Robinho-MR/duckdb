@@ -181,8 +181,8 @@ public:
 class CV2DataSourceTask final : public AsyncTask {
 public:
 	CV2DataSourceTask(duckdb_v2_data_source_task_callback_fn task_cb, CV2UserData data,
-	                  vector<shared_ptr<CV2UserData>> states)
-	    : task_cb(task_cb), states(std::move(states)), data(std::move(data)) {
+	                  vector<shared_ptr<CV2UserData>> states, idx_t io_size = 0)
+	    : task_cb(task_cb), io_size(io_size), states(std::move(states)), data(std::move(data)) {
 	}
 
 	void Execute() override {
@@ -194,8 +194,14 @@ public:
 		}
 	}
 
+	idx_t GetIOSize() const override {
+		return io_size;
+	}
+
 private:
 	duckdb_v2_data_source_task_callback_fn task_cb;
+	//! The bytes the task reads, which the read-ahead budget charges
+	idx_t io_size;
 	//! Declared before the data, so that the data is destroyed first
 	vector<shared_ptr<CV2UserData>> states;
 	CV2UserData data;
@@ -298,6 +304,8 @@ public:
 	vector<shared_ptr<CV2UserData>> task_states;
 
 	vector<unique_ptr<AsyncTask>> out_tasks;
+	//! The bytes of the batch that are already resident, which need no task to load
+	idx_t out_resident_size = 0;
 };
 
 static auto Convert(duckdb_v2_data_source_schedule_io_info_handle info) -> CV2TableScheduleIOInfo * {
@@ -704,10 +712,8 @@ auto CV2DataSourceScheduleIO(ClientContext &context, TableFunctionInput &input) 
 	if (err.HasError()) {
 		err.ThrowAsException();
 	}
-	if (args.out_tasks.empty()) {
-		return SourceResultType::HAVE_MORE_OUTPUT;
-	}
-	return AsyncResult(std::move(args.out_tasks));
+	// the tasks load data, so they run on the I/O pool, where they do not hold up the threads that decode
+	return AsyncResult::FromTasks(std::move(args.out_tasks), TaskSchedulerType::ASYNC, args.out_resident_size);
 }
 
 static auto CV2DataSourceExecClaimed(ClientContext &context, TableFunctionInput &input, DataChunk &output) -> void {
@@ -1516,7 +1522,8 @@ duckdb_v2_data_source_schedule_io_get_local_state(duckdb_v2_data_source_schedule
 
 DUCKDB_V2_ERROR duckdb_v2_data_source_schedule_io_add_task(duckdb_v2_data_source_schedule_io_info_handle info,
                                                            duckdb_v2_data_source_task_callback_fn task,
-                                                           duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err) {
+                                                           duckdb_v2_opaque *data, idx_t io_size,
+                                                           duckdb_v2_error_info_handle *err) {
 	// the data is taken over, also when the call fails
 	CV2UserData task_data;
 	if (data) {
@@ -1527,8 +1534,14 @@ DUCKDB_V2_ERROR duckdb_v2_data_source_schedule_io_add_task(duckdb_v2_data_source
 	return WithErrorHandler(err, [&]() {
 		auto &schedule_info = *Convert(info);
 		schedule_info.out_tasks.push_back(
-		    duckdb::make_uniq<CV2DataSourceTask>(task, std::move(task_data), schedule_info.task_states));
+		    duckdb::make_uniq<CV2DataSourceTask>(task, std::move(task_data), schedule_info.task_states, io_size));
 	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_data_source_schedule_io_add_resident_size(duckdb_v2_data_source_schedule_io_info_handle info,
+                                                                    idx_t size, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() { Convert(info)->out_resident_size += size; });
 }
 
 //----------------------------------------------------------------------------------------------------------------------

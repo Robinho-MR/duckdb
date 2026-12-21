@@ -6773,10 +6773,14 @@ public:
 			return *static_cast<T *>(GetUserDataInternal());
 		}
 
-		/// Adds a task that loads what the batch reads. A task runs once, cannot reach this input, and may only touch
-		/// the local state of the batch and state the function synchronizes itself. An exception it throws fails the
-		/// query.
-		auto AddTask(std::function<void()> task) -> void;
+		/// Adds a task that loads what the batch reads, on the engine's I/O thread pool. A task runs once, cannot reach
+		/// this input, and may only touch the local state of the batch and state the function synchronizes itself. An
+		/// exception it throws fails the query. `io_size` is the number of bytes the task reads (0 when unknown), a
+		/// hint for the read-ahead's memory budget only.
+		auto AddTask(std::function<void()> task, idx_t io_size = 0) -> void;
+		/// Reports bytes of the batch that are already resident (e.g. pinned from a cache) and need no task, for the
+		/// read-ahead's memory budget. Calls add up.
+		auto AddResidentSize(idx_t size) -> void;
 
 		/// The execution context. Borrowed, valid only for the callback duration.
 		auto GetContext() -> Context &;
