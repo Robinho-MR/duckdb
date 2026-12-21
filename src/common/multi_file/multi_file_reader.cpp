@@ -1678,7 +1678,8 @@ static void ApplyColumnStatistics(Context &context, BaseStatistics &result, cons
 		case StatisticsType::NUMERIC_STATS:
 			NumericStats::SetMin(result, min.CastAs(context, type, true));
 			if (has_nan && !has_nan_out) {
-				NumericStats::SetMax(result, Value::DOUBLE(std::numeric_limits<double>::quiet_NaN()).CastAs(type));
+				NumericStats::SetMax(result,
+				                     Value::DOUBLE(std::numeric_limits<double>::quiet_NaN()).DefaultCastAs(type));
 			} else {
 				NumericStats::SetMax(result, max.CastAs(context, type, true));
 			}
