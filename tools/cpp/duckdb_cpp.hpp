@@ -10022,7 +10022,8 @@ public:
 	}
 
 	/// Declares the column at `index`, in the order the columns were added, `NOT NULL`. DuckDB reports the column
-	/// as not nullable; it does not check the rows the scan function produces against it.
+	/// as not nullable, and fails an `INSERT`, `UPDATE` or `MERGE INTO` that writes a NULL to it; it does not check
+	/// the rows the scan function produces against it.
 	auto SetColumnNotNull(idx_t index) & -> VirtualTableInfo & {
 		not_null_columns.push_back(index);
 		return *this;

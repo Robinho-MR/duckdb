@@ -836,3 +836,26 @@ TEST_CASE("Stable C++API: virtual catalog columns the store fills in", "[cpp_api
 	REQUIRE(store_observed.sunk_columns == std::vector<std::string> {"a"});
 	REQUIRE(StoreQueryBigint(conn, "SELECT b FROM store.gen") == 8);
 }
+
+TEST_CASE("Stable C++API: virtual catalog enforces NOT NULL columns", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterStore(conn);
+	conn.Execute("ATTACH 'x' AS store (TYPE vstore)").Drain();
+
+	// The columns of a primary key are NOT NULL
+	const char *statements[] = {
+	    "INSERT INTO store.items VALUES (NULL, 1)",
+	    "UPDATE store.items SET id = NULL WHERE id = 1",
+	    "MERGE INTO store.items USING (SELECT 1 AS i) s ON id = i WHEN MATCHED THEN UPDATE SET id = NULL",
+	    "INSERT INTO store.pairs VALUES (5, NULL, 1)",
+	};
+	for (auto statement : statements) {
+		INFO(statement);
+		REQUIRE_THROWS_WITH(conn.Execute(statement).Drain(), Catch::Matchers::Contains("NOT NULL constraint failed"));
+	}
+	REQUIRE(StoreQueryBigint(conn, "SELECT count(*) FROM store.items WHERE id IS NULL") == 0);
+	REQUIRE(StoreQueryBigint(conn, "SELECT count(*) FROM store.pairs") == 3);
+	// A column without NOT NULL takes a NULL
+	REQUIRE(StoreQueryBigint(conn, "UPDATE store.items SET qty = NULL WHERE id = 1") == 1);
+}
