@@ -191,6 +191,11 @@ void RegisterSettings(Extension &extension, Factory &factory) {
 	         "The default for the can_have_nan option of Parquet scans.",
 	         false);
 	add_bool("disable_parquet_prefetching", "Disable the prefetching mechanism in Parquet", false);
+	add_bool(
+	    "debug_parquet_v2_reader_filters",
+	    "DEBUG SETTING: whether Parquet scans evaluate the filters they can take over as they read, before reading "
+	    "the other columns of the rows",
+	    true);
 	add_bool("prefetch_all_parquet_files",
 	         "(deprecated) Parquet files are now always prefetched, this setting has no effect", false);
 	AddOption(extension, factory, "parquet_prefetch_column_gap",

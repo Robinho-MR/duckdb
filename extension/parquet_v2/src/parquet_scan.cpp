@@ -201,14 +201,23 @@ struct ParquetScanPrefetch {
 	static constexpr idx_t MAX_ACCEPTED_COLUMN_GAP = idx_t(32) << 20;
 };
 
+//! A predicate the scan took over from the engine: evaluated on the rows as they are read, so that the other columns
+//! of the rows it rules out are skipped
+struct ParquetReaderFilter {
+	cxx::Expression expression;
+	//! The position, in the output chunk, of the column the predicate reads
+	idx_t position;
+};
+
 struct ParquetScanGlobalState {
 	ParquetScanGlobalState(std::shared_ptr<ParquetFile> file_p, vector<idx_t> column_ids_p,
 	                       vector<idx_t> row_group_first_row_p, idx_t total_rows_p,
 	                       std::shared_ptr<const ParquetScanPredicates> predicates_p, bool log_enabled_p,
-	                       ParquetScanPrefetch prefetch_p)
+	                       ParquetScanPrefetch prefetch_p, vector<ParquetReaderFilter> reader_filters_p)
 	    : file(std::move(file_p)), column_ids(std::move(column_ids_p)),
 	      row_group_first_row(std::move(row_group_first_row_p)), total_rows(total_rows_p),
-	      predicates(std::move(predicates_p)), log_enabled(log_enabled_p), prefetch(std::move(prefetch_p)) {
+	      predicates(std::move(predicates_p)), log_enabled(log_enabled_p), prefetch(std::move(prefetch_p)),
+	      reader_filters(std::move(reader_filters_p)) {
 	}
 
 	std::shared_ptr<ParquetFile> file;
@@ -226,6 +235,17 @@ struct ParquetScanGlobalState {
 	//! Whether logging was enabled as the scan started: the log entries are not built otherwise
 	bool log_enabled = false;
 	ParquetScanPrefetch prefetch;
+	//! The predicates the scan applies in place of the engine
+	vector<ParquetReaderFilter> reader_filters;
+};
+
+//! How a thread evaluates a predicate the scan took over
+struct ParquetReaderFilterState {
+	cxx::ExpressionExecutor executor;
+	idx_t position;
+	//! The rows it was evaluated on, and those it kept, which order the predicates
+	idx_t evaluated = 0;
+	idx_t kept = 0;
 };
 
 struct ParquetScanLocalState {
@@ -252,6 +272,14 @@ struct ParquetScanLocalState {
 	idx_t rows_left = 0;
 	idx_t row_in_group = 0;
 	bool begin_row_group = false;
+	//! The predicates the scan took over, created on the first vector, in the order they are evaluated
+	vector<ParquetReaderFilterState> filters;
+	bool filters_created = false;
+	idx_t vectors_filtered = 0;
+	//! The rows of the vector the predicates kept
+	vector<uint32_t> selection;
+	//! Whether each column of the output chunk was read for the current vector
+	vector<bool> produced;
 };
 
 const ParquetColumnSchema &GetColumnSchema(const ParquetFile &file, idx_t column_id) {
@@ -324,8 +352,29 @@ void ParquetScanInitGlobal(TableFunction::InitGlobalInput &input) {
 		prefetch.accepted_column_gap =
 		    std::min<idx_t>(gap->value.Get<uint64_t>(), ParquetScanPrefetch::MAX_ACCEPTED_COLUMN_GAP);
 	}
+	// the predicates on a column the scan produces are evaluated as the rows are read, unless the engine keeps them
+	vector<ParquetReaderFilter> reader_filters;
+	auto reader_filters_option = input.GetContext().GetConfig().TryGetOption("debug_parquet_v2_reader_filters");
+	if (!reader_filters_option || reader_filters_option->value.IsNull() || reader_filters_option->value.Get<bool>()) {
+		for (idx_t i = 0; i < input.GetFilterCount(); i++) {
+			idx_t position = 0;
+			auto expression = input.GetFilter(i, position);
+			if (position >= column_ids.size()) {
+				continue;
+			}
+			const auto column_id = column_ids[position];
+			if (TableFunction::IsVirtualColumn(column_id) && !TableFunction::IsCustomVirtualColumn(column_id) &&
+			    TableFunction::GetVirtualColumn(column_id) == TableFunction::VirtualColumn::EMPTY) {
+				continue;
+			}
+			if (input.AcceptFilter(i)) {
+				reader_filters.push_back({std::move(expression), position});
+			}
+		}
+	}
 	input.SetGlobalState<ParquetScanGlobalState>(bind_data.file, std::move(column_ids), std::move(row_group_first_row),
-	                                             first_row, std::move(predicates), log_enabled, std::move(prefetch));
+	                                             first_row, std::move(predicates), log_enabled, std::move(prefetch),
+	                                             std::move(reader_filters));
 }
 
 //! Produces the byte length of a string column, as strlen and octet_length return it, in place of the strings: as the
@@ -404,8 +453,9 @@ void ParquetScanInitLocal(TableFunction::InitLocalInput &input) {
 		state.readers.push_back(CreateColumnReader(input.GetContext(), *global.file,
 		                                           GetColumnSchema(*global.file, column_id), bind_data.options));
 	}
-	if (global.predicates) {
-		// rows the page index rules out are read into a scratch chunk where their pages cannot be jumped over
+	if (global.predicates || !global.reader_filters.empty()) {
+		// rows the page index or the predicates rule out are read into a scratch chunk where their pages cannot be
+		// jumped over
 		auto &factory = input.GetContext().GetFactory();
 		vector<LogicalType> types;
 		for (auto column_id : global.column_ids) {
@@ -619,32 +669,36 @@ idx_t TakeBytesRead(ParquetScanLocalState &local) {
 	return bytes_read;
 }
 
-//! Skips the next count rows of the claimed row group in every column: jumping over the pages that hold them where
-//! the page index allows it, reading them otherwise
+//! Skips the next count rows of the claimed row group in column i: jumping over the pages that hold them where the
+//! page index allows it, reading them otherwise
+void SkipReaderRows(ColumnReadContext &read_context, ParquetScanLocalState &local, idx_t i, idx_t count) {
+	auto &reader = local.readers[i];
+	if (!reader) {
+		return;
+	}
+	auto remaining = count;
+	while (remaining > 0) {
+		remaining -= reader->SkipPages(read_context, remaining);
+		if (remaining == 0) {
+			break;
+		}
+		const auto read_now = std::min(remaining, std::min<idx_t>(reader->PageRowsAvailable(), STANDARD_VECTOR_SIZE));
+		local.scratch->Clear();
+		auto vector = local.scratch->GetVector(i);
+		auto rows_read = reader->ReadRows(read_context, read_now, vector);
+		if (rows_read != read_now) {
+			Throw<cxx::InvalidInputException>("Mismatch in parquet read, expected %llu rows, got %llu",
+			                                  static_cast<unsigned long long>(read_now),
+			                                  static_cast<unsigned long long>(rows_read));
+		}
+		remaining -= read_now;
+	}
+}
+
+//! Skips the next count rows of the claimed row group in every column
 void SkipRows(ColumnReadContext &read_context, ParquetScanLocalState &local, idx_t count) {
 	for (idx_t i = 0; i < local.readers.size(); i++) {
-		auto &reader = local.readers[i];
-		if (!reader) {
-			continue;
-		}
-		auto remaining = count;
-		while (remaining > 0) {
-			remaining -= reader->SkipPages(read_context, remaining);
-			if (remaining == 0) {
-				break;
-			}
-			const auto read_now =
-			    std::min(remaining, std::min<idx_t>(reader->PageRowsAvailable(), STANDARD_VECTOR_SIZE));
-			local.scratch->Clear();
-			auto vector = local.scratch->GetVector(i);
-			auto rows_read = reader->ReadRows(read_context, read_now, vector);
-			if (rows_read != read_now) {
-				Throw<cxx::InvalidInputException>("Mismatch in parquet read, expected %llu rows, got %llu",
-				                                  static_cast<unsigned long long>(read_now),
-				                                  static_cast<unsigned long long>(rows_read));
-			}
-			remaining -= read_now;
-		}
+		SkipReaderRows(read_context, local, i, count);
 	}
 }
 
@@ -703,6 +757,123 @@ void WriteLengths(const cxx::Vector &strings, idx_t count, cxx::Vector &lengths)
 	}
 }
 
+//! The rows of the next vector of the claimed row group, after skipping the rows the page index ruled out: 0 when the
+//! row group is done
+idx_t NextVectorRows(ColumnReadContext &read_context, ParquetScanGlobalState &global, ParquetScanLocalState &local,
+                     cxx::DataChunk &chunk) {
+	auto count = std::min<idx_t>(local.rows_left, std::min<idx_t>(chunk.GetCapacity(), STANDARD_VECTOR_SIZE));
+	if (local.row_group_plan) {
+		// only the rows of the pages the page index did not rule out are produced
+		auto &ranges = local.row_group_plan->row_ranges;
+		while (local.row_range < ranges.size() && ranges[local.row_range].end <= local.row_in_group) {
+			local.row_range++;
+		}
+		idx_t skip = local.rows_left;
+		if (local.row_range < ranges.size()) {
+			auto begin = ranges[local.row_range].begin;
+			skip = std::min(local.rows_left, begin > local.row_in_group ? begin - local.row_in_group : 0);
+		}
+		if (skip > 0) {
+			SkipRows(read_context, local, skip);
+			local.rows_left -= skip;
+			local.row_in_group += skip;
+			global.rows_read += skip;
+			global.bytes_scanned_unreported += TakeBytesRead(local);
+		}
+		if (local.rows_left == 0) {
+			return 0;
+		}
+		// stay within the range, so that no page that was ruled out is read
+		count = std::min(count, ranges[local.row_range].end - local.row_in_group);
+	}
+	return count;
+}
+
+//! Reads (or produces, for a virtual column) column i of the next count rows into the output chunk
+void ProduceColumn(TableFunction::ExecInput &input, ParquetScanGlobalState &global, ParquetScanLocalState &local,
+                   ColumnReadContext &read_context, cxx::DataChunk &chunk, idx_t i, idx_t count, idx_t &bytes_read) {
+	auto &bind_data = input.GetBindData<ParquetScanBindData>();
+	local.produced[i] = true;
+	auto vector = chunk.GetVector(i);
+	auto &reader = local.readers[i];
+	if (reader) {
+		const bool lengths = local.strings && bind_data.IsLengthColumn(global.column_ids[i]);
+		std::optional<cxx::Vector> strings;
+		if (lengths) {
+			strings.emplace(local.strings->GetVector(i));
+		}
+		auto rows_read = reader->ReadRows(read_context, count, strings ? *strings : vector);
+		if (rows_read != count) {
+			Throw<cxx::InvalidInputException>("Mismatch in parquet read for column %llu, expected %llu rows, got %llu",
+			                                  static_cast<unsigned long long>(global.column_ids[i]),
+			                                  static_cast<unsigned long long>(count),
+			                                  static_cast<unsigned long long>(rows_read));
+		}
+		if (lengths) {
+			WriteLengths(*strings, count, vector);
+		}
+		bytes_read += reader->TakeBytesRead();
+		return;
+	}
+	const auto column_id = global.column_ids[i];
+	if (!TableFunction::IsCustomVirtualColumn(column_id) &&
+	    TableFunction::GetVirtualColumn(column_id) == TableFunction::VirtualColumn::EMPTY) {
+		// as the multi-file reader produces it: a NULL for every row
+		auto &factory = input.GetContext().GetFactory();
+		vector.MakeConstant(Value::CreateNull(factory, vector.GetLogicalType()), count);
+		return;
+	}
+	vector.SetSize(count);
+	if (TableFunction::IsCustomVirtualColumn(column_id)) {
+		// the only custom virtual column is file_row_group_number
+		auto data = vector.GetDataMutable<uint64_t>();
+		for (idx_t row = 0; row < count; row++) {
+			data[row] = local.row_group;
+		}
+		return;
+	}
+	if (TableFunction::GetVirtualColumn(column_id) == TableFunction::VirtualColumn::FILE_ROW_NUMBER) {
+		auto data = vector.GetDataMutable<int64_t>();
+		const auto first = global.row_group_first_row[local.row_group] + local.row_in_group;
+		for (idx_t row = 0; row < count; row++) {
+			data[row] = static_cast<int64_t>(first + row);
+		}
+	}
+}
+
+//! Creates the executors of the predicates the scan took over, on the columns of the output chunk
+void CreateReaderFilters(TableFunction::ExecInput &input, ParquetScanGlobalState &global, ParquetScanLocalState &local,
+                         cxx::DataChunk &chunk) {
+	local.filters_created = true;
+	local.produced.assign(local.readers.size(), false);
+	if (global.reader_filters.empty()) {
+		return;
+	}
+	vector<LogicalType> types;
+	for (idx_t i = 0; i < chunk.GetVectorCount(); i++) {
+		types.push_back(chunk.GetVector(i).GetLogicalType());
+	}
+	auto &factory = input.GetContext().GetFactory();
+	for (auto &filter : global.reader_filters) {
+		local.filters.push_back({cxx::ExpressionExecutor::Create(factory, filter.expression, types), filter.position});
+	}
+	local.selection.resize(STANDARD_VECTOR_SIZE);
+}
+
+//! Puts the predicates that keep the fewest rows first, every few vectors
+void OrderReaderFilters(ParquetScanLocalState &local) {
+	static constexpr idx_t REORDER_INTERVAL = 16;
+	if (local.filters.size() < 2 || ++local.vectors_filtered % REORDER_INTERVAL != 0) {
+		return;
+	}
+	std::stable_sort(local.filters.begin(), local.filters.end(),
+	                 [](const ParquetReaderFilterState &a, const ParquetReaderFilterState &b) {
+		                 // kept / evaluated, compared without dividing
+		                 return static_cast<double>(a.kept) * static_cast<double>(b.evaluated) <
+		                        static_cast<double>(b.kept) * static_cast<double>(a.evaluated);
+	                 });
+}
+
 void ParquetScanExec(TableFunction::ExecInput &input) {
 	auto &global = input.GetGlobalState<ParquetScanGlobalState>();
 	auto &local = input.GetLocalState<ParquetScanLocalState>();
@@ -749,91 +920,79 @@ void ParquetScanExec(TableFunction::ExecInput &input) {
 		local.begin_row_group = false;
 	}
 	ColumnReadContext read_context {input.GetContext(), local.decompressor, local.heads};
-	auto count = std::min<idx_t>(local.rows_left, std::min<idx_t>(chunk.GetCapacity(), STANDARD_VECTOR_SIZE));
-	if (local.row_group_plan) {
-		// only the rows of the pages the page index did not rule out are produced
-		auto &ranges = local.row_group_plan->row_ranges;
-		while (local.row_range < ranges.size() && ranges[local.row_range].end <= local.row_in_group) {
-			local.row_range++;
+	auto count = NextVectorRows(read_context, global, local, chunk);
+	if (count == 0) {
+		chunk.GetVector(0).SetSize(0);
+		return;
+	}
+	auto &bind_data = input.GetBindData<ParquetScanBindData>();
+	if (!local.filters_created) {
+		CreateReaderFilters(input, global, local, chunk);
+	}
+	while (true) {
+		idx_t bytes_read = 0;
+		if (local.strings) {
+			local.strings->Clear();
 		}
-		idx_t skip = local.rows_left;
-		if (local.row_range < ranges.size()) {
-			auto begin = ranges[local.row_range].begin;
-			skip = std::min(local.rows_left, begin > local.row_in_group ? begin - local.row_in_group : 0);
+		std::fill(local.produced.begin(), local.produced.end(), false);
+		// the predicates the scan took over first, each on the columns it reads, the other columns once a row is kept
+		idx_t kept = count;
+		const bool filtered = !local.filters.empty();
+		for (idx_t f = 0; f < local.filters.size() && kept > 0; f++) {
+			auto &filter = local.filters[f];
+			if (!local.produced[filter.position]) {
+				ProduceColumn(input, global, local, read_context, chunk, filter.position, count, bytes_read);
+			}
+			const auto evaluated = kept;
+			kept =
+			    filter.executor.Select(chunk, f == 0 ? nullptr : local.selection.data(), kept, local.selection.data());
+			filter.evaluated += evaluated;
+			filter.kept += kept;
 		}
-		if (skip > 0) {
-			SkipRows(read_context, local, skip);
-			local.rows_left -= skip;
-			local.row_in_group += skip;
-			global.rows_read += skip;
-			global.bytes_scanned_unreported += TakeBytesRead(local);
+		if (kept > 0) {
+			for (idx_t i = 0; i < local.readers.size(); i++) {
+				if (!local.produced[i]) {
+					ProduceColumn(input, global, local, read_context, chunk, i, count, bytes_read);
+				}
+			}
+		} else {
+			// no row of the vector passes: its other columns are skipped rather than read
+			for (idx_t i = 0; i < local.readers.size(); i++) {
+				if (!local.produced[i]) {
+					SkipReaderRows(read_context, local, i, count);
+				}
+			}
+			bytes_read += TakeBytesRead(local);
 		}
+		local.rows_left -= count;
+		local.row_in_group += count;
+		global.rows_read += count;
+		global.bytes_scanned_unreported += bytes_read;
+		if (local.rows_left == 0) {
+			// the column readers hold on to the heads they read from until the next row group begins
+			local.heads.reset();
+		}
+		if (filtered) {
+			OrderReaderFilters(local);
+		}
+		if (kept == count) {
+			return;
+		}
+		if (kept > 0) {
+			chunk.Slice(local.selection.data(), kept);
+			return;
+		}
+		// an empty chunk ends the batch: go on with the next vector of the row group, if there is one
+		chunk.Clear();
 		if (local.rows_left == 0) {
 			chunk.GetVector(0).SetSize(0);
 			return;
 		}
-		// stay within the range, so that no page that was ruled out is read
-		count = std::min(count, ranges[local.row_range].end - local.row_in_group);
-	}
-	idx_t bytes_read = 0;
-	auto &bind_data = input.GetBindData<ParquetScanBindData>();
-	if (local.strings) {
-		local.strings->Clear();
-	}
-	for (idx_t i = 0; i < local.readers.size(); i++) {
-		auto vector = chunk.GetVector(i);
-		auto &reader = local.readers[i];
-		if (reader) {
-			const bool lengths = local.strings && bind_data.IsLengthColumn(global.column_ids[i]);
-			std::optional<cxx::Vector> strings;
-			if (lengths) {
-				strings.emplace(local.strings->GetVector(i));
-			}
-			auto rows_read = reader->ReadRows(read_context, count, strings ? *strings : vector);
-			if (rows_read != count) {
-				Throw<cxx::InvalidInputException>(
-				    "Mismatch in parquet read for column %llu, expected %llu rows, got %llu",
-				    static_cast<unsigned long long>(global.column_ids[i]), static_cast<unsigned long long>(count),
-				    static_cast<unsigned long long>(rows_read));
-			}
-			if (lengths) {
-				WriteLengths(*strings, count, vector);
-			}
-			bytes_read += reader->TakeBytesRead();
-			continue;
+		count = NextVectorRows(read_context, global, local, chunk);
+		if (count == 0) {
+			chunk.GetVector(0).SetSize(0);
+			return;
 		}
-		const auto column_id = global.column_ids[i];
-		if (!TableFunction::IsCustomVirtualColumn(column_id) &&
-		    TableFunction::GetVirtualColumn(column_id) == TableFunction::VirtualColumn::EMPTY) {
-			// as the multi-file reader produces it: a NULL for every row
-			auto &factory = input.GetContext().GetFactory();
-			vector.MakeConstant(Value::CreateNull(factory, vector.GetLogicalType()), count);
-			continue;
-		}
-		vector.SetSize(count);
-		if (TableFunction::IsCustomVirtualColumn(column_id)) {
-			// the only custom virtual column is file_row_group_number
-			auto data = vector.GetDataMutable<uint64_t>();
-			for (idx_t row = 0; row < count; row++) {
-				data[row] = local.row_group;
-			}
-			continue;
-		}
-		if (TableFunction::GetVirtualColumn(column_id) == TableFunction::VirtualColumn::FILE_ROW_NUMBER) {
-			auto data = vector.GetDataMutable<int64_t>();
-			const auto first = global.row_group_first_row[local.row_group] + local.row_in_group;
-			for (idx_t row = 0; row < count; row++) {
-				data[row] = static_cast<int64_t>(first + row);
-			}
-		}
-	}
-	local.rows_left -= count;
-	local.row_in_group += count;
-	global.rows_read += count;
-	global.bytes_scanned_unreported += bytes_read;
-	if (local.rows_left == 0) {
-		// the column readers hold on to the heads they read from until the next row group begins
-		local.heads.reset();
 	}
 }
 
