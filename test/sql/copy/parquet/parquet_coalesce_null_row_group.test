@@ -64,6 +64,37 @@ SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE coalesce
 ----
 2048
 
+# a CASE without an ELSE, and one whose branches are only NULL in row group 1 but for one
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE CASE WHEN n > 5 THEN n END = 7;
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 1 / 2.*
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE CASE WHEN n > 5 THEN n END = 7;
+----
+1
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE CASE WHEN n IS NULL THEN 5 WHEN n > 10 THEN n * 2 ELSE NULL END = 30;
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 1 / 2.*
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE CASE WHEN n IS NULL THEN 5 WHEN n > 10 THEN n * 2 ELSE NULL END = 30;
+----
+1
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE CASE WHEN n IS NULL THEN 5 WHEN n > 10 THEN n * 2 ELSE NULL END = 5;
+----
+2048
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE CASE WHEN n IS NULL THEN -1 ELSE n END = -1;
+----
+2048
+
 # the same without filter pushdown
 statement ok
 SET disabled_optimizers='filter_pushdown';
@@ -95,6 +126,26 @@ SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE coalesce
 
 query I
 SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE coalesce(n, n * 2) IS NULL;
+----
+2048
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE CASE WHEN n > 5 THEN n END = 7;
+----
+1
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE CASE WHEN n IS NULL THEN 5 WHEN n > 10 THEN n * 2 ELSE NULL END = 30;
+----
+1
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE CASE WHEN n IS NULL THEN 5 WHEN n > 10 THEN n * 2 ELSE NULL END = 5;
+----
+2048
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE CASE WHEN n IS NULL THEN -1 ELSE n END = -1;
 ----
 2048
 

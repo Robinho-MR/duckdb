@@ -2246,9 +2246,7 @@ TEST_CASE("V2 scan filters: a coalesce skips the children that are always NULL",
 	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_null_batch() WHERE coalesce(i, i + 1) IS NULL") ==
 	        static_cast<int64_t>(SCAN_BATCH_ROWS));
 	// the same without filter pushdown
-	duckdb_v2_result_handle result = nullptr;
-	REQUIRE(Query(fx.conn, "SET disabled_optimizers = 'filter_pushdown'", &result) == DUCKDB_V2_ERROR_NONE);
-	duckdb_v2_result_destroy(&result);
+	ExecSQL(fx.conn, "SET disabled_optimizers = 'filter_pushdown'");
 	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_null_batch() WHERE coalesce(i, 2000) = 5") == 1);
 	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_null_batch() WHERE coalesce(i, 2000) = 2000") ==
 	        static_cast<int64_t>(SCAN_BATCH_ROWS));

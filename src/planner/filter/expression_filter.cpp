@@ -511,19 +511,39 @@ static optional_ptr<const BaseStatistics> TryGetExpressionStats(optional_ptr<Cli
 		return nullptr;
 	}
 	case ExpressionClass::BOUND_CASE: {
-		// Output range is the union of the ELSE and every THEN branch.
+		// Output range is the union of the ELSE and every THEN branch that can produce a value
 		auto &case_expr = expr.Cast<BoundCaseExpression>();
-		auto else_stats = TryGetExpressionStats(context_p, case_expr.Else(), input_stats, owned_stats);
-		if (!else_stats) {
+		unique_ptr<BaseStatistics> merged;
+		optional_ptr<const BaseStatistics> null_branch_stats;
+		auto add_branch = [&](const Expression &branch) {
+			auto branch_stats = TryGetExpressionStats(context_p, branch, input_stats, owned_stats);
+			if (!branch_stats) {
+				return false;
+			}
+			if (!branch_stats->CanHaveNoNull()) {
+				// a branch that is always NULL only adds NULL to the result
+				null_branch_stats = branch_stats;
+			} else if (!merged) {
+				merged = branch_stats->ToUnique();
+			} else {
+				merged->Merge(*branch_stats);
+			}
+			return true;
+		};
+		if (!add_branch(case_expr.Else())) {
 			return nullptr;
 		}
-		auto merged = else_stats->ToUnique();
 		for (auto &check : case_expr.CaseChecks()) {
-			auto then_stats = TryGetExpressionStats(context_p, *check.then_expr, input_stats, owned_stats);
-			if (!then_stats) {
+			if (!add_branch(*check.then_expr)) {
 				return nullptr;
 			}
-			merged->Merge(*then_stats);
+		}
+		if (!merged) {
+			// every branch is always NULL, and so is the result
+			return null_branch_stats;
+		}
+		if (null_branch_stats) {
+			merged->Set(StatsInfo::CAN_HAVE_NULL_VALUES);
 		}
 		owned_stats.push_back(std::move(merged));
 		return owned_stats.back().get();
