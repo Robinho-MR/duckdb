@@ -5,6 +5,7 @@
 #include "parquet_reader.hpp"
 #include "parquet_statistics.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 
@@ -50,6 +51,12 @@ struct ParquetScanBindData {
 	idx_t row_count = 0;
 	//! Bound to this file and these options: a changed file is bound again, and gets statistics of its own
 	std::shared_ptr<ParquetFileColumnStats> column_stats = std::make_shared<ParquetFileColumnStats>();
+	//! The columns the scan produces the byte length of, as a BIGINT, in place of the strings
+	vector<idx_t> length_columns;
+
+	bool IsLengthColumn(idx_t column_id) const {
+		return std::find(length_columns.begin(), length_columns.end(), column_id) != length_columns.end();
+	}
 };
 
 //! The named parameters of a scan, as the multi-file reader passes them to every file it reads
@@ -210,6 +217,8 @@ struct ParquetScanLocalState {
 	vector<unique_ptr<ColumnReader>> readers;
 	//! What rows that are skipped without jumping over their pages are read into
 	std::optional<cxx::DataChunk> scratch;
+	//! What the strings of a column the scan produces the lengths of are read into
+	std::optional<cxx::DataChunk> strings;
 	PageDecompressor decompressor;
 	//! The plan of the claimed row group
 	ParquetRowGroupPlan claimed_plan;
@@ -260,6 +269,44 @@ void ParquetScanInitGlobal(TableFunction::InitGlobalInput &input) {
 	                                             first_row, std::move(predicates), log_enabled);
 }
 
+//! Produces the byte length of a string column, as strlen and octet_length return it, in place of the strings: as the
+//! Parquet reader does, not for a column with DELTA_LENGTH_BYTE_ARRAY pages. The answer only depends on the file, so a
+//! file bound again for the same scan accepts again.
+void ParquetScanProjectionExpression(TableFunction::ProjectionExpressionInput &input) {
+	const auto name = input.GetFunctionName();
+	if ((name != "strlen" && name != "octet_length") || input.GetResultType().GetTypeId() != LogicalTypeId::BIGINT) {
+		return;
+	}
+	auto &bind_data = input.GetBindData<ParquetScanBindData>();
+	auto &file = *bind_data.file;
+	const auto column_id = input.GetColumnIndex();
+	auto &children = file.GetRootSchema().children;
+	if (column_id >= children.size()) {
+		return;
+	}
+	auto &schema = children[column_id];
+	const auto type_id = schema.TypeId();
+	if (!schema.children.empty() || schema.parquet_type != ParquetType::BYTE_ARRAY ||
+	    (type_id != LogicalTypeId::VARCHAR && type_id != LogicalTypeId::BLOB) ||
+	    input.GetArgumentType().GetTypeId() != type_id) {
+		return;
+	}
+	for (auto &row_group : file.GetFileMetadata().row_groups) {
+		if (schema.column_index >= row_group.columns.size()) {
+			return;
+		}
+		for (auto encoding : row_group.columns[schema.column_index].meta_data.encodings) {
+			if (encoding == Encoding::DELTA_LENGTH_BYTE_ARRAY) {
+				return;
+			}
+		}
+	}
+	if (!bind_data.IsLengthColumn(column_id)) {
+		bind_data.length_columns.push_back(column_id);
+	}
+	input.Accept();
+}
+
 //! Takes over no predicate: the scan reads them as it starts (see GetParquetScanPredicates), the callback only makes
 //! the engine hand them to the scan
 void ParquetScanFilterPushdown(TableFunction::FilterPushdownInput &) {
@@ -308,6 +355,16 @@ void ParquetScanInitLocal(TableFunction::InitLocalInput &input) {
 			                    : GetColumnSchema(*global.file, column_id).GetType().Copy());
 		}
 		state.scratch.emplace(factory, types);
+	}
+	if (!bind_data.length_columns.empty()) {
+		auto &factory = input.GetContext().GetFactory();
+		vector<LogicalType> types;
+		for (auto column_id : global.column_ids) {
+			types.push_back(TableFunction::IsVirtualColumn(column_id) || !bind_data.IsLengthColumn(column_id)
+			                    ? factory.CreateType(LogicalTypeId::BIGINT)
+			                    : GetColumnSchema(*global.file, column_id).GetType().Copy());
+		}
+		state.strings.emplace(factory, types);
 	}
 	input.SetLocalState<ParquetScanLocalState>(std::move(state));
 }
@@ -451,6 +508,22 @@ bool BeginClaimedRowGroup(TableFunction::ExecInput &input, ParquetScanGlobalStat
 	return true;
 }
 
+//! Writes the byte length of each string of `strings` to `lengths`, a BIGINT vector
+void WriteLengths(const cxx::Vector &strings, idx_t count, cxx::Vector &lengths) {
+	auto view = strings.GetView();
+	auto source = view.Data<blob_t>();
+	lengths.SetSize(count);
+	auto data = lengths.GetDataMutable<int64_t>();
+	for (idx_t row = 0; row < count; row++) {
+		auto index = view.SelAt(row);
+		if (!view.RowIsValid(index)) {
+			lengths.SetNull(row);
+			continue;
+		}
+		data[row] = static_cast<int64_t>(source[index].size());
+	}
+}
+
 void ParquetScanExec(TableFunction::ExecInput &input) {
 	auto &global = input.GetGlobalState<ParquetScanGlobalState>();
 	auto &local = input.GetLocalState<ParquetScanLocalState>();
@@ -524,16 +597,28 @@ void ParquetScanExec(TableFunction::ExecInput &input) {
 		count = std::min(count, ranges[local.row_range].end - local.row_in_group);
 	}
 	idx_t bytes_read = 0;
+	auto &bind_data = input.GetBindData<ParquetScanBindData>();
+	if (local.strings) {
+		local.strings->Clear();
+	}
 	for (idx_t i = 0; i < local.readers.size(); i++) {
 		auto vector = chunk.GetVector(i);
 		auto &reader = local.readers[i];
 		if (reader) {
-			auto rows_read = reader->ReadRows(read_context, count, vector);
+			const bool lengths = local.strings && bind_data.IsLengthColumn(global.column_ids[i]);
+			std::optional<cxx::Vector> strings;
+			if (lengths) {
+				strings.emplace(local.strings->GetVector(i));
+			}
+			auto rows_read = reader->ReadRows(read_context, count, strings ? *strings : vector);
 			if (rows_read != count) {
 				Throw<cxx::InvalidInputException>(
 				    "Mismatch in parquet read for column %llu, expected %llu rows, got %llu",
 				    static_cast<unsigned long long>(global.column_ids[i]), static_cast<unsigned long long>(count),
 				    static_cast<unsigned long long>(rows_read));
+			}
+			if (lengths) {
+				WriteLengths(*strings, count, vector);
 			}
 			bytes_read += reader->TakeBytesRead();
 			continue;
@@ -819,6 +904,7 @@ TableFunction CreateSingleFileFunction(Factory &factory) {
 	    .SetFilterPushdownCallback(ParquetScanFilterPushdown)
 	    .SetStatsCallback(ParquetScanStats)
 	    .SetPartitionStatsCallback(ParquetScanPartitionStats)
+	    .SetProjectionExpressionCallback(ParquetScanProjectionExpression)
 	    .SetProjectionPushdown(true)
 	    .SetExpressionFilterPushdown(true)
 	    .SetLateMaterialization(true)
