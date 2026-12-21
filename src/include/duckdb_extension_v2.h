@@ -2662,8 +2662,6 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_instance_ref_log)
 	(duckdb_v2_instance_ref_handle ref, DUCKDB_V2_LOG_LEVEL level, const char *log_type, idx_t log_type_length,
 	 const char *message, idx_t message_length, duckdb_v2_error_info_handle *err);
-	DUCKDB_V2_ERROR(*duckdb_v2_log_type_set_message_type)
-	(duckdb_v2_log_type_handle log_type, duckdb_v2_logical_type_handle type, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_logical_type_deserialize)
 	(const void *data, idx_t size, duckdb_v2_logical_type_handle *out_type, idx_t *bytes_read,
 	 duckdb_v2_error_info_handle *err);
@@ -2822,6 +2820,8 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_cardinality_callback)
 	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_cardinality_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_log_type_set_message_type)
+	(duckdb_v2_log_type_handle log_type, duckdb_v2_logical_type_handle type, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -6227,9 +6227,6 @@ typedef struct {
 #define duckdb_v2_instance_ref_log duckdb_ext_api.duckdb_v2_instance_ref_log
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
-#define duckdb_v2_log_type_set_message_type duckdb_ext_api.duckdb_v2_log_type_set_message_type
-#endif
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_logical_type_deserialize duckdb_ext_api.duckdb_v2_logical_type_deserialize
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -6419,6 +6416,9 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_set_table_cardinality_callback                                                              \
 	duckdb_ext_api.duckdb_v2_vcatalog_set_table_cardinality_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_log_type_set_message_type duckdb_ext_api.duckdb_v2_log_type_set_message_type
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION
