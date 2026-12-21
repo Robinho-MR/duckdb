@@ -607,6 +607,36 @@ TEST_CASE("V2 file reader: string bounds, NaN and disjunctions prune the files",
 	REQUIRE(FileListQueryI64(conn, "SELECT count(*) FROM list_files() WHERE isnan(d)") == 1);
 }
 
+TEST_CASE("V2 file reader: a Top-N reads the files that hold its first rows first", "[capi_v2][file_reader]") {
+	FileListFixture fixture;
+	auto &conn = fixture.fx.conn;
+	if (FileListQueryI64(conn, "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'read_parquet'") == 0) {
+		// the Top-N filter reaches only a reader with filter pushdown
+		return;
+	}
+	UseStatisticsFiles(fixture, "parquet");
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(Query(conn, "SET threads = 1", &result, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_result_destroy(&result);
+
+	REQUIRE(FileListQueryI64(conn, "SELECT i FROM list_files() ORDER BY i DESC LIMIT 1") == 21);
+	REQUIRE(FileListQueryI64(conn, "SELECT i FROM list_files() ORDER BY i LIMIT 1") == 1);
+	REQUIRE(FileListQueryI64(conn, "SELECT i FROM list_files() ORDER BY s DESC LIMIT 1") == 21);
+	// NaN orders above every other value
+	REQUIRE(FileListQueryI64(conn, "SELECT i FROM list_files() ORDER BY d DESC LIMIT 1") == 10);
+	// without an order, the files are read as they are listed
+	REQUIRE(FileListQueryI64(conn, "SELECT i FROM list_files() LIMIT 1") == 1);
+	for (auto order : {"i DESC", "s DESC", "d DESC"}) {
+		INFO(order);
+		auto plan =
+		    FileListExplain(conn, std::string("ANALYZE SELECT i FROM list_files() ORDER BY ") + order + " LIMIT 1");
+		REQUIRE_THAT(plan, Catch::Contains("Total Files Read: 1"));
+		REQUIRE_THAT(plan, Catch::Contains("Total Files Skipped: 2"));
+	}
+	// the file_index of a row stays the position of its file in the list
+	REQUIRE(FileListQueryI64(conn, "SELECT file_index::BIGINT FROM list_files() ORDER BY i DESC LIMIT 1") == 2);
+}
+
 TEST_CASE("V2 file reader: invalid configurations are rejected", "[capi_v2][file_reader]") {
 	FileListFixture fixture;
 	std::string message;

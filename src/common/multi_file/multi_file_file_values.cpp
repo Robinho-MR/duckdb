@@ -16,6 +16,10 @@
 #include "duckdb/planner/table_filter.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
+#include "duckdb/storage/statistics/numeric_stats.hpp"
+#include "duckdb/storage/statistics/string_stats.hpp"
+
+#include <algorithm>
 
 namespace duckdb {
 
@@ -520,6 +524,113 @@ bool MultiFileFileValues::PruneFiles(ClientContext &context, const MultiFileOpti
 	}
 	info.extra_info.filtered_files = remaining_files.size();
 	files = std::move(remaining_files);
+	return true;
+}
+
+namespace {
+
+//! The column a dynamic Top-N filter of the scan is on, and whether it keeps the high values
+struct TopNFileOrder {
+	Identifier column;
+	LogicalType type;
+	bool descending = false;
+};
+
+} // namespace
+
+static bool GetTopNFileOrder(const MultiFileDynamicPushdownInfo &info, TopNFileOrder &result) {
+	for (auto &column_index : info.column_indexes) {
+		if (column_index.GetPrimaryIndex() == MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX) {
+			return false;
+		}
+	}
+	for (auto &entry : info.filters.ColumnFilters()) {
+		auto filter_data = ExpressionFilter::GetOptionalDynamicFilterData(entry.Filter());
+		if (!filter_data) {
+			continue;
+		}
+		auto projection_idx = entry.GetIndex().GetIndex();
+		if (projection_idx >= info.column_indexes.size()) {
+			continue;
+		}
+		auto &column_index = info.column_indexes[projection_idx];
+		auto primary = column_index.GetPrimaryIndex();
+		if (IsVirtualColumn(primary) || column_index.HasChildren() || column_index.HasType() ||
+		    primary >= info.column_names.size()) {
+			continue;
+		}
+		switch (filter_data->comparison_type) {
+		case ExpressionType::COMPARE_GREATERTHAN:
+		case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+			result.descending = true;
+			break;
+		case ExpressionType::COMPARE_LESSTHAN:
+		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+			result.descending = false;
+			break;
+		default:
+			continue;
+		}
+		result.column = info.column_names[primary];
+		result.type = info.column_types[primary];
+		// a Top-N has a single ordering column: the first filter decides
+		return true;
+	}
+	return false;
+}
+
+bool MultiFileFileValues::HasTopNFileOrder(const MultiFileDynamicPushdownInfo &info) {
+	TopNFileOrder order;
+	return GetTopNFileOrder(info, order);
+}
+
+bool MultiFileFileValues::OrderFilesForTopN(const MultiFileDynamicPushdownInfo &info, vector<OpenFileInfo> &files) {
+	TopNFileOrder order;
+	if (files.size() < 2 || !GetTopNFileOrder(info, order)) {
+		return false;
+	}
+	auto &context = info.context;
+	// the bound each file is ordered by, if it has one
+	vector<pair<optional<Value>, idx_t>> keys;
+	for (idx_t i = 0; i < files.size(); i++) {
+		bool has_nan = false;
+		auto stats = GetColumnStatistics(context, files[i], order.column, order.type, &has_nan);
+		optional<Value> key;
+		if (stats && BaseStatistics::GetStatsType(order.type) == StatisticsType::NUMERIC_STATS) {
+			if (order.descending && has_nan) {
+				// NaN orders above every other value
+				key = Value::DOUBLE(std::numeric_limits<double>::quiet_NaN()).DefaultCastAs(order.type);
+			} else if (order.descending ? NumericStats::HasMax(*stats) : NumericStats::HasMin(*stats)) {
+				key = order.descending ? NumericStats::Max(*stats) : NumericStats::Min(*stats);
+			}
+		} else if (stats && BaseStatistics::GetStatsType(order.type) == StatisticsType::STRING_STATS) {
+			if (order.descending ? StringStats::HasMax(*stats) : StringStats::HasMin(*stats)) {
+				key = Value(order.descending ? StringStats::Max(*stats) : StringStats::Min(*stats));
+			}
+		}
+		keys.emplace_back(std::move(key), i);
+	}
+	auto ordered = keys;
+	std::stable_sort(ordered.begin(), ordered.end(),
+	                 [&](const pair<optional<Value>, idx_t> &a, const pair<optional<Value>, idx_t> &b) {
+		                 if (!a.first || !b.first) {
+			                 return a.first.has_value() && !b.first.has_value();
+		                 }
+		                 return order.descending ? *b.first < *a.first : *a.first < *b.first;
+	                 });
+	bool changed = false;
+	vector<OpenFileInfo> result;
+	for (idx_t i = 0; i < ordered.size(); i++) {
+		changed = changed || ordered[i].second != i;
+		result.push_back(std::move(files[ordered[i].second]));
+	}
+	if (!changed) {
+		for (idx_t i = 0; i < result.size(); i++) {
+			files[i] = std::move(result[i]);
+		}
+		return false;
+	}
+	files = std::move(result);
 	return true;
 }
 

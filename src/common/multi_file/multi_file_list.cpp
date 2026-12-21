@@ -219,14 +219,24 @@ MultiFileList::DynamicFilterPushdown(MultiFileDynamicPushdownInfo &dynamic_pushd
 	auto &context = dynamic_pushdown_info.context;
 	auto &filters = dynamic_pushdown_info.filters;
 
-	if (!options.hive_partitioning && !options.filename) {
+	const bool prune = options.hive_partitioning || options.filename;
+	// a Top-N reads the files that hold its first rows first, when their statistics say which those are
+	const bool order = MultiFileFileValues::HasTopNFileOrder(dynamic_pushdown_info) && !IsEmpty() &&
+	                   MultiFileFileValues::HasOption(GetFirstFile(), MultiFileFileValues::COLUMN_STATISTICS_OPTION);
+	if (!prune && !order) {
 		return nullptr;
 	}
 
 	// FIXME: don't copy list until first file is filtered
 	auto file_copy = GetAllFiles();
-	auto res = PushdownInternal(context, options, names, types, column_indexes, filters, file_copy);
-	if (res) {
+	bool changed = false;
+	if (prune) {
+		changed = PushdownInternal(context, options, names, types, column_indexes, filters, file_copy);
+	}
+	if (order) {
+		changed = MultiFileFileValues::OrderFilesForTopN(dynamic_pushdown_info, file_copy) || changed;
+	}
+	if (changed) {
 		return make_uniq<SimpleMultiFileList>(std::move(file_copy));
 	}
 
