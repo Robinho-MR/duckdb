@@ -1987,6 +1987,9 @@ struct ScanFilterMode {
 	bool prune = true;
 	// The threads that may scan the function
 	idx_t max_threads = 1;
+	// Whether the function takes over every predicate it can, without applying any: the rows a predicate it took over
+	// rejects then reach the query
+	bool accept = false;
 };
 
 struct ScanFilterObserved {
@@ -1995,7 +1998,11 @@ struct ScanFilterObserved {
 	std::atomic<idx_t> produced {0};
 	std::atomic<idx_t> check_errors {0};
 	std::atomic<idx_t> column_mismatches {0};
+	std::atomic<idx_t> accepted {0};
+	std::atomic<idx_t> refused {0};
+	std::atomic<idx_t> accept_mismatches {0};
 	DUCKDB_V2_ERROR out_of_bounds_rc = DUCKDB_V2_ERROR_NONE;
+	DUCKDB_V2_ERROR accept_out_of_bounds_rc = DUCKDB_V2_ERROR_NONE;
 };
 
 ScanFilterObserved g_sf;
@@ -2006,7 +2013,11 @@ void ResetScanFilterObserved() {
 	g_sf.produced = 0;
 	g_sf.check_errors = 0;
 	g_sf.column_mismatches = 0;
+	g_sf.accepted = 0;
+	g_sf.refused = 0;
+	g_sf.accept_mismatches = 0;
 	g_sf.out_of_bounds_rc = DUCKDB_V2_ERROR_NONE;
+	g_sf.accept_out_of_bounds_rc = DUCKDB_V2_ERROR_NONE;
 }
 
 struct ScanFilterGlobal {
@@ -2061,6 +2072,28 @@ void ScanFilterInitGlobalCb(duckdb_v2_data_source_init_global_info_handle info, 
 	idx_t past_end_column = 0;
 	g_sf.out_of_bounds_rc =
 	    duckdb_v2_data_source_init_global_get_filter(info, count, &past_end, &past_end_column, nullptr);
+	if (mode.accept) {
+		for (idx_t i = 0; i < count; i++) {
+			bool accepted = false;
+			bool again = false;
+			if (duckdb_v2_data_source_init_global_accept_filter(info, i, &accepted, err) != DUCKDB_V2_ERROR_NONE ||
+			    duckdb_v2_data_source_init_global_accept_filter(info, i, &again, err) != DUCKDB_V2_ERROR_NONE) {
+				delete global;
+				return;
+			}
+			// accepting twice reports the same outcome
+			if (accepted != again) {
+				g_sf.accept_mismatches++;
+			}
+			(accepted ? g_sf.accepted : g_sf.refused)++;
+		}
+		bool past_end_accepted = true;
+		g_sf.accept_out_of_bounds_rc =
+		    duckdb_v2_data_source_init_global_accept_filter(info, count, &past_end_accepted, nullptr);
+		if (past_end_accepted) {
+			g_sf.accept_mismatches++;
+		}
+	}
 	duckdb_v2_data_source_init_global_set_max_threads(info, mode.max_threads, err);
 	duckdb_v2_opaque state = {global, DeleteScanFilterGlobal, nullptr};
 	duckdb_v2_data_source_init_global_set_global_state(info, &state, err);
@@ -2245,6 +2278,56 @@ TEST_CASE("V2 scan filters: dynamic predicates read their current value", "[capi
 	                      "SELECT count(*) FROM sf_dynamic() s JOIN (VALUES (205), (207)) v(x) ON s.i = v.x") == 2);
 	REQUIRE(g_sf.check_errors == 0);
 	REQUIRE(g_sf.skipped == SCAN_BATCHES - 1);
+}
+
+TEST_CASE("V2 scan filters: a function takes a predicate over", "[capi_v2][stats][scan_filters]") {
+	EnvFixture fx;
+	StatsExec(fx.conn, "SET threads = 1");
+	// it takes over every predicate it can but applies none, and skips nothing: the rows reach the query
+	static ScanFilterMode mode {false};
+	mode.accept = true;
+	RegisterScanFilter(fx.conn, "sf_accept", &mode);
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_accept() WHERE i >= 950") == 1000);
+	REQUIRE(g_sf.accepted >= 1);
+	REQUIRE(g_sf.refused == 0);
+	REQUIRE(g_sf.accept_mismatches == 0);
+	REQUIRE(g_sf.accept_out_of_bounds_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+
+	// a predicate the scan was not offered is still applied by the engine
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_accept() WHERE i >= 950 AND i % 7 = 0") == 143);
+	REQUIRE(g_sf.accept_mismatches == 0);
+
+	// the bound of an ORDER BY ... LIMIT changes while the scan runs: the engine keeps it
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT sum(i)::BIGINT FROM (SELECT i FROM sf_accept() ORDER BY i LIMIT 5)") == 10);
+	REQUIRE(g_sf.refused >= 1);
+	REQUIRE(g_sf.accepted == 0);
+	REQUIRE(g_sf.accept_mismatches == 0);
+
+	// a join: whatever the scan takes over, the join still matches the keys
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_accept() s JOIN (VALUES (205), (207)) v(x) ON s.i = v.x") ==
+	        2);
+	REQUIRE(g_sf.accept_mismatches == 0);
+
+	// the min/max of a join's build side reaches the scan as a conjunction of optional filters: the engine keeps it
+	StatsExec(fx.conn, "SET disabled_optimizers = 'statistics_propagation,join_order,build_side_probe_side'");
+	StatsExec(fx.conn, "SET dynamic_or_filter_threshold = 0");
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_accept() s JOIN (SELECT k FROM range(1, 1001) t(k) "
+	                               "WHERE k >= 900) b ON s.i = b.k") == 100);
+	REQUIRE(g_sf.refused >= 1);
+	REQUIRE(g_sf.accepted == 0);
+	REQUIRE(g_sf.accept_mismatches == 0);
+	StatsExec(fx.conn, "RESET disabled_optimizers");
+	StatsExec(fx.conn, "RESET dynamic_or_filter_threshold");
+
+	// a function that takes nothing over gets the rows the engine filtered
+	static ScanFilterMode kept {false};
+	RegisterScanFilter(fx.conn, "sf_keep", &kept);
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_keep() WHERE i >= 950") == 50);
 }
 
 TEST_CASE("V2 scan filters: threads check the predicates concurrently", "[capi_v2][stats][scan_filters]") {

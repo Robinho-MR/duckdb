@@ -662,8 +662,9 @@ functions:
       e.g. the batches past the current bound of an `ORDER BY ... LIMIT`. Evaluating the same predicate from several
       threads at once is safe, also while the engine changes the value of a dynamic predicate.
 
-      The predicates cannot be accepted: the engine keeps applying each of them to the rows the function produces, so a
-      function may skip rows no predicate can match but never has to. Fails if the index is out of bounds.
+      The engine keeps applying each predicate to the rows the function produces, so a function may skip rows no
+      predicate can match but never has to, unless it takes the predicate over with
+      `[[data_source_init_global_accept_filter]]`. Fails if the index is out of bounds.
     parameters:
       info:
         type: data_source_init_global_info
@@ -681,6 +682,42 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives the position, in the scan's output, of the column the predicate applies to.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  data_source_init_global_accept_filter:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-21"]
+    description: |
+      Takes a predicate of the scan over: the function promises that every row it produces passes it, and the engine no
+      longer applies it to what the function produces.
+
+      `accepted` receives whether the predicate was taken over. Not taking it over is a normal outcome, which every
+      function must handle by producing rows the predicate may still reject: the engine keeps a predicate it applies
+      only where that pays off, also when only a part of it is (as for the bounds a join derives from its build side),
+      and a dynamic predicate, whose value changes while the scan runs (e.g. the bound of an `ORDER BY ... LIMIT`, or a
+      filter a join fills in from its build side). Which predicates can be taken over may grow in later versions.
+      Accepting a predicate that was already accepted reports the same outcome again and changes nothing.
+
+      The function applies a predicate it took over to every row it produces, on every thread, for the whole scan, e.g.
+      by evaluating it with an expression executor; it must not take over a predicate it can only apply to some rows.
+      Valid only during the init global callback, like its info handle. Fails only for an index out of bounds.
+    parameters:
+      info:
+        type: data_source_init_global_info
+        description: The global init info handle.
+      index:
+        type: idx
+        description: The index of the predicate to take over, as for `[[data_source_init_global_get_filter]]`.
+      accepted:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the function now applies the predicate in place of the engine.
       err:
         type: error_info
         indirection: 1
