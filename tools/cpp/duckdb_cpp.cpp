@@ -5669,6 +5669,7 @@ struct TableFunctionInfo {
 	TableFunction::MetricsCallback metrics_callback = nullptr;
 	TableFunction::ToStringCallback to_string_callback = nullptr;
 	TableFunction::PartitionStatsCallback partition_stats_callback = nullptr;
+	TableFunction::ProjectionExpressionCallback projection_expression_callback = nullptr;
 	detail::UserData user_data;
 
 	TableFunctionInfo(TableFunction::BindCallback bind_callback, TableFunction::InitGlobalCallback init_global_callback,
@@ -5681,14 +5682,17 @@ struct TableFunctionInfo {
 	                  TableFunction::GetBindInfoCallback get_bind_info_callback,
 	                  TableFunction::StatsCallback stats_callback, TableFunction::MetricsCallback metrics_callback,
 	                  TableFunction::ToStringCallback to_string_callback,
-	                  TableFunction::PartitionStatsCallback partition_stats_callback, detail::UserData user_data)
+	                  TableFunction::PartitionStatsCallback partition_stats_callback,
+	                  TableFunction::ProjectionExpressionCallback projection_expression_callback,
+	                  detail::UserData user_data)
 	    : bind_callback(bind_callback), init_global_callback(init_global_callback),
 	      init_local_callback(init_local_callback), exec_callback(exec_callback), progress_callback(progress_callback),
 	      filter_pushdown_callback(filter_pushdown_callback), partition_data_callback(partition_data_callback),
 	      partitioning_callback(partitioning_callback), claim_batch_callback(claim_batch_callback),
 	      get_bind_info_callback(get_bind_info_callback), stats_callback(stats_callback),
 	      metrics_callback(metrics_callback), to_string_callback(to_string_callback),
-	      partition_stats_callback(partition_stats_callback), user_data(std::move(user_data)) {
+	      partition_stats_callback(partition_stats_callback),
+	      projection_expression_callback(projection_expression_callback), user_data(std::move(user_data)) {
 	}
 
 	bool operator==(const TableFunctionInfo &other) const {
@@ -5701,7 +5705,9 @@ struct TableFunctionInfo {
 		       claim_batch_callback == other.claim_batch_callback &&
 		       get_bind_info_callback == other.get_bind_info_callback && stats_callback == other.stats_callback &&
 		       metrics_callback == other.metrics_callback && to_string_callback == other.to_string_callback &&
-		       partition_stats_callback == other.partition_stats_callback && user_data.get() == other.user_data.get();
+		       partition_stats_callback == other.partition_stats_callback &&
+		       projection_expression_callback == other.projection_expression_callback &&
+		       user_data.get() == other.user_data.get();
 	}
 };
 
@@ -6228,29 +6234,55 @@ auto TableFunction::SetPartitionStatsCallback(PartitionStatsCallback callback) &
 	return *this;
 }
 
+auto TableFunction::SetProjectionExpressionCallback(ProjectionExpressionCallback callback) & -> TableFunction & {
+	if (!callback) {
+		CheckedAPICall(duckdb_v2_table_function_set_projection_expression_callback, handle(), nullptr);
+		projection_expression_callback = nullptr;
+		return *this;
+	}
+
+	static auto trampoline = [](duckdb_v2_table_function_projection_expression_info_handle info,
+	                            duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *user_data = nullptr;
+			CheckedAPICall(duckdb_v2_table_function_projection_expression_get_user_data, info, &user_data);
+			const auto &function = *static_cast<TableFunctionInfo *>(user_data);
+
+			auto input = detail::HandleFactory::Make<ProjectionExpressionInput>(static_cast<void *>(info),
+			                                                                    static_cast<void *>(context));
+			function.projection_expression_callback(input);
+		});
+	};
+
+	CheckedAPICall(duckdb_v2_table_function_set_projection_expression_callback, handle(), trampoline);
+	projection_expression_callback = callback;
+	return *this;
+}
+
 auto TableFunction::PrepareRegistration() -> void {
 	if (has_operator) {
-		const char *scanning = init_global_callback       ? "an init global callback"
-		                       : init_local_callback      ? "an init local callback"
-		                       : exec_callback            ? "an exec callback"
-		                       : filter_pushdown_callback ? "a filter pushdown callback"
-		                       : partition_data_callback  ? "a partition data callback"
-		                       : partitioning_callback    ? "a partitioning callback"
-		                       : claim_batch_callback     ? "a claim batch callback"
-		                       : metrics_callback         ? "a metrics callback"
-		                       : partition_stats_callback ? "a partition stats callback"
-		                                                  : nullptr;
+		const char *scanning = init_global_callback             ? "an init global callback"
+		                       : init_local_callback            ? "an init local callback"
+		                       : exec_callback                  ? "an exec callback"
+		                       : filter_pushdown_callback       ? "a filter pushdown callback"
+		                       : partition_data_callback        ? "a partition data callback"
+		                       : partitioning_callback          ? "a partitioning callback"
+		                       : claim_batch_callback           ? "a claim batch callback"
+		                       : metrics_callback               ? "a metrics callback"
+		                       : partition_stats_callback       ? "a partition stats callback"
+		                       : projection_expression_callback ? "a projection expression callback"
+		                                                        : nullptr;
 		if (scanning) {
 			throw InvalidInputException(std::string("A table function with an operator cannot have ") + scanning);
 		}
 	}
 	// The callback table rides the C user_data slot so the trampolines can find
 	// it; the user's own data (SetUserData, moved out here) rides inside it.
-	auto info = std::unique_ptr<TableFunctionInfo>(
-	    new TableFunctionInfo(bind_callback, init_global_callback, init_local_callback, exec_callback,
-	                          progress_callback, filter_pushdown_callback, partition_data_callback,
-	                          partitioning_callback, claim_batch_callback, get_bind_info_callback, stats_callback,
-	                          metrics_callback, to_string_callback, partition_stats_callback, std::move(user_data)));
+	auto info = std::unique_ptr<TableFunctionInfo>(new TableFunctionInfo(
+	    bind_callback, init_global_callback, init_local_callback, exec_callback, progress_callback,
+	    filter_pushdown_callback, partition_data_callback, partitioning_callback, claim_batch_callback,
+	    get_bind_info_callback, stats_callback, metrics_callback, to_string_callback, partition_stats_callback,
+	    projection_expression_callback, std::move(user_data)));
 	duckdb_v2_opaque opaque {info.get(), detail::TypedDelete<TableFunctionInfo>,
 	                         detail::TypedEquals<TableFunctionInfo>};
 	CheckedAPICall(duckdb_v2_table_function_set_user_data, handle(), &opaque);
@@ -6886,6 +6918,59 @@ auto TableFunction::ClaimBatchInput::GetContext() -> Context & {
 }
 
 auto TableFunction::GetBindInfoInput::GetContext() -> Context & {
+	return context;
+}
+
+void *TableFunction::ProjectionExpressionInput::GetBindDataInternal() const {
+	void *bind_data = nullptr;
+	CheckedAPICall(duckdb_v2_table_function_projection_expression_get_bind_data,
+	               static_cast<duckdb_v2_table_function_projection_expression_info_handle>(args), &bind_data);
+	return RequireTableBindData(bind_data);
+}
+
+void *TableFunction::ProjectionExpressionInput::GetUserDataInternal() const {
+	void *user_data = nullptr;
+	CheckedAPICall(duckdb_v2_table_function_projection_expression_get_user_data,
+	               static_cast<duckdb_v2_table_function_projection_expression_info_handle>(args), &user_data);
+	const auto &function = *static_cast<const TableFunctionInfo *>(user_data);
+	return RequireTableUserData(function.user_data);
+}
+
+auto TableFunction::ProjectionExpressionInput::GetFunctionName() const -> std::string {
+	const char *name = nullptr;
+	idx_t name_length = 0;
+	CheckedAPICall(duckdb_v2_table_function_projection_expression_get_function_name,
+	               static_cast<duckdb_v2_table_function_projection_expression_info_handle>(args), &name, &name_length);
+	return std::string(name, name_length);
+}
+
+auto TableFunction::ProjectionExpressionInput::GetColumnIndex() const -> idx_t {
+	idx_t index = 0;
+	CheckedAPICall(duckdb_v2_table_function_projection_expression_get_column_index,
+	               static_cast<duckdb_v2_table_function_projection_expression_info_handle>(args), &index);
+	return index;
+}
+
+auto TableFunction::ProjectionExpressionInput::GetArgumentType() const -> LogicalType {
+	duckdb_v2_logical_type_handle type = nullptr;
+	CheckedAPICall(duckdb_v2_table_function_projection_expression_get_argument_type,
+	               static_cast<duckdb_v2_table_function_projection_expression_info_handle>(args), &type);
+	return detail::HandleFactory::Make<LogicalType>(type);
+}
+
+auto TableFunction::ProjectionExpressionInput::GetResultType() const -> LogicalType {
+	duckdb_v2_logical_type_handle type = nullptr;
+	CheckedAPICall(duckdb_v2_table_function_projection_expression_get_result_type,
+	               static_cast<duckdb_v2_table_function_projection_expression_info_handle>(args), &type);
+	return detail::HandleFactory::Make<LogicalType>(type);
+}
+
+auto TableFunction::ProjectionExpressionInput::Accept() -> void {
+	CheckedAPICall(duckdb_v2_table_function_projection_expression_accept,
+	               static_cast<duckdb_v2_table_function_projection_expression_info_handle>(args));
+}
+
+auto TableFunction::ProjectionExpressionInput::GetContext() -> Context & {
 	return context;
 }
 
