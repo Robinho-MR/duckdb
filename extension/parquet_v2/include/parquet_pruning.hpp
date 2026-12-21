@@ -20,6 +20,12 @@ namespace parquet_v2 {
 //! The id of the file_row_group_number virtual column: the row group of the file a row is read from
 constexpr idx_t FILE_ROW_GROUP_NUMBER_ID = cxx::TableFunction::CUSTOM_VIRTUAL_COLUMN_START;
 
+//! Whether a column index of the scan stands for the file_row_group_number virtual column
+inline bool IsFileRowGroupNumberColumn(idx_t column_index) {
+	return cxx::TableFunction::IsCustomVirtualColumn(column_index) &&
+	       cxx::TableFunction::GetCustomVirtualColumnId(column_index) == FILE_ROW_GROUP_NUMBER_ID;
+}
+
 //! The rows [begin, end) of a row group
 struct ParquetRowRange {
 	idx_t begin;

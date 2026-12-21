@@ -600,7 +600,7 @@ std::shared_ptr<const ParquetScanPredicates> GetParquetScanPredicates(TableFunct
 		auto expression = input.GetFilter(i, column);
 		auto column_id = input.GetColumnIndex(column);
 		if (TableFunction::IsVirtualColumn(column_id)) {
-			if (column_id != FILE_ROW_GROUP_NUMBER_ID &&
+			if (!IsFileRowGroupNumberColumn(column_id) &&
 			    (TableFunction::IsCustomVirtualColumn(column_id) ||
 			     TableFunction::GetVirtualColumn(column_id) != TableFunction::VirtualColumn::FILE_ROW_NUMBER)) {
 				continue;
@@ -644,7 +644,7 @@ ParquetRowGroupPlan PlanParquetRowGroup(Context &context, ParquetFile &file, con
 		auto entry = column_stats.find(predicate.column_id);
 		if (entry == column_stats.end()) {
 			std::optional<cxx::Stats> stats;
-			if (predicate.column_id == FILE_ROW_GROUP_NUMBER_ID) {
+			if (IsFileRowGroupNumberColumn(predicate.column_id)) {
 				// the scan emits the index of the row group in the file as file_row_group_number
 				stats = GetRowGroupNumberStats(factory, row_group_idx);
 			} else if (TableFunction::IsVirtualColumn(predicate.column_id)) {
