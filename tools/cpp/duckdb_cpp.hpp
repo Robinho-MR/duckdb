@@ -9358,6 +9358,10 @@ public:
 	public:
 		/// What the statement does.
 		auto GetKind() const -> Modification;
+		/// The statement the modification belongs to: `INSERT`, `UPDATE`, `DELETE`, `CREATE` for a `CREATE TABLE ...
+		/// AS`, or `MERGE_INTO` for every action of a `MERGE INTO`, whose `GetKind` is what the action does. An
+		/// `INSERT` with `ON CONFLICT`, `INSERT OR REPLACE` and `INSERT OR IGNORE` run as a `MERGE INTO`.
+		auto GetStatementType() const -> StatementType;
 		/// How many columns of the table the batches hold first: every column for an insert, the columns assigned
 		/// for an update, none for a delete.
 		auto GetColumnCount() const -> idx_t;
