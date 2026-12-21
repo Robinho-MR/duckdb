@@ -5637,11 +5637,11 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_comment_get_text(duckdb_v2_vcatalog_comment_i
 }
 
 //! Hands out a comment, a VARCHAR or NULL Value, as borrowed text
-static void SetCommentOut(const Value &comment, const char **text, idx_t *text_length, bool *present) {
+static void SetCommentOut(const duckdb::Value &comment, const char **text, idx_t *text_length, bool *present) {
 	*present = !comment.IsNull();
 	if (*present) {
 		if (comment.type().id() != duckdb::LogicalTypeId::VARCHAR) {
-			throw InvalidInputException("The comment is not text.");
+			throw duckdb::InvalidInputException("The comment is not text.");
 		}
 		SetStringOut(text, text_length, duckdb::StringValue::Get(comment));
 	}
@@ -5701,7 +5701,7 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_option(duckdb_v2_vcatalog_tab
 	return WithErrorHandler(err, [&]() {
 		auto &options = Convert(info)->GetOptions();
 		if (index >= options.size()) {
-			throw InvalidInputException("Option index out of bounds.");
+			throw duckdb::InvalidInputException("Option index out of bounds.");
 		}
 		SetStringOut(name, name_length, options[index].first);
 		if (options[index].second) {
