@@ -121,6 +121,53 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  expression_executor_create_from_expression:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-21"]
+    description: |
+      Creates an executor that evaluates a bound expression, e.g. a filter offered to a table function (see
+      `[[table_function_filter_pushdown_get_filter]]`), on chunks of input columns.
+
+      A column reference of the expression reads the input column its index names (see
+      `[[expression_column_ref_get_index]]`): a reference with index `i` reads column `i` of the chunks the executor is
+      given, which must be of type `input_types[i]`. For a filter offered to a table function, input `i` holds the
+      column `[[table_function_filter_pushdown_get_column_index]]` resolves `i` to. The expression is copied, so it need
+      not outlive the call: the executor evaluates a snapshot of it, in which the value of a dynamic filter may not
+      follow later changes.
+
+      Only a scalar expression is accepted. Fails with `ERROR_INPUT_INVALID` for a factory without a client, for a
+      column reference whose index is not below `input_count` or whose type differs from that input's, and for an
+      aggregate, window or subquery expression. The caller owns the returned executor and destroys it with
+      `[[expression_executor_destroy]]`.
+    role: constructor
+    belongs_to: expression_executor
+    parameters:
+      factory:
+        type: factory
+        description: The factory of the client to run the expression with. A connection's or a callback's.
+      expression:
+        type: expression
+        description: The bound expression. Borrowed and copied.
+      input_types:
+        type: logical_type
+        indirection: 1
+        const: true
+        description: An array of `input_count` column types. Borrowed and copied. May be null when `input_count` is 0.
+      input_count:
+        type: idx
+        description: The number of input columns.
+      executor:
+        type: expression_executor
+        indirection: 1
+        kind: OUT
+        description: On success, receives the new executor. Owned by the caller.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   expression_executor_destroy:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-20"]
@@ -274,6 +321,57 @@ functions:
       result:
         type: vector
         description: The vector to write the result into.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  expression_executor_select:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-21"]
+    description: |
+      Selects the rows of a chunk for which a `BOOLEAN` scalar expression is true: rows where it is false or NULL are
+      left out.
+
+      `input` holds the input columns of the executor, as for `[[expression_executor_execute]]`. With `sel_in`, only its
+      `count_in` rows are evaluated, so that predicates can be applied one after another to the rows that passed the
+      previous ones; without it the `count_in` first rows are. `sel_out` receives the selected rows, in their order in
+      `sel_in` (or in the chunk), and `count_out` their number. `sel_out` may be the same array as `sel_in`. Columns the
+      expression does not reference are not read, so they need not be filled in yet. An error the expression raises
+      fails the call with that error.
+
+      Fails with `ERROR_INPUT_INVALID` for an aggregate executor, for an expression that does not return `BOOLEAN`, for
+      a chunk whose columns do not match the inputs, and for a `count_in` above the size of the chunk.
+    role: method
+    belongs_to: expression_executor
+    parameters:
+      executor:
+        type: expression_executor
+        description: The executor of a `BOOLEAN` scalar expression.
+      input:
+        type: data_chunk
+        description: The input rows. Borrowed for the call only.
+      sel_in:
+        type: sel
+        indirection: 1
+        const: true
+        kind: IN
+        description: The `count_in` rows to evaluate, or null for the first `count_in` rows of the chunk.
+      count_in:
+        type: idx
+        description: The number of rows to evaluate.
+      sel_out:
+        type: sel
+        indirection: 1
+        kind: OUT
+        description: An array of at least `count_in` entries that receives the selected rows.
+      count_out:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of selected rows.
       err:
         type: error_info
         indirection: 1

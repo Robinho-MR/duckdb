@@ -5711,6 +5711,13 @@ public:
 	/// aggregate below the top of the expression.
 	static auto Create(Factory &factory, std::string_view expression, const std::vector<std::string> &names,
 	                   const std::vector<LogicalType> &types) -> ExpressionExecutor;
+	/// Wraps a bound scalar expression, e.g. a filter a scan was handed: a column reference with index `i` reads column
+	/// `i` of the input, of type `types[i]`. The executor evaluates a copy of the expression, in which the value of a
+	/// dynamic filter may not follow later changes.
+	/// @throws InvalidInputException When the factory has no client, for a column reference outside the inputs or of
+	/// another type, and for an aggregate, window or subquery expression.
+	static auto Create(Factory &factory, const Expression &expression, const std::vector<LogicalType> &types)
+	    -> ExpressionExecutor;
 
 	ExpressionExecutor(ExpressionExecutor &&) noexcept = default;
 	ExpressionExecutor &operator=(ExpressionExecutor &&) noexcept = default;
@@ -5732,6 +5739,12 @@ public:
 	/// and resets the aggregate: finalizing again right away gives the aggregate over no rows.
 	/// @throws InvalidInputException For a scalar expression or a result of another type.
 	auto Finalize(Vector &result) -> void;
+	/// Evaluates a `BOOLEAN` scalar expression on `count_in` rows of `input`: the rows `sel_in` lists, or the first
+	/// `count_in` rows when it is null. Writes the rows where it is true, in order, into `sel_out`, an array of at
+	/// least `count_in` entries that may be `sel_in`, and returns their number.
+	/// @throws InvalidInputException For an aggregate, an expression that is not `BOOLEAN`, a chunk that does not match
+	/// the inputs, or more rows than the chunk has.
+	auto Select(DataChunk &input, const uint32_t *sel_in, idx_t count_in, uint32_t *sel_out) -> idx_t;
 
 private:
 	explicit ExpressionExecutor(void *impl);

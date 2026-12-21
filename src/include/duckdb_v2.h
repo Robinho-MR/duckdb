@@ -4152,231 +4152,6 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_error_info_destroy(duckdb_v2_error_info_h
 /* --- Struct definitions for error --- */
 
 /* ============================================================================
- * MODULE: expression executor
- * ============================================================================ */
-
-/* --- Enums for expression executor --- */
-
-/*!
- * The kind of expression an executor evaluates, which decides the functions it can be used with. See
- * `duckdb_v2_expression_executor_get_kind()`.
- */
-typedef enum DUCKDB_V2_EXPRESSION_EXECUTOR_KIND {
-	//! A scalar expression, evaluated with `duckdb_v2_expression_executor_execute()`.
-	DUCKDB_V2_EXPRESSION_EXECUTOR_KIND_SCALAR = 0,
-
-	/*!
-	 * A single top-level aggregate call, evaluated with `duckdb_v2_expression_executor_update()` and
-	 * `duckdb_v2_expression_executor_finalize()`.
-	 */
-	DUCKDB_V2_EXPRESSION_EXECUTOR_KIND_AGGREGATE = 1,
-	DUCKDB_V2_EXPRESSION_EXECUTOR_KIND_MAX_ENUM = 0x7FFFFFFF,
-} DUCKDB_V2_EXPRESSION_EXECUTOR_KIND;
-
-/* --- Struct forward declarations for expression executor --- */
-
-/* --- Types for expression executor --- */
-
-/*!
- * An owned, bound SQL expression over named input columns, ready to be evaluated on data chunks of those columns.
- * Created with `duckdb_v2_expression_executor_create()` and destroyed with `duckdb_v2_expression_executor_destroy()`.
- * Not thread-safe, and valid only as long as the client of the factory it was created with.
- */
-typedef struct _duckdb_v2_expression_executor {
-	void *internal_ptr;
-} * duckdb_v2_expression_executor_handle;
-
-/* --- Constants for expression executor --- */
-
-/* --- Function pointer typedefs for expression executor --- */
-
-/* --- Functions for expression executor --- */
-
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
-/*!
- * Parses and binds a SQL expression over named input columns, and creates an executor that evaluates it.
- *
- * `expression` is the text of one expression, e.g. `a + b` or `CAST(v AS INTEGER)`. Its column references name the
- * input columns: `input_names[i]` is the name of column `i` of the chunks the executor is given, of type
- * `input_types[i]`. Names are matched like column names in a query, case-insensitively; a name used twice is ambiguous
- * and fails the call. The expression is bound with the functions, casts and settings of the client of the factory,
- * extension functions included, inside a transaction of its own when that client has none active. Creating executors on
- * several threads of one client is safe: their binds run one at a time.
- *
- * The expression is either scalar or a single aggregate call at its top, such as `sum(a * 2)`; see
- * `EXPRESSION_EXECUTOR_KIND` and `duckdb_v2_expression_executor_get_kind()`. An aggregate call takes neither
- * `DISTINCT`, `FILTER` nor `ORDER BY`, and its arguments are scalar. Fails with `ERROR_INPUT_INVALID` for a factory
- * without a client (an instance factory), and with the parser's or the binder's error for text that is not a single
- * expression, that references a column that is not an input, or that contains a subquery, a window function, a prepared
- * statement parameter, a nested aggregate, or an aggregate below the top of the expression.
- *
- * Literal values are written into the text as SQL literals, quoted (see the module description). The caller owns the
- * returned executor and destroys it with `duckdb_v2_expression_executor_destroy()`.
- *
- * history:
- * - unstable: v2.1.0
- *
- * @param factory The factory of the client to bind and run the expression with. A connection's or a callback's.
- * @param expression The text of the expression. Not necessarily null-terminated.
- * @param expression_length The length of `expression` in bytes.
- * @param input_names An array of `input_count` column names. May be null when `input_count` is 0.
- * @param input_name_lengths The byte lengths of the entries of `input_names`. May be null when `input_count` is 0.
- * @param input_types An array of `input_count` column types. Borrowed and copied. May be null when `input_count` is 0.
- * @param input_count The number of input columns.
- * @param executor On success, receives the new executor. Owned by the caller.
- * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
- * `duckdb_v2_error_info_destroy()`.
- * @return DUCKDB_V2_ERROR
- */
-DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_expression_executor_create(
-    duckdb_v2_factory_handle factory, const char *expression, idx_t expression_length, const char *const *input_names,
-    const idx_t *input_name_lengths, const duckdb_v2_logical_type_handle *input_types, idx_t input_count,
-    duckdb_v2_expression_executor_handle *executor, duckdb_v2_error_info_handle *err);
-#endif
-
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
-/*!
- * Destroys an executor created with `duckdb_v2_expression_executor_create()`, and the state of an aggregate it has not
- * finalized.
- *
- * Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
- * double-destruction.
- *
- * history:
- * - unstable: v2.1.0
- *
- * @param executor The executor to destroy.
- * @return DUCKDB_V2_ERROR
- */
-DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_expression_executor_destroy(duckdb_v2_expression_executor_handle *executor);
-#endif
-
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
-/*!
- * Returns whether the executor evaluates a scalar expression or a single aggregate call.
- *
- * history:
- * - unstable: v2.1.0
- *
- * @param executor The executor.
- * @param kind Receives the kind.
- * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
- * `duckdb_v2_error_info_destroy()`.
- * @return DUCKDB_V2_ERROR
- */
-DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_expression_executor_get_kind(duckdb_v2_expression_executor_handle executor,
-                                                                    DUCKDB_V2_EXPRESSION_EXECUTOR_KIND *kind,
-                                                                    duckdb_v2_error_info_handle *err);
-#endif
-
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
-/*!
- * Returns the type of the values the expression produces.
- *
- * The result vector given to `duckdb_v2_expression_executor_execute()` or `duckdb_v2_expression_executor_finalize()`
- * must have this type. The returned type is owned by the caller and destroyed via `duckdb_v2_logical_type_destroy()`.
- *
- * history:
- * - unstable: v2.1.0
- *
- * @param executor The executor.
- * @param type Receives the owned type.
- * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
- * `duckdb_v2_error_info_destroy()`.
- * @return DUCKDB_V2_ERROR
- */
-DUCKDB_C_API DUCKDB_V2_ERROR
-duckdb_v2_expression_executor_get_return_type(duckdb_v2_expression_executor_handle executor,
-                                              duckdb_v2_logical_type_handle *type, duckdb_v2_error_info_handle *err);
-#endif
-
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
-/*!
- * Evaluates a scalar expression on every row of a chunk.
- *
- * `input` holds the input columns of the executor, in order and of the types it was created with, in any vector
- * representation. `result` must have the type `duckdb_v2_expression_executor_get_return_type()` returns. It is replaced
- * by the result, as `duckdb_v2_vector_reference()` would, and takes the size of the chunk: data and views taken from it
- * beforehand do not survive the call. An error the expression raises, such as a failed cast, fails the call with that
- * error, and the contents of `result` are unspecified.
- *
- * Fails with `ERROR_INPUT_INVALID` for an aggregate executor, for a chunk whose columns do not match the inputs, and
- * for a result vector of another type.
- *
- * history:
- * - unstable: v2.1.0
- *
- * @param executor The executor.
- * @param input The input rows. Borrowed for the call only.
- * @param result The vector to write the result into, typically a vector of a data chunk of the caller or the result
- * vector of a callback.
- * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
- * `duckdb_v2_error_info_destroy()`.
- * @return DUCKDB_V2_ERROR
- */
-DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_expression_executor_execute(duckdb_v2_expression_executor_handle executor,
-                                                                   duckdb_v2_data_chunk_handle input,
-                                                                   duckdb_v2_vector_handle result,
-                                                                   duckdb_v2_error_info_handle *err);
-#endif
-
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
-/*!
- * Adds the rows of a chunk to the aggregate an executor computes.
- *
- * `input` holds the input columns of the executor, in order and of the types it was created with, in any vector
- * representation. The arguments of the aggregate are evaluated on its rows and accumulated into the state of the
- * executor, which lives until `duckdb_v2_expression_executor_finalize()` or `duckdb_v2_expression_executor_destroy()`.
- * Memory the state grows into is allocated through the memory manager of the database, counted against its memory
- * limit.
- *
- * Fails with `ERROR_INPUT_INVALID` for a scalar executor and for a chunk whose columns do not match the inputs. An
- * error the arguments raise fails the call with that error; the rows of the chunk are then accumulated in part or not
- * at all.
- *
- * history:
- * - unstable: v2.1.0
- *
- * @param executor The aggregate executor.
- * @param input The input rows. Borrowed for the call only.
- * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
- * `duckdb_v2_error_info_destroy()`.
- * @return DUCKDB_V2_ERROR
- */
-DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_expression_executor_update(duckdb_v2_expression_executor_handle executor,
-                                                                  duckdb_v2_data_chunk_handle input,
-                                                                  duckdb_v2_error_info_handle *err);
-#endif
-
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
-/*!
- * Produces the result of the aggregate an executor computes over the rows of every update since it was created or last
- * finalized, and resets it.
- *
- * `result` must have the type `duckdb_v2_expression_executor_get_return_type()` returns. It is replaced by a vector of
- * one row, the result of the aggregate, as `duckdb_v2_vector_reference()` would. Finalizing resets the executor: the
- * state is discarded and the next update starts a new aggregate, so finalizing twice in a row gives the result of the
- * aggregate over no rows the second time, e.g. `0` for `count(x)` and NULL for `sum(x)`.
- *
- * Fails with `ERROR_INPUT_INVALID` for a scalar executor and for a result vector of another type.
- *
- * history:
- * - unstable: v2.1.0
- *
- * @param executor The aggregate executor.
- * @param result The vector to write the result into.
- * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
- * `duckdb_v2_error_info_destroy()`.
- * @return DUCKDB_V2_ERROR
- */
-DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_expression_executor_finalize(duckdb_v2_expression_executor_handle executor,
-                                                                    duckdb_v2_vector_handle result,
-                                                                    duckdb_v2_error_info_handle *err);
-#endif
-
-/* --- Struct definitions for expression executor --- */
-
-/* ============================================================================
  * MODULE: extension
  * ============================================================================ */
 
@@ -21916,6 +21691,301 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_cast_function_destroy(duckdb_v2_cast_func
 #endif
 
 /* --- Struct definitions for cast --- */
+
+/* ============================================================================
+ * MODULE: expression executor
+ * ============================================================================ */
+
+/* --- Enums for expression executor --- */
+
+/*!
+ * The kind of expression an executor evaluates, which decides the functions it can be used with. See
+ * `duckdb_v2_expression_executor_get_kind()`.
+ */
+typedef enum DUCKDB_V2_EXPRESSION_EXECUTOR_KIND {
+	//! A scalar expression, evaluated with `duckdb_v2_expression_executor_execute()`.
+	DUCKDB_V2_EXPRESSION_EXECUTOR_KIND_SCALAR = 0,
+
+	/*!
+	 * A single top-level aggregate call, evaluated with `duckdb_v2_expression_executor_update()` and
+	 * `duckdb_v2_expression_executor_finalize()`.
+	 */
+	DUCKDB_V2_EXPRESSION_EXECUTOR_KIND_AGGREGATE = 1,
+	DUCKDB_V2_EXPRESSION_EXECUTOR_KIND_MAX_ENUM = 0x7FFFFFFF,
+} DUCKDB_V2_EXPRESSION_EXECUTOR_KIND;
+
+/* --- Struct forward declarations for expression executor --- */
+
+/* --- Types for expression executor --- */
+
+/*!
+ * An owned, bound SQL expression over named input columns, ready to be evaluated on data chunks of those columns.
+ * Created with `duckdb_v2_expression_executor_create()` and destroyed with `duckdb_v2_expression_executor_destroy()`.
+ * Not thread-safe, and valid only as long as the client of the factory it was created with.
+ */
+typedef struct _duckdb_v2_expression_executor {
+	void *internal_ptr;
+} * duckdb_v2_expression_executor_handle;
+
+/* --- Constants for expression executor --- */
+
+/* --- Function pointer typedefs for expression executor --- */
+
+/* --- Functions for expression executor --- */
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Parses and binds a SQL expression over named input columns, and creates an executor that evaluates it.
+ *
+ * `expression` is the text of one expression, e.g. `a + b` or `CAST(v AS INTEGER)`. Its column references name the
+ * input columns: `input_names[i]` is the name of column `i` of the chunks the executor is given, of type
+ * `input_types[i]`. Names are matched like column names in a query, case-insensitively; a name used twice is ambiguous
+ * and fails the call. The expression is bound with the functions, casts and settings of the client of the factory,
+ * extension functions included, inside a transaction of its own when that client has none active. Creating executors on
+ * several threads of one client is safe: their binds run one at a time.
+ *
+ * The expression is either scalar or a single aggregate call at its top, such as `sum(a * 2)`; see
+ * `EXPRESSION_EXECUTOR_KIND` and `duckdb_v2_expression_executor_get_kind()`. An aggregate call takes neither
+ * `DISTINCT`, `FILTER` nor `ORDER BY`, and its arguments are scalar. Fails with `ERROR_INPUT_INVALID` for a factory
+ * without a client (an instance factory), and with the parser's or the binder's error for text that is not a single
+ * expression, that references a column that is not an input, or that contains a subquery, a window function, a prepared
+ * statement parameter, a nested aggregate, or an aggregate below the top of the expression.
+ *
+ * Literal values are written into the text as SQL literals, quoted (see the module description). The caller owns the
+ * returned executor and destroys it with `duckdb_v2_expression_executor_destroy()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param factory The factory of the client to bind and run the expression with. A connection's or a callback's.
+ * @param expression The text of the expression. Not necessarily null-terminated.
+ * @param expression_length The length of `expression` in bytes.
+ * @param input_names An array of `input_count` column names. May be null when `input_count` is 0.
+ * @param input_name_lengths The byte lengths of the entries of `input_names`. May be null when `input_count` is 0.
+ * @param input_types An array of `input_count` column types. Borrowed and copied. May be null when `input_count` is 0.
+ * @param input_count The number of input columns.
+ * @param executor On success, receives the new executor. Owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_expression_executor_create(
+    duckdb_v2_factory_handle factory, const char *expression, idx_t expression_length, const char *const *input_names,
+    const idx_t *input_name_lengths, const duckdb_v2_logical_type_handle *input_types, idx_t input_count,
+    duckdb_v2_expression_executor_handle *executor, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates an executor that evaluates a bound expression, e.g. a filter offered to a table function (see
+ * `duckdb_v2_table_function_filter_pushdown_get_filter()`), on chunks of input columns.
+ *
+ * A column reference of the expression reads the input column its index names (see
+ * `duckdb_v2_expression_column_ref_get_index()`): a reference with index `i` reads column `i` of the chunks the
+ * executor is given, which must be of type `input_types[i]`. For a filter offered to a table function, input `i` holds
+ * the column `duckdb_v2_table_function_filter_pushdown_get_column_index()` resolves `i` to. The expression is copied,
+ * so it need not outlive the call: the executor evaluates a snapshot of it, in which the value of a dynamic filter may
+ * not follow later changes.
+ *
+ * Only a scalar expression is accepted. Fails with `ERROR_INPUT_INVALID` for a factory without a client, for a column
+ * reference whose index is not below `input_count` or whose type differs from that input's, and for an aggregate,
+ * window or subquery expression. The caller owns the returned executor and destroys it with
+ * `duckdb_v2_expression_executor_destroy()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param factory The factory of the client to run the expression with. A connection's or a callback's.
+ * @param expression The bound expression. Borrowed and copied.
+ * @param input_types An array of `input_count` column types. Borrowed and copied. May be null when `input_count` is 0.
+ * @param input_count The number of input columns.
+ * @param executor On success, receives the new executor. Owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_expression_executor_create_from_expression(
+    duckdb_v2_factory_handle factory, duckdb_v2_expression_handle expression,
+    const duckdb_v2_logical_type_handle *input_types, idx_t input_count, duckdb_v2_expression_executor_handle *executor,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys an executor created with `duckdb_v2_expression_executor_create()`, and the state of an aggregate it has not
+ * finalized.
+ *
+ * Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
+ * double-destruction.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param executor The executor to destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_expression_executor_destroy(duckdb_v2_expression_executor_handle *executor);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns whether the executor evaluates a scalar expression or a single aggregate call.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param executor The executor.
+ * @param kind Receives the kind.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_expression_executor_get_kind(duckdb_v2_expression_executor_handle executor,
+                                                                    DUCKDB_V2_EXPRESSION_EXECUTOR_KIND *kind,
+                                                                    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the type of the values the expression produces.
+ *
+ * The result vector given to `duckdb_v2_expression_executor_execute()` or `duckdb_v2_expression_executor_finalize()`
+ * must have this type. The returned type is owned by the caller and destroyed via `duckdb_v2_logical_type_destroy()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param executor The executor.
+ * @param type Receives the owned type.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_expression_executor_get_return_type(duckdb_v2_expression_executor_handle executor,
+                                              duckdb_v2_logical_type_handle *type, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Evaluates a scalar expression on every row of a chunk.
+ *
+ * `input` holds the input columns of the executor, in order and of the types it was created with, in any vector
+ * representation. `result` must have the type `duckdb_v2_expression_executor_get_return_type()` returns. It is replaced
+ * by the result, as `duckdb_v2_vector_reference()` would, and takes the size of the chunk: data and views taken from it
+ * beforehand do not survive the call. An error the expression raises, such as a failed cast, fails the call with that
+ * error, and the contents of `result` are unspecified.
+ *
+ * Fails with `ERROR_INPUT_INVALID` for an aggregate executor, for a chunk whose columns do not match the inputs, and
+ * for a result vector of another type.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param executor The executor.
+ * @param input The input rows. Borrowed for the call only.
+ * @param result The vector to write the result into, typically a vector of a data chunk of the caller or the result
+ * vector of a callback.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_expression_executor_execute(duckdb_v2_expression_executor_handle executor,
+                                                                   duckdb_v2_data_chunk_handle input,
+                                                                   duckdb_v2_vector_handle result,
+                                                                   duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Adds the rows of a chunk to the aggregate an executor computes.
+ *
+ * `input` holds the input columns of the executor, in order and of the types it was created with, in any vector
+ * representation. The arguments of the aggregate are evaluated on its rows and accumulated into the state of the
+ * executor, which lives until `duckdb_v2_expression_executor_finalize()` or `duckdb_v2_expression_executor_destroy()`.
+ * Memory the state grows into is allocated through the memory manager of the database, counted against its memory
+ * limit.
+ *
+ * Fails with `ERROR_INPUT_INVALID` for a scalar executor and for a chunk whose columns do not match the inputs. An
+ * error the arguments raise fails the call with that error; the rows of the chunk are then accumulated in part or not
+ * at all.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param executor The aggregate executor.
+ * @param input The input rows. Borrowed for the call only.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_expression_executor_update(duckdb_v2_expression_executor_handle executor,
+                                                                  duckdb_v2_data_chunk_handle input,
+                                                                  duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Produces the result of the aggregate an executor computes over the rows of every update since it was created or last
+ * finalized, and resets it.
+ *
+ * `result` must have the type `duckdb_v2_expression_executor_get_return_type()` returns. It is replaced by a vector of
+ * one row, the result of the aggregate, as `duckdb_v2_vector_reference()` would. Finalizing resets the executor: the
+ * state is discarded and the next update starts a new aggregate, so finalizing twice in a row gives the result of the
+ * aggregate over no rows the second time, e.g. `0` for `count(x)` and NULL for `sum(x)`.
+ *
+ * Fails with `ERROR_INPUT_INVALID` for a scalar executor and for a result vector of another type.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param executor The aggregate executor.
+ * @param result The vector to write the result into.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_expression_executor_finalize(duckdb_v2_expression_executor_handle executor,
+                                                                    duckdb_v2_vector_handle result,
+                                                                    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Selects the rows of a chunk for which a `BOOLEAN` scalar expression is true: rows where it is false or NULL are left
+ * out.
+ *
+ * `input` holds the input columns of the executor, as for `duckdb_v2_expression_executor_execute()`. With `sel_in`,
+ * only its `count_in` rows are evaluated, so that predicates can be applied one after another to the rows that passed
+ * the previous ones; without it the `count_in` first rows are. `sel_out` receives the selected rows, in their order in
+ * `sel_in` (or in the chunk), and `count_out` their number. `sel_out` may be the same array as `sel_in`. Columns the
+ * expression does not reference are not read, so they need not be filled in yet. An error the expression raises fails
+ * the call with that error.
+ *
+ * Fails with `ERROR_INPUT_INVALID` for an aggregate executor, for an expression that does not return `BOOLEAN`, for a
+ * chunk whose columns do not match the inputs, and for a `count_in` above the size of the chunk.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param executor The executor of a `BOOLEAN` scalar expression.
+ * @param input The input rows. Borrowed for the call only.
+ * @param sel_in The `count_in` rows to evaluate, or null for the first `count_in` rows of the chunk.
+ * @param count_in The number of rows to evaluate.
+ * @param sel_out An array of at least `count_in` entries that receives the selected rows.
+ * @param count_out Receives the number of selected rows.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_expression_executor_select(duckdb_v2_expression_executor_handle executor,
+                                                                  duckdb_v2_data_chunk_handle input,
+                                                                  const duckdb_v2_sel_t *sel_in, idx_t count_in,
+                                                                  duckdb_v2_sel_t *sel_out, idx_t *count_out,
+                                                                  duckdb_v2_error_info_handle *err);
+#endif
+
+/* --- Struct definitions for expression executor --- */
 
 /* ============================================================================
  * MODULE: prepared_statement

@@ -2531,6 +2531,13 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_data_source_set_schedule_io_callback)
 	(duckdb_v2_data_source_handle source, duckdb_v2_data_source_schedule_io_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_create_from_expression)
+	(duckdb_v2_factory_handle factory, duckdb_v2_expression_handle expression,
+	 const duckdb_v2_logical_type_handle *input_types, idx_t input_count,
+	 duckdb_v2_expression_executor_handle *executor, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_select)
+	(duckdb_v2_expression_executor_handle executor, duckdb_v2_data_chunk_handle input, const duckdb_v2_sel_t *sel_in,
+	 idx_t count_in, duckdb_v2_sel_t *sel_out, idx_t *count_out, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_projection_expression_accept)
 	(duckdb_v2_table_function_projection_expression_info_handle info, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_projection_expression_get_argument_type)
@@ -3684,6 +3691,8 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_data_source_schedule_io_get_local_state = duckdb_v2_data_source_schedule_io_get_local_state;
 	result.duckdb_v2_data_source_schedule_io_get_user_data = duckdb_v2_data_source_schedule_io_get_user_data;
 	result.duckdb_v2_data_source_set_schedule_io_callback = duckdb_v2_data_source_set_schedule_io_callback;
+	result.duckdb_v2_expression_executor_create_from_expression = duckdb_v2_expression_executor_create_from_expression;
+	result.duckdb_v2_expression_executor_select = duckdb_v2_expression_executor_select;
 	result.duckdb_v2_table_function_projection_expression_accept =
 	    duckdb_v2_table_function_projection_expression_accept;
 	result.duckdb_v2_table_function_projection_expression_get_argument_type =
