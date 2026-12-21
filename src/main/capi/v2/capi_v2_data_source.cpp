@@ -174,8 +174,8 @@ public:
 class CV2DataSourceTask final : public AsyncTask {
 public:
 	CV2DataSourceTask(duckdb_v2_data_source_task_callback_fn task_cb, CV2UserData data,
-	                  vector<shared_ptr<CV2UserData>> states)
-	    : task_cb(task_cb), states(std::move(states)), data(std::move(data)) {
+	                  vector<shared_ptr<CV2UserData>> states, idx_t io_size = 0)
+	    : task_cb(task_cb), io_size(io_size), states(std::move(states)), data(std::move(data)) {
 	}
 
 	void Execute() override {
@@ -187,8 +187,14 @@ public:
 		}
 	}
 
+	idx_t GetIOSize() const override {
+		return io_size;
+	}
+
 private:
 	duckdb_v2_data_source_task_callback_fn task_cb;
+	//! The bytes the task reads, which the read-ahead budget charges
+	idx_t io_size;
 	//! Declared before the data, so that the data is destroyed first
 	vector<shared_ptr<CV2UserData>> states;
 	CV2UserData data;
@@ -278,6 +284,28 @@ static auto Convert(duckdb_v2_data_source_claim_batch_info_handle info) -> CV2Ta
 }
 static auto Convert(CV2TableClaimBatchInfo *info) -> duckdb_v2_data_source_claim_batch_info_handle {
 	return reinterpret_cast<duckdb_v2_data_source_claim_batch_info_handle>(info);
+}
+
+class CV2TableScheduleIOInfo {
+public:
+	void *in_user_data = nullptr;
+	void *in_bind_data = nullptr;
+	void *in_global_state = nullptr;
+	void *in_local_state = nullptr;
+
+	//! The states the data of an added task may refer to, kept alive by the task
+	vector<shared_ptr<CV2UserData>> task_states;
+
+	vector<unique_ptr<AsyncTask>> out_tasks;
+	//! The bytes of the batch that are already resident, which need no task to load
+	idx_t out_resident_size = 0;
+};
+
+static auto Convert(duckdb_v2_data_source_schedule_io_info_handle info) -> CV2TableScheduleIOInfo * {
+	return reinterpret_cast<CV2TableScheduleIOInfo *>(info);
+}
+static auto Convert(CV2TableScheduleIOInfo *info) -> duckdb_v2_data_source_schedule_io_info_handle {
+	return reinterpret_cast<duckdb_v2_data_source_schedule_io_info_handle>(info);
 }
 
 class CV2TablePartitionDataInfo {
@@ -630,6 +658,40 @@ auto CV2DataSourceClaimBatch(ClientContext &context, TableFunctionInput &input) 
 
 static auto CV2TableExecBatch(ClientContext &context, TableFunctionInput &input, DataChunk &output) -> void;
 
+auto CV2DataSourceScheduleIO(ClientContext &context, TableFunctionInput &input) -> AsyncResult {
+	const auto &bind_data = input.bind_data->Cast<CV2DataSourceBindData>();
+	const auto &info = *bind_data.source;
+	auto &local_state = input.local_state->Cast<CV2DataSourceLocalState>();
+	if (!info.schedule_io_cb || !local_state.batch_claimed) {
+		return SourceResultType::HAVE_MORE_OUTPUT;
+	}
+
+	CV2TableScheduleIOInfo args = {};
+	args.in_user_data = info.user_data ? info.user_data->GetData() : nullptr;
+	args.in_bind_data = bind_data.handle ? bind_data.handle->GetData() : nullptr;
+	args.in_local_state = local_state.handle->GetData();
+	args.task_states.push_back(local_state.handle);
+	if (input.global_state) {
+		auto &global_state = input.global_state->Cast<CV2DataSourceGlobalState>();
+		args.in_global_state = global_state.handle->GetData();
+		args.task_states.push_back(global_state.handle);
+	}
+	if (bind_data.handle) {
+		args.task_states.push_back(bind_data.handle);
+	}
+
+	CV2ErrorInfo err = {};
+	auto err_ptr = Convert(&err);
+	CV2CallbackContext callback_context(context);
+	info.schedule_io_cb(Convert(&args), Convert(&callback_context), &err_ptr);
+
+	if (err.HasError()) {
+		err.ThrowAsException();
+	}
+	// the tasks load data, so they run on the I/O pool, where they do not hold up the threads that decode
+	return AsyncResult::FromTasks(std::move(args.out_tasks), TaskSchedulerType::ASYNC, args.out_resident_size);
+}
+
 static auto CV2DataSourceExecClaimed(ClientContext &context, TableFunctionInput &input, DataChunk &output) -> void {
 	const auto &info = *input.bind_data->Cast<CV2DataSourceBindData>().source;
 	if (!info.claim_batch_cb) {
@@ -938,6 +1000,10 @@ static auto CV2DataSourceGetPartitionData(ClientContext &context, TableFunctionG
 void CV2DataSourceInfo::Verify() const {
 	if (!exec_cb) {
 		throw InvalidInputException("Exec callback must be set for the data source.");
+	}
+	if (schedule_io_cb && !claim_batch_cb) {
+		throw InvalidInputException(
+		    "A data source with a schedule I/O callback must also have a claim batch callback.");
 	}
 }
 
@@ -1374,6 +1440,62 @@ DUCKDB_V2_ERROR duckdb_v2_data_source_claim_batch_set_claimed(duckdb_v2_data_sou
 	return WithErrorHandler(err, [&]() { Convert(info)->out_claimed = claimed; });
 }
 
+DUCKDB_V2_ERROR
+duckdb_v2_data_source_schedule_io_get_user_data(duckdb_v2_data_source_schedule_io_info_handle info, void **data,
+                                                duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_user_data; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_data_source_schedule_io_get_bind_data(duckdb_v2_data_source_schedule_io_info_handle info, void **data,
+                                                duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_bind_data; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_data_source_schedule_io_get_global_state(duckdb_v2_data_source_schedule_io_info_handle info, void **data,
+                                                   duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_global_state; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_data_source_schedule_io_get_local_state(duckdb_v2_data_source_schedule_io_info_handle info, void **data,
+                                                  duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_local_state; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_data_source_schedule_io_add_task(duckdb_v2_data_source_schedule_io_info_handle info,
+                                                           duckdb_v2_data_source_task_callback_fn task,
+                                                           duckdb_v2_opaque *data, idx_t io_size,
+                                                           duckdb_v2_error_info_handle *err) {
+	// the data is taken over, also when the call fails
+	CV2UserData task_data;
+	if (data) {
+		task_data = CV2UserData(data->ptr, data->destroy);
+	}
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(task);
+	return WithErrorHandler(err, [&]() {
+		auto &schedule_info = *Convert(info);
+		schedule_info.out_tasks.push_back(
+		    duckdb::make_uniq<CV2DataSourceTask>(task, std::move(task_data), schedule_info.task_states, io_size));
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_data_source_schedule_io_add_resident_size(duckdb_v2_data_source_schedule_io_info_handle info,
+                                                                    idx_t size, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() { Convert(info)->out_resident_size += size; });
+}
+
 //----------------------------------------------------------------------------------------------------------------------
 // Data sources
 //----------------------------------------------------------------------------------------------------------------------
@@ -1448,6 +1570,14 @@ duckdb_v2_data_source_set_claim_batch_callback(duckdb_v2_data_source_handle sour
                                                duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(source);
 	return WithErrorHandler(err, [&]() { Convert(source)->info.claim_batch_cb = callback; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_data_source_set_schedule_io_callback(duckdb_v2_data_source_handle source,
+                                               duckdb_v2_data_source_schedule_io_callback_fn callback,
+                                               duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(source);
+	return WithErrorHandler(err, [&]() { Convert(source)->info.schedule_io_cb = callback; });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_data_source_destroy(duckdb_v2_data_source_handle *source) {
