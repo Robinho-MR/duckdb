@@ -411,8 +411,12 @@ static auto CV2TableFilters(const TableFunctionInitInput &input) -> vector<CV2Ta
 	for (auto &entry : input.filters->ColumnFilters()) {
 		auto &filter = ExpressionFilter::GetExpressionFilter(entry.Filter(), "CV2TableFilters");
 		auto &predicate = unwrap(*filter.expr);
-		const bool engine_only = &predicate != filter.expr.get() ||
-		                         ExpressionFilter::ContainsInternalFunction(predicate, DynamicFilterScalarFun::NAME);
+		// a speculative part anywhere in the predicate, as in a conjunction of optional filters, is the engine's too
+		const bool engine_only =
+		    &predicate != filter.expr.get() ||
+		    ExpressionFilter::ContainsInternalFunction(predicate, DynamicFilterScalarFun::NAME) ||
+		    ExpressionFilter::ContainsInternalFunction(predicate, OptionalFilterScalarFun::NAME) ||
+		    ExpressionFilter::ContainsInternalFunction(predicate, SelectivityOptionalFilterScalarFun::NAME);
 		result.push_back({entry.GetIndex().GetIndex(), &predicate, engine_only});
 	}
 	return result;

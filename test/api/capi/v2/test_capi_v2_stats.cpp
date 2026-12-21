@@ -2312,6 +2312,18 @@ TEST_CASE("V2 scan filters: a function takes a predicate over", "[capi_v2][stats
 	        2);
 	REQUIRE(g_sf.accept_mismatches == 0);
 
+	// the min/max of a join's build side reaches the scan as a conjunction of optional filters: the engine keeps it
+	StatsExec(fx.conn, "SET disabled_optimizers = 'statistics_propagation,join_order,build_side_probe_side'");
+	StatsExec(fx.conn, "SET dynamic_or_filter_threshold = 0");
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_accept() s JOIN (SELECT k FROM range(1, 1001) t(k) "
+	                               "WHERE k >= 900) b ON s.i = b.k") == 100);
+	REQUIRE(g_sf.refused >= 1);
+	REQUIRE(g_sf.accepted == 0);
+	REQUIRE(g_sf.accept_mismatches == 0);
+	StatsExec(fx.conn, "RESET disabled_optimizers");
+	StatsExec(fx.conn, "RESET dynamic_or_filter_threshold");
+
 	// a function that takes nothing over gets the rows the engine filtered
 	static ScanFilterMode kept {false};
 	RegisterScanFilter(fx.conn, "sf_keep", &kept);

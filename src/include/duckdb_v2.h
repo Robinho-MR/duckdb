@@ -22952,9 +22952,10 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_init_global_get_filter(
  *
  * `accepted` receives whether the predicate was taken over. Not taking it over is a normal outcome, which every
  * function must handle by producing rows the predicate may still reject: the engine keeps a predicate it applies only
- * where that pays off, and a dynamic predicate, whose value changes while the scan runs (e.g. the bound of an `ORDER BY
- * ... LIMIT`). Which predicates can be taken over may grow in later versions. Accepting a predicate that was already
- * accepted reports the same outcome again and changes nothing.
+ * where that pays off, also when only a part of it is (as for the bounds a join derives from its build side), and a
+ * dynamic predicate, whose value changes while the scan runs (e.g. the bound of an `ORDER BY ... LIMIT`). Which
+ * predicates can be taken over may grow in later versions. Accepting a predicate that was already accepted reports the
+ * same outcome again and changes nothing.
  *
  * The function applies a predicate it took over to every row it produces, on every thread, for the whole scan, e.g. by
  * evaluating it with an expression executor; it must not take over a predicate it can only apply to some rows. Valid
