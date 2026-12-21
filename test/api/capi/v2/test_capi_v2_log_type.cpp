@@ -2,6 +2,7 @@
 
 #include <string>
 #include <string_view>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // V2 log type tests: register a log type of our own and enable logging for it.
@@ -134,13 +135,13 @@ TEST_CASE("V2 log type: registration is validated", "[capi_v2][log_type]") {
 	REQUIRE(duckdb_v2_log_type_destroy(nullptr) == DUCKDB_V2_ERROR_NONE);
 }
 
-TEST_CASE("V2 log type: a structured type parses its entries into fields", "[capi_v2][log_type]") {
+TEST_CASE("V2 log type: a message type parses its entries into fields", "[capi_v2][log_type]") {
 	EnvFixture fx;
 
 	auto entry = MakeEntry(fx.factory, "lake", "SELECT 'it''s', 2 FROM t", 3);
 	auto type = TypeOf(entry);
 	auto log_type = MakeLogType(fx.factory, "V2StructuredLogType");
-	REQUIRE(duckdb_v2_log_type_set_structured_type(log_type, type, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_log_type_set_message_type(log_type, type, nullptr) == DUCKDB_V2_ERROR_NONE);
 	duckdb_v2_logical_type_destroy(&type);
 	REQUIRE(RegisterLogType(fx.instance, log_type) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(RunSql(fx.conn, "SELECT 1 / is_structured::INTEGER FROM duckdb_log_types() WHERE name = "
@@ -158,32 +159,52 @@ TEST_CASE("V2 log type: a structured type parses its entries into fields", "[cap
 	                        "duckdb_logs_parsed('V2StructuredLogType')") == DUCKDB_V2_ERROR_NONE);
 }
 
-TEST_CASE("V2 log type: the structured type is checked and applies at registration", "[capi_v2][log_type]") {
+TEST_CASE("V2 log type: the message type is checked and applies at registration", "[capi_v2][log_type]") {
 	EnvFixture fx;
-
-	// Only a STRUCT type gives entries fields
-	auto text = Varchar(fx.factory, "plain");
-	auto varchar = TypeOf(text);
-	duckdb_v2_value_destroy(&text);
 	auto log_type = MakeLogType(fx.factory, "V2NotStructuredLogType");
-	REQUIRE(duckdb_v2_log_type_set_structured_type(log_type, varchar, nullptr) != DUCKDB_V2_ERROR_NONE);
-	duckdb_v2_logical_type_destroy(&varchar);
-	REQUIRE(duckdb_v2_log_type_set_structured_type(log_type, nullptr, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+
+	// Only a STRUCT type gives entries fields: flat types and other nested types are refused
+	std::vector<duckdb_v2_logical_type_handle> refused = {
+	    MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR),
+	    MakeListType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT),
+	    MakeMapType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT)};
+	for (auto &type : refused) {
+		REQUIRE(duckdb_v2_log_type_set_message_type(log_type, type, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+		duckdb_v2_logical_type_destroy(&type);
+	}
+	REQUIRE(duckdb_v2_log_type_set_message_type(log_type, nullptr, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 
 	// A type registered before the call keeps plain text entries, one registered after it is structured
 	REQUIRE(duckdb_v2_instance_register_log_type(fx.instance, log_type, nullptr) == DUCKDB_V2_ERROR_NONE);
-	auto entry = MakeEntry(fx.factory, "lake", "SELECT 1", 1);
-	auto type = TypeOf(entry);
-	duckdb_v2_value_destroy(&entry);
-	REQUIRE(duckdb_v2_log_type_set_structured_type(log_type, type, nullptr) == DUCKDB_V2_ERROR_NONE);
-	REQUIRE(duckdb_v2_log_type_set_structured_type(nullptr, type, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
-	duckdb_v2_logical_type_destroy(&type);
+	auto first = MakeStructType(fx.factory, {"kind"}, {DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR});
+	REQUIRE(duckdb_v2_log_type_set_message_type(log_type, first, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_logical_type_destroy(&first);
+	// Calling again replaces the type
+	auto second = MakeStructType(fx.factory, {"kind", "n"},
+	                             {DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT});
+	REQUIRE(duckdb_v2_log_type_set_message_type(log_type, second, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_log_type_set_message_type(nullptr, second, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_logical_type_destroy(&second);
+	std::string_view earlier = "V2NotStructuredLogType";
 	std::string_view later = "V2LaterStructuredLogType";
 	REQUIRE(duckdb_v2_log_type_set_name(log_type, later.data(), later.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(RegisterLogType(fx.instance, log_type) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(RunSql(fx.conn, "SELECT 1 / (count(*) = 2 AND bool_and(is_structured = (name = "
 	                        "'V2LaterStructuredLogType')))::INTEGER FROM duckdb_log_types() WHERE name IN "
 	                        "('V2NotStructuredLogType', 'V2LaterStructuredLogType')") == DUCKDB_V2_ERROR_NONE);
+
+	REQUIRE(RunSql(fx.conn, "CALL enable_logging(['V2NotStructuredLogType', 'V2LaterStructuredLogType'])") ==
+	        DUCKDB_V2_ERROR_NONE);
+	std::string_view message = "{'kind': first, 'n': 42}";
+	for (auto type : {earlier, later}) {
+		REQUIRE(duckdb_v2_connection_log(fx.conn, DUCKDB_V2_LOG_LEVEL_INFO, type.data(), type.size(), message.data(),
+		                                 message.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
+	}
+	// The later type has the fields of the replacing type, the earlier one a single message column
+	REQUIRE(RunSql(fx.conn, "SELECT 1 / (count(*) = 1 AND bool_and(kind = 'first' AND n = 42))::INTEGER FROM "
+	                        "duckdb_logs_parsed('V2LaterStructuredLogType')") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(fx.conn, "SELECT 1 / (count(*) = 1 AND bool_and(message = '{''kind'': first, ''n'': 42}'))::INTEGER "
+	                        "FROM duckdb_logs_parsed('V2NotStructuredLogType')") == DUCKDB_V2_ERROR_NONE);
 }
 
 TEST_CASE("V2 log type: a context reports whether an entry would be recorded", "[capi_v2][log_type]") {

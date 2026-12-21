@@ -7552,9 +7552,10 @@ public:
 	/// Sets the level the entries of the log type are written at.
 	auto SetLevel(LogLevel level) & -> LogType &;
 	/// Makes the entries structured with the fields of `type`, a STRUCT type: each message is then the text of a value
-	/// of `type` (`Value::ToString` of a STRUCT value), which `duckdb_logs_parsed` returns as columns. Applies when the
+	/// of `type` (`Value::ToText` of a STRUCT value), which `duckdb_logs_parsed` returns as columns. Applies when the
 	/// log type is registered; a log type that is already registered keeps its type.
-	auto SetStructuredType(const LogicalType &type) & -> LogType &;
+	/// @throws InvalidInputException When `type` is not a STRUCT.
+	auto SetMessageType(const LogicalType &type) & -> LogType &;
 
 private:
 	explicit LogType(void *impl);

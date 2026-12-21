@@ -7832,8 +7832,8 @@ auto LogType::SetLevel(LogLevel level) & -> LogType & {
 	return *this;
 }
 
-auto LogType::SetStructuredType(const LogicalType &type) & -> LogType & {
-	CheckedAPICall(duckdb_v2_log_type_set_structured_type, handle(), type.handle());
+auto LogType::SetMessageType(const LogicalType &type) & -> LogType & {
+	CheckedAPICall(duckdb_v2_log_type_set_message_type, handle(), type.handle());
 	return *this;
 }
 

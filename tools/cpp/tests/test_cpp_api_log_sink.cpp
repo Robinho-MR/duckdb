@@ -142,15 +142,16 @@ TEST_CASE("Stable C++API: a registered log type can be enabled", "[cpp_api]") {
 	REQUIRE_THROWS(db.Register(unnamed));
 }
 
-TEST_CASE("Stable C++API: a structured log type parses its entries", "[cpp_api]") {
+TEST_CASE("Stable C++API: a log type with a message type parses its entries", "[cpp_api]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
 	auto &factory = db.GetFactory();
 
 	auto log_type = LogType::Create(factory);
-	log_type.SetName("CppStructuredLogType").SetStructuredType(factory.ParseType("STRUCT(name VARCHAR, n BIGINT)"));
+	log_type.SetName("CppStructuredLogType").SetMessageType(factory.ParseType("STRUCT(name VARCHAR, n BIGINT)"));
 	auto plain = LogType::Create(factory);
-	REQUIRE_THROWS(plain.SetStructuredType(factory.ParseType("VARCHAR")));
+	REQUIRE_THROWS_WITH(plain.SetMessageType(factory.ParseType("VARCHAR")), Catch::Contains("must be a STRUCT"));
+	REQUIRE_THROWS_WITH(plain.SetMessageType(factory.ParseType("BIGINT[]")), Catch::Contains("must be a STRUCT"));
 	db.Register(log_type);
 	conn.Execute("CALL enable_logging('CppStructuredLogType')").Drain();
 
