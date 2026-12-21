@@ -5961,7 +5961,10 @@ public:
 		/// @return A borrowed expression, valid only for the callback duration.
 		/// @throws InvalidInputException When the index is out of bounds.
 		auto GetFilter(idx_t index) const -> Expression;
-		/// Accepts the predicate at `index`: the function will apply it itself.
+		/// Accepts the predicate at `index`: the function will apply it itself. For a function that lists the files of
+		/// a reader (`SetFileReader`), accepting says instead that the predicate narrows the files it lists, while the
+		/// reader still applies it to the rows: `EXPLAIN` shows it as a file filter, and `EXPLAIN ANALYZE` the files
+		/// left of those listed without it ("Scanning Files"). Such an accept used to be ignored.
 		/// @throws InvalidInputException When the index is out of bounds.
 		auto Accept(idx_t index) -> void;
 		/// How many columns the predicates can refer to: the columns the query reads from the function, which is what
