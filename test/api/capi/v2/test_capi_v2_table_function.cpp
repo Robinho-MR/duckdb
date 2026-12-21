@@ -2471,4 +2471,309 @@ TEST_CASE("V2 table: stability property", "[capi_v2][table_function]") {
 	duckdb_v2_logical_type_destroy(&bigint);
 }
 
+// ---------------------------------------------------------------------------
+// len_probe(): s VARCHAR ('a', 'bbb', NULL), b BLOB ('\x00\x01', '', 'xyz') and n BIGINT (1, 2, 3). Its projection
+// expression callback accepts any function producing a BIGINT of s or b, by recording in the bind data that the scan
+// produces the byte length of the column instead.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct LenBind {
+	bool lengths[2] = {false, false};
+};
+
+void DeleteLenBind(void *ptr) {
+	delete static_cast<LenBind *>(ptr);
+}
+
+enum class LenMode { ACCEPT, DECLINE, FAIL };
+
+LenMode len_mode = LenMode::ACCEPT;
+int len_user_data_marker = 0;
+
+// What the projection expression callback saw on its last call
+struct LenSeen {
+	idx_t calls = 0;
+	std::string name;
+	idx_t column = 0;
+	DUCKDB_V2_LOGICAL_TYPE_ID argument = DUCKDB_V2_LOGICAL_TYPE_ID_INVALID;
+	DUCKDB_V2_LOGICAL_TYPE_ID result = DUCKDB_V2_LOGICAL_TYPE_ID_INVALID;
+	bool saw_user_data = false;
+	DUCKDB_V2_ERROR null_index_rc = DUCKDB_V2_ERROR_NONE;
+	DUCKDB_V2_ERROR null_name_rc = DUCKDB_V2_ERROR_NONE;
+	DUCKDB_V2_ERROR null_type_rc = DUCKDB_V2_ERROR_NONE;
+};
+LenSeen len_seen;
+// Whether an exec callback produced lengths in place of a column
+std::atomic<bool> len_exec_wrote_lengths {false};
+
+void LenBindCb(duckdb_v2_function_bind_info_handle info, duckdb_v2_table_function_bind_info_handle result,
+               duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	const std::pair<const char *, DUCKDB_V2_LOGICAL_TYPE_ID> columns[] = {{"s", DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR},
+	                                                                      {"b", DUCKDB_V2_LOGICAL_TYPE_ID_BLOB},
+	                                                                      {"n", DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT}};
+	for (auto &column : columns) {
+		auto type = MakeTypeInCallback(context, column.second, err);
+		if (!type) {
+			return;
+		}
+		auto name = std::string_view(column.first);
+		auto rc = duckdb_v2_table_function_bind_add_result_column(result, name.data(), name.size(), type, err);
+		duckdb_v2_logical_type_destroy(&type);
+		if (rc != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+	}
+	duckdb_v2_opaque bind_data = {new LenBind {}, DeleteLenBind, nullptr};
+	duckdb_v2_function_bind_set_bind_data(info, &bind_data, err);
+}
+
+DUCKDB_V2_LOGICAL_TYPE_ID TypeIdOf(duckdb_v2_logical_type_handle type) {
+	DUCKDB_V2_LOGICAL_TYPE_ID id = DUCKDB_V2_LOGICAL_TYPE_ID_INVALID;
+	duckdb_v2_logical_type_get_id(type, &id, nullptr);
+	return id;
+}
+
+void LenProjectionExpressionCb(duckdb_v2_table_function_projection_expression_info_handle info,
+                               duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
+	len_seen.calls++;
+	len_seen.null_index_rc = duckdb_v2_table_function_projection_expression_get_column_index(info, nullptr, nullptr);
+	len_seen.null_name_rc =
+	    duckdb_v2_table_function_projection_expression_get_function_name(info, nullptr, nullptr, nullptr);
+	len_seen.null_type_rc = duckdb_v2_table_function_projection_expression_get_result_type(info, nullptr, nullptr);
+
+	void *user_ptr = nullptr;
+	void *bind_ptr = nullptr;
+	const char *name = nullptr;
+	idx_t name_length = 0;
+	duckdb_v2_logical_type_handle argument = nullptr;
+	duckdb_v2_logical_type_handle result = nullptr;
+	if (duckdb_v2_table_function_projection_expression_get_user_data(info, &user_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_table_function_projection_expression_get_bind_data(info, &bind_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_table_function_projection_expression_get_function_name(info, &name, &name_length, err) !=
+	        DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_table_function_projection_expression_get_column_index(info, &len_seen.column, err) !=
+	        DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	len_seen.saw_user_data = user_ptr == &len_user_data_marker;
+	len_seen.name = std::string(name, name_length);
+	if (duckdb_v2_table_function_projection_expression_get_argument_type(info, &argument, err) !=
+	    DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	len_seen.argument = TypeIdOf(argument);
+	duckdb_v2_logical_type_destroy(&argument);
+	if (duckdb_v2_table_function_projection_expression_get_result_type(info, &result, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	len_seen.result = TypeIdOf(result);
+	duckdb_v2_logical_type_destroy(&result);
+
+	if (len_mode == LenMode::FAIL) {
+		duckdb_v2_error_info_set_code(*err, DUCKDB_V2_ERROR_INPUT_INVALID);
+		std::string_view text = "projection expression refused";
+		duckdb_v2_error_info_set_text(*err, text.data(), text.size());
+		return;
+	}
+	if (len_mode == LenMode::DECLINE || len_seen.column > 1 || len_seen.result != DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT) {
+		return;
+	}
+	static_cast<LenBind *>(bind_ptr)->lengths[len_seen.column] = true;
+	duckdb_v2_table_function_projection_expression_accept(info, err);
+}
+
+void LenExecCb(duckdb_v2_data_source_exec_info_handle info, duckdb_v2_context_handle context,
+               duckdb_v2_error_info_handle *err) {
+	static const char *const strings[] = {"a", "bbb", nullptr};
+	static const std::string_view blobs[] = {std::string_view("\x00\x01", 2), std::string_view(), "xyz"};
+	duckdb_v2_factory_handle factory = nullptr;
+	duckdb_v2_context_get_factory(context, &factory, nullptr);
+	void *global_ptr = nullptr;
+	void *bind_ptr = nullptr;
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	idx_t count = 0;
+	if (duckdb_v2_data_source_exec_get_global_state(info, &global_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_exec_get_bind_data(info, &bind_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_exec_get_output_chunk(info, &chunk, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_exec_get_column_count(info, &count, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &global = *static_cast<ProjGlobal *>(global_ptr);
+	auto &bind = *static_cast<LenBind *>(bind_ptr);
+	idx_t rows = PROJ_ROWS - global.position;
+	if (rows > STANDARD_VECTOR_SIZE) {
+		rows = STANDARD_VECTOR_SIZE;
+	}
+	for (idx_t i = 0; i < count; i++) {
+		idx_t column = 0;
+		duckdb_v2_vector_handle vec = nullptr;
+		if (duckdb_v2_data_source_exec_get_column_index(info, i, &column, err) != DUCKDB_V2_ERROR_NONE ||
+		    duckdb_v2_data_chunk_get_vector(chunk, i, &vec, err) != DUCKDB_V2_ERROR_NONE ||
+		    duckdb_v2_vector_set_size(vec, rows, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		for (idx_t row = 0; row < rows; row++) {
+			auto source = global.position + row;
+			if (column == 0 && !strings[source]) {
+				if (duckdb_v2_vector_set_null(vec, row, err) != DUCKDB_V2_ERROR_NONE) {
+					return;
+				}
+				continue;
+			}
+			std::string_view bytes = column == 0 ? std::string_view(strings[source]) : blobs[source];
+			duckdb_v2_value_handle value = nullptr;
+			DUCKDB_V2_ERROR rc;
+			if (column == 2) {
+				rc = duckdb_v2_value_create_bigint(factory, static_cast<int64_t>(source + 1), &value, err);
+			} else if (bind.lengths[column]) {
+				len_exec_wrote_lengths = true;
+				rc = duckdb_v2_value_create_bigint(factory, static_cast<int64_t>(bytes.size()), &value, err);
+			} else if (column == 0) {
+				rc = duckdb_v2_value_create_varchar(factory, bytes.data(), bytes.size(), &value, err);
+			} else {
+				rc = duckdb_v2_value_create_blob(factory, bytes.data(), bytes.size(), &value, err);
+			}
+			if (rc != DUCKDB_V2_ERROR_NONE) {
+				return;
+			}
+			rc = duckdb_v2_vector_set_value(vec, row, value, err);
+			duckdb_v2_value_destroy(&value);
+			if (rc != DUCKDB_V2_ERROR_NONE) {
+				return;
+			}
+		}
+	}
+	global.position += rows;
+}
+
+void RegisterLenProbe(duckdb_v2_connection_handle conn, bool projection_pushdown = true) {
+	auto function = MakeTable(conn, "len_probe");
+	duckdb_v2_opaque user_data = {&len_user_data_marker, nullptr, nullptr};
+	REQUIRE(duckdb_v2_table_function_set_user_data(function, &user_data, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(function, LenBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_init_global_callback(TestSourceOf(function), ProjInitGlobalCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_exec_callback(TestSourceOf(function), LenExecCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_projection_pushdown(function, projection_pushdown, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_projection_expression_callback(function, LenProjectionExpressionCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(TestRegisterTable(conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	TestDestroyTable(&function);
+}
+
+// Runs a query and collects its BIGINT cells row-major, with -1 for NULL.
+std::vector<int64_t> QueryNullableCells(duckdb_v2_connection_handle conn, std::string_view sql) {
+	std::vector<int64_t> cells;
+	ForEachCell(conn, sql, [&](const duckdb_v2_vector_view &view, idx_t row) {
+		cells.push_back(RowValid(view, row) ? static_cast<const int64_t *>(view.data)[row] : -1);
+	});
+	return cells;
+}
+
+void LenRun(duckdb_v2_connection_handle conn, std::string_view sql) {
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(Query(conn, sql, &result) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_result_destroy(&result);
+}
+
+void LenReset(LenMode mode) {
+	len_mode = mode;
+	len_seen = LenSeen {};
+	len_exec_wrote_lengths = false;
+}
+
+} // namespace
+
+TEST_CASE("V2 table: projection expression callback produces a function of a column", "[capi_v2][table_function]") {
+	EnvFixture fx;
+	RegisterLenProbe(fx.conn);
+
+	// strlen(s) is produced by the scan
+	LenReset(LenMode::ACCEPT);
+	auto pushed = QueryNullableCells(fx.conn, "SELECT strlen(s) FROM len_probe()");
+	REQUIRE(pushed == std::vector<int64_t> {1, 3, -1});
+	REQUIRE(len_seen.calls == 1);
+	REQUIRE(len_seen.saw_user_data);
+	REQUIRE(len_seen.name == "strlen");
+	REQUIRE(len_seen.column == 0);
+	REQUIRE(len_seen.argument == DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+	REQUIRE(len_seen.result == DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
+	REQUIRE(len_seen.null_index_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(len_seen.null_name_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(len_seen.null_type_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(len_exec_wrote_lengths.load());
+
+	// The same as the engine computes it
+	LenRun(fx.conn, "SET disabled_optimizers = 'scalar_fn_pushdown'");
+	LenReset(LenMode::ACCEPT);
+	REQUIRE(QueryNullableCells(fx.conn, "SELECT strlen(s) FROM len_probe()") == pushed);
+	REQUIRE(len_seen.calls == 0);
+	REQUIRE_FALSE(len_exec_wrote_lengths.load());
+	LenRun(fx.conn, "RESET disabled_optimizers");
+
+	// octet_length takes its argument as a BLOB
+	LenReset(LenMode::ACCEPT);
+	REQUIRE(QueryNullableCells(fx.conn, "SELECT octet_length(b) FROM len_probe()") == std::vector<int64_t> {2, 0, 3});
+	REQUIRE(len_seen.calls == 1);
+	REQUIRE(len_seen.name == "octet_length");
+	REQUIRE(len_seen.column == 1);
+	REQUIRE(len_seen.argument == DUCKDB_V2_LOGICAL_TYPE_ID_BLOB);
+
+	// next to a column the scan produces as is
+	LenReset(LenMode::ACCEPT);
+	REQUIRE(QueryNullableCells(fx.conn, "SELECT strlen(s), n FROM len_probe()") ==
+	        std::vector<int64_t> {1, 1, 3, 2, -1, 3});
+	REQUIRE(len_seen.calls == 1);
+
+	// A declined expression is evaluated by the engine
+	LenReset(LenMode::DECLINE);
+	REQUIRE(QueryNullableCells(fx.conn, "SELECT strlen(s) FROM len_probe()") == pushed);
+	REQUIRE(len_seen.calls == 1);
+	REQUIRE_FALSE(len_exec_wrote_lengths.load());
+
+	// An error of the callback fails the query
+	LenReset(LenMode::FAIL);
+	REQUIRE(QueryError(fx.conn, "SELECT strlen(s) FROM len_probe()").find("projection expression refused") !=
+	        std::string::npos);
+}
+
+TEST_CASE("V2 table: projection expression callback is only offered a function of a single column",
+          "[capi_v2][table_function]") {
+	EnvFixture fx;
+	RegisterLenProbe(fx.conn);
+	auto offered = [&](std::string_view sql, idx_t rows) {
+		LenReset(LenMode::ACCEPT);
+		duckdb_v2_result_handle result = nullptr;
+		REQUIRE(Query(fx.conn, sql, &result) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(DrainRowCount(result) == rows);
+		duckdb_v2_result_destroy(&result);
+		return len_seen.calls;
+	};
+	// not a cast
+	REQUIRE(offered("SELECT n::VARCHAR FROM len_probe()", 3) == 0);
+	REQUIRE(offered("SELECT s::BLOB FROM len_probe()", 3) == 0);
+	// not a function of more than the column
+	REQUIRE(offered("SELECT left(s, 1) FROM len_probe()", 3) == 0);
+	REQUIRE(offered("SELECT n + 1 FROM len_probe()", 3) == 0);
+	// not a column the query also reads as is
+	REQUIRE(offered("SELECT strlen(s), s FROM len_probe()", 3) == 0);
+	REQUIRE(offered("SELECT strlen(s) FROM len_probe() WHERE s <> 'a'", 1) == 0);
+	REQUIRE(QueryNullableCells(fx.conn, "SELECT strlen(s) FROM len_probe() WHERE s <> 'a'") ==
+	        std::vector<int64_t> {3});
+
+	// Not without projection pushdown
+	EnvFixture plain;
+	RegisterLenProbe(plain.conn, false);
+	LenReset(LenMode::ACCEPT);
+	REQUIRE(QueryNullableCells(plain.conn, "SELECT strlen(s) FROM len_probe()") == std::vector<int64_t> {1, 3, -1});
+	REQUIRE(len_seen.calls == 0);
+
+	REQUIRE(duckdb_v2_table_function_set_projection_expression_callback(nullptr, LenProjectionExpressionCb, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+}
+
 } // namespace test_capi_v2

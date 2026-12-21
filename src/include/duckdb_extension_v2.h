@@ -2331,6 +2331,26 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_projection_expression_accept)
+	(duckdb_v2_table_function_projection_expression_info_handle info, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_projection_expression_get_argument_type)
+	(duckdb_v2_table_function_projection_expression_info_handle info, duckdb_v2_logical_type_handle *type,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_projection_expression_get_bind_data)
+	(duckdb_v2_table_function_projection_expression_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_projection_expression_get_column_index)
+	(duckdb_v2_table_function_projection_expression_info_handle info, idx_t *index, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_projection_expression_get_function_name)
+	(duckdb_v2_table_function_projection_expression_info_handle info, const char **name, idx_t *name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_projection_expression_get_result_type)
+	(duckdb_v2_table_function_projection_expression_info_handle info, duckdb_v2_logical_type_handle *type,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_projection_expression_get_user_data)
+	(duckdb_v2_table_function_projection_expression_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_projection_expression_callback)
+	(duckdb_v2_table_function_handle function, duckdb_v2_table_function_projection_expression_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5298,6 +5318,38 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_get_expected_column_type                                                         \
 	duckdb_ext_api.duckdb_v2_table_function_bind_get_expected_column_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_projection_expression_accept                                                          \
+	duckdb_ext_api.duckdb_v2_table_function_projection_expression_accept
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_projection_expression_get_argument_type                                               \
+	duckdb_ext_api.duckdb_v2_table_function_projection_expression_get_argument_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_projection_expression_get_bind_data                                                   \
+	duckdb_ext_api.duckdb_v2_table_function_projection_expression_get_bind_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_projection_expression_get_column_index                                                \
+	duckdb_ext_api.duckdb_v2_table_function_projection_expression_get_column_index
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_projection_expression_get_function_name                                               \
+	duckdb_ext_api.duckdb_v2_table_function_projection_expression_get_function_name
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_projection_expression_get_result_type                                                 \
+	duckdb_ext_api.duckdb_v2_table_function_projection_expression_get_result_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_projection_expression_get_user_data                                                   \
+	duckdb_ext_api.duckdb_v2_table_function_projection_expression_get_user_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_set_projection_expression_callback                                                    \
+	duckdb_ext_api.duckdb_v2_table_function_set_projection_expression_callback
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

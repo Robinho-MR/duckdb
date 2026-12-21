@@ -14,6 +14,7 @@
 #include "duckdb/common/once_flag.hpp"
 
 namespace duckdb {
+class BoundFunctionExpression;
 
 //===--------------------------------------------------------------------===//
 // How a single-file table function takes part in a multi-file scan
@@ -153,6 +154,27 @@ typedef unique_ptr<FunctionData> (*table_function_combine_schema_t)(ClientContex
 typedef vector<MultiFileColumnDefinition> (*table_function_get_file_columns_t)(ClientContext &context,
                                                                                const FunctionData &bind_data);
 
+//! A scalar function of one column of a file that the optimizer offers to the function reading the file, so that the
+//! scan produces its result in place of the column (e.g. the lengths of a string column)
+struct TableFunctionFileProjectionExpressionInput {
+	//! The bind data the function reads the file with
+	FunctionData &bind_data;
+	//! The function, whose only argument is the column
+	const BoundFunctionExpression &expression;
+	//! The column of the file it applies to
+	idx_t column_index;
+};
+//! Returns whether the function produces the result of the expression for the column from now on, as its return
+//! type. The function is asked again for every later bind of the same file, and must give the same answer
+typedef bool (*table_function_file_projection_expression_t)(ClientContext &context,
+                                                            TableFunctionFileProjectionExpressionInput &input);
+
+//! An expression the scan of a column was replaced with: every bind of a file has to produce it for the column
+struct TableFunctionPushedExpression {
+	idx_t column_index;
+	shared_ptr<Expression> expression;
+};
+
 //! The options of a wrapped single-file table function - the named parameters that are forwarded to it as-is
 class TableFunctionFileReaderOptions : public BaseFileReaderOptions {
 public:
@@ -164,6 +186,8 @@ public:
 	shared_ptr<FunctionData> schema_bind_data;
 	//! Whether the scan reads several files
 	bool multi_file_scan = false;
+	//! The expressions the function produces in place of columns, which every bind of a file is asked for again
+	vector<TableFunctionPushedExpression> pushed_expressions;
 };
 
 //! Bind data of a multi-file function that wraps a single-file table function
@@ -209,6 +233,10 @@ struct TableFunctionMultiFileSettings {
 	table_function_prepare_read_ahead_t prepare_read_ahead = nullptr;
 	table_function_combine_schema_t combine_schema = nullptr;
 	table_function_get_file_columns_t get_file_columns = nullptr;
+	//! Offered the scalar functions of one column that a query applies to the column only; set it to let the function
+	//! produce their results in place of the column. The scan only offers them for a single file whose columns are
+	//! those of the scan
+	table_function_file_projection_expression_t file_projection_expression = nullptr;
 	//! Whether one local state may be used to scan several files in turn - the scan then keeps the state it created
 	//! rather than making a new one per file, so that what the function learns while reading a file (like the order
 	//! its filters are best applied in) carries over to the next
@@ -390,6 +418,10 @@ public:
 
 	//! Whether the function is a multi-file wrapper that carries the wrapped function as its info
 	static bool IsMultiFileFunction(const TableFunction &function);
+
+	//! The projection_expression_pushdown of a wrapper whose settings have a file_projection_expression
+	static bool ProjectionExpressionPushdown(ClientContext &context,
+	                                         const TableFunctionProjectionExpressionInput &input);
 
 	//! Binds a COPY ... FROM over the wrapped function - assign this to CopyFunction::copy_from_bind, together with
 	//! the wrapped multi-file function as CopyFunction::copy_from_function
