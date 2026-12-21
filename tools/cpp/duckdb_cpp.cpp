@@ -1577,6 +1577,14 @@ auto Context::Log(LogLevel level, std::string_view message, std::string_view log
 	               log_type_str.size(), message_str.data(), message_str.size());
 }
 
+auto Context::ShouldLog(LogLevel level, std::string_view log_type) const -> bool {
+	auto log_type_str = ToStr(log_type);
+	bool should_log = false;
+	CheckedAPICall(duckdb_v2_context_should_log, handle(), static_cast<DUCKDB_V2_LOG_LEVEL>(level), log_type_str.data(),
+	               log_type_str.size(), &should_log);
+	return should_log;
+}
+
 auto Connection::Log(LogLevel level, std::string_view message, std::string_view log_type) const -> void {
 	auto log_type_str = ToStr(log_type);
 	auto message_str = ToStr(message);
