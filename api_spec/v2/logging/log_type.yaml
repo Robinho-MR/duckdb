@@ -2,8 +2,7 @@ module: log type
 #
 # Log types of your own. A log type is built with the setters below and registered on an instance, which makes its name
 # known to DuckDB's logging: `CALL enable_logging('<name>')` accepts it, and the logging functions of `[[context_log]]`,
-# `[[instance_log]]` and `[[connection_log]]` write entries under it. Its entries are plain text, unless the log type
-# is given a structured type with `[[log_type_set_structured_type]]`.
+# `[[instance_log]]` and `[[connection_log]]` write entries under it. Its entries are plain text.
 #
 # Registration is not transactional: a registered log type lives for as long as the instance does.
 
@@ -100,34 +99,6 @@ functions:
       level:
         type: LOG_LEVEL
         description: The level to set.
-      err:
-        type: error_info
-        indirection: 1
-        description: Optional. On failure, receives an opaque info handle the caller must destroy via
-          `[[error_info_destroy]]`.
-    return_type: ERROR
-
-  log_type_set_structured_type:
-    lifecycle:
-      - ["unstable", "v2.1.0", "2026-12-21"]
-    description: |
-      Makes the entries of the log type structured, with the fields of a STRUCT type.
-
-      A message written under a structured log type is the text of a value of `type`, as `[[value_to_string]]` renders a
-      STRUCT value, e.g. `{'catalog': lake, 'query': SELECT 1, 'elapsed_ms': 3}`. The logging functions write it as it
-      is given. `duckdb_logs_parsed('<name>')` casts it to `type` and returns its fields as columns, and
-      `duckdb_log_types()` reports the log type as structured.
-
-      `type` must be a STRUCT type and is copied. Calling this again replaces the previous type. It applies when the log
-      type is registered: a log type that is already registered keeps the type it was registered with. Without a call,
-      the entries are plain text.
-    parameters:
-      log_type:
-        type: log_type
-        description: The log type to set the structured type of.
-      type:
-        type: logical_type
-        description: The STRUCT type of the entries. Borrowed for the call only.
       err:
         type: error_info
         indirection: 1
