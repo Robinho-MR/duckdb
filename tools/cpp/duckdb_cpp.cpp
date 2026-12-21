@@ -10992,6 +10992,19 @@ struct VirtualCatalogAccess {
 			static_cast<VirtualTableModification *>(state)->Finalize(input);
 		});
 	}
+
+	static void TableCardinality(duckdb_v2_vcatalog_database_handle, duckdb_v2_vcatalog_transaction_handle transaction,
+	                             duckdb_v2_vcatalog_entry_handle table, duckdb_v2_context_handle context,
+	                             idx_t *cardinality, bool *present, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			VirtualTableEntry::CardinalityInput input(transaction, context);
+			auto result = GetTable(table).GetCardinality(input);
+			if (result) {
+				*cardinality = *result;
+				*present = true;
+			}
+		});
+	}
 };
 
 } // namespace detail
@@ -11031,6 +11044,7 @@ auto VirtualCatalog::CreateInternal(Factory &factory, const std::string &name, A
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_drop_callback, _h, VirtualCatalogAccess::TableDrop);
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_alter_callback, _h, VirtualCatalogAccess::TableAlter);
 	CheckedAPICall(duckdb_v2_vcatalog_set_comment_callback, _h, VirtualCatalogAccess::Comment);
+	CheckedAPICall(duckdb_v2_vcatalog_set_table_cardinality_callback, _h, VirtualCatalogAccess::TableCardinality);
 	CheckedAPICall(duckdb_v2_vcatalog_set_view_create_callback, _h, VirtualCatalogAccess::ViewCreate);
 	CheckedAPICall(duckdb_v2_vcatalog_set_view_drop_callback, _h, VirtualCatalogAccess::ViewDrop);
 	CheckedAPICall(duckdb_v2_vcatalog_set_function_find_callback, _h, VirtualCatalogAccess::FunctionFind);
@@ -12290,6 +12304,14 @@ VirtualTableModification::FinalizeInput::FinalizeInput(void *info, void *transac
 auto VirtualTableModification::FinalizeInput::SetRowCount(idx_t count) -> void {
 	CheckedAPICall(duckdb_v2_vcatalog_table_modify_finalize_set_row_count,
 	               static_cast<duckdb_v2_vcatalog_table_modify_finalize_info_handle>(info), count);
+}
+
+auto VirtualTableEntry::GetCardinality(CardinalityInput &) -> std::optional<idx_t> {
+	return std::nullopt;
+}
+
+VirtualTableEntry::CardinalityInput::CardinalityInput(void *transaction, void *context)
+    : VirtualCatalogInput(transaction, context) {
 }
 
 VirtualTableEntry::ScanBindInput::ScanBindInput(void *info, void *transaction, void *context)
