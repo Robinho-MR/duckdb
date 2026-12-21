@@ -11941,6 +11941,40 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_copy_function_set_file_extension(duckdb_v
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Sets whether the COPY TO side handles the generic COPY TO options itself, for a format that writes something other
+ * than one file per target, e.g. a table: by default false.
+ *
+ * This means two things. First, the engine consumes none of the generic options: `USE_TMP_FILE`, `OVERWRITE`,
+ * `OVERWRITE_OR_IGNORE`, `APPEND`, `FILENAME_PATTERN`, `FILE_EXTENSION`, `PER_THREAD_OUTPUT`, `ROW_GROUP_SIZE`
+ * (`BATCH_SIZE`), `ROW_GROUP_SIZE_BYTES` (`BATCH_SIZE_BYTES`), `ROW_GROUPS_PER_FILE` (`BATCHES_PER_FILE`),
+ * `FILE_SIZE_BYTES`, `PARTITION_BY`, `ORDER_BY`, `WRITE_PARTITION_COLUMNS`, `RETURN_FILES`, `RETURN_STATS`,
+ * `RETURN_COLUMN_TYPES`, `PRESERVE_ORDER`, `WRITE_EMPTY_FILE` and `HIVE_FILE_PATTERN` reach the bind callback with the
+ * format's own options (`duckdb_v2_copy_to_bind_get_option_name()`), as given, and the function accepts or refuses
+ * each. A function that declares its own options still receives them, undeclared: the engine adds the generic options
+ * to every option list it validates against, so it never refuses one, and the bind callback decides. `PARTITION_PATH`,
+ * an expression, is refused.
+ *
+ * Second, the engine does not split the output: it writes the query to the path as one target, as for a COPY without
+ * any generic option, and without a temporary file. It does not partition, order, rotate or write per thread, does not
+ * check or clear a directory, and runs the init callback even when the query has no rows. The statement returns the row
+ * count only, as `RETURN_FILES` and the other `RETURN_*` options are the function's. The order of the batches follows
+ * the function's execution mode and the `preserve_insertion_order` setting.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to configure.
+ * @param enable Whether the function handles the generic options.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_copy_function_set_handles_generic_options(
+    duckdb_v2_copy_function_handle function, bool enable, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Sets arbitrary user data on the copy function.
  *
  * Associates an opaque pointer with the function, retrievable from each callback of either side via its user data

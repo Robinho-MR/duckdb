@@ -437,8 +437,12 @@ void ProbeToFinalize(duckdb_v2_copy_to_finalize_info_handle info, duckdb_v2_cont
 // Registers the COPY TO probe under the given name, with every callback and user data set, and destroys the
 // handle. Without a batch size callback, the batch size is left to the statement.
 void RegisterProbeCopyTo(duckdb_v2_connection_handle conn, std::string_view name = "probe_copy",
-                         duckdb_v2_copy_to_batch_size_callback_fn batch_size = ProbeToBatchSize) {
+                         duckdb_v2_copy_to_batch_size_callback_fn batch_size = ProbeToBatchSize,
+                         bool handles_generic_options = false) {
 	auto function = MakeCopy(conn, name);
+	if (handles_generic_options) {
+		REQUIRE(duckdb_v2_copy_function_set_handles_generic_options(function, true, nullptr) == DUCKDB_V2_ERROR_NONE);
+	}
 	if (batch_size) {
 		REQUIRE(duckdb_v2_copy_to_set_batch_size_callback(function, batch_size, nullptr) == DUCKDB_V2_ERROR_NONE);
 	}
@@ -891,6 +895,103 @@ TEST_CASE("V2 copy: set_file_extension", "[capi_v2][copy_function]") {
 	REQUIRE(duckdb_v2_copy_function_set_file_extension(nullptr, extension.data(), extension.size(), nullptr) ==
 	        DUCKDB_V2_ERROR_INPUT_INVALID);
 	TestDestroyCopy(&function);
+}
+
+namespace {
+
+// Refuses OVERWRITE, naming the option and the format, as a format that writes a table does.
+void RefusingOverwriteToBind(duckdb_v2_copy_to_bind_info_handle info, duckdb_v2_context_handle,
+                             duckdb_v2_error_info_handle *err) {
+	idx_t option_count = 0;
+	if (duckdb_v2_copy_to_bind_get_option_count(info, &option_count, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	for (idx_t i = 0; i < option_count; i++) {
+		const char *name = nullptr;
+		idx_t name_length = 0;
+		if (duckdb_v2_copy_to_bind_get_option_name(info, i, &name, &name_length, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		if (Lower(std::string(name, name_length)) == "overwrite") {
+			duckdb_v2_error_info_set_code(*err, DUCKDB_V2_ERROR_INPUT_INVALID);
+			std::string_view text = "COPY ... (FORMAT v2_copy_refusing) does not support the option OVERWRITE";
+			duckdb_v2_error_info_set_text(*err, text.data(), text.size());
+			return;
+		}
+	}
+}
+
+std::string CopyErrorText(duckdb_v2_connection_handle conn, const std::string &sql) {
+	duckdb_v2_result_handle result = nullptr;
+	duckdb_v2_error_info_handle err = nullptr;
+	auto rc = Query(conn, sql, &result, &err);
+	duckdb_v2_result_destroy(&result);
+	std::string message;
+	if (err) {
+		const char *text = nullptr;
+		idx_t text_length = 0;
+		duckdb_v2_error_info_get_text(err, &text, &text_length);
+		message = std::string(text, text_length);
+		duckdb_v2_error_info_destroy(&err);
+	}
+	REQUIRE(rc != DUCKDB_V2_ERROR_NONE);
+	return message;
+}
+
+} // namespace
+
+TEST_CASE("V2 copy: a function that handles the generic options", "[capi_v2][copy_function]") {
+	EnvFixture fx;
+	RegisterProbeCopyTo(fx.conn, "probe_generic", ProbeToBatchSize, true);
+	RegisterProbeCopyTo(fx.conn);
+	const std::string source = "SELECT r AS a, r::VARCHAR AS b FROM range(5000) t(r)";
+	const auto path = duckdb::TestCreatePath("v2_copy_generic_target");
+
+	// the generic options reach bind as given, after the function's own
+	copy_to_probe.Reset();
+	REQUIRE(RunCopy(fx.conn, "COPY (" + source + ") TO '" + path +
+	                             "' (FORMAT probe_generic, TAG 'x', USE_TMP_FILE TRUE, PARTITION_BY (a), OVERWRITE, "
+	                             "PER_THREAD_OUTPUT, FILE_SIZE_BYTES 1000, ROW_GROUP_SIZE 10, RETURN_FILES, "
+	                             "PRESERVE_ORDER FALSE, WRITE_EMPTY_FILE FALSE)") == 5000);
+	REQUIRE(copy_to_probe.options == "file_size_bytes=1000\noverwrite=true\npartition_by=a\nper_thread_output=true\n"
+	                                 "preserve_order=false\nreturn_files=true\nrow_group_size=10\ntag=x\n"
+	                                 "use_tmp_file=true\nwrite_empty_file=false\n");
+	// and the engine writes one target, the path, without a temporary file
+	REQUIRE(copy_to_probe.calls[TO_INIT].load() == 1);
+	REQUIRE(copy_to_probe.file_path == path);
+	REQUIRE(copy_to_probe.calls[TO_FINALIZE].load() == 1);
+	REQUIRE(copy_to_probe.rows.load() == 5000);
+
+	// a query without rows still initializes the target
+	copy_to_probe.Reset();
+	REQUIRE(RunCopy(fx.conn, "COPY (SELECT 1 AS a, 'x' AS b WHERE false) TO '" + path +
+	                             "' (FORMAT probe_generic, WRITE_EMPTY_FILE FALSE)") == 0);
+	REQUIRE(copy_to_probe.calls[TO_INIT].load() == 1);
+	REQUIRE(copy_to_probe.calls[TO_FINALIZE].load() == 1);
+
+	// PARTITION_PATH is an expression, which bind cannot take
+	REQUIRE_THAT(CopyErrorText(fx.conn, "COPY (" + source + ") TO '" + path +
+	                                        "' (FORMAT probe_generic, PARTITION_BY (a), PARTITION_PATH a::VARCHAR)"),
+	             Catch::Contains("PARTITION_PATH is not supported for FORMAT \"probe_generic\""));
+
+	// without the flag the engine consumes them
+	copy_to_probe.Reset();
+	REQUIRE(RunCopy(fx.conn, CopyToStatement(source, duckdb::TestCreatePath("v2_copy_generic_plain.out"), "probe_copy",
+	                                         ", TAG 'x', PRESERVE_ORDER FALSE")) == 5000);
+	REQUIRE(copy_to_probe.options == "tag=x\n");
+
+	// a function refuses a generic option with its own message
+	auto function = MakeCopy(fx.conn, "v2_copy_refusing");
+	REQUIRE(duckdb_v2_copy_function_set_handles_generic_options(function, true, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_copy_to_set_bind_callback(function, RefusingOverwriteToBind, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_copy_to_set_batch_callback(function, ToNoopBatch, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_copy_to_set_flush_callback(function, ToNoopFlush, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(TestRegisterCopy(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_copy_function_set_handles_generic_options(nullptr, true, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	TestDestroyCopy(&function);
+	REQUIRE_THAT(CopyErrorText(fx.conn, "COPY (" + source + ") TO '" + path + "' (FORMAT v2_copy_refusing, OVERWRITE)"),
+	             Catch::Contains("(FORMAT v2_copy_refusing) does not support the option OVERWRITE"));
 }
 
 } // namespace test_capi_v2
