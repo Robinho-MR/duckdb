@@ -735,6 +735,22 @@ void ParquetScanStats(TableFunction::StatsInput &input) {
 	}
 }
 
+//! Whether the columns of a file are those of the bound file, by position: the statistics of its row groups then
+//! describe the columns of the scan
+bool HasSameColumns(const ParquetFile &file, const ParquetFile &bound_file) {
+	auto &columns = file.GetRootSchema().children;
+	auto &bound_columns = bound_file.GetRootSchema().children;
+	if (columns.size() != bound_columns.size()) {
+		return false;
+	}
+	for (idx_t i = 0; i < columns.size(); i++) {
+		if (columns[i].name != bound_columns[i].name || !(columns[i].GetType() == bound_columns[i].GetType())) {
+			return false;
+		}
+	}
+	return true;
+}
+
 //! The row groups of a file as partitions: of the bound file, or of another file of the scan whose metadata is cached
 void ParquetScanPartitionStats(TableFunction::PartitionStatsInput &input) {
 	auto &bind_data = input.GetBindData<ParquetScanBindData>();
@@ -768,10 +784,14 @@ void ParquetScanPartitionStats(TableFunction::PartitionStatsInput &input) {
 		partition_file->row_group_first_row.push_back(first_row);
 		first_row += static_cast<idx_t>(row_group.num_rows);
 	}
+	// the column statistics of another file only describe the scan when its columns are those of the bound file
+	const bool with_column_stats = file == bind_data.file || HasSameColumns(*file, *bind_data.file);
 	std::shared_ptr<const ParquetPartitionFile> shared_file = std::move(partition_file);
 	for (idx_t i = 0; i < row_groups.size(); i++) {
 		input.AddPartition(static_cast<idx_t>(row_groups[i].num_rows));
-		input.SetPartitionData<ParquetPartitionData>(ParquetPartitionData {shared_file, i});
+		if (with_column_stats) {
+			input.SetPartitionData<ParquetPartitionData>(ParquetPartitionData {shared_file, i});
+		}
 	}
 }
 
@@ -800,6 +820,7 @@ TableFunction CreateSingleFileFunction(Factory &factory) {
 	    .SetStatsCallback(ParquetScanStats)
 	    .SetPartitionStatsCallback(ParquetScanPartitionStats)
 	    .SetProjectionPushdown(true)
+	    .SetExpressionFilterPushdown(true)
 	    .SetLateMaterialization(true)
 	    .AddVirtualColumn(TableFunction::VirtualColumn::FILE_ROW_NUMBER)
 	    .AddVirtualColumn(TableFunction::VirtualColumn::EMPTY)
