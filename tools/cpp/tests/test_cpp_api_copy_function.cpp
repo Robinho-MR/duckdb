@@ -387,6 +387,45 @@ TEST_CASE("Stable C++API: copy function names its files with its extension", "[c
 	REQUIRE(ReadFile(files[0]) == "1 10");
 }
 
+void RefusingOverwriteBind(CopyFunction::CopyToBindInput &input) {
+	for (idx_t i = 0; i < input.GetOptionCount(); i++) {
+		if (input.GetOptionName(i) == "overwrite") {
+			throw InvalidInputException("COPY ... (FORMAT cpp_copy_refusing) does not support the option OVERWRITE");
+		}
+	}
+	SummaryBind(input);
+}
+
+TEST_CASE("Stable C++API: copy function handles the generic options", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	for (auto refusing : {false, true}) {
+		auto function = CopyFunction::Create(conn.GetFactory());
+		function.SetName(refusing ? "cpp_copy_refusing" : "cpp_copy_table")
+		    .SetHandlesGenericOptions(true)
+		    .SetCopyToBindCallback(refusing ? RefusingOverwriteBind : SummaryBind)
+		    .SetCopyToInitCallback(SummaryInit)
+		    .SetCopyToBatchCallback(SummaryBatch)
+		    .SetCopyToFlushCallback(SummaryFlush)
+		    .SetCopyToFinalizeCallback(SummaryFinalize);
+		conn.Register(function);
+	}
+
+	// the options that split the output reach bind, and the engine writes the path as one target
+	summary_seen.Reset();
+	const auto path = duckdb::TestCreatePath("cpp_copy_table.txt");
+	REQUIRE(conn.Execute("COPY (SELECT r AS i FROM range(10) t(r)) TO '" + path +
+	                     "' (FORMAT cpp_copy_table, PER_THREAD_OUTPUT, PARTITION_BY (i), RETURN_STATS)")
+	            .Drain() == 10);
+	REQUIRE(summary_seen.options == "partition_by=i\nper_thread_output=true\nreturn_stats=true\n");
+	REQUIRE(ReadFile(path) == "1 10");
+
+	// a function refuses a generic option it does not take
+	REQUIRE_THROWS_WITH(conn.Execute("COPY (SELECT 1 AS i) TO '" + path + "' (FORMAT cpp_copy_refusing, OVERWRITE)"),
+	                    Catch::Contains("(FORMAT cpp_copy_refusing) does not support the option OVERWRITE"));
+	REQUIRE(conn.Execute("COPY (SELECT 1 AS i) TO '" + path + "' (FORMAT cpp_copy_refusing)").Drain() == 1);
+}
+
 // ---------------------------------------------------------------------------
 // COPY FROM: register on a connection and drive through COPY ... FROM.
 // ---------------------------------------------------------------------------

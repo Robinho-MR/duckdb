@@ -407,8 +407,13 @@ void HivePartitioning::ApplyFiltersToFileList(ClientContext &context, vector<Ope
 		info.extra_info.file_filter_expressions->push_back(std::move(retained));
 	}
 
-	info.extra_info.total_files = files.size();
-	info.extra_info.filtered_files = pruned_files.size();
+	// pushdown may run again on the files left: keep the largest total and the fewest files left
+	if (!info.extra_info.total_files.IsValid() || files.size() > info.extra_info.total_files.GetIndex()) {
+		info.extra_info.total_files = files.size();
+	}
+	if (!info.extra_info.filtered_files.IsValid() || pruned_files.size() < info.extra_info.filtered_files.GetIndex()) {
+		info.extra_info.filtered_files = pruned_files.size();
+	}
 
 	filters = std::move(pruned_filters);
 	files = std::move(pruned_files);

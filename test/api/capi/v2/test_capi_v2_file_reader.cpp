@@ -31,10 +31,13 @@ struct FileListProbe {
 	bool set_cardinality = false;
 	//! Whether the filter pushdown callback narrows the files down to part 2, and accepts the filters
 	bool accept_filters = false;
+	//! How many of the filters the callback accepts when it narrows the files down to part 2
+	idx_t accepted_filters = static_cast<idx_t>(-1);
 	//! Whether the filter pushdown callback narrows the files down to the part a `part = <constant>` filter names
 	bool prune_by_part = false;
 
 	idx_t init_local_calls = 0;
+	idx_t exec_calls = 0;
 	idx_t pushdown_calls = 0;
 	std::vector<idx_t> pushdown_columns;
 	//! How many files the data source produced since its last global state was created
@@ -113,6 +116,7 @@ void FileListExecCb(duckdb_v2_data_source_exec_info_handle info, duckdb_v2_conte
 	}
 	auto &bind = *static_cast<FileListBind *>(bind_ptr);
 	auto &global = *static_cast<FileListGlobal *>(global_ptr);
+	file_list_probe.exec_calls++;
 	// one file per chunk, so that the scan asks for the files one at a time
 	while (global.position < file_list_probe.files.size()) {
 		auto index = global.position++;
@@ -205,7 +209,7 @@ void FileListPushdownCb(duckdb_v2_table_function_filter_pushdown_info_handle inf
 		return;
 	}
 	static_cast<FileListBind *>(bind_ptr)->only_part = 2;
-	for (idx_t i = 0; i < filter_count; i++) {
+	for (idx_t i = 0; i < filter_count && i < file_list_probe.accepted_filters; i++) {
 		if (duckdb_v2_table_function_filter_pushdown_accept(info, i, err) != DUCKDB_V2_ERROR_NONE) {
 			return;
 		}
@@ -469,6 +473,52 @@ TEST_CASE("V2 file reader: a table function lists the files a reader reads", "[c
 	                           "EXPLAIN SELECT * FROM (SELECT * FROM list_files() WHERE part = 2) WHERE i > 10") == "");
 	REQUIRE(FileListQueryI64(conn, "SELECT sum(i)::BIGINT FROM list_files() WHERE part = 2 AND i > 10") == 20);
 	file_list_probe.accept_filters = false;
+}
+
+TEST_CASE("V2 file reader: EXPLAIN shows the filters a table function accepted as file filters",
+          "[capi_v2][file_reader]") {
+	FileListFixture fixture;
+	auto &conn = fixture.fx.conn;
+	std::string message;
+	auto rc = fixture.Register(fixture.function, "read_csv", message);
+	INFO(message);
+	REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
+	const std::string query = "SELECT i FROM list_files() WHERE i > 15 AND length(i::VARCHAR) < 7";
+	auto exec_calls = [&]() {
+		file_list_probe.exec_calls = 0;
+		REQUIRE(FileListQueryI64(conn, "SELECT sum(i)::BIGINT FROM (" + query + ")") == 20);
+		return file_list_probe.exec_calls;
+	};
+	auto file_filters = [](const std::string &plan, const std::string &end) {
+		auto start = plan.find("File Filters:");
+		return start == std::string::npos ? std::string() : plan.substr(start, plan.find(end, start) - start);
+	};
+
+	// the rows are those of a scan that accepts no filter, and of one that narrows the files without accepting
+	REQUIRE(exec_calls() > 0);
+	file_list_probe.accept_filters = true;
+	file_list_probe.accepted_filters = 0;
+	auto narrowed_calls = exec_calls();
+	REQUIRE_THAT(FileListExplain(conn, query), !Catch::Contains("File Filters"));
+
+	// the callback accepts one of the two filters, which EXPLAIN shows without counting the files
+	file_list_probe.accepted_filters = 1;
+	REQUIRE(exec_calls() == narrowed_calls);
+	auto plan = FileListExplain(conn, query);
+	auto filters = file_filters(plan, "~");
+	auto shows_comparison = filters.find("15") != std::string::npos;
+	REQUIRE(shows_comparison != (filters.find("length") != std::string::npos));
+	REQUIRE_THAT(plan, !Catch::Contains("Scanning Files"));
+
+	// EXPLAIN ANALYZE also lists the files without the filter, to count them
+	plan = FileListExplain(conn, "ANALYZE " + query);
+	REQUIRE(file_filters(plan, "Scanning Files:").find(shows_comparison ? "length" : "15") == std::string::npos);
+	REQUIRE(FileListScanningFiles(conn, "ANALYZE " + query) == "1/2");
+	// which only profiling pays for
+	REQUIRE(RunSql(conn, "SET enable_profiling = 'no_output'") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(exec_calls() > narrowed_calls);
+	REQUIRE(RunSql(conn, "PRAGMA disable_profiling") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(exec_calls() == narrowed_calls);
 }
 
 TEST_CASE("V2 file reader: the bind callback sets the options of the reader", "[capi_v2][file_reader]") {

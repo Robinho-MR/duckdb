@@ -6080,7 +6080,10 @@ public:
 		/// @return A borrowed expression, valid only for the callback duration.
 		/// @throws InvalidInputException When the index is out of bounds.
 		auto GetFilter(idx_t index) const -> Expression;
-		/// Accepts the predicate at `index`: the function will apply it itself.
+		/// Accepts the predicate at `index`: the function will apply it itself. For a function that lists the files of
+		/// a reader (`SetFileReader`), accepting says instead that the predicate narrows the files it lists, while the
+		/// reader still applies it to the rows: `EXPLAIN` shows it as a file filter, and `EXPLAIN ANALYZE` the files
+		/// left of those listed without it ("Scanning Files"). Such an accept used to be ignored.
 		/// @throws InvalidInputException When the index is out of bounds.
 		auto Accept(idx_t index) -> void;
 		/// How many columns the predicates can refer to: the columns the query reads from the function, which is what
@@ -6938,6 +6941,12 @@ public:
 	/// when it names files itself, as for `PARTITION_BY`; without it such names end in a bare dot.
 	/// @throws InvalidInputException When the extension starts with a dot.
 	auto SetFileExtension(const std::string &extension) & -> CopyFunction &;
+
+	/// Sets whether COPY TO hands the generic options (`PARTITION_BY`, `OVERWRITE`, `RETURN_FILES`, ...) to the bind
+	/// callback as options of its own, for a format that writes something other than a file, e.g. a table. The engine
+	/// then writes the query to the path as one target, without a temporary file or splitting it into files, and
+	/// refuses `PARTITION_PATH`. Defaults to false.
+	auto SetHandlesGenericOptions(bool enable) & -> CopyFunction &;
 
 	/// Constructs user data of type `T`, carried by the registered function and freed at engine teardown; read it from
 	/// any callback via the inputs' `GetUserData<T>`. Consumed by registration: set it again before

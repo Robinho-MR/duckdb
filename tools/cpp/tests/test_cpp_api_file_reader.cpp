@@ -100,6 +100,7 @@ void FileListSchemaBind(TableFunction::BindInput &input) {
 struct PruneLog {
 	idx_t pushdowns = 0;
 	idx_t exec_calls_before_pushdown = 0;
+	idx_t exec_calls = 0;
 };
 
 //! cpp_list_pruned(): the files of the user data, read with a schema; a filter i = '<n>' keeps the n-th file only
@@ -124,7 +125,7 @@ void PruneBind(TableFunction::BindInput &input) {
 	input.SetBindData<PruneData>(PruneData {user.files, user.log});
 }
 
-void PrunePushdown(TableFunction::FilterPushdownInput &input) {
+void PruneFiles(TableFunction::FilterPushdownInput &input, bool accept) {
 	auto &bind = input.GetBindData<PruneData>();
 	bind.log->pushdowns++;
 	for (idx_t i = 0; i < input.GetFilterCount(); i++) {
@@ -139,11 +140,24 @@ void PrunePushdown(TableFunction::FilterPushdownInput &input) {
 			kept.push_back(bind.files[n - 1]);
 		}
 		bind.files = kept;
+		if (accept) {
+			input.Accept(i);
+		}
 	}
+}
+
+void PrunePushdown(TableFunction::FilterPushdownInput &input) {
+	PruneFiles(input, false);
+}
+
+//! Accepts the filters it narrows the files with
+void PruneAcceptPushdown(TableFunction::FilterPushdownInput &input) {
+	PruneFiles(input, true);
 }
 
 void PruneExec(TableFunction::ExecInput &input) {
 	const auto &bind = input.GetBindData<PruneData>();
+	bind.log->exec_calls++;
 	if (bind.log->pushdowns == 0) {
 		bind.log->exec_calls_before_pushdown++;
 	}
@@ -658,6 +672,71 @@ TEST_CASE("Stable C++API: a list function with a schema narrows its files to the
 	REQUIRE(QueryBigint(conn, "SELECT count(DISTINCT filename) FROM cpp_list_pruned()") == 2);
 	// a filter that leaves no file
 	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM cpp_list_pruned() WHERE i = '3'") == 0);
+}
+
+//! The text EXPLAIN shows between two keys of a plan
+std::string PlanSection(const std::string &plan, const std::string &from, const std::string &to) {
+	auto start = plan.find(from);
+	if (start == std::string::npos) {
+		return std::string();
+	}
+	auto end = plan.find(to, start);
+	return plan.substr(start, end == std::string::npos ? std::string::npos : end - start);
+}
+
+TEST_CASE("Stable C++API: a list function shows the filters it accepted as file filters",
+          "[cpp_api][cpp_api_file_reader]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	auto files = WriteFiles(conn, "cpp_file_reader_accept");
+	auto log = std::make_shared<PruneLog>();
+	for (auto accept : {false, true}) {
+		auto function = TableFunction::Create(factory);
+		function.SetName(accept ? "cpp_list_accept" : "cpp_list_ignore");
+		function.SetUserData<PruneUserData>(PruneUserData {files, log});
+		function.SetFileReader("read_csv", factory.ParseType("VARCHAR"));
+		function.SetBindCallback(PruneBind);
+		function.SetFilterPushdownCallback(accept ? PruneAcceptPushdown : PrunePushdown);
+		function.SetInitGlobalCallback(FileListInitGlobal).SetExecCallback(PruneExec);
+		conn.Register(function);
+	}
+	// i = '1' narrows the files and is accepted, length(i) < 7 is not
+	auto query = [](const std::string &function) {
+		return "SELECT * FROM " + function + "() WHERE i = '1' AND length(i) < 7";
+	};
+	auto exec_calls = [&](const std::string &sql) {
+		*log = PruneLog();
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM (" + sql + ")") == 1);
+		return log->exec_calls;
+	};
+
+	// the rows are those of a function that does not accept the filter
+	auto ignored_calls = exec_calls(query("cpp_list_ignore"));
+	REQUIRE(exec_calls(query("cpp_list_accept")) == ignored_calls);
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM cpp_list_accept() WHERE i = '2'") == 0);
+
+	// EXPLAIN shows the accepted filter only, without counting the files
+	auto plan = Explain(conn, query("cpp_list_accept"));
+	auto file_filters = PlanSection(plan, "File Filters:", "~");
+	REQUIRE_THAT(file_filters, Catch::Matchers::Contains("'1'"));
+	REQUIRE_THAT(file_filters, !Catch::Matchers::Contains("length"));
+	REQUIRE_THAT(plan, !Catch::Matchers::Contains("Scanning Files"));
+	REQUIRE_THAT(Explain(conn, query("cpp_list_ignore")), !Catch::Matchers::Contains("File Filters"));
+
+	// EXPLAIN ANALYZE also lists the files without the filter, to count them
+	plan = Explain(conn, "ANALYZE " + query("cpp_list_accept"));
+	REQUIRE_THAT(PlanSection(plan, "File Filters:", "Scanning Files:"), Catch::Matchers::Contains("'1'"));
+	REQUIRE_THAT(PlanSection(plan, "File Filters:", "Scanning Files:"), !Catch::Matchers::Contains("length"));
+	REQUIRE(ScanningFiles(conn, "ANALYZE " + query("cpp_list_accept")) == "1/2");
+	REQUIRE_THAT(Explain(conn, "ANALYZE " + query("cpp_list_ignore")), !Catch::Matchers::Contains("Scanning Files"));
+
+	// which only profiling pays for
+	conn.Execute("SET enable_profiling = 'no_output'").Drain();
+	REQUIRE(exec_calls(query("cpp_list_accept")) > ignored_calls);
+	conn.Execute("PRAGMA disable_profiling").Drain();
+	REQUIRE(exec_calls(query("cpp_list_ignore")) == ignored_calls);
+	REQUIRE(exec_calls(query("cpp_list_accept")) == ignored_calls);
 }
 
 TEST_CASE("Stable C++API: each scan of a virtual catalog table prunes the files with its own filters",
