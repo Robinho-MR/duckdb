@@ -11754,6 +11754,13 @@ auto VirtualTableEntry::ModifyBeginInput::GetKind() const -> Modification {
 	return static_cast<Modification>(kind);
 }
 
+auto VirtualTableEntry::ModifyBeginInput::GetStatementType() const -> StatementType {
+	DUCKDB_V2_STATEMENT_TYPE type = DUCKDB_V2_STATEMENT_TYPE_INVALID;
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_begin_get_statement_type,
+	               static_cast<duckdb_v2_vcatalog_table_modify_begin_info_handle>(info), &type);
+	return static_cast<StatementType>(type);
+}
+
 auto VirtualTableEntry::ModifyBeginInput::GetColumnCount() const -> idx_t {
 	idx_t count = 0;
 	CheckedAPICall(duckdb_v2_vcatalog_table_modify_begin_get_column_count,
