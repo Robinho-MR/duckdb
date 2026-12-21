@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -996,9 +997,13 @@ void RegisterHintFunction(Connection &conn, const std::string &name, bool expres
 	conn.Register(function);
 }
 
+//! Whether the plan has a filter operator: a box titled FILTER (or Filter), not the "Filters:" of a scan
 bool PlanHasFilterOperator(Connection &conn, const std::string &sql) {
-	for (auto &plan : CollectExplainValues(conn.Execute("EXPLAIN " + sql))) {
-		if (plan.find("FILTER") != std::string::npos) {
+	for (auto plan : CollectExplainValues(conn.Execute("EXPLAIN " + sql))) {
+		for (auto &c : plan) {
+			c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		}
+		if (plan.find("\xe2\x94\x80 filter \xe2\x94\x80") != std::string::npos) {
 			return true;
 		}
 	}

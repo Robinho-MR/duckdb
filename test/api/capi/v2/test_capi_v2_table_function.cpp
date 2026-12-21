@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <thread>
@@ -2477,6 +2478,19 @@ TEST_CASE("V2 table: stability property", "[capi_v2][table_function]") {
 
 namespace {
 
+// Whether the plan has a filter operator: a box titled FILTER (or Filter), not the "Filters:" of a scan.
+bool PlanHasFilterOperator(duckdb_v2_connection_handle conn, const std::string &sql) {
+	bool found = false;
+	ForEachCell(conn, "EXPLAIN " + sql, [&](const duckdb_v2_vector_view &view, idx_t row) {
+		std::string plan(Convert(static_cast<const duckdb_v2_bytes *>(view.data)[row]));
+		for (auto &c : plan) {
+			c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		}
+		found |= plan.find("\xe2\x94\x80 filter \xe2\x94\x80") != std::string::npos;
+	});
+	return found;
+}
+
 // How many predicates the filter pushdown callback was offered in its last call.
 idx_t expression_filters_offered = 0;
 
@@ -2521,17 +2535,18 @@ TEST_CASE("V2 table: expression filters reach a scan that reads its filters", "[
 		expression_filters_offered = 0;
 		REQUIRE(QueryCells(fx.conn, "SELECT x FROM expr_scan()" + where) == Cells {0, 2});
 		REQUIRE(expression_filters_offered == 1);
-		REQUIRE_FALSE(ExplainContains(fx.conn, "EXPLAIN SELECT x FROM expr_scan()" + where, "FILTER"));
+		REQUIRE_FALSE(PlanHasFilterOperator(fx.conn, "SELECT x FROM expr_scan()" + where));
+		REQUIRE(ExplainContains(fx.conn, "EXPLAIN SELECT x FROM expr_scan()" + where, "Filters:"));
 		// Without the setting, or without reading the filters, the predicate stays above the scan.
 		REQUIRE(QueryCells(fx.conn, "SELECT x FROM expr_scan_off()" + where) == Cells {0, 2});
-		REQUIRE(ExplainContains(fx.conn, "EXPLAIN SELECT x FROM expr_scan_off()" + where, "FILTER"));
+		REQUIRE(PlanHasFilterOperator(fx.conn, "SELECT x FROM expr_scan_off()" + where));
 		REQUIRE(QueryCells(fx.conn, "SELECT x FROM expr_scan_unread()" + where) == Cells {0, 2});
-		REQUIRE(ExplainContains(fx.conn, "EXPLAIN SELECT x FROM expr_scan_unread()" + where, "FILTER"));
+		REQUIRE(PlanHasFilterOperator(fx.conn, "SELECT x FROM expr_scan_unread()" + where));
 	}
 	// A predicate on two columns does not become a filter of the scan.
 	REQUIRE(QueryCells(fx.conn, "SELECT x FROM expr_scan() WHERE x + 200 < z ORDER BY x") == Cells {});
 	REQUIRE(QueryCells(fx.conn, "SELECT x FROM expr_scan() WHERE x + 200 = z ORDER BY x") == Cells {0, 1, 2});
-	REQUIRE(ExplainContains(fx.conn, "EXPLAIN SELECT x FROM expr_scan() WHERE x + 200 = z", "FILTER"));
+	REQUIRE(PlanHasFilterOperator(fx.conn, "SELECT x FROM expr_scan() WHERE x + 200 = z"));
 
 	REQUIRE(duckdb_v2_table_function_set_expression_filter_pushdown(nullptr, true, nullptr) ==
 	        DUCKDB_V2_ERROR_INPUT_INVALID);
