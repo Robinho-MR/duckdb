@@ -1,0 +1,73 @@
+# name: test/sql/filter/coalesce_null_row_group_filter.test
+# description: COALESCE filters on row groups whose column only holds NULLs
+# group: [filter]
+
+# row group 0 holds 0 - 122879 without NULLs, row group 1 only NULLs
+statement ok
+CREATE TABLE t AS SELECT CASE WHEN i < 122880 THEN i::INTEGER END AS n FROM range(245760) t(i);
+
+query I
+SELECT count(*) FROM t WHERE coalesce(n, -1) = 1000;
+----
+1
+
+query I
+SELECT count(*) FROM t WHERE coalesce(n, -1) = -1;
+----
+122880
+
+# nested, and with several children
+query I
+SELECT count(*) FROM t WHERE coalesce(coalesce(n, -1), 5) = 1000;
+----
+1
+
+query I
+SELECT count(*) FROM t WHERE coalesce(n, n + 1, -1) = -1;
+----
+122880
+
+# every child NULL in row group 1
+query I
+SELECT count(*) FROM t WHERE coalesce(n, n * 2) IS NULL;
+----
+122880
+
+query I
+SELECT count(*) FROM t WHERE coalesce(n, n * 2) = 7;
+----
+1
+
+# the same without filter pushdown
+statement ok
+SET disabled_optimizers='filter_pushdown';
+
+query I
+SELECT count(*) FROM t WHERE coalesce(n, -1) = 1000;
+----
+1
+
+query I
+SELECT count(*) FROM t WHERE coalesce(n, -1) = -1;
+----
+122880
+
+query I
+SELECT count(*) FROM t WHERE coalesce(coalesce(n, -1), 5) = 1000;
+----
+1
+
+query I
+SELECT count(*) FROM t WHERE coalesce(n, n + 1, -1) = -1;
+----
+122880
+
+query I
+SELECT count(*) FROM t WHERE coalesce(n, n * 2) IS NULL;
+----
+122880
+
+query I
+SELECT count(*) FROM t WHERE coalesce(n, n * 2) = 7;
+----
+1

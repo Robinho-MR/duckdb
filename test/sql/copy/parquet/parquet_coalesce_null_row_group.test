@@ -41,3 +41,62 @@ query I
 SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE coalesce(n, -1) = -1;
 ----
 2048
+
+# a nested coalesce, and one with several children
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE coalesce(coalesce(n, -1), 5) = 1000;
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 1 / 2.*
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE coalesce(coalesce(n, -1), 5) = 1000;
+----
+1
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE coalesce(n, n + 1, -1) = 1000;
+----
+1
+
+# every child NULL in row group 1: the comparison is NULL there
+query I
+SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE coalesce(n, n * 2) IS NULL;
+----
+2048
+
+# the same without filter pushdown
+statement ok
+SET disabled_optimizers='filter_pushdown';
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE coalesce(n, -1) = 1000;
+----
+1
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE CASE WHEN n IS NULL THEN -1 ELSE n END = 1000;
+----
+1
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE coalesce(n, -1) = -1;
+----
+2048
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE coalesce(coalesce(n, -1), 5) = 1000;
+----
+1
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE coalesce(n, n + 1, -1) = 1000;
+----
+1
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/coalesce_null_row_group.parquet' WHERE coalesce(n, n * 2) IS NULL;
+----
+2048
+
+statement ok
+RESET disabled_optimizers;
