@@ -29,6 +29,10 @@ static Value RestoreVariantMap(const Value &value, idx_t map_levels) {
 		return value;
 	}
 	auto &entry_type = ListType::GetChildType(value.type());
+	// an empty MAP is stored without its entry type
+	if (entry_type.id() == LogicalTypeId::VARIANT && ListValue::GetChildren(value).empty()) {
+		return Value::MAP(LogicalType::VARCHAR, LogicalType::VARIANT(), vector<Value>(), vector<Value>());
+	}
 	if (entry_type.id() != LogicalTypeId::STRUCT || StructType::GetChildCount(entry_type) != 2 ||
 	    StructType::GetChildName(entry_type, 0).GetIdentifierName() != "key" ||
 	    StructType::GetChildName(entry_type, 1).GetIdentifierName() != "value") {
