@@ -244,6 +244,21 @@ DUCKDB_V2_ERROR duckdb_v2_file_system_remove_directory(duckdb_v2_file_system_han
 	});
 }
 
+DUCKDB_V2_ERROR duckdb_v2_file_system_remove_directory_if_empty(duckdb_v2_file_system_handle file_system,
+                                                                const char *path, idx_t path_length, bool *out_removed,
+                                                                duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(file_system);
+	DUCKDB_CHECK_STR_ARG(path, path_length);
+	DUCKDB_CHECK_ARG(out_removed);
+	*out_removed = false;
+	return WithErrorHandler(err, [&]() {
+		auto &slot = *Convert(file_system);
+		CV2FileSystemOperation operation(slot);
+		*out_removed = slot.fs.RemoveDirectoryExtended(duckdb::string(Convert(path, path_length)),
+		                                               {duckdb::RemoveDirectoryMode::SINGLE});
+	});
+}
+
 DUCKDB_V2_ERROR duckdb_v2_file_system_path_exists(duckdb_v2_file_system_handle file_system, const char *path,
                                                   idx_t path_length, bool *out_exists,
                                                   duckdb_v2_error_info_handle *err) {
