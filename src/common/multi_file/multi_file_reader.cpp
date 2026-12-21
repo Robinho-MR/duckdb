@@ -1685,6 +1685,10 @@ static void ApplyColumnStatistics(Context &context, BaseStatistics &result, cons
 			}
 			break;
 		case StatisticsType::STRING_STATS: {
+			if (type.id() != LogicalTypeId::VARCHAR) {
+				// the text of a BLOB bound depends on the writer's notation
+				break;
+			}
 			// a writer may report bounds it truncated, which still bound the values; a bound that does not read back
 			// as the type (e.g. a BLOB in another notation) is left unknown
 			string error;

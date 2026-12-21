@@ -187,8 +187,8 @@ void PartsExec(TableFunction::ExecInput &input) {
 		std::vector<std::pair<std::string, Value>> file;
 		file.emplace_back("filename", Value::Create(factory, varchar_t(bind.files[index])));
 		file.emplace_back("column_statistics", Value::CreateMap(factory, columns));
-		vector.SetValue(0, Value::CreateStruct(factory, file));
 		vector.SetSize(1);
+		vector.SetValue(0, Value::CreateStruct(factory, file));
 		parts_files_produced++;
 		return;
 	}

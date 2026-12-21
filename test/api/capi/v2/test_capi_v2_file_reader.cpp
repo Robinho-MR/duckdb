@@ -523,7 +523,7 @@ TEST_CASE("V2 file reader: the copies of a plan keep the files their own filters
 	                               "b.part = 2") == 6);
 	for (auto materialized : {"MATERIALIZED", "NOT MATERIALIZED"}) {
 		INFO(materialized);
-		auto cte = std::string("WITH c AS ") + materialized + " (FROM list_files()) ";
+		auto cte = std::string("WITH c AS ") + materialized + " (SELECT i, part FROM list_files()) ";
 		REQUIRE(FileListQueryI64(conn, cte + "SELECT ((SELECT sum(i) FROM c WHERE part = 1) + (SELECT sum(i) FROM c "
 		                                     "WHERE part = 2))::BIGINT") == 36);
 		REQUIRE(FileListQueryI64(
@@ -531,10 +531,8 @@ TEST_CASE("V2 file reader: the copies of a plan keep the files their own filters
 		                        "LIMIT 2) UNION ALL (SELECT * FROM c WHERE part = 2 ORDER BY i LIMIT 1))") == 13);
 	}
 	// a prepared statement binds the scan anew for each value
-	duckdb_v2_result_handle result = nullptr;
-	REQUIRE(Query(conn, "PREPARE part_sum AS SELECT sum(i)::BIGINT FROM list_files() WHERE part = $1", &result,
-	              nullptr) == DUCKDB_V2_ERROR_NONE);
-	duckdb_v2_result_destroy(&result);
+	REQUIRE(RunSql(conn, "PREPARE part_sum AS SELECT sum(i)::BIGINT FROM list_files() WHERE part = $1") ==
+	        DUCKDB_V2_ERROR_NONE);
 	REQUIRE(FileListQueryI64(conn, "EXECUTE part_sum(1)") == 6);
 	REQUIRE(FileListQueryI64(conn, "EXECUTE part_sum(2)") == 30);
 	REQUIRE(FileListQueryI64(conn, "EXECUTE part_sum(1)") == 6);
@@ -562,11 +560,9 @@ void UseStatisticsFiles(FileListFixture &fixture, const std::string &format) {
 	    "'21'}}"};
 	for (idx_t i = 0; i < 3; i++) {
 		auto path = duckdb::TestCreatePath("v2_file_reader_stats_" + std::to_string(i) + "." + format);
-		duckdb_v2_result_handle result = nullptr;
 		auto copy = "COPY (SELECT i::BIGINT AS i, s, d FROM (" + std::string(rows[i]) + ")) TO '" + path +
 		            "' (FORMAT " + format + ")";
-		REQUIRE(Query(conn, copy, &result, nullptr) == DUCKDB_V2_ERROR_NONE);
-		duckdb_v2_result_destroy(&result);
+		REQUIRE(RunSql(conn, copy) == DUCKDB_V2_ERROR_NONE);
 		file_list_probe.files.push_back(FileListQueryValue(conn, "SELECT {'filename': '" + path +
 		                                                             "', 'column_statistics': " + statistics[i] + "}"));
 	}
