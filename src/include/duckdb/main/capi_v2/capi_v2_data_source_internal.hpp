@@ -56,6 +56,8 @@ public:
 	//! The callback that is offered the filters of the query, and the user data it receives
 	duckdb_v2_table_function_filter_pushdown_callback_fn filter_pushdown_cb = nullptr;
 	shared_ptr<CV2UserData> user_data;
+	//! Whether the scan is offered any filter expression on a single column, not only the ones that compare it
+	bool expression_filter_pushdown = false;
 
 	//! Whether the scan sees the filters of the query: there is a filter pushdown callback and projection pushdown
 	bool ReadsFilters() const {

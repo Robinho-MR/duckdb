@@ -556,6 +556,13 @@ static auto CV2TableStats(ClientContext &context, TableFunctionGetStatisticsInpu
 	return result.ToUnique();
 }
 
+//! Accepts a filter expression on a single column of the scan. The function only reads the filters it is offered,
+//! and the engine applies them to what it produces (see CV2DataSourceInitLocal), so an expression it cannot use is
+//! still evaluated. An expression on several columns would become a filter the engine does not apply after the scan.
+static auto CV2TablePushdownExpression(ClientContext &, const LogicalGet &get, Expression &expression) -> bool {
+	return get.GetExpressionColumn(expression).IsValid();
+}
+
 class CV2TablePartitioningInfo {
 public:
 	void *in_user_data = nullptr;
@@ -795,6 +802,9 @@ private:
 		if (info.scan.ReadsFilters()) {
 			// The engine applies the filters to what the function produces, so they only need to reach the scan
 			function.filter_pushdown = true;
+			if (info.scan.expression_filter_pushdown) {
+				function.pushdown_expression = CV2TablePushdownExpression;
+			}
 		}
 		if (info.file_row_number && info.scan.empty_column) {
 			function.get_virtual_columns = CV2TableGetVirtualColumns<true, true>;
@@ -956,7 +966,14 @@ public:
 				settings.claim_batch = CV2DataSourceClaimBatch;
 			}
 		}
+		// the wrapper does not take over callbacks that see the bind data, so this one is set here: it looks at the
+		// scan only, which the multi-file scan applies the filters to in the same way
+		const bool pushdown_expression = single_file.pushdown_expression == CV2TablePushdownExpression;
 		auto function = TableFunctionMultiFileWrapper::CreateFunctionSet(std::move(single_file), name, settings);
+		if (pushdown_expression) {
+			function.ApplyToFunctions(
+			    [](TableFunction &overload) { overload.pushdown_expression = CV2TablePushdownExpression; });
+		}
 		return function;
 	}
 
@@ -1083,6 +1100,12 @@ DUCKDB_V2_ERROR duckdb_v2_table_function_set_projection_pushdown(duckdb_v2_table
                                                                  duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(function);
 	return WithErrorHandler(err, [&]() { Convert(function)->info.scan.projection_pushdown = enable; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_set_expression_filter_pushdown(duckdb_v2_table_function_handle function,
+                                                                        bool enable, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() { Convert(function)->info.scan.expression_filter_pushdown = enable; });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_table_function_add_virtual_column(duckdb_v2_table_function_handle function,
