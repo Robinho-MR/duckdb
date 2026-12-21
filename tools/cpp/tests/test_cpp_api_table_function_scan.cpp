@@ -1166,6 +1166,55 @@ TEST_CASE("Stable C++API: multi-file function produces the custom virtual column
 	std::filesystem::remove_all(directory);
 }
 
+TEST_CASE("Stable C++API: multi-file scan with an explicit schema produces virtual columns", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	const auto directory = std::filesystem::temp_directory_path() / "cpp_api_virtual_columns_schema";
+	std::filesystem::remove_all(directory);
+	std::filesystem::create_directories(directory);
+	const auto first = (directory / "a.lines").string();
+	const auto second = (directory / "b.lines").string();
+	std::ofstream(first) << "x is a long line\ny is a long line\nz is a long line\n";
+	std::ofstream(second) << "p is a long line\nq is a long line\n";
+
+	auto single = TableFunction::Create(factory);
+	single.SetName("cpp_lines_schema");
+	single.GetSignature().AddParameter("file", factory.CreateType(LogicalTypeId::ANY));
+	single.SetBindCallback(LinesBindFunction)
+	    .SetInitGlobalCallback(LinesInitGlobal)
+	    .SetExecCallback(LinesExec)
+	    .SetProjectionPushdown(true)
+	    .AddVirtualColumn(TableFunction::VirtualColumn::FILE_ROW_NUMBER)
+	    .AddCustomVirtualColumn(LINE_PAIR_COLUMN, "line_pair", factory.ParseType("BIGINT"));
+	conn.Register(single);
+	auto multi = MultiFileFunction::Create(factory);
+	multi.SetName("cpp_read_lines_schema")
+	    .SetSingleFileFunction("cpp_lines_schema")
+	    .SetReaderType("Lines")
+	    .SetFileExtension("lines");
+	conn.Register(multi);
+
+	// the schema renames the column, and binds no file: the virtual columns still come from the function
+	const std::string call = "cpp_read_lines_schema(['" + first + "', '" + second +
+	                         "'], schema = map {'line': {name: 'text', type: 'VARCHAR', default_value: NULL}}";
+	REQUIRE(CollectStrings(conn.Execute("SELECT text || ':' || line_pair || ':' || file_row_number FROM " + call +
+	                                    ") ORDER BY text")) ==
+	        std::vector<std::string> {"p is a long line:0:0", "q is a long line:0:1", "x is a long line:0:0",
+	                                  "y is a long line:0:1", "z is a long line:1:2"});
+	REQUIRE(CollectStrings(conn.Execute("SELECT text FROM " + call + ") WHERE line_pair = 1")) ==
+	        std::vector<std::string> {"z is a long line"});
+	// the file_row_number option reads the same virtual column
+	REQUIRE(CollectBigints(
+	            conn.Execute("SELECT count(*) FROM " + call + ", file_row_number = true) WHERE file_row_number < 2")) ==
+	        std::vector<int64_t> {4});
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT no_such_column FROM " + call + ")").Drain(),
+	                    Catch::Contains("no_such_column"));
+
+	std::filesystem::remove_all(directory);
+}
+
 TEST_CASE("Stable C++API: custom virtual columns of a hive-partitioned multi-file scan", "[cpp_api]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
