@@ -374,7 +374,9 @@ void GatherFunctionNames(const cxx::Expression &expression, vector<string> &name
 }
 
 //! Whether a predicate the engine keeps is the bound of an ORDER BY ... LIMIT, and nothing the engine applies only
-//! where that pays off: the scan can evaluate it too, as the C++ reader does
+//! where that pays off: the scan can evaluate it too, as the C++ reader does. Matches the engine's internal names of
+//! its filter functions, the only place this extension relies on them: the API does not say why a predicate was
+//! refused
 bool IsTopNPredicate(const cxx::Expression &expression) {
 	vector<string> names;
 	GatherFunctionNames(expression, names);
