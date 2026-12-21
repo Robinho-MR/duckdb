@@ -7,7 +7,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <limits>
 #include <mutex>
+#include <optional>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace duckdb {
 namespace parquet_v2 {
@@ -201,13 +205,46 @@ struct ParquetScanPrefetch {
 	static constexpr idx_t MAX_ACCEPTED_COLUMN_GAP = idx_t(32) << 20;
 };
 
-//! A predicate the scan took over from the engine: evaluated on the rows as they are read, so that the other columns
-//! of the rows it rules out are skipped
+//! A predicate the scan evaluates on the rows as they are read, so that the other columns of the rows it rules out are
+//! skipped: one it took over from the engine, or the bound of an ORDER BY ... LIMIT the engine keeps applying too
 struct ParquetReaderFilter {
 	cxx::Expression expression;
 	//! The position, in the output chunk, of the column the predicate reads
 	idx_t position;
+	//! Whether the engine no longer applies it
+	bool taken_over;
 };
+
+//! How a row group is read ahead, named as in the ParquetPrefetch log
+enum class ParquetPrefetchStrategy : uint8_t {
+	NONE,
+	//! The whole row group in one read
+	WHOLE_GROUP,
+	//! The columns of the predicates first, the others once a row is kept
+	PREFETCH_FILTERS,
+	//! Every column the scan reads, up front
+	COLUMN_WISE_EAGER,
+	//! As above, reading the pages the page index keeps
+	PREFETCH_FILTERS_PAGES,
+	COLUMN_WISE_EAGER_PAGES,
+};
+
+const char *PrefetchStrategyName(ParquetPrefetchStrategy strategy) {
+	switch (strategy) {
+	case ParquetPrefetchStrategy::WHOLE_GROUP:
+		return "whole_group";
+	case ParquetPrefetchStrategy::PREFETCH_FILTERS:
+		return "prefetch_filters";
+	case ParquetPrefetchStrategy::COLUMN_WISE_EAGER:
+		return "column_wise_eager";
+	case ParquetPrefetchStrategy::PREFETCH_FILTERS_PAGES:
+		return "prefetch_filters_pages";
+	case ParquetPrefetchStrategy::COLUMN_WISE_EAGER_PAGES:
+		return "column_wise_eager_pages";
+	default:
+		return "none";
+	}
+}
 
 struct ParquetScanGlobalState {
 	ParquetScanGlobalState(std::shared_ptr<ParquetFile> file_p, vector<idx_t> column_ids_p,
@@ -235,13 +272,15 @@ struct ParquetScanGlobalState {
 	//! Whether logging was enabled as the scan started: the log entries are not built otherwise
 	bool log_enabled = false;
 	ParquetScanPrefetch prefetch;
-	//! The predicates the scan applies in place of the engine
+	//! The predicates the scan evaluates as it reads the rows
 	vector<ParquetReaderFilter> reader_filters;
 };
 
 //! How a thread evaluates a predicate the scan took over
 struct ParquetReaderFilterState {
 	cxx::ExpressionExecutor executor;
+	//! The index of the predicate in the global state
+	idx_t index;
 	idx_t position;
 	//! The rows it was evaluated on, and those it kept, which order the predicates
 	idx_t evaluated = 0;
@@ -272,7 +311,26 @@ struct ParquetScanLocalState {
 	idx_t rows_left = 0;
 	idx_t row_in_group = 0;
 	bool begin_row_group = false;
-	//! The predicates the scan took over, created on the first vector, in the order they are evaluated
+	//! How the claimed row group is read ahead, and the columns of each read head (for the log)
+	ParquetPrefetchStrategy strategy = ParquetPrefetchStrategy::NONE;
+	vector<vector<string>> prefetch_groups;
+	//! The read heads of the predicates' columns, which come first in `heads`: only these are read ahead when the
+	//! others wait for a kept row
+	idx_t filter_head_count = 0;
+	bool lazy_payload = false;
+	//! Whether the claimed row group was begun and is not finished yet
+	bool row_group_open = false;
+	//! Whether a predicate the scan evaluates ran on, and kept a row of, the claimed row group
+	bool filter_ran = false;
+	bool had_match = false;
+	//! The row groups predicates ran on, and those with a kept row: how selective the predicates look
+	idx_t row_groups_executed = 0;
+	idx_t row_groups_with_matches = 0;
+	//! The output columns read to evaluate predicates in the claimed row group
+	vector<bool> filter_columns_read;
+	//! Per predicate of the global state: whether it ever ruled out every row of a vector
+	vector<bool> eliminated_all;
+	//! The predicates the scan evaluates, created on the first vector, in the order they are evaluated
 	vector<ParquetReaderFilterState> filters;
 	bool filters_created = false;
 	idx_t vectors_filtered = 0;
@@ -303,6 +361,32 @@ void GatherColumnChunks(const ParquetColumnSchema &schema, vector<idx_t> &chunks
 	for (auto &child : schema.children) {
 		GatherColumnChunks(child, chunks);
 	}
+}
+
+//! Adds the names of the functions an expression calls
+void GatherFunctionNames(const cxx::Expression &expression, vector<string> &names) {
+	if (expression.GetType() == cxx::ExpressionType::BOUND_FUNCTION) {
+		names.push_back(expression.GetFunctionName());
+	}
+	for (idx_t i = 0; i < expression.GetChildCount(); i++) {
+		GatherFunctionNames(expression.GetChild(i), names);
+	}
+}
+
+//! Whether a predicate the engine keeps is the bound of an ORDER BY ... LIMIT, and nothing the engine applies only
+//! where that pays off: the scan can evaluate it too, as the C++ reader does
+bool IsTopNPredicate(const cxx::Expression &expression) {
+	vector<string> names;
+	GatherFunctionNames(expression, names);
+	bool dynamic = false;
+	for (auto &name : names) {
+		if (name == "__internal_tablefilter_dynamic") {
+			dynamic = true;
+		} else if (name.rfind("__internal_tablefilter_", 0) == 0) {
+			return false;
+		}
+	}
+	return dynamic;
 }
 
 void ParquetScanInitGlobal(TableFunction::InitGlobalInput &input) {
@@ -368,7 +452,12 @@ void ParquetScanInitGlobal(TableFunction::InitGlobalInput &input) {
 				continue;
 			}
 			if (input.AcceptFilter(i)) {
-				reader_filters.push_back({std::move(expression), position});
+				reader_filters.push_back({std::move(expression), position, true});
+			} else if (IsTopNPredicate(expression)) {
+				// evaluated, not taken over: it is the engine's own expression, so ties and NULLS FIRST behave the
+				// same, and the bound only tightens, so it is sound whether the copy sees the value it had when it was
+				// copied or the current one
+				reader_filters.push_back({std::move(expression), position, false});
 			}
 		}
 	}
@@ -441,6 +530,69 @@ void LogScanEvent(Context &context, const char *event, const vector<std::pair<st
 	context.Log(cxx::LogLevel::LOG_DEBUG, Value::CreateStruct(factory, fields).ToText(), "PhysicalOperator");
 }
 
+//! Logs how the claimed row group was read ahead, the way the C++ reader logs it: a ParquetPrefetch entry
+void LogRowGroupPrefetch(Context &context, const ParquetScanGlobalState &global, const ParquetScanLocalState &local) {
+	auto &factory = context.GetFactory();
+	auto varchar = factory.CreateType(LogicalTypeId::VARCHAR);
+	auto text = [&](const string &value) {
+		return Value::Create(factory, varchar_t(value));
+	};
+	auto list = [&](const vector<string> &names) {
+		if (names.empty()) {
+			return Value::CreateList(factory, varchar);
+		}
+		vector<Value> values;
+		for (auto &name : names) {
+			values.push_back(text(name));
+		}
+		return Value::CreateList(factory, values);
+	};
+	vector<Value> groups;
+	for (auto &group : local.prefetch_groups) {
+		groups.push_back(list(group));
+	}
+	vector<string> minimal_filters;
+	for (idx_t i = 0; i < local.filter_columns_read.size(); i++) {
+		const auto column_id = global.column_ids[i];
+		if (local.filter_columns_read[i] && !TableFunction::IsVirtualColumn(column_id)) {
+			minimal_filters.push_back(GetColumnSchema(*global.file, column_id).name);
+		}
+	}
+	const bool prefetched = local.strategy != ParquetPrefetchStrategy::NONE;
+	vector<std::pair<string, Value>> fields;
+	fields.emplace_back("file_path", text(global.file->GetPath()));
+	fields.emplace_back("row_group_id", Value::Create(factory, static_cast<int64_t>(local.row_group)));
+	fields.emplace_back("fully_filtered", Value::Create(factory, !local.had_match));
+	fields.emplace_back("strategy", text(PrefetchStrategyName(local.strategy)));
+	fields.emplace_back("prefetch_groups", groups.empty() ? Value::CreateList(factory, factory.ParseType("VARCHAR[]"))
+	                                                      : Value::CreateList(factory, groups));
+	fields.emplace_back("minimal_filters", list(minimal_filters));
+	fields.emplace_back(
+	    "accepted_column_gap",
+	    Value::Create(factory, static_cast<uint64_t>(prefetched ? global.prefetch.accepted_column_gap : 0)));
+	context.Log(cxx::LogLevel::LOG_DEBUG, Value::CreateStruct(factory, fields).ToText(), "ParquetPrefetch");
+}
+
+//! Ends the claimed row group: logs how it was read ahead if a predicate ran on it, and counts whether one kept a row
+void FinishRowGroup(Context &context, const ParquetScanGlobalState &global, ParquetScanLocalState &local) {
+	if (!local.row_group_open) {
+		return;
+	}
+	local.row_group_open = false;
+	if (local.filter_ran) {
+		if (global.log_enabled) {
+			LogRowGroupPrefetch(context, global, local);
+		}
+		local.row_groups_executed++;
+		if (local.had_match) {
+			local.row_groups_with_matches++;
+		}
+	}
+	local.filter_ran = false;
+	local.had_match = false;
+	std::fill(local.filter_columns_read.begin(), local.filter_columns_read.end(), false);
+}
+
 void ParquetScanInitLocal(TableFunction::InitLocalInput &input) {
 	auto &bind_data = input.GetBindData<ParquetScanBindData>();
 	auto &global = input.GetGlobalState<ParquetScanGlobalState>();
@@ -483,21 +635,153 @@ constexpr double WHOLE_GROUP_PREFETCH_MINIMUM_SCAN = 0.95;
 //! The share of a row group's bytes the filter columns may take for the filters to look selective on the first group
 constexpr double FIRST_GROUP_PREFETCH_MAXIMUM_FILTER_SCAN = 0.05;
 
-//! Plans the read heads of the claimed row group: the whole row group in one head when the scan reads nearly all of it,
-//! else the column chunks it reads, coalesced where they are at most the accepted gap apart. Completes the plan of the
-//! predicates first, which can still rule the row group or pages of it out. Leaves no heads where the column readers
-//! read the row group on their own: page by page, or with metadata they report as corrupt
+//! The share of row groups predicates ran on that must keep a row for the predicates to look unselective
+constexpr double PREFETCH_FILTER_MINIMUM_MATCH_RATIO = 0.9;
+
+//! Where a column chunk starts, as the C++ reader logs it
+idx_t ColumnChunkFileOffset(const duckdb_parquet::ColumnChunk &chunk) {
+	auto &meta = chunk.meta_data;
+	auto offset = static_cast<idx_t>(std::max<int64_t>(meta.data_page_offset, 0));
+	if (meta.__isset.dictionary_page_offset && meta.dictionary_page_offset >= 0) {
+		offset = std::min(offset, static_cast<idx_t>(meta.dictionary_page_offset));
+	}
+	if (meta.__isset.index_page_offset && meta.index_page_offset >= 0) {
+		offset = std::min(offset, static_cast<idx_t>(meta.index_page_offset));
+	}
+	return offset;
+}
+
+//! The byte ranges of a row group registered into read heads in batches, as the C++ reader's transport merges them: a
+//! range joins a head of the current batch it lies within the accepted gap of, batches are not merged with each other
+struct ReadHeadRegistration {
+	struct Head {
+		idx_t start;
+		idx_t end;
+	};
+	struct Column {
+		string name;
+		idx_t offset;
+	};
+
+	explicit ReadHeadRegistration(idx_t gap_p) : gap(gap_p) {
+	}
+
+	void Register(idx_t start, idx_t size) {
+		if (size == 0) {
+			return;
+		}
+		const auto end = start + size;
+		auto widen = [&](idx_t position) {
+			return position > std::numeric_limits<idx_t>::max() - gap ? position : position + gap;
+		};
+		for (idx_t h = batch_begin; h < heads.size(); h++) {
+			auto &head = heads[h];
+			const bool before = head.start < start && widen(head.end) < start;
+			const bool after = start < head.start && widen(end) < head.start;
+			if (!before && !after) {
+				head.start = std::min(head.start, start);
+				head.end = std::max(head.end, end);
+				return;
+			}
+		}
+		heads.push_back({start, end});
+	}
+
+	//! The newest head that holds pos
+	std::optional<idx_t> HeadOf(idx_t pos) const {
+		for (idx_t h = heads.size(); h > 0; h--) {
+			if (pos >= heads[h - 1].start && pos < heads[h - 1].end) {
+				return h - 1;
+			}
+		}
+		return std::nullopt;
+	}
+
+	//! Ends the batch. With `groups`, adds the columns of each head of the batch to it, in file order, with the
+	//! chunks no column asked for but that a head holds whole marked as *name*
+	void FinishBatch(const duckdb_parquet::RowGroup &row_group, vector<vector<string>> *groups) {
+		if (groups && !requested.empty()) {
+			vector<idx_t> order;
+			std::unordered_map<idx_t, vector<Column>> buckets;
+			std::unordered_set<idx_t> registered;
+			for (auto &column : requested) {
+				registered.insert(column.offset);
+				auto head = HeadOf(column.offset);
+				if (!head) {
+					continue;
+				}
+				if (buckets.find(*head) == buckets.end()) {
+					order.push_back(*head);
+				}
+				buckets[*head].push_back(column);
+			}
+			for (auto &chunk : row_group.columns) {
+				if (!chunk.__isset.meta_data) {
+					continue;
+				}
+				const auto start = ColumnChunkFileOffset(chunk);
+				if (registered.count(start) > 0) {
+					continue;
+				}
+				const auto end =
+				    start + static_cast<idx_t>(std::max<int64_t>(chunk.meta_data.total_compressed_size, 0));
+				auto head = HeadOf(start);
+				if (!head || end > heads[*head].end) {
+					continue;
+				}
+				auto bucket = buckets.find(*head);
+				if (bucket == buckets.end()) {
+					continue;
+				}
+				string name;
+				for (auto &part : chunk.meta_data.path_in_schema) {
+					name += (name.empty() ? "" : ".") + string(part);
+				}
+				bucket->second.push_back({"*" + name + "*", start});
+			}
+			for (auto head : order) {
+				auto &bucket = buckets[head];
+				std::stable_sort(bucket.begin(), bucket.end(),
+				                 [](const Column &a, const Column &b) { return a.offset < b.offset; });
+				vector<string> names;
+				for (auto &column : bucket) {
+					names.push_back(column.name);
+				}
+				groups->push_back(std::move(names));
+			}
+		}
+		requested.clear();
+		batch_begin = heads.size();
+	}
+
+	idx_t gap;
+	vector<Head> heads;
+	idx_t batch_begin = 0;
+	//! The columns registered in the current batch
+	vector<Column> requested;
+};
+
+//! Plans the read heads of the claimed row group as the C++ reader does: the whole row group in one head when the
+//! scan reads nearly all of it and the predicates do not look selective, else the column chunks it reads, coalesced
+//! where they are at most the accepted gap apart; the columns of the predicates first, and only they are read ahead
+//! when the predicates look selective. Completes the plan of the predicates first, which can still rule the row group
+//! or pages of it out. Leaves no heads where the column readers read the row group on their own: page by page, or
+//! with metadata they report as corrupt
 void PlanReadHeads(Context &context, const ParquetScanBindData &bind_data, ParquetScanGlobalState &global,
                    ParquetScanLocalState &local) {
 	local.heads_planned = true;
 	local.heads.reset();
+	local.strategy = ParquetPrefetchStrategy::NONE;
+	local.prefetch_groups.clear();
+	local.filter_head_count = 0;
+	local.lazy_payload = false;
 	auto *plan = local.row_group_plan ? &local.claimed_plan : nullptr;
 	if (plan && plan->io_pending) {
 		FinishParquetRowGroupPlan(context, *global.file, bind_data.options, *global.predicates, local.row_group,
 		                          local.claimed_plan);
 	}
 	auto &prefetch = global.prefetch;
-	if (!prefetch.enabled || prefetch.scanned_chunks.empty() || (plan && (plan->skip || plan->page_index_active))) {
+	if (!prefetch.enabled || prefetch.scanned_chunks.empty() || (plan && plan->skip)) {
 		return;
 	}
 	auto &row_group = global.file->GetFileMetadata().row_groups[local.row_group];
@@ -512,53 +796,127 @@ void PlanReadHeads(Context &context, const ParquetScanBindData &bind_data, Parqu
 		group_start = std::min(group_start, chunk_ranges[i].first);
 		group_end = std::max(group_end, chunk_ranges[i].first + chunk_ranges[i].second);
 	}
-	vector<std::pair<idx_t, idx_t>> ranges;
 	idx_t scanned_bytes = 0;
 	for (auto chunk : prefetch.scanned_chunks) {
 		if (chunk >= chunk_ranges.size()) {
 			return;
 		}
-		ranges.push_back(chunk_ranges[chunk]);
 		scanned_bytes += chunk_ranges[chunk].second;
 	}
 	if (group_end <= group_start || scanned_bytes == 0 || scanned_bytes > group_end - group_start) {
 		// the page offsets of the file are not where its column chunks lie: read without read heads
 		return;
 	}
+	const bool page_index = plan && plan->page_index_active;
 	const auto group_span = static_cast<double>(group_end - group_start);
 	const auto scan_share = static_cast<double>(scanned_bytes) / group_span;
-	bool filters_look_unselective = true;
-	if (global.predicates && scan_share > WHOLE_GROUP_PREFETCH_MINIMUM_SCAN) {
-		idx_t filter_bytes = 0;
-		for (auto chunk : prefetch.filter_chunks) {
-			if (chunk < chunk_ranges.size()) {
-				filter_bytes += chunk_ranges[chunk].second;
+	bool filters_look_unselective = false;
+	if (global.predicates) {
+		if (local.row_groups_executed == 0) {
+			// before any row group was filtered, only speculate on predicate columns that are cheap to read
+			filters_look_unselective = true;
+			if (scan_share > WHOLE_GROUP_PREFETCH_MINIMUM_SCAN) {
+				idx_t filter_bytes = 0;
+				for (auto chunk : prefetch.filter_chunks) {
+					if (chunk < chunk_ranges.size()) {
+						filter_bytes += chunk_ranges[chunk].second;
+					}
+				}
+				filters_look_unselective =
+				    prefetch.filter_chunks.empty() ||
+				    static_cast<double>(filter_bytes) / group_span > FIRST_GROUP_PREFETCH_MAXIMUM_FILTER_SCAN;
+			}
+		} else {
+			filters_look_unselective =
+			    static_cast<double>(local.row_groups_with_matches) / static_cast<double>(local.row_groups_executed) >
+			    PREFETCH_FILTER_MINIMUM_MATCH_RATIO;
+		}
+	}
+	auto *groups = global.log_enabled ? &local.prefetch_groups : nullptr;
+	ReadHeadRegistration registration(prefetch.accepted_column_gap);
+	if (bind_data.options.prefetch_whole_group || ((!global.predicates || filters_look_unselective) &&
+	                                               scan_share > WHOLE_GROUP_PREFETCH_MINIMUM_SCAN && !page_index)) {
+		local.strategy = ParquetPrefetchStrategy::WHOLE_GROUP;
+		if (page_index) {
+			// the columns read the pages the page index keeps on their own
+			return;
+		}
+		registration.heads.push_back({group_start, group_end});
+		for (auto &chunk : row_group.columns) {
+			string name;
+			for (auto &part : chunk.meta_data.path_in_schema) {
+				name += (name.empty() ? "" : ".") + string(part);
+			}
+			registration.requested.push_back({std::move(name), ColumnChunkFileOffset(chunk)});
+		}
+		registration.FinishBatch(row_group, groups);
+	} else {
+		const bool lazy = !global.reader_filters.empty() && !filters_look_unselective;
+		if (page_index) {
+			local.strategy = lazy ? ParquetPrefetchStrategy::PREFETCH_FILTERS_PAGES
+			                      : ParquetPrefetchStrategy::COLUMN_WISE_EAGER_PAGES;
+			return;
+		}
+		local.strategy = lazy ? ParquetPrefetchStrategy::PREFETCH_FILTERS : ParquetPrefetchStrategy::COLUMN_WISE_EAGER;
+		auto &file = *global.file;
+		auto register_column = [&](idx_t position) {
+			const auto column_id = global.column_ids[position];
+			if (TableFunction::IsVirtualColumn(column_id)) {
+				return;
+			}
+			auto &schema = GetColumnSchema(file, column_id);
+			vector<idx_t> chunks;
+			GatherColumnChunks(schema, chunks);
+			std::optional<idx_t> offset;
+			for (auto chunk : chunks) {
+				if (chunk >= chunk_ranges.size()) {
+					continue;
+				}
+				registration.Register(chunk_ranges[chunk].first, chunk_ranges[chunk].second);
+				const auto chunk_offset = ColumnChunkFileOffset(row_group.columns[chunk]);
+				offset = offset ? std::min(*offset, chunk_offset) : chunk_offset;
+			}
+			if (offset) {
+				registration.requested.push_back({schema.name, *offset});
+			}
+		};
+		vector<bool> filter_position(global.column_ids.size(), false);
+		if (lazy) {
+			// the predicates in the order they are evaluated, a new batch after one that ruled out a whole vector
+			vector<std::pair<idx_t, idx_t>> order;
+			if (local.filters_created) {
+				for (auto &filter : local.filters) {
+					order.emplace_back(filter.index, filter.position);
+				}
+			} else {
+				for (idx_t f = 0; f < global.reader_filters.size(); f++) {
+					order.emplace_back(f, global.reader_filters[f].position);
+				}
+			}
+			for (idx_t k = 0; k < order.size(); k++) {
+				if (k > 0 && order[k - 1].first < local.eliminated_all.size() &&
+				    local.eliminated_all[order[k - 1].first]) {
+					registration.FinishBatch(row_group, groups);
+				}
+				if (!filter_position[order[k].second]) {
+					filter_position[order[k].second] = true;
+					register_column(order[k].second);
+				}
+			}
+			registration.FinishBatch(row_group, groups);
+			local.filter_head_count = registration.heads.size();
+			local.lazy_payload = true;
+		}
+		for (idx_t position = 0; position < global.column_ids.size(); position++) {
+			if (!filter_position[position]) {
+				register_column(position);
 			}
 		}
-		filters_look_unselective = prefetch.filter_chunks.empty() || static_cast<double>(filter_bytes) / group_span >
-		                                                                 FIRST_GROUP_PREFETCH_MAXIMUM_FILTER_SCAN;
+		registration.FinishBatch(row_group, groups);
 	}
 	auto heads = std::make_shared<ParquetReadHeads>();
-	if (bind_data.options.prefetch_whole_group ||
-	    (filters_look_unselective && scan_share > WHOLE_GROUP_PREFETCH_MINIMUM_SCAN)) {
-		heads->heads.push_back(std::make_shared<ParquetReadHead>(group_start, group_end - group_start));
-	} else {
-		std::sort(ranges.begin(), ranges.end());
-		idx_t head_start = ranges[0].first;
-		idx_t head_end = ranges[0].first + ranges[0].second;
-		for (idx_t i = 1; i <= ranges.size(); i++) {
-			if (i < ranges.size() && ranges[i].first <= head_end + prefetch.accepted_column_gap) {
-				head_end = std::max(head_end, ranges[i].first + ranges[i].second);
-				continue;
-			}
-			if (head_end > head_start) {
-				heads->heads.push_back(std::make_shared<ParquetReadHead>(head_start, head_end - head_start));
-			}
-			if (i < ranges.size()) {
-				head_start = ranges[i].first;
-				head_end = ranges[i].first + ranges[i].second;
-			}
-		}
+	for (auto &head : registration.heads) {
+		heads->heads.push_back(std::make_shared<ParquetReadHead>(head.start, head.end - head.start));
 	}
 	local.heads = std::move(heads);
 }
@@ -576,7 +934,10 @@ void ParquetScanScheduleIO(TableFunction::ScheduleIOInput &input) {
 		return;
 	}
 	auto file = global.file;
-	for (auto &head : local.heads->heads) {
+	// when the predicates look selective, the other columns are read only once they keep a row
+	const auto ahead = local.lazy_payload ? local.filter_head_count : local.heads->heads.size();
+	for (idx_t h = 0; h < ahead; h++) {
+		auto &head = local.heads->heads[h];
 		auto &handle = file->GetHandle();
 		if (handle.GetCacheState(head->offset, head->size).fully_cached) {
 			head->Fetch(handle, file->GetFileSize(), ThriftFileTransport::PREFETCH_PADDING);
@@ -594,6 +955,7 @@ void ParquetScanScheduleIO(TableFunction::ScheduleIOInput &input) {
 void ParquetScanClaimBatch(TableFunction::ClaimBatchInput &input) {
 	auto &global = input.GetGlobalState<ParquetScanGlobalState>();
 	auto &local = input.GetLocalState<ParquetScanLocalState>();
+	FinishRowGroup(input.GetContext(), global, local);
 	auto &row_groups = global.file->GetFileMetadata().row_groups;
 	while (true) {
 		auto row_group = global.next_row_group.fetch_add(1);
@@ -738,6 +1100,11 @@ bool BeginClaimedRowGroup(TableFunction::ExecInput &input, ParquetScanGlobalStat
 	}
 	local.row_group_plan = plan && plan->page_index_active ? plan : nullptr;
 	global.row_groups_scanned_unreported++;
+	local.row_group_open = true;
+	local.filter_columns_read.assign(global.column_ids.size(), false);
+	if (local.eliminated_all.size() != global.reader_filters.size()) {
+		local.eliminated_all.assign(global.reader_filters.size(), false);
+	}
 	return true;
 }
 
@@ -854,8 +1221,10 @@ void CreateReaderFilters(TableFunction::ExecInput &input, ParquetScanGlobalState
 		types.push_back(chunk.GetVector(i).GetLogicalType());
 	}
 	auto &factory = input.GetContext().GetFactory();
-	for (auto &filter : global.reader_filters) {
-		local.filters.push_back({cxx::ExpressionExecutor::Create(factory, filter.expression, types), filter.position});
+	for (idx_t f = 0; f < global.reader_filters.size(); f++) {
+		auto &filter = global.reader_filters[f];
+		local.filters.push_back(
+		    {cxx::ExpressionExecutor::Create(factory, filter.expression, types), f, filter.position});
 	}
 	local.selection.resize(STANDARD_VECTOR_SIZE);
 }
@@ -922,6 +1291,7 @@ void ParquetScanExec(TableFunction::ExecInput &input) {
 	ColumnReadContext read_context {input.GetContext(), local.decompressor, local.heads};
 	auto count = NextVectorRows(read_context, global, local, chunk);
 	if (count == 0) {
+		FinishRowGroup(input.GetContext(), global, local);
 		chunk.GetVector(0).SetSize(0);
 		return;
 	}
@@ -943,11 +1313,19 @@ void ParquetScanExec(TableFunction::ExecInput &input) {
 			if (!local.produced[filter.position]) {
 				ProduceColumn(input, global, local, read_context, chunk, filter.position, count, bytes_read);
 			}
+			local.filter_columns_read[filter.position] = true;
 			const auto evaluated = kept;
 			kept =
 			    filter.executor.Select(chunk, f == 0 ? nullptr : local.selection.data(), kept, local.selection.data());
 			filter.evaluated += evaluated;
 			filter.kept += kept;
+			if (kept == 0) {
+				local.eliminated_all[filter.index] = true;
+			}
+		}
+		if (filtered) {
+			local.filter_ran = true;
+			local.had_match = local.had_match || kept > 0;
 		}
 		if (kept > 0) {
 			for (idx_t i = 0; i < local.readers.size(); i++) {
@@ -971,6 +1349,7 @@ void ParquetScanExec(TableFunction::ExecInput &input) {
 		if (local.rows_left == 0) {
 			// the column readers hold on to the heads they read from until the next row group begins
 			local.heads.reset();
+			FinishRowGroup(input.GetContext(), global, local);
 		}
 		if (filtered) {
 			OrderReaderFilters(local);
@@ -990,6 +1369,7 @@ void ParquetScanExec(TableFunction::ExecInput &input) {
 		}
 		count = NextVectorRows(read_context, global, local, chunk);
 		if (count == 0) {
+			FinishRowGroup(input.GetContext(), global, local);
 			chunk.GetVector(0).SetSize(0);
 			return;
 		}

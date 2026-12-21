@@ -9,6 +9,7 @@ CREATE TABLE rf_values AS
 SELECT i AS id,
        CASE WHEN i % 101 = 0 THEN NULL ELSE i % 1000 END AS k,
        (i // 3)::DOUBLE AS d,
+       CASE WHEN i % 97 = 0 THEN 'nan'::DOUBLE WHEN i % 89 = 0 THEN NULL ELSE (i % 500)::DOUBLE END AS f,
        CASE WHEN i % 13 = 0 THEN NULL ELSE 'name ' || (i % 77)::VARCHAR END AS s,
        [i % 5, i % 7] AS l,
        {'a': i % 11, 'b': 'v' || (i % 3)::VARCHAR} AS st,
@@ -21,7 +22,8 @@ COPY (FROM rf_values ORDER BY id) TO '{TEST_DIR}/rf_ordered.parquet' (ROW_GROUP_
 statement ok
 COPY (FROM rf_values ORDER BY hash(id)) TO '{TEST_DIR}/rf_shuffled.parquet' (ROW_GROUP_SIZE 4096)
 
-# selective and unselective filters, on one or several columns, with NULLs, strings, nested columns and payload
+# selective and unselective filters, on one or several columns, with NULLs, strings, nested columns and payload, and
+# the bound of an ORDER BY ... LIMIT, ascending or descending, NULLS FIRST or LAST, with ties and NaN
 statement ok
 CREATE MACRO rf_forms(src) AS TABLE
 SELECT 'eq' AS form, count(*)::BIGINT AS n, sum(id)::BIGINT AS s, max(payload) AS m FROM query_table(src) WHERE k = 17
@@ -54,15 +56,33 @@ SELECT 'join', count(*), sum(p.id), max(p.payload)
 FROM query_table(src) p JOIN (VALUES (5), (500), (995)) v(x) ON p.k = v.x
 UNION ALL
 SELECT 'lists', count(*), sum(id), max(list_sum(l)::VARCHAR) FROM query_table(src) WHERE k = 4
+UNION ALL
+SELECT 'top_n_asc', count(*), sum(id), max(payload) FROM (FROM query_table(src) ORDER BY k, id LIMIT 9)
+UNION ALL
+SELECT 'top_n_desc', count(*), sum(id), max(payload) FROM (FROM query_table(src) ORDER BY k DESC, id LIMIT 9)
+UNION ALL
+SELECT 'top_n_nulls_first', count(*), sum(id), max(payload)
+FROM (FROM query_table(src) ORDER BY k NULLS FIRST, id LIMIT 400)
+UNION ALL
+SELECT 'top_n_desc_nulls_last', count(*), sum(id), max(payload)
+FROM (FROM query_table(src) ORDER BY k DESC NULLS LAST, id DESC LIMIT 9)
+UNION ALL
+SELECT 'top_n_ties', count(*), sum(k), max(k)::VARCHAR FROM (FROM query_table(src) ORDER BY k LIMIT 45)
+UNION ALL
+SELECT 'top_n_nan', count(*), sum(id), max(payload) FROM (FROM query_table(src) ORDER BY f DESC, id LIMIT 5)
+UNION ALL
+SELECT 'top_n_nan_nulls_first', count(*), sum(id), max(f)::VARCHAR
+FROM (FROM query_table(src) ORDER BY f NULLS FIRST, id LIMIT 400)
 
 statement ok
-CREATE VIEW rf_ordered AS FROM read_parquet('{TEST_DIR}/rf_ordered.parquet')
+CREATE VIEW rf_ordered AS FROM read_parquet('{TEST_DIR}/rf_ordered.parquet', can_have_nan=true)
 
 statement ok
-CREATE VIEW rf_shuffled AS FROM read_parquet('{TEST_DIR}/rf_shuffled.parquet')
+CREATE VIEW rf_shuffled AS FROM read_parquet('{TEST_DIR}/rf_shuffled.parquet', can_have_nan=true)
 
 statement ok
-CREATE VIEW rf_both AS FROM read_parquet(['{TEST_DIR}/rf_ordered.parquet', '{TEST_DIR}/rf_shuffled.parquet'])
+CREATE VIEW rf_both AS
+FROM read_parquet(['{TEST_DIR}/rf_ordered.parquet', '{TEST_DIR}/rf_shuffled.parquet'], can_have_nan=true)
 
 statement ok
 CREATE VIEW rf_doubled AS FROM rf_values UNION ALL FROM rf_values
@@ -107,7 +127,7 @@ RESET disabled_optimizers
 query I
 SELECT count(*) FROM rf_pushed
 ----
-45
+66
 
 query IIIII
 FROM rf_pushed EXCEPT FROM rf_not_pushed

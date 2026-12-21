@@ -72,6 +72,11 @@ public:
 		return pos >= offset && pos + len <= offset + size;
 	}
 
+	bool IsFetched() {
+		std::lock_guard<std::mutex> guard(lock);
+		return range != nullptr;
+	}
+
 	const idx_t offset;
 	const idx_t size;
 
@@ -80,18 +85,27 @@ private:
 	std::unique_ptr<cxx::PinnedFileRange> range;
 };
 
-//! The read heads of the row group a scanning thread claimed, in file order
+//! The read heads of the row group a scanning thread claimed, in the order they were planned. The heads of the columns
+//! of the predicates and those of the other columns may overlap
 struct ParquetReadHeads {
 	vector<std::shared_ptr<ParquetReadHead>> heads;
 
-	//! The head that holds [pos, pos + len), nullptr when none does
+	//! The head that holds [pos, pos + len), nullptr when none does: one that is read already, else the newest
 	std::shared_ptr<ParquetReadHead> Find(idx_t pos, idx_t len) const {
-		for (auto &head : heads) {
-			if (head->Contains(pos, len)) {
+		std::shared_ptr<ParquetReadHead> unfetched;
+		for (idx_t h = heads.size(); h > 0; h--) {
+			auto &head = heads[h - 1];
+			if (!head->Contains(pos, len)) {
+				continue;
+			}
+			if (head->IsFetched()) {
 				return head;
 			}
+			if (!unfetched) {
+				unfetched = head;
+			}
 		}
-		return nullptr;
+		return unfetched;
 	}
 };
 
