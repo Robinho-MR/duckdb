@@ -337,6 +337,10 @@ functions:
 
       The counterpart of vector_get_size: it declares how many logical elements the vector now holds. It reserves enough
       space for size logical elements.
+
+      The caller must write or mark invalid every element below `size`; for a LIST vector, that includes every list
+      entry (offset and length). Storage that this call has to allocate is zero-filled, so an element or list entry left
+      unwritten in a fresh buffer reads as zero/false/empty, but callers must not rely on that.
     role: setter
     belongs_to: vector
     parameters:
