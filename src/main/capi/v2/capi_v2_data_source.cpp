@@ -448,12 +448,13 @@ static auto CV2TableFilters(const TableFunctionInitInput &input) -> vector<CV2Ta
 	for (auto &entry : input.filters->ColumnFilters()) {
 		auto &filter = ExpressionFilter::GetExpressionFilter(entry.Filter(), "CV2TableFilters");
 		auto &predicate = unwrap(*filter.expr);
-		// a speculative part anywhere in the predicate, as in a conjunction of optional filters, is the engine's too
-		const bool engine_only =
-		    &predicate != filter.expr.get() ||
-		    ExpressionFilter::ContainsInternalFunction(predicate, DynamicFilterScalarFun::NAME) ||
-		    ExpressionFilter::ContainsInternalFunction(predicate, OptionalFilterScalarFun::NAME) ||
-		    ExpressionFilter::ContainsInternalFunction(predicate, SelectivityOptionalFilterScalarFun::NAME);
+		// a speculative part anywhere in the predicate, as in a conjunction of optional filters, is the engine's too,
+		// and so is a filter whose state is published or updated while the scan runs
+		bool engine_only = &predicate != filter.expr.get();
+		for (auto name : {DynamicFilterScalarFun::NAME, BloomFilterScalarFun::NAME, PrefixRangeScalarFun::NAME,
+		                  OptionalFilterScalarFun::NAME, SelectivityOptionalFilterScalarFun::NAME}) {
+			engine_only = engine_only || ExpressionFilter::ContainsInternalFunction(predicate, name);
+		}
 		result.push_back({entry.GetIndex().GetIndex(), &predicate, engine_only});
 	}
 	return result;
