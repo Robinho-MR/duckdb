@@ -4717,8 +4717,8 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_builder_set_state(duckdb_v2_vcatalog_s
 
 void CV2VCatalogSchemaBuilder::SetParent(CV2VCatalogSchema &parent_p) {
 	if (!catalog.SupportsNestedSchemas()) {
-		throw InvalidInputException("The schema %s cannot have a parent: %s databases have no nested schemas.", name,
-		                            catalog.GetCatalogType());
+		throw duckdb::InvalidInputException("The schema %s cannot have a parent: %s databases have no nested schemas.",
+		                                    name, catalog.GetCatalogType());
 	}
 	CheckSchemaOf(catalog, parent_p);
 	parent = parent_p;
@@ -4832,8 +4832,8 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_find_set_schema(duckdb_v2_vcatalog_sch
 		auto &request = *Convert(info);
 		CheckSchemaOf(request.catalog, *Convert(schema));
 		if (Convert(schema)->GetParentSchema().get() != request.parent.get()) {
-			throw InvalidInputException("The schema %s has another parent than the schema it was found in.",
-			                            Convert(schema)->name);
+			throw duckdb::InvalidInputException("The schema %s has another parent than the schema it was found in.",
+			                                    Convert(schema)->name);
 		}
 		request.result = Convert(schema);
 	});
