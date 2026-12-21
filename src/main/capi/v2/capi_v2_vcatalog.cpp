@@ -2827,7 +2827,7 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_column_path_element(duckdb_v2
 	return WithErrorHandler(err, [&]() {
 		auto &path = Convert(info)->GetColumnPath();
 		if (index >= path.size()) {
-			throw InvalidInputException("Column path index out of bounds.");
+			throw duckdb::InvalidInputException("Column path index out of bounds.");
 		}
 		SetStringOut(name, name_length, path[index]);
 	});
@@ -2865,7 +2865,7 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_key(duckdb_v2_vcatalog_table_
 	return WithErrorHandler(err, [&]() {
 		auto &keys = Convert(info)->GetKeys();
 		if (index >= keys.size()) {
-			throw InvalidInputException("Key index out of bounds.");
+			throw duckdb::InvalidInputException("Key index out of bounds.");
 		}
 		SetStringOut(sql, sql_length, keys[index]);
 	});
