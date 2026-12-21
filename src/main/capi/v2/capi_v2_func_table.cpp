@@ -807,6 +807,15 @@ auto CV2SetReaderOption(const TableFunction &reader, named_argument_map_t &optio
 static auto CV2ReaderBind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &return_types,
                           vector<Identifier> &names) -> unique_ptr<FunctionData>;
 
+//! A virtual catalog table's scan in reader mode is bound through the table, not by the name of its function
+static void CV2ReaderScanSerialize(Serializer &, const optional_ptr<const FunctionData>, const BoundTableFunction &) {
+	throw NotImplementedException("The scan of a virtual catalog table in reader mode cannot be serialized");
+}
+
+static auto CV2ReaderScanDeserialize(Deserializer &, BoundTableFunction &) -> unique_ptr<FunctionData> {
+	throw NotImplementedException("The scan of a virtual catalog table in reader mode cannot be deserialized");
+}
+
 //! The function a call of a function in reader mode binds: the reader, taking the C API function's parameters and
 //! reading the files the C API function lists
 static auto CV2MakeReaderFunction(const TableFunction &reader, TableFunction list_function,
@@ -1267,6 +1276,9 @@ static auto CV2BindTableScanReader(ClientContext &context, TableFunction &functi
 		}
 	}
 	auto reader_function = CV2MakeReaderFunction(*bind.reader, function, info.file_type);
+	// the scan function of a table is not found by its name: a plan that copies the scan keeps it uncopied instead
+	reader_function.serialize = CV2ReaderScanSerialize;
+	reader_function.deserialize = CV2ReaderScanDeserialize;
 	// statements that modify the table find it through the scan, e.g. a DELETE
 	list_data->table = table;
 	reader_function.get_table_entry = CV2ReaderScanGetTableEntry;

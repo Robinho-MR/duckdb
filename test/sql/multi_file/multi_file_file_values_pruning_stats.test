@@ -1,0 +1,167 @@
+# name: test/sql/multi_file/multi_file_file_values_pruning_stats.test
+# description: Test skipping files by string bounds, NaN-aware bounds and AND/OR filters over the statistics of the files
+# group: [multi_file]
+
+require parquet
+
+statement ok
+COPY (SELECT i, 'a' || i AS s, i::DOUBLE AS d FROM range(10) t(i)) TO '{TEST_DIR}/stats_pruning_1.parquet'
+
+statement ok
+COPY (SELECT i + 10 AS i, 'b' || i AS s, CASE WHEN i = 0 THEN 'NaN'::DOUBLE ELSE (i + 10)::DOUBLE END AS d
+      FROM range(10) t(i)) TO '{TEST_DIR}/stats_pruning_2.parquet'
+
+statement ok
+COPY (SELECT i + 20 AS i, 'c' || i AS s, (i + 20)::DOUBLE AS d FROM range(10) t(i)) TO '{TEST_DIR}/stats_pruning_3.parquet'
+
+statement ok
+SET VARIABLE stats_schema = MAP {
+	'i': {name: 'i', type: 'BIGINT', default_value: NULL},
+	's': {name: 's', type: 'VARCHAR', default_value: NULL},
+	'd': {name: 'd', type: 'DOUBLE', default_value: NULL}
+}
+
+# the second file holds a NaN, which its bounds leave out, as a writer reports them
+statement ok
+SET VARIABLE stats_files = [
+	{'filename': '{TEST_DIR}/stats_pruning_1.parquet',
+	 'column_statistics': MAP {'i': MAP {'min': '0', 'max': '9'}, 's': MAP {'min': 'a0', 'max': 'a9'},
+	                           'd': MAP {'min': '0', 'max': '9', 'has_nan': 'false'}}},
+	{'filename': '{TEST_DIR}/stats_pruning_2.parquet',
+	 'column_statistics': MAP {'i': MAP {'min': '10', 'max': '19'}, 's': MAP {'min': 'b0', 'max': 'b9'},
+	                           'd': MAP {'min': '11', 'max': '19', 'has_nan': 'true'}}},
+	{'filename': '{TEST_DIR}/stats_pruning_3.parquet',
+	 'column_statistics': MAP {'i': MAP {'min': '20', 'max': '29'}, 's': MAP {'min': 'c0', 'max': 'c9'},
+	                           'd': MAP {'min': '20', 'max': '29'}}}
+]
+
+statement ok
+CREATE MACRO stats_scan() AS TABLE
+SELECT * FROM read_parquet(getvariable('stats_files'), schema = getvariable('stats_schema'))
+
+# string bounds prune
+query II
+EXPLAIN SELECT * FROM stats_scan() WHERE s = 'b3'
+----
+physical_plan	<REGEX>:.*Scanning Files:.*1\/3.*
+
+query I
+SELECT i FROM stats_scan() WHERE s = 'b3'
+----
+13
+
+query II
+EXPLAIN SELECT * FROM stats_scan() WHERE s >= 'c'
+----
+physical_plan	<REGEX>:.*Scanning Files:.*1\/3.*
+
+query II
+EXPLAIN SELECT * FROM stats_scan() WHERE s IN ('a1', 'c2')
+----
+physical_plan	<REGEX>:.*Scanning Files:.*2\/3.*
+
+query I
+SELECT sum(i) FROM stats_scan() WHERE s IN ('a1', 'c2')
+----
+23
+
+query I
+SELECT count(*) FROM stats_scan() WHERE s LIKE 'b%'
+----
+10
+
+# an OR over two columns prunes the files that neither branch can match
+query II
+EXPLAIN SELECT * FROM stats_scan() WHERE i = 5 OR s = 'c1'
+----
+physical_plan	<REGEX>:.*Scanning Files:.*2\/3.*
+
+query I
+SELECT sum(i) FROM stats_scan() WHERE i = 5 OR s = 'c1'
+----
+26
+
+# ... nested inside an AND
+query II
+EXPLAIN SELECT * FROM stats_scan() WHERE (i = 5 OR s = 'c1') AND (i < 3 OR i > 20)
+----
+physical_plan	<REGEX>:.*Scanning Files:.*2\/3.*
+
+query I
+SELECT sum(i) FROM stats_scan() WHERE (i = 5 OR s = 'c1') AND (i < 3 OR i > 20)
+----
+21
+
+# a branch over something the statistics cannot describe keeps every file
+query I
+SELECT count(*) FROM stats_scan() WHERE i = 5 OR i % 7 = 0
+----
+6
+
+# NaN orders above every other value: a file with NaN is kept when the filter holds for NaN
+query II
+EXPLAIN SELECT * FROM stats_scan() WHERE d > 25
+----
+physical_plan	<REGEX>:.*Scanning Files:.*2\/3.*
+
+query I
+SELECT count(*) FROM stats_scan() WHERE d > 25
+----
+5
+
+query II
+EXPLAIN SELECT * FROM stats_scan() WHERE d < 5
+----
+physical_plan	<REGEX>:.*Scanning Files:.*1\/3.*
+
+query I
+SELECT count(*) FROM stats_scan() WHERE d < 5
+----
+5
+
+# NaN is not equal to 25, so the bounds of the other values prune the file
+query II
+EXPLAIN SELECT * FROM stats_scan() WHERE d = 25
+----
+physical_plan	<REGEX>:.*Scanning Files:.*1\/3.*
+
+query I
+SELECT count(*) FROM stats_scan() WHERE d = 25
+----
+1
+
+query I
+SELECT count(*) FROM stats_scan() WHERE d = 'NaN'::DOUBLE
+----
+1
+
+query I
+SELECT i FROM stats_scan() WHERE isnan(d)
+----
+10
+
+query I
+SELECT count(*) FROM stats_scan() WHERE d >= 'NaN'::DOUBLE
+----
+1
+
+# statistics of the scan with has_nan make NaN its max
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/stats_pruning_2.parquet',
+                                  column_statistics = MAP {'d': MAP {'min': '11', 'max': '19', 'has_nan': 'true'}})
+WHERE d > 100
+----
+1
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/stats_pruning_2.parquet',
+                                  column_statistics = MAP {'d': MAP {'min': '11', 'max': '19', 'contains_nan': 'true'}})
+WHERE d > 100
+----
+1
+
+statement error
+SELECT count(*) FROM read_parquet('{TEST_DIR}/stats_pruning_2.parquet',
+                                  column_statistics = MAP {'d': MAP {'min': '11', 'max': '19', 'has_nan': 'perhaps'}})
+----
+must be a boolean

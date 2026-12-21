@@ -12,6 +12,7 @@
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/hive_partitioning.hpp"
 #include "duckdb/common/multi_file/multi_file_data.hpp"
+#include "duckdb/common/optional_ptr.hpp"
 
 namespace duckdb {
 class BaseStatistics;
@@ -107,9 +108,12 @@ struct MultiFileOptions {
 	DUCKDB_API void VerifyColumnStatistics(Context &context, const vector<Identifier> &names,
 	                                       const vector<LogicalType> &types) const;
 	//! The statistics the "column_statistics" option gives for a column of the given type, or nullptr when it says
-	//! nothing about it. The bounds are cast to the column's type; a value that does not cast is an error.
+	//! nothing about it. The bounds are cast to the column's type; a value that does not cast is an error. A floating
+	//! point column that holds NaN has NaN as its max - unless has_nan is given, which then tells whether it does and
+	//! leaves the bounds those of the other values.
 	DUCKDB_API unique_ptr<BaseStatistics> GetColumnStatistics(Context &context, const Identifier &column_name,
-	                                                          const LogicalType &type) const;
+	                                                          const LogicalType &type,
+	                                                          optional_ptr<bool> has_nan = nullptr) const;
 	//! Set "virtual_columns" from an option value - a MAP of column name to type name
 	DUCKDB_API void SetVirtualColumns(ClientContext &context, const Value &val);
 	//! The column declared by "virtual_columns" that has the given virtual column id, if any
