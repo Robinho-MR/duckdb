@@ -140,6 +140,7 @@ struct CV2VCatalogDefinition {
 	duckdb_v2_vcatalog_index_list_callback_fn index_list_cb = nullptr;
 	duckdb_v2_vcatalog_index_create_callback_fn index_create_cb = nullptr;
 	duckdb_v2_vcatalog_index_drop_callback_fn index_drop_cb = nullptr;
+	duckdb_v2_vcatalog_table_cardinality_callback_fn table_cardinality_cb = nullptr;
 	shared_ptr<CV2UserData> user_data;
 
 	void *GetUserData() const {
@@ -360,25 +361,9 @@ public:
 	                           ClientContext &context) override {
 	}
 
-	//! The primary key and the UNIQUE constraints, which ON CONFLICT and MERGE INTO match rows by
-	TableStorageInfo GetStorageInfo(ClientContext &context) override {
-		TableStorageInfo result;
-		for (auto &constraint : GetConstraints()) {
-			if (constraint->type != ConstraintType::UNIQUE) {
-				continue;
-			}
-			auto &unique = constraint->Cast<UniqueConstraint>();
-			IndexInfo index_info;
-			index_info.is_unique = true;
-			index_info.is_primary = unique.IsPrimaryKey();
-			index_info.is_foreign = false;
-			for (auto &index : unique.GetLogicalIndexes(columns)) {
-				index_info.column_set.insert(columns.GetColumn(index).Physical().index);
-			}
-			result.index_info.push_back(std::move(index_info));
-		}
-		return result;
-	}
+	//! The primary key and the UNIQUE constraints, which ON CONFLICT and MERGE INTO match rows by, and the number of
+	//! rows the table cardinality callback reports, if any
+	TableStorageInfo GetStorageInfo(ClientContext &context) override;
 
 	//! Throws unless the table can be handed to DuckDB as a table of `schema`.
 	void VerifyParent(const CV2VCatalogSchema &schema) const {
@@ -2880,6 +2865,40 @@ TableFunction CV2VCatalogTable::GetScanFunction(ClientContext &context, unique_p
 	return function;
 }
 
+TableStorageInfo CV2VCatalogTable::GetStorageInfo(ClientContext &context) {
+	TableStorageInfo result;
+	for (auto &constraint : GetConstraints()) {
+		if (constraint->type != ConstraintType::UNIQUE) {
+			continue;
+		}
+		auto &unique = constraint->Cast<UniqueConstraint>();
+		IndexInfo index_info;
+		index_info.is_unique = true;
+		index_info.is_primary = unique.IsPrimaryKey();
+		index_info.is_foreign = false;
+		for (auto &index : unique.GetLogicalIndexes(columns)) {
+			index_info.column_set.insert(columns.GetColumn(index).Physical().index);
+		}
+		result.index_info.push_back(std::move(index_info));
+	}
+	auto &database = ParentCatalog().Cast<CV2VirtualCatalog>();
+	auto cardinality_cb = database.definition.table_cardinality_cb;
+	if (!cardinality_cb) {
+		return result;
+	}
+	auto &transaction = Transaction::Get(context, database).Cast<CV2VCatalogTransaction>();
+	idx_t cardinality = 0;
+	bool present = false;
+	InvokeCatalogCallback(context, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
+		cardinality_cb(Convert(&database), Convert(&transaction), Convert(static_cast<CatalogEntry *>(this)),
+		               callback_context, &cardinality, &present, err);
+	});
+	if (present) {
+		result.cardinality = cardinality;
+	}
+	return result;
+}
+
 class CV2VCatalogTransactionManager final : public TransactionManager {
 public:
 	CV2VCatalogTransactionManager(AttachedDatabase &db, CV2VirtualCatalog &catalog)
@@ -4660,6 +4679,14 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_attach_callback(duckdb_v2_vcatalog_handle
 }
 
 DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_set_table_cardinality_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                  duckdb_v2_vcatalog_table_cardinality_callback_fn callback,
+                                                  duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.table_cardinality_cb = callback; });
+}
+
+DUCKDB_V2_ERROR
 duckdb_v2_vcatalog_set_transaction_begin_callback(duckdb_v2_vcatalog_handle vcatalog,
                                                   duckdb_v2_vcatalog_transaction_begin_callback_fn callback,
                                                   duckdb_v2_error_info_handle *err) {
@@ -5666,7 +5693,7 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_column_path_element(duckdb_v2
 	return WithErrorHandler(err, [&]() {
 		auto &path = Convert(info)->GetColumnPath();
 		if (index >= path.size()) {
-			throw InvalidInputException("Column path index out of bounds.");
+			throw duckdb::InvalidInputException("Column path index out of bounds.");
 		}
 		SetStringOut(name, name_length, path[index]);
 	});
@@ -5704,7 +5731,7 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_key(duckdb_v2_vcatalog_table_
 	return WithErrorHandler(err, [&]() {
 		auto &keys = Convert(info)->GetKeys();
 		if (index >= keys.size()) {
-			throw InvalidInputException("Key index out of bounds.");
+			throw duckdb::InvalidInputException("Key index out of bounds.");
 		}
 		SetStringOut(sql, sql_length, keys[index]);
 	});
@@ -5750,11 +5777,11 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_comment_get_text(duckdb_v2_vcatalog_comment_i
 }
 
 //! Hands out a comment, a VARCHAR or NULL Value, as borrowed text
-static void SetCommentOut(const Value &comment, const char **text, idx_t *text_length, bool *present) {
+static void SetCommentOut(const duckdb::Value &comment, const char **text, idx_t *text_length, bool *present) {
 	*present = !comment.IsNull();
 	if (*present) {
 		if (comment.type().id() != duckdb::LogicalTypeId::VARCHAR) {
-			throw InvalidInputException("The comment is not text.");
+			throw duckdb::InvalidInputException("The comment is not text.");
 		}
 		SetStringOut(text, text_length, duckdb::StringValue::Get(comment));
 	}
