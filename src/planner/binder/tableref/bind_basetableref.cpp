@@ -10,6 +10,8 @@
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/main/settings/extensions.hpp"
+#include "duckdb/main/settings/security.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/expression_binder/constant_binder.hpp"
@@ -153,6 +155,12 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 	BindingAlias binding_alias(ref.GetQualifiedName().Schema(), ref.Table());
 	auto ctebinding = GetCTEBinding(binding_alias);
 	if (ctebinding && ctebinding->CanBeReferenced()) {
+		if (ref.at_clause) {
+			// a CTE is bound once for all its references, so one reference cannot read another snapshot
+			throw BinderException(error_context,
+			                      "AT clause cannot be applied to the CTE %s, apply it to the tables inside the CTE",
+			                      ref.Table());
+		}
 		ctebinding->Reference();
 
 		// There is a CTE binding in the BindContext.

@@ -3,7 +3,7 @@
 #include "duckdb/common/helper.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/main/attached_database.hpp"
-#include "duckdb/main/settings.hpp"
+#include "duckdb/main/settings/debug.hpp"
 
 #include "duckdb/common/types/conflict_manager.hpp"
 #include "duckdb/execution/expression_executor.hpp"
@@ -1020,7 +1020,6 @@ bool ART::Scan(ARTScanData &scan_data, RowIdVectorOutput &row_ids) const {
 }
 
 ARTSearchResult ART::ScanInternal(ARTScanData &scan_state, RowIdVectorOutput &row_ids) const {
-	row_ids.SetMayHaveDuplicates(scan_state.scan_type == ARTScanType::BATCH_EQUALITY);
 	switch (scan_state.scan_type) {
 	case ARTScanType::EQUALITY: {
 		D_ASSERT(!scan_state.batch_equality_keys);
@@ -1028,6 +1027,7 @@ ARTSearchResult ART::ScanInternal(ARTScanData &scan_state, RowIdVectorOutput &ro
 		D_ASSERT(scan_state.values[1].IsNull());
 		D_ASSERT(scan_state.expressions[0] == ExpressionType::COMPARE_EQUAL);
 		D_ASSERT(scan_state.values[0].type().InternalType() == types[0]);
+		row_ids.BeginScan(/*guarantees_unique_row_ids=*/true);
 		OwnedARTKey key(Allocator::Get(db), scan_state.values[0], storage_version);
 		IndexLock l(*this);
 		return SearchEqual(key.GetKey(), row_ids);
@@ -1035,9 +1035,11 @@ ARTSearchResult ART::ScanInternal(ARTScanData &scan_state, RowIdVectorOutput &ro
 	case ARTScanType::RANGE:
 		D_ASSERT(!scan_state.batch_equality_keys);
 		D_ASSERT(!scan_state.values[0].IsNull());
+		row_ids.BeginScan(/*guarantees_unique_row_ids=*/true);
 		return ScanRange(scan_state, row_ids);
 	case ARTScanType::BATCH_EQUALITY:
 		D_ASSERT(scan_state.batch_equality_keys);
+		row_ids.BeginScan(/*guarantees_unique_row_ids=*/false);
 		return ScanBatch(*scan_state.batch_equality_keys, row_ids);
 	default:
 		throw InternalException("Invalid ART scan type");
