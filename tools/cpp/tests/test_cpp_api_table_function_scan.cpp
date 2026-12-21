@@ -2172,3 +2172,163 @@ TEST_CASE("Stable C++API: a multi-file function takes the options of the multi-f
 
 	std::filesystem::remove_all(directory);
 }
+
+// ---------------------------------------------------------------------------
+// cpp_lines_len(file): the lines of a file as cpp_lines, whose projection expression callback produces the byte
+// length of a line in place of the line for any function of it producing a BIGINT
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct LenLinesBind {
+	std::vector<std::string> lines;
+	bool lengths = false;
+};
+
+enum class LenLinesMode { ACCEPT, ACCEPT_ONCE, DECLINE };
+
+LenLinesMode len_lines_mode = LenLinesMode::ACCEPT;
+std::atomic<idx_t> len_lines_calls {0};
+std::string len_lines_name;
+LogicalTypeId len_lines_argument = LogicalTypeId::INVALID;
+
+void LenLinesBindFunction(TableFunction::BindInput &input) {
+	input.AddResultColumn("line", input.GetContext().GetFactory().ParseType("VARCHAR"));
+	LenLinesBind bind;
+	std::ifstream file(GetFilePath(input.GetConstantArgument(0)));
+	std::string line;
+	while (std::getline(file, line)) {
+		bind.lines.push_back(line);
+	}
+	input.SetBindData<LenLinesBind>(std::move(bind));
+}
+
+void LenLinesProjection(TableFunction::ProjectionExpressionInput &input) {
+	const auto call = len_lines_calls++;
+	len_lines_name = input.GetFunctionName();
+	len_lines_argument = input.GetArgumentType().GetTypeId();
+	if (input.GetColumnIndex() != 0 || input.GetResultType().GetTypeId() != LogicalTypeId::BIGINT) {
+		return;
+	}
+	if (len_lines_mode == LenLinesMode::DECLINE || (len_lines_mode == LenLinesMode::ACCEPT_ONCE && call > 0)) {
+		return;
+	}
+	input.GetBindData<LenLinesBind>().lengths = true;
+	input.Accept();
+}
+
+void LenLinesExec(TableFunction::ExecInput &input) {
+	auto &bind = input.GetBindData<LenLinesBind>();
+	auto &global = input.GetGlobalState<LinesGlobal>();
+	auto chunk = input.GetOutputChunk();
+	const auto start = global.position.fetch_add(chunk.GetCapacity());
+	if (start >= bind.lines.size()) {
+		return;
+	}
+	const auto count = std::min<idx_t>(bind.lines.size() - start, chunk.GetCapacity());
+	for (idx_t v = 0; v < input.GetColumnCount(); v++) {
+		auto vector = chunk.GetVector(v);
+		vector.SetSize(count);
+		if (input.GetColumnIndex(v) != 0) {
+			throw InvalidInputException("unexpected column");
+		}
+		for (idx_t row = 0; row < count; row++) {
+			if (bind.lengths) {
+				vector.GetDataMutable<int64_t>()[row] = static_cast<int64_t>(bind.lines[start + row].size());
+			} else {
+				vector.AssignString(row, bind.lines[start + row]);
+			}
+		}
+	}
+}
+
+void RegisterLenLines(Connection &conn) {
+	auto &factory = conn.GetFactory();
+	auto single = TableFunction::Create(factory);
+	single.SetName("cpp_lines_len");
+	single.GetSignature().AddParameter("file", factory.CreateType(LogicalTypeId::ANY));
+	single.SetBindCallback(LenLinesBindFunction)
+	    .SetInitGlobalCallback(LinesInitGlobal)
+	    .SetExecCallback(LenLinesExec)
+	    .SetProjectionPushdown(true)
+	    .SetProjectionExpressionCallback(LenLinesProjection);
+	conn.Register(single);
+	auto multi = MultiFileFunction::Create(factory);
+	multi.SetName("cpp_read_lines_len").SetSingleFileFunction("cpp_lines_len").SetReaderType("Lines");
+	conn.Register(multi);
+}
+
+void ResetLenLines(LenLinesMode mode) {
+	len_lines_mode = mode;
+	len_lines_calls = 0;
+	len_lines_name.clear();
+	len_lines_argument = LogicalTypeId::INVALID;
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: projection expression callback produces a function of a column", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterLenLines(conn);
+
+	const auto directory = std::filesystem::temp_directory_path() / "cpp_api_projection_expression";
+	std::filesystem::create_directories(directory);
+	const auto first = (directory / "a.lines").string();
+	const auto second = (directory / "b.lines").string();
+	std::ofstream(first, std::ios::binary) << "x\nyy\nzzz\n";
+	std::ofstream(second, std::ios::binary) << "pppp\n";
+	const std::vector<int64_t> lengths {1, 2, 3};
+
+	// of the function itself
+	ResetLenLines(LenLinesMode::ACCEPT);
+	REQUIRE(CollectBigints(conn.Execute("SELECT strlen(line) FROM cpp_lines_len('" + first + "')")) == lengths);
+	REQUIRE(len_lines_calls.load() == 1);
+	REQUIRE(len_lines_name == "strlen");
+	REQUIRE(len_lines_argument == LogicalTypeId::VARCHAR);
+
+	// of a multi-file scan of a single file
+	ResetLenLines(LenLinesMode::ACCEPT);
+	REQUIRE(CollectBigints(conn.Execute("SELECT strlen(line) FROM cpp_read_lines_len('" + first + "')")) == lengths);
+	REQUIRE(len_lines_calls.load() == 1);
+
+	// the same as the engine computes it
+	conn.Execute("SET disabled_optimizers = 'scalar_fn_pushdown'").Drain();
+	ResetLenLines(LenLinesMode::ACCEPT);
+	REQUIRE(CollectBigints(conn.Execute("SELECT strlen(line) FROM cpp_read_lines_len('" + first + "')")) == lengths);
+	REQUIRE(len_lines_calls.load() == 0);
+	conn.Execute("RESET disabled_optimizers").Drain();
+
+	// declined
+	ResetLenLines(LenLinesMode::DECLINE);
+	REQUIRE(CollectBigints(conn.Execute("SELECT strlen(line) FROM cpp_read_lines_len('" + first + "')")) == lengths);
+	REQUIRE(len_lines_calls.load() == 1);
+
+	// A scan of several files is not offered the expression
+	ResetLenLines(LenLinesMode::ACCEPT);
+	REQUIRE(CollectSortedBigints(conn.Execute("SELECT strlen(line) FROM cpp_read_lines_len(['" + first + "', '" +
+	                                          second + "'])")) == std::vector<int64_t> {1, 2, 3, 4});
+	REQUIRE(len_lines_calls.load() == 0);
+
+	// A file bound again for the same scan is asked again
+	const std::string sql = "SELECT strlen(line) FROM cpp_read_lines_len('" + first + "')";
+	{
+		ResetLenLines(LenLinesMode::ACCEPT);
+		auto statements = conn.ParseSQL(sql);
+		auto prepared = conn.Prepare(statements.Next());
+		REQUIRE(CollectBigints(prepared.Execute()) == lengths);
+		REQUIRE(CollectBigints(prepared.Execute()) == lengths);
+		REQUIRE(len_lines_calls.load() >= 2);
+	}
+	// and the scan fails when it declines then, rather than mixing the types of the column
+	{
+		ResetLenLines(LenLinesMode::ACCEPT_ONCE);
+		auto statements = conn.ParseSQL(sql);
+		auto prepared = conn.Prepare(statements.Next());
+		REQUIRE(CollectBigints(prepared.Execute()) == lengths);
+		REQUIRE_THROWS_WITH(CollectBigints(prepared.Execute()), Catch::Contains("declined to produce"));
+		REQUIRE(len_lines_calls.load() == 2);
+	}
+
+	std::filesystem::remove_all(directory);
+}
