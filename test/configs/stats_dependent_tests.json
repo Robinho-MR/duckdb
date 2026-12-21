@@ -117,7 +117,8 @@
         "test/optimizer/statistics/statistics_cast_time_of_day.test",
         "test/parquet/parquet_schema_time_of_day_cast.test",
         "test/sql/multi_file/multi_file_file_values_pruning.test",
-        "test/sql/multi_file/multi_file_file_values_pruning_stats.test"
+        "test/sql/multi_file/multi_file_file_values_pruning_stats.test",
+        "test/sql/multi_file/multi_file_file_values_topn.test"
       ]
     }
   ]

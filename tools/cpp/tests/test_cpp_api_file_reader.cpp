@@ -4,6 +4,7 @@
 #include "test_cpp_api.hpp"
 #include "test_helpers.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <map>
 #include <memory>
@@ -58,6 +59,8 @@ void FileListExec(TableFunction::ExecInput &input) {
 
 struct FileListUserData {
 	std::vector<std::string> files;
+	//! The same files as parquet, if parquet is loaded
+	std::vector<std::string> parquet_files;
 };
 
 //! cpp_list_files(cast_mode := 'strict'): the files of the user data, read by read_csv
@@ -151,6 +154,7 @@ struct PartsData {
 	std::vector<std::string> string_mins;
 	std::vector<std::string> string_maxes;
 	std::vector<bool> keep;
+	bool csv = true;
 	bool operator==(const PartsData &other) const {
 		return files == other.files && keep == other.keep;
 	}
@@ -242,24 +246,39 @@ public:
 //! The files of WriteFiles with their statistics, narrowed down by the filters of each scan
 class PartsTable final : public VirtualTableEntry {
 public:
-	PartsTable(VirtualSchemaEntry &schema, const VirtualTableInfo &info, std::vector<std::string> files)
-	    : VirtualTableEntry(schema, info), files(std::move(files)) {
+	PartsTable(VirtualSchemaEntry &schema, const VirtualTableInfo &info, PartsData data)
+	    : VirtualTableEntry(schema, info), data(std::move(data)) {
 	}
 
 	void BindScan(ScanBindInput &input) override {
-		PartsData data;
-		data.files = files;
-		data.mins = {1, 30};
-		data.maxes = {2, 30};
-		data.string_mins = {"a", "c"};
-		data.string_maxes = {"b", "c"};
-		data.keep = {true, true};
-		input.SetBindData<PartsData>(std::move(data));
-		input.SetReaderOption("header", Value::Create(input.GetContext().GetFactory(), true));
+		input.SetBindData<PartsData>(PartsData(data));
+		if (data.csv) {
+			input.SetReaderOption("header", Value::Create(input.GetContext().GetFactory(), true));
+		}
 	}
 
-	std::vector<std::string> files;
+	//! The files and their statistics: every file is kept until a filter rules it out
+	PartsData data;
 };
+
+//! The files of WriteFiles (csv), or their parquet copies in reverse order, with their statistics
+PartsData MakePartsData(const std::vector<std::string> &files, bool reversed) {
+	PartsData data;
+	data.files = files;
+	data.csv = !reversed;
+	data.mins = {1, 30};
+	data.maxes = {2, 30};
+	data.string_mins = {"a", "c"};
+	data.string_maxes = {"b", "c"};
+	if (reversed) {
+		std::reverse(data.mins.begin(), data.mins.end());
+		std::reverse(data.maxes.begin(), data.maxes.end());
+		std::reverse(data.string_mins.begin(), data.string_mins.end());
+		std::reverse(data.string_maxes.begin(), data.string_maxes.end());
+	}
+	data.keep = {true, true};
+	return data;
+}
 
 class FileSchema final : public VirtualSchemaEntry {
 public:
@@ -291,7 +310,9 @@ class FileDatabase final : public VirtualDatabase {
 public:
 	explicit FileDatabase(VirtualCatalog::AttachInput &input)
 	    : VirtualDatabase(input), scan(*this, MakeScan(input.GetContext().GetFactory())),
-	      parts_scan(*this, MakePartsScan(input.GetContext().GetFactory())), main(*this, "main") {
+	      parts_scan(*this, MakePartsScan(input.GetContext().GetFactory(), "read_csv")),
+	      parquet_parts_scan(*this, MakePartsScan(input.GetContext().GetFactory(), "read_parquet")),
+	      main(*this, "main") {
 		auto &factory = input.GetContext().GetFactory();
 		auto &files = input.GetUserData<FileListUserData>().files;
 
@@ -320,13 +341,21 @@ public:
 		VirtualTableInfo parts("parts");
 		parts.AddColumn("i", factory.ParseType("BIGINT")).AddColumn("s", factory.ParseType("VARCHAR"));
 		parts.SetScanFunction(parts_scan);
-		main.tables["parts"] = std::make_unique<PartsTable>(main, parts, files);
+		main.tables["parts"] = std::make_unique<PartsTable>(main, parts, MakePartsData(files, false));
+		auto &parquet_files = input.GetUserData<FileListUserData>().parquet_files;
+		if (!parquet_files.empty()) {
+			VirtualTableInfo parquet_parts("parquet_parts");
+			parquet_parts.AddColumn("i", factory.ParseType("BIGINT")).AddColumn("s", factory.ParseType("VARCHAR"));
+			parquet_parts.SetScanFunction(parquet_parts_scan);
+			main.tables["parquet_parts"] =
+			    std::make_unique<PartsTable>(main, parquet_parts, MakePartsData(parquet_files, true));
+		}
 	}
 
-	static TableFunction MakePartsScan(Factory &factory) {
+	static TableFunction MakePartsScan(Factory &factory, const std::string &reader) {
 		auto function = TableFunction::Create(factory);
-		function.SetFileReader("read_csv", factory.ParseType("STRUCT(filename VARCHAR, column_statistics MAP(VARCHAR, "
-		                                                     "MAP(VARCHAR, VARCHAR)))"));
+		function.SetFileReader(reader, factory.ParseType("STRUCT(filename VARCHAR, column_statistics MAP(VARCHAR, "
+		                                                 "MAP(VARCHAR, VARCHAR)))"));
 		function.SetInitGlobalCallback(PartsInitGlobal).SetExecCallback(PartsExec);
 		function.SetFilterPushdownCallback(PartsFilterPushdown);
 		return function;
@@ -351,6 +380,7 @@ public:
 
 	VirtualScanFunction scan;
 	VirtualScanFunction parts_scan;
+	VirtualScanFunction parquet_parts_scan;
 	FileSchema main;
 };
 
@@ -469,4 +499,40 @@ TEST_CASE("Stable C++API: each scan of a virtual catalog table prunes the files 
 	REQUIRE(QueryBigint(conn, "EXECUTE parts_sum(1)") == 1);
 	REQUIRE(QueryBigint(conn, "EXECUTE parts_sum(30)") == 30);
 	REQUIRE(QueryBigint(conn, "EXECUTE parts_sum(2)") == 2);
+}
+
+TEST_CASE("Stable C++API: a Top-N over a virtual catalog table reads the file of its first rows first",
+          "[cpp_api][cpp_api_file_reader]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	if (QueryBigint(conn, "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'read_parquet'") == 0) {
+		// the Top-N filter reaches only a reader with filter pushdown
+		return;
+	}
+	auto files = WriteFiles(conn, "cpp_file_reader_topn");
+	// the file of the highest values first, so that only the order of an ascending Top-N changes
+	std::vector<std::string> parquet_files;
+	for (auto index : {1, 0}) {
+		auto path = files[index] + ".parquet";
+		conn.Execute("COPY (FROM read_csv('" + files[index] + "')) TO '" + path + "' (FORMAT parquet)").Drain();
+		parquet_files.push_back(path);
+	}
+	auto catalog = VirtualCatalog::Create<FileDatabase>(conn.GetFactory(), "vtopn");
+	catalog.SetUserData<FileListUserData>(FileListUserData {files, parquet_files});
+	conn.Register(catalog);
+	conn.Execute("ATTACH 'somewhere' AS files (TYPE vtopn)").Drain();
+	conn.Execute("SET threads = 1").Drain();
+	// files opened ahead of the scan are opened before the Top-N has rows to skip them with
+	conn.Execute("SET read_ahead_depth = 0").Drain();
+
+	REQUIRE(QueryBigint(conn, "SELECT i FROM files.parquet_parts ORDER BY i DESC LIMIT 1") == 30);
+	REQUIRE(QueryBigint(conn, "SELECT i FROM files.parquet_parts ORDER BY i LIMIT 1") == 1);
+	// without an order, the files are read as they are listed
+	REQUIRE(QueryBigint(conn, "SELECT i FROM files.parquet_parts LIMIT 1") == 30);
+	for (std::string order : {"i", "i DESC", "s", "s DESC"}) {
+		INFO(order);
+		auto plan = Explain(conn, "ANALYZE SELECT i FROM files.parquet_parts ORDER BY " + order + " LIMIT 1");
+		REQUIRE_THAT(plan, Catch::Matchers::Contains("Total Files Read: 1"));
+		REQUIRE_THAT(plan, Catch::Matchers::Contains("Total Files Skipped: 1"));
+	}
 }
