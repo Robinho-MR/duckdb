@@ -398,9 +398,20 @@ unique_ptr<LogicalCopyToFile> Binder::BindCopyToFile(const CopyFunction &functio
 
 	bind_input.file_extension = function.extension;
 
+	if (function.handles_generic_options) {
+		if (parsed_options.partition_path) {
+			throw NotImplementedException("PARTITION_PATH is not supported for FORMAT \"%s\"", info->format);
+		}
+		// the function owns the target
+		parsed_options.use_tmp_file = false;
+	}
 	auto original_options = info->options;
 	info->options.clear();
 	for (auto &[option_name, option_values] : original_options) {
+		if (function.handles_generic_options) {
+			info->options[option_name] = option_values;
+			continue;
+		}
 		if (option_name == "use_tmp_file") {
 			parsed_options.use_tmp_file = GetBooleanArg(context, option_values);
 		} else if (option_name == "overwrite_or_ignore" || option_name == "overwrite" || option_name == "append") {

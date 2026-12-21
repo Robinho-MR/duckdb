@@ -6775,6 +6775,11 @@ auto CopyFunction::SetFileExtension(const std::string &extension) & -> CopyFunct
 	return *this;
 }
 
+auto CopyFunction::SetHandlesGenericOptions(bool enable) & -> CopyFunction & {
+	CheckedAPICall(duckdb_v2_copy_function_set_handles_generic_options, handle(), enable);
+	return *this;
+}
+
 auto CopyFunction::SetUserDataInternal(void *data, void (*destructor)(void *)) -> void {
 	user_data = detail::UserData(data, destructor);
 }
