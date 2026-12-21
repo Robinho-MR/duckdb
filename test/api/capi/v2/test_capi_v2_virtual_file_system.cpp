@@ -1644,6 +1644,25 @@ TEST_CASE("V2 virtual file system: a missing directory is told from an empty one
 	        DUCKDB_V2_ERROR_IO_FILE_NOT_FOUND);
 }
 
+TEST_CASE("V2 virtual file system: removing a directory only if empty leaves it to the recursive callback",
+          "[capi_v2][vfs]") {
+	MemFs mem;
+	EnvFixture fx;
+	RegisterMemFs(fx.conn, mem);
+	auto fs = VfsEngineFs(fx.conn);
+	auto dir = std::string_view("mem://keep");
+	mem.dirs.insert("mem://keep");
+
+	// The callback removes a directory with its contents, so the engine never calls it for an empty-only removal
+	bool removed = true;
+	REQUIRE(duckdb_v2_file_system_remove_directory_if_empty(fs, dir.data(), dir.size(), &removed, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(!removed);
+	REQUIRE(mem.dirs.count("mem://keep") == 1);
+	REQUIRE(duckdb_v2_file_system_remove_directory_if_empty(fs, dir.data(), dir.size(), nullptr, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+}
+
 TEST_CASE("V2 virtual file system: every type of a listing entry comes through the engine", "[capi_v2][vfs]") {
 	EnvFixture fx;
 	duckdb_v2_vfs_handle vfs = nullptr;
@@ -2828,6 +2847,29 @@ TEST_CASE("V2 file system: path operations on the local file system", "[capi_v2]
 	REQUIRE(duckdb_v2_file_system_path_remove(fs, moved_path_str.data(), moved_path_str.size(), &removed, nullptr) ==
 	        DUCKDB_V2_ERROR_NONE);
 	REQUIRE(!removed);
+	// A directory goes only while empty: one with a file keeps it, an empty one goes, and a missing one is no error
+	auto kept_path = root + "/sub/kept.txt";
+	{
+		auto handle = VfsOpen(fs, kept_path, {DUCKDB_V2_FILE_FLAG_WRITE, DUCKDB_V2_FILE_FLAG_CREATE_NEW});
+		duckdb_v2_file_destroy(&handle);
+	}
+	REQUIRE(duckdb_v2_file_system_remove_directory_if_empty(fs, root_sub_str.data(), root_sub_str.size(), &removed,
+	                                                        nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(!removed);
+	REQUIRE(glob(root + "/sub/*").size() == 1);
+	auto kept_path_str = std::string_view(kept_path);
+	REQUIRE(duckdb_v2_file_system_path_remove(fs, kept_path_str.data(), kept_path_str.size(), &removed, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_file_system_remove_directory_if_empty(fs, root_sub_str.data(), root_sub_str.size(), &removed,
+	                                                        nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(removed);
+	REQUIRE(duckdb_v2_file_system_stat(fs, root_sub_str.data(), root_sub_str.size(), &metadata, &exists, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(!exists);
+	REQUIRE(duckdb_v2_file_system_remove_directory_if_empty(fs, root_sub_str.data(), root_sub_str.size(), &removed,
+	                                                        nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(!removed);
+
 	REQUIRE(duckdb_v2_file_system_remove_directory(fs, root_str.data(), root_str.size(), nullptr) ==
 	        DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_file_system_remove_directory(fs, root_str.data(), root_str.size(), nullptr) ==

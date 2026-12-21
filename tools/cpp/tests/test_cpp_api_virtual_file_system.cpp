@@ -421,6 +421,9 @@ TEST_CASE("Stable C++ API: a virtual file system takes COPY TO and the consumer 
 	REQUIRE(fs.Glob("mem://out/*.csv") == std::vector<std::string> {"mem://out/y.csv"});
 	fs.CreateDirectory("mem://out/sub");
 	REQUIRE(fs.Stat("mem://out/sub")->GetType() == FileType::DIRECTORY);
+	// The remove callback takes the contents along, so an empty-only removal leaves the directory alone
+	REQUIRE_FALSE(fs.RemoveDirectoryIfEmpty("mem://out/sub"));
+	REQUIRE(fs.Stat("mem://out/sub")->GetType() == FileType::DIRECTORY);
 	REQUIRE(fs.Remove("mem://out/y.csv"));
 	// The callback's "not found" means there was nothing to remove.
 	REQUIRE_FALSE(fs.Remove("mem://out/y.csv"));

@@ -4695,6 +4695,34 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_system_remove_directory(duckdb_v2_fi
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Removes a directory only when it is empty, leaving whatever is inside it alone, as `rmdir` does: nothing can land in
+ * the directory between a check and the removal. A directory that is not empty, or missing, is not an error:
+ * `out_removed` is then false.
+ *
+ * On a V2 virtual file system, and on a file system without directories such as an object store, the call returns false
+ * without removing anything: a virtual file system's remove directory callback is recursive only, so it cannot remove a
+ * directory without its contents.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param file_system The file system to act through.
+ * @param path The path of the directory to remove. Borrowed for the call only.
+ * @param path_length The length of `path` in bytes. `path` need not be null-terminated and may be NULL only when this
+ * is 0.
+ * @param out_removed Receives whether the directory was removed.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_system_remove_directory_if_empty(duckdb_v2_file_system_handle file_system,
+                                                                             const char *path, idx_t path_length,
+                                                                             bool *out_removed,
+                                                                             duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Creates empty metadata, owned by the caller.
  *
  * Nothing is known yet: fill in hints with `duckdb_v2_file_metadata_set_value()`, or what is already known about the
