@@ -64,6 +64,31 @@ std::string ToText(duckdb_v2_value_handle value) {
 	return text;
 }
 
+//! Records whether entries of V2GatedLogType would be recorded, at its level and below it, when the option is set
+struct ShouldLogSeen {
+	bool at_level = false;
+	bool below_level = true;
+	bool other_type = true;
+};
+
+void RecordShouldLog(duckdb_v2_custom_option_update_info_handle info, duckdb_v2_context_handle context,
+                     duckdb_v2_error_info_handle *err) {
+	void *user_data = nullptr;
+	if (duckdb_v2_custom_option_update_get_user_data(info, &user_data, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &seen = *static_cast<ShouldLogSeen *>(user_data);
+	std::string_view type = "V2GatedLogType";
+	std::string_view other = "V2OtherGatedLogType";
+	if (duckdb_v2_context_should_log(context, DUCKDB_V2_LOG_LEVEL_INFO, type.data(), type.size(), &seen.at_level,
+	                                 err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_context_should_log(context, DUCKDB_V2_LOG_LEVEL_DEBUG, type.data(), type.size(), &seen.below_level,
+	                                 err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_context_should_log(context, DUCKDB_V2_LOG_LEVEL_INFO, other.data(), other.size(), &seen.other_type, err);
+}
+
 } // namespace
 
 TEST_CASE("V2 log type: a registered type can be enabled and written to", "[capi_v2][log_type]") {
@@ -159,6 +184,44 @@ TEST_CASE("V2 log type: the structured type is checked and applies at registrati
 	REQUIRE(RunSql(fx.conn, "SELECT 1 / (count(*) = 2 AND bool_and(is_structured = (type = "
 	                        "'V2LaterStructuredLogType')))::INTEGER FROM duckdb_log_types() WHERE type IN "
 	                        "('V2NotStructuredLogType', 'V2LaterStructuredLogType')") == DUCKDB_V2_ERROR_NONE);
+}
+
+TEST_CASE("V2 log type: a context reports whether an entry would be recorded", "[capi_v2][log_type]") {
+	EnvFixture fx;
+	REQUIRE(RegisterLogType(fx.instance, MakeLogType(fx.factory, "V2GatedLogType")) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RegisterLogType(fx.instance, MakeLogType(fx.factory, "V2OtherGatedLogType")) == DUCKDB_V2_ERROR_NONE);
+
+	// The answers are read in the update callback of an option, which runs with a context
+	auto seen = new ShouldLogSeen();
+	duckdb_v2_custom_option_handle option = nullptr;
+	REQUIRE(duckdb_v2_custom_option_create(fx.factory, &option, nullptr) == DUCKDB_V2_ERROR_NONE);
+	std::string_view name = "v2_gated_option";
+	REQUIRE(duckdb_v2_custom_option_set_name(option, name.data(), name.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto bigint = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
+	REQUIRE(duckdb_v2_custom_option_set_type(option, bigint, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_logical_type_destroy(&bigint);
+	duckdb_v2_opaque user_data = {seen, [](void *ptr) { delete static_cast<ShouldLogSeen *>(ptr); }, nullptr};
+	REQUIRE(duckdb_v2_custom_option_set_user_data(option, &user_data, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_custom_option_set_update_callback(option, RecordShouldLog, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_custom_option(fx.conn, option, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_custom_option_destroy(&option);
+
+	// Logging is off: nothing would be recorded
+	seen->at_level = true;
+	REQUIRE(RunSql(fx.conn, "SET v2_gated_option = 1") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(!seen->at_level);
+
+	// Enabled for the type at its level: entries at the level would be, entries below it and of other types not
+	REQUIRE(RunSql(fx.conn, "CALL enable_logging('V2GatedLogType')") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(fx.conn, "SET v2_gated_option = 2") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(seen->at_level);
+	REQUIRE(!seen->below_level);
+	REQUIRE(!seen->other_type);
+
+	// Invalid arguments
+	bool should_log = true;
+	REQUIRE(duckdb_v2_context_should_log(nullptr, DUCKDB_V2_LOG_LEVEL_INFO, nullptr, 0, &should_log, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
 }
 
 } // namespace test_capi_v2

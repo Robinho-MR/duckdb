@@ -165,3 +165,47 @@ TEST_CASE("Stable C++API: a structured log type parses its entries", "[cpp_api]"
 	auto view = chunk.GetVector(0).GetView();
 	REQUIRE(view.Data<int64_t>()[view.SelAt(0)] == 1);
 }
+
+namespace {
+
+struct CppShouldLogSeen {
+	bool at_level = false;
+	bool below_level = true;
+};
+
+// The answers of the registered option, latched so the test can read them after the user data moved into the option.
+CppShouldLogSeen *cpp_should_log_seen = nullptr;
+
+void RecordCppShouldLog(CustomOption::UpdateInput &input) {
+	auto &seen = input.GetUserData<CppShouldLogSeen>();
+	cpp_should_log_seen = &seen;
+	seen.at_level = input.GetContext().ShouldLog(LogLevel::LOG_INFO, "CppGatedLogType");
+	seen.below_level = input.GetContext().ShouldLog(LogLevel::LOG_DEBUG, "CppGatedLogType");
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a context reports whether an entry would be recorded", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = db.GetFactory();
+	auto log_type = LogType::Create(factory);
+	log_type.SetName("CppGatedLogType");
+	db.Register(log_type);
+
+	// The answers are read in the update callback of an option, which runs with a context
+	auto option = CustomOption::Create(factory);
+	option.SetName("cpp_gated_option").SetType(factory.ParseType("BIGINT")).SetUserData<CppShouldLogSeen>();
+	option.SetUpdateCallback(RecordCppShouldLog);
+	conn.Register(option);
+
+	conn.Execute("SET cpp_gated_option = 1").Drain();
+	REQUIRE(cpp_should_log_seen);
+	REQUIRE(!cpp_should_log_seen->at_level);
+
+	conn.Execute("CALL enable_logging('CppGatedLogType')").Drain();
+	conn.Execute("SET cpp_gated_option = 2").Drain();
+	REQUIRE(cpp_should_log_seen->at_level);
+	REQUIRE(!cpp_should_log_seen->below_level);
+	cpp_should_log_seen = nullptr;
+}
