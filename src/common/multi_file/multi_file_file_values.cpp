@@ -4,6 +4,7 @@
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
+#include "duckdb/common/limits.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/partition_stats.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -128,14 +129,15 @@ optional_idx MultiFileFileValues::GetRowCount(const OpenFileInfo &file) {
 }
 
 unique_ptr<BaseStatistics> MultiFileFileValues::GetColumnStatistics(ClientContext &context, const OpenFileInfo &file,
-                                                                    const Identifier &column, const LogicalType &type) {
+                                                                    const Identifier &column, const LogicalType &type,
+                                                                    optional_ptr<bool> has_nan) {
 	if (!HasOption(file, COLUMN_STATISTICS_OPTION)) {
 		return nullptr;
 	}
 	MultiFileOptions file_options;
 	file_options.SetColumnStatistics(context.GetContext(), Identifier(COLUMN_STATISTICS_OPTION),
 	                                 RestoreVariantMap(UnpackVariant(GetOption(file, COLUMN_STATISTICS_OPTION)), 2));
-	return file_options.GetColumnStatistics(context.GetContext(), column, type);
+	return file_options.GetColumnStatistics(context.GetContext(), column, type, has_nan);
 }
 
 optional_ptr<const MultiFileColumnDefinition>
@@ -215,6 +217,23 @@ static bool PrunesFile(FilterPropagateResult result) {
 	       result == FilterPropagateResult::FILTER_FALSE_OR_NULL;
 }
 
+//! Whether the statistics of a column of the file prove the check false for all of its rows. The bounds of a floating
+//! point column leave out its NaNs, so a file holding NaN is only pruned when the check is false for NaN too.
+static bool StatisticsPruneFile(ClientContext &context, const OpenFileInfo &file, const Identifier &column,
+                                const LogicalType &type,
+                                const std::function<FilterPropagateResult(const BaseStatistics &)> &check) {
+	bool has_nan = false;
+	auto stats = MultiFileFileValues::GetColumnStatistics(context, file, column, type, &has_nan);
+	if (!stats || !PrunesFile(check(*stats))) {
+		return false;
+	}
+	if (!has_nan) {
+		return true;
+	}
+	auto nan = Value::DOUBLE(std::numeric_limits<double>::quiet_NaN()).DefaultCastAs(type);
+	return PrunesFile(check(BaseStatistics::FromConstant(nan)));
+}
+
 bool MultiFileFileValues::CanSkipFile(ClientContext &context, const OpenFileInfo &file, const MultiFileOptions &options,
                                       const vector<MultiFileColumnDefinition> &global_columns,
                                       const vector<ColumnIndex> &global_column_ids, const TableFilterSet &filters) {
@@ -249,12 +268,10 @@ bool MultiFileFileValues::CanSkipFile(ClientContext &context, const OpenFileInfo
 		if (!has_stats) {
 			continue;
 		}
-		auto stats = GetColumnStatistics(context, file, column->name, column->type);
-		if (!stats) {
-			continue;
-		}
 		auto &expr_filter = ExpressionFilter::GetExpressionFilter(it.Filter(), "MultiFileFileValues::CanSkipFile");
-		if (PrunesFile(expr_filter.CheckStatistics(context, *stats))) {
+		if (StatisticsPruneFile(context, file, column->name, column->type, [&](const BaseStatistics &stats) {
+			    return expr_filter.CheckStatistics(context, stats);
+		    })) {
 			return true;
 		}
 	}
@@ -375,15 +392,80 @@ static bool FilterPrunesFile(ClientContext &context, const OpenFileInfo &file, c
 		return false;
 	}
 	auto &column = filter_columns.columns[0];
-	auto stats = MultiFileFileValues::GetColumnStatistics(context, file, Identifier(column.name), column.type);
-	if (!stats) {
-		return false;
-	}
 	auto expr = filter.Copy();
 	ReplaceColumnRefs(expr, [&](BoundColumnRefExpression &colref) -> unique_ptr<Expression> {
 		return make_uniq<BoundReferenceExpression>(colref.GetReturnType(), 0ULL);
 	});
-	return PrunesFile(ExpressionFilter::CheckExpressionStatistics(&context, *expr, *stats));
+	return StatisticsPruneFile(context, file, Identifier(column.name), column.type, [&](const BaseStatistics &stats) {
+		return ExpressionFilter::CheckExpressionStatistics(&context, *expr, stats);
+	});
+}
+
+namespace {
+
+//! A filter split at its AND and OR conjunctions, down to leaves that each prune on their own
+struct FilterNode {
+	//! CONJUNCTION_AND or CONJUNCTION_OR - or INVALID for a leaf
+	ExpressionType type = ExpressionType::INVALID;
+	optional_ptr<const Expression> expr;
+	//! The columns of a leaf
+	FilterColumns columns;
+	vector<FilterNode> children;
+	//! Whether the node can prove itself false for a file: a leaf over whole columns, an AND with such a child, or an
+	//! OR whose children all are
+	bool prunable = false;
+};
+
+} // namespace
+
+static FilterNode BuildFilterNode(const Expression &expr, const MultiFileOptions &options,
+                                  const MultiFilePushdownInfo &info) {
+	FilterNode node;
+	node.expr = &expr;
+	auto type = expr.GetExpressionType();
+	if (type == ExpressionType::CONJUNCTION_AND || type == ExpressionType::CONJUNCTION_OR) {
+		node.type = type;
+		node.prunable = type == ExpressionType::CONJUNCTION_OR;
+		ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+			auto child_node = BuildFilterNode(child, options, info);
+			if (type == ExpressionType::CONJUNCTION_AND) {
+				node.prunable = node.prunable || child_node.prunable;
+			} else {
+				node.prunable = node.prunable && child_node.prunable;
+			}
+			node.children.push_back(std::move(child_node));
+		});
+		return node;
+	}
+	CollectFilterColumns(expr, options, info, node.columns);
+	node.prunable = node.columns.prunable && !node.columns.columns.empty();
+	return node;
+}
+
+//! A conjunction is false when one of its children is, a disjunction when all of them are
+static bool FilterNodePrunesFile(ClientContext &context, const OpenFileInfo &file, const FilterNode &node,
+                                 const case_insensitive_map_t<Value> &values) {
+	if (!node.prunable) {
+		return false;
+	}
+	switch (node.type) {
+	case ExpressionType::CONJUNCTION_AND:
+		for (auto &child : node.children) {
+			if (FilterNodePrunesFile(context, file, child, values)) {
+				return true;
+			}
+		}
+		return false;
+	case ExpressionType::CONJUNCTION_OR:
+		for (auto &child : node.children) {
+			if (!FilterNodePrunesFile(context, file, child, values)) {
+				return false;
+			}
+		}
+		return true;
+	default:
+		return FilterPrunesFile(context, file, *node.expr, node.columns, values);
+	}
 }
 
 bool MultiFileFileValues::PruneFiles(ClientContext &context, const MultiFileOptions &options,
@@ -392,16 +474,12 @@ bool MultiFileFileValues::PruneFiles(ClientContext &context, const MultiFileOpti
 	if (filters.empty() || files.empty()) {
 		return false;
 	}
-	vector<FilterColumns> filter_columns;
+	vector<FilterNode> filter_nodes;
 	bool any_prunable = false;
 	for (auto &filter : filters) {
-		FilterColumns columns;
-		CollectFilterColumns(*filter, options, info, columns);
-		if (columns.columns.empty()) {
-			columns.prunable = false;
-		}
-		any_prunable = any_prunable || columns.prunable;
-		filter_columns.push_back(std::move(columns));
+		auto node = BuildFilterNode(*filter, options, info);
+		any_prunable = any_prunable || node.prunable;
+		filter_nodes.push_back(std::move(node));
 	}
 	if (!any_prunable) {
 		return false;
@@ -416,10 +494,7 @@ bool MultiFileFileValues::PruneFiles(ClientContext &context, const MultiFileOpti
 		auto values = GetColumnValues(file);
 		bool prune = false;
 		for (idx_t i = 0; i < filters.size() && !prune; i++) {
-			if (!filter_columns[i].prunable) {
-				continue;
-			}
-			if (FilterPrunesFile(context, file, *filters[i], filter_columns[i], values)) {
+			if (FilterNodePrunesFile(context, file, filter_nodes[i], values)) {
 				prune = true;
 				pruned_by[i] = true;
 			}
