@@ -26340,6 +26340,28 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_get_kind(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves the statement the modification belongs to: `STATEMENT_TYPE_INSERT`, `STATEMENT_TYPE_UPDATE` or
+ * `STATEMENT_TYPE_DELETE` for those statements, `STATEMENT_TYPE_CREATE` for a `CREATE TABLE ... AS`, and
+ * `STATEMENT_TYPE_MERGE_INTO` for every action of a `MERGE INTO`, whose kind is the `INSERT`, `UPDATE` or `DELETE` the
+ * action does. An `INSERT` with `ON CONFLICT`, `INSERT OR REPLACE` and `INSERT OR IGNORE` run as a `MERGE INTO`, and
+ * report `STATEMENT_TYPE_MERGE_INTO`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param statement_type Receives the type of the statement.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_get_statement_type(
+    duckdb_v2_vcatalog_table_modify_begin_info_handle info, DUCKDB_V2_STATEMENT_TYPE *statement_type,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves how many columns of the table the modification writes: every column of the table for an insert, the columns
  * the `SET` clause assigns for an update, and none for a delete. The sink callback receives them first, then the
  * columns of the row identity, see `duckdb_v2_vcatalog_table_modify_begin_get_identity_count()`.

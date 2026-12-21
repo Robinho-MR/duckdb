@@ -355,6 +355,31 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_table_modify_begin_get_statement_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-21"]
+    description: |
+      Retrieves the statement the modification belongs to: `STATEMENT_TYPE_INSERT`, `STATEMENT_TYPE_UPDATE` or
+      `STATEMENT_TYPE_DELETE` for those statements, `STATEMENT_TYPE_CREATE` for a `CREATE TABLE ... AS`, and
+      `STATEMENT_TYPE_MERGE_INTO` for every action of a `MERGE INTO`, whose kind is the `INSERT`, `UPDATE` or `DELETE`
+      the action does. An `INSERT` with `ON CONFLICT`, `INSERT OR REPLACE` and `INSERT OR IGNORE` run as a `MERGE INTO`,
+      and report `STATEMENT_TYPE_MERGE_INTO`.
+    parameters:
+      info:
+        type: vcatalog_table_modify_begin_info
+        description: The info handle.
+      statement_type:
+        type: STATEMENT_TYPE
+        indirection: 1
+        kind: OUT
+        description: Receives the type of the statement.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_table_modify_begin_get_column_count:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-17"]
