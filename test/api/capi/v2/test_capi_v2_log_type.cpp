@@ -143,7 +143,7 @@ TEST_CASE("V2 log type: a structured type parses its entries into fields", "[cap
 	REQUIRE(duckdb_v2_log_type_set_structured_type(log_type, type, nullptr) == DUCKDB_V2_ERROR_NONE);
 	duckdb_v2_logical_type_destroy(&type);
 	REQUIRE(RegisterLogType(fx.instance, log_type) == DUCKDB_V2_ERROR_NONE);
-	REQUIRE(RunSql(fx.conn, "SELECT 1 / is_structured::INTEGER FROM duckdb_log_types() WHERE type = "
+	REQUIRE(RunSql(fx.conn, "SELECT 1 / is_structured::INTEGER FROM duckdb_log_types() WHERE name = "
 	                        "'V2StructuredLogType'") == DUCKDB_V2_ERROR_NONE);
 
 	// The message is the text of the STRUCT value, which duckdb_logs_parsed casts back
@@ -181,8 +181,8 @@ TEST_CASE("V2 log type: the structured type is checked and applies at registrati
 	std::string_view later = "V2LaterStructuredLogType";
 	REQUIRE(duckdb_v2_log_type_set_name(log_type, later.data(), later.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(RegisterLogType(fx.instance, log_type) == DUCKDB_V2_ERROR_NONE);
-	REQUIRE(RunSql(fx.conn, "SELECT 1 / (count(*) = 2 AND bool_and(is_structured = (type = "
-	                        "'V2LaterStructuredLogType')))::INTEGER FROM duckdb_log_types() WHERE type IN "
+	REQUIRE(RunSql(fx.conn, "SELECT 1 / (count(*) = 2 AND bool_and(is_structured = (name = "
+	                        "'V2LaterStructuredLogType')))::INTEGER FROM duckdb_log_types() WHERE name IN "
 	                        "('V2NotStructuredLogType', 'V2LaterStructuredLogType')") == DUCKDB_V2_ERROR_NONE);
 }
 
