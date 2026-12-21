@@ -2908,6 +2908,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_create_exists_callback)
 	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_create_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_cardinality_callback)
+	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_cardinality_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_plan_get_table_name)
 	(duckdb_v2_vcatalog_table_modify_plan_info_handle info, const char **name, idx_t *name_length,
 	 duckdb_v2_error_info_handle *err);
@@ -6620,6 +6623,10 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_set_table_create_exists_callback                                                            \
 	duckdb_ext_api.duckdb_v2_vcatalog_set_table_create_exists_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_set_table_cardinality_callback                                                              \
+	duckdb_ext_api.duckdb_v2_vcatalog_set_table_cardinality_callback
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_table_modify_plan_get_table_name                                                            \
