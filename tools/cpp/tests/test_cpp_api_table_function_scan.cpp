@@ -2660,6 +2660,12 @@ void ResetAccept() {
 	accept_pending = 0;
 }
 
+// A join publishes the filters it builds from its build side only to a scan with a cardinality estimate
+void AcceptBindFunction(TableFunction::BindInput &input) {
+	HintBindFunction(input);
+	input.SetCardinality(static_cast<idx_t>(input.GetConstantArgument(0).Get<int64_t>()), true);
+}
+
 void AcceptInitGlobal(TableFunction::InitGlobalInput &input) {
 	input.SetGlobalState<HintGlobal>();
 	for (idx_t i = 0; i < input.GetFilterCount(); i++) {
@@ -2693,7 +2699,7 @@ TEST_CASE("Stable C++API: a table function takes a predicate of its scan over", 
 	function.SetName("cpp_accept");
 	function.GetSignature().AddParameter("n", factory.ParseType("BIGINT"));
 	// it takes every predicate it can over but applies none: the rows it produces reach the query unfiltered
-	function.SetBindCallback(HintBindFunction)
+	function.SetBindCallback(AcceptBindFunction)
 	    .SetInitGlobalCallback(AcceptInitGlobal)
 	    .SetExecCallback(HintExec)
 	    .SetProjectionPushdown(true)
