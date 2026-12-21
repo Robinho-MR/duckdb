@@ -420,8 +420,9 @@ static auto CV2TableFilters(const TableFunctionInitInput &input) -> vector<CV2Ta
 
 //! Offers the filters the scan applies to the filter pushdown callback once more, for the scan that is about to start.
 //! The callback only sees the predicates at optimization time, which a function wrapped in a multi-file function does
-//! not: the optimizer asks the wrapper. The engine applies the filters to what the function produces, so accepting a
-//! predicate has no effect here.
+//! not: the optimizer asks the wrapper. Accepting a predicate in this callback has no effect: the engine keeps applying
+//! it to what the function produces, unless the init global callback takes it over
+//! (duckdb_v2_data_source_init_global_accept_filter).
 static auto CV2TableOfferFilters(ClientContext &context, const CV2DataSourceBindData &bind_data,
                                  const TableFunctionInitInput &input, CV2DataSourceGlobalState &global_state) -> void {
 	const auto &scan = *bind_data.scan;
