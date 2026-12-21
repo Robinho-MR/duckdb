@@ -2515,6 +2515,8 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vector_set_dictionary)
 	(duckdb_v2_vector_handle vector, duckdb_v2_vector_dictionary_handle dictionary, const duckdb_v2_sel_t *indices,
 	 idx_t count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_expression_filter_pushdown)
+	(duckdb_v2_table_function_handle function, bool enable, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3639,6 +3641,8 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_vector_dictionary_destroy = duckdb_v2_vector_dictionary_destroy;
 	result.duckdb_v2_vector_dictionary_get_vector = duckdb_v2_vector_dictionary_get_vector;
 	result.duckdb_v2_vector_set_dictionary = duckdb_v2_vector_set_dictionary;
+	result.duckdb_v2_table_function_set_expression_filter_pushdown =
+	    duckdb_v2_table_function_set_expression_filter_pushdown;
 	return result;
 }
 

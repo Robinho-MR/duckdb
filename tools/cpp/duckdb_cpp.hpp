@@ -5952,6 +5952,11 @@ public:
 	/// the init and exec inputs' `GetColumnIndex` says which declared column each vector stands for. Without it the
 	/// output chunk always holds every declared column, and the engine drops the unused ones itself.
 	auto SetProjectionPushdown(bool enable) & -> TableFunction &;
+	/// Declares whether the scan is offered any filter expression on a single column (e.g. `a = 1 OR a > 3`,
+	/// `list_contains(l, 3)`), not only comparisons with constants. Defaults to false. Applies only to a function
+	/// with a filter pushdown callback and projection pushdown; the engine still applies every filter to what the
+	/// function produces. Unstable API.
+	auto SetExpressionFilterPushdown(bool enable) & -> TableFunction &;
 
 	/// Declares that the function can produce a virtual column, which a query asks for by name. It then takes up a
 	/// vector of the exec callback's output chunk, whose column index (see `GetColumnIndex`) is
