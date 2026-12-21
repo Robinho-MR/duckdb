@@ -1559,6 +1559,9 @@ std::optional<ParquetBloomFilter> ReadBloomFilter(Context *context, ParquetFile 
 			return std::nullopt;
 		}
 		std::memcpy(result.blocks.data(), plaintext.data(), bloom_filter_data_size);
+	} else if (auto prefetched = transport->GetPrefetched(bloom_filter_data_start, bloom_filter_data_size)) {
+		// the bitset lies in the bytes read with the header
+		std::memcpy(result.blocks.data(), prefetched, bloom_filter_data_size);
 	} else {
 		transport->ReadAt(result.blocks.data(), bloom_filter_data_size, bloom_filter_data_start);
 	}
