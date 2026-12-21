@@ -347,3 +347,88 @@ TEST_CASE("Stable C++API: file system glob, move and remove", "[cpp_api]") {
 	REQUIRE(fs.Remove(second));
 	REQUIRE(fs.Glob(pattern).empty());
 }
+
+namespace {
+
+// cpp_read_all(): reads the file at read_all_path through the external file cache, in pieces, and returns the bytes
+std::string read_all_path;
+
+struct ReadAllGlobal {
+	bool done = false;
+};
+
+void ReadAllBind(TableFunction::BindInput &input) {
+	input.AddResultColumn("bytes", input.GetContext().GetFactory().ParseType("BIGINT"));
+}
+
+void ReadAllInitGlobal(TableFunction::InitGlobalInput &input) {
+	input.SetGlobalState<ReadAllGlobal>();
+}
+
+void ReadAllExec(TableFunction::ExecInput &input) {
+	auto &global = input.GetGlobalState<ReadAllGlobal>();
+	if (global.done) {
+		return;
+	}
+	global.done = true;
+	auto file =
+	    input.GetContext().GetFileSystem().OpenFile(read_all_path, {FileFlags::READ, FileFlags::EXTERNAL_FILE_CACHE});
+	std::vector<char> buffer(10000);
+	idx_t total = 0;
+	while (auto read = file.ReadAt(buffer.data(), buffer.size(), total)) {
+		total += read;
+	}
+	auto chunk = input.GetOutputChunk();
+	auto vector = chunk.GetVector(0);
+	vector.GetDataMutable<int64_t>()[0] = static_cast<int64_t>(total);
+	vector.SetSize(1);
+}
+
+int64_t QueryBigint(Connection &conn, const std::string &sql) {
+	auto result = conn.Execute(sql);
+	auto chunk = result.FetchChunk();
+	REQUIRE(chunk);
+	auto view = chunk.GetVector(0).GetView();
+	return view.Data<int64_t>()[view.SelAt(0)];
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a read through the external file cache counts its bytes once", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	read_all_path = duckdb::TestCreatePath("cpp_bytes_read.bin");
+	{
+		auto file = conn.GetFileSystem().OpenFile(read_all_path, {FileFlags::WRITE, FileFlags::FILE_CREATE_NEW});
+		WriteAll(file, std::string(123456, 'x'));
+	}
+	auto function = TableFunction::Create(factory);
+	function.SetName("cpp_read_all");
+	function.SetBindCallback(ReadAllBind).SetInitGlobalCallback(ReadAllInitGlobal).SetExecCallback(ReadAllExec);
+	conn.Register(function);
+
+	conn.Execute("SET threads=1").Drain();
+	conn.Execute("SET tracked_metrics=['io.total_bytes_read']").Drain();
+	conn.Execute("SET enable_profiling='no_output'").Drain();
+	const std::string logged_bytes = "SELECT coalesce(sum(bytes), 0)::BIGINT FROM duckdb_logs_parsed('FileSystem') "
+	                                 "WHERE op = 'READ' AND path = '" +
+	                                 read_all_path + "'";
+	for (std::string cache : {"false", "true"}) {
+		INFO("enable_external_file_cache=" << cache);
+		conn.Execute("SET enable_external_file_cache=" + cache).Drain();
+		conn.Execute("CALL truncate_duckdb_logs()").Drain();
+		conn.Execute("CALL enable_logging('FileSystem')").Drain();
+		conn.EnableProfiling();
+		REQUIRE(QueryBigint(conn, "SELECT bytes FROM cpp_read_all()") == 123456);
+		auto tracked = conn.GetQueryMetrics().GetRoot().GetMetric("io.total_bytes_read");
+		conn.EnableProfiling(false);
+		conn.Execute("CALL disable_logging()").Drain();
+		REQUIRE(tracked.has_value());
+		// the bytes counted are those the file system read, once
+		REQUIRE(tracked->Get<uint64_t>() == static_cast<uint64_t>(QueryBigint(conn, logged_bytes)));
+		if (cache == "false") {
+			REQUIRE(tracked->Get<uint64_t>() == 123456);
+		}
+	}
+}
