@@ -457,6 +457,16 @@ TEST_CASE("V2 expression executor: selecting the rows a predicate is true for", 
 	REQUIRE(in_place == Sel {0});
 	duckdb_v2_expression_executor_destroy(&second);
 
+	// a column the expression does not read need not be filled in yet: the rows are those of the columns it reads
+	InputChunk only_a(fx.factory, inputs, {"5", "2", nullptr, "3", "1", "0"}, {});
+	REQUIRE(Select(executor, only_a, {}, 6) == Sel {0, 1, 3});
+	duckdb_v2_expression_executor_handle reads_b = nullptr;
+	REQUIRE(Create(fx.factory, inputs, "b <> 'y'", &reads_b) == DUCKDB_V2_ERROR_NONE);
+	Sel unread(6);
+	REQUIRE(duckdb_v2_expression_executor_select(reads_b, only_a.chunk, nullptr, 6, unread.data(), &count, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_expression_executor_destroy(&reads_b);
+
 	// no rows to evaluate: nothing is written, and the output array may be null
 	count = 999;
 	REQUIRE(duckdb_v2_expression_executor_select(executor, input.chunk, nullptr, 0, nullptr, &count, nullptr) ==
