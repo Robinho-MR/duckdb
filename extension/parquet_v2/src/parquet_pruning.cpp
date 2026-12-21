@@ -46,8 +46,26 @@ bool RulesOut(FilterPropagateResult result) {
 //===--------------------------------------------------------------------===//
 // Bloom filters
 //===--------------------------------------------------------------------===//
-bool IsBloomFilterColumn(const Expression &expression, ParquetBloomFilterHashStrategy hash_strategy) {
+//! Whether the expression reads a nested field of a column: one of the extracts ResolveBloomFilterLeaf follows
+bool IsNestedFieldExtract(const Expression &expression) {
+	if (expression.GetType() != ExpressionType::BOUND_FUNCTION || expression.GetChildCount() == 0) {
+		return false;
+	}
+	auto name = expression.GetFunctionName();
+	return name == "list_extract" || name == "array_extract" || name == "map_extract_value" ||
+	       name == "struct_extract" || name == "struct_extract_at";
+}
+
+//! Whether the expression is the column, or a field of it, whose values the bloom filter hashed
+bool IsBloomFilterPath(const Expression &expression) {
 	if (expression.GetType() == ExpressionType::BOUND_COLUMN_REF) {
+		return true;
+	}
+	return IsNestedFieldExtract(expression) && IsBloomFilterPath(expression.GetChild(0));
+}
+
+bool IsBloomFilterColumn(const Expression &expression, ParquetBloomFilterHashStrategy hash_strategy) {
+	if (IsBloomFilterPath(expression)) {
 		return true;
 	}
 	if (hash_strategy != ParquetBloomFilterHashStrategy::NORMALIZED_INTERVAL_V1 ||
@@ -55,7 +73,97 @@ bool IsBloomFilterColumn(const Expression &expression, ParquetBloomFilterHashStr
 	    expression.GetFunctionName() != "normalized_interval") {
 		return false;
 	}
-	return expression.GetChild(0).GetType() == ExpressionType::BOUND_COLUMN_REF;
+	return IsBloomFilterPath(expression.GetChild(0));
+}
+
+//! The index of the field a struct_extract or struct_extract_at reads, in the schema of the file
+std::optional<idx_t> GetStructFieldIndex(const Expression &extract, const ParquetColumnSchema &schema) {
+	if (extract.GetChildCount() != 2 || extract.GetChild(1).GetType() != ExpressionType::VALUE_CONSTANT) {
+		return std::nullopt;
+	}
+	auto field = extract.GetChild(1).GetConstantValue();
+	if (field.IsNull()) {
+		return std::nullopt;
+	}
+	auto field_type = field.GetLogicalType().GetTypeId();
+	if (extract.GetFunctionName() == "struct_extract_at") {
+		// the multi-file reader maps a field onto the file by its position: 1-based
+		if (field_type != LogicalTypeId::BIGINT) {
+			return std::nullopt;
+		}
+		auto position = field.Get<int64_t>();
+		if (position <= 0 || static_cast<idx_t>(position) > schema.children.size()) {
+			return std::nullopt;
+		}
+		return static_cast<idx_t>(position - 1);
+	}
+	if (field_type != LogicalTypeId::VARCHAR) {
+		return std::nullopt;
+	}
+	auto name = string(static_cast<string_view>(field.Get<varchar_t>()));
+	for (idx_t i = 0; i < schema.children.size(); i++) {
+		if (schema.children[i].name == name) {
+			return i;
+		}
+	}
+	return std::nullopt;
+}
+
+//! The schema of the leaf whose bloom filter holds the values of a column, or of a chain of extracts from it: the
+//! element of a LIST, the value of a MAP, or a field of a STRUCT
+const ParquetColumnSchema *ResolveBloomFilterLeaf(const Expression &path, const ParquetColumnSchema &column) {
+	if (path.GetType() == ExpressionType::BOUND_COLUMN_REF) {
+		return &column;
+	}
+	if (path.GetType() != ExpressionType::BOUND_FUNCTION || path.GetChildCount() == 0) {
+		return nullptr;
+	}
+	auto parent = ResolveBloomFilterLeaf(path.GetChild(0), column);
+	if (!parent) {
+		return nullptr;
+	}
+	auto name = path.GetFunctionName();
+	auto type = parent->TypeId();
+	if (type == LogicalTypeId::INTERVAL && path.GetChildCount() == 1 && name == "normalized_interval") {
+		return parent;
+	}
+	if (type == LogicalTypeId::LIST && (name == "list_extract" || name == "array_extract")) {
+		return parent->children.size() == 1 ? &parent->children[0] : nullptr;
+	}
+	if (type == LogicalTypeId::MAP && name == "map_extract_value") {
+		if (parent->children.size() != 1 || parent->children[0].TypeId() != LogicalTypeId::STRUCT ||
+		    parent->children[0].children.size() != 2) {
+			return nullptr;
+		}
+		return &parent->children[0].children[1];
+	}
+	if (type == LogicalTypeId::STRUCT && (name == "struct_extract" || name == "struct_extract_at")) {
+		auto index = GetStructFieldIndex(path, *parent);
+		return index ? &parent->children[*index] : nullptr;
+	}
+	return nullptr;
+}
+
+//! The leaf the bloom filter of a predicate on a nested column is read from: like the C++ reader, only an equality
+//! with a constant or an IN of constants over a single path is checked
+const ParquetColumnSchema *GetNestedBloomFilterLeaf(const Expression &predicate, const ParquetColumnSchema &column) {
+	auto type = predicate.GetType();
+	if ((type == ExpressionType::COMPARE_EQUAL || type == ExpressionType::COMPARE_NOT_DISTINCT_FROM) &&
+	    predicate.GetChildCount() == 2) {
+		auto left = predicate.GetChild(0);
+		auto right = predicate.GetChild(1);
+		if (right.GetType() == ExpressionType::VALUE_CONSTANT) {
+			return ResolveBloomFilterLeaf(left, column);
+		}
+		if (left.GetType() == ExpressionType::VALUE_CONSTANT) {
+			return ResolveBloomFilterLeaf(right, column);
+		}
+		return nullptr;
+	}
+	if (type == ExpressionType::COMPARE_IN && predicate.GetChildCount() > 1) {
+		return ResolveBloomFilterLeaf(predicate.GetChild(0), column);
+	}
+	return nullptr;
 }
 
 //! The constant an equality with the column compares to, if the expression is one
@@ -573,11 +681,15 @@ void FinishParquetRowGroupPlan(Context &context, ParquetFile &file, const Parque
 		    TableFunction::IsVirtualColumn(predicate.column_id)) {
 			continue;
 		}
-		auto &schema = columns[predicate.column_id];
-		if (schema.schema_type != ParquetColumnSchemaType::COLUMN || !schema.children.empty() ||
-		    schema.column_index >= group.columns.size()) {
+		const ParquetColumnSchema *leaf = &columns[predicate.column_id];
+		if (!leaf->children.empty()) {
+			leaf = GetNestedBloomFilterLeaf(predicate.expression, *leaf);
+		}
+		if (!leaf || leaf->schema_type != ParquetColumnSchemaType::COLUMN || !leaf->children.empty() ||
+		    leaf->column_index >= group.columns.size()) {
 			continue;
 		}
+		auto &schema = *leaf;
 		if (schema.TypeId() == LogicalTypeId::VARCHAR &&
 		    options.utf8_validation != ParquetUtf8Validation::STRICT_UTF8) {
 			// a repaired value is not the value the bloom filter hashed
