@@ -2527,15 +2527,22 @@ TEST_CASE("V2 table: expression filters reach a scan that reads its filters", "[
 	RegisterExpressionFilters(fx.conn, "expr_scan_off", true, false);
 	RegisterExpressionFilters(fx.conn, "expr_scan_unread", false, true);
 
+	// The same rows in a table, whose scan also takes expression filters
+	ExecSQL(fx.conn, "CREATE TABLE expr_native AS SELECT range AS x, range + 100 AS y, range + 200 AS z FROM range(3)");
+
 	using Cells = std::vector<int64_t>;
 	// The scan produces every row: the result is the engine applying the filter the scan was offered.
-	for (std::string_view predicate : {"x % 2 = 0", "x = 0 OR x = 2", "x IS NOT DISTINCT FROM 0 OR x > 1"}) {
+	for (std::string_view predicate :
+	     {"x % 2 = 0", "abs(x - 1) = 1", "x = 0 OR x = 2", "x IS NOT DISTINCT FROM 0 OR x > 1"}) {
 		INFO(predicate);
 		std::string where = " WHERE " + std::string(predicate) + " ORDER BY x";
 		expression_filters_offered = 0;
 		REQUIRE(QueryCells(fx.conn, "SELECT x FROM expr_scan()" + where) == Cells {0, 2});
 		REQUIRE(expression_filters_offered == 1);
-		REQUIRE_FALSE(PlanHasFilterOperator(fx.conn, "SELECT x FROM expr_scan()" + where));
+		// The plan is that of a table: the engine keeps an OR above the optional filter it pushes
+		const bool table_keeps_filter = PlanHasFilterOperator(fx.conn, "SELECT x FROM expr_native" + where);
+		REQUIRE(table_keeps_filter == (predicate.find(" OR ") != std::string_view::npos));
+		REQUIRE(PlanHasFilterOperator(fx.conn, "SELECT x FROM expr_scan()" + where) == table_keeps_filter);
 		REQUIRE(ExplainContains(fx.conn, "EXPLAIN SELECT x FROM expr_scan()" + where, "Filters:"));
 		// Without the setting, or without reading the filters, the predicate stays above the scan.
 		REQUIRE(QueryCells(fx.conn, "SELECT x FROM expr_scan_off()" + where) == Cells {0, 2});
