@@ -2591,6 +2591,8 @@ typedef struct {
 	 idx_t count, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_data_chunk_slice)
 	(duckdb_v2_data_chunk_handle chunk, const duckdb_v2_sel_t *sel, idx_t count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_data_source_init_global_accept_filter)
+	(duckdb_v2_data_source_init_global_info_handle info, idx_t index, bool *accepted, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_data_source_schedule_io_add_resident_size)
 	(duckdb_v2_data_source_schedule_io_info_handle info, idx_t size, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_data_source_schedule_io_add_task)
@@ -5956,6 +5958,9 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_data_chunk_slice duckdb_ext_api.duckdb_v2_data_chunk_slice
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_data_source_init_global_accept_filter duckdb_ext_api.duckdb_v2_data_source_init_global_accept_filter
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_data_source_schedule_io_add_resident_size                                                            \

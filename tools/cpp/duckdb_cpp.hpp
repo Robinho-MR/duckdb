@@ -6236,6 +6236,11 @@ public:
 		/// @param column Receives the position, in the scan's output, of the column the predicate applies to.
 		/// @throws InvalidInputException When the index is out of bounds.
 		auto GetFilter(idx_t index, idx_t &column) const -> Expression;
+		/// Takes the predicate at `index` over: the function then applies it to every row it produces, and the engine
+		/// no longer does. Returns false for a predicate the engine keeps applying, e.g. a dynamic one: the function
+		/// must still handle rows it rejects. Accepting it again reports the same. Unstable API.
+		/// @throws InvalidInputException When the index is out of bounds.
+		auto AcceptFilter(idx_t index) -> bool;
 
 		/// The scan's context. Borrowed, valid only for the callback duration.
 		auto GetContext() -> Context &;

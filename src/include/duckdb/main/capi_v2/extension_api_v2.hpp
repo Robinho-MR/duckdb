@@ -2517,6 +2517,8 @@ typedef struct {
 	 idx_t count, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_data_chunk_slice)
 	(duckdb_v2_data_chunk_handle chunk, const duckdb_v2_sel_t *sel, idx_t count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_data_source_init_global_accept_filter)
+	(duckdb_v2_data_source_init_global_info_handle info, idx_t index, bool *accepted, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_data_source_schedule_io_add_resident_size)
 	(duckdb_v2_data_source_schedule_io_info_handle info, idx_t size, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_data_source_schedule_io_add_task)
@@ -3687,6 +3689,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_vector_dictionary_get_vector = duckdb_v2_vector_dictionary_get_vector;
 	result.duckdb_v2_vector_set_dictionary = duckdb_v2_vector_set_dictionary;
 	result.duckdb_v2_data_chunk_slice = duckdb_v2_data_chunk_slice;
+	result.duckdb_v2_data_source_init_global_accept_filter = duckdb_v2_data_source_init_global_accept_filter;
 	result.duckdb_v2_data_source_schedule_io_add_resident_size = duckdb_v2_data_source_schedule_io_add_resident_size;
 	result.duckdb_v2_data_source_schedule_io_add_task = duckdb_v2_data_source_schedule_io_add_task;
 	result.duckdb_v2_data_source_schedule_io_get_bind_data = duckdb_v2_data_source_schedule_io_get_bind_data;
