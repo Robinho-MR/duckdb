@@ -543,9 +543,10 @@ PrimitiveColumnReader::PrimitiveColumnReader(ParquetFile &file_p, const ParquetC
 	}
 }
 
-void PrimitiveColumnReader::SetOffsetIndex(const ParquetOffsetIndex *offset_index_p,
-                                           const vector<ParquetRowRange> &row_ranges) {
-	offset_index = max_repeat == 0 && !encrypted ? offset_index_p : nullptr;
+void PrimitiveColumnReader::SetOffsetIndexes(const std::unordered_map<idx_t, ParquetOffsetIndex> &offset_indexes,
+                                             const vector<ParquetRowRange> &row_ranges) {
+	auto entry = offset_indexes.find(schema.column_index);
+	offset_index = max_repeat == 0 && !encrypted && entry != offset_indexes.end() ? &entry->second : nullptr;
 	page_needed.clear();
 	if (!offset_index) {
 		return;
@@ -635,7 +636,9 @@ void PrimitiveColumnReader::LoadChunkBytes(ColumnReadContext &read_context) {
 	auto &locations = *offset_index;
 	if (read_offset < locations[0].offset) {
 		const auto size = locations[0].offset - read_offset;
-		transport->Prefetch(read_context.context, read_offset, size);
+		if (!transport->PrefetchFromHeads(read_context.context, read_context.heads, read_offset, size)) {
+			transport->Prefetch(read_context.context, read_offset, size);
+		}
 		bytes_read += size;
 		return;
 	}
@@ -653,7 +656,9 @@ void PrimitiveColumnReader::LoadChunkBytes(ColumnReadContext &read_context) {
 		end += locations[page_idx].compressed_page_size;
 	}
 	end = std::min(end, file.GetFileSize());
-	transport->Prefetch(read_context.context, read_offset, end - read_offset);
+	if (!transport->PrefetchFromHeads(read_context.context, read_context.heads, read_offset, end - read_offset)) {
+		transport->Prefetch(read_context.context, read_offset, end - read_offset);
+	}
 	bytes_read += end - read_offset;
 }
 
@@ -2088,15 +2093,40 @@ public:
 		for (auto &child : child_readers) {
 			child->BeginRowGroup(row_group);
 		}
+		pending_skip.assign(child_readers.size(), 0);
+		page_index = false;
 	}
 
 	idx_t GroupRowsAvailable() const override {
 		for (idx_t i = 0; i < child_readers.size(); i++) {
 			if (HasExactRowCount(schema.children[i])) {
-				return child_readers[i]->GroupRowsAvailable();
+				return child_readers[i]->GroupRowsAvailable() - pending_skip[i];
 			}
 		}
-		return child_readers[0]->GroupRowsAvailable();
+		return child_readers[0]->GroupRowsAvailable() - pending_skip[0];
+	}
+
+	//! The children of a struct that is not repeated read the pages of their own chunks the page index keeps
+	void SetOffsetIndexes(const std::unordered_map<idx_t, ParquetOffsetIndex> &offset_indexes,
+	                      const vector<ParquetRowRange> &row_ranges) override {
+		if (max_repeat != 0) {
+			return;
+		}
+		for (auto &child : child_readers) {
+			child->SetOffsetIndexes(offset_indexes, row_ranges);
+		}
+		page_index = true;
+	}
+
+	//! The pages of the children start at different rows: each child skips the rows on its own, as it is read next
+	idx_t SkipPages(ColumnReadContext &, idx_t count) override {
+		if (!page_index) {
+			return 0;
+		}
+		for (auto &skip : pending_skip) {
+			skip += count;
+		}
+		return count;
 	}
 
 	idx_t TakeBytesRead() override {
@@ -2117,6 +2147,7 @@ public:
 		std::optional<idx_t> read_count;
 		for (idx_t i = 0; i < child_readers.size(); i++) {
 			auto child_vector = result.GetChild(i);
+			FlushSkip(read_context, i, child_vector);
 			auto child_count = child_readers[i]->Read(read_context, num_values, define_out, repeat_out, child_vector);
 			if (!read_count) {
 				read_count = child_count;
@@ -2140,8 +2171,36 @@ public:
 	}
 
 private:
+	//! Skips the rows child i still has to skip: jumping over its pages where it can, reading them into the vector
+	//! its values are read into next otherwise
+	void FlushSkip(ColumnReadContext &read_context, idx_t i, cxx::Vector &child_vector) {
+		auto remaining = pending_skip[i];
+		pending_skip[i] = 0;
+		auto &child = *child_readers[i];
+		while (remaining > 0) {
+			remaining -= child.SkipPages(read_context, remaining);
+			if (remaining == 0) {
+				break;
+			}
+			const auto read_now = std::min(remaining, std::min<idx_t>(child.PageRowsAvailable(), STANDARD_VECTOR_SIZE));
+			skip_defines.resize(read_now);
+			const auto rows_read = child.Read(read_context, read_now, skip_defines.data(), nullptr, child_vector);
+			if (rows_read != read_now) {
+				Throw<cxx::InvalidInputException>("Mismatch in parquet read, expected %llu rows, got %llu",
+				                                  static_cast<unsigned long long>(read_now),
+				                                  static_cast<unsigned long long>(rows_read));
+			}
+			remaining -= read_now;
+		}
+	}
+
 	vector<unique_ptr<ColumnReader>> child_readers;
 	vector<uint8_t> defines;
+	//! Per child, the rows to skip before its next read
+	vector<idx_t> pending_skip;
+	//! Whether the children read with the page index, which lets the struct skip pages
+	bool page_index = false;
+	vector<uint8_t> skip_defines;
 };
 
 template <class P, class CONV>
@@ -2373,8 +2432,9 @@ public:
 	idx_t TakeBytesRead() override {
 		return reader->TakeBytesRead();
 	}
-	void SetOffsetIndex(const ParquetOffsetIndex *offset_index, const vector<ParquetRowRange> &row_ranges) override {
-		reader->SetOffsetIndex(offset_index, row_ranges);
+	void SetOffsetIndexes(const std::unordered_map<idx_t, ParquetOffsetIndex> &offset_indexes,
+	                      const vector<ParquetRowRange> &row_ranges) override {
+		reader->SetOffsetIndexes(offset_indexes, row_ranges);
 	}
 	idx_t SkipPages(ColumnReadContext &read_context, idx_t count) override {
 		return reader->SkipPages(read_context, count);

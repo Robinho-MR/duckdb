@@ -69,9 +69,10 @@ public:
 	virtual idx_t GroupRowsAvailable() const = 0;
 	//! The bytes of the file read since the last call
 	virtual idx_t TakeBytesRead() = 0;
-	//! The pages of the column chunk of the current row group, for SkipPages to jump over, and the rows of the row
-	//! group that are read. Reset by BeginRowGroup
-	virtual void SetOffsetIndex(const ParquetOffsetIndex *offset_index, const vector<ParquetRowRange> &row_ranges) {
+	//! The pages of the column chunks of the current row group (by column ordinal), for SkipPages to jump over, and
+	//! the rows of the row group that are read. Reset by BeginRowGroup
+	virtual void SetOffsetIndexes(const std::unordered_map<idx_t, ParquetOffsetIndex> &offset_indexes,
+	                              const vector<ParquetRowRange> &row_ranges) {
 	}
 	//! Skips at most count rows of a top-level column by jumping over whole pages, without reading them. Returns the
 	//! number of rows skipped; the others are skipped by reading them
@@ -126,7 +127,8 @@ public:
 		bytes_read = 0;
 		return result;
 	}
-	void SetOffsetIndex(const ParquetOffsetIndex *offset_index_p, const vector<ParquetRowRange> &row_ranges) override;
+	void SetOffsetIndexes(const std::unordered_map<idx_t, ParquetOffsetIndex> &offset_indexes,
+	                      const vector<ParquetRowRange> &row_ranges) override;
 	idx_t SkipPages(ColumnReadContext &read_context, idx_t count) override;
 	idx_t PageRowsAvailable() const override {
 		return page_rows_available == 0 ? STANDARD_VECTOR_SIZE : page_rows_available;

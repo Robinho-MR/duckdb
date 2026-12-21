@@ -596,6 +596,10 @@ std::shared_ptr<const ParquetScanPredicates> GetParquetScanPredicates(TableFunct
 	auto &columns = file.GetRootSchema().children;
 	auto result = std::make_shared<ParquetScanPredicates>();
 	for (idx_t i = 0; i < input.GetFilterCount(); i++) {
+		// the statistics of a row group, and its page index, describe one column at a time
+		if (input.GetFilterColumns(i).size() != 1) {
+			continue;
+		}
 		idx_t column = 0;
 		auto expression = input.GetFilter(i, column);
 		auto column_id = input.GetColumnIndex(column);

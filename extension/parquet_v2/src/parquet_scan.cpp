@@ -211,8 +211,8 @@ struct ParquetScanPrefetch {
 //! skipped: one it took over from the engine, or the bound of an ORDER BY ... LIMIT the engine keeps applying too
 struct ParquetReaderFilter {
 	cxx::Expression expression;
-	//! The position, in the output chunk, of the column the predicate reads
-	idx_t position;
+	//! The positions, in the output chunk, of the columns the predicate reads
+	vector<idx_t> positions;
 	//! Whether the engine no longer applies it
 	bool taken_over;
 };
@@ -288,7 +288,7 @@ struct ParquetReaderFilterState {
 	cxx::ExpressionExecutor executor;
 	//! The index of the predicate in the global state
 	idx_t index;
-	idx_t position;
+	vector<idx_t> positions;
 	//! The rows it was evaluated on, and those it kept, which order the predicates
 	idx_t evaluated = 0;
 	idx_t kept = 0;
@@ -360,6 +360,22 @@ const ParquetColumnSchema &GetColumnSchema(const ParquetFile &file, idx_t column
 	return children[column_id];
 }
 
+//! Adds the leaves of a column, each once
+void GatherLeaves(const ParquetColumnSchema &schema, vector<const ParquetColumnSchema *> &leaves) {
+	if (schema.children.empty()) {
+		for (auto leaf : leaves) {
+			if (leaf->column_index == schema.column_index) {
+				return;
+			}
+		}
+		leaves.push_back(&schema);
+		return;
+	}
+	for (auto &child : schema.children) {
+		GatherLeaves(child, leaves);
+	}
+}
+
 //! Adds the leaf column chunks (by column ordinal) a column is stored in, each once
 void GatherColumnChunks(const ParquetColumnSchema &schema, vector<idx_t> &chunks) {
 	if (schema.children.empty()) {
@@ -371,34 +387,6 @@ void GatherColumnChunks(const ParquetColumnSchema &schema, vector<idx_t> &chunks
 	for (auto &child : schema.children) {
 		GatherColumnChunks(child, chunks);
 	}
-}
-
-//! Adds the names of the functions an expression calls
-void GatherFunctionNames(const cxx::Expression &expression, vector<string> &names) {
-	if (expression.GetType() == cxx::ExpressionType::BOUND_FUNCTION) {
-		names.push_back(expression.GetFunctionName());
-	}
-	for (idx_t i = 0; i < expression.GetChildCount(); i++) {
-		GatherFunctionNames(expression.GetChild(i), names);
-	}
-}
-
-//! Whether a predicate the engine keeps is the bound of an ORDER BY ... LIMIT, and nothing the engine applies only
-//! where that pays off: the scan can evaluate it too, as the C++ reader does. Matches the engine's internal names of
-//! its filter functions, the only place this extension relies on them: the API does not say why a predicate was
-//! refused
-bool IsTopNPredicate(const cxx::Expression &expression) {
-	vector<string> names;
-	GatherFunctionNames(expression, names);
-	bool dynamic = false;
-	for (auto &name : names) {
-		if (name == "__internal_tablefilter_dynamic") {
-			dynamic = true;
-		} else if (name.rfind("__internal_tablefilter_", 0) == 0) {
-			return false;
-		}
-	}
-	return dynamic;
 }
 
 void ParquetScanInitGlobal(TableFunction::InitGlobalInput &input) {
@@ -459,21 +447,25 @@ void ParquetScanInitGlobal(TableFunction::InitGlobalInput &input) {
 		for (idx_t i = 0; i < input.GetFilterCount(); i++) {
 			idx_t position = 0;
 			auto expression = input.GetFilter(i, position);
-			if (position >= column_ids.size()) {
-				continue;
-			}
-			const auto column_id = column_ids[position];
-			if (TableFunction::IsVirtualColumn(column_id) && !TableFunction::IsCustomVirtualColumn(column_id) &&
-			    TableFunction::GetVirtualColumn(column_id) == TableFunction::VirtualColumn::EMPTY) {
+			auto positions = input.GetFilterColumns(i);
+			const bool readable = std::all_of(positions.begin(), positions.end(), [&](idx_t p) {
+				if (p >= column_ids.size()) {
+					return false;
+				}
+				const auto column_id = column_ids[p];
+				return !TableFunction::IsVirtualColumn(column_id) || TableFunction::IsCustomVirtualColumn(column_id) ||
+				       TableFunction::GetVirtualColumn(column_id) != TableFunction::VirtualColumn::EMPTY;
+			});
+			if (positions.empty() || !readable) {
 				continue;
 			}
 			if (input.AcceptFilter(i)) {
-				reader_filters.push_back({std::move(expression), position, true});
-			} else if (IsTopNPredicate(expression)) {
+				reader_filters.push_back({std::move(expression), std::move(positions), true});
+			} else if (input.GetFilterRefusal(i) == TableFunction::FilterRefusal::DYNAMIC) {
 				// evaluated, not taken over: it is the engine's own expression, so ties and NULLS FIRST behave the
 				// same, and the bound only tightens, so it is sound whether the copy sees the value it had when it was
 				// copied or the current one
-				reader_filters.push_back({std::move(expression), position, false});
+				reader_filters.push_back({std::move(expression), std::move(positions), false});
 			}
 		}
 	}
@@ -518,6 +510,54 @@ void ParquetScanProjectionExpression(TableFunction::ProjectionExpressionInput &i
 		bind_data.length_columns.push_back(column_id);
 	}
 	input.Accept();
+}
+
+//! Whether a side of a comparison is a column the scan evaluates the comparison on as it reads, as the C++ reader does
+bool IsParquetComparisonColumn(const cxx::Expression &expression) {
+	if (expression.GetType() != cxx::ExpressionType::BOUND_COLUMN_REF) {
+		return false;
+	}
+	switch (expression.GetReturnType().GetTypeId()) {
+	case LogicalTypeId::BOOLEAN:
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::HUGEINT:
+	case LogicalTypeId::UHUGEINT:
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+	case LogicalTypeId::BLOB:
+		return true;
+	default:
+		return false;
+	}
+}
+
+//! Accepts a comparison of two columns, which the scan then evaluates as it reads the rows
+void ParquetScanMultiColumnFilter(TableFunction::MultiColumnFilterInput &input) {
+	auto expression = input.GetExpression();
+	switch (expression.GetType()) {
+	case cxx::ExpressionType::COMPARE_EQUAL:
+	case cxx::ExpressionType::COMPARE_NOTEQUAL:
+	case cxx::ExpressionType::COMPARE_LESSTHAN:
+	case cxx::ExpressionType::COMPARE_GREATERTHAN:
+	case cxx::ExpressionType::COMPARE_LESSTHANOREQUALTO:
+	case cxx::ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+	case cxx::ExpressionType::COMPARE_DISTINCT_FROM:
+	case cxx::ExpressionType::COMPARE_NOT_DISTINCT_FROM:
+		break;
+	default:
+		return;
+	}
+	if (expression.GetChildCount() == 2 && IsParquetComparisonColumn(expression.GetChild(0)) &&
+	    IsParquetComparisonColumn(expression.GetChild(1))) {
+		input.Accept();
+	}
 }
 
 //! Takes over no predicate: the scan reads them as it starts (see GetParquetScanPredicates), the callback only makes
@@ -871,21 +911,67 @@ void PlanReadHeads(Context &context, const ParquetScanBindData &bind_data, Parqu
 		if (page_index) {
 			local.strategy = lazy ? ParquetPrefetchStrategy::PREFETCH_FILTERS_PAGES
 			                      : ParquetPrefetchStrategy::COLUMN_WISE_EAGER_PAGES;
-			return;
+		} else {
+			local.strategy =
+			    lazy ? ParquetPrefetchStrategy::PREFETCH_FILTERS : ParquetPrefetchStrategy::COLUMN_WISE_EAGER;
 		}
-		local.strategy = lazy ? ParquetPrefetchStrategy::PREFETCH_FILTERS : ParquetPrefetchStrategy::COLUMN_WISE_EAGER;
 		auto &file = *global.file;
+		// with a page index, a column the reader reads page by page registers the bytes in front of its first page
+		// and the pages the page index keeps: adjacent ones are coalesced
+		auto register_pages = [&](const ParquetColumnSchema &leaf) -> std::optional<idx_t> {
+			// the leaves of a column that is not repeated, as the column readers read them
+			if (!page_index || leaf.max_repeat != 0) {
+				return std::nullopt;
+			}
+			const auto chunk = leaf.column_index;
+			auto entry = plan->offset_indexes.find(chunk);
+			if (entry == plan->offset_indexes.end() || entry->second.empty()) {
+				return std::nullopt;
+			}
+			auto &locations = entry->second;
+			const auto chunk_start = chunk_ranges[chunk].first;
+			const auto chunk_end = chunk_start + chunk_ranges[chunk].second;
+			const auto chunk_rows =
+			    static_cast<idx_t>(std::max<int64_t>(row_group.columns[chunk].meta_data.num_values, 0));
+			std::optional<idx_t> first;
+			auto add = [&](idx_t start, idx_t end) {
+				end = std::min(end, chunk_end);
+				if (start >= end) {
+					return;
+				}
+				registration.Register(start, end - start);
+				first = first ? std::min(*first, start) : start;
+			};
+			add(chunk_start, locations[0].offset);
+			for (idx_t page_idx = 0; page_idx < locations.size(); page_idx++) {
+				const auto begin = locations[page_idx].first_row_index;
+				const auto end = begin + PageRowCount(locations, page_idx, chunk_rows);
+				for (auto &range : plan->row_ranges) {
+					if (range.begin < end && begin < range.end) {
+						add(locations[page_idx].offset,
+						    locations[page_idx].offset + locations[page_idx].compressed_page_size);
+						break;
+					}
+				}
+			}
+			return first ? first : std::optional<idx_t>(chunk_start);
+		};
 		auto register_column = [&](idx_t position) {
 			const auto column_id = global.column_ids[position];
 			if (TableFunction::IsVirtualColumn(column_id)) {
 				return;
 			}
 			auto &schema = GetColumnSchema(file, column_id);
-			vector<idx_t> chunks;
-			GatherColumnChunks(schema, chunks);
+			vector<const ParquetColumnSchema *> leaves;
+			GatherLeaves(schema, leaves);
 			std::optional<idx_t> offset;
-			for (auto chunk : chunks) {
+			for (auto leaf : leaves) {
+				const auto chunk = leaf->column_index;
 				if (chunk >= chunk_ranges.size()) {
+					continue;
+				}
+				if (auto page_offset = register_pages(*leaf)) {
+					offset = offset ? std::min(*offset, *page_offset) : *page_offset;
 					continue;
 				}
 				registration.Register(chunk_ranges[chunk].first, chunk_ranges[chunk].second);
@@ -899,14 +985,14 @@ void PlanReadHeads(Context &context, const ParquetScanBindData &bind_data, Parqu
 		vector<bool> filter_position(global.column_ids.size(), false);
 		if (lazy) {
 			// the predicates in the order they are evaluated, a new batch after one that ruled out a whole vector
-			vector<std::pair<idx_t, idx_t>> order;
+			vector<std::pair<idx_t, const vector<idx_t> *>> order;
 			if (local.filters_created) {
 				for (auto &filter : local.filters) {
-					order.emplace_back(filter.index, filter.position);
+					order.emplace_back(filter.index, &filter.positions);
 				}
 			} else {
 				for (idx_t f = 0; f < global.reader_filters.size(); f++) {
-					order.emplace_back(f, global.reader_filters[f].position);
+					order.emplace_back(f, &global.reader_filters[f].positions);
 				}
 			}
 			for (idx_t k = 0; k < order.size(); k++) {
@@ -914,9 +1000,11 @@ void PlanReadHeads(Context &context, const ParquetScanBindData &bind_data, Parqu
 				    local.eliminated_all[order[k - 1].first]) {
 					registration.FinishBatch(row_group, groups);
 				}
-				if (!filter_position[order[k].second]) {
-					filter_position[order[k].second] = true;
-					register_column(order[k].second);
+				for (auto position : *order[k].second) {
+					if (!filter_position[position]) {
+						filter_position[position] = true;
+						register_column(position);
+					}
 				}
 			}
 			registration.FinishBatch(row_group, groups);
@@ -1253,7 +1341,7 @@ void CreateReaderFilters(TableFunction::ExecInput &input, ParquetScanGlobalState
 	for (idx_t f = 0; f < global.reader_filters.size(); f++) {
 		auto &filter = global.reader_filters[f];
 		local.filters.push_back(
-		    {cxx::ExpressionExecutor::Create(factory, filter.expression, types), f, filter.position});
+		    {cxx::ExpressionExecutor::Create(factory, filter.expression, types), f, filter.positions});
 	}
 	local.selection.resize(STANDARD_VECTOR_SIZE);
 }
@@ -1305,11 +1393,8 @@ void ParquetScanExec(TableFunction::ExecInput &input) {
 			if (reader) {
 				reader->BeginRowGroup(row_group);
 				reads_a_column = true;
-				if (local.row_group_plan && reader->Schema().children.empty()) {
-					auto entry = local.row_group_plan->offset_indexes.find(reader->Schema().column_index);
-					if (entry != local.row_group_plan->offset_indexes.end()) {
-						reader->SetOffsetIndex(&entry->second, local.row_group_plan->row_ranges);
-					}
+				if (local.row_group_plan) {
+					reader->SetOffsetIndexes(local.row_group_plan->offset_indexes, local.row_group_plan->row_ranges);
 				}
 			}
 		}
@@ -1341,10 +1426,12 @@ void ParquetScanExec(TableFunction::ExecInput &input) {
 		const bool filtered = !local.filters.empty();
 		for (idx_t f = 0; f < local.filters.size() && kept > 0; f++) {
 			auto &filter = local.filters[f];
-			if (!local.produced[filter.position]) {
-				ProduceColumn(input, global, local, read_context, chunk, filter.position, count, bytes_read);
+			for (auto position : filter.positions) {
+				if (!local.produced[position]) {
+					ProduceColumn(input, global, local, read_context, chunk, position, count, bytes_read);
+				}
+				local.filter_columns_read[position] = true;
 			}
-			local.filter_columns_read[filter.position] = true;
 			const auto evaluated = kept;
 			kept =
 			    filter.executor.Select(chunk, f == 0 ? nullptr : local.selection.data(), kept, local.selection.data());
@@ -1660,6 +1747,7 @@ TableFunction CreateSingleFileFunction(Factory &factory) {
 	    .SetMetricsCallback(ParquetScanMetrics)
 	    .SetGetBindInfoCallback(ParquetScanGetBindInfo)
 	    .SetFilterPushdownCallback(ParquetScanFilterPushdown)
+	    .SetMultiColumnFilterCallback(ParquetScanMultiColumnFilter)
 	    .SetStatsCallback(ParquetScanStats)
 	    .SetPartitionStatsCallback(ParquetScanPartitionStats)
 	    .SetProjectionExpressionCallback(ParquetScanProjectionExpression)
