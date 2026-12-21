@@ -1494,6 +1494,37 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_attach_set_path:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Sets the path the database reports, e.g. in the `path` column of `duckdb_databases()`, for a vcatalog whose
+      canonical path differs from the one `[[vcatalog_attach_get_path]]` retrieves, such as one that keeps its `<name>:`
+      prefix or names the server the path resolved to.
+
+      Defaults to the path given to `ATTACH`, with a leading `<name>:` prefix removed. Calling this again replaces the
+      path. It does not change what `[[vcatalog_attach_get_path]]` retrieves.
+    parameters:
+      info:
+        type: vcatalog_attach_info
+        description: The attach info handle.
+      path:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The path to report. Borrowed and copied.
+      path_length:
+        type: idx
+        description: The length of `path` in bytes. `path` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Transaction Begin Info
   #---------------------------------------------------------------------------------------------------------------------
@@ -3285,6 +3316,37 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_entry_create_get_sql:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves the statement that creates the schema, table, view or macro as DuckDB's SQL, with its schema but without
+      the name of the database, e.g. `CREATE TABLE s.t(i INTEGER DEFAULT(42) NOT NULL);`. For a backing store that
+      speaks DuckDB's SQL dialect, such as another DuckDB, this keeps every detail of the statement (types, defaults,
+      constraints, `IF NOT EXISTS`) that the other getters describe one by one. For `CREATE TABLE ... AS`, the statement
+      creates the table without its rows. The SQL is borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_entry_create_info
+        description: The create info handle.
+      sql:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the SQL. Valid only for the duration of the callback.
+      sql_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*sql` in bytes. `*sql` is not guaranteed to be null-terminated.
       err:
         type: error_info
         indirection: 1

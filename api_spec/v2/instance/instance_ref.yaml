@@ -235,6 +235,35 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  connection_create_from_instance_ref:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Opens a new connection to the instance a reference refers to, from any thread, e.g. for each session of a server
+      that runs on threads of its own. Fails with `ERROR_CONFIGURATION_INVALID` once the instance is closed.
+
+      The connection is independent of any other: it starts with the default settings and search path of a new
+      connection, and runs its statements in transactions of its own. Unlike the reference, it keeps the instance open
+      until it is destroyed with `[[connection_destroy]]`, so destroy it when the work it serves ends, e.g. when the
+      session it belongs to closes.
+    role: constructor
+    belongs_to: connection
+    parameters:
+      ref:
+        type: instance_ref
+        description: "The reference."
+      out_conn:
+        type: connection
+        indirection: 1
+        kind: OUT
+        description: "Receives the new connection handle."
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   instance_ref_get_http_transport_name:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-17"]

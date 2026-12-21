@@ -105,6 +105,8 @@ struct VCatRecorder {
 	idx_t view_drops = 0;
 	//! The name the last create callback was given
 	std::string last_create;
+	//! The SQL of the last statement a create callback received
+	std::string last_create_sql;
 	//! The columns and constraints the last table create callback was given
 	std::string last_table_create;
 	//! The columns the table built by the last table create reports about itself
@@ -143,6 +145,8 @@ struct VCatRecorder {
 	int64_t begin_start_time = 0;
 	//! Mark every database read-only from its attach callback
 	bool attach_set_read_only = false;
+	//! The path every database reports, set from its attach callback when not empty
+	std::string attach_set_path;
 	idx_t detaches = 0;
 	bool fail_detach = false;
 	//! A statement the detach callback runs on a connection of its own, and whether it succeeded
@@ -160,9 +164,24 @@ struct VCatRecorder {
 	bool enable_pushdown = false;
 	//! Whether enabling query pushdown failed
 	bool pushdown_enable_failed = false;
+	//! Enable statement pushdown for every database attached
+	bool enable_statement_pushdown = false;
+	//! Allow CONNECT to every database attached
+	bool enable_connect = false;
 	//! Claim every query offered for pushdown with range(5)
 	bool claim_pushdown = false;
+	//! The kind and SQL of the last query offered for pushdown
+	DUCKDB_V2_VCATALOG_PUSHDOWN_KIND last_pushdown_kind = DUCKDB_V2_VCATALOG_PUSHDOWN_KIND_QUERY;
+	std::string last_pushdown_sql;
+	//! Every SQL offered for pushdown, one per line
+	std::string pushdown_sqls;
+	//! Whether the JSON was refused for the last statement offered
+	bool pushdown_json_refused = false;
 	idx_t pushdowns = 0;
+	//! Whether the connection was connected to the database when the last query was offered for pushdown
+	bool pushdown_connected = false;
+	//! Whether the connection was connected to the database when the last transaction began on it
+	bool begin_connected = false;
 	//! The JSON of the last query offered for pushdown
 	std::string last_pushdown_query;
 	//! The columns of the last query offered for pushdown, as name:type id
@@ -394,9 +413,21 @@ void Attach(duckdb_v2_vcatalog_attach_info_handle info, duckdb_v2_vcatalog_datab
 	if (recorder.attach_set_read_only && duckdb_v2_vcatalog_attach_set_read_only(info, err) != DUCKDB_V2_ERROR_NONE) {
 		return;
 	}
+	if (!recorder.attach_set_path.empty() &&
+	    duckdb_v2_vcatalog_attach_set_path(info, recorder.attach_set_path.data(), recorder.attach_set_path.size(),
+	                                       err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
 	if (recorder.enable_pushdown &&
 	    duckdb_v2_vcatalog_attach_enable_query_pushdown(info, nullptr) != DUCKDB_V2_ERROR_NONE) {
 		recorder.pushdown_enable_failed = true;
+	}
+	if (recorder.enable_statement_pushdown &&
+	    duckdb_v2_vcatalog_attach_enable_statement_pushdown(info, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	if (recorder.enable_connect && duckdb_v2_vcatalog_attach_enable_connect(info, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
 	}
 	if (recorder.fail_attach) {
 		VCatalogFail(err, "attach refused");
@@ -430,16 +461,34 @@ void QueryPushdown(duckdb_v2_vcatalog_query_pushdown_info_handle info, duckdb_v2
 	auto guard = LockRecorder(recorder);
 	recorder.pushdowns++;
 	void *transaction_state = nullptr;
-	if (duckdb_v2_vcatalog_transaction_get_state(transaction, &transaction_state, err) != DUCKDB_V2_ERROR_NONE) {
+	if (transaction &&
+	    duckdb_v2_vcatalog_transaction_get_state(transaction, &transaction_state, err) != DUCKDB_V2_ERROR_NONE) {
 		return;
 	}
 	recorder.pushdown_in_transaction = transaction_state != nullptr;
 	const char *text = nullptr;
 	idx_t text_length = 0;
-	if (duckdb_v2_vcatalog_query_pushdown_get_query(info, &text, &text_length, err) != DUCKDB_V2_ERROR_NONE) {
+	if (duckdb_v2_vcatalog_query_pushdown_get_kind(info, &recorder.last_pushdown_kind, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_query_pushdown_get_sql(info, &text, &text_length, err) != DUCKDB_V2_ERROR_NONE) {
 		return;
 	}
-	recorder.last_pushdown_query.assign(text, text_length);
+	recorder.last_pushdown_sql.assign(text, text_length);
+	recorder.pushdown_sqls += recorder.last_pushdown_sql + "\n";
+	duckdb_v2_vcatalog_database_handle connected = nullptr;
+	if (duckdb_v2_vcatalog_database_find_connected(context, TYPE_NAME.data(), TYPE_NAME.size(), &connected, err) !=
+	    DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	recorder.pushdown_connected = connected == database;
+	if (recorder.last_pushdown_kind == DUCKDB_V2_VCATALOG_PUSHDOWN_KIND_QUERY) {
+		if (duckdb_v2_vcatalog_query_pushdown_get_query(info, &text, &text_length, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		recorder.last_pushdown_query.assign(text, text_length);
+	} else {
+		recorder.pushdown_json_refused =
+		    duckdb_v2_vcatalog_query_pushdown_get_query(info, &text, &text_length, nullptr) != DUCKDB_V2_ERROR_NONE;
+	}
 	idx_t column_count = 0;
 	if (duckdb_v2_vcatalog_query_pushdown_get_column_count(info, &column_count, err) != DUCKDB_V2_ERROR_NONE) {
 		return;
@@ -520,6 +569,12 @@ void Begin(duckdb_v2_vcatalog_transaction_begin_info_handle info, duckdb_v2_vcat
 	if (context) {
 		recorder.begin_contexts++;
 		recorder.begin_setting = ReadSetting(context);
+		duckdb_v2_vcatalog_database_handle connected = nullptr;
+		if (duckdb_v2_vcatalog_database_find_connected(context, TYPE_NAME.data(), TYPE_NAME.size(), &connected, err) !=
+		    DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		recorder.begin_connected = connected != nullptr;
 	}
 	// Set before failing, so a failed begin still has a state to destroy
 	duckdb_v2_opaque state = {new TransactionState {&recorder, catalog}, DestroyTransactionState, nullptr};
@@ -1378,6 +1433,10 @@ bool BeginCreate(duckdb_v2_vcatalog_entry_create_info_handle info, duckdb_v2_vca
 	}
 	name.assign(text, text_length);
 	recorder->last_create = name;
+	if (duckdb_v2_vcatalog_entry_create_get_sql(info, &text, &text_length, err) != DUCKDB_V2_ERROR_NONE) {
+		return false;
+	}
+	recorder->last_create_sql.assign(text, text_length);
 	if (!context) {
 		recorder->contexts_seen = false;
 	}
@@ -2879,6 +2938,7 @@ TEST_CASE("V2 vcatalog: schemas are created and dropped through their callbacks"
 	REQUIRE(RunSql(conn, "CREATE SCHEMA v.s1") == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(recorder.schema_creates == 1);
 	REQUIRE(recorder.last_create == "s1");
+	REQUIRE(Contains(recorder.last_create_sql, "CREATE SCHEMA "));
 	REQUIRE(CountRows(conn, "SELECT schema_name FROM duckdb_schemas() WHERE database_name = 'v'") == 3);
 
 	SECTION("a schema that exists is not created again") {
@@ -2928,6 +2988,14 @@ TEST_CASE("V2 vcatalog: tables are created and dropped through their callbacks",
 	REQUIRE(recorder.table_creates == 1);
 	REQUIRE(recorder.last_create == "c1");
 	CAPTURE(recorder.last_table_create);
+	// The statement as DuckDB's SQL, without the name of the database
+	CAPTURE(recorder.last_create_sql);
+	REQUIRE(Contains(recorder.last_create_sql, "CREATE TABLE "));
+	REQUIRE(Contains(recorder.last_create_sql, "c1"));
+	REQUIRE(Contains(recorder.last_create_sql, "PRIMARY KEY"));
+	REQUIRE(Contains(recorder.last_create_sql, "'x'"));
+	REQUIRE(Contains(recorder.last_create_sql, "CHECK"));
+	REQUIRE(!Contains(recorder.last_create_sql, "v."));
 	// The columns, with their NOT NULL and default
 	REQUIRE(Contains(recorder.last_table_create, "id INTEGER"));
 	REQUIRE(Contains(recorder.last_table_create, "name VARCHAR NOT NULL DEFAULT 'x'"));
@@ -3009,6 +3077,9 @@ TEST_CASE("V2 vcatalog: views are created and dropped through their callbacks", 
 	REQUIRE(recorder.view_creates == 1);
 	REQUIRE(recorder.last_create == "cv");
 	CAPTURE(recorder.last_view_create);
+	CAPTURE(recorder.last_create_sql);
+	REQUIRE(Contains(recorder.last_create_sql, "CREATE VIEW "));
+	REQUIRE(Contains(recorder.last_create_sql, "AS SELECT"));
 	REQUIRE(Contains(recorder.last_view_create, "(a, b) AS SELECT"));
 	REQUIRE(Contains(recorder.last_view_create, "t1"));
 	// The view built from the query the callback was given runs it
@@ -3284,6 +3355,7 @@ TEST_CASE("V2 vcatalog: create and drop arguments are checked", "[capi_v2][vcata
 	        DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_view_create_set_entry(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_entry_drop_is_cascade(nullptr, &flag, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_entry_create_get_sql(nullptr, &text, &length, nullptr) != DUCKDB_V2_ERROR_NONE);
 }
 
 TEST_CASE("V2 vcatalog: DETACH invokes the detach callback", "[capi_v2][vcatalog]") {
@@ -3437,6 +3509,21 @@ TEST_CASE("V2 vcatalog: the attach callback marks a database read-only", "[capi_
 	REQUIRE(RunSql(conn, "INSERT INTO v.main.t1 VALUES (1, 'x')") != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(recorder.schema_creates + recorder.table_creates + recorder.view_creates + recorder.table_drops == 0);
 	REQUIRE(CountRows(conn, "SELECT * FROM duckdb_databases() WHERE database_name = 'v' AND readonly") == 1);
+}
+
+TEST_CASE("V2 vcatalog: the attach callback sets the path the database reports", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	// Without it, the path as attached, without the type prefix
+	REQUIRE(RunSql(conn, "ATTACH 'vtest:plain' AS plain") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(CountRows(conn, "SELECT * FROM duckdb_databases() WHERE database_name = 'plain' AND path = 'plain'") == 1);
+
+	recorder.attach_set_path = "vtest:canonical";
+	REQUIRE(RunSql(conn, "ATTACH 'vtest:p' AS v") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(CountRows(conn,
+	                  "SELECT * FROM duckdb_databases() WHERE database_name = 'v' AND path = 'vtest:canonical'") == 1);
+	REQUIRE(duckdb_v2_vcatalog_attach_set_path(nullptr, "x", 1, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 }
 
 TEST_CASE("V2 vcatalog: begin, commit and rollback receive the context", "[capi_v2][vcatalog]") {
@@ -4064,7 +4151,101 @@ TEST_CASE("V2 vcatalog: queries are offered to the query pushdown callback", "[c
 		idx_t count = 0;
 		REQUIRE(duckdb_v2_vcatalog_query_pushdown_get_column_count(nullptr, &count, nullptr) != DUCKDB_V2_ERROR_NONE);
 		REQUIRE(duckdb_v2_vcatalog_query_pushdown_set_function_name(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_vcatalog_attach_enable_statement_pushdown(nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_vcatalog_attach_enable_connect(nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
+		auto kind = DUCKDB_V2_VCATALOG_PUSHDOWN_KIND_QUERY;
+		REQUIRE(duckdb_v2_vcatalog_query_pushdown_get_kind(nullptr, &kind, nullptr) != DUCKDB_V2_ERROR_NONE);
+		const char *sql = nullptr;
+		idx_t sql_length = 0;
+		REQUIRE(duckdb_v2_vcatalog_query_pushdown_get_sql(nullptr, &sql, &sql_length, nullptr) != DUCKDB_V2_ERROR_NONE);
 	}
+}
+
+TEST_CASE("V2 vcatalog: statements are offered to the query pushdown callback", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	recorder.enable_statement_pushdown = true;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+
+	SECTION("queries come with their SQL") {
+		REQUIRE(CountRows(conn, "SELECT name FROM v.main.t1 WHERE id >= 1") == 2);
+		REQUIRE(recorder.last_pushdown_kind == DUCKDB_V2_VCATALOG_PUSHDOWN_KIND_QUERY);
+		REQUIRE(Contains(recorder.last_pushdown_sql, "SELECT"));
+		REQUIRE(Contains(recorder.last_pushdown_sql, "main.t1"));
+		REQUIRE_FALSE(Contains(recorder.last_pushdown_sql, "v.main"));
+	}
+	SECTION("a recursive CTE is offered") {
+		recorder.claim_pushdown = true;
+		REQUIRE(CountRows(conn, "WITH RECURSIVE r(n) AS (SELECT id FROM v.main.t1 UNION ALL SELECT n + 1 FROM r "
+		                        "WHERE n < 3) SELECT n FROM r") == 5);
+		REQUIRE(Contains(recorder.pushdown_sqls, "RECURSIVE"));
+	}
+	SECTION("a query DuckDB cannot bind is offered without columns") {
+		recorder.claim_pushdown = true;
+		REQUIRE(CountRows(conn, "SELECT only_remote_function(name) FROM v.main.t1") == 5);
+		REQUIRE(Contains(recorder.last_pushdown_sql, "only_remote_function"));
+		REQUIRE(recorder.last_pushdown_columns.empty());
+		// unclaimed, DuckDB reports its own error
+		recorder.claim_pushdown = false;
+		REQUIRE(Contains(ErrorText(conn, "SELECT only_remote_function(name) FROM v.main.t1"), "only_remote_function"));
+	}
+	SECTION("a modification is offered, and fails when not claimed") {
+		recorder.pushdowns = 0;
+		auto error = ErrorText(conn, "DELETE FROM v.main.t1 WHERE id = 1");
+		REQUIRE(Contains(error, "did not take the statement"));
+		REQUIRE(recorder.pushdowns >= 1);
+		REQUIRE(recorder.last_pushdown_kind == DUCKDB_V2_VCATALOG_PUSHDOWN_KIND_QUERY);
+		REQUIRE(Contains(recorder.last_pushdown_sql, "DELETE FROM main.t1"));
+		recorder.claim_pushdown = true;
+		REQUIRE(CountRows(conn, "DELETE FROM v.main.t1 WHERE id = 1") == 5);
+	}
+	SECTION("CREATE, DROP and ALTER are offered as statements") {
+		recorder.claim_pushdown = true;
+		REQUIRE(RunSql(conn, "CREATE TABLE v.main.made(i INTEGER PRIMARY KEY)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.last_pushdown_kind == DUCKDB_V2_VCATALOG_PUSHDOWN_KIND_STATEMENT);
+		REQUIRE(Contains(recorder.last_pushdown_sql, "CREATE TABLE"));
+		REQUIRE(Contains(recorder.last_pushdown_sql, "PRIMARY KEY"));
+		REQUIRE(recorder.pushdown_json_refused);
+		// the create callback is not involved
+		REQUIRE(recorder.last_create_sql.empty());
+		REQUIRE(RunSql(conn, "DROP TABLE v.main.t1") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(Contains(recorder.last_pushdown_sql, "DROP TABLE"));
+		REQUIRE(RunSql(conn, "ALTER TABLE v.main.t1 ADD COLUMN k INTEGER") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(Contains(recorder.last_pushdown_sql, "ALTER TABLE"));
+		recorder.claim_pushdown = false;
+		REQUIRE(Contains(ErrorText(conn, "DROP TABLE v.main.t1"), "did not take the statement"));
+	}
+	SECTION("CONNECT needs to be enabled") {
+		REQUIRE(Contains(ErrorText(conn, "CONNECT v"), "does not support CONNECT"));
+	}
+}
+
+TEST_CASE("V2 vcatalog: CONNECT offers the SQL of every statement", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	recorder.enable_connect = true;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "CONNECT v") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(Contains(ErrorText(conn, "SELECT 42 AS answer"), "did not take the statement"));
+	REQUIRE(recorder.last_pushdown_kind == DUCKDB_V2_VCATALOG_PUSHDOWN_KIND_CONNECT);
+	REQUIRE(recorder.last_pushdown_sql == "SELECT 42 AS answer");
+	REQUIRE(recorder.pushdown_json_refused);
+	REQUIRE(recorder.pushdown_connected);
+	recorder.claim_pushdown = true;
+	REQUIRE(CountRows(conn, "SELECT anything_at_all()") == 5);
+	REQUIRE(recorder.last_pushdown_sql == "SELECT anything_at_all()");
+	REQUIRE(RunSql(conn, "DISCONNECT") == DUCKDB_V2_ERROR_NONE);
+	recorder.pushdowns = 0;
+	REQUIRE(CountRows(conn, "SELECT 42") == 1);
+	REQUIRE(recorder.pushdowns == 0);
+	// a transaction on the database after DISCONNECT is not connected
+	recorder.begin_connected = true;
+	REQUIRE(CountRows(conn, "SELECT * FROM v.main.t1") == 3);
+	REQUIRE(!recorder.begin_connected);
+	REQUIRE(duckdb_v2_vcatalog_database_find_connected(nullptr, TYPE_NAME.data(), TYPE_NAME.size(), nullptr, nullptr) !=
+	        DUCKDB_V2_ERROR_NONE);
 }
 
 } // namespace test_capi_v2

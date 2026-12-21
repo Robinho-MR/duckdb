@@ -40,6 +40,9 @@ TEST_CASE("V2 instance ref: null handles are refused", "[capi_v2]") {
 	REQUIRE(duckdb_v2_context_http_request(nullptr, nullptr, &response, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 	int32_t status = 0;
 	REQUIRE(duckdb_v2_http_response_get_status(nullptr, &status, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_connection_handle conn = nullptr;
+	REQUIRE(duckdb_v2_connection_create_from_instance_ref(nullptr, &conn, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(conn == nullptr);
 	duckdb_v2_instance_ref_destroy(&ref);
 	duckdb_v2_instance_ref_destroy(nullptr);
 	duckdb_v2_http_response_destroy(&response);
