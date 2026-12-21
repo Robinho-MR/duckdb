@@ -19,7 +19,8 @@ public:
 		if (name.empty()) {
 			throw InvalidInputException("Log type name cannot be empty.");
 		}
-		auto log_type = make_uniq<LogType>(name, level);
+		auto log_type =
+		    structured_type ? make_uniq<LogType>(name, level, *structured_type) : make_uniq<LogType>(name, level);
 		log_type->extension_name = extension_name;
 		target.GetLogManager().RegisterLogType(std::move(log_type));
 	}
@@ -29,6 +30,8 @@ public:
 	DatabaseInstance &db;
 	string name;
 	LogLevel level = LogLevel::LOG_INFO;
+	//! The STRUCT type of the entries, if they are structured
+	unique_ptr<LogicalType> structured_type;
 };
 
 static auto Convert(duckdb_v2_log_type_handle log_type) -> CV2LogType * {
@@ -68,6 +71,21 @@ DUCKDB_V2_ERROR duckdb_v2_log_type_set_level(duckdb_v2_log_type_handle log_type,
                                              duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(log_type);
 	return WithErrorHandler(err, [&]() { Convert(log_type)->level = ConvertLogLevel(level); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_log_type_set_structured_type(duckdb_v2_log_type_handle log_type,
+                                                       duckdb_v2_logical_type_handle type,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(log_type);
+	DUCKDB_CHECK_ARG(type);
+	return WithErrorHandler(err, [&]() {
+		auto structured_type = Convert(type);
+		if (structured_type->id() != duckdb::LogicalTypeId::STRUCT) {
+			throw duckdb::InvalidInputException("The structured type of a log type must be a STRUCT, not %s.",
+			                                    structured_type->ToString());
+		}
+		Convert(log_type)->structured_type = duckdb::make_uniq<duckdb::LogicalType>(*structured_type);
+	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_instance_register_log_type(duckdb_v2_instance_handle instance,

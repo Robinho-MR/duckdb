@@ -14085,6 +14085,33 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_log_type_set_level(duckdb_v2_log_type_han
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Makes the entries of the log type structured, with the fields of a STRUCT type.
+ *
+ * A message written under a structured log type is the text of a value of `type`, as `duckdb_v2_value_to_string()`
+ * renders a STRUCT value, e.g. `{'catalog': lake, 'query': SELECT 1, 'elapsed_ms': 3}`. The logging functions write it
+ * as it is given. `duckdb_logs_parsed('<name>')` casts it to `type` and returns its fields as columns, and
+ * `duckdb_log_types()` reports the log type as structured.
+ *
+ * `type` must be a STRUCT type and is copied. Calling this again replaces the previous type. It applies when the log
+ * type is registered: a log type that is already registered keeps the type it was registered with. Without a call, the
+ * entries are plain text.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param log_type The log type to set the structured type of.
+ * @param type The STRUCT type of the entries. Borrowed for the call only.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_log_type_set_structured_type(duckdb_v2_log_type_handle log_type,
+                                                                    duckdb_v2_logical_type_handle type,
+                                                                    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Registers the log type on the instance, making it known to the logging configuration under its name.
  *
  * Registering does not enable any logging by itself. Registration is not transactional, requires a name, and fails when
