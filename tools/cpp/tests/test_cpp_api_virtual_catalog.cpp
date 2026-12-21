@@ -250,10 +250,13 @@ public:
 	void DropView(VirtualViewEntry &view, ViewDropInput &input) override;
 	void AlterTable(VirtualTableEntry &table, TableAlterInput &input) override;
 	void SetComment(VirtualCatalogEntry &entry, CommentInput &input) override;
+	void AlterView(VirtualViewEntry &view, TableAlterInput &input) override;
 
 	MemDatabase &mem;
 	std::map<std::string, std::unique_ptr<MemTable>> tables;
 	std::map<std::string, std::unique_ptr<VirtualViewEntry>> views;
+	//! The queries of the views built from a query alone, which a rename builds anew
+	std::map<std::string, std::string> view_queries;
 };
 
 class MemDatabase final : public VirtualDatabase {
@@ -322,6 +325,7 @@ public:
 		VirtualViewInfo doubled("doubled", "SELECT value * 2 AS twice FROM numbers");
 		doubled.SetComment("twice the numbers");
 		main->views["doubled"] = std::make_unique<VirtualViewEntry>(*main, doubled);
+		main->view_queries["doubled"] = "SELECT value * 2 AS twice FROM numbers";
 
 		auto renamed = VirtualViewInfo::FromSQL("CREATE VIEW renamed (first) AS SELECT a FROM pairs");
 		main->views["renamed"] = std::make_unique<VirtualViewEntry>(*main, renamed);
@@ -489,6 +493,27 @@ void MemSchema::DropTable(VirtualTableEntry &table, TableDropInput &input) {
 	auto entry = tables.find(std::string(table.GetName()));
 	mem.dropped_entries.push_back(std::move(entry->second));
 	tables.erase(entry);
+}
+
+//! Builds the view anew under its new name; the old entry lives on for the transactions using it
+void MemSchema::AlterView(VirtualViewEntry &view, TableAlterInput &input) {
+	if (input.GetKind() != Alteration::RENAME_TABLE) {
+		throw InvalidInputException("a view can only be renamed");
+	}
+	auto old_name = std::string(view.GetName());
+	auto new_name = std::string(input.GetNewName());
+	auto query = view_queries.find(old_name);
+	if (query == view_queries.end()) {
+		throw InvalidInputException("the mem schema cannot rebuild view " + old_name);
+	}
+	observed.alterations.push_back("rename view " + old_name + " to " + new_name);
+	VirtualViewInfo info(new_name, query->second);
+	auto entry = views.find(old_name);
+	mem.dropped_entries.push_back(std::move(entry->second));
+	views.erase(entry);
+	views[new_name] = std::make_unique<VirtualViewEntry>(*this, info);
+	view_queries[new_name] = query->second;
+	view_queries.erase(old_name);
 }
 
 void MemSchema::DropView(VirtualViewEntry &view, ViewDropInput &) {
@@ -1132,8 +1157,11 @@ TEST_CASE("Stable C++API: virtual catalog alters tables", "[cpp_api][cpp_api_vca
 	                    Catch::Matchers::Contains("already exists"));
 	REQUIRE_THROWS_WITH(conn.Execute("ALTER TABLE mem.main.numbers DROP COLUMN value").Drain(),
 	                    Catch::Matchers::Contains("only has one column"));
-	REQUIRE_THROWS_WITH(conn.Execute("ALTER VIEW mem.main.renamed RENAME TO other").Drain(),
-	                    Catch::Matchers::Contains("not supported"));
+	conn.Execute("ALTER VIEW IF EXISTS mem.main.gone RENAME TO other").Drain();
+	REQUIRE_THROWS_WITH(conn.Execute("ALTER VIEW mem.main.renamed RENAME TO moved").Drain(),
+	                    Catch::Matchers::Contains("already exists"));
+	REQUIRE_THROWS_WITH(conn.Execute("ALTER VIEW mem.main.moved RENAME TO other").Drain(),
+	                    Catch::Matchers::Contains("trying to alter type"));
 	REQUIRE_THROWS_AS(conn.Execute("ALTER TABLE mem.main.renamed RENAME TO other").Drain(), Exception);
 	REQUIRE(observed.alterations.empty());
 
@@ -2529,4 +2557,21 @@ TEST_CASE("Stable C++API: virtual catalog tables report their number of rows", "
 	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'mem' AND table_name = "
 	                          "'opaque' AND estimated_size IS NULL") == 1);
 	REQUIRE(observed.cardinality_calls > calls);
+}
+
+TEST_CASE("Stable C++API: virtual catalog renames views", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem, rows 5)").Drain();
+
+	conn.Execute("ALTER VIEW mem.main.doubled RENAME TO twice").Drain();
+	REQUIRE(observed.alterations == std::vector<std::string> {"rename view doubled to twice"});
+	// The find function hands out the view under its new name
+	REQUIRE(QueryBigint(conn, "SELECT sum(twice)::BIGINT FROM mem.main.twice") == 120);
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM mem.main.doubled").Drain(),
+	                    Catch::Matchers::Contains("does not exist"));
+	// What the schema throws is the error of the statement
+	REQUIRE_THROWS_WITH(conn.Execute("ALTER VIEW mem.main.renamed RENAME TO other").Drain(),
+	                    Catch::Matchers::Contains("cannot rebuild view renamed"));
 }
