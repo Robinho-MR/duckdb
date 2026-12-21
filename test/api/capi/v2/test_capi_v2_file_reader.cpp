@@ -615,9 +615,9 @@ TEST_CASE("V2 file reader: a Top-N reads the files that hold its first rows firs
 		return;
 	}
 	UseStatisticsFiles(fixture, "parquet");
-	duckdb_v2_result_handle result = nullptr;
-	REQUIRE(Query(conn, "SET threads = 1", &result, nullptr) == DUCKDB_V2_ERROR_NONE);
-	duckdb_v2_result_destroy(&result);
+	REQUIRE(RunSql(conn, "SET threads = 1") == DUCKDB_V2_ERROR_NONE);
+	// files opened ahead of the scan are opened before the Top-N has rows to skip them with
+	REQUIRE(RunSql(conn, "SET read_ahead_depth = 0") == DUCKDB_V2_ERROR_NONE);
 
 	REQUIRE(FileListQueryI64(conn, "SELECT i FROM list_files() ORDER BY i DESC LIMIT 1") == 21);
 	REQUIRE(FileListQueryI64(conn, "SELECT i FROM list_files() ORDER BY i LIMIT 1") == 1);

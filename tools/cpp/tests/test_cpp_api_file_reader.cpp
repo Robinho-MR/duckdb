@@ -522,6 +522,8 @@ TEST_CASE("Stable C++API: a Top-N over a virtual catalog table reads the file of
 	conn.Register(catalog);
 	conn.Execute("ATTACH 'somewhere' AS files (TYPE vtopn)").Drain();
 	conn.Execute("SET threads = 1").Drain();
+	// files opened ahead of the scan are opened before the Top-N has rows to skip them with
+	conn.Execute("SET read_ahead_depth = 0").Drain();
 
 	REQUIRE(QueryBigint(conn, "SELECT i FROM files.parquet_parts ORDER BY i DESC LIMIT 1") == 30);
 	REQUIRE(QueryBigint(conn, "SELECT i FROM files.parquet_parts ORDER BY i LIMIT 1") == 1);

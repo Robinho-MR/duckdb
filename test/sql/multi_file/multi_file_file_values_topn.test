@@ -7,6 +7,10 @@ require parquet
 statement ok
 PRAGMA threads=1
 
+# files opened ahead of the scan are opened before the Top-N has rows to skip them with
+statement ok
+SET read_ahead_depth = 0
+
 statement ok
 COPY (SELECT i, 'a' || i AS s, i::DOUBLE AS d FROM range(10) t(i)) TO '{TEST_DIR}/topn_files_1.parquet'
 
@@ -105,12 +109,12 @@ SELECT d FROM topn_scan() ORDER BY d LIMIT 2
 
 # a scan that reads the file_index keeps the order of the files, as the index identifies a file
 query II
-SELECT i, file_index FROM topn_scan() ORDER BY i DESC LIMIT 1
+SELECT i, file_index FROM read_parquet(getvariable('topn_files'), schema = getvariable('topn_schema')) ORDER BY i DESC LIMIT 1
 ----
 29	2
 
 query II
-SELECT i, file_index FROM topn_scan() ORDER BY i LIMIT 1
+SELECT i, file_index FROM read_parquet(getvariable('topn_files'), schema = getvariable('topn_schema')) ORDER BY i LIMIT 1
 ----
 0	1
 
