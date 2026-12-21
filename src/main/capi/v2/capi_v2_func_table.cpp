@@ -642,7 +642,20 @@ static auto CV2TableFilterPushdown(ClientContext &context, LogicalGet &get,
 	}
 
 	if (lists_files) {
-		// the files the callback leaves may still hold rows a filter rejects: the reader applies every filter
+		// the files the callback leaves may still hold rows a filter rejects: the reader applies every filter. An
+		// accepted filter narrows the files listed, which EXPLAIN shows as a file filter
+		auto &file_filters = get.extra_info.file_filters;
+		for (idx_t i = 0; i < filters.size(); i++) {
+			if (!args.out_handled[i]) {
+				continue;
+			}
+			auto text = filters[i]->ToString();
+			if (StringUtil::Contains("\n" + file_filters + "\n", "\n" + text + "\n")) {
+				// pushdown runs more than once, with the same filters
+				continue;
+			}
+			file_filters += (file_filters.empty() ? "" : "\n") + text;
+		}
 		return;
 	}
 	vector<unique_ptr<Expression>> remaining;

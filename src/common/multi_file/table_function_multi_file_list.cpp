@@ -8,6 +8,7 @@
 #include "duckdb/function/scalar/variant_utils.hpp"
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/query_profiler.hpp"
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 
@@ -117,9 +118,25 @@ TableFunctionMultiFileList::ComplexFilterPushdown(ClientContext &context_p, cons
 	if (!function.pushdown_complex_filter || !info.get || filters.empty()) {
 		return LazyMultiFileList::ComplexFilterPushdown(context_p, options, info, filters);
 	}
+	// a function that narrows its files with a filter reports it in the file filters - when profiling, the files it
+	// lists without those filters are counted, for "Scanning Files"
+	auto file_filters = info.extra_info.file_filters;
+	auto unfiltered = QueryProfiler::Get(context_p).IsEnabled() ? Restart() : nullptr;
 	function.pushdown_complex_filter(context_p, *info.get, bind_data.get(), filters);
 	// the files the function produced so far may not be the files it produces now
 	auto restarted = Restart();
+	if (unfiltered && info.extra_info.file_filters != file_filters) {
+		// pushdown runs more than once: keep the largest total and the fewest files left, as with hive partitions
+		auto total = unfiltered->GetTotalFileCount();
+		auto kept = restarted->GetTotalFileCount();
+		auto &extra_info = info.extra_info;
+		if (!extra_info.total_files.IsValid() || total > extra_info.total_files.GetIndex()) {
+			extra_info.total_files = total;
+		}
+		if (!extra_info.filtered_files.IsValid() || kept < extra_info.filtered_files.GetIndex()) {
+			extra_info.filtered_files = kept;
+		}
+	}
 	auto pruned = restarted->LazyMultiFileList::ComplexFilterPushdown(context_p, options, info, filters);
 	if (pruned) {
 		return pruned;

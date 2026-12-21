@@ -20888,6 +20888,12 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_filter_pushdown_get_filter
  * returns rows it should not. Predicates left unaccepted are applied by the engine as usual, so a callback that
  * recognizes nothing can simply return. Fails if the index is out of bounds.
  *
+ * For a function that lists the files of a reader (see `duckdb_v2_table_function_set_file_reader()`), accepting means
+ * instead that the predicate narrows the files the function lists; the reader still applies every predicate to the
+ * rows. `EXPLAIN` shows an accepted predicate as a file filter, and when the query is profiled (e.g. `EXPLAIN ANALYZE`)
+ * the engine also lists the files without the accepted predicates, to show how many are left ("Scanning Files").
+ * Before, such an accept was ignored.
+ *
  * history:
  * - unstable: v2.0.0
  *
