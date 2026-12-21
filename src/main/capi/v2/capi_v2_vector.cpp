@@ -415,7 +415,17 @@ DUCKDB_V2_ERROR duckdb_v2_vector_set_size(duckdb_v2_vector_handle vector, idx_t 
 		// Grow the underlying buffer first so the new logical size fits; constant vectors
 		// carry a single physical element and must not be reserved against.
 		if (vec->GetVectorType() == duckdb::VectorType::FLAT_VECTOR) {
+			const auto type_size = duckdb::GetTypeIdSize(vec->GetType().InternalType());
+			// a chunk allocates the storage of a flat vector on its first write, which may be after this call
+			const bool unallocated = size > 0 && type_size > 0 && !duckdb::FlatVector::GetDataUnsafe(*vec);
 			vec->Reserve(size);
+			if (unallocated) {
+				// storage allocated here is zero-filled, so that an element read before it is written is valid
+				auto data = duckdb::FlatVector::GetDataMutableUnsafe(*vec);
+				if (data) {
+					memset(data, 0, duckdb::FlatVector::GetCapacity(*vec) * type_size);
+				}
+			}
 		}
 		duckdb::FlatVector::SetSize(*vec, size);
 	});
