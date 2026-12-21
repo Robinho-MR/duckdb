@@ -674,6 +674,38 @@ callbacks:
           the statement that scans the table.
     return_type: void
 
+  vcatalog_table_cardinality_callback:
+    parameters:
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      transaction:
+        type: vcatalog_transaction
+        description: Borrowed handle to the transaction the callback runs in.
+      table:
+        type: vcatalog_entry
+        description: Borrowed handle to the table, an entry of the table kind.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection asking. Never null.
+      cardinality:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of rows of the table. Starts out 0.
+      present:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the table knows its number of rows. Starts out `false`, which reports none.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement that asks for the number of rows.
+    return_type: void
+
 #-----------------------------------------------------------------------------------------------------------------------
 # Functions
 #-----------------------------------------------------------------------------------------------------------------------
@@ -1301,6 +1333,32 @@ functions:
         description: The vcatalog to set the callback of.
       callback:
         type: vcatalog_database_size_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_table_cardinality_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Sets the optional table cardinality callback of the vcatalog, invoked in the transaction of the connection for the
+      number of rows of a table of a database of its type that DuckDB reports without scanning it: the `estimated_size`
+      of `duckdb_tables()`. DuckDB also asks for it while binding `INSERT ... ON CONFLICT`.
+
+      The callback must answer from metadata the catalog already holds, e.g. the record count of the snapshot the
+      transaction reads: it runs for every table `duckdb_tables()` lists, so it must not read data files or make a
+      request to a remote catalog of its own. A table it cannot answer for cheaply leaves `present` false. Without a
+      table cardinality callback, or when the callback reports none, DuckDB reports no number of rows, as `NULL`.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_table_cardinality_callback
         description: The callback to set.
       err:
         type: error_info
