@@ -38,8 +38,29 @@ struct StoreObserved {
 	std::vector<std::string> generated;
 	//! The columns the last scan was asked for
 	std::vector<idx_t> scanned_columns;
+	//! The statement type and the kind of every modification begun, e.g. "MERGE_INTO UPDATE_ROWS"
+	std::vector<std::string> statements;
 };
 StoreObserved store_observed;
+
+std::string RenderStatement(StatementType statement_type, VirtualTableEntry::Modification kind) {
+	std::string result = statement_type == StatementType::INSERT       ? "INSERT"
+	                     : statement_type == StatementType::UPDATE     ? "UPDATE"
+	                     : statement_type == StatementType::DELETE     ? "DELETE"
+	                     : statement_type == StatementType::CREATE     ? "CREATE"
+	                     : statement_type == StatementType::MERGE_INTO ? "MERGE_INTO"
+	                                                                   : "OTHER";
+	return result + (kind == VirtualTableEntry::Modification::INSERT_ROWS   ? " INSERT_ROWS"
+	                 : kind == VirtualTableEntry::Modification::UPDATE_ROWS ? " UPDATE_ROWS"
+	                                                                        : " DELETE_ROWS");
+}
+
+std::vector<std::string> SortedStatements() {
+	auto result = store_observed.statements;
+	std::sort(result.begin(), result.end());
+	store_observed.statements.clear();
+	return result;
+}
 
 constexpr idx_t STORE_EMPTY_COLUMN =
     TableFunction::VIRTUAL_COLUMN_START + static_cast<idx_t>(TableFunction::VirtualColumn::EMPTY);
@@ -353,6 +374,7 @@ public:
 		std::vector<idx_t> columns;
 		std::vector<idx_t> identity;
 		store_observed.sunk_columns.clear();
+		store_observed.statements.push_back(RenderStatement(input.GetStatementType(), input.GetKind()));
 		for (idx_t i = 0; i < input.GetColumnCount() + input.GetIdentityCount(); i++) {
 			auto column = input.GetColumnIndex(i);
 			// The values arrive in the type asked for.
@@ -748,6 +770,30 @@ TEST_CASE("Stable C++API: virtual catalog modifies rows", "[cpp_api][cpp_api_vca
 		REQUIRE(StoreQueryBigint(conn, "SELECT count(*) FROM store.copy") == 3);
 		conn.Execute("CREATE OR REPLACE TABLE store.copy AS SELECT 1 AS id, 2 AS qty").Drain();
 		REQUIRE(StoreQueryBigint(conn, "SELECT count(*) FROM store.copy") == 1);
+	}
+
+	SECTION("a modification tells the statement it belongs to") {
+		conn.Execute("INSERT INTO store.items VALUES (9, 90)").Drain();
+		conn.Execute("UPDATE store.items SET qty = 1 WHERE id = 9").Drain();
+		conn.Execute("DELETE FROM store.items WHERE id = 9").Drain();
+		conn.Execute("CREATE TABLE store.copy AS SELECT id::INTEGER AS id, qty FROM store.items").Drain();
+		REQUIRE(store_observed.statements == std::vector<std::string> {"INSERT INSERT_ROWS", "UPDATE UPDATE_ROWS",
+		                                                               "DELETE DELETE_ROWS", "CREATE INSERT_ROWS"});
+		store_observed.statements.clear();
+		// Every action of a MERGE INTO is a modification of the kind of the action
+		conn.Execute(
+		        "MERGE INTO store.pairs USING (VALUES (1, 1, 100), (2, 1, -1), (3, 3, 33)) s(sa, sb, sv) ON a = sa "
+		        "AND b = sb WHEN MATCHED AND sv < 0 THEN DELETE WHEN MATCHED THEN UPDATE SET v = sv "
+		        "WHEN NOT MATCHED THEN INSERT VALUES (sa, sb, sv)")
+		    .Drain();
+		REQUIRE(SortedStatements() == std::vector<std::string> {"MERGE_INTO DELETE_ROWS", "MERGE_INTO INSERT_ROWS",
+		                                                        "MERGE_INTO UPDATE_ROWS"});
+		// An INSERT with ON CONFLICT runs as a MERGE INTO
+		conn.Execute("INSERT INTO store.items VALUES (2, 2), (10, 100) ON CONFLICT DO UPDATE SET qty = excluded.qty")
+		    .Drain();
+		REQUIRE(SortedStatements() == std::vector<std::string> {"MERGE_INTO INSERT_ROWS", "MERGE_INTO UPDATE_ROWS"});
+		conn.Execute("INSERT OR IGNORE INTO store.items VALUES (11, 1)").Drain();
+		REQUIRE(SortedStatements() == std::vector<std::string> {"MERGE_INTO INSERT_ROWS"});
 	}
 
 	SECTION("a transaction rolled back takes its modifications with it") {

@@ -2,6 +2,7 @@
 #include "duckdb_cpp.hpp"
 #include "duckdb_v2.h"
 #include "test_cpp_api.hpp"
+#include "test_helpers.hpp"
 
 #include <string>
 #include <vector>
@@ -899,4 +900,191 @@ TEST_CASE("Stable C++API: a cast through VARIANT to a failing registered cast re
 	REQUIRE(CollectMaybeInts(conn.Execute(
 	            "SELECT count(*)::INTEGER FROM input WHERE TRY(CAST([CAST(value AS VARIANT)] AS VARCHAR)) IS NULL")) ==
 	        std::vector<std::optional<int32_t>> {2});
+}
+
+namespace {
+
+int fixed_binds = 0;
+
+// A length below 1 is refused wherever SQL writes the type.
+void BindFixedLength(const LogicalType &type) {
+	fixed_binds++;
+	if (type.GetParam(0).GetValue().Get<int32_t>() < 1) {
+		throw std::runtime_error("the length must be positive");
+	}
+}
+
+// BLOB -> FIXEDLEN(n): the length comes from the type the cast targets, which the result vector has.
+void BlobToFixedImpl(ScalarFunction::ExecInput &input) {
+	auto in = input.GetArg(0);
+	auto out = input.GetResult();
+	auto length = static_cast<idx_t>(out.GetLogicalType().GetParam(0).GetValue().Get<int32_t>());
+	auto view = in.GetView();
+	auto validity = out.GetValidityMutable();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		if (!view.IsValid(i)) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		auto bytes = view.Data<blob_t>()[view.SelAt(i)].view();
+		if (bytes.size() != length) {
+			throw std::runtime_error("Expected " + std::to_string(length) + " bytes, got " +
+			                         std::to_string(bytes.size()));
+		}
+		out.AssignString(i, bytes);
+	}
+}
+
+void TryBlobToFixedImpl(ScalarFunction::ExecInput &input) {
+	auto in = input.GetArg(0);
+	auto out = input.GetResult();
+	auto length = static_cast<idx_t>(out.GetLogicalType().GetParam(0).GetValue().Get<int32_t>());
+	auto view = in.GetView();
+	auto validity = out.GetValidityMutable();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		if (!view.IsValid(i) || view.Data<blob_t>()[view.SelAt(i)].view().size() != length) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		out.AssignString(i, view.Data<blob_t>()[view.SelAt(i)].view());
+	}
+}
+
+// FIXEDLEN(n) -> BLOB: the bytes as they are.
+void FixedToBlobImpl(ScalarFunction::ExecInput &input) {
+	auto in = input.GetArg(0);
+	auto out = input.GetResult();
+	auto view = in.GetView();
+	auto validity = out.GetValidityMutable();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		if (!view.IsValid(i)) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		out.AssignString(i, view.Data<blob_t>()[view.SelAt(i)].view());
+	}
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a custom type with parameters and a cast that reads them", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	auto blob = factory.ParseType("BLOB");
+	auto type = CustomType::Create(factory);
+	type.SetName("FIXEDLEN").SetBaseType(blob);
+	type.AddParameter("length", factory.ParseType("INTEGER")).SetBindCallback(BindFixedLength);
+	REQUIRE_THROWS(type.AddParameter("length", factory.ParseType("INTEGER")));
+	conn.Register(type);
+
+	auto fixed = blob.WithAlias(factory, "FIXEDLEN");
+	auto pair = MakeCastPair(conn, "blob_to_fixed", blob, fixed, BlobToFixedImpl, TryBlobToFixedImpl);
+	RegisterPair(conn, pair, blob, fixed);
+	auto to_blob = MakeCastPair(conn, "fixed_to_blob", fixed, blob, FixedToBlobImpl, FixedToBlobImpl);
+	RegisterPair(conn, to_blob, fixed, blob, 0);
+
+	REQUIRE(CollectCastStrings(conn.Execute("SELECT typeof('abcd'::BLOB::FIXEDLEN(4))")) ==
+	        std::vector<std::string> {"FIXEDLEN(4)"});
+	REQUIRE(CollectCastStrings(conn.Execute("SELECT 'abcd'::BLOB::FIXEDLEN(4)::VARCHAR")) ==
+	        std::vector<std::string> {"abcd"});
+	// the implicit cast to BLOB gives the type the functions of BLOB
+	REQUIRE(CollectMaybeInts(conn.Execute("SELECT octet_length('abcd'::BLOB::FIXEDLEN(4))::INTEGER")) ==
+	        std::vector<std::optional<int32_t>> {4});
+	// The cast sees the length of its target, also inside a nested type
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT 'abc'::BLOB::FIXEDLEN(4)").Drain(),
+	                    Catch::Contains("Expected 4 bytes, got 3"));
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT ['abc'::BLOB]::FIXEDLEN(2)[]").Drain(),
+	                    Catch::Contains("Expected 2 bytes, got 3"));
+	REQUIRE(CollectMaybeInts(conn.Execute("SELECT count(*)::INTEGER FROM (VALUES ('ab'::BLOB), ('abc'::BLOB)) t(v) "
+	                                      "WHERE TRY_CAST(v AS FIXEDLEN(2)) IS NULL")) ==
+	        std::vector<std::optional<int32_t>> {1});
+	// The bind callback refuses a type
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT NULL::FIXEDLEN(0)").Drain(),
+	                    Catch::Contains("the length must be positive"));
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT NULL::FIXEDLEN(NULL)").Drain(), Catch::Contains("cannot be NULL"));
+	REQUIRE_THROWS(conn.Execute("SELECT NULL::FIXEDLEN").Drain());
+
+	auto bound = factory.ParseType("FIXEDLEN(16)");
+	REQUIRE(bound.GetParamCount() == 1);
+	REQUIRE(bound.GetParam(0).GetValue().Get<int32_t>() == 16);
+}
+
+TEST_CASE("Stable C++API: a stored column of a custom type with parameters keeps them", "[cpp_api]") {
+	const auto path = duckdb::TestCreatePath("cpp_custom_type_parameters.db");
+	auto register_type = [](Connection &conn) {
+		auto &factory = conn.GetFactory();
+		auto type = CustomType::Create(factory);
+		type.SetName("FIXEDLEN").SetBaseType(factory.ParseType("BLOB"));
+		type.AddParameter("length", factory.ParseType("INTEGER")).SetBindCallback(BindFixedLength);
+		conn.Register(type);
+		auto blob = factory.ParseType("BLOB");
+		auto fixed = blob.WithAlias(factory, "FIXEDLEN");
+		auto pair = MakeCastPair(conn, "blob_to_fixed", blob, fixed, BlobToFixedImpl, TryBlobToFixedImpl);
+		RegisterPair(conn, pair, blob, fixed);
+	};
+	{
+		auto db = Instance(path);
+		auto conn = db.Connect();
+		register_type(conn);
+		conn.Execute("CREATE TABLE t (f FIXEDLEN(4))").Drain();
+		conn.Execute("INSERT INTO t VALUES ('abcd'::BLOB)").Drain();
+		conn.Execute("CHECKPOINT").Drain();
+	}
+	// the catalog is read before the type is registered again: the stored type keeps its value without a bind
+	auto db = Instance(path);
+	auto conn = db.Connect();
+	fixed_binds = 0;
+	REQUIRE(CollectCastStrings(conn.Execute("SELECT typeof(f) FROM t")) == std::vector<std::string> {"FIXEDLEN(4)"});
+	REQUIRE(fixed_binds == 0);
+	{
+		auto columns = conn.Execute("SELECT f FROM t");
+		auto chunk = columns.FetchChunk();
+		REQUIRE(chunk.GetVector(0).GetLogicalType().GetParam(0).GetValue().Get<int32_t>() == 4);
+	}
+	register_type(conn);
+	REQUIRE(CollectCastStrings(conn.Execute("SELECT typeof(f) FROM t")) == std::vector<std::string> {"FIXEDLEN(4)"});
+}
+
+namespace {
+
+// VARCHAR -> TEXTLEN: the length of the text, read through the values of the argument
+void TextToLengthImpl(ScalarFunction::ExecInput &input) {
+	auto in = input.GetArg(0);
+	auto out = input.GetResult();
+	REQUIRE(in.GetSize() == input.GetRowCount());
+	auto validity = out.GetValidityMutable();
+	auto *values = out.GetDataMutable<int32_t>();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		auto value = in.GetValue(i);
+		if (value.IsNull()) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		values[i] = static_cast<int32_t>(value.Get<varchar_t>().view().size());
+	}
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a cast that a nested cast runs gets an argument of its rows", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	auto integer = factory.ParseType("INTEGER");
+	auto type = CustomType::Create(factory);
+	type.SetName("TEXTLEN").SetBaseType(integer);
+	conn.Register(type);
+	auto varchar = factory.ParseType("VARCHAR");
+	auto textlen = integer.WithAlias(factory, "TEXTLEN");
+	auto pair = MakeCastPair(conn, "text_to_length", varchar, textlen, TextToLengthImpl, TextToLengthImpl);
+	RegisterPair(conn, pair, varchar, textlen);
+
+	// the child casts of VARCHAR -> STRUCT and VARCHAR -> LIST run the cast on vectors of their own
+	REQUIRE(CollectMaybeInts(conn.Execute("SELECT sum(TRY_CAST(v AS STRUCT(f TEXTLEN)).f::INTEGER)::INTEGER FROM "
+	                                      "(VALUES (NULL::VARCHAR), ('{f: abc}'), ('{f: NULL}')) t(v)")) ==
+	        std::vector<std::optional<int32_t>> {3});
+	REQUIRE(CollectMaybeInts(conn.Execute("SELECT sum(list_sum(CAST(v AS TEXTLEN[])::INTEGER[]))::INTEGER FROM "
+	                                      "(VALUES (NULL::VARCHAR), ('[ab, c]')) t(v)")) ==
+	        std::vector<std::optional<int32_t>> {3});
 }

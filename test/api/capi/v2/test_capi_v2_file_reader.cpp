@@ -670,4 +670,136 @@ TEST_CASE("V2 file reader: invalid configurations are rejected", "[capi_v2][file
 	TestDestroyTable(&plain);
 }
 
+namespace {
+
+//! A file struct: STRUCT(filename VARCHAR, column_defaults STRUCT(part INTEGER)), with a NULL part when `part` is 0
+duckdb_v2_value_handle MakeFileWithDefault(duckdb_v2_factory_handle factory, const std::string &path, int32_t part) {
+	duckdb_v2_value_handle part_value = nullptr;
+	if (part == 0) {
+		auto integer = MakeType(factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
+		REQUIRE(duckdb_v2_value_create_null(factory, integer, &part_value, nullptr) == DUCKDB_V2_ERROR_NONE);
+		duckdb_v2_logical_type_destroy(&integer);
+	} else {
+		part_value = MakeInt32Value(factory, part);
+	}
+	const char *part_name = "part";
+	idx_t part_name_length = 4;
+	duckdb_v2_value_handle defaults = nullptr;
+	REQUIRE(duckdb_v2_value_create_struct(factory, &part_name, &part_name_length, &part_value, 1, &defaults, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	auto filename = MakeVarcharValue(factory, path);
+	const char *names[] = {"filename", "column_defaults"};
+	idx_t name_lengths[] = {8, 15};
+	duckdb_v2_value_handle children[] = {filename, defaults};
+	duckdb_v2_value_handle file = nullptr;
+	REQUIRE(duckdb_v2_value_create_struct(factory, names, name_lengths, children, 2, &file, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_value_destroy(&filename);
+	duckdb_v2_value_destroy(&defaults);
+	duckdb_v2_value_destroy(&part_value);
+	return file;
+}
+
+} // namespace
+
+TEST_CASE("V2 file reader: column defaults give the columns a file lacks", "[capi_v2][file_reader]") {
+	FileListFixture fixture;
+	auto &conn = fixture.fx.conn;
+	auto with_part = duckdb::TestCreatePath("v2_file_reader_with_part.csv");
+	auto without_part = duckdb::TestCreatePath("v2_file_reader_without_part.csv");
+	{
+		std::ofstream file(with_part);
+		file << "i,part\n1,7\n";
+	}
+	{
+		std::ofstream file(without_part);
+		file << "i\n10\n";
+	}
+	for (auto &file : file_list_probe.files) {
+		duckdb_v2_value_destroy(&file);
+	}
+	for (auto &option : file_list_probe.options) {
+		duckdb_v2_value_destroy(&option.second);
+	}
+	// both files give the default 5: the file with the column keeps its own value
+	file_list_probe.files = {MakeFileWithDefault(fixture.fx.factory, with_part, 5),
+	                         MakeFileWithDefault(fixture.fx.factory, without_part, 5)};
+	file_list_probe.parts = {1, 2};
+	file_list_probe.options.clear();
+	file_list_probe.options.emplace_back("header", MakeBoolValue(fixture.fx.factory, true));
+	file_list_probe.options.emplace_back("union_by_name", MakeBoolValue(fixture.fx.factory, true));
+	duckdb_v2_logical_type_destroy(&fixture.file_type);
+	REQUIRE(duckdb_v2_value_get_logical_type(file_list_probe.files[0], &fixture.file_type, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	std::string message;
+	auto rc = fixture.Register(fixture.function, "read_csv", message);
+	INFO(message);
+	REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
+
+	REQUIRE(FileListQueryI64(conn, "SELECT part::BIGINT FROM list_files() WHERE i = 1") == 7);
+	REQUIRE(FileListQueryI64(conn, "SELECT part::BIGINT FROM list_files() WHERE i = 10") == 5);
+	REQUIRE(FileListQueryI64(conn, "SELECT count(*) FROM list_files() WHERE part = 5") == 1);
+
+	// a NULL default is a NULL column
+	duckdb_v2_value_destroy(&file_list_probe.files[1]);
+	file_list_probe.files[1] = MakeFileWithDefault(fixture.fx.factory, without_part, 0);
+	REQUIRE(FileListQueryI64(conn, "SELECT count(*) FROM list_files() WHERE part IS NULL") == 1);
+	REQUIRE(FileListQueryI64(conn, "SELECT part::BIGINT FROM list_files() WHERE i = 1") == 7);
+}
+
+// The value of a query of one row and one column, owned by the caller
+duckdb_v2_value_handle QueryValue(duckdb_v2_connection_handle conn, std::string_view sql) {
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(Query(conn, sql, &result) == DUCKDB_V2_ERROR_NONE);
+	auto chunk = StepChunk(result);
+	REQUIRE(chunk != nullptr);
+	duckdb_v2_vector_handle vector = nullptr;
+	REQUIRE(duckdb_v2_data_chunk_get_vector(chunk, 0, &vector, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_value_handle value = nullptr;
+	REQUIRE(duckdb_v2_vector_get_value(vector, 0, &value, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_data_chunk_destroy(&chunk);
+	duckdb_v2_result_destroy(&result);
+	return value;
+}
+
+TEST_CASE("V2 file reader: column defaults by field id", "[capi_v2][file_reader]") {
+	FileListFixture fixture;
+	auto &conn = fixture.fx.conn;
+	auto with_part = duckdb::TestCreatePath("v2_file_reader_ids_with_part.parquet");
+	auto without_part = duckdb::TestCreatePath("v2_file_reader_ids_without_part.parquet");
+	// the file with the column names it differently: the field id finds it
+	REQUIRE(RunSql(conn, "COPY (SELECT 1::BIGINT AS i, 7 AS stored_part) TO '" + with_part +
+	                         "' (FORMAT parquet, FIELD_IDS {i: 1, stored_part: 2})") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "COPY (SELECT 10::BIGINT AS i) TO '" + without_part +
+	                         "' (FORMAT parquet, FIELD_IDS {i: 1})") == DUCKDB_V2_ERROR_NONE);
+	for (auto &file : file_list_probe.files) {
+		duckdb_v2_value_destroy(&file);
+	}
+	for (auto &option : file_list_probe.options) {
+		duckdb_v2_value_destroy(&option.second);
+	}
+	file_list_probe.files = {MakeFileWithDefault(fixture.fx.factory, with_part, 5),
+	                         MakeFileWithDefault(fixture.fx.factory, without_part, 5)};
+	file_list_probe.parts = {1, 2};
+	file_list_probe.options.clear();
+	file_list_probe.options.emplace_back(
+	    "schema", QueryValue(conn, "SELECT MAP {1: {name: 'i', type: 'BIGINT', default_value: NULL::VARCHAR}, "
+	                               "2: {name: 'part', type: 'INTEGER', default_value: '-1'}}"));
+	duckdb_v2_logical_type_destroy(&fixture.file_type);
+	REQUIRE(duckdb_v2_value_get_logical_type(file_list_probe.files[0], &fixture.file_type, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	std::string message;
+	auto rc = fixture.Register(fixture.function, "read_parquet", message);
+	INFO(message);
+	REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
+
+	REQUIRE(FileListQueryI64(conn, "SELECT part::BIGINT FROM list_files() WHERE i = 1") == 7);
+	REQUIRE(FileListQueryI64(conn, "SELECT part::BIGINT FROM list_files() WHERE i = 10") == 5);
+	// a NULL default is a NULL column
+	duckdb_v2_value_destroy(&file_list_probe.files[1]);
+	file_list_probe.files[1] = MakeFileWithDefault(fixture.fx.factory, without_part, 0);
+	REQUIRE(FileListQueryI64(conn, "SELECT count(*) FROM list_files() WHERE part IS NULL") == 1);
+	REQUIRE(FileListQueryI64(conn, "SELECT part::BIGINT FROM list_files() WHERE i = 1") == 7);
+}
+
 } // namespace test_capi_v2

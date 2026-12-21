@@ -2966,10 +2966,11 @@ private:
 class CV2VCatalogModifyBeginInfo {
 public:
 	CV2VCatalogModifyBeginInfo(CV2VCatalogTable &table, DUCKDB_V2_VCATALOG_TABLE_MODIFICATION kind,
-	                           vector<idx_t> columns_p, vector<idx_t> identity_p, vector<LogicalType> column_types_p,
-	                           bool preserves_order, bool writes_files)
-	    : table(table), kind(kind), columns(std::move(columns_p)), identity(std::move(identity_p)),
-	      column_types(std::move(column_types_p)), preserves_order(preserves_order), writes_files(writes_files) {
+	                           StatementType statement_type, vector<idx_t> columns_p, vector<idx_t> identity_p,
+	                           vector<LogicalType> column_types_p, bool preserves_order, bool writes_files)
+	    : table(table), kind(kind), statement_type(statement_type), columns(std::move(columns_p)),
+	      identity(std::move(identity_p)), column_types(std::move(column_types_p)), preserves_order(preserves_order),
+	      writes_files(writes_files) {
 		D_ASSERT(column_types.size() == columns.size() + identity.size());
 	}
 
@@ -2991,6 +2992,8 @@ public:
 
 	CV2VCatalogTable &table;
 	const DUCKDB_V2_VCATALOG_TABLE_MODIFICATION kind;
+	//! The statement the modification belongs to
+	const StatementType statement_type;
 	//! The columns of the table the modification writes, in the order the sink callback receives them
 	const vector<idx_t> columns;
 	//! The columns of the row identity the sink callback receives after them
@@ -3590,13 +3593,17 @@ public:
 class PhysicalVCatalogModify final : public PhysicalOperator {
 public:
 	PhysicalVCatalogModify(PhysicalPlan &physical_plan, vector<LogicalType> types, idx_t estimated_cardinality,
-	                       CV2VirtualCatalog &catalog, DUCKDB_V2_VCATALOG_TABLE_MODIFICATION kind)
+	                       CV2VirtualCatalog &catalog, DUCKDB_V2_VCATALOG_TABLE_MODIFICATION kind,
+	                       StatementType statement_type)
 	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, std::move(types), estimated_cardinality),
-	      catalog(catalog), kind(kind), parallel(catalog.definition.modify_init_local_cb != nullptr) {
+	      catalog(catalog), kind(kind), statement_type(statement_type),
+	      parallel(catalog.definition.modify_init_local_cb != nullptr) {
 	}
 
 	CV2VirtualCatalog &catalog;
 	const DUCKDB_V2_VCATALOG_TABLE_MODIFICATION kind;
+	//! The statement the modification belongs to; the actions of a MERGE INTO are marked once planned
+	StatementType statement_type;
 	//! Whether the threads of the modification sink concurrently
 	const bool parallel;
 	//! Whether the modification preserves the order of its rows, and whether they carry a batch index for it
@@ -3761,7 +3768,7 @@ public:
 			identity.push_back(modified->GetVirtualColumnIndex(modified->GetRowIdColumns()[i]));
 			column_types.push_back(children[0].get().GetTypes()[identity_columns[i]]);
 		}
-		CV2VCatalogModifyBeginInfo info(*modified, kind, std::move(table_columns), std::move(identity),
+		CV2VCatalogModifyBeginInfo info(*modified, kind, statement_type, std::move(table_columns), std::move(identity),
 		                                std::move(column_types), preserve_order, writes_files);
 		info.returning = return_chunk;
 		info.context = context;
@@ -4232,10 +4239,11 @@ PhysicalOperator &CV2VirtualCatalog::PlanInsert(ClientContext &context, Physical
 	}
 	auto &input = VerifyNotNull(planner, table, *plan, columns, source_columns);
 	auto write_stage = PlanWriteFiles(context, table.schema.Cast<CV2VCatalogSchema>(), table, nullptr, table.name);
-	auto &result = planner
-	                   .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
-	                                                 DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT)
-	                   .Cast<PhysicalVCatalogModify>();
+	auto &result =
+	    planner
+	        .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
+	                                      DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT, StatementType::INSERT_STATEMENT)
+	        .Cast<PhysicalVCatalogModify>();
 	result.table = table;
 	if (write_stage) {
 		if (op.return_chunk) {
@@ -4273,10 +4281,11 @@ PhysicalOperator &CV2VirtualCatalog::PlanCreateTableAs(ClientContext &context, P
 	}
 	CV2VCatalogTableCreateInfo create_info(context, schema, create_table);
 	auto write_stage = PlanWriteFiles(context, schema, nullptr, &create_info, create_table.GetTableName());
-	auto &result = planner
-	                   .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
-	                                                 DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT)
-	                   .Cast<PhysicalVCatalogModify>();
+	auto &result =
+	    planner
+	        .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
+	                                      DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT, StatementType::CREATE_STATEMENT)
+	        .Cast<PhysicalVCatalogModify>();
 	result.create_schema = schema;
 	if (write_stage) {
 		auto names = StringsToIdentifiers(create_table.columns.GetColumnNames());
@@ -4300,10 +4309,11 @@ PhysicalOperator &CV2VirtualCatalog::PlanDelete(ClientContext &context, Physical
 	CheckModifiable("DELETE");
 	auto &table = op.table.Cast<CV2VCatalogTable>();
 	CheckRowIdentity(table, "DELETE");
-	auto &result = planner
-	                   .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
-	                                                 DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_DELETE)
-	                   .Cast<PhysicalVCatalogModify>();
+	auto &result =
+	    planner
+	        .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
+	                                      DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_DELETE, StatementType::DELETE_STATEMENT)
+	        .Cast<PhysicalVCatalogModify>();
 	result.table = table;
 	SetReturning(result, op.return_chunk);
 	if (op.return_chunk) {
@@ -4343,10 +4353,11 @@ PhysicalOperator &CV2VirtualCatalog::PlanUpdate(ClientContext &context, Physical
 		throw NotImplementedException("UPDATE as a delete and an insert is not supported in %s databases",
 		                              definition.name);
 	}
-	auto &result = planner
-	                   .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
-	                                                 DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_UPDATE)
-	                   .Cast<PhysicalVCatalogModify>();
+	auto &result =
+	    planner
+	        .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
+	                                      DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_UPDATE, StatementType::UPDATE_STATEMENT)
+	        .Cast<PhysicalVCatalogModify>();
 	result.table = table;
 	SetReturning(result, op.return_chunk);
 	for (idx_t i = 0; i < op.expressions.size(); i++) {
@@ -4371,6 +4382,11 @@ PhysicalOperator &CV2VirtualCatalog::PlanMergeInto(ClientContext &context, Physi
 	CheckRowIdentity(op.table.Cast<CV2VCatalogTable>(), "MERGE INTO");
 	// Each action is planned as the INSERT, UPDATE or DELETE it is
 	auto &result = Catalog::PlanMergeInto(context, planner, op, plan).Cast<PhysicalMergeInto>();
+	for (auto &action : result.actions) {
+		if (action->op) {
+			action->op->Cast<PhysicalVCatalogModify>().statement_type = StatementType::MERGE_INTO_STATEMENT;
+		}
+	}
 	// The actions are modifications of their own: they run one after the other, as the statement's other callbacks do
 	result.serialize_actions = true;
 	return result;
@@ -6097,6 +6113,15 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_get_kind(duckdb_v2_vcatalo
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(kind);
 	return WithErrorHandler(err, [&]() { *kind = Convert(info)->kind; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_begin_get_statement_type(duckdb_v2_vcatalog_table_modify_begin_info_handle info,
+                                                         DUCKDB_V2_STATEMENT_TYPE *statement_type,
+                                                         duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(statement_type);
+	return WithErrorHandler(err, [&]() { *statement_type = Convert(Convert(info)->statement_type); });
 }
 
 DUCKDB_V2_ERROR
