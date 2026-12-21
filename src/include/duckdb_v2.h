@@ -7108,6 +7108,31 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_log(duckdb_v2_context_handle ctx,
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Reports whether `duckdb_v2_context_log()` would record an entry of the log type at the level.
+ *
+ * It answers as `duckdb_v2_context_log()` decides: false if logging is off, if level is below the configured threshold,
+ * or if log_type is not among the enabled types. Call it before building an expensive message, so a message that would
+ * be dropped costs nothing. An empty log_type selects the default type.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param ctx The context to log through.
+ * @param level Severity of the entry.
+ * @param log_type The log type to record under, matched case-sensitively. Empty selects the default type.
+ * @param log_type_length The length of `log_type` in bytes. `log_type` need not be null-terminated and may be NULL only
+ * when this is 0.
+ * @param out_should_log Receives whether an entry would be recorded.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via error_info_destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_should_log(duckdb_v2_context_handle ctx, DUCKDB_V2_LOG_LEVEL level,
+                                                          const char *log_type, idx_t log_type_length,
+                                                          bool *out_should_log, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Writes a message to DuckDB's log.
  *
  * The entry is attributed to the database scope: it carries no connection or query ids. Whether it is recorded at all

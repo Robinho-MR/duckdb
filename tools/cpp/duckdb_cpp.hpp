@@ -807,6 +807,8 @@ public:
 	/// @param message The message body.
 	/// @param log_type The log type to record under, matched case-sensitively. Empty selects the default type.
 	auto Log(LogLevel level, std::string_view message, std::string_view log_type = {}) const -> void;
+	/// Whether `Log` would record an entry of `log_type` at `level`. Check it before building an expensive message.
+	auto ShouldLog(LogLevel level, std::string_view log_type = {}) const -> bool;
 
 	/// Looks up the secret of a type that applies best to a path, the way DuckDB resolves the credentials of a file it
 	/// opens: of the secrets of the type visible to this context's transaction, the one whose scope is the longest
