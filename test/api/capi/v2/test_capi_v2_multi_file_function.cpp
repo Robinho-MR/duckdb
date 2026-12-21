@@ -1248,6 +1248,21 @@ void SchedExecCb(duckdb_v2_data_source_exec_info_handle info, duckdb_v2_context_
 	duckdb_v2_vector_set_size(vec, static_cast<idx_t>(produced), err);
 }
 
+//! One BIGINT column v
+void SchedBindCb(duckdb_v2_function_bind_info_handle, duckdb_v2_table_function_bind_info_handle result,
+                 duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_factory_handle factory = nullptr;
+	duckdb_v2_context_get_factory(context, &factory, nullptr);
+	duckdb_v2_logical_type_handle bigint = nullptr;
+	if (duckdb_v2_factory_create_type_from_id(factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT, nullptr, nullptr, nullptr, 0,
+	                                          &bigint, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	std::string_view column = "v";
+	duckdb_v2_table_function_bind_add_result_column(result, column.data(), column.size(), bigint, err);
+	duckdb_v2_logical_type_destroy(&bigint);
+}
+
 // Registers mf_sched_file under `name`; without `schedule_io` it only claims its batches.
 void RegisterSchedFile(EnvFixture &fx, std::string_view name, SchedMode *mode, bool schedule_io, bool claim = true) {
 	auto any = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_ANY);
@@ -1262,7 +1277,7 @@ void RegisterSchedFile(EnvFixture &fx, std::string_view name, SchedMode *mode, b
 	                                                   nullptr) == DUCKDB_V2_ERROR_NONE);
 	duckdb_v2_opaque user_data = {mode, nullptr, nullptr};
 	REQUIRE(duckdb_v2_table_function_set_user_data(single, &user_data, nullptr) == DUCKDB_V2_ERROR_NONE);
-	REQUIRE(duckdb_v2_table_function_set_bind_callback(single, CapBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(single, SchedBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_table_function_set_projection_pushdown(single, true, nullptr) == DUCKDB_V2_ERROR_NONE);
 	auto source = TestSourceOf(single);
 	REQUIRE(duckdb_v2_data_source_set_init_global_callback(source, SchedInitGlobalCb, nullptr) == DUCKDB_V2_ERROR_NONE);
