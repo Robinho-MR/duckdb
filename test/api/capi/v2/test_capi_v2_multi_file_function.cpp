@@ -182,8 +182,10 @@ int64_t MultiFileQueryI64(duckdb_v2_connection_handle conn, const std::string &s
 	return out;
 }
 
-// Register mf_rows_file under `name`, its named-only parameter called `param_name`.
-void RegisterRowsFile(EnvFixture &fx, std::string_view name, std::string_view param_name) {
+// Register mf_rows_file under `name`, its named-only parameter called `param_name`. With `virtual_columns`, it
+// declares file_row_number and the custom virtual column row_tag (BIGINT).
+void RegisterRowsFile(EnvFixture &fx, std::string_view name, std::string_view param_name,
+                      bool virtual_columns = false) {
 	auto any = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_ANY);
 	auto bigint = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
 	auto two = MakeInt64Value(fx.factory, 2);
@@ -203,6 +205,14 @@ void RegisterRowsFile(EnvFixture &fx, std::string_view name, std::string_view pa
 	REQUIRE(duckdb_v2_table_function_set_bind_callback(single, MultiFileRowsBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
 	// A multi-file scan asks for virtual columns, which require projection pushdown.
 	REQUIRE(duckdb_v2_table_function_set_projection_pushdown(single, true, nullptr) == DUCKDB_V2_ERROR_NONE);
+	if (virtual_columns) {
+		std::string_view tag = "row_tag";
+		REQUIRE(duckdb_v2_table_function_add_virtual_column(single, DUCKDB_V2_TABLE_VIRTUAL_COLUMN_FILE_ROW_NUMBER,
+		                                                    nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_table_function_add_custom_virtual_column(
+		            single, DUCKDB_V2_TABLE_VIRTUAL_COLUMN_CUSTOM_START + 3, tag.data(), tag.size(), bigint, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+	}
 	REQUIRE(duckdb_v2_data_source_set_init_global_callback(TestSourceOf(single), MultiFileRowsInitGlobalCb, nullptr) ==
 	        DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_data_source_set_exec_callback(TestSourceOf(single), MultiFileRowsExecCb, nullptr) ==
@@ -1021,6 +1031,49 @@ TEST_CASE("V2 multi-file function: bound_schema and maximum_files_for_stats", "[
 		REQUIRE(message.find("its named-only parameter \"" + std::string(name) +
 		                     "\" clashes with the multi-file option") != std::string::npos);
 	}
+}
+
+// ===========================================================================
+// A scan with an explicit schema binds no file, and still offers the virtual columns of the wrapped function.
+// ===========================================================================
+
+TEST_CASE("V2 multi-file function: virtual columns with an explicit schema", "[capi_v2][multi_file_function]") {
+	EnvFixture fx;
+	RegisterRowsFile(fx, "mf_virtual_file", "rows", true);
+	std::string message;
+	auto rc = RegisterMultiFile(fx, "read_mf_virtual", "mf_virtual_file", message);
+	INFO(message);
+	REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
+	RegisterRowsFile(fx, "mf_plain_file", "rows");
+	REQUIRE(RegisterMultiFile(fx, "read_mf_plain", "mf_plain_file", message) == DUCKDB_V2_ERROR_NONE);
+
+	auto path = duckdb::TestCreatePath("v2_multi_file_virtual.txt");
+	{
+		std::ofstream file(path);
+		file << "contents\n";
+	}
+	const std::string schema = ", schema = map {'v': {name: 'v', type: 'BIGINT', default_value: NULL}}";
+	const std::string call = "read_mf_virtual('" + path + "'";
+	const std::string columns = "SELECT count(*) FROM (DESCRIBE SELECT v, file_row_number, row_tag, filename FROM ";
+
+	// Without and with a schema, the scan has the virtual columns of the function
+	REQUIRE(MultiFileQueryI64(fx.conn, columns + call + "))") == 4);
+	REQUIRE(MultiFileQueryI64(fx.conn, columns + call + schema + "))") == 4);
+	// The schema still decides the columns of the scan
+	REQUIRE(MultiFileQueryI64(fx.conn, "SELECT sum(v)::BIGINT FROM " + call + schema + ", rows := 3)") == 9);
+	REQUIRE(MultiFileQueryI64(fx.conn, "SELECT count(*) FROM (DESCRIBE SELECT * FROM " + call + schema +
+	                                       ", file_row_number = true))") == 2);
+
+	// A function that does not declare them does not get them, with or without a schema
+	const std::string plain = "read_mf_plain('" + path + "'";
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(Query(fx.conn, "SELECT row_tag FROM " + plain + schema + ")", &result) == DUCKDB_V2_ERROR_QUERY_BINDER);
+	duckdb_v2_result_destroy(&result);
+	REQUIRE(Query(fx.conn, "SELECT file_row_number FROM " + plain + schema + ")", &result) ==
+	        DUCKDB_V2_ERROR_QUERY_BINDER);
+	duckdb_v2_result_destroy(&result);
+	REQUIRE(MultiFileQueryI64(fx.conn,
+	                          "SELECT count(*) FROM (DESCRIBE SELECT v, filename FROM " + plain + schema + "))") == 2);
 }
 
 } // namespace test_capi_v2

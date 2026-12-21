@@ -971,15 +971,9 @@ static auto CV2TableGetVirtualColumns(ClientContext &, optional_ptr<FunctionData
 	return result;
 }
 
-//! Registered for functions that declared virtual columns of their own, which the bind data leads back to: without
-//! bind data none of them is known
-static auto CV2TableGetCustomVirtualColumns(ClientContext &, optional_ptr<FunctionData> bind_data)
-    -> virtual_column_map_t {
+//! The virtual columns a function declared, which it produces for every call
+static auto CV2TableVirtualColumns(const CV2TableFunctionInfo &info) -> virtual_column_map_t {
 	virtual_column_map_t result;
-	if (!bind_data) {
-		return result;
-	}
-	const auto &info = *bind_data->Cast<CV2TableFunctionData>().info;
 	if (info.file_row_number) {
 		result.insert(make_pair(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER,
 		                        TableColumn("file_row_number", LogicalType::BIGINT)));
@@ -991,6 +985,16 @@ static auto CV2TableGetCustomVirtualColumns(ClientContext &, optional_ptr<Functi
 		result.insert(make_pair(CV2_VIRTUAL_COLUMN_START + column.id, TableColumn(column.name, column.type)));
 	}
 	return result;
+}
+
+//! Registered for functions that declared virtual columns of their own, which the bind data leads back to: without
+//! bind data none of them is known
+static auto CV2TableGetCustomVirtualColumns(ClientContext &, optional_ptr<FunctionData> bind_data)
+    -> virtual_column_map_t {
+	if (!bind_data) {
+		return virtual_column_map_t();
+	}
+	return CV2TableVirtualColumns(*bind_data->Cast<CV2TableFunctionData>().info);
 }
 
 static auto CV2TableScanGetTableEntry(optional_ptr<const FunctionData> bind_data) -> optional_ptr<TableCatalogEntry>;
@@ -1313,8 +1317,9 @@ public:
 				settings.claim_batch = CV2DataSourceClaimBatch;
 			}
 			// a partition stats callback is told which file it describes, and reports none for a file it cannot
-			settings.partition_stats_per_file =
-			    single_file.function_info->Cast<CV2TableFunctionInfo>().partition_stats_cb != nullptr;
+			settings.partition_stats_per_file = single_file_info.partition_stats_cb != nullptr;
+			// the virtual columns a C API function declares are the same for every file it reads
+			settings.virtual_columns = CV2TableVirtualColumns(single_file_info);
 		}
 		if (combine_schema_cb) {
 			if (single_file.function != CV2DataSourceExec || !single_file.function_info) {

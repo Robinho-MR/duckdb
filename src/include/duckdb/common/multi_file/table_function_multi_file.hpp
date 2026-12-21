@@ -230,6 +230,10 @@ struct TableFunctionMultiFileSettings {
 	//! asks it about every file (GetPartitionStatsInput::file), with the bind data of the file bound for the schema.
 	//! It must not read such a file, and reports no partitions when it cannot describe it from what it holds already
 	bool partition_stats_per_file = false;
+	//! The virtual columns the function produces for ANY file, whatever its bind data. A scan that binds no file (e.g.
+	//! with an explicit "schema") offers these, as it has no bind data to ask get_virtual_columns with. A virtual
+	//! column that only some files have does not belong here
+	virtual_column_map_t virtual_columns;
 };
 
 //! The function info of a multi-file wrapper - holds the single-file function that is wrapped
