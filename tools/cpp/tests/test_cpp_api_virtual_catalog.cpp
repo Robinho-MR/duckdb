@@ -112,6 +112,14 @@ int64_t QueryBigint(Connection &conn, const std::string &sql) {
 	return view.Data<int64_t>()[view.SelAt(0)];
 }
 
+std::string QueryString(Connection &conn, const std::string &sql) {
+	auto result = conn.Execute(sql);
+	auto chunk = result.FetchChunk();
+	REQUIRE(static_cast<bool>(chunk));
+	REQUIRE(chunk.GetRowCount() == 1);
+	return chunk.GetVector(0).GetValue(0).ToText();
+}
+
 // --- The scan function: every column is BIGINT, and column c of row r carries base + r + c. ---
 
 struct MemScanData {
@@ -929,6 +937,103 @@ public:
 
 	VirtualScanFunction scan;
 	VersionedSchema main;
+};
+
+// --- A database whose schemas nest: main holds a, which holds b; each schema has a table t with one row per level ---
+
+class TreeSchema final : public VirtualSchemaEntry {
+public:
+	TreeSchema(VirtualDatabase &database, VirtualScanFunction &scan, Factory &factory, std::string_view name)
+	    : VirtualSchemaEntry(database, name), level(1) {
+		AddTable(scan, factory);
+	}
+	TreeSchema(TreeSchema &parent, VirtualScanFunction &scan, Factory &factory, std::string_view name)
+	    : VirtualSchemaEntry(parent, name), level(parent.level + 1) {
+		AddTable(scan, factory);
+	}
+
+	VirtualCatalogEntry *FindTable(TableFindInput &input) override {
+		return input.GetName() == "t" ? table.get() : nullptr;
+	}
+	void ListTables(TableListInput &input) override {
+		input.Add(*table);
+	}
+	//! Adds this schema and every schema nested in it
+	void AddTree(VirtualDatabase::SchemaListInput &input) {
+		input.Add(*this);
+		for (auto &child : children) {
+			child.second->AddTree(input);
+		}
+	}
+
+	int64_t level;
+	std::map<std::string, std::unique_ptr<TreeSchema>> children;
+	std::unique_ptr<MemTable> table;
+
+private:
+	void AddTable(VirtualScanFunction &scan, Factory &factory) {
+		VirtualTableInfo info("t");
+		info.AddColumn("value", factory.ParseType("BIGINT")).SetScanFunction(scan);
+		table = std::make_unique<MemTable>(*this, info, 0, level);
+	}
+};
+
+struct TreeObserved {
+	std::vector<std::string> finds;
+	std::string created_parent;
+};
+TreeObserved tree_observed;
+
+class TreeDatabase final : public VirtualDatabase {
+public:
+	explicit TreeDatabase(VirtualCatalog::AttachInput &input)
+	    : VirtualDatabase(input), scan(*this, MemDatabase::MakeScan(input.GetContext().GetFactory())) {
+		auto &factory = input.GetContext().GetFactory();
+		main = std::make_unique<TreeSchema>(*this, scan, factory, "main");
+		auto a = std::make_unique<TreeSchema>(*main, scan, factory, "a");
+		a->children["b"] = std::make_unique<TreeSchema>(*a, scan, factory, "b");
+		main->children["a"] = std::move(a);
+	}
+
+	std::unique_ptr<VirtualCatalogTransaction> BeginTransaction(BeginTransactionInput &) override {
+		return std::make_unique<MemTransaction>();
+	}
+	VirtualSchemaEntry *FindSchema(SchemaFindInput &input) override {
+		auto parent = static_cast<TreeSchema *>(input.GetParent());
+		auto name = std::string(input.GetName());
+		tree_observed.finds.push_back((parent ? std::string(parent->GetName()) + "." : std::string()) + name);
+		if (!parent) {
+			return name == "main" ? main.get() : nullptr;
+		}
+		auto entry = parent->children.find(name);
+		return entry == parent->children.end() ? nullptr : entry->second.get();
+	}
+	void ListSchemas(SchemaListInput &input) override {
+		main->AddTree(input);
+	}
+	VirtualSchemaEntry &CreateSchema(SchemaCreateInput &input) override {
+		auto parent = static_cast<TreeSchema *>(input.GetParent());
+		if (!parent) {
+			throw InvalidInputException("the tree has a single root");
+		}
+		tree_observed.created_parent = std::string(parent->GetName());
+		auto name = std::string(input.GetName());
+		auto &factory = input.GetContext().GetFactory();
+		auto &schema = parent->children[name];
+		schema = std::make_unique<TreeSchema>(*parent, scan, factory, name);
+		return *schema;
+	}
+	void DropSchema(VirtualSchemaEntry &schema, SchemaDropInput &) override {
+		auto parent = static_cast<TreeSchema *>(schema.GetParent());
+		auto entry = parent->children.find(std::string(schema.GetName()));
+		// Kept alive: the transaction dropping it may still use it
+		dropped.push_back(std::move(entry->second));
+		parent->children.erase(entry);
+	}
+
+	VirtualScanFunction scan;
+	std::unique_ptr<TreeSchema> main;
+	std::vector<std::unique_ptr<TreeSchema>> dropped;
 };
 
 } // namespace
@@ -2224,6 +2329,56 @@ static void RegisterMemProbe(Connection &conn) {
 	function.GetSignature().AddParameter("mode", factory.ParseType("VARCHAR"));
 	function.SetBindCallback(MemProbeBind).SetInitGlobalCallback(AccessInitGlobal).SetExecCallback(AccessExec);
 	conn.Register(function);
+}
+
+TEST_CASE("Stable C++API: virtual catalog nested schemas", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	tree_observed = TreeObserved();
+	auto nested = VirtualCatalog::Create<TreeDatabase>(conn.GetFactory(), "vtree");
+	nested.SetNestedSchemas(true);
+	conn.Register(nested);
+	auto flat = VirtualCatalog::Create<TreeDatabase>(conn.GetFactory(), "vflat");
+	conn.Register(flat);
+
+	SECTION("without nested schemas, DuckDB refuses nested paths and lists the schemas it is given") {
+		REQUIRE_THROWS_WITH(conn.Execute("ATTACH 'x' AS flat (TYPE vflat)").Drain(),
+		                    Catch::Matchers::Contains("no nested schemas"));
+	}
+
+	conn.Execute("ATTACH 'x' AS tree (TYPE vtree)").Drain();
+
+	SECTION("a path resolves one level at a time") {
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM tree.main.t") == 1);
+		tree_observed.finds.clear();
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM tree.main.a.b.t") == 3);
+		REQUIRE(std::find(tree_observed.finds.begin(), tree_observed.finds.end(), "a.b") != tree_observed.finds.end());
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM tree.main.a.t") == 2);
+		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM tree.main.nope.t").Drain(), Catch::Matchers::Contains("nope"));
+	}
+	SECTION("the schemas of every level are listed with their parents, parents first") {
+		REQUIRE(QueryString(conn,
+		                    "SELECT string_agg(schema_name || ':' || coalesce(parent_schema, '-'), ',' ORDER BY "
+		                    "schema_name) FROM duckdb_schemas() WHERE database_name = 'tree'") == "a:main,b:a,main:-");
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'tree'") == 3);
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'tree' AND internal") ==
+		        1);
+	}
+	SECTION("schemas are created and dropped in their parent") {
+		conn.Execute("CREATE SCHEMA tree.main.a.c").Drain();
+		REQUIRE(tree_observed.created_parent == "a");
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM tree.main.a.c.t") == 3);
+		REQUIRE_THROWS_WITH(conn.Execute("CREATE SCHEMA tree.main.a.c").Drain(),
+		                    Catch::Matchers::Contains("already exists"));
+		conn.Execute("CREATE SCHEMA IF NOT EXISTS tree.main.a.c").Drain();
+		REQUIRE_THROWS_WITH(conn.Execute("CREATE SCHEMA tree.main.nope.c").Drain(), Catch::Matchers::Contains("nope"));
+		conn.Execute("DROP SCHEMA tree.main.a.c").Drain();
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'tree'") == 3);
+		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM tree.main.a.c.t").Drain(), Catch::Matchers::Contains("c"));
+	}
+	SECTION("a top-level CREATE SCHEMA reaches the create callback without a parent") {
+		REQUIRE_THROWS_WITH(conn.Execute("CREATE SCHEMA tree.other").Drain(), Catch::Matchers::Contains("single root"));
+	}
 }
 
 TEST_CASE("Stable C++API: virtual catalog databases are reached from table functions", "[cpp_api][cpp_api_vcatalog]") {
