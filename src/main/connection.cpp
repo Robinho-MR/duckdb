@@ -50,6 +50,11 @@ Connection Connection::CreateInTransaction(ClientContext &context) {
 	auto &search_path = *ClientData::Get(context).catalog_search_path;
 	ClientData::Get(new_context).catalog_search_path =
 	    make_uniq<CatalogSearchPath>(new_context, search_path.GetSetPaths());
+	// expressions evaluate as they do for the context: with its settings and variables
+	auto &source_config = ClientConfig::GetConfig(context);
+	auto &new_config = ClientConfig::GetConfig(new_context);
+	new_config.user_settings = source_config.user_settings;
+	new_config.user_variables = source_config.user_variables;
 	return con;
 }
 
