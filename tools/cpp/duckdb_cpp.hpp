@@ -9887,6 +9887,12 @@ public:
 	/// the table as it is after the alteration from then on, and `table` has to outlive the transactions that still
 	/// use it. Fails as not supported unless overridden.
 	virtual auto AlterTable(VirtualTableEntry &table, TableAlterInput &input) -> void;
+	/// Renames a view `FindTable` found in the backing store: `input` is an alteration of the kind
+	/// `Alteration::RENAME_TABLE`, the only alteration of a view, with the new name `TableAlterInput::GetNewName`.
+	/// DuckDB handles `IF EXISTS` and refuses a name another table or view of the schema has. `view` is not changed:
+	/// `FindTable` hands out the view under its new name from then on, and `view` has to outlive the transactions that
+	/// still use it. Fails as not supported unless overridden.
+	virtual auto AlterView(VirtualViewEntry &view, TableAlterInput &input) -> void;
 	/// Sets the comment of a table or a view `FindTable` found, or of one of its columns, in the backing store
 	/// (`COMMENT ON`). DuckDB checks the kind of the entry and the column. `entry` is not changed: `FindTable` hands
 	/// out the entry with its new comment from then on. Fails as not supported unless overridden.
