@@ -168,4 +168,99 @@ TEST_CASE("V2 custom type: null arguments and destroy null-safety", "[capi_v2][c
 	duckdb_v2_logical_type_destroy(&integer);
 }
 
+namespace {
+
+// Refuses a length below 1, and counts the types it checked in the int the user data points to.
+void BindFixedLength(duckdb_v2_logical_type_handle type, void *user_data, duckdb_v2_error_info_handle *err) {
+	(*static_cast<int *>(user_data))++;
+	const char *name = nullptr;
+	idx_t name_length = 0;
+	duckdb_v2_value_handle length = nullptr;
+	int32_t value = 0;
+	if (duckdb_v2_logical_type_get_param(type, 0, &name, &name_length, &length, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto rc = duckdb_v2_value_get_int(length, &value, err);
+	duckdb_v2_value_destroy(&length);
+	if (rc == DUCKDB_V2_ERROR_NONE && value < 1) {
+		std::string_view message = "the length must be positive";
+		duckdb_v2_error_info_set_code(*err, DUCKDB_V2_ERROR_INPUT_INVALID);
+		duckdb_v2_error_info_set_text(*err, message.data(), message.size());
+	}
+}
+
+} // namespace
+
+TEST_CASE("V2 custom type: parameters and the bind callback", "[capi_v2][custom_type]") {
+	static int destroyed;
+	destroyed = 0;
+	{
+		EnvFixture fx;
+		auto blob = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BLOB);
+		auto integer = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
+		auto type = MakeCustomType(fx.conn, "FIXEDLEN", blob);
+		std::string_view length = "length";
+		REQUIRE(duckdb_v2_custom_type_add_parameter(type, length.data(), length.size(), integer, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+		// A parameter name is given once
+		REQUIRE(duckdb_v2_custom_type_add_parameter(type, length.data(), length.size(), integer, nullptr) !=
+		        DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_custom_type_add_parameter(type, length.data(), 0, integer, nullptr) != DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_custom_type_add_parameter(type, length.data(), length.size(), nullptr, nullptr) !=
+		        DUCKDB_V2_ERROR_NONE);
+		auto checked = new int(0);
+		duckdb_v2_opaque opaque {checked,
+		                         [](void *data) {
+			                         destroyed++;
+			                         delete static_cast<int *>(data);
+		                         },
+		                         nullptr};
+		REQUIRE(duckdb_v2_custom_type_set_user_data(type, &opaque, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_custom_type_set_bind_callback(type, BindFixedLength, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_connection_register_custom_type(fx.conn, type, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_custom_type_destroy(&type) == DUCKDB_V2_ERROR_NONE);
+		duckdb_v2_logical_type_destroy(&integer);
+		duckdb_v2_logical_type_destroy(&blob);
+
+		// The type prints with its values
+		REQUIRE(QueryText(fx.conn, "SELECT typeof(NULL::FIXEDLEN(4))") == "FIXEDLEN(4)");
+		REQUIRE(QueryText(fx.conn, "SELECT typeof(NULL::FIXEDLEN(2)[])") == "FIXEDLEN(2)[]");
+		REQUIRE(*checked >= 2);
+		// The bind callback refuses a type, and DuckDB a missing, NULL or ill-typed value
+		REQUIRE(TypeQueryFails(fx.conn, "SELECT NULL::FIXEDLEN(0)"));
+		REQUIRE(TypeQueryFails(fx.conn, "SELECT NULL::FIXEDLEN"));
+		REQUIRE(TypeQueryFails(fx.conn, "SELECT NULL::FIXEDLEN(NULL)"));
+		REQUIRE(TypeQueryFails(fx.conn, "SELECT NULL::FIXEDLEN('x')"));
+		REQUIRE(TypeQueryFails(fx.conn, "SELECT NULL::FIXEDLEN(1, 2)"));
+
+		// The bound type gives back its value, positionally
+		std::string_view text = "FIXEDLEN(16)";
+		duckdb_v2_logical_type_handle bound = nullptr;
+		REQUIRE(duckdb_v2_factory_create_type_from_text(fx.factory, text.data(), text.size(), &bound, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+		idx_t count = 0;
+		REQUIRE(duckdb_v2_logical_type_get_param_count(bound, &count, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(count == 1);
+		const char *name = nullptr;
+		idx_t name_length = 1;
+		duckdb_v2_value_handle value = nullptr;
+		REQUIRE(duckdb_v2_logical_type_get_param(bound, 0, &name, &name_length, &value, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+		REQUIRE(name_length == 0);
+		int32_t got = 0;
+		REQUIRE(duckdb_v2_value_get_int(value, &got, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(got == 16);
+		duckdb_v2_value_destroy(&value);
+		duckdb_v2_logical_type_destroy(&bound);
+
+		REQUIRE(duckdb_v2_custom_type_add_parameter(nullptr, length.data(), length.size(), nullptr, nullptr) !=
+		        DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_custom_type_set_bind_callback(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_custom_type_set_user_data(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
+		// the registered type keeps the user data until the database closes
+		REQUIRE(destroyed == 0);
+	}
+	REQUIRE(destroyed == 1);
+}
+
 } // namespace test_capi_v2
