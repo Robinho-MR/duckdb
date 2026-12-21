@@ -68,6 +68,8 @@ public:
 
 	//! The type of the custom virtual column the scan identifies by `column`, if there is one
 	auto GetCustomVirtualColumnType(column_t column) const -> optional_ptr<const LogicalType>;
+	//! Whether the scan is offered any filter expression on a single column, not only the ones that compare it
+	bool expression_filter_pushdown = false;
 
 	//! Whether the scan sees the filters of the query: there is a filter pushdown callback and projection pushdown
 	bool ReadsFilters() const {

@@ -22852,6 +22852,36 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_set_projection_pushdown(du
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Sets whether the scan of the table function is offered any filter expression on a single column, rather than only the
+ * comparisons of a column with constants. Defaults to false.
+ *
+ * With it, predicates such as `a = 1 OR a > 3`, `a IS NOT DISTINCT FROM 1`, `list_contains(l, 3)`, `m['k'] = 2`,
+ * `coalesce(a, 0) = 1` or `CAST(s AS INTEGER) = 42` become filters of the scan as well, which the filter pushdown
+ * callback is offered as the scan starts, e.g. so that a reader can rule out the parts of its input whose statistics no
+ * row could match. A predicate on more than one column is not offered.
+ *
+ * Only applies to a function that reads the filters of its scan: one with a filter pushdown callback (see
+ * `duckdb_v2_table_function_set_filter_pushdown_callback()`) and projection pushdown (see
+ * `duckdb_v2_table_function_set_projection_pushdown()`); otherwise it has no effect. The engine applies every filter it
+ * offers to what the function produces, so the function may use the expressions it understands and ignore the rest. It
+ * also applies to the scan of a multi-file function wrapping the function (see
+ * `duckdb_v2_multi_file_function_set_single_file_function()`).
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to configure.
+ * @param enable Whether the scan is offered filter expressions on a single column.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_set_expression_filter_pushdown(
+    duckdb_v2_table_function_handle function, bool enable, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Sets whether the optimizer may read the rows of the function in two passes. Defaults to false.
  *
  * With late materialization, a query that only keeps a few of the rows it reads, such as `SELECT * FROM f(...) ORDER BY
@@ -24249,9 +24279,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_multi_file_function_set_name(duckdb_v2_mu
  * with `duckdb_v2_file_metadata_set_value()`. A single-file function that takes a VARCHAR parameter instead is still
  * accepted, and only receives the path. Every named parameter the single-file function declares is also a named
  * parameter of the multi-file function, forwarded to it as given. Everything that involves several files - globbing,
- * lists of files, hive partitioning, the `filename` column, `union_by_name` and the like - is provided by the
- * multi-file function on top of it. The name is borrowed and copied. A single-file function must be set before
- * registration.
+ * lists of files, hive partitioning, the `filename` column, `union_by_name`, `bound_schema`, `maximum_files_for_stats`
+ * and the like - is provided by the multi-file function on top of it. The name is borrowed and copied. A single-file
+ * function must be set before registration.
  *
  * history:
  * - unstable: v2.0.0

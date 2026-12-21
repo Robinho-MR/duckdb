@@ -1228,6 +1228,55 @@ TEST_CASE("Stable C++API: multi-file function produces the custom virtual column
 	std::filesystem::remove_all(directory);
 }
 
+TEST_CASE("Stable C++API: multi-file scan with an explicit schema produces virtual columns", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	const auto directory = std::filesystem::temp_directory_path() / "cpp_api_virtual_columns_schema";
+	std::filesystem::remove_all(directory);
+	std::filesystem::create_directories(directory);
+	const auto first = (directory / "a.lines").string();
+	const auto second = (directory / "b.lines").string();
+	std::ofstream(first) << "x is a long line\ny is a long line\nz is a long line\n";
+	std::ofstream(second) << "p is a long line\nq is a long line\n";
+
+	auto single = TableFunction::Create(factory);
+	single.SetName("cpp_lines_schema");
+	single.GetSignature().AddParameter("file", factory.CreateType(LogicalTypeId::ANY));
+	single.SetBindCallback(LinesBindFunction)
+	    .SetInitGlobalCallback(LinesInitGlobal)
+	    .SetExecCallback(LinesExec)
+	    .SetProjectionPushdown(true)
+	    .AddVirtualColumn(TableFunction::VirtualColumn::FILE_ROW_NUMBER)
+	    .AddCustomVirtualColumn(LINE_PAIR_COLUMN, "line_pair", factory.ParseType("BIGINT"));
+	conn.Register(single);
+	auto multi = MultiFileFunction::Create(factory);
+	multi.SetName("cpp_read_lines_schema")
+	    .SetSingleFileFunction("cpp_lines_schema")
+	    .SetReaderType("Lines")
+	    .SetFileExtension("lines");
+	conn.Register(multi);
+
+	// the schema renames the column, and binds no file: the virtual columns still come from the function
+	const std::string call = "cpp_read_lines_schema(['" + first + "', '" + second +
+	                         "'], schema = map {'line': {name: 'text', type: 'VARCHAR', default_value: NULL}}";
+	REQUIRE(CollectStrings(conn.Execute("SELECT text || ':' || line_pair || ':' || file_row_number FROM " + call +
+	                                    ") ORDER BY text")) ==
+	        std::vector<std::string> {"p is a long line:0:0", "q is a long line:0:1", "x is a long line:0:0",
+	                                  "y is a long line:0:1", "z is a long line:1:2"});
+	REQUIRE(CollectStrings(conn.Execute("SELECT text FROM " + call + ") WHERE line_pair = 1")) ==
+	        std::vector<std::string> {"z is a long line"});
+	// the file_row_number option reads the same virtual column
+	REQUIRE(CollectBigints(
+	            conn.Execute("SELECT count(*) FROM " + call + ", file_row_number = true) WHERE file_row_number < 2")) ==
+	        std::vector<int64_t> {4});
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT no_such_column FROM " + call + ")").Drain(),
+	                    Catch::Contains("no_such_column"));
+
+	std::filesystem::remove_all(directory);
+}
+
 TEST_CASE("Stable C++API: custom virtual columns of a hive-partitioned multi-file scan", "[cpp_api]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
@@ -1952,6 +2001,169 @@ TEST_CASE("Stable C++API: a multi-file scan lets at most max_threads threads int
 	REQUIRE(CollectBigints(conn.Execute("SELECT sum(v)::BIGINT FROM cpp_cap_four('" + glob + "')")) ==
 	        std::vector<int64_t> {FILES * file_sum});
 	REQUIRE(cap_max_local_states <= 4);
+
+	std::filesystem::remove_all(directory);
+}
+
+namespace {
+
+void RegisterHintFunction(Connection &conn, const std::string &name, bool expression_filters,
+                          bool projection_pushdown = true) {
+	auto &factory = conn.GetFactory();
+	auto function = TableFunction::Create(factory);
+	function.SetName(name);
+	function.GetSignature().AddParameter("n", factory.ParseType("BIGINT"));
+	function.SetBindCallback(HintBindFunction)
+	    .SetInitGlobalCallback(HintInitGlobal)
+	    .SetExecCallback(HintExec)
+	    .SetProjectionPushdown(projection_pushdown)
+	    .SetFilterPushdownCallback(HintPushdown)
+	    .SetExpressionFilterPushdown(expression_filters);
+	conn.Register(function);
+}
+
+bool PlanHasFilterOperator(Connection &conn, const std::string &sql) {
+	for (auto &plan : CollectExplainValues(conn.Execute("EXPLAIN " + sql))) {
+		if (plan.find("FILTER") != std::string::npos) {
+			return true;
+		}
+	}
+	return false;
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: expression filters reach the scan of a function that asks for them", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterHintFunction(conn, "cpp_expr_scan", true);
+	RegisterHintFunction(conn, "cpp_plain_scan", false);
+	// Without projection pushdown the function does not read the filters, so the setting has no effect
+	RegisterHintFunction(conn, "cpp_expr_unread", true, false);
+
+	for (std::string predicate :
+	     {"i = 1 OR i > 7", "i IS NOT DISTINCT FROM 3", "i % 3 = 1", "coalesce(nullif(i, 3), -1) = -1",
+	      "list_contains([2, 4, 40], i)", "CAST(i AS VARCHAR) = '5'", "(i = 2 OR i = 9) AND j > 3"}) {
+		INFO(predicate);
+		const auto plain = CollectSortedBigints(conn.Execute("SELECT i FROM cpp_plain_scan(20) WHERE " + predicate));
+		seen_filters.clear();
+		const auto pushed = CollectSortedBigints(conn.Execute("SELECT i FROM cpp_expr_scan(20) WHERE " + predicate));
+		// The function produces every row, so the result is the engine applying the pushed filter
+		REQUIRE(pushed == plain);
+		// The scan was offered the predicate on i as it started
+		REQUIRE_FALSE(seen_filters.empty());
+		bool on_i = false;
+		for (auto &filter : seen_filters) {
+			on_i |= filter.first == 0;
+		}
+		REQUIRE(on_i);
+		REQUIRE_FALSE(PlanHasFilterOperator(conn, "SELECT i FROM cpp_expr_scan(20) WHERE " + predicate));
+		REQUIRE(CollectSortedBigints(conn.Execute("SELECT i FROM cpp_expr_unread(20) WHERE " + predicate)) == plain);
+		REQUIRE(PlanHasFilterOperator(conn, "SELECT i FROM cpp_expr_unread(20) WHERE " + predicate));
+	}
+
+	// A predicate on two columns is not offered: it stays above the scan
+	seen_filters.clear();
+	REQUIRE(CollectSortedBigints(conn.Execute("SELECT i FROM cpp_expr_scan(20) WHERE i + 3 < j AND j < 12")) ==
+	        std::vector<int64_t> {4, 5});
+	REQUIRE(PlanHasFilterOperator(conn, "SELECT i FROM cpp_expr_scan(20) WHERE i + 3 < j"));
+	for (auto &filter : seen_filters) {
+		REQUIRE(filter.second.find("+") == std::string::npos);
+	}
+
+	// A join filter on the column still yields the rows of the join
+	REQUIRE(CollectSortedBigints(conn.Execute("SELECT i FROM cpp_expr_scan(20) JOIN (VALUES (3), (17), (30)) v(x) "
+	                                          "ON i % 20 = x")) == std::vector<int64_t> {3, 17});
+}
+
+TEST_CASE("Stable C++API: a multi-file scan takes over expression filters", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	const auto directory = std::filesystem::temp_directory_path() / "cpp_api_expression_filters";
+	std::filesystem::create_directories(directory);
+	const auto file = (directory / "a.lines").string();
+	std::ofstream(file) << "x is a long line\ny is a long line\nz is a long line\n";
+
+	for (bool expression_filters : {true, false}) {
+		const std::string suffix = expression_filters ? "_expr" : "_plain";
+		auto single = TableFunction::Create(factory);
+		single.SetName("cpp_lines" + suffix);
+		single.GetSignature().AddParameter("file", factory.CreateType(LogicalTypeId::ANY));
+		single.SetBindCallback(LinesBindFunction)
+		    .SetInitGlobalCallback(LinesInitGlobal)
+		    .SetExecCallback(LinesExec)
+		    .SetProjectionPushdown(true)
+		    .SetFilterPushdownCallback(HintPushdown)
+		    .SetExpressionFilterPushdown(expression_filters)
+		    .AddVirtualColumn(TableFunction::VirtualColumn::FILE_ROW_NUMBER);
+		conn.Register(single);
+		auto multi = MultiFileFunction::Create(factory);
+		multi.SetName("cpp_read_lines" + suffix)
+		    .SetSingleFileFunction("cpp_lines" + suffix)
+		    .SetReaderType("Lines")
+		    .SetFileExtension("lines");
+		conn.Register(multi);
+	}
+
+	const std::string predicate = " WHERE line = 'x is a long line' OR line LIKE 'z%'";
+	const auto plain = CollectStrings(
+	    conn.Execute("SELECT line FROM cpp_read_lines_plain('" + file + "')" + predicate + " ORDER BY line"));
+	REQUIRE(plain == std::vector<std::string> {"x is a long line", "z is a long line"});
+	seen_filters.clear();
+	REQUIRE(CollectStrings(conn.Execute("SELECT line FROM cpp_read_lines_expr('" + file + "')" + predicate +
+	                                    " ORDER BY line")) == plain);
+	REQUIRE_FALSE(seen_filters.empty());
+	REQUIRE_FALSE(PlanHasFilterOperator(conn, "SELECT line FROM cpp_read_lines_expr('" + file + "')" + predicate));
+	REQUIRE(PlanHasFilterOperator(conn, "SELECT line FROM cpp_read_lines_plain('" + file + "')" + predicate));
+	// The same for the virtual column, and with a filter on a column the query does not read
+	REQUIRE(CollectStrings(
+	            conn.Execute("SELECT line FROM cpp_read_lines_expr('" + file + "') WHERE file_row_number % 2 = 1")) ==
+	        std::vector<std::string> {"y is a long line"});
+	REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM cpp_read_lines_expr('" + file +
+	                                    "') WHERE line IS NOT DISTINCT FROM 'y is a long line'")) ==
+	        std::vector<int64_t> {1});
+
+	std::filesystem::remove_all(directory);
+}
+
+TEST_CASE("Stable C++API: a multi-file function takes the options of the multi-file reader", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	const auto directory = std::filesystem::temp_directory_path() / "cpp_api_multi_file_options";
+	std::filesystem::create_directories(directory);
+	const auto first = (directory / "a.lines").string();
+	const auto second = (directory / "b.lines").string();
+	std::ofstream(first) << "x is a long line\ny is a long line\n";
+	std::ofstream(second) << "z is a long line\n";
+
+	auto single = TableFunction::Create(factory);
+	single.SetName("cpp_lines_options");
+	single.GetSignature().AddParameter("file", factory.CreateType(LogicalTypeId::ANY));
+	single.SetBindCallback(LinesBindFunction)
+	    .SetInitGlobalCallback(LinesInitGlobal)
+	    .SetExecCallback(LinesExec)
+	    .SetProjectionPushdown(true);
+	conn.Register(single);
+	auto multi = MultiFileFunction::Create(factory);
+	multi.SetName("cpp_read_lines_options").SetSingleFileFunction("cpp_lines_options").SetReaderType("Lines");
+	conn.Register(multi);
+
+	const std::string files = "cpp_read_lines_options(['" + first + "', '" + second + "']";
+	REQUIRE(CollectStrings(
+	            conn.Execute("SELECT line FROM " + files +
+	                         ", bound_schema = {'line': 'VARCHAR'}, hive_partitioning = false) ORDER BY line")) ==
+	        std::vector<std::string> {"x is a long line", "y is a long line", "z is a long line"});
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT line FROM " + files +
+	                                 ", bound_schema = 42, "
+	                                 "hive_partitioning = false)")
+	                        .Drain(),
+	                    Catch::Contains("'bound_schema' expects a non-NULL STRUCT"));
+	REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM " + files + ", maximum_files_for_stats = 2)")) ==
+	        std::vector<int64_t> {3});
 
 	std::filesystem::remove_all(directory);
 }

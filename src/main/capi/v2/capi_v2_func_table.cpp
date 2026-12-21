@@ -691,6 +691,13 @@ static auto CV2TableStats(ClientContext &context, TableFunctionGetStatisticsInpu
 	return result.ToUnique();
 }
 
+//! Accepts a filter expression on a single column of the scan. The function only reads the filters it is offered,
+//! and the engine applies them to what it produces (see CV2DataSourceInitLocal), so an expression it cannot use is
+//! still evaluated. An expression on several columns would become a filter the engine does not apply after the scan.
+static auto CV2TablePushdownExpression(ClientContext &, const LogicalGet &get, Expression &expression) -> bool {
+	return get.GetExpressionColumn(expression).IsValid();
+}
+
 class CV2TablePartitioningInfo {
 public:
 	void *in_user_data = nullptr;
@@ -964,15 +971,9 @@ static auto CV2TableGetVirtualColumns(ClientContext &, optional_ptr<FunctionData
 	return result;
 }
 
-//! Registered for functions that declared virtual columns of their own, which the bind data leads back to: without
-//! bind data none of them is known
-static auto CV2TableGetCustomVirtualColumns(ClientContext &, optional_ptr<FunctionData> bind_data)
-    -> virtual_column_map_t {
+//! The virtual columns a function declared, which it produces for every call
+static auto CV2TableVirtualColumns(const CV2TableFunctionInfo &info) -> virtual_column_map_t {
 	virtual_column_map_t result;
-	if (!bind_data) {
-		return result;
-	}
-	const auto &info = *bind_data->Cast<CV2TableFunctionData>().info;
 	if (info.file_row_number) {
 		result.insert(make_pair(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER,
 		                        TableColumn("file_row_number", LogicalType::BIGINT)));
@@ -984,6 +985,16 @@ static auto CV2TableGetCustomVirtualColumns(ClientContext &, optional_ptr<Functi
 		result.insert(make_pair(CV2_VIRTUAL_COLUMN_START + column.id, TableColumn(column.name, column.type)));
 	}
 	return result;
+}
+
+//! Registered for functions that declared virtual columns of their own, which the bind data leads back to: without
+//! bind data none of them is known
+static auto CV2TableGetCustomVirtualColumns(ClientContext &, optional_ptr<FunctionData> bind_data)
+    -> virtual_column_map_t {
+	if (!bind_data) {
+		return virtual_column_map_t();
+	}
+	return CV2TableVirtualColumns(*bind_data->Cast<CV2TableFunctionData>().info);
 }
 
 static auto CV2TableScanGetTableEntry(optional_ptr<const FunctionData> bind_data) -> optional_ptr<TableCatalogEntry>;
@@ -1123,6 +1134,9 @@ private:
 		if (info.scan.ReadsFilters()) {
 			// The engine applies the filters to what the function produces, so they only need to reach the scan
 			function.filter_pushdown = true;
+			if (info.scan.expression_filter_pushdown) {
+				function.pushdown_expression = CV2TablePushdownExpression;
+			}
 		}
 		if (!info.scan.custom_virtual_columns.empty()) {
 			function.get_virtual_columns = CV2TableGetCustomVirtualColumns;
@@ -1303,8 +1317,9 @@ public:
 				settings.claim_batch = CV2DataSourceClaimBatch;
 			}
 			// a partition stats callback is told which file it describes, and reports none for a file it cannot
-			settings.partition_stats_per_file =
-			    single_file.function_info->Cast<CV2TableFunctionInfo>().partition_stats_cb != nullptr;
+			settings.partition_stats_per_file = single_file_info.partition_stats_cb != nullptr;
+			// the virtual columns a C API function declares are the same for every file it reads
+			settings.virtual_columns = CV2TableVirtualColumns(single_file_info);
 		}
 		if (combine_schema_cb) {
 			if (single_file.function != CV2DataSourceExec || !single_file.function_info) {
@@ -1317,11 +1332,24 @@ public:
 			settings.combine_schema_info = make_shared_ptr<CV2CombineSchemaCallbackInfo>(combine_schema_cb, user_data);
 		}
 		const bool late_materialization = single_file.late_materialization;
+		// the wrapper does not take over callbacks that see the bind data, so this one is set here: it looks at the
+		// scan only, which the multi-file scan applies the filters to in the same way
+		const bool pushdown_expression = single_file.pushdown_expression == CV2TablePushdownExpression;
 		auto function = TableFunctionMultiFileWrapper::CreateFunctionSet(std::move(single_file), name, settings);
 		if (late_materialization) {
 			function.ApplyToFunctions(
 			    [](TableFunction &overload) { overload.get_row_id_columns = CV2MultiFileGetRowIdColumns; });
 		}
+		if (pushdown_expression) {
+			function.ApplyToFunctions(
+			    [](TableFunction &overload) { overload.pushdown_expression = CV2TablePushdownExpression; });
+		}
+		function.ApplyToFunctions([](TableFunction &overload) {
+			// the multi-file reader implements these options for any reader it wraps, which declares them itself
+			overload.GetSignature().ExtendTypedKwargs([](TypedKwargs &options) {
+				options.Add("bound_schema", LogicalType::ANY).Add("maximum_files_for_stats", LogicalType::UBIGINT);
+			});
+		});
 		return function;
 	}
 
@@ -1459,6 +1487,12 @@ DUCKDB_V2_ERROR duckdb_v2_table_function_set_late_materialization(duckdb_v2_tabl
                                                                   duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(function);
 	return WithErrorHandler(err, [&]() { Convert(function)->info.late_materialization = enable; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_set_expression_filter_pushdown(duckdb_v2_table_function_handle function,
+                                                                        bool enable, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() { Convert(function)->info.scan.expression_filter_pushdown = enable; });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_table_function_add_virtual_column(duckdb_v2_table_function_handle function,

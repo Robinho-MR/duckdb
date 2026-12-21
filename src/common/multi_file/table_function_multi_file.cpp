@@ -615,11 +615,17 @@ static shared_ptr<FunctionData> GetFileBindData(const MultiFileBindData &bind_da
 
 void TableFunctionMultiFileWrapper::GetVirtualColumns(ClientContext &context, MultiFileBindData &bind_data,
                                                       virtual_column_map_t &result) {
+	// the virtual columns of the scan are those the wrapped function can produce for a file of it
+	auto file_bind_data = GetFileBindData(bind_data);
+	if (!file_bind_data) {
+		// no file is bound: what the function produces for any file is all there is to go by
+		for (auto &entry : settings.virtual_columns) {
+			result.insert(entry);
+		}
+	}
 	if (!function.get_virtual_columns) {
 		return;
 	}
-	// the virtual columns of the scan are those the wrapped function can produce for a file of it
-	auto file_bind_data = GetFileBindData(bind_data);
 	for (auto &entry : function.get_virtual_columns(context, file_bind_data.get())) {
 		result.insert(entry);
 	}
