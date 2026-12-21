@@ -2045,6 +2045,8 @@ TEST_CASE("Stable C++API: expression filters reach the scan of a function that a
 	RegisterHintFunction(conn, "cpp_plain_scan", false);
 	// Without projection pushdown the function does not read the filters, so the setting has no effect
 	RegisterHintFunction(conn, "cpp_expr_unread", true, false);
+	// The same rows in a table, whose scan also takes expression filters
+	conn.Execute("CREATE TABLE cpp_expr_native AS SELECT range AS i, 2 * range AS j FROM range(20)").Drain();
 
 	for (std::string predicate :
 	     {"i = 1 OR i > 7", "i IS NOT DISTINCT FROM 3", "i % 3 = 1", "coalesce(nullif(i, 3), -1) = -1",
@@ -2062,7 +2064,13 @@ TEST_CASE("Stable C++API: expression filters reach the scan of a function that a
 			on_i |= filter.first == 0;
 		}
 		REQUIRE(on_i);
-		REQUIRE_FALSE(PlanHasFilterOperator(conn, "SELECT i FROM cpp_expr_scan(20) WHERE " + predicate));
+		// The plan is that of a table: the engine keeps an OR above the optional filter it pushes
+		REQUIRE(CollectSortedBigints(conn.Execute("SELECT i FROM cpp_expr_native WHERE " + predicate)) == plain);
+		const bool table_keeps_filter = PlanHasFilterOperator(conn, "SELECT i FROM cpp_expr_native WHERE " + predicate);
+		REQUIRE(table_keeps_filter ==
+		        (predicate.find(" OR ") != std::string::npos || predicate.find("list_contains") != std::string::npos));
+		REQUIRE(PlanHasFilterOperator(conn, "SELECT i FROM cpp_expr_scan(20) WHERE " + predicate) ==
+		        table_keeps_filter);
 		REQUIRE(CollectSortedBigints(conn.Execute("SELECT i FROM cpp_expr_unread(20) WHERE " + predicate)) == plain);
 		REQUIRE(PlanHasFilterOperator(conn, "SELECT i FROM cpp_expr_unread(20) WHERE " + predicate));
 	}
