@@ -221,6 +221,10 @@ struct TableFunctionMultiFileSettings {
 	bool reports_bytes_scanned = false;
 	//! Whether the function only produces the rows that TableFunctionFileInitInput::deletion_filter selects
 	bool supports_deletion_filter = false;
+	//! The virtual columns the function produces for ANY file, whatever its bind data. A scan that binds no file (e.g.
+	//! with an explicit "schema") offers these, as it has no bind data to ask get_virtual_columns with. A virtual
+	//! column that only some files have does not belong here
+	virtual_column_map_t virtual_columns;
 };
 
 //! The function info of a multi-file wrapper - holds the single-file function that is wrapped
