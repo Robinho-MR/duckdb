@@ -234,3 +234,45 @@ functions:
         description: Optional. On failure, receives an opaque info handle the caller must destroy via
           error_info_destroy.
     return_type: ERROR
+
+  data_chunk_slice:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-21"]
+    description: |
+      Keeps only the selected rows of a data chunk, in the order of the selection, without copying their values.
+
+      Row `i` of the chunk afterwards is row `sel[i]` of the chunk before, for `count` rows; the chunk's size becomes
+      `count`. Every vector of the chunk is sliced, and the vectors borrowed from it beforehand with
+      `[[data_chunk_get_vector]]` are the sliced vectors: a FLAT vector becomes a DICTIONARY vector over its old values,
+      and a vector that already was a dictionary refers to its values through the combined selection. A chunk can be
+      sliced again.
+
+      The values are not copied, so the vectors must not be written to after a slice: until the chunk is cleared with
+      `[[data_chunk_clear]]`, or, for the output chunk of an exec callback, until the next call of that callback. The
+      exec callback of a table function may slice the output chunk the engine lends it, e.g. to drop the rows a
+      predicate rules out after filling it.
+
+      Fails with `ERROR_INPUT_INVALID` for an index that is not below the size of the chunk, for a `count` above it, and
+      for a chunk whose vectors are not all of its size.
+    role: method
+    belongs_to: data_chunk
+    parameters:
+      chunk:
+        type: data_chunk
+        description: The chunk to slice.
+      sel:
+        type: sel
+        indirection: 1
+        const: true
+        kind: IN
+        description: The rows to keep, `count` of them. Borrowed and copied. May be null when `count` is 0.
+      count:
+        type: idx
+        description: The number of rows to keep.
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          error_info_destroy.
+    return_type: ERROR

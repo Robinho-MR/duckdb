@@ -1,5 +1,9 @@
 #include "test_capi_v2.hpp"
 
+#include <cstring>
+#include <string>
+#include <vector>
+
 namespace test_capi_v2 {
 // ---------------------------------------------------------------------------
 // V2 data_chunk + vector tests — the read surface for row data.
@@ -1403,6 +1407,273 @@ TEST_CASE("V2: data_chunk_clear empties a chunk for reuse", "[capi_v2][data_chun
 
 	REQUIRE(duckdb_v2_data_chunk_clear(nullptr, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 	duckdb_v2_data_chunk_destroy(&chunk);
+}
+
+// ===========================================================================
+// data_chunk_slice
+// ===========================================================================
+
+namespace {
+
+//! Every value of every column of a chunk, rendered row by row: "NULL" for NULL
+std::vector<std::vector<std::string>> SliceRows(duckdb_v2_data_chunk_handle chunk) {
+	idx_t size = 0;
+	idx_t columns = 0;
+	REQUIRE(duckdb_v2_data_chunk_get_size(chunk, &size, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_chunk_get_vector_count(chunk, &columns, nullptr) == DUCKDB_V2_ERROR_NONE);
+	std::vector<std::vector<std::string>> rows(size);
+	for (idx_t c = 0; c < columns; c++) {
+		duckdb_v2_vector_handle vector = nullptr;
+		REQUIRE(duckdb_v2_data_chunk_get_vector(chunk, c, &vector, nullptr) == DUCKDB_V2_ERROR_NONE);
+		for (idx_t row = 0; row < size; row++) {
+			duckdb_v2_value_handle value = nullptr;
+			REQUIRE(duckdb_v2_vector_get_value(vector, row, &value, nullptr) == DUCKDB_V2_ERROR_NONE);
+			bool is_null = false;
+			REQUIRE(duckdb_v2_value_is_null(value, &is_null, nullptr) == DUCKDB_V2_ERROR_NONE);
+			rows[row].push_back(is_null ? "NULL" : Render(value));
+			duckdb_v2_value_destroy(&value);
+		}
+	}
+	return rows;
+}
+
+std::vector<std::vector<std::string>> Pick(const std::vector<std::vector<std::string>> &rows,
+                                           const std::vector<duckdb_v2_sel_t> &sel) {
+	std::vector<std::vector<std::string>> result;
+	for (auto index : sel) {
+		result.push_back(rows[index]);
+	}
+	return result;
+}
+
+} // namespace
+
+TEST_CASE("V2: data_chunk_slice keeps the selected rows of every vector", "[capi_v2][data_chunk]") {
+	EnvFixture fx;
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(Query(fx.conn,
+	              "SELECT i, CASE WHEN i = 3 THEN NULL ELSE repeat('long string ', i::INTEGER) END AS s, "
+	              "[i, i + 1] AS l, {'a': i, 'b': 'v' || i} AS st, [[i], []] AS ll FROM range(6) t(i)",
+	              &result) == DUCKDB_V2_ERROR_NONE);
+	auto chunk = StepChunk(result);
+	REQUIRE(chunk != nullptr);
+	const auto before = SliceRows(chunk);
+	REQUIRE(before.size() == 6);
+	duckdb_v2_vector_handle first = nullptr;
+	REQUIRE(duckdb_v2_data_chunk_get_vector(chunk, 0, &first, nullptr) == DUCKDB_V2_ERROR_NONE);
+
+	// the rows of the selection, in its order, also through a vector borrowed before the slice
+	const std::vector<duckdb_v2_sel_t> sel {5, 0, 3, 3};
+	REQUIRE(duckdb_v2_data_chunk_slice(chunk, sel.data(), sel.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(SliceRows(chunk) == Pick(before, sel));
+	idx_t size = 0;
+	REQUIRE(duckdb_v2_vector_get_size(first, &size, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(size == 4);
+	DUCKDB_V2_VECTOR_TYPE vector_type = DUCKDB_V2_VECTOR_TYPE_OTHER;
+	REQUIRE(duckdb_v2_vector_get_vector_type(first, &vector_type, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(vector_type == DUCKDB_V2_VECTOR_TYPE_DICTIONARY);
+	// the values are shared with what the chunk held: a sliced vector cannot be written
+	void *data = nullptr;
+	REQUIRE(duckdb_v2_vector_get_data_mutable(first, &data, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+
+	// a slice of a slice selects through both
+	const std::vector<duckdb_v2_sel_t> again {2, 0};
+	REQUIRE(duckdb_v2_data_chunk_slice(chunk, again.data(), again.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(SliceRows(chunk) == Pick(before, {3, 5}));
+
+	// indices and counts past the chunk are refused, and leave it as it was
+	const std::vector<duckdb_v2_sel_t> past_end {0, 2};
+	duckdb_v2_error_info_handle err = nullptr;
+	REQUIRE(duckdb_v2_data_chunk_slice(chunk, past_end.data(), past_end.size(), &err) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_error_info_destroy(&err);
+	const std::vector<duckdb_v2_sel_t> too_many {0, 1, 0};
+	REQUIRE(duckdb_v2_data_chunk_slice(chunk, too_many.data(), too_many.size(), nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_data_chunk_slice(chunk, nullptr, 1, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_data_chunk_slice(nullptr, again.data(), 1, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(SliceRows(chunk) == Pick(before, {3, 5}));
+
+	// no rows
+	REQUIRE(duckdb_v2_data_chunk_slice(chunk, nullptr, 0, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_chunk_get_size(chunk, &size, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(size == 0);
+	duckdb_v2_data_chunk_destroy(&chunk);
+	duckdb_v2_result_destroy(&result);
+}
+
+TEST_CASE("V2: data_chunk_slice of a constant vector", "[capi_v2][data_chunk]") {
+	EnvFixture fx;
+	auto integer = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
+	duckdb_v2_logical_type_handle types[] = {integer, integer};
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	REQUIRE(duckdb_v2_data_chunk_create(fx.factory, types, 2, &chunk, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_vector_handle constant = nullptr;
+	duckdb_v2_vector_handle flat = nullptr;
+	REQUIRE(duckdb_v2_data_chunk_get_vector(chunk, 0, &constant, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_chunk_get_vector(chunk, 1, &flat, nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto value = MakeValueFromText(fx.factory, integer, "42");
+	REQUIRE(duckdb_v2_vector_make_constant(constant, value, 5, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_value_destroy(&value);
+	REQUIRE(duckdb_v2_vector_set_size(flat, 5, nullptr) == DUCKDB_V2_ERROR_NONE);
+	void *data = nullptr;
+	REQUIRE(duckdb_v2_vector_get_data_mutable(flat, &data, nullptr) == DUCKDB_V2_ERROR_NONE);
+	for (int32_t i = 0; i < 5; i++) {
+		static_cast<int32_t *>(data)[i] = 10 * i;
+	}
+	REQUIRE(duckdb_v2_vector_set_null(flat, 2, nullptr) == DUCKDB_V2_ERROR_NONE);
+	const auto before = SliceRows(chunk);
+	REQUIRE(before.size() == 5);
+
+	const std::vector<duckdb_v2_sel_t> sel {4, 2, 1};
+	REQUIRE(duckdb_v2_data_chunk_slice(chunk, sel.data(), sel.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(SliceRows(chunk) == Pick(before, sel));
+	DUCKDB_V2_VECTOR_TYPE vector_type = DUCKDB_V2_VECTOR_TYPE_OTHER;
+	REQUIRE(duckdb_v2_vector_get_vector_type(constant, &vector_type, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(vector_type == DUCKDB_V2_VECTOR_TYPE_CONSTANT);
+	REQUIRE(duckdb_v2_vector_get_vector_type(flat, &vector_type, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(vector_type == DUCKDB_V2_VECTOR_TYPE_DICTIONARY);
+
+	// a cleared chunk is writable again
+	REQUIRE(duckdb_v2_data_chunk_clear(chunk, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vector_get_data_mutable(flat, &data, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_data_chunk_destroy(&chunk);
+	duckdb_v2_logical_type_destroy(&integer);
+}
+
+TEST_CASE("V2: data_chunk_slice refuses vectors of other sizes", "[capi_v2][data_chunk]") {
+	EnvFixture fx;
+	auto integer = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
+	duckdb_v2_logical_type_handle types[] = {integer, integer};
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	REQUIRE(duckdb_v2_data_chunk_create(fx.factory, types, 2, &chunk, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_vector_handle first = nullptr;
+	duckdb_v2_vector_handle second = nullptr;
+	REQUIRE(duckdb_v2_data_chunk_get_vector(chunk, 0, &first, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_chunk_get_vector(chunk, 1, &second, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vector_set_size(first, 4, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vector_set_size(second, 2, nullptr) == DUCKDB_V2_ERROR_NONE);
+	const duckdb_v2_sel_t sel[] = {0};
+	REQUIRE(duckdb_v2_data_chunk_slice(chunk, sel, 1, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_data_chunk_destroy(&chunk);
+	duckdb_v2_logical_type_destroy(&integer);
+}
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// slice_probe(): rows (i BIGINT, s VARCHAR) for i in [0, SLICE_PROBE_ROWS), of which its exec callback keeps those with
+// i % 3 = 0 by slicing the output chunk it filled.
+// ---------------------------------------------------------------------------
+
+constexpr int64_t SLICE_PROBE_ROWS = 10000;
+
+struct SliceProbeGlobal {
+	int64_t position = 0;
+};
+
+void SliceProbeBindCb(duckdb_v2_function_bind_info_handle, duckdb_v2_table_function_bind_info_handle result,
+                      duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_factory_handle factory = nullptr;
+	duckdb_v2_context_get_factory(context, &factory, nullptr);
+	auto bigint = MakeType(factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
+	auto varchar = MakeType(factory, DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+	duckdb_v2_table_function_bind_add_result_column(result, "i", 1, bigint, err);
+	duckdb_v2_table_function_bind_add_result_column(result, "s", 1, varchar, err);
+	duckdb_v2_logical_type_destroy(&bigint);
+	duckdb_v2_logical_type_destroy(&varchar);
+}
+
+void SliceProbeInitGlobalCb(duckdb_v2_data_source_init_global_info_handle info, duckdb_v2_context_handle,
+                            duckdb_v2_error_info_handle *err) {
+	duckdb_v2_opaque state = {new SliceProbeGlobal(), [](void *p) { delete static_cast<SliceProbeGlobal *>(p); },
+	                          nullptr};
+	duckdb_v2_data_source_init_global_set_global_state(info, &state, err);
+}
+
+void SliceProbeExecCb(duckdb_v2_data_source_exec_info_handle info, duckdb_v2_context_handle,
+                      duckdb_v2_error_info_handle *err) {
+	void *global_ptr = nullptr;
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	idx_t capacity = 0;
+	if (duckdb_v2_data_source_exec_get_global_state(info, &global_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_exec_get_output_chunk(info, &chunk, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_chunk_get_capacity(chunk, &capacity, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &global = *static_cast<SliceProbeGlobal *>(global_ptr);
+	duckdb_v2_vector_handle numbers = nullptr;
+	duckdb_v2_vector_handle strings = nullptr;
+	duckdb_v2_data_chunk_get_vector(chunk, 0, &numbers, err);
+	duckdb_v2_data_chunk_get_vector(chunk, 1, &strings, err);
+	// a batch that keeps no row at all must not end the scan: keep going until a batch keeps one or the rows run out
+	while (global.position < SLICE_PROBE_ROWS) {
+		const auto produced = std::min<int64_t>(SLICE_PROBE_ROWS - global.position, static_cast<int64_t>(capacity));
+		void *raw = nullptr;
+		if (duckdb_v2_vector_get_data_mutable(numbers, &raw, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		std::vector<duckdb_v2_sel_t> keep;
+		for (int64_t row = 0; row < produced; row++) {
+			const auto value = global.position + row;
+			static_cast<int64_t *>(raw)[row] = value;
+			auto text = "a string that is not inlined " + std::to_string(value);
+			if (V2VectorAssignString(strings, static_cast<idx_t>(row), text.data(), text.size(), err) !=
+			    DUCKDB_V2_ERROR_NONE) {
+				return;
+			}
+			if (value % 3 == 0) {
+				keep.push_back(static_cast<duckdb_v2_sel_t>(row));
+			}
+		}
+		global.position += produced;
+		duckdb_v2_vector_set_size(numbers, static_cast<idx_t>(produced), err);
+		duckdb_v2_vector_set_size(strings, static_cast<idx_t>(produced), err);
+		if (!keep.empty()) {
+			duckdb_v2_data_chunk_slice(chunk, keep.data(), keep.size(), err);
+			return;
+		}
+	}
+	duckdb_v2_vector_set_size(numbers, 0, err);
+	duckdb_v2_vector_set_size(strings, 0, err);
+}
+
+//! The single value a query returns, rendered
+std::string SliceQuery(duckdb_v2_connection_handle conn, std::string_view sql) {
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(Query(conn, sql, &result) == DUCKDB_V2_ERROR_NONE);
+	auto chunk = StepChunk(result);
+	REQUIRE(chunk != nullptr);
+	auto rows = SliceRows(chunk);
+	duckdb_v2_data_chunk_destroy(&chunk);
+	duckdb_v2_result_destroy(&result);
+	REQUIRE(rows.size() == 1);
+	return rows[0][0];
+}
+
+} // namespace
+
+TEST_CASE("V2: a table function slices the output chunk it filled", "[capi_v2][data_chunk]") {
+	EnvFixture fx;
+	duckdb_v2_table_function_handle function = nullptr;
+	REQUIRE(TestCreateTable(fx.factory, &function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	std::string_view name = "slice_probe";
+	REQUIRE(duckdb_v2_table_function_set_name(function, name.data(), name.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(function, SliceProbeBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_init_global_callback(TestSourceOf(function), SliceProbeInitGlobalCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_exec_callback(TestSourceOf(function), SliceProbeExecCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(TestRegisterTable(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	TestDestroyTable(&function);
+
+	// several batches, also ones that keep no row; the strings survive the slice
+	REQUIRE(SliceQuery(fx.conn, "SELECT count(*) FROM slice_probe()") == "3334");
+	REQUIRE(SliceQuery(fx.conn, "SELECT sum(i) FROM slice_probe()") == std::to_string(3 * (3333 * 3334 / 2)));
+	REQUIRE(SliceQuery(fx.conn, "SELECT count(*) FROM slice_probe() WHERE s = 'a string that is not inlined ' || i "
+	                            "AND i % 3 = 0") == "3334");
+	REQUIRE(
+	    SliceQuery(fx.conn, "SELECT list(i ORDER BY i) FROM (SELECT i FROM slice_probe() ORDER BY i DESC LIMIT 2)") ==
+	    "[9996, 9999]");
 }
 
 } // namespace test_capi_v2
