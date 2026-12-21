@@ -1,0 +1,125 @@
+# name: test/sql/multi_file/multi_file_file_values_topn.test
+# description: Test that a Top-N reads first the files whose statistics hold its first rows, and skips the others
+# group: [multi_file]
+
+require parquet
+
+statement ok
+PRAGMA threads=1
+
+# files opened ahead of the scan are opened before the Top-N has rows to skip them with
+statement ok
+SET read_ahead_depth = 0
+
+statement ok
+COPY (SELECT i, 'a' || i AS s, i::DOUBLE AS d FROM range(10) t(i)) TO '{TEST_DIR}/topn_files_1.parquet'
+
+statement ok
+COPY (SELECT i + 10 AS i, 'b' || i AS s, CASE WHEN i = 0 THEN 'NaN'::DOUBLE ELSE (i + 10)::DOUBLE END AS d
+      FROM range(10) t(i)) TO '{TEST_DIR}/topn_files_2.parquet'
+
+statement ok
+COPY (SELECT i + 20 AS i, 'c' || i AS s, (i + 20)::DOUBLE AS d FROM range(10) t(i)) TO '{TEST_DIR}/topn_files_3.parquet'
+
+statement ok
+SET VARIABLE topn_schema = MAP {
+	'i': {name: 'i', type: 'BIGINT', default_value: NULL},
+	's': {name: 's', type: 'VARCHAR', default_value: NULL},
+	'd': {name: 'd', type: 'DOUBLE', default_value: NULL}
+}
+
+# the files are listed with the middle one first
+statement ok
+SET VARIABLE topn_files = [
+	{'filename': '{TEST_DIR}/topn_files_2.parquet',
+	 'column_statistics': MAP {'i': MAP {'min': '10', 'max': '19'}, 's': MAP {'min': 'b0', 'max': 'b9'},
+	                           'd': MAP {'min': '11', 'max': '19', 'has_nan': 'true'}}},
+	{'filename': '{TEST_DIR}/topn_files_1.parquet',
+	 'column_statistics': MAP {'i': MAP {'min': '0', 'max': '9'}, 's': MAP {'min': 'a0', 'max': 'a9'},
+	                           'd': MAP {'min': '0', 'max': '9', 'has_nan': 'false'}}},
+	{'filename': '{TEST_DIR}/topn_files_3.parquet',
+	 'column_statistics': MAP {'i': MAP {'min': '20', 'max': '29'}, 's': MAP {'min': 'c0', 'max': 'c9'},
+	                           'd': MAP {'min': '20', 'max': '29', 'has_nan': 'false'}}}
+]
+
+statement ok
+CREATE MACRO topn_scan() AS TABLE
+SELECT * FROM read_parquet(getvariable('topn_files'), schema = getvariable('topn_schema'))
+
+# without an order, the files are read as they are listed
+query I
+SELECT i FROM topn_scan() LIMIT 3
+----
+10
+11
+12
+
+# a descending Top-N reads the file with the highest max first, and skips the others
+query II
+EXPLAIN ANALYZE SELECT i FROM topn_scan() ORDER BY i DESC LIMIT 1
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 1\s.*Total Files Skipped: 2.*
+
+query I
+SELECT i FROM topn_scan() ORDER BY i DESC LIMIT 2
+----
+29
+28
+
+# an ascending one the file with the lowest min
+query II
+EXPLAIN ANALYZE SELECT i FROM topn_scan() ORDER BY i LIMIT 1
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 1\s.*Total Files Skipped: 2.*
+
+query I
+SELECT i FROM topn_scan() ORDER BY i LIMIT 2
+----
+0
+1
+
+# string bounds order the files too
+query II
+EXPLAIN ANALYZE SELECT s FROM topn_scan() ORDER BY s DESC LIMIT 1
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 1\s.*Total Files Skipped: 2.*
+
+query I
+SELECT s FROM topn_scan() ORDER BY s DESC LIMIT 1
+----
+c9
+
+# NaN orders above every other value: the file that holds NaN comes first
+query II
+EXPLAIN ANALYZE SELECT d FROM topn_scan() ORDER BY d DESC LIMIT 1
+----
+analyzed_plan	<REGEX>:.*Total Files Read: 1\s.*Total Files Skipped: 2.*
+
+query I
+SELECT d FROM topn_scan() ORDER BY d DESC LIMIT 2
+----
+nan
+29.0
+
+query I
+SELECT d FROM topn_scan() ORDER BY d LIMIT 2
+----
+0.0
+1.0
+
+# a scan that reads the file_index keeps the order of the files, as the index identifies a file
+query II
+SELECT i, file_index FROM read_parquet(getvariable('topn_files'), schema = getvariable('topn_schema')) ORDER BY i DESC LIMIT 1
+----
+29	2
+
+query II
+SELECT i, file_index FROM read_parquet(getvariable('topn_files'), schema = getvariable('topn_schema')) ORDER BY i LIMIT 1
+----
+0	1
+
+# with NULLS FIRST, the rows of a file are not ordered by its bounds
+query I
+SELECT i FROM topn_scan() ORDER BY i DESC NULLS FIRST LIMIT 1
+----
+29
