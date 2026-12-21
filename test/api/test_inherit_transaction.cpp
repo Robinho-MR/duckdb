@@ -373,3 +373,27 @@ TEST_CASE("Test that an inheriting connection starts with the search path of its
 	result = con.Query("SELECT * FROM sql_in_bind('SELECT i FROM tbl')");
 	REQUIRE(CHECK_COLUMN(result, 0, {"1"}));
 }
+
+TEST_CASE("Test that an inheriting connection starts with the settings and variables of its source",
+          "[api][transaction]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	RegisterFunctions(con);
+	REQUIRE_NO_FAIL(con.Query("SET VARIABLE v = 42"));
+	auto result = con.Query("SELECT * FROM sql_in_bind('SELECT getvariable(''v'')')");
+	REQUIRE(CHECK_COLUMN(result, 0, {"42"}));
+
+	REQUIRE_NO_FAIL(con.Query("SET SESSION default_order = 'DESC'"));
+	result = con.Query("SELECT * FROM sql_in_bind('SELECT current_setting(''default_order'')')");
+	REQUIRE(CHECK_COLUMN(result, 0, {"DESC"}));
+	result =
+	    con.Query("SELECT * FROM sql_in_bind('SELECT string_agg(i::VARCHAR, '','' ORDER BY i) FROM range(3) t(i)')");
+	REQUIRE(CHECK_COLUMN(result, 0, {"2,1,0"}));
+
+	// changes made by the inheriting connection leave the source alone
+	REQUIRE_NO_FAIL(con.Query("SELECT * FROM sql_in_bind('SET VARIABLE v = 7')"));
+	REQUIRE_NO_FAIL(con.Query("SELECT * FROM sql_in_bind('SET SESSION default_order = ''ASC''')"));
+	RequireValue(con, "SELECT getvariable('v')::BIGINT", 42);
+	result = con.Query("SELECT current_setting('default_order')");
+	REQUIRE(CHECK_COLUMN(result, 0, {"DESC"}));
+}
