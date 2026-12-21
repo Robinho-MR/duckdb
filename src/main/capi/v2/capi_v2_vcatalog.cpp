@@ -4045,6 +4045,64 @@ void CV2VCatalogWriteStage::InitializeCopy(ClientContext &context, CopyToFileTar
 	target.bind_data = function.copy_to_bind(context, input, names, types);
 }
 
+//! Fails the statement on a NULL in a column of the table declared NOT NULL, before the rows reach the backing store
+class PhysicalVCatalogVerifyNotNull final : public PhysicalOperator {
+public:
+	//! A column of the input to check, and the name of the table column it is written to
+	struct Check {
+		idx_t input_column;
+		Identifier name;
+	};
+
+	PhysicalVCatalogVerifyNotNull(PhysicalPlan &physical_plan, vector<LogicalType> types, idx_t estimated_cardinality,
+	                              string table_name, vector<Check> checks)
+	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, std::move(types), estimated_cardinality),
+	      table_name(std::move(table_name)), checks(std::move(checks)) {
+	}
+
+	string table_name;
+	vector<Check> checks;
+
+	OperatorResultType Execute(ExecutionContext &context, DataChunk &input, DataChunk &chunk, GlobalOperatorState &,
+	                           OperatorState &) const override {
+		for (auto &check : checks) {
+			if (VectorOperations::HasNull(input.data[check.input_column])) {
+				throw ConstraintException("NOT NULL constraint failed: %s.%s", SQLIdentifier(table_name),
+				                          SQLIdentifier(check.name));
+			}
+		}
+		chunk.Reference(input);
+		return OperatorResultType::NEED_MORE_INPUT;
+	}
+
+	bool ParallelOperator() const override {
+		return true;
+	}
+
+	string GetName() const override {
+		return "VCATALOG_VERIFY_NOT_NULL";
+	}
+};
+
+//! `plan`, checked for NULLs in the columns of `table` declared NOT NULL that `source_columns` writes to `columns`
+static PhysicalOperator &VerifyNotNull(PhysicalPlanGenerator &planner, const CV2VCatalogTable &table,
+                                       PhysicalOperator &plan, const vector<idx_t> &columns,
+                                       const vector<idx_t> &source_columns) {
+	vector<PhysicalVCatalogVerifyNotNull::Check> checks;
+	for (idx_t i = 0; i < columns.size(); i++) {
+		if (table.IsColumnNotNull(columns[i])) {
+			checks.push_back({source_columns[i], table.GetColumn(LogicalIndex(columns[i])).Name()});
+		}
+	}
+	if (checks.empty()) {
+		return plan;
+	}
+	auto &verify = planner.Make<PhysicalVCatalogVerifyNotNull>(plan.GetTypes(), plan.estimated_cardinality,
+	                                                           table.name.GetIdentifierName(), std::move(checks));
+	verify.children.push_back(plan);
+	return verify;
+}
+
 void CV2VirtualCatalog::CheckModifiable(const char *statement) const {
 	if (!definition.modify_begin_cb || !definition.modify_sink_cb) {
 		throw NotImplementedException("%s is not supported in %s databases", statement, definition.name);
@@ -4118,6 +4176,18 @@ PhysicalOperator &CV2VirtualCatalog::PlanInsert(ClientContext &context, Physical
 		throw InternalException("INSERT into a vcatalog table without a child plan");
 	}
 	auto &table = op.table.Cast<CV2VCatalogTable>();
+	vector<idx_t> columns;
+	vector<idx_t> source_columns;
+	auto &left_out = op.storage_filled_columns;
+	for (auto &column : table.GetColumns().Physical()) {
+		// A column the statement leaves out and the backing store fills in is not sent
+		if (std::find(left_out.begin(), left_out.end(), column.Physical()) != left_out.end()) {
+			continue;
+		}
+		columns.push_back(column.Logical().index);
+		source_columns.push_back(column.Physical().index);
+	}
+	auto &input = VerifyNotNull(planner, table, *plan, columns, source_columns);
 	auto write_stage = PlanWriteFiles(context, table.schema.Cast<CV2VCatalogSchema>(), table, nullptr, table.name);
 	auto &result = planner
 	                   .Make<PhysicalVCatalogModify>(op.types, op.estimated_cardinality, *this,
@@ -4137,22 +4207,15 @@ PhysicalOperator &CV2VirtualCatalog::PlanInsert(ClientContext &context, Physical
 			names.push_back(column.Name());
 		}
 		result.AttachWriteStage(
-		    PlanWriteStage(context, planner, *write_stage, table.name, names, *plan, result.inline_rows));
+		    PlanWriteStage(context, planner, *write_stage, table.name, names, input, result.inline_rows));
 		return result;
 	}
 	SetReturning(result, op.return_chunk);
-	auto &left_out = op.storage_filled_columns;
-	for (auto &column : table.GetColumns().Physical()) {
-		// A column the statement leaves out and the backing store fills in is not sent
-		if (std::find(left_out.begin(), left_out.end(), column.Physical()) != left_out.end()) {
-			continue;
-		}
-		result.columns.push_back(column.Logical().index);
-		result.source_columns.push_back(column.Physical().index);
-	}
+	result.columns = std::move(columns);
+	result.source_columns = std::move(source_columns);
 	result.preserve_order = PhysicalPlanGenerator::PreserveInsertionOrder(context, *plan);
 	result.use_batch_index = PhysicalPlanGenerator::UseBatchIndex(context, *plan);
-	result.children.push_back(*plan);
+	result.children.push_back(input);
 	return result;
 }
 
@@ -4254,7 +4317,7 @@ PhysicalOperator &CV2VirtualCatalog::PlanUpdate(ClientContext &context, Physical
 	}
 	// The binder appends the row identity as the last columns, with the values the scan read
 	result.identity_columns = TrailingColumns(plan, table.GetRowIdColumns().size());
-	result.children.push_back(plan);
+	result.children.push_back(VerifyNotNull(planner, table, plan, result.columns, result.source_columns));
 	return result;
 }
 

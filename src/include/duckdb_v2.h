@@ -27904,7 +27904,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_add_column(
  * Declares a column of the table being built `NOT NULL`.
  *
  * DuckDB reports the column as not nullable, e.g. in `DESCRIBE`. It does not check the rows the scan function produces
- * against it. Fails if the index is out of bounds. Declaring a column twice has no further effect.
+ * against it, but it does check the rows an `INSERT`, an `UPDATE` assigning the column or a `MERGE INTO` writes: a NULL
+ * fails the statement with `NOT NULL constraint failed: <table>.<column>` before the row reaches the modify callbacks
+ * or the write stage. Fails if the index is out of bounds. Declaring a column twice has no further effect.
  *
  * history:
  * - unstable: v2.1.0
