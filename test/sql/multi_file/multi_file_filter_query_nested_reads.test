@@ -1,0 +1,23 @@
+# name: test/sql/multi_file/multi_file_filter_query_nested_reads.test
+# description: Test filter queries that scan a file while a scan with few threads opens many files
+# group: [multi_file]
+
+require parquet
+
+statement ok
+COPY (SELECT i a FROM range(10) t(i)) TO '{TEST_DIR}/filter_query_nested_reads.parquet'
+
+statement ok
+SET VARIABLE filter_query_nested_files = (SELECT list({'filename': '{TEST_DIR}/filter_query_nested_reads.parquet', 'filter_query': 'SELECT a::BIGINT, a::BIGINT + 1, NULL::BIT FROM read_parquet(''{TEST_DIR}/filter_query_nested_reads.parquet'') WHERE a % 2 = 0'}) FROM range(2050))
+
+loop threads 1 4
+
+statement ok
+SET threads={threads}
+
+query I
+SELECT count(*) FROM read_parquet(getvariable('filter_query_nested_files'))
+----
+10250
+
+endloop

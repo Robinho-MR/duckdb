@@ -1,12 +1,62 @@
 #include "duckdb/main/capi_v2/capi_v2_internal.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/extension_type_info.hpp"
+#include "duckdb/function/type_constructor.hpp"
 #include "duckdb/parser/parsed_data/create_type_info.hpp"
 
 namespace duckdb::capiv2 {
 
+//! What the constructor of a custom type with parameters or a bind callback binds with
+class CV2CustomTypeInfo final : public TypeConstructorInfo {
+public:
+	CV2CustomTypeInfo(duckdb_v2_custom_type_bind_callback_fn bind_cb, shared_ptr<CV2UserData> user_data)
+	    : bind_cb(bind_cb), user_data(std::move(user_data)) {
+	}
+
+	duckdb_v2_custom_type_bind_callback_fn bind_cb;
+	shared_ptr<CV2UserData> user_data;
+};
+
+//! The type carries the values of its parameters as modifiers, which also print as NAME(value, ...)
+static LogicalType BindCustomType(BindLogicalTypeInput &input) {
+	auto result = input.base_type;
+	if (!input.modifiers.empty()) {
+		auto info = make_uniq<ExtensionTypeInfo>();
+		for (auto &modifier : input.modifiers) {
+			info->modifiers.emplace_back(modifier.GetValue());
+		}
+		result = result.WithExtensionInfo(std::move(info));
+	}
+	D_ASSERT(input.constructor_info);
+	auto &custom = input.constructor_info->Cast<CV2CustomTypeInfo>();
+	if (custom.bind_cb) {
+		auto user_data = custom.user_data ? custom.user_data->GetData() : nullptr;
+		InvokeWithErrorSlot(
+		    [&](duckdb_v2_error_info_handle *err) { custom.bind_cb(ConvertBorrowed(result), user_data, err); });
+	}
+	return result;
+}
+
 class CV2CustomType {
 public:
 	explicit CV2CustomType(DatabaseInstance &db) : db(db) {
+	}
+
+	//! Whether the type is bound through a constructor: when it has parameters or a bind callback
+	bool HasConstructor() const {
+		return !parameters.empty() || bind_cb;
+	}
+
+	TypeConstructorSet BuildConstructors() const {
+		auto signature = TypeConstructor::Signature();
+		for (auto &parameter : parameters) {
+			signature.AddParameter(parameter.first, parameter.second);
+		}
+		TypeConstructor constructor(std::move(signature), BindCustomType);
+		constructor.constructor_info = make_shared_ptr<CV2CustomTypeInfo>(bind_cb, user_data);
+		TypeConstructorSet constructors;
+		constructors.AddFunction(std::move(constructor));
+		return constructors;
 	}
 
 	// Validates the configuration and returns the type to install: the base type carrying the custom type's name as
@@ -30,6 +80,10 @@ public:
 	DatabaseInstance &db;
 	Identifier name;
 	LogicalType base_type;
+	//! The parameters the type is written with in SQL, e.g. NAME(4), in order
+	vector<pair<Identifier, LogicalType>> parameters;
+	duckdb_v2_custom_type_bind_callback_fn bind_cb = nullptr;
+	shared_ptr<CV2UserData> user_data;
 };
 
 static auto Convert(duckdb_v2_custom_type_handle type) -> CV2CustomType * {
@@ -88,11 +142,15 @@ DUCKDB_V2_ERROR duckdb_v2_connection_register_custom_type(duckdb_v2_connection_h
 			auto type_value = Convert(type)->Build(*context.db);
 			// Read the name before the type is moved out: sibling arguments have no evaluation order.
 			auto name = type_value.GetAlias();
-			duckdb::CreateTypeInfo info(std::move(name), std::move(type_value));
-			info.temporary = true;
-			info.internal = true;
-			info.on_conflict = duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
-			duckdb::Catalog::GetSystemCatalog(context).CreateType(context, info);
+			auto &custom = *Convert(type);
+			auto info = custom.HasConstructor()
+			                ? duckdb::make_uniq<duckdb::CreateTypeInfo>(std::move(name), std::move(type_value),
+			                                                            custom.BuildConstructors())
+			                : duckdb::make_uniq<duckdb::CreateTypeInfo>(std::move(name), std::move(type_value));
+			info->temporary = true;
+			info->internal = true;
+			info->on_conflict = duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
+			duckdb::Catalog::GetSystemCatalog(context).CreateType(context, *info);
 		});
 	});
 }
@@ -106,7 +164,54 @@ DUCKDB_V2_ERROR duckdb_v2_extension_register_custom_type(duckdb_v2_extension_han
 		auto &loader = GetExtensionLoader(extension);
 		auto type_value = Convert(type)->Build(loader.GetDatabaseInstance());
 		auto name = type_value.GetAlias();
-		loader.RegisterType(std::move(name), std::move(type_value));
+		auto &custom = *Convert(type);
+		if (custom.HasConstructor()) {
+			loader.RegisterType(std::move(name), std::move(type_value), custom.BuildConstructors());
+		} else {
+			loader.RegisterType(std::move(name), std::move(type_value));
+		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_custom_type_add_parameter(duckdb_v2_custom_type_handle type, const char *name,
+                                                    idx_t name_length, duckdb_v2_logical_type_handle parameter_type,
+                                                    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(type);
+	DUCKDB_CHECK_STR_ARG(name, name_length);
+	DUCKDB_CHECK_ARG(parameter_type);
+	return WithErrorHandler(err, [&]() {
+		auto parameter_name = duckdb::Identifier(ConvertIdentifierName(name, name_length));
+		if (parameter_name.GetIdentifierName().empty()) {
+			throw duckdb::InvalidInputException("Type parameter name cannot be empty.");
+		}
+		auto &custom = *Convert(type);
+		for (auto &parameter : custom.parameters) {
+			if (parameter.first == parameter_name) {
+				throw duckdb::InvalidInputException("The type already has a parameter named \"%s\"",
+				                                    parameter_name.GetIdentifierName());
+			}
+		}
+		auto parameter_logical_type = Convert(parameter_type);
+		if (!parameter_logical_type->IsComplete()) {
+			throw duckdb::InvalidInputException("Type parameter type must be a fully defined concrete type");
+		}
+		custom.parameters.emplace_back(std::move(parameter_name), *parameter_logical_type);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_custom_type_set_bind_callback(duckdb_v2_custom_type_handle type,
+                                                        duckdb_v2_custom_type_bind_callback_fn callback,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(type);
+	return WithErrorHandler(err, [&]() { Convert(type)->bind_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_custom_type_set_user_data(duckdb_v2_custom_type_handle type, duckdb_v2_opaque *data,
+                                                    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(type);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() {
+		Convert(type)->user_data = duckdb::make_shared_ptr<CV2UserData>(data->ptr, data->destroy, data->equals);
 	});
 }
 

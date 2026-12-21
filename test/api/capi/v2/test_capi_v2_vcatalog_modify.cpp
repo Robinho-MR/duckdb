@@ -38,6 +38,8 @@ struct ModStore {
 	idx_t shard_column = 0;
 	//! Every modification begun: its kind, then the column indexes of its batches, the identity after a '|'
 	std::vector<std::string> begins;
+	//! The statement type and the kind of every modification begun, e.g. "MERGE_INTO UPDATE"
+	std::vector<std::string> statements;
 	//! The identity values of every row an update or delete received
 	std::vector<std::string> identities;
 	idx_t finalizes = 0;
@@ -492,6 +494,10 @@ void ModifyBegin(duckdb_v2_vcatalog_table_modify_begin_info_handle info, duckdb_
 	    duckdb_v2_context_get_factory(context, &factory, err) != DUCKDB_V2_ERROR_NONE) {
 		return;
 	}
+	auto statement_type = DUCKDB_V2_STATEMENT_TYPE_INVALID;
+	if (duckdb_v2_vcatalog_table_modify_begin_get_statement_type(info, &statement_type, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
 	auto &store = *catalog_state->store;
 	auto state = new ModifyState {&store, kind, {}, {}};
 	state->nested = table == catalog_state->nested;
@@ -523,6 +529,12 @@ void ModifyBegin(duckdb_v2_vcatalog_table_modify_begin_info_handle info, duckdb_
 	{
 		std::lock_guard<std::mutex> guard(store.lock);
 		store.begins.push_back(rendered);
+		std::string statement = statement_type == DUCKDB_V2_STATEMENT_TYPE_INSERT       ? "INSERT"
+		                        : statement_type == DUCKDB_V2_STATEMENT_TYPE_UPDATE     ? "UPDATE"
+		                        : statement_type == DUCKDB_V2_STATEMENT_TYPE_DELETE     ? "DELETE"
+		                        : statement_type == DUCKDB_V2_STATEMENT_TYPE_MERGE_INTO ? "MERGE_INTO"
+		                                                                                : "OTHER";
+		store.statements.push_back(statement + " " + rendered.substr(0, rendered.find_first_of(" |")));
 		if (!checked && end > 0) {
 			store.positions_checked = false;
 		}
@@ -800,6 +812,25 @@ TEST_CASE("V2 vcatalog modify: updates and deletes receive the row identity", "[
 		REQUIRE(Rows(f.store) == "2:20 3:30");
 	}
 	REQUIRE(f.store.modify_states_destroyed == f.store.begins.size());
+}
+
+TEST_CASE("V2 vcatalog modify: the begin info tells the statement", "[capi_v2][vcatalog]") {
+	ModFixture f;
+	REQUIRE(Changed(f.fx.conn, "INSERT INTO db.keyed VALUES (4, 40)") == 1);
+	REQUIRE(Changed(f.fx.conn, "UPDATE db.keyed SET v = v + 1 WHERE k = 4") == 1);
+	REQUIRE(Changed(f.fx.conn, "DELETE FROM db.keyed WHERE k = 4") == 1);
+	REQUIRE(f.store.statements == std::vector<std::string> {"INSERT INSERT", "UPDATE UPDATE", "DELETE DELETE"});
+	f.store.statements.clear();
+	// Every action of a MERGE INTO is a modification of its own, of the kind of the action
+	REQUIRE(Changed(f.fx.conn, "MERGE INTO db.keyed USING (VALUES (1, 11), (2, -1), (9, 90)) s(sk, sv) ON k = sk "
+	                           "WHEN MATCHED AND sv < 0 THEN DELETE WHEN MATCHED THEN UPDATE SET v = sv "
+	                           "WHEN NOT MATCHED THEN INSERT VALUES (sk, sv)") == 3);
+	auto statements = f.store.statements;
+	std::sort(statements.begin(), statements.end());
+	REQUIRE(statements == std::vector<std::string> {"MERGE_INTO DELETE", "MERGE_INTO INSERT", "MERGE_INTO UPDATE"});
+	REQUIRE(Rows(f.store) == "1:11 3:30 9:90");
+	REQUIRE(duckdb_v2_vcatalog_table_modify_begin_get_statement_type(nullptr, nullptr, nullptr) !=
+	        DUCKDB_V2_ERROR_NONE);
 }
 
 TEST_CASE("V2 vcatalog modify: a sink error fails the statement and rolls back", "[capi_v2][vcatalog]") {
