@@ -411,11 +411,37 @@ TEST_CASE("V2 expression executor: selecting the rows a predicate is true for", 
 	duckdb_v2_expression_executor_handle executor = nullptr;
 	REQUIRE(Create(fx.factory, inputs, "a > 1", &executor) == DUCKDB_V2_ERROR_NONE);
 
-	// every row, or the rows of a selection in its order; NULL is not true
+	// every row, the first rows, or the rows of a selection; NULL is not true
 	REQUIRE(Select(executor, input, {}, 6) == Sel {0, 1, 3});
 	REQUIRE(Select(executor, input, {}, 2) == Sel {0, 1});
-	REQUIRE(Select(executor, input, {5, 3, 2, 0}, 4) == Sel {3, 0});
+	REQUIRE(Select(executor, input, {0, 2, 3, 5}, 4) == Sel {0, 3});
 	REQUIRE(Select(executor, input, {4, 5}, 2).empty());
+	// selecting on some of the rows leaves the chunk as it was
+	idx_t size = 0;
+	REQUIRE(duckdb_v2_vector_get_size(input.a, &size, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(size == 6);
+	REQUIRE(Select(executor, input, {}, 6) == Sel {0, 1, 3});
+
+	// a constant column is not resized either
+	InputChunk constant(fx.factory, inputs, {"5", "5", "5", "5"}, {"x", "y", "z", "w"});
+	auto five = MakeValueFromText(fx.factory, inputs.types[0], "5");
+	REQUIRE(duckdb_v2_vector_make_constant(constant.a, five, 4, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_value_destroy(&five);
+	REQUIRE(Select(executor, constant, {1, 3}, 2) == Sel {1, 3});
+	REQUIRE(Select(executor, constant, {}, 3) == Sel {0, 1, 2});
+	REQUIRE(duckdb_v2_vector_get_size(constant.a, &size, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(size == 4);
+	REQUIRE(Select(executor, constant, {}, 4) == Sel {0, 1, 2, 3});
+
+	// a selection must be increasing
+	Sel unordered {5, 3, 2, 0};
+	Sel unordered_out(4);
+	idx_t unordered_count = 0;
+	REQUIRE(duckdb_v2_expression_executor_select(executor, input.chunk, unordered.data(), 4, unordered_out.data(),
+	                                             &unordered_count, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	Sel repeated {1, 1};
+	REQUIRE(duckdb_v2_expression_executor_select(executor, input.chunk, repeated.data(), 2, unordered_out.data(),
+	                                             &unordered_count, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 
 	// the selection can be refined in place
 	Sel in_place {0, 1, 2, 3, 4, 5};

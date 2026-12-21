@@ -337,15 +337,15 @@ functions:
 
       `input` holds the input columns of the executor, as for `[[expression_executor_execute]]`. With `sel_in`, only its
       `count_in` rows are evaluated, so that predicates can be applied one after another to the rows that passed the
-      previous ones; without it the `count_in` first rows are. `sel_out` receives the selected rows, in their order in
-      `sel_in` (or in the chunk), and `count_out` their number. `sel_out` may be the same array as `sel_in`. Columns the
-      expression does not reference are not read, so they need not be filled in yet: the rows of the chunk are those of
-      the columns it reads, which must all have the same size. An error the expression raises fails the call with that
-      error.
+      previous ones; without it the `count_in` first rows are. The rows of `sel_in` must be increasing. `sel_out`
+      receives the selected rows in increasing order, and `count_out` their number. The chunk is not changed. `sel_out`
+      may be the same array as `sel_in`. Columns the expression does not reference are not read, so they need not be
+      filled in yet: the rows of the chunk are those of the columns it reads, which must all have the same size. An
+      error the expression raises fails the call with that error.
 
       Fails with `ERROR_INPUT_INVALID` for an aggregate executor, for an expression that does not return `BOOLEAN`, for
-      a chunk whose columns do not match the inputs, for columns it reads of different sizes, and for a `count_in` or an
-      index of `sel_in` past the rows of the chunk.
+      a chunk whose columns do not match the inputs, for columns it reads of different sizes, for a `count_in` or an
+      index of `sel_in` past the rows of the chunk, and for a `sel_in` that is not increasing.
     role: method
     belongs_to: expression_executor
     parameters:
@@ -360,7 +360,7 @@ functions:
         indirection: 1
         const: true
         kind: IN
-        description: The `count_in` rows to evaluate, or null for the first `count_in` rows of the chunk.
+        description: The `count_in` rows to evaluate, increasing, or null for the first `count_in` rows of the chunk.
       count_in:
         type: idx
         description: The number of rows to evaluate.

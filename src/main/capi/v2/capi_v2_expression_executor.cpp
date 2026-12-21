@@ -501,18 +501,36 @@ DUCKDB_V2_ERROR duckdb_v2_expression_executor_select(duckdb_v2_expression_execut
 					throw InvalidInputException("%s: row %llu of the selection is %llu, but the chunk has %llu rows",
 					                            NAME, i, static_cast<idx_t>(sel_in[i]), rows);
 				}
+				if (i > 0 && sel_in[i] <= sel_in[i - 1]) {
+					throw InvalidInputException("%s: the selection is not increasing at row %llu", NAME, i);
+				}
 				current.set_index(i, sel_in[i]);
+			}
+		}
+		// a subset of the rows is evaluated through a selection, as the engine would otherwise resize the inputs
+		const bool subset = sel_in || count_in < rows;
+		if (!sel_in && subset) {
+			current.Initialize(count_in);
+			for (idx_t i = 0; i < count_in; i++) {
+				current.set_index(i, i);
 			}
 		}
 		// evaluated on the input's columns with the row count of those the expression reads
 		DataChunk view;
 		view.InitializeEmpty(exec.input_types);
 		for (idx_t i = 0; i < view.ColumnCount(); i++) {
-			view.data[i].Reference(chunk.data[i]);
+			auto &source = chunk.data[i];
+			const bool read = std::find(exec.referenced.begin(), exec.referenced.end(), i) != exec.referenced.end();
+			if (subset && read && source.GetVectorType() == VectorType::CONSTANT_VECTOR) {
+				// a constant shares its size with the input: evaluate a copy of its value
+				view.data[i].Reference(source.GetValue(0), count_t(rows));
+			} else {
+				view.data[i].Reference(source);
+			}
 		}
 		view.SetCardinality(rows);
 		SelectionVector selected(count_in);
-		const auto count = exec.executor->SelectExpression(view, selected, sel_in ? &current : nullptr, count_in);
+		const auto count = exec.executor->SelectExpression(view, selected, subset ? &current : nullptr, count_in);
 		for (idx_t i = 0; i < count; i++) {
 			sel_out[i] = static_cast<duckdb_v2_sel_t>(selected.get_index(i));
 		}
