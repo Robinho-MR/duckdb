@@ -26169,8 +26169,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_init_global_get_filter_count(
  * query can no longer use, e.g. the batches past the current bound of an `ORDER BY ... LIMIT`. Evaluating the same
  * predicate from several threads at once is safe, also while the engine changes the value of a dynamic predicate.
  *
- * The predicates cannot be accepted: the engine keeps applying each of them to the rows the function produces, so a
- * function may skip rows no predicate can match but never has to. Fails if the index is out of bounds.
+ * The engine keeps applying each predicate to the rows the function produces, so a function may skip rows no predicate
+ * can match but never has to, unless it takes the predicate over with
+ * `duckdb_v2_data_source_init_global_accept_filter()`. Fails if the index is out of bounds.
  *
  * history:
  * - unstable: v2.1.0
@@ -26186,6 +26187,35 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_init_global_get_filter_count(
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_init_global_get_filter(
     duckdb_v2_data_source_init_global_info_handle info, idx_t index, duckdb_v2_expression_handle *filter, idx_t *column,
     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Takes a predicate of the scan over: the function promises that every row it produces passes it, and the engine no
+ * longer applies it to what the function produces.
+ *
+ * `accepted` receives whether the predicate was taken over. Not taking it over is a normal outcome, which every
+ * function must handle by producing rows the predicate may still reject: the engine keeps a predicate it applies only
+ * where that pays off, and a dynamic predicate, whose value changes while the scan runs (e.g. the bound of an `ORDER BY
+ * ... LIMIT`). Which predicates can be taken over may grow in later versions. Accepting a predicate that was already
+ * accepted reports the same outcome again and changes nothing.
+ *
+ * The function applies a predicate it took over to every row it produces, on every thread, for the whole scan, e.g. by
+ * evaluating it with an expression executor; it must not take over a predicate it can only apply to some rows. Valid
+ * only during the init global callback, like its info handle. Fails only for an index out of bounds.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The global init info handle.
+ * @param index The index of the predicate to take over, as for `duckdb_v2_data_source_init_global_get_filter()`.
+ * @param accepted Receives whether the function now applies the predicate in place of the engine.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_init_global_accept_filter(
+    duckdb_v2_data_source_init_global_info_handle info, idx_t index, bool *accepted, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
