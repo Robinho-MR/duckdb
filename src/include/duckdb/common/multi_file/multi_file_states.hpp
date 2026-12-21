@@ -210,6 +210,8 @@ struct MultiFileGlobalState : public GlobalTableFunctionState {
 	atomic<idx_t> file_index;
 	//! Number of files that were actually opened by the scan
 	atomic<idx_t> files_opened = 0;
+	//! The files skipped without opening them, as filters prove them false
+	atomic<idx_t> files_skipped = 0;
 	//! Index of the lowest file we know we have completely read
 	mutable atomic<idx_t> completed_file_index {0};
 	//! The current set of readers

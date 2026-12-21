@@ -1,6 +1,7 @@
 #include "test_capi_v2.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -30,6 +31,8 @@ struct FileListProbe {
 	bool set_cardinality = false;
 	//! Whether the filter pushdown callback narrows the files down to part 2, and accepts the filters
 	bool accept_filters = false;
+	//! Whether the filter pushdown callback narrows the files down to the part a `part = <constant>` filter names
+	bool prune_by_part = false;
 
 	idx_t init_local_calls = 0;
 	idx_t pushdown_calls = 0;
@@ -126,6 +129,47 @@ void FileListExecCb(duckdb_v2_data_source_exec_info_handle info, duckdb_v2_conte
 	duckdb_v2_vector_set_size(vec, 0, err);
 }
 
+//! Whether the filter at the index is `part = <integer constant>`, and the part it names
+bool FileListPartFilter(duckdb_v2_table_function_filter_pushdown_info_handle info, idx_t index, int32_t &part,
+                        duckdb_v2_error_info_handle *err) {
+	duckdb_v2_expression_handle filter = nullptr;
+	DUCKDB_V2_EXPRESSION_TYPE type;
+	idx_t child_count = 0;
+	if (duckdb_v2_table_function_filter_pushdown_get_filter(info, index, &filter, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_expression_get_type(filter, &type, err) != DUCKDB_V2_ERROR_NONE ||
+	    type != DUCKDB_V2_EXPRESSION_TYPE_COMPARE_EQUAL ||
+	    duckdb_v2_expression_get_child_count(filter, &child_count, err) != DUCKDB_V2_ERROR_NONE || child_count != 2) {
+		return false;
+	}
+	duckdb_v2_expression_handle column = nullptr;
+	duckdb_v2_expression_handle constant = nullptr;
+	DUCKDB_V2_EXPRESSION_TYPE column_type;
+	DUCKDB_V2_EXPRESSION_TYPE constant_type;
+	if (duckdb_v2_expression_get_child(filter, 0, &column, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_expression_get_child(filter, 1, &constant, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_expression_get_type(column, &column_type, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_expression_get_type(constant, &constant_type, err) != DUCKDB_V2_ERROR_NONE ||
+	    column_type != DUCKDB_V2_EXPRESSION_TYPE_BOUND_COLUMN_REF ||
+	    constant_type != DUCKDB_V2_EXPRESSION_TYPE_VALUE_CONSTANT) {
+		return false;
+	}
+	idx_t reference = 0;
+	idx_t column_index = 0;
+	if (duckdb_v2_expression_column_ref_get_index(column, &reference, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_table_function_filter_pushdown_get_column_index(info, reference, &column_index, err) !=
+	        DUCKDB_V2_ERROR_NONE ||
+	    column_index != PART_COLUMN_INDEX) {
+		return false;
+	}
+	duckdb_v2_value_handle value = nullptr;
+	if (duckdb_v2_expression_constant_get_value(constant, &value, err) != DUCKDB_V2_ERROR_NONE) {
+		return false;
+	}
+	auto rc = duckdb_v2_value_get_int(value, &part, nullptr);
+	duckdb_v2_value_destroy(&value);
+	return rc == DUCKDB_V2_ERROR_NONE;
+}
+
 void FileListPushdownCb(duckdb_v2_table_function_filter_pushdown_info_handle info, duckdb_v2_context_handle,
                         duckdb_v2_error_info_handle *err) {
 	file_list_probe.pushdown_calls++;
@@ -144,6 +188,18 @@ void FileListPushdownCb(duckdb_v2_table_function_filter_pushdown_info_handle inf
 			return;
 		}
 		file_list_probe.pushdown_columns.push_back(column_index);
+	}
+	if (file_list_probe.prune_by_part) {
+		auto &bind = *static_cast<FileListBind *>(bind_ptr);
+		for (idx_t i = 0; i < filter_count; i++) {
+			int32_t part = 0;
+			if (!FileListPartFilter(info, i, part, err)) {
+				continue;
+			}
+			// every filter holds for the rows of the scan: a second part leaves no file
+			bind.only_part = bind.only_part == 0 || bind.only_part == part ? part : -1;
+		}
+		return;
 	}
 	if (!file_list_probe.accept_filters) {
 		return;
@@ -185,6 +241,68 @@ int64_t FileListQueryI64(duckdb_v2_connection_handle conn, const std::string &sq
 	duckdb_v2_data_chunk_destroy(&chunk);
 	duckdb_v2_result_destroy(&result);
 	return out;
+}
+
+//! The value of the first column of the first row of a query. Owned by the caller.
+duckdb_v2_value_handle FileListQueryValue(duckdb_v2_connection_handle conn, const std::string &sql) {
+	duckdb_v2_result_handle result = nullptr;
+	duckdb_v2_error_info_handle err = nullptr;
+	auto rc = Query(conn, sql, &result, &err);
+	auto message = FileListErrorText(err);
+	INFO(sql << ": " << message);
+	REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
+	auto chunk = StepChunk(result);
+	REQUIRE(chunk != nullptr);
+	duckdb_v2_vector_handle vec = nullptr;
+	duckdb_v2_data_chunk_get_vector(chunk, 0, &vec, nullptr);
+	duckdb_v2_value_handle value = nullptr;
+	REQUIRE(duckdb_v2_vector_get_value(vec, 0, &value, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_data_chunk_destroy(&chunk);
+	duckdb_v2_result_destroy(&result);
+	return value;
+}
+
+//! The plan EXPLAIN shows for a query
+std::string FileListExplain(duckdb_v2_connection_handle conn, const std::string &sql) {
+	duckdb_v2_result_handle result = nullptr;
+	duckdb_v2_error_info_handle err = nullptr;
+	auto rc = Query(conn, "EXPLAIN " + sql, &result, &err);
+	auto message = FileListErrorText(err);
+	INFO(sql << ": " << message);
+	REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
+	std::string plan;
+	while (auto chunk = StepChunk(result)) {
+		duckdb_v2_vector_handle vec = nullptr;
+		duckdb_v2_data_chunk_get_vector(chunk, 1, &vec, nullptr);
+		duckdb_v2_value_handle value = nullptr;
+		REQUIRE(duckdb_v2_vector_get_value(vec, 0, &value, nullptr) == DUCKDB_V2_ERROR_NONE);
+		const char *text = nullptr;
+		idx_t text_length = 0;
+		REQUIRE(duckdb_v2_value_get_varchar(value, &text, &text_length, nullptr) == DUCKDB_V2_ERROR_NONE);
+		plan += std::string(text, text_length);
+		duckdb_v2_value_destroy(&value);
+		duckdb_v2_data_chunk_destroy(&chunk);
+	}
+	duckdb_v2_result_destroy(&result);
+	return plan;
+}
+
+//! The number of files of the scan EXPLAIN shows as "Scanning Files: <n>/<total>", or "" without one
+std::string FileListScanningFiles(duckdb_v2_connection_handle conn, const std::string &sql) {
+	auto plan = FileListExplain(conn, sql);
+	auto pos = plan.find("Scanning Files:");
+	if (pos == std::string::npos) {
+		return std::string();
+	}
+	pos += 15;
+	while (pos < plan.size() && !std::isdigit(static_cast<unsigned char>(plan[pos]))) {
+		pos++;
+	}
+	auto end = pos;
+	while (end < plan.size() && (std::isdigit(static_cast<unsigned char>(plan[end])) || plan[end] == '/')) {
+		end++;
+	}
+	return plan.substr(pos, end - pos);
 }
 
 //! The error a query fails with, or an empty string if it succeeds
@@ -386,6 +504,137 @@ TEST_CASE("V2 file reader: the bind callback sets the options of the reader", "[
 	file_list_probe.declare_column = true;
 	REQUIRE_THAT(FileListQueryError(conn, "SELECT * FROM list_files()"), Catch::Contains("declared result columns"));
 	file_list_probe.declare_column = false;
+}
+
+TEST_CASE("V2 file reader: the copies of a plan keep the files their own filters leave", "[capi_v2][file_reader]") {
+	FileListFixture fixture;
+	auto &conn = fixture.fx.conn;
+	std::string message;
+	REQUIRE(fixture.Register(fixture.function, "read_csv", message) == DUCKDB_V2_ERROR_NONE);
+	file_list_probe.prune_by_part = true;
+
+	REQUIRE(FileListQueryI64(conn, "SELECT sum(i)::BIGINT FROM list_files() WHERE part = 1") == 6);
+	REQUIRE(file_list_probe.files_of_last_scan == 1);
+	REQUIRE(FileListQueryI64(conn, "SELECT count(*) FROM list_files() WHERE part = 1 AND part = 2") == 0);
+	// each scan of the function prunes with its own filters, wherever the plan copies or repeats a scan
+	REQUIRE(FileListQueryI64(conn, "SELECT sum(i)::BIGINT FROM (SELECT i FROM list_files() WHERE part = 1 UNION ALL "
+	                               "SELECT i FROM list_files() WHERE part = 2)") == 36);
+	REQUIRE(FileListQueryI64(conn, "SELECT count(*) FROM list_files() a JOIN list_files() b ON a.part = 1 AND "
+	                               "b.part = 2") == 6);
+	for (auto materialized : {"MATERIALIZED", "NOT MATERIALIZED"}) {
+		INFO(materialized);
+		auto cte = std::string("WITH c AS ") + materialized + " (SELECT i, part FROM list_files()) ";
+		REQUIRE(FileListQueryI64(conn, cte + "SELECT ((SELECT sum(i) FROM c WHERE part = 1) + (SELECT sum(i) FROM c "
+		                                     "WHERE part = 2))::BIGINT") == 36);
+		REQUIRE(FileListQueryI64(
+		            conn, cte + "SELECT sum(i)::BIGINT FROM ((SELECT * FROM c WHERE part = 1 ORDER BY i "
+		                        "LIMIT 2) UNION ALL (SELECT * FROM c WHERE part = 2 ORDER BY i LIMIT 1))") == 13);
+	}
+	// a prepared statement binds the scan anew for each value
+	REQUIRE(RunSql(conn, "PREPARE part_sum AS SELECT sum(i)::BIGINT FROM list_files() WHERE part = $1") ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(FileListQueryI64(conn, "EXECUTE part_sum(1)") == 6);
+	REQUIRE(FileListQueryI64(conn, "EXECUTE part_sum(2)") == 30);
+	REQUIRE(FileListQueryI64(conn, "EXECUTE part_sum(1)") == 6);
+	file_list_probe.prune_by_part = false;
+}
+
+//! Replaces the files of the fixture with three files of columns i, s and d in the format (csv or parquet), with
+//! their statistics: the second file holds a NaN, which the bounds of d leave out
+void UseStatisticsFiles(FileListFixture &fixture, const std::string &format) {
+	auto &conn = fixture.fx.conn;
+	for (auto &file : file_list_probe.files) {
+		duckdb_v2_value_destroy(&file);
+	}
+	file_list_probe.files.clear();
+	duckdb_v2_logical_type_destroy(&fixture.file_type);
+	const char *rows[] = {"SELECT 1 AS i, 'a1' AS s, 1::DOUBLE AS d UNION ALL SELECT 2, 'a2', 2",
+	                      "SELECT 10 AS i, 'b1' AS s, 'nan'::DOUBLE AS d UNION ALL SELECT 11, 'b2', 11",
+	                      "SELECT 20 AS i, 'c1' AS s, 20::DOUBLE AS d UNION ALL SELECT 21, 'c2', 21"};
+	const char *statistics[] = {
+	    "MAP {'i': MAP {'min': '1', 'max': '2'}, 's': MAP {'min': 'a1', 'max': 'a2'}, 'd': MAP {'min': '1', 'max': "
+	    "'2', 'has_nan': 'false'}}",
+	    "MAP {'i': MAP {'min': '10', 'max': '11'}, 's': MAP {'min': 'b1', 'max': 'b2'}, 'd': MAP {'min': '11', 'max': "
+	    "'11', 'has_nan': 'true'}}",
+	    "MAP {'i': MAP {'min': '20', 'max': '21'}, 's': MAP {'min': 'c1', 'max': 'c2'}, 'd': MAP {'min': '20', 'max': "
+	    "'21'}}"};
+	for (idx_t i = 0; i < 3; i++) {
+		auto path = duckdb::TestCreatePath("v2_file_reader_stats_" + std::to_string(i) + "." + format);
+		auto copy = "COPY (SELECT i::BIGINT AS i, s, d FROM (" + std::string(rows[i]) + ")) TO '" + path +
+		            "' (FORMAT " + format + ")";
+		REQUIRE(RunSql(conn, copy) == DUCKDB_V2_ERROR_NONE);
+		file_list_probe.files.push_back(FileListQueryValue(conn, "SELECT {'filename': '" + path +
+		                                                             "', 'column_statistics': " + statistics[i] + "}"));
+	}
+	file_list_probe.parts = {1, 2, 3};
+	for (auto &option : file_list_probe.options) {
+		duckdb_v2_value_destroy(&option.second);
+	}
+	file_list_probe.options.clear();
+	if (format == "csv") {
+		file_list_probe.options.emplace_back("header", MakeBoolValue(fixture.fx.factory, true));
+		file_list_probe.options.emplace_back(
+		    "columns", FileListQueryValue(conn, "SELECT {'i': 'BIGINT', 's': 'VARCHAR', 'd': 'DOUBLE'}"));
+	}
+	REQUIRE(duckdb_v2_value_get_logical_type(file_list_probe.files[0], &fixture.file_type, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	std::string message;
+	auto rc = fixture.Register(fixture.function, "read_" + format, message);
+	INFO(message);
+	REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
+}
+
+TEST_CASE("V2 file reader: string bounds, NaN and disjunctions prune the files", "[capi_v2][file_reader]") {
+	FileListFixture fixture;
+	auto &conn = fixture.fx.conn;
+	UseStatisticsFiles(fixture, "csv");
+
+	REQUIRE(FileListQueryI64(conn, "SELECT sum(i)::BIGINT FROM list_files()") == 65);
+	// string bounds
+	REQUIRE(FileListScanningFiles(conn, "SELECT * FROM list_files() WHERE s = 'b2'") == "1/3");
+	REQUIRE(FileListQueryI64(conn, "SELECT sum(i)::BIGINT FROM list_files() WHERE s = 'b2'") == 11);
+	REQUIRE(FileListScanningFiles(conn, "SELECT * FROM list_files() WHERE s IN ('a1', 'c2')") == "2/3");
+	// a disjunction over two columns
+	REQUIRE(FileListScanningFiles(conn, "SELECT * FROM list_files() WHERE i = 2 OR s = 'c1'") == "2/3");
+	REQUIRE(FileListQueryI64(conn, "SELECT sum(i)::BIGINT FROM list_files() WHERE i = 2 OR s = 'c1'") == 22);
+	// a file with NaN is kept for a filter NaN passes, as NaN orders above every other value
+	REQUIRE(FileListScanningFiles(conn, "SELECT * FROM list_files() WHERE d > 50") == "1/3");
+	REQUIRE(FileListQueryI64(conn, "SELECT count(*) FROM list_files() WHERE d > 50") == 1);
+	REQUIRE(FileListScanningFiles(conn, "SELECT * FROM list_files() WHERE d < 5") == "1/3");
+	REQUIRE(FileListQueryI64(conn, "SELECT count(*) FROM list_files() WHERE d < 5") == 2);
+	REQUIRE(FileListQueryI64(conn, "SELECT count(*) FROM list_files() WHERE d = 15") == 0);
+	REQUIRE(FileListQueryI64(conn, "SELECT count(*) FROM list_files() WHERE d = 'NaN'::DOUBLE") == 1);
+	REQUIRE(FileListQueryI64(conn, "SELECT count(*) FROM list_files() WHERE isnan(d)") == 1);
+}
+
+TEST_CASE("V2 file reader: a Top-N reads the files that hold its first rows first", "[capi_v2][file_reader]") {
+	FileListFixture fixture;
+	auto &conn = fixture.fx.conn;
+	if (FileListQueryI64(conn, "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'read_parquet'") == 0) {
+		// the Top-N filter reaches only a reader with filter pushdown
+		return;
+	}
+	UseStatisticsFiles(fixture, "parquet");
+	REQUIRE(RunSql(conn, "SET threads = 1") == DUCKDB_V2_ERROR_NONE);
+	// files opened ahead of the scan are opened before the Top-N has rows to skip them with
+	REQUIRE(RunSql(conn, "SET read_ahead_depth = 0") == DUCKDB_V2_ERROR_NONE);
+
+	REQUIRE(FileListQueryI64(conn, "SELECT i FROM list_files() ORDER BY i DESC LIMIT 1") == 21);
+	REQUIRE(FileListQueryI64(conn, "SELECT i FROM list_files() ORDER BY i LIMIT 1") == 1);
+	REQUIRE(FileListQueryI64(conn, "SELECT i FROM list_files() ORDER BY s DESC LIMIT 1") == 21);
+	// NaN orders above every other value
+	REQUIRE(FileListQueryI64(conn, "SELECT i FROM list_files() ORDER BY d DESC LIMIT 1") == 10);
+	// without an order, the files are read as they are listed
+	REQUIRE(FileListQueryI64(conn, "SELECT i FROM list_files() LIMIT 1") == 1);
+	for (auto order : {"i DESC", "s DESC", "d DESC"}) {
+		INFO(order);
+		auto plan =
+		    FileListExplain(conn, std::string("ANALYZE SELECT i FROM list_files() ORDER BY ") + order + " LIMIT 1");
+		REQUIRE_THAT(plan, Catch::Contains("Total Files Read: 1"));
+		REQUIRE_THAT(plan, Catch::Contains("Total Files Skipped: 2"));
+	}
+	// the file_index of a row stays the position of its file in the list
+	REQUIRE(FileListQueryI64(conn, "SELECT file_index::BIGINT FROM list_files() ORDER BY i DESC LIMIT 1") == 2);
 }
 
 TEST_CASE("V2 file reader: invalid configurations are rejected", "[capi_v2][file_reader]") {
