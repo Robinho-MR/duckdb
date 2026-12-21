@@ -49,6 +49,7 @@ struct MemObserved {
 	int auto_commit_begins = 0;
 	int table_lists = 0;
 	int view_lists = 0;
+	int cardinality_calls = 0;
 
 	std::vector<std::string> created_columns;
 	std::vector<std::string> built_columns;
@@ -194,6 +195,18 @@ public:
 		input.GetTransaction().Cast<MemTransaction>().lookups++;
 		input.SetBindData<MemScanData>(MemScanData {base, rows});
 		input.SetCardinality(static_cast<idx_t>(rows), true);
+	}
+
+	//! The tables without rows report none
+	std::optional<idx_t> GetCardinality(CardinalityInput &input) override {
+		// The transaction arrives as the class of the implementation.
+		auto &transaction = input.GetTransaction().Cast<MemTransaction>();
+		(void)transaction;
+		observed.cardinality_calls++;
+		if (rows == 0) {
+			return std::nullopt;
+		}
+		return static_cast<idx_t>(rows);
 	}
 
 	int64_t base;
@@ -2717,4 +2730,18 @@ TEST_CASE("Stable C++API: virtual catalog statement pushdown and CONNECT", "[cpp
 		REQUIRE(!observed.connected_at_query_end);
 		REQUIRE(QueryBigint(conn, "SELECT 2::BIGINT") == 2);
 	}
+}
+
+TEST_CASE("Stable C++API: virtual catalog tables report their number of rows", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem, rows 7)").Drain();
+
+	auto calls = observed.cardinality_calls;
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'mem' AND estimated_size = "
+	                          "7") == 2);
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'mem' AND table_name = "
+	                          "'opaque' AND estimated_size IS NULL") == 1);
+	REQUIRE(observed.cardinality_calls > calls);
 }

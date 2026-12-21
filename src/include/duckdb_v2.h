@@ -25922,6 +25922,12 @@ typedef void (*duckdb_v2_vcatalog_table_scan_bind_callback_fn)(duckdb_v2_vcatalo
                                                                duckdb_v2_context_handle context,
                                                                duckdb_v2_error_info_handle *err);
 
+typedef void (*duckdb_v2_vcatalog_table_cardinality_callback_fn)(duckdb_v2_vcatalog_database_handle database,
+                                                                 duckdb_v2_vcatalog_transaction_handle transaction,
+                                                                 duckdb_v2_vcatalog_entry_handle table,
+                                                                 duckdb_v2_context_handle context, idx_t *cardinality,
+                                                                 bool *present, duckdb_v2_error_info_handle *err);
+
 /* --- Functions for vcatalog --- */
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -26488,6 +26494,31 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_checkpoint_callback(
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_database_size_callback(
     duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_database_size_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional table cardinality callback of the vcatalog, invoked in the transaction of the connection for the
+ * number of rows of a table of a database of its type that DuckDB reports without scanning it: the `estimated_size` of
+ * `duckdb_tables()`. DuckDB also asks for it while binding `INSERT ... ON CONFLICT`.
+ *
+ * The callback must answer from metadata the catalog already holds, e.g. the record count of the snapshot the
+ * transaction reads: it runs for every table `duckdb_tables()` lists, so it must not read data files or make a request
+ * to a remote catalog of its own. A table it cannot answer for cheaply leaves `present` false. Without a table
+ * cardinality callback, or when the callback reports none, DuckDB reports no number of rows, as `NULL`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_cardinality_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_cardinality_callback_fn callback,
     duckdb_v2_error_info_handle *err);
 #endif
 
