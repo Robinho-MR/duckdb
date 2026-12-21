@@ -71,6 +71,8 @@ public:
 	auto GetCustomVirtualColumnType(column_t column) const -> optional_ptr<const LogicalType>;
 	//! Whether the scan is offered any filter expression on a single column, not only the ones that compare it
 	bool expression_filter_pushdown = false;
+	//! The callback that accepts filter expressions on several columns as filters of the scan
+	duckdb_v2_table_function_multi_column_filter_callback_fn multi_column_filter_cb = nullptr;
 
 	//! Whether the scan sees the filters of the query: there is a filter pushdown callback and projection pushdown
 	bool ReadsFilters() const {

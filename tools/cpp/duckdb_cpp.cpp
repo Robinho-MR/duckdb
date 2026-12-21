@@ -5676,6 +5676,7 @@ struct TableFunctionInfo {
 	TableFunction::ToStringCallback to_string_callback = nullptr;
 	TableFunction::PartitionStatsCallback partition_stats_callback = nullptr;
 	TableFunction::ProjectionExpressionCallback projection_expression_callback = nullptr;
+	TableFunction::MultiColumnFilterCallback multi_column_filter_callback = nullptr;
 	detail::UserData user_data;
 
 	TableFunctionInfo(TableFunction::BindCallback bind_callback, TableFunction::InitGlobalCallback init_global_callback,
@@ -5691,7 +5692,7 @@ struct TableFunctionInfo {
 	                  TableFunction::ToStringCallback to_string_callback,
 	                  TableFunction::PartitionStatsCallback partition_stats_callback,
 	                  TableFunction::ProjectionExpressionCallback projection_expression_callback,
-	                  detail::UserData user_data)
+	                  TableFunction::MultiColumnFilterCallback multi_column_filter_callback, detail::UserData user_data)
 	    : bind_callback(bind_callback), init_global_callback(init_global_callback),
 	      init_local_callback(init_local_callback), exec_callback(exec_callback), progress_callback(progress_callback),
 	      filter_pushdown_callback(filter_pushdown_callback), partition_data_callback(partition_data_callback),
@@ -5699,7 +5700,8 @@ struct TableFunctionInfo {
 	      schedule_io_callback(schedule_io_callback), get_bind_info_callback(get_bind_info_callback),
 	      stats_callback(stats_callback), metrics_callback(metrics_callback), to_string_callback(to_string_callback),
 	      partition_stats_callback(partition_stats_callback),
-	      projection_expression_callback(projection_expression_callback), user_data(std::move(user_data)) {
+	      projection_expression_callback(projection_expression_callback),
+	      multi_column_filter_callback(multi_column_filter_callback), user_data(std::move(user_data)) {
 	}
 
 	bool operator==(const TableFunctionInfo &other) const {
@@ -5715,6 +5717,7 @@ struct TableFunctionInfo {
 		       metrics_callback == other.metrics_callback && to_string_callback == other.to_string_callback &&
 		       partition_stats_callback == other.partition_stats_callback &&
 		       projection_expression_callback == other.projection_expression_callback &&
+		       multi_column_filter_callback == other.multi_column_filter_callback &&
 		       user_data.get() == other.user_data.get();
 	}
 };
@@ -6294,6 +6297,31 @@ auto TableFunction::SetProjectionExpressionCallback(ProjectionExpressionCallback
 	return *this;
 }
 
+auto TableFunction::SetMultiColumnFilterCallback(MultiColumnFilterCallback callback) & -> TableFunction & {
+	if (!callback) {
+		CheckedAPICall(duckdb_v2_table_function_set_multi_column_filter_callback, handle(), nullptr);
+		multi_column_filter_callback = nullptr;
+		return *this;
+	}
+
+	static auto trampoline = [](duckdb_v2_table_function_multi_column_filter_info_handle info,
+	                            duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *user_data = nullptr;
+			CheckedAPICall(duckdb_v2_table_function_multi_column_filter_get_user_data, info, &user_data);
+			const auto &function = *static_cast<TableFunctionInfo *>(user_data);
+
+			auto input = detail::HandleFactory::Make<MultiColumnFilterInput>(static_cast<void *>(info),
+			                                                                 static_cast<void *>(context));
+			function.multi_column_filter_callback(input);
+		});
+	};
+
+	CheckedAPICall(duckdb_v2_table_function_set_multi_column_filter_callback, handle(), trampoline);
+	multi_column_filter_callback = callback;
+	return *this;
+}
+
 auto TableFunction::PrepareRegistration() -> void {
 	if (has_operator) {
 		const char *scanning = init_global_callback             ? "an init global callback"
@@ -6307,6 +6335,7 @@ auto TableFunction::PrepareRegistration() -> void {
 		                       : metrics_callback               ? "a metrics callback"
 		                       : partition_stats_callback       ? "a partition stats callback"
 		                       : projection_expression_callback ? "a projection expression callback"
+		                       : multi_column_filter_callback   ? "a multi-column filter callback"
 		                                                        : nullptr;
 		if (scanning) {
 			throw InvalidInputException(std::string("A table function with an operator cannot have ") + scanning);
@@ -6318,7 +6347,7 @@ auto TableFunction::PrepareRegistration() -> void {
 	    bind_callback, init_global_callback, init_local_callback, exec_callback, progress_callback,
 	    filter_pushdown_callback, partition_data_callback, partitioning_callback, claim_batch_callback,
 	    schedule_io_callback, get_bind_info_callback, stats_callback, metrics_callback, to_string_callback,
-	    partition_stats_callback, projection_expression_callback, std::move(user_data)));
+	    partition_stats_callback, projection_expression_callback, multi_column_filter_callback, std::move(user_data)));
 	duckdb_v2_opaque opaque {info.get(), detail::TypedDelete<TableFunctionInfo>,
 	                         detail::TypedEquals<TableFunctionInfo>};
 	CheckedAPICall(duckdb_v2_table_function_set_user_data, handle(), &opaque);
@@ -6459,6 +6488,28 @@ auto TableFunction::InitGlobalInput::GetFilter(idx_t index, idx_t &column) const
 	CheckedAPICall(duckdb_v2_data_source_init_global_get_filter,
 	               static_cast<duckdb_v2_data_source_init_global_info_handle>(args), index, &filter, &column);
 	return detail::HandleFactory::Make<Expression>(static_cast<void *>(filter));
+}
+
+auto TableFunction::InitGlobalInput::GetFilterColumns(idx_t index) const -> std::vector<idx_t> {
+	idx_t column = 0;
+	auto filter = GetFilter(index, column);
+	std::vector<idx_t> columns;
+	std::vector<Expression> pending;
+	pending.push_back(std::move(filter));
+	while (!pending.empty()) {
+		auto expression = std::move(pending.back());
+		pending.pop_back();
+		if (expression.GetType() == ExpressionType::BOUND_COLUMN_REF) {
+			columns.push_back(expression.GetColumnIndex());
+			continue;
+		}
+		for (idx_t i = 0; i < expression.GetChildCount(); i++) {
+			pending.push_back(expression.GetChild(i));
+		}
+	}
+	std::sort(columns.begin(), columns.end());
+	columns.erase(std::unique(columns.begin(), columns.end()), columns.end());
+	return columns;
 }
 
 auto TableFunction::InitGlobalInput::AcceptFilter(idx_t index) -> bool {
@@ -7060,6 +7111,37 @@ auto TableFunction::ProjectionExpressionInput::Accept() -> void {
 }
 
 auto TableFunction::ProjectionExpressionInput::GetContext() -> Context & {
+	return context;
+}
+
+void *TableFunction::MultiColumnFilterInput::GetBindDataInternal(bool required) const {
+	void *bind_data = nullptr;
+	CheckedAPICall(duckdb_v2_table_function_multi_column_filter_get_bind_data,
+	               static_cast<duckdb_v2_table_function_multi_column_filter_info_handle>(args), &bind_data);
+	return required ? RequireTableBindData(bind_data) : bind_data;
+}
+
+void *TableFunction::MultiColumnFilterInput::GetUserDataInternal() const {
+	void *user_data = nullptr;
+	CheckedAPICall(duckdb_v2_table_function_multi_column_filter_get_user_data,
+	               static_cast<duckdb_v2_table_function_multi_column_filter_info_handle>(args), &user_data);
+	const auto &function = *static_cast<const TableFunctionInfo *>(user_data);
+	return RequireTableUserData(function.user_data);
+}
+
+auto TableFunction::MultiColumnFilterInput::GetExpression() const -> Expression {
+	duckdb_v2_expression_handle expression = nullptr;
+	CheckedAPICall(duckdb_v2_table_function_multi_column_filter_get_expression,
+	               static_cast<duckdb_v2_table_function_multi_column_filter_info_handle>(args), &expression);
+	return detail::HandleFactory::Make<Expression>(static_cast<void *>(expression));
+}
+
+auto TableFunction::MultiColumnFilterInput::Accept() -> void {
+	CheckedAPICall(duckdb_v2_table_function_multi_column_filter_accept,
+	               static_cast<duckdb_v2_table_function_multi_column_filter_info_handle>(args));
+}
+
+auto TableFunction::MultiColumnFilterInput::GetContext() -> Context & {
 	return context;
 }
 

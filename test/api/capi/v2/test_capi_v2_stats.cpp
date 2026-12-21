@@ -2442,4 +2442,298 @@ TEST_CASE("V2 scan filters: late materialization requires file_row_number", "[ca
 	REQUIRE(duckdb_v2_table_function_set_late_materialization(nullptr, true, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 }
 
+namespace {
+
+// ---------------------------------------------------------------------------
+// mc_pair(): BIGINT columns a = row and b = (7 * row) % 10 for 100 rows, with a multi-column filter callback. In
+// TAKE_OVER mode the init global callback takes the predicates on several columns over, and the exec callback, which
+// knows they are a < b, produces only the rows where it holds.
+// ---------------------------------------------------------------------------
+
+constexpr int64_t MC_ROWS = 100;
+
+enum class McMode { DECLINE, ACCEPT, TAKE_OVER };
+
+struct McObserved {
+	McMode mode = McMode::ACCEPT;
+	std::atomic<idx_t> offers {0};
+	std::atomic<idx_t> offers_with_bind_data {0};
+	//! An offered predicate whose column references were not the declared columns 0 and 1
+	std::atomic<idx_t> offer_mismatches {0};
+	std::atomic<idx_t> multi_column_filters {0};
+	std::atomic<idx_t> column_mismatches {0};
+	std::atomic<idx_t> taken_over {0};
+	std::atomic<idx_t> rows_produced {0};
+};
+
+McObserved g_mc;
+
+void McCollectRefs(duckdb_v2_expression_handle expression, std::vector<idx_t> &refs) {
+	DUCKDB_V2_EXPRESSION_TYPE type = DUCKDB_V2_EXPRESSION_TYPE_INVALID;
+	idx_t children = 0;
+	if (duckdb_v2_expression_get_type(expression, &type, nullptr) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	if (type == DUCKDB_V2_EXPRESSION_TYPE_BOUND_COLUMN_REF) {
+		idx_t index = 0;
+		if (duckdb_v2_expression_column_ref_get_index(expression, &index, nullptr) == DUCKDB_V2_ERROR_NONE) {
+			refs.push_back(index);
+		}
+		return;
+	}
+	duckdb_v2_expression_get_child_count(expression, &children, nullptr);
+	for (idx_t i = 0; i < children; i++) {
+		duckdb_v2_expression_handle child = nullptr;
+		if (duckdb_v2_expression_get_child(expression, i, &child, nullptr) == DUCKDB_V2_ERROR_NONE) {
+			McCollectRefs(child, refs);
+		}
+	}
+}
+
+void McBindCb(duckdb_v2_function_bind_info_handle info, duckdb_v2_table_function_bind_info_handle result,
+              duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_factory_handle factory = nullptr;
+	duckdb_v2_logical_type_handle bigint = nullptr;
+	if (duckdb_v2_context_get_factory(context, &factory, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_factory_create_type_from_id(factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT, nullptr, nullptr, nullptr, 0,
+	                                          &bigint, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_table_function_bind_add_result_column(result, "a", 1, bigint, err);
+	duckdb_v2_table_function_bind_add_result_column(result, "b", 1, bigint, err);
+	duckdb_v2_logical_type_destroy(&bigint);
+	duckdb_v2_opaque bind_data = {&g_mc, nullptr, nullptr};
+	duckdb_v2_function_bind_set_bind_data(info, &bind_data, err);
+}
+
+void McMultiColumnFilterCb(duckdb_v2_table_function_multi_column_filter_info_handle info, duckdb_v2_context_handle,
+                           duckdb_v2_error_info_handle *err) {
+	void *bind_data = nullptr;
+	duckdb_v2_expression_handle expression = nullptr;
+	if (duckdb_v2_table_function_multi_column_filter_get_bind_data(info, &bind_data, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_table_function_multi_column_filter_get_expression(info, &expression, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	g_mc.offers++;
+	if (bind_data == &g_mc) {
+		g_mc.offers_with_bind_data++;
+	}
+	std::vector<idx_t> refs;
+	McCollectRefs(expression, refs);
+	if (refs.size() != 2 || refs[0] + refs[1] != 1) {
+		g_mc.offer_mismatches++;
+	}
+	if (g_mc.mode != McMode::DECLINE) {
+		duckdb_v2_table_function_multi_column_filter_accept(info, err);
+	}
+}
+
+void McInitGlobalCb(duckdb_v2_data_source_init_global_info_handle info, duckdb_v2_context_handle,
+                    duckdb_v2_error_info_handle *err) {
+	idx_t count = 0;
+	if (duckdb_v2_data_source_init_global_get_filter_count(info, &count, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	bool took_over = false;
+	for (idx_t i = 0; i < count; i++) {
+		duckdb_v2_expression_handle filter = nullptr;
+		idx_t column = 999;
+		if (duckdb_v2_data_source_init_global_get_filter(info, i, &filter, &column, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		std::vector<idx_t> refs;
+		McCollectRefs(filter, refs);
+		if (refs.size() < 2) {
+			continue;
+		}
+		g_mc.multi_column_filters++;
+		// the column reported is the lowest position the predicate reads
+		if (column != std::min(refs[0], refs[1])) {
+			g_mc.column_mismatches++;
+		}
+		bool accepted = false;
+		if (g_mc.mode == McMode::TAKE_OVER &&
+		    duckdb_v2_data_source_init_global_accept_filter(info, i, &accepted, err) == DUCKDB_V2_ERROR_NONE &&
+		    accepted) {
+			g_mc.taken_over++;
+			took_over = true;
+		}
+	}
+	duckdb_v2_opaque state = {new std::pair<bool, bool>(took_over, false),
+	                          [](void *p) { delete static_cast<std::pair<bool, bool> *>(p); }, nullptr};
+	duckdb_v2_data_source_init_global_set_global_state(info, &state, err);
+}
+
+void McExecCb(duckdb_v2_data_source_exec_info_handle info, duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
+	void *global_ptr = nullptr;
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	idx_t column_count = 0;
+	if (duckdb_v2_data_source_exec_get_global_state(info, &global_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_exec_get_output_chunk(info, &chunk, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_exec_get_column_count(info, &column_count, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &state = *static_cast<std::pair<bool, bool> *>(global_ptr);
+	idx_t produced = 0;
+	if (!state.second) {
+		state.second = true;
+		for (int64_t row = 0; row < MC_ROWS; row++) {
+			const int64_t a = row;
+			const int64_t b = (7 * row) % 10;
+			if (state.first && !(a < b)) {
+				continue;
+			}
+			for (idx_t c = 0; c < column_count; c++) {
+				idx_t declared = 0;
+				duckdb_v2_vector_handle vec = nullptr;
+				void *raw = nullptr;
+				if (duckdb_v2_data_source_exec_get_column_index(info, c, &declared, err) != DUCKDB_V2_ERROR_NONE ||
+				    duckdb_v2_data_chunk_get_vector(chunk, c, &vec, err) != DUCKDB_V2_ERROR_NONE ||
+				    duckdb_v2_vector_get_data_mutable(vec, &raw, err) != DUCKDB_V2_ERROR_NONE) {
+					return;
+				}
+				static_cast<int64_t *>(raw)[produced] = declared == 0 ? a : b;
+			}
+			produced++;
+		}
+	}
+	g_mc.rows_produced += produced;
+	for (idx_t c = 0; c < column_count; c++) {
+		duckdb_v2_vector_handle vec = nullptr;
+		if (duckdb_v2_data_chunk_get_vector(chunk, c, &vec, err) != DUCKDB_V2_ERROR_NONE ||
+		    duckdb_v2_vector_set_size(vec, produced, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+	}
+}
+
+void RegisterMcPair(duckdb_v2_connection_handle conn, const char *name, bool with_callback) {
+	duckdb_v2_table_function_handle function = nullptr;
+	REQUIRE(TestCreateTable(FactoryOf(conn), &function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_name(function, name, std::strlen(name), nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(function, McBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_init_global_callback(TestSourceOf(function), McInitGlobalCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_exec_callback(TestSourceOf(function), McExecCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_projection_pushdown(function, true, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_filter_pushdown_callback(function, ScanFilterPushdownCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	if (with_callback) {
+		REQUIRE(duckdb_v2_table_function_set_multi_column_filter_callback(function, McMultiColumnFilterCb, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+	}
+	REQUIRE(TestRegisterTable(conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	TestDestroyTable(&function);
+}
+
+int64_t McCount(duckdb_v2_connection_handle conn, const std::string &sql) {
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(Query(conn, sql, &result) == DUCKDB_V2_ERROR_NONE);
+	auto chunk = StepChunk(result);
+	REQUIRE(chunk != nullptr);
+	duckdb_v2_vector_handle vec = nullptr;
+	REQUIRE(duckdb_v2_data_chunk_get_vector(chunk, 0, &vec, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_vector_view view {};
+	REQUIRE(duckdb_v2_vector_get_view(vec, &view, nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto out = static_cast<const int64_t *>(view.data)[SelAt(view.sel, 0)];
+	duckdb_v2_data_chunk_destroy(&chunk);
+	duckdb_v2_result_destroy(&result);
+	return out;
+}
+
+// The physical plan of a query, as EXPLAIN renders it
+std::string McPlan(duckdb_v2_connection_handle conn, const std::string &sql) {
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(Query(conn, "EXPLAIN " + sql, &result) == DUCKDB_V2_ERROR_NONE);
+	std::string plan;
+	while (auto chunk = StepChunk(result)) {
+		duckdb_v2_vector_handle vec = nullptr;
+		idx_t rows = 0;
+		REQUIRE(duckdb_v2_data_chunk_get_vector(chunk, 1, &vec, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_data_chunk_get_size(chunk, &rows, nullptr) == DUCKDB_V2_ERROR_NONE);
+		duckdb_v2_vector_view view {};
+		REQUIRE(duckdb_v2_vector_get_view(vec, &view, nullptr) == DUCKDB_V2_ERROR_NONE);
+		for (idx_t i = 0; i < rows; i++) {
+			plan += std::string(Convert(static_cast<const duckdb_v2_bytes *>(view.data)[SelAt(view.sel, i)]));
+		}
+		duckdb_v2_data_chunk_destroy(&chunk);
+	}
+	duckdb_v2_result_destroy(&result);
+	return plan;
+}
+
+} // namespace
+
+TEST_CASE("V2 scan filters: a predicate on several columns", "[capi_v2][stats][scan_filters]") {
+	EnvFixture fx;
+	ExecSQL(fx.conn, "SET threads=1");
+	RegisterMcPair(fx.conn, "mc_pair", true);
+	RegisterMcPair(fx.conn, "mc_pair_plain", false);
+	int64_t expected = 0;
+	for (int64_t row = 0; row < MC_ROWS; row++) {
+		expected += row < (7 * row) % 10 ? 1 : 0;
+	}
+	REQUIRE(expected > 0);
+	const std::string query = "SELECT count(*) FROM mc_pair() WHERE a < b";
+
+	// accepted: a filter of the scan, which the engine applies to the rows the function produces
+	g_mc.mode = McMode::ACCEPT;
+	g_mc.offers = 0;
+	g_mc.offers_with_bind_data = 0;
+	g_mc.offer_mismatches = 0;
+	auto plan = McPlan(fx.conn, query);
+	INFO(plan);
+	REQUIRE(plan.find("a < b") != std::string::npos);
+	REQUIRE(plan.find("FILTER") == std::string::npos);
+	REQUIRE(g_mc.offers > 0);
+	REQUIRE(g_mc.offers_with_bind_data == g_mc.offers);
+	REQUIRE(g_mc.offer_mismatches == 0);
+	g_mc.rows_produced = 0;
+	g_mc.multi_column_filters = 0;
+	g_mc.column_mismatches = 0;
+	REQUIRE(McCount(fx.conn, query) == expected);
+	REQUIRE(g_mc.rows_produced == static_cast<idx_t>(MC_ROWS));
+	REQUIRE(g_mc.multi_column_filters == 1);
+	REQUIRE(g_mc.column_mismatches == 0);
+
+	// taken over: the function applies it
+	g_mc.mode = McMode::TAKE_OVER;
+	g_mc.rows_produced = 0;
+	g_mc.taken_over = 0;
+	REQUIRE(McCount(fx.conn, query) == expected);
+	REQUIRE(g_mc.taken_over == 1);
+	REQUIRE(g_mc.rows_produced == static_cast<idx_t>(expected));
+	// with a column filter the engine keeps applying, on a column the predicate reads too
+	REQUIRE(McCount(fx.conn, "SELECT count(*) FROM mc_pair() WHERE a < b AND a > 0") == expected);
+
+	// declined, or without the callback: a filter above the scan
+	g_mc.mode = McMode::DECLINE;
+	REQUIRE(McPlan(fx.conn, query).find("FILTER") != std::string::npos);
+	REQUIRE(McCount(fx.conn, query) == expected);
+	REQUIRE(McPlan(fx.conn, "SELECT count(*) FROM mc_pair_plain() WHERE a < b").find("FILTER") != std::string::npos);
+	REQUIRE(McCount(fx.conn, "SELECT count(*) FROM mc_pair_plain() WHERE a < b") == expected);
+
+	// a predicate that can fail, or is volatile, is not offered
+	g_mc.mode = McMode::ACCEPT;
+	g_mc.offers = 0;
+	REQUIRE(McPlan(fx.conn, "SELECT count(*) FROM mc_pair() WHERE a + 1 < b").find("FILTER") != std::string::npos);
+	REQUIRE(McPlan(fx.conn, "SELECT count(*) FROM mc_pair() WHERE a < b + random()").find("FILTER") !=
+	        std::string::npos);
+	REQUIRE(g_mc.offers == 0);
+}
+
+TEST_CASE("V2 scan filters: multi-column filter callback argument checks", "[capi_v2][stats][scan_filters]") {
+	void *data = nullptr;
+	duckdb_v2_expression_handle expression = nullptr;
+	REQUIRE(duckdb_v2_table_function_set_multi_column_filter_callback(nullptr, McMultiColumnFilterCb, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_table_function_multi_column_filter_get_user_data(nullptr, &data, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_table_function_multi_column_filter_get_bind_data(nullptr, &data, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_table_function_multi_column_filter_get_expression(nullptr, &expression, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_table_function_multi_column_filter_accept(nullptr, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+}
+
 } // namespace test_capi_v2

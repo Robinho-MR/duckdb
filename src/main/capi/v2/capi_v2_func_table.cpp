@@ -702,11 +702,109 @@ static auto CV2TableStats(ClientContext &context, TableFunctionGetStatisticsInpu
 	return result.ToUnique();
 }
 
-//! Accepts a filter expression on a single column of the scan. The function only reads the filters it is offered,
-//! and the engine applies them to what it produces (see CV2DataSourceInitLocal), so an expression it cannot use is
-//! still evaluated. An expression on several columns would become a filter the engine does not apply after the scan.
-static auto CV2TablePushdownExpression(ClientContext &, const LogicalGet &get, Expression &expression) -> bool {
-	return get.GetExpressionColumn(expression).IsValid();
+class CV2TableMultiColumnFilterInfo {
+public:
+	void *in_user_data = nullptr;
+	void *in_bind_data = nullptr;
+	optional_ptr<Expression> in_expression;
+
+	bool out_accepted = false;
+};
+
+static auto Convert(duckdb_v2_table_function_multi_column_filter_info_handle info) -> CV2TableMultiColumnFilterInfo * {
+	return reinterpret_cast<CV2TableMultiColumnFilterInfo *>(info);
+}
+static auto Convert(CV2TableMultiColumnFilterInfo *info) -> duckdb_v2_table_function_multi_column_filter_info_handle {
+	return reinterpret_cast<duckdb_v2_table_function_multi_column_filter_info_handle>(info);
+}
+
+//! Asks the multi-column filter callback whether a predicate on several columns of the scan becomes a filter of the
+//! scan. It is offered with each column reference reading the declared column, and only when it cannot fail and every
+//! input is a declared column, as bound
+static auto CV2TableAskMultiColumnFilter(ClientContext &context, const CV2TableFunctionInfo &info, void *bind_data,
+                                         const LogicalGet &get, const Expression &expression) -> bool {
+	if (!info.scan.multi_column_filter_cb || expression.IsVolatile() || expression.CanThrow()) {
+		return false;
+	}
+	bool supported = true;
+	unordered_set<idx_t> columns;
+	ExpressionIterator::VisitExpression<BoundColumnRefExpression>(expression, [&](const BoundColumnRefExpression &ref) {
+		const auto &binding = ref.Binding();
+		if (ref.Depth() || binding.table_index != get.table_index || !binding.column_index.IsValid() ||
+		    binding.column_index.GetIndex() >= get.GetColumnIds().size()) {
+			supported = false;
+			return;
+		}
+		const auto &column = get.GetColumnIds()[binding.column_index.GetIndex()];
+		if (column.IsVirtualColumn() || column.IsPushdownExtract() || column.HasChildren()) {
+			supported = false;
+			return;
+		}
+		columns.insert(column.GetPrimaryIndex());
+	});
+	if (!supported || columns.size() < 2) {
+		return false;
+	}
+	auto offered = expression.Copy();
+	ExpressionIterator::EnumerateExpression(offered, [&](unique_ptr<Expression> &child) {
+		if (child->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return;
+		}
+		const auto &ref = child->Cast<BoundColumnRefExpression>();
+		const auto column = get.GetColumnIds()[ref.Binding().column_index.GetIndex()].GetPrimaryIndex();
+		child = make_uniq<BoundColumnRefExpression>(child->GetAlias(), child->GetReturnType(),
+		                                            ColumnBinding(TableIndex(0), ProjectionIndex(column)));
+	});
+	CV2TableMultiColumnFilterInfo args;
+	args.in_user_data = info.user_data ? info.user_data->GetData() : nullptr;
+	args.in_bind_data = bind_data;
+	args.in_expression = offered.get();
+
+	CV2ErrorInfo err = {};
+	auto err_ptr = Convert(&err);
+	CV2CallbackContext callback_context(context);
+	info.scan.multi_column_filter_cb(Convert(&args), Convert(&callback_context), &err_ptr);
+	if (err.HasError()) {
+		err.ThrowAsException();
+	}
+	return args.out_accepted;
+}
+
+//! Accepts a filter expression on a single column of the scan when the function asked for them, and one on several
+//! columns when its multi-column filter callback accepts it. The function only reads the filters it is offered, and
+//! the engine applies them to what it produces (see CV2DataSourceInitLocal), so an expression it cannot use is still
+//! evaluated.
+static auto CV2TablePushdownExpression(ClientContext &context, const LogicalGet &get, Expression &expression) -> bool {
+	if (!get.bind_data) {
+		return false;
+	}
+	auto &data = get.bind_data->Cast<CV2TableFunctionData>();
+	if (get.GetExpressionColumn(expression).IsValid()) {
+		return data.info->scan.expression_filter_pushdown;
+	}
+	return CV2TableAskMultiColumnFilter(context, *data.info, data.handle ? data.handle->GetData() : nullptr, get,
+	                                    expression);
+}
+
+//! The same for the scan of a multi-file function wrapping a function of the C API, asked once for all of its files
+static auto CV2MultiFilePushdownExpression(ClientContext &context, const LogicalGet &get, Expression &expression)
+    -> bool {
+	if (!get.bind_data) {
+		return false;
+	}
+	auto &bind_data = get.bind_data->Cast<MultiFileBindData>();
+	DynamicCastCheck<TableFunctionMultiFileWrapper>(bind_data.interface.get());
+	auto &wrapper = static_cast<const TableFunctionMultiFileWrapper &>(*bind_data.interface);
+	auto &info = wrapper.function.function_info->Cast<CV2TableFunctionInfo>();
+	if (get.GetExpressionColumn(expression).IsValid()) {
+		return info.scan.expression_filter_pushdown;
+	}
+	// the statistics of the partitions of a file describe its columns by position, which are the columns of the scan
+	// only when the files are not mapped onto an explicit schema or read by a custom multi-file reader
+	if (get.function.get_multi_file_reader || !bind_data.reader_bind.schema.empty()) {
+		return false;
+	}
+	return CV2TableAskMultiColumnFilter(context, info, nullptr, get, expression);
 }
 
 class CV2TablePartitioningInfo {
@@ -1239,7 +1337,7 @@ private:
 		if (info.scan.ReadsFilters()) {
 			// The engine applies the filters to what the function produces, so they only need to reach the scan
 			function.filter_pushdown = true;
-			if (info.scan.expression_filter_pushdown) {
+			if (info.scan.expression_filter_pushdown || info.scan.multi_column_filter_cb) {
 				function.pushdown_expression = CV2TablePushdownExpression;
 			}
 		}
@@ -1294,6 +1392,7 @@ private:
 		reject(info.partitioning_cb, "a partitioning callback");
 		reject(info.partition_stats_cb, "a partition stats callback");
 		reject(info.projection_expression_cb, "a projection expression callback");
+		reject(info.scan.multi_column_filter_cb, "a multi-column filter callback");
 		reject(info.source.claim_batch_cb, "a claim batch callback");
 		reject(info.source.schedule_io_cb, "a schedule I/O callback");
 		reject(info.scan.projection_pushdown, "projection pushdown");
@@ -1460,7 +1559,7 @@ public:
 		}
 		if (pushdown_expression) {
 			function.ApplyToFunctions(
-			    [](TableFunction &overload) { overload.pushdown_expression = CV2TablePushdownExpression; });
+			    [](TableFunction &overload) { overload.pushdown_expression = CV2MultiFilePushdownExpression; });
 		}
 		function.ApplyToFunctions([](TableFunction &overload) {
 			// the multi-file reader implements these options for any reader it wraps, which declares them itself
@@ -1696,6 +1795,43 @@ DUCKDB_V2_ERROR duckdb_v2_table_function_set_projection_expression_callback(
     duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(function);
 	return WithErrorHandler(err, [&]() { Convert(function)->info.projection_expression_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_set_multi_column_filter_callback(
+    duckdb_v2_table_function_handle function, duckdb_v2_table_function_multi_column_filter_callback_fn callback,
+    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() { Convert(function)->info.scan.multi_column_filter_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_multi_column_filter_get_user_data(
+    duckdb_v2_table_function_multi_column_filter_info_handle info, void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_user_data; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_multi_column_filter_get_bind_data(
+    duckdb_v2_table_function_multi_column_filter_info_handle info, void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_bind_data; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_multi_column_filter_get_expression(
+    duckdb_v2_table_function_multi_column_filter_info_handle info, duckdb_v2_expression_handle *expression,
+    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(expression);
+	*expression = nullptr;
+	return WithErrorHandler(err, [&]() { *expression = Convert(Convert(info)->in_expression.get()); });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_table_function_multi_column_filter_accept(duckdb_v2_table_function_multi_column_filter_info_handle info,
+                                                    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() { Convert(info)->out_accepted = true; });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_table_function_projection_expression_get_user_data(

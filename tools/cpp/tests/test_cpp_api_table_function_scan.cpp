@@ -2696,3 +2696,294 @@ TEST_CASE("Stable C++API: a table function takes a predicate of its scan over", 
 	REQUIRE(accept_kept >= 1);
 	REQUIRE(accept_mismatches == 0);
 }
+
+// ---------------------------------------------------------------------------
+// cpp_pair(n): BIGINT columns a = row, b = (7 * row) % 10, c = row % 3 and a DOUBLE column d = row. Its multi-column
+// filter callback accepts a predicate on BIGINT columns; in TAKE_OVER mode its init global callback takes the
+// predicates on several columns over and evaluates them itself.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+enum class PairMode : int { DECLINE, ACCEPT, TAKE_OVER };
+std::atomic<int> pair_mode {0};
+std::atomic<idx_t> pair_offers {0};
+std::atomic<bool> pair_saw_bind_data {false};
+std::atomic<idx_t> pair_taken_over {0};
+std::atomic<idx_t> pair_rows_produced {0};
+std::vector<idx_t> pair_filter_columns;
+
+struct PairBind {
+	int64_t count = 0;
+};
+
+struct PairGlobal {
+	explicit PairGlobal(std::vector<Expression> predicates_p) : predicates(std::move(predicates_p)) {
+	}
+	int64_t position = 0;
+	std::vector<Expression> predicates;
+	std::vector<ExpressionExecutor> executors;
+};
+
+bool AllColumnsBigint(const Expression &expression) {
+	if (expression.GetType() == ExpressionType::BOUND_COLUMN_REF) {
+		return expression.GetReturnType().GetTypeId() == LogicalTypeId::BIGINT;
+	}
+	for (idx_t i = 0; i < expression.GetChildCount(); i++) {
+		if (!AllColumnsBigint(expression.GetChild(i))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void PairAddColumns(TableFunction::BindInput &input) {
+	auto &factory = input.GetContext().GetFactory();
+	for (auto name : {"a", "b", "c"}) {
+		input.AddResultColumn(name, factory.ParseType("BIGINT"));
+	}
+	input.AddResultColumn("d", factory.ParseType("DOUBLE"));
+}
+
+void PairBindFunction(TableFunction::BindInput &input) {
+	PairAddColumns(input);
+	input.SetBindData<PairBind>(PairBind {input.GetConstantArgument(0).Get<int64_t>()});
+}
+
+// The single-file variant reads its row count from the file
+void PairFileBindFunction(TableFunction::BindInput &input) {
+	PairAddColumns(input);
+	std::ifstream file(GetFilePath(input.GetConstantArgument(0)));
+	int64_t count = 0;
+	file >> count;
+	input.SetBindData<PairBind>(PairBind {count});
+}
+
+void PairMultiColumnFilter(TableFunction::MultiColumnFilterInput &input) {
+	pair_offers++;
+	pair_saw_bind_data = input.TryGetBindData<PairBind>() != nullptr;
+	if (static_cast<PairMode>(pair_mode.load()) != PairMode::DECLINE && AllColumnsBigint(input.GetExpression())) {
+		input.Accept();
+	}
+}
+
+void PairInitGlobal(TableFunction::InitGlobalInput &input) {
+	std::vector<Expression> predicates;
+	for (idx_t i = 0; i < input.GetFilterCount(); i++) {
+		auto columns = input.GetFilterColumns(i);
+		idx_t column = 0;
+		auto filter = input.GetFilter(i, column);
+		if (columns.size() < 2) {
+			continue;
+		}
+		// the column reported is the lowest the predicate reads
+		if (column != columns[0]) {
+			throw InvalidInputException("unexpected filter column");
+		}
+		pair_filter_columns = columns;
+		if (static_cast<PairMode>(pair_mode.load()) == PairMode::TAKE_OVER && input.AcceptFilter(i)) {
+			pair_taken_over++;
+			predicates.push_back(std::move(filter));
+		}
+	}
+	input.SetGlobalState<PairGlobal>(std::move(predicates));
+}
+
+void PairExec(TableFunction::ExecInput &input) {
+	auto &bind = input.GetBindData<PairBind>();
+	auto &global = input.GetGlobalState<PairGlobal>();
+	auto chunk = input.GetOutputChunk();
+	if (global.executors.size() != global.predicates.size()) {
+		std::vector<LogicalType> types;
+		for (idx_t v = 0; v < input.GetColumnCount(); v++) {
+			types.push_back(chunk.GetVector(v).GetLogicalType());
+		}
+		for (auto &predicate : global.predicates) {
+			global.executors.push_back(ExpressionExecutor::Create(input.GetContext().GetFactory(), predicate, types));
+		}
+	}
+	std::vector<uint32_t> selection(chunk.GetCapacity());
+	while (global.position < bind.count) {
+		const auto produced =
+		    static_cast<idx_t>(std::min<int64_t>(bind.count - global.position, static_cast<int64_t>(16)));
+		for (idx_t v = 0; v < input.GetColumnCount(); v++) {
+			auto vector = chunk.GetVector(v);
+			const auto column = input.GetColumnIndex(v);
+			for (idx_t row = 0; row < produced; row++) {
+				const auto value = global.position + static_cast<int64_t>(row);
+				if (column == 3) {
+					vector.GetDataMutable<double>()[row] = static_cast<double>(value);
+				} else {
+					vector.GetDataMutable<int64_t>()[row] = column == 0   ? value
+					                                        : column == 1 ? (7 * value) % 10
+					                                                      : value % 3;
+				}
+			}
+			vector.SetSize(produced);
+		}
+		global.position += static_cast<int64_t>(produced);
+		idx_t kept = produced;
+		for (idx_t p = 0; p < global.executors.size() && kept > 0; p++) {
+			kept = global.executors[p].Select(chunk, p == 0 ? nullptr : selection.data(), kept, selection.data());
+		}
+		pair_rows_produced += kept;
+		if (kept == produced) {
+			return;
+		}
+		if (kept > 0) {
+			chunk.Slice(selection.data(), kept);
+			return;
+		}
+		chunk.Clear();
+	}
+	chunk.GetVector(0).SetSize(0);
+}
+
+TableFunction MakePairFunction(Factory &factory, const char *name, TableFunction::BindCallback bind,
+                               LogicalTypeId parameter, bool with_callback = true) {
+	auto function = TableFunction::Create(factory);
+	function.SetName(name);
+	function.GetSignature().AddParameter("n", factory.CreateType(parameter));
+	function.SetBindCallback(bind)
+	    .SetInitGlobalCallback(PairInitGlobal)
+	    .SetExecCallback(PairExec)
+	    .SetProjectionPushdown(true)
+	    .SetFilterPushdownCallback([](TableFunction::FilterPushdownInput &) {});
+	if (with_callback) {
+		function.SetMultiColumnFilterCallback(PairMultiColumnFilter);
+	}
+	return function;
+}
+
+// The rows of cpp_pair(n) where the predicate holds, for each row (a, b, c, d)
+template <class PREDICATE>
+int64_t PairExpected(int64_t n, PREDICATE predicate) {
+	int64_t count = 0;
+	for (int64_t row = 0; row < n; row++) {
+		count += predicate(row, (7 * row) % 10, row % 3, static_cast<double>(row)) ? 1 : 0;
+	}
+	return count;
+}
+
+std::string PairPlan(Connection &conn, const std::string &query) {
+	std::string plan;
+	for (auto &value : CollectExplainValues(conn.Execute("EXPLAIN " + query))) {
+		plan += value;
+	}
+	return plan;
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a filter on several columns of a table function", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	conn.Execute("SET threads=1").Drain();
+	conn.Register(MakePairFunction(factory, "cpp_pair", PairBindFunction, LogicalTypeId::BIGINT));
+	conn.Register(MakePairFunction(factory, "cpp_pair_plain", PairBindFunction, LogicalTypeId::BIGINT, false));
+
+	const auto a_less_b = PairExpected(100, [](int64_t a, int64_t b, int64_t, double) { return a < b; });
+	REQUIRE(a_less_b > 0);
+	const std::string query = "SELECT count(*) FROM cpp_pair(100) WHERE a < b";
+
+	// Accepted: a filter of the scan, which the engine applies to every row the function produces
+	pair_mode = static_cast<int>(PairMode::ACCEPT);
+	pair_offers = 0;
+	auto plan = PairPlan(conn, query);
+	REQUIRE(plan.find("a < b") != std::string::npos);
+	REQUIRE(plan.find("FILTER") == std::string::npos);
+	REQUIRE(pair_offers > 0);
+	REQUIRE(pair_saw_bind_data.load());
+	pair_rows_produced = 0;
+	pair_taken_over = 0;
+	REQUIRE(CollectBigints(conn.Execute(query)) == std::vector<int64_t> {a_less_b});
+	REQUIRE(pair_rows_produced == 100);
+	REQUIRE(pair_taken_over == 0);
+	REQUIRE(pair_filter_columns.size() == 2);
+
+	// Declined: a filter above the scan, as without the callback
+	pair_mode = static_cast<int>(PairMode::DECLINE);
+	REQUIRE(PairPlan(conn, query).find("FILTER") != std::string::npos);
+	REQUIRE(CollectBigints(conn.Execute(query)) == std::vector<int64_t> {a_less_b});
+	REQUIRE(PairPlan(conn, "SELECT count(*) FROM cpp_pair_plain(100) WHERE a < b").find("FILTER") != std::string::npos);
+	REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM cpp_pair_plain(100) WHERE a < b")) ==
+	        std::vector<int64_t> {a_less_b});
+
+	// Taken over: the function applies it itself
+	pair_mode = static_cast<int>(PairMode::TAKE_OVER);
+	pair_rows_produced = 0;
+	pair_taken_over = 0;
+	REQUIRE(CollectBigints(conn.Execute(query)) == std::vector<int64_t> {a_less_b});
+	REQUIRE(pair_taken_over == 1);
+	REQUIRE(pair_rows_produced == static_cast<idx_t>(a_less_b));
+
+	// With a column filter, which the engine keeps applying, and a second predicate sharing a column
+	const auto combined =
+	    PairExpected(100, [](int64_t a, int64_t b, int64_t c, double) { return a < b && a > 2 && c < b; });
+	pair_taken_over = 0;
+	REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM cpp_pair(100) WHERE a < b AND a > 2 AND c < b")) ==
+	        std::vector<int64_t> {combined});
+	REQUIRE(pair_taken_over == 2);
+	pair_mode = static_cast<int>(PairMode::ACCEPT);
+	REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM cpp_pair(100) WHERE a < b AND a > 2 AND c < b")) ==
+	        std::vector<int64_t> {combined});
+	REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM cpp_pair(100) WHERE a IS DISTINCT FROM b")) ==
+	        std::vector<int64_t> {PairExpected(100, [](int64_t a, int64_t b, int64_t, double) { return a != b; })});
+
+	// The callback declines a column of another type
+	pair_offers = 0;
+	REQUIRE(PairPlan(conn, "SELECT count(*) FROM cpp_pair(100) WHERE a < d").find("FILTER") != std::string::npos);
+	REQUIRE(pair_offers > 0);
+	REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM cpp_pair(100) WHERE a < d")) == std::vector<int64_t> {0});
+
+	// A predicate that can fail, or is volatile, is not offered
+	pair_offers = 0;
+	REQUIRE(PairPlan(conn, "SELECT count(*) FROM cpp_pair(100) WHERE a + 1 < b").find("FILTER") != std::string::npos);
+	REQUIRE(PairPlan(conn, "SELECT count(*) FROM cpp_pair(100) WHERE a < b + random()").find("FILTER") !=
+	        std::string::npos);
+	REQUIRE(pair_offers == 0);
+	REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM cpp_pair(100) WHERE a + 1 < b")) ==
+	        std::vector<int64_t> {PairExpected(100, [](int64_t a, int64_t b, int64_t, double) { return a + 1 < b; })});
+}
+
+TEST_CASE("Stable C++API: a filter on several columns of a multi-file function", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	conn.Execute("SET threads=1").Drain();
+	conn.Register(MakePairFunction(factory, "cpp_pair_file", PairFileBindFunction, LogicalTypeId::ANY));
+	auto multi = MultiFileFunction::Create(factory);
+	multi.SetName("cpp_read_pairs").SetSingleFileFunction("cpp_pair_file").SetReaderType("Pairs");
+	conn.Register(multi);
+
+	const auto directory = std::filesystem::temp_directory_path() / "cpp_api_multi_column_filters";
+	std::filesystem::create_directories(directory);
+	const auto first = (directory / "a.pairs").string();
+	const auto second = (directory / "b.pairs").string();
+	std::ofstream(first) << "100\n";
+	std::ofstream(second) << "30\n";
+	const auto expected = PairExpected(100, [](int64_t a, int64_t b, int64_t, double) { return a < b; }) +
+	                      PairExpected(30, [](int64_t a, int64_t b, int64_t, double) { return a < b; });
+	const std::string query = "SELECT count(*) FROM cpp_read_pairs(['" + first + "', '" + second + "']) WHERE a < b";
+
+	for (auto mode : {PairMode::ACCEPT, PairMode::TAKE_OVER}) {
+		pair_mode = static_cast<int>(mode);
+		pair_offers = 0;
+		pair_saw_bind_data = true;
+		auto plan = PairPlan(conn, query);
+		REQUIRE(plan.find("a < b") != std::string::npos);
+		REQUIRE(plan.find("FILTER") == std::string::npos);
+		// asked once for all of the files, without bind data
+		REQUIRE(pair_offers > 0);
+		REQUIRE_FALSE(pair_saw_bind_data.load());
+		pair_taken_over = 0;
+		REQUIRE(CollectBigints(conn.Execute(query)) == std::vector<int64_t> {expected});
+		REQUIRE(pair_taken_over == (mode == PairMode::TAKE_OVER ? 2 : 0));
+	}
+	pair_mode = static_cast<int>(PairMode::DECLINE);
+	REQUIRE(PairPlan(conn, query).find("FILTER") != std::string::npos);
+	REQUIRE(CollectBigints(conn.Execute(query)) == std::vector<int64_t> {expected});
+
+	std::filesystem::remove_all(directory);
+}
