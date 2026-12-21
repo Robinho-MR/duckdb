@@ -4,6 +4,7 @@
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/partition_stats.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -272,6 +273,124 @@ void MultiFileFileValues::AddConstants(ClientContext &context, MultiFileReaderDa
 		auto &type = column_id.HasType() ? column_id.GetScanType() : column->type;
 		reader_data.constant_map.Add(MultiFileGlobalIndex(i),
 		                             CastColumnValue(context, file, name, entry->second, type));
+	}
+}
+
+//! The column defaults of a file, by column name
+static case_insensitive_map_t<Value> GetColumnDefaults(const OpenFileInfo &file) {
+	case_insensitive_map_t<Value> result;
+	auto option = MultiFileFileValues::COLUMN_DEFAULTS_OPTION;
+	auto defaults = RestoreVariantMap(UnpackVariant(GetOption(file, option)), 1);
+	auto &type = defaults.type();
+	switch (type.id()) {
+	case LogicalTypeId::STRUCT: {
+		auto &children = StructValue::GetChildren(defaults);
+		for (idx_t i = 0; i < children.size(); i++) {
+			result[StructType::GetChildName(type, i).GetIdentifierName()] = UnpackVariant(children[i]);
+		}
+		break;
+	}
+	case LogicalTypeId::MAP: {
+		for (auto &entry : MapValue::GetChildren(defaults)) {
+			auto &key_value = StructValue::GetChildren(entry);
+			if (key_value[0].IsNull()) {
+				throw InvalidInputException("The %s of file \"%s\" cannot have a NULL column name", option, file.path);
+			}
+			result[key_value[0].ToString()] = UnpackVariant(key_value[1]);
+		}
+		break;
+	}
+	default:
+		throw InvalidInputException("The %s of file \"%s\" must be a STRUCT or a MAP of column name to value, not %s",
+		                            option, file.path, type.ToString());
+	}
+	return result;
+}
+
+//! Whether the file of a reader has a column of the scan, as the column mapper finds it
+static bool FileHasColumn(MultiFileColumnMappingMode mapping, const vector<MultiFileColumnDefinition> &local_columns,
+                          const MultiFileColumnDefinition &column) {
+	if (mapping == MultiFileColumnMappingMode::BY_FIELD_ID) {
+		if (column.identifier.IsNull() || column.identifier.type().id() != LogicalTypeId::INTEGER) {
+			return false;
+		}
+		auto field_id = column.GetIdentifierFieldId();
+		for (auto &local : local_columns) {
+			if (!local.identifier.IsNull() && local.identifier.type().id() == LogicalTypeId::INTEGER &&
+			    local.GetIdentifierFieldId() == field_id) {
+				return true;
+			}
+		}
+		return false;
+	}
+	auto name = column.GetIdentifierName();
+	for (auto &local : local_columns) {
+		if (StringUtil::CIEquals(local.name.GetIdentifierName(), name)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void MultiFileFileValues::AddColumnDefaults(ClientContext &context, MultiFileReaderData &reader_data,
+                                            const MultiFileOptions &options, MultiFileColumnMappingMode mapping,
+                                            const vector<MultiFileColumnDefinition> &global_columns,
+                                            const vector<ColumnIndex> &global_column_ids) {
+	auto &file = reader_data.reader->file;
+	if (!HasOption(file, COLUMN_DEFAULTS_OPTION)) {
+		return;
+	}
+	auto defaults = GetColumnDefaults(file);
+	for (auto &entry : defaults) {
+		bool found = false;
+		for (auto &column : global_columns) {
+			found = found || StringUtil::CIEquals(column.name.GetIdentifierName(), entry.first);
+		}
+		if (!found) {
+			throw InvalidInputException("The %s of file \"%s\" give a value for \"%s\", which is not a column of the "
+			                            "scan",
+			                            COLUMN_DEFAULTS_OPTION, file.path, entry.first);
+		}
+	}
+	unordered_set<idx_t> constant_columns;
+	for (auto &entry : reader_data.constant_map) {
+		constant_columns.insert(entry.column_idx.GetIndex());
+	}
+	auto &local_columns = reader_data.reader->GetColumns();
+	for (idx_t i = 0; i < global_column_ids.size(); i++) {
+		auto &column_id = global_column_ids[i];
+		if (IsVirtualColumn(column_id.GetPrimaryIndex()) || constant_columns.count(i)) {
+			continue;
+		}
+		auto column = GetColumn(options, global_columns, column_id.GetPrimaryIndex());
+		if (!column) {
+			continue;
+		}
+		auto &name = column->name.GetIdentifierName();
+		auto entry = defaults.find(name);
+		if (entry == defaults.end() || FileHasColumn(mapping, local_columns, *column)) {
+			continue;
+		}
+		if (column_id.HasChildren()) {
+			throw NotImplementedException(
+			    "The %s of file \"%s\" give a value for column \"%s\", of which the scan only "
+			    "reads a part - which is not supported",
+			    COLUMN_DEFAULTS_OPTION, file.path, name);
+		}
+		auto &type = column_id.HasType() ? column_id.GetScanType() : column->type;
+		auto value = entry->second;
+		if (value.type() != type) {
+			string error;
+			auto cast = entry->second.TryCastAs(context, type, &error);
+			if (!cast) {
+				throw InvalidInputException("The %s of file \"%s\" give the value %s for column \"%s\", which cannot "
+				                            "be cast to its type %s",
+				                            COLUMN_DEFAULTS_OPTION, file.path, entry->second.ToSQLString(), name,
+				                            type.ToString());
+			}
+			value = std::move(*cast);
+		}
+		reader_data.constant_map.Add(MultiFileGlobalIndex(i), std::move(value));
 	}
 }
 

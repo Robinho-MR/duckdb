@@ -5,6 +5,7 @@
 #include "test_helpers.hpp"
 
 #include <map>
+#include <optional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -288,4 +289,141 @@ TEST_CASE("Stable C++API: a virtual catalog table is scanned by a reader", "[cpp
 	conn.Execute("EXPLAIN SELECT count(*) FROM (SELECT * FROM files.numbers WHERE i > 1) WHERE i < 30").Drain();
 	REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM files.mismatched").Drain(),
 	                    Catch::Matchers::Contains("not the columns of the table"));
+}
+
+namespace {
+
+//! The files of a scan with their column defaults for "part": none, NULL or a value
+struct DefaultFile {
+	std::string path;
+	bool has_default = false;
+	std::optional<std::string> part;
+};
+struct DefaultFileList {
+	std::string reader;
+	bool by_field_id = false;
+	std::vector<DefaultFile> files;
+};
+struct DefaultFileListGlobal {
+	size_t position = 0;
+};
+struct DefaultFileListBindData {
+	bool operator==(const DefaultFileListBindData &) const {
+		return true;
+	}
+};
+
+void DefaultFileListInitGlobal(TableFunction::InitGlobalInput &input) {
+	input.SetGlobalState<DefaultFileListGlobal>();
+}
+
+void DefaultFileListExec(TableFunction::ExecInput &input) {
+	auto &files = input.GetUserData<DefaultFileList>().files;
+	auto &global = input.GetGlobalState<DefaultFileListGlobal>();
+	auto &factory = input.GetContext().GetFactory();
+	auto vector = input.GetOutputChunk().GetVector(0);
+	if (global.position >= files.size()) {
+		vector.SetSize(0);
+		return;
+	}
+	auto &file = files[global.position++];
+	auto varchar = factory.ParseType("VARCHAR");
+	std::vector<std::pair<Value, Value>> defaults;
+	if (file.has_default) {
+		defaults.emplace_back(Value::Create(factory, varchar_t(std::string("part"))),
+		                      file.part ? Value::Create(factory, varchar_t(*file.part))
+		                                : Value::CreateNull(factory, varchar));
+	}
+	std::vector<std::pair<std::string, Value>> fields;
+	fields.emplace_back("filename", Value::Create(factory, varchar_t(file.path)));
+	fields.emplace_back("column_defaults", defaults.empty() ? Value::CreateMap(factory, varchar, varchar)
+	                                                        : Value::CreateMap(factory, defaults));
+	vector.SetSize(1);
+	vector.SetValue(0, Value::CreateStruct(factory, fields));
+}
+
+//! schema := the columns i BIGINT and part INTEGER DEFAULT -1, keyed by field id or by name
+void DefaultFileListBind(TableFunction::BindInput &input) {
+	auto &factory = input.GetContext().GetFactory();
+	auto &list = input.GetUserData<DefaultFileList>();
+	auto column = [&](const std::string &name, const std::string &type, const char *default_value) {
+		std::vector<std::pair<std::string, Value>> definition;
+		definition.emplace_back("name", Value::Create(factory, varchar_t(name)));
+		definition.emplace_back("type", Value::Create(factory, varchar_t(type)));
+		definition.emplace_back("default_value", default_value
+		                                             ? Value::Create(factory, varchar_t(std::string(default_value)))
+		                                             : Value::CreateNull(factory, factory.ParseType("VARCHAR")));
+		return Value::CreateStruct(factory, definition);
+	};
+	std::vector<std::pair<Value, Value>> schema;
+	auto key = [&](int32_t id, const std::string &name) {
+		return list.by_field_id ? Value::Create(factory, id) : Value::Create(factory, varchar_t(name));
+	};
+	schema.emplace_back(key(1, "i"), column("i", "BIGINT", nullptr));
+	schema.emplace_back(key(2, "part"), column("part", "INTEGER", "-1"));
+	input.SetReaderOption("schema", Value::CreateMap(factory, schema));
+	if (list.reader == "read_csv") {
+		input.SetReaderOption("header", Value::Create(factory, true));
+	}
+	input.SetBindData<DefaultFileListBindData>(DefaultFileListBindData {});
+}
+
+void RegisterDefaultFileList(Connection &conn, const std::string &name, DefaultFileList list) {
+	auto &factory = conn.GetFactory();
+	auto function = TableFunction::Create(factory);
+	function.SetName(name);
+	auto reader = list.reader;
+	function.SetUserData<DefaultFileList>(std::move(list));
+	function.SetFileReader(reader,
+	                       factory.ParseType("STRUCT(filename VARCHAR, column_defaults MAP(VARCHAR, VARCHAR))"));
+	function.SetBindCallback(DefaultFileListBind);
+	function.SetInitGlobalCallback(DefaultFileListInitGlobal).SetExecCallback(DefaultFileListExec);
+	conn.Register(function);
+}
+
+void CheckColumnDefaults(Connection &conn, const std::string &name) {
+	// the file with the column keeps its value, the file without takes the default given for it
+	REQUIRE(QueryBigint(conn, "SELECT part::BIGINT FROM " + name + "() WHERE i = 1") == 7);
+	REQUIRE(QueryBigint(conn, "SELECT part::BIGINT FROM " + name + "() WHERE i = 10") == 5);
+	// a NULL default is a NULL column, no default is the default of the schema
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM " + name + "() WHERE i = 20 AND part IS NULL") == 1);
+	REQUIRE(QueryBigint(conn, "SELECT part::BIGINT FROM " + name + "() WHERE i = 30") == -1);
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM " + name + "() WHERE part = 5") == 1);
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: column defaults give the columns a file lacks", "[cpp_api][cpp_api_file_reader]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	std::vector<std::string> csv;
+	std::vector<std::string> parquet;
+	for (auto &rows : {"SELECT 1 AS i, 7 AS part", "SELECT 10 AS i", "SELECT 20 AS i", "SELECT 30 AS i"}) {
+		auto index = std::to_string(csv.size());
+		csv.push_back(duckdb::TestCreatePath("cpp_column_defaults_" + index + ".csv"));
+		parquet.push_back(duckdb::TestCreatePath("cpp_column_defaults_" + index + ".parquet"));
+		conn.Execute(std::string("COPY (") + rows + ") TO '" + csv.back() + "'").Drain();
+		auto field_ids = csv.size() == 1 ? "{i: 1, part: 2}" : "{i: 1}";
+		conn.Execute(std::string("COPY (") + rows + ") TO '" + parquet.back() + "' (FORMAT parquet, FIELD_IDS " +
+		             field_ids + ")")
+		    .Drain();
+	}
+	auto files = [](const std::vector<std::string> &paths) {
+		return std::vector<DefaultFile> {{paths[0], true, std::string("5")},
+		                                 {paths[1], true, std::string("5")},
+		                                 {paths[2], true, std::nullopt},
+		                                 {paths[3], false, std::nullopt}};
+	};
+	// by name
+	RegisterDefaultFileList(conn, "cpp_defaults_csv", DefaultFileList {"read_csv", false, files(csv)});
+	CheckColumnDefaults(conn, "cpp_defaults_csv");
+	// by field id
+	RegisterDefaultFileList(conn, "cpp_defaults_parquet", DefaultFileList {"read_parquet", true, files(parquet)});
+	CheckColumnDefaults(conn, "cpp_defaults_parquet");
+
+	// a default that does not cast to the type of the column fails the scan, naming the column
+	RegisterDefaultFileList(conn, "cpp_defaults_bad",
+	                        DefaultFileList {"read_csv", false, {{csv[1], true, std::string("five")}}});
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM cpp_defaults_bad()").Drain(),
+	                    Catch::Matchers::Contains("for column \"part\", which cannot be cast to its type INTEGER"));
 }

@@ -910,6 +910,8 @@ void MultiFileReader::FinalizeBind(MultiFileReaderData &reader_data, const Multi
 	// the values the open options of the file give for its columns come first
 	MultiFileFileValues::ApplyFieldIds(*reader_data.reader);
 	MultiFileFileValues::AddConstants(context, reader_data, file_options, global_columns, global_column_ids);
+	MultiFileFileValues::AddColumnDefaults(context, reader_data, file_options, options.mapping, global_columns,
+	                                       global_column_ids);
 	unordered_set<idx_t> file_value_columns;
 	for (auto &entry : reader_data.constant_map) {
 		file_value_columns.insert(entry.column_idx.GetIndex());
