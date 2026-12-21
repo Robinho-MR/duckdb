@@ -972,4 +972,55 @@ TEST_CASE("V2 multi-file function: a file is scanned by at most max_threads thre
 	REQUIRE(cap_max_local_states <= 4);
 }
 
+// ===========================================================================
+// The options the multi-file reader implements for any reader are options of every multi-file function.
+// ===========================================================================
+
+TEST_CASE("V2 multi-file function: bound_schema and maximum_files_for_stats", "[capi_v2][multi_file_function]") {
+	EnvFixture fx;
+	RegisterRowsFile(fx, "mf_options_file", "rows");
+	std::string message;
+	auto rc = RegisterMultiFile(fx, "read_mf_options", "mf_options_file", message);
+	INFO(message);
+	REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
+
+	auto first = duckdb::TestCreatePath("v2_multi_file_options_1.txt");
+	auto second = duckdb::TestCreatePath("v2_multi_file_options_2.txt");
+	for (auto &path : {first, second}) {
+		std::ofstream file(path);
+		file << "contents\n";
+	}
+	const std::string files = "read_mf_options(['" + first + "', '" + second + "']";
+
+	// The declared schema is the type the scan produces, whatever the files produce
+	REQUIRE(MultiFileQueryI64(fx.conn, "SELECT (typeof(v) = 'DOUBLE')::BIGINT FROM " + files +
+	                                       ", bound_schema = {'v': 'DOUBLE'}, hive_partitioning = false) LIMIT 1") ==
+	        1);
+	REQUIRE(MultiFileQueryI64(fx.conn, "SELECT sum(v)::BIGINT FROM " + files +
+	                                       ", bound_schema = {'v': 'DOUBLE'}, hive_partitioning = false, rows := 3)") ==
+	        18);
+	// It is validated by the multi-file reader
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(Query(fx.conn, "SELECT * FROM " + files + ", bound_schema = 42, hive_partitioning = false)", &result) ==
+	        DUCKDB_V2_ERROR_QUERY_BINDER);
+	duckdb_v2_result_destroy(&result);
+	REQUIRE(Query(fx.conn, "SELECT * FROM " + files + ", bound_schema = {'v': 'DOUBLE'})", &result) ==
+	        DUCKDB_V2_ERROR_QUERY_BINDER);
+	duckdb_v2_result_destroy(&result);
+
+	// A function without statistics has none to read from the files: the option leaves the scan as it is
+	REQUIRE(MultiFileQueryI64(fx.conn, "SELECT count(*) FROM " + files + ", maximum_files_for_stats = 2)") == 4);
+	REQUIRE(MultiFileQueryI64(fx.conn, "SELECT sum(v)::BIGINT FROM " + files + ", maximum_files_for_stats = 1)") == 8);
+
+	// A single-file function cannot declare a parameter of either name
+	for (std::string_view name : {"bound_schema", "maximum_files_for_stats"}) {
+		const auto single = "mf_clash_" + std::string(name);
+		RegisterRowsFile(fx, single, name);
+		REQUIRE(RegisterMultiFile(fx, "read_" + single, single, message) != DUCKDB_V2_ERROR_NONE);
+		INFO(message);
+		REQUIRE(message.find("its named-only parameter \"" + std::string(name) +
+		                     "\" clashes with the multi-file option") != std::string::npos);
+	}
+}
+
 } // namespace test_capi_v2

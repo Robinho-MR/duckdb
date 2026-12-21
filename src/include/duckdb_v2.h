@@ -24279,9 +24279,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_multi_file_function_set_name(duckdb_v2_mu
  * with `duckdb_v2_file_metadata_set_value()`. A single-file function that takes a VARCHAR parameter instead is still
  * accepted, and only receives the path. Every named parameter the single-file function declares is also a named
  * parameter of the multi-file function, forwarded to it as given. Everything that involves several files - globbing,
- * lists of files, hive partitioning, the `filename` column, `union_by_name` and the like - is provided by the
- * multi-file function on top of it. The name is borrowed and copied. A single-file function must be set before
- * registration.
+ * lists of files, hive partitioning, the `filename` column, `union_by_name`, `bound_schema`, `maximum_files_for_stats`
+ * and the like - is provided by the multi-file function on top of it. The name is borrowed and copied. A single-file
+ * function must be set before registration.
  *
  * history:
  * - unstable: v2.0.0

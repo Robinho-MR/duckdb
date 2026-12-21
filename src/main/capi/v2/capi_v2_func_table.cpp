@@ -1339,6 +1339,12 @@ public:
 			function.ApplyToFunctions(
 			    [](TableFunction &overload) { overload.pushdown_expression = CV2TablePushdownExpression; });
 		}
+		function.ApplyToFunctions([](TableFunction &overload) {
+			// the multi-file reader implements these options for any reader it wraps, which declares them itself
+			overload.GetSignature().ExtendTypedKwargs([](TypedKwargs &options) {
+				options.Add("bound_schema", LogicalType::ANY).Add("maximum_files_for_stats", LogicalType::UBIGINT);
+			});
+		});
 		return function;
 	}
 
