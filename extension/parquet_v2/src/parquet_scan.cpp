@@ -200,6 +200,8 @@ struct ParquetScanPrefetch {
 	//! The leaf column chunks of the columns the scan reads, and of those the predicates read
 	vector<idx_t> scanned_chunks;
 	vector<idx_t> filter_chunks;
+	//! The threads of the scheduler, which the reads of the bloom filters are spread over
+	idx_t threads = 1;
 
 	static constexpr idx_t DEFAULT_ACCEPTED_COLUMN_GAP = 16384;
 	static constexpr idx_t MAX_ACCEPTED_COLUMN_GAP = idx_t(32) << 20;
@@ -255,6 +257,9 @@ struct ParquetScanGlobalState {
 	      row_group_first_row(std::move(row_group_first_row_p)), total_rows(total_rows_p),
 	      predicates(std::move(predicates_p)), log_enabled(log_enabled_p), prefetch(std::move(prefetch_p)),
 	      reader_filters(std::move(reader_filters_p)) {
+		bloom_reads.enabled = prefetch.enabled;
+		bloom_reads.accepted_column_gap = prefetch.accepted_column_gap;
+		bloom_reads.concurrency = prefetch.threads;
 	}
 
 	std::shared_ptr<ParquetFile> file;
@@ -274,6 +279,8 @@ struct ParquetScanGlobalState {
 	ParquetScanPrefetch prefetch;
 	//! The predicates the scan evaluates as it reads the rows
 	vector<ParquetReaderFilter> reader_filters;
+	//! The coalesced reads of the bloom filters of the row groups
+	ParquetBloomFilterReads bloom_reads;
 };
 
 //! How a thread evaluates a predicate the scan took over
@@ -440,6 +447,10 @@ void ParquetScanInitGlobal(TableFunction::InitGlobalInput &input) {
 	if (gap && !gap->value.IsNull()) {
 		prefetch.accepted_column_gap =
 		    std::min<idx_t>(gap->value.Get<uint64_t>(), ParquetScanPrefetch::MAX_ACCEPTED_COLUMN_GAP);
+	}
+	auto threads = input.GetContext().GetConfig().TryGetOption("threads");
+	if (threads && !threads->value.IsNull() && threads->value.Get<int64_t>() > 1) {
+		prefetch.threads = static_cast<idx_t>(threads->value.Get<int64_t>());
 	}
 	// the predicates on a column the scan produces are evaluated as the rows are read, unless the engine keeps them
 	vector<ParquetReaderFilter> reader_filters;
@@ -783,7 +794,7 @@ void PlanReadHeads(Context &context, const ParquetScanBindData &bind_data, Parqu
 	auto *plan = local.row_group_plan ? &local.claimed_plan : nullptr;
 	if (plan && plan->io_pending) {
 		FinishParquetRowGroupPlan(context, *global.file, bind_data.options, *global.predicates, local.row_group,
-		                          local.claimed_plan);
+		                          local.claimed_plan, &global.bloom_reads);
 	}
 	auto &prefetch = global.prefetch;
 	if (!prefetch.enabled || prefetch.scanned_chunks.empty() || (plan && plan->skip)) {

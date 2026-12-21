@@ -714,9 +714,100 @@ bool PredicatesRuleOut(Context &context, ParquetFile &file, const ParquetOptions
 	return false;
 }
 
+namespace {
+
+//! The bloom filter of a column chunk as it lies in the file, when the metadata says where
+bool BloomFilterRange(const duckdb_parquet::ColumnMetaData &meta_data, idx_t file_size, idx_t &offset, idx_t &length) {
+	if (!meta_data.__isset.bloom_filter_offset || !meta_data.__isset.bloom_filter_length ||
+	    meta_data.bloom_filter_offset <= 0 || meta_data.bloom_filter_length <= 0) {
+		return false;
+	}
+	offset = static_cast<idx_t>(meta_data.bloom_filter_offset);
+	length = static_cast<idx_t>(meta_data.bloom_filter_length);
+	return offset < file_size && length <= file_size - offset;
+}
+
+//! The coalesced reads of the bloom filters of column chunk `column_index` in the row groups the statistics of the
+//! predicate do not rule out, as the C++ reader plans them: adjacent filters merge up to a share of the bytes per
+//! thread, and nothing is coalesced past the memory budget
+std::unordered_map<idx_t, std::shared_ptr<ParquetReadHead>>
+PlanBloomFilterReads(Context &context, ParquetFile &file, const ParquetOptions &options,
+                     const ParquetScanPredicate &predicate, idx_t column_index, const ParquetBloomFilterReads &reads) {
+	struct Range {
+		idx_t offset;
+		idx_t length;
+		idx_t row_group;
+	};
+	//! As the C++ reader's PrefetchCostModel::GAP_MAX: the most bytes of bloom filters read together
+	constexpr idx_t MAXIMUM_COALESCED_BYTES = 32ULL << 20;
+	std::unordered_map<idx_t, std::shared_ptr<ParquetReadHead>> result;
+	auto &row_groups = file.GetFileMetadata().row_groups;
+	const auto file_size = file.GetFileSize();
+	vector<Range> ranges;
+	idx_t filter_bytes = 0;
+	idx_t largest_filter = 0;
+	idx_t first_row = 0;
+	for (idx_t g = 0; g < row_groups.size(); g++) {
+		auto &group = row_groups[g];
+		const auto group_first_row = first_row;
+		first_row += group.num_rows > 0 ? static_cast<idx_t>(group.num_rows) : 0;
+		if (column_index >= group.columns.size() || !group.columns[column_index].__isset.meta_data ||
+		    group.num_rows <= 0) {
+			continue;
+		}
+		idx_t offset;
+		idx_t length;
+		if (!BloomFilterRange(group.columns[column_index].meta_data, file_size, offset, length)) {
+			continue;
+		}
+		RowGroupPredicateStats stats(context, file, options, g, group_first_row);
+		if (stats.Check(predicate) != FilterPropagateResult::NO_PRUNING_POSSIBLE) {
+			continue;
+		}
+		if (length > MAXIMUM_COALESCED_BYTES - filter_bytes) {
+			return result;
+		}
+		filter_bytes += length;
+		largest_filter = std::max(largest_filter, length);
+		ranges.push_back({offset, length, g});
+	}
+	std::sort(ranges.begin(), ranges.end(), [](const Range &a, const Range &b) { return a.offset < b.offset; });
+	const auto concurrency = std::max<idx_t>(1, std::min<idx_t>(reads.concurrency, ranges.size()));
+	const auto group_size = std::max(largest_filter, (filter_bytes + concurrency - 1) / concurrency);
+	struct Head {
+		idx_t start;
+		idx_t end;
+		vector<idx_t> row_groups;
+	};
+	vector<Head> heads;
+	for (auto &range : ranges) {
+		const auto end = range.offset + range.length;
+		if (!heads.empty()) {
+			auto &last = heads.back();
+			// the bytes of the filters themselves are no gap: only the bytes between two of them are
+			if (range.offset <= last.end + reads.accepted_column_gap &&
+			    std::max(last.end, end) - last.start <= group_size) {
+				last.end = std::max(last.end, end);
+				last.row_groups.push_back(range.row_group);
+				continue;
+			}
+		}
+		heads.push_back({range.offset, end, {range.row_group}});
+	}
+	for (auto &head : heads) {
+		auto read = std::make_shared<ParquetReadHead>(head.start, head.end - head.start);
+		for (auto row_group : head.row_groups) {
+			result.emplace(row_group, read);
+		}
+	}
+	return result;
+}
+
+} // namespace
+
 void FinishParquetRowGroupPlan(Context &context, ParquetFile &file, const ParquetOptions &options,
                                const ParquetScanPredicates &scan, idx_t row_group_idx,
-                               ParquetRowGroupPlan &row_group_plan) {
+                               ParquetRowGroupPlan &row_group_plan, ParquetBloomFilterReads *bloom_reads) {
 	auto &columns = file.GetRootSchema().children;
 	auto &predicates = scan.predicates;
 	auto &group = file.GetFileMetadata().row_groups[row_group_idx];
@@ -751,8 +842,25 @@ void FinishParquetRowGroupPlan(Context &context, ParquetFile &file, const Parque
 		if (!column_chunk.__isset.meta_data) {
 			continue;
 		}
+		std::shared_ptr<ParquetReadHead> head;
+		if (bloom_reads && bloom_reads->enabled) {
+			std::lock_guard<std::mutex> guard(bloom_reads->lock);
+			auto planned = bloom_reads->planned.find(i);
+			if (planned == bloom_reads->planned.end()) {
+				planned = bloom_reads->planned
+				              .emplace(i, PlanBloomFilterReads(context, file, options, predicate, schema.column_index,
+				                                               *bloom_reads))
+				              .first;
+			}
+			auto entry = planned->second.find(row_group_idx);
+			if (entry != planned->second.end()) {
+				// a row group is claimed once: the read lives on in the threads that use it
+				head = std::move(entry->second);
+				planned->second.erase(entry);
+			}
+		}
 		auto bloom_filter = ReadBloomFilter(&context, file, column_chunk.meta_data, group.ordinal,
-		                                    static_cast<int16_t>(schema.column_index));
+		                                    static_cast<int16_t>(schema.column_index), head);
 		if (bloom_filter && ApplyBloomFilter(predicate.expression, *bloom_filter, schema, *hash_strategy)) {
 			row_group_plan.skip = true;
 			return;

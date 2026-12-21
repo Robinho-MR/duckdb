@@ -101,10 +101,11 @@ struct ParquetBloomFilter {
 };
 
 //! The bloom filter of a column chunk, nothing when it has none or it cannot be read. Without a context, the bloom
-//! filters of an encrypted file cannot be decrypted
+//! filters of an encrypted file cannot be decrypted. Read from `head` when it holds the filter and there is a context
 std::optional<ParquetBloomFilter> ReadBloomFilter(Context *context, ParquetFile &file,
                                                   const duckdb_parquet::ColumnMetaData &column_meta_data,
-                                                  int16_t row_group_ordinal, int16_t column_ordinal);
+                                                  int16_t row_group_ordinal, int16_t column_ordinal,
+                                                  const std::shared_ptr<ParquetReadHead> &head = nullptr);
 
 //! Whether the bloom filter proves that the constant is not in its column chunk
 bool BloomFilterExcludes(const ParquetBloomFilter &bloom_filter, const ParquetColumnSchema &schema,

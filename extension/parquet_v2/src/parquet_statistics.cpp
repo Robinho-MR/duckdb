@@ -1457,7 +1457,8 @@ static bool ConstantExcluded(const Value &constant, const vector<BloomBlock> &bl
 
 std::optional<ParquetBloomFilter> ReadBloomFilter(Context *context, ParquetFile &file,
                                                   const duckdb_parquet::ColumnMetaData &column_meta_data,
-                                                  int16_t row_group_ordinal, int16_t column_ordinal) {
+                                                  int16_t row_group_ordinal, int16_t column_ordinal,
+                                                  const std::shared_ptr<ParquetReadHead> &head) {
 	if (!column_meta_data.__isset.bloom_filter_offset || column_meta_data.bloom_filter_offset <= 0) {
 		return std::nullopt;
 	}
@@ -1481,7 +1482,17 @@ std::optional<ParquetBloomFilter> ReadBloomFilter(Context *context, ParquetFile 
 		if (bloom_filter_length > file_size || bloom_filter_start > file_size - bloom_filter_length) {
 			return std::nullopt;
 		}
-		transport->Prefetch(bloom_filter_start, bloom_filter_length);
+		bool from_head = false;
+		if (head && context && !encrypted && head->Contains(bloom_filter_start, bloom_filter_length)) {
+			// the bloom filters of the row groups are read together: the head is read exactly, without padding
+			head->Fetch(file.GetHandle(), file_size, 0);
+			auto heads = std::make_shared<ParquetReadHeads>();
+			heads->heads.push_back(head);
+			from_head = transport->PrefetchFromHeads(*context, heads, bloom_filter_start, bloom_filter_length);
+		}
+		if (!from_head) {
+			transport->Prefetch(bloom_filter_start, bloom_filter_length);
+		}
 	}
 	transport->SetLocation(bloom_filter_start);
 

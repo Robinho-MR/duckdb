@@ -12,6 +12,7 @@
 
 #include "parquet_file.hpp"
 
+#include <mutex>
 #include <unordered_map>
 
 namespace duckdb {
@@ -90,10 +91,25 @@ ParquetRowGroupPlan PlanParquetRowGroup(Context &context, ParquetFile &file, con
 //! ahead of its scan is checked again as its scan starts, as a dynamic predicate may have changed since
 bool PredicatesRuleOut(Context &context, ParquetFile &file, const ParquetOptions &options,
                        const ParquetScanPredicates &predicates, idx_t row_group_idx, idx_t row_group_first_row);
+//! The bloom filters of a predicate's column are read for every row group its statistics do not rule out at once, in
+//! coalesced reads, as the C++ reader does. Shared by the threads of a scan
+struct ParquetBloomFilterReads {
+	//! Whether the reads are coalesced: when the scan reads ahead
+	bool enabled = false;
+	//! The gap between two bloom filters under which they are read together
+	idx_t accepted_column_gap = 0;
+	//! The threads the reads are spread over
+	idx_t concurrency = 1;
+	std::mutex lock;
+	//! Per predicate, once planned: the read that holds the bloom filter of each row group not claimed yet
+	std::unordered_map<idx_t, std::unordered_map<idx_t, std::shared_ptr<ParquetReadHead>>> planned;
+};
+
 //! Completes a plan the statistics did not rule out with the bloom filters and the page index of the row group, which
 //! are read from the file: done as the row group is scanned rather than as it is claimed, which holds the scan's lock
 void FinishParquetRowGroupPlan(Context &context, ParquetFile &file, const ParquetOptions &options,
-                               const ParquetScanPredicates &predicates, idx_t row_group_idx, ParquetRowGroupPlan &plan);
+                               const ParquetScanPredicates &predicates, idx_t row_group_idx, ParquetRowGroupPlan &plan,
+                               ParquetBloomFilterReads *bloom_reads = nullptr);
 
 //! The rows of a page of a column chunk with `chunk_rows` rows
 idx_t PageRowCount(const ParquetOffsetIndex &offset_index, idx_t page_idx, idx_t chunk_rows);
