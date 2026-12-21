@@ -118,30 +118,34 @@ TableFunctionMultiFileList::ComplexFilterPushdown(ClientContext &context_p, cons
 	if (!function.pushdown_complex_filter || !info.get || filters.empty()) {
 		return LazyMultiFileList::ComplexFilterPushdown(context_p, options, info, filters);
 	}
-	// a function that narrows its files with a filter reports it in the file filters - when profiling, the files it
-	// lists without those filters are counted, for "Scanning Files"
-	auto file_filters = info.extra_info.file_filters;
-	auto unfiltered = QueryProfiler::Get(context_p).IsEnabled() ? Restart() : nullptr;
+	// when profiling, the files listed before the function narrows them are counted, for "Scanning Files": before the
+	// callback runs, as a copy of the bind data may share its state
+	optional_idx unfiltered_total;
+	if (QueryProfiler::Get(context_p).IsEnabled()) {
+		unfiltered_total = Restart()->GetTotalFileCount();
+	}
 	function.pushdown_complex_filter(context_p, *info.get, bind_data.get(), filters);
 	// the files the function produced so far may not be the files it produces now
 	auto restarted = Restart();
-	if (unfiltered && info.extra_info.file_filters != file_filters) {
-		// pushdown runs more than once: keep the largest total and the fewest files left, as with hive partitions
-		auto total = unfiltered->GetTotalFileCount();
-		auto kept = restarted->GetTotalFileCount();
+	auto pruned = restarted->LazyMultiFileList::ComplexFilterPushdown(context_p, options, info, filters);
+	unique_ptr<MultiFileList> result;
+	if (pruned) {
+		result = std::move(pruned);
+	} else {
+		result = std::move(restarted);
+	}
+	if (unfiltered_total.IsValid() && !info.extra_info.file_filters.empty()) {
+		// pushdown runs more than once: keep the largest total and the fewest files left
 		auto &extra_info = info.extra_info;
-		if (!extra_info.total_files.IsValid() || total > extra_info.total_files.GetIndex()) {
-			extra_info.total_files = total;
+		auto kept = result->GetTotalFileCount();
+		if (!extra_info.total_files.IsValid() || unfiltered_total.GetIndex() > extra_info.total_files.GetIndex()) {
+			extra_info.total_files = unfiltered_total;
 		}
 		if (!extra_info.filtered_files.IsValid() || kept < extra_info.filtered_files.GetIndex()) {
 			extra_info.filtered_files = kept;
 		}
 	}
-	auto pruned = restarted->LazyMultiFileList::ComplexFilterPushdown(context_p, options, info, filters);
-	if (pruned) {
-		return pruned;
-	}
-	return std::move(restarted);
+	return result;
 }
 
 unique_ptr<NodeStatistics> TableFunctionMultiFileList::GetCardinality(ClientContext &context_p) const {

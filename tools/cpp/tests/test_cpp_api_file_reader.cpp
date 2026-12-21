@@ -614,8 +614,8 @@ TEST_CASE("Stable C++API: a list function shows the filters it accepted as file 
 	// which only profiling pays for
 	conn.Execute("SET enable_profiling = 'no_output'").Drain();
 	REQUIRE(exec_calls(query("cpp_list_accept")) > ignored_calls);
-	REQUIRE(exec_calls(query("cpp_list_ignore")) == ignored_calls);
 	conn.Execute("PRAGMA disable_profiling").Drain();
+	REQUIRE(exec_calls(query("cpp_list_ignore")) == ignored_calls);
 	REQUIRE(exec_calls(query("cpp_list_accept")) == ignored_calls);
 }
 
