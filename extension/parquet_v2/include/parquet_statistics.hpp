@@ -74,6 +74,8 @@ std::optional<cxx::Stats> GetFileColumnStats(Factory &factory, const ParquetColu
 
 //! The statistics of the file_row_number column of the rows [first_row, end_row)
 cxx::Stats GetRowNumberStats(Factory &factory, idx_t first_row, idx_t end_row);
+//! The statistics of the file_row_group_number virtual column in a row group: its index in the file
+cxx::Stats GetRowGroupNumberStats(Factory &factory, idx_t row_group);
 
 //! The statistics of a column in a row group as owned statistics
 cxx::Stats ToStats(Factory &factory, const ParquetColumnSchema &schema, const RowGroupColumnStats &stats);

@@ -45,6 +45,8 @@ struct ParquetOptions {
 	ParquetUtf8Validation utf8_validation = ParquetUtf8Validation::STRICT_UTF8;
 	//! The key the footer and the columns of an encrypted file are decrypted with
 	std::optional<string> footer_key;
+	//! The length of the footer, when the file is handed along with it
+	std::optional<idx_t> footer_size;
 };
 
 enum class ParquetColumnSchemaType { COLUMN, VARIANT, GEOMETRY };

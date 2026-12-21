@@ -17,6 +17,9 @@
 namespace duckdb {
 namespace parquet_v2 {
 
+//! The id of the file_row_group_number virtual column: the row group of the file a row is read from
+constexpr idx_t FILE_ROW_GROUP_NUMBER_ID = cxx::TableFunction::CUSTOM_VIRTUAL_COLUMN_START;
+
 //! The rows [begin, end) of a row group
 struct ParquetRowRange {
 	idx_t begin;

@@ -226,12 +226,22 @@ static std::shared_ptr<ParquetFileMetadata> LoadMetadata(Context &context, cxx::
 		Throw<cxx::InvalidInputException>("File '%s' too small to be a Parquet file", path);
 	}
 	auto transport = std::make_shared<ThriftFileTransport>(handle, path, file_size);
+	if (options.footer_size) {
+		auto provided_footer_len = *options.footer_size;
+		if (provided_footer_len == 0 || provided_footer_len > std::numeric_limits<uint32_t>::max() ||
+		    file_size < 12 + provided_footer_len) {
+			Throw<cxx::InvalidInputException>("Invalid footer length provided for file '%s'", path);
+		}
+	}
 	// read the end of the file in one go: the footer is likely in it
 	static constexpr idx_t ESTIMATED_FOOTER_RATIO = 1000;
 	static constexpr idx_t MIN_PREFETCH_SIZE = 16384;
 	static constexpr idx_t MAX_PREFETCH_SIZE = 262144;
 	idx_t prefetch_size = 8;
-	if (options.prefetching) {
+	if (options.footer_size) {
+		// the footer and its tail in one read
+		prefetch_size = *options.footer_size + 8;
+	} else if (options.prefetching) {
 		prefetch_size = std::min(std::max(file_size / ESTIMATED_FOOTER_RATIO, MIN_PREFETCH_SIZE), MAX_PREFETCH_SIZE);
 		idx_t power = 1;
 		while (power < prefetch_size) {
@@ -247,6 +257,10 @@ static std::shared_ptr<ParquetFileMetadata> LoadMetadata(Context &context, cxx::
 	idx_t footer_len;
 	bool footer_encrypted;
 	ParseParquetFooter(footer_tail, path, file_size, footer_len, footer_encrypted);
+	if (options.footer_size && footer_len != *options.footer_size) {
+		Throw<cxx::InvalidInputException>(
+		    "Parquet footer length stored in file is not equal to footer length provided");
+	}
 	if (!footer_encrypted && options.footer_key) {
 		Throw<cxx::InvalidInputException>("File '%s' is not encrypted, but 'encryption_config' was set", path);
 	}
@@ -324,6 +338,17 @@ ParquetFile::ParquetFile(Context &context, const Value &file, const ParquetOptio
 			auto is_blob = key->GetLogicalType().GetTypeId() == LogicalTypeId::BLOB;
 			options.footer_key = is_blob ? string(static_cast<string_view>(key->Get<blob_t>()))
 			                             : string(static_cast<string_view>(key->Get<varchar_t>()));
+		}
+	}
+	// and the length of its footer, which is then read without reading the end of the file first
+	if (auto footer_size = metadata.GetValue("footer_size")) {
+		if (!footer_size->IsNull()) {
+			auto &factory = context.GetFactory();
+			auto length = footer_size->Cast(factory, factory.CreateType(LogicalTypeId::UBIGINT)).Get<uint64_t>();
+			if (length > std::numeric_limits<uint32_t>::max()) {
+				Throw<cxx::InvalidInputException>("Invalid footer length provided for file '%s'", path);
+			}
+			options.footer_size = static_cast<idx_t>(length);
 		}
 	}
 	Open(context,

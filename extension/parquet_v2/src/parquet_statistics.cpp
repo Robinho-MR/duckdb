@@ -1109,6 +1109,16 @@ cxx::Stats GetRowNumberStats(Factory &factory, idx_t first_row, idx_t end_row) {
 	return result;
 }
 
+cxx::Stats GetRowGroupNumberStats(Factory &factory, idx_t row_group) {
+	auto result = cxx::Stats::Create(factory, factory.CreateType(LogicalTypeId::UBIGINT));
+	StatsFields fields;
+	fields.emplace_back("min", Value::Create(factory, static_cast<uint64_t>(row_group)));
+	fields.emplace_back("max", Value::Create(factory, static_cast<uint64_t>(row_group)));
+	fields.emplace_back("has_null", Value::Create(factory, false));
+	result.SetValue(StatsStruct(factory, std::move(fields)));
+	return result;
+}
+
 //===--------------------------------------------------------------------===//
 // Bloom filters
 //===--------------------------------------------------------------------===//

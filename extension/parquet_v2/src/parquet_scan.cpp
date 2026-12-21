@@ -156,6 +156,8 @@ void ParquetScanBind(TableFunction::BindInput &input) {
 		    "read_single_parquet_file reads a single file - given as a VARCHAR path or as a file struct, not as " +
 		    file_type.ToText());
 	}
+	// the schema is read from the file, so a prepared statement binds the file again at every execution
+	input.RequireRebind();
 	ParquetScanBindData bind_data(context);
 	ParseOptions(input, bind_data.options);
 	bind_data.path = cxx::GetFilePath(file_value);
@@ -666,9 +668,6 @@ void ParquetScanMetrics(TableFunction::MetricsInput &input) {
 	input.SetMetric("operator.total_row_groups_to_scan", global->file->GetFileMetadata().row_groups.size());
 	input.SetMetric("operator.bytes_scanned", global->bytes_scanned_unreported.exchange(0));
 }
-
-//! The id of the file_row_group_number virtual column: the row group of the file a row is read from
-constexpr idx_t FILE_ROW_GROUP_NUMBER_ID = TableFunction::CUSTOM_VIRTUAL_COLUMN_START;
 
 //! The field id of a column, or of the element it is the only child of
 std::optional<int32_t> GetFieldId(const FileMetaData &metadata, const ParquetColumnSchema &schema) {
