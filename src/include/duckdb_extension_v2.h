@@ -2350,6 +2350,13 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_update)
 	(duckdb_v2_expression_executor_handle executor, duckdb_v2_data_chunk_handle input,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_create_from_expression)
+	(duckdb_v2_factory_handle factory, duckdb_v2_expression_handle expression,
+	 const duckdb_v2_logical_type_handle *input_types, idx_t input_count,
+	 duckdb_v2_expression_executor_handle *executor, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_select)
+	(duckdb_v2_expression_executor_handle executor, duckdb_v2_data_chunk_handle input, const duckdb_v2_sel_t *sel_in,
+	 idx_t count_in, duckdb_v2_sel_t *sel_out, idx_t *count_out, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5338,6 +5345,13 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_expression_executor_update duckdb_ext_api.duckdb_v2_expression_executor_update
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_expression_executor_create_from_expression                                                           \
+	duckdb_ext_api.duckdb_v2_expression_executor_create_from_expression
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_expression_executor_select duckdb_ext_api.duckdb_v2_expression_executor_select
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

@@ -385,4 +385,333 @@ TEST_CASE("V2 expression executor: created outside and inside a transaction", "[
 	RequireCreateFails(fx.factory, inputs, "plus_two(a)", "plus_two");
 }
 
+namespace {
+
+//! Selects with the executor: the rows of `sel_in`, or the first `count_in` rows when it is empty
+std::vector<duckdb_v2_sel_t> Select(duckdb_v2_expression_executor_handle executor, const InputChunk &input,
+                                    std::vector<duckdb_v2_sel_t> sel_in, idx_t count_in) {
+	std::vector<duckdb_v2_sel_t> sel_out(count_in + 1, 999);
+	idx_t count_out = 999;
+	REQUIRE(duckdb_v2_expression_executor_select(executor, input.chunk, sel_in.empty() ? nullptr : sel_in.data(),
+	                                             count_in, sel_out.data(), &count_out,
+	                                             nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(count_out <= count_in);
+	sel_out.resize(count_out);
+	return sel_out;
+}
+
+using Sel = std::vector<duckdb_v2_sel_t>;
+
+} // namespace
+
+TEST_CASE("V2 expression executor: selecting the rows a predicate is true for", "[capi_v2][expression_executor]") {
+	EnvFixture fx;
+	Inputs inputs(fx.factory);
+	InputChunk input(fx.factory, inputs, {"5", "2", nullptr, "3", "1", "0"}, {"x", "y", "z", nullptr, "w", "q"});
+	duckdb_v2_expression_executor_handle executor = nullptr;
+	REQUIRE(Create(fx.factory, inputs, "a > 1", &executor) == DUCKDB_V2_ERROR_NONE);
+
+	// every row, the first rows, or the rows of a selection; NULL is not true
+	REQUIRE(Select(executor, input, {}, 6) == Sel {0, 1, 3});
+	REQUIRE(Select(executor, input, {}, 2) == Sel {0, 1});
+	REQUIRE(Select(executor, input, {0, 2, 3, 5}, 4) == Sel {0, 3});
+	REQUIRE(Select(executor, input, {4, 5}, 2).empty());
+	// selecting on some of the rows leaves the chunk as it was
+	idx_t size = 0;
+	REQUIRE(duckdb_v2_vector_get_size(input.a, &size, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(size == 6);
+	REQUIRE(Select(executor, input, {}, 6) == Sel {0, 1, 3});
+
+	// a constant column is not resized either
+	InputChunk constant(fx.factory, inputs, {"5", "5", "5", "5"}, {"x", "y", "z", "w"});
+	auto five = MakeValueFromText(fx.factory, inputs.types[0], "5");
+	REQUIRE(duckdb_v2_vector_make_constant(constant.a, five, 4, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_value_destroy(&five);
+	REQUIRE(Select(executor, constant, {1, 3}, 2) == Sel {1, 3});
+	REQUIRE(Select(executor, constant, {}, 3) == Sel {0, 1, 2});
+	REQUIRE(duckdb_v2_vector_get_size(constant.a, &size, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(size == 4);
+	REQUIRE(Select(executor, constant, {}, 4) == Sel {0, 1, 2, 3});
+
+	// a selection must be increasing
+	Sel unordered {5, 3, 2, 0};
+	Sel unordered_out(4);
+	idx_t unordered_count = 0;
+	REQUIRE(duckdb_v2_expression_executor_select(executor, input.chunk, unordered.data(), 4, unordered_out.data(),
+	                                             &unordered_count, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	Sel repeated {1, 1};
+	REQUIRE(duckdb_v2_expression_executor_select(executor, input.chunk, repeated.data(), 2, unordered_out.data(),
+	                                             &unordered_count, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+
+	// the selection can be refined in place
+	Sel in_place {0, 1, 2, 3, 4, 5};
+	idx_t count = 0;
+	REQUIRE(duckdb_v2_expression_executor_select(executor, input.chunk, in_place.data(), 6, in_place.data(), &count,
+	                                             nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(count == 3);
+	in_place.resize(count);
+	REQUIRE(in_place == Sel {0, 1, 3});
+	duckdb_v2_expression_executor_handle second = nullptr;
+	REQUIRE(Create(fx.factory, inputs, "b <> 'y'", &second) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_expression_executor_select(second, input.chunk, in_place.data(), count, in_place.data(), &count,
+	                                             nullptr) == DUCKDB_V2_ERROR_NONE);
+	in_place.resize(count);
+	REQUIRE(in_place == Sel {0});
+	duckdb_v2_expression_executor_destroy(&second);
+
+	// a column the expression does not read need not be filled in yet: the rows are those of the columns it reads
+	InputChunk only_a(fx.factory, inputs, {"5", "2", nullptr, "3", "1", "0"}, {});
+	REQUIRE(Select(executor, only_a, {}, 6) == Sel {0, 1, 3});
+	duckdb_v2_expression_executor_handle reads_b = nullptr;
+	REQUIRE(Create(fx.factory, inputs, "b <> 'y'", &reads_b) == DUCKDB_V2_ERROR_NONE);
+	Sel unread(6);
+	REQUIRE(duckdb_v2_expression_executor_select(reads_b, only_a.chunk, nullptr, 6, unread.data(), &count, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_expression_executor_destroy(&reads_b);
+
+	// no rows to evaluate: nothing is written, and the output array may be null
+	count = 999;
+	REQUIRE(duckdb_v2_expression_executor_select(executor, input.chunk, nullptr, 0, nullptr, &count, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(count == 0);
+
+	// more rows than the chunk has, or a selected row past its end
+	Sel out(8);
+	REQUIRE(duckdb_v2_expression_executor_select(executor, input.chunk, nullptr, 7, out.data(), &count, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	Sel past_end {1, 6};
+	duckdb_v2_error_info_handle err = nullptr;
+	REQUIRE(duckdb_v2_expression_executor_select(executor, input.chunk, past_end.data(), 2, out.data(), &count, &err) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE_THAT(ExecutorErrorText(err), Catch::Matchers::Contains("selection"));
+	duckdb_v2_error_info_destroy(&err);
+	REQUIRE(duckdb_v2_expression_executor_select(executor, input.chunk, nullptr, 6, nullptr, &count, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_expression_executor_select(executor, input.chunk, nullptr, 6, out.data(), nullptr, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_expression_executor_select(nullptr, input.chunk, nullptr, 6, out.data(), &count, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+
+	// a chunk of other columns
+	ResultChunk other(fx.factory, executor);
+	REQUIRE(duckdb_v2_expression_executor_select(executor, other.chunk, nullptr, 0, out.data(), &count, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_expression_executor_destroy(&executor);
+
+	// only a BOOLEAN scalar expression selects
+	REQUIRE(Create(fx.factory, inputs, "a + 1", &executor) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_expression_executor_select(executor, input.chunk, nullptr, 6, out.data(), &count, &err) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE_THAT(ExecutorErrorText(err), Catch::Matchers::Contains("BOOLEAN"));
+	duckdb_v2_error_info_destroy(&err);
+	duckdb_v2_expression_executor_destroy(&executor);
+	REQUIRE(Create(fx.factory, inputs, "bool_and(a > 1)", &executor) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_expression_executor_select(executor, input.chunk, nullptr, 6, out.data(), &count, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_expression_executor_destroy(&executor);
+
+	// an error the expression raises fails the call
+	REQUIRE(Create(fx.factory, inputs, "CAST(b AS INTEGER) > 0", &executor) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_expression_executor_select(executor, input.chunk, nullptr, 6, out.data(), &count, &err) ==
+	        DUCKDB_V2_ERROR_TYPE_CONVERSION);
+	duckdb_v2_error_info_destroy(&err);
+	duckdb_v2_expression_executor_destroy(&executor);
+}
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// expr_exec_probe(): columns a INTEGER, b VARCHAR and no rows. Its filter pushdown callback creates an executor from
+// every predicate it is offered, which the test evaluates after the query, when the predicates are gone.
+// ---------------------------------------------------------------------------
+
+struct FromFilterProbe {
+	std::vector<duckdb_v2_expression_executor_handle> executors;
+	//! The column of the function each input of the executors holds
+	std::vector<idx_t> columns;
+	idx_t too_few_inputs_rejected = 0;
+	idx_t wrong_types_rejected = 0;
+	std::string failure;
+
+	void Reset() {
+		for (auto &executor : executors) {
+			duckdb_v2_expression_executor_destroy(&executor);
+		}
+		executors.clear();
+		columns.clear();
+		too_few_inputs_rejected = 0;
+		wrong_types_rejected = 0;
+	}
+};
+
+FromFilterProbe from_filter_probe;
+
+void FromFilterBindCb(duckdb_v2_function_bind_info_handle, duckdb_v2_table_function_bind_info_handle result,
+                      duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_factory_handle factory = nullptr;
+	duckdb_v2_context_get_factory(context, &factory, nullptr);
+	Inputs inputs(factory);
+	for (idx_t i = 0; i < inputs.types.size(); i++) {
+		if (duckdb_v2_table_function_bind_add_result_column(result, inputs.names[i], inputs.lengths[i], inputs.types[i],
+		                                                    err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+	}
+}
+
+void FromFilterExecCb(duckdb_v2_data_source_exec_info_handle info, duckdb_v2_context_handle,
+                      duckdb_v2_error_info_handle *err) {
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	duckdb_v2_vector_handle vector = nullptr;
+	if (duckdb_v2_data_source_exec_get_output_chunk(info, &chunk, err) == DUCKDB_V2_ERROR_NONE &&
+	    duckdb_v2_data_chunk_get_vector(chunk, 0, &vector, err) == DUCKDB_V2_ERROR_NONE) {
+		duckdb_v2_vector_set_size(vector, 0, err);
+	}
+}
+
+void FromFilterPushdownCb(duckdb_v2_table_function_filter_pushdown_info_handle info, duckdb_v2_context_handle context,
+                          duckdb_v2_error_info_handle *err) {
+	// the predicates may be offered more than once per query: keep the last round
+	auto &probe = from_filter_probe;
+	probe.Reset();
+	duckdb_v2_factory_handle factory = nullptr;
+	idx_t column_count = 0;
+	idx_t filter_count = 0;
+	if (duckdb_v2_context_get_factory(context, &factory, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_table_function_filter_pushdown_get_column_count(info, &column_count, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_table_function_filter_pushdown_get_filter_count(info, &filter_count, err) != DUCKDB_V2_ERROR_NONE) {
+		probe.failure = "counts";
+		return;
+	}
+	Inputs function_columns(factory);
+	std::vector<duckdb_v2_logical_type_handle> types;
+	std::vector<duckdb_v2_logical_type_handle> swapped;
+	for (idx_t i = 0; i < column_count; i++) {
+		idx_t column = 0;
+		if (duckdb_v2_table_function_filter_pushdown_get_column_index(info, i, &column, err) != DUCKDB_V2_ERROR_NONE ||
+		    column >= function_columns.types.size()) {
+			probe.failure = "column index";
+			return;
+		}
+		probe.columns.push_back(column);
+		types.push_back(function_columns.types[column]);
+		swapped.push_back(function_columns.types[1 - column]);
+	}
+	for (idx_t i = 0; i < filter_count; i++) {
+		duckdb_v2_expression_handle filter = nullptr;
+		if (duckdb_v2_table_function_filter_pushdown_get_filter(info, i, &filter, err) != DUCKDB_V2_ERROR_NONE) {
+			probe.failure = "get_filter";
+			return;
+		}
+		duckdb_v2_expression_executor_handle executor = nullptr;
+		if (duckdb_v2_expression_executor_create_from_expression(factory, filter, nullptr, 0, &executor, nullptr) ==
+		        DUCKDB_V2_ERROR_INPUT_INVALID &&
+		    !executor) {
+			probe.too_few_inputs_rejected++;
+		}
+		duckdb_v2_error_info_handle create_err = nullptr;
+		if (duckdb_v2_expression_executor_create_from_expression(factory, filter, swapped.data(), swapped.size(),
+		                                                         &executor,
+		                                                         &create_err) == DUCKDB_V2_ERROR_INPUT_INVALID) {
+			const char *text = nullptr;
+			idx_t length = 0;
+			duckdb_v2_error_info_get_text(create_err, &text, &length);
+			if (std::string(text, length).find("as INTEGER, but the input is VARCHAR") != std::string::npos ||
+			    std::string(text, length).find("as VARCHAR, but the input is INTEGER") != std::string::npos) {
+				probe.wrong_types_rejected++;
+			}
+		}
+		duckdb_v2_error_info_destroy(&create_err);
+		if (duckdb_v2_expression_executor_create_from_expression(factory, filter, types.data(), types.size(), &executor,
+		                                                         err) != DUCKDB_V2_ERROR_NONE) {
+			probe.failure = "create_from_expression";
+			return;
+		}
+		probe.executors.push_back(executor);
+	}
+}
+
+void RegisterFromFilterProbe(duckdb_v2_connection_handle conn) {
+	duckdb_v2_table_function_handle function = nullptr;
+	REQUIRE(TestCreateTable(FactoryOf(conn), &function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	std::string_view name = "expr_exec_probe";
+	REQUIRE(duckdb_v2_table_function_set_name(function, name.data(), name.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(function, FromFilterBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_exec_callback(TestSourceOf(function), FromFilterExecCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_filter_pushdown_callback(function, FromFilterPushdownCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(TestRegisterTable(conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	TestDestroyTable(&function);
+}
+
+//! The rows of (a, b) every executor of the probe selects, evaluated one after the other on the columns laid out as
+//! the inputs of the executors
+Sel SelectWithProbe(duckdb_v2_factory_handle factory, const std::vector<const char *> &a_rows,
+                    const std::vector<const char *> &b_rows) {
+	auto &probe = from_filter_probe;
+	Inputs function_columns(factory);
+	std::vector<duckdb_v2_logical_type_handle> types;
+	for (auto column : probe.columns) {
+		types.push_back(function_columns.types[column]);
+	}
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	REQUIRE(duckdb_v2_data_chunk_create(factory, types.data(), types.size(), &chunk, nullptr) == DUCKDB_V2_ERROR_NONE);
+	for (idx_t i = 0; i < probe.columns.size(); i++) {
+		duckdb_v2_vector_handle vector = nullptr;
+		REQUIRE(duckdb_v2_data_chunk_get_vector(chunk, i, &vector, nullptr) == DUCKDB_V2_ERROR_NONE);
+		InputChunk::Fill(factory, vector, types[i], probe.columns[i] == 0 ? a_rows : b_rows);
+	}
+	Sel selected;
+	for (idx_t i = 0; i < a_rows.size(); i++) {
+		selected.push_back(static_cast<duckdb_v2_sel_t>(i));
+	}
+	auto count = static_cast<idx_t>(selected.size());
+	for (auto executor : probe.executors) {
+		REQUIRE(duckdb_v2_expression_executor_select(executor, chunk, selected.data(), count, selected.data(), &count,
+		                                             nullptr) == DUCKDB_V2_ERROR_NONE);
+	}
+	selected.resize(count);
+	duckdb_v2_data_chunk_destroy(&chunk);
+	return selected;
+}
+
+} // namespace
+
+TEST_CASE("V2 expression executor: created from the predicates offered to a table function",
+          "[capi_v2][expression_executor]") {
+	EnvFixture fx;
+	RegisterFromFilterProbe(fx.conn);
+	const std::vector<const char *> a_rows {"5", "2", nullptr, "3", "1", "0", "7"};
+	const std::vector<const char *> b_rows {"x", "y", "z", nullptr, "w", "q", "yy"};
+	struct Case {
+		const char *where;
+		Sel expected;
+	};
+	const Case cases[] = {
+	    {"a > 1", {0, 1, 3, 6}},        {"b <> 'y'", {0, 2, 4, 5, 6}},    {"a > 1 AND b <> 'y'", {0, 6}},
+	    {"b > 'w' AND a < 6", {0, 1}},  {"a IN (0, 2, 7)", {1, 5, 6}},    {"lower(b) = 'yy'", {6}},
+	    {"a = 1 OR b IS NULL", {3, 4}}, {"a BETWEEN 1 AND 3", {1, 3, 4}}, {"a IS NULL", {2}},
+	};
+	for (auto &test_case : cases) {
+		INFO(test_case.where);
+		from_filter_probe.failure.clear();
+		ExecSQL(fx.conn, std::string("SELECT count(*) FROM expr_exec_probe() WHERE ") + test_case.where);
+		REQUIRE(from_filter_probe.failure.empty());
+		REQUIRE(!from_filter_probe.executors.empty());
+		// a predicate reads at least one input, so no inputs, or inputs of the other types, are refused
+		REQUIRE(from_filter_probe.too_few_inputs_rejected == from_filter_probe.executors.size());
+		REQUIRE(from_filter_probe.wrong_types_rejected == from_filter_probe.executors.size());
+		// the executors outlive the predicates they were created from
+		REQUIRE(SelectWithProbe(fx.factory, a_rows, b_rows) == test_case.expected);
+		from_filter_probe.Reset();
+	}
+
+	// null arguments
+	duckdb_v2_expression_executor_handle executor = nullptr;
+	REQUIRE(duckdb_v2_expression_executor_create_from_expression(fx.factory, nullptr, nullptr, 0, &executor, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(executor == nullptr);
+}
+
 } // namespace test_capi_v2
