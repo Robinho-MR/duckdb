@@ -142,27 +142,6 @@ TEST_CASE("Stable C++API: a registered log type can be enabled", "[cpp_api]") {
 	REQUIRE_THROWS(db.Register(unnamed));
 }
 
-TEST_CASE("Stable C++API: a log type with a message type is parsed by duckdb_logs_parsed", "[cpp_api]") {
-	auto db = Instance(":memory:");
-	auto conn = db.Connect();
-
-	auto log_type = LogType::Create(db.GetFactory());
-	log_type.SetName("CppStructuredLogType")
-	    .SetMessageType(db.GetFactory().ParseType("STRUCT(kind VARCHAR, n BIGINT)"));
-	db.Register(log_type);
-	conn.Execute("CALL enable_logging('CppStructuredLogType')").Drain();
-	conn.Log(LogLevel::LOG_INFO, "{'kind': 'first', 'n': 42}", "CppStructuredLogType");
-	auto result = conn.Execute("SELECT n FROM duckdb_logs_parsed('CppStructuredLogType') WHERE kind = 'first'");
-	auto chunk = result.FetchChunk();
-	REQUIRE(chunk.GetRowCount() == 1);
-	auto view = chunk.GetVector(0).GetView();
-	REQUIRE(view.Data<int64_t>()[view.SelAt(0)] == 42);
-
-	// The message type must be nested
-	auto flat = LogType::Create(db.GetFactory());
-	REQUIRE_THROWS(flat.SetMessageType(db.GetFactory().ParseType("BIGINT")));
-}
-
 namespace {
 
 void QueryIdBind(ScalarFunction::BindInput &input) {

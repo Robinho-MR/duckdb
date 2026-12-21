@@ -21195,9 +21195,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_log_sink_destroy(duckdb_v2_log_sink_handl
 
 /*!
  * An owned opaque handle to a log type being built. Created with `duckdb_v2_log_type_create()`, configured with
- * `duckdb_v2_log_type_set_name()`, `duckdb_v2_log_type_set_level()` and `duckdb_v2_log_type_set_message_type()`, made
- * available with `duckdb_v2_instance_register_log_type()` or `duckdb_v2_extension_register_log_type()`, and destroyed
- * with `duckdb_v2_log_type_destroy()`.
+ * `duckdb_v2_log_type_set_name()` and `duckdb_v2_log_type_set_level()`, made available with
+ * `duckdb_v2_instance_register_log_type()` or `duckdb_v2_extension_register_log_type()`, and destroyed with
+ * `duckdb_v2_log_type_destroy()`.
  */
 typedef struct _duckdb_v2_log_type {
 	void *internal_ptr;
@@ -21273,30 +21273,6 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_log_type_set_name(duckdb_v2_log_type_hand
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_log_type_set_level(duckdb_v2_log_type_handle log_type, DUCKDB_V2_LOG_LEVEL level,
                                                           duckdb_v2_error_info_handle *err);
-#endif
-
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
-/*!
- * Makes the entries of the log type structured: each entry is the text of a value of `type`, e.g. of a `STRUCT` written
- * as `{'field': value, ...}`, and `duckdb_logs_parsed('<name>')` casts the entries to `type` and returns one column per
- * field.
- *
- * The type must be a nested type, such as a `STRUCT`. An entry that does not cast to the type fails the
- * `duckdb_logs_parsed` query that reads it, not the call that logged it. The type is copied. Calling this again
- * replaces the previous type. Without a message type, entries are plain text.
- *
- * history:
- * - unstable: v2.0.0
- *
- * @param log_type The log type to set the message type of.
- * @param type The type of the entries. Borrowed and copied.
- * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
- * `duckdb_v2_error_info_destroy()`.
- * @return DUCKDB_V2_ERROR
- */
-DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_log_type_set_message_type(duckdb_v2_log_type_handle log_type,
-                                                                 duckdb_v2_logical_type_handle type,
-                                                                 duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE

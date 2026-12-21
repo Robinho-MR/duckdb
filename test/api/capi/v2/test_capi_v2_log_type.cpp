@@ -49,33 +49,6 @@ TEST_CASE("V2 log type: a registered type can be enabled and written to", "[capi
 	                        "'V2RegisteredLogType' AND message = 'hello'") == DUCKDB_V2_ERROR_NONE);
 }
 
-TEST_CASE("V2 log type: a message type makes the entries structured", "[capi_v2][log_type]") {
-	EnvFixture fx;
-
-	auto log_type = MakeLogType(fx.factory, "V2StructuredLogType");
-	auto bigint = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
-	// A flat type is rejected
-	REQUIRE(duckdb_v2_log_type_set_message_type(log_type, bigint, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
-	REQUIRE(duckdb_v2_log_type_set_message_type(log_type, nullptr, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
-	duckdb_v2_logical_type_destroy(&bigint);
-
-	auto message_type = MakeStructType(fx.factory, {"kind", "n"},
-	                                   {DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT});
-	REQUIRE(duckdb_v2_log_type_set_message_type(log_type, message_type, nullptr) == DUCKDB_V2_ERROR_NONE);
-	duckdb_v2_logical_type_destroy(&message_type);
-	REQUIRE(RegisterLogType(fx.instance, log_type) == DUCKDB_V2_ERROR_NONE);
-
-	REQUIRE(RunSql(fx.conn, "CALL enable_logging('V2StructuredLogType')") == DUCKDB_V2_ERROR_NONE);
-	std::string_view type = "V2StructuredLogType";
-	std::string_view message = "{'kind': 'first', 'n': 42}";
-	REQUIRE(duckdb_v2_connection_log(fx.conn, DUCKDB_V2_LOG_LEVEL_INFO, type.data(), type.size(), message.data(),
-	                                 message.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
-	// The fields are columns of duckdb_logs_parsed
-	REQUIRE(RunSql(fx.conn, "SELECT CASE WHEN count(*) = 1 THEN 1 ELSE error('no parsed entry') END "
-	                        "FROM duckdb_logs_parsed('V2StructuredLogType') WHERE kind = 'first' AND n = 42") ==
-	        DUCKDB_V2_ERROR_NONE);
-}
-
 TEST_CASE("V2 log type: registration is validated", "[capi_v2][log_type]") {
 	EnvFixture fx;
 

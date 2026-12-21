@@ -7576,9 +7576,6 @@ public:
 	auto SetName(const std::string &name) & -> LogType &;
 	/// Sets the level the entries of the log type are written at.
 	auto SetLevel(LogLevel level) & -> LogType &;
-	/// Makes the entries structured: each is the text of a value of `type`, a nested type such as a STRUCT, and
-	/// `duckdb_logs_parsed('<name>')` returns one column per field.
-	auto SetMessageType(const LogicalType &type) & -> LogType &;
 
 private:
 	explicit LogType(void *impl);

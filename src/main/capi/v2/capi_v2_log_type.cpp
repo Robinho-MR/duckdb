@@ -19,7 +19,7 @@ public:
 		if (name.empty()) {
 			throw InvalidInputException("Log type name cannot be empty.");
 		}
-		auto log_type = message_type ? make_uniq<LogType>(name, level, *message_type) : make_uniq<LogType>(name, level);
+		auto log_type = make_uniq<LogType>(name, level);
 		log_type->extension_name = extension_name;
 		target.GetLogManager().RegisterLogType(std::move(log_type));
 	}
@@ -29,8 +29,6 @@ public:
 	DatabaseInstance &db;
 	string name;
 	LogLevel level = LogLevel::LOG_INFO;
-	//! The type of the entries of a structured log type
-	optional<LogicalType> message_type;
 };
 
 static auto Convert(duckdb_v2_log_type_handle log_type) -> CV2LogType * {
@@ -70,21 +68,6 @@ DUCKDB_V2_ERROR duckdb_v2_log_type_set_level(duckdb_v2_log_type_handle log_type,
                                              duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(log_type);
 	return WithErrorHandler(err, [&]() { Convert(log_type)->level = ConvertLogLevel(level); });
-}
-
-DUCKDB_V2_ERROR duckdb_v2_log_type_set_message_type(duckdb_v2_log_type_handle log_type,
-                                                    duckdb_v2_logical_type_handle type,
-                                                    duckdb_v2_error_info_handle *err) {
-	DUCKDB_CHECK_ARG(log_type);
-	DUCKDB_CHECK_ARG(type);
-	return WithErrorHandler(err, [&]() {
-		auto message_type = Convert(type);
-		if (!message_type->IsNested()) {
-			throw duckdb::InvalidInputException("The message type of a log type must be a nested type, not %s",
-			                                    message_type->ToString());
-		}
-		Convert(log_type)->message_type = *message_type;
-	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_instance_register_log_type(duckdb_v2_instance_handle instance,
