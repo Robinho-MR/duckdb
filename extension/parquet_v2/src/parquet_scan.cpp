@@ -338,6 +338,9 @@ struct ParquetScanLocalState {
 	vector<uint32_t> selection;
 	//! Whether each column of the output chunk was read for the current vector
 	vector<bool> produced;
+	//! Per column, the rows to skip before its next read: not skipped until then, so that a column no kept row needs
+	//! is never read
+	vector<idx_t> pending_skip;
 };
 
 const ParquetColumnSchema &GetColumnSchema(const ParquetFile &file, idx_t column_id) {
@@ -1033,14 +1036,15 @@ idx_t TakeBytesRead(ParquetScanLocalState &local) {
 	return bytes_read;
 }
 
-//! Skips the next count rows of the claimed row group in column i: jumping over the pages that hold them where the
-//! page index allows it, reading them otherwise
-void SkipReaderRows(ColumnReadContext &read_context, ParquetScanLocalState &local, idx_t i, idx_t count) {
+//! Skips the rows column i still has to skip: jumping over the pages that hold them where the page index allows it,
+//! reading them otherwise
+void FlushReaderSkip(ColumnReadContext &read_context, ParquetScanLocalState &local, idx_t i) {
 	auto &reader = local.readers[i];
-	if (!reader) {
+	if (!reader || i >= local.pending_skip.size()) {
 		return;
 	}
-	auto remaining = count;
+	auto remaining = local.pending_skip[i];
+	local.pending_skip[i] = 0;
 	while (remaining > 0) {
 		remaining -= reader->SkipPages(read_context, remaining);
 		if (remaining == 0) {
@@ -1057,6 +1061,17 @@ void SkipReaderRows(ColumnReadContext &read_context, ParquetScanLocalState &loca
 		}
 		remaining -= read_now;
 	}
+}
+
+//! Skips the next count rows of the claimed row group in column i, once the column is read again
+void SkipReaderRows(ColumnReadContext &, ParquetScanLocalState &local, idx_t i, idx_t count) {
+	if (!local.readers[i]) {
+		return;
+	}
+	if (local.pending_skip.size() != local.readers.size()) {
+		local.pending_skip.assign(local.readers.size(), 0);
+	}
+	local.pending_skip[i] += count;
 }
 
 //! Skips the next count rows of the claimed row group in every column
@@ -1166,6 +1181,7 @@ void ProduceColumn(TableFunction::ExecInput &input, ParquetScanGlobalState &glob
 	auto vector = chunk.GetVector(i);
 	auto &reader = local.readers[i];
 	if (reader) {
+		FlushReaderSkip(read_context, local, i);
 		const bool lengths = local.strings && bind_data.IsLengthColumn(global.column_ids[i]);
 		std::optional<cxx::Vector> strings;
 		if (lengths) {
@@ -1272,6 +1288,8 @@ void ParquetScanExec(TableFunction::ExecInput &input) {
 			    static_cast<unsigned long long>(row_group.columns.size()));
 		}
 		bool reads_a_column = false;
+		// the rows a column skipped at the end of the previous row group are never read
+		local.pending_skip.assign(local.readers.size(), 0);
 		for (auto &reader : local.readers) {
 			if (reader) {
 				reader->BeginRowGroup(row_group);

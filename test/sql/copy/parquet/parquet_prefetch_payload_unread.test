@@ -1,0 +1,107 @@
+# name: test/sql/copy/parquet/parquet_prefetch_payload_unread.test
+# description: Rows a predicate rules out leave the payload columns unread, and rows skipped first are skipped right
+# group: [parquet]
+
+require parquet
+
+require vector_size 2048
+
+require no_alternative_verify
+
+require skip_reload
+
+statement ok
+SET enable_external_file_cache=false;
+
+# c is the predicate column; a and b are payload. c is even, so the statistics cannot rule out c = 101. Row group 0
+# never has c = 50, row group 1 only in its last vector.
+statement ok
+CREATE TABLE ref AS
+    SELECT i, CASE WHEN i % 10240 >= 8192 AND i >= 10240 AND i % 7 = 0 THEN 50 ELSE (i % 50) * 2 + 100 END AS c,
+        hash(i)::VARCHAR AS a, repeat('x', i % 30) || i::VARCHAR AS b
+    FROM range(20480) t(i);
+
+statement ok
+COPY ref TO '{TEST_DIR}/payload_unread.parquet'
+    (FORMAT PARQUET, ROW_GROUP_SIZE 10240, COMPRESSION 'uncompressed', WRITE_BLOOM_FILTER FALSE);
+
+statement ok
+CREATE MACRO payload_span(f, g, col) AS TABLE
+	SELECT coalesce(dictionary_page_offset, data_page_offset) AS span_begin,
+		coalesce(dictionary_page_offset, data_page_offset) + total_compressed_size AS span_end
+	FROM parquet_metadata(f)
+	WHERE row_group_id = g AND path_in_schema = col;
+
+# the payload chunks, but for the last one, which the read of the footer may overlap
+statement ok
+CREATE MACRO payload_spans(f) AS TABLE
+	SELECT * FROM payload_span(f, 0, 'a') UNION ALL SELECT * FROM payload_span(f, 0, 'b')
+	UNION ALL SELECT * FROM payload_span(f, 1, 'a');
+
+loop t 1 3
+
+statement ok
+SET threads={t};
+
+statement ok
+CALL enable_logging('FileSystem');
+
+# no row matches: same answer as the table, and the payload of no row group is read. Every column is read, so the
+# predicate column is a small share of the scan and is read first
+query II
+SELECT count(*), sum(i + length(a) + length(b)) FROM read_parquet('{TEST_DIR}/payload_unread.parquet') WHERE c = 101
+----
+0	NULL
+
+query II
+SELECT count(*), sum(i + length(a) + length(b)) FROM ref WHERE c = 101
+----
+0	NULL
+
+statement ok
+CALL disable_logging();
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('FileSystem'), payload_spans('{TEST_DIR}/payload_unread.parquet') s
+WHERE op = 'READ' AND parse_filename(path) = 'payload_unread.parquet' AND pos < span_end AND pos + bytes > span_begin;
+----
+0
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+CALL enable_logging('FileSystem');
+
+# only the last vector of row group 1 matches: its payload is read after the skipped vectors, row group 0's never is
+query I
+SELECT count(*) = 0 FROM (
+    SELECT i, a, b FROM read_parquet('{TEST_DIR}/payload_unread.parquet') WHERE c = 50
+    EXCEPT ALL SELECT i, a, b FROM ref WHERE c = 50
+    UNION ALL
+    SELECT i, a, b FROM ref WHERE c = 50
+    EXCEPT ALL SELECT i, a, b FROM read_parquet('{TEST_DIR}/payload_unread.parquet') WHERE c = 50
+)
+----
+true
+
+query II
+SELECT count(*), sum(i) = (SELECT sum(i) FROM ref WHERE c = 50) FROM read_parquet('{TEST_DIR}/payload_unread.parquet') WHERE c = 50
+----
+292	true
+
+statement ok
+CALL disable_logging();
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('FileSystem'),
+	(SELECT * FROM payload_span('{TEST_DIR}/payload_unread.parquet', 0, 'a') UNION ALL
+	 SELECT * FROM payload_span('{TEST_DIR}/payload_unread.parquet', 0, 'b')) s
+WHERE op = 'READ' AND parse_filename(path) = 'payload_unread.parquet' AND pos < span_end AND pos + bytes > span_begin;
+----
+0
+
+statement ok
+CALL truncate_duckdb_logs();
+
+endloop
