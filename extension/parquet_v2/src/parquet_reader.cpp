@@ -621,7 +621,9 @@ void PrimitiveColumnReader::LoadChunkBytes(ColumnReadContext &read_context) {
 		chunk_loaded = true;
 		read_by_page = offset_index && !ShouldReadChunkWhole(read_context);
 		if (!read_by_page && chunk_size > 0) {
-			transport->Prefetch(read_context.context, chunk_start, chunk_size);
+			if (!transport->PrefetchFromHeads(read_context.context, read_context.heads, chunk_start, chunk_size)) {
+				transport->Prefetch(read_context.context, chunk_start, chunk_size);
+			}
 			bytes_read += chunk_size;
 		}
 	}
@@ -656,6 +658,28 @@ void PrimitiveColumnReader::LoadChunkBytes(ColumnReadContext &read_context) {
 }
 
 PrimitiveColumnReader::~PrimitiveColumnReader() = default;
+
+bool ColumnChunkByteRange(const ColumnChunk &chunk, idx_t file_size, idx_t &start, idx_t &size) {
+	if (!chunk.__isset.meta_data || chunk.__isset.file_path) {
+		return false;
+	}
+	auto &meta = chunk.meta_data;
+	if (meta.data_page_offset < 0 || meta.dictionary_page_offset < 0 || meta.index_page_offset < 0 ||
+	    meta.total_compressed_size < 0) {
+		return false;
+	}
+	// as PrimitiveColumnReader::BeginRowGroup: the chunk starts at the first of its pages
+	start = static_cast<idx_t>(meta.data_page_offset);
+	if (meta.__isset.dictionary_page_offset) {
+		start = std::min(start, static_cast<idx_t>(meta.dictionary_page_offset));
+	}
+	if (meta.__isset.index_page_offset) {
+		start = std::min(start, static_cast<idx_t>(meta.index_page_offset));
+	}
+	start = std::min(start, file_size);
+	size = std::min(static_cast<idx_t>(meta.total_compressed_size), file_size - start);
+	return true;
+}
 
 void PrimitiveColumnReader::BeginRowGroup(const RowGroup &row_group) {
 	if (schema.column_index >= row_group.columns.size()) {

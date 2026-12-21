@@ -18,6 +18,83 @@
 namespace duckdb {
 namespace parquet_v2 {
 
+//! A coalesced range of a file that the scan of a row group reads at once, possibly ahead of decoding it on the I/O
+//! pool (see ParquetReadHeads). The bytes stay pinned while the head lives
+class ParquetReadHead {
+public:
+	ParquetReadHead(idx_t offset_p, idx_t size_p) : offset(offset_p), size(size_p) {
+	}
+
+	//! Reads the bytes unless they are read already: on an I/O thread, or by the first reader that needs them. The
+	//! padding the transport decodes in place with is read along where the file has it
+	void Fetch(cxx::FileHandle &handle, idx_t file_size, idx_t padding) {
+		std::lock_guard<std::mutex> guard(lock);
+		if (range) {
+			return;
+		}
+		const auto padded = offset < file_size ? std::min<idx_t>(size + padding, file_size - offset) : 0;
+		range = std::unique_ptr<cxx::PinnedFileRange>(
+		    new cxx::PinnedFileRange(handle.ReadPinned(padded, offset, cxx::MemoryTag::PARQUET_READER)));
+	}
+
+	//! The bytes [pos, pos + len) of the head when one part of it holds them and `padding` bytes behind them, else
+	//! nullptr. Only valid after Fetch
+	const_data_ptr_t Find(idx_t pos, idx_t len, idx_t padding) const {
+		idx_t part_offset = offset;
+		for (idx_t i = 0; i < range->PartCount(); i++) {
+			auto part = range->GetPart(i);
+			if (pos >= part_offset && pos + len + padding <= part_offset + part.size) {
+				return part.data + (pos - part_offset);
+			}
+			part_offset += part.size;
+		}
+		return nullptr;
+	}
+
+	//! Copies [pos, pos + len) of the head into target. Only valid after Fetch
+	idx_t CopyTo(idx_t pos, idx_t len, data_ptr_t target) const {
+		idx_t part_offset = offset;
+		idx_t copied = 0;
+		for (idx_t i = 0; i < range->PartCount() && copied < len; i++) {
+			auto part = range->GetPart(i);
+			const auto want = pos + copied;
+			if (want < part_offset + part.size && want >= part_offset) {
+				auto take = std::min<idx_t>(part.size - (want - part_offset), len - copied);
+				std::memcpy(target + copied, part.data + (want - part_offset), take);
+				copied += take;
+			}
+			part_offset += part.size;
+		}
+		return copied;
+	}
+
+	bool Contains(idx_t pos, idx_t len) const {
+		return pos >= offset && pos + len <= offset + size;
+	}
+
+	const idx_t offset;
+	const idx_t size;
+
+private:
+	std::mutex lock;
+	std::unique_ptr<cxx::PinnedFileRange> range;
+};
+
+//! The read heads of the row group a scanning thread claimed, in file order
+struct ParquetReadHeads {
+	vector<std::shared_ptr<ParquetReadHead>> heads;
+
+	//! The head that holds [pos, pos + len), nullptr when none does
+	std::shared_ptr<ParquetReadHead> Find(idx_t pos, idx_t len) const {
+		for (auto &head : heads) {
+			if (head->Contains(pos, len)) {
+				return head;
+			}
+		}
+		return nullptr;
+	}
+};
+
 class ThriftFileTransport : public duckdb_apache::thrift::transport::TVirtualTransport<ThriftFileTransport> {
 public:
 	ThriftFileTransport(cxx::FileHandle &handle_p, string path_p, idx_t file_size_p)
@@ -71,6 +148,35 @@ public:
 		prefetch_len = len;
 	}
 
+	//! Serves [pos, pos + len) from the read head of `heads` that holds it, reading the head first if needed. Returns
+	//! false when no head holds the range
+	bool PrefetchFromHeads(const Context &context, const std::shared_ptr<const ParquetReadHeads> &heads, idx_t pos,
+	                       idx_t len) {
+		auto head = heads ? heads->Find(pos, len) : nullptr;
+		if (!head) {
+			return false;
+		}
+		ClearPrefetch();
+		head->Fetch(handle, file_size, PREFETCH_PADDING);
+		auto data = head->Find(pos, len, PREFETCH_PADDING);
+		if (!data) {
+			// the range spans parts of the head, or the file ends within the padding: copied, zero-padded
+			auto target = scratch.Resize(context, len + PREFETCH_PADDING);
+			if (head->CopyTo(pos, len, target) != len) {
+				throw cxx::IOException(Format(
+				    "Could not read enough bytes from file \"%s\": attempted to read %llu bytes from location %llu",
+				    path, static_cast<unsigned long long>(len), static_cast<unsigned long long>(pos)));
+			}
+			std::memset(target + len, 0, PREFETCH_PADDING);
+			data = target;
+		}
+		head_set = heads;
+		prefetch_data = data;
+		prefetch_start = pos;
+		prefetch_len = len;
+		return true;
+	}
+
 	//! Reads [pos, pos + len) into a plain allocation, for reads outside a scan (metadata, page indexes) that have no
 	//! context to allocate a block with
 	void Prefetch(idx_t pos, idx_t len) {
@@ -97,6 +203,7 @@ public:
 		prefetch_len = 0;
 		prefetch_data = nullptr;
 		pinned.reset();
+		head_set.reset();
 	}
 
 	//! The prefetched bytes at pos, or nullptr if [pos, pos + len) was not prefetched. PREFETCH_PADDING readable bytes
@@ -142,6 +249,8 @@ private:
 	//! The prefetched bytes: in the pinned range, or in scratch
 	const uint8_t *prefetch_data = nullptr;
 	std::unique_ptr<cxx::PinnedFileRange> pinned;
+	//! The read heads the prefetched bytes are in, kept alive while they are used
+	std::shared_ptr<const ParquetReadHeads> head_set;
 	cxx::ManagedBuffer scratch {cxx::MemoryTag::PARQUET_READER};
 	std::unique_ptr<uint8_t[]> heap;
 	idx_t heap_capacity = 0;

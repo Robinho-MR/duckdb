@@ -39,6 +39,8 @@ struct ParquetOptions {
 	bool geoparquet_conversion = true;
 	bool metadata_cache = false;
 	bool prefetching = true;
+	//! Whether every row group is read in one go, whatever the scan reads of it (prefetch_strategy='whole_group')
+	bool prefetch_whole_group = false;
 	//! Whether a floating point column without a nan_count can hold NaN, which its bounds leave out
 	bool can_have_nan = false;
 	ParquetInt96As int96_as = ParquetInt96As::TIMESTAMP;

@@ -44,7 +44,13 @@ private:
 struct ColumnReadContext {
 	Context &context;
 	PageDecompressor &decompressor;
+	//! The read heads of the row group, which column chunks are served from when one holds them
+	std::shared_ptr<const ParquetReadHeads> heads = nullptr;
 };
+
+//! Where the bytes of a column chunk lie in the file, as the reader of the chunk reads them. False when the metadata of
+//! the chunk cannot be used for that, which its reader reports as it begins the row group
+bool ColumnChunkByteRange(const ColumnChunk &chunk, idx_t file_size, idx_t &start, idx_t &size);
 
 //! Reads the values of one column of a file, one row group at a time. A read produces one vector row per entry of
 //! the column: a row of the column at the top, an element of a list below a list
