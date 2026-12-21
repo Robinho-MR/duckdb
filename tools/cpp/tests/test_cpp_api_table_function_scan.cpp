@@ -978,3 +978,43 @@ TEST_CASE("Stable C++API: table function blocks its scan on tasks", "[cpp_api]")
 		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM cpp_tasks(3, 2)").Drain(), Catch::Contains("the task threw"));
 	}
 }
+
+TEST_CASE("Stable C++API: a multi-file function takes the options of the multi-file reader", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	const auto directory = std::filesystem::temp_directory_path() / "cpp_api_multi_file_options";
+	std::filesystem::create_directories(directory);
+	const auto first = (directory / "a.lines").string();
+	const auto second = (directory / "b.lines").string();
+	std::ofstream(first) << "x is a long line\ny is a long line\n";
+	std::ofstream(second) << "z is a long line\n";
+
+	auto single = TableFunction::Create(factory);
+	single.SetName("cpp_lines_options");
+	single.GetSignature().AddParameter("file", factory.CreateType(LogicalTypeId::ANY));
+	single.SetBindCallback(LinesBindFunction)
+	    .SetInitGlobalCallback(LinesInitGlobal)
+	    .SetExecCallback(LinesExec)
+	    .SetProjectionPushdown(true);
+	conn.Register(single);
+	auto multi = MultiFileFunction::Create(factory);
+	multi.SetName("cpp_read_lines_options").SetSingleFileFunction("cpp_lines_options").SetReaderType("Lines");
+	conn.Register(multi);
+
+	const std::string files = "cpp_read_lines_options(['" + first + "', '" + second + "']";
+	REQUIRE(CollectStrings(
+	            conn.Execute("SELECT line FROM " + files +
+	                         ", bound_schema = {'line': 'VARCHAR'}, hive_partitioning = false) ORDER BY line")) ==
+	        std::vector<std::string> {"x is a long line", "y is a long line", "z is a long line"});
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT line FROM " + files +
+	                                 ", bound_schema = 42, "
+	                                 "hive_partitioning = false)")
+	                        .Drain(),
+	                    Catch::Contains("'bound_schema' expects a non-NULL STRUCT"));
+	REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM " + files + ", maximum_files_for_stats = 2)")) ==
+	        std::vector<int64_t> {3});
+
+	std::filesystem::remove_all(directory);
+}

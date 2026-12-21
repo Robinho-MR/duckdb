@@ -957,6 +957,12 @@ public:
 			}
 		}
 		auto function = TableFunctionMultiFileWrapper::CreateFunctionSet(std::move(single_file), name, settings);
+		function.ApplyToFunctions([](TableFunction &overload) {
+			// the multi-file reader implements these options for any reader it wraps, which declares them itself
+			overload.GetSignature().ExtendTypedKwargs([](TypedKwargs &options) {
+				options.Add("bound_schema", LogicalType::ANY).Add("maximum_files_for_stats", LogicalType::UBIGINT);
+			});
+		});
 		return function;
 	}
 
