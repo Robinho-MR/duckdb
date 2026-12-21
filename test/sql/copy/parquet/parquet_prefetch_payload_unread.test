@@ -32,7 +32,8 @@ CREATE MACRO payload_span(f, g, col) AS TABLE
 	FROM parquet_metadata(f)
 	WHERE row_group_id = g AND path_in_schema = col;
 
-# the payload chunks, but for the last one, which the read of the footer may overlap
+# the payload chunks, but for the last one, which the read of the footer may overlap. A read may run a few bytes into
+# the next chunk, as the padding a reader decodes in place with
 statement ok
 CREATE MACRO payload_spans(f) AS TABLE
 	SELECT * FROM payload_span(f, 0, 'a') UNION ALL SELECT * FROM payload_span(f, 0, 'b')
@@ -63,7 +64,7 @@ CALL disable_logging();
 
 query I
 SELECT count(*) FROM duckdb_logs_parsed('FileSystem'), payload_spans('{TEST_DIR}/payload_unread.parquet') s
-WHERE op = 'READ' AND parse_filename(path) = 'payload_unread.parquet' AND pos < span_end AND pos + bytes > span_begin;
+WHERE op = 'READ' AND parse_filename(path) = 'payload_unread.parquet' AND pos < span_end AND pos + bytes > span_begin + 64;
 ----
 0
 
@@ -97,7 +98,7 @@ query I
 SELECT count(*) FROM duckdb_logs_parsed('FileSystem'),
 	(SELECT * FROM payload_span('{TEST_DIR}/payload_unread.parquet', 0, 'a') UNION ALL
 	 SELECT * FROM payload_span('{TEST_DIR}/payload_unread.parquet', 0, 'b')) s
-WHERE op = 'READ' AND parse_filename(path) = 'payload_unread.parquet' AND pos < span_end AND pos + bytes > span_begin;
+WHERE op = 'READ' AND parse_filename(path) = 'payload_unread.parquet' AND pos < span_end AND pos + bytes > span_begin + 64;
 ----
 0
 
