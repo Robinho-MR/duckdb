@@ -1987,6 +1987,8 @@ struct ScanFilterMode {
 	bool prune = true;
 	// The threads that may scan the function
 	idx_t max_threads = 1;
+	// The batch that only holds NULLs, with statistics that only say so, SCAN_BATCHES for none
+	idx_t null_batch = SCAN_BATCHES;
 };
 
 struct ScanFilterObserved {
@@ -2013,6 +2015,7 @@ struct ScanFilterGlobal {
 	std::atomic<idx_t> next_batch {0};
 	std::vector<duckdb_v2_expression_handle> filters;
 	bool prune = true;
+	idx_t null_batch = SCAN_BATCHES;
 };
 
 void DeleteScanFilterGlobal(void *p) {
@@ -2043,6 +2046,7 @@ void ScanFilterInitGlobalCb(duckdb_v2_data_source_init_global_info_handle info, 
 	auto &mode = *static_cast<ScanFilterMode *>(user_data);
 	auto global = new ScanFilterGlobal();
 	global->prune = mode.prune;
+	global->null_batch = mode.null_batch;
 	for (idx_t i = 0; i < count; i++) {
 		duckdb_v2_expression_handle filter = nullptr;
 		idx_t column = 999;
@@ -2073,7 +2077,20 @@ bool BatchRuledOut(duckdb_v2_context_handle context, const ScanFilterGlobal &glo
 		return false;
 	}
 	const auto min = static_cast<int32_t>(batch * SCAN_BATCH_ROWS);
-	auto stats = IntStats(factory, min, min + static_cast<int32_t>(SCAN_BATCH_ROWS) - 1, nullptr);
+	duckdb_v2_stats_handle stats = nullptr;
+	if (batch == global.null_batch) {
+		// no bounds, only that there are NULLs and nothing else
+		stats = StatsOfText(factory, "INTEGER", nullptr);
+		if (stats) {
+			duckdb_v2_stats_set_can_have_valid(stats, false, nullptr);
+		}
+	} else {
+		stats = IntStats(factory, min, min + static_cast<int32_t>(SCAN_BATCH_ROWS) - 1, nullptr);
+	}
+	if (!stats) {
+		g_sf.check_errors++;
+		return false;
+	}
 	bool ruled_out = false;
 	for (auto filter : global.filters) {
 		DUCKDB_V2_FILTER_PROPAGATE_RESULT outcome = DUCKDB_V2_FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE;
@@ -2119,6 +2136,9 @@ void ScanFilterExecCb(duckdb_v2_data_source_exec_info_handle info, duckdb_v2_con
 		}
 		for (idx_t row = 0; row < SCAN_BATCH_ROWS; row++) {
 			static_cast<int32_t *>(raw)[row] = static_cast<int32_t>(batch * SCAN_BATCH_ROWS + row);
+			if (batch == global.null_batch && duckdb_v2_vector_set_null(vec, row, err) != DUCKDB_V2_ERROR_NONE) {
+				return;
+			}
 		}
 		g_sf.produced++;
 		return;
@@ -2131,7 +2151,7 @@ void ScanFilterPushdownCb(duckdb_v2_table_function_filter_pushdown_info_handle, 
 }
 
 void RegisterScanFilter(duckdb_v2_connection_handle conn, const char *name, ScanFilterMode *mode,
-                        bool with_pushdown = true, bool projection_pushdown = true) {
+                        bool with_pushdown = true, bool projection_pushdown = true, bool expression_filters = false) {
 	duckdb_v2_table_function_handle function = nullptr;
 	REQUIRE(TestCreateTable(FactoryOf(conn), &function, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_table_function_set_name(function, name, std::strlen(name), nullptr) == DUCKDB_V2_ERROR_NONE);
@@ -2148,6 +2168,8 @@ void RegisterScanFilter(duckdb_v2_connection_handle conn, const char *name, Scan
 		REQUIRE(duckdb_v2_table_function_set_filter_pushdown_callback(function, ScanFilterPushdownCb, nullptr) ==
 		        DUCKDB_V2_ERROR_NONE);
 	}
+	REQUIRE(duckdb_v2_table_function_set_expression_filter_pushdown(function, expression_filters, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
 	REQUIRE(TestRegisterTable(conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
 	TestDestroyTable(&function);
 }
@@ -2194,6 +2216,44 @@ TEST_CASE("V2 scan filters: static predicates are kept for the whole scan", "[ca
 	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_static()") == 1000);
 	REQUIRE(g_sf.filter_count == 0);
 	REQUIRE(g_sf.out_of_bounds_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+}
+
+TEST_CASE("V2 scan filters: a coalesce skips the children that are always NULL", "[capi_v2][stats][scan_filters]") {
+	EnvFixture fx;
+	static ScanFilterMode mode;
+	mode.null_batch = 3;
+	RegisterScanFilter(fx.conn, "sf_null_batch", &mode, true, true, true);
+
+	// coalesce(i, 2000) is 2000 in the NULL batch, and i elsewhere: only batch 0 can hold 5
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_null_batch() WHERE coalesce(i, 2000) = 5") == 1);
+	REQUIRE(g_sf.check_errors == 0);
+	REQUIRE(g_sf.skipped == SCAN_BATCHES - 1);
+	// nested
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn,
+	                      "SELECT count(*) FROM sf_null_batch() WHERE coalesce(coalesce(i, 2000), 3000) = 5") == 1);
+	REQUIRE(g_sf.skipped == SCAN_BATCHES - 1);
+	// only the NULL batch produces 2000
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_null_batch() WHERE coalesce(i, 2000) = 2000") ==
+	        static_cast<int64_t>(SCAN_BATCH_ROWS));
+	REQUIRE(g_sf.skipped == SCAN_BATCHES - 1);
+	// every child is NULL in the NULL batch: whatever the statistics tell, the result is that of a full scan
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_null_batch() WHERE coalesce(i, i + 1) = 5") == 1);
+	REQUIRE(g_sf.check_errors == 0);
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_null_batch() WHERE coalesce(i, i + 1) IS NULL") ==
+	        static_cast<int64_t>(SCAN_BATCH_ROWS));
+	// the same without filter pushdown
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(Query(fx.conn, "SET disabled_optimizers = 'filter_pushdown'", &result) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_result_destroy(&result);
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_null_batch() WHERE coalesce(i, 2000) = 5") == 1);
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_null_batch() WHERE coalesce(i, 2000) = 2000") ==
+	        static_cast<int64_t>(SCAN_BATCH_ROWS));
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_null_batch() WHERE coalesce(i, i + 1) IS NULL") ==
+	        static_cast<int64_t>(SCAN_BATCH_ROWS));
 }
 
 TEST_CASE("V2 scan filters: the engine applies every predicate", "[capi_v2][stats][scan_filters]") {

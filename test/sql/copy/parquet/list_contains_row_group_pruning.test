@@ -34,3 +34,20 @@ query I
 SELECT count(*) FROM '{TEST_DIR}/list_contains_string_row_group_pruning.parquet' WHERE list_contains(l, '3000');
 ----
 1
+
+# the same without filter pushdown
+statement ok
+SET disabled_optimizers='filter_pushdown';
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/list_contains_row_group_pruning.parquet' WHERE list_contains(l, 3000);
+----
+1
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/list_contains_string_row_group_pruning.parquet' WHERE list_contains(l, '3000');
+----
+1
+
+statement ok
+RESET disabled_optimizers;

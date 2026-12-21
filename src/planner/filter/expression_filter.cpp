@@ -536,11 +536,17 @@ static optional_ptr<const BaseStatistics> TryGetExpressionStats(optional_ptr<Cli
 		// COALESCE returns the first non-NULL child: merge the stats of every reachable child,
 		// stopping at the first child that can never be NULL since later children are unreachable
 		unique_ptr<BaseStatistics> merged;
+		optional_ptr<const BaseStatistics> last_child_stats;
 		bool last_child_can_be_null = true;
 		for (auto &child : op.GetChildren()) {
 			auto child_stats = TryGetExpressionStats(context_p, *child, input_stats, owned_stats);
 			if (!child_stats) {
 				return nullptr;
+			}
+			last_child_stats = child_stats;
+			if (!child_stats->CanHaveNoNull()) {
+				// a child that is always NULL never provides the result
+				continue;
 			}
 			if (!merged) {
 				merged = child_stats->ToUnique();
@@ -551,6 +557,10 @@ static optional_ptr<const BaseStatistics> TryGetExpressionStats(optional_ptr<Cli
 			if (!last_child_can_be_null) {
 				break;
 			}
+		}
+		if (!merged) {
+			// every child is always NULL, and so is the result
+			return last_child_stats;
 		}
 		if (!last_child_can_be_null) {
 			// the result is NULL only if every considered child is NULL
