@@ -581,6 +581,7 @@ public:
 		}
 		function.function_info = std::move(function_info);
 		function.extension = extension;
+		function.handles_generic_options = handles_generic_options;
 
 		return function;
 	}
@@ -610,6 +611,7 @@ public:
 	CV2CopyFunctionInfo info;
 	Identifier name;
 	string extension;
+	bool handles_generic_options = false;
 };
 
 static auto Convert(duckdb_v2_copy_function_handle func) -> CV2CopyFunction * {
@@ -701,6 +703,12 @@ DUCKDB_V2_ERROR duckdb_v2_copy_function_set_file_extension(duckdb_v2_copy_functi
 		}
 		Convert(function)->extension = std::move(value);
 	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_copy_function_set_handles_generic_options(duckdb_v2_copy_function_handle function,
+                                                                    bool enable, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() { Convert(function)->handles_generic_options = enable; });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_copy_function_set_user_data(duckdb_v2_copy_function_handle function, duckdb_v2_opaque *data,

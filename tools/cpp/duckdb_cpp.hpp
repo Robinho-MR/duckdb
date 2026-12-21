@@ -6823,6 +6823,12 @@ public:
 	/// @throws InvalidInputException When the extension starts with a dot.
 	auto SetFileExtension(const std::string &extension) & -> CopyFunction &;
 
+	/// Sets whether COPY TO hands the generic options (`PARTITION_BY`, `OVERWRITE`, `RETURN_FILES`, ...) to the bind
+	/// callback as options of its own, for a format that writes something other than a file, e.g. a table. The engine
+	/// then writes the query to the path as one target, without a temporary file or splitting it into files, and
+	/// refuses `PARTITION_PATH`. Defaults to false.
+	auto SetHandlesGenericOptions(bool enable) & -> CopyFunction &;
+
 	/// Constructs user data of type `T`, carried by the registered function and freed at engine teardown; read it from
 	/// any callback via the inputs' `GetUserData<T>`. Consumed by registration: set it again before
 	/// re-registering.

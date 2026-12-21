@@ -304,6 +304,9 @@ public:
 	TableFunction copy_from_function;
 
 	string extension;
+	//! Whether the bind receives the generic COPY TO options (PARTITION_BY, OVERWRITE, ...) as options of its own: the
+	//! engine then writes the query to the path as one target, without splitting it into files
+	bool handles_generic_options = false;
 
 	//! Additional function info, passed to the bind
 	shared_ptr<CopyFunctionInfo> function_info;
