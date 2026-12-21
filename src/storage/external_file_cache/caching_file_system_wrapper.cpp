@@ -14,6 +14,8 @@ CachingFileHandleWrapper::CachingFileHandleWrapper(shared_ptr<CachingFileSystemW
                                                    unique_ptr<CachingFileHandle> handle, const FileOpenFlags &flags)
     : FileHandle(*file_system, handle->GetPath(), flags), caching_file_system(std::move(file_system)),
       caching_handle(std::move(handle)) {
+	// the I/O is counted on the file handle the caching handle reads through
+	track_io = false;
 	D_ASSERT(!flags.OpenForWriting());
 	D_ASSERT(!flags.OpenForAppending());
 }

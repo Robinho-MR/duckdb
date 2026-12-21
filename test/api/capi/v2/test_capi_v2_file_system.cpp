@@ -921,4 +921,170 @@ TEST_CASE("V2 file system: a file error a callback passes on keeps one prefix", 
 	REQUIRE(message.find("missing.csv") != std::string::npos);
 }
 
+namespace {
+
+// A table function `fs_read_all()` reading the file its user data names through the external file cache, in pieces,
+// and returning the number of bytes it read.
+struct FsReadAllState {
+	bool done = false;
+};
+
+void FsReadAllBind(duckdb_v2_function_bind_info_handle, duckdb_v2_table_function_bind_info_handle result,
+                   duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_factory_handle factory = nullptr;
+	duckdb_v2_logical_type_handle bigint = nullptr;
+	if (duckdb_v2_context_get_factory(context, &factory, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_factory_create_type_from_id(factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT, nullptr, nullptr, nullptr, 0,
+	                                          &bigint, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto name = std::string_view("bytes");
+	duckdb_v2_table_function_bind_add_result_column(result, name.data(), name.size(), bigint, err);
+	duckdb_v2_logical_type_destroy(&bigint);
+}
+
+void FsReadAllInitGlobal(duckdb_v2_data_source_init_global_info_handle info, duckdb_v2_context_handle,
+                         duckdb_v2_error_info_handle *err) {
+	duckdb_v2_opaque state = {new FsReadAllState(), [](void *ptr) { delete static_cast<FsReadAllState *>(ptr); },
+	                          nullptr};
+	duckdb_v2_data_source_init_global_set_global_state(info, &state, err);
+}
+
+void FsReadAllExec(duckdb_v2_data_source_exec_info_handle info, duckdb_v2_context_handle context,
+                   duckdb_v2_error_info_handle *err) {
+	void *user_data = nullptr;
+	void *state_ptr = nullptr;
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	duckdb_v2_vector_handle vec = nullptr;
+	void *raw = nullptr;
+	if (duckdb_v2_data_source_exec_get_user_data(info, &user_data, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_exec_get_global_state(info, &state_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_exec_get_output_chunk(info, &chunk, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_chunk_get_vector(chunk, 0, &vec, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &state = *static_cast<FsReadAllState *>(state_ptr);
+	if (state.done) {
+		duckdb_v2_vector_set_size(vec, 0, err);
+		return;
+	}
+	state.done = true;
+	duckdb_v2_file_system_handle fs = nullptr;
+	if (duckdb_v2_context_get_file_system(context, &fs, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &path = *static_cast<const std::string *>(user_data);
+	DUCKDB_V2_FILE_FLAG flags[] = {DUCKDB_V2_FILE_FLAG_READ, DUCKDB_V2_FILE_FLAG_EXTERNAL_FILE_CACHE};
+	duckdb_v2_file_handle file = nullptr;
+	if (duckdb_v2_file_system_open(fs, path.data(), path.size(), flags, 2, nullptr, &file, err) !=
+	    DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	std::vector<char> buffer(10000);
+	idx_t total = 0;
+	while (true) {
+		idx_t read = 0;
+		if (duckdb_v2_file_read_at(file, buffer.data(), buffer.size(), total, &read, err) != DUCKDB_V2_ERROR_NONE) {
+			duckdb_v2_file_destroy(&file);
+			return;
+		}
+		if (read == 0) {
+			break;
+		}
+		total += read;
+	}
+	duckdb_v2_file_destroy(&file);
+	if (duckdb_v2_vector_get_data_mutable(vec, &raw, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	static_cast<int64_t *>(raw)[0] = static_cast<int64_t>(total);
+	duckdb_v2_vector_set_size(vec, 1, err);
+}
+
+void FsRegisterReadAll(EnvFixture &fx, const std::string *path) {
+	duckdb_v2_table_function_handle function = nullptr;
+	REQUIRE(TestCreateTable(fx.factory, &function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto name = std::string_view("fs_read_all");
+	REQUIRE(duckdb_v2_table_function_set_name(function, name.data(), name.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(function, FsReadAllBind, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_opaque data = {const_cast<std::string *>(path), nullptr, nullptr}; // NOLINT: borrowed, not written
+	REQUIRE(duckdb_v2_table_function_set_user_data(function, &data, nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto source = TestSourceOf(function);
+	REQUIRE(duckdb_v2_data_source_set_init_global_callback(source, FsReadAllInitGlobal, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_exec_callback(source, FsReadAllExec, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(TestRegisterTable(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(TestDestroyTable(&function) == DUCKDB_V2_ERROR_NONE);
+}
+
+int64_t FsQueryBigint(duckdb_v2_connection_handle conn, const std::string &sql) {
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(Query(conn, sql, &result) == DUCKDB_V2_ERROR_NONE);
+	auto chunk = StepChunk(result);
+	REQUIRE(chunk != nullptr);
+	duckdb_v2_vector_handle vec = nullptr;
+	REQUIRE(duckdb_v2_data_chunk_get_vector(chunk, 0, &vec, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_vector_view view {};
+	REQUIRE(duckdb_v2_vector_get_view(vec, &view, nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto out = static_cast<const int64_t *>(view.data)[SelAt(view.sel, 0)];
+	duckdb_v2_data_chunk_destroy(&chunk);
+	duckdb_v2_result_destroy(&result);
+	return out;
+}
+
+// io.total_bytes_read of the last query the connection ran
+uint64_t FsLastBytesRead(duckdb_v2_connection_handle conn) {
+	duckdb_v2_query_metrics_handle metrics = nullptr;
+	REQUIRE(duckdb_v2_connection_get_query_metrics(conn, &metrics, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_query_metrics_node_handle root = nullptr;
+	REQUIRE(duckdb_v2_query_metrics_get_root(metrics, &root, nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto name = std::string_view("io.total_bytes_read");
+	duckdb_v2_value_handle value = nullptr;
+	bool present = false;
+	REQUIRE(duckdb_v2_query_metrics_node_get_metric(root, name.data(), name.size(), &value, &present, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(present);
+	uint64_t bytes = 0;
+	REQUIRE(duckdb_v2_value_get_ubigint(value, &bytes, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_value_destroy(&value);
+	duckdb_v2_query_metrics_destroy(&metrics);
+	return bytes;
+}
+
+} // namespace
+
+TEST_CASE("V2 file system: a read through the external file cache counts its bytes once", "[capi_v2][file_system]") {
+	EnvFixture fx;
+	auto fs = FsOf(fx.conn);
+	const std::string path = duckdb::TestCreatePath("v2_fs_bytes_read.bin");
+	{
+		auto handle = FsOpen(fs, path, {DUCKDB_V2_FILE_FLAG_WRITE, DUCKDB_V2_FILE_FLAG_CREATE_NEW});
+		FsWrite(handle, std::string(123456, 'x'));
+		duckdb_v2_file_destroy(&handle);
+	}
+	FsRegisterReadAll(fx, &path);
+	ExecSQL(fx.conn, "SET threads=1");
+	ExecSQL(fx.conn, "SET tracked_metrics=['io.total_bytes_read']");
+	const std::string logged_bytes =
+	    "SELECT coalesce(sum(bytes), 0)::BIGINT FROM duckdb_logs_parsed('FileSystem') WHERE op = 'READ' AND path = '" +
+	    path + "'";
+	for (auto cache : {"false", "true"}) {
+		INFO("enable_external_file_cache=" << cache);
+		ExecSQL(fx.conn, std::string("SET enable_external_file_cache=") + cache);
+		ExecSQL(fx.conn, "CALL truncate_duckdb_logs()");
+		ExecSQL(fx.conn, "CALL enable_logging('FileSystem')");
+		ExecSQL(fx.conn, "SET enable_profiling='no_output'");
+		REQUIRE(FsQueryBigint(fx.conn, "SELECT bytes FROM fs_read_all()") == 123456);
+		auto tracked = FsLastBytesRead(fx.conn);
+		ExecSQL(fx.conn, "PRAGMA disable_profiling");
+		ExecSQL(fx.conn, "CALL disable_logging()");
+		// the bytes counted are those the file system read, once: a cached block is not read again
+		auto logged = FsQueryBigint(fx.conn, logged_bytes);
+		REQUIRE(tracked == static_cast<uint64_t>(logged));
+		if (std::string(cache) == "false") {
+			REQUIRE(tracked == 123456);
+		}
+	}
+}
+
 } // namespace test_capi_v2
