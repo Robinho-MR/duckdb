@@ -126,6 +126,7 @@ public:
 		get_virtual_columns = MultiFileGetVirtualColumns;
 		get_metrics = MultiFileGetMetrics;
 		get_partition_stats = MultiFileGetPartitionStats;
+		binds_file_list = true;
 		MultiFileReader::AddParameters(*this, parameters);
 	}
 
@@ -160,7 +161,8 @@ public:
 		result->bind_data = interface.InitializeBindData(*result, std::move(options_p));
 		result->interface = std::move(interface_p);
 
-		if (IsEmptyResult(*result)) {
+		// without files, a 'schema' option still gives the columns: binding it reads no file
+		if (IsEmptyResult(*result) && result->file_options.schema.empty()) {
 			result->types.emplace_back(LogicalType::BOOLEAN);
 			result->names.emplace_back("empty");
 			result->columns = MultiFileColumnDefinition::ColumnsFromNamesAndTypes(result->names, result->types);
@@ -296,7 +298,9 @@ public:
 			}
 		}
 
-		auto file_list = multi_file_reader->CreateFileList(context, input.inputs[0], glob_input);
+		// a caller that lists the files itself (e.g. a catalog of a lakehouse format) passes them in place of a path
+		auto file_list =
+		    input.file_list ? input.file_list : multi_file_reader->CreateFileList(context, input.inputs[0], glob_input);
 
 		interface->InitializeInterface(context, *multi_file_reader, *file_list);
 
@@ -1508,6 +1512,7 @@ public:
 		auto &data = get.bind_data.write().Cast<MultiFileBindData>();
 
 		MultiFilePushdownInfo info(get.table_index, data.names, get.GetColumnIds(), get.extra_info);
+		info.get = get;
 		auto new_list =
 		    data.multi_file_reader->ComplexFilterPushdown(context, *data.file_list, data.file_options, info, filters);
 

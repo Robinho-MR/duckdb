@@ -82,6 +82,8 @@ struct MultiFilePushdownInfo {
 	vector<column_t> column_ids;
 	vector<ColumnIndex> column_indexes;
 	ExtraOperatorInfo &extra_info;
+	//! (Optional) The scan the filters are pushed into
+	optional_ptr<LogicalGet> get;
 };
 
 //! Abstract class for lazily generated list of file paths/globs

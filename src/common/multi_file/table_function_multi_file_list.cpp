@@ -4,6 +4,7 @@
 #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
 #include "duckdb/common/types/variant.hpp"
 #include "duckdb/common/vector/map_vector.hpp"
+#include "duckdb/execution/execution_context.hpp"
 #include "duckdb/function/scalar/variant_utils.hpp"
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -50,8 +51,7 @@ TableFunctionMultiFileList::TableFunctionMultiFileList(ClientContext &context_p,
 		input_types.push_back(input.type());
 	}
 	function = *entry.functions.GetFunctionByArguments(context, input_types);
-	if (!function.bind || !function.function || function.init_local) {
-		// functions with a local state need an execution context, which a file list does not have
+	if (!function.bind || !function.function) {
 		throw BinderException("Table function %s cannot provide a file list", function.name);
 	}
 	auto &signature = function.GetSignature();
@@ -110,6 +110,37 @@ vector<OpenFileInfo> TableFunctionMultiFileList::GetDisplayFileList(optional_idx
 	return result;
 }
 
+unique_ptr<MultiFileList>
+TableFunctionMultiFileList::ComplexFilterPushdown(ClientContext &context_p, const MultiFileOptions &options,
+                                                  MultiFilePushdownInfo &info,
+                                                  vector<unique_ptr<Expression>> &filters) const {
+	if (!function.pushdown_complex_filter || !info.get || filters.empty()) {
+		return LazyMultiFileList::ComplexFilterPushdown(context_p, options, info, filters);
+	}
+	function.pushdown_complex_filter(context_p, *info.get, bind_data.get(), filters);
+	// the files the function produced so far may not be the files it produces now
+	auto restarted = Restart();
+	auto pruned = restarted->LazyMultiFileList::ComplexFilterPushdown(context_p, options, info, filters);
+	if (pruned) {
+		return pruned;
+	}
+	return std::move(restarted);
+}
+
+unique_ptr<NodeStatistics> TableFunctionMultiFileList::GetCardinality(ClientContext &context_p) const {
+	if (!function.cardinality) {
+		return nullptr;
+	}
+	return function.cardinality(context_p, bind_data.get());
+}
+
+unique_ptr<TableFunctionMultiFileList> TableFunctionMultiFileList::Restart() const {
+	auto result =
+	    make_uniq<TableFunctionMultiFileList>(context, function, bind_data ? bind_data->Copy() : nullptr, return_types);
+	result->input_files = input_files;
+	return result;
+}
+
 void TableFunctionMultiFileList::InitializeFunction() const {
 	if (initialized) {
 		return;
@@ -122,6 +153,12 @@ void TableFunctionMultiFileList::InitializeFunction() const {
 	TableFunctionInitInput init_input(bind_data.get(), column_ids, projection_ids, nullptr);
 	if (function.init_global) {
 		global_state = function.init_global(context, init_input);
+	}
+	if (function.init_local) {
+		// the function runs outside of a pipeline, on the thread that asks for the next file
+		thread_context = make_uniq<ThreadContext>(context);
+		ExecutionContext execution_context(context, *thread_context, nullptr);
+		local_state = function.init_local(execution_context, init_input, global_state.get());
 	}
 	chunk.Initialize(Allocator::Get(context), return_types);
 	initialized = true;
@@ -188,7 +225,7 @@ void TableFunctionMultiFileList::ReadFiles(DataChunk &output) const {
 
 bool TableFunctionMultiFileList::ExpandNextPath() const {
 	InitializeFunction();
-	TableFunctionInput input(bind_data.get(), nullptr, global_state.get());
+	TableFunctionInput input(bind_data.get(), local_state.get(), global_state.get());
 	// the function is run synchronously, outside of a pipeline
 	input.async_result = AsyncResultType::IMPLICIT;
 	input.results_execution_mode = AsyncResultsExecutionMode::SYNCHRONOUS;

@@ -125,6 +125,16 @@ SELECT part, count(*) FROM read_parquet([
 1	10
 two	10
 
+# an empty MAP in such a VARIANT gives no values
+query II
+SELECT part, count(*) FROM read_parquet([
+	{'filename': '{TEST_DIR}/file_values_1.parquet', 'column_values': MAP {'part': 1}},
+	{'filename': '{TEST_DIR}/file_values_2.parquet', 'column_values': MAP {}::MAP(VARCHAR, INTEGER)}
+], schema = getvariable('file_values_schema')) GROUP BY ALL ORDER BY ALL
+----
+1	10
+NULL	10
+
 # only the map of column_values is restored from its VARIANT form - a value that is a list of key/value structs stays one
 query II
 SELECT DISTINCT kv, typeof(kv) FROM read_parquet([
