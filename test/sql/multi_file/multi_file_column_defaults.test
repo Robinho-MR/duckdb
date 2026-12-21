@@ -1,0 +1,116 @@
+# name: test/sql/multi_file/multi_file_column_defaults.test
+# description: Test the column_defaults open option of the files of a scan: values for the columns a file lacks
+# group: [multi_file]
+
+require parquet
+
+statement ok
+COPY (SELECT i, 100 + i AS part FROM range(3) t(i)) TO '{TEST_DIR}/column_defaults_with.parquet' (FORMAT parquet, FIELD_IDS {i: 1, part: 2})
+
+statement ok
+COPY (SELECT i + 10 AS i FROM range(3) t(i)) TO '{TEST_DIR}/column_defaults_without.parquet' (FORMAT parquet, FIELD_IDS {i: 1})
+
+# mapping by field id: the schema is keyed by field id, and "part" defaults to -1
+statement ok
+SET VARIABLE column_defaults_ids = MAP {
+	1: {name: 'i', type: 'BIGINT', default_value: NULL},
+	2: {name: 'part', type: 'INTEGER', default_value: '-1'}
+}
+
+# a file that has the column is read as it is, a file that lacks it takes its default
+query II
+SELECT i, part FROM read_parquet([
+	{'filename': '{TEST_DIR}/column_defaults_with.parquet', 'column_defaults': {'part': 7}},
+	{'filename': '{TEST_DIR}/column_defaults_without.parquet', 'column_defaults': {'part': 7}}
+], schema = getvariable('column_defaults_ids')) ORDER BY i
+----
+0	100
+1	101
+2	102
+10	7
+11	7
+12	7
+
+# absent: the default of the schema; NULL: a NULL column
+query II
+SELECT i, part FROM read_parquet([
+	{'filename': '{TEST_DIR}/column_defaults_without.parquet', 'column_defaults': MAP {'part': NULL::INTEGER}},
+	{'filename': '{TEST_DIR}/column_defaults_with.parquet', 'column_defaults': MAP {}::MAP(VARCHAR, INTEGER)}
+], schema = getvariable('column_defaults_ids')) WHERE i IN (0, 10) ORDER BY i
+----
+0	100
+10	NULL
+
+query II
+SELECT i, part FROM read_parquet([
+	{'filename': '{TEST_DIR}/column_defaults_without.parquet', 'column_defaults': MAP {}::MAP(VARCHAR, INTEGER)}
+], schema = getvariable('column_defaults_ids')) WHERE i = 10
+----
+10	-1
+
+# column_values wins over column_defaults
+query II
+SELECT DISTINCT i < 10, part FROM read_parquet([
+	{'filename': '{TEST_DIR}/column_defaults_with.parquet', 'column_values': {'part': 5}, 'column_defaults': {'part': 7}},
+	{'filename': '{TEST_DIR}/column_defaults_without.parquet', 'column_values': {'part': 5}, 'column_defaults': {'part': 7}}
+], schema = getvariable('column_defaults_ids')) ORDER BY ALL
+----
+false	5
+true	5
+
+# the default is cast to the type of the column, and filters see it
+query I
+SELECT sum(i) FROM read_parquet([
+	{'filename': '{TEST_DIR}/column_defaults_with.parquet', 'column_defaults': {'part': '7'}},
+	{'filename': '{TEST_DIR}/column_defaults_without.parquet', 'column_defaults': {'part': '7'}}
+], schema = getvariable('column_defaults_ids')) WHERE part = 7
+----
+33
+
+statement error
+SELECT * FROM read_parquet([
+	{'filename': '{TEST_DIR}/column_defaults_without.parquet', 'column_defaults': {'part': 'seven'}}
+], schema = getvariable('column_defaults_ids'))
+----
+give the value 'seven' for column "part", which cannot be cast to its type INTEGER
+
+statement error
+SELECT * FROM read_parquet([
+	{'filename': '{TEST_DIR}/column_defaults_without.parquet', 'column_defaults': {'other': 1}}
+], schema = getvariable('column_defaults_ids'))
+----
+give a value for "other", which is not a column of the scan
+
+# mapping by name: the schema is keyed by name
+statement ok
+SET VARIABLE column_defaults_names = MAP {
+	'i': {name: 'i', type: 'BIGINT', default_value: NULL},
+	'part': {name: 'part', type: 'INTEGER', default_value: '-1'}
+}
+
+query II
+SELECT i, part FROM read_parquet([
+	{'filename': '{TEST_DIR}/column_defaults_with.parquet', 'column_defaults': {'part': 7}},
+	{'filename': '{TEST_DIR}/column_defaults_without.parquet', 'column_defaults': {'part': 7}}
+], schema = getvariable('column_defaults_names')) WHERE i IN (0, 10) ORDER BY i
+----
+0	100
+10	7
+
+# a file renamed by field id still has the column: by field id it is found under another name
+statement ok
+COPY (SELECT i + 20 AS i, 200 + i AS renamed FROM range(1) t(i)) TO '{TEST_DIR}/column_defaults_renamed.parquet' (FORMAT parquet, FIELD_IDS {i: 1, renamed: 2})
+
+query II
+SELECT i, part FROM read_parquet([
+	{'filename': '{TEST_DIR}/column_defaults_renamed.parquet', 'column_defaults': {'part': 7}}
+], schema = getvariable('column_defaults_ids'))
+----
+20	200
+
+query II
+SELECT i, part FROM read_parquet([
+	{'filename': '{TEST_DIR}/column_defaults_renamed.parquet', 'column_defaults': {'part': 7}}
+], schema = getvariable('column_defaults_names'))
+----
+20	7

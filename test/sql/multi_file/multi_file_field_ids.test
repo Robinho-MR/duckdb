@@ -1,0 +1,97 @@
+# name: test/sql/multi_file/multi_file_field_ids.test
+# description: Test the field_ids open option, which gives the columns of a file field ids for a scan by field id
+# group: [multi_file]
+
+require parquet
+
+# a file written with field ids, and one written without them that names the columns differently
+statement ok
+COPY (SELECT 1 AS id, 'one' AS label) TO '{TEST_DIR}/field_ids_1.parquet' (FIELD_IDS {id: 1, label: 2})
+
+statement ok
+COPY (SELECT 'two' AS name, 2 AS key, 42 AS extra) TO '{TEST_DIR}/field_ids_2.parquet'
+
+statement ok
+SET VARIABLE field_ids_schema = MAP {
+	1: {name: 'id', type: 'BIGINT', default_value: NULL},
+	2: {name: 'label', type: 'VARCHAR', default_value: NULL}
+}
+
+# without field ids, the scan by field id finds none of the columns of the second file
+query II
+SELECT id, label FROM read_parquet(['{TEST_DIR}/field_ids_1.parquet', '{TEST_DIR}/field_ids_2.parquet'],
+                                   schema = getvariable('field_ids_schema')) ORDER BY ALL
+----
+1	one
+NULL	NULL
+
+query II
+SELECT id, label FROM read_parquet([
+	{'filename': '{TEST_DIR}/field_ids_1.parquet'},
+	{'filename': '{TEST_DIR}/field_ids_2.parquet', 'field_ids': MAP {'key': 1, '"name"': 2, 'missing': 3}}
+], schema = getvariable('field_ids_schema')) ORDER BY ALL
+----
+1	one
+2	two
+
+# a column without a field id that the map does not name is not found, and does not hide the columns after it
+query II
+SELECT id, label FROM read_parquet([{'filename': '{TEST_DIR}/field_ids_2.parquet', 'field_ids': MAP {'key': 1}}],
+                                   schema = getvariable('field_ids_schema'))
+----
+2	NULL
+
+# the field ids only fill in missing ones: those the file has win
+query II
+SELECT id, label FROM read_parquet([{'filename': '{TEST_DIR}/field_ids_1.parquet', 'field_ids': MAP {'id': 2, 'label': 1}}],
+                                   schema = MAP {
+	1: {name: 'id', type: 'VARCHAR', default_value: NULL},
+	2: {name: 'label', type: 'VARCHAR', default_value: NULL}
+})
+----
+1	one
+
+# with replace_field_ids, the field ids replace those the file has
+query II
+SELECT id, label FROM read_parquet([{'filename': '{TEST_DIR}/field_ids_1.parquet', 'field_ids': MAP {'id': 2, 'label': 1},
+                                     'replace_field_ids': true}],
+                                   schema = MAP {
+	1: {name: 'id', type: 'VARCHAR', default_value: NULL},
+	2: {name: 'label', type: 'VARCHAR', default_value: NULL}
+})
+----
+one	1
+
+# a column the map does not name then has no field id
+query II
+SELECT id, label FROM read_parquet([{'filename': '{TEST_DIR}/field_ids_1.parquet', 'field_ids': MAP {'label': 2},
+                                     'replace_field_ids': true}],
+                                   schema = getvariable('field_ids_schema'))
+----
+NULL	one
+
+# replace_field_ids false keeps the field ids of the file
+query II
+SELECT id, label FROM read_parquet([{'filename': '{TEST_DIR}/field_ids_1.parquet', 'field_ids': MAP {'label': 1},
+                                     'replace_field_ids': false}],
+                                   schema = getvariable('field_ids_schema'))
+----
+1	one
+
+statement error
+SELECT * FROM read_parquet([{'filename': '{TEST_DIR}/field_ids_1.parquet', 'replace_field_ids': 'yes'}],
+                           schema = getvariable('field_ids_schema'))
+----
+<REGEX>:Invalid Input Error:.*replace_field_ids of file.*must be a BOOLEAN.*
+
+statement error
+SELECT * FROM read_parquet([{'filename': '{TEST_DIR}/field_ids_2.parquet', 'field_ids': MAP {'key': 'x'}}],
+                           schema = getvariable('field_ids_schema'))
+----
+<REGEX>:Invalid Input Error:.*field_ids of file.*must be a MAP of column path to field id.*
+
+statement error
+SELECT * FROM read_parquet([{'filename': '{TEST_DIR}/field_ids_2.parquet', 'field_ids': MAP {'"key': 1}}],
+                           schema = getvariable('field_ids_schema'))
+----
+<REGEX>:Invalid Input Error:.*field_ids: key '"key' has an unterminated quote.*

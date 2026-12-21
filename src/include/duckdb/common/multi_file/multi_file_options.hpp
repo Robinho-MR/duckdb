@@ -109,6 +109,8 @@ struct MultiFileOptions {
 	DUCKDB_API optional_ptr<const MultiFileColumnDefinition> GetDeclaredVirtualColumn(column_t column_id) const;
 	//! The virtual column id of the column at the given position of "virtual_columns"
 	DUCKDB_API static column_t GetDeclaredVirtualColumnId(idx_t index);
+	//! The components of a quoted column path, as a key of "column_statistics" names a column
+	DUCKDB_API static vector<string> ParseColumnPath(const string &key, const char *option);
 	//! Set "maximum_sample_files" from an option value - a positive count, or -1 for all files
 	DUCKDB_API void SetMaximumSampleFiles(Context &context, const Identifier &key, const Value &val);
 	//! Set "maximum_sample_files" from an option value, returning false if it is not a valid count
