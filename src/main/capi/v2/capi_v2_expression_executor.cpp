@@ -376,3 +376,114 @@ DUCKDB_V2_ERROR duckdb_v2_expression_executor_finalize(duckdb_v2_expression_exec
 		exec.ResetAggregate();
 	});
 }
+
+DUCKDB_V2_ERROR duckdb_v2_expression_executor_create_from_expression(duckdb_v2_factory_handle factory,
+                                                                     duckdb_v2_expression_handle expression,
+                                                                     const duckdb_v2_logical_type_handle *input_types,
+                                                                     idx_t input_count,
+                                                                     duckdb_v2_expression_executor_handle *executor,
+                                                                     duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(factory);
+	DUCKDB_CHECK_ARG(expression);
+	DUCKDB_CHECK_ARG(executor);
+	*executor = nullptr;
+	if (input_count > 0) {
+		DUCKDB_CHECK_ARG(input_types);
+	}
+	return WithErrorHandler(err, [&]() {
+		static constexpr const char *NAME = "duckdb_v2_expression_executor_create_from_expression";
+		auto client = Convert(factory)->TryGetClientContext();
+		if (!client) {
+			throw InvalidInputException("%s: the factory has no client, use a connection's or a callback's", NAME);
+		}
+		auto result = make_uniq<CV2ExpressionExecutor>();
+		result->context = client->shared_from_this();
+		for (idx_t i = 0; i < input_count; i++) {
+			if (!input_types[i]) {
+				throw InvalidInputException("%s: input type %llu is null", NAME, i);
+			}
+			auto type_ref = Convert(input_types[i]);
+			result->input_types.push_back(*type_ref);
+		}
+		auto copy = Convert(expression)->Copy();
+		for (auto expression_class :
+		     {ExpressionClass::BOUND_AGGREGATE, ExpressionClass::BOUND_WINDOW, ExpressionClass::BOUND_SUBQUERY}) {
+			ExpressionIterator::VisitExpressionClass(*copy, expression_class, [&](const Expression &node) {
+				throw InvalidInputException("%s: only a scalar expression can be evaluated, not %s", NAME,
+				                            node.ToString());
+			});
+		}
+		// the column references index the input columns: they become references to the columns of the chunk
+		auto check_input = [&](idx_t index, const LogicalType &type) {
+			if (index >= result->input_types.size()) {
+				throw InvalidInputException("%s: the expression reads column %llu, but there are %llu inputs", NAME,
+				                            index, result->input_types.size());
+			}
+			if (type != result->input_types[index]) {
+				throw InvalidInputException("%s: the expression reads column %llu as %s, but the input is %s", NAME,
+				                            index, type.ToString(), result->input_types[index].ToString());
+			}
+		};
+		copy = ExpressionIterator::PreorderReplace<BoundColumnRefExpression>(
+		    std::move(copy), [&](const BoundColumnRefExpression &ref) -> unique_ptr<Expression> {
+			    const auto index = ref.Binding().column_index.GetIndex();
+			    check_input(index, ref.GetReturnType());
+			    return make_uniq<BoundReferenceExpression>(ref.GetReturnType(), index);
+		    });
+		ExpressionIterator::VisitExpression<BoundReferenceExpression>(
+		    *copy, [&](const BoundReferenceExpression &ref) { check_input(ref.Index(), ref.GetReturnType()); });
+		result->expression = std::move(copy);
+		result->executor = make_uniq<ExpressionExecutor>(*client, *result->expression);
+		*executor = Convert(result.release());
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_expression_executor_select(duckdb_v2_expression_executor_handle executor,
+                                                     duckdb_v2_data_chunk_handle input, const duckdb_v2_sel_t *sel_in,
+                                                     idx_t count_in, duckdb_v2_sel_t *sel_out, idx_t *count_out,
+                                                     duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(executor);
+	DUCKDB_CHECK_ARG(input);
+	DUCKDB_CHECK_ARG(count_out);
+	if (count_in > 0) {
+		DUCKDB_CHECK_ARG(sel_out);
+	}
+	return WithErrorHandler(err, [&]() {
+		auto &exec = *Convert(executor);
+		static constexpr const char *NAME = "duckdb_v2_expression_executor_select";
+		if (exec.IsAggregate()) {
+			throw InvalidInputException("%s: the executor computes an aggregate", NAME);
+		}
+		if (exec.ReturnType().id() != LogicalTypeId::BOOLEAN) {
+			throw InvalidInputException("%s: the expression returns %s, not BOOLEAN", NAME,
+			                            exec.ReturnType().ToString());
+		}
+		auto &chunk = *Convert(input);
+		exec.CheckInput(chunk, NAME);
+		if (count_in > chunk.size()) {
+			throw InvalidInputException("%s: %llu rows to evaluate, but the chunk has %llu", NAME, count_in,
+			                            chunk.size());
+		}
+		*count_out = 0;
+		if (count_in == 0) {
+			return;
+		}
+		SelectionVector current;
+		if (sel_in) {
+			current.Initialize(count_in);
+			for (idx_t i = 0; i < count_in; i++) {
+				if (sel_in[i] >= chunk.size()) {
+					throw InvalidInputException("%s: row %llu of the selection is %llu, but the chunk has %llu rows",
+					                            NAME, i, static_cast<idx_t>(sel_in[i]), chunk.size());
+				}
+				current.set_index(i, sel_in[i]);
+			}
+		}
+		SelectionVector selected(count_in);
+		const auto count = exec.executor->SelectExpression(chunk, selected, sel_in ? &current : nullptr, count_in);
+		for (idx_t i = 0; i < count; i++) {
+			sel_out[i] = static_cast<duckdb_v2_sel_t>(selected.get_index(i));
+		}
+		*count_out = count;
+	});
+}
