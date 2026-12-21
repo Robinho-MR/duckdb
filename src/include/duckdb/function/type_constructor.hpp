@@ -63,6 +63,18 @@ private:
 	QueryLocation query_location;
 };
 
+//! Data a type constructor hands to its bind function, e.g. the callbacks of a type an extension registered
+class TypeConstructorInfo {
+public:
+	DUCKDB_API virtual ~TypeConstructorInfo();
+
+	template <class TARGET>
+	const TARGET &Cast() const {
+		DynamicCastCheck<TARGET>(this);
+		return reinterpret_cast<const TARGET &>(*this);
+	}
+};
+
 struct BindLogicalTypeInput {
 	optional_ptr<ClientContext> context;
 	const LogicalType &base_type;
@@ -71,6 +83,8 @@ struct BindLogicalTypeInput {
 	QueryLocation query_location;
 	//! The limit of the DECIMAL widths the binder constructs, the max_decimal_width setting without one
 	optional_ptr<const DecimalWidthLimit> decimal_width_limit;
+	//! The info of the constructor bound, if it has one
+	optional_ptr<const TypeConstructorInfo> constructor_info;
 
 	DecimalWidthLimit GetDecimalWidthLimit() const {
 		return decimal_width_limit ? *decimal_width_limit : DecimalWidthLimit::FromSetting(context);
@@ -123,6 +137,9 @@ public:
 
 	//! As MAP(key TYPE, value TYPE)
 	DUCKDB_API string ToString() const override;
+
+	//! Handed to the bind function through BindLogicalTypeInput
+	shared_ptr<TypeConstructorInfo> constructor_info;
 
 private:
 	bind_logical_type_function_t bind_function;

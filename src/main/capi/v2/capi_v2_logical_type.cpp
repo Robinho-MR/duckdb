@@ -4,6 +4,7 @@
 #include "duckdb/catalog/default/default_types.hpp"
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "duckdb/common/enum_util.hpp"
+#include "duckdb/common/extension_type_info.hpp"
 #include "duckdb/common/logical_type_info.hpp"
 #include "duckdb/common/type_visitor.hpp"
 #include "duckdb/common/types/decimal.hpp"
@@ -150,6 +151,13 @@ LogicalType BindTypeV2(CV2Factory &factory, const QualifiedName &name, const vec
 // The value-parameter view of a bound type: the exact dual of
 // logical_type_create. Kinds without retained parameters report 0.
 idx_t TypeParamCount(const LogicalType &type) {
+	if (type.HasAlias() && type.HasExtensionInfo()) {
+		// a custom type bound with parameters
+		auto &modifiers = type.GetExtensionInfo()->modifiers;
+		if (!modifiers.empty()) {
+			return modifiers.size();
+		}
+	}
 	switch (type.id()) {
 	case LogicalTypeId::DECIMAL:
 	case LogicalTypeId::ARRAY:
@@ -179,6 +187,9 @@ idx_t TypeParamCount(const LogicalType &type) {
 // which arrives pre-set to the positional empty name. The caller has
 // bounds-checked index against TypeParamCount.
 Value TypeParamValue(const LogicalType &type, idx_t index, std::string_view &out_name) {
+	if (type.HasAlias() && type.HasExtensionInfo() && !type.GetExtensionInfo()->modifiers.empty()) {
+		return type.GetExtensionInfo()->modifiers[index].value;
+	}
 	switch (type.id()) {
 	case LogicalTypeId::DECIMAL:
 		return index == 0 ? Value::UINTEGER(DecimalType::GetWidth(type)) : Value::UINTEGER(DecimalType::GetScale(type));

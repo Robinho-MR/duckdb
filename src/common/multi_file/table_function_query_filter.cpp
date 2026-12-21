@@ -16,6 +16,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/main/query_result_stream.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/main/valid_checker.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 
@@ -77,6 +78,8 @@ void TableFunctionQueryFilter::ReadFilterQuery(ClientContext &context, const str
 	// resolve names as the caller does (USE, SET schema, SET search_path), unqualified entries included
 	auto &caller_paths = ClientData::Get(context).catalog_search_path->GetSetPaths();
 	ClientData::Get(inner).catalog_search_path = make_uniq<CatalogSearchPath>(inner, caller_paths);
+	// the scan can open its files on the async threads, which a read-ahead of the filter query would wait for
+	Settings::Set<ReadAheadDepthSetting>(inner, SetScope::SESSION, Value::BIGINT(0));
 	ErrorData error;
 	try {
 		auto statements = connection.ExtractStatements(query);

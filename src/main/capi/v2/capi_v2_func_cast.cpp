@@ -236,7 +236,13 @@ static auto CV2CastExec(Vector &input, Vector &output, idx_t count, CastParamete
 	}
 	DataChunk chunk;
 	chunk.InitializeEmpty(vector<LogicalType> {input.GetType()});
-	chunk.data[0].Reference(input);
+	if (input.size() == count) {
+		chunk.data[0].Reference(input);
+	} else {
+		// the child casts of a nested cast pass vectors that do not carry their row count, which the callback reads:
+		// give it a view of the rows instead, leaving the input as it is
+		chunk.data[0].Slice(input, 0, count);
+	}
 	chunk.SetCardinalityUnsafe(count);
 
 	CV2ErrorInfo err = {};
