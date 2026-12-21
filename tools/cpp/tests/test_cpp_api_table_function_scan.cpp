@@ -978,3 +978,58 @@ TEST_CASE("Stable C++API: table function blocks its scan on tasks", "[cpp_api]")
 		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM cpp_tasks(3, 2)").Drain(), Catch::Contains("the task threw"));
 	}
 }
+
+namespace {
+
+//! What the init global callback of cpp_accept saw: the predicates it took over, and those the engine kept
+std::atomic<idx_t> accept_taken {0};
+std::atomic<idx_t> accept_kept {0};
+std::atomic<idx_t> accept_mismatches {0};
+
+void AcceptInitGlobal(TableFunction::InitGlobalInput &input) {
+	input.SetGlobalState<HintGlobal>();
+	for (idx_t i = 0; i < input.GetFilterCount(); i++) {
+		const bool accepted = input.AcceptFilter(i);
+		// accepting again reports the same
+		if (input.AcceptFilter(i) != accepted) {
+			accept_mismatches++;
+		}
+		(accepted ? accept_taken : accept_kept)++;
+	}
+	REQUIRE_THROWS_WITH(input.AcceptFilter(input.GetFilterCount()), Catch::Contains("out of bounds"));
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a table function takes a predicate of its scan over", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	conn.Execute("SET threads = 1").Drain();
+	auto &factory = conn.GetFactory();
+	auto function = TableFunction::Create(factory);
+	function.SetName("cpp_accept");
+	function.GetSignature().AddParameter("n", factory.ParseType("BIGINT"));
+	// it takes every predicate it can over but applies none: the rows it produces reach the query unfiltered
+	function.SetBindCallback(HintBindFunction)
+	    .SetInitGlobalCallback(AcceptInitGlobal)
+	    .SetExecCallback(HintExec)
+	    .SetProjectionPushdown(true)
+	    .SetFilterPushdownCallback(HintPushdown);
+	conn.Register(function);
+
+	accept_taken = 0;
+	accept_kept = 0;
+	REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM cpp_accept(100) WHERE i >= 90")) ==
+	        std::vector<int64_t> {100});
+	REQUIRE(accept_taken >= 1);
+	REQUIRE(accept_kept == 0);
+
+	// the bound of an ORDER BY ... LIMIT is kept by the engine
+	accept_taken = 0;
+	accept_kept = 0;
+	REQUIRE(CollectBigints(conn.Execute("SELECT i FROM cpp_accept(100) ORDER BY i DESC LIMIT 1")) ==
+	        std::vector<int64_t> {99});
+	REQUIRE(accept_taken == 0);
+	REQUIRE(accept_kept >= 1);
+	REQUIRE(accept_mismatches == 0);
+}

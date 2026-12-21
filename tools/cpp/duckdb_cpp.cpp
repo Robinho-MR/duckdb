@@ -5687,6 +5687,13 @@ auto TableFunction::InitGlobalInput::GetFilter(idx_t index, idx_t &column) const
 	return detail::HandleFactory::Make<Expression>(static_cast<void *>(filter));
 }
 
+auto TableFunction::InitGlobalInput::AcceptFilter(idx_t index) -> bool {
+	bool accepted = false;
+	CheckedAPICall(duckdb_v2_data_source_init_global_accept_filter,
+	               static_cast<duckdb_v2_data_source_init_global_info_handle>(args), index, &accepted);
+	return accepted;
+}
+
 auto TableFunction::InitGlobalInput::GetColumnIndex(idx_t index) const -> idx_t {
 	idx_t column_index = 0;
 	CheckedAPICall(duckdb_v2_data_source_init_global_get_column_index,
