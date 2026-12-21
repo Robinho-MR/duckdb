@@ -1114,3 +1114,127 @@ TEST_CASE("Stable C++API: a multi-file scan takes over expression filters", "[cp
 
 	std::filesystem::remove_all(directory);
 }
+
+// ---------------------------------------------------------------------------
+// cpp_list_lines(file): every line of a file as a list l of the comma-separated numbers on it, a BIGINT[], or an
+// INTEGER[] when the file starts with a line "int"
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct ListLinesBind {
+	bool integers = false;
+	std::vector<std::vector<int64_t>> lists;
+};
+
+void ListLinesBindFunction(TableFunction::BindInput &input) {
+	ListLinesBind bind;
+	std::ifstream file(GetFilePath(input.GetConstantArgument(0)));
+	std::string line;
+	bool first = true;
+	while (std::getline(file, line)) {
+		if (first && line == "int") {
+			bind.integers = true;
+			first = false;
+			continue;
+		}
+		first = false;
+		std::vector<int64_t> list;
+		std::istringstream items(line);
+		std::string item;
+		while (std::getline(items, item, ',')) {
+			list.push_back(std::stoll(item));
+		}
+		bind.lists.push_back(std::move(list));
+	}
+	input.AddResultColumn("l", input.GetContext().GetFactory().ParseType(bind.integers ? "INTEGER[]" : "BIGINT[]"));
+	input.SetBindData<ListLinesBind>(std::move(bind));
+}
+
+void ListLinesExec(TableFunction::ExecInput &input) {
+	auto &bind = input.GetBindData<ListLinesBind>();
+	auto &global = input.GetGlobalState<LinesGlobal>();
+	auto &factory = input.GetContext().GetFactory();
+	auto chunk = input.GetOutputChunk();
+	const auto start = global.position.fetch_add(chunk.GetCapacity());
+	if (start >= bind.lists.size()) {
+		return;
+	}
+	const auto count = std::min<idx_t>(bind.lists.size() - start, chunk.GetCapacity());
+	for (idx_t v = 0; v < input.GetColumnCount(); v++) {
+		auto vector = chunk.GetVector(v);
+		vector.SetSize(count);
+		for (idx_t row = 0; row < count; row++) {
+			std::vector<Value> items;
+			for (auto item : bind.lists[start + row]) {
+				items.push_back(bind.integers ? Value::Create(factory, static_cast<int32_t>(item))
+				                              : Value::Create(factory, item));
+			}
+			vector.SetValue(
+			    row, items.empty() ? Value::CreateList(factory, factory.ParseType(bind.integers ? "INTEGER" : "BIGINT"))
+			                       : Value::CreateList(factory, items));
+		}
+	}
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a multi-file scan offers the expression filters on a LIST column", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	const auto directory = std::filesystem::temp_directory_path() / "cpp_api_list_filters";
+	std::filesystem::create_directories(directory);
+	const auto bigints = (directory / "a.lists").string();
+	const auto integers = (directory / "b.lists").string();
+	std::ofstream(bigints, std::ios::binary) << "1,2\n3\n4,5,6\n";
+	std::ofstream(integers, std::ios::binary) << "int\n3,7\n8\n";
+
+	for (bool expression_filters : {true, false}) {
+		const std::string suffix = expression_filters ? "_expr" : "_plain";
+		auto single = TableFunction::Create(factory);
+		single.SetName("cpp_list_lines" + suffix);
+		single.GetSignature().AddParameter("file", factory.CreateType(LogicalTypeId::ANY));
+		single.SetBindCallback(ListLinesBindFunction)
+		    .SetInitGlobalCallback(LinesInitGlobal)
+		    .SetExecCallback(ListLinesExec)
+		    .SetProjectionPushdown(true)
+		    .SetFilterPushdownCallback(HintPushdown)
+		    .SetExpressionFilterPushdown(expression_filters);
+		conn.Register(single);
+		auto multi = MultiFileFunction::Create(factory);
+		multi.SetName("cpp_read_lists" + suffix)
+		    .SetSingleFileFunction("cpp_list_lines" + suffix)
+		    .SetReaderType("Lists");
+		conn.Register(multi);
+	}
+	auto count = [&](const std::string &function, const std::string &files, const std::string &predicate) {
+		return CollectBigints(conn.Execute("SELECT count(*) FROM " + function + "(" + files + ") WHERE " + predicate));
+	};
+
+	// The file maps onto the scan as it is: the scan of the file is offered the filter
+	for (std::string predicate : {"list_contains(l, 3)", "l[1] = 4", "len(l) > 1"}) {
+		INFO(predicate);
+		const auto files = "'" + bigints + "'";
+		const auto plain = count("cpp_read_lists_plain", files, predicate);
+		seen_filters.clear();
+		REQUIRE(count("cpp_read_lists_expr", files, predicate) == plain);
+		REQUIRE(seen_filters.size() == 1);
+		REQUIRE(seen_filters[0].first == 0);
+	}
+	REQUIRE(count("cpp_read_lists_expr", "'" + bigints + "'", "list_contains(l, 3)") == std::vector<int64_t> {1});
+
+	// A file whose list elements have another type is read with a cast, so the filter applies to the cast values
+	for (std::string options : {"", ", union_by_name = true"}) {
+		INFO(options);
+		const auto files = "['" + bigints + "', '" + integers + "']" + options;
+		for (std::string predicate : {"list_contains(l, 3)", "l[1] = 8", "list_contains(l, 7) OR len(l) = 3"}) {
+			INFO(predicate);
+			REQUIRE(count("cpp_read_lists_expr", files, predicate) == count("cpp_read_lists_plain", files, predicate));
+		}
+		REQUIRE(count("cpp_read_lists_expr", files, "list_contains(l, 3)") == std::vector<int64_t> {2});
+	}
+
+	std::filesystem::remove_all(directory);
+}
