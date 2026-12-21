@@ -2919,8 +2919,10 @@ TEST_CASE("Stable C++API: a filter on several columns of a table function", "[cp
 	auto conn = db.Connect();
 	auto &factory = conn.GetFactory();
 	conn.Execute("SET threads=1").Drain();
-	conn.Register(MakePairFunction(factory, "cpp_pair", PairBindFunction, LogicalTypeId::BIGINT));
-	conn.Register(MakePairFunction(factory, "cpp_pair_plain", PairBindFunction, LogicalTypeId::BIGINT, false));
+	auto pair = MakePairFunction(factory, "cpp_pair", PairBindFunction, LogicalTypeId::BIGINT);
+	conn.Register(pair);
+	auto plain = MakePairFunction(factory, "cpp_pair_plain", PairBindFunction, LogicalTypeId::BIGINT, false);
+	conn.Register(plain);
 
 	const auto a_less_b = PairExpected(100, [](int64_t a, int64_t b, int64_t, double) { return a < b; });
 	REQUIRE(a_less_b > 0);
@@ -2991,7 +2993,8 @@ TEST_CASE("Stable C++API: a filter on several columns of a multi-file function",
 	auto conn = db.Connect();
 	auto &factory = conn.GetFactory();
 	conn.Execute("SET threads=1").Drain();
-	conn.Register(MakePairFunction(factory, "cpp_pair_file", PairFileBindFunction, LogicalTypeId::ANY));
+	auto single = MakePairFunction(factory, "cpp_pair_file", PairFileBindFunction, LogicalTypeId::ANY);
+	conn.Register(single);
 	auto multi = MultiFileFunction::Create(factory);
 	multi.SetName("cpp_read_pairs").SetSingleFileFunction("cpp_pair_file").SetReaderType("Pairs");
 	conn.Register(multi);
