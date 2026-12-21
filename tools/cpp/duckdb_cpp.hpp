@@ -5771,6 +5771,7 @@ public:
 	class PartitionDataInput;
 	class PartitioningInput;
 	class ClaimBatchInput;
+	class ScheduleIOInput;
 	class GetBindInfoInput;
 	class StatsInput;
 	class MetricsInput;
@@ -5815,6 +5816,12 @@ public:
 	/// the claimed batch only. The callback may run while the other scanning threads wait for it, so it should only
 	/// claim the work (e.g. reserve a block number) and leave reading it to the exec callback. Optional; unstable API.
 	using ClaimBatchCallback = void (*)(ClaimBatchInput &input);
+	/// Called at most once for a batch a multi-file scan claimed, outside the lock batches are claimed under and
+	/// possibly on another thread, to add tasks that load what the batch reads before it is scanned. Every task has
+	/// finished before the exec callback first runs for the batch. The engine may skip the callback, and may drop a
+	/// scheduled batch without scanning it (e.g. at a `LIMIT`): the exec callback must produce the same rows either
+	/// way. Optional; requires a claim batch callback. Unstable API.
+	using ScheduleIOCallback = void (*)(ScheduleIOInput &input);
 	/// Called with the bind data of a bound call when the engine needs to know more about the call than its columns:
 	/// identifiers of its columns (e.g. field ids), and options - key-value facts about what the call reads. A
 	/// `MultiFileFunction` wrapping the function asks for every file it binds, maps the columns of the files by the
@@ -5947,6 +5954,8 @@ public:
 	/// that scans several of them in parallel put their rows back in order - e.g. a `MultiFileFunction` wrapping this
 	/// function keeps the rows of a file in order also when several threads scan it. Unstable API.
 	auto SetClaimBatchCallback(ClaimBatchCallback callback) & -> TableFunction &;
+	/// Lets a multi-file scan of the function read ahead: see `ScheduleIOCallback`. Unstable API.
+	auto SetScheduleIOCallback(ScheduleIOCallback callback) & -> TableFunction &;
 	/// Lets the function describe what a bound call reads: see `GetBindInfoCallback`. Unstable API.
 	auto SetGetBindInfoCallback(GetBindInfoCallback callback) & -> TableFunction &;
 	/// Lets the function narrow the statistics of the columns it produces: see `StatsCallback`. Unstable API.
@@ -6038,6 +6047,7 @@ private:
 	PartitionDataCallback partition_data_callback = nullptr;
 	PartitioningCallback partitioning_callback = nullptr;
 	ClaimBatchCallback claim_batch_callback = nullptr;
+	ScheduleIOCallback schedule_io_callback = nullptr;
 	GetBindInfoCallback get_bind_info_callback = nullptr;
 	StatsCallback stats_callback = nullptr;
 	MetricsCallback metrics_callback = nullptr;
@@ -6714,6 +6724,69 @@ public:
 
 	private:
 		ClaimBatchInput(void *args, void *context)
+		    : args(args), context(detail::HandleFactory::Make<Context>(context)) {
+		}
+
+		void *args;
+		Context context;
+
+		void *GetBindDataInternal() const;
+		void *GetGlobalStateInternal() const;
+		void *GetLocalStateInternal() const;
+		void *GetUserDataInternal() const;
+	};
+
+	/// What the schedule I/O callback works with. Borrowed, valid only for the callback duration. Unstable API.
+	///
+	/// The local state holds the batch the claim batch callback claimed. The callback adds the tasks that load what the
+	/// batch reads with `AddTask`; the engine runs them before the exec callback first runs for the batch.
+	class ScheduleIOInput {
+		friend detail::HandleFactory;
+
+	public:
+		/// The bind data set via `BindInput::SetBindData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetBindData() const -> const T & {
+			return *static_cast<const T *>(GetBindDataInternal());
+		}
+
+		/// The global state set via `InitGlobalInput::SetGlobalState`. Shared with every other scanning thread;
+		/// access must be synchronized.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetGlobalState() const -> T & {
+			return *static_cast<T *>(GetGlobalStateInternal());
+		}
+
+		/// The local state set via `InitLocalInput::SetLocalState`, which holds the claimed batch.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetLocalState() const -> T & {
+			return *static_cast<T *>(GetLocalStateInternal());
+		}
+
+		/// The user data set via `TableFunction::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+
+		/// Adds a task that loads what the batch reads, on the engine's I/O thread pool. A task runs once, cannot reach
+		/// this input, and may only touch the local state of the batch and state the function synchronizes itself. An
+		/// exception it throws fails the query. `io_size` is the number of bytes the task reads (0 when unknown), a
+		/// hint for the read-ahead's memory budget only.
+		auto AddTask(std::function<void()> task, idx_t io_size = 0) -> void;
+		/// Reports bytes of the batch that are already resident (e.g. pinned from a cache) and need no task, for the
+		/// read-ahead's memory budget. Calls add up.
+		auto AddResidentSize(idx_t size) -> void;
+
+		/// The execution context. Borrowed, valid only for the callback duration.
+		auto GetContext() -> Context &;
+
+	private:
+		ScheduleIOInput(void *args, void *context)
 		    : args(args), context(detail::HandleFactory::Make<Context>(context)) {
 		}
 

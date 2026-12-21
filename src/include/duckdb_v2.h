@@ -25573,6 +25573,15 @@ typedef struct _duckdb_v2_data_source_claim_batch_info {
 } * duckdb_v2_data_source_claim_batch_info_handle;
 
 /*!
+ * A borrowed opaque handle to the arguments supplied to a data source when the engine schedules the I/O of a batch that
+ * has been claimed but not yet scanned. The "schedule I/O" callback receives this handle and can use it to add tasks
+ * that load what the batch needs, e.g. the byte ranges of a file it will read.
+ */
+typedef struct _duckdb_v2_data_source_schedule_io_info {
+	void *internal_ptr;
+} * duckdb_v2_data_source_schedule_io_info_handle;
+
+/*!
  * A borrowed opaque handle to the arguments supplied to a data source when the engine collects the metrics of a scan.
  * The "metrics" callback receives this handle and can use it to report the operator metrics of the scan, e.g. how many
  * row groups it read.
@@ -25612,6 +25621,10 @@ typedef void (*duckdb_v2_data_source_partition_data_callback_fn)(duckdb_v2_data_
                                                                  duckdb_v2_error_info_handle *err);
 
 typedef void (*duckdb_v2_data_source_claim_batch_callback_fn)(duckdb_v2_data_source_claim_batch_info_handle info,
+                                                              duckdb_v2_context_handle context,
+                                                              duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_data_source_schedule_io_callback_fn)(duckdb_v2_data_source_schedule_io_info_handle info,
                                                               duckdb_v2_context_handle context,
                                                               duckdb_v2_error_info_handle *err);
 
@@ -25819,6 +25832,33 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_set_partition_data_callback(
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_set_claim_batch_callback(
     duckdb_v2_data_source_handle source, duckdb_v2_data_source_claim_batch_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional schedule I/O callback of the data source, which lets a multi-file scan read ahead.
+ *
+ * Only a data source that claims its batches (see `duckdb_v2_data_source_set_claim_batch_callback()`) can have one, and
+ * only a multi-file scan calls it. After a batch has been claimed for a local state, the engine MAY call the callback
+ * once for that batch, outside the lock under which batches are claimed and possibly on another thread than the one
+ * that claimed it or will scan it. The callback can add tasks with `duckdb_v2_data_source_schedule_io_add_task()`, e.g.
+ * to load the byte ranges the batch reads. Every task added for a batch has finished before the exec callback first
+ * runs for it. The engine may also skip the callback for a batch, e.g. when read-ahead is disabled, and may destroy or
+ * reuse a local state whose batch it scheduled without ever scanning it, e.g. when a `LIMIT` stops the scan early: the
+ * exec callback must produce the same rows whether or not the callback ran.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param source The data source to set the schedule I/O callback of.
+ * @param callback The schedule I/O callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_set_schedule_io_callback(
+    duckdb_v2_data_source_handle source, duckdb_v2_data_source_schedule_io_callback_fn callback,
     duckdb_v2_error_info_handle *err);
 #endif
 
@@ -26825,6 +26865,124 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_claim_batch_get_local_state(
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_claim_batch_set_claimed(
     duckdb_v2_data_source_claim_batch_info_handle info, bool claimed, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the user data set via `duckdb_v2_data_source_set_user_data()`, or the user data of the table function or
+ * copy function that scans it when the data source has none or its pointer is null.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The schedule I/O info handle.
+ * @param data Receives the user data pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_schedule_io_get_user_data(
+    duckdb_v2_data_source_schedule_io_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the bind data set by the function's bind callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The schedule I/O info handle.
+ * @param data Receives the bind data pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_schedule_io_get_bind_data(
+    duckdb_v2_data_source_schedule_io_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the global state set by the function's global init callback.
+ *
+ * Shared with every other thread scanning the function; access to it must be synchronized by the function.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The schedule I/O info handle.
+ * @param data Receives the global state pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_schedule_io_get_global_state(
+    duckdb_v2_data_source_schedule_io_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the local state set by the function's local init callback, which holds the claimed batch.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The schedule I/O info handle.
+ * @param data Receives the local state pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_schedule_io_get_local_state(
+    duckdb_v2_data_source_schedule_io_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Adds a task that loads what the claimed batch needs before it is scanned.
+ *
+ * The engine runs the tasks on its I/O thread pool, or on the calling thread when the scan runs synchronously, and
+ * every task has finished before the exec callback first runs for the batch. Until the batch is scanned, the read-ahead
+ * of the scan charges the `io_size` of its tasks against its memory budget. A task runs once, without access to the
+ * schedule I/O info, and may only touch the local state of the batch and state the function synchronizes itself. A task
+ * that fails fails the query with its error.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The schedule I/O info handle.
+ * @param task The task to run.
+ * @param data Opaque handle bundling the data the task is called with plus an optional destructor, invoked once the
+ * task has run or when it is discarded. The pointer may be null. Taken over by the call, also when it fails.
+ * @param io_size The number of bytes the task reads, or 0 when it is not known. A hint for the read-ahead's memory
+ * budget only: it never changes what the scan produces.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_schedule_io_add_task(
+    duckdb_v2_data_source_schedule_io_info_handle info, duckdb_v2_data_source_task_callback_fn task,
+    duckdb_v2_opaque *data, idx_t io_size, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reports bytes of the batch that are already resident, e.g. pinned by the callback from a cache that holds them, and
+ * so need no task to load. The read-ahead of the scan charges them against its memory budget like the `io_size` of a
+ * task, until the batch is scanned. Calls add up. A hint for the budget only: it never changes what the scan produces.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The schedule I/O info handle.
+ * @param size The number of resident bytes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_schedule_io_add_resident_size(
+    duckdb_v2_data_source_schedule_io_info_handle info, idx_t size, duckdb_v2_error_info_handle *err);
 #endif
 
 /* --- Struct definitions for data_source --- */

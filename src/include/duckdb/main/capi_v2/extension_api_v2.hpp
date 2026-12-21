@@ -2515,6 +2515,22 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vector_set_dictionary)
 	(duckdb_v2_vector_handle vector, duckdb_v2_vector_dictionary_handle dictionary, const duckdb_v2_sel_t *indices,
 	 idx_t count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_data_source_schedule_io_add_resident_size)
+	(duckdb_v2_data_source_schedule_io_info_handle info, idx_t size, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_data_source_schedule_io_add_task)
+	(duckdb_v2_data_source_schedule_io_info_handle info, duckdb_v2_data_source_task_callback_fn task,
+	 duckdb_v2_opaque *data, idx_t io_size, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_data_source_schedule_io_get_bind_data)
+	(duckdb_v2_data_source_schedule_io_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_data_source_schedule_io_get_global_state)
+	(duckdb_v2_data_source_schedule_io_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_data_source_schedule_io_get_local_state)
+	(duckdb_v2_data_source_schedule_io_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_data_source_schedule_io_get_user_data)
+	(duckdb_v2_data_source_schedule_io_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_data_source_set_schedule_io_callback)
+	(duckdb_v2_data_source_handle source, duckdb_v2_data_source_schedule_io_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_projection_expression_accept)
 	(duckdb_v2_table_function_projection_expression_info_handle info, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_projection_expression_get_argument_type)
@@ -3661,6 +3677,13 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_vector_dictionary_destroy = duckdb_v2_vector_dictionary_destroy;
 	result.duckdb_v2_vector_dictionary_get_vector = duckdb_v2_vector_dictionary_get_vector;
 	result.duckdb_v2_vector_set_dictionary = duckdb_v2_vector_set_dictionary;
+	result.duckdb_v2_data_source_schedule_io_add_resident_size = duckdb_v2_data_source_schedule_io_add_resident_size;
+	result.duckdb_v2_data_source_schedule_io_add_task = duckdb_v2_data_source_schedule_io_add_task;
+	result.duckdb_v2_data_source_schedule_io_get_bind_data = duckdb_v2_data_source_schedule_io_get_bind_data;
+	result.duckdb_v2_data_source_schedule_io_get_global_state = duckdb_v2_data_source_schedule_io_get_global_state;
+	result.duckdb_v2_data_source_schedule_io_get_local_state = duckdb_v2_data_source_schedule_io_get_local_state;
+	result.duckdb_v2_data_source_schedule_io_get_user_data = duckdb_v2_data_source_schedule_io_get_user_data;
+	result.duckdb_v2_data_source_set_schedule_io_callback = duckdb_v2_data_source_set_schedule_io_callback;
 	result.duckdb_v2_table_function_projection_expression_accept =
 	    duckdb_v2_table_function_projection_expression_accept;
 	result.duckdb_v2_table_function_projection_expression_get_argument_type =
