@@ -129,6 +129,9 @@ struct CV2ExpressionExecutor {
 	unique_ptr<ArenaAllocator> allocator;
 	DataChunk arguments;
 	Vector repeated_state {LogicalType::POINTER};
+	//! Select only: the input columns the expression reads
+	vector<idx_t> referenced;
+	bool referenced_known = false;
 
 	bool IsAggregate() const {
 		return expression->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE;
@@ -460,9 +463,31 @@ DUCKDB_V2_ERROR duckdb_v2_expression_executor_select(duckdb_v2_expression_execut
 		}
 		auto &chunk = *Convert(input);
 		exec.CheckInput(chunk, NAME);
-		if (count_in > chunk.size()) {
-			throw InvalidInputException("%s: %llu rows to evaluate, but the chunk has %llu", NAME, count_in,
-			                            chunk.size());
+		if (!exec.referenced_known) {
+			ExpressionIterator::VisitExpression<BoundReferenceExpression>(
+			    *exec.expression, [&](const BoundReferenceExpression &ref) {
+				    if (std::find(exec.referenced.begin(), exec.referenced.end(), ref.Index()) ==
+				        exec.referenced.end()) {
+					    exec.referenced.push_back(ref.Index());
+				    }
+			    });
+			exec.referenced_known = true;
+		}
+		// the rows are those of the columns the expression reads: the other columns need not be filled in yet
+		idx_t rows = 0;
+		if (exec.referenced.empty()) {
+			rows = chunk.size();
+		} else {
+			rows = chunk.data[exec.referenced[0]].size();
+			for (auto column : exec.referenced) {
+				if (chunk.data[column].size() != rows) {
+					throw InvalidInputException("%s: column %llu of the chunk has %llu rows, column %llu %llu", NAME,
+					                            column, chunk.data[column].size(), exec.referenced[0], rows);
+				}
+			}
+		}
+		if (count_in > rows) {
+			throw InvalidInputException("%s: %llu rows to evaluate, but the chunk has %llu", NAME, count_in, rows);
 		}
 		*count_out = 0;
 		if (count_in == 0) {
@@ -472,15 +497,22 @@ DUCKDB_V2_ERROR duckdb_v2_expression_executor_select(duckdb_v2_expression_execut
 		if (sel_in) {
 			current.Initialize(count_in);
 			for (idx_t i = 0; i < count_in; i++) {
-				if (sel_in[i] >= chunk.size()) {
+				if (sel_in[i] >= rows) {
 					throw InvalidInputException("%s: row %llu of the selection is %llu, but the chunk has %llu rows",
-					                            NAME, i, static_cast<idx_t>(sel_in[i]), chunk.size());
+					                            NAME, i, static_cast<idx_t>(sel_in[i]), rows);
 				}
 				current.set_index(i, sel_in[i]);
 			}
 		}
+		// evaluated on the input's columns with the row count of those the expression reads
+		DataChunk view;
+		view.InitializeEmpty(exec.input_types);
+		for (idx_t i = 0; i < view.ColumnCount(); i++) {
+			view.data[i].Reference(chunk.data[i]);
+		}
+		view.SetCardinality(rows);
 		SelectionVector selected(count_in);
-		const auto count = exec.executor->SelectExpression(chunk, selected, sel_in ? &current : nullptr, count_in);
+		const auto count = exec.executor->SelectExpression(view, selected, sel_in ? &current : nullptr, count_in);
 		for (idx_t i = 0; i < count; i++) {
 			sel_out[i] = static_cast<duckdb_v2_sel_t>(selected.get_index(i));
 		}

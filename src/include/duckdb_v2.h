@@ -21990,11 +21990,12 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_expression_executor_finalize(duckdb_v2_ex
  * only its `count_in` rows are evaluated, so that predicates can be applied one after another to the rows that passed
  * the previous ones; without it the `count_in` first rows are. `sel_out` receives the selected rows, in their order in
  * `sel_in` (or in the chunk), and `count_out` their number. `sel_out` may be the same array as `sel_in`. Columns the
- * expression does not reference are not read, so they need not be filled in yet. An error the expression raises fails
- * the call with that error.
+ * expression does not reference are not read, so they need not be filled in yet: the rows of the chunk are those of the
+ * columns it reads, which must all have the same size. An error the expression raises fails the call with that error.
  *
  * Fails with `ERROR_INPUT_INVALID` for an aggregate executor, for an expression that does not return `BOOLEAN`, for a
- * chunk whose columns do not match the inputs, and for a `count_in` above the size of the chunk.
+ * chunk whose columns do not match the inputs, for columns it reads of different sizes, and for a `count_in` or an
+ * index of `sel_in` past the rows of the chunk.
  *
  * history:
  * - unstable: v2.1.0
