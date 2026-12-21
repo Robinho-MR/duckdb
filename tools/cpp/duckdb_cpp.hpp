@@ -5744,11 +5744,11 @@ public:
 	/// and resets the aggregate: finalizing again right away gives the aggregate over no rows.
 	/// @throws InvalidInputException For a scalar expression or a result of another type.
 	auto Finalize(Vector &result) -> void;
-	/// Evaluates a `BOOLEAN` scalar expression on `count_in` rows of `input`: the rows `sel_in` lists, or the first
-	/// `count_in` rows when it is null. Writes the rows where it is true, in order, into `sel_out`, an array of at
-	/// least `count_in` entries that may be `sel_in`, and returns their number.
+	/// Evaluates a `BOOLEAN` scalar expression on `count_in` rows of `input`: the increasing rows `sel_in` lists, or
+	/// the first `count_in` rows when it is null. Writes the rows where it is true, in increasing order, into
+	/// `sel_out`, an array of at least `count_in` entries that may be `sel_in`, and returns their number.
 	/// @throws InvalidInputException For an aggregate, an expression that is not `BOOLEAN`, a chunk that does not match
-	/// the inputs, or more rows than the chunk has.
+	/// the inputs, more rows than the chunk has, or a `sel_in` that is not increasing.
 	auto Select(DataChunk &input, const uint32_t *sel_in, idx_t count_in, uint32_t *sel_out) -> idx_t;
 
 private:

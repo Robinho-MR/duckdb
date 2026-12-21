@@ -21988,21 +21988,22 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_expression_executor_finalize(duckdb_v2_ex
  *
  * `input` holds the input columns of the executor, as for `duckdb_v2_expression_executor_execute()`. With `sel_in`,
  * only its `count_in` rows are evaluated, so that predicates can be applied one after another to the rows that passed
- * the previous ones; without it the `count_in` first rows are. `sel_out` receives the selected rows, in their order in
- * `sel_in` (or in the chunk), and `count_out` their number. `sel_out` may be the same array as `sel_in`. Columns the
- * expression does not reference are not read, so they need not be filled in yet: the rows of the chunk are those of the
- * columns it reads, which must all have the same size. An error the expression raises fails the call with that error.
+ * the previous ones; without it the `count_in` first rows are. The rows of `sel_in` must be increasing. `sel_out`
+ * receives the selected rows in increasing order, and `count_out` their number. The chunk is not changed. `sel_out` may
+ * be the same array as `sel_in`. Columns the expression does not reference are not read, so they need not be filled in
+ * yet: the rows of the chunk are those of the columns it reads, which must all have the same size. An error the
+ * expression raises fails the call with that error.
  *
  * Fails with `ERROR_INPUT_INVALID` for an aggregate executor, for an expression that does not return `BOOLEAN`, for a
- * chunk whose columns do not match the inputs, for columns it reads of different sizes, and for a `count_in` or an
- * index of `sel_in` past the rows of the chunk.
+ * chunk whose columns do not match the inputs, for columns it reads of different sizes, for a `count_in` or an index of
+ * `sel_in` past the rows of the chunk, and for a `sel_in` that is not increasing.
  *
  * history:
  * - unstable: v2.1.0
  *
  * @param executor The executor of a `BOOLEAN` scalar expression.
  * @param input The input rows. Borrowed for the call only.
- * @param sel_in The `count_in` rows to evaluate, or null for the first `count_in` rows of the chunk.
+ * @param sel_in The `count_in` rows to evaluate, increasing, or null for the first `count_in` rows of the chunk.
  * @param count_in The number of rows to evaluate.
  * @param sel_out An array of at least `count_in` entries that receives the selected rows.
  * @param count_out Receives the number of selected rows.

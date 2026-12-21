@@ -131,10 +131,15 @@ TEST_CASE("Stable C++API: ExpressionExecutor selects the rows a predicate is tru
 	std::vector<uint32_t> selected(5);
 	REQUIRE(executor.Select(input, nullptr, 5, selected.data()) == 2);
 	REQUIRE(std::vector<uint32_t>(selected.begin(), selected.begin() + 2) == std::vector<uint32_t> {1, 4});
-	// a selection is refined in place, in its order
-	std::vector<uint32_t> rows {4, 3, 2, 1, 0};
-	REQUIRE(executor.Select(input, rows.data(), 5, rows.data()) == 2);
-	REQUIRE(std::vector<uint32_t>(rows.begin(), rows.begin() + 2) == std::vector<uint32_t> {4, 1});
+	// a selection is refined in place
+	std::vector<uint32_t> rows {0, 1, 2, 4};
+	REQUIRE(executor.Select(input, rows.data(), 4, rows.data()) == 2);
+	REQUIRE(std::vector<uint32_t>(rows.begin(), rows.begin() + 2) == std::vector<uint32_t> {1, 4});
+	// the first rows only, leaving the chunk as it was
+	REQUIRE(executor.Select(input, nullptr, 2, selected.data()) == 1);
+	REQUIRE(a.GetSize() == 5);
+	std::vector<uint32_t> unordered {4, 1};
+	REQUIRE_THROWS_WITH(executor.Select(input, unordered.data(), 2, selected.data()), Catch::Contains("increasing"));
 	REQUIRE(executor.Select(input, nullptr, 0, nullptr) == 0);
 	REQUIRE_THROWS_WITH(executor.Select(input, nullptr, 6, selected.data()), Catch::Contains("the chunk has 5"));
 	auto not_boolean = ExpressionExecutor::Create(factory, "a + 1", {"a"}, inputs);
