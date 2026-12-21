@@ -114,11 +114,11 @@ struct VCatRecorder {
 	//! The column aliases and query the last view create callback was given
 	std::string last_view_create;
 	bool last_drop_cascade = false;
+	//! Fail every create and drop callback
 	idx_t cardinality_calls = 0;
 	//! Report no number of rows from the table cardinality callback
 	bool no_cardinality = false;
 	bool fail_cardinality = false;
-	//! Fail every create and drop callback
 	bool fail_ddl = false;
 	//! Return from every create callback without creating anything
 	bool skip_create_report = false;
