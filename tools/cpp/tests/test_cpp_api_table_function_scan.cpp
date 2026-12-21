@@ -2933,7 +2933,7 @@ TEST_CASE("Stable C++API: a filter on several columns of a table function", "[cp
 	pair_offers = 0;
 	auto plan = PairPlan(conn, query);
 	REQUIRE(plan.find("a < b") != std::string::npos);
-	REQUIRE(plan.find("FILTER") == std::string::npos);
+	REQUIRE(plan.find("Filter ") == std::string::npos);
 	REQUIRE(pair_offers > 0);
 	REQUIRE(pair_saw_bind_data.load());
 	pair_rows_produced = 0;
@@ -2945,9 +2945,9 @@ TEST_CASE("Stable C++API: a filter on several columns of a table function", "[cp
 
 	// Declined: a filter above the scan, as without the callback
 	pair_mode = static_cast<int>(PairMode::DECLINE);
-	REQUIRE(PairPlan(conn, query).find("FILTER") != std::string::npos);
+	REQUIRE(PairPlan(conn, query).find("Filter ") != std::string::npos);
 	REQUIRE(CollectBigints(conn.Execute(query)) == std::vector<int64_t> {a_less_b});
-	REQUIRE(PairPlan(conn, "SELECT count(*) FROM cpp_pair_plain(100) WHERE a < b").find("FILTER") != std::string::npos);
+	REQUIRE(PairPlan(conn, "SELECT count(*) FROM cpp_pair_plain(100) WHERE a < b").find("Filter ") != std::string::npos);
 	REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM cpp_pair_plain(100) WHERE a < b")) ==
 	        std::vector<int64_t> {a_less_b});
 
@@ -2974,14 +2974,14 @@ TEST_CASE("Stable C++API: a filter on several columns of a table function", "[cp
 
 	// The callback declines a column of another type
 	pair_offers = 0;
-	REQUIRE(PairPlan(conn, "SELECT count(*) FROM cpp_pair(100) WHERE a < d").find("FILTER") != std::string::npos);
+	REQUIRE(PairPlan(conn, "SELECT count(*) FROM cpp_pair(100) WHERE a < d").find("Filter ") != std::string::npos);
 	REQUIRE(pair_offers > 0);
 	REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM cpp_pair(100) WHERE a < d")) == std::vector<int64_t> {0});
 
 	// A predicate that can fail, or is volatile, is not offered
 	pair_offers = 0;
-	REQUIRE(PairPlan(conn, "SELECT count(*) FROM cpp_pair(100) WHERE a + 1 < b").find("FILTER") != std::string::npos);
-	REQUIRE(PairPlan(conn, "SELECT count(*) FROM cpp_pair(100) WHERE a < b + random()").find("FILTER") !=
+	REQUIRE(PairPlan(conn, "SELECT count(*) FROM cpp_pair(100) WHERE a + 1 < b").find("Filter ") != std::string::npos);
+	REQUIRE(PairPlan(conn, "SELECT count(*) FROM cpp_pair(100) WHERE a < b + random()").find("Filter ") !=
 	        std::string::npos);
 	REQUIRE(pair_offers == 0);
 	REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM cpp_pair(100) WHERE a + 1 < b")) ==
@@ -3015,7 +3015,7 @@ TEST_CASE("Stable C++API: a filter on several columns of a multi-file function",
 		pair_saw_bind_data = true;
 		auto plan = PairPlan(conn, query);
 		REQUIRE(plan.find("a < b") != std::string::npos);
-		REQUIRE(plan.find("FILTER") == std::string::npos);
+		REQUIRE(plan.find("Filter ") == std::string::npos);
 		// asked once for all of the files, without bind data
 		REQUIRE(pair_offers > 0);
 		REQUIRE_FALSE(pair_saw_bind_data.load());
@@ -3024,7 +3024,7 @@ TEST_CASE("Stable C++API: a filter on several columns of a multi-file function",
 		REQUIRE(pair_taken_over == (mode == PairMode::TAKE_OVER ? 2 : 0));
 	}
 	pair_mode = static_cast<int>(PairMode::DECLINE);
-	REQUIRE(PairPlan(conn, query).find("FILTER") != std::string::npos);
+	REQUIRE(PairPlan(conn, query).find("Filter ") != std::string::npos);
 	REQUIRE(CollectBigints(conn.Execute(query)) == std::vector<int64_t> {expected});
 
 	std::filesystem::remove_all(directory);

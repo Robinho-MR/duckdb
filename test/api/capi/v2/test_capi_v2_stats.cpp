@@ -2730,7 +2730,7 @@ TEST_CASE("V2 scan filters: a predicate on several columns", "[capi_v2][stats][s
 	auto plan = McPlan(fx.conn, query);
 	INFO(plan);
 	REQUIRE(plan.find("a < b") != std::string::npos);
-	REQUIRE(plan.find("FILTER") == std::string::npos);
+	REQUIRE(plan.find("Filter ") == std::string::npos);
 	REQUIRE(g_mc.offers > 0);
 	REQUIRE(g_mc.offers_with_bind_data == g_mc.offers);
 	REQUIRE(g_mc.offer_mismatches == 0);
@@ -2754,16 +2754,16 @@ TEST_CASE("V2 scan filters: a predicate on several columns", "[capi_v2][stats][s
 
 	// declined, or without the callback: a filter above the scan
 	g_mc.mode = McMode::DECLINE;
-	REQUIRE(McPlan(fx.conn, query).find("FILTER") != std::string::npos);
+	REQUIRE(McPlan(fx.conn, query).find("Filter ") != std::string::npos);
 	REQUIRE(McCount(fx.conn, query) == expected);
-	REQUIRE(McPlan(fx.conn, "SELECT count(*) FROM mc_pair_plain() WHERE a < b").find("FILTER") != std::string::npos);
+	REQUIRE(McPlan(fx.conn, "SELECT count(*) FROM mc_pair_plain() WHERE a < b").find("Filter ") != std::string::npos);
 	REQUIRE(McCount(fx.conn, "SELECT count(*) FROM mc_pair_plain() WHERE a < b") == expected);
 
 	// a predicate that can fail, or is volatile, is not offered
 	g_mc.mode = McMode::ACCEPT;
 	g_mc.offers = 0;
-	REQUIRE(McPlan(fx.conn, "SELECT count(*) FROM mc_pair() WHERE a + 1 < b").find("FILTER") != std::string::npos);
-	REQUIRE(McPlan(fx.conn, "SELECT count(*) FROM mc_pair() WHERE a < b + random()").find("FILTER") !=
+	REQUIRE(McPlan(fx.conn, "SELECT count(*) FROM mc_pair() WHERE a + 1 < b").find("Filter ") != std::string::npos);
+	REQUIRE(McPlan(fx.conn, "SELECT count(*) FROM mc_pair() WHERE a < b + random()").find("Filter ") !=
 	        std::string::npos);
 	REQUIRE(g_mc.offers == 0);
 }
