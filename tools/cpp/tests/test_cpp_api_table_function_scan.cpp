@@ -1116,7 +1116,7 @@ TEST_CASE("Stable C++API: projection expression callback produces a function of 
 	                                          second + "'])")) == std::vector<int64_t> {1, 2, 3, 4});
 	REQUIRE(len_lines_calls.load() == 0);
 
-	// A file bound again for the same scan is asked again
+	// A prepared scan is asked again every time it runs
 	const std::string sql = "SELECT strlen(line) FROM cpp_read_lines_len('" + first + "')";
 	{
 		ResetLenLines(LenLinesMode::ACCEPT);
@@ -1126,13 +1126,13 @@ TEST_CASE("Stable C++API: projection expression callback produces a function of 
 		REQUIRE(CollectBigints(prepared.Execute()) == lengths);
 		REQUIRE(len_lines_calls.load() >= 2);
 	}
-	// and the scan fails when it declines then, rather than mixing the types of the column
+	// and one that declines then reads the column as is
 	{
 		ResetLenLines(LenLinesMode::ACCEPT_ONCE);
 		auto statements = conn.ParseSQL(sql);
 		auto prepared = conn.Prepare(statements.Next());
 		REQUIRE(CollectBigints(prepared.Execute()) == lengths);
-		REQUIRE_THROWS_WITH(CollectBigints(prepared.Execute()), Catch::Contains("declined to produce"));
+		REQUIRE(CollectBigints(prepared.Execute()) == lengths);
 		REQUIRE(len_lines_calls.load() == 2);
 	}
 
