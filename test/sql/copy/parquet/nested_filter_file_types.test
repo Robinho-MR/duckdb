@@ -1,0 +1,49 @@
+# name: test/sql/copy/parquet/nested_filter_file_types.test
+# description: Filters on LIST and MAP columns of files whose nested types differ from those of the scan
+# group: [parquet]
+
+require parquet
+
+statement ok
+COPY (SELECT [i::INTEGER, i::INTEGER + 1] AS l, MAP {'k': i::INTEGER} AS m FROM range(3000) t(i))
+TO '{TEST_DIR}/nested_filter_int.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 1000);
+
+statement ok
+COPY (SELECT [i, i + 1] AS l, MAP {'k': i} AS m FROM range(3000, 6000) t(i))
+TO '{TEST_DIR}/nested_filter_bigint.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 1000);
+
+foreach union_by_name false true
+
+# the first file sets the types of the scan: the second is read with a cast
+query I
+SELECT count(*) FROM read_parquet(['{TEST_DIR}/nested_filter_int.parquet', '{TEST_DIR}/nested_filter_bigint.parquet'], union_by_name=${union_by_name})
+WHERE list_contains(l, 2999) OR list_contains(l, 4000);
+----
+4
+
+query I
+SELECT count(*) FROM read_parquet(['{TEST_DIR}/nested_filter_bigint.parquet', '{TEST_DIR}/nested_filter_int.parquet'], union_by_name=${union_by_name})
+WHERE m['k'] BETWEEN 2990 AND 3010;
+----
+21
+
+endloop
+
+# the same as without filter pushdown
+statement ok
+CREATE TABLE pushed AS
+SELECT
+	(SELECT count(*) FROM read_parquet(['{TEST_DIR}/nested_filter_int.parquet', '{TEST_DIR}/nested_filter_bigint.parquet']) WHERE list_contains(l, 2999) OR list_contains(l, 4000)) AS a,
+	(SELECT count(*) FROM read_parquet(['{TEST_DIR}/nested_filter_bigint.parquet', '{TEST_DIR}/nested_filter_int.parquet']) WHERE m['k'] BETWEEN 2990 AND 3010) AS b,
+	(SELECT count(*) FROM '{TEST_DIR}/nested_filter_*.parquet' WHERE len(l) = 2 AND l[1] % 1000 = 0) AS c;
+
+statement ok
+SET disabled_optimizers='filter_pushdown';
+
+query I
+SELECT count(*) FROM pushed WHERE
+	a = (SELECT count(*) FROM read_parquet(['{TEST_DIR}/nested_filter_int.parquet', '{TEST_DIR}/nested_filter_bigint.parquet']) WHERE list_contains(l, 2999) OR list_contains(l, 4000)) AND
+	b = (SELECT count(*) FROM read_parquet(['{TEST_DIR}/nested_filter_bigint.parquet', '{TEST_DIR}/nested_filter_int.parquet']) WHERE m['k'] BETWEEN 2990 AND 3010) AND
+	c = (SELECT count(*) FROM '{TEST_DIR}/nested_filter_*.parquet' WHERE len(l) = 2 AND l[1] % 1000 = 0);
+----
+1
