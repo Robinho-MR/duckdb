@@ -7770,6 +7770,15 @@ auto ExpressionExecutor::Create(Factory &factory, std::string_view expression, c
 	return ExpressionExecutor(executor);
 }
 
+auto ExpressionExecutor::Create(Factory &factory, const Expression &expression, const std::vector<LogicalType> &types)
+    -> ExpressionExecutor {
+	const auto type_pointers = ExtractTypeHandles(types);
+	duckdb_v2_expression_executor_handle executor = nullptr;
+	CheckedAPICall(duckdb_v2_expression_executor_create_from_expression, factory.handle(), expression.handle(),
+	               type_pointers.data(), type_pointers.size(), &executor);
+	return ExpressionExecutor(executor);
+}
+
 auto ExpressionExecutor::GetKind() const -> ExpressionExecutorKind {
 	DUCKDB_V2_EXPRESSION_EXECUTOR_KIND kind = DUCKDB_V2_EXPRESSION_EXECUTOR_KIND_SCALAR;
 	CheckedAPICall(duckdb_v2_expression_executor_get_kind, handle(), &kind);
@@ -7793,6 +7802,14 @@ auto ExpressionExecutor::Update(DataChunk &input) -> void {
 
 auto ExpressionExecutor::Finalize(Vector &result) -> void {
 	CheckedAPICall(duckdb_v2_expression_executor_finalize, handle(), result.handle());
+}
+
+auto ExpressionExecutor::Select(DataChunk &input, const uint32_t *sel_in, idx_t count_in, uint32_t *sel_out) -> idx_t {
+	static_assert(sizeof(duckdb_v2_sel_t) == sizeof(uint32_t), "a selection entry is a uint32_t");
+	idx_t count_out = 0;
+	CheckedAPICall(duckdb_v2_expression_executor_select, handle(), input.handle(), sel_in, count_in, sel_out,
+	               &count_out);
+	return count_out;
 }
 
 //----------------------------------------------------------------------------------------------------------------------
