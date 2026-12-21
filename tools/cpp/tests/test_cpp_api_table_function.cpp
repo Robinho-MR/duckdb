@@ -1277,3 +1277,65 @@ TEST_CASE("Stable C++API: table function stability lets identical scans be share
 	REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM (SELECT * FROM cpp_stable_range(3) INTERSECT ALL "
 	                                    "SELECT * FROM cpp_stable_range(3))")) == std::vector<int64_t> {3});
 }
+
+namespace {
+
+// cpp_unwritten(n): writes "a", and only sizes "b" (BOOLEAN) and "s" (VARCHAR)
+void UnwrittenBind(TableFunction::BindInput &input) {
+	const auto count = input.GetConstantArgument(0).Get<int64_t>();
+	auto &factory = input.GetContext().GetFactory();
+	input.AddResultColumn("a", factory.ParseType("BIGINT"));
+	input.AddResultColumn("b", factory.ParseType("BOOLEAN"));
+	input.AddResultColumn("s", factory.ParseType("VARCHAR"));
+	input.SetBindData<RangeBind>(RangeBind {count});
+}
+
+void UnwrittenExec(TableFunction::ExecInput &input) {
+	const auto &bind = input.GetBindData<RangeBind>();
+	auto &global = input.GetGlobalState<RangeGlobal>();
+	auto chunk = input.GetOutputChunk();
+	const auto produced = static_cast<idx_t>(std::max<int64_t>(0, std::min(BATCH_ROWS, bind.count - global.position)));
+	auto a = chunk.GetVector(0);
+	a.SetSize(produced);
+	auto *values = a.GetDataMutable<int64_t>();
+	for (idx_t i = 0; i < produced; i++) {
+		values[i] = bind.count - global.position - static_cast<int64_t>(i);
+	}
+	chunk.GetVector(1).SetSize(produced);
+	chunk.GetVector(2).SetSize(produced);
+	global.position += static_cast<int64_t>(produced);
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a sized but unwritten column reads as false and empty", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	auto function = TableFunction::Create(factory);
+	function.SetName("cpp_unwritten");
+	function.GetSignature().AddParameter("n", factory.ParseType("BIGINT"));
+	function.SetBindCallback(UnwrittenBind).SetInitGlobalCallback(RangeInitGlobal).SetExecCallback(UnwrittenExec);
+	conn.Register(function);
+
+	// the window sorts on "a" and carries the unwritten columns as its payload
+	const std::string sorted = "(SELECT b, s, row_number() OVER (ORDER BY a) AS rn FROM cpp_unwritten(7))";
+	REQUIRE(CollectBigints(conn.Execute("SELECT (count(b) + count(s))::BIGINT FROM " + sorted + " WHERE rn > 0")) ==
+	        std::vector<int64_t> {14});
+	REQUIRE(CollectBigints(conn.Execute("SELECT (bool_or(b)::INT + max(length(s)))::BIGINT FROM " + sorted +
+	                                    " WHERE rn > 0")) == std::vector<int64_t> {0});
+	REQUIRE(CollectStrings(conn.Execute("SELECT string_agg(b::VARCHAR || '/' || s, ',' ORDER BY rn) FROM " + sorted)) ==
+	        std::vector<std::string> {"false/,false/,false/,false/,false/,false/,false/"});
+
+	// a fresh chunk's vector has zeroed storage once it is sized
+	std::vector<LogicalType> types;
+	types.push_back(factory.ParseType("BOOLEAN"));
+	DataChunk fresh(factory, types);
+	auto vec = fresh.GetVector(0);
+	vec.SetSize(3);
+	auto view = vec.GetView();
+	REQUIRE(view.data != nullptr);
+	for (idx_t i = 0; i < 3; i++) {
+		REQUIRE(!view.Data<bool>()[view.SelAt(i)]);
+	}
+}
