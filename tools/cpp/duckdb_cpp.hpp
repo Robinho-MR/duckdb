@@ -817,6 +817,8 @@ public:
 	/// @param message The message body.
 	/// @param log_type The log type to record under, matched case-sensitively. Empty selects the default type.
 	auto Log(LogLevel level, std::string_view message, std::string_view log_type = {}) const -> void;
+	/// Whether `Log` would record an entry of `log_type` at `level`. Check it before building an expensive message.
+	auto ShouldLog(LogLevel level, std::string_view log_type = {}) const -> bool;
 
 	/// Looks up the secret of a type that applies best to a path, the way DuckDB resolves the credentials of a file it
 	/// opens: of the secrets of the type visible to this context's transaction, the one whose scope is the longest
@@ -7568,6 +7570,11 @@ public:
 	auto SetName(const std::string &name) & -> LogType &;
 	/// Sets the level the entries of the log type are written at.
 	auto SetLevel(LogLevel level) & -> LogType &;
+	/// Makes the entries structured with the fields of `type`, a STRUCT type: each message is then the text of a value
+	/// of `type` (`Value::ToText` of a STRUCT value), which `duckdb_logs_parsed` returns as columns. Applies when the
+	/// log type is registered; a log type that is already registered keeps its type.
+	/// @throws InvalidInputException When `type` is not a STRUCT.
+	auto SetMessageType(const LogicalType &type) & -> LogType &;
 
 private:
 	explicit LogType(void *impl);
