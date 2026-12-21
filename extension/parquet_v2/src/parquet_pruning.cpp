@@ -625,40 +625,70 @@ std::shared_ptr<const ParquetScanPredicates> GetParquetScanPredicates(TableFunct
 	return result;
 }
 
+namespace {
+
+//! The statistics of the columns of a row group the predicates read, computed once per column
+class RowGroupPredicateStats {
+public:
+	RowGroupPredicateStats(Context &context, ParquetFile &file, const ParquetOptions &options, idx_t row_group_idx,
+	                       idx_t row_group_first_row)
+	    : context(context), file(file), options(options), row_group_idx(row_group_idx),
+	      row_group_first_row(row_group_first_row) {
+	}
+
+	FilterPropagateResult Check(const ParquetScanPredicate &predicate) {
+		auto entry = column_stats.find(predicate.column_id);
+		if (entry == column_stats.end()) {
+			entry = column_stats.emplace(predicate.column_id, Compute(predicate.column_id)).first;
+		}
+		return entry->second ? predicate.expression.CheckStatistics(context, *entry->second)
+		                     : FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	}
+
+private:
+	std::optional<cxx::Stats> Compute(idx_t column_id) {
+		auto &factory = context.GetFactory();
+		auto &group = file.GetFileMetadata().row_groups[row_group_idx];
+		if (IsFileRowGroupNumberColumn(column_id)) {
+			// the scan emits the index of the row group in the file as file_row_group_number
+			return GetRowGroupNumberStats(factory, row_group_idx);
+		}
+		if (TableFunction::IsVirtualColumn(column_id)) {
+			return GetRowNumberStats(factory, row_group_first_row,
+			                         row_group_first_row + static_cast<idx_t>(group.num_rows));
+		}
+		auto &schema = file.GetRootSchema().children[column_id];
+		if (auto row_group_stats = GetRowGroupColumnStats(factory, schema, group, options)) {
+			return ToStats(factory, schema, *row_group_stats);
+		}
+		return std::nullopt;
+	}
+
+private:
+	Context &context;
+	ParquetFile &file;
+	const ParquetOptions &options;
+	idx_t row_group_idx;
+	idx_t row_group_first_row;
+	std::unordered_map<idx_t, std::optional<cxx::Stats>> column_stats;
+};
+
+} // namespace
+
 ParquetRowGroupPlan PlanParquetRowGroup(Context &context, ParquetFile &file, const ParquetOptions &options,
                                         const ParquetScanPredicates &scan, idx_t row_group_idx,
                                         idx_t row_group_first_row) {
-	auto &factory = context.GetFactory();
-	auto &columns = file.GetRootSchema().children;
 	auto &predicates = scan.predicates;
 	auto &group = file.GetFileMetadata().row_groups[row_group_idx];
 	ParquetRowGroupPlan row_group_plan;
 	if (group.num_rows <= 0) {
 		return row_group_plan;
 	}
-	const auto first_row = row_group_first_row + static_cast<idx_t>(group.num_rows);
 	// the statistics of every filter column first
 	vector<FilterPropagateResult> results;
-	std::unordered_map<idx_t, std::optional<cxx::Stats>> column_stats;
+	RowGroupPredicateStats stats(context, file, options, row_group_idx, row_group_first_row);
 	for (auto &predicate : predicates) {
-		auto entry = column_stats.find(predicate.column_id);
-		if (entry == column_stats.end()) {
-			std::optional<cxx::Stats> stats;
-			if (IsFileRowGroupNumberColumn(predicate.column_id)) {
-				// the scan emits the index of the row group in the file as file_row_group_number
-				stats = GetRowGroupNumberStats(factory, row_group_idx);
-			} else if (TableFunction::IsVirtualColumn(predicate.column_id)) {
-				stats = GetRowNumberStats(factory, row_group_first_row, first_row);
-			} else {
-				auto &schema = columns[predicate.column_id];
-				if (auto row_group_stats = GetRowGroupColumnStats(factory, schema, group, options)) {
-					stats = ToStats(factory, schema, *row_group_stats);
-				}
-			}
-			entry = column_stats.emplace(predicate.column_id, std::move(stats)).first;
-		}
-		auto result = entry->second ? predicate.expression.CheckStatistics(context, *entry->second)
-		                            : FilterPropagateResult::NO_PRUNING_POSSIBLE;
+		auto result = stats.Check(predicate);
 		if (RulesOut(result)) {
 			row_group_plan.skip = true;
 			return row_group_plan;
@@ -668,6 +698,20 @@ ParquetRowGroupPlan PlanParquetRowGroup(Context &context, ParquetFile &file, con
 	row_group_plan.statistics_results = std::move(results);
 	row_group_plan.io_pending = !predicates.empty();
 	return row_group_plan;
+}
+
+bool PredicatesRuleOut(Context &context, ParquetFile &file, const ParquetOptions &options,
+                       const ParquetScanPredicates &scan, idx_t row_group_idx, idx_t row_group_first_row) {
+	if (file.GetFileMetadata().row_groups[row_group_idx].num_rows <= 0) {
+		return false;
+	}
+	RowGroupPredicateStats stats(context, file, options, row_group_idx, row_group_first_row);
+	for (auto &predicate : scan.predicates) {
+		if (RulesOut(stats.Check(predicate))) {
+			return true;
+		}
+	}
+	return false;
 }
 
 void FinishParquetRowGroupPlan(Context &context, ParquetFile &file, const ParquetOptions &options,

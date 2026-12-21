@@ -665,12 +665,17 @@ bool BeginClaimedRowGroup(TableFunction::ExecInput &input, ParquetScanGlobalStat
 		              {"rows_skipped", std::to_string(*plan->rows_skipped_by_pages)},
 		              {"rows_total", std::to_string(local.rows_left)}});
 	}
-	const bool skip = plan && plan->skip;
+	bool skip = plan && plan->skip;
 	if (global.log_enabled) {
 		LogScanEvent(input.GetContext(), skip ? "SkipRowGroup" : "ReadRowGroup",
 		             {{"file", path}, {"row_group_id", std::to_string(local.row_group)}});
 	}
+	// a row group claimed ahead of its scan may predate the current value of a dynamic filter
+	skip = skip || (plan && PredicatesRuleOut(input.GetContext(), *global.file,
+	                                          input.GetBindData<ParquetScanBindData>().options, *global.predicates,
+	                                          local.row_group, global.row_group_first_row[local.row_group]));
 	if (skip) {
+		local.heads.reset();
 		global.rows_read += local.rows_left;
 		local.rows_left = 0;
 		local.begin_row_group = false;

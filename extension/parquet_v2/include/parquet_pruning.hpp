@@ -86,6 +86,10 @@ std::shared_ptr<const ParquetScanPredicates> GetParquetScanPredicates(cxx::Table
 ParquetRowGroupPlan PlanParquetRowGroup(Context &context, ParquetFile &file, const ParquetOptions &options,
                                         const ParquetScanPredicates &predicates, idx_t row_group_idx,
                                         idx_t row_group_first_row);
+//! Whether the statistics of a row group rule it out with the current values of the predicates: a row group claimed
+//! ahead of its scan is checked again as its scan starts, as a dynamic predicate may have changed since
+bool PredicatesRuleOut(Context &context, ParquetFile &file, const ParquetOptions &options,
+                       const ParquetScanPredicates &predicates, idx_t row_group_idx, idx_t row_group_first_row);
 //! Completes a plan the statistics did not rule out with the bloom filters and the page index of the row group, which
 //! are read from the file: done as the row group is scanned rather than as it is claimed, which holds the scan's lock
 void FinishParquetRowGroupPlan(Context &context, ParquetFile &file, const ParquetOptions &options,
