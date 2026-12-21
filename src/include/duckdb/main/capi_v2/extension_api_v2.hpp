@@ -2628,8 +2628,6 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_instance_ref_log)
 	(duckdb_v2_instance_ref_handle ref, DUCKDB_V2_LOG_LEVEL level, const char *log_type, idx_t log_type_length,
 	 const char *message, idx_t message_length, duckdb_v2_error_info_handle *err);
-	DUCKDB_V2_ERROR(*duckdb_v2_log_type_set_message_type)
-	(duckdb_v2_log_type_handle log_type, duckdb_v2_logical_type_handle type, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_logical_type_deserialize)
 	(const void *data, idx_t size, duckdb_v2_logical_type_handle *out_type, idx_t *bytes_read,
 	 duckdb_v2_error_info_handle *err);
@@ -2788,6 +2786,8 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_cardinality_callback)
 	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_cardinality_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_log_type_set_message_type)
+	(duckdb_v2_log_type_handle log_type, duckdb_v2_logical_type_handle type, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3946,7 +3946,6 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_data_chunk_deserialize = duckdb_v2_data_chunk_deserialize;
 	result.duckdb_v2_data_chunk_serialize = duckdb_v2_data_chunk_serialize;
 	result.duckdb_v2_instance_ref_log = duckdb_v2_instance_ref_log;
-	result.duckdb_v2_log_type_set_message_type = duckdb_v2_log_type_set_message_type;
 	result.duckdb_v2_logical_type_deserialize = duckdb_v2_logical_type_deserialize;
 	result.duckdb_v2_logical_type_serialize = duckdb_v2_logical_type_serialize;
 	result.duckdb_v2_vcatalog_attach_enable_connect = duckdb_v2_vcatalog_attach_enable_connect;
@@ -4011,6 +4010,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_vcatalog_schema_find_get_parent = duckdb_v2_vcatalog_schema_find_get_parent;
 	result.duckdb_v2_vcatalog_set_nested_schemas = duckdb_v2_vcatalog_set_nested_schemas;
 	result.duckdb_v2_vcatalog_set_table_cardinality_callback = duckdb_v2_vcatalog_set_table_cardinality_callback;
+	result.duckdb_v2_log_type_set_message_type = duckdb_v2_log_type_set_message_type;
 	return result;
 }
 

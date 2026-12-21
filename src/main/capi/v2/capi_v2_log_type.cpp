@@ -29,7 +29,7 @@ public:
 	DatabaseInstance &db;
 	string name;
 	LogLevel level = LogLevel::LOG_INFO;
-	//! The type of the entries of a structured log type
+	//! The STRUCT type of the entries of a structured log type
 	optional<LogicalType> message_type;
 };
 
@@ -79,8 +79,8 @@ DUCKDB_V2_ERROR duckdb_v2_log_type_set_message_type(duckdb_v2_log_type_handle lo
 	DUCKDB_CHECK_ARG(type);
 	return WithErrorHandler(err, [&]() {
 		auto message_type = Convert(type);
-		if (!message_type->IsNested()) {
-			throw duckdb::InvalidInputException("The message type of a log type must be a nested type, not %s",
+		if (message_type->id() != duckdb::LogicalTypeId::STRUCT) {
+			throw duckdb::InvalidInputException("The message type of a log type must be a STRUCT, not %s",
 			                                    message_type->ToString());
 		}
 		Convert(log_type)->message_type = *message_type;

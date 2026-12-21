@@ -142,25 +142,29 @@ TEST_CASE("Stable C++API: a registered log type can be enabled", "[cpp_api]") {
 	REQUIRE_THROWS(db.Register(unnamed));
 }
 
-TEST_CASE("Stable C++API: a log type with a message type is parsed by duckdb_logs_parsed", "[cpp_api]") {
+TEST_CASE("Stable C++API: a log type with a message type parses its entries", "[cpp_api]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
+	auto &factory = db.GetFactory();
 
-	auto log_type = LogType::Create(db.GetFactory());
-	log_type.SetName("CppStructuredLogType")
-	    .SetMessageType(db.GetFactory().ParseType("STRUCT(kind VARCHAR, n BIGINT)"));
+	auto log_type = LogType::Create(factory);
+	log_type.SetName("CppStructuredLogType").SetMessageType(factory.ParseType("STRUCT(name VARCHAR, n BIGINT)"));
+	auto plain = LogType::Create(factory);
+	REQUIRE_THROWS_WITH(plain.SetMessageType(factory.ParseType("VARCHAR")), Catch::Contains("must be a STRUCT"));
+	REQUIRE_THROWS_WITH(plain.SetMessageType(factory.ParseType("BIGINT[]")), Catch::Contains("must be a STRUCT"));
 	db.Register(log_type);
 	conn.Execute("CALL enable_logging('CppStructuredLogType')").Drain();
-	conn.Log(LogLevel::LOG_INFO, "{'kind': 'first', 'n': 42}", "CppStructuredLogType");
-	auto result = conn.Execute("SELECT n FROM duckdb_logs_parsed('CppStructuredLogType') WHERE kind = 'first'");
-	auto chunk = result.FetchChunk();
-	REQUIRE(chunk.GetRowCount() == 1);
-	auto view = chunk.GetVector(0).GetView();
-	REQUIRE(view.Data<int64_t>()[view.SelAt(0)] == 42);
 
-	// The message type must be nested
-	auto flat = LogType::Create(db.GetFactory());
-	REQUIRE_THROWS(flat.SetMessageType(db.GetFactory().ParseType("BIGINT")));
+	std::vector<std::pair<std::string, Value>> fields;
+	fields.emplace_back("name", Value::Create(factory, varchar_t("it's")));
+	fields.emplace_back("n", Value::Create(factory, static_cast<int64_t>(7)));
+	auto entry = Value::CreateStruct(factory, fields);
+	conn.Log(LogLevel::LOG_INFO, entry.ToText(), "CppStructuredLogType");
+	auto result =
+	    conn.Execute("SELECT count(*) FROM duckdb_logs_parsed('CppStructuredLogType') WHERE name = 'it''s' AND n = 7");
+	auto chunk = result.FetchChunk();
+	auto view = chunk.GetVector(0).GetView();
+	REQUIRE(view.Data<int64_t>()[view.SelAt(0)] == 1);
 }
 
 namespace {
