@@ -625,8 +625,15 @@ void ParquetScanExec(TableFunction::ExecInput &input) {
 			bytes_read += reader->TakeBytesRead();
 			continue;
 		}
-		vector.SetSize(count);
 		const auto column_id = global.column_ids[i];
+		if (!TableFunction::IsCustomVirtualColumn(column_id) &&
+		    TableFunction::GetVirtualColumn(column_id) == TableFunction::VirtualColumn::EMPTY) {
+			// as the multi-file reader produces it: a NULL for every row
+			auto &factory = input.GetContext().GetFactory();
+			vector.MakeConstant(Value::CreateNull(factory, factory.CreateType(LogicalTypeId::BOOLEAN)), count);
+			continue;
+		}
+		vector.SetSize(count);
 		if (TableFunction::IsCustomVirtualColumn(column_id)) {
 			// the only custom virtual column is file_row_group_number
 			auto data = vector.GetDataMutable<uint64_t>();
