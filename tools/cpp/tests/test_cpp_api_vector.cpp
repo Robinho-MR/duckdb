@@ -1002,3 +1002,37 @@ TEST_CASE("Stable C++API: vectors refer to the values of a shared dictionary", "
 	REQUIRE(strings.GetValue(2).IsNull());
 	REQUIRE(strings.GetValue(3).ToText() == "banana");
 }
+
+TEST_CASE("Stable C++API: DataChunk::Slice keeps the selected rows", "[cpp_api]") {
+	using namespace duckdb::cxx;
+
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	std::vector<LogicalType> types;
+	types.push_back(factory.ParseType("INTEGER"));
+	types.push_back(factory.ParseType("VARCHAR"));
+	DataChunk chunk(factory, types);
+	auto numbers = chunk.GetVector(0);
+	auto strings = chunk.GetVector(1);
+	numbers.SetSize(4);
+	strings.SetSize(4);
+	for (idx_t i = 0; i < 4; i++) {
+		numbers.SetValue(i, Value::Create(factory, static_cast<int32_t>(i * 10)));
+		strings.SetValue(i, Value::Create(factory, varchar_t("a string that is not inlined " + std::to_string(i))));
+	}
+	strings.SetNull(1);
+
+	const std::vector<uint32_t> sel {3, 1, 1};
+	chunk.Slice(sel.data(), sel.size());
+	REQUIRE(chunk.GetRowCount() == 3);
+	REQUIRE(numbers.GetVectorType() == VectorType::DICTIONARY);
+	REQUIRE(numbers.GetValue(0).ToText() == "30");
+	REQUIRE(numbers.GetValue(2).ToText() == "10");
+	REQUIRE(strings.GetValue(0).ToText() == "a string that is not inlined 3");
+	REQUIRE(strings.GetValue(1).IsNull());
+	const std::vector<uint32_t> past_end {3};
+	REQUIRE_THROWS_WITH(chunk.Slice(past_end.data(), past_end.size()), Catch::Contains("selection"));
+	chunk.Slice(nullptr, 0);
+	REQUIRE(chunk.GetRowCount() == 0);
+}

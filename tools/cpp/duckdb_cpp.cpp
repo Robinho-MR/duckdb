@@ -3410,6 +3410,11 @@ auto DataChunk::Clear() -> void {
 	CheckedAPICall(duckdb_v2_data_chunk_clear, handle());
 }
 
+auto DataChunk::Slice(const uint32_t *sel, idx_t count) -> void {
+	static_assert(sizeof(duckdb_v2_sel_t) == sizeof(uint32_t), "a selection entry is a uint32_t");
+	CheckedAPICall(duckdb_v2_data_chunk_slice, handle(), sel, count);
+}
+
 auto DataChunk::GetVectorCount() const -> idx_t {
 	idx_t count = 0;
 	CheckedAPICall(duckdb_v2_data_chunk_get_vector_count, handle(), &count);

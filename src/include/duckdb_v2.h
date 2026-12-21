@@ -3946,6 +3946,37 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_chunk_get_vector(duckdb_v2_data_chun
                                                              duckdb_v2_error_info_handle *err);
 #endif
 
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Keeps only the selected rows of a data chunk, in the order of the selection, without copying their values.
+ *
+ * Row `i` of the chunk afterwards is row `sel[i]` of the chunk before, for `count` rows; the chunk's size becomes
+ * `count`. Every vector of the chunk is sliced, and the vectors borrowed from it beforehand with
+ * `duckdb_v2_data_chunk_get_vector()` are the sliced vectors: a FLAT vector becomes a DICTIONARY vector over its old
+ * values, and a vector that already was a dictionary refers to its values through the combined selection. A chunk can
+ * be sliced again.
+ *
+ * The values are not copied, so the vectors must not be written to after a slice: until the chunk is cleared with
+ * `duckdb_v2_data_chunk_clear()`, or, for the output chunk of an exec callback, until the next call of that callback.
+ * The exec callback of a table function may slice the output chunk the engine lends it, e.g. to drop the rows a
+ * predicate rules out after filling it.
+ *
+ * Fails with `ERROR_INPUT_INVALID` for an index that is not below the size of the chunk, for a `count` above it, and
+ * for a chunk whose vectors are not all of its size.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param chunk The chunk to slice.
+ * @param sel The rows to keep, `count` of them. Borrowed and copied. May be null when `count` is 0.
+ * @param count The number of rows to keep.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via error_info_destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_chunk_slice(duckdb_v2_data_chunk_handle chunk, const duckdb_v2_sel_t *sel,
+                                                        idx_t count, duckdb_v2_error_info_handle *err);
+#endif
+
 /* --- Struct definitions for data_chunk --- */
 
 /* ============================================================================

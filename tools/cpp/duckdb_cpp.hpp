@@ -3802,6 +3802,11 @@ public:
 	/// their types, as on creation. Pointers and views taken from the chunk or its vectors beforehand do not survive
 	/// this. Not for a chunk DuckDB lends to a callback for reading.
 	auto Clear() -> void;
+	/// Keeps only the rows `sel` lists, `count` of them, in its order, without copying their values: the vectors
+	/// become dictionary vectors over their old values, and must not be written to until the chunk is cleared (or,
+	/// for the output chunk of an exec callback, until the next call). The exec callback may slice its output chunk.
+	/// @throws InvalidInputException For an index not below the size of the chunk, or more rows than it has.
+	auto Slice(const uint32_t *sel, idx_t count) -> void;
 
 	/// Access one column, e.g. to read or write its data.
 	/// @param index Column index in [0, GetVectorCount()).
