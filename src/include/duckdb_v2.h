@@ -29923,6 +29923,13 @@ typedef void (*duckdb_v2_vcatalog_comment_callback_fn)(duckdb_v2_vcatalog_commen
                                                        duckdb_v2_context_handle context,
                                                        duckdb_v2_error_info_handle *err);
 
+typedef void (*duckdb_v2_vcatalog_view_alter_callback_fn)(duckdb_v2_vcatalog_table_alter_info_handle info,
+                                                          duckdb_v2_vcatalog_database_handle database,
+                                                          duckdb_v2_vcatalog_transaction_handle transaction,
+                                                          duckdb_v2_vcatalog_entry_handle view,
+                                                          duckdb_v2_context_handle context,
+                                                          duckdb_v2_error_info_handle *err);
+
 /* --- Functions for vcatalog_alter --- */
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -29945,6 +29952,31 @@ typedef void (*duckdb_v2_vcatalog_comment_callback_fn)(duckdb_v2_vcatalog_commen
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_alter_callback(
     duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_alter_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional view alter callback of the vcatalog, invoked for `ALTER VIEW ... RENAME TO` on a view of a database
+ * of its type. The callback receives the alteration as a table alter info handle of the kind
+ * `VCATALOG_TABLE_ALTERATION_RENAME_TABLE`: renaming is the only alteration of a view.
+ *
+ * DuckDB resolves the view, and `IF EXISTS`, against what the find callback hands out, and fails the statement when
+ * another table or view of the schema has the new name. The callback renames the view in the backing store; the view
+ * stays owned by the implementation, as for `duckdb_v2_vcatalog_set_table_alter_callback()`. Without a view alter
+ * callback, altering a view fails as not supported.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_view_alter_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_view_alter_callback_fn callback,
     duckdb_v2_error_info_handle *err);
 #endif
 

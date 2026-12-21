@@ -11068,6 +11068,16 @@ struct VirtualCatalogAccess {
 		});
 	}
 
+	static void ViewAlter(duckdb_v2_vcatalog_table_alter_info_handle info, duckdb_v2_vcatalog_database_handle,
+	                      duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_entry_handle view,
+	                      duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			VirtualSchemaEntry::TableAlterInput input(info, transaction, context);
+			auto &entry = GetView(view);
+			entry.GetSchema().AlterView(entry, input);
+		});
+	}
+
 	static void ViewCreate(duckdb_v2_vcatalog_entry_create_info_handle info,
 	                       duckdb_v2_vcatalog_view_create_info_handle view_info, duckdb_v2_vcatalog_database_handle,
 	                       duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_schema_handle schema,
@@ -11277,6 +11287,7 @@ auto VirtualCatalog::CreateInternal(Factory &factory, const std::string &name, A
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_create_exists_callback, _h, VirtualCatalogAccess::TableCreateExists);
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_drop_callback, _h, VirtualCatalogAccess::TableDrop);
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_alter_callback, _h, VirtualCatalogAccess::TableAlter);
+	CheckedAPICall(duckdb_v2_vcatalog_set_view_alter_callback, _h, VirtualCatalogAccess::ViewAlter);
 	CheckedAPICall(duckdb_v2_vcatalog_set_comment_callback, _h, VirtualCatalogAccess::Comment);
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_cardinality_callback, _h, VirtualCatalogAccess::TableCardinality);
 	CheckedAPICall(duckdb_v2_vcatalog_set_view_create_callback, _h, VirtualCatalogAccess::ViewCreate);
@@ -11789,6 +11800,10 @@ auto VirtualSchemaEntry::PlanCreateTableAs(ModifyPlanInput &) -> void {
 
 auto VirtualSchemaEntry::AlterTable(VirtualTableEntry &, TableAlterInput &) -> void {
 	ThrowNotSupported("Altering tables");
+}
+
+auto VirtualSchemaEntry::AlterView(VirtualViewEntry &, TableAlterInput &) -> void {
+	ThrowNotSupported("Altering views");
 }
 
 auto VirtualSchemaEntry::SetComment(VirtualCatalogEntry &, CommentInput &) -> void {

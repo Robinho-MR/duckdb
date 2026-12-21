@@ -24,6 +24,8 @@ struct Store {
 	//! The name of the table and of its columns, all BIGINT
 	std::string table_name = "t";
 	std::vector<std::string> columns = {"a", "b"};
+	//! The name of the view over the table
+	std::string view_name = "v";
 	//! The type of a last column `s`, none when empty
 	std::string struct_type;
 	//! The comment of the table and of its columns, none when empty
@@ -42,13 +44,15 @@ struct CatalogState {
 	Store *store;
 	duckdb_v2_vcatalog_schema_handle schema = nullptr;
 	duckdb_v2_vcatalog_entry_handle table = nullptr;
-	//! The tables replaced by an alteration, alive until the database is detached
+	duckdb_v2_vcatalog_entry_handle view = nullptr;
+	//! The tables and views replaced by an alteration, alive until the database is detached
 	std::vector<duckdb_v2_vcatalog_entry_handle> retired;
 };
 
 void DestroyCatalogState(void *ptr) {
 	auto state = static_cast<CatalogState *>(ptr);
 	duckdb_v2_vcatalog_entry_destroy(&state->table);
+	duckdb_v2_vcatalog_entry_destroy(&state->view);
 	for (auto &table : state->retired) {
 		duckdb_v2_vcatalog_entry_destroy(&table);
 	}
@@ -145,6 +149,28 @@ bool BuildTable(duckdb_v2_context_handle context, CatalogState &state, duckdb_v2
 	return true;
 }
 
+// Builds the view as the store names it, over no table, so that altering the table leaves it intact
+bool BuildView(CatalogState &state, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_vcatalog_view_builder_handle builder = nullptr;
+	auto &store = *state.store;
+	std::string_view query = "SELECT 42 AS answer";
+	duckdb_v2_vcatalog_entry_handle view = nullptr;
+	auto ok =
+	    duckdb_v2_vcatalog_view_builder_create(state.schema, store.view_name.data(), store.view_name.size(), &builder,
+	                                           err) == DUCKDB_V2_ERROR_NONE &&
+	    duckdb_v2_vcatalog_view_builder_set_query(builder, query.data(), query.size(), err) == DUCKDB_V2_ERROR_NONE &&
+	    duckdb_v2_vcatalog_view_builder_build(&builder, &view, err) == DUCKDB_V2_ERROR_NONE;
+	duckdb_v2_vcatalog_view_builder_destroy(&builder);
+	if (!ok) {
+		return false;
+	}
+	if (state.view) {
+		state.retired.push_back(state.view);
+	}
+	state.view = view;
+	return true;
+}
+
 bool EnsureCatalog(duckdb_v2_vcatalog_database_handle database, duckdb_v2_context_handle context, CatalogState &state,
                    duckdb_v2_error_info_handle *err) {
 	if (state.schema) {
@@ -158,7 +184,7 @@ bool EnsureCatalog(duckdb_v2_vcatalog_database_handle database, duckdb_v2_contex
 		duckdb_v2_vcatalog_schema_builder_destroy(&builder);
 		return false;
 	}
-	return BuildTable(context, state, err);
+	return BuildTable(context, state, err) && BuildView(state, err);
 }
 
 void SchemaFind(duckdb_v2_vcatalog_schema_find_info_handle info, duckdb_v2_vcatalog_database_handle database,
@@ -202,6 +228,8 @@ void TableFind(duckdb_v2_vcatalog_table_find_info_handle info, duckdb_v2_vcatalo
 	std::lock_guard<std::mutex> guard(state->store->lock);
 	if (std::string_view(name, name_length) == state->store->table_name) {
 		duckdb_v2_vcatalog_table_find_set_entry(info, state->table, err);
+	} else if (std::string_view(name, name_length) == state->store->view_name) {
+		duckdb_v2_vcatalog_table_find_set_entry(info, state->view, err);
 	}
 }
 
@@ -211,7 +239,9 @@ void TableList(duckdb_v2_vcatalog_table_list_info_handle info, duckdb_v2_vcatalo
 	auto state = GetState(database, err);
 	if (state) {
 		std::lock_guard<std::mutex> guard(state->store->lock);
-		duckdb_v2_vcatalog_table_list_add_entry(info, state->table, err);
+		if (duckdb_v2_vcatalog_table_list_add_entry(info, state->table, err) == DUCKDB_V2_ERROR_NONE) {
+			duckdb_v2_vcatalog_table_list_add_entry(info, state->view, err);
+		}
 	}
 }
 
@@ -489,6 +519,38 @@ void Comment(duckdb_v2_vcatalog_comment_info_handle info, duckdb_v2_vcatalog_dat
 	BuildTable(context, *state, err);
 }
 
+// Records the rename of the view and rebuilds it under its new name
+void ViewAlter(duckdb_v2_vcatalog_table_alter_info_handle info, duckdb_v2_vcatalog_database_handle database,
+               duckdb_v2_vcatalog_transaction_handle, duckdb_v2_vcatalog_entry_handle view, duckdb_v2_context_handle,
+               duckdb_v2_error_info_handle *err) {
+	auto state = GetState(database, err);
+	auto kind = DUCKDB_V2_VCATALOG_TABLE_ALTERATION_ADD_COLUMN;
+	const char *view_name = nullptr;
+	idx_t view_name_length = 0;
+	const char *new_name = nullptr;
+	idx_t new_name_length = 0;
+	if (!state || duckdb_v2_vcatalog_table_alter_get_kind(info, &kind, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_entry_get_name(view, &view_name, &view_name_length, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_table_alter_get_new_name(info, &new_name, &new_name_length, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &store = *state->store;
+	std::lock_guard<std::mutex> guard(store.lock);
+	if (store.fail_alter) {
+		Fail(err, "the store refused the alteration");
+		return;
+	}
+	const char *column = nullptr;
+	idx_t column_length = 0;
+	store.info_checks_passed &=
+	    kind == DUCKDB_V2_VCATALOG_TABLE_ALTERATION_RENAME_TABLE && view == state->view &&
+	    duckdb_v2_vcatalog_table_alter_get_column_name(info, &column, &column_length, nullptr) != DUCKDB_V2_ERROR_NONE;
+	store.alterations.push_back("view " + Text(view_name, view_name_length) + ": rename to " +
+	                            Text(new_name, new_name_length));
+	store.view_name = Text(new_name, new_name_length);
+	BuildView(*state, err);
+}
+
 duckdb_v2_vcatalog_handle MakeVCatalog(duckdb_v2_factory_handle factory, Store &store, bool alterable) {
 	duckdb_v2_vcatalog_handle vcatalog = nullptr;
 	std::string_view name = "valter";
@@ -504,6 +566,7 @@ duckdb_v2_vcatalog_handle MakeVCatalog(duckdb_v2_factory_handle factory, Store &
 	REQUIRE(duckdb_v2_vcatalog_set_table_list_callback(vcatalog, TableList, nullptr) == DUCKDB_V2_ERROR_NONE);
 	if (alterable) {
 		REQUIRE(duckdb_v2_vcatalog_set_table_alter_callback(vcatalog, TableAlter, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_vcatalog_set_view_alter_callback(vcatalog, ViewAlter, nullptr) == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(duckdb_v2_vcatalog_set_comment_callback(vcatalog, Comment, nullptr) == DUCKDB_V2_ERROR_NONE);
 	}
 	duckdb_v2_opaque data = {&store, nullptr, nullptr};
@@ -694,10 +757,11 @@ TEST_CASE("V2 vcatalog alter: DuckDB checks the columns and fields", "[capi_v2][
 
 // Whether the comments of the table and its columns, as DuckDB shows them, are `expected`
 bool CommentsAre(duckdb_v2_connection_handle conn, const std::string &expected) {
-	return Rows(conn, "SELECT 1 WHERE coalesce((SELECT comment FROM duckdb_tables() WHERE database_name = 'db'), "
-	                  "'none') || '/' || (SELECT string_agg(column_name || '=' || coalesce(comment, 'none'), ',' "
-	                  "ORDER BY column_index) FROM duckdb_columns() WHERE database_name = 'db') = '" +
-	                      expected + "'") == 1;
+	return Rows(conn,
+	            "SELECT 1 WHERE coalesce((SELECT comment FROM duckdb_tables() WHERE database_name = 'db'), "
+	            "'none') || '/' || (SELECT string_agg(column_name || '=' || coalesce(comment, 'none'), ',' "
+	            "ORDER BY column_index) FROM duckdb_columns() WHERE database_name = 'db' AND table_name = 't') = '" +
+	                expected + "'") == 1;
 }
 
 TEST_CASE("V2 vcatalog alter: COMMENT ON goes to the comment callback", "[capi_v2][vcatalog]") {
@@ -732,6 +796,44 @@ TEST_CASE("V2 vcatalog alter: COMMENT ON goes to the comment callback", "[capi_v
 		        DUCKDB_V2_ERROR_NONE);
 		REQUIRE(duckdb_v2_vcatalog_entry_get_comment(nullptr, nullptr, nullptr, nullptr, nullptr) !=
 		        DUCKDB_V2_ERROR_NONE);
+	}
+}
+
+TEST_CASE("V2 vcatalog alter: ALTER VIEW RENAME goes to the view alter callback", "[capi_v2][vcatalog]") {
+	SECTION("the view is renamed") {
+		AlterFixture f;
+		auto conn = f.fx.conn;
+		REQUIRE(Rows(conn, "SELECT * FROM db.v WHERE answer = 42") == 1);
+		REQUIRE(RunSql(conn, "ALTER VIEW db.v RENAME TO w") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(f.store.alterations == std::vector<std::string> {"view v: rename to w"});
+		REQUIRE(f.store.info_checks_passed);
+		// The find callback hands out the view under its new name
+		REQUIRE(Rows(conn, "SELECT view_name FROM duckdb_views() WHERE database_name = 'db' AND view_name = 'w'") == 1);
+		REQUIRE(Rows(conn, "SELECT * FROM db.w WHERE answer = 42") == 1);
+		REQUIRE(Contains(ErrorText(conn, "SELECT * FROM db.v"), "does not exist"));
+	}
+	SECTION("DuckDB resolves the view, IF EXISTS and the new name") {
+		AlterFixture f;
+		auto conn = f.fx.conn;
+		REQUIRE(RunSql(conn, "ALTER VIEW IF EXISTS db.missing RENAME TO w") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(Contains(ErrorText(conn, "ALTER VIEW db.missing RENAME TO w"), "missing"));
+		REQUIRE(Contains(ErrorText(conn, "ALTER VIEW db.v RENAME TO t"), "already exists"));
+		REQUIRE(Contains(ErrorText(conn, "ALTER VIEW db.t RENAME TO w"), "trying to alter type"));
+		REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.v RENAME TO w"), "trying to alter type"));
+		REQUIRE(f.store.alterations.empty());
+	}
+	SECTION("an error of the callback fails the statement") {
+		AlterFixture f;
+		f.store.fail_alter = true;
+		REQUIRE(Contains(ErrorText(f.fx.conn, "ALTER VIEW db.v RENAME TO w"), "the store refused the alteration"));
+	}
+	SECTION("without a view alter callback, altering a view is not supported") {
+		AlterFixture f(false);
+		REQUIRE(Contains(ErrorText(f.fx.conn, "ALTER VIEW db.v RENAME TO w"),
+		                 "Altering views is not supported in valter databases"));
+	}
+	SECTION("the setter checks its arguments") {
+		REQUIRE(duckdb_v2_vcatalog_set_view_alter_callback(nullptr, ViewAlter, nullptr) != DUCKDB_V2_ERROR_NONE);
 	}
 }
 
