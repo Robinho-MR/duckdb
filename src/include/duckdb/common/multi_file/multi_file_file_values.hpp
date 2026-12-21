@@ -65,9 +65,10 @@ public:
 	                                        const Value &value, const LogicalType &type);
 	//! The row count of the file, if its options give one
 	DUCKDB_API static optional_idx GetRowCount(const OpenFileInfo &file);
-	//! The statistics the file gives for a column, or nullptr
+	//! The statistics the file gives for a column, or nullptr - see MultiFileOptions::GetColumnStatistics for has_nan
 	DUCKDB_API static unique_ptr<BaseStatistics> GetColumnStatistics(ClientContext &context, const OpenFileInfo &file,
-	                                                                 const Identifier &column, const LogicalType &type);
+	                                                                 const Identifier &column, const LogicalType &type,
+	                                                                 optional_ptr<bool> has_nan = nullptr);
 	//! The column a (global) column id of the scan refers to - a column of the scan or a declared virtual column
 	DUCKDB_API static optional_ptr<const MultiFileColumnDefinition>
 	GetColumn(const MultiFileOptions &options, const vector<MultiFileColumnDefinition> &columns, column_t column_id);
