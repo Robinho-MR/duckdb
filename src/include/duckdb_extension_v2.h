@@ -2848,6 +2848,17 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_view_builder_set_column_comment)
 	(duckdb_v2_vcatalog_view_builder_handle builder, const char *name, idx_t name_length, const char *comment,
 	 idx_t comment_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_schema_builder_set_parent)
+	(duckdb_v2_vcatalog_schema_builder_handle builder, duckdb_v2_vcatalog_schema_handle parent,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_schema_create_get_parent)
+	(duckdb_v2_vcatalog_schema_create_info_handle info, duckdb_v2_vcatalog_schema_handle *parent,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_schema_find_get_parent)
+	(duckdb_v2_vcatalog_schema_find_info_handle info, duckdb_v2_vcatalog_schema_handle *parent,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_nested_schemas)
+	(duckdb_v2_vcatalog_handle vcatalog, bool supported, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_cardinality_callback)
 	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_cardinality_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
@@ -6478,6 +6489,18 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_view_builder_set_column_comment                                                             \
 	duckdb_ext_api.duckdb_v2_vcatalog_view_builder_set_column_comment
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_schema_builder_set_parent duckdb_ext_api.duckdb_v2_vcatalog_schema_builder_set_parent
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_schema_create_get_parent duckdb_ext_api.duckdb_v2_vcatalog_schema_create_get_parent
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_schema_find_get_parent duckdb_ext_api.duckdb_v2_vcatalog_schema_find_get_parent
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_set_nested_schemas duckdb_ext_api.duckdb_v2_vcatalog_set_nested_schemas
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_set_table_cardinality_callback                                                              \
