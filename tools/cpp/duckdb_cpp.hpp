@@ -6740,10 +6740,24 @@ public:
 	/// Sets the type whose representation this type borrows. Must be a fully defined concrete type.
 	auto SetBaseType(const LogicalType &type) & -> CustomType &;
 
+	/// Checks the type, with the values of its parameters, wherever SQL writes it; throws to refuse it.
+	using BindCallback = void (*)(const LogicalType &type);
+
+	/// Adds a parameter, which SQL writes as `NAME(value, ...)`. Every parameter must be given; its values are cast
+	/// to `type` and cannot be NULL. The bound type carries them: read them with `LogicalType::GetParam`, positional,
+	/// in the order the parameters were added. A cast function registered for the type without values serves every
+	/// type with values, and finds the values of its target in the type of its result vector.
+	auto AddParameter(const std::string &name, const LogicalType &type) & -> CustomType &;
+
+	/// Sets the callback that checks the type wherever SQL writes it; nullptr removes it.
+	auto SetBindCallback(BindCallback callback) & -> CustomType &;
+
 private:
 	explicit CustomType(void *impl);
 	//! Moves what the callbacks need into the C handle, right before it is registered.
 	auto PrepareRegistration() -> void;
+
+	BindCallback bind_callback = nullptr;
 };
 
 //----------------------------------------------------------------------------------------------------------------------

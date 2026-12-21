@@ -13,6 +13,9 @@ LogicalType BindIdentityType(BindLogicalTypeInput &input) {
 
 } // namespace
 
+TypeConstructorInfo::~TypeConstructorInfo() {
+}
+
 FunctionSignature TypeConstructor::Signature() {
 	return FunctionSignature(vector<FunctionParameter>(), LogicalType::TYPE());
 }
@@ -207,7 +210,8 @@ LogicalType TypeConstructorSet::Bind(optional_ptr<ClientContext> context, const 
 				throw BinderException(query_location, "Type %s does not take any type parameters", name);
 			}
 			vector<TypeArgument> modifiers;
-			BindLogicalTypeInput input {context, base_type, modifiers, query_location, decimal_width_limit};
+			BindLogicalTypeInput input {context,        base_type,           modifiers,
+			                            query_location, decimal_width_limit, functions[0]->constructor_info.get()};
 			return functions[0]->GetBindFunction()(input);
 		}
 	}
@@ -237,7 +241,8 @@ LogicalType TypeConstructorSet::Bind(optional_ptr<ClientContext> context, const 
 	auto &constructor = *constructor_ptr;
 
 	auto modifiers = NormalizeArguments(name, constructor, arguments, query_location);
-	BindLogicalTypeInput input {context, base_type, modifiers, query_location, decimal_width_limit};
+	BindLogicalTypeInput input {context,        base_type,           modifiers,
+	                            query_location, decimal_width_limit, constructor.constructor_info.get()};
 	return constructor.GetBindFunction()(input);
 }
 

@@ -2958,6 +2958,9 @@ typedef struct _duckdb_v2_custom_type {
 
 /* --- Function pointer typedefs for custom type --- */
 
+typedef void (*duckdb_v2_custom_type_bind_callback_fn)(duckdb_v2_logical_type_handle type, void *user_data,
+                                                       duckdb_v2_error_info_handle *err);
+
 /* --- Functions for custom type --- */
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -3027,6 +3030,81 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_custom_type_set_name(duckdb_v2_custom_typ
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_custom_type_set_base_type(duckdb_v2_custom_type_handle type,
                                                                  duckdb_v2_logical_type_handle base_type,
+                                                                 duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Adds a parameter to the custom type, which SQL then writes as `NAME(value, ...)`, e.g. `FIXED(16)`.
+ *
+ * A type with parameters must be given a value for each of them, by position or by name, in the order they were added.
+ * DuckDB casts every value to the type of its parameter and refuses NULL. The bound type carries the values:
+ * `duckdb_v2_logical_type_get_param()` reads them back, positionally and in the order of the parameters, and the type
+ * prints with them, so `typeof` reports `NAME(16)`. Types that differ only in their values are equal for casts and
+ * function signatures, so a cast function registered for the type without values serves every type with values; it
+ * reads the values the cast targets from the type of its result vector. The name is borrowed and copied, and must
+ * differ from the names of the other parameters. The type is borrowed and copied, and must be a fully defined concrete
+ * type.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param type The type to add the parameter to.
+ * @param name The name of the parameter. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param parameter_type The type of the values of the parameter. Borrowed for the call only.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_custom_type_add_parameter(duckdb_v2_custom_type_handle type, const char *name,
+                                                                 idx_t name_length,
+                                                                 duckdb_v2_logical_type_handle parameter_type,
+                                                                 duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the callback that checks the type wherever SQL writes it, e.g. `CAST(x AS NAME(0))` or a column of `CREATE
+ * TABLE`.
+ *
+ * The callback receives the type with the values of its parameters, and refuses it by reporting an error, which fails
+ * the statement. It may run on any thread, and must not keep the type past the call. Calling this again replaces the
+ * callback; NULL removes it.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param type The type to set the bind callback of.
+ * @param callback The bind callback, or NULL.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_custom_type_set_bind_callback(duckdb_v2_custom_type_handle type,
+                                                                     duckdb_v2_custom_type_bind_callback_fn callback,
+                                                                     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets arbitrary user data on the custom type, handed to its bind callback.
+ *
+ * The opaque handle bundles the pointer with an optional destructor, invoked when the data is no longer needed: when
+ * the database is destroyed if the type was registered, else when the custom type handle is.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param type The type to set the user data of.
+ * @param data Opaque handle bundling the user data pointer plus an optional destructor.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_custom_type_set_user_data(duckdb_v2_custom_type_handle type,
+                                                                 duckdb_v2_opaque *data,
                                                                  duckdb_v2_error_info_handle *err);
 #endif
 
@@ -15886,6 +15964,7 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_logical_type_to_text(duckdb_v2_logical_ty
  * - ENUM one per dictionary entry.
  * - VARCHAR 1 when a collation is set, else 0.
  * - GEOMETRY and GEOGRAPHY 1 when a coordinate system is set, else 0.
+ * - a custom type with parameters (see `duckdb_v2_custom_type_add_parameter()`) one per parameter, positional.
  * - everything else 0.
  *
  * A bound type reports only what it actually carries, so a bind-time modifier that is not retained — an ignored VARCHAR
@@ -15911,7 +15990,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_logical_type_get_param_count(duckdb_v2_lo
  * an empty name for a positional parameter. A non-empty view is valid until the logical type is destroyed. out_value
  * receives an owned value, destroyed via value_destroy: child types come back as TYPE values (unwrap them with
  * value_get_type), DECIMAL width and scale as UINTEGER, ARRAY size as BIGINT, and ENUM dictionary entries and
- * collations as VARCHAR. An out-of-range index returns ERROR_INPUT_INVALID. Each call allocates one owned value.
+ * collations as VARCHAR, and the parameters of a custom type in the types of its parameters. An out-of-range index
+ * returns ERROR_INPUT_INVALID. Each call allocates one owned value.
  *
  * history:
  * - unstable: v2.0.0
