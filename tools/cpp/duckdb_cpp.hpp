@@ -8100,6 +8100,10 @@ public:
 	void CreateDirectory(const std::string &path) const;
 	/// Removes a directory and everything inside it. Unstable API.
 	void RemoveDirectory(const std::string &path) const;
+	/// Removes a directory only when it is empty, as `rmdir` does; its contents are never touched. Unstable API.
+	/// @return Whether it was removed: false when it is not empty or missing, or when the file system can only remove
+	/// a directory with its contents, as an object store or a `VirtualFileSystem` does.
+	auto RemoveDirectoryIfEmpty(const std::string &path) const -> bool;
 
 	/// Whether a file exists at `path`, routed the way `OpenFile` routes it. A directory is not a file.
 	auto Exists(const std::string &path) const -> bool;
