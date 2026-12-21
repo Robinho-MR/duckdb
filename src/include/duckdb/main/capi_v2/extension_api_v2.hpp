@@ -2271,6 +2271,8 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_context_should_log)
 	(duckdb_v2_context_handle ctx, DUCKDB_V2_LOG_LEVEL level, const char *log_type, idx_t log_type_length,
 	 bool *out_should_log, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_log_type_set_message_type)
+	(duckdb_v2_log_type_handle log_type, duckdb_v2_logical_type_handle type, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3274,6 +3276,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_table_function_bind_get_expected_column_type =
 	    duckdb_v2_table_function_bind_get_expected_column_type;
 	result.duckdb_v2_context_should_log = duckdb_v2_context_should_log;
+	result.duckdb_v2_log_type_set_message_type = duckdb_v2_log_type_set_message_type;
 	return result;
 }
 
