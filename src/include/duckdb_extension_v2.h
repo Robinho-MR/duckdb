@@ -2638,6 +2638,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_projection_expression_callback)
 	(duckdb_v2_table_function_handle function, duckdb_v2_table_function_projection_expression_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_data_source_init_global_get_filter_refusal)
+	(duckdb_v2_data_source_init_global_info_handle info, idx_t index, DUCKDB_V2_FILTER_REFUSAL *reason,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_multi_column_filter_accept)
 	(duckdb_v2_table_function_multi_column_filter_info_handle info, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_multi_column_filter_get_bind_data)
@@ -6040,6 +6043,10 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_set_projection_expression_callback                                                    \
 	duckdb_ext_api.duckdb_v2_table_function_set_projection_expression_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_data_source_init_global_get_filter_refusal                                                           \
+	duckdb_ext_api.duckdb_v2_data_source_init_global_get_filter_refusal
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_multi_column_filter_accept                                                            \

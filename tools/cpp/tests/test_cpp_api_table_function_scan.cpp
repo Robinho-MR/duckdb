@@ -2648,18 +2648,38 @@ namespace {
 std::atomic<idx_t> accept_taken {0};
 std::atomic<idx_t> accept_kept {0};
 std::atomic<idx_t> accept_mismatches {0};
+std::atomic<idx_t> accept_dynamic {0};
+std::atomic<idx_t> accept_optional {0};
+std::atomic<idx_t> accept_pending {0};
+
+void ResetAccept() {
+	accept_taken = 0;
+	accept_kept = 0;
+	accept_dynamic = 0;
+	accept_optional = 0;
+	accept_pending = 0;
+}
 
 void AcceptInitGlobal(TableFunction::InitGlobalInput &input) {
 	input.SetGlobalState<HintGlobal>();
 	for (idx_t i = 0; i < input.GetFilterCount(); i++) {
 		const bool accepted = input.AcceptFilter(i);
 		// accepting again reports the same
-		if (input.AcceptFilter(i) != accepted) {
+		const auto refusal = input.GetFilterRefusal(i);
+		if (input.AcceptFilter(i) != accepted || accepted != (refusal == TableFunction::FilterRefusal::NONE)) {
 			accept_mismatches++;
 		}
 		(accepted ? accept_taken : accept_kept)++;
+		if (refusal == TableFunction::FilterRefusal::DYNAMIC) {
+			accept_dynamic++;
+		} else if (refusal == TableFunction::FilterRefusal::OPTIONAL_FILTER) {
+			accept_optional++;
+		} else if (refusal == TableFunction::FilterRefusal::PENDING) {
+			accept_pending++;
+		}
 	}
 	REQUIRE_THROWS_WITH(input.AcceptFilter(input.GetFilterCount()), Catch::Contains("out of bounds"));
+	REQUIRE_THROWS_WITH(input.GetFilterRefusal(input.GetFilterCount()), Catch::Contains("out of bounds"));
 }
 
 } // namespace
@@ -2680,20 +2700,39 @@ TEST_CASE("Stable C++API: a table function takes a predicate of its scan over", 
 	    .SetFilterPushdownCallback(HintPushdown);
 	conn.Register(function);
 
-	accept_taken = 0;
-	accept_kept = 0;
+	ResetAccept();
 	REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM cpp_accept(100) WHERE i >= 90")) ==
 	        std::vector<int64_t> {100});
 	REQUIRE(accept_taken >= 1);
 	REQUIRE(accept_kept == 0);
+	REQUIRE(accept_dynamic + accept_optional + accept_pending == 0);
 
 	// the bound of an ORDER BY ... LIMIT is kept by the engine
-	accept_taken = 0;
-	accept_kept = 0;
+	ResetAccept();
 	REQUIRE(CollectBigints(conn.Execute("SELECT i FROM cpp_accept(100) ORDER BY i DESC LIMIT 1")) ==
 	        std::vector<int64_t> {99});
 	REQUIRE(accept_taken == 0);
 	REQUIRE(accept_kept >= 1);
+	REQUIRE(accept_dynamic == accept_kept);
+	REQUIRE(accept_optional + accept_pending == 0);
+
+	// the filters a join builds from its build side
+	conn.Execute("SET disabled_optimizers = 'statistics_propagation,join_order,build_side_probe_side'").Drain();
+	conn.Execute("SET dynamic_or_filter_threshold = 0").Drain();
+	// dense integer keys: a prefix range filter the join publishes
+	ResetAccept();
+	REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM cpp_accept(1000) s JOIN (SELECT (k * 7)::BIGINT AS k "
+	                                    "FROM range(30) t(k)) b ON s.i = b.k")) == std::vector<int64_t> {30});
+	REQUIRE(accept_pending >= 1);
+	REQUIRE(accept_dynamic + accept_optional == 0);
+	// an inequality: an advisory filter on the build side's minimum
+	ResetAccept();
+	REQUIRE(CollectBigints(conn.Execute("SELECT count(*) FROM cpp_accept(1000) s JOIN (SELECT k::BIGINT AS k "
+	                                    "FROM range(900, 905) t(k)) b ON s.i > b.k")) == std::vector<int64_t> {485});
+	REQUIRE(accept_optional >= 1);
+	REQUIRE(accept_dynamic + accept_pending == 0);
+	conn.Execute("RESET disabled_optimizers").Drain();
+	conn.Execute("RESET dynamic_or_filter_threshold").Drain();
 	REQUIRE(accept_mismatches == 0);
 }
 
