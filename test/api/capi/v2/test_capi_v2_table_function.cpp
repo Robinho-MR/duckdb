@@ -3053,12 +3053,6 @@ std::vector<int64_t> QueryNullableCells(duckdb_v2_connection_handle conn, std::s
 	return cells;
 }
 
-void LenRun(duckdb_v2_connection_handle conn, std::string_view sql) {
-	duckdb_v2_result_handle result = nullptr;
-	REQUIRE(Query(conn, sql, &result) == DUCKDB_V2_ERROR_NONE);
-	duckdb_v2_result_destroy(&result);
-}
-
 void LenReset(LenMode mode) {
 	len_mode = mode;
 	len_seen = LenSeen {};
@@ -3087,12 +3081,12 @@ TEST_CASE("V2 table: projection expression callback produces a function of a col
 	REQUIRE(len_exec_wrote_lengths.load());
 
 	// The same as the engine computes it
-	LenRun(fx.conn, "SET disabled_optimizers = 'scalar_fn_pushdown'");
+	ExecSQL(fx.conn, "SET disabled_optimizers = 'scalar_fn_pushdown'");
 	LenReset(LenMode::ACCEPT);
 	REQUIRE(QueryNullableCells(fx.conn, "SELECT strlen(s) FROM len_probe()") == pushed);
 	REQUIRE(len_seen.calls == 0);
 	REQUIRE_FALSE(len_exec_wrote_lengths.load());
-	LenRun(fx.conn, "RESET disabled_optimizers");
+	ExecSQL(fx.conn, "RESET disabled_optimizers");
 
 	// octet_length takes its argument as a BLOB
 	LenReset(LenMode::ACCEPT);
