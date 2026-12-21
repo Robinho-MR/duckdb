@@ -630,7 +630,7 @@ void ParquetScanExec(TableFunction::ExecInput &input) {
 		    TableFunction::GetVirtualColumn(column_id) == TableFunction::VirtualColumn::EMPTY) {
 			// as the multi-file reader produces it: a NULL for every row
 			auto &factory = input.GetContext().GetFactory();
-			vector.MakeConstant(Value::CreateNull(factory, factory.CreateType(LogicalTypeId::BOOLEAN)), count);
+			vector.MakeConstant(Value::CreateNull(factory, vector.GetLogicalType()), count);
 			continue;
 		}
 		vector.SetSize(count);
