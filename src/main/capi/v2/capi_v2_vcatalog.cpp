@@ -4896,9 +4896,8 @@ unique_ptr<TableRef> CV2VirtualCatalog::RemoteExecute(ClientContext &context, un
 	                                  bound_ok ? bound.types : vector<LogicalType>());
 	if (!OfferPushdown(context, info)) {
 		if (!is_query) {
-			// the statement was rewritten around the modification: there is no way back to evaluating it here
-			throw NotImplementedException("The %s database \"%s\" did not take the statement: %s", definition.name,
-			                              GetName(), info.sql);
+			// DuckDB binds the modification itself, through the modify callbacks
+			return nullptr;
 		}
 		return CV2ExecuteLocally(std::move(local_node));
 	}
@@ -4927,8 +4926,8 @@ unique_ptr<TableRef> CV2VirtualCatalog::RemoteExecute(ClientContext &context, un
 	CV2VCatalogQueryPushdownInfo info(DUCKDB_V2_VCATALOG_PUSHDOWN_KIND_STATEMENT, statement->ToString(), nullptr, {},
 	                                  {});
 	if (!OfferPushdown(context, info)) {
-		throw NotImplementedException("The %s database \"%s\" did not take the statement: %s", definition.name,
-		                              GetName(), info.sql);
+		// DuckDB binds the statement itself, through the create, drop and alter callbacks
+		return nullptr;
 	}
 	return std::move(CV2PushdownFunction(info));
 }

@@ -2761,10 +2761,16 @@ TEST_CASE("Stable C++API: virtual catalog statement pushdown and CONNECT", "[cpp
 		REQUIRE(observed.pushdown_kind == Kind::QUERY);
 		REQUIRE(observed.pushdown_sql.find("main.numbers") != std::string::npos);
 		REQUIRE(observed.pushdown_sql.find("mem.") == std::string::npos);
+		// a modification that is not claimed is bound as without pushdown: the table cannot be updated
 		REQUIRE_THROWS_WITH(conn.Execute("UPDATE mem.main.numbers SET value = 1").Drain(),
-		                    Catch::Matchers::Contains("did not take the statement"));
+		                    Catch::Matchers::Contains("not supported"));
 		REQUIRE(observed.pushdown_sql.find("UPDATE main.numbers") != std::string::npos);
 		REQUIRE(observed.pushdown_columns.empty());
+		// a statement that is not claimed goes through the schema, as without pushdown
+		conn.Execute("CREATE TABLE mem.main.made_here(i INTEGER)").Drain();
+		REQUIRE(observed.pushdown_kind == Kind::STATEMENT);
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'mem' AND "
+		                          "table_name = 'made_here'") == 1);
 		// references other than tables, joins and subqueries
 		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.main.numbers, (VALUES (1), (2)) v(x)") == 10);
 		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.main.numbers, range(2)") == 10);
