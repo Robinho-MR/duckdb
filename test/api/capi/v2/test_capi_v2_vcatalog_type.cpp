@@ -86,35 +86,50 @@ void VTypeAttach(duckdb_v2_vcatalog_attach_info_handle info, duckdb_v2_vcatalog_
 	}
 }
 
-void VTypeSchemaFind(duckdb_v2_vcatalog_schema_find_info_handle info, duckdb_v2_vcatalog_database_handle database,
-                     duckdb_v2_vcatalog_transaction_handle, duckdb_v2_context_handle,
-                     duckdb_v2_error_info_handle *err) {
-	const char *name = nullptr;
-	idx_t name_length = 0;
+// The main schema of the database, built on first use.
+duckdb_v2_vcatalog_schema_handle VTypeMainSchema(duckdb_v2_vcatalog_database_handle database,
+                                                 duckdb_v2_error_info_handle *err) {
 	void *catalog_state = nullptr;
-	if (duckdb_v2_vcatalog_schema_find_get_name(info, &name, &name_length, err) != DUCKDB_V2_ERROR_NONE ||
-	    duckdb_v2_vcatalog_database_get_catalog_state(database, &catalog_state, err) != DUCKDB_V2_ERROR_NONE) {
-		return;
-	}
-	if (VTypeLower(name, name_length) != "main") {
-		return;
+	if (duckdb_v2_vcatalog_database_get_catalog_state(database, &catalog_state, err) != DUCKDB_V2_ERROR_NONE) {
+		return nullptr;
 	}
 	auto &state = *static_cast<VTypeCatalogState *>(catalog_state);
 	if (!state.main) {
 		duckdb_v2_vcatalog_schema_builder_handle builder = nullptr;
 		if (duckdb_v2_vcatalog_schema_builder_create(database, "main", 4, &builder, err) != DUCKDB_V2_ERROR_NONE) {
-			return;
+			return nullptr;
 		}
 		if (duckdb_v2_vcatalog_schema_builder_build(&builder, &state.main, err) != DUCKDB_V2_ERROR_NONE) {
-			return;
+			return nullptr;
 		}
 	}
-	duckdb_v2_vcatalog_schema_find_set_schema(info, state.main, err);
+	return state.main;
 }
 
-void VTypeSchemaList(duckdb_v2_vcatalog_schema_list_info_handle info, duckdb_v2_vcatalog_database_handle,
+void VTypeSchemaFind(duckdb_v2_vcatalog_schema_find_info_handle info, duckdb_v2_vcatalog_database_handle database,
                      duckdb_v2_vcatalog_transaction_handle, duckdb_v2_context_handle,
                      duckdb_v2_error_info_handle *err) {
+	const char *name = nullptr;
+	idx_t name_length = 0;
+	if (duckdb_v2_vcatalog_schema_find_get_name(info, &name, &name_length, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	if (VTypeLower(name, name_length) != "main") {
+		return;
+	}
+	auto main = VTypeMainSchema(database, err);
+	if (main) {
+		duckdb_v2_vcatalog_schema_find_set_schema(info, main, err);
+	}
+}
+
+void VTypeSchemaList(duckdb_v2_vcatalog_schema_list_info_handle info, duckdb_v2_vcatalog_database_handle database,
+                     duckdb_v2_vcatalog_transaction_handle, duckdb_v2_context_handle,
+                     duckdb_v2_error_info_handle *err) {
+	auto main = VTypeMainSchema(database, err);
+	if (main) {
+		duckdb_v2_vcatalog_schema_list_add_schema(info, main, err);
+	}
 }
 
 void VTypeFind(duckdb_v2_vcatalog_type_find_info_handle info, duckdb_v2_vcatalog_database_handle database,
