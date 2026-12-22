@@ -11989,7 +11989,10 @@ auto VirtualTableEntry::BeginModification(ModifyBeginInput &input) -> std::uniqu
 	}
 }
 
-auto VirtualTableEntry::BindInsertCast(InsertCastInput &) -> void {
+auto VirtualTableEntry::BindInsertCast(InsertCastInput &input) -> void {
+	throw InvalidInputException("The column " + std::string(GetColumnName(input.GetColumnIndex())) + " of the table " +
+	                            std::string(GetName()) +
+	                            " has an insert cast, but the table does not implement BindInsertCast");
 }
 
 VirtualTableEntry::InsertCastInput::InsertCastInput(void *info, void *transaction, void *context, idx_t column,
