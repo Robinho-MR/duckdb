@@ -12561,6 +12561,231 @@ struct duckdb_v2_window_partition_info {
 };
 
 /* ============================================================================
+ * MODULE: bound_expression
+ * ============================================================================ */
+
+/* --- Enums for bound_expression --- */
+
+/* --- Struct forward declarations for bound_expression --- */
+
+/* --- Types for bound_expression --- */
+
+/*!
+ * An owned, immutable expression bound by the engine over one input column. Create one with
+ * `duckdb_v2_function_bind_create_collation_key()`, run it through a `duckdb_v2_bound_expression_executor_create()`,
+ * and destroy it with `duckdb_v2_bound_expression_destroy()`. Safe to share between threads.
+ */
+typedef struct _duckdb_v2_bound_expression {
+	void *internal_ptr;
+} * duckdb_v2_bound_expression_handle;
+
+/*!
+ * The per-thread state that runs a bound expression. Owned by the caller, and used by one thread at a time; destroy it
+ * with `duckdb_v2_bound_expression_executor_destroy()`. It holds its own copy of the expression, so the bound
+ * expression it was created from may be destroyed first.
+ */
+typedef struct _duckdb_v2_bound_expression_executor {
+	void *internal_ptr;
+} * duckdb_v2_bound_expression_executor_handle;
+
+/* --- Constants for bound_expression --- */
+
+/* --- Function pointer typedefs for bound_expression --- */
+
+/* --- Functions for bound_expression --- */
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates the collation key of a type: the expression the engine applies to a value of the type before it sorts or
+ * compares it, as `ORDER BY` does. Keys of values compare equal exactly when the engine's collation makes the values
+ * equal, and order as the values do, so a function sorting or grouping its own values, e.g. a list sort, matches the
+ * engine by working on the keys.
+ *
+ * The key applies the collation of a `VARCHAR`, from the type itself (`COLLATE nocase`) or from the `default_collation`
+ * setting, the normalization of an `INTERVAL`, and the same rules to the fields and elements of nested types. For a
+ * type without any of these, the key is the input itself, which an executor passes through without copying, so a
+ * function can always run the key. The key's type may differ from the input type; read it with
+ * `duckdb_v2_bound_expression_get_return_type()`.
+ *
+ * The key depends on the settings and the collations of the client binding the call. Create it while binding, e.g. in a
+ * scalar function's resolve types or bind callback, and keep it in the bind data: the engine binds the call again when
+ * it reads a serialized plan, so the key is then created under the settings in effect at that point.
+ *
+ * Fails with `ERROR_INPUT_INVALID` when the type contains `ANY`. The returned expression is owned by the caller and
+ * must be destroyed via `duckdb_v2_bound_expression_destroy()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The bind info handle of the call being bound.
+ * @param type The type of the values to collate.
+ * @param out_expression Receives the key. Owned by the caller; destroy via `duckdb_v2_bound_expression_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_function_bind_create_collation_key(
+    duckdb_v2_function_bind_info_handle info, duckdb_v2_logical_type_handle type,
+    duckdb_v2_bound_expression_handle *out_expression, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates a copy of a bound expression, e.g. for a copy of the bind data that holds it. The copy is equal to the
+ * original (`duckdb_v2_bound_expression_is_equal()`) and owned by the caller; destroy it via
+ * `duckdb_v2_bound_expression_destroy()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param expression The expression to copy.
+ * @param out_expression Receives the copy.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_bound_expression_copy(duckdb_v2_bound_expression_handle expression,
+                                                             duckdb_v2_bound_expression_handle *out_expression,
+                                                             duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys a bound expression. Executors created from it stay valid.
+ *
+ * Null-safe: passing nullptr or a slot already set to nullptr is a no-op. On success the slot is set to nullptr.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param expression The expression to destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_bound_expression_destroy(duckdb_v2_bound_expression_handle *expression);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the type the expression evaluates to: the type of the vector `duckdb_v2_bound_expression_executor_execute()`
+ * writes. The returned type is owned by the caller and must be destroyed via `duckdb_v2_logical_type_destroy()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param expression The expression.
+ * @param type Receives the owned return type.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_bound_expression_get_return_type(duckdb_v2_bound_expression_handle expression,
+                                                                        duckdb_v2_logical_type_handle *type,
+                                                                        duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Compares two bound expressions: they are equal when they compute the same result from the same input, e.g. the
+ * collation keys of one type under one collation. A function's bind data comparison uses this, so that the engine
+ * treats two calls with equal keys as the same expression.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param left The first expression.
+ * @param right The second expression.
+ * @param result Receives the result of the comparison.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_bound_expression_is_equal(duckdb_v2_bound_expression_handle left,
+                                                                 duckdb_v2_bound_expression_handle right, bool *result,
+                                                                 duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates an executor that runs a bound expression, in a context: typically the context of a scalar function's init
+ * callback, with the executor kept in the init data, so each execution thread has its own. The executor must not
+ * outlive the context's client, and is used by one thread at a time. The returned executor is owned by the caller and
+ * must be destroyed via `duckdb_v2_bound_expression_executor_destroy()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param expression The expression to run. The executor copies it.
+ * @param context The context to run in. Fails with `ERROR_INPUT_INVALID` when null, e.g. in the init callback of a
+ * function that maintains the keys of an index.
+ * @param out_executor Receives the executor. Owned by the caller; destroy via
+ * `duckdb_v2_bound_expression_executor_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_bound_expression_executor_create(
+    duckdb_v2_bound_expression_handle expression, duckdb_v2_context_handle context,
+    duckdb_v2_bound_expression_executor_handle *out_executor, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Runs the expression on a window of rows of a vector: the `count` rows starting at row `offset`, e.g. the elements of
+ * some lists in a LIST vector's child. The window is read in place, without copying, from a vector of any vector type.
+ *
+ * On success `result` holds exactly `count` rows, the result of input row `offset + i` at row `i`, and its size is set
+ * to `count`. The call repoints `result` at data the executor allocated, as `duckdb_v2_vector_reference()` does: its
+ * previous contents are released, it may become a CONSTANT or DICTIONARY vector, and it stays valid after the executor
+ * runs again or is destroyed. When the expression is the input itself, `result` references the window of `input`
+ * instead, so `input` must outlive the reads of `result`.
+ *
+ * Fails with `ERROR_INPUT_INVALID`, leaving `result` unchanged, when:
+ *
+ * - the type of `input` is not the input type the expression was created for, or the type of `result` is not the
+ * expression's return type (`duckdb_v2_bound_expression_get_return_type()`);
+ * - `offset + count` exceeds the size of `input`;
+ * - `count` exceeds the standard vector size, 2048 rows by default and the capacity of a chunk from
+ * `duckdb_v2_data_chunk_create()`: run a larger window in parts.
+ *
+ * A `count` of 0 within the input succeeds without doing anything. Fails with the expression's error when it fails on a
+ * row, e.g. an ICU collation on invalid input.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param executor The executor.
+ * @param input The vector holding the input rows. Left unchanged.
+ * @param offset The first row of the window.
+ * @param count The number of rows in the window.
+ * @param result The vector that receives the results.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_bound_expression_executor_execute(
+    duckdb_v2_bound_expression_executor_handle executor, duckdb_v2_vector_handle input, idx_t offset, idx_t count,
+    duckdb_v2_vector_handle result, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys an executor. Vectors it wrote stay valid.
+ *
+ * Null-safe: passing nullptr or a slot already set to nullptr is a no-op. On success the slot is set to nullptr.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param executor The executor to destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_bound_expression_executor_destroy(duckdb_v2_bound_expression_executor_handle *executor);
+#endif
+
+/* --- Struct definitions for bound_expression --- */
+
+/* ============================================================================
  * MODULE: catalog
  * ============================================================================ */
 

@@ -2369,9 +2369,30 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_bind_replace_with_constant)
 	(duckdb_v2_scalar_function_bind_info_handle info, duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_bound_expression_copy)
+	(duckdb_v2_bound_expression_handle expression, duckdb_v2_bound_expression_handle *out_expression,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_bound_expression_destroy)(duckdb_v2_bound_expression_handle *expression);
+	DUCKDB_V2_ERROR(*duckdb_v2_bound_expression_executor_create)
+	(duckdb_v2_bound_expression_handle expression, duckdb_v2_context_handle context,
+	 duckdb_v2_bound_expression_executor_handle *out_executor, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_bound_expression_executor_destroy)
+	(duckdb_v2_bound_expression_executor_handle *executor);
+	DUCKDB_V2_ERROR(*duckdb_v2_bound_expression_executor_execute)
+	(duckdb_v2_bound_expression_executor_handle executor, duckdb_v2_vector_handle input, idx_t offset, idx_t count,
+	 duckdb_v2_vector_handle result, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_bound_expression_get_return_type)
+	(duckdb_v2_bound_expression_handle expression, duckdb_v2_logical_type_handle *type,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_bound_expression_is_equal)
+	(duckdb_v2_bound_expression_handle left, duckdb_v2_bound_expression_handle right, bool *result,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_factory_create_wildcard_type)
 	(duckdb_v2_factory_handle factory, DUCKDB_V2_LOGICAL_TYPE_ID type_id, duckdb_v2_logical_type_handle *out_type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_function_bind_create_collation_key)
+	(duckdb_v2_function_bind_info_handle info, duckdb_v2_logical_type_handle type,
+	 duckdb_v2_bound_expression_handle *out_expression, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_set_argument_integer_rounding)
 	(duckdb_v2_scalar_function_handle function, idx_t index, DUCKDB_V2_FUNCTION_INTEGER_ROUNDING rounding,
 	 duckdb_v2_error_info_handle *err);
@@ -3425,7 +3446,15 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_context_get_transaction_id = duckdb_v2_context_get_transaction_id;
 	result.duckdb_v2_scalar_function_bind_replace_with_cast = duckdb_v2_scalar_function_bind_replace_with_cast;
 	result.duckdb_v2_scalar_function_bind_replace_with_constant = duckdb_v2_scalar_function_bind_replace_with_constant;
+	result.duckdb_v2_bound_expression_copy = duckdb_v2_bound_expression_copy;
+	result.duckdb_v2_bound_expression_destroy = duckdb_v2_bound_expression_destroy;
+	result.duckdb_v2_bound_expression_executor_create = duckdb_v2_bound_expression_executor_create;
+	result.duckdb_v2_bound_expression_executor_destroy = duckdb_v2_bound_expression_executor_destroy;
+	result.duckdb_v2_bound_expression_executor_execute = duckdb_v2_bound_expression_executor_execute;
+	result.duckdb_v2_bound_expression_get_return_type = duckdb_v2_bound_expression_get_return_type;
+	result.duckdb_v2_bound_expression_is_equal = duckdb_v2_bound_expression_is_equal;
 	result.duckdb_v2_factory_create_wildcard_type = duckdb_v2_factory_create_wildcard_type;
+	result.duckdb_v2_function_bind_create_collation_key = duckdb_v2_function_bind_create_collation_key;
 	result.duckdb_v2_scalar_function_set_argument_integer_rounding =
 	    duckdb_v2_scalar_function_set_argument_integer_rounding;
 	result.duckdb_v2_scalar_function_stats_replace_with_argument =
