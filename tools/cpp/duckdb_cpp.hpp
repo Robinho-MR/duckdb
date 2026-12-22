@@ -9854,6 +9854,9 @@ public:
 		auto GetName() const -> std::string_view;
 		/// The AT clause of the reference, or null when it has none. Borrowed, valid only for the call.
 		auto GetAtClause() const -> const AtClause *;
+		/// Whether the lookup is that of `CREATE SCHEMA` or `DROP SCHEMA`, which decides whether the schema exists:
+		/// false for every other lookup, e.g. those binding a statement or `USE`.
+		auto IsDDL() const -> bool;
 
 	private:
 		SchemaFindInput(void *info, void *transaction, void *context);

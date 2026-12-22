@@ -27927,6 +27927,28 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_find_get_at_clause(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves whether the lookup decides a schema statement: it is true only for the lookup `CREATE SCHEMA` does before
+ * the schema create callback, which decides `IF NOT EXISTS` and whether the schema already exists, and for the lookup
+ * `DROP SCHEMA` does before the schema drop callback, which decides `IF EXISTS` and whether the schema exists. Every
+ * other lookup reports false: those that bind a statement, `USE`, and those that resolve the schema of an entry. A
+ * vcatalog that hands out schemas without asking its backing store whether they exist can ask it for these lookups
+ * only.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The find info handle.
+ * @param is_ddl Receives whether the lookup is that of `CREATE SCHEMA` or `DROP SCHEMA`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_find_is_ddl(duckdb_v2_vcatalog_schema_find_info_handle info,
+                                                                   bool *is_ddl, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Reports the schema the name refers to.
  *
  * The schema must have been built in the database the request is for. It stays owned by the caller, which must keep it

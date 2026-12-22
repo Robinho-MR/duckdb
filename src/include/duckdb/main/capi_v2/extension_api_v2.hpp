@@ -2823,6 +2823,8 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_begin_get_statement_type)
 	(duckdb_v2_vcatalog_table_modify_begin_info_handle info, DUCKDB_V2_STATEMENT_TYPE *statement_type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_schema_find_is_ddl)
+	(duckdb_v2_vcatalog_schema_find_info_handle info, bool *is_ddl, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_validates_alterations)
 	(duckdb_v2_vcatalog_handle vcatalog, bool validates, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
@@ -4069,6 +4071,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_log_type_set_message_type = duckdb_v2_log_type_set_message_type;
 	result.duckdb_v2_vcatalog_table_modify_begin_get_statement_type =
 	    duckdb_v2_vcatalog_table_modify_begin_get_statement_type;
+	result.duckdb_v2_vcatalog_schema_find_is_ddl = duckdb_v2_vcatalog_schema_find_is_ddl;
 	result.duckdb_v2_vcatalog_set_validates_alterations = duckdb_v2_vcatalog_set_validates_alterations;
 	return result;
 }

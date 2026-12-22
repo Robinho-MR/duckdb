@@ -49,6 +49,8 @@ struct VCatRecorder {
 	std::vector<std::string> schema_names = {"main", "other"};
 	idx_t schema_finds = 0;
 	std::string last_schema_find;
+	//! The names of the schema lookups of CREATE SCHEMA and DROP SCHEMA
+	std::vector<std::string> ddl_schema_finds;
 	idx_t schema_lists = 0;
 	idx_t schemas_destroyed = 0;
 	//! Whether every catalog callback received a context
@@ -624,6 +626,13 @@ void SchemaFind(duckdb_v2_vcatalog_schema_find_info_handle info, duckdb_v2_vcata
 	}
 	recorder->schema_finds++;
 	recorder->last_schema_find.assign(name, name_length);
+	bool is_ddl = false;
+	if (duckdb_v2_vcatalog_schema_find_is_ddl(info, &is_ddl, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	if (is_ddl) {
+		recorder->ddl_schema_finds.emplace_back(name, name_length);
+	}
 	if (!context) {
 		recorder->contexts_seen = false;
 	}
@@ -2868,6 +2877,7 @@ TEST_CASE("V2 vcatalog: table arguments are checked", "[capi_v2][vcatalog]") {
 }
 
 TEST_CASE("V2 vcatalog: schemas are created and dropped through their callbacks", "[capi_v2][vcatalog]") {
+	REQUIRE(duckdb_v2_vcatalog_schema_find_is_ddl(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
 	VCatalogFixture vfx;
 	auto &recorder = vfx.recorder;
 	auto conn = vfx.fx.conn;
@@ -2876,6 +2886,10 @@ TEST_CASE("V2 vcatalog: schemas are created and dropped through their callbacks"
 	REQUIRE(RunSql(conn, "CREATE SCHEMA v.s1") == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(recorder.schema_creates == 1);
 	REQUIRE(recorder.last_create == "s1");
+	// The lookup CREATE SCHEMA does is a DDL lookup, those binding a statement are not
+	REQUIRE(recorder.ddl_schema_finds == std::vector<std::string> {"s1"});
+	REQUIRE_FALSE(ErrorText(conn, "SELECT * FROM v.s1.missing").empty());
+	REQUIRE(recorder.ddl_schema_finds.size() == 1);
 	REQUIRE(CountRows(conn, "SELECT schema_name FROM duckdb_schemas() WHERE database_name = 'v'") == 3);
 
 	SECTION("a schema that exists is not created again") {
@@ -2901,6 +2915,7 @@ TEST_CASE("V2 vcatalog: schemas are created and dropped through their callbacks"
 		REQUIRE_FALSE(ErrorText(conn, "DROP SCHEMA v.s1").empty());
 		REQUIRE(RunSql(conn, "DROP SCHEMA IF EXISTS v.s1") == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(recorder.schema_drops == 1);
+		REQUIRE(recorder.ddl_schema_finds == std::vector<std::string> {"s1", "s1", "s1", "s1"});
 	}
 	SECTION("CASCADE is passed on") {
 		REQUIRE(RunSql(conn, "DROP SCHEMA v.s1 CASCADE") == DUCKDB_V2_ERROR_NONE);
