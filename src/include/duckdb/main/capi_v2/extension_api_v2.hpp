@@ -2829,10 +2829,18 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_logical_type_get_crs_identifier)
 	(duckdb_v2_logical_type_handle type, const char **out_identifier, idx_t *out_identifier_length, bool *present,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_insert_cast_set_expression)
+	(duckdb_v2_vcatalog_insert_cast_info_handle info, const char *sql, idx_t sql_length,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_schema_find_is_ddl)
 	(duckdb_v2_vcatalog_schema_find_info_handle info, bool *is_ddl, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_insert_cast_callback)
+	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_insert_cast_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_validates_alterations)
 	(duckdb_v2_vcatalog_handle vcatalog, bool validates, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_builder_set_column_insert_cast)
+	(duckdb_v2_vcatalog_table_builder_handle builder, idx_t index, bool insert_cast, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_create_get_column_compression)
 	(duckdb_v2_vcatalog_table_create_info_handle info, idx_t index, const char **name, idx_t *name_length,
 	 bool *present, duckdb_v2_error_info_handle *err);
@@ -4082,8 +4090,12 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	    duckdb_v2_vcatalog_table_modify_begin_get_statement_type;
 	result.duckdb_v2_factory_create_type_with_crs = duckdb_v2_factory_create_type_with_crs;
 	result.duckdb_v2_logical_type_get_crs_identifier = duckdb_v2_logical_type_get_crs_identifier;
+	result.duckdb_v2_vcatalog_insert_cast_set_expression = duckdb_v2_vcatalog_insert_cast_set_expression;
 	result.duckdb_v2_vcatalog_schema_find_is_ddl = duckdb_v2_vcatalog_schema_find_is_ddl;
+	result.duckdb_v2_vcatalog_set_table_insert_cast_callback = duckdb_v2_vcatalog_set_table_insert_cast_callback;
 	result.duckdb_v2_vcatalog_set_validates_alterations = duckdb_v2_vcatalog_set_validates_alterations;
+	result.duckdb_v2_vcatalog_table_builder_set_column_insert_cast =
+	    duckdb_v2_vcatalog_table_builder_set_column_insert_cast;
 	result.duckdb_v2_vcatalog_table_create_get_column_compression =
 	    duckdb_v2_vcatalog_table_create_get_column_compression;
 	return result;

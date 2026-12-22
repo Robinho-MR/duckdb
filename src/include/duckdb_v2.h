@@ -30833,6 +30833,15 @@ typedef struct _duckdb_v2_vcatalog_table_modify_finalize_info {
 } * duckdb_v2_vcatalog_table_modify_finalize_info_handle;
 
 /*!
+ * A borrowed opaque handle to the value a statement writes to a column with an insert cast, received by the table
+ * insert cast callback and valid only for the duration of that call. It sets the expression DuckDB computes the value
+ * of the column with, see `duckdb_v2_vcatalog_insert_cast_set_expression()`.
+ */
+typedef struct _duckdb_v2_vcatalog_insert_cast_info {
+	void *internal_ptr;
+} * duckdb_v2_vcatalog_insert_cast_info_handle;
+
+/*!
  * A borrowed opaque handle to an insert being planned, received by the table modify plan callback and valid only for
  * the duration of that call. It declares whether and how the rows are written to files.
  */
@@ -30878,6 +30887,12 @@ typedef void (*duckdb_v2_vcatalog_table_modify_finalize_callback_fn)(
     duckdb_v2_vcatalog_table_modify_finalize_info_handle info, duckdb_v2_vcatalog_database_handle database,
     duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_entry_handle table,
     duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_vcatalog_table_insert_cast_callback_fn)(
+    duckdb_v2_vcatalog_insert_cast_info_handle info, duckdb_v2_vcatalog_database_handle database,
+    duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_entry_handle table,
+    duckdb_v2_context_handle context, idx_t column, duckdb_v2_logical_type_handle source_type, const char *default_sql,
+    idx_t default_sql_length, duckdb_v2_error_info_handle *err);
 
 typedef void (*duckdb_v2_vcatalog_table_modify_plan_callback_fn)(
     duckdb_v2_vcatalog_table_modify_plan_info_handle info, duckdb_v2_vcatalog_database_handle database,
@@ -30966,6 +30981,34 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_modify_sink_callback(
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_modify_finalize_callback(
     duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_modify_finalize_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional table insert cast callback of the vcatalog, invoked while DuckDB binds a statement that writes a
+ * column with an insert cast (see `duckdb_v2_vcatalog_table_builder_set_column_insert_cast()`) of a table of a database
+ * of its type: once per such column the statement writes a value to, in an `INSERT`, an `UPDATE ... SET` and the insert
+ * action of a `MERGE INTO`. `UPDATE ... SET column = DEFAULT` writes the default as it is and does not invoke it, nor
+ * does a column the statement leaves out, which gets its default.
+ *
+ * The callback receives the type of the value the statement writes, before any cast, e.g. the `STRUCT` of the fields an
+ * `INSERT` names. It may set the expression DuckDB computes the value written with, from the value of the statement,
+ * via `duckdb_v2_vcatalog_insert_cast_set_expression()`, e.g. to fill in the fields the statement leaves out. Without
+ * one, DuckDB casts the value to the type of the column, as for a column without an insert cast. Without an insert cast
+ * callback, a column with an insert cast is written as one without.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_insert_cast_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_insert_cast_callback_fn callback,
     duckdb_v2_error_info_handle *err);
 #endif
 
@@ -31174,6 +31217,32 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_set_column_value(
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_set_row_id(
     duckdb_v2_vcatalog_table_builder_handle builder, bool has_row_id, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Declares whether a column of the table being built has an insert cast: the value a statement writes to it is bound in
+ * its own type, not in the type of the column, and the table insert cast callback (see
+ * `duckdb_v2_vcatalog_set_table_insert_cast_callback()`) chooses how it becomes a value of the column. E.g. an `INSERT`
+ * of `{'a': 1}` into a `STRUCT(a INTEGER, b INTEGER)` column then shows the callback a `STRUCT(a INTEGER)`, and the
+ * callback can fill in the field `b` from its own default.
+ *
+ * Without an insert cast callback on the vcatalog, the declaration has no effect: the value is bound in the type of the
+ * column, as for any other column. Fails if the index is out of bounds. Defaults to false; calling this again for the
+ * same column replaces the declaration.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param builder The builder of the table.
+ * @param index The index of the column, in the order the columns were added.
+ * @param insert_cast Whether the column has an insert cast.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_set_column_insert_cast(
+    duckdb_v2_vcatalog_table_builder_handle builder, idx_t index, bool insert_cast, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -31945,6 +32014,32 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_set_order_by(
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_set_inline_row_limit(
     duckdb_v2_vcatalog_table_modify_plan_info_handle info, idx_t limit, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the expression DuckDB computes the value written to the column with, as SQL over the value the statement writes,
+ * which it names `__input`, e.g. `remap_struct(__input, NULL::STRUCT(a INTEGER, b INTEGER), {'a': 'a'}, {'b': 5})`. No
+ * other column is in scope. DuckDB casts the result to the type of the column. Calling this again replaces the
+ * expression.
+ *
+ * Fails if the SQL is not a single expression. DuckDB binds it once the callback returns, and fails the statement when
+ * it names an unknown column or function, or holds a parameter, an aggregate, a window function or a subquery.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param sql The SQL of the expression. Borrowed and copied.
+ * @param sql_length The length of `sql` in bytes. `sql` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_insert_cast_set_expression(duckdb_v2_vcatalog_insert_cast_info_handle info, const char *sql,
+                                              idx_t sql_length, duckdb_v2_error_info_handle *err);
 #endif
 
 /* --- Struct definitions for vcatalog_modify --- */

@@ -53,6 +53,7 @@ add_library(
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_virtual_catalog_modify.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_virtual_catalog_parallel_modify.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_virtual_catalog_write_files.cpp
+  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_virtual_catalog_insert_cast.cpp
 )
 # The tests also call the V2 C API directly, the unstable functions included.
 target_compile_definitions(test_cpp_api PRIVATE DUCKDB_V2_API_ALLOW_UNSTABLE=1)
