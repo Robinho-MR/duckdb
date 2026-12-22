@@ -980,8 +980,9 @@ functions:
 
       The callback resolves the name with `[[vcatalog_table_find_set_entry]]`, or leaves it unresolved when the schema
       has no such table or view. As for schemas, DuckDB keeps nothing between calls, so keep the callback fast. DuckDB
-      finds functions and macros through the callbacks of the vcatalog_function module. Without a table find callback,
-      no table or view of a database of the type can be resolved by name.
+      finds functions and macros through the callbacks of the vcatalog_function module, and types through those of the
+      vcatalog_type module. Without a table find callback, no table or view of a database of the type can be resolved by
+      name.
     parameters:
       vcatalog:
         type: vcatalog

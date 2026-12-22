@@ -26267,8 +26267,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_schema_list_callback(
  *
  * The callback resolves the name with `duckdb_v2_vcatalog_table_find_set_entry()`, or leaves it unresolved when the
  * schema has no such table or view. As for schemas, DuckDB keeps nothing between calls, so keep the callback fast.
- * DuckDB finds functions and macros through the callbacks of the vcatalog_function module. Without a table find
- * callback, no table or view of a database of the type can be resolved by name.
+ * DuckDB finds functions and macros through the callbacks of the vcatalog_function module, and types through those of
+ * the vcatalog_type module. Without a table find callback, no table or view of a database of the type can be resolved
+ * by name.
  *
  * history:
  * - unstable: v2.1.0
@@ -31552,6 +31553,199 @@ duckdb_v2_vcatalog_query_pushdown_get_sql(duckdb_v2_vcatalog_query_pushdown_info
 #endif
 
 /* --- Struct definitions for vcatalog_pushdown --- */
+
+/* ============================================================================
+ * MODULE: vcatalog_type
+ * ============================================================================ */
+
+/* --- Enums for vcatalog_type --- */
+
+/* --- Struct forward declarations for vcatalog_type --- */
+
+/* --- Types for vcatalog_type --- */
+
+/*!
+ * A borrowed opaque handle to a request to find a type of a schema by name, received by the type find callback and
+ * valid only for the duration of that call. It reports the type found.
+ */
+typedef struct _duckdb_v2_vcatalog_type_find_info {
+	void *internal_ptr;
+} * duckdb_v2_vcatalog_type_find_info_handle;
+
+/*!
+ * A borrowed opaque handle to the listing of the types of a schema, received by the type list callback and valid only
+ * for the duration of that call. It receives the types.
+ */
+typedef struct _duckdb_v2_vcatalog_type_list_info {
+	void *internal_ptr;
+} * duckdb_v2_vcatalog_type_list_info_handle;
+
+/* --- Constants for vcatalog_type --- */
+
+/* --- Function pointer typedefs for vcatalog_type --- */
+
+typedef void (*duckdb_v2_vcatalog_type_find_callback_fn)(duckdb_v2_vcatalog_type_find_info_handle info,
+                                                         duckdb_v2_vcatalog_database_handle database,
+                                                         duckdb_v2_vcatalog_transaction_handle transaction,
+                                                         duckdb_v2_vcatalog_schema_handle schema, const char *name,
+                                                         idx_t name_length, duckdb_v2_context_handle context,
+                                                         duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_vcatalog_type_list_callback_fn)(duckdb_v2_vcatalog_type_list_info_handle info,
+                                                         duckdb_v2_vcatalog_database_handle database,
+                                                         duckdb_v2_vcatalog_transaction_handle transaction,
+                                                         duckdb_v2_vcatalog_schema_handle schema,
+                                                         duckdb_v2_context_handle context,
+                                                         duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_vcatalog_type_create_callback_fn)(
+    duckdb_v2_vcatalog_entry_create_info_handle info, duckdb_v2_logical_type_handle type,
+    duckdb_v2_vcatalog_database_handle database, duckdb_v2_vcatalog_transaction_handle transaction,
+    duckdb_v2_vcatalog_schema_handle schema, duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_vcatalog_type_drop_callback_fn)(duckdb_v2_vcatalog_entry_drop_info_handle info,
+                                                         duckdb_v2_vcatalog_database_handle database,
+                                                         duckdb_v2_vcatalog_transaction_handle transaction,
+                                                         duckdb_v2_vcatalog_schema_handle schema, const char *name,
+                                                         idx_t name_length, duckdb_v2_context_handle context,
+                                                         duckdb_v2_error_info_handle *err);
+
+/* --- Functions for vcatalog_type --- */
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional type find callback of the vcatalog, invoked whenever DuckDB resolves the name of a type in a schema
+ * of a database of its type: e.g. for `CAST(x AS v.main.mood)`, a column of that type in `CREATE TABLE`, or an
+ * unqualified type name while the schema is on the search path.
+ *
+ * The callback resolves the name with `duckdb_v2_vcatalog_type_find_set_type()`, or leaves it unresolved when the
+ * schema has no such type. DuckDB keeps what was found until the end of the transaction, and asks again for every
+ * statement. Without a type find callback, no type of a database of the type can be resolved.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_type_find_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_type_find_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional type list callback of the vcatalog, invoked whenever DuckDB lists the types of a schema of a
+ * database of its type: e.g. for `duckdb_types()`. The callback adds every type of the schema with
+ * `duckdb_v2_vcatalog_type_list_add_type()`. Without a type list callback, the schemas of a database of the type list
+ * no types.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_type_list_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_type_list_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional type create callback of the vcatalog, invoked for `CREATE TYPE` in a schema of a database of its
+ * type. The name of the type is read with `duckdb_v2_vcatalog_entry_create_get_name()`. `IF NOT EXISTS` and `OR
+ * REPLACE` are resolved through the find callback before the callback is invoked: an existing type is dropped through
+ * the type drop callback first, or kept. Once the callback returns, the type is known by its name for the rest of the
+ * statement. Without a type create callback, `CREATE TYPE` fails in a database of the type.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_type_create_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_type_create_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional type drop callback of the vcatalog, invoked for `DROP TYPE` of a type of a database of its type,
+ * and when `CREATE OR REPLACE TYPE` replaces one. DuckDB has found the type through the find callback before; with `IF
+ * EXISTS`, a type that is not found is not dropped. Whether the drop cascades is read with
+ * `duckdb_v2_vcatalog_entry_drop_is_cascade()`. Without a type drop callback, `DROP TYPE` fails in a database of the
+ * type.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_type_drop_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_type_drop_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reports the logical type the name refers to. The type must be fully defined. It is borrowed and copied, so the caller
+ * keeps ownership and may destroy it as soon as this returns. Calling this again replaces what was reported before. If
+ * the callback reports none, nothing is found.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The find info handle.
+ * @param type The logical type the name resolves to. Borrowed and copied.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_type_find_set_type(duckdb_v2_vcatalog_type_find_info_handle info,
+                                                                   duckdb_v2_logical_type_handle type,
+                                                                   duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Adds a type of the schema to the listing. The name and the type are borrowed and copied. DuckDB visits the types in
+ * the order they were added, once the callback has returned; a name added twice is visited once, with the type it was
+ * added with first.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The list info handle.
+ * @param name The name of the type. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param type The logical type the name stands for. Borrowed and copied.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_type_list_add_type(duckdb_v2_vcatalog_type_list_info_handle info,
+                                                                   const char *name, idx_t name_length,
+                                                                   duckdb_v2_logical_type_handle type,
+                                                                   duckdb_v2_error_info_handle *err);
+#endif
+
+/* --- Struct definitions for vcatalog_type --- */
 
 #ifdef __cplusplus
 }
