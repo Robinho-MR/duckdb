@@ -4386,6 +4386,36 @@ static vector<idx_t> TrailingColumns(const PhysicalOperator &plan, idx_t count) 
 	return result;
 }
 
+//! Projects the values an UPDATE assigns with a computed expression after the columns of `plan`, as a MERGE INTO
+//! action does, and returns where each assigned value is
+static PhysicalOperator &ProjectAssignedValues(PhysicalPlanGenerator &planner, PhysicalOperator &plan,
+                                               vector<unique_ptr<Expression>> &expressions, vector<idx_t> &positions) {
+	auto &types = plan.GetTypes();
+	vector<unique_ptr<Expression>> select_list;
+	for (idx_t i = 0; i < types.size(); i++) {
+		select_list.push_back(make_uniq<BoundReferenceExpression>(types[i], i));
+	}
+	for (auto &expr : expressions) {
+		if (expr->GetExpressionType() == ExpressionType::BOUND_REF) {
+			positions.push_back(expr->Cast<BoundReferenceExpression>().Index());
+			continue;
+		}
+		positions.push_back(select_list.size());
+		select_list.push_back(std::move(expr));
+	}
+	if (select_list.size() == types.size()) {
+		return plan;
+	}
+	vector<LogicalType> projected_types;
+	for (auto &expr : select_list) {
+		projected_types.push_back(expr->GetReturnType());
+	}
+	auto &projection = planner.Make<PhysicalProjection>(std::move(projected_types), std::move(select_list),
+	                                                    plan.estimated_cardinality);
+	projection.children.push_back(plan);
+	return projection;
+}
+
 PhysicalOperator &CV2VirtualCatalog::PlanInsert(ClientContext &context, PhysicalPlanGenerator &planner,
                                                 LogicalInsert &op, optional_ptr<PhysicalOperator> plan) {
 	CheckModifiable("INSERT");
@@ -4530,18 +4560,14 @@ PhysicalOperator &CV2VirtualCatalog::PlanUpdate(ClientContext &context, Physical
 	        .Cast<PhysicalVCatalogModify>();
 	result.table = table;
 	SetReturning(result, op.return_chunk);
-	for (idx_t i = 0; i < op.expressions.size(); i++) {
-		auto &expr = *op.expressions[i];
-		// The binder projects every assigned value, defaults included
-		if (expr.GetExpressionType() != ExpressionType::BOUND_REF) {
-			throw InternalException("UPDATE of a vcatalog table assigns an expression that is not a reference");
-		}
-		result.columns.push_back(table.GetColumns().GetColumn(op.columns[i]).Logical().index);
-		result.source_columns.push_back(expr.Cast<BoundReferenceExpression>().Index());
+	for (auto &column : op.columns) {
+		result.columns.push_back(table.GetColumns().GetColumn(column).Logical().index);
 	}
 	// The binder appends the row identity as the last columns, with the values the scan read
 	result.identity_columns = TrailingColumns(plan, table.GetRowIdColumns().size());
-	result.children.push_back(VerifyNotNull(planner, table, plan, result.columns, result.source_columns));
+	// The binder projects the assigned values; an insert cast computes the value written from one
+	auto &input = ProjectAssignedValues(planner, plan, op.expressions, result.source_columns);
+	result.children.push_back(VerifyNotNull(planner, table, input, result.columns, result.source_columns));
 	return result;
 }
 
