@@ -67,6 +67,17 @@ public:
 	}
 };
 
+//! Declares an insert cast but does not bind it
+class UnboundCastTable final : public VirtualTableEntry {
+public:
+	UnboundCastTable(VirtualSchemaEntry &schema, const VirtualTableInfo &info) : VirtualTableEntry(schema, info) {
+	}
+
+	std::unique_ptr<VirtualTableModification> BeginModification(ModifyBeginInput &) override {
+		return std::make_unique<CastModification>();
+	}
+};
+
 class CastTransaction final : public VirtualCatalogTransaction {
 public:
 	void Commit() override {
@@ -82,14 +93,19 @@ public:
 	CastSchema(CastDatabase &database, std::string_view name);
 
 	VirtualCatalogEntry *FindTable(TableFindInput &input) override {
+		if (input.GetName() == "unbound") {
+			return unbound.get();
+		}
 		return input.GetName() == "t" ? table.get() : nullptr;
 	}
 
 	void ListTables(TableListInput &input) override {
 		input.Add(*table);
+		input.Add(*unbound);
 	}
 
 	std::unique_ptr<CastTable> table;
+	std::unique_ptr<UnboundCastTable> unbound;
 };
 
 void CastScanExec(TableFunction::ExecInput &) {
@@ -108,6 +124,11 @@ public:
 		info.SetRowId();
 		info.SetScanFunction(scan);
 		main.table = std::make_unique<CastTable>(main, info);
+		VirtualTableInfo unbound_info("unbound");
+		unbound_info.AddColumn("s", factory.ParseType("STRUCT(a INTEGER, b INTEGER)"));
+		unbound_info.SetColumnInsertCast(0);
+		unbound_info.SetScanFunction(scan);
+		main.unbound = std::make_unique<UnboundCastTable>(main, unbound_info);
 	}
 
 	static TableFunction MakeScan(Factory &factory) {
@@ -159,4 +180,8 @@ TEST_CASE("Stable C++API: virtual catalog insert casts", "[cpp_api][cpp_api_vcat
 	REQUIRE(cast_observed.casts.empty());
 	REQUIRE(cast_observed.rows == std::vector<std::string> {"4|{'a': 0, 'b': 7}"});
 	REQUIRE(cast_observed.parse_checked);
+	// A table that declares an insert cast without implementing BindInsertCast fails the statement
+	REQUIRE_THROWS_WITH(conn.Execute("INSERT INTO db.unbound VALUES ({'a': 1, 'b': 2})").Drain(),
+	                    Catch::Contains("The column s of the table unbound has an insert cast, but the table does not "
+	                                    "implement BindInsertCast"));
 }
