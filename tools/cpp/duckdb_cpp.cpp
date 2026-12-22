@@ -6562,6 +6562,13 @@ void *TableFunction::InitLocalInput::GetGlobalStateInternal() const {
 	return RequireGlobalState(global_state);
 }
 
+void *TableFunction::InitLocalInput::GetPreviousLocalStateInternal() const {
+	void *previous = nullptr;
+	CheckedAPICall(duckdb_v2_data_source_init_local_get_previous_local_state,
+	               static_cast<duckdb_v2_data_source_init_local_info_handle>(args), &previous);
+	return previous;
+}
+
 void *TableFunction::InitLocalInput::GetUserDataInternal() const {
 	void *user_data = nullptr;
 	CheckedAPICall(duckdb_v2_data_source_init_local_get_user_data,
