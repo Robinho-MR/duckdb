@@ -1628,6 +1628,7 @@ struct {
 	DUCKDB_V2_ERROR second_replacement_rc = DUCKDB_V2_ERROR_NONE;
 	DUCKDB_V2_ERROR after_call_rc = DUCKDB_V2_ERROR_NONE;
 	DUCKDB_V2_ERROR bad_index_rc = DUCKDB_V2_ERROR_NONE;
+	DUCKDB_V2_ERROR wildcard_rc = DUCKDB_V2_ERROR_NONE;
 } replace_probe;
 
 // c_fold(a): a constant selector 1 folds the call to the INTEGER 42, 2 to the VARCHAR 'folded'; otherwise it runs
@@ -1676,6 +1677,13 @@ void WidenBind(duckdb_v2_function_bind_info_handle, duckdb_v2_scalar_function_bi
 	duckdb_v2_error_info_handle bad_err = nullptr;
 	replace_probe.bad_index_rc = duckdb_v2_scalar_function_bind_replace_with_cast(result, 2, bigint, &bad_err);
 	duckdb_v2_error_info_destroy(&bad_err);
+	duckdb_v2_logical_type_handle wildcard = nullptr;
+	if (duckdb_v2_factory_create_wildcard_type(factory, DUCKDB_V2_LOGICAL_TYPE_ID_DECIMAL, &wildcard, nullptr) ==
+	    DUCKDB_V2_ERROR_NONE) {
+		replace_probe.wildcard_rc = duckdb_v2_scalar_function_bind_replace_with_cast(result, 0, wildcard, &bad_err);
+		duckdb_v2_error_info_destroy(&bad_err);
+		duckdb_v2_logical_type_destroy(&wildcard);
+	}
 	duckdb_v2_scalar_function_bind_replace_with_cast(result, 0, bigint, err);
 	duckdb_v2_logical_type_destroy(&bigint);
 }
@@ -1708,6 +1716,7 @@ TEST_CASE("V2 scalar: a bind replaces the call with a constant or a cast", "[cap
 	REQUIRE(QueryI32(fx.conn, "SELECT (typeof(c_widen(7, 1)) = 'BIGINT')::INTEGER") == 1);
 	REQUIRE(QueryI32(fx.conn, "SELECT c_widen(i::INTEGER, 1)::INTEGER FROM range(5, 6) t(i)") == 5);
 	REQUIRE(replace_probe.bad_index_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(replace_probe.wildcard_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
 
 	// null arguments are refused
 	REQUIRE(duckdb_v2_scalar_function_bind_replace_with_constant(nullptr, nullptr, nullptr) ==

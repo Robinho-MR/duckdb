@@ -970,6 +970,7 @@ DUCKDB_V2_ERROR duckdb_v2_scalar_function_bind_replace_with_cast(duckdb_v2_scala
 		if (target.id() == duckdb::LogicalTypeId::ANY || target.id() == duckdb::LogicalTypeId::INVALID) {
 			throw duckdb::InvalidInputException("A call cannot be replaced with a cast to %s", target.ToString());
 		}
+		duckdb::capiv2::CheckNoWildcardType(target, "the target of a replacement cast");
 		bind_info.CheckNotReplaced();
 		bind_info.replacement_cast = duckdb::make_pair(index, target);
 	});
