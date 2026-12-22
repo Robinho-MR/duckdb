@@ -12006,6 +12006,19 @@ auto VirtualSchemaEntry::TableCreateInput::IsColumnNotNull(idx_t index) const ->
 	return not_null;
 }
 
+auto VirtualSchemaEntry::TableCreateInput::GetColumnCompression(idx_t index) const -> std::optional<std::string_view> {
+	const char *name = nullptr;
+	idx_t name_length = 0;
+	bool present = false;
+	CheckedAPICall(duckdb_v2_vcatalog_table_create_get_column_compression,
+	               static_cast<duckdb_v2_vcatalog_table_create_info_handle>(table_info), index, &name, &name_length,
+	               &present);
+	if (!present) {
+		return std::nullopt;
+	}
+	return std::string_view(name, name_length);
+}
+
 auto VirtualSchemaEntry::TableCreateInput::GetColumnGenerated(idx_t index) const -> std::optional<std::string_view> {
 	const char *sql = nullptr;
 	idx_t sql_length = 0;

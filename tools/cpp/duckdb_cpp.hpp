@@ -10119,6 +10119,9 @@ public:
 		/// The expression of a generated column as SQL text, in DuckDB's dialect; nothing for other columns. DuckDB
 		/// does not compute it: declare the column `ColumnValue::REMOTE_GENERATED` in the table built for it.
 		auto GetColumnGenerated(idx_t index) const -> std::optional<std::string_view>;
+		/// The lower-case name of the compression method of a column (`USING COMPRESSION rle` gives `rle`); nothing
+		/// when the column declares none. DuckDB does not apply it to the table.
+		auto GetColumnCompression(idx_t index) const -> std::optional<std::string_view>;
 		/// How many constraints the table has besides `NOT NULL`.
 		auto GetConstraintCount() const -> idx_t;
 		/// A constraint as SQL text, in DuckDB's dialect, e.g. `PRIMARY KEY(id)`. Borrowed, valid only for the call.
