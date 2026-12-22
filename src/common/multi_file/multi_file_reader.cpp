@@ -306,8 +306,8 @@ static void VerifySchemaDefinitionType(const LogicalType &definition_type, bool 
 	if (fields[1].first != "type") {
 		throw InvalidInputException("'schema' expects the second field of the struct to be called 'type'");
 	}
-	if (fields[1].second.id() != LogicalTypeId::VARCHAR) {
-		throw InvalidInputException("'schema' expects the 'type' field to be of type VARCHAR, not %s",
+	if (fields[1].second.id() != LogicalTypeId::VARCHAR && fields[1].second.id() != LogicalTypeId::TYPE) {
+		throw InvalidInputException("'schema' expects the 'type' field to be of type VARCHAR or TYPE, not %s",
 		                            LogicalTypeIdToString(fields[1].second.id()));
 	}
 	if (fields[2].first != "default_value") {
@@ -377,7 +377,14 @@ static MultiFileColumnDefinition ParseSchemaDefinition(ClientContext &context, c
 	VerifySchemaDefinitionType(column_def.type(), false);
 
 	const auto &children = StructValue::GetChildren(column_def);
-	auto type = TransformStringToLogicalType(StringValue::Get(children[1]), context);
+	auto &type_value = children[1];
+	if (type_value.IsNull()) {
+		throw BinderException("'schema' 'type' cannot be NULL");
+	}
+	// a TYPE is taken as given, a VARCHAR is parsed and bound
+	auto type = type_value.type().id() == LogicalTypeId::TYPE
+	                ? TypeValue::GetType(type_value)
+	                : TransformStringToLogicalType(StringValue::Get(type_value), context);
 	MultiFileColumnDefinition result(StringValue::Get(children[0]), type);
 	result.identifier = map_entry[0];
 	string error_message;

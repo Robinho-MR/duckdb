@@ -388,4 +388,102 @@ TEST_CASE("V2 multi-file function: COPY FROM through a multi-file function", "[c
 	REQUIRE(make_copy("mf_copy_missing", "no_such_reader") != DUCKDB_V2_ERROR_NONE);
 }
 
+// ---------------------------------------------------------------------------
+// The "schema" option of a multi-file reader takes the type of a column as a TYPE value: the type is used as given,
+// without a round trip through its SQL text.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+//! A "schema" entry {name: `name`, type: `type`, default_value: NULL}, keyed by `key`, as a one-entry MAP
+duckdb_v2_value_handle MakeSchemaEntry(duckdb_v2_factory_handle factory, std::string_view key, std::string_view name,
+                                       duckdb_v2_value_handle type) {
+	duckdb_v2_logical_type_handle varchar = nullptr;
+	REQUIRE(duckdb_v2_factory_create_type_from_id(factory, DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR, nullptr, nullptr, nullptr,
+	                                              0, &varchar, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_value_handle default_value = nullptr;
+	REQUIRE(duckdb_v2_value_create_null(factory, varchar, &default_value, nullptr) == DUCKDB_V2_ERROR_NONE);
+	const char *names[] = {"name", "type", "default_value"};
+	const idx_t name_lengths[] = {4, 4, 13};
+	duckdb_v2_value_handle fields[] = {MakeVarcharValue(factory, name), type, default_value};
+	duckdb_v2_value_handle entry = nullptr;
+	REQUIRE(duckdb_v2_value_create_struct(factory, names, name_lengths, fields, 3, &entry, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_value_destroy(&fields[0]);
+	duckdb_v2_value_destroy(&default_value);
+	duckdb_v2_logical_type_handle entry_type = nullptr;
+	REQUIRE(duckdb_v2_value_get_type(entry, &entry_type, nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto key_value = MakeVarcharValue(factory, key);
+	duckdb_v2_value_handle map = nullptr;
+	REQUIRE(duckdb_v2_value_create_map(factory, varchar, entry_type, &key_value, &entry, 1, &map, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_value_destroy(&key_value);
+	duckdb_v2_value_destroy(&entry);
+	duckdb_v2_logical_type_destroy(&entry_type);
+	duckdb_v2_logical_type_destroy(&varchar);
+	return map;
+}
+
+//! Runs `sql` with the single parameter `parameter`, returning the error code of its execution
+DUCKDB_V2_ERROR RunWithParameter(duckdb_v2_connection_handle conn, std::string_view sql,
+                                 duckdb_v2_value_handle parameter) {
+	duckdb_v2_statement_iterator_handle iter = nullptr;
+	REQUIRE(duckdb_v2_parse_sql(conn, sql.data(), sql.size(), true, &iter, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_sql_statement_handle statement = nullptr;
+	REQUIRE(duckdb_v2_statement_iterator_next(iter, &statement, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_statement_iterator_destroy(&iter);
+	duckdb_v2_prepared_statement_handle prepared = nullptr;
+	auto rc = duckdb_v2_prepared_statement_create(conn, statement, false, &prepared, nullptr);
+	duckdb_v2_sql_statement_destroy(&statement);
+	if (rc != DUCKDB_V2_ERROR_NONE) {
+		return rc;
+	}
+	duckdb_v2_result_handle result = nullptr;
+	rc = duckdb_v2_prepared_statement_execute(prepared, nullptr, nullptr, &parameter, 1, &result, nullptr);
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		while (auto chunk = StepChunk(result)) {
+			duckdb_v2_data_chunk_destroy(&chunk);
+		}
+	}
+	duckdb_v2_result_destroy(&result);
+	duckdb_v2_prepared_statement_destroy(&prepared);
+	return rc;
+}
+
+} // namespace
+
+TEST_CASE("V2: a multi-file schema takes a column type as a TYPE value", "[capi_v2][multi_file_function]") {
+	EnvFixture fx;
+	auto path = duckdb::TestCreatePath("v2_multi_file_schema_type.csv");
+	ExecSQL(fx.conn, "COPY (SELECT 12.5 AS a) TO '" + path + "'");
+
+	// DECIMAL(9, 2), built from its parameters
+	duckdb_v2_value_handle params[] = {MakeInt32Value(fx.factory, 9), MakeInt32Value(fx.factory, 2)};
+	duckdb_v2_logical_type_handle decimal = nullptr;
+	REQUIRE(duckdb_v2_factory_create_type_from_id(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_DECIMAL, nullptr, nullptr,
+	                                              params, 2, &decimal, nullptr) == DUCKDB_V2_ERROR_NONE);
+	for (auto &param : params) {
+		duckdb_v2_value_destroy(&param);
+	}
+	duckdb_v2_value_handle type_value = nullptr;
+	REQUIRE(duckdb_v2_value_create_type(fx.factory, decimal, &type_value, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_logical_type_destroy(&decimal);
+	auto schema = MakeSchemaEntry(fx.factory, "a", "id", type_value);
+	duckdb_v2_value_destroy(&type_value);
+
+	REQUIRE(RunWithParameter(fx.conn, "CREATE TABLE t AS SELECT * FROM read_csv('" + path + "', schema = $1)",
+	                         schema) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_value_destroy(&schema);
+	REQUIRE(RunSql(fx.conn, "SELECT CASE WHEN typeof(id) = 'DECIMAL(9,2)' AND id = 12.5 THEN 1 ELSE error('wrong ' || "
+	                        "typeof(id)) END FROM t") == DUCKDB_V2_ERROR_NONE);
+
+	// a type of another kind than VARCHAR or TYPE is refused
+	auto int_value = MakeInt32Value(fx.factory, 1);
+	auto int_schema = MakeSchemaEntry(fx.factory, "a", "id", int_value);
+	duckdb_v2_value_destroy(&int_value);
+	REQUIRE(RunWithParameter(fx.conn, "SELECT * FROM read_csv('" + path + "', schema = $1)", int_schema) !=
+	        DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_value_destroy(&int_schema);
+}
+
 } // namespace test_capi_v2
