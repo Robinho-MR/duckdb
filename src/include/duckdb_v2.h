@@ -3460,6 +3460,73 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_error_info_set_text(duckdb_v2_error_info_
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves how many key-value pairs of extra information an error info carries.
+ *
+ * Some errors come with structured detail besides their text, e.g. an HTTP error with its status code and the response
+ * headers. The pairs are in no particular order; read them with `duckdb_v2_error_info_get_extra_info_at()`.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param info The error info handle to query.
+ * @param out_count Receives the number of pairs.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_error_info_get_extra_info_count(duckdb_v2_error_info_handle info,
+                                                                       idx_t *out_count);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves a key-value pair of extra information of an error info by its position.
+ *
+ * The text of the pair is borrowed: owned by DuckDB and valid until the info is destroyed or the pair is replaced.
+ * Fails with `ERROR_INPUT_OUT_OF_RANGE` when `index` is not below the count.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param info The error info handle to query.
+ * @param index The position of the pair, below `duckdb_v2_error_info_get_extra_info_count()`.
+ * @param out_key Receives a borrowed pointer to the key. Valid until the info handle is destroyed.
+ * @param out_key_length Receives the length of `*out_key` in bytes. `*out_key` is not guaranteed to be null-terminated.
+ * @param out_value Receives a borrowed pointer to the value. Valid until the info handle is destroyed.
+ * @param out_value_length Receives the length of `*out_value` in bytes. `*out_value` is not guaranteed to be
+ * null-terminated.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_error_info_get_extra_info_at(duckdb_v2_error_info_handle info, idx_t index,
+                                                                    const char **out_key, idx_t *out_key_length,
+                                                                    const char **out_value, idx_t *out_value_length);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets a key-value pair of extra information on an error info, replacing the value of an existing key.
+ *
+ * The error that is raised from the info carries the pair: an HTTP error, for example, takes its `status_code`, its
+ * `reason`, its `response_body` and each response header as `header_<name>`. Accepts a `nullptr` info handle, in which
+ * case the call is a no-op and returns ERROR_NONE.
+ *
+ * history:
+ * - unstable: v2.0.0
+ *
+ * @param info The error info handle to set.
+ * @param key The key of the pair.
+ * @param key_length The length of `key` in bytes. `key` need not be null-terminated and may be NULL only when this is
+ * 0.
+ * @param value The value of the pair.
+ * @param value_length The length of `value` in bytes. `value` need not be null-terminated and may be NULL only when
+ * this is 0.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_error_info_set_extra_info(duckdb_v2_error_info_handle info, const char *key,
+                                                                 idx_t key_length, const char *value,
+                                                                 idx_t value_length);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Destroys an error info handle and frees its resources.
  *
  * Null-safe: calling with a null handle, or a null pointer-to-handle, is a no-op and returns ERROR_NONE. On return

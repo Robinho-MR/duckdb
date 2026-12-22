@@ -54,6 +54,48 @@ DUCKDB_V2_ERROR duckdb_v2_error_info_set_code(duckdb_v2_error_info_handle info, 
 	return DUCKDB_V2_ERROR_NONE;
 }
 
+DUCKDB_V2_ERROR duckdb_v2_error_info_get_extra_info_count(duckdb_v2_error_info_handle info, idx_t *out_count) {
+	if (!info || !out_count) {
+		return DUCKDB_V2_ERROR_INPUT_INVALID;
+	}
+	*out_count = Convert(info)->extra_info.size();
+	return DUCKDB_V2_ERROR_NONE;
+}
+
+DUCKDB_V2_ERROR duckdb_v2_error_info_get_extra_info_at(duckdb_v2_error_info_handle info, idx_t index,
+                                                       const char **out_key, idx_t *out_key_length,
+                                                       const char **out_value, idx_t *out_value_length) {
+	if (!info || !out_key || !out_key_length || !out_value || !out_value_length) {
+		return DUCKDB_V2_ERROR_INPUT_INVALID;
+	}
+	const auto &extra_info = Convert(info)->extra_info;
+	if (index >= extra_info.size()) {
+		return DUCKDB_V2_ERROR_INPUT_OUT_OF_RANGE;
+	}
+	auto entry = extra_info.begin();
+	std::advance(entry, index);
+	SetStringOut(out_key, out_key_length, entry->first);
+	SetStringOut(out_value, out_value_length, entry->second);
+	return DUCKDB_V2_ERROR_NONE;
+}
+
+DUCKDB_V2_ERROR duckdb_v2_error_info_set_extra_info(duckdb_v2_error_info_handle info, const char *key, idx_t key_length,
+                                                    const char *value, idx_t value_length) {
+	if (!info) {
+		return DUCKDB_V2_ERROR_NONE;
+	}
+	if (IsNullArgument(key, key_length) || IsNullArgument(value, value_length)) {
+		return DUCKDB_V2_ERROR_INPUT_INVALID;
+	}
+	try {
+		Convert(info)->extra_info[duckdb::string(Convert(key, key_length))] =
+		    duckdb::string(Convert(value, value_length));
+	} catch (const std::bad_alloc &) {
+		return DUCKDB_V2_ERROR_RESOURCE_OUT_OF_MEMORY;
+	}
+	return DUCKDB_V2_ERROR_NONE;
+}
+
 DUCKDB_V2_ERROR duckdb_v2_error_info_destroy(duckdb_v2_error_info_handle *info) {
 	if (info && *info) {
 		delete Convert(*info);
