@@ -660,6 +660,12 @@ void ParquetScanInitLocal(TableFunction::InitLocalInput &input) {
 	auto &bind_data = input.GetBindData<ParquetScanBindData>();
 	auto &global = input.GetGlobalState<ParquetScanGlobalState>();
 	ParquetScanLocalState state(bind_data.path);
+	// how selective the predicates looked carries over from the file this scan slot read before
+	if (auto previous = input.TryGetPreviousLocalState<ParquetScanLocalState>()) {
+		const bool open_ran = previous->row_group_open && previous->filter_ran;
+		state.row_groups_executed = previous->row_groups_executed + (open_ran ? 1 : 0);
+		state.row_groups_with_matches = previous->row_groups_with_matches + (open_ran && previous->had_match ? 1 : 0);
+	}
 	for (auto column_id : global.column_ids) {
 		if (TableFunction::IsVirtualColumn(column_id)) {
 			state.readers.push_back(nullptr);
