@@ -2946,7 +2946,7 @@ unique_ptr<Expression> CV2VCatalogTable::GetWriteExpressionForColumn(ClientConte
 	auto index = binder->GenerateTableIndex();
 	binder->bind_context.AddGenericBinding(index, name, {Identifier(CV2_INSERT_CAST_INPUT)}, {input_type});
 	RelationBinder expression_binder(*binder, context, "an insert cast");
-	auto expression = expression_binder.Bind(info.expression);
+	auto expression = expression_binder.Bind(*info.expression);
 	if (expression->HasParameter()) {
 		throw BinderException("The insert cast of the column %s cannot use parameters: %s", column.Name(),
 		                      expression->ToString());

@@ -80,9 +80,9 @@ public:
 
 class CastTransaction final : public VirtualCatalogTransaction {
 public:
-	void Commit() override {
+	void Commit(Context &) override {
 	}
-	void Rollback() override {
+	void Rollback(Context &) override {
 	}
 };
 
@@ -163,7 +163,8 @@ TEST_CASE("Stable C++API: virtual catalog insert casts", "[cpp_api][cpp_api_vcat
 	cast_observed = CastObserved();
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
-	conn.Register(VirtualCatalog::Create<CastDatabase>(conn.GetFactory(), "vcast"));
+	auto catalog = VirtualCatalog::Create<CastDatabase>(conn.GetFactory(), "vcast");
+	conn.Register(catalog);
 	conn.Execute("ATTACH 'x' AS db (TYPE vcast)").Drain();
 
 	conn.Execute("INSERT INTO db.t VALUES (1, {'a': 2}), (2, NULL)").Drain();
