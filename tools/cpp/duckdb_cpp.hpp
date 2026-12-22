@@ -1216,17 +1216,17 @@ public:
 	/// @return A streaming result. Execution is deferred until the result is read; binding errors throw here.
 	/// @throws Exception While an earlier result on the connection is still live. A failed execution leaves the
 	/// prepared statement usable.
-	auto Execute(const Value *parameters, idx_t parameter_count) -> QueryResult;
+	[[nodiscard]] auto Execute(const Value *parameters, idx_t parameter_count) -> QueryResult;
 
 	/// Executes a statement that takes no parameters.
-	auto Execute() -> QueryResult;
+	[[nodiscard]] auto Execute() -> QueryResult;
 
 	/// `std::vector` overload of the positional-parameter `Execute`.
-	auto Execute(const std::vector<Value> &parameters) -> QueryResult;
+	[[nodiscard]] auto Execute(const std::vector<Value> &parameters) -> QueryResult;
 
 	/// Executes with named parameters.
 	/// @param parameters One binding per parameter; each binds to $name, or positionally when its name is empty.
-	auto Execute(const std::vector<NamedParam> &parameters) -> QueryResult;
+	[[nodiscard]] auto Execute(const std::vector<NamedParam> &parameters) -> QueryResult;
 
 	/// Executes like the positional-parameter `Execute`, into a result that produces Arrow arrays.
 	/// @param parameters Values for the statement's parameters, bound positionally. Not consumed.
@@ -1235,16 +1235,16 @@ public:
 	/// @return A streaming Arrow result. Execution is deferred until the result is read; binding errors throw here.
 	/// @throws Exception While an earlier result on the connection is still live, in either format. A failed
 	/// execution leaves the prepared statement usable.
-	auto Execute(const Value *parameters, idx_t parameter_count, ArrowFormat format) -> ArrowResult;
+	[[nodiscard]] auto Execute(const Value *parameters, idx_t parameter_count, ArrowFormat format) -> ArrowResult;
 
 	/// The Arrow form of a statement that takes no parameters.
-	auto Execute(ArrowFormat format) -> ArrowResult;
+	[[nodiscard]] auto Execute(ArrowFormat format) -> ArrowResult;
 
 	/// `std::vector` overload of the positional-parameter Arrow `Execute`.
-	auto Execute(const std::vector<Value> &parameters, ArrowFormat format) -> ArrowResult;
+	[[nodiscard]] auto Execute(const std::vector<Value> &parameters, ArrowFormat format) -> ArrowResult;
 
 	/// The Arrow form of the named-parameter `Execute`.
-	auto Execute(const std::vector<NamedParam> &parameters, ArrowFormat format) -> ArrowResult;
+	[[nodiscard]] auto Execute(const std::vector<NamedParam> &parameters, ArrowFormat format) -> ArrowResult;
 
 	/// Whether executions reuse the plan built at prepare time, rather than re-binding each time and being no
 	/// faster than `Connection::Execute`. A static property of the built plan; see the C API's
@@ -1254,7 +1254,8 @@ public:
 private:
 	explicit PreparedStatement(void *impl);
 
-	auto ExecuteArrowNamed(const NamedParam *parameters, idx_t parameter_count, ArrowFormat format) -> ArrowResult;
+	[[nodiscard]] auto ExecuteArrowNamed(const NamedParam *parameters, idx_t parameter_count, ArrowFormat format)
+	    -> ArrowResult;
 };
 
 //----------------------------------------------------------------------------------------------------------------------
@@ -1426,24 +1427,25 @@ public:
 	/// @param parameter_count How many values `parameters` points at.
 	/// @return A streaming result. Execution is deferred until the result is read; binding errors throw here.
 	/// @throws Exception While an earlier result on this connection is still live.
-	auto Execute(const SqlStatement &statement, const Value *parameters, idx_t parameter_count) -> QueryResult;
+	[[nodiscard]] auto Execute(const SqlStatement &statement, const Value *parameters, idx_t parameter_count)
+	    -> QueryResult;
 
 	/// Executes a statement that takes no parameters.
-	auto Execute(const SqlStatement &statement) -> QueryResult;
+	[[nodiscard]] auto Execute(const SqlStatement &statement) -> QueryResult;
 
 	/// `std::vector` overload of the positional-parameter `Execute`.
-	auto Execute(const SqlStatement &statement, const std::vector<Value> &parameters) -> QueryResult;
+	[[nodiscard]] auto Execute(const SqlStatement &statement, const std::vector<Value> &parameters) -> QueryResult;
 
 	/// Executes a statement with named parameters.
 	/// @param statement The statement to execute.
 	/// @param parameters One binding per parameter; each binds to $name, or positionally when its name is empty. A
 	/// statement cannot mix named and positional parameters.
-	auto Execute(const SqlStatement &statement, const std::vector<NamedParam> &parameters) -> QueryResult;
+	[[nodiscard]] auto Execute(const SqlStatement &statement, const std::vector<NamedParam> &parameters) -> QueryResult;
 
 	/// Parses and executes a single SQL statement in one call.
 	/// @param sql Exactly one SQL statement. Use `ParseSQL` for multi-statement input.
 	/// @throws InvalidInputException When `sql` does not hold exactly one statement.
-	auto Execute(const std::string &sql) -> QueryResult;
+	[[nodiscard]] auto Execute(const std::string &sql) -> QueryResult;
 
 	/// Executes a statement like `Execute`, into a result that produces Arrow arrays instead of `DataChunk`s.
 	/// @param statement The statement to execute. Not consumed, so it can be executed again.
@@ -1452,26 +1454,26 @@ public:
 	/// @param format The Arrow format options, chiefly the rows-per-array cap.
 	/// @return A streaming Arrow result. Execution is deferred until the result is read; binding errors throw here.
 	/// @throws Exception While an earlier result on this connection is still live, in either format.
-	auto Execute(const SqlStatement &statement, const Value *parameters, idx_t parameter_count, ArrowFormat format)
-	    -> ArrowResult;
+	[[nodiscard]] auto Execute(const SqlStatement &statement, const Value *parameters, idx_t parameter_count,
+	                           ArrowFormat format) -> ArrowResult;
 
 	/// The Arrow form of a statement that takes no parameters.
-	auto Execute(const SqlStatement &statement, ArrowFormat format) -> ArrowResult;
+	[[nodiscard]] auto Execute(const SqlStatement &statement, ArrowFormat format) -> ArrowResult;
 
 	/// `std::vector` overload of the positional-parameter Arrow `Execute`.
-	auto Execute(const SqlStatement &statement, const std::vector<Value> &parameters, ArrowFormat format)
+	[[nodiscard]] auto Execute(const SqlStatement &statement, const std::vector<Value> &parameters, ArrowFormat format)
 	    -> ArrowResult;
 
 	/// The Arrow form of the named-parameter `Execute`.
 	/// @param parameters One binding per parameter; each binds to $name, or positionally when its name is empty. A
 	/// statement cannot mix named and positional parameters.
-	auto Execute(const SqlStatement &statement, const std::vector<NamedParam> &parameters, ArrowFormat format)
-	    -> ArrowResult;
+	[[nodiscard]] auto Execute(const SqlStatement &statement, const std::vector<NamedParam> &parameters,
+	                           ArrowFormat format) -> ArrowResult;
 
 	/// Parses and executes a single SQL statement in one call, into a result that produces Arrow arrays.
 	/// @param sql Exactly one SQL statement. Use `ParseSQL` for multi-statement input.
 	/// @throws InvalidInputException When `sql` does not hold exactly one statement.
-	auto Execute(const std::string &sql, ArrowFormat format) -> ArrowResult;
+	[[nodiscard]] auto Execute(const std::string &sql, ArrowFormat format) -> ArrowResult;
 
 	/// Binds a statement without executing it, borrowing it rather than consuming it.
 	/// @param statement The statement to bind.
@@ -1538,8 +1540,8 @@ private:
 	Factory factory;
 	Config config;
 
-	auto ExecuteArrowNamed(const SqlStatement &statement, const NamedParam *parameters, idx_t parameter_count,
-	                       ArrowFormat format) -> ArrowResult;
+	[[nodiscard]] auto ExecuteArrowNamed(const SqlStatement &statement, const NamedParam *parameters,
+	                                     idx_t parameter_count, ArrowFormat format) -> ArrowResult;
 
 	bool owned = false; // TODO: This should be fixed C++ side
 };
