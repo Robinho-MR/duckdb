@@ -2331,6 +2331,12 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_factory_create_type_with_crs)
+	(duckdb_v2_factory_handle factory, DUCKDB_V2_LOGICAL_TYPE_ID type_id, const char *crs, idx_t crs_length,
+	 duckdb_v2_logical_type_handle *out_type, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_logical_type_get_crs_identifier)
+	(duckdb_v2_logical_type_handle type, const char **out_identifier, idx_t *out_identifier_length, bool *present,
+	 duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5298,6 +5304,12 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_get_expected_column_type                                                         \
 	duckdb_ext_api.duckdb_v2_table_function_bind_get_expected_column_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_factory_create_type_with_crs duckdb_ext_api.duckdb_v2_factory_create_type_with_crs
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_logical_type_get_crs_identifier duckdb_ext_api.duckdb_v2_logical_type_get_crs_identifier
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

@@ -771,3 +771,29 @@ TEST_CASE("Stable C++API: a value cast to VARIANT converts back to the value", "
 	REQUIRE(list.GetLogicalType().GetListChildType().GetTypeId() == LogicalTypeId::VARCHAR);
 	REQUIRE(list.GetChildCount() == 2);
 }
+
+TEST_CASE("Stable C++API: CreateTypeWithCrs keeps the coordinate system as given", "[cpp_api][types_values][crs]") {
+	using namespace duckdb::cxx;
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	// SQL binding refuses a coordinate system no extension identifies
+	REQUIRE_THROWS(factory.ParseType("GEOMETRY('srid:4326')"));
+	auto unknown = factory.CreateTypeWithCrs(LogicalTypeId::GEOMETRY, "srid:4326");
+	REQUIRE(unknown.GetTypeId() == LogicalTypeId::GEOMETRY);
+	REQUIRE(unknown.GetCrsIdentifier() == std::optional<std::string_view>("srid:4326"));
+	REQUIRE(unknown.GetParam(0).GetValue().Get<varchar_t>().view() == "srid:4326");
+
+	auto crs84 = factory.CreateTypeWithCrs(LogicalTypeId::GEOMETRY, "OGC:CRS84");
+	REQUIRE(crs84 == factory.ParseType("GEOMETRY('OGC:CRS84')"));
+
+	auto plain = factory.CreateTypeWithCrs(LogicalTypeId::GEOGRAPHY, "");
+	REQUIRE(plain == factory.ParseType("GEOGRAPHY"));
+	REQUIRE(!plain.GetCrsIdentifier());
+
+	REQUIRE_THROWS_MATCHES(factory.CreateTypeWithCrs(LogicalTypeId::VARCHAR, "EPSG:4326"), Exception,
+	                       HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
+	REQUIRE_THROWS_MATCHES(factory.ParseType("VARCHAR").GetCrsIdentifier(), Exception,
+	                       HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
+}
