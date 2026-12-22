@@ -187,8 +187,8 @@ unique_ptr<LogicalOperator> Binder::ResolveInputProjection(LogicalInsert &insert
 		}
 		auto &original_type = source_types[mapped_index];
 		auto source_binding = source_bindings[mapped_index];
-		auto expression = table.GetDefaultExpressionForColumn(context, original_type, col.Type(), source_binding,
-		                                                      *insert.bound_defaults[storage_idx]);
+		auto expression = table.GetWriteExpressionForColumn(context, col, original_type, source_binding,
+		                                                    *insert.bound_defaults[storage_idx]);
 		if (!expression->HasQueryLocation() && root->type == LogicalOperatorType::LOGICAL_PROJECTION) {
 			expression->SetQueryLocation(root->expressions[mapped_index]->GetQueryLocation());
 		}

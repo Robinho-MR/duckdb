@@ -3831,6 +3831,46 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_table_create_get_column_compression:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Retrieves the compression method a column of the table being created is declared with (`USING COMPRESSION`), as
+      the lower-case name of the method, e.g. `rle`, `bitpacking` or `uncompressed`; the names are those of
+      `USING COMPRESSION` and of the `force_compression` setting. Fails if the index is out of bounds. A column declared
+      without one has none: `present` then receives false and `name` is left untouched. DuckDB does not apply the method
+      to a vcatalog table: a backing store that cannot honour it typically refuses the table. The name is borrowed and
+      valid only for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_table_create_info
+        description: The table create info handle.
+      index:
+        type: idx
+        description: The index of the column.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the name of the method. Valid only for the duration of the callback.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      present:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the column is declared with a compression method.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_table_create_get_constraint_count:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-11-10"]

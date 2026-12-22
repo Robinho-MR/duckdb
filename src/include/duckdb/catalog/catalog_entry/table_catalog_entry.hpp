@@ -167,6 +167,10 @@ public:
 	virtual unique_ptr<Expression> GetDefaultExpressionForColumn(ClientContext &context, const LogicalType &input_type,
 	                                                             const LogicalType &result_type, ColumnBinding binding,
 	                                                             const Expression &constant_value) const;
+	//! The column-aware form of GetDefaultExpressionForColumn, which stays for compatibility and is what this calls
+	virtual unique_ptr<Expression> GetWriteExpressionForColumn(ClientContext &context, const ColumnDefinition &column,
+	                                                           const LogicalType &input_type, ColumnBinding binding,
+	                                                           const Expression &default_value) const;
 
 	//! Returns the virtual columns for this table
 	virtual virtual_column_map_t GetVirtualColumns() const;
