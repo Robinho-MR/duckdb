@@ -2897,6 +2897,12 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_begin_get_statement_type)
 	(duckdb_v2_vcatalog_table_modify_begin_info_handle info, DUCKDB_V2_STATEMENT_TYPE *statement_type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_factory_create_type_with_crs)
+	(duckdb_v2_factory_handle factory, DUCKDB_V2_LOGICAL_TYPE_ID type_id, const char *crs, idx_t crs_length,
+	 duckdb_v2_logical_type_handle *out_type, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_logical_type_get_crs_identifier)
+	(duckdb_v2_logical_type_handle type, const char **out_identifier, idx_t *out_identifier_length, bool *present,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_schema_find_is_ddl)
 	(duckdb_v2_vcatalog_schema_find_info_handle info, bool *is_ddl, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_validates_alterations)
@@ -6593,6 +6599,12 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_table_modify_begin_get_statement_type                                                       \
 	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_begin_get_statement_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_factory_create_type_with_crs duckdb_ext_api.duckdb_v2_factory_create_type_with_crs
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_logical_type_get_crs_identifier duckdb_ext_api.duckdb_v2_logical_type_get_crs_identifier
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_schema_find_is_ddl duckdb_ext_api.duckdb_v2_vcatalog_schema_find_is_ddl

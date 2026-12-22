@@ -16535,6 +16535,67 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_factory_create_common_type(duckdb_v2_fact
                                                                   duckdb_v2_error_info_handle *err);
 #endif
 
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates a GEOMETRY or GEOGRAPHY type with the given coordinate reference system.
+ *
+ * The definition is kept as given, e.g. an `AUTH:CODE` such as `EPSG:4326`, an `SRID:` code, PROJJSON or WKT2: it is
+ * parsed for its kind, but neither the catalog nor an extension is asked to identify it, so a coordinate system DuckDB
+ * does not know is kept rather than refused. This differs from `factory_create_type_from_id` and
+ * `factory_create_type_from_text`, which bind the coordinate system as SQL does and fail for one that no extension
+ * identifies (unless `ignore_unknown_crs` is set, which drops it). Useful to keep the coordinate system a file or
+ * catalog declares. A NULL or empty definition gives the type without a coordinate system. Works with any factory.
+ *
+ * Returns ERROR_INPUT_INVALID for any type id other than GEOMETRY and GEOGRAPHY.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param factory The factory to create the type with.
+ * @param type_id GEOMETRY or GEOGRAPHY.
+ * @param crs The definition of the coordinate reference system. Borrowed and copied.
+ * @param crs_length The length of `crs` in bytes. `crs` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param out_type Receives the new logical type handle.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via error_info_destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_factory_create_type_with_crs(duckdb_v2_factory_handle factory,
+                                                                    DUCKDB_V2_LOGICAL_TYPE_ID type_id, const char *crs,
+                                                                    idx_t crs_length,
+                                                                    duckdb_v2_logical_type_handle *out_type,
+                                                                    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Borrows the identifier of the coordinate reference system of a GEOMETRY or GEOGRAPHY type, e.g. `EPSG:4326` or
+ * `OGC:CRS84`.
+ *
+ * For a coordinate system defined by an identifier, the identifier is the definition; for one given in full, such as
+ * PROJJSON or WKT2, it is the identifier the definition declares, or the full definition when it declares none.
+ * `logical_type_get_param` returns the full definition. A type without a coordinate system has none: `present` then
+ * receives false and `out_identifier` is left untouched. The view is valid until the logical type is destroyed.
+ *
+ * Returns ERROR_INPUT_INVALID for a type that is neither GEOMETRY nor GEOGRAPHY.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param type The logical type.
+ * @param out_identifier Receives a borrowed pointer to the identifier.
+ * @param out_identifier_length Receives the length of `*out_identifier` in bytes. `*out_identifier` is not guaranteed
+ * to be null-terminated.
+ * @param present Receives whether the type has a coordinate reference system.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via error_info_destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_logical_type_get_crs_identifier(duckdb_v2_logical_type_handle type,
+                                                                       const char **out_identifier,
+                                                                       idx_t *out_identifier_length, bool *present,
+                                                                       duckdb_v2_error_info_handle *err);
+#endif
+
 /* --- Struct definitions for logical_type --- */
 
 /* ============================================================================

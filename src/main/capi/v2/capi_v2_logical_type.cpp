@@ -558,3 +558,53 @@ DUCKDB_V2_ERROR duckdb_v2_factory_create_common_type(duckdb_v2_factory_handle fa
 		*out_type = Convert(ResolveCommonType(*Convert(factory), input_types));
 	});
 }
+
+// ---------------------------------------------------------------------------
+// Coordinate reference systems
+// ---------------------------------------------------------------------------
+
+DUCKDB_V2_ERROR duckdb_v2_factory_create_type_with_crs(duckdb_v2_factory_handle factory,
+                                                       DUCKDB_V2_LOGICAL_TYPE_ID type_id, const char *crs,
+                                                       idx_t crs_length, duckdb_v2_logical_type_handle *out_type,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(factory);
+	DUCKDB_CHECK_STR_ARG(crs, crs_length);
+	DUCKDB_CHECK_ARG(out_type);
+	*out_type = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto id = static_cast<duckdb::LogicalTypeId>(type_id);
+		// kept as given: no catalog or extension is asked to identify the coordinate system
+		auto definition = crs_length == 0 ? duckdb::string() : duckdb::string(crs, crs_length);
+		switch (id) {
+		case duckdb::LogicalTypeId::GEOMETRY:
+			*out_type = Convert(duckdb::LogicalType::GEOMETRY(definition));
+			break;
+		case duckdb::LogicalTypeId::GEOGRAPHY:
+			*out_type = Convert(duckdb::LogicalType::GEOGRAPHY(definition));
+			break;
+		default:
+			throw duckdb::InvalidInputException(
+			    "duckdb_v2_factory_create_type_with_crs only creates GEOMETRY and GEOGRAPHY types");
+		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_logical_type_get_crs_identifier(duckdb_v2_logical_type_handle type,
+                                                          const char **out_identifier, idx_t *out_identifier_length,
+                                                          bool *present, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(type);
+	DUCKDB_CHECK_ARG(out_identifier);
+	DUCKDB_CHECK_ARG(out_identifier_length);
+	DUCKDB_CHECK_ARG(present);
+	return WithErrorHandler(err, [&]() {
+		auto lt_ref = Convert(type);
+		auto &lt = *lt_ref;
+		if (lt.id() != duckdb::LogicalTypeId::GEOMETRY && lt.id() != duckdb::LogicalTypeId::GEOGRAPHY) {
+			throw duckdb::InvalidInputException("only GEOMETRY and GEOGRAPHY types have a coordinate reference system");
+		}
+		*present = duckdb::GeoType::HasCRS(lt);
+		if (*present) {
+			SetStringOut(out_identifier, out_identifier_length, duckdb::GeoType::GetCRS(lt).GetIdentifier());
+		}
+	});
+}
