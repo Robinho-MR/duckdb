@@ -594,7 +594,8 @@ duckdb::LogicalType AliasOf(duckdb_v2_logical_type_handle base_type, std::string
 	if (name.empty()) {
 		throw duckdb::InvalidInputException("alias name cannot be empty");
 	}
-	auto &type = *Convert(base_type);
+	auto type_ref = Convert(base_type);
+	const auto &type = *type_ref;
 	CheckNoWildcardType(type, "the base type of an alias");
 	return type.WithAlias(std::string(name));
 }
