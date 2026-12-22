@@ -454,6 +454,8 @@ TEST_CASE("V2 vcatalog insert cast: an UPDATE writes the value the insert cast c
 	REQUIRE(TakeCalls(f.store) == std::vector<std::string> {"1 STRUCT(a INTEGER) NULL"});
 	REQUIRE(f.Run("UPDATE db.flagged SET s = {'a': 9}, id = 3 WHERE id = 2").empty());
 	REQUIRE(TakeCalls(f.store) == std::vector<std::string> {"1 STRUCT(a INTEGER) NULL"});
+	REQUIRE(f.Run("UPDATE db.flagged SET s = {'a': 9} RETURNING id, s").empty());
+	REQUIRE(TakeCalls(f.store) == std::vector<std::string> {"1 STRUCT(a INTEGER) NULL"});
 	REQUIRE(f.Run("MERGE INTO db.flagged USING (SELECT 1 AS id, {'a': 8} AS s) src ON flagged.id = src.id "
 	              "WHEN MATCHED THEN UPDATE SET s = src.s")
 	            .empty());
