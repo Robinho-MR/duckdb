@@ -4496,6 +4496,11 @@ auto ScalarFunction::StatsInput::PropagateMonotoneBounds() -> bool {
 	return propagated;
 }
 
+auto ScalarFunction::StatsInput::ReplaceWithArgument(idx_t index) -> void {
+	CheckedAPICall(duckdb_v2_scalar_function_stats_replace_with_argument,
+	               static_cast<duckdb_v2_scalar_function_stats_info_handle>(args), index);
+}
+
 auto ScalarFunction::StatsInput::GetContext() -> Context & {
 	return context;
 }

@@ -4749,6 +4749,13 @@ public:
 		/// unknown, or a corner of the bounds evaluates to NULL.
 		auto PropagateMonotoneBounds() -> bool;
 
+		/// Replaces the call with the argument at `index`, for a call the argument statistics show to be a no-op.
+		/// Once the callback returns, the argument takes the place of the call and the result statistics become the
+		/// argument's. Unstable API.
+		/// @throws InvalidInputException When the index is out of range or the argument's type is not exactly the
+		/// call's return type.
+		auto ReplaceWithArgument(idx_t index) -> void;
+
 		/// The query's context. Borrowed, valid only for the callback duration.
 		auto GetContext() -> Context &;
 
