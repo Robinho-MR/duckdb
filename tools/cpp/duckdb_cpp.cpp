@@ -1694,6 +1694,12 @@ auto Factory::CreateType(LogicalTypeId id) const -> LogicalType {
 	return CreateType(id, {});
 }
 
+auto Factory::CreateWildcardType(LogicalTypeId id) const -> LogicalType {
+	duckdb_v2_logical_type_handle type = nullptr;
+	CheckedAPICall(duckdb_v2_factory_create_wildcard_type, handle(), static_cast<DUCKDB_V2_LOGICAL_TYPE_ID>(id), &type);
+	return detail::HandleFactory::Make<LogicalType>(type);
+}
+
 auto Factory::CreateType(LogicalTypeId id, const std::vector<TypeParam> &params) const -> LogicalType {
 	TypeParamArrays split(params);
 	duckdb_v2_logical_type_handle type = nullptr;
@@ -4230,6 +4236,18 @@ auto ScalarFunction::SetArgumentMonotonicity(idx_t index, FunctionMonotonicity v
 	return *this;
 }
 
+static_assert(static_cast<int>(FunctionIntegerRounding::UNKNOWN) == DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_UNKNOWN &&
+                  static_cast<int>(FunctionIntegerRounding::FLOOR) == DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_FLOOR &&
+                  static_cast<int>(FunctionIntegerRounding::CEIL) == DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_CEIL &&
+                  static_cast<int>(FunctionIntegerRounding::TRUNCATE) == DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_TRUNCATE,
+              "FunctionIntegerRounding must match DUCKDB_V2_FUNCTION_INTEGER_ROUNDING");
+
+auto ScalarFunction::SetArgumentIntegerRounding(idx_t index, FunctionIntegerRounding value) & -> ScalarFunction & {
+	CheckedAPICall(duckdb_v2_scalar_function_set_argument_integer_rounding, handle(), index,
+	               static_cast<DUCKDB_V2_FUNCTION_INTEGER_ROUNDING>(value));
+	return *this;
+}
+
 auto ScalarFunction::BindInput::SetStability(FunctionStability value) -> void {
 	CheckedAPICall(duckdb_v2_scalar_function_bind_set_property,
 	               static_cast<duckdb_v2_scalar_function_bind_info_handle>(result),
@@ -4476,6 +4494,11 @@ auto ScalarFunction::StatsInput::PropagateMonotoneBounds() -> bool {
 	CheckedAPICall(duckdb_v2_scalar_function_stats_propagate_monotone_bounds,
 	               static_cast<duckdb_v2_scalar_function_stats_info_handle>(args), &propagated);
 	return propagated;
+}
+
+auto ScalarFunction::StatsInput::ReplaceWithArgument(idx_t index) -> void {
+	CheckedAPICall(duckdb_v2_scalar_function_stats_replace_with_argument,
+	               static_cast<duckdb_v2_scalar_function_stats_info_handle>(args), index);
 }
 
 auto ScalarFunction::StatsInput::GetContext() -> Context & {

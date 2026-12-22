@@ -100,6 +100,7 @@ LogicalType RequireValueType(duckdb_v2_logical_type_handle type) {
 	if (lt.id() == LogicalTypeId::ANY) {
 		throw InvalidInputException("type cannot be ANY");
 	}
+	CheckNoWildcardType(lt, "the type of a value");
 	return lt;
 }
 
@@ -787,6 +788,7 @@ duckdb::LogicalType ResolveChildType(CV2Factory &factory, duckdb_v2_logical_type
                                      const duckdb::vector<duckdb::Value> &children, const char *what) {
 	if (declared) {
 		auto declared_type = Convert(declared);
+		duckdb::capiv2::CheckNoWildcardType(*declared_type, what);
 		return *declared_type;
 	}
 	if (children.empty()) {
@@ -983,6 +985,7 @@ static void CastValueV2(CV2Factory &factory, duckdb_v2_value_handle value, duckd
 	// Non-strict, through the client's cast function set (registered custom
 	// casts included), or the built-in casts only. Cast failures propagate.
 	auto target = Convert(target_type);
+	duckdb::capiv2::CheckNoWildcardType(*target, "the target type of a cast");
 	auto context = factory.TryGetClientContext();
 	auto casted = context ? Convert(value)->CastAs(*context, *target) : Convert(value)->DefaultCastAs(*target);
 	*out_value = Convert(new duckdb::Value(std::move(casted)));

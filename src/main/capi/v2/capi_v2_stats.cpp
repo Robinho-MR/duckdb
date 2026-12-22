@@ -103,6 +103,7 @@ DUCKDB_V2_ERROR duckdb_v2_stats_create(duckdb_v2_factory_handle factory, duckdb_
 		if (logical_type.id() == duckdb::LogicalTypeId::INVALID) {
 			throw InvalidInputException("duckdb_v2_stats_create: cannot create statistics of an INVALID type");
 		}
+		CheckNoWildcardType(logical_type, "the type of statistics");
 		*stats = Convert(CV2Stats::Owned(BaseStatistics::CreateUnknown(logical_type)).release());
 	});
 }

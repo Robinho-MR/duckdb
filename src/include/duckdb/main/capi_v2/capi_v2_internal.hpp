@@ -313,6 +313,23 @@ auto ResolveCommonType(CV2Factory &factory, const vector<LogicalType> &types) ->
 //! so a factory bounds the types and values it creates like a session bounds the ones it binds
 void CheckDecimalWidthV2(CV2Factory &factory, const LogicalType &type);
 
+//! Whether the type is a wildcard of factory_create_wildcard_type: a DECIMAL, STRUCT, TUPLE or UNION without
+//! parameters, which accepts any type of its kind as a function parameter. Defined in capi_v2_logical_type.cpp.
+bool IsWildcardType(const LogicalType &type);
+//! Throws if the type is or holds a wildcard
+void CheckNoWildcardType(const LogicalType &type, const char *what);
+//! Whether a parameter of the signature has a wildcard type
+bool HasWildcardParameter(const FunctionSignature &signature);
+//! Throws if the signature has a parameter or a return type with a wildcard: only scalar and aggregate functions take
+//! them
+void CheckNoWildcardSignature(const FunctionSignature &signature, const char *function_kind);
+//! Resolves the wildcard parameters of a bound call to the types of their arguments: an argument of the wildcard's
+//! kind gives its own type, a DECIMAL wildcard takes an integer argument as the DECIMAL that holds it, and any other
+//! argument fails the bind. An unresolved prepared statement parameter is left to the binder. Returns, per argument,
+//! whether its parameter now has another type than the argument, which the binder casts it to.
+vector<bool> ResolveWildcardParameters(const Identifier &function_name, vector<LogicalType> &parameter_types,
+                                       const vector<unique_ptr<Expression>> &arguments);
+
 //! The SQL ATTACH `(KEY value)` options of one attach, as the text values a quoted literal produces. Bound to the
 //! instance handle it was created from, which is what future per-instance resources (an allocator, say) would be
 //! taken from.

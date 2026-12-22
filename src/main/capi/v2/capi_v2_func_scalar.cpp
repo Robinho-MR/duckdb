@@ -3,6 +3,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/common/limits.hpp"
+#include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/optimizer/statistics_propagator.hpp"
@@ -83,13 +84,17 @@ static constexpr const char *SCALAR_BIND_DATA_ERROR =
 class CV2ResolveTypesBindInfo final : public CV2FunctionBindInfo {
 public:
 	CV2ResolveTypesBindInfo(const BoundScalarFunction &function, void *user_data,
-	                        const ResolveScalarFunctionTypesInput &input)
-	    : CV2FunctionBindInfo(function, user_data), input(input) {
+	                        const ResolveScalarFunctionTypesInput &input, vector<bool> converted_p)
+	    : CV2FunctionBindInfo(function, user_data), input(input), converted(std::move(converted_p)) {
 		D_ASSERT(GetArgCount() == input.GetArgumentCount());
 		bind_data_error = SCALAR_BIND_DATA_ERROR;
 	}
 
 	LogicalType GetArgType(idx_t index) const override {
+		if (index < converted.size() && converted[index]) {
+			// the argument of a wildcard parameter that the binder casts to the type the wildcard resolved to
+			return input.GetBoundFunction().GetArguments()[index];
+		}
 		return input.GetArgumentType(index);
 	}
 	Value GetArgValue(idx_t index) const override {
@@ -98,6 +103,8 @@ public:
 
 private:
 	const ResolveScalarFunctionTypesInput &input;
+	//! Per argument, whether its wildcard parameter resolved to another type than the argument's
+	vector<bool> converted;
 };
 
 class CV2BindInfo {
@@ -202,6 +209,8 @@ public:
 	//! What the engine's own propagation reads
 	optional_ptr<ClientContext> context;
 	optional_ptr<FunctionStatisticsInput> input;
+	//! The argument that takes the place of the call
+	optional_idx replacement_argument;
 };
 
 static auto Convert(duckdb_v2_scalar_function_stats_info_handle info) -> CV2ScalarStatsInfo * {
@@ -227,7 +236,14 @@ static auto CV2ScalarResolveTypes(ResolveScalarFunctionTypesInput &input) -> voi
 	auto &bound_function = input.GetBoundFunction();
 	const auto &info = bound_function.GetExtraFunctionInfo().Cast<CV2ScalarFunctionInfo>();
 
-	CV2ResolveTypesBindInfo bind_info(bound_function, info.user_data ? info.user_data->GetData() : nullptr, input);
+	auto converted =
+	    ResolveWildcardParameters(bound_function.GetName(), bound_function.GetArguments(), input.GetArguments());
+	if (!info.resolve_types_cb) {
+		return;
+	}
+
+	CV2ResolveTypesBindInfo bind_info(bound_function, info.user_data ? info.user_data->GetData() : nullptr, input,
+	                                  std::move(converted));
 	CV2ResolveTypesInfo result_info(bound_function);
 
 	CV2ErrorInfo err = {};
@@ -237,6 +253,11 @@ static auto CV2ScalarResolveTypes(ResolveScalarFunctionTypesInput &input) -> voi
 
 	if (err.HasError()) {
 		err.ThrowAsException();
+	}
+	if (IsWildcardType(bound_function.GetReturnType())) {
+		throw InvalidInputException("The resolve types callback of %s must set a concrete return type in place of its "
+		                            "wildcard return type %s",
+		                            bound_function.GetName(), bound_function.GetReturnType().ToString());
 	}
 }
 
@@ -487,6 +508,14 @@ static auto CV2ScalarStats(ClientContext &context, FunctionStatisticsInput &inpu
 		err.ThrowAsException();
 	}
 
+	if (args.replacement_argument.IsValid()) {
+		const auto index = args.replacement_argument.GetIndex();
+		auto argument_stats = input.child_stats[index].ToUnique();
+		if (input.expr_ptr) {
+			*input.expr_ptr = std::move(input.expr.GetChildrenMutable()[index]);
+		}
+		return argument_stats;
+	}
 	return result.ToUnique();
 }
 
@@ -544,12 +573,17 @@ private:
 
 		const auto &return_type = signature.GetReturnType();
 
-		// ANY is allowed as a placeholder return type only when a resolve types callback is present to resolve the
-		// actual type.
+		// ANY and the wildcards are allowed as a placeholder return type only when a resolve types callback is present
+		// to resolve the actual type.
 		if (return_type.id() == LogicalTypeId::ANY) {
 			if (info.resolve_types_cb == nullptr) {
 				throw InvalidInputException(
 				    "An ANY return type requires a resolve types callback to set the concrete return type.");
+			}
+		} else if (IsWildcardType(return_type)) {
+			if (info.resolve_types_cb == nullptr) {
+				throw InvalidInputException("A wildcard return type requires a resolve types callback to set the "
+				                            "concrete return type.");
 			}
 		} else {
 			if (return_type.id() == LogicalTypeId::INVALID) {
@@ -562,9 +596,17 @@ private:
 
 		signature.Verify();
 		if (!signature.IsVariadic() && arg_properties.size() > signature.GetParameterCount()) {
-			throw InvalidInputException("Argument monotonicity was set for argument %llu, but the function has %llu "
+			throw InvalidInputException("Argument properties were set for argument %llu, but the function has %llu "
 			                            "parameters",
 			                            arg_properties.size() - 1, signature.GetParameterCount());
+		}
+		for (idx_t i = 0; i < arg_properties.size(); i++) {
+			if (arg_properties[i].integer_rounding != IntegerRounding::UNKNOWN &&
+			    arg_properties[i].monotonicity != Monotonicity::NON_DECREASING) {
+				throw InvalidInputException("An integer rounding was declared for argument %llu, which is not declared "
+				                            "non-decreasing",
+				                            i);
+			}
 		}
 	}
 
@@ -578,7 +620,7 @@ private:
 			function.SetArgProperties(arg_properties);
 		}
 
-		if (function_info.resolve_types_cb) {
+		if (function_info.resolve_types_cb || HasWildcardParameter(signature)) {
 			function.SetResolveTypesCallback(CV2ScalarResolveTypes);
 		}
 		if (function_info.bind_cb) {
@@ -625,6 +667,21 @@ static auto ConvertMonotonicity(DUCKDB_V2_FUNCTION_MONOTONICITY monotonicity) ->
 		return Monotonicity::STRICTLY_DECREASING;
 	default:
 		throw InvalidInputException("Unknown function monotonicity %d", static_cast<int>(monotonicity));
+	}
+}
+
+static auto ConvertIntegerRounding(DUCKDB_V2_FUNCTION_INTEGER_ROUNDING rounding) -> IntegerRounding {
+	switch (rounding) {
+	case DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_UNKNOWN:
+		return IntegerRounding::UNKNOWN;
+	case DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_FLOOR:
+		return IntegerRounding::FLOOR;
+	case DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_CEIL:
+		return IntegerRounding::CEIL;
+	case DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_TRUNCATE:
+		return IntegerRounding::TRUNCATE;
+	default:
+		throw InvalidInputException("Unknown function integer rounding %d", static_cast<int>(rounding));
 	}
 }
 
@@ -781,6 +838,7 @@ duckdb_v2_scalar_function_resolve_types_set_return_type(duckdb_v2_scalar_functio
 	DUCKDB_CHECK_ARG(return_type);
 	return WithErrorHandler(err, [&]() {
 		auto type = Convert(return_type);
+		CheckNoWildcardType(*type, "the return type of a call");
 		Convert(info)->bound_function.SetReturnType(*type);
 	});
 }
@@ -810,6 +868,24 @@ DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_argument_monotonicity(duckdb_v2_sc
 			props.resize(index + 1);
 		}
 		props[index].monotonicity = value;
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_argument_integer_rounding(duckdb_v2_scalar_function_handle function,
+                                                                        idx_t index,
+                                                                        DUCKDB_V2_FUNCTION_INTEGER_ROUNDING rounding,
+                                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() {
+		if (index == duckdb::NumericLimits<idx_t>::Maximum()) {
+			throw duckdb::InvalidInputException("Argument index %llu of the integer rounding is out of range", index);
+		}
+		auto value = ConvertIntegerRounding(rounding);
+		auto &props = Convert(function)->arg_properties;
+		if (props.size() <= index) {
+			props.resize(index + 1);
+		}
+		props[index].integer_rounding = value;
 	});
 }
 
@@ -894,6 +970,7 @@ DUCKDB_V2_ERROR duckdb_v2_scalar_function_bind_replace_with_cast(duckdb_v2_scala
 		if (target.id() == duckdb::LogicalTypeId::ANY || target.id() == duckdb::LogicalTypeId::INVALID) {
 			throw duckdb::InvalidInputException("A call cannot be replaced with a cast to %s", target.ToString());
 		}
+		duckdb::capiv2::CheckNoWildcardType(target, "the target of a replacement cast");
 		bind_info.CheckNotReplaced();
 		bind_info.replacement_cast = duckdb::make_pair(index, target);
 	});
@@ -1094,6 +1171,26 @@ duckdb_v2_scalar_function_stats_propagate_monotone_bounds(duckdb_v2_scalar_funct
 			stats_info.result_stats.GetMutableStats("duckdb_v2_scalar_function_stats_propagate_monotone_bounds") =
 			    std::move(*bounds);
 		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_scalar_function_stats_replace_with_argument(duckdb_v2_scalar_function_stats_info_handle info,
+                                                                      idx_t index, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() {
+		auto &stats_info = *Convert(info);
+		const auto &call = stats_info.input->expr;
+		if (index >= call.GetChildren().size()) {
+			throw duckdb::InvalidInputException("Argument index %llu is out of range for a call with %llu arguments",
+			                                    index, call.GetChildren().size());
+		}
+		const auto &argument_type = call.GetChildren()[index]->GetReturnType();
+		if (argument_type != call.GetReturnType()) {
+			throw duckdb::InvalidInputException("Argument %llu has type %s, but the call returns %s: it cannot replace "
+			                                    "the call",
+			                                    index, argument_type.ToString(), call.GetReturnType().ToString());
+		}
+		stats_info.replacement_argument = index;
 	});
 }
 

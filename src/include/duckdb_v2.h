@@ -817,6 +817,28 @@ typedef enum DUCKDB_V2_FUNCTION_MONOTONICITY {
 	DUCKDB_V2_FUNCTION_MONOTONICITY_MAX_ENUM = 0x7FFFFFFF,
 } DUCKDB_V2_FUNCTION_MONOTONICITY;
 
+/*!
+ * Whether a scalar function rounds one of its arguments to an integer exactly, the way `floor`, `ceil` and `trunc` do:
+ * the result is the rounded argument in the argument's own number line, and NaN and the infinities are returned
+ * unchanged. The optimizer uses it to turn a comparison on the result into a comparison on a FLOAT or DOUBLE argument
+ * computed in closed form, see `duckdb_v2_scalar_function_set_argument_integer_rounding()`. Declaring a rounding the
+ * function does not do produces wrong query results.
+ */
+typedef enum DUCKDB_V2_FUNCTION_INTEGER_ROUNDING {
+	//! The function is not known to round the argument to an integer (default).
+	DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_UNKNOWN = 0,
+
+	//! The result is the greatest integer not greater than the argument.
+	DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_FLOOR = 1,
+
+	//! The result is the smallest integer not smaller than the argument.
+	DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_CEIL = 2,
+
+	//! The result is the argument with its fraction dropped, rounding towards zero.
+	DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_TRUNCATE = 3,
+	DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_MAX_ENUM = 0x7FFFFFFF,
+} DUCKDB_V2_FUNCTION_INTEGER_ROUNDING;
+
 /* --- Struct forward declarations for function properties --- */
 
 /* --- Types for function properties --- */
@@ -5085,8 +5107,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_function_bind_get_arg_count(duckdb_v2_fun
 /*!
  * Retrieves the type of the argument at the given index.
  *
- * Fails if the index is out of bounds. The returned type is owned by the caller and must be destroyed via
- * `duckdb_v2_logical_type_destroy()`.
+ * The argument of a wildcard parameter (see `duckdb_v2_factory_create_wildcard_type()`) has the type the wildcard
+ * resolved to, e.g. DECIMAL(10,0) for an INTEGER passed to a DECIMAL wildcard. Fails if the index is out of bounds. The
+ * returned type is owned by the caller and must be destroyed via `duckdb_v2_logical_type_destroy()`.
  *
  * history:
  * - unstable: v2.0.0
@@ -5344,6 +5367,7 @@ typedef struct _duckdb_v2_function_signature {
  * kinds can be added in any order. A default value makes the parameter optional; `*args` and `**kwargs` cannot have
  * one.
  *
+ * A wildcard parameter cannot have a default value, and only scalar and aggregate functions take wildcards.
  * Registration fails when two parameters share a name, when the signature has more than one `*args` or `**kwargs`
  * parameter, or when a standard parameter without a default value follows one with a default value.
  *
@@ -5354,7 +5378,8 @@ typedef struct _duckdb_v2_function_signature {
  * @param name The parameter name. Borrowed and copied.
  * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
  * NULL only when this is 0.
- * @param type The parameter type. ANY accepts an argument of any type without casting it. Borrowed and copied.
+ * @param type The parameter type. ANY accepts an argument of any type without casting it, and a wildcard of
+ * `duckdb_v2_factory_create_wildcard_type()` an argument of any type of its kind. Borrowed and copied.
  * @param value Optional default value, borrowed and copied. Will be cast to the parameter type.
  * @param kind How a caller passes the argument for the parameter.
  * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
@@ -5372,7 +5397,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_function_signature_add_parameter(
  *
  * Sets the signature's return type. The type is borrowed and copied. Calling this again overwrites the previous return
  * type. An INVALID type is rejected with ERROR_INPUT_INVALID. Whether a concrete return type is required, and whether
- * ANY is accepted, depends on the function family and is enforced when the signature is registered with a builder.
+ * ANY or a wildcard of `duckdb_v2_factory_create_wildcard_type()` is accepted, depends on the function family and is
+ * enforced when the signature is registered with a builder.
  *
  * history:
  * - unstable: v2.0.0
@@ -15207,6 +15233,46 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_factory_create_type_from_id(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Creates the wildcard of a type kind: a function parameter type that accepts every type of that kind.
+ *
+ * A DECIMAL wildcard accepts a DECIMAL of any width and scale, a STRUCT wildcard any STRUCT, a TUPLE wildcard any TUPLE
+ * and a UNION wildcard any UNION, as the parameters of the engine's own functions do, e.g. `abs(DECIMAL)` or
+ * `union_tag(UNION)`. Unlike an ANY parameter, a wildcard takes part in overload resolution like a concrete type of its
+ * kind: an argument of another kind needs an implicit cast to reach it, so an overload of a closer type wins.
+ *
+ * When a call is bound, a wildcard parameter resolves to the type of its argument, which the callbacks then see, so the
+ * argument is not cast. An integer argument that reaches a DECIMAL wildcard by an implicit cast resolves to the DECIMAL
+ * that holds every value of its type, e.g. DECIMAL(10,0) for an INTEGER, and is cast to it. Any other argument, e.g. a
+ * NULL literal, fails the bind with a binder error (ERROR_QUERY_BINDER).
+ *
+ * A wildcard is only a parameter type of a scalar or aggregate function, added with
+ * `duckdb_v2_function_signature_add_parameter()` and without a default value, or the return type of such a function,
+ * which its resolve types callback (scalar) or bind callback (aggregate) must replace with a concrete type. Everything
+ * else that takes a type rejects it with ERROR_INPUT_INVALID, e.g. value, data chunk and statistics creation, casts,
+ * table function result columns, the result types the callbacks set, and the other function families. A wildcard has no
+ * parameters: `duckdb_v2_logical_type_get_param_count()` reports 0.
+ *
+ * Returns ERROR_INPUT_INVALID for any other type id. The returned logical type is caller-owned and must be destroyed
+ * via logical_type_destroy.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param factory The factory to create the type in.
+ * @param type_id The kind of the wildcard, `LOGICAL_TYPE_ID_DECIMAL`, `LOGICAL_TYPE_ID_STRUCT`, `LOGICAL_TYPE_ID_TUPLE`
+ * or `LOGICAL_TYPE_ID_UNION`.
+ * @param out_type Receives the new logical type handle.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via error_info_destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_factory_create_wildcard_type(duckdb_v2_factory_handle factory,
+                                                                    DUCKDB_V2_LOGICAL_TYPE_ID type_id,
+                                                                    duckdb_v2_logical_type_handle *out_type,
+                                                                    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Creates a logical type from a type name plus value parameters.
  *
  * The generic constructor: resolves the name in the factory's catalog and binds it with the given parameters, exactly
@@ -16813,6 +16879,34 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_argument_monotonicity
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Declares that the function rounds one of its arguments to an integer exactly, see
+ * `DUCKDB_V2_FUNCTION_INTEGER_ROUNDING`.
+ *
+ * The rounding refines a non-decreasing monotonicity: registration fails unless the same argument is declared
+ * `FUNCTION_MONOTONICITY_NON_DECREASING` with `duckdb_v2_scalar_function_set_argument_monotonicity()`. The optimizer
+ * then rewrites a comparison of the result with a constant, such as `floor(x) >= 3`, into an exact comparison on a
+ * FLOAT or DOUBLE argument, `x >= 3`, where the monotonicity alone would not allow it. It does so only for a call with
+ * a single argument, the argument being a column. A call whose bind callback withdraws the monotonicity with
+ * `duckdb_v2_scalar_function_bind_set_argument_monotonicity()` is not rewritten. Declaring a rounding the function does
+ * not do produces wrong query results. Defaults to `FUNCTION_INTEGER_ROUNDING_UNKNOWN` for every argument.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to declare the rounding of.
+ * @param index The index of the argument, in the order the arguments are passed.
+ * @param rounding How the function rounds the argument.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_argument_integer_rounding(
+    duckdb_v2_scalar_function_handle function, idx_t index, DUCKDB_V2_FUNCTION_INTEGER_ROUNDING rounding,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Sets the optional resolve types callback of the scalar function.
  *
  * The resolve types callback is invoked during query planning for each call site of the function, before the arguments
@@ -17445,6 +17539,31 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_stats_set_bind_data(
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_stats_propagate_monotone_bounds(
     duckdb_v2_scalar_function_stats_info_handle info, bool *propagated, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Replaces the call with one of its arguments, for a call the statistics of its arguments show to be a no-op, e.g.
+ * `abs(x)` where `x` cannot be negative.
+ *
+ * The argument must already have the call's return type, exactly: when it does not, this fails with
+ * `ERROR_INPUT_INVALID` and the call is kept. Once the callback returns successfully, the call is removed from the plan
+ * and the argument's expression takes its place, so the exec callback no longer runs for it, and the result statistics
+ * become the argument's, discarding whatever the callback set on them. Where the engine computes statistics without
+ * planning, e.g. to prune row groups by a filter, only the statistics change. Calling this again replaces the index
+ * chosen before. If the callback fails, nothing is replaced.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The stats info handle.
+ * @param index The index of the argument that takes the place of the call.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_stats_replace_with_argument(
+    duckdb_v2_scalar_function_stats_info_handle info, idx_t index, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE

@@ -56,6 +56,7 @@ functions:
       different kinds can be added in any order. A default value makes the parameter optional; `*args` and `**kwargs`
       cannot have one.
 
+      A wildcard parameter cannot have a default value, and only scalar and aggregate functions take wildcards.
       Registration fails when two parameters share a name, when the signature has more than one `*args` or `**kwargs`
       parameter, or when a standard parameter without a default value follows one with a default value.
     parameters:
@@ -76,7 +77,8 @@ functions:
       type:
         type: logical_type
         kind: IN
-        description: The parameter type. ANY accepts an argument of any type without casting it. Borrowed and copied.
+        description: The parameter type. ANY accepts an argument of any type without casting it, and a wildcard of
+          `[[factory_create_wildcard_type]]` an argument of any type of its kind. Borrowed and copied.
       value:
         type: value
         kind: IN
@@ -101,8 +103,8 @@ functions:
 
       Sets the signature's return type. The type is borrowed and copied. Calling this again overwrites the previous
       return type. An INVALID type is rejected with ERROR_INPUT_INVALID. Whether a concrete return type is required, and
-      whether ANY is accepted, depends on the function family and is enforced when the signature is registered with a
-      builder.
+      whether ANY or a wildcard of `[[factory_create_wildcard_type]]` is accepted, depends on the function family and is
+      enforced when the signature is registered with a builder.
     role: setter
     belongs_to: function_signature
     parameters:
