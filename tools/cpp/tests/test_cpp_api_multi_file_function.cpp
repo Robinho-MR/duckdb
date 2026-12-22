@@ -263,8 +263,8 @@ TEST_CASE("Stable C++API: a local state takes over what the previous file's stat
 	multi.SetSingleFileFunction("cpp_carry_single").SetName("cpp_carry").SetFileExtension("kv");
 	conn.Register(multi);
 	KvFiles files;
-	conn.Execute("SET threads = 1");
-	conn.Execute("SET read_ahead_depth = 0");
+	conn.Execute("SET threads = 1").Drain();
+	conn.Execute("SET read_ahead_depth = 0").Drain();
 
 	// the state of each file takes over that of the file before, on the one thread
 	carry_fresh = 0;
