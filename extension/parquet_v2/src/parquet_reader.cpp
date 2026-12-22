@@ -597,23 +597,28 @@ static idx_t MemoryLimit(Context &context) {
 	return 0;
 }
 
-bool PrimitiveColumnReader::ShouldReadChunkWhole(ColumnReadContext &read_context) const {
-	if (transport->GetCacheState(chunk_start, chunk_size).cached_block_count < WHOLE_CHUNK_AFTER_CACHED_BLOCKS) {
+bool ShouldReadColumnChunkWhole(Context &context, cxx::FileHandle &handle, idx_t chunk_start, idx_t chunk_size,
+                                const ParquetOffsetIndex &locations, const vector<bool> &page_needed) {
+	if (handle.GetCacheState(chunk_start, chunk_size).cached_block_count < WHOLE_CHUNK_AFTER_CACHED_BLOCKS) {
 		return false;
 	}
-	auto &locations = *offset_index;
 	bool all_cached = true;
 	for (idx_t page_idx = 0; page_idx < locations.size() && all_cached; page_idx++) {
-		if (page_needed[page_idx]) {
-			all_cached = transport->GetCacheState(locations[page_idx].offset, locations[page_idx].compressed_page_size)
-			                 .fully_cached;
+		if (page_idx < page_needed.size() && page_needed[page_idx]) {
+			all_cached =
+			    handle.GetCacheState(locations[page_idx].offset, locations[page_idx].compressed_page_size).fully_cached;
 		}
 	}
 	if (all_cached) {
 		// the pages need no I/O at all
 		return false;
 	}
-	return chunk_size <= MemoryLimit(read_context.context) / WHOLE_CHUNK_MAX_MEMORY_SHARE;
+	return chunk_size <= MemoryLimit(context) / WHOLE_CHUNK_MAX_MEMORY_SHARE;
+}
+
+bool PrimitiveColumnReader::ShouldReadChunkWhole(ColumnReadContext &read_context) const {
+	return ShouldReadColumnChunkWhole(read_context.context, file.GetHandle(), chunk_start, chunk_size, *offset_index,
+	                                  page_needed);
 }
 
 void PrimitiveColumnReader::LoadChunkBytes(ColumnReadContext &read_context) {

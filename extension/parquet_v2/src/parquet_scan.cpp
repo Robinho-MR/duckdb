@@ -469,6 +469,13 @@ void ParquetScanInitGlobal(TableFunction::InitGlobalInput &input) {
 			}
 		}
 	}
+	for (auto &filter : reader_filters) {
+		for (auto position : filter.positions) {
+			if (!TableFunction::IsVirtualColumn(column_ids[position])) {
+				GatherColumnChunks(GetColumnSchema(file, column_ids[position]), prefetch.filter_chunks);
+			}
+		}
+	}
 	input.SetGlobalState<ParquetScanGlobalState>(bind_data.file, std::move(column_ids), std::move(row_group_first_row),
 	                                             first_row, std::move(predicates), log_enabled, std::move(prefetch),
 	                                             std::move(reader_filters));
@@ -867,7 +874,9 @@ void PlanReadHeads(Context &context, const ParquetScanBindData &bind_data, Parqu
 	const auto group_span = static_cast<double>(group_end - group_start);
 	const auto scan_share = static_cast<double>(scanned_bytes) / group_span;
 	bool filters_look_unselective = false;
-	if (global.predicates) {
+	// the predicates on several columns are only evaluated as the rows are read
+	const bool has_filters = global.predicates || !global.reader_filters.empty();
+	if (has_filters) {
 		if (local.row_groups_executed == 0) {
 			// before any row group was filtered, only speculate on predicate columns that are cheap to read
 			filters_look_unselective = true;
@@ -890,13 +899,10 @@ void PlanReadHeads(Context &context, const ParquetScanBindData &bind_data, Parqu
 	}
 	auto *groups = global.log_enabled ? &local.prefetch_groups : nullptr;
 	ReadHeadRegistration registration(prefetch.accepted_column_gap);
-	if (bind_data.options.prefetch_whole_group || ((!global.predicates || filters_look_unselective) &&
-	                                               scan_share > WHOLE_GROUP_PREFETCH_MINIMUM_SCAN && !page_index)) {
+	if (bind_data.options.prefetch_whole_group ||
+	    ((!has_filters || filters_look_unselective) && scan_share > WHOLE_GROUP_PREFETCH_MINIMUM_SCAN && !page_index)) {
+		// asked for explicitly, also with a page index: the columns read the pages they need from the one head
 		local.strategy = ParquetPrefetchStrategy::WHOLE_GROUP;
-		if (page_index) {
-			// the columns read the pages the page index keeps on their own
-			return;
-		}
 		registration.heads.push_back({group_start, group_end});
 		for (auto &chunk : row_group.columns) {
 			string name;
@@ -942,16 +948,28 @@ void PlanReadHeads(Context &context, const ParquetScanBindData &bind_data, Parqu
 				registration.Register(start, end - start);
 				first = first ? std::min(*first, start) : start;
 			};
-			add(chunk_start, locations[0].offset);
+			vector<bool> page_needed(locations.size(), false);
 			for (idx_t page_idx = 0; page_idx < locations.size(); page_idx++) {
 				const auto begin = locations[page_idx].first_row_index;
 				const auto end = begin + PageRowCount(locations, page_idx, chunk_rows);
 				for (auto &range : plan->row_ranges) {
 					if (range.begin < end && begin < range.end) {
-						add(locations[page_idx].offset,
-						    locations[page_idx].offset + locations[page_idx].compressed_page_size);
+						page_needed[page_idx] = true;
 						break;
 					}
+				}
+			}
+			// decided before the heads are read, as the reader would decide on a cold read of the chunk: once the
+			// heads are read, the pages they hold are cached
+			if (ShouldReadColumnChunkWhole(context, file.GetHandle(), chunk_start, chunk_ranges[chunk].second,
+			                               locations, page_needed)) {
+				return std::nullopt;
+			}
+			add(chunk_start, locations[0].offset);
+			for (idx_t page_idx = 0; page_idx < locations.size(); page_idx++) {
+				if (page_needed[page_idx]) {
+					add(locations[page_idx].offset,
+					    locations[page_idx].offset + locations[page_idx].compressed_page_size);
 				}
 			}
 			return first ? first : std::optional<idx_t>(chunk_start);

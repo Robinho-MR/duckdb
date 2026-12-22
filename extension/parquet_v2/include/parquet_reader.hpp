@@ -51,6 +51,10 @@ struct ColumnReadContext {
 //! Where the bytes of a column chunk lie in the file, as the reader of the chunk reads them. False when the metadata of
 //! the chunk cannot be used for that, which its reader reports as it begins the row group
 bool ColumnChunkByteRange(const ColumnChunk &chunk, idx_t file_size, idx_t &start, idx_t &size);
+//! Whether a column chunk the page index lets be read page by page is read whole instead: only once the cache holds
+//! several pieces of it, a page that is needed misses the cache, and the chunk fits a share of the memory limit
+bool ShouldReadColumnChunkWhole(Context &context, cxx::FileHandle &handle, idx_t chunk_start, idx_t chunk_size,
+                                const ParquetOffsetIndex &locations, const vector<bool> &page_needed);
 
 //! Reads the values of one column of a file, one row group at a time. A read produces one vector row per entry of
 //! the column: a row of the column at the top, an element of a list below a list
