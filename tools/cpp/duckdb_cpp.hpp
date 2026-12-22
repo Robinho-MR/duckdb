@@ -4111,6 +4111,20 @@ enum class FunctionMonotonicity : uint8_t {
 	STRICTLY_DECREASING = 5,
 };
 
+/// Whether a scalar function rounds one of its arguments to an integer exactly, preserving NaN and the infinities. The
+/// optimizer relies on it to rewrite a comparison on the result into one on a FLOAT or DOUBLE argument: declaring a
+/// rounding the function does not do produces wrong query results.
+enum class FunctionIntegerRounding : uint8_t {
+	/// Not known to round the argument (default).
+	UNKNOWN = 0,
+	/// The greatest integer not greater than the argument.
+	FLOOR = 1,
+	/// The smallest integer not smaller than the argument.
+	CEIL = 2,
+	/// The argument with its fraction dropped.
+	TRUNCATE = 3,
+};
+
 /// The order guarantee a producer of rows makes about its output.
 enum class OrderPreservation : uint8_t {
 	/// The rows have no meaningful order and may be reordered freely.
@@ -4302,6 +4316,9 @@ public:
 	/// How the result changes with the argument at `index`. Defaults to `UNKNOWN`; a call can change it from the bind
 	/// callback with `BindInput::SetArgumentMonotonicity`.
 	auto SetArgumentMonotonicity(idx_t index, FunctionMonotonicity value) & -> ScalarFunction &;
+	/// How the function rounds the argument at `index` to an integer. Defaults to `UNKNOWN`. Requires the argument to
+	/// be declared `FunctionMonotonicity::NON_DECREASING`. Unstable API.
+	auto SetArgumentIntegerRounding(idx_t index, FunctionIntegerRounding value) & -> ScalarFunction &;
 
 private:
 	explicit ScalarFunction(void *impl);

@@ -157,3 +157,23 @@ enums:
       FUNCTION_MONOTONICITY_STRICTLY_DECREASING:
         value: 5
         description: "A greater argument always gives a smaller result."
+  FUNCTION_INTEGER_ROUNDING:
+    description: |
+      Whether a scalar function rounds one of its arguments to an integer exactly, the way `floor`, `ceil` and `trunc`
+      do: the result is the rounded argument in the argument's own number line, and NaN and the infinities are returned
+      unchanged. The optimizer uses it to turn a comparison on the result into a comparison on a FLOAT or DOUBLE
+      argument computed in closed form, see `[[scalar_function_set_argument_integer_rounding]]`. Declaring a rounding
+      the function does not do produces wrong query results.
+    values:
+      FUNCTION_INTEGER_ROUNDING_UNKNOWN:
+        value: 0
+        description: "The function is not known to round the argument to an integer (default)."
+      FUNCTION_INTEGER_ROUNDING_FLOOR:
+        value: 1
+        description: "The result is the greatest integer not greater than the argument."
+      FUNCTION_INTEGER_ROUNDING_CEIL:
+        value: 2
+        description: "The result is the smallest integer not smaller than the argument."
+      FUNCTION_INTEGER_ROUNDING_TRUNCATE:
+        value: 3
+        description: "The result is the argument with its fraction dropped, rounding towards zero."

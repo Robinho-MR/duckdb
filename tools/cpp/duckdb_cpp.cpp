@@ -4145,6 +4145,18 @@ auto ScalarFunction::SetArgumentMonotonicity(idx_t index, FunctionMonotonicity v
 	return *this;
 }
 
+static_assert(static_cast<int>(FunctionIntegerRounding::UNKNOWN) == DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_UNKNOWN &&
+                  static_cast<int>(FunctionIntegerRounding::FLOOR) == DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_FLOOR &&
+                  static_cast<int>(FunctionIntegerRounding::CEIL) == DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_CEIL &&
+                  static_cast<int>(FunctionIntegerRounding::TRUNCATE) == DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_TRUNCATE,
+              "FunctionIntegerRounding must match DUCKDB_V2_FUNCTION_INTEGER_ROUNDING");
+
+auto ScalarFunction::SetArgumentIntegerRounding(idx_t index, FunctionIntegerRounding value) & -> ScalarFunction & {
+	CheckedAPICall(duckdb_v2_scalar_function_set_argument_integer_rounding, handle(), index,
+	               static_cast<DUCKDB_V2_FUNCTION_INTEGER_ROUNDING>(value));
+	return *this;
+}
+
 auto ScalarFunction::BindInput::SetStability(FunctionStability value) -> void {
 	CheckedAPICall(duckdb_v2_scalar_function_bind_set_property,
 	               static_cast<duckdb_v2_scalar_function_bind_info_handle>(result),
