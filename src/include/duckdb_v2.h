@@ -25733,6 +25733,40 @@ typedef enum DUCKDB_V2_DATA_SOURCE_RESULT {
 	DUCKDB_V2_DATA_SOURCE_RESULT_MAX_ENUM = 0x7FFFFFFF,
 } DUCKDB_V2_DATA_SOURCE_RESULT;
 
+/*!
+ * Why a predicate of a scan cannot be taken over (see `duckdb_v2_data_source_init_global_accept_filter()`), retrieved
+ * with `duckdb_v2_data_source_init_global_get_filter_refusal()`. It tells a function that evaluates predicates as it
+ * reads, to skip the rest of the rows they rule out, which of the predicates it cannot take over it may still evaluate.
+ * The reason describes the predicate `duckdb_v2_data_source_init_global_get_filter()` hands out. When several of its
+ * parts have a reason, `FILTER_REFUSAL_OPTIONAL` comes first, then `FILTER_REFUSAL_PENDING`, then
+ * `FILTER_REFUSAL_DYNAMIC`. A dynamic predicate the engine applies only where that pays off, as the bound of an `ORDER
+ * BY ... LIMIT`, is `FILTER_REFUSAL_DYNAMIC`.
+ */
+typedef enum DUCKDB_V2_FILTER_REFUSAL {
+	//! The predicate can be taken over.
+	DUCKDB_V2_FILTER_REFUSAL_NONE = 0,
+
+	/*!
+	 * The predicate has a value the query tightens while the scan runs, e.g. the bound of an `ORDER BY ... LIMIT`. It
+	 * is safe to evaluate at any time, and it rules out more rows as the value tightens: a function may skip the rows
+	 * it rejects, but the engine applies it too.
+	 */
+	DUCKDB_V2_FILTER_REFUSAL_DYNAMIC = 1,
+
+	/*!
+	 * The predicate is not usable until another part of the query publishes its state, e.g. a filter a join builds from
+	 * its build side. A function must not evaluate it.
+	 */
+	DUCKDB_V2_FILTER_REFUSAL_PENDING = 2,
+
+	/*!
+	 * The predicate, or a part of it, is advisory: the engine applies it only where that pays off, and drops it
+	 * otherwise. A function must not evaluate it in place of the engine.
+	 */
+	DUCKDB_V2_FILTER_REFUSAL_OPTIONAL = 3,
+	DUCKDB_V2_FILTER_REFUSAL_MAX_ENUM = 0x7FFFFFFF,
+} DUCKDB_V2_FILTER_REFUSAL;
+
 /* --- Struct forward declarations for data_source --- */
 
 /* --- Types for data_source --- */
@@ -26360,6 +26394,27 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_init_global_get_filter(
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_init_global_accept_filter(
     duckdb_v2_data_source_init_global_info_handle info, idx_t index, bool *accepted, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves why the predicate at the given index cannot be taken over with
+ * `duckdb_v2_data_source_init_global_accept_filter()`, or `FILTER_REFUSAL_NONE` if it can (see
+ * `DUCKDB_V2_FILTER_REFUSAL`). Fails if the index is out of bounds.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The global init info handle.
+ * @param index The index of the predicate, as for `duckdb_v2_data_source_init_global_get_filter()`.
+ * @param reason Receives why the predicate cannot be taken over.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_init_global_get_filter_refusal(
+    duckdb_v2_data_source_init_global_info_handle info, idx_t index, DUCKDB_V2_FILTER_REFUSAL *reason,
+    duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE

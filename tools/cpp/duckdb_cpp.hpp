@@ -5810,6 +5810,18 @@ public:
 		DISJOINT_PARTITIONS = 3,
 	};
 
+	/// Why the scan keeps applying a predicate it offers, as `InitGlobalInput::GetFilterRefusal` reports it.
+	enum class FilterRefusal : uint8_t {
+		/// The function can take the predicate over.
+		NONE = 0,
+		/// Safe to evaluate at any time, but its value may tighten while the scan runs (e.g. an `ORDER BY ... LIMIT`).
+		DYNAMIC = 1,
+		/// Not usable until it is published, e.g. a join's filter built from its other side.
+		PENDING = 2,
+		/// An advisory predicate: rows it rejects may still be produced.
+		OPTIONAL_FILTER = 3,
+	};
+
 	/// Called once per query while the function call is bound; declares the columns the function returns. Required.
 	using BindCallback = void (*)(BindInput &input);
 	/// Called once per scan, before the first `ExecCallback`. Optional.
@@ -6256,6 +6268,11 @@ public:
 		/// must still handle rows it rejects. Accepting it again reports the same. Unstable API.
 		/// @throws InvalidInputException When the index is out of bounds.
 		auto AcceptFilter(idx_t index) -> bool;
+		/// Why `AcceptFilter` refuses the predicate at `index`, or `FilterRefusal::NONE` when it can be taken over. A
+		/// predicate with several reasons reports the strongest: OPTIONAL_FILTER, then PENDING, then DYNAMIC. Unstable
+		/// API.
+		/// @throws InvalidInputException When the index is out of bounds.
+		auto GetFilterRefusal(idx_t index) const -> FilterRefusal;
 
 		/// The scan's context. Borrowed, valid only for the callback duration.
 		auto GetContext() -> Context &;

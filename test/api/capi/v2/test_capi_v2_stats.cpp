@@ -2003,8 +2003,13 @@ struct ScanFilterObserved {
 	std::atomic<idx_t> accepted {0};
 	std::atomic<idx_t> refused {0};
 	std::atomic<idx_t> accept_mismatches {0};
+	//! The reasons the predicates that were not taken over were refused for
+	std::atomic<idx_t> refused_dynamic {0};
+	std::atomic<idx_t> refused_pending {0};
+	std::atomic<idx_t> refused_optional {0};
 	DUCKDB_V2_ERROR out_of_bounds_rc = DUCKDB_V2_ERROR_NONE;
 	DUCKDB_V2_ERROR accept_out_of_bounds_rc = DUCKDB_V2_ERROR_NONE;
+	DUCKDB_V2_ERROR refusal_out_of_bounds_rc = DUCKDB_V2_ERROR_NONE;
 };
 
 ScanFilterObserved g_sf;
@@ -2018,8 +2023,12 @@ void ResetScanFilterObserved() {
 	g_sf.accepted = 0;
 	g_sf.refused = 0;
 	g_sf.accept_mismatches = 0;
+	g_sf.refused_dynamic = 0;
+	g_sf.refused_pending = 0;
+	g_sf.refused_optional = 0;
 	g_sf.out_of_bounds_rc = DUCKDB_V2_ERROR_NONE;
 	g_sf.accept_out_of_bounds_rc = DUCKDB_V2_ERROR_NONE;
+	g_sf.refusal_out_of_bounds_rc = DUCKDB_V2_ERROR_NONE;
 }
 
 struct ScanFilterGlobal {
@@ -2085,12 +2094,27 @@ void ScanFilterInitGlobalCb(duckdb_v2_data_source_init_global_info_handle info, 
 				delete global;
 				return;
 			}
-			// accepting twice reports the same outcome
-			if (accepted != again) {
+			// accepting twice reports the same outcome, and a predicate is refused exactly when it has a reason
+			DUCKDB_V2_FILTER_REFUSAL reason = DUCKDB_V2_FILTER_REFUSAL_NONE;
+			if (duckdb_v2_data_source_init_global_get_filter_refusal(info, i, &reason, err) != DUCKDB_V2_ERROR_NONE) {
+				delete global;
+				return;
+			}
+			if (accepted != again || accepted != (reason == DUCKDB_V2_FILTER_REFUSAL_NONE)) {
 				g_sf.accept_mismatches++;
 			}
 			(accepted ? g_sf.accepted : g_sf.refused)++;
+			if (reason == DUCKDB_V2_FILTER_REFUSAL_DYNAMIC) {
+				g_sf.refused_dynamic++;
+			} else if (reason == DUCKDB_V2_FILTER_REFUSAL_PENDING) {
+				g_sf.refused_pending++;
+			} else if (reason == DUCKDB_V2_FILTER_REFUSAL_OPTIONAL) {
+				g_sf.refused_optional++;
+			}
 		}
+		DUCKDB_V2_FILTER_REFUSAL past_end_reason = DUCKDB_V2_FILTER_REFUSAL_DYNAMIC;
+		g_sf.refusal_out_of_bounds_rc =
+		    duckdb_v2_data_source_init_global_get_filter_refusal(info, count, &past_end_reason, nullptr);
 		bool past_end_accepted = true;
 		g_sf.accept_out_of_bounds_rc =
 		    duckdb_v2_data_source_init_global_accept_filter(info, count, &past_end_accepted, nullptr);
@@ -2349,8 +2373,10 @@ TEST_CASE("V2 scan filters: a function takes a predicate over", "[capi_v2][stats
 	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_accept() WHERE i >= 950") == 1000);
 	REQUIRE(g_sf.accepted >= 1);
 	REQUIRE(g_sf.refused == 0);
+	REQUIRE(g_sf.refused_dynamic + g_sf.refused_pending + g_sf.refused_optional == 0);
 	REQUIRE(g_sf.accept_mismatches == 0);
 	REQUIRE(g_sf.accept_out_of_bounds_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(g_sf.refusal_out_of_bounds_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
 
 	// a predicate the scan was not offered is still applied by the engine
 	ResetScanFilterObserved();
@@ -2361,6 +2387,9 @@ TEST_CASE("V2 scan filters: a function takes a predicate over", "[capi_v2][stats
 	ResetScanFilterObserved();
 	REQUIRE(StatsQueryI64(fx.conn, "SELECT sum(i)::BIGINT FROM (SELECT i FROM sf_accept() ORDER BY i LIMIT 5)") == 10);
 	REQUIRE(g_sf.refused >= 1);
+	// it may evaluate it, as its value only tightens
+	REQUIRE(g_sf.refused_dynamic >= 1);
+	REQUIRE(g_sf.refused_optional + g_sf.refused_pending == 0);
 	REQUIRE(g_sf.accepted == 0);
 	REQUIRE(g_sf.accept_mismatches == 0);
 
@@ -2370,14 +2399,31 @@ TEST_CASE("V2 scan filters: a function takes a predicate over", "[capi_v2][stats
 	        2);
 	REQUIRE(g_sf.accept_mismatches == 0);
 
-	// the min/max of a join's build side reaches the scan as a conjunction of optional filters: the engine keeps it
+	// the filters a join builds from its build side reach the scan as filters the engine keeps
 	StatsExec(fx.conn, "SET disabled_optimizers = 'statistics_propagation,join_order,build_side_probe_side'");
 	StatsExec(fx.conn, "SET dynamic_or_filter_threshold = 0");
 	ResetScanFilterObserved();
 	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_accept() s JOIN (SELECT k FROM range(1, 1001) t(k) "
 	                               "WHERE k >= 900) b ON s.i = b.k") == 100);
 	REQUIRE(g_sf.refused >= 1);
+	REQUIRE(g_sf.refused_optional + g_sf.refused_pending >= 1);
 	REQUIRE(g_sf.accepted == 0);
+	REQUIRE(g_sf.accept_mismatches == 0);
+
+	// the dense integer keys of a join's build side: a prefix range filter, not usable before the join publishes it
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_accept() s JOIN (SELECT (k * 7)::BIGINT AS k "
+	                               "FROM range(30) t(k)) b ON s.i = b.k") == 30);
+	REQUIRE(g_sf.refused_pending >= 1);
+	REQUIRE(g_sf.refused_optional + g_sf.refused_dynamic == 0);
+	REQUIRE(g_sf.accept_mismatches == 0);
+
+	// the bound of an inequality join: an advisory filter on the build side's minimum
+	ResetScanFilterObserved();
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM sf_accept() s JOIN (SELECT k::BIGINT AS k "
+	                               "FROM range(900, 905) t(k)) b ON s.i > b.k") == 485);
+	REQUIRE(g_sf.refused_optional >= 1);
+	REQUIRE(g_sf.refused_pending + g_sf.refused_dynamic == 0);
 	REQUIRE(g_sf.accept_mismatches == 0);
 	StatsExec(fx.conn, "RESET disabled_optimizers");
 	StatsExec(fx.conn, "RESET dynamic_or_filter_threshold");

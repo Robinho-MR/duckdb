@@ -95,6 +95,36 @@ enums:
           The scan cannot go on until the tasks added with `[[data_source_exec_add_task]]` have run, after which the
           callback is invoked again. The batch must be empty, and at least one task must have been added.
 
+  FILTER_REFUSAL:
+    description: |
+      Why a predicate of a scan cannot be taken over (see `[[data_source_init_global_accept_filter]]`), retrieved with
+      `[[data_source_init_global_get_filter_refusal]]`. It tells a function that evaluates predicates as it reads, to
+      skip the rest of the rows they rule out, which of the predicates it cannot take over it may still evaluate. The
+      reason describes the predicate `[[data_source_init_global_get_filter]]` hands out. When several of its parts have
+      a reason, `FILTER_REFUSAL_OPTIONAL` comes first, then `FILTER_REFUSAL_PENDING`, then `FILTER_REFUSAL_DYNAMIC`. A
+      dynamic predicate the engine applies only where that pays off, as the bound of an `ORDER BY ... LIMIT`, is
+      `FILTER_REFUSAL_DYNAMIC`.
+    values:
+      FILTER_REFUSAL_NONE:
+        value: 0
+        description: The predicate can be taken over.
+      FILTER_REFUSAL_DYNAMIC:
+        value: 1
+        description: |
+          The predicate has a value the query tightens while the scan runs, e.g. the bound of an `ORDER BY ... LIMIT`.
+          It is safe to evaluate at any time, and it rules out more rows as the value tightens: a function may skip the
+          rows it rejects, but the engine applies it too.
+      FILTER_REFUSAL_PENDING:
+        value: 2
+        description: |
+          The predicate is not usable until another part of the query publishes its state, e.g. a filter a join builds
+          from its build side. A function must not evaluate it.
+      FILTER_REFUSAL_OPTIONAL:
+        value: 3
+        description: |
+          The predicate, or a part of it, is advisory: the engine applies it only where that pays off, and drops it
+          otherwise. A function must not evaluate it in place of the engine.
+
 #-----------------------------------------------------------------------------------------------------------------------
 # Callbacks
 #-----------------------------------------------------------------------------------------------------------------------
@@ -773,6 +803,32 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives whether the function now applies the predicate in place of the engine.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  data_source_init_global_get_filter_refusal:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Retrieves why the predicate at the given index cannot be taken over with
+      `[[data_source_init_global_accept_filter]]`, or `FILTER_REFUSAL_NONE` if it can (see `[[FILTER_REFUSAL]]`). Fails
+      if the index is out of bounds.
+    parameters:
+      info:
+        type: data_source_init_global_info
+        description: The global init info handle.
+      index:
+        type: idx
+        description: The index of the predicate, as for `[[data_source_init_global_get_filter]]`.
+      reason:
+        type: FILTER_REFUSAL
+        indirection: 1
+        kind: OUT
+        description: Receives why the predicate cannot be taken over.
       err:
         type: error_info
         indirection: 1
