@@ -208,6 +208,83 @@ std::vector<int64_t> CollectKvRow(QueryResult result, idx_t columns) {
 
 } // namespace
 
+namespace {
+
+// cpp_carry_single(file): one row per file, v = the number of files its local state's slot has read
+struct CarryLocal {
+	int64_t files_read = 1;
+};
+std::atomic<int> carry_fresh {0};
+std::atomic<int> carry_carried {0};
+
+void CarryBind(TableFunction::BindInput &input) {
+	input.AddResultColumn("v", input.GetContext().GetFactory().ParseType("BIGINT"));
+}
+
+void CarryInitLocal(TableFunction::InitLocalInput &input) {
+	auto previous = input.TryGetPreviousLocalState<CarryLocal>();
+	if (previous) {
+		carry_carried++;
+		input.SetLocalState<CarryLocal>(CarryLocal {previous->files_read + 1});
+	} else {
+		carry_fresh++;
+		input.SetLocalState<CarryLocal>();
+	}
+}
+
+void CarryExec(TableFunction::ExecInput &input) {
+	auto &scan = input.GetGlobalState<KvScan>();
+	auto vec = input.GetOutputChunk().GetVector(0);
+	if (scan.done.exchange(true)) {
+		vec.SetSize(0);
+		return;
+	}
+	vec.GetDataMutable<int64_t>()[0] = input.GetLocalState<CarryLocal>().files_read;
+	vec.SetSize(1);
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a local state takes over what the previous file's state learned", "[cpp_api][multi_file]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	auto single = TableFunction::Create(factory);
+	single.SetName("cpp_carry_single");
+	single.WithSignature([&](FunctionSignature &sig) {
+		sig.AddParameter("file", factory.CreateType(LogicalTypeId::ANY), FunctionParameterKind::POSITIONAL_ONLY);
+	});
+	single.SetBindCallback(CarryBind)
+	    .SetInitGlobalCallback(KvInitGlobal)
+	    .SetInitLocalCallback(CarryInitLocal)
+	    .SetExecCallback(CarryExec);
+	conn.Register(single);
+	auto multi = MultiFileFunction::Create(factory);
+	multi.SetSingleFileFunction("cpp_carry_single").SetName("cpp_carry").SetFileExtension("kv");
+	conn.Register(multi);
+	KvFiles files;
+	conn.Execute("SET threads = 1").Drain();
+	conn.Execute("SET read_ahead_depth = 0").Drain();
+
+	// the state of each file takes over that of the file before, on the one thread
+	carry_fresh = 0;
+	carry_carried = 0;
+	REQUIRE(CollectKvRow(conn.Execute("SELECT sum(v)::BIGINT, max(v)::BIGINT FROM cpp_carry('" + files.Glob() + "')"),
+	                     2) == std::vector<int64_t> {6, 3});
+	REQUIRE(carry_fresh == 1);
+	REQUIRE(carry_carried == 2);
+
+	// outside a multi-file scan there is none
+	carry_fresh = 0;
+	carry_carried = 0;
+	auto path = files.Glob();
+	path.replace(path.size() - 4, 4, "a.kv");
+	REQUIRE(CollectKvRow(conn.Execute("SELECT max(v)::BIGINT FROM cpp_carry_single('" + path + "')"), 1) ==
+	        std::vector<int64_t> {1});
+	REQUIRE(carry_fresh == 1);
+	REQUIRE(carry_carried == 0);
+}
+
 TEST_CASE("Stable C++API: multi-file function binds the other files against the first by default",
           "[cpp_api][multi_file]") {
 	auto db = Instance(":memory:");

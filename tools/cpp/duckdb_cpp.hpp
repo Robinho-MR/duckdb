@@ -6293,6 +6293,17 @@ public:
 			return *static_cast<T *>(GetUserDataInternal());
 		}
 
+		/// The local state that the scan slot initializing this one last used, for the file it read before, or nullptr.
+		/// Only a multi-file scan reads several files with one slot. Without read-ahead the slot is a thread, and this
+		/// is the state of the same thread's previous file; with read-ahead it is a recycled state, which may have read
+		/// any earlier file and is idle while borrowed. nullptr for a slot's first file and outside a multi-file scan.
+		/// Always a state this function set via `SetLocalState`, so `T` is the type it set. Borrowed: valid only
+		/// during the callback, and destroyed after it.
+		template <class T>
+		auto TryGetPreviousLocalState() const -> T * {
+			return static_cast<T *>(GetPreviousLocalStateInternal());
+		}
+
 		/// How many columns the scan produces; see `InitGlobalInput::GetColumnCount`.
 		auto GetColumnCount() const -> idx_t;
 		/// Which declared column the scan's column at `index` stands for; see `InitGlobalInput::GetColumnIndex`.
@@ -6313,6 +6324,7 @@ public:
 		void *GetBindDataInternal() const;
 		void *GetGlobalStateInternal() const;
 		void *GetUserDataInternal() const;
+		void *GetPreviousLocalStateInternal() const;
 	};
 
 	/// What the exec callback works with. Borrowed, valid only for the callback duration.
