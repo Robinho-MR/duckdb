@@ -13,6 +13,7 @@
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/bind_helpers.hpp"
+#include "duckdb/common/enums/compression_type.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
 #include "duckdb/common/reference_map.hpp"
 #include "duckdb/common/sql_identifier.hpp"
@@ -1734,6 +1735,10 @@ public:
 		for (auto &column : columns.Logical()) {
 			defaults.push_back(column.HasDefaultValue() ? column.DefaultValue().ToString() : string());
 			generated.push_back(column.Generated() ? GeneratedSQL(column) : string());
+			auto compression = column.CompressionType();
+			compressions.push_back(compression == CompressionType::COMPRESSION_AUTO
+			                           ? string()
+			                           : StringUtil::Lower(CompressionTypeToString(compression)));
 		}
 		for (auto &key : info.partition_keys) {
 			partition_keys.push_back(key->ToString());
@@ -1784,6 +1789,8 @@ public:
 	vector<string> defaults;
 	//! The expression of a generated column as SQL, empty for other columns
 	vector<string> generated;
+	//! The lower-case name of the compression method of a column, empty without one
+	vector<string> compressions;
 	//! The other constraints of the table as SQL
 	vector<string> constraints;
 	//! The keys of `PARTITIONED BY` and `SORTED BY` as SQL
@@ -5841,6 +5848,26 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_create_get_column_generated(duckdb_v2_v
 		*present = request.GetColumn(index).Generated();
 		if (*present) {
 			SetStringOut(sql, sql_length, request.generated[index]);
+		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_create_get_column_compression(duckdb_v2_vcatalog_table_create_info_handle info,
+                                                                       idx_t index, const char **name,
+                                                                       idx_t *name_length, bool *present,
+                                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(name);
+	DUCKDB_CHECK_ARG(name_length);
+	DUCKDB_CHECK_ARG(present);
+	return WithErrorHandler(err, [&]() {
+		auto &request = *Convert(info);
+		// checks the index
+		request.GetColumn(index);
+		auto &compression = request.compressions[index];
+		*present = !compression.empty();
+		if (*present) {
+			SetStringOut(name, name_length, compression);
 		}
 	});
 }

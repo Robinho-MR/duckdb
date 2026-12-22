@@ -2777,6 +2777,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_begin_get_statement_type)
 	(duckdb_v2_vcatalog_table_modify_begin_info_handle info, DUCKDB_V2_STATEMENT_TYPE *statement_type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_create_get_column_compression)
+	(duckdb_v2_vcatalog_table_create_info_handle info, idx_t index, const char **name, idx_t *name_length,
+	 bool *present, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -4002,6 +4005,8 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_log_type_set_message_type = duckdb_v2_log_type_set_message_type;
 	result.duckdb_v2_vcatalog_table_modify_begin_get_statement_type =
 	    duckdb_v2_vcatalog_table_modify_begin_get_statement_type;
+	result.duckdb_v2_vcatalog_table_create_get_column_compression =
+	    duckdb_v2_vcatalog_table_create_get_column_compression;
 	return result;
 }
 
