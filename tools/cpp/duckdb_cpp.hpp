@@ -638,6 +638,13 @@ public:
 	/// Parameterless overload of the above.
 	auto CreateType(LogicalTypeId id) const -> LogicalType;
 
+	/// A GEOMETRY or GEOGRAPHY type with the given coordinate reference system, kept as given: unlike `CreateType` and
+	/// `ParseType`, no catalog or extension is asked to identify it, so an unknown one is not refused. An empty `crs`
+	/// gives the type without a coordinate system.
+	/// @param id `LogicalTypeId::GEOMETRY` or `LogicalTypeId::GEOGRAPHY`.
+	/// @param crs The definition, e.g. `EPSG:4326`, PROJJSON or WKT2.
+	auto CreateTypeWithCrs(LogicalTypeId id, std::string_view crs) const -> LogicalType;
+
 	/// Starts composing a type step by step.
 	/// @return A `TypeBuilder` over this factory, for composing a nested type without assembling the parameter vector
 	/// by hand.
@@ -1987,6 +1994,7 @@ enum class LogicalTypeId : uint32_t {
 	HUGEINT = 50,
 	UUID = 54,
 	GEOMETRY = 60,
+	GEOGRAPHY = 61,
 	STRUCT = 100,
 	LIST = 101,
 	MAP = 102,
@@ -2053,6 +2061,11 @@ public:
 	/// @param index Parameter index in [0, GetParamCount()).
 	/// @return An owned name and an owned value. Child types arrive as TYPE values.
 	auto GetParam(idx_t index) const -> TypeParam;
+
+	/// The identifier of the coordinate reference system of a GEOMETRY or GEOGRAPHY type, e.g. `EPSG:4326`; nothing
+	/// without one. `GetParam(0)` gives the full definition. Throws for another kind of type.
+	/// @return A view borrowed from this type, valid until it is destroyed.
+	auto GetCrsIdentifier() const -> std::optional<std::string_view>;
 
 	// Per-kind shorthands over `GetParam` / `GetParamCount`. They do not verify the type's kind: on a type of another
 	// kind they misread that type's parameters or throw, so check the kind first. Names and dictionary entries come

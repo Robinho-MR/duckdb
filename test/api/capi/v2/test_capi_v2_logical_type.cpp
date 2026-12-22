@@ -1730,3 +1730,96 @@ TEST_CASE("V2: create_type_from_name resolves a qualified name", "[capi_v2][logi
 }
 
 } // namespace test_capi_v2
+
+namespace test_capi_v2 {
+
+// The identifier of the coordinate system of `t`, or "<none>" without one.
+static std::string V2CrsIdentifier(duckdb_v2_logical_type_handle t) {
+	const char *identifier = nullptr;
+	idx_t identifier_length = 0;
+	bool present = false;
+	REQUIRE(duckdb_v2_logical_type_get_crs_identifier(t, &identifier, &identifier_length, &present, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	return present ? std::string(identifier, identifier_length) : std::string("<none>");
+}
+
+static duckdb_v2_logical_type_handle V2TypeWithCrs(duckdb_v2_factory_handle factory, DUCKDB_V2_LOGICAL_TYPE_ID id,
+                                                   const std::string &crs) {
+	duckdb_v2_logical_type_handle t = nullptr;
+	REQUIRE(duckdb_v2_factory_create_type_with_crs(factory, id, crs.data(), crs.size(), &t, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	return t;
+}
+
+TEST_CASE("V2: logical_type create_type_with_crs keeps the coordinate system as given",
+          "[capi_v2][logical_type][crs]") {
+	EnvFixture f;
+	// A coordinate system no extension identifies is kept, where SQL binding refuses it
+	auto unknown = V2TypeWithCrs(f.factory, DUCKDB_V2_LOGICAL_TYPE_ID_GEOMETRY, "srid:4326");
+	REQUIRE(V2TypeIdOf(unknown) == DUCKDB_V2_LOGICAL_TYPE_ID_GEOMETRY);
+	REQUIRE(V2CrsIdentifier(unknown) == "srid:4326");
+	REQUIRE(V2ParamCount(unknown) == 1);
+	REQUIRE(V2ParamVarchar(unknown, 0, nullptr) == "srid:4326");
+	duckdb_v2_logical_type_handle refused = nullptr;
+	duckdb_v2_error_info_handle err = nullptr;
+	REQUIRE(duckdb_v2_factory_create_type_from_text(f.factory, "GEOMETRY('srid:4326')", 21, &refused, &err) !=
+	        DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_error_info_destroy(&err);
+	duckdb_v2_logical_type_destroy(&unknown);
+
+	// A known one is the same type as SQL binds
+	auto crs84 = V2TypeWithCrs(f.factory, DUCKDB_V2_LOGICAL_TYPE_ID_GEOMETRY, "OGC:CRS84");
+	auto bound = V2TypeFromText(f.factory, "GEOMETRY('OGC:CRS84')");
+	REQUIRE(V2CrsIdentifier(crs84) == "OGC:CRS84");
+	REQUIRE(V2TypesEqual(crs84, bound));
+	duckdb_v2_logical_type_destroy(&bound);
+	duckdb_v2_logical_type_destroy(&crs84);
+
+	// A full definition reports the identifier it declares
+	std::string projjson = R"({"type":"GeographicCRS","name":"WGS 84","id":{"authority":"EPSG","code":4326}})";
+	auto full = V2TypeWithCrs(f.factory, DUCKDB_V2_LOGICAL_TYPE_ID_GEOGRAPHY, projjson);
+	REQUIRE(V2TypeIdOf(full) == DUCKDB_V2_LOGICAL_TYPE_ID_GEOGRAPHY);
+	REQUIRE(V2CrsIdentifier(full) == "EPSG:4326");
+	REQUIRE(V2ParamVarchar(full, 0, nullptr) == projjson);
+	duckdb_v2_logical_type_destroy(&full);
+
+	// An empty definition gives the type without one
+	auto plain = V2TypeWithCrs(f.factory, DUCKDB_V2_LOGICAL_TYPE_ID_GEOMETRY, "");
+	REQUIRE(V2CrsIdentifier(plain) == "<none>");
+	REQUIRE(V2ParamCount(plain) == 0);
+	duckdb_v2_logical_type_destroy(&plain);
+	REQUIRE(duckdb_v2_factory_create_type_with_crs(f.factory, DUCKDB_V2_LOGICAL_TYPE_ID_GEOMETRY, nullptr, 0, &plain,
+	                                               nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(V2CrsIdentifier(plain) == "<none>");
+	duckdb_v2_logical_type_destroy(&plain);
+}
+
+TEST_CASE("V2: logical_type create_type_with_crs works without a connection", "[capi_v2][logical_type][crs]") {
+	EnvFixture f;
+	duckdb_v2_factory_handle factory = nullptr;
+	REQUIRE(duckdb_v2_instance_get_factory(f.instance, &factory, nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto t = V2TypeWithCrs(factory, DUCKDB_V2_LOGICAL_TYPE_ID_GEOMETRY, "EPSG:3857");
+	REQUIRE(V2CrsIdentifier(t) == "EPSG:3857");
+	duckdb_v2_logical_type_destroy(&t);
+}
+
+TEST_CASE("V2: logical_type crs calls refuse other kinds", "[capi_v2][logical_type][crs]") {
+	EnvFixture f;
+	duckdb_v2_logical_type_handle t = nullptr;
+	duckdb_v2_error_info_handle err = nullptr;
+	REQUIRE(duckdb_v2_factory_create_type_with_crs(f.factory, DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR, "EPSG:4326", 9, &t,
+	                                               &err) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(t == nullptr);
+	duckdb_v2_error_info_destroy(&err);
+
+	auto varchar = V2TypeFromText(f.factory, "VARCHAR");
+	const char *identifier = nullptr;
+	idx_t identifier_length = 0;
+	bool present = false;
+	REQUIRE(duckdb_v2_logical_type_get_crs_identifier(varchar, &identifier, &identifier_length, &present, &err) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_error_info_destroy(&err);
+	duckdb_v2_logical_type_destroy(&varchar);
+}
+
+} // namespace test_capi_v2

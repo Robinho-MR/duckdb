@@ -1823,9 +1823,27 @@ auto Factory::CreateType(LogicalTypeId id, const std::vector<TypeParam> &params)
 	return detail::HandleFactory::Make<LogicalType>(type);
 }
 
+auto Factory::CreateTypeWithCrs(LogicalTypeId id, std::string_view crs) const -> LogicalType {
+	duckdb_v2_logical_type_handle type = nullptr;
+	CheckedAPICall(duckdb_v2_factory_create_type_with_crs, handle(), static_cast<DUCKDB_V2_LOGICAL_TYPE_ID>(id),
+	               crs.data(), static_cast<idx_t>(crs.size()), &type);
+	return detail::HandleFactory::Make<LogicalType>(type);
+}
+
 //----------------------------------------------------------------------------------------------------------------------
 // Logical Type
 //----------------------------------------------------------------------------------------------------------------------
+
+auto LogicalType::GetCrsIdentifier() const -> std::optional<std::string_view> {
+	const char *identifier = nullptr;
+	idx_t identifier_length = 0;
+	bool present = false;
+	CheckedAPICall(duckdb_v2_logical_type_get_crs_identifier, handle(), &identifier, &identifier_length, &present);
+	if (!present) {
+		return std::nullopt;
+	}
+	return FromStr(identifier, identifier_length);
+}
 
 LogicalType::LogicalType(void *impl) : detail::Handle<LogicalType>(impl) {
 }
@@ -1911,6 +1929,7 @@ DUCKDB_CPP_ASSERT_TYPE_ID(UHUGEINT);
 DUCKDB_CPP_ASSERT_TYPE_ID(HUGEINT);
 DUCKDB_CPP_ASSERT_TYPE_ID(UUID);
 DUCKDB_CPP_ASSERT_TYPE_ID(GEOMETRY);
+DUCKDB_CPP_ASSERT_TYPE_ID(GEOGRAPHY);
 DUCKDB_CPP_ASSERT_TYPE_ID(STRUCT);
 DUCKDB_CPP_ASSERT_TYPE_ID(LIST);
 DUCKDB_CPP_ASSERT_TYPE_ID(MAP);
