@@ -13,6 +13,7 @@ add_library(
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_appender.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_arrow.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_arrow_result.cpp
+  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_bind_replace.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_cast_function.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_catalog.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_column_data_collection.cpp
@@ -20,10 +21,15 @@ add_library(
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_copy_function.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_core.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_context_state.cpp
+  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_context_support.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_custom_option.cpp
+  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_file_reader.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_file_system.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_function_binding.cpp
+  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_http_exception.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_index_type.cpp
+  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_instance_ref.cpp
+  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_serialization.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_log_sink.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_operator.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_query_metrics.cpp
@@ -42,7 +48,10 @@ add_library(
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_variant.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_virtual_file_system.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_virtual_catalog.cpp
-  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_virtual_catalog_modify.cpp)
+  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_virtual_catalog_modify.cpp
+  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_virtual_catalog_parallel_modify.cpp
+  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_virtual_catalog_write_files.cpp
+)
 # The tests also call the V2 C API directly, the unstable functions included.
 target_compile_definitions(test_cpp_api PRIVATE DUCKDB_V2_API_ALLOW_UNSTABLE=1)
 # Else cl converts a string literal to void* and picks a private constructor.

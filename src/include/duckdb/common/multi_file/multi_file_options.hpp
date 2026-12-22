@@ -60,6 +60,12 @@ struct MultiFileOptions {
 	//! They never set the scan's cardinality: that is the reader's estimate or, when given, explicit_cardinality.
 	//! A column's "count" only tells, against its "null_count", whether the column has any non-NULL values.
 	Value column_statistics;
+	//! (Optional) Hidden columns given by the "virtual_columns" option: a query can read them by name, but they are
+	//! not returned by SELECT *. Their value in a file is the one its "column_values" open option gives, else NULL
+	vector<MultiFileColumnDefinition> virtual_columns;
+	//! Whether the columns of a file are converted to the types of the scan with TRY_CAST ("cast_mode" 'try') -
+	//! a value that does not convert becomes NULL instead of an error
+	bool try_cast = false;
 
 	case_insensitive_map_t<LogicalType> hive_types_schema;
 
@@ -97,6 +103,12 @@ struct MultiFileOptions {
 	//! nothing about it. The bounds are cast to the column's type; a value that does not cast is an error.
 	DUCKDB_API unique_ptr<BaseStatistics> GetColumnStatistics(Context &context, const Identifier &column_name,
 	                                                          const LogicalType &type) const;
+	//! Set "virtual_columns" from an option value - a MAP of column name to type name
+	DUCKDB_API void SetVirtualColumns(ClientContext &context, const Value &val);
+	//! The column declared by "virtual_columns" that has the given virtual column id, if any
+	DUCKDB_API optional_ptr<const MultiFileColumnDefinition> GetDeclaredVirtualColumn(column_t column_id) const;
+	//! The virtual column id of the column at the given position of "virtual_columns"
+	DUCKDB_API static column_t GetDeclaredVirtualColumnId(idx_t index);
 	//! Set "maximum_sample_files" from an option value - a positive count, or -1 for all files
 	DUCKDB_API void SetMaximumSampleFiles(Context &context, const Identifier &key, const Value &val);
 	//! Set "maximum_sample_files" from an option value, returning false if it is not a valid count

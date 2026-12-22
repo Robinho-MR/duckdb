@@ -28,6 +28,7 @@
 #include "duckdb/planner/expression/bound_parameter_data.hpp"
 #include "duckdb/main/db_instance_cache.hpp"
 #include "duckdb/common/open_file_info.hpp"
+#include "duckdb/common/exception/http_exception.hpp"
 
 #include <cerrno>
 #include <deque>
@@ -433,6 +434,26 @@ private:
 	ClientContext &context;
 };
 
+//! A factory for a database without a client: built-in types and casts only, no catalog.
+class CV2DatabaseFactory final : public CV2Factory {
+public:
+	explicit CV2DatabaseFactory(DatabaseInstance &db) : db(db) {
+	}
+
+	DatabaseInstance &GetDatabase() override {
+		return db;
+	}
+	optional_ptr<ClientContext> TryGetClientContext() override {
+		return nullptr;
+	}
+	void WithTransaction(const std::function<void(ClientContext &)> &fn) override {
+		throw InvalidInputException("this requires a catalog: use the factory of a connection or a context");
+	}
+
+private:
+	DatabaseInstance &db;
+};
+
 //! A context's factory: the context's catalog and settings.
 class CV2ContextFactory final : public CV2Factory {
 public:
@@ -463,6 +484,11 @@ public:
 	CV2ContextFactory factory;
 	CV2ClientConfig config_handle;
 	CV2FileSystem file_system;
+	//! The value the last environment variable lookup through this handle returned, which the caller borrows
+	string environment_value;
+	//! The last repository context_get_extension_repository found, its strings borrowed by the caller
+	string repository_path;
+	string repository_host;
 };
 
 inline DatabaseInstance &CV2ContextFactory::GetDatabase() {
@@ -1030,7 +1056,8 @@ public:
 // Classify the exception currently being handled into a V2 error code and detail strings. Must be called from inside
 // a catch block. Never throws: if rendering the detail itself fails, it degrades to a bare code with empty detail
 // (RESOURCE_OUT_OF_MEMORY on allocation failure). Defined in capi_v2.cpp.
-auto RenderCaughtError(DUCKDB_V2_ERROR &code, string &text, optional<string> &raw_message) noexcept -> void;
+auto RenderCaughtError(DUCKDB_V2_ERROR &code, string &text, optional<string> &raw_message,
+                       unordered_map<string, string> *extra_info = nullptr) noexcept -> void;
 
 // The null test behind DUCKDB_CHECK_ARG: a pointer/handle is invalid when null; a string/identifier view is invalid
 // when it is null, or when its pointer is null while it carries a non-zero length.
@@ -1078,6 +1105,8 @@ struct CV2ErrorInfo {
 	// directly-set message. Both written on the error path (WithErrorHandler).
 	string message;
 	optional<string> raw_message;
+	//! The structured detail the error came with, such as the status code of an HTTP error.
+	unordered_map<string, string> extra_info;
 
 	bool HasError() const {
 		return code != DUCKDB_V2_ERROR_NONE;
@@ -1103,6 +1132,12 @@ struct CV2ErrorInfo {
 				}
 				throw IOException(ExceptionType::IO, text);
 			}
+			if (*type == ExceptionType::HTTP) {
+				throw HTTPException(extra_info, text);
+			}
+			if (!extra_info.empty()) {
+				throw duckdb::Exception(extra_info, *type, text);
+			}
 			throw duckdb::Exception(*type, text);
 		}
 		throw duckdb::InvalidInputException(text);
@@ -1125,12 +1160,13 @@ DUCKDB_V2_ERROR WithErrorHandler(duckdb_v2_error_info_handle *err, T callback) n
 	auto code = static_cast<DUCKDB_V2_ERROR>(DUCKDB_V2_ERROR_NONE);
 	auto text = string();
 	optional<string> raw_message;
+	unordered_map<string, string> extra_info;
 
 	try {
 		// Invoke the callback
 		callback();
 	} catch (...) {
-		RenderCaughtError(code, text, raw_message);
+		RenderCaughtError(code, text, raw_message, &extra_info);
 	}
 
 	// Success leaves the slot untouched.
@@ -1157,6 +1193,7 @@ DUCKDB_V2_ERROR WithErrorHandler(duckdb_v2_error_info_handle *err, T callback) n
 		out.code = code;
 		out.message = std::move(text);
 		out.raw_message = std::move(raw_message);
+		out.extra_info = std::move(extra_info);
 	}
 
 	return code;

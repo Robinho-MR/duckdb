@@ -9,6 +9,7 @@
 #pragma once
 
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
+#include "duckdb/common/multi_file/multi_file_file_values.hpp"
 #include "duckdb/function/partition_stats.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
@@ -124,7 +125,18 @@ public:
 		get_partition_info = MultiFileGetPartitionInfo;
 		get_virtual_columns = MultiFileGetVirtualColumns;
 		get_metrics = MultiFileGetMetrics;
+		get_partition_stats = MultiFileGetPartitionStats;
+		binds_file_list = true;
 		MultiFileReader::AddParameters(*this, parameters);
+	}
+
+	//! The partitions of the scan from the row counts the open options of its files give - empty if they do not
+	static vector<PartitionStatistics> MultiFileGetPartitionStats(ClientContext &context,
+	                                                              GetPartitionStatsInput &input) {
+		vector<PartitionStatistics> result;
+		auto &bind_data = input.bind_data->Cast<MultiFileBindData>();
+		MultiFileFileValues::TryGetRowCountPartitionStats(*bind_data.file_list, result);
+		return result;
 	}
 
 	static bool IsEmptyResult(const MultiFileBindData &bind_data) {
@@ -149,7 +161,8 @@ public:
 		result->bind_data = interface.InitializeBindData(*result, std::move(options_p));
 		result->interface = std::move(interface_p);
 
-		if (IsEmptyResult(*result)) {
+		// without files, a 'schema' option still gives the columns: binding it reads no file
+		if (IsEmptyResult(*result) && result->file_options.schema.empty()) {
 			result->types.emplace_back(LogicalType::BOOLEAN);
 			result->names.emplace_back("empty");
 			result->columns = MultiFileColumnDefinition::ColumnsFromNamesAndTypes(result->names, result->types);
@@ -250,6 +263,12 @@ public:
 		}
 		result->columns = MultiFileColumnDefinition::ColumnsFromNamesAndTypes(result->names, result->types);
 		result->file_options.VerifyColumnStatistics(context.GetContext(), result->names, result->types);
+		for (auto &column : result->file_options.virtual_columns) {
+			if (StringUtil::CIFind(result->names, column.name) != DConstants::INVALID_INDEX) {
+				throw BinderException("virtual_columns declares column \"%s\", but the scan has a column of that name",
+				                      column.name.GetIdentifierName());
+			}
+		}
 		return std::move(result);
 	}
 
@@ -279,7 +298,9 @@ public:
 			}
 		}
 
-		auto file_list = multi_file_reader->CreateFileList(context, input.inputs[0], glob_input);
+		// a caller that lists the files itself (e.g. a catalog of a lakehouse format) passes them in place of a path
+		auto file_list =
+		    input.file_list ? input.file_list : multi_file_reader->CreateFileList(context, input.inputs[0], glob_input);
 
 		interface->InitializeInterface(context, *multi_file_reader, *file_list);
 
@@ -390,10 +411,21 @@ public:
 	                                   MultiFileGlobalState &global_state, MultiFileReaderData &reader_data,
 	                                   idx_t file_index) {
 		D_ASSERT(reader_data.file_state == MultiFileFileState::UNOPENED);
-		if (reader_data.union_data || !MultiFileReader::CanSkipFileFromFilters(
-		                                  context, reader_data.file_to_be_opened, file_index, bind_data.file_options,
-		                                  bind_data.reader_bind, global_state.column_indexes, global_state.filters)) {
+		if (reader_data.union_data) {
 			return false;
+		}
+		auto &file = reader_data.file_to_be_opened;
+		if (!MultiFileReader::CanSkipFileFromFilters(context, file, file_index, bind_data.file_options,
+		                                             bind_data.reader_bind, global_state.column_indexes,
+		                                             global_state.filters)) {
+			// the values the open options of the file give for its columns can prove a filter false for it too
+			auto &global_columns =
+			    bind_data.reader_bind.schema.empty() ? bind_data.columns : bind_data.reader_bind.schema;
+			if (!global_state.filters ||
+			    !MultiFileFileValues::CanSkipFile(context, file, bind_data.file_options, global_columns,
+			                                      global_state.column_indexes, *global_state.filters)) {
+				return false;
+			}
 		}
 		reader_data.file_state = MultiFileFileState::SKIPPED;
 		return true;
@@ -1282,6 +1314,17 @@ public:
 			// A physical shadow's bounds do not describe the generated path. Explicit scan statistics above still do.
 			return nullptr;
 		}
+		// a column the open options of a file give a value for is not read from that file - its statistics do not
+		// describe the column the scan produces
+		if (bind_data.initial_reader && MultiFileFileValues::HasColumnValue(bind_data.initial_reader->file, col_name)) {
+			return nullptr;
+		}
+		for (auto &union_reader : bind_data.union_readers) {
+			if (union_reader && MultiFileFileValues::HasColumnValue(union_reader->file, col_name)) {
+				return nullptr;
+			}
+		}
+
 		if (!opened_a_file) {
 			return nullptr;
 		}
@@ -1419,6 +1462,11 @@ public:
 		if (file_list_cardinality_estimate) {
 			return file_list_cardinality_estimate;
 		}
+		// the files give the number of rows they hold in their open options
+		auto row_count_cardinality = MultiFileFileValues::TryGetRowCountCardinality(*data.file_list, 500);
+		if (row_count_cardinality) {
+			return row_count_cardinality;
+		}
 		// a single file opened at bind for its schema keeps the format's own estimate (e.g. explicit_cardinality);
 		// files opened for their statistics alone (ReadFilesForStatistics after a custom Bind) are counted here
 		const bool opened_for_statistics =
@@ -1464,6 +1512,7 @@ public:
 		auto &data = get.bind_data.write().Cast<MultiFileBindData>();
 
 		MultiFilePushdownInfo info(get.table_index, data.names, get.GetColumnIds(), get.extra_info);
+		info.get = get;
 		auto new_list =
 		    data.multi_file_reader->ComplexFilterPushdown(context, *data.file_list, data.file_options, info, filters);
 
@@ -1508,6 +1557,18 @@ public:
 		MultiFileReader::GetVirtualColumns(context, bind_data.reader_bind, result);
 
 		bind_data.interface->GetVirtualColumns(context, bind_data, result);
+		auto &declared = bind_data.file_options.virtual_columns;
+		for (idx_t i = 0; i < declared.size(); i++) {
+			for (auto &entry : result) {
+				if (StringUtil::CIEquals(entry.second.name.GetIdentifierName(), declared[i].name.GetIdentifierName())) {
+					throw BinderException("virtual_columns declares column \"%s\", but the reader already has a "
+					                      "virtual column of that name",
+					                      declared[i].name.GetIdentifierName());
+				}
+			}
+			result.insert(make_pair(MultiFileOptions::GetDeclaredVirtualColumnId(i),
+			                        TableColumn(declared[i].name, declared[i].type)));
+		}
 
 		bind_data.virtual_columns = result;
 		return result;

@@ -30,10 +30,12 @@
 #include <utility>
 #include <string>
 #include <string_view>
+#include <map>
 #include <unordered_map>
 #include <type_traits>
 #include <functional>
 #include <memory>
+#include <map>
 #include <optional>
 #include <tuple>
 #include <vector>
@@ -111,11 +113,13 @@ class CustomType;
 class CastFunction;
 class PragmaFunction;
 class LogSink;
+class LogType;
 class IndexType;
 class MacroFunction;
 class ReplacementScan;
 class VirtualCatalog;
 class VirtualScanFunction;
+class VirtualFunctionEntry;
 class QualifiedName;
 class TableDescription;
 class ColumnDescription;
@@ -131,6 +135,10 @@ class VirtualFile;
 class VirtualFileSystem;
 class Secret;
 class SecretFunction;
+class SecretStorage;
+class InstanceRef;
+struct HttpRequest;
+struct HttpResponse;
 class ContextState;
 class Context;
 class MultiFileFunction;
@@ -333,6 +341,12 @@ public:
 	Exception(const int code, const std::string &message, std::string raw_message = {})
 	    : std::runtime_error(message), code(code), raw_message(std::move(raw_message)) {
 	}
+	/// @param extra_info Structured detail that comes with the error, such as the status code of an HTTP error.
+	Exception(const int code, const std::string &message, std::string raw_message,
+	          std::map<std::string, std::string> extra_info)
+	    : std::runtime_error(message), code(code), raw_message(std::move(raw_message)),
+	      extra_info(std::move(extra_info)) {
+	}
 
 	/// The numeric error code identifying the kind of error. Prefer catching a typed subclass where one exists.
 	auto GetCode() const -> int {
@@ -345,9 +359,15 @@ public:
 		return raw_message;
 	}
 
+	/// The structured detail that came with the error, in the engine's key-value form. Empty for most errors.
+	auto GetExtraInfo() const -> const std::map<std::string, std::string> & {
+		return extra_info;
+	}
+
 private:
 	int code;
 	std::string raw_message;
+	std::map<std::string, std::string> extra_info;
 };
 
 /// Invalid input: a malformed SQL string, an argument of the wrong kind, a misused handle, and the like.
@@ -424,6 +444,30 @@ public:
 	explicit IOException(const std::string &message, std::string raw_message = {});
 };
 
+/// An HTTP request that came back with an error status, or failed on the way: what an HTTP-based file system reports.
+/// It is an I/O failure that callers can tell from a local one, e.g. to retry it.
+class HTTPException : public Exception {
+public:
+	explicit HTTPException(const std::string &message, std::string raw_message = {});
+	/// An error with the detail of the response that caused it, as the engine reports it: the keys of `extra_info`
+	/// are `status_code`, `reason`, `response_body` and a `header_<name>` for each response header.
+	HTTPException(const std::string &message, std::map<std::string, std::string> extra_info,
+	              std::string raw_message = {});
+	/// Builds the detail from a response: its status code, reason, body and headers.
+	static auto FromResponse(const std::string &message, int status_code, const std::string &reason,
+	                         const std::string &response_body,
+	                         const std::vector<std::pair<std::string, std::string>> &headers) -> HTTPException;
+
+	/// The status code of the response, or none when the error did not come with one.
+	auto GetStatusCode() const -> std::optional<int>;
+	/// The reason phrase of the response, empty when there is none.
+	auto GetReason() const -> std::string;
+	/// The body of the response, empty when there is none.
+	auto GetResponseBody() const -> std::string;
+	/// The response headers: the first value of each header name.
+	auto GetResponseHeaders() const -> std::vector<std::pair<std::string, std::string>>;
+};
+
 /// A configuration that is not valid, e.g. a setting or a secret option whose value cannot be used.
 class InvalidConfigurationException : public Exception {
 public:
@@ -435,6 +479,12 @@ public:
 class PermissionException : public Exception {
 public:
 	explicit PermissionException(const std::string &message, std::string raw_message = {});
+};
+
+/// An operation needs an extension that is not installed or could not be loaded.
+class MissingExtensionException : public Exception {
+public:
+	explicit MissingExtensionException(const std::string &message, std::string raw_message = {});
 };
 
 //----------------------------------------------------------------------------------------------------------------------
@@ -556,6 +606,14 @@ enum class LogLevel : uint32_t {
 	LOG_WARNING = 40,
 	LOG_ERROR = 50,
 	LOG_FATAL = 60,
+};
+
+/// An extension repository stored by `CREATE EXTENSION REPOSITORY`.
+struct ExtensionRepository {
+	/// Where extensions are installed from: the prefix the repository was added with, or the one its host resolved to.
+	std::string path;
+	/// The host the repository was resolved from; empty when it was added with a prefix.
+	std::string host;
 };
 
 /// What `CreateSecret` does when a secret of the same name exists. The names stay clear of the `<windows.h>` macros.
@@ -746,6 +804,39 @@ public:
 	/// callback returns: a commit while it is still open rolls the transaction back.
 	/// @throws Exception When the context has no active transaction or the transaction was aborted.
 	auto ConnectInTransaction() const -> Connection;
+	/// Opens a new connection to this context's database, independent of its transaction: statements run in
+	/// transactions of their own (auto-commit), with a new connection's default settings and search path, and do not
+	/// see this context's uncommitted changes or temporary objects. It may outlive the callback, not the database.
+	auto Connect() const -> Connection;
+
+	/// Reads an environment variable of the process, the way DuckDB reads one on behalf of a user.
+	/// @return The value, or nothing when the variable is not set.
+	/// @throws PermissionException When `enable_external_access` is off.
+	auto GetEnvironmentVariable(std::string_view name) const -> std::optional<std::string>;
+
+	/// Loads an extension the way DuckDB autoloads one it needs: nothing when it is loaded already, else installs it
+	/// (when `autoinstall_known_extensions` is on) and loads it.
+	/// @throws Exception When installing or loading fails.
+	auto AutoloadExtension(std::string_view name) const -> void;
+	/// Looks up the extension repository stored under a name by `CREATE EXTENSION REPOSITORY`.
+	/// @return Nothing when no repository is stored under the name.
+	/// @throws PermissionException When `enable_external_access` is off.
+	auto GetExtensionRepository(std::string_view name) const -> std::optional<ExtensionRepository>;
+	/// Whether `INSTALL <extension> FROM <repository>` installed the extension: its file is in the repository's folder.
+	/// @throws PermissionException When `enable_external_access` is off.
+	auto IsExtensionInstalledFrom(std::string_view extension, std::string_view repository) const -> bool;
+	/// Looks up the database type `ATTACH ... (TYPE <name>)` uses, as registered so far, in
+	/// `duckdb_storage_extensions()`, which it queries on a connection of its own.
+	/// @return Nothing when no type of the name is registered; otherwise the name of the extension that registered it,
+	/// or an empty string for a type no extension registered through its loader.
+	auto FindDatabaseType(std::string_view name) const -> std::optional<std::string>;
+
+	/// A weak reference to the database of this context, for work that outlives the call, e.g. on threads of another
+	/// library. Unstable API.
+	auto GetInstanceRef() const -> InstanceRef;
+	/// Sends an HTTP request through the HTTP layer of the database, once, with the HTTP settings and log of this
+	/// context; see `InstanceRef::SendHttpRequest`. Unstable API.
+	auto SendHttpRequest(const HttpRequest &request) const -> HttpResponse;
 
 	/// Throws `InterruptException` when the query of this context was interrupted, e.g. canceled or past the
 	/// `max_execution_time` setting. A callback that runs long without returning calls it now and then. Cheap.
@@ -763,6 +854,9 @@ public:
 	/// @param message The message body.
 	/// @param log_type The log type to record under, matched case-sensitively. Empty selects the default type.
 	auto Log(LogLevel level, std::string_view message, std::string_view log_type = {}) const -> void;
+	/// The id of the query this context runs, as the `query_id` of its entries in `duckdb_logs`; nothing when it runs
+	/// none.
+	auto GetQueryId() const -> std::optional<idx_t>;
 
 	/// Looks up the secret of a type that applies best to a path, the way DuckDB resolves the credentials of a file it
 	/// opens: of the secrets of the type visible to this context's transaction, the one whose scope is the longest
@@ -780,6 +874,9 @@ public:
 	/// @return A copy of the secret that exists now, which with `SecretOnConflict::KEEP` is the existing one.
 	/// @throws Exception When the secret cannot be created, e.g. its name is taken and `on_conflict` is `FAIL`.
 	auto CreateSecret(const Secret &secret, SecretOnConflict on_conflict = SecretOnConflict::FAIL) const -> Secret;
+	/// Lists the secrets of every storage, as `duckdb_secrets()` does, with their values unredacted. Each secret's
+	/// `GetStorage` names the storage it lives in.
+	auto ListSecrets() const -> std::vector<Secret>;
 
 	/// Gets the state of your own registered under a key on this context's connection, creating it with `create` first
 	/// when there is none. `T` must derive from `ContextState`. The state lives until `RemoveState` or until the
@@ -1013,7 +1110,8 @@ public:
 
 	/// Makes a collection visible to the statement as a table named `name`, as a common table expression. Each
 	/// execution reads the collection's contents at that moment, so a prepared statement can run again after the
-	/// collection was cleared and refilled. Only SELECT, INSERT, UPDATE, DELETE and MERGE INTO statements accept one.
+	/// collection was cleared and refilled. Only SELECT, INSERT, UPDATE, DELETE, MERGE INTO and `COPY (query) TO`
+	/// statements accept one: a COPY over a collection writes rows the caller holds to a file.
 	/// @param name The name the statement refers to the collection by; it shadows a catalog table of that name.
 	/// @param collection Borrowed: it must outlive this statement, every statement copied or prepared from it, and
 	/// every result executing it, and must not be cleared or reset while such a result is live.
@@ -1653,6 +1751,11 @@ public:
 	/// @throws InvalidInputException When the name or write callback is missing, or the name is taken, by a sink
 	/// DuckDB provides itself or by one registered before.
 	auto Register(LogSink &log_sink) -> void;
+	/// Registers the log type, making its name known to the logging configuration. Not transactional; the log type
+	/// lives as long as the database.
+	/// @throws InvalidInputException When the name is missing, or taken by a log type DuckDB provides itself or by
+	/// one registered before.
+	auto Register(LogType &log_type) -> void;
 	/// Registers the index type, making it known under its name to every connection. Not transactional; the index
 	/// type lives as long as the database. It has no behaviour yet: `duckdb_index_types()` lists it, and
 	/// `CREATE INDEX ... USING <name>` fails.
@@ -1759,6 +1862,11 @@ public:
 	/// @throws InvalidInputException When the name or write callback is missing, or the name is taken, by a sink
 	/// DuckDB provides itself or by one registered before.
 	auto Register(LogSink &log_sink) -> void;
+	/// Registers the log type, making its name known to the logging configuration. Not transactional; the log type
+	/// lives as long as the database.
+	/// @throws InvalidInputException When the name is missing, or taken by a log type DuckDB provides itself or by
+	/// one registered before.
+	auto Register(LogType &log_type) -> void;
 	/// Registers the secret function, defining its secret type when it is the type's first provider. Not
 	/// transactional; the function lives as long as the database. The function object remains valid; user data set via
 	/// `SetUserData` is consumed by the first registration.
@@ -1771,6 +1879,11 @@ public:
 	/// @throws InvalidInputException When the name is missing.
 	/// @throws Exception When the name is taken, by an index type DuckDB provides itself or by one registered before.
 	auto Register(IndexType &index_type) -> void;
+	/// Registers the secret storage on the extension's database; see `SecretStorage`. Unstable API.
+	/// @throws InvalidInputException When the storage has no name.
+	/// @throws InvalidConfigurationException When a storage of the name, or of the tie-break offset it set, exists
+	/// already.
+	auto Register(SecretStorage &secret_storage) -> void;
 
 	/// Called after an extension finished loading on the database, with the name of the extension.
 	using ExtensionLoadedCallback = std::function<void(Connection &connection, std::string_view name)>;
@@ -1895,6 +2008,12 @@ public:
 	}
 
 	/// Renders the type as SQL text. An aliased type is rendered as its alias.
+	/// The type in DuckDB's binary format: the object its binary serializer writes. Unstable API.
+	/// @param storage_version The oldest DuckDB version that must read the bytes, e.g. `v1.4.0`; empty for the default.
+	auto Serialize(std::string_view storage_version = {}) const -> std::string;
+	/// Reads a type `Serialize` wrote from the start of `data`, which may hold more after it. Unstable API.
+	/// @param bytes_read Receives the number of bytes the type took up.
+	static auto Deserialize(std::string_view data, idx_t &bytes_read) -> LogicalType;
 	auto ToText() const -> std::string;
 
 	/// How many parameters the type carries:
@@ -2393,6 +2512,9 @@ public:
 
 	/// The value rendered the way DuckDB prints it, e.g. in query output.
 	auto ToText() const -> std::string;
+	/// The value rendered as a SQL literal that evaluates back to an equal value, e.g. `'it''s'` or
+	/// `'2024-01-01'::DATE`. Numbers are written bare, so they read back as the type a SQL number literal takes.
+	auto ToSQLString() const -> std::string;
 
 	/// Casts the value to another type, following the same rules as a SQL cast.
 	/// @param factory The factory supplying the casts.
@@ -3333,6 +3455,14 @@ public:
 	/// @param factory The factory whose database supplies the copy's memory.
 	auto Copy(Factory &factory) const -> DataChunk;
 
+	/// The chunk, its types and its rows, in DuckDB's binary format: the object its binary serializer writes. Unstable
+	/// API.
+	/// @param storage_version The oldest DuckDB version that must read the bytes, e.g. `v1.4.0`; empty for the default.
+	auto Serialize(std::string_view storage_version = {}) const -> std::string;
+	/// Reads a chunk `Serialize` wrote from the start of `data`, which may hold more after it. Unstable API.
+	/// @param bytes_read Receives the number of bytes the chunk took up.
+	static auto Deserialize(Factory &factory, std::string_view data, idx_t &bytes_read) -> DataChunk;
+
 private:
 	explicit DataChunk(void *impl, bool owned);
 	bool owned = false; // TODO: This should be fixed C++ side
@@ -3928,6 +4058,20 @@ public:
 	/// @param type The type every such named argument is cast to.
 	auto AddKwargs(const std::string &name, const LogicalType &type) -> FunctionSignature &;
 
+	/// Adds a positional-only parameter without a name, after the positional-only parameters added so far.
+	/// @param type The parameter's type.
+	auto AddParameter(const LogicalType &type) -> FunctionSignature &;
+
+	/// Adds an option to the typed `**kwargs` parameter, declaring it on the first call. A typed `**kwargs` accepts
+	/// only the options it declares, each cast to its type; an option the caller leaves out is not passed at all, so
+	/// it can be told apart from an explicit NULL. The options take no part in overload resolution.
+	/// @param kwargs_name The name of the `**kwargs` parameter.
+	/// @param name The name of the option.
+	/// @param type The option's type.
+	/// @throws InvalidInputException When the signature has an untyped `**kwargs`, or a typed one of another name.
+	auto AddTypedKwarg(const std::string &kwargs_name, const std::string &name, const LogicalType &type)
+	    -> FunctionSignature &;
+
 	/// Sets the return type. Overwrites any prior return type.
 	/// @param type The return type.
 	auto SetReturnType(const LogicalType &type) -> FunctionSignature &;
@@ -4247,6 +4391,7 @@ class ScalarFunction final : public detail::Handle<ScalarFunction> {
 	friend class Connection;
 	friend class CastFunction;
 	friend class Extension;
+	friend class VirtualFunctionEntry;
 
 public:
 	class ResolveTypesInput;
@@ -5192,9 +5337,11 @@ class TableFunction final : public detail::Handle<TableFunction> {
 	friend class Connection;
 	friend class Extension;
 	friend class VirtualScanFunction;
+	friend class VirtualFunctionEntry;
 
 public:
 	class BindInput;
+	class BindReplaceInput;
 	class InitGlobalInput;
 	class InitLocalInput;
 	class ExecInput;
@@ -5222,6 +5369,9 @@ public:
 
 	/// Called once per query while the function call is bound; declares the columns the function returns. Required.
 	using BindCallback = void (*)(BindInput &input);
+	/// Called before the bind callback for each call site; may replace the call by a query, in which case the bind
+	/// callback does not run for it. Optional; unstable API.
+	using BindReplaceCallback = void (*)(BindReplaceInput &input);
 	/// Called once per scan, before the first `ExecCallback`. Optional.
 	using InitGlobalCallback = void (*)(InitGlobalInput &input);
 	/// Called once per scanning thread, before the first `ExecCallback` on it. Optional.
@@ -5342,6 +5492,9 @@ public:
 	}
 
 	auto SetBindCallback(BindCallback callback) & -> TableFunction &;
+	/// Sets the callback that may replace a call by a query before it is bound; see `BindReplaceCallback`. Unstable
+	/// API.
+	auto SetBindReplaceCallback(BindReplaceCallback callback) & -> TableFunction &;
 	auto SetInitGlobalCallback(InitGlobalCallback callback) & -> TableFunction &;
 	auto SetInitLocalCallback(InitLocalCallback callback) & -> TableFunction &;
 	auto SetExecCallback(ExecCallback callback) & -> TableFunction &;
@@ -5374,6 +5527,21 @@ public:
 
 	/// Lets the function describe a bound call in query plans: see `ToStringCallback`. Unstable API.
 	auto SetToStringCallback(ToStringCallback callback) & -> TableFunction &;
+
+	/// Makes the function list the files a registered multi-file reader reads, e.g. `read_parquet` or `read_csv`. The
+	/// exec callback produces one file per row, in a single column of `file_type`: a VARCHAR path, or a STRUCT with a
+	/// VARCHAR `filename` field whose other fields are the options to open the file with - next to the options of the
+	/// file system and `filter_query`, `column_values`, `row_count` and `column_statistics` describe the file without
+	/// opening it. A call of the function is then a scan of the files by the reader, which declares the columns: the
+	/// bind callback declares none, and may set the reader's options via `BindInput::SetReaderOption`. The data
+	/// source runs lazily on one thread, as the scan asks for files. A filter pushdown callback is called with the
+	/// filters of the scan, on the reader's columns, before the scan asks for further files. Registration rejects an
+	/// operator, projection pushdown, virtual columns, and the progress, stats, partitioning, partition data, claim
+	/// batch, metrics, get bind info and to string callbacks, and fails when no multi-file reader of that name is
+	/// registered. Unstable API.
+	/// @param reader The name of the registered multi-file reader.
+	/// @param file_type VARCHAR, or a STRUCT with a VARCHAR `filename` field.
+	auto SetFileReader(const std::string &reader, const LogicalType &file_type) & -> TableFunction &;
 
 	/// Where the input of the function's operator comes from; see `SetOperator`.
 	enum class OperatorInput : uint8_t {
@@ -5408,6 +5576,7 @@ private:
 	auto SetUserDataInternal(void *data, void (*destructor)(void *)) -> void;
 
 	BindCallback bind_callback = nullptr;
+	BindReplaceCallback bind_replace_callback = nullptr;
 	InitGlobalCallback init_global_callback = nullptr;
 	InitLocalCallback init_local_callback = nullptr;
 	ExecCallback exec_callback = nullptr;
@@ -5427,6 +5596,33 @@ private:
 	bool has_operator = false;
 
 public:
+	/// What the bind replace callback works with: the arguments of the call. Borrowed, valid only for the callback
+	/// duration. Setting bind data fails. Unstable API.
+	class BindReplaceInput final : public FunctionBindInput {
+		friend detail::HandleFactory;
+
+	public:
+		/// Replaces the call by a query: a single `SELECT` statement, bound in place of the call as a subquery, whose
+		/// columns become the call's. Calling it again replaces the query.
+		/// @throws Exception When the text does not parse or is not a single `SELECT` statement.
+		auto ReplaceWithQuery(std::string_view query) -> void;
+
+		/// The user data set via `TableFunction::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+
+	private:
+		BindReplaceInput(void *args, void *result, void *context) : FunctionBindInput(args, context), result(result) {
+		}
+
+		void *result;
+
+		void *GetUserDataInternal() const;
+	};
+
 	/// What the bind callback works with. Borrowed, valid only for the callback duration.
 	class BindInput final : public FunctionBindInput {
 		friend detail::HandleFactory;
@@ -5496,6 +5692,11 @@ public:
 		/// Unstable API.
 		/// @throws Exception When no database of that name is attached.
 		auto RegisterDatabaseAccess(std::string_view database, DatabaseAccess access) -> void;
+		/// Sets a named parameter of the reader of a function that lists the files of a reader (see
+		/// `TableFunction::SetFileReader`), e.g. `schema`, `union_by_name` or `cast_mode`. Cast to the type the reader
+		/// declares for it, and validated when the reader binds, right after the bind callback. Unstable API.
+		/// @throws InvalidInputException When the function lists no files, or the reader has no such parameter.
+		auto SetReaderOption(const std::string &name, const Value &value) -> void;
 
 	private:
 		BindInput(void *args, void *result, void *context) : FunctionBindInput(args, context), result(result) {
@@ -7391,6 +7592,37 @@ enum class LogScope : uint8_t {
 	THREAD = 30,
 };
 
+/// A log type of your own: a name `CALL enable_logging('<name>')` accepts and the `log_type` of the `Log` functions
+/// write entries under, with a level its entries are written at. Create one through a `Factory` of the database it
+/// will be registered in, give it a name, then register it with `Instance::Register` or `Extension::Register`. Its
+/// entries are plain text, unless it is given a message type.
+class LogType final : public detail::Handle<LogType> {
+	friend detail::HandleFactory;
+
+public:
+	LogType(LogType &&) noexcept = default;
+	LogType &operator=(LogType &&) noexcept = default;
+
+	~LogType() override;
+
+	/// Creates an empty LogType through `factory`, at level `LogLevel::LOG_INFO`. Register it through an `Instance` or
+	/// an `Extension` of the factory's database.
+	static auto Create(Factory &factory) -> LogType;
+
+	/// Sets the name of the log type, matched case-sensitively. Required.
+	auto SetName(const std::string &name) & -> LogType &;
+	/// Sets the level the entries of the log type are written at.
+	auto SetLevel(LogLevel level) & -> LogType &;
+	/// Makes the entries structured with the fields of `type`, a STRUCT type: each message is then the text of a value
+	/// of `type` (`Value::ToText` of a STRUCT value), which `duckdb_logs_parsed` returns as columns. Applies when the
+	/// log type is registered; a log type that is already registered keeps its type.
+	/// @throws InvalidInputException When `type` is not a STRUCT.
+	auto SetMessageType(const LogicalType &type) & -> LogType &;
+
+private:
+	explicit LogType(void *impl);
+};
+
 /// Code of your own that receives DuckDB's log entries. Create one through a `Factory` of the database it will be
 /// registered in, give it a name and a write callback, then register it with `Instance::Register` or
 /// `Extension::Register`, which makes it available to the logging configuration under its name; once the
@@ -8245,6 +8477,11 @@ public:
 	/// Whether a key is marked as redacted.
 	auto IsKeyRedacted(std::string_view key) const -> bool;
 
+	/// Scores how well the scope of the secret matches a path, the way DuckDB ranks secrets for a lookup: the length of
+	/// the longest scope that is a prefix of the path, or 0 for a secret without a scope.
+	/// @return The score, or nothing when no scope matches the path.
+	auto MatchScore(std::string_view path) const -> std::optional<int64_t>;
+
 private:
 	Secret(void *impl, bool owned);
 
@@ -8256,11 +8493,11 @@ private:
 /// describe it (type, provider, named parameters, create callback), then register it with `Extension::Register` or
 /// `Connection::Register`. Registering the first function of a type defines the type; the function marked with
 /// `SetDefault` is the provider used when the statement names none. A type DuckDB or one of its extensions defines
-/// (e.g. `s3`) is never defined here: registering a provider for it loads that extension first. The function object
-/// may be destroyed after registration.
+/// (e.g. `s3`) is never defined here: the provider joins it, and the extension defines it when it loads. The function
+/// object may be destroyed after registration.
 ///
 /// Registration is not transactional: a registered secret function is visible to every connection at once, is not
-/// undone by a rollback, and lives for as long as the database does. Custom secret storages are not part of this API.
+/// undone by a rollback, and lives for as long as the database does. Custom secret storages are `SecretStorage`.
 /// Unstable API.
 class SecretFunction final : public detail::Handle<SecretFunction> {
 	friend detail::HandleFactory;
@@ -8350,6 +8587,190 @@ public:
 
 		void *GetUserDataInternal() const;
 	};
+};
+
+//----------------------------------------------------------------------------------------------------------------------
+// Secret Storage
+//----------------------------------------------------------------------------------------------------------------------
+
+/// A secret storage of your own, next to the `memory` and `local_file` storages: where `CREATE SECRET ... IN <name>`
+/// stores secrets, which `duckdb_secrets()` lists, and which lookups search. Its callbacks answer the secret manager's
+/// requests, so it can hold secrets it computes on demand. Create it through a `Factory`, configure it, then register
+/// it with `Extension::Register`; the object may be destroyed after registration.
+///
+/// For a lookup, the storage returns its candidate secrets of the type, and DuckDB picks the one whose scope matches
+/// the path best; between storages, a lower tie-break offset wins a tie. Callbacks may run on any thread, concurrently,
+/// with or without a context. Registration is not transactional and the storage lives as long as the database.
+/// Unstable API.
+class SecretStorage final : public detail::Handle<SecretStorage> {
+	friend detail::HandleFactory;
+	friend class Extension;
+
+public:
+	class Info;
+
+	/// Returns the secrets of `type` that could apply to `path`. Without it the storage takes part in no lookup.
+	using LookupCallback = std::vector<Secret> (*)(Info &info, std::string_view path, std::string_view type);
+	/// Returns every secret of the storage. Without it the storage lists none.
+	using ListCallback = std::vector<Secret> (*)(Info &info);
+	/// Returns the secret of a name, or nothing. Without it the storage holds no secret of any name.
+	using GetCallback = std::optional<Secret> (*)(Info &info, std::string_view name);
+	/// Stores a secret and returns it as stored. Throwing refuses it. Without it the storage refuses every secret.
+	using StoreCallback = Secret (*)(Info &info, const Secret &secret, SecretOnConflict on_conflict);
+	/// Drops the secret of a name and returns whether the storage held it. When it held none, `DROP SECRET` fails
+	/// unless it says `IF EXISTS`. Without it the storage holds no secret to drop.
+	using DropCallback = bool (*)(Info &info, std::string_view name);
+
+	SecretStorage(SecretStorage &&) noexcept = default;
+	SecretStorage &operator=(SecretStorage &&) noexcept = default;
+
+	~SecretStorage() override;
+
+	/// Creates an empty secret storage through `factory`.
+	static auto Create(Factory &factory) -> SecretStorage;
+
+	/// Names the storage, as `CREATE SECRET ... IN <name>` names it. Required, and unique.
+	auto SetName(std::string_view name) & -> SecretStorage &;
+	/// Sets the tie-break offset: between equally good matches of several storages the lower offset wins. Must differ
+	/// from that of every other storage; DuckDB's own storages use offsets below 100. Optional: without one,
+	/// registration assigns the lowest offset of at least 100 that no storage uses.
+	auto SetTieBreakOffset(int64_t offset) & -> SecretStorage &;
+
+	/// Constructs user data of type `T`, carried by the registered storage and freed when the database closes; read it
+	/// from a callback via `Info::GetUserData<T>`. Consumed by `Register`.
+	template <class T, class... ARGS>
+	auto SetUserData(ARGS &&...args) & -> SecretStorage & {
+		auto ptr = new T(std::forward<ARGS>(args)...);
+		user_data = detail::UserData(ptr, detail::TypedDelete<T>);
+		return *this;
+	}
+
+	auto SetLookupCallback(LookupCallback callback) & -> SecretStorage &;
+	auto SetListCallback(ListCallback callback) & -> SecretStorage &;
+	auto SetGetCallback(GetCallback callback) & -> SecretStorage &;
+	auto SetStoreCallback(StoreCallback callback) & -> SecretStorage &;
+	auto SetDropCallback(DropCallback callback) & -> SecretStorage &;
+
+private:
+	explicit SecretStorage(void *impl);
+	//! Moves what the callbacks need into the C handle, right before it is registered.
+	auto PrepareRegistration() -> void;
+
+	LookupCallback lookup = nullptr;
+	ListCallback list = nullptr;
+	GetCallback get = nullptr;
+	StoreCallback store = nullptr;
+	DropCallback drop = nullptr;
+	detail::UserData user_data;
+
+public:
+	/// What every callback works with. Borrowed, valid only for the callback duration.
+	class Info {
+		friend detail::HandleFactory;
+
+	public:
+		/// The user data set via `SecretStorage::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+		/// The context the request is made in, or null when it is made without one, e.g. while DuckDB loads its
+		/// secrets. Borrowed, valid only for the callback duration.
+		auto TryGetContext() -> Context *;
+		/// A factory of the storage's database, to create the secrets to return also without a context. It knows the
+		/// built-in types only.
+		auto GetFactory() -> Factory & {
+			return factory;
+		}
+
+	private:
+		Info(void *info, void *context, void *user_data);
+
+		std::optional<Context> context;
+		Factory factory;
+		void *user_data;
+
+		void *GetUserDataInternal() const;
+	};
+};
+
+//----------------------------------------------------------------------------------------------------------------------
+// Instance Reference
+//----------------------------------------------------------------------------------------------------------------------
+
+/// The method of an HTTP request. The names stay clear of the `<windows.h>` macros.
+enum class HttpMethod : uint8_t {
+	HTTP_GET = 0,
+	HTTP_POST = 1,
+	HTTP_PUT = 2,
+	HTTP_HEAD = 3,
+	HTTP_DELETE = 4,
+	HTTP_OPTIONS = 5,
+};
+
+/// An HTTP request to send with `InstanceRef::SendHttpRequest`.
+struct HttpRequest {
+	HttpMethod method = HttpMethod::HTTP_GET;
+	std::string url;
+	/// Replace the headers of the same name DuckDB adds to every request, such as `User-Agent`.
+	std::vector<std::pair<std::string, std::string>> headers;
+	/// The body of a POST or PUT request; other methods send none.
+	std::string body;
+	/// The content type of a PUT body.
+	std::string content_type;
+};
+
+/// What an HTTP request got back.
+struct HttpResponse {
+	/// The status code, or 0 when the request got no response.
+	int32_t status = 0;
+	/// Why the request got no response; empty when it got one.
+	std::string error;
+	std::vector<std::pair<std::string, std::string>> headers;
+	std::string body;
+};
+
+/// A weak reference to a database instance: it does not keep the database open, and once the database closes every
+/// call through it throws `InvalidConfigurationException`. Copyable and thread-safe. Unstable API.
+class InstanceRef final : public detail::Handle<InstanceRef> {
+	friend detail::HandleFactory;
+
+public:
+	InstanceRef(const InstanceRef &other);
+	InstanceRef &operator=(const InstanceRef &other);
+	InstanceRef(InstanceRef &&) noexcept = default;
+	InstanceRef &operator=(InstanceRef &&) noexcept = default;
+
+	~InstanceRef() override;
+
+	/// Whether the database is still open. It may close right after.
+	auto IsAlive() const -> bool;
+	/// Whether both refer to the same database, also once it is closed.
+	auto IsSame(const InstanceRef &other) const -> bool;
+	/// The global value of a setting, extension options included, or nothing when it has none.
+	auto GetSetting(std::string_view name) const -> std::optional<Value>;
+	/// Loads an extension of DuckDB's the way autoloading does.
+	/// @return Whether the extension is loaded now.
+	auto TryAutoloadExtension(std::string_view name) const -> bool;
+	/// The name of the HTTP layer requests go through: `Built-In` for DuckDB's own, which sends GET requests only, or
+	/// the name an extension such as httpfs gives its own.
+	auto GetHttpTransportName() const -> std::string;
+	/// Sends an HTTP request through the HTTP layer of the database, once, with its HTTP settings, default headers and
+	/// log, on the calling thread. A response with an error status is a response; a request that got none returns a
+	/// response of status 0 with the reason in `error`.
+	auto SendHttpRequest(const HttpRequest &request) const -> HttpResponse;
+	/// Opens a new connection to the database from any thread, e.g. for a session of a server running on threads of
+	/// its own. Unlike the reference, the connection keeps the database open until it is destroyed. Unstable API.
+	/// @throws InvalidConfigurationException When the database is closed.
+	auto Connect() const -> Connection;
+	/// Writes a message to the log at database scope, as `Instance::Log` does, with the current log configuration, from
+	/// any thread. Unstable API.
+	/// @throws InvalidConfigurationException When the database is closed.
+	auto Log(LogLevel level, std::string_view message, std::string_view log_type = {}) const -> void;
+
+private:
+	explicit InstanceRef(void *impl);
 };
 
 //----------------------------------------------------------------------------------------------------------------------
@@ -8706,11 +9127,13 @@ public:
 class VirtualCatalogTransaction;
 class VirtualDatabase;
 class VirtualCatalogEntry;
-class VirtualIndexEntry;
 class VirtualSchemaEntry;
 class VirtualTableEntry;
 class VirtualViewEntry;
+class VirtualFunctionEntry;
 class VirtualTableModification;
+class ModifyPlanInput;
+class VirtualIndexEntry;
 class VirtualScanFunction;
 class VirtualCatalog;
 
@@ -8753,6 +9176,7 @@ protected:
 class VirtualCatalogInput {
 public:
 	/// The transaction the call runs in.
+	/// @throws InvalidInputException For the SQL of `CONNECT` offered outside a transaction.
 	auto GetTransaction() const -> VirtualCatalogTransaction &;
 
 	/// The context of the connection the call runs for. Borrowed, valid only for the call.
@@ -8773,6 +9197,10 @@ class VirtualCatalogCreateInput : public detail::VirtualCatalogInput {
 public:
 	/// The name of the entry to create. Borrowed, valid only for the call.
 	auto GetName() const -> std::string_view;
+	/// The statement creating the entry as DuckDB's SQL, with its schema but without the name of the database, e.g.
+	/// for a backing store that speaks DuckDB's SQL. For `CREATE TABLE ... AS`, it creates the table without its rows.
+	/// Borrowed, valid only for the call.
+	auto GetSQL() const -> std::string_view;
 
 protected:
 	VirtualCatalogCreateInput(void *info, void *transaction, void *context);
@@ -8867,13 +9295,22 @@ public:
 	/// Off by default, in which case DuckDB refuses the clause. When on, `FindSchema` and `FindTable` receive it, and
 	/// hand out the entry of the version it resolves to: a table at another version is another object.
 	auto SetTimeTravel(bool supported) & -> VirtualCatalog &;
-
+	/// Sets whether schemas can hold schemas, as in `CREATE SCHEMA v.s1.s2` and `FROM s1.s2.t`. Off by default, in
+	/// which case DuckDB refuses nested schema paths. When on, a schema built with a parent is nested in it,
+	/// `FindSchema` and `CreateSchema` receive the schema the name is resolved or created in, and `ListSchemas` adds
+	/// the schemas of every level.
+	auto SetNestedSchemas(bool supported) & -> VirtualCatalog &;
 	/// The database attached under `database_name` with the virtual catalog registered as `type`, as the connection
 	/// of `context` sees it; null when there is none, or it is a database of another type. Valid while the database
 	/// stays attached: use it within the call that received the context, e.g. the bind of a table function that
 	/// takes the name of a database.
 	static auto FindDatabase(Context &context, std::string_view type, std::string_view database_name)
 	    -> VirtualDatabase *;
+	/// The database of the virtual catalog registered as `type` that the connection of `context` is connected to with
+	/// `CONNECT`, from the `CONNECT` statement until `DISCONNECT` or a `CONNECT` to another database; null when it is
+	/// not connected to one. Needs no transaction: use it e.g. in `ContextState::OnQueryEnd` to close the session of a
+	/// `CONNECT` once the connection disconnected.
+	static auto FindConnectedDatabase(Context &context, std::string_view type) -> VirtualDatabase *;
 
 private:
 	using AttachFunction = std::unique_ptr<VirtualDatabase> (*)(AttachInput &input);
@@ -8909,6 +9346,9 @@ public:
 		/// option the constructor never asks for fails the `ATTACH`. The options DuckDB interprets itself, such as
 		/// `TYPE` and `READ_ONLY`, are not visible here.
 		auto GetOption(std::string_view name) -> std::optional<Value>;
+		/// The names of the options given to `ATTACH`, ordered by name, e.g. to pass on every option with a prefix.
+		/// Listing an option does not recognize it: only `GetOption` does. Borrowed, valid only for the call.
+		auto GetOptionNames() const -> std::vector<std::string_view>;
 
 		/// Sets the default schema of the database: the one a statement refers to when it names the database but no
 		/// schema, as in `<database>.<table>`. Defaults to `main`. The schema need not exist yet.
@@ -8918,11 +9358,24 @@ public:
 		/// Marks the database read-only, as the `READ_ONLY` option does, once the constructor returns. Cannot be
 		/// undone.
 		auto SetReadOnly() -> void;
+		/// Sets the path the database reports, e.g. in `duckdb_databases()`. Defaults to `GetPath`.
+		auto SetPath(std::string_view path) -> void;
 
 		/// Enables query pushdown for the database: DuckDB offers the queries that read only from it to
 		/// `VirtualDatabase::PushdownQuery`. The database then counts as remote: a two-part name such as
 		/// `<database>.<x>` is not checked against its schemas.
 		auto EnableQueryPushdown() -> void;
+		/// Enables query pushdown, and declares that the backing store runs DuckDB's SQL: DuckDB also offers
+		/// recursive CTEs, modifications of the database, queries it cannot bind itself and the `CREATE`, `DROP` and
+		/// `ALTER` statements on the database. Read them with `QueryPushdownInput::GetSQL`. A statement or modification
+		/// that is not claimed is bound by DuckDB as without statement pushdown, e.g. through
+		/// `VirtualSchemaEntry::CreateTable` or `VirtualTableEntry::BeginModification`, and the query of an
+		/// `INSERT ... SELECT` is then offered on its own. To refuse a statement rather than leave it to DuckDB, throw
+		/// from `VirtualDatabase::PushdownQuery`.
+		auto EnableStatementPushdown() -> void;
+		/// Allows `CONNECT` to the database: every statement of a connected connection is offered to
+		/// `VirtualDatabase::PushdownQuery` as the SQL text the user wrote, and fails when not claimed.
+		auto EnableConnect() -> void;
 
 		/// The user data set via `VirtualCatalog::SetUserData`.
 		/// @throws InvalidInputException When none was set.
@@ -8960,8 +9413,8 @@ public:
 	class SchemaListInput;
 	class SchemaCreateInput;
 	class SchemaDropInput;
-	class QueryPushdownInput;
 	class DatabaseSizeInput;
+	class QueryPushdownInput;
 
 	/// Begins a transaction on the database. Called under a lock of the connection, before the transaction is
 	/// first used: keep it cheap, and defer the work of beginning to the first use where possible.
@@ -9050,6 +9503,8 @@ public:
 		auto GetName() const -> std::string_view;
 		/// The AT clause of the reference, or null when it has none. Borrowed, valid only for the call.
 		auto GetAtClause() const -> const AtClause *;
+		/// With nested schemas, the schema to resolve the name in; null for a schema of the database itself.
+		auto GetParent() const -> VirtualSchemaEntry *;
 
 	private:
 		SchemaFindInput(void *info, void *transaction, void *context);
@@ -9063,7 +9518,7 @@ public:
 		friend struct detail::VirtualCatalogAccess;
 
 	public:
-		/// Adds a schema of this database to the listing. A schema added twice is listed once.
+		/// Adds a schema of this database to the listing, at any level of nesting. A schema added twice is listed once.
 		auto Add(VirtualSchemaEntry &schema) -> void;
 
 	private:
@@ -9077,11 +9532,27 @@ public:
 		friend struct detail::VirtualCatalogAccess;
 
 	public:
+		/// What is offered.
+		enum class Kind : uint8_t {
+			/// A query node: a `SELECT` or set operation, or with statement pushdown a recursive CTE or modification.
+			QUERY,
+			/// A `CREATE`, `DROP` or `ALTER` statement on the database, with statement pushdown.
+			STATEMENT,
+			/// A statement of a connection connected to the database, as the user wrote it.
+			CONNECT
+		};
+
+		/// What is offered.
+		auto GetKind() const -> Kind;
+		/// What is offered as DuckDB's SQL, its tables referenced without the name of the database, or for `CONNECT`
+		/// the SQL text as the user wrote it. Borrowed, valid only for the call. Unclaimed statements, modifications
+		/// and `CONNECT` SQL fail.
+		auto GetSQL() const -> std::string_view;
 		/// The query, as the JSON `json_serialize_sql` produces for a query node, without the properties that are
 		/// null or empty. Its tables are referenced without the name of the database. Borrowed, valid only for the
 		/// call.
 		auto GetQuery() const -> std::string_view;
-		/// The number of columns DuckDB would produce for the query.
+		/// The number of columns DuckDB would produce for the query, 0 when they are not known.
 		auto GetColumnCount() const -> idx_t;
 		/// The name DuckDB would give a column of the query. Borrowed, valid only for the call.
 		auto GetColumnName(idx_t index) const -> std::string_view;
@@ -9107,10 +9578,19 @@ public:
 	class SchemaCreateInput final : public VirtualCatalogCreateInput {
 		friend struct detail::VirtualCatalogAccess;
 
-	private:
-		SchemaCreateInput(void *info, void *transaction, void *context)
-		    : VirtualCatalogCreateInput(info, transaction, context) {
+	public:
+		/// With nested schemas, the schema to create the schema in, as `FindSchema` found it; null for a schema of the
+		/// database itself. Construct the schema created with it as its parent.
+		auto GetParent() const -> VirtualSchemaEntry * {
+			return parent;
 		}
+
+	private:
+		SchemaCreateInput(void *info, void *transaction, void *context, VirtualSchemaEntry *parent)
+		    : VirtualCatalogCreateInput(info, transaction, context), parent(parent) {
+		}
+
+		VirtualSchemaEntry *parent;
 	};
 
 	/// What `DropSchema` works with. Borrowed, valid only for the call.
@@ -9141,6 +9621,7 @@ class VirtualCatalogEntry : public detail::VirtualCatalogObject {
 	friend class VirtualSchemaEntry;
 	friend class VirtualTableEntry;
 	friend class VirtualViewEntry;
+	friend class VirtualFunctionEntry;
 	friend class VirtualIndexEntry;
 
 public:
@@ -9150,7 +9631,7 @@ public:
 	auto GetName() const -> std::string_view;
 
 private:
-	enum class Kind : uint8_t { SCHEMA, TABLE, VIEW, INDEX };
+	enum class Kind : uint8_t { SCHEMA, TABLE, VIEW, FUNCTION, INDEX };
 
 	explicit VirtualCatalogEntry(Kind kind) : kind(kind), entry(nullptr) {
 	}
@@ -9171,11 +9652,12 @@ public:
 	class ViewCreateInput;
 	class TableDropInput;
 	class ViewDropInput;
-	class IndexFindInput;
-	class IndexListInput;
-	class IndexCreateInput;
-	class IndexDropInput;
 	class TableAlterInput;
+	class CommentInput;
+	class FunctionFindInput;
+	class FunctionListInput;
+	class MacroCreateInput;
+	class FunctionDropInput;
 
 	/// What an `ALTER TABLE` does.
 	enum class Alteration : uint8_t {
@@ -9187,11 +9669,44 @@ public:
 		ADD_COLUMN = 2,
 		/// `DROP COLUMN`: the column is `TableAlterInput::GetColumnName`.
 		DROP_COLUMN = 3,
+		/// `ALTER COLUMN ... SET DATA TYPE`: the column or field at `TableAlterInput::GetColumnPath` gets the type
+		/// `TableAlterInput::GetColumnType`, with the values `TableAlterInput::GetUsingExpression` computes.
+		SET_COLUMN_TYPE = 4,
+		/// `ALTER COLUMN ... SET DEFAULT` / `DROP DEFAULT`: the new default is `TableAlterInput::GetColumnDefault`.
+		SET_COLUMN_DEFAULT = 5,
+		/// `ALTER COLUMN ... SET NOT NULL`: the schema checks the rows of the table.
+		SET_COLUMN_NOT_NULL = 6,
+		/// `ALTER COLUMN ... DROP NOT NULL`.
+		DROP_COLUMN_NOT_NULL = 7,
+		/// `ADD COLUMN <column>.<field>`: the struct at `TableAlterInput::GetColumnPath` gets the field
+		/// `TableAlterInput::GetNewName` of type `TableAlterInput::GetColumnType`.
+		ADD_FIELD = 8,
+		/// `DROP COLUMN <column>.<field>`: the field at `TableAlterInput::GetColumnPath` is dropped.
+		DROP_FIELD = 9,
+		/// `RENAME COLUMN <column>.<field>`: the field at `TableAlterInput::GetColumnPath` gets the name
+		/// `TableAlterInput::GetNewName`.
+		RENAME_FIELD = 10,
+		/// `SET PARTITIONED BY` / `RESET PARTITIONED BY`: the keys are `TableAlterInput::GetKeys`.
+		SET_PARTITIONED_BY = 11,
+		/// `SET SORTED BY` / `RESET SORTED BY`: the keys are `TableAlterInput::GetKeys`.
+		SET_SORTED_BY = 12,
 	};
+	class IndexFindInput;
+	class IndexListInput;
+	class IndexCreateInput;
+	class IndexDropInput;
+	class TypeFindInput;
+	class TypeListInput;
+	class TypeCreateInput;
+	class TypeDropInput;
 
 	/// The database the schema belongs to.
 	auto GetDatabase() const -> VirtualDatabase & {
 		return database;
+	}
+	/// The schema this one is nested in, or null for a schema of the database itself.
+	auto GetParent() const -> VirtualSchemaEntry * {
+		return parent;
 	}
 
 	/// The table or view of the given name, or null when the schema has none. How the name is matched is up to the
@@ -9213,12 +9728,36 @@ public:
 	virtual auto DropTable(VirtualTableEntry &table, TableDropInput &input) -> void;
 	/// Drops a view `FindTable` found: see `DropTable`.
 	virtual auto DropView(VirtualViewEntry &view, ViewDropInput &input) -> void;
-	/// Alters a table `FindTable` found in the backing store: renames it or a column, adds a column or drops one.
-	/// DuckDB checks the columns and handles `IF [NOT] EXISTS` itself. `table` is not changed: `FindTable` hands out
+
+	/// The function or macro of the given name in the namespace `FunctionFindInput::GetKind` names, or null when the
+	/// schema has none. Called for every unqualified function name of a statement while the schema is on the search
+	/// path, e.g. for `sum`, so keep it fast. Finds nothing unless overridden.
+	/// @return A `VirtualFunctionEntry` of this schema, of the namespace searched.
+	virtual auto FindFunction(FunctionFindInput &input) -> VirtualFunctionEntry *;
+	/// Adds every function and macro of the namespace `FunctionListInput::GetKind` names to the input, e.g. for
+	/// `duckdb_functions()`. Lists nothing unless overridden.
+	virtual auto ListFunctions(FunctionListInput &input) -> void;
+	/// Creates the macro `CREATE MACRO` asks for and returns it, typically built from `MacroCreateInput::ToSQL`. Only
+	/// called for a name `FindFunction` does not find: DuckDB handles `IF NOT EXISTS` and `OR REPLACE` itself. Fails
+	/// as not supported unless overridden.
+	virtual auto CreateMacro(MacroCreateInput &input) -> VirtualFunctionEntry &;
+	/// Drops a function or macro `FindFunction` found, for `DROP MACRO`, `DROP MACRO TABLE` or `DROP FUNCTION`: DuckDB
+	/// handles `IF EXISTS` itself. The object has to outlive the transactions that still use it. Fails as not
+	/// supported unless overridden.
+	virtual auto DropFunction(VirtualFunctionEntry &function, FunctionDropInput &input) -> void;
+	/// Plans a `CREATE TABLE ... AS` creating a table in this schema, before the table exists: may declare that the
+	/// rows are written to files, see `ModifyPlanInput`. Runs once when DuckDB plans the statement. Does nothing
+	/// unless overridden: the rows reach the `Sink` of the modification of the table created.
+	virtual auto PlanCreateTableAs(ModifyPlanInput &input) -> void;
+	/// Alters a table `FindTable` found in the backing store, as `Alteration` lists. DuckDB checks the columns and
+	/// fields and handles `IF [NOT] EXISTS` itself. `table` is not changed: `FindTable` hands out
 	/// the table as it is after the alteration from then on, and `table` has to outlive the transactions that still
 	/// use it. Fails as not supported unless overridden.
 	virtual auto AlterTable(VirtualTableEntry &table, TableAlterInput &input) -> void;
-
+	/// Sets the comment of a table or a view `FindTable` found, or of one of its columns, in the backing store
+	/// (`COMMENT ON`). DuckDB checks the kind of the entry and the column. `entry` is not changed: `FindTable` hands
+	/// out the entry with its new comment from then on. Fails as not supported unless overridden.
+	virtual auto SetComment(VirtualCatalogEntry &entry, CommentInput &input) -> void;
 	/// The index of the given name, or null when the schema has none. Indexes have a namespace of their own. Finds
 	/// none unless overridden.
 	virtual auto FindIndex(IndexFindInput &input) -> VirtualIndexEntry *;
@@ -9230,12 +9769,29 @@ public:
 	/// Drops an index `FindIndex` found: see `DropTable`. Fails as not supported unless overridden.
 	virtual auto DropIndex(VirtualIndexEntry &index, IndexDropInput &input) -> void;
 
+	/// The logical type a type name of the schema stands for, or nothing when the schema has no such type. DuckDB asks
+	/// for every statement that names it. Finds nothing unless overridden.
+	virtual auto FindType(TypeFindInput &input) -> std::optional<LogicalType>;
+	/// Adds every type of the schema to the input. Lists nothing unless overridden.
+	virtual auto ListTypes(TypeListInput &input) -> void;
+	/// Creates the type `CREATE TYPE` asks for. Only called for a name `FindType` does not find: DuckDB handles
+	/// `IF NOT EXISTS` and `OR REPLACE` itself, the latter by dropping first. Fails as not supported unless overridden.
+	virtual auto CreateType(TypeCreateInput &input) -> void;
+	/// Drops a type `FindType` found: DuckDB handles `IF EXISTS` itself. Fails as not supported unless overridden.
+	virtual auto DropType(TypeDropInput &input) -> void;
+
 protected:
 	/// Builds a schema of `database` named `name`.
 	VirtualSchemaEntry(VirtualDatabase &database, std::string_view name);
+	/// Builds a schema named `name` nested in `parent`, which must outlive it. Needs nested schemas, see
+	/// `VirtualCatalog::SetNestedSchemas`.
+	VirtualSchemaEntry(VirtualSchemaEntry &parent, std::string_view name);
 
 private:
+	VirtualSchemaEntry(VirtualDatabase &database, VirtualSchemaEntry *parent, std::string_view name);
+
 	VirtualDatabase &database;
+	VirtualSchemaEntry *parent;
 
 public:
 	/// What `FindTable` works with. Borrowed, valid only for the call.
@@ -9352,6 +9908,85 @@ public:
 		}
 	};
 
+	/// The namespace of a function lookup or listing: what is called in an expression (scalar functions and macros),
+	/// or in a `FROM` clause (table functions and table macros).
+	enum class FunctionNamespace : uint8_t { SCALAR, TABLE };
+
+	/// What `FindFunction` works with. Borrowed, valid only for the call.
+	class FunctionFindInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The name to resolve, as written in the statement. Borrowed, valid only for the call.
+		auto GetName() const -> std::string_view;
+		/// The namespace searched.
+		auto GetKind() const -> FunctionNamespace;
+
+	private:
+		FunctionFindInput(void *info, void *transaction, void *context);
+
+		void *info;
+	};
+
+	/// What `ListFunctions` works with. Borrowed, valid only for the call.
+	class FunctionListInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The namespace listed. Entries of the other namespace are skipped if added.
+		auto GetKind() const -> FunctionNamespace;
+		/// Adds a function or macro of this schema to the listing. An entry added twice is listed once.
+		auto Add(VirtualFunctionEntry &entry) -> void;
+
+	private:
+		FunctionListInput(void *info, void *transaction, void *context);
+
+		void *info;
+	};
+
+	/// What `CreateMacro` works with: the macro `CREATE MACRO` describes, bound by DuckDB to check it. Borrowed,
+	/// valid only for the call.
+	class MacroCreateInput final : public VirtualCatalogCreateInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// Whether the macro is a table macro (`CREATE MACRO ... AS TABLE`).
+		auto IsTableMacro() const -> bool;
+		/// How many overloads the macro has, one per definition the statement lists.
+		auto GetOverloadCount() const -> idx_t;
+		/// The body of an overload as SQL in DuckDB's dialect: an expression, or the query of a table macro. Borrowed,
+		/// valid only for the call.
+		auto GetBody(idx_t overload) const -> std::string_view;
+		/// How many parameters an overload has, those with a default included.
+		auto GetParameterCount(idx_t overload) const -> idx_t;
+		/// The name of a parameter. Borrowed, valid only for the call.
+		auto GetParameterName(idx_t overload, idx_t index) const -> std::string_view;
+		/// The declared type of a parameter; nothing for a parameter declared without a type.
+		auto GetParameterType(idx_t overload, idx_t index) const -> std::optional<LogicalType>;
+		/// The default of a parameter as the SQL of an expression; nothing when it has none. Borrowed, valid only
+		/// for the call.
+		auto GetParameterDefault(idx_t overload, idx_t index) const -> std::optional<std::string_view>;
+		/// The macro as a `CREATE MACRO` statement, which `VirtualFunctionEntry` builds an equal macro from.
+		auto ToSQL() const -> std::string;
+
+	private:
+		MacroCreateInput(void *info, void *macro_info, void *transaction, void *context)
+		    : VirtualCatalogCreateInput(info, transaction, context), macro_info(macro_info) {
+		}
+
+		void *macro_info;
+	};
+
+	/// What `DropFunction` works with. Borrowed, valid only for the call.
+	class FunctionDropInput final : public VirtualCatalogDropInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	private:
+		FunctionDropInput(void *info, void *transaction, void *context)
+		    : VirtualCatalogDropInput(info, transaction, context) {
+		}
+	};
+
 	/// What `AlterTable` works with. Borrowed, valid only for the call.
 	class TableAlterInput final : public detail::VirtualCatalogInput {
 		friend struct detail::VirtualCatalogAccess;
@@ -9359,18 +9994,48 @@ public:
 	public:
 		/// What the statement does.
 		auto GetKind() const -> Alteration;
-		/// The existing column renamed or dropped. Borrowed, valid only for the call.
+		/// The existing column the statement works on, the first name of `GetColumnPath`. Borrowed, valid only for
+		/// the call.
 		auto GetColumnName() const -> std::string_view;
-		/// The new name of the table or the column, or the name of the column added. Borrowed, valid only for the
-		/// call.
+		/// The path of the column or field the statement works on: the column, then the fields leading to the field
+		/// (`element` for a list element, `key` / `value` for a map). For `ADD_FIELD` it leads to the struct. Borrowed,
+		/// valid only for the call.
+		auto GetColumnPath() const -> std::vector<std::string_view>;
+		/// The new name of the table, column or field, or the name of the column or field added. Borrowed, valid only
+		/// for the call.
 		auto GetNewName() const -> std::string_view;
-		/// An owned copy of the type of the column added.
+		/// An owned copy of the type of the column or field added, or the new type of `SET_COLUMN_TYPE`.
 		auto GetColumnType() const -> LogicalType;
-		/// The default of the column added as SQL text, in DuckDB's dialect; nothing when it has none.
+		/// The default of the column or field added, or the new default of `SET_COLUMN_DEFAULT`, as SQL text in
+		/// DuckDB's dialect; nothing when it has none.
 		auto GetColumnDefault() const -> std::optional<std::string_view>;
+		/// The `USING` expression of `SET_COLUMN_TYPE` as SQL text; nothing without one, when the values are cast.
+		auto GetUsingExpression() const -> std::optional<std::string_view>;
+		/// The partition keys or sort keys (`ORDER BY` items) as SQL text; empty for a `RESET`. Borrowed, valid only
+		/// for the call.
+		auto GetKeys() const -> std::vector<std::string_view>;
 
 	private:
 		TableAlterInput(void *info, void *transaction, void *context)
+		    : VirtualCatalogInput(transaction, context), info(info) {
+		}
+
+		void *info;
+	};
+
+	/// What `SetComment` works with. Borrowed, valid only for the call.
+	class CommentInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The column the comment is set on, as the table names it (for a view: as its query names it); nothing for
+		/// a comment on the entry itself. Borrowed, valid only for the call.
+		auto GetColumnName() const -> std::optional<std::string_view>;
+		/// The comment; nothing for `IS NULL`, which removes it. Borrowed, valid only for the call.
+		auto GetComment() const -> std::optional<std::string_view>;
+
+	private:
+		CommentInput(void *info, void *transaction, void *context)
 		    : VirtualCatalogInput(transaction, context), info(info) {
 		}
 
@@ -9439,6 +10104,72 @@ public:
 		IndexDropInput(void *info, void *transaction, void *context)
 		    : VirtualCatalogDropInput(info, transaction, context) {
 		}
+	};
+
+	/// What `FindType` works with. Borrowed, valid only for the call.
+	class TypeFindInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The name to resolve, as written in the statement. Borrowed, valid only for the call.
+		auto GetName() const -> std::string_view {
+			return name;
+		}
+
+	private:
+		TypeFindInput(std::string_view name, void *transaction, void *context)
+		    : VirtualCatalogInput(transaction, context), name(name) {
+		}
+
+		std::string_view name;
+	};
+
+	/// What `ListTypes` works with. Borrowed, valid only for the call.
+	class TypeListInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// Adds a type of this schema to the listing. A name added twice is listed once.
+		auto Add(std::string_view name, const LogicalType &type) -> void;
+
+	private:
+		TypeListInput(void *info, void *transaction, void *context);
+
+		void *info;
+	};
+
+	/// What `CreateType` works with: the name, and the type `CREATE TYPE` names. Borrowed, valid only for the call.
+	class TypeCreateInput final : public VirtualCatalogCreateInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// An owned copy of the type the new type names, e.g. an `ENUM` or a `STRUCT`.
+		auto GetType() const -> LogicalType;
+
+	private:
+		TypeCreateInput(void *info, void *type, void *transaction, void *context)
+		    : VirtualCatalogCreateInput(info, transaction, context), type(type) {
+		}
+
+		void *type;
+	};
+
+	/// What `DropType` works with. Borrowed, valid only for the call.
+	class TypeDropInput final : public VirtualCatalogDropInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The name of the type to drop, as `FindType` found it. Borrowed, valid only for the call.
+		auto GetName() const -> std::string_view {
+			return name;
+		}
+
+	private:
+		TypeDropInput(std::string_view name, void *info, void *transaction, void *context)
+		    : VirtualCatalogDropInput(info, transaction, context), name(name) {
+		}
+
+		std::string_view name;
 	};
 };
 
@@ -9547,6 +10278,9 @@ public:
 	/// `rowid` of a table of DuckDB, and that `*`, `INSERT` and `UPDATE` leave out. Returns the column index the
 	/// scan function sees it under (`FIRST_VIRTUAL_COLUMN` for the first one), e.g. to name it in `SetRowIdentity`.
 	/// A table with virtual columns needs a scan function with projection pushdown.
+	/// A table whose scan function is in reader mode (`TableFunction::SetFileReader`) has the reader's virtual columns
+	/// only: `filename` (VARCHAR), `file_row_number` (BIGINT) and `file_index` (UBIGINT), which may make up its row
+	/// identity. Unstable API for those.
 	auto AddVirtualColumn(std::string column_name, LogicalType type) & -> idx_t {
 		virtual_column_names.push_back(std::move(column_name));
 		virtual_column_types.push_back(std::move(type));
@@ -9595,6 +10329,7 @@ class VirtualTableEntry : public VirtualCatalogEntry {
 public:
 	class ScanBindInput;
 	class ModifyBeginInput;
+	class CardinalityInput;
 
 	/// What a statement modifying the rows of a table does.
 	enum class Modification : uint8_t {
@@ -9625,16 +10360,30 @@ public:
 	auto GetColumnType(idx_t index) const -> LogicalType;
 	/// Whether a column was declared `NOT NULL`.
 	auto IsColumnNotNull(idx_t index) const -> bool;
+	/// The comment of the table; nothing without one. Borrowed, valid while the table is.
+	auto GetComment() const -> std::optional<std::string_view>;
+	/// The comment of a column; nothing without one. Borrowed, valid while the table is.
+	auto GetColumnComment(idx_t index) const -> std::optional<std::string_view>;
 
 	/// Binds a scan of the table: called once per reference to the table in a query, in place of the bind callback
 	/// of the scan function. Sets what the scan needs as bind data. Does nothing unless overridden.
 	virtual auto BindScan(ScanBindInput &input) -> void;
+
+	/// The number of rows of the table, as `duckdb_tables()` reports it in `estimated_size`; nothing when unknown.
+	/// Called for every table `duckdb_tables()` lists, so it must answer from metadata the catalog already holds,
+	/// without reading data files or asking a remote catalog. Returns nothing unless overridden.
+	virtual auto GetCardinality(CardinalityInput &input) -> std::optional<idx_t>;
 
 	/// Begins a statement that modifies the rows of the table (`INSERT`, `UPDATE`, `DELETE`, an action of a
 	/// `MERGE INTO`, or `CREATE TABLE ... AS` once the table is created), which then hands the rows to the returned
 	/// object batch by batch. The input says which columns the batches hold, and may change the types they arrive in.
 	/// Fails as not supported unless overridden.
 	virtual auto BeginModification(ModifyBeginInput &input) -> std::unique_ptr<VirtualTableModification>;
+
+	/// Plans an `INSERT` into the table, or an insert action of a `MERGE INTO`: may declare that the rows are written
+	/// to files, see `ModifyPlanInput`. Runs once when DuckDB plans the statement, also for a prepared statement that
+	/// then runs many times. Does nothing unless overridden: the rows reach the `Sink` of the modification.
+	virtual auto PlanModification(ModifyPlanInput &input) -> void;
 
 private:
 	VirtualSchemaEntry &schema;
@@ -9664,12 +10413,26 @@ public:
 		/// @throws InvalidInputException When order is not a declared enum value.
 		auto SetOrderPreservation(OrderPreservation order) -> void;
 
+		/// Sets a named parameter of the reader of a scan function that lists the files of a reader (see
+		/// `TableFunction::SetFileReader`). The reader must produce the columns of the table: without a `schema`
+		/// option, it reads them from the files by name. Unstable API.
+		/// @throws InvalidInputException When the scan function lists no files, or the reader has no such parameter.
+		auto SetReaderOption(const std::string &name, const Value &value) -> void;
+
 	private:
 		ScanBindInput(void *info, void *transaction, void *context);
 
 		void SetBindDataInternal(void *data, bool (*equals)(void *a, void *b), void (*destructor)(void *));
 
 		void *info;
+	};
+
+	/// What `GetCardinality` works with. Borrowed, valid only for the call.
+	class CardinalityInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	private:
+		CardinalityInput(void *transaction, void *context);
 	};
 
 	/// What `BeginModification` works with. Borrowed, valid only for the call.
@@ -9695,6 +10458,20 @@ public:
 		/// Whether the statement returns the rows it changes (`RETURNING`): `Sink` then reports them with
 		/// `SinkInput::GetReturningChunk`.
 		auto IsReturning() const -> bool;
+		/// Sets on how many threads at most the modification runs, which defaults to 1. With more than one, `Sink`
+		/// runs concurrently on several threads, each with the local state `VirtualTableModification::InitLocal`
+		/// made for it. The engine may use fewer threads, e.g. one for an ordered insert without batch indexes.
+		/// @throws InvalidInputException When `max_threads` is 0.
+		auto SetMaxThreads(idx_t max_threads) -> void;
+		/// Whether the modification preserves the order of its rows: an insert does unless the setting
+		/// `preserve_insertion_order` is off or its query has no order; an update or a delete never does. A
+		/// parallel modification that preserves the order gets a batch index with every batch, see
+		/// `SinkInput::GetBatchIndex`.
+		auto PreservesOrder() const -> bool;
+		/// Whether the insert writes files, as `ModifyPlanInput::WriteFiles` declared: the batches then hold one row
+		/// per file written, the 7 columns of `COPY ... (RETURN_STATS)`, read with `SinkInput::GetWrittenFiles`.
+		/// `GetColumnIndex` fails for these positions.
+		auto WritesFiles() const -> bool;
 
 	private:
 		ModifyBeginInput(void *info, void *transaction, void *context);
@@ -9704,18 +10481,33 @@ public:
 };
 
 /// A statement modifying the rows of a table of a virtual catalog, begun by `VirtualTableEntry::BeginModification`.
-/// Owned by DuckDB, and destroyed once the statement is done with it. Its functions run one at a time, in the
-/// transaction of the statement.
+/// Owned by DuckDB, and destroyed once the statement is done with it. Its functions run in the transaction of the
+/// statement, one at a time unless `ModifyBeginInput::SetMaxThreads` raised the number of threads: then `InitLocal`,
+/// `Sink` and `Combine` of different threads run concurrently, while `Finalize` runs alone, last.
 class VirtualTableModification : public detail::VirtualCatalogObject {
 	friend struct detail::VirtualCatalogAccess;
 
 public:
+	class InitLocalInput;
 	class SinkInput;
+	class CombineInput;
 	class FinalizeInput;
 
+	/// The state of one thread of a parallel modification, made by `InitLocal`.
+	class LocalState {
+	public:
+		virtual ~LocalState() = default;
+	};
+
+	/// Makes the local state of a thread joining the modification, before its first batch; it is destroyed after
+	/// the thread's `Combine`. Returns null unless overridden.
+	virtual auto InitLocal(InitLocalInput &input) -> std::unique_ptr<LocalState>;
 	/// Writes a batch of rows: the columns `ModifyBeginInput` describes, in its order. An update receives the row
 	/// identity as it was before the update, also when it assigns a column of the identity.
 	virtual auto Sink(SinkInput &input) -> void = 0;
+	/// Called once for every thread after its last batch, possibly while other threads still write rows, e.g. to
+	/// merge its local state into the modification. Does nothing unless overridden.
+	virtual auto Combine(CombineInput &input) -> void;
 	/// Called once every batch was written. Does nothing unless overridden.
 	virtual auto Finalize(FinalizeInput &input) -> void;
 
@@ -9723,6 +10515,30 @@ protected:
 	VirtualTableModification() = default;
 
 public:
+	/// A file an insert that writes files wrote, as `COPY ... (RETURN_STATS)` reports it.
+	struct WrittenFile {
+		std::string path;
+		idx_t row_count = 0;
+		idx_t file_size = 0;
+		idx_t footer_size = 0;
+		/// Statistics by quoted column path, e.g. `"s"."a"`, then by name, e.g. `min`, `max`, `null_count`, as text.
+		std::map<std::string, std::map<std::string, std::string>> column_statistics;
+		/// The values of the partition columns of the file, as text.
+		std::map<std::string, std::string> partition_keys;
+		/// What the copy function adds, e.g. `row_group_count`. A VARIANT is given as the value it holds.
+		std::map<std::string, Value> extra_info;
+	};
+
+	/// What `InitLocal` works with. Borrowed, valid only for the call.
+	class InitLocalInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	private:
+		InitLocalInput(void *info, void *transaction, void *context);
+
+		void *info;
+	};
+
 	/// What `Sink` works with. Borrowed, valid only for the call.
 	class SinkInput final : public detail::VirtualCatalogInput {
 		friend struct detail::VirtualCatalogAccess;
@@ -9735,9 +10551,46 @@ public:
 		/// each row as stored after an insert or update, or as it was before a delete, and size the first vector to
 		/// the number of rows written. Borrowed, valid only for the call. Fails without `RETURNING`.
 		auto GetReturningChunk() const -> DataChunk;
+		/// The local state `InitLocal` made for this thread, or null.
+		template <class T>
+		auto GetLocalState() const -> T * {
+			return static_cast<T *>(GetLocalStateInternal());
+		}
+		/// The batch index of the rows and the lowest batch index not complete yet, in a parallel modification
+		/// that preserves the order of its rows; none otherwise. Every batch index below the second is complete. The
+		/// second is read for each call: a batch sunk again after `AddTask` sees it advance.
+		auto GetBatchIndex() const -> std::optional<std::pair<idx_t, idx_t>>;
+		/// Adds a task to run before the modification takes this batch, e.g. to wait until the backing store can
+		/// take more rows. The batch counts as not taken: once the tasks have run, `Sink` is called again with the
+		/// same batch and local state. The engine runs the tasks on its scheduler without holding up this thread, or
+		/// one after the other on the calling thread when the statement runs synchronously. A task runs once, cannot
+		/// reach this input, and an exception it throws fails the statement.
+		auto AddTask(std::function<void()> task) -> void;
+		/// The files of the batch, when the insert writes files (`ModifyBeginInput::WritesFiles`).
+		/// @throws InvalidInputException When the batch does not hold the columns of written files, in their types.
+		auto GetWrittenFiles() const -> std::vector<WrittenFile>;
 
 	private:
 		SinkInput(void *info, void *transaction, void *context);
+		auto GetLocalStateInternal() const -> LocalState *;
+
+		void *info;
+	};
+
+	/// What `Combine` works with. Borrowed, valid only for the call.
+	class CombineInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The local state `InitLocal` made for this thread, or null.
+		template <class T>
+		auto GetLocalState() const -> T * {
+			return static_cast<T *>(GetLocalStateInternal());
+		}
+
+	private:
+		CombineInput(void *info, void *transaction, void *context);
+		auto GetLocalStateInternal() const -> LocalState *;
 
 		void *info;
 	};
@@ -9756,6 +10609,42 @@ public:
 
 		void *info;
 	};
+};
+
+/// What `VirtualTableEntry::PlanModification` and `VirtualSchemaEntry::PlanCreateTableAs` work with: declares that an
+/// insert writes its rows to files with a copy function, as `COPY ... TO ... (RETURN_STATS)` does, below the
+/// modification, which then receives one row per file written. Borrowed, valid only for the call.
+class ModifyPlanInput final : public detail::VirtualCatalogInput {
+	friend struct detail::VirtualCatalogAccess;
+
+public:
+	/// Whether the statement is a `CREATE TABLE ... AS`, whose columns the input describes.
+	auto IsCreateTableAs() const -> bool;
+	/// How many columns the table `CREATE TABLE ... AS` creates has.
+	/// @throws InvalidInputException For an insert into a table that exists, which describes its columns itself.
+	auto GetColumnCount() const -> idx_t;
+	/// The name of a column of the table `CREATE TABLE ... AS` creates. Borrowed, valid only for the call.
+	auto GetColumnName(idx_t index) const -> std::string_view;
+	/// An owned copy of the type of a column of the table `CREATE TABLE ... AS` creates.
+	auto GetColumnType(idx_t index) const -> LogicalType;
+
+	/// Writes the rows to files with the copy function `format`, e.g. `parquet`, to `path`: a file, or a directory
+	/// when the write is partitioned or rotated.
+	/// @throws InvalidInputException When no copy function of the name can write files.
+	auto WriteFiles(std::string_view format, std::string_view path) -> void;
+	/// Adds an option of the write by its `COPY ... TO` name, e.g. `PARTITION_BY`, `FILE_SIZE_BYTES`, `FIELD_IDS`
+	/// or `ENCRYPTION_CONFIG`; again with the same name appends a value. Checked once the plan returns.
+	auto SetWriteOption(std::string_view name, const Value &value) -> void;
+	/// Adds a column to the files, computed by an SQL expression over the columns of the table by name. Once one is
+	/// added, the files hold exactly the columns added.
+	auto AddWriteColumn(std::string_view name, std::string_view expression) -> void;
+	/// Sorts all rows of the insert before they are written, by an `ORDER BY` list over the columns of the table.
+	auto SetOrderBy(std::string_view order_by) -> void;
+
+private:
+	ModifyPlanInput(void *info, void *transaction, void *context);
+
+	void *info;
 };
 
 /// What a view is built from: its name, its query, and optionally the names of its columns.
@@ -9789,6 +10678,12 @@ public:
 		return *this;
 	}
 
+	/// Sets the comment of a column, named as the query of the view names it (not by its alias).
+	auto SetColumnComment(std::string column_name, std::string text) & -> VirtualViewInfo & {
+		column_comments.emplace_back(std::move(column_name), std::move(text));
+		return *this;
+	}
+
 private:
 	VirtualViewInfo() : is_create_statement(false) {
 	}
@@ -9798,6 +10693,7 @@ private:
 	bool is_create_statement;
 	std::vector<std::string> column_aliases;
 	std::optional<std::string> comment;
+	std::vector<std::pair<std::string, std::string>> column_comments;
 };
 
 /// A view of a schema of a virtual catalog. DuckDB binds its query when the view is used, resolving unqualified
@@ -9815,7 +10711,45 @@ public:
 		return schema;
 	}
 
+	/// The comment of the view; nothing without one. Borrowed, valid while the view is.
+	auto GetComment() const -> std::optional<std::string_view>;
+
 private:
+	VirtualSchemaEntry &schema;
+};
+
+/// A function or macro of a schema of a virtual catalog: a table or scalar function that lives in the schema rather
+/// than in the system catalog, e.g. `FROM lake.snapshots()`, or a macro. Usable as it is, or derive from it to carry
+/// state.
+class VirtualFunctionEntry : public VirtualCatalogEntry {
+	friend struct detail::VirtualCatalogAccess;
+
+public:
+	enum class FunctionKind : uint8_t { SCALAR_FUNCTION, TABLE_FUNCTION, MACRO, TABLE_MACRO };
+
+	/// A table function of `schema`, under the name of the function. It binds and runs as if registered. User data
+	/// set on the function is consumed here.
+	/// @throws InvalidInputException When the function has no name or is not valid for registration.
+	VirtualFunctionEntry(VirtualSchemaEntry &schema, TableFunction function);
+	/// A scalar function of `schema`, under the name of the function: see the table function overload.
+	VirtualFunctionEntry(VirtualSchemaEntry &schema, ScalarFunction function);
+	/// A macro or table macro of `schema` from a `CREATE MACRO` statement in DuckDB's dialect, e.g. `CREATE MACRO
+	/// add_one(x) AS x + 1`. The catalog and schema the statement names are ignored, and the body is bound only when
+	/// the macro is called.
+	/// @throws InvalidInputException When the SQL is not a single `CREATE MACRO` statement.
+	VirtualFunctionEntry(VirtualSchemaEntry &schema, std::string_view create_macro_sql);
+
+	/// The schema the function belongs to.
+	auto GetSchema() const -> VirtualSchemaEntry & {
+		return schema;
+	}
+
+	/// What kind of function the entry is.
+	auto GetFunctionKind() const -> FunctionKind;
+
+private:
+	auto Build(void *builder) -> void;
+
 	VirtualSchemaEntry &schema;
 };
 

@@ -2,6 +2,7 @@
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/hive_partitioning.hpp"
+#include "duckdb/common/multi_file/multi_file_file_values.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/main/config.hpp"
@@ -39,6 +40,8 @@ bool PushdownInternal(ClientContext &context, const MultiFileOptions &options, M
 
 	auto start_files = expanded_files.size();
 	HivePartitioning::ApplyFiltersToFileList(context, expanded_files, filters, filter_info, info);
+	// the values the open options of the files give for their columns can prove filters false for them as well
+	MultiFileFileValues::PruneFiles(context, options, info, filters, expanded_files);
 
 	if (expanded_files.size() != start_files) {
 		return true;
@@ -191,7 +194,10 @@ bool MultiFileList::Scan(MultiFileListScanData &iterator, OpenFileInfo &result_f
 unique_ptr<MultiFileList> MultiFileList::ComplexFilterPushdown(ClientContext &context, const MultiFileOptions &options,
                                                                MultiFilePushdownInfo &info,
                                                                vector<unique_ptr<Expression>> &filters) const {
-	if (!options.hive_partitioning && !options.filename) {
+	// files with column values or statistics are pruned by them - a list is taken to give them for all of its files
+	// or none, so only the first file is looked at to avoid expanding a list that gives none
+	if (!options.hive_partitioning && !options.filename && options.virtual_columns.empty() &&
+	    (IsEmpty() || !MultiFileFileValues::HasPruningOptions(GetFirstFile()))) {
 		return nullptr;
 	}
 

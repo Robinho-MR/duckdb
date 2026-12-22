@@ -121,6 +121,12 @@ handles:
       It must use this handle to declare the columns the function returns, and can use it to hint at the number of rows
       the scan will produce.
 
+  table_function_bind_replace_info:
+    description: |
+      A borrowed opaque handle to the result of a table function's "bind replace" phase. The "bind replace" callback
+      receives it next to a `[[function_bind_info]]` with the arguments of the call, and can use it to replace the call
+      by a query.
+
   table_function_filter_pushdown_info:
     description: |
       A borrowed opaque handle to the arguments supplied to a table function during the "filter pushdown" phase of query
@@ -181,6 +187,25 @@ callbacks:
       context:
         type: context
         description: Borrowed handle to the context of the query currently executing the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to use to report errors that occur during the callback.
+    return_type: void
+
+  table_function_bind_replace_callback:
+    parameters:
+      info:
+        type: function_bind_info
+        description: |
+          Borrowed opaque handle providing access to the arguments of the call site being bound and the user data. It
+          has no bind data: setting it fails.
+      result:
+        type: table_function_bind_replace_info
+        description: Borrowed opaque handle to replace the call through.
+      context:
+        type: context
+        description: Borrowed handle to the context of the query currently binding the call.
       err:
         type: error_info
         indirection: 1
@@ -458,6 +483,60 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  table_function_set_bind_replace_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the bind replace callback of the table function.
+
+      The callback runs before the bind callback, for each call site of the function. It can replace the call by a query
+      via `[[table_function_bind_replace_set_query]]`: the call is then bound as that query, written as a subquery in
+      its place, and the bind callback does not run for it. When it does not replace the call, the call is bound by the
+      bind callback as usual, which must still be set.
+    parameters:
+      function:
+        type: table_function
+        description: The function to set the callback of.
+      callback:
+        type: table_function_bind_replace_callback
+        description: The bind replace callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_bind_replace_set_query:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Replaces the call being bound by a query, from within a bind replace callback.
+
+      The query is one `SELECT` statement; the call site is bound as if the query had been written there as a subquery,
+      so its columns are the query's. The text is parsed once the callback returns: when it does not parse, or is not a
+      single `SELECT` statement, binding the call fails. Calling this again replaces the query.
+    parameters:
+      info:
+        type: table_function_bind_replace_info
+        description: The bind replace info handle.
+      query:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The text of the query. Borrowed and copied.
+      query_length:
+        type: idx
+        description: The length of `query` in bytes. `query` must be valid UTF-8, need not be null-terminated, and may
+          be NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   table_function_set_projection_pushdown:
     lifecycle:
       - ["unstable", "v2.0.0", "2026-09-03"]
@@ -531,6 +610,10 @@ functions:
       which the optimizer only offers to the wrapper. The engine applies these predicates to the rows the function
       produces itself, so the function may use them to skip what the query can never use but does not have to understand
       them, and accepting one has no effect. The scan keeps the columns the predicates are applied to.
+
+      A function that lists the files of a reader (see `[[table_function_set_file_reader]]`) is offered the predicates
+      of the reader's scan, on the reader's columns, and its data source then starts over. The reader applies every
+      predicate, so accepting one has no effect.
     parameters:
       function:
         type: table_function
@@ -1690,6 +1773,106 @@ functions:
       input:
         type: TABLE_OPERATOR_INPUT
         description: Where the operator's input comes from.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Reader mode
+  #---------------------------------------------------------------------------------------------------------------------
+  table_function_set_file_reader:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Makes the table function list the files a registered multi-file reader reads, e.g. `read_parquet`, `read_csv`,
+      `read_json` or a function registered via `[[connection_register_multi_file_function]]`.
+
+      The rows the data source of the function produces are then the files to read, one per row, in a single column of
+      type `file_type`: either VARCHAR, the path of the file, or a STRUCT with a VARCHAR `filename` field holding the
+      path, whose other fields are the options to open the file with. A NULL field is an option that is not given. Next
+      to the options of the file system (see `[[multi_file_function_set_single_file_function]]`) and `filter_query`,
+      every multi-file reader reads three options of a file without opening it: `column_values`, a STRUCT or a MAP (or a
+      VARIANT holding one) of column name to the value the column has in every row of the file; `row_count`, the number
+      of rows the scan reads from the file; and `column_statistics`, the statistics of the columns of the file, in the
+      shape of the reader's `column_statistics` option. The scan skips the files they prove a filter false for, reads
+      the values instead of the file's columns, and answers `count(*)` from the row counts when every file has one.
+
+      A call of the function is a scan of those files by the reader: its columns, virtual columns, statistics, progress
+      and parallelism are the reader's. The bind callback declares no result columns, as the reader does. It can set the
+      named parameters of the reader via `[[table_function_bind_set_reader_option]]`, e.g. its `schema`, and the
+      cardinality via `[[table_function_bind_set_cardinality]]`, which takes the place of the reader's estimate. The
+      function's own parameters are not forwarded to the reader.
+
+      The data source runs lazily, as the scan asks for files: on one thread, outside of a pipeline, with one global and
+      one local state. The reader binds its schema on the first file the data source produces, unless a `schema` option
+      gives it. A filter pushdown callback is invoked before the scan asks for any further file, with the filters of the
+      scan: its column indexes (see `[[table_function_filter_pushdown_get_column_index]]`) are those of the reader's
+      columns, and its virtual columns are `2^63` and above. The callback may skip files with any filter, and the reader
+      applies every filter as usual, so accepting one has no effect. Once the callback ran, the data source starts over
+      with a new global state, and the reader asks for the files again.
+
+      A function in reader mode cannot have an operator, projection pushdown, virtual columns, or a progress, stats,
+      partitioning, partition data, claim batch, metrics, get bind info or to string callback: the reader provides
+      those. Registration fails when the reader is not registered or is not a multi-file reader. The reader is looked up
+      when the function is registered, or when the table of a `[[vcatalog_scan_create]]` is scanned. Calling this again
+      replaces the reader. The name and the type are borrowed and copied.
+    parameters:
+      function:
+        type: table_function
+        description: The function to make a file list of.
+      reader_name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the registered multi-file reader. Borrowed and copied.
+      reader_name_length:
+        type: idx
+        description: The length of `reader_name` in bytes. `reader_name` need not be null-terminated and may be NULL
+          only when this is 0.
+      file_type:
+        type: logical_type
+        description: The type of the column the data source produces the files in, VARCHAR or a STRUCT with a VARCHAR
+          `filename` field. Borrowed and copied.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_bind_set_reader_option:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets a named parameter of the reader of a function in reader mode (see `[[table_function_set_file_reader]]`), as a
+      call of the reader would pass it: e.g. `schema`, `hive_partitioning`, `union_by_name`, `file_row_number`,
+      `virtual_columns`, `cast_mode`, or an option of the file format. The value is cast to the type the reader declares
+      for it. Setting an option again replaces its value. The reader validates the options when it binds, right after
+      the bind callback, and an invalid option fails the bind.
+
+      Fails with `ERROR_INPUT_INVALID` when the function is not in reader mode, or the reader has no parameter of that
+      name. The name and the value are borrowed and copied.
+    parameters:
+      info:
+        type: table_function_bind_info
+        description: The bind info handle.
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the reader's parameter. Borrowed and copied.
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` need not be null-terminated and may be NULL only when this is
+          0.
+      value:
+        type: value
+        description: The value of the parameter. Borrowed and copied.
       err:
         type: error_info
         indirection: 1

@@ -57,6 +57,7 @@ class TableFunctionRef;
 class TableCatalogEntry;
 class SampleOptions;
 struct MultiFileReader;
+class MultiFileList;
 struct OperatorPartitionData;
 struct OperatorPartitionInfo;
 struct OperatorMetrics;
@@ -234,6 +235,8 @@ public:
 	//! (Optional) dependency function
 	//! Sets up which catalog entries this table function depend on
 	table_function_dependency_t dependency;
+	//! A non-null, unique output column for a single invocation, before projection.
+	optional_idx unique_column;
 	//! (Optional) cardinality function
 	//! Returns the expected cardinality of this scan
 	table_function_cardinality_t cardinality;
@@ -296,6 +299,9 @@ public:
 	table_function_serialize_t serialize;
 	table_function_deserialize_t deserialize;
 	bool verify_serialization = true;
+	//! Whether the bind reads the files of TableFunctionBindInput::file_list when it is set, as a multi-file reader
+	//! does
+	bool binds_file_list = false;
 
 	//! Whether or not the table function supports projection pushdown. If not supported a projection will be added
 	//! that filters out unused columns.

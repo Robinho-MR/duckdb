@@ -540,6 +540,8 @@ void MultiFileOptions::Serialize(Serializer &serializer) const {
 	serializer.WritePropertyWithDefault<bool>(111, "file_row_number", file_row_number);
 	serializer.WriteProperty<Value>(112, "column_statistics", column_statistics);
 	serializer.WritePropertyWithDefault<vector<MultiFileColumnDefinition>>(113, "bound_schema", bound_schema);
+	serializer.WritePropertyWithDefault<vector<MultiFileColumnDefinition>>(114, "virtual_columns", virtual_columns);
+	serializer.WritePropertyWithDefault<bool>(115, "try_cast", try_cast);
 }
 
 MultiFileOptions MultiFileOptions::Deserialize(Deserializer &deserializer) {
@@ -558,6 +560,8 @@ MultiFileOptions MultiFileOptions::Deserialize(Deserializer &deserializer) {
 	deserializer.ReadPropertyWithDefault<bool>(111, "file_row_number", result.file_row_number);
 	deserializer.ReadProperty<Value>(112, "column_statistics", result.column_statistics);
 	deserializer.ReadPropertyWithDefault<vector<MultiFileColumnDefinition>>(113, "bound_schema", result.bound_schema);
+	deserializer.ReadPropertyWithDefault<vector<MultiFileColumnDefinition>>(114, "virtual_columns", result.virtual_columns);
+	deserializer.ReadPropertyWithDefault<bool>(115, "try_cast", result.try_cast);
 	return result;
 }
 

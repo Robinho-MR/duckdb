@@ -606,12 +606,20 @@ TEST_CASE("V2 secret: a type an extension defines is loaded, not defined by a pr
 	EnvFixture fx;
 	REQUIRE(RunSql(fx.conn, "SET autoload_known_extensions = false") == DUCKDB_V2_ERROR_NONE);
 	idx_t calls = 0;
-	// mysql belongs to mysql_scanner, which is not loaded
+	// mysql belongs to mysql_scanner, which is not loaded: a provider joins the type without defining it
 	auto function = MakeFunction(fx.factory, "mysql", "vault", CreateDemo, &calls, false);
-	REQUIRE(duckdb_v2_connection_register_secret_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_connection_register_secret_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
 	duckdb_v2_secret_function_destroy(&function);
 	REQUIRE(RunSql(fx.conn, "SELECT CASE WHEN count(*) > 0 THEN error('mysql was defined') END "
 	                        "FROM duckdb_secret_types() WHERE type = 'mysql'") == DUCKDB_V2_ERROR_NONE);
+	// until mysql_scanner defines the type, its secrets cannot be created
+	REQUIRE(RunSql(fx.conn, "CREATE SECRET m (TYPE mysql, PROVIDER vault)") != DUCKDB_V2_ERROR_NONE);
+	calls = 0;
+	// only the extension that defines a type picks its default provider
+	auto default_function = MakeFunction(fx.factory, "mysql", "other_vault", CreateDemo, &calls, true);
+	REQUIRE(duckdb_v2_connection_register_secret_function(fx.conn, default_function, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_secret_function_destroy(&default_function);
 	// a type no extension defines is defined by its first provider
 	auto own = MakeFunction(fx.factory, "my_vault", "vault", CreateDemo, &calls, true);
 	REQUIRE(duckdb_v2_connection_register_secret_function(fx.conn, own, nullptr) == DUCKDB_V2_ERROR_NONE);
@@ -748,6 +756,70 @@ TEST_CASE("V2 secret: a persistent secret of an API-defined type survives a rest
 	duckdb_v2_secret_destroy(&secret);
 	REQUIRE(demo_calls == 0);
 	REQUIRE(RunSql(fx.conn, "DROP PERSISTENT SECRET kept") == DUCKDB_V2_ERROR_NONE);
+}
+
+TEST_CASE("V2 secret: a secret storage handle is built and destroyed", "[capi_v2][secret]") {
+	EnvFixture fx;
+	duckdb_v2_secret_storage_handle storage = nullptr;
+	REQUIRE(duckdb_v2_secret_storage_create(nullptr, &storage, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_secret_storage_create(fx.factory, &storage, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(storage != nullptr);
+	REQUIRE(duckdb_v2_secret_storage_set_name(storage, "s", 1, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_secret_storage_set_name(storage, nullptr, 1, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_secret_storage_set_tie_break_offset(storage, 150, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_secret_storage_set_lookup_callback(nullptr, nullptr, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_secret_storage_set_user_data(storage, nullptr, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_extension_register_secret_storage(nullptr, storage, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_secret_storage_destroy(&storage);
+	REQUIRE(storage == nullptr);
+	duckdb_v2_secret_storage_destroy(&storage);
+	duckdb_v2_secret_storage_destroy(nullptr);
+}
+
+TEST_CASE("V2 secret: a connection lists the secrets of every storage and scores them", "[capi_v2][secret]") {
+	EnvFixture fx;
+	idx_t demo_calls = 0;
+	ProbeLog log;
+	RegisterProviders(fx, demo_calls, log);
+	REQUIRE(RunSql(fx.conn, "CREATE SECRET s1 (TYPE demo, token 'shh', SCOPE 'demo://bucket')") ==
+	        DUCKDB_V2_ERROR_NONE);
+
+	duckdb_v2_secret_list_handle list = nullptr;
+	REQUIRE(duckdb_v2_connection_list_secrets(fx.conn, &list, nullptr) == DUCKDB_V2_ERROR_NONE);
+	idx_t count = 0;
+	REQUIRE(duckdb_v2_secret_list_get_count(list, &count, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(count == 1);
+	duckdb_v2_secret_handle secret = nullptr;
+	REQUIRE(duckdb_v2_secret_list_get_secret(list, 1, &secret, nullptr) == DUCKDB_V2_ERROR_INPUT_OUT_OF_RANGE);
+	REQUIRE(secret == nullptr);
+	REQUIRE(duckdb_v2_secret_list_get_secret(list, 0, &secret, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_secret_list_destroy(&list);
+	REQUIRE(list == nullptr);
+
+	// the listed copy outlives the list, and its values are not redacted
+	RecordSecret(log, secret);
+	REQUIRE(log.name == "s1");
+	REQUIRE(log.storage == "memory");
+	REQUIRE(log.values["token"] == "shh");
+
+	// the score is the length of the longest scope the path starts with
+	int64_t score = -1;
+	bool matches = false;
+	REQUIRE(duckdb_v2_secret_get_match_score(secret, "demo://bucket/file", 18, &score, &matches, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(matches);
+	REQUIRE(score == 13);
+	score = -1;
+	REQUIRE(duckdb_v2_secret_get_match_score(secret, "other://bucket", 14, &score, &matches, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(!matches);
+	REQUIRE(score == -1);
+	REQUIRE(duckdb_v2_secret_get_match_score(secret, nullptr, 1, &score, &matches, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_secret_destroy(&secret);
+
+	REQUIRE(duckdb_v2_connection_list_secrets(nullptr, &list, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_secret_list_destroy(nullptr);
 }
 
 } // namespace test_capi_v2

@@ -36,10 +36,7 @@ module: vcatalog
 #     or of the catalog state, is always late enough.
 #   - DuckDB recognizes an entry by its handle. Hand out the same handle for the same entry, at least within a
 #     transaction: two handles are two entries to DuckDB, e.g. two scans of one table are then not recognized as
-#     scanning the same table. Conversely, an entry found at a version whose columns or rows differ from those of
-#     another entry is a different entry: hand out a handle per name and resolved version, see
-#     `[[vcatalog_set_time_travel]]`. Otherwise `t JOIN t AT (VERSION => 1)` looks to DuckDB like a join of one table
-#     with itself. Keeping the entries of each version in the transaction state satisfies the rule above.
+#     scanning the same table.
 # An entry may be in use by several connections at once, so the implementation must synchronize its own access to the
 # state of an entry it shares.
 #
@@ -75,6 +72,21 @@ enums:
       VCATALOG_ENTRY_KIND_VIEW:
         value: 1
         description: A view, a query DuckDB runs in place of the reference to it.
+      VCATALOG_ENTRY_KIND_SCALAR_FUNCTION:
+        value: 4
+        description: |
+          A scalar function, see the notes of the vcatalog_function module. As the kind of a function lookup or listing,
+          the scalar functions and the macros.
+      VCATALOG_ENTRY_KIND_TABLE_FUNCTION:
+        value: 5
+        description: |
+          A table function. As the kind of a function lookup or listing, the table functions and the table macros.
+      VCATALOG_ENTRY_KIND_MACRO:
+        value: 6
+        description: A macro, created with `CREATE MACRO ... AS <expression>`.
+      VCATALOG_ENTRY_KIND_TABLE_MACRO:
+        value: 7
+        description: A table macro, created with `CREATE MACRO ... AS TABLE <query>`.
       VCATALOG_ENTRY_KIND_INDEX:
         value: 3
         description: An index of a table, see the notes of the vcatalog_index module. Never the kind of a listing.
@@ -133,8 +145,8 @@ handles:
       kind, see `[[vcatalog_entry_get_kind]]`. Tables and views share a namespace, so they share a handle. Built with
       `[[vcatalog_table_builder_build]]` or `[[vcatalog_view_builder_build]]`, handed to DuckDB by the table find and
       list callbacks, and destroyed with `[[vcatalog_entry_destroy]]` within the rules of the module notes. It carries a
-      name and the implementation's own state, and is immutable. Entry kinds added later, e.g. macros or sequences, are
-      handed out through the same handle.
+      name and the implementation's own state, and is immutable. The functions and macros of a schema are handed out
+      through the same handle, see the vcatalog_function module.
 
       A table also carries its columns and the scan its rows are read with. A view carries a query, which DuckDB runs in
       place of a statement's reference to the view: it binds the query every time, resolving unqualified names in the
@@ -648,6 +660,38 @@ callbacks:
           the statement that scans the table.
     return_type: void
 
+  vcatalog_table_cardinality_callback:
+    parameters:
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      transaction:
+        type: vcatalog_transaction
+        description: Borrowed handle to the transaction the callback runs in.
+      table:
+        type: vcatalog_entry
+        description: Borrowed handle to the table, an entry of the table kind.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection asking. Never null.
+      cardinality:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of rows of the table. Starts out 0.
+      present:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the table knows its number of rows. Starts out `false`, which reports none.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement that asks for the number of rows.
+    return_type: void
+
 #-----------------------------------------------------------------------------------------------------------------------
 # Functions
 #-----------------------------------------------------------------------------------------------------------------------
@@ -884,9 +928,11 @@ functions:
       database of its type: e.g. for `v.main.t`, for `USE v`, or for an unqualified name on the search path.
 
       The callback resolves the name with `[[vcatalog_schema_find_set_schema]]`, or leaves it unresolved when there is
-      no such schema. DuckDB keeps nothing between calls, so the callback runs every time DuckDB resolves the name,
-      often several times per statement: keep it fast, e.g. by keeping the schemas in the catalog state. Without a find
-      callback, no schema of a database of the type can be resolved by name.
+      no such schema. With nested schemas, see `[[vcatalog_set_nested_schemas]]`, it resolves the name within the schema
+      `[[vcatalog_schema_find_get_parent]]` reports, one level of the path at a time. DuckDB keeps nothing between
+      calls, so the callback runs every time DuckDB resolves the name, often several times per statement: keep it fast,
+      e.g. by keeping the schemas in the catalog state. Without a find callback, no schema of a database of the type can
+      be resolved by name.
     parameters:
       vcatalog:
         type: vcatalog
@@ -908,8 +954,9 @@ functions:
       Sets the optional schema list callback of the vcatalog, invoked when DuckDB lists the schemas of a database of its
       type, e.g. for `duckdb_schemas()`.
 
-      The callback adds every schema of the database with `[[vcatalog_schema_list_add_schema]]`. Without a list
-      callback, a database of the type lists no schemas.
+      The callback adds every schema of the database with `[[vcatalog_schema_list_add_schema]]`, with nested schemas
+      those at every level: the parent each one was built with places it in the tree. Without a list callback, a
+      database of the type lists no schemas.
     parameters:
       vcatalog:
         type: vcatalog
@@ -933,8 +980,9 @@ functions:
 
       The callback resolves the name with `[[vcatalog_table_find_set_entry]]`, or leaves it unresolved when the schema
       has no such table or view. As for schemas, DuckDB keeps nothing between calls, so keep the callback fast. DuckDB
-      finds no other kinds of entries, such as functions or types, in the schemas of a vcatalog. Without a table find
-      callback, no table or view of a database of the type can be resolved by name.
+      finds functions and macros through the callbacks of the vcatalog_function module, and types through those of the
+      vcatalog_type module. Without a table find callback, no table or view of a database of the type can be resolved by
+      name.
     parameters:
       vcatalog:
         type: vcatalog
@@ -981,8 +1029,9 @@ functions:
       Sets the optional schema create callback of the vcatalog, invoked for `CREATE SCHEMA` in a database of its type.
 
       The callback creates the schema named by `[[vcatalog_entry_create_get_name]]` in the backing store, and reports it
-      with `[[vcatalog_schema_create_set_schema]]`. Schemas within schemas are not supported. Without a schema create
-      callback, `CREATE SCHEMA` fails as not supported.
+      with `[[vcatalog_schema_create_set_schema]]`. With nested schemas, see `[[vcatalog_set_nested_schemas]]`, the
+      schema is created within the one `[[vcatalog_schema_create_get_parent]]` reports, which DuckDB has found before.
+      Without a schema create callback, `CREATE SCHEMA` fails as not supported.
     parameters:
       vcatalog:
         type: vcatalog
@@ -1124,6 +1173,62 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_set_time_travel:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets whether the databases of the vcatalog can be read at a version other than the current one, with an AT clause
+      such as `FROM t AT (VERSION => 3)` or `FROM t AT (TIMESTAMP => TIMESTAMP '2026-01-01')`.
+
+      Without time travel, which is the default, DuckDB refuses a reference with an AT clause: "Catalog type does not
+      support time travel". With it, the schema and table find callbacks receive the AT clause of the reference, via
+      `[[vcatalog_schema_find_get_at_clause]]` and `[[vcatalog_table_find_get_at_clause]]`. The clause comes from the
+      reference itself or, for the tables a view refers to, from the reference to the view, as in `FROM v AT (...)`.
+      Listing callbacks never receive one.
+
+      The find callbacks resolve the version and hand out the entry of the table at that version: see the module notes
+      for when that is a different entry. The scan of the table receives no AT clause, so the entry carries what the
+      scan needs in its state.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set time travel for.
+      supported:
+        type: bool
+        description: Whether an AT clause is passed on to the find callbacks.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_nested_schemas:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Sets whether the schemas of the databases of the vcatalog can hold schemas of their own, as in
+      `CREATE SCHEMA v.s1.s2` and `FROM s1.s2.t`.
+
+      Without nested schemas, which is the default, DuckDB refuses a nested schema path before any callback is invoked.
+      With them, DuckDB resolves a path one level at a time: the schema find callback receives the schema found for the
+      level before through `[[vcatalog_schema_find_get_parent]]`, null for the outermost level. A schema is placed in
+      the tree by the parent it is built with, see `[[vcatalog_schema_builder_set_parent]]`. The schema list callback
+      adds the schemas of every level, and `duckdb_schemas()` reports the parent of each in `parent_schema`.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set nested schemas for.
+      supported:
+        type: bool
+        description: Whether schemas can hold schemas.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_set_detach_callback:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-17"]
@@ -1200,29 +1305,25 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
-  vcatalog_set_time_travel:
+  vcatalog_set_table_cardinality_callback:
     lifecycle:
-      - ["unstable", "v2.1.0", "2026-12-17"]
+      - ["unstable", "v2.1.0", "2026-12-20"]
     description: |
-      Sets whether the databases of the vcatalog can be read at a version other than the current one, with an AT clause
-      such as `FROM t AT (VERSION => 3)` or `FROM t AT (TIMESTAMP => TIMESTAMP '2026-01-01')`.
+      Sets the optional table cardinality callback of the vcatalog, invoked in the transaction of the connection for the
+      number of rows of a table of a database of its type that DuckDB reports without scanning it: the `estimated_size`
+      of `duckdb_tables()`. DuckDB also asks for it while binding `INSERT ... ON CONFLICT`.
 
-      Without time travel, which is the default, DuckDB refuses a reference with an AT clause: "Catalog type does not
-      support time travel". With it, the schema and table find callbacks receive the AT clause of the reference, via
-      `[[vcatalog_schema_find_get_at_clause]]` and `[[vcatalog_table_find_get_at_clause]]`. The clause comes from the
-      reference itself or, for the tables a view refers to, from the reference to the view, as in `FROM v AT (...)`.
-      Listing callbacks never receive one.
-
-      The find callbacks resolve the version and hand out the entry of the table at that version: see the module notes
-      for when that is a different entry. The scan of the table receives no AT clause, so the entry carries what the
-      scan needs in its state.
+      The callback must answer from metadata the catalog already holds, e.g. the record count of the snapshot the
+      transaction reads: it runs for every table `duckdb_tables()` lists, so it must not read data files or make a
+      request to a remote catalog of its own. A table it cannot answer for cheaply leaves `present` false. Without a
+      table cardinality callback, or when the callback reports none, DuckDB reports no number of rows, as `NULL`.
     parameters:
       vcatalog:
         type: vcatalog
-        description: The vcatalog to set time travel for.
-      supported:
-        type: bool
-        description: Whether an AT clause is passed on to the find callbacks.
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_table_cardinality_callback
+        description: The callback to set.
       err:
         type: error_info
         indirection: 1
@@ -1305,6 +1406,61 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives whether the database is attached read-only.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_attach_get_option_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves how many options were given to `ATTACH`, e.g. to pass on every option with a prefix to a database the
+      vcatalog attaches in turn. The options DuckDB interprets itself, such as `TYPE` and `READ_ONLY`, are not counted.
+    parameters:
+      info:
+        type: vcatalog_attach_info
+        description: The attach info handle.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of options.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_attach_get_option_name:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves the name of an option given to `ATTACH`, by index, the options ordered by name. Its value is retrieved
+      with `[[vcatalog_attach_get_option]]`. Retrieving the name does not mark the option as recognized: an option whose
+      value no call retrieves still fails the `ATTACH`. Fails if the index is out of bounds. The name is borrowed and
+      valid only for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_attach_info
+        description: The attach info handle.
+      index:
+        type: idx
+        description: The index of the option, in `[0, count)`.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
       err:
         type: error_info
         indirection: 1
@@ -1423,6 +1579,37 @@ functions:
       info:
         type: vcatalog_attach_info
         description: The attach info handle.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_attach_set_path:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Sets the path the database reports, e.g. in the `path` column of `duckdb_databases()`, for a vcatalog whose
+      canonical path differs from the one `[[vcatalog_attach_get_path]]` retrieves, such as one that keeps its `<name>:`
+      prefix or names the server the path resolved to.
+
+      Defaults to the path given to `ATTACH`, with a leading `<name>:` prefix removed. Calling this again replaces the
+      path. It does not change what `[[vcatalog_attach_get_path]]` retrieves.
+    parameters:
+      info:
+        type: vcatalog_attach_info
+        description: The attach info handle.
+      path:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The path to report. Borrowed and copied.
+      path_length:
+        type: idx
+        description: The length of `path` in bytes. `path` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
       err:
         type: error_info
         indirection: 1
@@ -1602,29 +1789,6 @@ functions:
     return_type: ERROR
 
   #---------------------------------------------------------------------------------------------------------------------
-  # Database Size Info
-  #---------------------------------------------------------------------------------------------------------------------
-  vcatalog_database_size_set_bytes:
-    lifecycle:
-      - ["unstable", "v2.1.0", "2026-12-17"]
-    description: |
-      Sets the size of the database in bytes, reported as the `database_size` of `pragma_database_size()`. Calling this
-      again replaces the size.
-    parameters:
-      info:
-        type: vcatalog_database_size_info
-        description: The database size info handle.
-      bytes:
-        type: u64
-        description: The size of the database in bytes.
-      err:
-        type: error_info
-        indirection: 1
-        description: Optional. On failure, receives an opaque info handle the caller must destroy via
-          `[[error_info_destroy]]`.
-    return_type: ERROR
-
-  #---------------------------------------------------------------------------------------------------------------------
   # AT Clause
   #---------------------------------------------------------------------------------------------------------------------
   vcatalog_at_clause_get_unit:
@@ -1673,6 +1837,29 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives the value. Owned by the caller; destroy via `[[value_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Database Size Info
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_database_size_set_bytes:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the size of the database in bytes, reported as the `database_size` of `pragma_database_size()`. Calling this
+      again replaces the size.
+    parameters:
+      info:
+        type: vcatalog_database_size_info
+        description: The database size info handle.
+      bytes:
+        type: u64
+        description: The size of the database in bytes.
       err:
         type: error_info
         indirection: 1
@@ -1757,6 +1944,31 @@ functions:
         type: opaque
         indirection: 1
         description: Opaque handle bundling the state pointer plus an optional destructor.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_schema_builder_set_parent:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Sets the schema the schema being built is nested in. Without a parent, which is the default, the schema is a
+      schema of the database itself.
+
+      The parent must have been built in the same database, which must have nested schemas, see
+      `[[vcatalog_set_nested_schemas]]`. It stays owned by the caller, which must keep it alive for as long as the
+      schema built here is. A nested schema named `main` is not internal: only the `main` schema of the database is.
+      Calling this again replaces the parent.
+    parameters:
+      builder:
+        type: vcatalog_schema_builder
+        description: The builder to set the parent of.
+      parent:
+        type: vcatalog_schema
+        description: The schema to nest the schema in. Remains owned by the caller.
       err:
         type: error_info
         indirection: 1
@@ -1928,6 +2140,29 @@ functions:
         indirection: 1
         kind: OUT_BORROW
         description: Receives the borrowed AT clause, or null. Valid only for the duration of the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_schema_find_get_parent:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Retrieves the schema to resolve the name in, or null when the name is that of a schema of the database itself.
+      Only a vcatalog with nested schemas receives one, see `[[vcatalog_set_nested_schemas]]`: for `FROM s1.s2.t` the
+      callback resolves `s1` without a parent, and then `s2` with the schema it found for `s1`.
+    parameters:
+      info:
+        type: vcatalog_schema_find_info
+        description: The find info handle.
+      parent:
+        type: vcatalog_schema
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the borrowed parent schema, or null. Owned by the implementation, which handed it out.
       err:
         type: error_info
         indirection: 1
@@ -2335,7 +2570,8 @@ functions:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-08"]
     description: |
-      Retrieves the kind of the entry: a table, a view or an index.
+      Retrieves the kind of the entry: a table, a view, an index, or a function or macro of the vcatalog_function
+      module.
     parameters:
       entry:
         type: vcatalog_entry
@@ -2513,6 +2749,80 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives whether the column is declared `NOT NULL`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_entry_get_comment:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves the comment of a table or a view, as set with `[[vcatalog_table_builder_set_comment]]` or
+      `[[vcatalog_view_builder_set_comment]]`. An entry without a comment has none: `present` then receives false and
+      `comment` is left untouched. The comment is borrowed and valid while the entry is.
+    parameters:
+      entry:
+        type: vcatalog_entry
+        description: The entry.
+      comment:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the comment, if present. Valid while the entry is.
+      comment_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*comment` in bytes, if present. `*comment` is not guaranteed to be
+          null-terminated.
+      present:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether there is a comment.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_entry_get_column_comment:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves the comment of the column of a table at the given index, as set with
+      `[[vcatalog_table_builder_set_column_comment]]`. A column without a comment has none: `present` then receives
+      false and `comment` is left untouched. Fails if the index is out of bounds, and for a view. The comment is
+      borrowed and valid while the entry is.
+    parameters:
+      entry:
+        type: vcatalog_entry
+        description: The entry.
+      index:
+        type: idx
+        description: The index of the column.
+      comment:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the comment, if present. Valid while the entry is.
+      comment_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*comment` in bytes, if present. `*comment` is not guaranteed to be
+          null-terminated.
+      present:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether there is a comment.
       err:
         type: error_info
         indirection: 1
@@ -2854,6 +3164,44 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_view_builder_set_column_comment:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Sets the comment of a column of the view being built, shown e.g. by `duckdb_columns()`. The column is named by the
+      name the query of the view gives it, also when the view has an alias for it. DuckDB does not check the name
+      against the query. Calling this again for the same column replaces its comment.
+    parameters:
+      builder:
+        type: vcatalog_view_builder
+        description: The builder of the view.
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the column. Borrowed and copied.
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and must
+          not be 0.
+      comment:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The comment. Borrowed and copied.
+      comment_length:
+        type: idx
+        description: The length of `comment` in bytes. `comment` must be valid UTF-8, need not be null-terminated, and
+          may be NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_view_builder_build:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-11-10"]
@@ -2903,7 +3251,9 @@ functions:
       table as the declared columns. Its bind callback is not invoked, and need not be set: a scan is bound by the
       callback set via `[[vcatalog_scan_set_bind_callback]]` instead, whose bind data the callbacks of the function
       receive. Its "get bind info" callback is not invoked either. A scan produces the columns of the table only: the
-      table has no `rowid`.
+      table has no `rowid`. A function that lists the files of a reader (see `[[table_function_set_file_reader]]`) scans
+      the table with the reader, which must produce the columns of the table; the scan bind callback sets the reader's
+      options via `[[vcatalog_table_scan_bind_set_reader_option]]`.
 
       DuckDB assumes that scanning the table again within one query produces the same rows, as it does for its own
       tables, and may then scan it once where a query refers to it twice, or not at all where its rows are not needed.
@@ -3048,6 +3398,41 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_table_scan_bind_set_reader_option:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets a named parameter of the reader of a scan function in reader mode (see `[[table_function_set_file_reader]]`),
+      as `[[table_function_bind_set_reader_option]]` does for a call of the function.
+
+      The columns the reader produces must be the columns of the table, in order, by name and type. Without a `schema`
+      option, the reader reads the table's columns from the files by name, and a column a file does not have is NULL.
+      Fails with `ERROR_INPUT_INVALID` when the scan function is not in reader mode, or the reader has no parameter of
+      that name. The name and the value are borrowed and copied.
+    parameters:
+      info:
+        type: vcatalog_table_scan_bind_info
+        description: The scan bind info handle.
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the reader's parameter. Borrowed and copied.
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` need not be null-terminated and may be NULL only when this is
+          0.
+      value:
+        type: value
+        description: The value of the parameter. Borrowed and copied.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Entry Create Info
   #---------------------------------------------------------------------------------------------------------------------
@@ -3079,9 +3464,64 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_entry_create_get_sql:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Retrieves the statement that creates the schema, table, view or macro as DuckDB's SQL, with its schema but without
+      the name of the database, e.g. `CREATE TABLE s.t(i INTEGER DEFAULT(42) NOT NULL);`. For a backing store that
+      speaks DuckDB's SQL dialect, such as another DuckDB, this keeps every detail of the statement (types, defaults,
+      constraints, `IF NOT EXISTS`) that the other getters describe one by one. For `CREATE TABLE ... AS`, the statement
+      creates the table without its rows. The SQL is borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_entry_create_info
+        description: The create info handle.
+      sql:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the SQL. Valid only for the duration of the callback.
+      sql_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*sql` in bytes. `*sql` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Schema Create Info
   #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_schema_create_get_parent:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-19"]
+    description: |
+      Retrieves the schema to create the schema in, as found by the schema find callback, or null when the schema is a
+      schema of the database itself. Only a vcatalog with nested schemas receives one, see
+      `[[vcatalog_set_nested_schemas]]`: for `CREATE SCHEMA v.s1.s2` it is the schema found for `s1`. Build the schema
+      reported with `[[vcatalog_schema_create_set_schema]]` with this parent.
+    parameters:
+      info:
+        type: vcatalog_schema_create_info
+        description: The schema create info handle.
+      parent:
+        type: vcatalog_schema
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the borrowed parent schema, or null. Owned by the implementation, which handed it out.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_schema_create_set_schema:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-11-10"]

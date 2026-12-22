@@ -3,6 +3,7 @@
 #include "duckdb_v2.h"
 #include "test_cpp_api.hpp"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -211,4 +212,42 @@ TEST_CASE("Stable C++API: a callback looks secrets up through its context", "[cp
 	REQUIRE(pragma_found == "scoped");
 	conn.Execute("PRAGMA cpp_lookup_secret('cpp://other/file')").Drain();
 	REQUIRE(pragma_found.empty());
+}
+
+namespace {
+
+// Lists the secrets of every storage from inside a callback, each scored against the path the pragma is given.
+std::vector<std::string> pragma_listed;
+
+void ListPragma(PragmaFunction::ExecInput &input) {
+	auto path = std::string(input.GetConstantArgument(0).Get<varchar_t>().view());
+	pragma_listed.clear();
+	for (auto &secret : input.GetContext().ListSecrets()) {
+		auto score = secret.MatchScore(path);
+		pragma_listed.push_back(secret.GetName() + "@" + secret.GetStorage() + "=" +
+		                        (score ? std::to_string(*score) : std::string("none")) + " " +
+		                        ValueText(secret.GetValue("token")));
+	}
+	std::sort(pragma_listed.begin(), pragma_listed.end());
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a callback lists the secrets of every storage and scores them", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterTokenSecret(conn);
+	auto &factory = conn.GetFactory();
+
+	auto function = PragmaFunction::Create(factory);
+	function.SetName("cpp_list_secrets").SetExecCallback(ListPragma);
+	function.GetSignature().AddArgs("path", factory.ParseType("VARCHAR"));
+	conn.Register(function);
+
+	conn.Execute("CREATE SECRET outer_scope (TYPE cpp_token, token 'a', SCOPE 'cpp://a')").Drain();
+	conn.Execute("CREATE SECRET inner_scope (TYPE cpp_token, token 'b', SCOPE 'cpp://a/b')").Drain();
+	conn.Execute("PRAGMA cpp_list_secrets('cpp://a/b/c')").Drain();
+	REQUIRE(pragma_listed == std::vector<std::string> {"inner_scope@memory=9 b", "outer_scope@memory=7 a"});
+	conn.Execute("PRAGMA cpp_list_secrets('other://a')").Drain();
+	REQUIRE(pragma_listed == std::vector<std::string> {"inner_scope@memory=none b", "outer_scope@memory=none a"});
 }

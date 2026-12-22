@@ -15,6 +15,7 @@ add_library_unity(
   capi_v2_custom_type.cpp
   capi_v2_data_chunk.cpp
   capi_v2_data_source.cpp
+  capi_v2_serialization.cpp
   capi_v2_environment.cpp
   capi_v2_error.cpp
   capi_v2_extension.cpp
@@ -34,7 +35,9 @@ add_library_unity(
   capi_v2_identifier.cpp
   capi_v2_index_type.cpp
   capi_v2_instance.cpp
+  capi_v2_instance_ref.cpp
   capi_v2_log_sink.cpp
+  capi_v2_log_type.cpp
   capi_v2_logging.cpp
   capi_v2_logical_type.cpp
   capi_v2_operator.cpp

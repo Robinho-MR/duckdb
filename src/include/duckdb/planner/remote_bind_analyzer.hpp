@@ -190,8 +190,14 @@ private:
 	void TrackLocalTable(const TableFunctionRef &ref);
 	void TrackLocalTable(const SubqueryRef &ref);
 
-	void FinishPushdown(unique_ptr<SQLStatement> &statement, CatalogPushdownResult result);
+	//! Returns whether the statement was replaced by its remote execution, rather than declined by the catalog
+	bool FinishPushdown(unique_ptr<SQLStatement> &statement, CatalogPushdownResult result);
 	void FinishPushdown(unique_ptr<QueryNode> &node, CatalogPushdownResult result);
+	//! Records the query of an INSERT ... SELECT or a CREATE TABLE ... AS whose whole statement is offered to the
+	//! catalog: when the catalog declines the statement, the query alone is offered
+	void DeferQueryPushdown(unique_ptr<QueryNode> &node, CatalogPushdownResult result);
+	//! Offers the queries deferred by DeferQueryPushdown, once the catalog declined the statement around them
+	void PushdownDeferredQueries();
 	unique_ptr<TableRef> CreateRemoteFunctionRef(CatalogPushdownResult &result, unique_ptr<QueryNode> node);
 	bool RefersToLocalTable(const ColumnRefExpression &col_ref) const;
 
@@ -206,5 +212,7 @@ private:
 	identifier_set_t local_table_names;
 	//! CTE name to catalog pushdown result, populated as CTEs are analyzed (inner scopes restore on exit)
 	identifier_map_t<CatalogPushdownResult> cte_results;
+	//! The queries to offer on their own when the statement around them is declined (see DeferQueryPushdown)
+	vector<pair<reference<unique_ptr<QueryNode>>, CatalogPushdownResult>> deferred_queries;
 };
 } // namespace duckdb
