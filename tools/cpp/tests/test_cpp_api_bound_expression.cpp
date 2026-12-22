@@ -144,7 +144,7 @@ TEST_CASE("Stable C++API: a bound expression runs in windows of a list's element
 	// windows of 1000, 2048 and 7 elements cross the boundaries of the child vector's standard-size parts
 	for (auto window : {1000, 2048, 7}) {
 		auto sql = "SELECT count(*)::VARCHAR FROM lists WHERE cpp_list_keys(l, " + std::to_string(window) +
-		           ")::BLOB <> array_to_string(list_transform(l, x -> lower(x)), ',')::BLOB";
+		           ")::BLOB <> array_to_string(list_transform(l, lambda x: lower(x)), ',')::BLOB";
 		INFO(sql);
 		REQUIRE(FirstText(conn, sql) == "0");
 	}
