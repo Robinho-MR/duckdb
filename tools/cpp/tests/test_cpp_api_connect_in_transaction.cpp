@@ -224,3 +224,22 @@ TEST_CASE("Stable C++API: a COPY over a bound collection in the transaction of a
 	REQUIRE(CollectBigints(conn.Execute("SELECT sum(v)::BIGINT FROM read_csv('" + path + "', delim = '|')")) ==
 	        std::vector<int64_t> {6});
 }
+
+TEST_CASE("Stable C++API: a connection in an aborted transaction", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	Register(conn, "sql_in_bind", SQLInBindBind);
+	conn.Execute("CREATE TABLE pk(i BIGINT PRIMARY KEY)").Drain();
+	conn.Execute("INSERT INTO pk VALUES (1)").Drain();
+	conn.Execute("BEGIN TRANSACTION").Drain();
+	// a constraint violation aborts the transaction
+	REQUIRE_THROWS(conn.Execute("INSERT INTO pk VALUES (1)").Drain());
+	// the bind callback connects before the statement checks its transaction: it reports the same error
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM sql_in_bind('SELECT 1::BIGINT')").Drain(),
+	                    Catch::Contains("Current transaction is aborted (please ROLLBACK)"));
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT 1").Drain(),
+	                    Catch::Contains("Current transaction is aborted (please ROLLBACK)"));
+	conn.Execute("ROLLBACK").Drain();
+	REQUIRE(CollectBigints(conn.Execute("SELECT * FROM sql_in_bind('SELECT count(*) FROM pk')")) ==
+	        std::vector<int64_t> {1});
+}
