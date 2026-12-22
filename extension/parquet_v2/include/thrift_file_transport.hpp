@@ -12,6 +12,8 @@
 
 #include "parquet_v2_common.hpp"
 
+#include <limits>
+
 #include "thrift/protocol/TCompactProtocol.h"
 #include "thrift/transport/TBufferTransports.h"
 
@@ -44,6 +46,20 @@ public:
 		for (idx_t i = 0; i < range->PartCount(); i++) {
 			auto part = range->GetPart(i);
 			if (pos >= part_offset && pos + len + padding <= part_offset + part.size) {
+				return part.data + (pos - part_offset);
+			}
+			part_offset += part.size;
+		}
+		return nullptr;
+	}
+
+	//! Like Find without padding, also returning where in the file the part that holds the bytes ends
+	const_data_ptr_t FindInPart(idx_t pos, idx_t len, idx_t &part_end) const {
+		idx_t part_offset = offset;
+		for (idx_t i = 0; i < range->PartCount(); i++) {
+			auto part = range->GetPart(i);
+			if (pos >= part_offset && pos + len <= part_offset + part.size) {
+				part_end = part_offset + part.size;
 				return part.data + (pos - part_offset);
 			}
 			part_offset += part.size;
@@ -171,11 +187,14 @@ public:
 			return false;
 		}
 		ClearPrefetch();
-		// a head reads exactly its bytes, as the C++ reader's do: a range at its end is copied, zero-padded
+		// a head reads exactly its bytes, as the C++ reader's do: what lies at its end is copied when used
 		head->Fetch(handle, file_size, 0);
-		auto data = head->Find(pos, len, PREFETCH_PADDING);
-		if (!data) {
-			// the range spans parts of the head, or the file ends within the padding: copied, zero-padded
+		idx_t part_end = 0;
+		auto data = head->FindInPart(pos, len, part_end);
+		if (data) {
+			padded_end = part_end - std::min<idx_t>(part_end, PREFETCH_PADDING);
+		} else {
+			// the range spans parts of the head: copied, zero-padded
 			auto target = scratch.Resize(context, len + PREFETCH_PADDING);
 			if (head->CopyTo(pos, len, target) != len) {
 				throw cxx::IOException(Format(
@@ -184,6 +203,7 @@ public:
 			}
 			std::memset(target + len, 0, PREFETCH_PADDING);
 			data = target;
+			padded_end = pos + len;
 		}
 		head_set = heads;
 		prefetch_data = data;
@@ -216,18 +236,30 @@ public:
 	void ClearPrefetch() {
 		prefetch_start = 0;
 		prefetch_len = 0;
+		padded_end = std::numeric_limits<idx_t>::max();
 		prefetch_data = nullptr;
 		pinned.reset();
 		head_set.reset();
 	}
 
 	//! The prefetched bytes at pos, or nullptr if [pos, pos + len) was not prefetched. PREFETCH_PADDING readable bytes
-	//! follow the prefetched range
-	const_data_ptr_t GetPrefetched(idx_t pos, idx_t len) const {
-		if (pos >= prefetch_start && pos + len <= prefetch_start + prefetch_len) {
-			return prefetch_data + (pos - prefetch_start);
+	//! follow them: bytes too close to the end of a read head are copied for that, valid until the next copy
+	const_data_ptr_t GetPrefetched(idx_t pos, idx_t len) {
+		if (pos < prefetch_start || pos + len > prefetch_start + prefetch_len) {
+			return nullptr;
 		}
-		return nullptr;
+		auto data = prefetch_data + (pos - prefetch_start);
+		if (pos + len <= padded_end) {
+			return data;
+		}
+		if (tail_capacity < len + PREFETCH_PADDING) {
+			tail.reset();
+			tail_capacity = len + PREFETCH_PADDING;
+			tail.reset(new uint8_t[tail_capacity]);
+		}
+		std::memcpy(tail.get(), data, len);
+		std::memset(tail.get() + len, 0, PREFETCH_PADDING);
+		return tail.get();
 	}
 
 	void SetLocation(idx_t location_p) {
@@ -271,6 +303,11 @@ private:
 	idx_t heap_capacity = 0;
 	idx_t prefetch_start = 0;
 	idx_t prefetch_len = 0;
+	//! Where the bytes that PREFETCH_PADDING readable bytes follow in place end
+	idx_t padded_end = std::numeric_limits<idx_t>::max();
+	//! The copy of prefetched bytes too close to the end of a read head, zero-padded
+	std::unique_ptr<uint8_t[]> tail;
+	idx_t tail_capacity = 0;
 };
 
 using ThriftFileProtocol = duckdb_apache::thrift::protocol::TCompactProtocolT<ThriftFileTransport>;
