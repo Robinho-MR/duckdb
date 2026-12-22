@@ -2104,7 +2104,7 @@ optional_ptr<CatalogEntry> CV2VirtualCatalog::CreateMacro(CatalogTransaction tra
 	if (existing && !ReplaceExisting(transaction, *existing, info.type, info.on_conflict)) {
 		return nullptr;
 	}
-	CV2VCatalogEntryCreateInfo create_info(GetTransaction(transaction), name);
+	CV2VCatalogEntryCreateInfo create_info(GetTransaction(transaction), name, info.on_conflict);
 	CV2VCatalogMacroCreateInfo macro_info(schema, info);
 	InvokeCatalogCallback(transaction.GetContext(),
 	                      [&](duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
