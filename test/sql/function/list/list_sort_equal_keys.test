@@ -1,0 +1,67 @@
+# name: test/sql/function/list/list_sort_equal_keys.test
+# description: list_sort, list_reverse_sort and list_grade_up keep equal elements in their original order
+# group: [list]
+
+statement ok
+SET default_collation = 'nocase';
+
+query III
+SELECT list_sort(['b', 'A', 'a', 'B']), list_reverse_sort(['a', 'A', 'b', 'B']), list_sort(['b', 'A', 'a', 'B'], 'DESC');
+----
+[A, a, b, B]	[b, B, a, A]	[b, B, A, a]
+
+query II
+SELECT list_sort(['B', 'a', 'b', 'A', 'a', 'B', 'A', 'b']), list_reverse_sort(['B', 'a', 'b', 'A', 'a', 'B', 'A', 'b']);
+----
+[a, A, a, A, B, b, B, b]	[B, b, B, b, a, A, a, A]
+
+query III
+SELECT list_sort(['a', 'A']), list_sort(['A', 'a']), list_reverse_sort(['A', 'a']);
+----
+[a, A]	[A, a]	[A, a]
+
+query II
+SELECT list_grade_up(['a', 'A', 'b', 'B']), list_grade_up(['A', 'a']);
+----
+[1, 2, 3, 4]	[1, 2]
+
+# NULLs
+query III
+SELECT list_sort([NULL, 'a', 'A', NULL, 'B']), list_sort([NULL, 'a', 'A', NULL, 'B'], 'ASC', 'NULLS FIRST'), list_reverse_sort(['a', NULL, 'A']);
+----
+[a, A, B, NULL, NULL]	[NULL, NULL, a, A, B]	[a, A, NULL]
+
+# nested and normalized keys
+query III
+SELECT list_sort([{'k': 'a'}, {'k': 'A'}]), list_sort([['a'], ['A']]), list_sort([INTERVAL 1 MONTH, INTERVAL 30 DAYS]);
+----
+[{'k': a}, {'k': A}]	[[a], [A]]	[1 month, 30 days]
+
+# more elements than a vector holds
+statement ok
+CREATE TABLE alternating AS SELECT list(CASE WHEN i % 2 = 0 THEN 'a' ELSE 'A' END ORDER BY i) AS v FROM range(5000) t(i);
+
+query IIII
+SELECT list_sort(v)::BLOB[] = v::BLOB[], list_reverse_sort(v)::BLOB[] = v::BLOB[], list_sort(v, 'DESC')::BLOB[] = v::BLOB[], list_grade_up(v) = range(1, 5001) FROM alternating;
+----
+true	true	true	true
+
+statement ok
+CREATE TABLE three_keys AS SELECT list(CASE WHEN i % 3 = 0 THEN 'b' WHEN i % 3 = 1 THEN 'A' ELSE 'a' END ORDER BY i) AS v FROM range(5000) t(i);
+
+query II
+SELECT list_sort(v)::BLOB[] = (list_filter(v, lambda x: lower(x) = 'a') || list_filter(v, lambda x: lower(x) = 'b'))::BLOB[],
+       list_reverse_sort(v)::BLOB[] = (list_filter(v, lambda x: lower(x) = 'b') || list_filter(v, lambda x: lower(x) = 'a'))::BLOB[]
+FROM three_keys;
+----
+true	true
+
+statement ok
+CREATE TABLE with_nulls AS SELECT list(CASE WHEN i % 5 = 0 THEN NULL WHEN i % 2 = 0 THEN 'a' ELSE 'A' END ORDER BY i) AS v FROM range(5000) t(i);
+
+query II
+SELECT list_sort(v)::BLOB[] IS NOT DISTINCT FROM (list_filter(v, lambda x: x IS NOT NULL) || list_filter(v, lambda x: x IS NULL))::BLOB[],
+       list_sort(v, 'ASC', 'NULLS FIRST')::BLOB[] IS NOT DISTINCT FROM (list_filter(v, lambda x: x IS NULL) || list_filter(v, lambda x: x IS NOT NULL))::BLOB[]
+FROM with_nulls;
+----
+true	true
