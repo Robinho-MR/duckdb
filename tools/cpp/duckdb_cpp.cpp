@@ -9748,6 +9748,17 @@ struct VirtualCatalogAccess {
 		});
 	}
 
+	static void InsertCast(duckdb_v2_vcatalog_insert_cast_info_handle info, duckdb_v2_vcatalog_database_handle,
+	                       duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_entry_handle table,
+	                       duckdb_v2_context_handle context, idx_t column, duckdb_v2_logical_type_handle source_type,
+	                       const char *default_sql, idx_t default_sql_length, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			VirtualTableEntry::InsertCastInput input(info, transaction, context, column, source_type, default_sql,
+			                                         default_sql_length);
+			GetTable(table).BindInsertCast(input);
+		});
+	}
+
 	static void ModifyBegin(duckdb_v2_vcatalog_table_modify_begin_info_handle info, duckdb_v2_vcatalog_database_handle,
 	                        duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_entry_handle table,
 	                        duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
@@ -9828,6 +9839,7 @@ auto VirtualCatalog::CreateInternal(Factory &factory, const std::string &name, A
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_modify_begin_callback, _h, VirtualCatalogAccess::ModifyBegin);
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_modify_sink_callback, _h, VirtualCatalogAccess::ModifySink);
 	CheckedAPICall(duckdb_v2_vcatalog_set_table_modify_finalize_callback, _h, VirtualCatalogAccess::ModifyFinalize);
+	CheckedAPICall(duckdb_v2_vcatalog_set_table_insert_cast_callback, _h, VirtualCatalogAccess::InsertCast);
 	return result;
 }
 
@@ -10172,6 +10184,9 @@ VirtualTableEntry::VirtualTableEntry(VirtualSchemaEntry &schema_p, const Virtual
 		CheckedAPICall(duckdb_v2_vcatalog_table_builder_set_column_default, builder.handle, column_default.first,
 		               column_default.second.data(), column_default.second.size());
 	}
+	for (auto index : info.insert_cast_columns) {
+		CheckedAPICall(duckdb_v2_vcatalog_table_builder_set_column_insert_cast, builder.handle, index, true);
+	}
 	for (auto &constraint : info.constraints) {
 		CheckedAPICall(duckdb_v2_vcatalog_table_builder_add_constraint, builder.handle, constraint.data(),
 		               constraint.size());
@@ -10249,6 +10264,34 @@ auto VirtualTableEntry::BeginModification(ModifyBeginInput &input) -> std::uniqu
 	default:
 		ThrowNotSupported("Updating rows");
 	}
+}
+
+auto VirtualTableEntry::BindInsertCast(InsertCastInput &) -> void {
+}
+
+VirtualTableEntry::InsertCastInput::InsertCastInput(void *info, void *transaction, void *context, idx_t column,
+                                                    void *source_type, const char *default_sql,
+                                                    idx_t default_sql_length)
+    : VirtualCatalogInput(transaction, context), info(info), column(column), source_type(source_type),
+      default_sql(default_sql), default_sql_length(default_sql_length) {
+}
+
+auto VirtualTableEntry::InsertCastInput::GetSourceType() const -> LogicalType {
+	duckdb_v2_logical_type_handle owned = nullptr;
+	CheckedAPICall(duckdb_v2_logical_type_copy, static_cast<duckdb_v2_logical_type_handle>(source_type), &owned);
+	return detail::HandleFactory::Make<LogicalType>(owned);
+}
+
+auto VirtualTableEntry::InsertCastInput::GetDefault() const -> std::optional<std::string_view> {
+	if (!default_sql) {
+		return std::nullopt;
+	}
+	return std::string_view(default_sql, default_sql_length);
+}
+
+auto VirtualTableEntry::InsertCastInput::SetExpression(std::string_view sql) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_insert_cast_set_expression,
+	               static_cast<duckdb_v2_vcatalog_insert_cast_info_handle>(info), sql.data(), sql.size());
 }
 
 VirtualTableEntry::ModifyBeginInput::ModifyBeginInput(void *info, void *transaction, void *context)

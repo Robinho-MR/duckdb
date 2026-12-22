@@ -30,7 +30,12 @@
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_binder/relation_binder.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/operator/logical_delete.hpp"
@@ -67,6 +72,7 @@ struct CV2VCatalogDefinition {
 	duckdb_v2_vcatalog_table_modify_begin_callback_fn modify_begin_cb = nullptr;
 	duckdb_v2_vcatalog_table_modify_sink_callback_fn modify_sink_cb = nullptr;
 	duckdb_v2_vcatalog_table_modify_finalize_callback_fn modify_finalize_cb = nullptr;
+	duckdb_v2_vcatalog_table_insert_cast_callback_fn insert_cast_cb = nullptr;
 	shared_ptr<CV2UserData> user_data;
 
 	void *GetUserData() const {
@@ -236,6 +242,21 @@ public:
 		return !row_identity.empty();
 	}
 
+	//! A column with an insert cast is bound in the type of the value written, which the insert cast callback casts
+	LogicalType GetExpectedTypeForInsert(const ColumnDefinition &column) const override {
+		if (HasInsertCast(column)) {
+			return LogicalType::INVALID;
+		}
+		return column.Type();
+	}
+
+	unique_ptr<Expression> GetWriteExpressionForColumn(ClientContext &context, const ColumnDefinition &column,
+	                                                   const LogicalType &input_type, ColumnBinding binding,
+	                                                   const Expression &default_value) const override;
+
+	//! Whether the column was declared with an insert cast, and the vcatalog has an insert cast callback
+	bool HasInsertCast(const ColumnDefinition &column) const;
+
 	//! The backing store checks its own constraints: an update writes the columns it assigns, and nothing else
 	void BindUpdateConstraints(Binder &binder, LogicalGet &get, LogicalProjection &proj, LogicalUpdate &update,
 	                           ClientContext &context) override {
@@ -271,6 +292,8 @@ public:
 public:
 	const shared_ptr<CV2UserData> state;
 	const shared_ptr<const CV2VCatalogScan> scan;
+	//! Per column, in the order the columns were added: whether it was declared with an insert cast
+	vector<bool> insert_cast;
 
 private:
 	//! Keyed by the engine's ids: the rowid by COLUMN_IDENTIFIER_ROW_ID, the others by their index in the API
@@ -307,6 +330,10 @@ static auto Convert(duckdb_v2_vcatalog_entry_handle entry) -> CatalogEntry * {
 }
 static auto Convert(CatalogEntry *entry) -> duckdb_v2_vcatalog_entry_handle {
 	return reinterpret_cast<duckdb_v2_vcatalog_entry_handle>(entry);
+}
+//! The handle is opaque: the entry is only ever read through it
+static auto ConvertConst(const CatalogEntry *entry) -> duckdb_v2_vcatalog_entry_handle {
+	return reinterpret_cast<duckdb_v2_vcatalog_entry_handle>(reinterpret_cast<uintptr_t>(entry));
 }
 
 static auto IsTableEntry(const CatalogEntry &entry) -> bool {
@@ -562,6 +589,16 @@ public:
 		info.columns.GetColumnMutable(LogicalIndex(index)).SetDefaultValue(std::move(expressions[0]));
 	}
 
+	void SetColumnInsertCast(idx_t index, bool insert_cast_p) {
+		if (index >= info.columns.LogicalColumnCount()) {
+			throw InvalidInputException("Column index out of bounds.");
+		}
+		if (insert_cast.size() <= index) {
+			insert_cast.resize(index + 1, false);
+		}
+		insert_cast[index] = insert_cast_p;
+	}
+
 	void SetColumnComment(idx_t index, const string &comment) {
 		if (index >= info.columns.LogicalColumnCount()) {
 			throw InvalidInputException("Column index out of bounds.");
@@ -663,8 +700,10 @@ public:
 		}
 		// The table takes the columns of the info it is created from
 		auto table_info = unique_ptr_cast<CreateInfo, CreateTableInfo>(info.Copy());
-		return make_uniq<CV2VCatalogTable>(schema.ParentCatalog(), schema, *table_info, std::move(state),
-		                                   std::move(scan), std::move(virtual_columns), std::move(identity));
+		auto table = make_uniq<CV2VCatalogTable>(schema.ParentCatalog(), schema, *table_info, std::move(state),
+		                                         std::move(scan), std::move(virtual_columns), std::move(identity));
+		table->insert_cast = std::move(insert_cast);
+		return table;
 	}
 
 public:
@@ -738,6 +777,8 @@ private:
 	bool has_row_id = false;
 	//! The row identity as the API numbers its columns
 	vector<idx_t> row_identity;
+	//! Per column: whether it has an insert cast; shorter than the columns when the last ones have none
+	vector<bool> insert_cast;
 };
 
 static auto Convert(duckdb_v2_vcatalog_table_builder_handle builder) -> CV2VCatalogTableBuilder * {
@@ -1446,6 +1487,80 @@ static void CV2VCatalogScanSerialize(Serializer &, const optional_ptr<const Func
 
 static unique_ptr<FunctionData> CV2VCatalogScanDeserialize(Deserializer &, BoundTableFunction &) {
 	throw NotImplementedException("Scans of virtual catalog tables cannot be deserialized");
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Insert Cast
+//----------------------------------------------------------------------------------------------------------------------
+//! Backs the insert cast info handle.
+class CV2VCatalogInsertCastInfo {
+public:
+	//! The expression over the value written, if the callback set one
+	unique_ptr<ParsedExpression> expression;
+};
+
+static auto Convert(duckdb_v2_vcatalog_insert_cast_info_handle info) -> CV2VCatalogInsertCastInfo * {
+	return reinterpret_cast<CV2VCatalogInsertCastInfo *>(info);
+}
+static auto Convert(CV2VCatalogInsertCastInfo *info) -> duckdb_v2_vcatalog_insert_cast_info_handle {
+	return reinterpret_cast<duckdb_v2_vcatalog_insert_cast_info_handle>(info);
+}
+
+//! The name the expression of an insert cast refers to the value written by
+static constexpr const char *CV2_INSERT_CAST_INPUT = "__input";
+
+bool CV2VCatalogTable::HasInsertCast(const ColumnDefinition &column) const {
+	auto index = column.Logical().index;
+	if (index >= insert_cast.size() || !insert_cast[index]) {
+		return false;
+	}
+	return catalog.Cast<CV2VirtualCatalog>().definition.insert_cast_cb != nullptr;
+}
+
+unique_ptr<Expression> CV2VCatalogTable::GetWriteExpressionForColumn(ClientContext &context,
+                                                                     const ColumnDefinition &column,
+                                                                     const LogicalType &input_type,
+                                                                     ColumnBinding binding,
+                                                                     const Expression &default_value) const {
+	if (!HasInsertCast(column)) {
+		return TableCatalogEntry::GetWriteExpressionForColumn(context, column, input_type, binding, default_value);
+	}
+	auto &database = catalog.Cast<CV2VirtualCatalog>();
+	auto &transaction = Transaction::Get(context, database).Cast<CV2VCatalogTransaction>();
+	auto insert_cast_cb = database.definition.insert_cast_cb;
+	string default_sql;
+	if (column.HasDefaultValue()) {
+		default_sql = column.DefaultValue().ToString();
+	}
+	CV2VCatalogInsertCastInfo info;
+	InvokeCatalogCallback(context, [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
+		insert_cast_cb(Convert(&info), Convert(&database), Convert(&transaction), ConvertConst(this), callback_context,
+		               column.Logical().index, ConvertBorrowed(input_type),
+		               column.HasDefaultValue() ? default_sql.c_str() : nullptr, default_sql.size(), err);
+	});
+	if (!info.expression) {
+		return TableCatalogEntry::GetWriteExpressionForColumn(context, column, input_type, binding, default_value);
+	}
+	// The expression is bound over the value written alone, under the name of the input
+	auto binder = Binder::CreateBinder(context);
+	auto index = binder->GenerateTableIndex();
+	binder->bind_context.AddGenericBinding(index, name, {Identifier(CV2_INSERT_CAST_INPUT)}, {input_type});
+	RelationBinder expression_binder(*binder, context, "an insert cast");
+	auto expression = expression_binder.Bind(info.expression);
+	if (expression->HasParameter()) {
+		throw BinderException("The insert cast of the column %s cannot use parameters: %s", column.Name(),
+		                      expression->ToString());
+	}
+	ExpressionIterator::EnumerateExpression(expression, [&](unique_ptr<Expression> &child) {
+		if (child->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+			return;
+		}
+		auto &column_ref = child->Cast<BoundColumnRefExpression>();
+		if (column_ref.Binding().table_index == index) {
+			child = make_uniq<BoundColumnRefExpression>(input_type, binding);
+		}
+	});
+	return BoundCastExpression::AddCastToType(context, std::move(expression), column.Type());
 }
 
 TableFunction CV2VCatalogTable::GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) {
@@ -3039,6 +3154,14 @@ duckdb_v2_vcatalog_set_table_modify_finalize_callback(duckdb_v2_vcatalog_handle 
 	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.modify_finalize_cb = callback; });
 }
 
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_set_table_insert_cast_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                  duckdb_v2_vcatalog_table_insert_cast_callback_fn callback,
+                                                  duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.insert_cast_cb = callback; });
+}
+
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_add_virtual_column(duckdb_v2_vcatalog_table_builder_handle builder,
                                                                     const char *name, idx_t name_length,
                                                                     duckdb_v2_logical_type_handle type,
@@ -3079,6 +3202,13 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_set_row_id(duckdb_v2_vcatalog_t
                                                             bool has_row_id, duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(builder);
 	return WithErrorHandler(err, [&]() { Convert(builder)->SetRowId(has_row_id); });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_builder_set_column_insert_cast(duckdb_v2_vcatalog_table_builder_handle builder, idx_t index,
+                                                        bool insert_cast, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(builder);
+	return WithErrorHandler(err, [&]() { Convert(builder)->SetColumnInsertCast(index, insert_cast); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_get_kind(duckdb_v2_vcatalog_table_modify_begin_info_handle info,
@@ -3167,4 +3297,19 @@ duckdb_v2_vcatalog_table_modify_finalize_set_row_count(duckdb_v2_vcatalog_table_
                                                        idx_t count, duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(info);
 	return WithErrorHandler(err, [&]() { Convert(info)->row_count = count; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_insert_cast_set_expression(duckdb_v2_vcatalog_insert_cast_info_handle info,
+                                                              const char *sql, idx_t sql_length,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_STR_ARG(sql, sql_length);
+	return WithErrorHandler(err, [&]() {
+		auto text = duckdb::string(Convert(sql, sql_length));
+		auto expressions = duckdb::Parser::GetBuiltinParser().ParseExpressionList(text);
+		if (expressions.size() != 1) {
+			throw duckdb::ParserException("An insert cast is computed by exactly one expression: %s", text);
+		}
+		Convert(info)->expression = std::move(expressions[0]);
+	});
 }
