@@ -837,6 +837,35 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  data_source_init_local_get_previous_local_state:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Retrieves the local state that the scan slot initializing this one last used, for the file it read before, or
+      null.
+
+      Only a multi-file scan reads several files with one slot. Without read-ahead the slot is a thread, and this is the
+      state of the same thread's previous file; with read-ahead it is a recycled state, which may have read any earlier
+      file and is idle while borrowed. Null for a slot's first file and outside a multi-file scan. It is always a local
+      state this function set via `[[data_source_init_local_set_local_state]]`, so the callback can carry over what it
+      learned from the file before, such as how selective its predicates are. Borrowed: valid only during the callback,
+      and destroyed after it.
+    parameters:
+      info:
+        type: data_source_init_local_info
+        description: The local init info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the previous local state pointer, or null if there is none.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   data_source_init_local_set_local_state:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-09-01"]
