@@ -126,6 +126,49 @@ TEST_CASE("Stable C++API: CreateType named + positional params and the GetParam 
 
 	REQUIRE_THROWS_MATCHES(factory.CreateType("list", {}), Exception, HasErrorCode(DUCKDB_V2_ERROR_QUERY_BINDER));
 }
+TEST_CASE("Stable C++API: a Factory's TypeBuilder composes nested types", "[cpp_api][types_values]") {
+	using namespace duckdb::cxx;
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	// by id, with a nested type built by a callback and one passed as a type
+	auto nested =
+	    factory.CreateType()
+	        .SetTypeId(LogicalTypeId::STRUCT)
+	        .AddParam("a b", factory.CreateType(LogicalTypeId::INTEGER))
+	        .AddParam("c",
+	                  [&](TypeBuilder<Factory> &list) {
+		                  list.SetTypeId(LogicalTypeId::LIST).AddParam(factory.CreateType(LogicalTypeId::VARCHAR));
+	                  })
+	        .Build();
+	REQUIRE(nested == factory.ParseType("STRUCT(\"a b\" INTEGER, c VARCHAR[])"));
+
+	// by name, with value parameters
+	auto builder = factory.CreateType();
+	builder.SetName("decimal").AddParam(int64_t(9)).AddParam(int64_t(2));
+	REQUIRE(builder.Build() == factory.ParseType("DECIMAL(9,2)"));
+	// a builder repeats its type
+	REQUIRE(builder.Build() == factory.ParseType("DECIMAL(9,2)"));
+
+	// the id takes precedence over the name
+	REQUIRE(factory.CreateType().SetName("varchar").SetTypeId(LogicalTypeId::BIGINT).Build() ==
+	        factory.CreateType(LogicalTypeId::BIGINT));
+
+	// an instance's factory builds the built-in types
+	auto &instance_factory = db.GetFactory();
+	auto map = instance_factory.CreateType()
+	               .SetTypeId(LogicalTypeId::MAP)
+	               .AddParam(instance_factory.CreateType(LogicalTypeId::VARCHAR))
+	               .AddParam(instance_factory.CreateType(LogicalTypeId::BIGINT))
+	               .Build();
+	REQUIRE(map.ToText() == "MAP(VARCHAR, BIGINT)");
+
+	// parameters the type does not take are refused
+	REQUIRE_THROWS_MATCHES(factory.CreateType().SetName("list").Build(), Exception,
+	                       HasErrorCode(DUCKDB_V2_ERROR_QUERY_BINDER));
+}
+
 TEST_CASE("Stable C++API: per-kind type getters are sugar over GetParam", "[cpp_api][types_values]") {
 	using namespace duckdb::cxx;
 	auto db = Instance(":memory:");
