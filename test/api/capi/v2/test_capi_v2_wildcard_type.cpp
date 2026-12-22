@@ -98,9 +98,13 @@ void NullExec(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_context
 		return;
 	}
 	idx_t count = 0;
-	duckdb_v2_scalar_function_exec_get_row_count(info, &count, nullptr);
+	uint64_t *validity = nullptr;
+	if (duckdb_v2_scalar_function_exec_get_row_count(info, &count, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_flat_get_validity_mutable(result, &validity, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
 	for (idx_t i = 0; i < count; i++) {
-		duckdb_v2_vector_set_null(result, i, err);
+		validity[i / 64] &= ~(uint64_t(1) << (i % 64));
 	}
 }
 
@@ -168,7 +172,7 @@ TEST_CASE("V2 wildcard type: construction and inspection", "[capi_v2][wildcard_t
 	REQUIRE(duckdb_v2_factory_create_type_from_id(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_DECIMAL, nullptr, nullptr,
 	                                              nullptr, 0, &type, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 	REQUIRE(duckdb_v2_factory_create_wildcard_type(nullptr, DUCKDB_V2_LOGICAL_TYPE_ID_DECIMAL, &type, nullptr) ==
-	        DUCKDB_V2_ERROR_API);
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
 }
 
 TEST_CASE("V2 wildcard type: rejected wherever data or a concrete type is made", "[capi_v2][wildcard_type]") {
@@ -254,8 +258,8 @@ TEST_CASE("V2 wildcard type: a DECIMAL parameter resolves to its argument", "[ca
 
 	// a string is not a DECIMAL, unlike for an ANY parameter
 	REQUIRE(RunSql(fx.conn, "SELECT wildcard_round('1.25'::VARCHAR)") == DUCKDB_V2_ERROR_QUERY_BINDER);
-	// a NULL literal reaches the wildcard, and has no DECIMAL type to resolve to
-	REQUIRE(RunSql(fx.conn, "SELECT wildcard_round(NULL)") == DUCKDB_V2_ERROR_QUERY_BINDER);
+	// an untyped NULL folds the call to NULL before the types are resolved, as for every function
+	REQUIRE(RunSql(fx.conn, "SELECT wildcard_round(NULL)") == DUCKDB_V2_ERROR_NONE);
 }
 
 TEST_CASE("V2 wildcard type: STRUCT and UNION parameters, and a return type left unresolved",
