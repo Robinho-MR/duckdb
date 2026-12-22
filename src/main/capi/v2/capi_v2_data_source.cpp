@@ -36,9 +36,9 @@ public:
 	//! as the scan runs (see duckdb_v2_data_source_init_global_get_filter). Destroyed after the function's state.
 	vector<unique_ptr<Expression>> filters;
 	vector<idx_t> filter_columns;
-	//! Whether the function can take each predicate over, and whether it did (see
+	//! Why the function cannot take each predicate over, and whether it did (see
 	//! duckdb_v2_data_source_init_global_accept_filter)
-	vector<bool> filter_acceptable;
+	vector<DUCKDB_V2_FILTER_REFUSAL> filter_refusal;
 	vector<bool> filter_accepted;
 	//! Declared after the predicates, so that the function's state, which may refer to them, is destroyed first
 	shared_ptr<CV2UserData> handle = make_shared_ptr<CV2UserData>();
@@ -135,7 +135,7 @@ public:
 	const vector<column_t> *in_scan_columns = nullptr;
 	const vector<unique_ptr<Expression>> *in_filters = nullptr;
 	const vector<idx_t> *in_filter_columns = nullptr;
-	const vector<bool> *in_filter_acceptable = nullptr;
+	const vector<DUCKDB_V2_FILTER_REFUSAL> *in_filter_refusal = nullptr;
 
 	duckdb_v2_opaque out_global_state = {};
 	vector<bool> *out_filter_accepted = nullptr;
@@ -377,9 +377,9 @@ struct CV2TableFilter {
 	//! The position of the column among the scan's columns
 	idx_t column;
 	Expression *predicate;
-	//! Whether the engine applies it only where it pays off, or with a value that changes while the scan runs: the
-	//! function cannot take such a filter over
-	bool engine_only;
+	//! Why the function cannot take it over: the engine applies it only where it pays off, or with a state that is
+	//! published or changes while the scan runs
+	DUCKDB_V2_FILTER_REFUSAL refusal;
 };
 
 //! The filters of the query that apply to a single column of the scan. A filter the engine applies speculatively is
@@ -404,6 +404,29 @@ static auto CV2TableFilters(const TableFunctionInitInput &input) -> vector<CV2Ta
 		}
 		return current.get();
 	};
+	// a speculative part anywhere in the predicate, as in a conjunction of optional filters, is the engine's too, and
+	// so is a filter whose state is published or updated while the scan runs
+	auto refusal = [](const Expression &predicate, bool unwrapped) {
+		auto contains = [&](std::initializer_list<const char *> names) {
+			for (auto name : names) {
+				if (ExpressionFilter::ContainsInternalFunction(predicate, name)) {
+					return true;
+				}
+			}
+			return false;
+		};
+		// the reason describes the predicate handed out, so the wrapper only counts when nothing in it has one
+		if (contains({OptionalFilterScalarFun::NAME, SelectivityOptionalFilterScalarFun::NAME})) {
+			return DUCKDB_V2_FILTER_REFUSAL_OPTIONAL;
+		}
+		if (contains({BloomFilterScalarFun::NAME, PrefixRangeScalarFun::NAME})) {
+			return DUCKDB_V2_FILTER_REFUSAL_PENDING;
+		}
+		if (contains({DynamicFilterScalarFun::NAME})) {
+			return DUCKDB_V2_FILTER_REFUSAL_DYNAMIC;
+		}
+		return unwrapped ? DUCKDB_V2_FILTER_REFUSAL_OPTIONAL : DUCKDB_V2_FILTER_REFUSAL_NONE;
+	};
 	vector<CV2TableFilter> result;
 	if (!input.filters) {
 		return result;
@@ -411,14 +434,7 @@ static auto CV2TableFilters(const TableFunctionInitInput &input) -> vector<CV2Ta
 	for (auto &entry : input.filters->ColumnFilters()) {
 		auto &filter = ExpressionFilter::GetExpressionFilter(entry.Filter(), "CV2TableFilters");
 		auto &predicate = unwrap(*filter.expr);
-		// a speculative part anywhere in the predicate, as in a conjunction of optional filters, is the engine's too,
-		// and so is a filter whose state is published or updated while the scan runs
-		bool engine_only = &predicate != filter.expr.get();
-		for (auto name : {DynamicFilterScalarFun::NAME, BloomFilterScalarFun::NAME, PrefixRangeScalarFun::NAME,
-		                  OptionalFilterScalarFun::NAME, SelectivityOptionalFilterScalarFun::NAME}) {
-			engine_only = engine_only || ExpressionFilter::ContainsInternalFunction(predicate, name);
-		}
-		result.push_back({entry.GetIndex().GetIndex(), &predicate, engine_only});
+		result.push_back({entry.GetIndex().GetIndex(), &predicate, refusal(predicate, &predicate != filter.expr.get())});
 	}
 	return result;
 }
@@ -451,7 +467,7 @@ static auto CV2TableOfferFilters(ClientContext &context, const CV2DataSourceBind
 	auto &predicates = global_state.filters;
 	for (auto &entry : filters) {
 		global_state.filter_columns.push_back(entry.column);
-		global_state.filter_acceptable.push_back(!entry.engine_only);
+		global_state.filter_refusal.push_back(entry.refusal);
 		auto predicate = entry.predicate->Copy();
 		ExpressionIterator::EnumerateExpression(predicate, [&](unique_ptr<Expression> &child) {
 			if (child->GetExpressionClass() == ExpressionClass::BOUND_REF) {
@@ -503,7 +519,7 @@ auto CV2DataSourceInitGlobal(ClientContext &context, TableFunctionInitInput &inp
 	args.in_scan_columns = &result->scan_columns;
 	args.in_filters = &result->filters;
 	args.in_filter_columns = &result->filter_columns;
-	args.in_filter_acceptable = &result->filter_acceptable;
+	args.in_filter_refusal = &result->filter_refusal;
 	args.out_filter_accepted = &result->filter_accepted;
 
 	CV2ErrorInfo err = {};
@@ -1107,10 +1123,26 @@ DUCKDB_V2_ERROR duckdb_v2_data_source_init_global_accept_filter(duckdb_v2_data_s
 			throw duckdb::InvalidInputException(
 			    "Index out of bounds in duckdb_v2_data_source_init_global_accept_filter");
 		}
-		if ((*args.in_filter_acceptable)[index]) {
+		if ((*args.in_filter_refusal)[index] == DUCKDB_V2_FILTER_REFUSAL_NONE) {
 			(*args.out_filter_accepted)[index] = true;
 			*accepted = true;
 		}
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_data_source_init_global_get_filter_refusal(duckdb_v2_data_source_init_global_info_handle info,
+                                                                     idx_t index, DUCKDB_V2_FILTER_REFUSAL *reason,
+                                                                     duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(reason);
+	*reason = DUCKDB_V2_FILTER_REFUSAL_NONE;
+	return WithErrorHandler(err, [&]() {
+		auto &args = *Convert(info);
+		if (index >= args.in_filters->size()) {
+			throw duckdb::InvalidInputException(
+			    "Index out of bounds in duckdb_v2_data_source_init_global_get_filter_refusal");
+		}
+		*reason = (*args.in_filter_refusal)[index];
 	});
 }
 

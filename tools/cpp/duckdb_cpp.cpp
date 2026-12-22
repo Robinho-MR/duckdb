@@ -5694,6 +5694,22 @@ auto TableFunction::InitGlobalInput::AcceptFilter(idx_t index) -> bool {
 	return accepted;
 }
 
+auto TableFunction::InitGlobalInput::GetFilterRefusal(idx_t index) const -> FilterRefusal {
+	DUCKDB_V2_FILTER_REFUSAL reason = DUCKDB_V2_FILTER_REFUSAL_NONE;
+	CheckedAPICall(duckdb_v2_data_source_init_global_get_filter_refusal,
+	               static_cast<duckdb_v2_data_source_init_global_info_handle>(args), index, &reason);
+	return static_cast<FilterRefusal>(reason);
+}
+
+static_assert(static_cast<uint8_t>(TableFunction::FilterRefusal::NONE) == DUCKDB_V2_FILTER_REFUSAL_NONE,
+              "FilterRefusal::NONE mismatch");
+static_assert(static_cast<uint8_t>(TableFunction::FilterRefusal::DYNAMIC) == DUCKDB_V2_FILTER_REFUSAL_DYNAMIC,
+              "FilterRefusal::DYNAMIC mismatch");
+static_assert(static_cast<uint8_t>(TableFunction::FilterRefusal::PENDING) == DUCKDB_V2_FILTER_REFUSAL_PENDING,
+              "FilterRefusal::PENDING mismatch");
+static_assert(static_cast<uint8_t>(TableFunction::FilterRefusal::OPTIONAL_FILTER) == DUCKDB_V2_FILTER_REFUSAL_OPTIONAL,
+              "FilterRefusal::OPTIONAL_FILTER mismatch");
+
 auto TableFunction::InitGlobalInput::GetColumnIndex(idx_t index) const -> idx_t {
 	idx_t column_index = 0;
 	CheckedAPICall(duckdb_v2_data_source_init_global_get_column_index,
