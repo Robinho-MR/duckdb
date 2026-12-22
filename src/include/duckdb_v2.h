@@ -12611,8 +12611,8 @@ typedef struct _duckdb_v2_bound_expression_executor {
  * scalar function's resolve types or bind callback, and keep it in the bind data: the engine binds the call again when
  * it reads a serialized plan, so the key is then created under the settings in effect at that point.
  *
- * Fails with `ERROR_INPUT_INVALID` when the type contains `ANY`. The returned expression is owned by the caller and
- * must be destroyed via `duckdb_v2_bound_expression_destroy()`.
+ * Fails with `ERROR_INPUT_INVALID` when the type contains `ANY` or a wildcard type. The returned expression is owned by
+ * the caller and must be destroyed via `duckdb_v2_bound_expression_destroy()`.
  *
  * history:
  * - unstable: v2.1.0

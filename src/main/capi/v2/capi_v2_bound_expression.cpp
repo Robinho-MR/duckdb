@@ -81,6 +81,7 @@ static auto CreateCollationKey(ClientContext &context, const LogicalType &type) 
 	if (TypeVisitor::Contains(type, LogicalTypeId::ANY)) {
 		throw InvalidInputException("A collation key needs a concrete type, not %s", type.ToString());
 	}
+	CheckNoWildcardType(type, "A collation key type");
 	unique_ptr<Expression> key = make_uniq<BoundReferenceExpression>(type, 0U);
 	ExpressionBinder::PushCollation(context, key, type);
 	return make_uniq<CV2BoundExpression>(type, std::move(key));

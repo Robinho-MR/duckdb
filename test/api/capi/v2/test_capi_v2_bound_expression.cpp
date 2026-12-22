@@ -153,6 +153,7 @@ struct ProbeState {
 	std::string failure;
 
 	DUCKDB_V2_ERROR any_key_rc = DUCKDB_V2_ERROR_NONE;
+	DUCKDB_V2_ERROR wildcard_key_rc = DUCKDB_V2_ERROR_NONE;
 	DUCKDB_V2_ERROR null_info_rc = DUCKDB_V2_ERROR_NONE;
 	DUCKDB_V2_ERROR null_context_rc = DUCKDB_V2_ERROR_NONE;
 	DUCKDB_V2_ERROR null_executor_rc = DUCKDB_V2_ERROR_NONE;
@@ -302,6 +303,12 @@ void ProbeBind(duckdb_v2_function_bind_info_handle info, duckdb_v2_scalar_functi
 		duckdb_v2_bound_expression_destroy(&any_key);
 	}
 	duckdb_v2_error_info_destroy(&any_err);
+	duckdb_v2_logical_type_handle wildcard = nullptr;
+	duckdb_v2_factory_create_wildcard_type(factory, DUCKDB_V2_LOGICAL_TYPE_ID_DECIMAL, &wildcard, nullptr);
+	duckdb_v2_bound_expression_handle wildcard_key = nullptr;
+	probe.wildcard_key_rc = duckdb_v2_function_bind_create_collation_key(info, wildcard, &wildcard_key, nullptr);
+	duckdb_v2_bound_expression_destroy(&wildcard_key);
+	duckdb_v2_logical_type_destroy(&wildcard);
 	duckdb_v2_bound_expression_handle null_key = nullptr;
 	probe.null_info_rc = duckdb_v2_function_bind_create_collation_key(nullptr, integer, &null_key, nullptr);
 	duckdb_v2_logical_type_destroy(&integer);
@@ -539,6 +546,7 @@ TEST_CASE("V2 bound expression: executor windows and edge cases", "[capi_v2][bou
 	REQUIRE(probe.copy_equal);
 	REQUIRE_FALSE(probe.varchar_integer_equal);
 	REQUIRE(probe.any_key_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(probe.wildcard_key_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
 	REQUIRE(probe.null_info_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
 
 	// rejected calls
