@@ -127,7 +127,7 @@ void RegisterKeyFunction(EnvFixture &fx, std::string_view name) {
 }
 
 // Renders the first cell of a query as text.
-std::string QueryCell(duckdb_v2_connection_handle conn, std::string_view sql) {
+std::string BxQueryCell(duckdb_v2_connection_handle conn, std::string_view sql) {
 	duckdb_v2_result_handle result = nullptr;
 	REQUIRE(Query(conn, sql, &result) == DUCKDB_V2_ERROR_NONE);
 	auto chunk = StepChunk(result);
@@ -207,7 +207,7 @@ bool ProbeCheck(DUCKDB_V2_ERROR rc, const char *what) {
 	return true;
 }
 
-std::string TypeText(duckdb_v2_logical_type_handle type) {
+std::string BxTypeText(duckdb_v2_logical_type_handle type) {
 	std::string out;
 	idx_t len = 0;
 	if (duckdb_v2_logical_type_to_text(type, nullptr, 0, &len, nullptr) != DUCKDB_V2_ERROR_NONE) {
@@ -221,18 +221,18 @@ std::string TypeText(duckdb_v2_logical_type_handle type) {
 	return out;
 }
 
-std::string KeyTypeText(duckdb_v2_bound_expression_handle key) {
+std::string BxKeyTypeText(duckdb_v2_bound_expression_handle key) {
 	duckdb_v2_logical_type_handle type = nullptr;
 	if (!ProbeCheck(duckdb_v2_bound_expression_get_return_type(key, &type, nullptr), "get_return_type")) {
 		return std::string();
 	}
-	auto out = TypeText(type);
+	auto out = BxTypeText(type);
 	duckdb_v2_logical_type_destroy(&type);
 	return out;
 }
 
 // Reads `count` rows of a vector as text, NULL as "NULL".
-std::vector<std::string> ReadRows(duckdb_v2_vector_handle vec, idx_t count) {
+std::vector<std::string> BxReadRows(duckdb_v2_vector_handle vec, idx_t count) {
 	std::vector<std::string> rows;
 	for (idx_t i = 0; i < count; i++) {
 		duckdb_v2_value_handle value = nullptr;
@@ -252,13 +252,13 @@ std::vector<std::string> ReadRows(duckdb_v2_vector_handle vec, idx_t count) {
 	return rows;
 }
 
-idx_t SizeOf(duckdb_v2_vector_handle vec) {
+idx_t BxSizeOf(duckdb_v2_vector_handle vec) {
 	idx_t size = 0;
 	ProbeCheck(duckdb_v2_vector_get_size(vec, &size, nullptr), "vector_get_size");
 	return size;
 }
 
-auto Handle(duckdb::Vector &vec) -> duckdb_v2_vector_handle {
+auto BxHandle(duckdb::Vector &vec) -> duckdb_v2_vector_handle {
 	return reinterpret_cast<duckdb_v2_vector_handle>(&vec);
 }
 
@@ -272,7 +272,7 @@ void ProbeBind(duckdb_v2_function_bind_info_handle info, duckdb_v2_scalar_functi
 	if (CreateArgKey(info, &key, err) != DUCKDB_V2_ERROR_NONE) {
 		return;
 	}
-	probe.key_type = KeyTypeText(key);
+	probe.key_type = BxKeyTypeText(key);
 
 	duckdb_v2_bound_expression_handle copy = nullptr;
 	if (ProbeCheck(duckdb_v2_bound_expression_copy(key, &copy, nullptr), "bound_expression_copy")) {
@@ -289,7 +289,7 @@ void ProbeBind(duckdb_v2_function_bind_info_handle info, duckdb_v2_scalar_functi
 	duckdb_v2_bound_expression_handle integer_key = nullptr;
 	if (ProbeCheck(duckdb_v2_function_bind_create_collation_key(info, integer, &integer_key, nullptr),
 	               "integer collation key")) {
-		probe.integer_key_type = KeyTypeText(integer_key);
+		probe.integer_key_type = BxKeyTypeText(integer_key);
 		probe.varchar_integer_equal = KeysEqual(key, integer_key);
 	}
 	duckdb_v2_bound_expression_destroy(&integer_key);
@@ -322,34 +322,34 @@ void ProbeEdgeCases(duckdb_v2_bound_expression_handle key, duckdb_v2_bound_expre
 
 	duckdb::Vector input(duckdb::Value("AbC"), duckdb::count_t(4));
 	duckdb::Vector result(duckdb::LogicalType::VARCHAR);
-	probe.failed_size_before = SizeOf(Handle(result));
+	probe.failed_size_before = BxSizeOf(BxHandle(result));
 	probe.null_executor_rc =
-	    duckdb_v2_bound_expression_executor_execute(nullptr, Handle(input), 0, 1, Handle(result), nullptr);
+	    duckdb_v2_bound_expression_executor_execute(nullptr, BxHandle(input), 0, 1, BxHandle(result), nullptr);
 
 	duckdb::Vector integer_input(duckdb::Value::INTEGER(1), duckdb::count_t(4));
 	probe.wrong_input_rc =
-	    duckdb_v2_bound_expression_executor_execute(executor, Handle(integer_input), 0, 1, Handle(result), nullptr);
+	    duckdb_v2_bound_expression_executor_execute(executor, BxHandle(integer_input), 0, 1, BxHandle(result), nullptr);
 	duckdb::Vector integer_result(duckdb::LogicalType::INTEGER);
 	probe.wrong_result_rc =
-	    duckdb_v2_bound_expression_executor_execute(executor, Handle(input), 0, 1, Handle(integer_result), nullptr);
+	    duckdb_v2_bound_expression_executor_execute(executor, BxHandle(input), 0, 1, BxHandle(integer_result), nullptr);
 	probe.past_end_rc =
-	    duckdb_v2_bound_expression_executor_execute(executor, Handle(input), 2, 3, Handle(result), nullptr);
+	    duckdb_v2_bound_expression_executor_execute(executor, BxHandle(input), 2, 3, BxHandle(result), nullptr);
 	probe.offset_past_end_rc =
-	    duckdb_v2_bound_expression_executor_execute(executor, Handle(input), 5, 0, Handle(result), nullptr);
+	    duckdb_v2_bound_expression_executor_execute(executor, BxHandle(input), 5, 0, BxHandle(result), nullptr);
 
 	duckdb::Vector large(duckdb::Value("AbC"), duckdb::count_t(STANDARD_VECTOR_SIZE + 1));
-	probe.too_large_rc = duckdb_v2_bound_expression_executor_execute(executor, Handle(large), 0,
-	                                                                 STANDARD_VECTOR_SIZE + 1, Handle(result), nullptr);
-	probe.failed_size_after = SizeOf(Handle(result));
+	probe.too_large_rc = duckdb_v2_bound_expression_executor_execute(executor, BxHandle(large), 0,
+	                                                                 STANDARD_VECTOR_SIZE + 1, BxHandle(result), nullptr);
+	probe.failed_size_after = BxSizeOf(BxHandle(result));
 
 	// a window of 0 rows leaves the result as it was
-	if (!ProbeCheck(duckdb_v2_bound_expression_executor_execute(executor, Handle(input), 0, 2, Handle(result), nullptr),
+	if (!ProbeCheck(duckdb_v2_bound_expression_executor_execute(executor, BxHandle(input), 0, 2, BxHandle(result), nullptr),
 	                "execute before the empty window")) {
 		return;
 	}
-	probe.zero_size_before = SizeOf(Handle(result));
-	probe.zero_rc = duckdb_v2_bound_expression_executor_execute(executor, Handle(input), 4, 0, Handle(result), nullptr);
-	probe.zero_size_after = SizeOf(Handle(result));
+	probe.zero_size_before = BxSizeOf(BxHandle(result));
+	probe.zero_rc = duckdb_v2_bound_expression_executor_execute(executor, BxHandle(input), 4, 0, BxHandle(result), nullptr);
+	probe.zero_size_after = BxSizeOf(BxHandle(result));
 
 	// the result stays valid after its executor is gone
 	duckdb_v2_bound_expression_executor_handle second = nullptr;
@@ -357,13 +357,13 @@ void ProbeEdgeCases(duckdb_v2_bound_expression_handle key, duckdb_v2_bound_expre
 		return;
 	}
 	duckdb::Vector kept(duckdb::LogicalType::VARCHAR);
-	auto rc = duckdb_v2_bound_expression_executor_execute(second, Handle(input), 1, 2, Handle(kept), nullptr);
+	auto rc = duckdb_v2_bound_expression_executor_execute(second, BxHandle(input), 1, 2, BxHandle(kept), nullptr);
 	duckdb_v2_bound_expression_executor_destroy(&second);
 	if (second) {
 		ProbeFail("executor_destroy left the slot set");
 	}
 	if (ProbeCheck(rc, "execute with the second executor")) {
-		probe.after_destroy = ReadRows(Handle(kept), SizeOf(Handle(kept)));
+		probe.after_destroy = BxReadRows(BxHandle(kept), BxSizeOf(BxHandle(kept)));
 	}
 }
 
@@ -395,21 +395,21 @@ void ProbeWindows(duckdb_v2_bound_expression_executor_handle executor) {
 		}
 	}
 	duckdb::Vector window(duckdb::LogicalType::VARCHAR);
-	if (ProbeCheck(duckdb_v2_bound_expression_executor_execute(executor, Handle(big), WindowStart(), WindowCount(),
-	                                                           Handle(window), nullptr),
+	if (ProbeCheck(duckdb_v2_bound_expression_executor_execute(executor, BxHandle(big), WindowStart(), WindowCount(),
+	                                                           BxHandle(window), nullptr),
 	               "execute on the large vector")) {
-		probe.window_size = SizeOf(Handle(window));
-		probe.window = ReadRows(Handle(window), probe.window_size);
+		probe.window_size = BxSizeOf(BxHandle(window));
+		probe.window = BxReadRows(BxHandle(window), probe.window_size);
 	}
 
 	// an offset into a CONSTANT vector
 	duckdb::Vector constant(duckdb::Value("MiXeD"), duckdb::count_t(10));
 	duckdb::Vector constant_result(duckdb::LogicalType::VARCHAR);
-	if (ProbeCheck(duckdb_v2_bound_expression_executor_execute(executor, Handle(constant), 3, WindowCount(),
-	                                                           Handle(constant_result), nullptr),
+	if (ProbeCheck(duckdb_v2_bound_expression_executor_execute(executor, BxHandle(constant), 3, WindowCount(),
+	                                                           BxHandle(constant_result), nullptr),
 	               "execute on the constant vector")) {
-		probe.constant_size = SizeOf(Handle(constant_result));
-		probe.constant = ReadRows(Handle(constant_result), probe.constant_size);
+		probe.constant_size = BxSizeOf(BxHandle(constant_result));
+		probe.constant = BxReadRows(BxHandle(constant_result), probe.constant_size);
 	}
 
 	// an offset into a DICTIONARY vector, with a NULL in the dictionary
@@ -428,12 +428,12 @@ void ProbeWindows(duckdb_v2_bound_expression_executor_handle executor) {
 	sel.set_index(4, 0);
 	duckdb::Vector dictionary(flat, sel, 5);
 	duckdb::Vector dictionary_result(duckdb::LogicalType::VARCHAR);
-	if (ProbeCheck(duckdb_v2_bound_expression_executor_execute(executor, Handle(dictionary), 1,
+	if (ProbeCheck(duckdb_v2_bound_expression_executor_execute(executor, BxHandle(dictionary), 1,
 	                                                           std::min<idx_t>(3, STANDARD_VECTOR_SIZE),
-	                                                           Handle(dictionary_result), nullptr),
+	                                                           BxHandle(dictionary_result), nullptr),
 	               "execute on the dictionary vector")) {
-		probe.dictionary_size = SizeOf(Handle(dictionary_result));
-		probe.dictionary = ReadRows(Handle(dictionary_result), probe.dictionary_size);
+		probe.dictionary_size = BxSizeOf(BxHandle(dictionary_result));
+		probe.dictionary = BxReadRows(BxHandle(dictionary_result), probe.dictionary_size);
 	}
 }
 
@@ -491,31 +491,31 @@ TEST_CASE("V2 bound expression: the collation key of a function argument", "[cap
 	RegisterKeyFunction(fx, "bx_key");
 
 	SECTION("without a collation the key is the input") {
-		REQUIRE(QueryCell(fx.conn, "SELECT bx_key('AbC')") == "AbC");
-		REQUIRE(QueryCell(fx.conn, "SELECT bx_key(42)") == "42");
-		REQUIRE(QueryCell(fx.conn, "SELECT typeof(bx_key(42))") == "INTEGER");
-		REQUIRE(QueryCell(fx.conn, "SELECT bx_key(NULL::VARCHAR)") == "NULL");
+		REQUIRE(BxQueryCell(fx.conn, "SELECT bx_key('AbC')") == "AbC");
+		REQUIRE(BxQueryCell(fx.conn, "SELECT bx_key(42)") == "42");
+		REQUIRE(BxQueryCell(fx.conn, "SELECT typeof(bx_key(42))") == "INTEGER");
+		REQUIRE(BxQueryCell(fx.conn, "SELECT bx_key(NULL::VARCHAR)") == "NULL");
 	}
 	SECTION("the default collation") {
 		REQUIRE(RunSql(fx.conn, "SET default_collation = 'nocase'") == DUCKDB_V2_ERROR_NONE);
-		REQUIRE(QueryCell(fx.conn, "SELECT bx_key('AbC')") == "abc");
-		REQUIRE(QueryCell(fx.conn, "SELECT typeof(bx_key('AbC'))") == "VARCHAR");
-		REQUIRE(QueryCell(fx.conn, "SELECT bx_key(42)") == "42");
+		REQUIRE(BxQueryCell(fx.conn, "SELECT bx_key('AbC')") == "abc");
+		REQUIRE(BxQueryCell(fx.conn, "SELECT typeof(bx_key('AbC'))") == "VARCHAR");
+		REQUIRE(BxQueryCell(fx.conn, "SELECT bx_key(42)") == "42");
 		// nested types collate their fields and elements
-		REQUIRE(QueryCell(fx.conn, "SELECT bx_key({'a': 'XyZ'})") == "{'a': xyz}");
-		REQUIRE(QueryCell(fx.conn, "SELECT bx_key(['AbC', NULL, 'D'])") == "[abc, NULL, d]");
+		REQUIRE(BxQueryCell(fx.conn, "SELECT bx_key({'a': 'XyZ'})") == "{'a': xyz}");
+		REQUIRE(BxQueryCell(fx.conn, "SELECT bx_key(['AbC', NULL, 'D'])") == "[abc, NULL, d]");
 	}
 	SECTION("the key runs on every row of a column") {
 		REQUIRE(RunSql(fx.conn, "SET default_collation = 'nocase'") == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(RunSql(fx.conn, "CREATE TABLE t AS SELECT 'Row' || i AS s FROM range(5000) r(i)") ==
 		        DUCKDB_V2_ERROR_NONE);
-		REQUIRE(QueryCell(fx.conn, "SELECT count(*) FROM t WHERE bx_key(s)::BLOB <> lower(s)::BLOB") == "0");
-		REQUIRE(QueryCell(fx.conn, "SELECT count(*) FROM t WHERE bx_key(s)::BLOB = s::BLOB") == "0");
+		REQUIRE(BxQueryCell(fx.conn, "SELECT count(*) FROM t WHERE bx_key(s)::BLOB <> lower(s)::BLOB") == "0");
+		REQUIRE(BxQueryCell(fx.conn, "SELECT count(*) FROM t WHERE bx_key(s)::BLOB = s::BLOB") == "0");
 	}
 	SECTION("an interval key is normalized") {
-		REQUIRE(QueryCell(fx.conn, "SELECT bx_key(INTERVAL '40 days')::VARCHAR = "
+		REQUIRE(BxQueryCell(fx.conn, "SELECT bx_key(INTERVAL '40 days')::VARCHAR = "
 		                           "normalized_interval(INTERVAL '40 days')::VARCHAR") == "true");
-		REQUIRE(QueryCell(fx.conn, "SELECT bx_key(INTERVAL '40 days')::VARCHAR") != "40 days");
+		REQUIRE(BxQueryCell(fx.conn, "SELECT bx_key(INTERVAL '40 days')::VARCHAR") != "40 days");
 	}
 }
 
@@ -528,7 +528,7 @@ TEST_CASE("V2 bound expression: executor windows and edge cases", "[capi_v2][bou
 	RegisterProbe(fx);
 	probe.Reset();
 	REQUIRE(RunSql(fx.conn, "SET default_collation = 'nocase'") == DUCKDB_V2_ERROR_NONE);
-	REQUIRE(QueryCell(fx.conn, "SELECT bx_probe('HeLLo')") == "hello");
+	REQUIRE(BxQueryCell(fx.conn, "SELECT bx_probe('HeLLo')") == "hello");
 	REQUIRE(probe.ran);
 	INFO(probe.failure);
 	REQUIRE(probe.failure.empty());
@@ -570,7 +570,7 @@ TEST_CASE("V2 bound expression: executor windows and edge cases", "[capi_v2][bou
 	// the key of a call is created under the settings of the client binding it
 	REQUIRE(RunSql(fx.conn, "RESET default_collation") == DUCKDB_V2_ERROR_NONE);
 	probe.ran = false;
-	REQUIRE(QueryCell(fx.conn, "SELECT bx_probe('HeLLo')") == "HeLLo");
+	REQUIRE(BxQueryCell(fx.conn, "SELECT bx_probe('HeLLo')") == "HeLLo");
 	REQUIRE(probe.keys.size() >= 2);
 	REQUIRE_FALSE(KeysEqual(probe.keys.front(), probe.keys.back()));
 	REQUIRE(probe.window == ExpectedWindow("Row"));
