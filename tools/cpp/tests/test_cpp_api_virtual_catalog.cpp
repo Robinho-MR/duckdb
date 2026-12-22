@@ -56,6 +56,8 @@ struct MemObserved {
 	std::string created_view_query;
 	std::vector<std::string> created_view_aliases;
 	int cascade_drops = 0;
+	//! The names of the schema lookups of CREATE SCHEMA and DROP SCHEMA
+	std::vector<std::string> ddl_schema_finds;
 };
 MemObserved observed;
 
@@ -291,6 +293,9 @@ public:
 	}
 
 	VirtualSchemaEntry *FindSchema(SchemaFindInput &input) override {
+		if (input.IsDDL()) {
+			observed.ddl_schema_finds.emplace_back(input.GetName());
+		}
 		auto schema = schemas.find(std::string(input.GetName()));
 		return schema == schemas.end() ? nullptr : schema->second.get();
 	}
@@ -687,6 +692,9 @@ TEST_CASE("Stable C++API: virtual catalog DDL", "[cpp_api][cpp_api_vcatalog]") {
 		REQUIRE(observed.cascade_drops == 1);
 		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'mem'") == 1);
 		conn.Execute("DROP SCHEMA IF EXISTS mem.extra").Drain();
+		// Only the lookups of CREATE SCHEMA and DROP SCHEMA are DDL lookups
+		REQUIRE_THROWS(conn.Execute("SELECT * FROM mem.extra.missing").Drain());
+		REQUIRE(observed.ddl_schema_finds == std::vector<std::string> {"extra", "extra", "extra", "extra", "extra"});
 	}
 
 	SECTION("tables") {

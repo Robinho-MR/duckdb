@@ -8916,6 +8916,9 @@ public:
 	public:
 		/// The name to resolve, as written in the statement. Borrowed, valid only for the call.
 		auto GetName() const -> std::string_view;
+		/// Whether the lookup is that of `CREATE SCHEMA` or `DROP SCHEMA`, which decides whether the schema exists:
+		/// false for every other lookup, e.g. those binding a statement or `USE`.
+		auto IsDDL() const -> bool;
 
 	private:
 		SchemaFindInput(void *info, void *transaction, void *context);

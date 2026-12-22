@@ -9914,6 +9914,13 @@ auto VirtualDatabase::SchemaFindInput::GetName() const -> std::string_view {
 	                    static_cast<duckdb_v2_vcatalog_schema_find_info_handle>(info));
 }
 
+auto VirtualDatabase::SchemaFindInput::IsDDL() const -> bool {
+	bool is_ddl = false;
+	CheckedAPICall(duckdb_v2_vcatalog_schema_find_is_ddl, static_cast<duckdb_v2_vcatalog_schema_find_info_handle>(info),
+	               &is_ddl);
+	return is_ddl;
+}
+
 VirtualDatabase::SchemaListInput::SchemaListInput(void *info, void *transaction, void *context)
     : VirtualCatalogInput(transaction, context), info(info) {
 }
