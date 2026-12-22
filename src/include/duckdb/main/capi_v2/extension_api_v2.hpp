@@ -2372,6 +2372,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_factory_create_wildcard_type)
 	(duckdb_v2_factory_handle factory, DUCKDB_V2_LOGICAL_TYPE_ID type_id, duckdb_v2_logical_type_handle *out_type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_set_argument_integer_rounding)
+	(duckdb_v2_scalar_function_handle function, idx_t index, DUCKDB_V2_FUNCTION_INTEGER_ROUNDING rounding,
+	 duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3421,6 +3424,8 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_scalar_function_bind_replace_with_cast = duckdb_v2_scalar_function_bind_replace_with_cast;
 	result.duckdb_v2_scalar_function_bind_replace_with_constant = duckdb_v2_scalar_function_bind_replace_with_constant;
 	result.duckdb_v2_factory_create_wildcard_type = duckdb_v2_factory_create_wildcard_type;
+	result.duckdb_v2_scalar_function_set_argument_integer_rounding =
+	    duckdb_v2_scalar_function_set_argument_integer_rounding;
 	return result;
 }
 

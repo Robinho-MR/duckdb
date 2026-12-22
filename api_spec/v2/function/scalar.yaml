@@ -428,6 +428,36 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  scalar_function_set_argument_integer_rounding:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Declares that the function rounds one of its arguments to an integer exactly, see `[[FUNCTION_INTEGER_ROUNDING]]`.
+
+      The rounding refines a non-decreasing monotonicity: registration fails unless the same argument is declared
+      `FUNCTION_MONOTONICITY_NON_DECREASING` with `[[scalar_function_set_argument_monotonicity]]`. The optimizer then
+      rewrites a comparison of the result with a constant, such as `floor(x) >= 3`, into an exact comparison on a FLOAT
+      or DOUBLE argument, `x >= 3`, where the monotonicity alone would not allow it. It does so only for a call with a
+      single argument, the argument being a column. A call whose bind callback withdraws the monotonicity with
+      `[[scalar_function_bind_set_argument_monotonicity]]` is not rewritten. Declaring a rounding the function does not
+      do produces wrong query results. Defaults to `FUNCTION_INTEGER_ROUNDING_UNKNOWN` for every argument.
+    parameters:
+      function:
+        type: scalar_function
+        description: The function to declare the rounding of.
+      index:
+        type: idx
+        description: The index of the argument, in the order the arguments are passed.
+      rounding:
+        type: FUNCTION_INTEGER_ROUNDING
+        description: How the function rounds the argument.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   scalar_function_set_resolve_types_callback:
     lifecycle:
       - ["unstable", "v2.0.0", "2026-10-05"]

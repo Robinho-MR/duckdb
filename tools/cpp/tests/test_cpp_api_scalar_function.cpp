@@ -5,6 +5,7 @@
 #include "test_helpers.hpp"
 
 #include <atomic>
+#include <cmath>
 #include <optional>
 #include <string>
 #include <vector>
@@ -1105,4 +1106,79 @@ TEST_CASE("Stable C++API: scalar function in a system schema", "[cpp_api]") {
 	missing.SetName("cpp_in_missing_schema").SetSchema("no_such_schema").SetExecCallback(PlusOneExec);
 	missing.GetSignature().AddParameter("a", integer).SetReturnType(integer);
 	REQUIRE_THROWS(conn.Register(missing));
+}
+
+namespace {
+
+// out[i] = floor(a[i])
+void FloorExec(ScalarFunction::ExecInput &input) {
+	const auto a = input.GetArg(0).GetView();
+	auto result = input.GetResult();
+	auto *out = result.GetDataMutable<double>();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		out[i] = std::floor(a.Data<double>()[a.SelAt(i)]);
+	}
+}
+
+ScalarFunction MakeFloor(Factory &factory, const char *name) {
+	const auto dbl = factory.ParseType("DOUBLE");
+	auto function = ScalarFunction::Create(factory);
+	function.SetName(name).SetExecCallback(FloorExec);
+	function.GetSignature().AddParameter("a", dbl).SetReturnType(dbl);
+	function.SetArgumentMonotonicity(0, FunctionMonotonicity::NON_DECREASING);
+	return function;
+}
+
+std::string PlanOf(Connection &conn, const std::string &sql) {
+	std::string plan;
+	auto result = conn.Execute("EXPLAIN " + sql);
+	while (auto chunk = result.FetchChunk()) {
+		auto view = chunk.GetVector(1).GetView();
+		for (idx_t i = 0; i < chunk.GetRowCount(); i++) {
+			plan += std::string(view.Data<varchar_t>()[view.SelAt(i)].view());
+		}
+	}
+	return plan;
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: scalar function argument integer rounding", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	auto rounding = MakeFloor(factory, "cpp_floor");
+	rounding.SetArgumentIntegerRounding(0, FunctionIntegerRounding::FLOOR);
+	conn.Register(rounding);
+	auto plain = MakeFloor(factory, "cpp_floor_plain");
+	conn.Register(plain);
+
+	conn.Execute("CREATE TABLE t AS SELECT * FROM (VALUES (-0.5::DOUBLE), (2.5), (3.0), (3.7), ('inf'), ('-inf'), "
+	             "('nan')) v(x)")
+	    .Drain();
+	// The rounding lets the optimizer compare the column itself; the monotonicity alone does not.
+	const std::string filter = "SELECT count(*)::INTEGER FROM t WHERE %s(x) >= 3";
+	auto query = [&](const char *name) {
+		auto sql = filter;
+		sql.replace(sql.find("%s"), 2, name);
+		return sql;
+	};
+	REQUIRE(PlanOf(conn, query("cpp_floor")).find("cpp_floor") == std::string::npos);
+	REQUIRE(PlanOf(conn, query("cpp_floor_plain")).find("cpp_floor_plain") != std::string::npos);
+	REQUIRE(CollectInts(conn.Execute(query("cpp_floor"))) == std::vector<int32_t> {4});
+	REQUIRE(CollectInts(conn.Execute(query("cpp_floor_plain"))) == std::vector<int32_t> {4});
+	for (const char *cmp : {"= 3", "< 3", "> 2.5", "<= -1"}) {
+		auto rewritten = std::string("SELECT count(*)::INTEGER FROM t WHERE cpp_floor(x) ") + cmp;
+		auto kept = std::string("SELECT count(*)::INTEGER FROM t WHERE cpp_floor_plain(x) ") + cmp;
+		REQUIRE(CollectInts(conn.Execute(rewritten)) == CollectInts(conn.Execute(kept)));
+	}
+
+	// A rounding needs the argument to be declared non-decreasing.
+	auto undeclared = ScalarFunction::Create(factory);
+	undeclared.SetName("cpp_floor_undeclared").SetExecCallback(FloorExec);
+	undeclared.GetSignature().AddParameter("a", factory.ParseType("DOUBLE")).SetReturnType(factory.ParseType("DOUBLE"));
+	undeclared.SetArgumentIntegerRounding(0, FunctionIntegerRounding::TRUNCATE);
+	REQUIRE_THROWS_MATCHES(conn.Register(undeclared), InvalidInputException,
+	                       HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
 }

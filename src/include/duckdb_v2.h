@@ -817,6 +817,28 @@ typedef enum DUCKDB_V2_FUNCTION_MONOTONICITY {
 	DUCKDB_V2_FUNCTION_MONOTONICITY_MAX_ENUM = 0x7FFFFFFF,
 } DUCKDB_V2_FUNCTION_MONOTONICITY;
 
+/*!
+ * Whether a scalar function rounds one of its arguments to an integer exactly, the way `floor`, `ceil` and `trunc` do:
+ * the result is the rounded argument in the argument's own number line, and NaN and the infinities are returned
+ * unchanged. The optimizer uses it to turn a comparison on the result into a comparison on a FLOAT or DOUBLE argument
+ * computed in closed form, see `duckdb_v2_scalar_function_set_argument_integer_rounding()`. Declaring a rounding the
+ * function does not do produces wrong query results.
+ */
+typedef enum DUCKDB_V2_FUNCTION_INTEGER_ROUNDING {
+	//! The function is not known to round the argument to an integer (default).
+	DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_UNKNOWN = 0,
+
+	//! The result is the greatest integer not greater than the argument.
+	DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_FLOOR = 1,
+
+	//! The result is the smallest integer not smaller than the argument.
+	DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_CEIL = 2,
+
+	//! The result is the argument with its fraction dropped, rounding towards zero.
+	DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_TRUNCATE = 3,
+	DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_MAX_ENUM = 0x7FFFFFFF,
+} DUCKDB_V2_FUNCTION_INTEGER_ROUNDING;
+
 /* --- Struct forward declarations for function properties --- */
 
 /* --- Types for function properties --- */
@@ -16852,6 +16874,34 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_get_generic_property(duck
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_argument_monotonicity(
     duckdb_v2_scalar_function_handle function, idx_t index, DUCKDB_V2_FUNCTION_MONOTONICITY monotonicity,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Declares that the function rounds one of its arguments to an integer exactly, see
+ * `DUCKDB_V2_FUNCTION_INTEGER_ROUNDING`.
+ *
+ * The rounding refines a non-decreasing monotonicity: registration fails unless the same argument is declared
+ * `FUNCTION_MONOTONICITY_NON_DECREASING` with `duckdb_v2_scalar_function_set_argument_monotonicity()`. The optimizer
+ * then rewrites a comparison of the result with a constant, such as `floor(x) >= 3`, into an exact comparison on a
+ * FLOAT or DOUBLE argument, `x >= 3`, where the monotonicity alone would not allow it. It does so only for a call with
+ * a single argument, the argument being a column. A call whose bind callback withdraws the monotonicity with
+ * `duckdb_v2_scalar_function_bind_set_argument_monotonicity()` is not rewritten. Declaring a rounding the function does
+ * not do produces wrong query results. Defaults to `FUNCTION_INTEGER_ROUNDING_UNKNOWN` for every argument.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to declare the rounding of.
+ * @param index The index of the argument, in the order the arguments are passed.
+ * @param rounding How the function rounds the argument.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_argument_integer_rounding(
+    duckdb_v2_scalar_function_handle function, idx_t index, DUCKDB_V2_FUNCTION_INTEGER_ROUNDING rounding,
     duckdb_v2_error_info_handle *err);
 #endif
 
