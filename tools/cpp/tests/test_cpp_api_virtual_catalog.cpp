@@ -1464,3 +1464,132 @@ TEST_CASE("Stable C++API: virtual catalog scans in parallel, with NULLs and an a
 	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM n.main.numbers WHERE value > 4900") == 66);
 	REQUIRE(nullable_rows_produced == 5000);
 }
+
+namespace {
+
+// --- A database whose schema keeps user types ---
+
+struct TypeObserved {
+	int creates = 0;
+	int drops = 0;
+	int cascade_drops = 0;
+	int finds = 0;
+	std::string created_text;
+};
+TypeObserved type_observed;
+
+class TypeSchema final : public VirtualSchemaEntry {
+public:
+	TypeSchema(VirtualDatabase &database, Factory &factory) : VirtualSchemaEntry(database, "main") {
+		types.emplace("mood", factory.ParseType("ENUM('sad', 'ok', 'happy')"));
+	}
+
+	VirtualCatalogEntry *FindTable(TableFindInput &) override {
+		return nullptr;
+	}
+	void ListTables(TableListInput &) override {
+	}
+	std::optional<LogicalType> FindType(TypeFindInput &input) override {
+		type_observed.finds++;
+		std::lock_guard<std::mutex> guard(lock);
+		auto entry = types.find(std::string(input.GetName()));
+		if (entry == types.end()) {
+			return std::nullopt;
+		}
+		return entry->second.Copy();
+	}
+	void ListTypes(TypeListInput &input) override {
+		std::lock_guard<std::mutex> guard(lock);
+		for (auto &entry : types) {
+			input.Add(entry.first, entry.second);
+		}
+	}
+	void CreateType(TypeCreateInput &input) override {
+		auto type = input.GetType();
+		std::lock_guard<std::mutex> guard(lock);
+		type_observed.creates++;
+		type_observed.created_text = type.ToText();
+		types.erase(std::string(input.GetName()));
+		types.emplace(std::string(input.GetName()), std::move(type));
+	}
+	void DropType(TypeDropInput &input) override {
+		std::lock_guard<std::mutex> guard(lock);
+		type_observed.drops++;
+		if (input.IsCascade()) {
+			type_observed.cascade_drops++;
+		}
+		types.erase(std::string(input.GetName()));
+	}
+
+	std::mutex lock;
+	std::map<std::string, LogicalType> types;
+};
+
+class TypeDatabase final : public VirtualDatabase {
+public:
+	explicit TypeDatabase(VirtualCatalog::AttachInput &input)
+	    : VirtualDatabase(input), main(*this, input.GetContext().GetFactory()) {
+	}
+
+	std::unique_ptr<VirtualCatalogTransaction> BeginTransaction(BeginTransactionInput &) override {
+		return std::make_unique<BareTransaction>();
+	}
+	VirtualSchemaEntry *FindSchema(SchemaFindInput &input) override {
+		return input.GetName() == "main" ? &main : nullptr;
+	}
+	void ListSchemas(SchemaListInput &input) override {
+		input.Add(main);
+	}
+
+	TypeSchema main;
+};
+
+} // namespace
+
+TEST_CASE("Stable C++API: virtual catalog types are found, listed, created and dropped",
+          "[cpp_api][cpp_api_vcatalog]") {
+	type_observed = TypeObserved();
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto catalog = VirtualCatalog::Create<TypeDatabase>(conn.GetFactory(), "vtypes");
+	conn.Register(catalog);
+	conn.Execute("ATTACH 'x' AS v (TYPE vtypes)").Drain();
+
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM (SELECT UNNEST(enum_range(NULL::v.main.mood)))") == 3);
+	REQUIRE(type_observed.finds > 0);
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT 'meh'::v.main.mood").Drain(),
+	                    Catch::Matchers::Contains("Could not convert"));
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT NULL::v.main.nope").Drain(), Catch::Matchers::Contains("nope"));
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_types() WHERE database_name = 'v'") == 1);
+
+	conn.Execute("CREATE TYPE v.main.point AS STRUCT(x INTEGER, y INTEGER)").Drain();
+	REQUIRE(type_observed.creates == 1);
+	REQUIRE(type_observed.created_text == "STRUCT(x INTEGER, y INTEGER)");
+	REQUIRE(QueryBigint(conn, "SELECT ({'x': 1, 'y': 2}::v.main.point).y::BIGINT") == 2);
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_types() WHERE database_name = 'v'") == 2);
+	REQUIRE_THROWS_WITH(conn.Execute("CREATE TYPE v.main.point AS ENUM ('a')").Drain(),
+	                    Catch::Matchers::Contains("already exists"));
+	conn.Execute("CREATE TYPE IF NOT EXISTS v.main.point AS ENUM ('a')").Drain();
+	REQUIRE(type_observed.creates == 1);
+
+	conn.Execute("DROP TYPE v.main.point CASCADE").Drain();
+	REQUIRE(type_observed.drops == 1);
+	REQUIRE(type_observed.cascade_drops == 1);
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT NULL::v.main.point").Drain(), Catch::Matchers::Contains("point"));
+	conn.Execute("DROP TYPE IF EXISTS v.main.point").Drain();
+	REQUIRE(type_observed.drops == 1);
+}
+
+TEST_CASE("Stable C++API: virtual catalog types are not created or dropped unless supported",
+          "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto catalog = VirtualCatalog::Create<BareDatabase>(conn.GetFactory(), "vbare");
+	conn.Register(catalog);
+	conn.Execute("ATTACH 'x' AS bare (TYPE vbare)").Drain();
+
+	REQUIRE_THROWS_WITH(conn.Execute("CREATE TYPE bare.main.mood AS ENUM ('a')").Drain(),
+	                    Catch::Matchers::Contains("Creating types is not supported"));
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT NULL::bare.main.mood").Drain(), Catch::Matchers::Contains("mood"));
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_types() WHERE database_name = 'bare'") == 0);
+}
