@@ -596,9 +596,10 @@ private:
 
 		signature.Verify();
 		if (!signature.IsVariadic() && arg_properties.size() > signature.GetParameterCount()) {
-			throw InvalidInputException("Argument properties were set for argument %llu, but the function has %llu "
-			                            "parameters",
-			                            arg_properties.size() - 1, signature.GetParameterCount());
+			throw InvalidInputException(
+			    "Argument monotonicity or integer rounding was set for argument %llu, but the function has %llu "
+			    "parameters",
+			    arg_properties.size() - 1, signature.GetParameterCount());
 		}
 		for (idx_t i = 0; i < arg_properties.size(); i++) {
 			if (arg_properties[i].integer_rounding != IntegerRounding::UNKNOWN &&
