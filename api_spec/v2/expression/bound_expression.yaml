@@ -1,0 +1,268 @@
+module: bound_expression
+#
+# Executable bound expressions: expressions the engine binds on a function's behalf, which the function holds in its
+# bind data and runs on its own vectors. A function gets one where the expression is engine policy it cannot rebuild
+# from other calls, e.g. the collation key the engine sorts and compares a type by.
+#
+# A bound expression reads one input column and has a return type. It is immutable, so it can be shared between
+# threads; running it needs an executor, which holds the per-thread state, so each thread creates its own, typically
+# in the init callback.
+#
+# A function that holds a bound expression in its bind data does not serialize it: the engine binds the call again
+# when it reads a serialized plan, so the expression is created again under the settings in effect at that point.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Handles
+#-----------------------------------------------------------------------------------------------------------------------
+handles:
+  bound_expression:
+    description: |
+      An owned, immutable expression bound by the engine over one input column. Create one with
+      `[[function_bind_create_collation_key]]`, run it through a `[[bound_expression_executor_create]]`, and destroy it
+      with `[[bound_expression_destroy]]`. Safe to share between threads.
+
+  bound_expression_executor:
+    description: |
+      The per-thread state that runs a bound expression. Owned by the caller, and used by one thread at a time; destroy
+      it with `[[bound_expression_executor_destroy]]`. It holds its own copy of the expression, so the bound expression
+      it was created from may be destroyed first.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Functions
+#-----------------------------------------------------------------------------------------------------------------------
+functions:
+  #---------------------------------------------------------------------------------------------------------------------
+  # Constructors
+  #---------------------------------------------------------------------------------------------------------------------
+  function_bind_create_collation_key:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Creates the collation key of a type: the expression the engine applies to a value of the type before it sorts or
+      compares it, as `ORDER BY` does. Keys of values compare equal exactly when the engine's collation makes the values
+      equal, and order as the values do, so a function sorting or grouping its own values, e.g. a list sort, matches the
+      engine by working on the keys.
+
+      The key applies the collation of a `VARCHAR`, from the type itself (`COLLATE nocase`) or from the
+      `default_collation` setting, the normalization of an `INTERVAL`, and the same rules to the fields and elements of
+      nested types. For a type without any of these, the key is the input itself, which an executor passes through
+      without copying, so a function can always run the key. The key's type may differ from the input type; read it with
+      `[[bound_expression_get_return_type]]`.
+
+      The key depends on the settings and the collations of the client binding the call. Create it while binding, e.g.
+      in a scalar function's resolve types or bind callback, and keep it in the bind data: the engine binds the call
+      again when it reads a serialized plan, so the key is then created under the settings in effect at that point.
+
+      Fails with `ERROR_INPUT_INVALID` when the type contains `ANY`. The returned expression is owned by the caller and
+      must be destroyed via `[[bound_expression_destroy]]`.
+    role: constructor
+    belongs_to: bound_expression
+    parameters:
+      info:
+        type: function_bind_info
+        description: The bind info handle of the call being bound.
+      type:
+        type: logical_type
+        description: The type of the values to collate.
+      out_expression:
+        type: bound_expression
+        indirection: 1
+        kind: OUT
+        description: Receives the key. Owned by the caller; destroy via `[[bound_expression_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  bound_expression_copy:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Creates a copy of a bound expression, e.g. for a copy of the bind data that holds it. The copy is equal to the
+      original (`[[bound_expression_is_equal]]`) and owned by the caller; destroy it via `[[bound_expression_destroy]]`.
+    role: constructor
+    belongs_to: bound_expression
+    parameters:
+      expression:
+        type: bound_expression
+        description: The expression to copy.
+      out_expression:
+        type: bound_expression
+        indirection: 1
+        kind: OUT
+        description: Receives the copy.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  bound_expression_destroy:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Destroys a bound expression. Executors created from it stay valid.
+
+      Null-safe: passing nullptr or a slot already set to nullptr is a no-op. On success the slot is set to nullptr.
+    role: destructor
+    belongs_to: bound_expression
+    parameters:
+      expression:
+        type: bound_expression
+        indirection: 1
+        description: The expression to destroy.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Inspection
+  #---------------------------------------------------------------------------------------------------------------------
+  bound_expression_get_return_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Returns the type the expression evaluates to: the type of the vector `[[bound_expression_executor_execute]]`
+      writes. The returned type is owned by the caller and must be destroyed via `[[logical_type_destroy]]`.
+    role: getter
+    belongs_to: bound_expression
+    parameters:
+      expression:
+        type: bound_expression
+        description: The expression.
+      type:
+        type: logical_type
+        indirection: 1
+        kind: OUT
+        description: Receives the owned return type.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  bound_expression_is_equal:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Compares two bound expressions: they are equal when they compute the same result from the same input, e.g. the
+      collation keys of one type under one collation. A function's bind data comparison uses this, so that the engine
+      treats two calls with equal keys as the same expression.
+    belongs_to: bound_expression
+    parameters:
+      left:
+        type: bound_expression
+        description: The first expression.
+      right:
+        type: bound_expression
+        description: The second expression.
+      result:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives the result of the comparison.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Execution
+  #---------------------------------------------------------------------------------------------------------------------
+  bound_expression_executor_create:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Creates an executor that runs a bound expression, in a context: typically the context of a scalar function's init
+      callback, with the executor kept in the init data, so each execution thread has its own. The executor must not
+      outlive the context's client, and is used by one thread at a time. The returned executor is owned by the caller
+      and must be destroyed via `[[bound_expression_executor_destroy]]`.
+    role: constructor
+    belongs_to: bound_expression_executor
+    parameters:
+      expression:
+        type: bound_expression
+        description: The expression to run. The executor copies it.
+      context:
+        type: context
+        description: The context to run in. Fails with `ERROR_INPUT_INVALID` when null, e.g. in the init callback of a
+          function that maintains the keys of an index.
+      out_executor:
+        type: bound_expression_executor
+        indirection: 1
+        kind: OUT
+        description: Receives the executor. Owned by the caller; destroy via `[[bound_expression_executor_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  bound_expression_executor_execute:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Runs the expression on a window of rows of a vector: the `count` rows starting at row `offset`, e.g. the elements
+      of some lists in a LIST vector's child. The window is read in place, without copying, from a vector of any vector
+      type.
+
+      On success `result` holds exactly `count` rows, the result of input row `offset + i` at row `i`, and its size is
+      set to `count`. The call repoints `result` at data the executor allocated, as `[[vector_reference]]` does: its
+      previous contents are released, it may become a CONSTANT or DICTIONARY vector, and it stays valid after the
+      executor runs again or is destroyed. When the expression is the input itself, `result` references the window of
+      `input` instead, so `input` must outlive the reads of `result`.
+
+      Fails with `ERROR_INPUT_INVALID`, leaving `result` unchanged, when:
+
+      - the type of `input` is not the input type the expression was created for, or the type of `result` is not the
+        expression's return type (`[[bound_expression_get_return_type]]`);
+      - `offset + count` exceeds the size of `input`;
+      - `count` exceeds the standard vector size, 2048 rows by default and the capacity of a chunk from
+        `[[data_chunk_create]]`: run a larger window in parts.
+
+      A `count` of 0 within the input succeeds without doing anything. Fails with the expression's error when it fails
+      on a row, e.g. an ICU collation on invalid input.
+    belongs_to: bound_expression_executor
+    parameters:
+      executor:
+        type: bound_expression_executor
+        description: The executor.
+      input:
+        type: vector
+        description: The vector holding the input rows. Left unchanged.
+      offset:
+        type: idx
+        description: The first row of the window.
+      count:
+        type: idx
+        description: The number of rows in the window.
+      result:
+        type: vector
+        description: The vector that receives the results.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  bound_expression_executor_destroy:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Destroys an executor. Vectors it wrote stay valid.
+
+      Null-safe: passing nullptr or a slot already set to nullptr is a no-op. On success the slot is set to nullptr.
+    role: destructor
+    belongs_to: bound_expression_executor
+    parameters:
+      executor:
+        type: bound_expression_executor
+        indirection: 1
+        description: The executor to destroy.
+    return_type: ERROR

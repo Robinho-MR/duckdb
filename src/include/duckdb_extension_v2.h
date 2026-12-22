@@ -2331,6 +2331,27 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_bound_expression_copy)
+	(duckdb_v2_bound_expression_handle expression, duckdb_v2_bound_expression_handle *out_expression,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_bound_expression_destroy)(duckdb_v2_bound_expression_handle *expression);
+	DUCKDB_V2_ERROR(*duckdb_v2_bound_expression_executor_create)
+	(duckdb_v2_bound_expression_handle expression, duckdb_v2_context_handle context,
+	 duckdb_v2_bound_expression_executor_handle *out_executor, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_bound_expression_executor_destroy)
+	(duckdb_v2_bound_expression_executor_handle *executor);
+	DUCKDB_V2_ERROR(*duckdb_v2_bound_expression_executor_execute)
+	(duckdb_v2_bound_expression_executor_handle executor, duckdb_v2_vector_handle input, idx_t offset, idx_t count,
+	 duckdb_v2_vector_handle result, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_bound_expression_get_return_type)
+	(duckdb_v2_bound_expression_handle expression, duckdb_v2_logical_type_handle *type,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_bound_expression_is_equal)
+	(duckdb_v2_bound_expression_handle left, duckdb_v2_bound_expression_handle right, bool *result,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_function_bind_create_collation_key)
+	(duckdb_v2_function_bind_info_handle info, duckdb_v2_logical_type_handle type,
+	 duckdb_v2_bound_expression_handle *out_expression, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5298,6 +5319,30 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_get_expected_column_type                                                         \
 	duckdb_ext_api.duckdb_v2_table_function_bind_get_expected_column_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_bound_expression_copy duckdb_ext_api.duckdb_v2_bound_expression_copy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_bound_expression_destroy duckdb_ext_api.duckdb_v2_bound_expression_destroy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_bound_expression_executor_create duckdb_ext_api.duckdb_v2_bound_expression_executor_create
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_bound_expression_executor_destroy duckdb_ext_api.duckdb_v2_bound_expression_executor_destroy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_bound_expression_executor_execute duckdb_ext_api.duckdb_v2_bound_expression_executor_execute
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_bound_expression_get_return_type duckdb_ext_api.duckdb_v2_bound_expression_get_return_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_bound_expression_is_equal duckdb_ext_api.duckdb_v2_bound_expression_is_equal
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_function_bind_create_collation_key duckdb_ext_api.duckdb_v2_function_bind_create_collation_key
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION
