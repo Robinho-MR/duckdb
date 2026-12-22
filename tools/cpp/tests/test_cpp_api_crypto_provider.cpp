@@ -86,6 +86,24 @@ TEST_CASE("Stable C++API: an encrypted database runs on a registered crypto prov
 	{
 		auto db = Instance(":memory:");
 		auto conn = db.Connect();
+
+		// A statically linked httpfs registers its own provider when the database opens
+		bool httpfs_loaded;
+		{
+			auto result =
+			    conn.Execute("SELECT count(*) FROM duckdb_extensions() WHERE extension_name = 'httpfs' AND loaded");
+			httpfs_loaded = result.FetchChunk().GetVector(0).GetValue(0).Get<int64_t>() > 0;
+		}
+		if (httpfs_loaded) {
+			auto rejected = std::make_shared<CryptoStats>();
+			REQUIRE_THROWS_WITH(db.RegisterCryptoProvider(std::unique_ptr<CryptoProvider>(new XorProvider(rejected))),
+			                    Catch::Contains("A crypto provider is already registered"));
+			REQUIRE(rejected->destroyed);
+			WARN("httpfs is linked statically and registered its crypto provider when the database opened, so the "
+			     "provider round trip is skipped");
+			return;
+		}
+
 		db.RegisterCryptoProvider(std::unique_ptr<CryptoProvider>(new XorProvider(stats)));
 
 		auto path = duckdb::TestCreatePath("cpp_api_crypto_provider.db");
