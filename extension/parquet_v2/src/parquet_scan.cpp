@@ -1062,15 +1062,11 @@ void ParquetScanScheduleIO(TableFunction::ScheduleIOInput &input) {
 		auto &head = local.heads->heads[h];
 		auto &handle = file->GetHandle();
 		if (handle.GetCacheState(head->offset, head->size).fully_cached) {
-			head->Fetch(handle, file->GetFileSize(), ThriftFileTransport::PREFETCH_PADDING);
+			head->Fetch(handle, file->GetFileSize(), 0);
 			input.AddResidentSize(head->size);
 			continue;
 		}
-		input.AddTask(
-		    [head, file]() {
-			    head->Fetch(file->GetHandle(), file->GetFileSize(), ThriftFileTransport::PREFETCH_PADDING);
-		    },
-		    head->size);
+		input.AddTask([head, file]() { head->Fetch(file->GetHandle(), file->GetFileSize(), 0); }, head->size);
 	}
 }
 

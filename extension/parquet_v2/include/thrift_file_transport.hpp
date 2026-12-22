@@ -171,7 +171,8 @@ public:
 			return false;
 		}
 		ClearPrefetch();
-		head->Fetch(handle, file_size, PREFETCH_PADDING);
+		// a head reads exactly its bytes, as the C++ reader's do: a range at its end is copied, zero-padded
+		head->Fetch(handle, file_size, 0);
 		auto data = head->Find(pos, len, PREFETCH_PADDING);
 		if (!data) {
 			// the range spans parts of the head, or the file ends within the padding: copied, zero-padded
