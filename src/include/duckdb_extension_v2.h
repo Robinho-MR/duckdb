@@ -2897,6 +2897,8 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_begin_get_statement_type)
 	(duckdb_v2_vcatalog_table_modify_begin_info_handle info, DUCKDB_V2_STATEMENT_TYPE *statement_type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_validates_alterations)
+	(duckdb_v2_vcatalog_handle vcatalog, bool validates, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -6586,6 +6588,9 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_table_modify_begin_get_statement_type                                                       \
 	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_begin_get_statement_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_set_validates_alterations duckdb_ext_api.duckdb_v2_vcatalog_set_validates_alterations
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

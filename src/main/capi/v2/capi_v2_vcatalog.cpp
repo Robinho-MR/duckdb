@@ -100,6 +100,8 @@ struct CV2VCatalogDefinition {
 	duckdb_v2_vcatalog_table_alter_callback_fn table_alter_cb = nullptr;
 	duckdb_v2_vcatalog_view_alter_callback_fn view_alter_cb = nullptr;
 	duckdb_v2_vcatalog_comment_callback_fn comment_cb = nullptr;
+	//! Whether the alter and comment callbacks validate alterations against the columns of the table
+	bool validates_alterations = false;
 	duckdb_v2_vcatalog_view_create_callback_fn view_create_cb = nullptr;
 	duckdb_v2_vcatalog_view_drop_callback_fn view_drop_cb = nullptr;
 	duckdb_v2_vcatalog_table_modify_begin_callback_fn modify_begin_cb = nullptr;
@@ -2489,8 +2491,12 @@ void CV2VirtualCatalog::AlterTable(CatalogTransaction transaction, CV2VCatalogSc
 		}
 	};
 	// IF EXISTS and IF NOT EXISTS of a column or a field are resolved against the columns of the table
+	const bool validate = !definition.validates_alterations;
 	switch (info.alter_table_type) {
 	case AlterTableType::RENAME_TABLE: {
+		if (!validate) {
+			break;
+		}
 		auto &rename = info.Cast<RenameTableInfo>();
 		auto existing = ResolveTable(transaction, schema, rename.new_table_name.GetIdentifierName());
 		// a rename that only changes the case of the name finds the table itself
@@ -2501,6 +2507,9 @@ void CV2VirtualCatalog::AlterTable(CatalogTransaction transaction, CV2VCatalogSc
 		break;
 	}
 	case AlterTableType::RENAME_COLUMN: {
+		if (!validate) {
+			break;
+		}
 		auto &rename = info.Cast<RenameColumnInfo>();
 		if (!table.ColumnExists(rename.old_name)) {
 			throw BinderException("Table %s does not have a column with name %s", table.name, rename.old_name);
@@ -2516,7 +2525,9 @@ void CV2VirtualCatalog::AlterTable(CatalogTransaction transaction, CV2VCatalogSc
 			if (add.if_column_not_exists) {
 				return;
 			}
-			throw CatalogException("Column with name %s already exists!", add.new_column.Name());
+			if (validate) {
+				throw CatalogException("Column with name %s already exists!", add.new_column.Name());
+			}
 		}
 		if (add.new_column.Generated()) {
 			throw NotImplementedException("Adding a generated column is not supported in %s databases",
@@ -2534,16 +2545,20 @@ void CV2VirtualCatalog::AlterTable(CatalogTransaction transaction, CV2VCatalogSc
 			if (remove.if_column_exists) {
 				return;
 			}
-			throw CatalogException("Table does not have a column with name %s", remove.removed_column);
+			if (validate) {
+				throw CatalogException("Table does not have a column with name %s", remove.removed_column);
+			}
 		}
-		if (table.GetColumns().LogicalColumnCount() == 1) {
+		if (validate && table.GetColumns().LogicalColumnCount() == 1) {
 			throw CatalogException("Cannot drop column: table only has one column remaining!");
 		}
 		break;
 	}
 	case AlterTableType::ALTER_COLUMN_TYPE: {
 		auto &change = info.Cast<ChangeColumnTypeInfo>();
-		require_column(change.column_path);
+		if (validate) {
+			require_column(change.column_path);
+		}
 		if (change.target_type.id() == LogicalTypeId::UNKNOWN) {
 			throw NotImplementedException("Changing the type of a column without naming the type is not supported in "
 			                              "%s databases",
@@ -2552,16 +2567,30 @@ void CV2VirtualCatalog::AlterTable(CatalogTransaction transaction, CV2VCatalogSc
 		break;
 	}
 	case AlterTableType::SET_DEFAULT:
-		require_column(info.Cast<SetDefaultInfo>().column_path);
+		if (validate) {
+			require_column(info.Cast<SetDefaultInfo>().column_path);
+		}
 		break;
 	case AlterTableType::SET_NOT_NULL:
-		require_column(info.Cast<SetNotNullInfo>().column_path);
+		if (validate) {
+			require_column(info.Cast<SetNotNullInfo>().column_path);
+		}
 		break;
 	case AlterTableType::DROP_NOT_NULL:
-		require_column(info.Cast<DropNotNullInfo>().column_path);
+		if (validate) {
+			require_column(info.Cast<DropNotNullInfo>().column_path);
+		}
 		break;
 	case AlterTableType::ADD_FIELD: {
 		auto &add = info.Cast<AddFieldInfo>();
+		if (!validate) {
+			auto field_path = add.column_path;
+			field_path.push_back(add.new_field.Name());
+			if (add.if_field_not_exists && GetFieldType(table, field_path)) {
+				return;
+			}
+			break;
+		}
 		require_column(add.column_path);
 		auto parent = GetFieldType(table, add.column_path);
 		if (parent->id() != LogicalTypeId::STRUCT) {
@@ -2588,7 +2617,13 @@ void CV2VirtualCatalog::AlterTable(CatalogTransaction transaction, CV2VCatalogSc
 			if (remove.if_column_exists) {
 				return;
 			}
+			if (!validate) {
+				break;
+			}
 			require_column(remove.column_path);
+		}
+		if (!validate) {
+			break;
 		}
 		auto parent_path = remove.column_path;
 		parent_path.pop_back();
@@ -2608,6 +2643,9 @@ void CV2VirtualCatalog::AlterTable(CatalogTransaction transaction, CV2VCatalogSc
 		auto &rename = info.Cast<RenameFieldInfo>();
 		if (rename.column_path.size() < 2) {
 			throw InternalException("Renaming a field needs the path of the field");
+		}
+		if (!validate) {
+			break;
 		}
 		require_column(rename.column_path);
 		auto parent_path = rename.column_path;
@@ -2724,10 +2762,14 @@ void CV2VirtualCatalog::SetComment(CatalogTransaction transaction, CV2VCatalogSc
 		comment_info.on_column = true;
 		if (IsTableEntry(*entry)) {
 			auto &table = entry->Cast<CV2VCatalogTable>();
-			if (!table.ColumnExists(column)) {
+			if (table.ColumnExists(column)) {
+				comment_info.column_name = table.GetColumn(column).Name().GetIdentifierName();
+			} else if (definition.validates_alterations) {
+				// the comment callback refuses a column the table does not have
+				comment_info.column_name = column.GetIdentifierName();
+			} else {
 				throw BinderException("Table %s does not have a column with name %s", table.name, column);
 			}
-			comment_info.column_name = table.GetColumn(column).Name().GetIdentifierName();
 		} else {
 			// a column of a view is named by the name its query gives it, also when it has an alias
 			comment_info.column_name = entry->Cast<CV2VCatalogView>().ResolveColumnName(column).GetIdentifierName();
@@ -5498,6 +5540,12 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_view_alter_callback(duckdb_v2_vcatalog_ha
                                                            duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(vcatalog);
 	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.view_alter_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_validates_alterations(duckdb_v2_vcatalog_handle vcatalog, bool validates,
+                                                             duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.validates_alterations = validates; });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_kind(duckdb_v2_vcatalog_table_alter_info_handle info,

@@ -667,10 +667,13 @@ void MemSchema::SetComment(VirtualCatalogEntry &entry, CommentInput &input) {
 	slot = std::make_unique<VirtualViewEntry>(*this, info);
 }
 
-void RegisterMem(Connection &conn) {
+void RegisterMem(Connection &conn, bool validates_alterations = false) {
 	observed = MemObserved();
 	auto catalog = VirtualCatalog::Create<MemDatabase>(conn.GetFactory(), "vmem");
 	catalog.SetUserData<MemUserData>(MemUserData {"shared"});
+	if (validates_alterations) {
+		catalog.SetValidatesAlterations(true);
+	}
 	conn.Register(catalog);
 }
 
@@ -1223,6 +1226,28 @@ TEST_CASE("Stable C++API: virtual catalog alters columns, fields, partitioning a
 	conn.Execute("SET table_function_identifier_conversion = 'DISABLE_IMPLICIT_STRING'").Drain();
 	REQUIRE_THROWS_WITH(conn.Execute("ALTER TABLE mem.main.made SET (mode = fast)").Drain(),
 	                    Catch::Matchers::Contains("Deprecated implicit conversion of unbound identifiers"));
+}
+
+TEST_CASE("Stable C++API: a virtual catalog that validates alterations receives them unchecked",
+          "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn, true);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem)").Drain();
+	conn.Execute("CREATE TABLE mem.main.made (id BIGINT, s STRUCT(x BIGINT))").Drain();
+	// DuckDB still resolves IF EXISTS and IF NOT EXISTS
+	conn.Execute("ALTER TABLE mem.main.made DROP COLUMN IF EXISTS gone").Drain();
+	conn.Execute("ALTER TABLE mem.main.made ADD COLUMN IF NOT EXISTS s.x BIGINT").Drain();
+	REQUIRE(observed.alterations.empty());
+
+	conn.Execute("ALTER TABLE mem.main.made ALTER COLUMN gone TYPE INTEGER").Drain();
+	conn.Execute("ALTER TABLE mem.main.made DROP COLUMN s.q").Drain();
+	conn.Execute("ALTER TABLE mem.main.made ADD COLUMN id.y BIGINT").Drain();
+	conn.Execute("ALTER TABLE mem.main.made RENAME COLUMN gone TO other").Drain();
+	conn.Execute("COMMENT ON COLUMN mem.main.made.missing IS 'x'").Drain();
+	REQUIRE(observed.alterations == std::vector<std::string> {"set type gone INTEGER", "drop field s.q",
+	                                                          "add field id y BIGINT", "rename column gone to other"});
+	REQUIRE(observed.comments == std::vector<std::string> {"made.missing: none -> x"});
 }
 
 TEST_CASE("Stable C++API: virtual catalog tables are not altered unless the schema does",

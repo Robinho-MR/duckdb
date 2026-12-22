@@ -29615,6 +29615,38 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_view_alter_callback(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Sets whether the table alter callback and the comment callback validate an alteration against the columns of the
+ * table themselves, so that their own error messages are the ones a user sees.
+ *
+ * By default, DuckDB refuses an alteration that does not apply to the columns the table find callback handed out,
+ * before the callback sees it, with the messages of its own tables: renaming the table to the name of another entry,
+ * renaming a column that does not exist or to the name of one that does, adding a column that exists, dropping a column
+ * that does not exist or the last column, changing, setting the default of or the `NOT NULL` of a column or a field
+ * that does not exist, adding, dropping or renaming a field whose parent is not a struct or that does not exist or
+ * already exists, dropping the last field of a struct, and setting the comment of a column that does not exist.
+ *
+ * With validation by the callbacks, DuckDB skips those checks, and the callbacks receive such alterations and must
+ * refuse them. DuckDB still resolves the table, refuses alterations of other kinds, and of an entry that is not a
+ * table, refuses adding a generated column or a column with a constraint, and changing a type without naming it. `IF
+ * EXISTS` and `IF NOT EXISTS` of a column or a field are still resolved: the callback does not see an alteration they
+ * make a no-op.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set validation for.
+ * @param validates Whether the callbacks validate alterations against the columns of the table.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_validates_alterations(duckdb_v2_vcatalog_handle vcatalog,
+                                                                          bool validates,
+                                                                          duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves what the alteration does.
  *
  * history:
