@@ -9575,6 +9575,9 @@ class VirtualCatalogCreateInput : public detail::VirtualCatalogInput {
 public:
 	/// The name of the entry to create. Borrowed, valid only for the call.
 	auto GetName() const -> std::string_view;
+	/// Whether the statement is a `CREATE OR REPLACE`. DuckDB has already dropped an existing entry of that name
+	/// through the drop callback of its kind.
+	auto IsReplace() const -> bool;
 
 protected:
 	VirtualCatalogCreateInput(void *info, void *transaction, void *context);
