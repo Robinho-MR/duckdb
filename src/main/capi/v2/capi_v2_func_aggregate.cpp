@@ -4,6 +4,7 @@
 #include "duckdb/function/aggregate_function.hpp"
 #include "duckdb/parser/parsed_data/create_aggregate_function_info.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 
 namespace duckdb::capiv2 {
 
@@ -191,11 +192,35 @@ static auto GetUserBindData(const FunctionData *bind_data) -> void * {
 	return handle ? handle->GetData() : nullptr;
 }
 
+//! Resolves the wildcard parameters to their arguments, casting an argument that resolves to another type, so that the
+//! bind callback sees the arguments as the function receives them
+static auto ResolveWildcardArguments(BindAggregateFunctionInput &input) -> void {
+	auto &bound_function = input.GetBoundFunction();
+	auto &arguments = input.GetArguments();
+	auto converted = ResolveWildcardParameters(bound_function.GetName(), bound_function.GetArguments(), arguments);
+	for (idx_t i = 0; i < converted.size(); i++) {
+		if (converted[i]) {
+			arguments[i] = BoundCastExpression::AddCastToType(input.GetClientContext(), std::move(arguments[i]),
+			                                                  bound_function.GetArguments()[i]);
+		}
+	}
+}
+
+//! Throws when the return type of the bound call is still the wildcard of the signature
+static auto CheckConcreteReturnType(const BoundAggregateFunction &bound_function) -> void {
+	if (IsWildcardType(bound_function.GetReturnType())) {
+		throw InvalidInputException("The bind callback of %s must set a concrete return type in place of its wildcard "
+		                            "return type %s",
+		                            bound_function.GetName(), bound_function.GetReturnType().ToString());
+	}
+}
+
 static auto CV2AggregateBind(BindAggregateFunctionInput &input) -> unique_ptr<FunctionData> {
 	const auto &info = input.GetBoundFunction().GetExtraFunctionInfo().Cast<CV2AggregateFunctionInfo>();
 
 	auto result = make_uniq<CV2AggregateFunctionData>();
 	result->function = &info;
+	ResolveWildcardArguments(input);
 	if (!info.bind_cb) {
 		return std::move(result);
 	}
@@ -217,6 +242,7 @@ static auto CV2AggregateBind(BindAggregateFunctionInput &input) -> unique_ptr<Fu
 	if (err.HasError()) {
 		err.ThrowAsException();
 	}
+	CheckConcreteReturnType(bound_function);
 
 	return std::move(result);
 }
@@ -411,6 +437,11 @@ public:
 			if (info.bind_cb == nullptr) {
 				throw InvalidInputException(
 				    "An ANY return type requires a bind callback to set the concrete return type.");
+			}
+		} else if (IsWildcardType(return_type)) {
+			if (info.bind_cb == nullptr) {
+				throw InvalidInputException(
+				    "A wildcard return type requires a bind callback to set the concrete return type.");
 			}
 		} else {
 			if (return_type.id() == LogicalTypeId::INVALID) {
@@ -613,6 +644,7 @@ DUCKDB_V2_ERROR duckdb_v2_aggregate_function_bind_set_return_type(duckdb_v2_aggr
 	DUCKDB_CHECK_ARG(return_type);
 	return WithErrorHandler(err, [&]() {
 		auto type = Convert(return_type);
+		CheckNoWildcardType(*type, "the return type of a call");
 		Convert(info)->in_input->GetBoundFunction().SetReturnType(*type);
 	});
 }
