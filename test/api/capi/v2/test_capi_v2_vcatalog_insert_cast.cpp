@@ -447,6 +447,23 @@ TEST_CASE("V2 vcatalog insert cast: a STRUCT column keeps the source type", "[ca
 	REQUIRE(f.store.builder_checked);
 }
 
+TEST_CASE("V2 vcatalog insert cast: an UPDATE writes the value the insert cast computes", "[capi_v2][vcatalog]") {
+	CastFixture f;
+	// A flagged column next to a plain one, and to the row identity, in the same SET
+	REQUIRE(f.Run("UPDATE db.flagged SET id = id + 1, s = {'a': 9}").empty());
+	REQUIRE(TakeCalls(f.store) == std::vector<std::string> {"1 STRUCT(a INTEGER) NULL"});
+	REQUIRE(f.Run("UPDATE db.flagged SET s = {'a': 9}, id = 3 WHERE id = 2").empty());
+	REQUIRE(TakeCalls(f.store) == std::vector<std::string> {"1 STRUCT(a INTEGER) NULL"});
+	REQUIRE(f.Run("MERGE INTO db.flagged USING (SELECT 1 AS id, {'a': 8} AS s) src ON flagged.id = src.id "
+	              "WHEN MATCHED THEN UPDATE SET s = src.s")
+	            .empty());
+	REQUIRE(TakeCalls(f.store) == std::vector<std::string> {"1 STRUCT(a INTEGER) NULL"});
+	REQUIRE(f.Run("MERGE INTO db.flagged USING (SELECT 1 AS id, {'a': 8} AS s) src ON flagged.id = src.id "
+	              "WHEN MATCHED THEN UPDATE SET s = src.s, id = src.id + 1 "
+	              "WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.s)") == "1|{'a': 8, 'b': 5}");
+	REQUIRE(TakeCalls(f.store) == std::vector<std::string> {"1 STRUCT(a INTEGER) NULL", "1 STRUCT(a INTEGER) NULL"});
+}
+
 TEST_CASE("V2 vcatalog insert cast: without an expression the value is cast to the column", "[capi_v2][vcatalog]") {
 	CastFixture f;
 	f.store.mode = CastMode::NO_EXPRESSION;
