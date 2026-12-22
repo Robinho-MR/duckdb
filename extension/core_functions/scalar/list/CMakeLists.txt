@@ -5,6 +5,7 @@ add_library_unity(
   flatten.cpp
   list_distance.cpp
   list_has_any_or_all.cpp
+  list_sort.cpp
   list_value.cpp
   range.cpp)
 set(CORE_FUNCTION_FILES

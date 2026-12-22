@@ -57,6 +57,60 @@ struct ArraySliceFun {
 	static constexpr const char *Name = "array_slice";
 };
 
+struct ListSortFun {
+	static constexpr const char *Name = "list_sort";
+	static constexpr const char *Parameters = "list,sort_order,null_order";
+	static constexpr const char *Description = "Sorts the elements of the list.";
+	static constexpr const char *Example = "list_sort([3, 6, 1, 2])";
+	static constexpr const char *Categories = "list";
+
+	static ScalarFunctionSet GetFunctions();
+};
+
+struct ArraySortFun {
+	using ALIAS = ListSortFun;
+
+	static constexpr const char *Name = "array_sort";
+};
+
+struct ListGradeUpFun {
+	static constexpr const char *Name = "list_grade_up";
+	static constexpr const char *Parameters = "list,sort_order,null_order";
+	static constexpr const char *Description = "Works like list_sort, but the results are the indexes that correspond to the position in the original list instead of the actual values.";
+	static constexpr const char *Example = "list_grade_up([3, 6, 1, 2])";
+	static constexpr const char *Categories = "list";
+
+	static ScalarFunctionSet GetFunctions();
+};
+
+struct ArrayGradeUpFun {
+	using ALIAS = ListGradeUpFun;
+
+	static constexpr const char *Name = "array_grade_up";
+};
+
+struct GradeUpFun {
+	using ALIAS = ListGradeUpFun;
+
+	static constexpr const char *Name = "grade_up";
+};
+
+struct ListReverseSortFun {
+	static constexpr const char *Name = "list_reverse_sort";
+	static constexpr const char *Parameters = "list,null_order";
+	static constexpr const char *Description = "Sorts the elements of the list in reverse order.";
+	static constexpr const char *Example = "list_reverse_sort([3, 6, 1, 2])";
+	static constexpr const char *Categories = "list";
+
+	static ScalarFunctionSet GetFunctions();
+};
+
+struct ArrayReverseSortFun {
+	using ALIAS = ListReverseSortFun;
+
+	static constexpr const char *Name = "array_reverse_sort";
+};
+
 struct GenerateSeriesFun {
 	static constexpr const char *Name = "generate_series";
 	static constexpr const char *Parameters = "start,stop,step";

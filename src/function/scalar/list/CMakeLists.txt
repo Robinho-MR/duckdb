@@ -9,7 +9,6 @@ add_library_unity(
   list_reduce.cpp
   list_resize.cpp
   list_select.cpp
-  list_sort.cpp
   list_transform.cpp
   list_zip.cpp)
 set(ALL_OBJECT_FILES

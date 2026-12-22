@@ -46,6 +46,33 @@
         "aliases": ["array_slice"]
     },
     {
+        "name": "list_sort",
+        "parameters": "list,sort_order,null_order",
+        "description": "Sorts the elements of the list.",
+        "example": "list_sort([3, 6, 1, 2])",
+        "categories": ["list"],
+        "type": "scalar_function_set",
+        "aliases": ["array_sort"]
+    },
+    {
+        "name": "list_grade_up",
+        "parameters": "list,sort_order,null_order",
+        "description": "Works like list_sort, but the results are the indexes that correspond to the position in the original list instead of the actual values.",
+        "example": "list_grade_up([3, 6, 1, 2])",
+        "categories": ["list"],
+        "type": "scalar_function_set",
+        "aliases": ["array_grade_up", "grade_up"]
+    },
+    {
+        "name": "list_reverse_sort",
+        "parameters": "list,null_order",
+        "description": "Sorts the elements of the list in reverse order.",
+        "example": "list_reverse_sort([3, 6, 1, 2])",
+        "categories": ["list"],
+        "type": "scalar_function_set",
+        "aliases": ["array_reverse_sort"]
+    },
+    {
         "name": "generate_series",
         "parameters": "start,stop,step",
         "description": "Creates a list of values between `start` and `stop` - the stop parameter is inclusive.",

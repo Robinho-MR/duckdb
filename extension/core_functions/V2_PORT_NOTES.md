@@ -7,9 +7,9 @@ This change moves every function that **cannot** be ported with the API into cor
 left in `extension/core_functions` can be ported with the API of the integration branch `core-functions-v2-deps`. The
 port itself is a follow-up, one directory at a time.
 
-Audit: 299 `functions.json` entries. The first pass (API as of main `bef405e32c2`) moved 99 into core. 73 of them are
-back in the extension, unblocked by the component PRs below, so **26 stay in core**: 13 blocked by missing API calls, 9
-by structural issues, and 4 portable ones that share a source file with a blocked function. 273 are in the extension.
+Audit: 299 `functions.json` entries. The first pass (API as of main `bef405e32c2`) moved 99 into core. 76 of them are
+back in the extension, unblocked by the component PRs below, so **23 stay in core**: 10 blocked by missing API calls, 9
+by structural issues, and 4 portable ones that share a source file with a blocked function. 276 are in the extension.
 
 ## API this port builds on
 
@@ -35,6 +35,7 @@ by structural issues, and 4 portable ones that share a source file with a blocke
 | Robinho-MR/duckdb#652 | `scalar_function_set_argument_integer_rounding` (C++ `SetArgumentIntegerRounding`): `ArgProperties::integer_rounding`, read by `monotone_preimage.cpp` | ceil, floor, trunc |
 | Robinho-MR/duckdb#653 | `scalar_function_stats_replace_with_argument` (C++ `StatsInput::ReplaceWithArgument`): the stats-time `expr_ptr` rewrite | abs (dropped for inputs >= 0); isnan can fold too, through the replacement by a constant still missing |
 | Robinho-MR/duckdb#484 with #492 | No new API: the C++ VARIANT reader/writer and the CUSTOM state layout. Nothing hashes or sorts VARIANT values; duplicates are checked on the VARCHAR keys | variant_group_object |
+| Robinho-MR/duckdb#BOUND_EXPR_PR | `function_bind_create_collation_key` and the `bound_expression` / `bound_expression_executor` handles (C++ `FunctionBindInput::CreateCollationKey`, `BoundExpression`, `BoundExpressionExecutor`): the key the engine sorts a type by (default_collation, NOCASE/ICU, INTERVAL normalization, nested types), run on windows of a vector without copying. A deserialized plan creates the key again under the settings in effect; V2 has no unbind hook for SQL export | list_sort, list_reverse_sort, list_grade_up. Equal elements keep their order through an explicit position tie-break for all three (core's Sort keeps it only while a list's elements fit one vector) |
 
 Splits: `favg` moved out of `avg.cpp` into `aggregate/algebraic/favg.cpp`, and `kahan_sum` out of `sum.cpp` into
 `aggregate/distributive/kahan_sum.cpp` (`avg` and `sum` stay in core). Files split by the first pass so that portable
@@ -45,7 +46,7 @@ histogram finalize shares. Portable but in core because they share a file with a
 `list_distinct`/`list_unique` (`list_aggregates.cpp`, with `list_aggregate`), `histogram_exact` (`histogram.cpp`),
 `count_if` (`sum.cpp`: it is `sum`'s BOOLEAN overload).
 
-## Why the 26 functions stay in core
+## Why the 23 functions stay in core
 
 ### Missing API calls
 
@@ -58,7 +59,6 @@ Each row lists the blocker that is left; a function can have several.
 | **Autoload an extension by setting name** (the value lookup itself works through `Config::TryGetOption`). Not added: `config_get_option_value` would have to autoload and report core's "unrecognized configuration parameter" error with its suggestions instead of `ERROR_INPUT_INVALID` "unknown configuration option", a change of its error contract; a separate autoload call would serve only this function | current_setting |
 | **Filter-prune callback** (perf only) | `^@` / starts_with |
 | **Full engine `VectorType`** (V2 collapses SEQUENCE/FSST/SHREDDED/... to OTHER) | vector_type |
-| **Bind a function by name and execute it on element vectors** (collations: default_collation, NOCASE/ICU, interval normalization; `PUSH_COMBINABLE` would collate the output too) | list_sort, list_reverse_sort, list_grade_up |
 | **Rewrite the call into an arbitrary expression** (`bind_expression`; `ReplaceCall` only forwards a subset of the arguments) | switch (lazy CASE) |
 | **Flag the binder** (`Binder::SetExtractsEmptyMemberName`, checked by the storage manager) | union_extract |
 
