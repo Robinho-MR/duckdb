@@ -583,9 +583,8 @@ TEST_CASE("V2 stats: a stats callback replaces the call with an argument", "[cap
 	// the BIGINT argument does not have the INTEGER return type, and there is no argument 2
 	REQUIRE(g_replace_observed.wrong_type_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
 	REQUIRE(g_replace_observed.out_of_range_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
-	// the result statistics are the argument's: i is never NULL
-	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM t WHERE stats_noop(i, 1) IS NULL") == 0);
-	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM tn WHERE stats_noop(i, 1) IS NULL") == 1);
+	// a NULL argument stays NULL in the replacement: 1 + 3, not three 7s
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT sum(stats_noop(i, 1))::BIGINT FROM tn") == 4);
 
 	// a failing callback replaces nothing and fails the query
 	g_replace_observed = {};
