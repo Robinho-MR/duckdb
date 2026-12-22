@@ -638,6 +638,13 @@ public:
 	/// Parameterless overload of the above.
 	auto CreateType(LogicalTypeId id) const -> LogicalType;
 
+	/// A GEOMETRY or GEOGRAPHY type with the given coordinate reference system, kept as given: unlike `CreateType` and
+	/// `ParseType`, no catalog or extension is asked to identify it, so an unknown one is not refused. An empty `crs`
+	/// gives the type without a coordinate system.
+	/// @param id `LogicalTypeId::GEOMETRY` or `LogicalTypeId::GEOGRAPHY`.
+	/// @param crs The definition, e.g. `EPSG:4326`, PROJJSON or WKT2.
+	auto CreateTypeWithCrs(LogicalTypeId id, std::string_view crs) const -> LogicalType;
+
 	/// Starts composing a type step by step.
 	/// @return A `TypeBuilder` over this factory, for composing a nested type without assembling the parameter vector
 	/// by hand.
@@ -1987,6 +1994,7 @@ enum class LogicalTypeId : uint32_t {
 	HUGEINT = 50,
 	UUID = 54,
 	GEOMETRY = 60,
+	GEOGRAPHY = 61,
 	STRUCT = 100,
 	LIST = 101,
 	MAP = 102,
@@ -2053,6 +2061,11 @@ public:
 	/// @param index Parameter index in [0, GetParamCount()).
 	/// @return An owned name and an owned value. Child types arrive as TYPE values.
 	auto GetParam(idx_t index) const -> TypeParam;
+
+	/// The identifier of the coordinate reference system of a GEOMETRY or GEOGRAPHY type, e.g. `EPSG:4326`; nothing
+	/// without one. `GetParam(0)` gives the full definition. Throws for another kind of type.
+	/// @return A view borrowed from this type, valid until it is destroyed.
+	auto GetCrsIdentifier() const -> std::optional<std::string_view>;
 
 	// Per-kind shorthands over `GetParam` / `GetParamCount`. They do not verify the type's kind: on a type of another
 	// kind they misread that type's parameters or throw, so check the kind first. Names and dictionary entries come
@@ -9943,6 +9956,9 @@ public:
 		/// The expression of a generated column as SQL text, in DuckDB's dialect; nothing for other columns. DuckDB
 		/// does not compute it: declare the column `ColumnValue::REMOTE_GENERATED` in the table built for it.
 		auto GetColumnGenerated(idx_t index) const -> std::optional<std::string_view>;
+		/// The lower-case name of the compression method of a column (`USING COMPRESSION rle` gives `rle`); nothing
+		/// when the column declares none. DuckDB does not apply it to the table.
+		auto GetColumnCompression(idx_t index) const -> std::optional<std::string_view>;
 		/// How many constraints the table has besides `NOT NULL`.
 		auto GetConstraintCount() const -> idx_t;
 		/// A constraint as SQL text, in DuckDB's dialect, e.g. `PRIMARY KEY(id)`. Borrowed, valid only for the call.
@@ -10223,6 +10239,14 @@ public:
 		return *this;
 	}
 
+	/// Declares that the column at `index` has an insert cast: the value a statement writes to it is bound in its own
+	/// type, and `VirtualTableEntry::BindInsertCast` chooses how it becomes a value of the column, e.g. to fill in
+	/// the fields of a `STRUCT` the statement leaves out.
+	auto SetColumnInsertCast(idx_t index) & -> VirtualTableInfo & {
+		insert_cast_columns.push_back(index);
+		return *this;
+	}
+
 	/// Sets the comment of the table.
 	auto SetComment(std::string text) & -> VirtualTableInfo & {
 		comment = std::move(text);
@@ -10295,6 +10319,7 @@ private:
 	std::vector<idx_t> not_null_columns;
 	std::vector<std::pair<idx_t, std::string>> column_defaults;
 	std::vector<std::pair<idx_t, ColumnValue>> column_values;
+	std::vector<idx_t> insert_cast_columns;
 	std::vector<std::string> constraints;
 	std::optional<std::string> comment;
 	std::vector<std::pair<idx_t, std::string>> column_comments;
@@ -10314,6 +10339,7 @@ public:
 	class ScanBindInput;
 	class ModifyBeginInput;
 	class CardinalityInput;
+	class InsertCastInput;
 
 	/// What a statement modifying the rows of a table does.
 	enum class Modification : uint8_t {
@@ -10369,6 +10395,12 @@ public:
 	/// then runs many times. Does nothing unless overridden: the rows reach the `Sink` of the modification.
 	virtual auto PlanModification(ModifyPlanInput &input) -> void;
 
+	/// Binds the value a statement writes to a column declared with `VirtualTableInfo::SetColumnInsertCast`: called
+	/// for each such column an `INSERT`, an `UPDATE ... SET` (not `SET column = DEFAULT`) or the insert action of a
+	/// `MERGE INTO` writes. Without an expression set, the value is cast to the type of the column. Fails the
+	/// statement unless overridden: a table that declares an insert cast implements it.
+	virtual auto BindInsertCast(InsertCastInput &input) -> void;
+
 private:
 	VirtualSchemaEntry &schema;
 
@@ -10417,6 +10449,40 @@ public:
 
 	private:
 		CardinalityInput(void *transaction, void *context);
+	};
+
+	/// What `BindInsertCast` works with. Borrowed, valid only for the call.
+	class InsertCastInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The name the expression set with `SetExpression` refers to the value written by.
+		static constexpr std::string_view INPUT = "__input";
+
+		/// The index of the column written, in the order the columns were added.
+		auto GetColumnIndex() const -> idx_t {
+			return column;
+		}
+		/// An owned copy of the type of the value written, before any cast.
+		auto GetSourceType() const -> LogicalType;
+		/// The default of the column as SQL, if it has one. Borrowed, valid only for the call.
+		auto GetDefault() const -> std::optional<std::string_view>;
+		/// Sets the expression the value of the column is computed with: SQL over `INPUT` alone, e.g.
+		/// `remap_struct(__input, NULL::STRUCT(a INTEGER, b INTEGER), {'a': 'a'}, {'b': 5})`. DuckDB casts the
+		/// result to the type of the column, and fails the statement if the expression does not bind or holds a
+		/// parameter, an aggregate, a window function or a subquery.
+		/// @throws ParserException When the SQL is not a single expression.
+		auto SetExpression(std::string_view sql) -> void;
+
+	private:
+		InsertCastInput(void *info, void *transaction, void *context, idx_t column, void *source_type,
+		                const char *default_sql, idx_t default_sql_length);
+
+		void *info;
+		idx_t column;
+		void *source_type;
+		const char *default_sql;
+		idx_t default_sql_length;
 	};
 
 	/// What `BeginModification` works with. Borrowed, valid only for the call.

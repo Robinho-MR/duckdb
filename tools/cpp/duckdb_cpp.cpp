@@ -1823,9 +1823,27 @@ auto Factory::CreateType(LogicalTypeId id, const std::vector<TypeParam> &params)
 	return detail::HandleFactory::Make<LogicalType>(type);
 }
 
+auto Factory::CreateTypeWithCrs(LogicalTypeId id, std::string_view crs) const -> LogicalType {
+	duckdb_v2_logical_type_handle type = nullptr;
+	CheckedAPICall(duckdb_v2_factory_create_type_with_crs, handle(), static_cast<DUCKDB_V2_LOGICAL_TYPE_ID>(id),
+	               crs.data(), static_cast<idx_t>(crs.size()), &type);
+	return detail::HandleFactory::Make<LogicalType>(type);
+}
+
 //----------------------------------------------------------------------------------------------------------------------
 // Logical Type
 //----------------------------------------------------------------------------------------------------------------------
+
+auto LogicalType::GetCrsIdentifier() const -> std::optional<std::string_view> {
+	const char *identifier = nullptr;
+	idx_t identifier_length = 0;
+	bool present = false;
+	CheckedAPICall(duckdb_v2_logical_type_get_crs_identifier, handle(), &identifier, &identifier_length, &present);
+	if (!present) {
+		return std::nullopt;
+	}
+	return FromStr(identifier, identifier_length);
+}
 
 LogicalType::LogicalType(void *impl) : detail::Handle<LogicalType>(impl) {
 }
@@ -1911,6 +1929,7 @@ DUCKDB_CPP_ASSERT_TYPE_ID(UHUGEINT);
 DUCKDB_CPP_ASSERT_TYPE_ID(HUGEINT);
 DUCKDB_CPP_ASSERT_TYPE_ID(UUID);
 DUCKDB_CPP_ASSERT_TYPE_ID(GEOMETRY);
+DUCKDB_CPP_ASSERT_TYPE_ID(GEOGRAPHY);
 DUCKDB_CPP_ASSERT_TYPE_ID(STRUCT);
 DUCKDB_CPP_ASSERT_TYPE_ID(LIST);
 DUCKDB_CPP_ASSERT_TYPE_ID(MAP);
@@ -10865,6 +10884,17 @@ struct VirtualCatalogAccess {
 		});
 	}
 
+	static void InsertCast(duckdb_v2_vcatalog_insert_cast_info_handle info, duckdb_v2_vcatalog_database_handle,
+	                       duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_entry_handle table,
+	                       duckdb_v2_context_handle context, idx_t column, duckdb_v2_logical_type_handle source_type,
+	                       const char *default_sql, idx_t default_sql_length, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			VirtualTableEntry::InsertCastInput input(info, transaction, context, column, source_type, default_sql,
+			                                         default_sql_length);
+			GetTable(table).BindInsertCast(input);
+		});
+	}
+
 	static void ModifyBegin(duckdb_v2_vcatalog_table_modify_begin_info_handle info, duckdb_v2_vcatalog_database_handle,
 	                        duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_entry_handle table,
 	                        duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
@@ -11019,6 +11049,7 @@ auto VirtualCatalog::CreateInternal(Factory &factory, const std::string &name, A
 	CheckedAPICall(duckdb_v2_vcatalog_set_detach_callback, _h, VirtualCatalogAccess::Detach);
 	CheckedAPICall(duckdb_v2_vcatalog_set_checkpoint_callback, _h, VirtualCatalogAccess::Checkpoint);
 	CheckedAPICall(duckdb_v2_vcatalog_set_database_size_callback, _h, VirtualCatalogAccess::DatabaseSize);
+	CheckedAPICall(duckdb_v2_vcatalog_set_table_insert_cast_callback, _h, VirtualCatalogAccess::InsertCast);
 	return result;
 }
 
@@ -11745,6 +11776,19 @@ auto VirtualSchemaEntry::TableCreateInput::IsColumnNotNull(idx_t index) const ->
 	return not_null;
 }
 
+auto VirtualSchemaEntry::TableCreateInput::GetColumnCompression(idx_t index) const -> std::optional<std::string_view> {
+	const char *name = nullptr;
+	idx_t name_length = 0;
+	bool present = false;
+	CheckedAPICall(duckdb_v2_vcatalog_table_create_get_column_compression,
+	               static_cast<duckdb_v2_vcatalog_table_create_info_handle>(table_info), index, &name, &name_length,
+	               &present);
+	if (!present) {
+		return std::nullopt;
+	}
+	return std::string_view(name, name_length);
+}
+
 auto VirtualSchemaEntry::TableCreateInput::GetColumnGenerated(idx_t index) const -> std::optional<std::string_view> {
 	const char *sql = nullptr;
 	idx_t sql_length = 0;
@@ -11885,6 +11929,9 @@ VirtualTableEntry::VirtualTableEntry(VirtualSchemaEntry &schema_p, const Virtual
 		CheckedAPICall(duckdb_v2_vcatalog_table_builder_set_column_default, builder.handle, column_default.first,
 		               column_default.second.data(), column_default.second.size());
 	}
+	for (auto index : info.insert_cast_columns) {
+		CheckedAPICall(duckdb_v2_vcatalog_table_builder_set_column_insert_cast, builder.handle, index, true);
+	}
 	for (auto &constraint : info.constraints) {
 		CheckedAPICall(duckdb_v2_vcatalog_table_builder_add_constraint, builder.handle, constraint.data(),
 		               constraint.size());
@@ -11974,6 +12021,37 @@ auto VirtualTableEntry::BeginModification(ModifyBeginInput &input) -> std::uniqu
 	default:
 		ThrowNotSupported("Updating rows");
 	}
+}
+
+auto VirtualTableEntry::BindInsertCast(InsertCastInput &input) -> void {
+	throw InvalidInputException("The column " + std::string(GetColumnName(input.GetColumnIndex())) + " of the table " +
+	                            std::string(GetName()) +
+	                            " has an insert cast, but the table does not implement BindInsertCast");
+}
+
+VirtualTableEntry::InsertCastInput::InsertCastInput(void *info, void *transaction, void *context, idx_t column,
+                                                    void *source_type, const char *default_sql,
+                                                    idx_t default_sql_length)
+    : VirtualCatalogInput(transaction, context), info(info), column(column), source_type(source_type),
+      default_sql(default_sql), default_sql_length(default_sql_length) {
+}
+
+auto VirtualTableEntry::InsertCastInput::GetSourceType() const -> LogicalType {
+	duckdb_v2_logical_type_handle owned = nullptr;
+	CheckedAPICall(duckdb_v2_logical_type_copy, static_cast<duckdb_v2_logical_type_handle>(source_type), &owned);
+	return detail::HandleFactory::Make<LogicalType>(owned);
+}
+
+auto VirtualTableEntry::InsertCastInput::GetDefault() const -> std::optional<std::string_view> {
+	if (!default_sql) {
+		return std::nullopt;
+	}
+	return std::string_view(default_sql, default_sql_length);
+}
+
+auto VirtualTableEntry::InsertCastInput::SetExpression(std::string_view sql) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_insert_cast_set_expression,
+	               static_cast<duckdb_v2_vcatalog_insert_cast_info_handle>(info), sql.data(), sql.size());
 }
 
 VirtualTableEntry::ModifyBeginInput::ModifyBeginInput(void *info, void *transaction, void *context)
