@@ -8790,6 +8790,13 @@ public:
 		return *this;
 	}
 
+	/// Sets whether `VirtualSchemaEntry::AlterTable` and `SetComment` validate an alteration against the columns of
+	/// the table themselves, so that their error messages are the ones a user sees. By default, DuckDB refuses an
+	/// alteration that does not apply to the columns of the table before they see it: see
+	/// `duckdb_v2_vcatalog_set_validates_alterations` for the checks it skips. `IF EXISTS` and `IF NOT EXISTS` are
+	/// still resolved by DuckDB.
+	auto SetValidatesAlterations(bool validates) & -> VirtualCatalog &;
+
 private:
 	using AttachFunction = std::unique_ptr<VirtualDatabase> (*)(AttachInput &input);
 

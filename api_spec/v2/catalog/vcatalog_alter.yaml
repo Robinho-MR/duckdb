@@ -183,6 +183,40 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_set_validates_alterations:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Sets whether the table alter callback and the comment callback validate an alteration against the columns of the
+      table themselves, so that their own error messages are the ones a user sees.
+
+      By default, DuckDB refuses an alteration that does not apply to the columns the table find callback handed out,
+      before the callback sees it, with the messages of its own tables: renaming the table to the name of another entry,
+      renaming a column that does not exist or to the name of one that does, adding a column that exists, dropping a
+      column that does not exist or the last column, changing, setting the default of or the `NOT NULL` of a column or a
+      field that does not exist, adding, dropping or renaming a field whose parent is not a struct or that does not
+      exist or already exists, dropping the last field of a struct, and setting the comment of a column that does not
+      exist.
+
+      With validation by the callbacks, DuckDB skips those checks, and the callbacks receive such alterations and must
+      refuse them. DuckDB still resolves the table, refuses alterations of other kinds, and of an entry that is not a
+      table, refuses adding a generated column or a column with a constraint, and changing a type without naming it.
+      `IF EXISTS` and `IF NOT EXISTS` of a column or a field are still resolved: the callback does not see an alteration
+      they make a no-op.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set validation for.
+      validates:
+        type: bool
+        description: Whether the callbacks validate alterations against the columns of the table.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_table_alter_get_kind:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-17"]

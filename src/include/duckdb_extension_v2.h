@@ -2380,6 +2380,8 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_view_builder_set_column_comment)
 	(duckdb_v2_vcatalog_view_builder_handle builder, const char *name, idx_t name_length, const char *comment,
 	 idx_t comment_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_validates_alterations)
+	(duckdb_v2_vcatalog_handle vcatalog, bool validates, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5403,6 +5405,9 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_view_builder_set_column_comment                                                             \
 	duckdb_ext_api.duckdb_v2_vcatalog_view_builder_set_column_comment
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_set_validates_alterations duckdb_ext_api.duckdb_v2_vcatalog_set_validates_alterations
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

@@ -408,6 +408,10 @@ void Comment(duckdb_v2_vcatalog_comment_info_handle info, duckdb_v2_vcatalog_dat
 	}
 	auto &store = *state->store;
 	std::lock_guard<std::mutex> guard(store.lock);
+	if (store.fail_alter) {
+		Fail(err, "the store refused the comment");
+		return;
+	}
 	// The comment the entry has before the statement
 	const char *old = nullptr;
 	idx_t old_length = 0;
@@ -437,7 +441,7 @@ void Comment(duckdb_v2_vcatalog_comment_info_handle info, duckdb_v2_vcatalog_dat
 	BuildTable(context, *state, err);
 }
 
-duckdb_v2_vcatalog_handle MakeVCatalog(duckdb_v2_factory_handle factory, Store &store, bool alterable) {
+duckdb_v2_vcatalog_handle MakeVCatalog(duckdb_v2_factory_handle factory, Store &store, bool alterable, bool validates) {
 	duckdb_v2_vcatalog_handle vcatalog = nullptr;
 	std::string_view name = "valter";
 	REQUIRE(duckdb_v2_vcatalog_create(factory, &vcatalog, nullptr) == DUCKDB_V2_ERROR_NONE);
@@ -453,6 +457,9 @@ duckdb_v2_vcatalog_handle MakeVCatalog(duckdb_v2_factory_handle factory, Store &
 	if (alterable) {
 		REQUIRE(duckdb_v2_vcatalog_set_table_alter_callback(vcatalog, TableAlter, nullptr) == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(duckdb_v2_vcatalog_set_comment_callback(vcatalog, Comment, nullptr) == DUCKDB_V2_ERROR_NONE);
+	}
+	if (validates) {
+		REQUIRE(duckdb_v2_vcatalog_set_validates_alterations(vcatalog, true, nullptr) == DUCKDB_V2_ERROR_NONE);
 	}
 	duckdb_v2_opaque data = {&store, nullptr, nullptr};
 	REQUIRE(duckdb_v2_vcatalog_set_user_data(vcatalog, &data, nullptr) == DUCKDB_V2_ERROR_NONE);
@@ -501,8 +508,9 @@ struct AlterFixture {
 	Store store;
 	EnvFixture fx;
 
-	explicit AlterFixture(bool alterable = true) {
-		auto rc = duckdb_v2_connection_register_vcatalog(fx.conn, MakeVCatalog(fx.factory, store, alterable), nullptr);
+	explicit AlterFixture(bool alterable = true, bool validates = false) {
+		auto rc = duckdb_v2_connection_register_vcatalog(fx.conn, MakeVCatalog(fx.factory, store, alterable, validates),
+		                                                 nullptr);
 		REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(RunSql(fx.conn, "ATTACH 'x' AS db (TYPE valter)") == DUCKDB_V2_ERROR_NONE);
 	}
@@ -622,6 +630,39 @@ TEST_CASE("V2 vcatalog alter: DuckDB checks the columns and fields", "[capi_v2][
 	REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t RENAME COLUMN s.x TO y"), "already exists"));
 	REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t RENAME COLUMN s.q TO r"), "does not have a field"));
 	REQUIRE(f.store.alterations.empty());
+}
+
+TEST_CASE("V2 vcatalog alter: callbacks that validate alterations receive them unchecked", "[capi_v2][vcatalog]") {
+	AlterFixture f(true, true);
+	f.store.struct_type = "STRUCT(x BIGINT, y STRUCT(z BIGINT)[])";
+	auto conn = f.fx.conn;
+	// DuckDB still resolves IF EXISTS and IF NOT EXISTS, and refuses what it does not support
+	REQUIRE(RunSql(conn, "ALTER TABLE db.t ADD COLUMN IF NOT EXISTS a BIGINT") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "ALTER TABLE db.t DROP COLUMN IF EXISTS z") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "ALTER TABLE db.t ADD COLUMN IF NOT EXISTS s.x BIGINT") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "ALTER TABLE db.t DROP COLUMN IF EXISTS s.missing") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t ADD COLUMN g AS (a + 1)"), "generated column"));
+	REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.missing RENAME TO other"), "missing"));
+	REQUIRE(Contains(ErrorText(conn, "COMMENT ON VIEW db.t IS 'x'"), "is of type"));
+	REQUIRE(f.store.alterations.empty());
+
+	// What does not apply to the columns reaches the callbacks, whose errors the user sees
+	f.store.fail_alter = true;
+	const char *statements[] = {
+	    "ALTER TABLE db.t ADD COLUMN a BIGINT",         "ALTER TABLE db.t DROP COLUMN z",
+	    "ALTER TABLE db.t RENAME COLUMN z TO y",        "ALTER TABLE db.t RENAME COLUMN a TO b",
+	    "ALTER TABLE db.t ALTER COLUMN z TYPE INTEGER", "ALTER TABLE db.t ALTER COLUMN z SET DEFAULT 1",
+	    "ALTER TABLE db.t ALTER COLUMN z SET NOT NULL", "ALTER TABLE db.t ALTER COLUMN s.q DROP NOT NULL",
+	    "ALTER TABLE db.t ADD COLUMN s.x BIGINT",       "ALTER TABLE db.t ADD COLUMN a.x BIGINT",
+	    "ALTER TABLE db.t ADD COLUMN s.q.r BIGINT",     "ALTER TABLE db.t DROP COLUMN s.q",
+	    "ALTER TABLE db.t DROP COLUMN s.y.element.z",   "ALTER TABLE db.t RENAME COLUMN s.x TO y",
+	    "ALTER TABLE db.t RENAME COLUMN s.q TO r"};
+	for (auto statement : statements) {
+		INFO(statement);
+		REQUIRE(Contains(ErrorText(conn, statement), "the store refused the alteration"));
+	}
+	REQUIRE(Contains(ErrorText(conn, "COMMENT ON COLUMN db.t.z IS 'x'"), "the store refused the comment"));
+	REQUIRE(duckdb_v2_vcatalog_set_validates_alterations(nullptr, true, nullptr) != DUCKDB_V2_ERROR_NONE);
 }
 
 // Whether the comments of the table and its columns, as DuckDB shows them, are `expected`
