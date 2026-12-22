@@ -1,0 +1,81 @@
+# name: test/sql/multi_file/multi_file_schema_type_value.test
+# description: The "type" of a "schema" definition can be a TYPE value instead of SQL text
+# group: [multi_file]
+
+require parquet
+
+statement ok
+COPY (SELECT 1 AS a, 'x' AS b, 10 AS c) TO '{TEMP_DIR}/schema_type_1.csv'
+
+statement ok
+COPY (SELECT 'y' AS b, 2 AS a) TO '{TEMP_DIR}/schema_type_2.csv'
+
+# a TYPE reads as its SQL text does
+query III
+SELECT * FROM read_csv('{TEMP_DIR}/schema_type_*.csv', schema=map {
+	'a': {name: 'id', type: get_type(NULL::BIGINT), default_value: NULL},
+	'b': {name: 'label', type: get_type(NULL::VARCHAR), default_value: NULL},
+	'c': {name: 'extra', type: get_type(NULL::INTEGER), default_value: 42}
+}) ORDER BY id
+----
+1	x	10
+2	y	42
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM read_csv('{TEMP_DIR}/schema_type_*.csv', schema=map {
+	'a': {name: 'id', type: get_type(NULL::DECIMAL(9, 2)), default_value: NULL},
+	'b': {name: 'label', type: get_type(NULL::VARCHAR), default_value: NULL}
+}))
+----
+id	DECIMAL(9,2)
+label	VARCHAR
+
+# nested types and parameterized types, by field id
+statement ok
+COPY (SELECT {'x y': 1, 'z': [2, 3]} AS s, 'POINT (1 2)'::GEOMETRY('OGC:CRS83') AS g)
+TO '{TEMP_DIR}/schema_type.parquet' (FIELD_IDS {s: {__duckdb_field_id: 1, 'x y': 2, z: {__duckdb_field_id: 3, element: 4}}, g: 5})
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM read_parquet('{TEMP_DIR}/schema_type.parquet', schema=map {
+	1: {name: 's', type: get_type(NULL::STRUCT("x y" BIGINT, z INTEGER[])), default_value: NULL},
+	5: {name: 'g', type: get_type(NULL::GEOMETRY('OGC:CRS83')), default_value: NULL}
+}))
+----
+s	STRUCT("x y" BIGINT, z INTEGER[])
+g	GEOMETRY('OGC:CRS83')
+
+query II
+SELECT s, st_crs(g) FROM read_parquet('{TEMP_DIR}/schema_type.parquet', schema=map {
+	1: {name: 's', type: get_type(NULL::STRUCT("x y" BIGINT, z INTEGER[])), default_value: NULL},
+	5: {name: 'g', type: get_type(NULL::GEOMETRY('OGC:CRS83')), default_value: NULL}
+})
+----
+{'x y': 1, 'z': [2, 3]}	OGC:CRS83
+
+statement error
+SELECT * FROM read_csv('{TEMP_DIR}/schema_type_*.csv', schema=map {
+	'a': {name: 'id', type: 42, default_value: NULL}
+})
+----
+Invalid Input Error: 'schema' expects the 'type' field to be of type VARCHAR or TYPE, not INTEGER
+
+statement error
+SELECT * FROM read_csv('{TEMP_DIR}/schema_type_*.csv', schema=map {
+	'a': {name: 'id', type: NULL::TYPE, default_value: NULL}
+})
+----
+Binder Error: 'schema' 'type' cannot be NULL
+
+statement error
+SELECT * FROM read_csv('{TEMP_DIR}/schema_type_*.csv', schema=map {
+	'a': {name: 'id', type: NULL::VARCHAR, default_value: NULL}
+})
+----
+Binder Error: 'schema' 'type' cannot be NULL
+
+statement error
+SELECT * FROM read_csv('{TEMP_DIR}/schema_type_*.csv', schema=map {
+	'a': {name: 'id', type: get_type(NULL::BIGINT), default_value: 'not a number'}
+})
+----
+Binder Error: Unable to cast 'schema' default_value "not a number" to BIGINT
