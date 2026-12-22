@@ -58,6 +58,7 @@ void ListKeysExec(ScalarFunction::ExecInput &input) {
 	const auto list_view = lists.GetView();
 	const auto window_view = input.GetArg(1).GetView();
 	auto result = input.GetResult();
+	result.SetSize(input.GetRowCount());
 	std::vector<LogicalType> scratch_types;
 	scratch_types.push_back(std::move(key_type));
 	DataChunk scratch(factory, scratch_types);
@@ -89,7 +90,7 @@ void ListKeysExec(ScalarFunction::ExecInput &input) {
 
 void Register(Connection &conn) {
 	auto &factory = conn.GetFactory();
-	const auto any = factory.ParseType("ANY");
+	const auto any = factory.CreateType(LogicalTypeId::ANY);
 	auto key = ScalarFunction::Create(factory);
 	key.SetName("cpp_key").SetResolveTypesCallback(KeyResolveTypes).SetBindCallback(KeyBind);
 	key.SetInitCallback(KeyInit).SetExecCallback(KeyExec);
@@ -198,7 +199,7 @@ TEST_CASE("Stable C++API: bound expressions copy and compare", "[cpp_api]") {
 		result.Reference(input.GetArg(0));
 	});
 	any_key.SetBindCallback([](ScalarFunction::BindInput &input) {
-		input.CreateCollationKey(input.GetContext().GetFactory().ParseType("ANY"));
+		input.CreateCollationKey(input.GetContext().GetFactory().CreateType(LogicalTypeId::ANY));
 	});
 	any_key.GetSignature().AddParameter("x", factory.ParseType("VARCHAR")).SetReturnType(factory.ParseType("VARCHAR"));
 	conn.Register(any_key);
