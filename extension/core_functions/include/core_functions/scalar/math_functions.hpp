@@ -15,6 +15,22 @@
 
 namespace duckdb {
 
+struct AbsOperatorFun {
+	static constexpr const char *Name = "@";
+	static constexpr const char *Parameters = "x";
+	static constexpr const char *Description = "Absolute value";
+	static constexpr const char *Example = "abs(-17.4)";
+	static constexpr const char *Categories = "";
+
+	static ScalarFunctionSet GetFunctions();
+};
+
+struct AbsFun {
+	using ALIAS = AbsOperatorFun;
+
+	static constexpr const char *Name = "abs";
+};
+
 struct PowOperatorFun {
 	static constexpr const char *Name = "**";
 	static constexpr const char *Parameters = "x,y";
@@ -129,6 +145,22 @@ struct CbrtFun {
 	static ScalarFunction GetFunction();
 };
 
+struct CeilFun {
+	static constexpr const char *Name = "ceil";
+	static constexpr const char *Parameters = "x";
+	static constexpr const char *Description = "Rounds the number up";
+	static constexpr const char *Example = "ceil(17.4)";
+	static constexpr const char *Categories = "";
+
+	static ScalarFunctionSet GetFunctions();
+};
+
+struct CeilingFun {
+	using ALIAS = CeilFun;
+
+	static constexpr const char *Name = "ceiling";
+};
+
 struct CosFun {
 	static constexpr const char *Name = "cos";
 	static constexpr const char *Parameters = "x";
@@ -177,6 +209,16 @@ struct ExpFun {
 	static constexpr const char *Categories = "";
 
 	static ScalarFunction GetFunction();
+};
+
+struct FloorFun {
+	static constexpr const char *Name = "floor";
+	static constexpr const char *Parameters = "x";
+	static constexpr const char *Description = "Rounds the number down";
+	static constexpr const char *Example = "floor(17.4)";
+	static constexpr const char *Categories = "";
+
+	static ScalarFunctionSet GetFunctions();
 };
 
 struct IsFiniteFun {
@@ -331,6 +373,32 @@ struct RadiansFun {
 	static ScalarFunction GetFunction();
 };
 
+struct RoundFun {
+	static constexpr const char *Name = "round";
+	static constexpr const char *Parameters = "x,precision";
+	static constexpr const char *Description = "Rounds x to s decimal places";
+	static constexpr const char *Example = "round(42.4332, 2)";
+	static constexpr const char *Categories = "";
+
+	static ScalarFunctionSet GetFunctions();
+};
+
+struct RoundEvenFun {
+	static constexpr const char *Name = "round_even";
+	static constexpr const char *Parameters = "x,precision";
+	static constexpr const char *Description = "Rounds x to s decimal places, rounding halfway cases to the nearest even digit";
+	static constexpr const char *Example = "round_even(24.5, 0)";
+	static constexpr const char *Categories = "";
+
+	static ScalarFunctionSet GetFunctions();
+};
+
+struct RoundbankersFun {
+	using ALIAS = RoundEvenFun;
+
+	static constexpr const char *Name = "roundbankers";
+};
+
 struct SignFun {
 	static constexpr const char *Name = "sign";
 	static constexpr const char *Parameters = "x";
@@ -379,6 +447,16 @@ struct TanFun {
 	static constexpr const char *Categories = "";
 
 	static ScalarFunction GetFunction();
+};
+
+struct TruncFun {
+	static constexpr const char *Name = "trunc";
+	static constexpr const char *Parameters = "x,precision";
+	static constexpr const char *Description = "Truncates the number";
+	static constexpr const char *Example = "trunc(17.4)";
+	static constexpr const char *Categories = "";
+
+	static ScalarFunctionSet GetFunctions();
 };
 
 struct CoshFun {

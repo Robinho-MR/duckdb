@@ -4,6 +4,7 @@ add_library_unity(
   binning.cpp
   cast_to_type.cpp
   can_implicitly_cast.cpp
+  is_histogram_other_bin.cpp
   least.cpp
   replace_type.cpp
   stats.cpp

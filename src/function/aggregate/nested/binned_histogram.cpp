@@ -1,6 +1,5 @@
 #include "duckdb/function/aggregate/histogram_helpers.hpp"
 #include "duckdb/function/aggregate/nested_functions.hpp"
-#include "duckdb/function/scalar/generic_functions.hpp"
 #include "duckdb/common/algorithm.hpp"
 #include "duckdb/common/arena_containers/arena_vector.hpp"
 #include "duckdb/common/smaller_binary.hpp"
@@ -246,30 +245,6 @@ Value OtherBucketValue(const LogicalType &type) {
 	}
 }
 
-void IsHistogramOtherBinFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &input_type = args.data[0].GetType();
-	if (!SupportsOtherBucket(input_type)) {
-		result.Reference(Value::BOOLEAN(false), count_t(args.size()));
-		return;
-	}
-	auto v = OtherBucketValue(input_type);
-	Vector ref(v, count_t(args.size()));
-	VectorOperations::NotDistinctFrom(args.data[0], ref, result);
-
-	// Set NULL if input is NULL.
-	UnifiedVectorFormat input_data;
-	args.data[0].ToUnifiedFormat(input_data);
-	if (!input_data.validity.CannotHaveNull()) {
-		auto &result_validity = FlatVector::ValidityMutable(result);
-		for (idx_t idx = 0; idx < args.size(); ++idx) {
-			auto input_idx = input_data.sel->get_index(idx);
-			if (!input_data.validity.RowIsValid(input_idx)) {
-				result_validity.SetInvalid(idx);
-			}
-		}
-	}
-}
-
 template <class OP, class T>
 void HistogramBinFinalizeFunction(Vector &state_vector, AggregateFinalizeInputData &, Vector &result, idx_t count,
                                   idx_t offset) {
@@ -433,12 +408,6 @@ AggregateFunction HistogramExactFun::GetFunction() {
 	    .AddParameter("arg", LogicalType::TEMPLATE("T"))
 	    .AddParameter("bins", LogicalType::LIST(LogicalType::TEMPLATE("T")));
 	return function;
-}
-
-ScalarFunction IsHistogramOtherBinFun::GetFunction() {
-	ScalarFunction fun("is_histogram_other_bin", {}, LogicalType::BOOLEAN, IsHistogramOtherBinFunction);
-	fun.GetSignature().AddParameter("val", LogicalType::ANY);
-	return fun;
 }
 
 } // namespace duckdb

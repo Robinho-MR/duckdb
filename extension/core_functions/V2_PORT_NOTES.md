@@ -7,9 +7,9 @@ This change moves every function that **cannot** be ported with the API into cor
 left in `extension/core_functions` can be ported with the API of the integration branch `core-functions-v2-deps`. The
 port itself is a follow-up, one directory at a time.
 
-Audit: 299 `functions.json` entries. The first pass (API as of main `bef405e32c2`) moved 99 into core. 65 of them are
-back in the extension, unblocked by the component PRs below, so **34 stay in core**: 20 blocked by missing API calls, 9
-by structural issues, and 5 portable ones that share a source file with a blocked function. 265 are in the extension.
+Audit: 299 `functions.json` entries. The first pass (API as of main `bef405e32c2`) moved 99 into core. 73 of them are
+back in the extension, unblocked by the component PRs below, so **26 stay in core**: 13 blocked by missing API calls, 9
+by structural issues, and 4 portable ones that share a source file with a blocked function. 273 are in the extension.
 
 ## API this port builds on
 
@@ -31,17 +31,21 @@ by structural issues, and 5 portable ones that share a source file with a blocke
 | Robinho-MR/duckdb#574 | `context_get_query_text`, `context_get_transaction_id`, `context_get_default_database`, `context_get_search_path` (`SEARCH_PATH_DEFAULT` / `_SET` / `_FULL`); C++ `Context::GetQueryText` / `GetTransactionId` / `GetDefaultDatabase` / `GetSearchPath` | current_query, current_schema, current_schemas, current_database, in_search_path, txid_current |
 | Robinho-MR/duckdb#575 | `scalar_function_bind_replace_with_constant` / `_replace_with_cast` (C++ `BindInput::ReplaceWithConstant` / `ReplaceWithCast`): the call folds to a constant or becomes a cast of an argument. can_cast_implicitly reads the cost through the existing `cast_get_implicit_cast_cost` | typeof, get_type, can_cast_implicitly, cast_to_type |
 | Robinho-MR/duckdb#576 | No C API: C++ `Factory::CreateCommonType` over `factory_create_common_type` | (least, greatest: already back, now without a raw C call) |
+| WILDCARD_PR | `factory_create_wildcard_type` (C++ `Factory::CreateWildcardType`): a bare DECIMAL/STRUCT/TUPLE/UNION parameter that resolves to the argument's type, as core's bare-id signatures; an integer argument resolves to DECIMAL(w,0) | with the two below: `@`/abs, ceil, floor, trunc, round, round_even (DECIMAL overloads) |
+| ROUNDING_PR | `scalar_function_set_argument_integer_rounding` (C++ `SetArgumentIntegerRounding`): `ArgProperties::integer_rounding`, read by `monotone_preimage.cpp` | ceil, floor, trunc |
+| STATS_REPLACE_PR | `scalar_function_stats_replace_with_argument` (C++ `StatsInput::ReplaceWithArgument`): the stats-time `expr_ptr` rewrite | abs (dropped for inputs >= 0); isnan can fold too, through the replacement by a constant still missing |
+| Robinho-MR/duckdb#484 with #492 | No new API: the C++ VARIANT reader/writer and the CUSTOM state layout. Nothing hashes or sorts VARIANT values; duplicates are checked on the VARCHAR keys | variant_group_object |
 
 Splits: `favg` moved out of `avg.cpp` into `aggregate/algebraic/favg.cpp`, and `kahan_sum` out of `sum.cpp` into
 `aggregate/distributive/kahan_sum.cpp` (`avg` and `sum` stay in core). Files split by the first pass so that portable
-code stays in the extension: `math/numeric.cpp` (abs/ceil/floor/trunc/round/round_even moved to
-`src/function/scalar/math/numeric_rounding.cpp`). `generic/system_functions.cpp` and `generic/type_functions.cpp` are
-whole again in the extension, as on main. Portable but in core because they share a file
-with a blocked function: `list_distinct`/`list_unique` (`list_aggregates.cpp`, with `list_aggregate`),
-`is_histogram_other_bin` (`binned_histogram.cpp`, with `histogram`), `histogram_exact` (`histogram.cpp`), `count_if`
-(`sum.cpp`: it is `sum`'s BOOLEAN overload).
+code stays in the extension: `math/numeric.cpp`, `generic/system_functions.cpp` and `generic/type_functions.cpp` are
+whole again in the extension, as on main. `is_histogram_other_bin` moved out of `binned_histogram.cpp` (which stays in
+core with `histogram`) into `scalar/generic/is_histogram_other_bin.cpp`, with a copy of the two "other bin" helpers the
+histogram finalize shares. Portable but in core because they share a file with a blocked function:
+`list_distinct`/`list_unique` (`list_aggregates.cpp`, with `list_aggregate`), `histogram_exact` (`histogram.cpp`),
+`count_if` (`sum.cpp`: it is `sum`'s BOOLEAN overload).
 
-## Why the 34 functions stay in core
+## Why the 26 functions stay in core
 
 ### Missing API calls
 
@@ -49,10 +53,7 @@ Each row lists the blocker that is left; a function can have several.
 
 | Missing call / capability | Functions |
 | --- | --- |
-| **Sort keys and hashes of VARIANT values** (V2 vectors expose no VARIANT children) and the engine's list-segment state machinery | variant_group_object |
-| **Generic DECIMAL parameter type** (DECIMAL without width/scale; an ANY overload has cast score 5 and captures every non-exact type, which changes overload resolution) | `@`/abs, ceil, floor, trunc, round, round_even, sum/avg/sum_no_overflow (DECIMAL overloads) |
-| **`integer_rounding` argument property** (`RoundsToInteger`, read by `monotone_preimage.cpp`) | ceil, floor, trunc |
-| **Stats callback can't rewrite the expression** (`expr_ptr`) | abs (dropped for inputs >= 0); isnan stays in the extension but loses its fold-to-false |
+| **Swap the aggregate implementation from statistics** (`ReplaceImplementation`: statistics propagation installs the int64 accumulator of `sum_no_overflow`) and the binder's decimal width limit. The generic DECIMAL parameter they also needed is in (WILDCARD_PR); not re-audited further this round | sum/avg/sum_no_overflow |
 | **Schema-qualified `ReplaceCall`** (today it only resolves names in the function's own schema) and zero-copy VARCHAR<->BLOB (no heap-reference API; `regex_range_filter.cpp` inserts `encode()` automatically) | encode, decode |
 | **Autoload an extension by setting name** (the value lookup itself works through `Config::TryGetOption`). Not added: `config_get_option_value` would have to autoload and report core's "unrecognized configuration parameter" error with its suggestions instead of `ERROR_INPUT_INVALID` "unknown configuration option", a change of its error contract; a separate autoload call would serve only this function | current_setting |
 | **Filter-prune callback** (perf only) | `^@` / starts_with |
@@ -60,9 +61,6 @@ Each row lists the blocker that is left; a function can have several.
 | **Bind a function by name and execute it on element vectors** (collations: default_collation, NOCASE/ICU, interval normalization; `PUSH_COMBINABLE` would collate the output too) | list_sort, list_reverse_sort, list_grade_up |
 | **Rewrite the call into an arbitrary expression** (`bind_expression`; `ReplaceCall` only forwards a subset of the arguments) | switch (lazy CASE) |
 | **Flag the binder** (`Binder::SetExtractsEmptyMemberName`, checked by the storage manager) | union_extract |
-
-Not pursued as component PRs (yet): the generic DECIMAL parameter unblocks a function only together with another
-missing call (stats rewrite, `integer_rounding`), so on its own it moves nothing back.
 
 ### Structural (needs a design change, not just a new call)
 
@@ -98,6 +96,8 @@ missing call (stats rewrite, `integer_rounding`), so on its own it moves nothing
   quantile tree vendors `MergeSortTree`. lttb keeps its points in an arena-backed list (#529) instead of
   `ListSegmentFunctions`. Exported states must record the same constants as core's (the quantile list, the separator,
   `n`), or old states no longer read back.
+- **variant_group_object** keeps one owned value per row in its state, slower than core's list segments and not
+  counted against the memory limit. Its exported state stays `LIST(STRUCT(key, VARIANT))`, as core's.
 - **Sort keys and hashes** (arg_min/arg_max, approx_top_k, approx_count_distinct, list, least/greatest): the C++
   helpers make one C call per row and value, slower than the engine's vectorized `CreateSortKeyHelpers` and
   `VectorOperations::Hash`. least/greatest also compute the common type (`Factory::CreateCommonType`) and cast in

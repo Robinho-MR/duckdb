@@ -4,10 +4,8 @@
 #include "duckdb/function/aggregate/algebraic_functions.hpp"
 #include "duckdb/function/aggregate/holistic_functions.hpp"
 #include "duckdb/function/aggregate/nested_functions.hpp"
-#include "duckdb/function/aggregate/variant_functions.hpp"
 #include "duckdb/function/scalar/blob_functions.hpp"
 #include "duckdb/function/scalar/debug_functions.hpp"
-#include "duckdb/function/scalar/math_functions.hpp"
 #include "duckdb/function/scalar/union_functions.hpp"
 #include "duckdb/function/scalar/compressed_materialization_functions.hpp"
 #include "duckdb/function/scalar/date_functions.hpp"
@@ -107,7 +105,6 @@ static const StaticFunctionDefinition function[] = {
 	DUCKDB_SCALAR_FUNCTION(OperatorEqualFun),
 	DUCKDB_SCALAR_FUNCTION(OperatorGreaterThanFun),
 	DUCKDB_SCALAR_FUNCTION(OperatorGreaterThanEqualsFun),
-	DUCKDB_SCALAR_FUNCTION_SET(AbsOperatorFun),
 	DUCKDB_SCALAR_FUNCTION(IsDistinctFromFun),
 	DUCKDB_SCALAR_FUNCTION(IsNotDistinctFromFun),
 	DUCKDB_SCALAR_FUNCTION(StartsWithOperatorFun),
@@ -142,7 +139,6 @@ static const StaticFunctionDefinition function[] = {
 	DUCKDB_SCALAR_FUNCTION(TableFilterPrefixRangeFun),
 	DUCKDB_SCALAR_FUNCTION(TableFilterSelectivityOptionalFun),
 	DUCKDB_SCALAR_FUNCTION(TryRethrowFun),
-	DUCKDB_SCALAR_FUNCTION_SET_ALIAS(AbsFun),
 	DUCKDB_SCALAR_FUNCTION_SET_ALIAS(AddFun),
 	DUCKDB_SCALAR_FUNCTION_ALIAS(AggregateFun),
 	DUCKDB_SCALAR_FUNCTION(AliasFun),
@@ -175,8 +171,6 @@ static const StaticFunctionDefinition function[] = {
 	DUCKDB_SCALAR_FUNCTION_ALIAS(ArrayZipFun),
 	DUCKDB_AGGREGATE_FUNCTION_SET(AvgFun),
 	DUCKDB_SCALAR_FUNCTION_SET(BitLengthFun),
-	DUCKDB_SCALAR_FUNCTION_SET(CeilFun),
-	DUCKDB_SCALAR_FUNCTION_SET_ALIAS(CeilingFun),
 	DUCKDB_SCALAR_FUNCTION_SET_ALIAS(CharLengthFun),
 	DUCKDB_SCALAR_FUNCTION_SET_ALIAS(CharacterLengthFun),
 	DUCKDB_SCALAR_FUNCTION(CombineFun),
@@ -211,7 +205,6 @@ static const StaticFunctionDefinition function[] = {
 	DUCKDB_SCALAR_FUNCTION(FinalizeFun),
 	DUCKDB_AGGREGATE_FUNCTION_SET(FirstFun),
 	DUCKDB_WINDOW_FUNCTION(FirstValueFun),
-	DUCKDB_SCALAR_FUNCTION_SET(FloorFun),
 	DUCKDB_SCALAR_FUNCTION_SET(FmodFun),
 	DUCKDB_SCALAR_FUNCTION(GetVariableFun),
 	DUCKDB_SCALAR_FUNCTION_SET_ALIAS(GradeUpFun),
@@ -223,7 +216,6 @@ static const StaticFunctionDefinition function[] = {
 	DUCKDB_SCALAR_FUNCTION(IlikeEscapeFun),
 	DUCKDB_SCALAR_FUNCTION(IndexKeyFun),
 	DUCKDB_SCALAR_FUNCTION(InvokeFun),
-	DUCKDB_SCALAR_FUNCTION(IsHistogramOtherBinFun),
 	DUCKDB_WINDOW_FUNCTION(LagFun),
 	DUCKDB_AGGREGATE_FUNCTION_SET(LastFun),
 	DUCKDB_WINDOW_FUNCTION(LastValueFun),
@@ -291,9 +283,6 @@ static const StaticFunctionDefinition function[] = {
 	DUCKDB_SCALAR_FUNCTION_SET(RegexpReplaceFun),
 	DUCKDB_SCALAR_FUNCTION_SET_ALIAS(RegexpSplitToArrayFun),
 	DUCKDB_SCALAR_FUNCTION(RemapStructFun),
-	DUCKDB_SCALAR_FUNCTION_SET(RoundFun),
-	DUCKDB_SCALAR_FUNCTION_SET(RoundEvenFun),
-	DUCKDB_SCALAR_FUNCTION_SET_ALIAS(RoundbankersFun),
 	DUCKDB_SCALAR_FUNCTION(RowFun),
 	DUCKDB_WINDOW_FUNCTION(RowNumberFun),
 	DUCKDB_SCALAR_FUNCTION_SET(SetvalFun),
@@ -337,7 +326,6 @@ static const StaticFunctionDefinition function[] = {
 	DUCKDB_AGGREGATE_FUNCTION_SET(SumNoOverflowFun),
 	DUCKDB_SCALAR_FUNCTION_SET(SwitchFun),
 	DUCKDB_SCALAR_FUNCTION_SET(ToAggregateStateFun),
-	DUCKDB_SCALAR_FUNCTION_SET(TruncFun),
 	DUCKDB_SCALAR_FUNCTION_SET(TryStrpTimeFun),
 	DUCKDB_SCALAR_FUNCTION_ALIAS(UcaseFun),
 	DUCKDB_SCALAR_FUNCTION(UnionExtractFun),
@@ -348,7 +336,6 @@ static const StaticFunctionDefinition function[] = {
 	DUCKDB_SCALAR_FUNCTION_SET(VariantExistsFun),
 	DUCKDB_SCALAR_FUNCTION_SET(VariantExtractFun),
 	DUCKDB_SCALAR_FUNCTION_SET(VariantExtractStringFun),
-	DUCKDB_AGGREGATE_FUNCTION(VariantGroupObjectFun),
 	DUCKDB_SCALAR_FUNCTION_SET(VariantKeysFun),
 	DUCKDB_SCALAR_FUNCTION(VariantNormalizeFun),
 	DUCKDB_SCALAR_FUNCTION(VariantStructureFun),

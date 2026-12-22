@@ -4,6 +4,7 @@
 #include "core_functions/aggregate/holistic_functions.hpp"
 #include "core_functions/aggregate/nested_functions.hpp"
 #include "core_functions/aggregate/regression_functions.hpp"
+#include "core_functions/aggregate/variant_functions.hpp"
 #include "core_functions/scalar/bit_functions.hpp"
 #include "core_functions/scalar/blob_functions.hpp"
 #include "core_functions/scalar/date_functions.hpp"
@@ -57,8 +58,10 @@ static const StaticFunctionDefinition core_functions[] = {
 	DUCKDB_SCALAR_FUNCTION_SET_ALIAS(ListCosineDistanceFunAlias),
 	DUCKDB_SCALAR_FUNCTION_ALIAS(ListHasAllFunAlias2),
 	DUCKDB_SCALAR_FUNCTION_SET(RightShiftFun),
+	DUCKDB_SCALAR_FUNCTION_SET(AbsOperatorFun),
 	DUCKDB_SCALAR_FUNCTION_ALIAS(ListHasAllFunAlias),
 	DUCKDB_SCALAR_FUNCTION_ALIAS(PowOperatorFunAlias),
+	DUCKDB_SCALAR_FUNCTION_SET_ALIAS(AbsFun),
 	DUCKDB_SCALAR_FUNCTION(AcosFun),
 	DUCKDB_SCALAR_FUNCTION(AcoshFun),
 	DUCKDB_SCALAR_FUNCTION_SET(AgeFun),
@@ -110,6 +113,8 @@ static const StaticFunctionDefinition core_functions[] = {
 	DUCKDB_SCALAR_FUNCTION(CardinalityFun),
 	DUCKDB_SCALAR_FUNCTION(CastToTypeFun),
 	DUCKDB_SCALAR_FUNCTION(CbrtFun),
+	DUCKDB_SCALAR_FUNCTION_SET(CeilFun),
+	DUCKDB_SCALAR_FUNCTION_SET_ALIAS(CeilingFun),
 	DUCKDB_SCALAR_FUNCTION_SET(CenturyFun),
 	DUCKDB_SCALAR_FUNCTION(ChrFun),
 	DUCKDB_AGGREGATE_FUNCTION(CorrFun),
@@ -156,6 +161,7 @@ static const StaticFunctionDefinition core_functions[] = {
 	DUCKDB_SCALAR_FUNCTION_ALIAS(FactorialFun),
 	DUCKDB_AGGREGATE_FUNCTION(FAvgFun),
 	DUCKDB_SCALAR_FUNCTION(ListFlattenFun),
+	DUCKDB_SCALAR_FUNCTION_SET(FloorFun),
 	DUCKDB_SCALAR_FUNCTION(FormatFun),
 	DUCKDB_SCALAR_FUNCTION(FormatreadabledecimalsizeFun),
 	DUCKDB_SCALAR_FUNCTION_ALIAS(FormatreadablesizeFun),
@@ -179,6 +185,7 @@ static const StaticFunctionDefinition core_functions[] = {
 	DUCKDB_SCALAR_FUNCTION_SET(HoursFun),
 	DUCKDB_SCALAR_FUNCTION(InSearchPathFun),
 	DUCKDB_SCALAR_FUNCTION(InstrFun),
+	DUCKDB_SCALAR_FUNCTION(IsHistogramOtherBinFun),
 	DUCKDB_SCALAR_FUNCTION_SET(IsFiniteFun),
 	DUCKDB_SCALAR_FUNCTION_SET(IsInfiniteFun),
 	DUCKDB_SCALAR_FUNCTION_SET(IsNanFun),
@@ -284,6 +291,9 @@ static const StaticFunctionDefinition core_functions[] = {
 	DUCKDB_SCALAR_FUNCTION(ReverseFun),
 	DUCKDB_SCALAR_FUNCTION(RightFun),
 	DUCKDB_SCALAR_FUNCTION(RightGraphemeFun),
+	DUCKDB_SCALAR_FUNCTION_SET(RoundFun),
+	DUCKDB_SCALAR_FUNCTION_SET(RoundEvenFun),
+	DUCKDB_SCALAR_FUNCTION_SET_ALIAS(RoundbankersFun),
 	DUCKDB_SCALAR_FUNCTION(RpadFun),
 	DUCKDB_SCALAR_FUNCTION_SET(RtrimFun),
 	DUCKDB_SCALAR_FUNCTION_SET(SecondsFun),
@@ -336,6 +346,7 @@ static const StaticFunctionDefinition core_functions[] = {
 	DUCKDB_SCALAR_FUNCTION_ALIAS(TransactionTimestampFun),
 	DUCKDB_SCALAR_FUNCTION(TranslateFun),
 	DUCKDB_SCALAR_FUNCTION_SET(TrimFun),
+	DUCKDB_SCALAR_FUNCTION_SET(TruncFun),
 	DUCKDB_SCALAR_FUNCTION(CurrentTransactionIdFun),
 	DUCKDB_SCALAR_FUNCTION(TypeOfFun),
 	DUCKDB_SCALAR_FUNCTION(UnbinFun),
@@ -354,6 +365,7 @@ static const StaticFunctionDefinition core_functions[] = {
 	DUCKDB_AGGREGATE_FUNCTION(VarPopFun),
 	DUCKDB_AGGREGATE_FUNCTION(VarSampFun),
 	DUCKDB_AGGREGATE_FUNCTION_ALIAS(VarianceFun),
+	DUCKDB_AGGREGATE_FUNCTION(VariantGroupObjectFun),
 	DUCKDB_SCALAR_FUNCTION(VersionFun),
 	DUCKDB_SCALAR_FUNCTION_SET(WeekFun),
 	DUCKDB_SCALAR_FUNCTION_SET(WeekDayFun),

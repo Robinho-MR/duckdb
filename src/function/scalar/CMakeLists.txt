@@ -1,5 +1,4 @@
 add_subdirectory(union)
-add_subdirectory(math)
 add_subdirectory(debug)
 add_subdirectory(blob)
 add_subdirectory(comparison)

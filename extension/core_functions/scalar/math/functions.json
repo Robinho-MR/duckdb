@@ -1,5 +1,14 @@
 [
     {
+        "name": "@",
+        "parameters": "x",
+        "description": "Absolute value",
+        "example": "abs(-17.4)",
+        "type": "scalar_function_set",
+        "struct": "AbsOperatorFun",
+        "aliases": ["abs"]
+    },
+    {
         "name": "**",
         "parameters": "x,y",
         "description": "Computes x to the power of y",
@@ -67,6 +76,14 @@
         "type": "scalar_function"
     },
     {
+        "name": "ceil",
+        "parameters": "x",
+        "description": "Rounds the number up",
+        "example": "ceil(17.4)",
+        "type": "scalar_function_set",
+        "aliases": ["ceiling"]
+    },
+    {
         "name": "cos",
         "parameters": "x",
         "description": "Computes the cos of x",
@@ -100,6 +117,13 @@
         "description": "Computes e to the power of x",
         "example": "exp(1)",
         "type": "scalar_function"
+    },
+    {
+        "name": "floor",
+        "parameters": "x",
+        "description": "Rounds the number down",
+        "example": "floor(17.4)",
+        "type": "scalar_function_set"
     },
     {
         "name": "isfinite",
@@ -206,6 +230,21 @@
         "type": "scalar_function"
     },
     {
+        "name": "round",
+        "parameters": "x,precision",
+        "description": "Rounds x to s decimal places",
+        "example": "round(42.4332, 2)",
+        "type": "scalar_function_set"
+    },
+    {
+        "name": "round_even",
+        "parameters": "x,precision",
+        "description": "Rounds x to s decimal places, rounding halfway cases to the nearest even digit",
+        "example": "round_even(24.5, 0)",
+        "type": "scalar_function_set",
+        "aliases": ["roundbankers"]
+    },
+    {
         "name": "sign",
         "parameters": "x",
         "description": "Returns the sign of x as -1, 0 or 1",
@@ -240,6 +279,13 @@
         "description": "Computes the tan of x",
         "example": "tan(90)",
         "type": "scalar_function"
+    },
+    {
+        "name": "trunc",
+        "parameters": "x,precision",
+        "description": "Truncates the number",
+        "example": "trunc(17.4)",
+        "type": "scalar_function_set"
     },
     {
         "name": "cosh",
