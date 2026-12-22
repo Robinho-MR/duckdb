@@ -8996,6 +8996,7 @@ public:
 	class TableDropInput;
 	class ViewDropInput;
 	class TableAlterInput;
+	class CommentInput;
 
 	/// What an `ALTER TABLE` does.
 	enum class Alteration : uint8_t {
@@ -9059,6 +9060,10 @@ public:
 	/// the table as it is after the alteration from then on, and `table` has to outlive the transactions that still
 	/// use it. Fails as not supported unless overridden.
 	virtual auto AlterTable(VirtualTableEntry &table, TableAlterInput &input) -> void;
+	/// Sets the comment of a table or a view `FindTable` found, or of one of its columns, in the backing store
+	/// (`COMMENT ON`). DuckDB checks the kind of the entry and the column. `entry` is not changed: `FindTable` hands
+	/// out the entry with its new comment from then on. Fails as not supported unless overridden.
+	virtual auto SetComment(VirtualCatalogEntry &entry, CommentInput &input) -> void;
 
 protected:
 	/// Builds a schema of `database` named `name`.
@@ -9210,6 +9215,25 @@ public:
 
 		void *info;
 	};
+
+	/// What `SetComment` works with. Borrowed, valid only for the call.
+	class CommentInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The column the comment is set on, as the table names it (for a view: as its query names it); nothing for
+		/// a comment on the entry itself. Borrowed, valid only for the call.
+		auto GetColumnName() const -> std::optional<std::string_view>;
+		/// The comment; nothing for `IS NULL`, which removes it. Borrowed, valid only for the call.
+		auto GetComment() const -> std::optional<std::string_view>;
+
+	private:
+		CommentInput(void *info, void *transaction, void *context)
+		    : VirtualCatalogInput(transaction, context), info(info) {
+		}
+
+		void *info;
+	};
 };
 
 /// How the tables of a database of a virtual catalog are read: a `TableFunction` with an exec callback and no
@@ -9326,6 +9350,10 @@ public:
 	auto GetColumnType(idx_t index) const -> LogicalType;
 	/// Whether a column was declared `NOT NULL`.
 	auto IsColumnNotNull(idx_t index) const -> bool;
+	/// The comment of the table; nothing without one. Borrowed, valid while the table is.
+	auto GetComment() const -> std::optional<std::string_view>;
+	/// The comment of a column; nothing without one. Borrowed, valid while the table is.
+	auto GetColumnComment(idx_t index) const -> std::optional<std::string_view>;
 
 	/// Binds a scan of the table: called once per reference to the table in a query, in place of the bind callback
 	/// of the scan function. Sets what the scan needs as bind data. Does nothing unless overridden.
@@ -9399,6 +9427,12 @@ public:
 		return *this;
 	}
 
+	/// Sets the comment of a column, named as the query of the view names it (not by its alias).
+	auto SetColumnComment(std::string column_name, std::string text) & -> VirtualViewInfo & {
+		column_comments.emplace_back(std::move(column_name), std::move(text));
+		return *this;
+	}
+
 private:
 	VirtualViewInfo() : is_create_statement(false) {
 	}
@@ -9408,6 +9442,7 @@ private:
 	bool is_create_statement;
 	std::vector<std::string> column_aliases;
 	std::optional<std::string> comment;
+	std::vector<std::pair<std::string, std::string>> column_comments;
 };
 
 /// A view of a schema of a virtual catalog. DuckDB binds its query when the view is used, resolving unqualified
@@ -9424,6 +9459,9 @@ public:
 	auto GetSchema() const -> VirtualSchemaEntry & {
 		return schema;
 	}
+
+	/// The comment of the view; nothing without one. Borrowed, valid while the view is.
+	auto GetComment() const -> std::optional<std::string_view>;
 
 private:
 	VirtualSchemaEntry &schema;

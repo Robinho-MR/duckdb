@@ -57,6 +57,7 @@ struct MemObserved {
 	std::vector<std::string> created_view_aliases;
 	int cascade_drops = 0;
 	std::vector<std::string> alterations;
+	std::vector<std::string> comments;
 };
 MemObserved observed;
 
@@ -203,6 +204,7 @@ public:
 	void DropTable(VirtualTableEntry &table, TableDropInput &input) override;
 	void DropView(VirtualViewEntry &view, ViewDropInput &input) override;
 	void AlterTable(VirtualTableEntry &table, TableAlterInput &input) override;
+	void SetComment(VirtualCatalogEntry &entry, CommentInput &input) override;
 
 	MemDatabase &mem;
 	std::map<std::string, std::unique_ptr<MemTable>> tables;
@@ -499,6 +501,42 @@ void MemSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 	mem.dropped_entries.push_back(std::move(entry->second));
 	tables.erase(entry);
 	tables[std::string(altered->GetName())] = std::move(altered);
+}
+
+//! Records the comment with the one the entry had; the view `renamed` is rebuilt with it
+void MemSchema::SetComment(VirtualCatalogEntry &entry, CommentInput &input) {
+	auto column = input.GetColumnName();
+	auto comment = input.GetComment();
+	std::optional<std::string_view> old;
+	auto table = tables.find(std::string(entry.GetName()));
+	if (table != tables.end() && table->second.get() == &entry) {
+		if (column) {
+			for (idx_t i = 0; i < table->second->GetColumnCount(); i++) {
+				if (table->second->GetColumnName(i) == *column) {
+					old = table->second->GetColumnComment(i);
+				}
+			}
+		} else {
+			old = table->second->GetComment();
+		}
+	} else if (!column) {
+		old = static_cast<VirtualViewEntry &>(entry).GetComment();
+	}
+	observed.comments.push_back(std::string(entry.GetName()) + "." + (column ? std::string(*column) : "") + ": " +
+	                            (old ? std::string(*old) : "none") + " -> " +
+	                            (comment ? std::string(*comment) : "none"));
+	if (entry.GetName() != "renamed") {
+		return;
+	}
+	auto info = VirtualViewInfo::FromSQL("CREATE VIEW renamed (first) AS SELECT a FROM pairs");
+	if (column && comment) {
+		info.SetColumnComment(std::string(*column), std::string(*comment));
+	} else if (comment) {
+		info.SetComment(std::string(*comment));
+	}
+	auto &slot = views["renamed"];
+	mem.dropped_entries.push_back(std::move(slot));
+	slot = std::make_unique<VirtualViewEntry>(*this, info);
 }
 
 void RegisterMem(Connection &conn) {
@@ -890,6 +928,38 @@ TEST_CASE("Stable C++API: virtual catalog alters tables", "[cpp_api][cpp_api_vca
 		REQUIRE_THROWS_WITH(conn.Execute(statement).Drain(), Catch::Matchers::Contains("not supported"));
 	}
 	REQUIRE(observed.alterations.empty());
+}
+
+TEST_CASE("Stable C++API: virtual catalog sets comments", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem)").Drain();
+	conn.Execute("CREATE TABLE mem.main.made (id BIGINT)").Drain();
+	conn.Execute("COMMENT ON TABLE mem.main.made IS 'a table'").Drain();
+	conn.Execute("COMMENT ON COLUMN mem.main.made.ID IS 'an id'").Drain();
+	conn.Execute("COMMENT ON VIEW mem.main.renamed IS 'a view'").Drain();
+	{
+		auto result = conn.Execute("SELECT comment FROM duckdb_views() WHERE database_name = 'mem' AND "
+		                           "view_name = 'renamed'");
+		REQUIRE(result.FetchChunk().GetVector(0).GetValue(0).ToText() == "a view");
+	}
+	// A column of a view is named as its query names it, not by its alias
+	conn.Execute("COMMENT ON COLUMN mem.main.renamed.first IS 'first column'").Drain();
+	{
+		auto result = conn.Execute("SELECT comment FROM duckdb_columns() WHERE database_name = 'mem' AND "
+		                           "table_name = 'renamed'");
+		REQUIRE(result.FetchChunk().GetVector(0).GetValue(0).ToText() == "first column");
+	}
+	conn.Execute("COMMENT ON VIEW mem.main.renamed IS NULL").Drain();
+	REQUIRE(observed.comments ==
+	        std::vector<std::string> {"made.: none -> a table", "made.id: none -> an id", "renamed.: none -> a view",
+	                                  "renamed.a: none -> first column", "renamed.: none -> none"});
+	REQUIRE_THROWS_WITH(conn.Execute("COMMENT ON TABLE mem.main.renamed IS 'x'").Drain(),
+	                    Catch::Matchers::Contains("is of type"));
+	REQUIRE_THROWS_WITH(conn.Execute("COMMENT ON COLUMN mem.main.made.missing IS 'x'").Drain(),
+	                    Catch::Matchers::Contains("missing"));
+	REQUIRE(observed.comments.size() == 5);
 }
 
 TEST_CASE("Stable C++API: virtual catalog alters columns, fields, partitioning and sort order",
