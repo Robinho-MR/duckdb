@@ -98,7 +98,7 @@ unique_ptr<BaseStatistics> StatisticsPropagator::PropagateConstantInputs(ClientC
 	if (func.Function().GetStability() == FunctionStability::VOLATILE || func.GetChildren().empty()) {
 		return nullptr;
 	}
-	// Lambda arguments are placeholders, not SQL values that can be evaluated independently.
+	// Lambda arguments are not SQL values that can be evaluated independently.
 	if (func.Function().HasBindLambdaCallback()) {
 		return nullptr;
 	}
@@ -263,8 +263,8 @@ unique_ptr<BaseStatistics> StatisticsPropagator::PropagateCoalesce(BoundFunction
 		D_ASSERT(child_stats[i]);
 		if (!child_stats[i]->CanHaveNoNull()) {
 			// this child is always NULL, we can remove it from the coalesce
-			// UNLESS there is only one node remaining
-			if (expr.GetChildren().size() > 1) {
+			// UNLESS there is only one node remaining, or evaluating it has side effects or can throw
+			if (expr.GetChildren().size() > 1 && CanDropChild(*expr.GetChildren()[i])) {
 				expr.GetChildrenMutable().erase_at(i);
 				child_stats.erase_at(i);
 				i--;
@@ -311,19 +311,14 @@ unique_ptr<BaseStatistics> StatisticsPropagator::PropagateExpression(BoundFuncti
 	}
 	vector<BaseStatistics> stats;
 	stats.reserve(func.GetChildren().size());
-	bool has_invalidated_parameter = false;
+	bool has_unresolved_input = false;
 	bool has_all_null_argument = false;
 	for (auto &child : func.GetChildrenMutable()) {
 		auto stat = PropagateExpression(child);
 		has_all_null_argument = has_all_null_argument || HasNoValidValue(stat.get());
-		// an invalidated parameter has no statistics until it is rebound at execution
-		if (child->GetExpressionType() == ExpressionType::VALUE_PARAMETER &&
-		    child->GetReturnType().id() == LogicalTypeId::SQLNULL) {
-			has_invalidated_parameter = true;
-		}
-		// neither does an input whose type depends on an unresolved parameter
+		// an input whose type depends on an unresolved parameter has no statistics
 		if (!child->GetReturnType().IsComplete()) {
-			has_invalidated_parameter = true;
+			has_unresolved_input = true;
 		}
 		if (!stat) {
 			stats.push_back(BaseStatistics::CreateUnknown(child->GetReturnType()));
@@ -331,7 +326,7 @@ unique_ptr<BaseStatistics> StatisticsPropagator::PropagateExpression(BoundFuncti
 			stats.push_back(stat->Copy());
 		}
 	}
-	if (has_invalidated_parameter) {
+	if (has_unresolved_input) {
 		return nullptr;
 	}
 	if (has_all_null_argument && func.GetReturnType().id() == LogicalTypeId::BOOLEAN &&
@@ -349,7 +344,7 @@ unique_ptr<BaseStatistics> StatisticsPropagator::PropagateExpression(BoundFuncti
 		return constant_stats;
 	}
 	if (func.Function().HasStatisticsCallback()) {
-		FunctionStatisticsInput input(func, func.BindInfoMutable(), stats, &expr_ptr);
+		FunctionStatisticsInput input(func, func.BindInfoMutable(), stats, &expr_ptr, this);
 		return func.Function().GetStatisticsCallback()(context, input);
 	}
 	return PropagateMonotoneBounds(context, func, stats);

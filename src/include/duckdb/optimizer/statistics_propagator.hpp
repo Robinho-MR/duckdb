@@ -91,11 +91,18 @@ public:
 	                                                      const ColumnIndex &column_index);
 	//! Whether the statistics prove that an expression is NULL in every row of a non-empty input
 	static bool HasNoValidValue(optional_ptr<const BaseStatistics> stats);
+	//! Whether a child can be dropped from the plan based on its NULL statistics
+	static bool CanDropChild(const Expression &child);
 	//! Compare two sets of statistics and return whether the comparison is always true or false
 	static FilterPropagateResult PropagateComparison(const BaseStatistics &left, const BaseStatistics &right,
 	                                                 ExpressionType comparison);
 	//! Update filter statistics from a TableFilter
 	static void UpdateFilterStatistics(BaseStatistics &input, const TableFilter &filter);
+
+	//! Propagate statistics into a lambda body, given the statistics of each body reference index. Returns the
+	//! statistics of the body
+	unique_ptr<BaseStatistics> PropagateLambdaStatistics(unique_ptr<Expression> &lambda_body,
+	                                                     const vector<unique_ptr<BaseStatistics>> &lambda_ref_stats);
 
 private:
 	//! Update filter statistics from a filter with a constant
@@ -118,7 +125,8 @@ private:
 	void PropagateStatistics(LogicalComparisonJoin &op, unique_ptr<LogicalOperator> &node_ptr);
 	void PropagateStatistics(LogicalAnyJoin &op, unique_ptr<LogicalOperator> &node_ptr);
 	unique_ptr<NodeStatistics> PropagateStatistics(LogicalSetOperation &op, unique_ptr<LogicalOperator> &node_ptr);
-	unique_ptr<NodeStatistics> PropagateStatistics(LogicalAggregate &op, unique_ptr<LogicalOperator> &node_ptr);
+	unique_ptr<NodeStatistics> PropagateStatistics(LogicalAggregate &op, unique_ptr<LogicalOperator> &node_ptr,
+	                                               optional_idx &input_max_cardinality);
 	unique_ptr<NodeStatistics> PropagateStatistics(LogicalCrossProduct &op, unique_ptr<LogicalOperator> &node_ptr);
 	unique_ptr<NodeStatistics> PropagateStatistics(LogicalLimit &op, unique_ptr<LogicalOperator> &node_ptr);
 	unique_ptr<NodeStatistics> PropagateStatistics(LogicalOrder &op, unique_ptr<LogicalOperator> &node_ptr);
@@ -205,6 +213,9 @@ private:
 	unique_ptr<BaseStatistics> PropagateExpression(BoundConstantExpression &expr, unique_ptr<Expression> &expr_ptr);
 	unique_ptr<BaseStatistics> PropagateExpression(BoundColumnRefExpression &expr, unique_ptr<Expression> &expr_ptr);
 	unique_ptr<BaseStatistics> PropagateExpression(BoundOperatorExpression &expr, unique_ptr<Expression> &expr_ptr);
+	unique_ptr<BaseStatistics> PropagateExpression(BoundReferenceExpression &expr, unique_ptr<Expression> &expr_ptr);
+	//! The statistics of a lambda are those of its captures, as a TUPLE
+	unique_ptr<BaseStatistics> PropagateExpression(BoundLambdaExpression &expr, unique_ptr<Expression> &expr_ptr);
 
 	unique_ptr<BaseStatistics> PropagateComparison(BoundFunctionExpression &expr, unique_ptr<Expression> &expr_ptr);
 	enum class ComparisonContext { SCALAR, JOIN };
@@ -245,6 +256,8 @@ private:
 	optional_ptr<const CTEDefinitionScope> cte_scope;
 	//! Whether any expression, filter or join condition was removed, leaving columns that may now be unused
 	bool removed_expressions = false;
+	//! The statistics of each lambda body reference index, only set within PropagateLambdaStatistics
+	optional_ptr<const vector<unique_ptr<BaseStatistics>>> lambda_ref_stats;
 	//! Node stats for the current node
 	unique_ptr<NodeStatistics> node_stats;
 	//! Whether statistics changed which relations a filter depends on

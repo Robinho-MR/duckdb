@@ -1,4 +1,5 @@
 #include "duckdb/optimizer/statistics_propagator.hpp"
+#include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
@@ -16,16 +17,29 @@ static bool ContainsThrowingVariantCast(const Expression &expr) {
 			return true;
 		}
 	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		// the body of a lambda is not a child of its function
+		auto &function = expr.Cast<BoundFunctionExpression>();
+		if (function.Function().HasBindLambdaCallback() && function.BindInfo()) {
+			auto body = function.BindInfo()->Cast<LambdaFunctionData>().GetLambdaExpression();
+			if (body && ContainsThrowingVariantCast(*body)) {
+				return true;
+			}
+		}
+	}
 	bool result = false;
 	ExpressionIterator::EnumerateChildren(
 	    expr, [&](const Expression &child) { result = result || ContainsThrowingVariantCast(child); });
 	return result;
 }
 
+bool StatisticsPropagator::CanDropChild(const Expression &child) {
+	return !child.IsVolatile() && !ContainsThrowingVariantCast(child);
+}
+
 //! Folding a NULL check removes its child from the plan
 static bool CanFoldNullCheck(const BoundOperatorExpression &expr) {
-	auto &child = *expr.GetChildren()[0];
-	return !child.IsVolatile() && !ContainsThrowingVariantCast(child);
+	return StatisticsPropagator::CanDropChild(*expr.GetChildren()[0]);
 }
 
 unique_ptr<BaseStatistics> StatisticsPropagator::PropagateExpression(BoundOperatorExpression &expr,
