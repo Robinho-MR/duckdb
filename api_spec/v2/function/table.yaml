@@ -140,6 +140,11 @@ handles:
       A borrowed opaque handle to the arguments supplied to a table function when the optimizer offers it a scalar
       function of one of its columns. The "projection expression" callback receives this handle, and can use it to
       inspect the function and the column it is applied to, and to accept producing its result in place of the column.
+  table_function_multi_column_filter_info:
+    description: |
+      A borrowed opaque handle to the arguments supplied to a table function when the optimizer offers it a filter
+      expression on several of its columns. The "multi-column filter" callback receives this handle, and can use it to
+      inspect the expression and to accept it as a filter of the scan.
 
   multi_file_function:
     description: |
@@ -276,6 +281,20 @@ callbacks:
     parameters:
       info:
         type: table_function_projection_expression_info
+        description: Borrowed opaque handle providing access to the information available to the callback.
+      context:
+        type: context
+        description: Borrowed handle to the context of the query currently executing the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to use to report errors that occur during the callback.
+    return_type: void
+
+  table_function_multi_column_filter_callback:
+    parameters:
+      info:
+        type: table_function_multi_column_filter_info
         description: Borrowed opaque handle providing access to the information available to the callback.
       context:
         type: context
@@ -525,7 +544,9 @@ functions:
       With it, predicates such as `a = 1 OR a > 3`, `a IS NOT DISTINCT FROM 1`, `list_contains(l, 3)`, `m['k'] = 2`,
       `coalesce(a, 0) = 1` or `CAST(s AS INTEGER) = 42` become filters of the scan as well, which the filter pushdown
       callback is offered as the scan starts, e.g. so that a reader can rule out the parts of its input whose statistics
-      no row could match. A predicate on more than one column is not offered.
+      no row could match. A predicate on more than one column is offered only to the multi-column filter callback (see
+      `[[table_function_set_multi_column_filter_callback]]`). Single-column predicates need no such callback: the engine
+      applies every filter it offers to what the function produces, so declining one would not change anything.
 
       Only applies to a function that reads the filters of its scan: one with a filter pushdown callback (see
       `[[table_function_set_filter_pushdown_callback]]`) and projection pushdown (see
@@ -1766,6 +1787,138 @@ functions:
       info:
         type: table_function_projection_expression_info
         description: The projection expression info handle.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Multi-Column Filter Callback Functions
+  #---------------------------------------------------------------------------------------------------------------------
+  table_function_set_multi_column_filter_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Sets the optional multi-column filter callback of the table function.
+
+      The callback is invoked while the query is optimized, when a filter of the query reads several columns of the
+      function, e.g. `a < b`. When it accepts via `[[table_function_multi_column_filter_accept]]`, the predicate becomes
+      a filter of the scan: it shows among the filters of the scan in `EXPLAIN`, the optimizer may check it against the
+      statistics of the partitions of the scan (see `[[table_function_set_partition_stats_callback]]`), and the init
+      global callback is offered it with the predicates on a single column (see
+      `[[data_source_init_global_get_filter]]`). Accepting does not take the predicate over: the engine keeps applying
+      it to the rows the function produces, unless the init global callback takes it over
+      (`[[data_source_init_global_accept_filter]]`). Not accepting declines, and the engine evaluates the predicate
+      after the scan, as without the callback.
+
+      A predicate on a single column is not offered: whether the engine pushes those into the scan is set via
+      `[[table_function_set_expression_filter_pushdown]]`. The engine only offers a predicate that cannot fail and gives
+      the same result every time it is evaluated, on at least two columns the function declared (no virtual column, no
+      field of a column). Applies only to a function that reads the filters of its scan: one with a filter pushdown
+      callback (see `[[table_function_set_filter_pushdown_callback]]`) and projection pushdown (see
+      `[[table_function_set_projection_pushdown]]`); otherwise it has no effect.
+
+      A function wrapped in a multi-file function (see `[[multi_file_function_set_single_file_function]]`) is asked once
+      for the scan of all its files, without bind data: it decides from the expression, e.g. the types of its columns,
+      and its column references are columns of the multi-file scan. The multi-file function declines on its own when its
+      files are mapped onto an explicit schema, or read by a custom multi-file reader: the statistics of the partitions
+      of a file describe its columns by position, which then need not be the columns of the scan.
+    parameters:
+      function:
+        type: table_function
+        description: The function to set the multi-column filter callback of.
+      callback:
+        type: table_function_multi_column_filter_callback
+        description: The multi-column filter callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_multi_column_filter_get_user_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Retrieves the user data set via `[[table_function_set_user_data]]`, or null if none was set.
+    parameters:
+      info:
+        type: table_function_multi_column_filter_info
+        description: The multi-column filter info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the user data pointer.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_multi_column_filter_get_bind_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Retrieves the bind data set via `[[function_bind_set_bind_data]]`. May be null: always null when the function is
+      wrapped by a multi-file function (see `[[table_function_set_multi_column_filter_callback]]`), which is asked
+      before its files are bound. A callback that must answer there decides from the types of the expression's columns.
+    parameters:
+      info:
+        type: table_function_multi_column_filter_info
+        description: The multi-column filter info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the bind data pointer, or null.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_multi_column_filter_get_expression:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Retrieves the predicate the optimizer offers: a bound expression evaluating to `BOOLEAN`. Each of its column
+      references reads a column the bind callback declared, and `[[expression_column_ref_get_index]]` yields the index
+      of that column, in `[[table_function_bind_add_result_column]]` order (for a function wrapped in a multi-file
+      function, among the columns of the multi-file scan).
+
+      The expression is borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: table_function_multi_column_filter_info
+        description: The multi-column filter info handle.
+      expression:
+        type: expression
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the borrowed predicate. Valid only for the duration of the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_multi_column_filter_accept:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Accepts the predicate as a filter of the scan (see `[[table_function_set_multi_column_filter_callback]]`). The
+      engine still applies it to the rows the function produces, unless the init global callback takes it over.
+    parameters:
+      info:
+        type: table_function_multi_column_filter_info
+        description: The multi-column filter info handle.
       err:
         type: error_info
         indirection: 1

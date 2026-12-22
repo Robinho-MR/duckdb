@@ -5,6 +5,7 @@
 #include "duckdb/common/multi_file/table_function_multi_file.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/execution/scan_filter_executor.hpp"
 #include "duckdb/execution/partition_info.hpp"
 #include "duckdb/function/partition_stats.hpp"
 #include "duckdb/main/profiler/metrics.hpp"
@@ -12,6 +13,8 @@
 #include "duckdb/parallel/pipeline.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
@@ -32,10 +35,12 @@ public:
 
 	// The declared column each vector of the output chunk stands for, kept here so the exec callback can ask.
 	vector<column_t> scan_columns;
-	//! The predicates the scan applies to a single column of its output, and the position of that column, for as long
+	//! The predicates the scan applies to its output, and the lowest position of the columns each reads, for as long
 	//! as the scan runs (see duckdb_v2_data_source_init_global_get_filter). Destroyed after the function's state.
 	vector<unique_ptr<Expression>> filters;
 	vector<idx_t> filter_columns;
+	//! The position of each among the filters of the scan (see CV2TableFilters)
+	vector<idx_t> filter_ordinals;
 	//! Whether the function can take each predicate over, and whether it did (see
 	//! duckdb_v2_data_source_init_global_accept_filter)
 	vector<bool> filter_acceptable;
@@ -61,6 +66,9 @@ public:
 	//! The filters of the query the engine applies to what the function produces, as the position of the scan column
 	//! each applies to and its state. Only for a function that reads the filters.
 	vector<pair<idx_t, unique_ptr<TableFilterState>>> filters;
+	//! The predicates on several columns the engine applies after those, as one conjunction on the scan columns
+	unique_ptr<Expression> multi_column_filter;
+	unique_ptr<ScanFilterExecutor> multi_column_executor;
 	//! A column the multi-file scan wants converted before its filters apply: the position of the scan column it
 	//! produces and the expression doing the conversion, on the columns that follow it in what the function produced
 	struct ConvertedColumn {
@@ -409,10 +417,13 @@ static auto CV2TableScanColumns(const CV2DataSourceBindData &bind_data, const Ta
 	return columns;
 }
 
-//! A filter of the query that applies to a single column of the scan
+//! A filter of the query that applies to the scan
 struct CV2TableFilter {
-	//! The position of the column among the scan's columns
-	idx_t column;
+	//! The position among the filters of the scan: its column filters, then its filters on several columns
+	idx_t ordinal;
+	//! The positions of the columns it reads among the scan's columns: one for a column filter, in the order of its
+	//! references otherwise
+	vector<idx_t> inputs;
 	Expression *predicate;
 	//! Whether the engine applies it only where it pays off, or with a value that changes while the scan runs: the
 	//! function cannot take such a filter over
@@ -441,23 +452,48 @@ static auto CV2TableFilters(const TableFunctionInitInput &input) -> vector<CV2Ta
 		}
 		return current.get();
 	};
+	// a speculative part anywhere in the predicate, as in a conjunction of optional filters, is the engine's too, and
+	// so is a filter whose state is published or updated while the scan runs
+	auto engine_only = [](const Expression &predicate, bool unwrapped) {
+		bool result = unwrapped;
+		for (auto name : {DynamicFilterScalarFun::NAME, BloomFilterScalarFun::NAME, PrefixRangeScalarFun::NAME,
+		                  OptionalFilterScalarFun::NAME, SelectivityOptionalFilterScalarFun::NAME}) {
+			result = result || ExpressionFilter::ContainsInternalFunction(predicate, name);
+		}
+		return result;
+	};
 	vector<CV2TableFilter> result;
 	if (!input.filters) {
 		return result;
 	}
+	idx_t ordinal = 0;
 	for (auto &entry : input.filters->ColumnFilters()) {
 		auto &filter = ExpressionFilter::GetExpressionFilter(entry.Filter(), "CV2TableFilters");
 		auto &predicate = unwrap(*filter.expr);
-		// a speculative part anywhere in the predicate, as in a conjunction of optional filters, is the engine's too,
-		// and so is a filter whose state is published or updated while the scan runs
-		bool engine_only = &predicate != filter.expr.get();
-		for (auto name : {DynamicFilterScalarFun::NAME, BloomFilterScalarFun::NAME, PrefixRangeScalarFun::NAME,
-		                  OptionalFilterScalarFun::NAME, SelectivityOptionalFilterScalarFun::NAME}) {
-			engine_only = engine_only || ExpressionFilter::ContainsInternalFunction(predicate, name);
+		result.push_back({ordinal++,
+		                  {entry.GetIndex().GetIndex()},
+		                  &predicate,
+		                  engine_only(predicate, &predicate != filter.expr.get())});
+	}
+	// only a function whose multi-column filter callback accepted them has any
+	for (auto entry : input.filters->GetMultiColumnFilters()) {
+		auto &filter = ExpressionFilter::GetExpressionFilter(*entry, "CV2TableFilters");
+		if (ExpressionFilter::IsPruningOnlyExpression(*filter.expr)) {
+			ordinal++;
+			continue;
 		}
-		result.push_back({entry.GetIndex().GetIndex(), &predicate, engine_only});
+		vector<idx_t> inputs;
+		for (auto column : filter.GetColumnIndexes()) {
+			inputs.push_back(column.GetIndex());
+		}
+		result.push_back({ordinal++, std::move(inputs), filter.expr.get(), engine_only(*filter.expr, false)});
 	}
 	return result;
+}
+
+//! The lowest of the positions of the columns a filter reads
+static auto CV2TableFilterColumn(const CV2TableFilter &filter) -> idx_t {
+	return *std::min_element(filter.inputs.begin(), filter.inputs.end());
 }
 
 //! Offers the filters the scan applies to the filter pushdown callback once more, for the scan that is about to start.
@@ -474,7 +510,12 @@ static auto CV2TableOfferFilters(ClientContext &context, const CV2DataSourceBind
 		// the predicate on a converted column is written against the converted values, not those of the file
 		vector<CV2TableFilter> on_file_columns;
 		for (auto &entry : filters) {
-			if (file_input.expression_map->find(ProjectionIndex(entry.column)) == file_input.expression_map->end()) {
+			bool converted = false;
+			for (auto column : entry.inputs) {
+				converted = converted || file_input.expression_map->find(ProjectionIndex(column)) !=
+				                             file_input.expression_map->end();
+			}
+			if (!converted) {
 				on_file_columns.push_back(entry);
 			}
 		}
@@ -483,18 +524,24 @@ static auto CV2TableOfferFilters(ClientContext &context, const CV2DataSourceBind
 	if (filters.empty()) {
 		return;
 	}
-	// A table filter refers to the one column it applies to by a physical reference; the callback is offered column
-	// references, like at optimization time, which it resolves through the column list
+	// A table filter refers to the columns it reads by physical references, the one of a column filter to its column
+	// and the others to their inputs; the callback is offered column references, like at optimization time, which it
+	// resolves through the column list
 	auto &predicates = global_state.filters;
 	for (auto &entry : filters) {
-		global_state.filter_columns.push_back(entry.column);
+		global_state.filter_columns.push_back(CV2TableFilterColumn(entry));
+		global_state.filter_ordinals.push_back(entry.ordinal);
 		global_state.filter_acceptable.push_back(!entry.engine_only);
 		auto predicate = entry.predicate->Copy();
 		ExpressionIterator::EnumerateExpression(predicate, [&](unique_ptr<Expression> &child) {
 			if (child->GetExpressionClass() == ExpressionClass::BOUND_REF) {
-				child =
-				    make_uniq<BoundColumnRefExpression>(child->GetAlias(), child->GetReturnType(),
-				                                        ColumnBinding(TableIndex(0), ProjectionIndex(entry.column)));
+				const auto index = child->Cast<BoundReferenceExpression>().Index();
+				if (entry.inputs.size() > 1 && index >= entry.inputs.size()) {
+					throw InternalException("Multi-column filter reference is out of range");
+				}
+				const auto column = entry.inputs.size() == 1 ? entry.inputs[0] : entry.inputs[index];
+				child = make_uniq<BoundColumnRefExpression>(child->GetAlias(), child->GetReturnType(),
+				                                            ColumnBinding(TableIndex(0), ProjectionIndex(column)));
 			}
 		});
 		predicates.push_back(std::move(predicate));
@@ -639,17 +686,35 @@ auto CV2DataSourceInitLocal(ExecutionContext &context, TableFunctionInitInput &i
 	if (bind_data.scan->ReadsFilters() && input.filters) {
 		// The engine applies the filters to what the function produces, except those the function took over
 		auto &global = global_state->Cast<CV2DataSourceGlobalState>();
-		for (auto &entry : input.filters->ColumnFilters()) {
-			const auto column = entry.GetIndex().GetIndex();
-			bool accepted = false;
-			for (idx_t i = 0; i < global.filter_columns.size(); i++) {
-				accepted = accepted || (global.filter_columns[i] == column && global.filter_accepted[i]);
+		auto accepted = [&](idx_t ordinal) {
+			for (idx_t i = 0; i < global.filter_ordinals.size(); i++) {
+				if (global.filter_ordinals[i] == ordinal && global.filter_accepted[i]) {
+					return true;
+				}
 			}
-			if (accepted) {
+			return false;
+		};
+		idx_t ordinal = 0;
+		for (auto &entry : input.filters->ColumnFilters()) {
+			if (accepted(ordinal++)) {
 				continue;
 			}
 			result->filters.emplace_back(entry.GetIndex().GetIndex(),
 			                             TableFilterState::Initialize(context.client, entry.Filter()));
+		}
+		// then those on several columns, as the scan of a table runs them after its column filters
+		vector<unique_ptr<Expression>> predicates;
+		for (auto entry : input.filters->GetMultiColumnFilters()) {
+			auto &filter = ExpressionFilter::GetExpressionFilter(*entry, "CV2DataSourceInitLocal");
+			if (accepted(ordinal++) || ExpressionFilter::IsPruningOnlyExpression(*filter.expr)) {
+				continue;
+			}
+			predicates.push_back(filter.CopyForScanInput(input.column_ids.size()));
+		}
+		if (!predicates.empty()) {
+			result->multi_column_filter =
+			    BoundConjunctionExpression::Create(ExpressionType::CONJUNCTION_AND, std::move(predicates));
+			result->multi_column_executor = make_uniq<ScanFilterExecutor>(context.client, *result->multi_column_filter);
 		}
 	}
 	auto scan_columns = CV2TableScanColumns(bind_data, input);
@@ -861,7 +926,7 @@ static auto CV2TableExecBatch(ClientContext &context, TableFunctionInput &input,
 		} else {
 			CV2TableExecBatchOnce(context, input, output);
 		}
-		if (local_state.filters.empty() || output.size() == 0) {
+		if ((local_state.filters.empty() && !local_state.multi_column_executor) || output.size() == 0) {
 			return;
 		}
 		const auto count = output.size();
@@ -873,6 +938,9 @@ static auto CV2TableExecBatch(ClientContext &context, TableFunctionInput &input,
 				break;
 			}
 			ColumnSegment::FilterSelection(selection, output.data[filter.first], *filter.second, count, remaining);
+		}
+		if (local_state.multi_column_executor && remaining > 0) {
+			remaining = local_state.multi_column_executor->Select(output, selection, remaining);
 		}
 		if (remaining == count) {
 			return;

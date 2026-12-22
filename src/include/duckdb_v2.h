@@ -22716,6 +22716,15 @@ typedef struct _duckdb_v2_table_function_projection_expression_info {
 } * duckdb_v2_table_function_projection_expression_info_handle;
 
 /*!
+ * A borrowed opaque handle to the arguments supplied to a table function when the optimizer offers it a filter
+ * expression on several of its columns. The "multi-column filter" callback receives this handle, and can use it to
+ * inspect the expression and to accept it as a filter of the scan.
+ */
+typedef struct _duckdb_v2_table_function_multi_column_filter_info {
+	void *internal_ptr;
+} * duckdb_v2_table_function_multi_column_filter_info_handle;
+
+/*!
  * An owned opaque handle to a multi-file table function being built. A multi-file function wraps a table function that
  * reads a single file, either one registered by name (see `duckdb_v2_multi_file_function_set_single_file_function()`)
  * or one handed over directly (see `duckdb_v2_multi_file_function_set_single_file_table_function()`), and adds
@@ -22775,6 +22784,10 @@ typedef void (*duckdb_v2_table_function_partition_stats_callback_fn)(
 
 typedef void (*duckdb_v2_table_function_projection_expression_callback_fn)(
     duckdb_v2_table_function_projection_expression_info_handle info, duckdb_v2_context_handle context,
+    duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_table_function_multi_column_filter_callback_fn)(
+    duckdb_v2_table_function_multi_column_filter_info_handle info, duckdb_v2_context_handle context,
     duckdb_v2_error_info_handle *err);
 
 /* --- Functions for table --- */
@@ -22978,7 +22991,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_set_projection_pushdown(du
  * With it, predicates such as `a = 1 OR a > 3`, `a IS NOT DISTINCT FROM 1`, `list_contains(l, 3)`, `m['k'] = 2`,
  * `coalesce(a, 0) = 1` or `CAST(s AS INTEGER) = 42` become filters of the scan as well, which the filter pushdown
  * callback is offered as the scan starts, e.g. so that a reader can rule out the parts of its input whose statistics no
- * row could match. A predicate on more than one column is not offered.
+ * row could match. A predicate on more than one column is offered only to the multi-column filter callback (see
+ * `duckdb_v2_table_function_set_multi_column_filter_callback()`). Single-column predicates need no such callback: the
+ * engine applies every filter it offers to what the function produces, so declining one would not change anything.
  *
  * Only applies to a function that reads the filters of its scan: one with a filter pushdown callback (see
  * `duckdb_v2_table_function_set_filter_pushdown_callback()`) and projection pushdown (see
@@ -24035,6 +24050,124 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_projection_expression_get_
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_projection_expression_accept(
     duckdb_v2_table_function_projection_expression_info_handle info, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional multi-column filter callback of the table function.
+ *
+ * The callback is invoked while the query is optimized, when a filter of the query reads several columns of the
+ * function, e.g. `a < b`. When it accepts via `duckdb_v2_table_function_multi_column_filter_accept()`, the predicate
+ * becomes a filter of the scan: it shows among the filters of the scan in `EXPLAIN`, the optimizer may check it against
+ * the statistics of the partitions of the scan (see `duckdb_v2_table_function_set_partition_stats_callback()`), and the
+ * init global callback is offered it with the predicates on a single column (see
+ * `duckdb_v2_data_source_init_global_get_filter()`). Accepting does not take the predicate over: the engine keeps
+ * applying it to the rows the function produces, unless the init global callback takes it over
+ * (`duckdb_v2_data_source_init_global_accept_filter()`). Not accepting declines, and the engine evaluates the predicate
+ * after the scan, as without the callback.
+ *
+ * A predicate on a single column is not offered: whether the engine pushes those into the scan is set via
+ * `duckdb_v2_table_function_set_expression_filter_pushdown()`. The engine only offers a predicate that cannot fail and
+ * gives the same result every time it is evaluated, on at least two columns the function declared (no virtual column,
+ * no field of a column). Applies only to a function that reads the filters of its scan: one with a filter pushdown
+ * callback (see `duckdb_v2_table_function_set_filter_pushdown_callback()`) and projection pushdown (see
+ * `duckdb_v2_table_function_set_projection_pushdown()`); otherwise it has no effect.
+ *
+ * A function wrapped in a multi-file function (see `duckdb_v2_multi_file_function_set_single_file_function()`) is asked
+ * once for the scan of all its files, without bind data: it decides from the expression, e.g. the types of its columns,
+ * and its column references are columns of the multi-file scan. The multi-file function declines on its own when its
+ * files are mapped onto an explicit schema, or read by a custom multi-file reader: the statistics of the partitions of
+ * a file describe its columns by position, which then need not be the columns of the scan.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to set the multi-column filter callback of.
+ * @param callback The multi-column filter callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_set_multi_column_filter_callback(
+    duckdb_v2_table_function_handle function, duckdb_v2_table_function_multi_column_filter_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the user data set via `duckdb_v2_table_function_set_user_data()`, or null if none was set.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The multi-column filter info handle.
+ * @param data Receives the user data pointer.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_multi_column_filter_get_user_data(
+    duckdb_v2_table_function_multi_column_filter_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the bind data set via `duckdb_v2_function_bind_set_bind_data()`. May be null: always null when the function
+ * is wrapped by a multi-file function (see `duckdb_v2_table_function_set_multi_column_filter_callback()`), which is
+ * asked before its files are bound. A callback that must answer there decides from the types of the expression's
+ * columns.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The multi-column filter info handle.
+ * @param data Receives the bind data pointer, or null.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_multi_column_filter_get_bind_data(
+    duckdb_v2_table_function_multi_column_filter_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the predicate the optimizer offers: a bound expression evaluating to `BOOLEAN`. Each of its column
+ * references reads a column the bind callback declared, and `duckdb_v2_expression_column_ref_get_index()` yields the
+ * index of that column, in `duckdb_v2_table_function_bind_add_result_column()` order (for a function wrapped in a
+ * multi-file function, among the columns of the multi-file scan).
+ *
+ * The expression is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The multi-column filter info handle.
+ * @param expression Receives the borrowed predicate. Valid only for the duration of the callback.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_multi_column_filter_get_expression(
+    duckdb_v2_table_function_multi_column_filter_info_handle info, duckdb_v2_expression_handle *expression,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Accepts the predicate as a filter of the scan (see `duckdb_v2_table_function_set_multi_column_filter_callback()`).
+ * The engine still applies it to the rows the function produces, unless the init global callback takes it over.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The multi-column filter info handle.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_multi_column_filter_accept(
+    duckdb_v2_table_function_multi_column_filter_info_handle info, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -26133,7 +26266,10 @@ duckdb_v2_data_source_init_global_get_column_index(duckdb_v2_data_source_init_gl
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
- * Returns the number of filter predicates the scan that is starting applies to a single column of its output.
+ * Returns the number of filter predicates the scan that is starting applies to its output: those on a single column,
+ * and the predicates on several columns the multi-column filter callback accepted (see
+ * `duckdb_v2_table_function_set_multi_column_filter_callback()`), which only a function with that callback is ever
+ * offered.
  *
  * These are the predicates the filter pushdown callback is offered as the scan starts (see
  * `duckdb_v2_table_function_set_filter_pushdown_callback()`): the static predicates of the query and the dynamic ones
@@ -26162,14 +26298,18 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_init_global_get_filter_count(
 /*!
  * Retrieves the filter predicate at the given index, and the column of the scan it applies to.
  *
- * The predicate is a bound expression evaluating to `BOOLEAN` whose column references all refer to that column:
- * `duckdb_v2_expression_column_ref_get_index()` yields its position in the scan's output, the index
- * `duckdb_v2_data_source_init_global_get_column_index()` resolves. Unlike the predicates of the filter pushdown
- * callback, it is valid until the global state of the scan is destroyed, so the exec and claim callbacks of every
- * thread may keep using it. A dynamic predicate reads its current value whenever it is evaluated: checking it against
- * the statistics of a batch as the batch is claimed (`duckdb_v2_expression_check_statistics()`) rules out what the
- * query can no longer use, e.g. the batches past the current bound of an `ORDER BY ... LIMIT`. Evaluating the same
- * predicate from several threads at once is safe, also while the engine changes the value of a dynamic predicate.
+ * The predicate is a bound expression evaluating to `BOOLEAN` whose column references refer to the columns it reads:
+ * `duckdb_v2_expression_column_ref_get_index()` yields the position of each in the scan's output, the index
+ * `duckdb_v2_data_source_init_global_get_column_index()` resolves. `column` receives the lowest of these positions,
+ * which is the column a predicate on a single column applies to. A predicate on several columns, which only a function
+ * with a multi-column filter callback is offered (see `duckdb_v2_table_function_set_multi_column_filter_callback()`),
+ * reads others too: a function that treats `column` as the only column it reads must find the others from the column
+ * references. Unlike the predicates of the filter pushdown callback, it is valid until the global state of the scan is
+ * destroyed, so the exec and claim callbacks of every thread may keep using it. A dynamic predicate reads its current
+ * value whenever it is evaluated: checking it against the statistics of a batch as the batch is claimed
+ * (`duckdb_v2_expression_check_statistics()`) rules out what the query can no longer use, e.g. the batches past the
+ * current bound of an `ORDER BY ... LIMIT`. Evaluating the same predicate from several threads at once is safe, also
+ * while the engine changes the value of a dynamic predicate.
  *
  * The engine keeps applying each predicate to the rows the function produces, so a function may skip rows no predicate
  * can match but never has to, unless it takes the predicate over with
@@ -26181,7 +26321,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_init_global_get_filter_count(
  * @param info The global init info handle.
  * @param index The index of the predicate to retrieve.
  * @param filter Receives the borrowed predicate, valid until the global state of the scan is destroyed.
- * @param column Receives the position, in the scan's output, of the column the predicate applies to.
+ * @param column Receives the position, in the scan's output, of the column the predicate applies to, the lowest if it
+ * reads several.
  * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
  * `duckdb_v2_error_info_destroy()`.
  * @return DUCKDB_V2_ERROR

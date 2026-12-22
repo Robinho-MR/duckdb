@@ -668,7 +668,9 @@ functions:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-20"]
     description: |
-      Returns the number of filter predicates the scan that is starting applies to a single column of its output.
+      Returns the number of filter predicates the scan that is starting applies to its output: those on a single column,
+      and the predicates on several columns the multi-column filter callback accepted (see
+      `[[table_function_set_multi_column_filter_callback]]`), which only a function with that callback is ever offered.
 
       These are the predicates the filter pushdown callback is offered as the scan starts (see
       `[[table_function_set_filter_pushdown_callback]]`): the static predicates of the query and the dynamic ones the
@@ -701,14 +703,18 @@ functions:
     description: |
       Retrieves the filter predicate at the given index, and the column of the scan it applies to.
 
-      The predicate is a bound expression evaluating to `BOOLEAN` whose column references all refer to that column:
-      `[[expression_column_ref_get_index]]` yields its position in the scan's output, the index
-      `[[data_source_init_global_get_column_index]]` resolves. Unlike the predicates of the filter pushdown callback, it
-      is valid until the global state of the scan is destroyed, so the exec and claim callbacks of every thread may keep
-      using it. A dynamic predicate reads its current value whenever it is evaluated: checking it against the statistics
-      of a batch as the batch is claimed (`[[expression_check_statistics]]`) rules out what the query can no longer use,
-      e.g. the batches past the current bound of an `ORDER BY ... LIMIT`. Evaluating the same predicate from several
-      threads at once is safe, also while the engine changes the value of a dynamic predicate.
+      The predicate is a bound expression evaluating to `BOOLEAN` whose column references refer to the columns it reads:
+      `[[expression_column_ref_get_index]]` yields the position of each in the scan's output, the index
+      `[[data_source_init_global_get_column_index]]` resolves. `column` receives the lowest of these positions, which is
+      the column a predicate on a single column applies to. A predicate on several columns, which only a function with a
+      multi-column filter callback is offered (see `[[table_function_set_multi_column_filter_callback]]`), reads others
+      too: a function that treats `column` as the only column it reads must find the others from the column references.
+      Unlike the predicates of the filter pushdown callback, it is valid until the global state of the scan is
+      destroyed, so the exec and claim callbacks of every thread may keep using it. A dynamic predicate reads its
+      current value whenever it is evaluated: checking it against the statistics of a batch as the batch is claimed
+      (`[[expression_check_statistics]]`) rules out what the query can no longer use, e.g. the batches past the current
+      bound of an `ORDER BY ... LIMIT`. Evaluating the same predicate from several threads at once is safe, also while
+      the engine changes the value of a dynamic predicate.
 
       The engine keeps applying each predicate to the rows the function produces, so a function may skip rows no
       predicate can match but never has to, unless it takes the predicate over with
@@ -729,7 +735,8 @@ functions:
         type: idx
         indirection: 1
         kind: OUT
-        description: Receives the position, in the scan's output, of the column the predicate applies to.
+        description: Receives the position, in the scan's output, of the column the predicate applies to, the lowest if
+          it reads several.
       err:
         type: error_info
         indirection: 1
