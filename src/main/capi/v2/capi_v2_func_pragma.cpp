@@ -40,8 +40,9 @@ static auto CV2PragmaInvoke(ClientContext &context, const FunctionParameters &pa
 	BoundSimpleFunction bound_function;
 	bound_function.SetName(function.name);
 	bound_function.SetCallArguments(signature, parameters.values, parameters.named_parameters);
-	CV2ConstantBindInfo bind_info(bound_function, signature, info.user_data ? info.user_data->GetData() : nullptr,
-	                              parameters.values, parameters.named_parameters);
+	CV2ConstantBindInfo bind_info(context, bound_function, signature,
+	                              info.user_data ? info.user_data->GetData() : nullptr, parameters.values,
+	                              parameters.named_parameters);
 	bind_info.bind_data_error = "Pragma functions have no bind data";
 
 	CV2ErrorInfo err = {};

@@ -33,10 +33,10 @@ Value CV2ExpressionBindInfo::GetArgValue(idx_t index) const {
 	return input.GetConstant(index);
 }
 
-CV2ConstantBindInfo::CV2ConstantBindInfo(const BoundSimpleFunction &function, const FunctionSignature &signature,
-                                         void *user_data, const vector<Value> &positional,
-                                         const named_argument_map_t &named)
-    : CV2FunctionBindInfo(function, signature, user_data), positional(positional), named(named) {
+CV2ConstantBindInfo::CV2ConstantBindInfo(ClientContext &context, const BoundSimpleFunction &function,
+                                         const FunctionSignature &signature, void *user_data,
+                                         const vector<Value> &positional, const named_argument_map_t &named)
+    : CV2FunctionBindInfo(function, signature, user_data), context(context), positional(positional), named(named) {
 	// a table in-out function that takes its input from its arguments receives them as input rows, not here
 	D_ASSERT(positional.empty() || function.GetPositionalArgumentCount() == positional.size());
 }

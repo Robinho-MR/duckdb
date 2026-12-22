@@ -97,6 +97,8 @@ public:
 
 	virtual LogicalType GetArgType(idx_t index) const = 0;
 	virtual Value GetArgValue(idx_t index) const = 0;
+	//! The client binding the call
+	virtual ClientContext &GetClientContext() const = 0;
 
 	idx_t GetArgCount() const {
 		return function.GetPositionalArgumentCount() + function.GetNamedArguments().size();
@@ -128,6 +130,9 @@ public:
 
 	LogicalType GetArgType(idx_t index) const override;
 	Value GetArgValue(idx_t index) const override;
+	ClientContext &GetClientContext() const override {
+		return input.GetClientContext();
+	}
 
 private:
 	const BindFunctionInput &input;
@@ -136,15 +141,19 @@ private:
 //! The arguments of a table or pragma function call: constants, the positional arguments and the named ones held apart
 class CV2ConstantBindInfo final : public CV2FunctionBindInfo {
 public:
-	CV2ConstantBindInfo(const BoundSimpleFunction &function, const FunctionSignature &signature, void *user_data,
-	                    const vector<Value> &positional, const named_argument_map_t &named);
+	CV2ConstantBindInfo(ClientContext &context, const BoundSimpleFunction &function, const FunctionSignature &signature,
+	                    void *user_data, const vector<Value> &positional, const named_argument_map_t &named);
 
 	LogicalType GetArgType(idx_t index) const override;
 	Value GetArgValue(idx_t index) const override;
+	ClientContext &GetClientContext() const override {
+		return context;
+	}
 
 private:
 	const Value &GetArg(idx_t index) const;
 
+	ClientContext &context;
 	const vector<Value> &positional;
 	const named_argument_map_t &named;
 };
