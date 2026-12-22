@@ -77,8 +77,8 @@ void Binder::BindUpdateSet(TableIndex proj_index, unique_ptr<LogicalOperator> &r
 			auto expr_index = ColumnBinding::PushExpression(projection_expressions, std::move(bound_expr));
 			auto source_binding = ColumnBinding(proj_index, expr_index);
 
-			update_expressions.push_back(table.GetDefaultExpressionForColumn(
-			    context, bound_type, column.Type(), source_binding, *bound_defaults[column.StorageOid()]));
+			update_expressions.push_back(table.GetWriteExpressionForColumn(context, column, bound_type, source_binding,
+			                                                               *bound_defaults[column.StorageOid()]));
 		}
 	}
 }

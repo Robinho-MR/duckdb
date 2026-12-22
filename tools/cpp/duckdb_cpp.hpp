@@ -9199,6 +9199,14 @@ public:
 		return *this;
 	}
 
+	/// Declares that the column at `index` has an insert cast: the value a statement writes to it is bound in its own
+	/// type, and `VirtualTableEntry::BindInsertCast` chooses how it becomes a value of the column, e.g. to fill in
+	/// the fields of a `STRUCT` the statement leaves out.
+	auto SetColumnInsertCast(idx_t index) & -> VirtualTableInfo & {
+		insert_cast_columns.push_back(index);
+		return *this;
+	}
+
 	/// Sets the comment of the table.
 	auto SetComment(std::string text) & -> VirtualTableInfo & {
 		comment = std::move(text);
@@ -9257,6 +9265,7 @@ private:
 	std::vector<LogicalType> column_types;
 	std::vector<idx_t> not_null_columns;
 	std::vector<std::pair<idx_t, std::string>> column_defaults;
+	std::vector<idx_t> insert_cast_columns;
 	std::vector<std::string> constraints;
 	std::optional<std::string> comment;
 	std::vector<std::pair<idx_t, std::string>> column_comments;
@@ -9274,6 +9283,7 @@ class VirtualTableEntry : public VirtualCatalogEntry {
 public:
 	class ScanBindInput;
 	class ModifyBeginInput;
+	class InsertCastInput;
 
 	/// What a statement modifying the rows of a table does.
 	enum class Modification : uint8_t {
@@ -9315,6 +9325,12 @@ public:
 	/// Fails as not supported unless overridden.
 	virtual auto BeginModification(ModifyBeginInput &input) -> std::unique_ptr<VirtualTableModification>;
 
+	/// Binds the value a statement writes to a column declared with `VirtualTableInfo::SetColumnInsertCast`: called
+	/// for each such column an `INSERT`, an `UPDATE ... SET` (not `SET column = DEFAULT`) or the insert action of a
+	/// `MERGE INTO` writes. Without an expression set, the value is cast to the type of the column. Fails the
+	/// statement unless overridden: a table that declares an insert cast implements it.
+	virtual auto BindInsertCast(InsertCastInput &input) -> void;
+
 private:
 	VirtualSchemaEntry &schema;
 
@@ -9349,6 +9365,40 @@ public:
 		void SetBindDataInternal(void *data, bool (*equals)(void *a, void *b), void (*destructor)(void *));
 
 		void *info;
+	};
+
+	/// What `BindInsertCast` works with. Borrowed, valid only for the call.
+	class InsertCastInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The name the expression set with `SetExpression` refers to the value written by.
+		static constexpr std::string_view INPUT = "__input";
+
+		/// The index of the column written, in the order the columns were added.
+		auto GetColumnIndex() const -> idx_t {
+			return column;
+		}
+		/// An owned copy of the type of the value written, before any cast.
+		auto GetSourceType() const -> LogicalType;
+		/// The default of the column as SQL, if it has one. Borrowed, valid only for the call.
+		auto GetDefault() const -> std::optional<std::string_view>;
+		/// Sets the expression the value of the column is computed with: SQL over `INPUT` alone, e.g.
+		/// `remap_struct(__input, NULL::STRUCT(a INTEGER, b INTEGER), {'a': 'a'}, {'b': 5})`. DuckDB casts the
+		/// result to the type of the column, and fails the statement if the expression does not bind or holds a
+		/// parameter, an aggregate, a window function or a subquery.
+		/// @throws ParserException When the SQL is not a single expression.
+		auto SetExpression(std::string_view sql) -> void;
+
+	private:
+		InsertCastInput(void *info, void *transaction, void *context, idx_t column, void *source_type,
+		                const char *default_sql, idx_t default_sql_length);
+
+		void *info;
+		idx_t column;
+		void *source_type;
+		const char *default_sql;
+		idx_t default_sql_length;
 	};
 
 	/// What `BeginModification` works with. Borrowed, valid only for the call.

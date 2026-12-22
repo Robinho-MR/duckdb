@@ -405,6 +405,14 @@ unique_ptr<Expression> TableCatalogEntry::GetDefaultExpressionForColumn(ClientCo
 	                                          result_type);
 }
 
+unique_ptr<Expression> TableCatalogEntry::GetWriteExpressionForColumn(ClientContext &context,
+                                                                      const ColumnDefinition &column,
+                                                                      const LogicalType &input_type,
+                                                                      ColumnBinding binding,
+                                                                      const Expression &default_value) const {
+	return GetDefaultExpressionForColumn(context, input_type, column.Type(), binding, default_value);
+}
+
 virtual_column_map_t TableCatalogEntry::GetVirtualColumns() const {
 	virtual_column_map_t virtual_columns;
 	virtual_columns.insert(make_pair(COLUMN_IDENTIFIER_ROW_ID, TableColumn("rowid", LogicalType::ROW_TYPE)));

@@ -148,8 +148,8 @@ Binder::BindMergeAction(LogicalMergeInto &merge_into, TableCatalogEntry &table, 
 			if (mapped_index == DConstants::INVALID_INDEX) {
 				result->expressions.push_back(merge_into.bound_defaults[storage_idx]->Copy());
 			} else {
-				result->expressions.push_back(table.GetDefaultExpressionForColumn(
-				    context, insert_types[mapped_index], col.Type(), insert_bindings[mapped_index],
+				result->expressions.push_back(table.GetWriteExpressionForColumn(
+				    context, col, insert_types[mapped_index], insert_bindings[mapped_index],
 				    *merge_into.bound_defaults[storage_idx]));
 			}
 		}
