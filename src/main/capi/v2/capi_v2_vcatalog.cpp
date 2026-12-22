@@ -38,6 +38,9 @@
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
+#include "duckdb/parser/tableref/match_recognize_ref.hpp"
+#include "duckdb/parser/tableref/pivotref.hpp"
+#include "duckdb/parser/tableref/showref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/planner/binder.hpp"
@@ -1606,6 +1609,11 @@ static void CV2WalkBaseTables(ParsedExpression &expr, const CV2CTEScope &cte_sco
 }
 
 static void CV2WalkBaseTables(TableRef &ref, const CV2CTEScope &cte_scope, const CV2BaseTableCallback &callback) {
+	auto walk_expr = [&](unique_ptr<ParsedExpression> &expr) {
+		if (expr) {
+			CV2WalkBaseTables(*expr, cte_scope, callback);
+		}
+	};
 	switch (ref.type) {
 	case TableReferenceType::BASE_TABLE:
 		callback(ref.Cast<BaseTableRef>(), cte_scope);
@@ -1622,10 +1630,56 @@ static void CV2WalkBaseTables(TableRef &ref, const CV2CTEScope &cte_scope, const
 	case TableReferenceType::SUBQUERY:
 		CV2WalkBaseTables(*ref.Cast<SubqueryRef>().subquery->node, cte_scope, callback);
 		break;
+	case TableReferenceType::PIVOT: {
+		auto &pivot = ref.Cast<PivotRef>();
+		CV2WalkBaseTables(*pivot.source, cte_scope, callback);
+		for (auto &expr : pivot.aggregates) {
+			walk_expr(expr);
+		}
+		for (auto &column : pivot.pivots) {
+			for (auto &expr : column.pivot_expressions) {
+				walk_expr(expr);
+			}
+			for (auto &entry : column.entries) {
+				walk_expr(entry.expr);
+			}
+			if (column.subquery) {
+				CV2WalkBaseTables(*column.subquery, cte_scope, callback);
+			}
+		}
+		break;
+	}
+	case TableReferenceType::MATCH_RECOGNIZE: {
+		auto &match = ref.Cast<MatchRecognizeRef>();
+		auto &config = *match.config;
+		for (auto &expr : config.partition_expressions) {
+			walk_expr(expr);
+		}
+		for (auto &expr : config.measures_expression_list) {
+			walk_expr(expr);
+		}
+		for (auto &expr : config.defines_expression_list) {
+			walk_expr(expr);
+		}
+		for (auto &order : config.order_by_expressions) {
+			walk_expr(order.expression);
+		}
+		walk_expr(config.pattern);
+		if (match.input) {
+			CV2WalkBaseTables(*match.input, cte_scope, callback);
+		}
+		break;
+	}
+	case TableReferenceType::SHOW_REF: {
+		auto &show = ref.Cast<ShowRef>();
+		if (show.query) {
+			CV2WalkBaseTables(*show.query, cte_scope, callback);
+		}
+		break;
+	}
 	default:
-		ParsedExpressionIterator::EnumerateTableRefChildren(
-		    ref, [&](unique_ptr<ParsedExpression> &child) { CV2WalkBaseTables(*child, cte_scope, callback); },
-		    [&](TableRef &child) { CV2WalkBaseTables(child, cte_scope, callback); });
+		// the iterator also reports the reference itself, which must not be walked again
+		ParsedExpressionIterator::EnumerateTableRefChildren(ref, walk_expr, [](TableRef &) {});
 		break;
 	}
 }

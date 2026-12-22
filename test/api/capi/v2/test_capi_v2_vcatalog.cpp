@@ -2657,7 +2657,7 @@ TEST_CASE("V2 vcatalog: a declined query keeps tables named like its CTEs", "[ca
 	REQUIRE_FALSE(recorder.pushdown_enable_failed);
 
 	// The query, with {db} replaced, returns `expected` as the sorted list of its single column, in "w" and in "v"
-	auto check = [&](std::string sql, const std::string &expected) {
+	auto check = [&](std::string sql, const std::string &expected, bool offered = true) {
 		INFO(sql);
 		for (std::string db : {"w", "v"}) {
 			auto query = sql;
@@ -2667,7 +2667,9 @@ TEST_CASE("V2 vcatalog: a declined query keeps tables named like its CTEs", "[ca
 			recorder.pushdowns = 0;
 			REQUIRE(CountRows(conn, "SELECT 1 FROM (SELECT string_agg(CAST(x AS VARCHAR), ',' ORDER BY x) AS s FROM (" +
 			                            query + ") q(x)) WHERE s = '" + expected + "'") == 1);
-			REQUIRE((recorder.pushdowns > 0) == (db == "v"));
+			if (offered) {
+				REQUIRE((recorder.pushdowns > 0) == (db == "v"));
+			}
 		}
 	};
 	for (std::string table : {"{db}.t1", "{db}.main.t1"}) {
@@ -2679,16 +2681,25 @@ TEST_CASE("V2 vcatalog: a declined query keeps tables named like its CTEs", "[ca
 		check("WITH RECURSIVE t1(id) AS (SELECT id FROM " + table +
 		          " WHERE id = 2 UNION ALL SELECT id + 1 FROM t1 WHERE id < 4) SELECT id FROM t1",
 		      "2,3,4");
-		// the recursive term reads the recurring table of USING KEY
+		// the recursive term reads the recurring table of USING KEY; such a query is not offered
 		check("WITH RECURSIVE t1(id, n) USING KEY (id) AS (SELECT id, 0 FROM " + table +
 		          " UNION SELECT cur.id, cur.n + 1 FROM t1 cur, recurring.t1 rec WHERE cur.id = rec.id AND cur.n < 2) "
 		          "SELECT id * 10 + n FROM t1",
-		      "2,12,22");
+		      "2,12,22", false);
+		REQUIRE(recorder.pushdowns == 0);
 		// a CTE body sees an outer CTE of the same name
 		check("WITH t1 AS (SELECT id + 10 AS id FROM " + table +
 		          ") SELECT x FROM (WITH t1 AS (SELECT id + 100 AS id FROM t1) SELECT id FROM t1) q(x)",
 		      "110,111,112");
 	}
+	// the tables next to other kinds of table reference are qualified once
+	check("SELECT x + t.id FROM (VALUES (100)) val(x), {db}.t1 t", "100,101,102");
+	check("SELECT r.range * 10 + t.id FROM range(2) r, {db}.t1 t", "0,1,2,10,11,12", false);
+	check("SELECT p.\"1\" FROM (PIVOT (SELECT id, id * 10 AS val FROM {db}.t1) ON id IN (1) USING sum(val)) p", "10",
+	      false);
+	check("SELECT len FROM {db}.t1 MATCH_RECOGNIZE(ORDER BY id MEASURES count(*) AS len ONE ROW PER MATCH AFTER MATCH "
+	      "SKIP PAST LAST ROW PATTERN (A+) DEFINE A AS A.id >= 0)",
+	      "3", false);
 	// a table whose stripped name a CTE would capture is not offered
 	for (std::string db : {"w", "v"}) {
 		recorder.pushdowns = 0;
