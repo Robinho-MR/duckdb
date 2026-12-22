@@ -5796,6 +5796,7 @@ public:
 	class ToStringInput;
 	class PartitionStatsInput;
 	class ProjectionExpressionInput;
+	class MultiColumnFilterInput;
 
 	/// Whether, and how, the scan is partitioned by a set of columns. Reported from the partitioning callback.
 	enum class PartitionInfo : uint8_t {
@@ -5868,6 +5869,11 @@ public:
 	/// function, e.g. `strlen(s)`; accepting makes the scan produce the result of that function in place of the
 	/// column. Requires projection pushdown. See `ProjectionExpressionInput`. Optional; unstable API.
 	using ProjectionExpressionCallback = void (*)(ProjectionExpressionInput &input);
+	/// Called while the query is optimized when a filter of the query reads several columns of the function, e.g.
+	/// `a < b`; accepting makes it a filter of the scan, which the init global callback is offered and may take over.
+	/// Requires a filter pushdown callback and projection pushdown. See `MultiColumnFilterInput`. Optional; unstable
+	/// API.
+	using MultiColumnFilterCallback = void (*)(MultiColumnFilterInput &input);
 
 	/// A column a function can produce next to the columns it declares in bind: a query asks for it by name.
 	enum class VirtualColumn : uint8_t {
@@ -6023,6 +6029,8 @@ public:
 	/// Lets the scan produce the result of a scalar function of a column in place of the column: see
 	/// `ProjectionExpressionCallback`. Unstable API.
 	auto SetProjectionExpressionCallback(ProjectionExpressionCallback callback) & -> TableFunction &;
+	/// Lets the scan take filters on several columns: see `MultiColumnFilterCallback`. Unstable API.
+	auto SetMultiColumnFilterCallback(MultiColumnFilterCallback callback) & -> TableFunction &;
 
 	/// Where the input of the function's operator comes from; see `SetOperator`.
 	enum class OperatorInput : uint8_t {
@@ -6072,6 +6080,7 @@ private:
 	ToStringCallback to_string_callback = nullptr;
 	PartitionStatsCallback partition_stats_callback = nullptr;
 	ProjectionExpressionCallback projection_expression_callback = nullptr;
+	MultiColumnFilterCallback multi_column_filter_callback = nullptr;
 	detail::UserData user_data;
 	//! The data source the function scans with, which holds the callbacks of the scan
 	std::shared_ptr<void> data_source;
@@ -6225,17 +6234,23 @@ public:
 		/// @throws InvalidInputException When the index is out of bounds.
 		auto GetColumnIndex(idx_t index) const -> idx_t;
 
-		/// How many predicates the scan applies to a single column of its output, static and dynamic ones (the bound
-		/// of an `ORDER BY ... LIMIT`, the keys of a hash join build). Only a function with a filter pushdown callback
-		/// gets them. The engine applies all of them to what the function produces. Unstable API.
+		/// How many predicates the scan applies to its output, static and dynamic ones (the bound of an
+		/// `ORDER BY ... LIMIT`, the keys of a hash join build). Only a function with a filter pushdown callback gets
+		/// them, and only one with a `MultiColumnFilterCallback` gets predicates on several columns. The engine applies
+		/// all of them to what the function produces. Unstable API.
 		auto GetFilterCount() const -> idx_t;
 		/// The predicate at `index`, valid until the global state is destroyed: claim and exec callbacks of every
 		/// thread may evaluate it, e.g. with `Expression::CheckStatistics`, and a dynamic predicate then reads its
 		/// current value. Evaluating it from several threads at once is safe. Unstable API.
 		/// @param index The predicate, in [0, GetFilterCount()).
-		/// @param column Receives the position, in the scan's output, of the column the predicate applies to.
+		/// @param column Receives the position, in the scan's output, of the column the predicate applies to: the
+		/// lowest one for a predicate on several columns, whose columns `GetFilterColumns` lists.
 		/// @throws InvalidInputException When the index is out of bounds.
 		auto GetFilter(idx_t index, idx_t &column) const -> Expression;
+		/// The positions, in the scan's output, of the columns the predicate at `index` reads, in increasing order.
+		/// Unstable API.
+		/// @throws InvalidInputException When the index is out of bounds.
+		auto GetFilterColumns(idx_t index) const -> std::vector<idx_t>;
 		/// Takes the predicate at `index` over: the function then applies it to every row it produces, and the engine
 		/// no longer does. Returns false for a predicate the engine keeps applying, e.g. a dynamic one: the function
 		/// must still handle rows it rejects. Accepting it again reports the same. Unstable API.
@@ -7075,6 +7090,57 @@ public:
 		Context context;
 
 		void *GetBindDataInternal() const;
+		void *GetUserDataInternal() const;
+	};
+
+	/// The engine offers a filter of the query that reads at least two columns the function declared (no virtual
+	/// column, no field of a column) and cannot fail. Its column references read the declared columns
+	/// (`Expression::GetColumnIndex`, in `BindInput::AddResultColumn` order). `Accept` makes it a filter of the scan:
+	/// it shows among the filters of the scan, the optimizer may check it against the partitions of the scan, and the
+	/// init global callback is offered it, where `InitGlobalInput::AcceptFilter` takes it over; the engine applies it
+	/// otherwise. Not calling `Accept` declines, and the engine evaluates it after the scan. A function wrapped in a
+	/// `MultiFileFunction` is asked once for all of its files, without bind data: it decides from the expression, e.g.
+	/// the types of its columns, whose indexes are columns of the multi-file scan. Unstable API.
+	class MultiColumnFilterInput {
+		friend detail::HandleFactory;
+
+	public:
+		/// The bind data set via `BindInput::SetBindData`.
+		/// @throws InvalidInputException When there is none, as for a function wrapped in a `MultiFileFunction`.
+		template <class T>
+		auto GetBindData() const -> T & {
+			return *static_cast<T *>(GetBindDataInternal(true));
+		}
+		/// The same, or nullptr when there is none.
+		template <class T>
+		auto TryGetBindData() const -> T * {
+			return static_cast<T *>(GetBindDataInternal(false));
+		}
+
+		/// The user data set via `TableFunction::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+
+		/// The predicate offered, a BOOLEAN expression. Borrowed, valid only for the callback duration.
+		auto GetExpression() const -> Expression;
+		/// Accepts the predicate as a filter of the scan.
+		auto Accept() -> void;
+
+		/// The query's context. Borrowed, valid only for the callback duration.
+		auto GetContext() -> Context &;
+
+	private:
+		MultiColumnFilterInput(void *args, void *context)
+		    : args(args), context(detail::HandleFactory::Make<Context>(context)) {
+		}
+
+		void *args;
+		Context context;
+
+		void *GetBindDataInternal(bool required) const;
 		void *GetUserDataInternal() const;
 	};
 };
