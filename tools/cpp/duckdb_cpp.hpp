@@ -9695,6 +9695,10 @@ public:
 	class IndexListInput;
 	class IndexCreateInput;
 	class IndexDropInput;
+	class TypeFindInput;
+	class TypeListInput;
+	class TypeCreateInput;
+	class TypeDropInput;
 
 	/// The database the schema belongs to.
 	auto GetDatabase() const -> VirtualDatabase & {
@@ -9764,6 +9768,17 @@ public:
 	virtual auto CreateIndex(VirtualTableEntry &table, IndexCreateInput &input) -> VirtualIndexEntry *;
 	/// Drops an index `FindIndex` found: see `DropTable`. Fails as not supported unless overridden.
 	virtual auto DropIndex(VirtualIndexEntry &index, IndexDropInput &input) -> void;
+
+	/// The logical type a type name of the schema stands for, or nothing when the schema has no such type. DuckDB asks
+	/// for every statement that names it. Finds nothing unless overridden.
+	virtual auto FindType(TypeFindInput &input) -> std::optional<LogicalType>;
+	/// Adds every type of the schema to the input. Lists nothing unless overridden.
+	virtual auto ListTypes(TypeListInput &input) -> void;
+	/// Creates the type `CREATE TYPE` asks for. Only called for a name `FindType` does not find: DuckDB handles
+	/// `IF NOT EXISTS` and `OR REPLACE` itself, the latter by dropping first. Fails as not supported unless overridden.
+	virtual auto CreateType(TypeCreateInput &input) -> void;
+	/// Drops a type `FindType` found: DuckDB handles `IF EXISTS` itself. Fails as not supported unless overridden.
+	virtual auto DropType(TypeDropInput &input) -> void;
 
 protected:
 	/// Builds a schema of `database` named `name`.
@@ -10089,6 +10104,72 @@ public:
 		IndexDropInput(void *info, void *transaction, void *context)
 		    : VirtualCatalogDropInput(info, transaction, context) {
 		}
+	};
+
+	/// What `FindType` works with. Borrowed, valid only for the call.
+	class TypeFindInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The name to resolve, as written in the statement. Borrowed, valid only for the call.
+		auto GetName() const -> std::string_view {
+			return name;
+		}
+
+	private:
+		TypeFindInput(std::string_view name, void *transaction, void *context)
+		    : VirtualCatalogInput(transaction, context), name(name) {
+		}
+
+		std::string_view name;
+	};
+
+	/// What `ListTypes` works with. Borrowed, valid only for the call.
+	class TypeListInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// Adds a type of this schema to the listing. A name added twice is listed once.
+		auto Add(std::string_view name, const LogicalType &type) -> void;
+
+	private:
+		TypeListInput(void *info, void *transaction, void *context);
+
+		void *info;
+	};
+
+	/// What `CreateType` works with: the name, and the type `CREATE TYPE` names. Borrowed, valid only for the call.
+	class TypeCreateInput final : public VirtualCatalogCreateInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// An owned copy of the type the new type names, e.g. an `ENUM` or a `STRUCT`.
+		auto GetType() const -> LogicalType;
+
+	private:
+		TypeCreateInput(void *info, void *type, void *transaction, void *context)
+		    : VirtualCatalogCreateInput(info, transaction, context), type(type) {
+		}
+
+		void *type;
+	};
+
+	/// What `DropType` works with. Borrowed, valid only for the call.
+	class TypeDropInput final : public VirtualCatalogDropInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The name of the type to drop, as `FindType` found it. Borrowed, valid only for the call.
+		auto GetName() const -> std::string_view {
+			return name;
+		}
+
+	private:
+		TypeDropInput(std::string_view name, void *info, void *transaction, void *context)
+		    : VirtualCatalogDropInput(info, transaction, context), name(name) {
+		}
+
+		std::string_view name;
 	};
 };
 

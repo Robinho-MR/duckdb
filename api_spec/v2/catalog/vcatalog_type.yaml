@@ -1,0 +1,312 @@
+module: vcatalog_type
+#
+# User-defined types of the schemas of a database attached with a vcatalog, see the notes of the vcatalog module.
+#
+# A schema of a vcatalog can hold types, which a statement names by a qualified name, e.g. `CAST(x AS v.main.mood)`, or
+# by its bare name when the schema is on the search path (`USE v`). A type is a name for a logical type: unlike tables
+# and functions, the implementation hands out no entry for it, only the logical type the name stands for. DuckDB turns
+# that into a catalog entry of its own, which lives until the end of the transaction.
+#
+# A type find callback resolves a name and a type list callback lists the types, e.g. for `duckdb_types()`. `CREATE
+# TYPE` in a schema of the database is passed on to the type create callback, and `DROP TYPE` to the type drop callback.
+# As for tables, DuckDB resolves `IF NOT EXISTS`, `OR REPLACE` and `IF EXISTS` itself through the find callback before
+# it invokes them.
+#
+# DuckDB looks up a type name that is not one of its own types in the schemas of the search path. When a schema of a
+# vcatalog is on it, the find callback is invoked for such names as well, and must find nothing for them quickly.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Handles
+#-----------------------------------------------------------------------------------------------------------------------
+handles:
+  vcatalog_type_find_info:
+    description: |
+      A borrowed opaque handle to a request to find a type of a schema by name, received by the type find callback and
+      valid only for the duration of that call. It reports the type found.
+
+  vcatalog_type_list_info:
+    description: |
+      A borrowed opaque handle to the listing of the types of a schema, received by the type list callback and valid
+      only for the duration of that call. It receives the types.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Callbacks
+#-----------------------------------------------------------------------------------------------------------------------
+callbacks:
+  vcatalog_type_find_callback:
+    parameters:
+      info:
+        type: vcatalog_type_find_info
+        description: Borrowed opaque handle to the request.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      transaction:
+        type: vcatalog_transaction
+        description: Borrowed handle to the transaction the callback runs in.
+      schema:
+        type: vcatalog_schema
+        description: Borrowed handle to the schema to find the type in.
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the type, as written in the statement. Borrowed for the duration of the call.
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` need not be null-terminated.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection the type is found for. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement that needed the type.
+    return_type: void
+
+  vcatalog_type_list_callback:
+    parameters:
+      info:
+        type: vcatalog_type_list_info
+        description: Borrowed opaque handle to the listing.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      transaction:
+        type: vcatalog_transaction
+        description: Borrowed handle to the transaction the callback runs in.
+      schema:
+        type: vcatalog_schema
+        description: Borrowed handle to the schema to list the types of.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection listing the types. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement that lists the types.
+    return_type: void
+
+  vcatalog_type_create_callback:
+    parameters:
+      info:
+        type: vcatalog_entry_create_info
+        description: Borrowed opaque handle to what creating any entry has in common, e.g. the name.
+      type:
+        type: logical_type
+        description: |
+          Borrowed handle to the logical type the new type names, e.g. an `ENUM` or a `STRUCT`. Valid only for the
+          duration of the call.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      transaction:
+        type: vcatalog_transaction
+        description: Borrowed handle to the transaction the callback runs in.
+      schema:
+        type: vcatalog_schema
+        description: Borrowed handle to the schema to create the type in.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection creating the type. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement creating the type.
+    return_type: void
+
+  vcatalog_type_drop_callback:
+    parameters:
+      info:
+        type: vcatalog_entry_drop_info
+        description: Borrowed opaque handle to the drop.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      transaction:
+        type: vcatalog_transaction
+        description: Borrowed handle to the transaction the callback runs in.
+      schema:
+        type: vcatalog_schema
+        description: Borrowed handle to the schema to drop the type from.
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: |
+          The name of the type, as the find callback found it. Borrowed for the duration of the call.
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` need not be null-terminated.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection dropping the type. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement dropping the type.
+    return_type: void
+
+functions:
+  #---------------------------------------------------------------------------------------------------------------------
+  # Callbacks of the vcatalog
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_set_type_find_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Sets the optional type find callback of the vcatalog, invoked whenever DuckDB resolves the name of a type in a
+      schema of a database of its type: e.g. for `CAST(x AS v.main.mood)`, a column of that type in `CREATE TABLE`, or
+      an unqualified type name while the schema is on the search path.
+
+      The callback resolves the name with `[[vcatalog_type_find_set_type]]`, or leaves it unresolved when the schema has
+      no such type. DuckDB keeps what was found until the end of the transaction, and asks again for every statement.
+      Without a type find callback, no type of a database of the type can be resolved.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_type_find_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_type_list_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Sets the optional type list callback of the vcatalog, invoked whenever DuckDB lists the types of a schema of a
+      database of its type: e.g. for `duckdb_types()`. The callback adds every type of the schema with
+      `[[vcatalog_type_list_add_type]]`. Without a type list callback, the schemas of a database of the type list no
+      types.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_type_list_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_type_create_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Sets the optional type create callback of the vcatalog, invoked for `CREATE TYPE` in a schema of a database of its
+      type. The name of the type is read with `[[vcatalog_entry_create_get_name]]`. `IF NOT EXISTS` and `OR REPLACE` are
+      resolved through the find callback before the callback is invoked: an existing type is dropped through the type
+      drop callback first, or kept. Once the callback returns, the type is known by its name for the rest of the
+      statement. Without a type create callback, `CREATE TYPE` fails in a database of the type.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_type_create_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_type_drop_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Sets the optional type drop callback of the vcatalog, invoked for `DROP TYPE` of a type of a database of its type,
+      and when `CREATE OR REPLACE TYPE` replaces one. DuckDB has found the type through the find callback before; with
+      `IF EXISTS`, a type that is not found is not dropped. Whether the drop cascades is read with
+      `[[vcatalog_entry_drop_is_cascade]]`. Without a type drop callback, `DROP TYPE` fails in a database of the type.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_type_drop_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Type Find Info
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_type_find_set_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Reports the logical type the name refers to. The type must be fully defined. It is borrowed and copied, so the
+      caller keeps ownership and may destroy it as soon as this returns. Calling this again replaces what was reported
+      before. If the callback reports none, nothing is found.
+    parameters:
+      info:
+        type: vcatalog_type_find_info
+        description: The find info handle.
+      type:
+        type: logical_type
+        description: The logical type the name resolves to. Borrowed and copied.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Type List Info
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_type_list_add_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Adds a type of the schema to the listing. The name and the type are borrowed and copied. DuckDB visits the types
+      in the order they were added, once the callback has returned; a name added twice is visited once, with the type it
+      was added with first.
+    parameters:
+      info:
+        type: vcatalog_type_list_info
+        description: The list info handle.
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the type. Borrowed and copied.
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      type:
+        type: logical_type
+        description: The logical type the name stands for. Borrowed and copied.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR

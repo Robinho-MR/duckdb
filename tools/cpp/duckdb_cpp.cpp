@@ -10659,6 +10659,48 @@ struct VirtualCatalogAccess {
 		});
 	}
 
+	static void TypeFind(duckdb_v2_vcatalog_type_find_info_handle info, duckdb_v2_vcatalog_database_handle,
+	                     duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_schema_handle schema,
+	                     const char *name, idx_t name_length, duckdb_v2_context_handle context,
+	                     duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			VirtualSchemaEntry::TypeFindInput input(std::string_view(name, name_length), transaction, context);
+			auto type = GetSchema(schema).FindType(input);
+			if (type) {
+				CheckedAPICall(duckdb_v2_vcatalog_type_find_set_type, info, type->handle());
+			}
+		});
+	}
+
+	static void TypeList(duckdb_v2_vcatalog_type_list_info_handle info, duckdb_v2_vcatalog_database_handle,
+	                     duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_schema_handle schema,
+	                     duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			VirtualSchemaEntry::TypeListInput input(info, transaction, context);
+			GetSchema(schema).ListTypes(input);
+		});
+	}
+
+	static void TypeCreate(duckdb_v2_vcatalog_entry_create_info_handle info, duckdb_v2_logical_type_handle type,
+	                       duckdb_v2_vcatalog_database_handle, duckdb_v2_vcatalog_transaction_handle transaction,
+	                       duckdb_v2_vcatalog_schema_handle schema, duckdb_v2_context_handle context,
+	                       duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			VirtualSchemaEntry::TypeCreateInput input(info, type, transaction, context);
+			GetSchema(schema).CreateType(input);
+		});
+	}
+
+	static void TypeDrop(duckdb_v2_vcatalog_entry_drop_info_handle info, duckdb_v2_vcatalog_database_handle,
+	                     duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_schema_handle schema,
+	                     const char *name, idx_t name_length, duckdb_v2_context_handle context,
+	                     duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			VirtualSchemaEntry::TypeDropInput input(std::string_view(name, name_length), info, transaction, context);
+			GetSchema(schema).DropType(input);
+		});
+	}
+
 	static void ScanBind(duckdb_v2_vcatalog_table_scan_bind_info_handle info, duckdb_v2_vcatalog_database_handle,
 	                     duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_entry_handle table,
 	                     duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
@@ -10825,6 +10867,10 @@ auto VirtualCatalog::CreateInternal(Factory &factory, const std::string &name, A
 	CheckedAPICall(duckdb_v2_vcatalog_set_index_list_callback, _h, VirtualCatalogAccess::IndexList);
 	CheckedAPICall(duckdb_v2_vcatalog_set_index_create_callback, _h, VirtualCatalogAccess::IndexCreate);
 	CheckedAPICall(duckdb_v2_vcatalog_set_index_drop_callback, _h, VirtualCatalogAccess::IndexDrop);
+	CheckedAPICall(duckdb_v2_vcatalog_set_type_find_callback, _h, VirtualCatalogAccess::TypeFind);
+	CheckedAPICall(duckdb_v2_vcatalog_set_type_list_callback, _h, VirtualCatalogAccess::TypeList);
+	CheckedAPICall(duckdb_v2_vcatalog_set_type_create_callback, _h, VirtualCatalogAccess::TypeCreate);
+	CheckedAPICall(duckdb_v2_vcatalog_set_type_drop_callback, _h, VirtualCatalogAccess::TypeDrop);
 	return result;
 }
 
@@ -11603,6 +11649,36 @@ auto VirtualSchemaEntry::IndexCreateInput::GetExpression(idx_t index) const -> s
 	CheckedAPICall(duckdb_v2_vcatalog_index_create_get_expression,
 	               static_cast<duckdb_v2_vcatalog_index_create_info_handle>(index_info), index, &sql, &sql_length);
 	return std::string_view(sql, sql_length);
+}
+
+auto VirtualSchemaEntry::FindType(TypeFindInput &) -> std::optional<LogicalType> {
+	return std::nullopt;
+}
+
+auto VirtualSchemaEntry::ListTypes(TypeListInput &) -> void {
+}
+
+auto VirtualSchemaEntry::CreateType(TypeCreateInput &) -> void {
+	ThrowNotSupported("Creating types");
+}
+
+auto VirtualSchemaEntry::DropType(TypeDropInput &) -> void {
+	ThrowNotSupported("Dropping types");
+}
+
+VirtualSchemaEntry::TypeListInput::TypeListInput(void *info, void *transaction, void *context)
+    : VirtualCatalogInput(transaction, context), info(info) {
+}
+
+auto VirtualSchemaEntry::TypeListInput::Add(std::string_view name, const LogicalType &type) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_type_list_add_type, static_cast<duckdb_v2_vcatalog_type_list_info_handle>(info),
+	               name.data(), name.size(), type.handle());
+}
+
+auto VirtualSchemaEntry::TypeCreateInput::GetType() const -> LogicalType {
+	duckdb_v2_logical_type_handle owned = nullptr;
+	CheckedAPICall(duckdb_v2_logical_type_copy, static_cast<duckdb_v2_logical_type_handle>(type), &owned);
+	return detail::HandleFactory::Make<LogicalType>(owned);
 }
 
 VirtualSchemaEntry::TableFindInput::TableFindInput(void *info, void *transaction, void *context)
