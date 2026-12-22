@@ -585,6 +585,8 @@ TEST_CASE("V2 stats: a stats callback replaces the call with an argument", "[cap
 	REQUIRE(g_replace_observed.out_of_range_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
 	// a NULL argument stays NULL in the replacement: 1 + 3, not three 7s
 	REQUIRE(StatsQueryI64(fx.conn, "SELECT sum(stats_noop(i, 1))::BIGINT FROM tn") == 4);
+	// a filter pushed into the scan is computed on a copy: only its statistics change, so exec still writes 7s
+	REQUIRE(StatsQueryI64(fx.conn, "SELECT count(*) FROM tn WHERE stats_noop(i, 1) IS NULL") == 0);
 
 	// a failing callback replaces nothing and fails the query
 	g_replace_observed = {};
