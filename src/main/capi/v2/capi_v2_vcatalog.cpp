@@ -83,6 +83,9 @@
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
+#include "duckdb/parser/tableref/match_recognize_ref.hpp"
+#include "duckdb/parser/tableref/pivotref.hpp"
+#include "duckdb/parser/tableref/showref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/planner/logical_operator.hpp"
@@ -4656,12 +4659,19 @@ static auto Convert(CV2VCatalogQueryPushdownInfo *info) -> duckdb_v2_vcatalog_qu
 	return reinterpret_cast<duckdb_v2_vcatalog_query_pushdown_info_handle>(info);
 }
 
-using CV2BaseTableCallback = std::function<void(BaseTableRef &ref, const identifier_set_t &cte_scope)>;
+//! The CTEs a table name can bind to
+struct CV2CTEScope {
+	//! CTEs a one-part name binds to
+	identifier_set_t ctes;
+	//! Recursive CTEs whose "recurring.<name>" table is visible
+	identifier_set_t recurring;
+};
 
-static void CV2WalkBaseTables(QueryNode &node, const identifier_set_t &outer_scope,
-                              const CV2BaseTableCallback &callback);
+using CV2BaseTableCallback = std::function<void(BaseTableRef &ref, const CV2CTEScope &cte_scope)>;
 
-static void CV2WalkBaseTables(ParsedExpression &expr, const identifier_set_t &cte_scope,
+static void CV2WalkBaseTables(QueryNode &node, const CV2CTEScope &outer_scope, const CV2BaseTableCallback &callback);
+
+static void CV2WalkBaseTables(ParsedExpression &expr, const CV2CTEScope &cte_scope,
                               const CV2BaseTableCallback &callback) {
 	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
 		CV2WalkBaseTables(*expr.Cast<SubqueryExpression>().SubqueryMutable()->node, cte_scope, callback);
@@ -4670,7 +4680,12 @@ static void CV2WalkBaseTables(ParsedExpression &expr, const identifier_set_t &ct
 	    expr, [&](ParsedExpression &child) { CV2WalkBaseTables(child, cte_scope, callback); });
 }
 
-static void CV2WalkBaseTables(TableRef &ref, const identifier_set_t &cte_scope, const CV2BaseTableCallback &callback) {
+static void CV2WalkBaseTables(TableRef &ref, const CV2CTEScope &cte_scope, const CV2BaseTableCallback &callback) {
+	auto walk_expr = [&](unique_ptr<ParsedExpression> &expr) {
+		if (expr) {
+			CV2WalkBaseTables(*expr, cte_scope, callback);
+		}
+	};
 	switch (ref.type) {
 	case TableReferenceType::BASE_TABLE:
 		callback(ref.Cast<BaseTableRef>(), cte_scope);
@@ -4687,31 +4702,69 @@ static void CV2WalkBaseTables(TableRef &ref, const identifier_set_t &cte_scope, 
 	case TableReferenceType::SUBQUERY:
 		CV2WalkBaseTables(*ref.Cast<SubqueryRef>().subquery->node, cte_scope, callback);
 		break;
+	case TableReferenceType::PIVOT: {
+		auto &pivot = ref.Cast<PivotRef>();
+		CV2WalkBaseTables(*pivot.source, cte_scope, callback);
+		for (auto &expr : pivot.aggregates) {
+			walk_expr(expr);
+		}
+		for (auto &column : pivot.pivots) {
+			for (auto &expr : column.pivot_expressions) {
+				walk_expr(expr);
+			}
+			for (auto &entry : column.entries) {
+				walk_expr(entry.expr);
+			}
+			if (column.subquery) {
+				CV2WalkBaseTables(*column.subquery, cte_scope, callback);
+			}
+		}
+		break;
+	}
+	case TableReferenceType::MATCH_RECOGNIZE: {
+		auto &match = ref.Cast<MatchRecognizeRef>();
+		auto &config = *match.config;
+		for (auto &expr : config.partition_expressions) {
+			walk_expr(expr);
+		}
+		for (auto &expr : config.measures_expression_list) {
+			walk_expr(expr);
+		}
+		for (auto &expr : config.defines_expression_list) {
+			walk_expr(expr);
+		}
+		for (auto &order : config.order_by_expressions) {
+			walk_expr(order.expression);
+		}
+		walk_expr(config.pattern);
+		if (match.input) {
+			CV2WalkBaseTables(*match.input, cte_scope, callback);
+		}
+		break;
+	}
+	case TableReferenceType::SHOW_REF: {
+		auto &show = ref.Cast<ShowRef>();
+		if (show.query) {
+			CV2WalkBaseTables(*show.query, cte_scope, callback);
+		}
+		break;
+	}
 	default:
-		// the iterator visits the nested references itself, and this one last
-		ParsedExpressionIterator::EnumerateTableRefChildren(
-		    ref, [&](unique_ptr<ParsedExpression> &child) { CV2WalkBaseTables(*child, cte_scope, callback); },
-		    [&](TableRef &child) {
-			    if (child.type == TableReferenceType::BASE_TABLE) {
-				    callback(child.Cast<BaseTableRef>(), cte_scope);
-			    }
-		    });
+		// the iterator also reports the reference itself, which must not be walked again
+		ParsedExpressionIterator::EnumerateTableRefChildren(ref, walk_expr, [](TableRef &) {});
 		break;
 	}
 }
 
 //! Calls the callback for every base table reference of the query, with the names of the CTEs visible where it is
-static void CV2WalkBaseTables(QueryNode &node, const identifier_set_t &outer_scope,
-                              const CV2BaseTableCallback &callback) {
+static void CV2WalkBaseTables(QueryNode &node, const CV2CTEScope &outer_scope, const CV2BaseTableCallback &callback) {
 	auto cte_scope = outer_scope;
 	for (auto &cte : node.cte_map.map) {
 		if (cte.second->query_node) {
-			auto definition_scope = cte_scope;
-			// a CTE sees the CTEs defined before it, and itself
-			definition_scope.insert(cte.first);
-			CV2WalkBaseTables(*cte.second->query_node, definition_scope, callback);
+			// a CTE sees the CTEs defined before it, but not itself unless it is recursive
+			CV2WalkBaseTables(*cte.second->query_node, cte_scope, callback);
 		}
-		cte_scope.insert(cte.first);
+		cte_scope.ctes.insert(cte.first);
 	}
 	auto walk_expr = [&](unique_ptr<ParsedExpression> &expr) {
 		if (expr) {
@@ -4743,7 +4796,11 @@ static void CV2WalkBaseTables(QueryNode &node, const identifier_set_t &outer_sco
 	case QueryNodeType::RECURSIVE_CTE_NODE: {
 		auto &recursive = node.Cast<RecursiveCTENode>();
 		CV2WalkBaseTables(*recursive.left, cte_scope, callback);
-		CV2WalkBaseTables(*recursive.right, cte_scope, callback);
+		// only the recursive term sees the CTE and its recurring table
+		auto recursive_scope = cte_scope;
+		recursive_scope.ctes.insert(recursive.ctename);
+		recursive_scope.recurring.insert(recursive.ctename);
+		CV2WalkBaseTables(*recursive.right, recursive_scope, callback);
 		break;
 	}
 	default:
@@ -4756,9 +4813,12 @@ static void CV2WalkBaseTables(QueryNode &node, const identifier_set_t &outer_sco
 
 //! Qualifies the base tables of a query with the catalog name the pushdown optimizer stripped from them
 static void CV2QualifyTables(QueryNode &node, const Identifier &catalog_name) {
-	CV2WalkBaseTables(node, identifier_set_t(), [&](BaseTableRef &base, const identifier_set_t &cte_scope) {
+	CV2WalkBaseTables(node, CV2CTEScope(), [&](BaseTableRef &base, const CV2CTEScope &cte_scope) {
 		auto &name = base.GetQualifiedName();
-		if (name.Path().size() == 1 && cte_scope.count(name.Name()) > 0) {
+		if (name.Path().size() == 1 && cte_scope.ctes.count(name.Name()) > 0) {
+			return;
+		}
+		if (name.Path().size() == 2 && name.Schema() == "recurring" && cte_scope.recurring.count(name.Name()) > 0) {
 			return;
 		}
 		if (name.Path().size() > 2) {
