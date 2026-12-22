@@ -412,7 +412,7 @@ duckdb_v2_value_handle MakeSchemaEntry(duckdb_v2_factory_handle factory, std::st
 	duckdb_v2_value_destroy(&fields[0]);
 	duckdb_v2_value_destroy(&default_value);
 	duckdb_v2_logical_type_handle entry_type = nullptr;
-	REQUIRE(duckdb_v2_value_get_type(entry, &entry_type, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_value_get_logical_type(entry, &entry_type, nullptr) == DUCKDB_V2_ERROR_NONE);
 	auto key_value = MakeVarcharValue(factory, key);
 	duckdb_v2_value_handle map = nullptr;
 	REQUIRE(duckdb_v2_value_create_map(factory, varchar, entry_type, &key_value, &entry, 1, &map, nullptr) ==
@@ -471,11 +471,12 @@ TEST_CASE("V2: a multi-file schema takes a column type as a TYPE value", "[capi_
 	auto schema = MakeSchemaEntry(fx.factory, "a", "id", type_value);
 	duckdb_v2_value_destroy(&type_value);
 
-	REQUIRE(RunWithParameter(fx.conn, "CREATE TABLE t AS SELECT * FROM read_csv('" + path + "', schema = $1)",
+	REQUIRE(RunWithParameter(fx.conn,
+	                         "SELECT CASE WHEN typeof(id) = 'DECIMAL(9,2)' AND id = 12.5 THEN 1 ELSE error('wrong ' || "
+	                         "typeof(id)) END FROM read_csv('" +
+	                             path + "', schema = $1)",
 	                         schema) == DUCKDB_V2_ERROR_NONE);
 	duckdb_v2_value_destroy(&schema);
-	REQUIRE(RunSql(fx.conn, "SELECT CASE WHEN typeof(id) = 'DECIMAL(9,2)' AND id = 12.5 THEN 1 ELSE error('wrong ' || "
-	                        "typeof(id)) END FROM t") == DUCKDB_V2_ERROR_NONE);
 
 	// a type of another kind than VARCHAR or TYPE is refused
 	auto int_value = MakeInt32Value(fx.factory, 1);
