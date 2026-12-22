@@ -14169,7 +14169,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_factory_create_type_from_id(
  * When a call is bound, a wildcard parameter resolves to the type of its argument, which the callbacks then see, so the
  * argument is not cast. An integer argument that reaches a DECIMAL wildcard by an implicit cast resolves to the DECIMAL
  * that holds every value of its type, e.g. DECIMAL(10,0) for an INTEGER, and is cast to it. Any other argument, e.g. a
- * NULL literal, fails the bind with a binder error (ERROR_QUERY_BINDER).
+ * VARCHAR, fails the bind with a binder error (ERROR_QUERY_BINDER). An untyped NULL argument folds a scalar call with
+ * the default NULL handling to NULL before the types are resolved, as for any function.
  *
  * A wildcard is only a parameter type of a scalar or aggregate function, added with
  * `duckdb_v2_function_signature_add_parameter()` and without a default value, or the return type of such a function,
