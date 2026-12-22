@@ -127,6 +127,105 @@ functions:
           0.
     return_type: ERROR
 
+  error_info_get_extra_info_count:
+    lifecycle:
+      - ["unstable", "v2.0.0", "2026-12-14"]
+    description: |
+      Retrieves how many key-value pairs of extra information an error info carries.
+
+      Some errors come with structured detail besides their text, e.g. an HTTP error with its status code and the
+      response headers. The pairs are in no particular order; read them with `[[error_info_get_extra_info_at]]`.
+    role: getter
+    belongs_to: error_info
+    parameters:
+      info:
+        type: error_info
+        description: "The error info handle to query."
+      out_count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of pairs.
+    return_type: ERROR
+
+  error_info_get_extra_info_at:
+    lifecycle:
+      - ["unstable", "v2.0.0", "2026-12-14"]
+    description: |
+      Retrieves a key-value pair of extra information of an error info by its position.
+
+      The text of the pair is borrowed: owned by DuckDB and valid until the info is destroyed or the pair is replaced.
+      Fails with `ERROR_INPUT_OUT_OF_RANGE` when `index` is not below the count.
+    role: getter
+    belongs_to: error_info
+    parameters:
+      info:
+        type: error_info
+        description: "The error info handle to query."
+      index:
+        type: idx
+        description: The position of the pair, below `[[error_info_get_extra_info_count]]`.
+      out_key:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: "Receives a borrowed pointer to the key. Valid until the info handle is destroyed."
+      out_key_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*out_key` in bytes. `*out_key` is not guaranteed to be null-terminated.
+      out_value:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: "Receives a borrowed pointer to the value. Valid until the info handle is destroyed."
+      out_value_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*out_value` in bytes. `*out_value` is not guaranteed to be null-terminated.
+    return_type: ERROR
+
+  error_info_set_extra_info:
+    lifecycle:
+      - ["unstable", "v2.0.0", "2026-12-14"]
+    description: |
+      Sets a key-value pair of extra information on an error info, replacing the value of an existing key.
+
+      The error that is raised from the info carries the pair: an HTTP error, for example, takes its `status_code`, its
+      `reason`, its `response_body` and each response header as `header_<name>`. Accepts a `nullptr` info handle, in
+      which case the call is a no-op and returns ERROR_NONE.
+    role: setter
+    belongs_to: error_info
+    parameters:
+      info:
+        type: error_info
+        description: "The error info handle to set."
+      key:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The key of the pair."
+      key_length:
+        type: idx
+        description: The length of `key` in bytes. `key` need not be null-terminated and may be NULL only when this is
+          0.
+      value:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: "The value of the pair."
+      value_length:
+        type: idx
+        description: The length of `value` in bytes. `value` need not be null-terminated and may be NULL only when this
+          is 0.
+    return_type: ERROR
+
   error_info_destroy:
     lifecycle:
       - ["unstable", "v2.0.0", "2026-08-04"]
