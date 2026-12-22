@@ -332,3 +332,46 @@ TEST_CASE("Stable C++API: table stats callback sets min and max from a value", "
 	// "a" is unknown, so its filter is evaluated
 	REQUIRE(CountOf(conn, "SELECT count(*) FROM cpp_stats_pair_value() WHERE a < 10") == 3);
 }
+
+namespace {
+
+// cpp_stats_identity(x INTEGER) -> INTEGER: 7 in every row, but its stats callback replaces the call with x.
+bool replace_out_of_range_refused = false;
+
+void ReplaceStats(ScalarFunction::StatsInput &input) {
+	try {
+		input.ReplaceWithArgument(1);
+	} catch (const InvalidInputException &) {
+		replace_out_of_range_refused = true;
+	}
+	input.ReplaceWithArgument(0);
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: scalar stats callback replaces the call with an argument", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	const auto integer = conn.GetFactory().ParseType("INTEGER");
+	auto function = ScalarFunction::Create(conn.GetFactory());
+	function.SetName("cpp_stats_identity")
+	    .SetExecCallback(SevenExec)
+	    .SetStatsCallback(ReplaceStats)
+	    .SetUserData<StatsMode>(StatsMode {});
+	function.GetSignature().AddParameter("x", integer).SetReturnType(integer);
+	conn.Register(function);
+	conn.Execute("CREATE TABLE t AS SELECT range::INTEGER AS i FROM range(3)").Drain();
+
+	replace_out_of_range_refused = false;
+	REQUIRE(CountOf(conn, "SELECT sum(cpp_stats_identity(i))::BIGINT FROM t") == 3);
+	REQUIRE(replace_out_of_range_refused);
+	std::string plan;
+	auto result = conn.Execute("EXPLAIN SELECT cpp_stats_identity(i) FROM t");
+	while (auto chunk = result.FetchChunk()) {
+		auto view = chunk.GetVector(1).GetView();
+		for (idx_t i = 0; i < chunk.GetRowCount(); i++) {
+			plan += std::string(view.Data<varchar_t>()[view.SelAt(i)].view());
+		}
+	}
+	REQUIRE(plan.find("cpp_stats_identity") == std::string::npos);
+}
