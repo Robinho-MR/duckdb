@@ -162,6 +162,7 @@ public:
 	void *in_user_data = nullptr;
 	void *in_bind_data = nullptr;
 	void *in_global_state = nullptr;
+	void *in_previous_local_state = nullptr;
 	const vector<column_t> *in_scan_columns = nullptr;
 
 	duckdb_v2_opaque out_local_state = {};
@@ -745,6 +746,10 @@ auto CV2DataSourceInitLocal(ExecutionContext &context, TableFunctionInitInput &i
 	if (global_state) {
 		args.in_global_state = global_state->Cast<CV2DataSourceGlobalState>().handle->GetData();
 	}
+	auto previous = TableFunctionFileInitInput::Get(input).previous_local_state;
+	if (previous) {
+		args.in_previous_local_state = previous->Cast<CV2DataSourceLocalState>().handle->GetData();
+	}
 
 	CV2ErrorInfo err = {};
 	auto err_ptr = Convert(&err);
@@ -1311,6 +1316,14 @@ duckdb_v2_data_source_init_local_get_global_state(duckdb_v2_data_source_init_loc
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(data);
 	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_global_state; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_data_source_init_local_get_previous_local_state(duckdb_v2_data_source_init_local_info_handle info,
+                                                          void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_previous_local_state; });
 }
 
 DUCKDB_V2_ERROR

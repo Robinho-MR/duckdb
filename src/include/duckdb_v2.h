@@ -26473,6 +26473,30 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_init_local_get_global_state(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves the local state that the scan slot initializing this one last used, for the file it read before, or null.
+ *
+ * Only a multi-file scan reads several files with one slot. Without read-ahead the slot is a thread, and this is the
+ * state of the same thread's previous file; with read-ahead it is a recycled state, which may have read any earlier
+ * file and is idle while borrowed. Null for a slot's first file and outside a multi-file scan. It is always a local
+ * state this function set via `duckdb_v2_data_source_init_local_set_local_state()`, so the callback can carry over what
+ * it learned from the file before, such as how selective its predicates are. Borrowed: valid only during the callback,
+ * and destroyed after it.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The local init info handle.
+ * @param data Receives the previous local state pointer, or null if there is none.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_init_local_get_previous_local_state(
+    duckdb_v2_data_source_init_local_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Sets the function's worker-local "local state" from the local init callback.
  *
  * The local state is associated with the executing thread for the duration of the scan and retrievable from the exec

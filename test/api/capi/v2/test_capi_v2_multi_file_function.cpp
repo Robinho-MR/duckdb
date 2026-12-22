@@ -1420,4 +1420,204 @@ TEST_CASE("V2 multi-file function: a schedule I/O callback loads a batch before 
 	}
 }
 
+namespace {
+
+// mf_carry_file(file): CARRY_BATCHES claimed batches of one row per file, v = the number of files its local state's
+// slot has read, carried over through the previous local state
+constexpr int64_t CARRY_BATCHES = 4;
+
+struct CarryCounters {
+	std::atomic<idx_t> fresh {0};
+	std::atomic<idx_t> carried {0};
+	std::atomic<idx_t> busy_borrows {0};
+	std::atomic<idx_t> not_monotonic {0};
+	std::atomic<idx_t> locals_created {0};
+	std::atomic<idx_t> locals_destroyed {0};
+
+	void Reset() {
+		for (auto *counter : {&fresh, &carried, &busy_borrows, &not_monotonic, &locals_created, &locals_destroyed}) {
+			*counter = 0;
+		}
+	}
+};
+CarryCounters carry;
+
+struct CarryGlobal {
+	std::atomic<int64_t> next_batch {0};
+};
+
+struct CarryLocal {
+	int64_t files_read = 1;
+	int64_t batch = -1;
+	bool emitted = false;
+	std::atomic<bool> in_exec {false};
+};
+
+void DeleteCarryGlobal(void *ptr) {
+	delete static_cast<CarryGlobal *>(ptr);
+}
+void DeleteCarryLocal(void *ptr) {
+	carry.locals_destroyed++;
+	delete static_cast<CarryLocal *>(ptr);
+}
+
+void CarryInitGlobalCb(duckdb_v2_data_source_init_global_info_handle info, duckdb_v2_context_handle,
+                       duckdb_v2_error_info_handle *err) {
+	duckdb_v2_opaque state = {new CarryGlobal(), DeleteCarryGlobal, nullptr};
+	duckdb_v2_data_source_init_global_set_global_state(info, &state, err);
+}
+
+void CarryInitLocalCb(duckdb_v2_data_source_init_local_info_handle info, duckdb_v2_context_handle,
+                      duckdb_v2_error_info_handle *err) {
+	void *previous_ptr = nullptr;
+	if (duckdb_v2_data_source_init_local_get_previous_local_state(info, &previous_ptr, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto local = new CarryLocal();
+	carry.locals_created++;
+	if (previous_ptr) {
+		auto &previous = *static_cast<CarryLocal *>(previous_ptr);
+		carry.carried++;
+		if (previous.in_exec) {
+			carry.busy_borrows++;
+		}
+		if (previous.files_read < 1) {
+			carry.not_monotonic++;
+		}
+		local->files_read = previous.files_read + 1;
+	} else {
+		carry.fresh++;
+	}
+	duckdb_v2_opaque state = {local, DeleteCarryLocal, nullptr};
+	duckdb_v2_data_source_init_local_set_local_state(info, &state, err);
+}
+
+void CarryClaimCb(duckdb_v2_data_source_claim_batch_info_handle info, duckdb_v2_context_handle,
+                  duckdb_v2_error_info_handle *err) {
+	void *global_ptr = nullptr;
+	void *local_ptr = nullptr;
+	if (duckdb_v2_data_source_claim_batch_get_global_state(info, &global_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_claim_batch_get_local_state(info, &local_ptr, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &local = *static_cast<CarryLocal *>(local_ptr);
+	auto batch = static_cast<CarryGlobal *>(global_ptr)->next_batch.fetch_add(1);
+	if (batch >= CARRY_BATCHES) {
+		return;
+	}
+	local.batch = batch;
+	local.emitted = false;
+	duckdb_v2_data_source_claim_batch_set_claimed(info, true, err);
+}
+
+// Lets the scan read ahead; the batches need no I/O
+void CarryScheduleIOCb(duckdb_v2_data_source_schedule_io_info_handle, duckdb_v2_context_handle,
+                       duckdb_v2_error_info_handle *) {
+}
+
+void CarryExecCb(duckdb_v2_data_source_exec_info_handle info, duckdb_v2_context_handle,
+                 duckdb_v2_error_info_handle *err) {
+	void *local_ptr = nullptr;
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	duckdb_v2_vector_handle vec = nullptr;
+	void *raw = nullptr;
+	if (duckdb_v2_data_source_exec_get_local_state(info, &local_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_exec_get_output_chunk(info, &chunk, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_chunk_get_vector(chunk, 0, &vec, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_data_mutable(vec, &raw, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &local = *static_cast<CarryLocal *>(local_ptr);
+	local.in_exec = true;
+	idx_t produced = 0;
+	if (!local.emitted) {
+		static_cast<int64_t *>(raw)[0] = local.files_read;
+		local.emitted = true;
+		produced = 1;
+	}
+	local.in_exec = false;
+	duckdb_v2_vector_set_size(vec, produced, err);
+}
+
+void RegisterCarryFile(EnvFixture &fx) {
+	auto any = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_ANY);
+	duckdb_v2_table_function_handle single = nullptr;
+	REQUIRE(TestCreateTable(fx.factory, &single, nullptr) == DUCKDB_V2_ERROR_NONE);
+	std::string_view name = "mf_carry_file";
+	REQUIRE(duckdb_v2_table_function_set_name(single, name.data(), name.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_function_signature_handle sig = nullptr;
+	REQUIRE(duckdb_v2_table_function_get_signature(single, &sig, nullptr) == DUCKDB_V2_ERROR_NONE);
+	std::string_view file_ident = "file";
+	REQUIRE(duckdb_v2_function_signature_add_parameter(sig, file_ident.data(), file_ident.size(), any, nullptr,
+	                                                   DUCKDB_V2_FUNCTION_PARAMETER_KIND_STANDARD,
+	                                                   nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(single, SchedBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto source = TestSourceOf(single);
+	REQUIRE(duckdb_v2_data_source_set_init_global_callback(source, CarryInitGlobalCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_init_local_callback(source, CarryInitLocalCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_exec_callback(source, CarryExecCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_claim_batch_callback(source, CarryClaimCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_schedule_io_callback(source, CarryScheduleIOCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(TestRegisterTable(fx.conn, single, nullptr) == DUCKDB_V2_ERROR_NONE);
+	TestDestroyTable(&single);
+	duckdb_v2_logical_type_destroy(&any);
+}
+
+} // namespace
+
+TEST_CASE("V2 multi-file function: a local state takes over what the previous one learned",
+          "[capi_v2][multi_file_function]") {
+	EnvFixture fx;
+	RegisterCarryFile(fx);
+	std::string message;
+	REQUIRE(RegisterMultiFile(fx, "read_mf_carry", "mf_carry_file", message) == DUCKDB_V2_ERROR_NONE);
+	constexpr int64_t FILES = 6;
+	for (int64_t i = 0; i < FILES; i++) {
+		std::ofstream file(duckdb::TestCreatePath("v2_mf_carry_" + std::to_string(i) + ".txt"));
+		file << "contents\n";
+	}
+	const auto glob = duckdb::TestCreatePath("v2_mf_carry_*.txt");
+	const auto files_sql = [&](const char *aggregate) {
+		return std::string("SELECT ") + aggregate + "(v)::BIGINT FROM read_mf_carry('" + glob + "')";
+	};
+
+	// one thread without read-ahead: the thread's state of each file takes over that of the file before
+	ExecSQL(fx.conn, "SET threads = 1");
+	ExecSQL(fx.conn, "SET read_ahead_depth = 0");
+	carry.Reset();
+	REQUIRE(MultiFileQueryI64(fx.conn, files_sql("max")) == FILES);
+	REQUIRE(carry.fresh == 1);
+	REQUIRE(carry.carried == FILES - 1);
+	REQUIRE(MultiFileQueryI64(fx.conn, files_sql("count")) == FILES * CARRY_BATCHES);
+	REQUIRE(MultiFileQueryI64(fx.conn, files_sql("sum")) == CARRY_BATCHES * FILES * (FILES + 1) / 2);
+
+	// outside a multi-file scan there is no previous state
+	carry.Reset();
+	const auto single_sql =
+	    "SELECT max(v)::BIGINT FROM mf_carry_file('" + duckdb::TestCreatePath("v2_mf_carry_0.txt") + "')";
+	REQUIRE(MultiFileQueryI64(fx.conn, single_sql) == 1);
+	REQUIRE(carry.carried == 0);
+	REQUIRE(carry.fresh >= 1);
+	REQUIRE(carry.locals_destroyed == carry.locals_created);
+
+	// with read-ahead a recycled state hands over, which reads files in order and is idle while borrowed
+	ExecSQL(fx.conn, "SET threads = 4");
+	for (auto depth : {"2", "8"}) {
+		INFO("read_ahead_depth " << depth);
+		ExecSQL(fx.conn, std::string("SET read_ahead_depth = ") + depth);
+		for (idx_t round = 0; round < 5; round++) {
+			carry.Reset();
+			REQUIRE(MultiFileQueryI64(fx.conn, files_sql("count")) == FILES * CARRY_BATCHES);
+			REQUIRE(MultiFileQueryI64(fx.conn, files_sql("min")) >= 1);
+			REQUIRE(MultiFileQueryI64(fx.conn, files_sql("max")) <= FILES);
+			REQUIRE(carry.fresh >= 1);
+			REQUIRE(carry.busy_borrows == 0);
+			REQUIRE(carry.not_monotonic == 0);
+			REQUIRE(carry.locals_destroyed == carry.locals_created);
+		}
+	}
+	ExecSQL(fx.conn, "RESET read_ahead_depth");
+	ExecSQL(fx.conn, "RESET threads");
+}
+
 } // namespace test_capi_v2

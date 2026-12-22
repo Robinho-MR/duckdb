@@ -383,6 +383,8 @@ bool TableFunctionFileReader::TryInitializeScan(ClientContext &context, GlobalTa
 			// learned so far over to the next file in the one it already has
 			TableFunctionFileInitInput file_input;
 			auto init_input = GetInitInput(file_input);
+			// the state the slot read its previous file with is destroyed only once its successor exists
+			file_input.previous_local_state = lstate.local_state.get();
 			ExecutionContext execution_context(context, lstate.thread_context, nullptr);
 			lstate.local_state = function.init_local(execution_context, init_input, global_state.get());
 		}

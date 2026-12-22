@@ -91,6 +91,10 @@ struct TableFunctionFileInitInput {
 	optional_idx file_index;
 	//! (Optional) The scan's file list. Use GetFileCount for a bounded count without expanding every file
 	optional_ptr<const MultiFileList> file_list;
+	//! (Optional) The local state the scan slot initializing a local state last used, for the file it read before.
+	//! Without read-ahead that is the same thread's previous file; with read-ahead a recycled state, which may have
+	//! read any earlier file and is idle while borrowed. Always a state of this function; valid only during init_local
+	optional_ptr<LocalTableFunctionState> previous_local_state;
 
 	//! The multi-file input of an initialization - an empty one when the function is not read as part of a
 	//! multi-file scan
