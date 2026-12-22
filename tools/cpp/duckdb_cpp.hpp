@@ -10573,8 +10573,8 @@ public:
 
 	/// Binds the value a statement writes to a column declared with `VirtualTableInfo::SetColumnInsertCast`: called
 	/// for each such column an `INSERT`, an `UPDATE ... SET` (not `SET column = DEFAULT`) or the insert action of a
-	/// `MERGE INTO` writes. Without an expression set, the value is cast to the type of the column. Does nothing
-	/// unless overridden.
+	/// `MERGE INTO` writes. Without an expression set, the value is cast to the type of the column. Fails the
+	/// statement unless overridden: a table that declares an insert cast implements it.
 	virtual auto BindInsertCast(InsertCastInput &input) -> void;
 
 private:
