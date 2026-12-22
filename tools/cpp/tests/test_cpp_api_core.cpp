@@ -148,7 +148,7 @@ TEST_CASE("Stable C++API: Exception carries the code and message body", "[cpp_ap
 
 	// Binder error: GetCode() is the identity, GetRawMessage() the unprefixed body.
 	try {
-		conn.Execute("SELECT * FROM no_such_table");
+		conn.Execute("SELECT * FROM no_such_table").Drain();
 		FAIL("expected a Catalog error");
 	} catch (const Exception &ex) {
 		REQUIRE(ex.GetCode() == DUCKDB_V2_ERROR_DATABASE_CATALOG);
@@ -325,7 +325,7 @@ TEST_CASE("Stable C++API: typed exceptions carry their error code", "[cpp_api]")
 	auto instance = Instance(":memory:");
 	auto conn = instance.Connect();
 	try {
-		conn.Execute("SELECT * FROM no_such_table_xyz");
+		conn.Execute("SELECT * FROM no_such_table_xyz").Drain();
 		FAIL("expected a Catalog error");
 	} catch (const Exception &caught) {
 		REQUIRE(caught.GetCode() == static_cast<uint32_t>(DUCKDB_V2_ERROR_DATABASE_CATALOG));
