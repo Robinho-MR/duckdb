@@ -80,9 +80,9 @@ public:
 
 class CastTransaction final : public VirtualCatalogTransaction {
 public:
-	void Commit() override {
+	void Commit(Context &) override {
 	}
-	void Rollback() override {
+	void Rollback(Context &) override {
 	}
 };
 
