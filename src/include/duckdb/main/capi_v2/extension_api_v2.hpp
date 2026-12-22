@@ -2369,6 +2369,9 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_bind_replace_with_constant)
 	(duckdb_v2_scalar_function_bind_info_handle info, duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_factory_create_wildcard_type)
+	(duckdb_v2_factory_handle factory, DUCKDB_V2_LOGICAL_TYPE_ID type_id, duckdb_v2_logical_type_handle *out_type,
+	 duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3417,6 +3420,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_context_get_transaction_id = duckdb_v2_context_get_transaction_id;
 	result.duckdb_v2_scalar_function_bind_replace_with_cast = duckdb_v2_scalar_function_bind_replace_with_cast;
 	result.duckdb_v2_scalar_function_bind_replace_with_constant = duckdb_v2_scalar_function_bind_replace_with_constant;
+	result.duckdb_v2_factory_create_wildcard_type = duckdb_v2_factory_create_wildcard_type;
 	return result;
 }
 

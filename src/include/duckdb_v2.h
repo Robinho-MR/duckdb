@@ -5085,8 +5085,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_function_bind_get_arg_count(duckdb_v2_fun
 /*!
  * Retrieves the type of the argument at the given index.
  *
- * Fails if the index is out of bounds. The returned type is owned by the caller and must be destroyed via
- * `duckdb_v2_logical_type_destroy()`.
+ * The argument of a wildcard parameter (see `duckdb_v2_factory_create_wildcard_type()`) has the type the wildcard
+ * resolved to, e.g. DECIMAL(10,0) for an INTEGER passed to a DECIMAL wildcard. Fails if the index is out of bounds. The
+ * returned type is owned by the caller and must be destroyed via `duckdb_v2_logical_type_destroy()`.
  *
  * history:
  * - unstable: v2.0.0
@@ -5344,6 +5345,7 @@ typedef struct _duckdb_v2_function_signature {
  * kinds can be added in any order. A default value makes the parameter optional; `*args` and `**kwargs` cannot have
  * one.
  *
+ * A wildcard parameter cannot have a default value, and only scalar and aggregate functions take wildcards.
  * Registration fails when two parameters share a name, when the signature has more than one `*args` or `**kwargs`
  * parameter, or when a standard parameter without a default value follows one with a default value.
  *
@@ -5354,7 +5356,8 @@ typedef struct _duckdb_v2_function_signature {
  * @param name The parameter name. Borrowed and copied.
  * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
  * NULL only when this is 0.
- * @param type The parameter type. ANY accepts an argument of any type without casting it. Borrowed and copied.
+ * @param type The parameter type. ANY accepts an argument of any type without casting it, and a wildcard of
+ * `duckdb_v2_factory_create_wildcard_type()` an argument of any type of its kind. Borrowed and copied.
  * @param value Optional default value, borrowed and copied. Will be cast to the parameter type.
  * @param kind How a caller passes the argument for the parameter.
  * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
@@ -5372,7 +5375,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_function_signature_add_parameter(
  *
  * Sets the signature's return type. The type is borrowed and copied. Calling this again overwrites the previous return
  * type. An INVALID type is rejected with ERROR_INPUT_INVALID. Whether a concrete return type is required, and whether
- * ANY is accepted, depends on the function family and is enforced when the signature is registered with a builder.
+ * ANY or a wildcard of `duckdb_v2_factory_create_wildcard_type()` is accepted, depends on the function family and is
+ * enforced when the signature is registered with a builder.
  *
  * history:
  * - unstable: v2.0.0
@@ -15203,6 +15207,46 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_factory_create_type_from_id(
     duckdb_v2_factory_handle factory, DUCKDB_V2_LOGICAL_TYPE_ID type_id, const char *const *param_names,
     const idx_t *param_names_lengths, const duckdb_v2_value_handle *param_values, idx_t param_count,
     duckdb_v2_logical_type_handle *out_type, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates the wildcard of a type kind: a function parameter type that accepts every type of that kind.
+ *
+ * A DECIMAL wildcard accepts a DECIMAL of any width and scale, a STRUCT wildcard any STRUCT, a TUPLE wildcard any TUPLE
+ * and a UNION wildcard any UNION, as the parameters of the engine's own functions do, e.g. `abs(DECIMAL)` or
+ * `union_tag(UNION)`. Unlike an ANY parameter, a wildcard takes part in overload resolution like a concrete type of its
+ * kind: an argument of another kind needs an implicit cast to reach it, so an overload of a closer type wins.
+ *
+ * When a call is bound, a wildcard parameter resolves to the type of its argument, which the callbacks then see, so the
+ * argument is not cast. An integer argument that reaches a DECIMAL wildcard by an implicit cast resolves to the DECIMAL
+ * that holds every value of its type, e.g. DECIMAL(10,0) for an INTEGER, and is cast to it. Any other argument, e.g. a
+ * NULL literal, fails the bind with a binder error (ERROR_QUERY_BINDER).
+ *
+ * A wildcard is only a parameter type of a scalar or aggregate function, added with
+ * `duckdb_v2_function_signature_add_parameter()` and without a default value, or the return type of such a function,
+ * which its resolve types callback (scalar) or bind callback (aggregate) must replace with a concrete type. Everything
+ * else that takes a type rejects it with ERROR_INPUT_INVALID, e.g. value, data chunk and statistics creation, casts,
+ * table function result columns, the result types the callbacks set, and the other function families. A wildcard has no
+ * parameters: `duckdb_v2_logical_type_get_param_count()` reports 0.
+ *
+ * Returns ERROR_INPUT_INVALID for any other type id. The returned logical type is caller-owned and must be destroyed
+ * via logical_type_destroy.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param factory The factory to create the type in.
+ * @param type_id The kind of the wildcard, `LOGICAL_TYPE_ID_DECIMAL`, `LOGICAL_TYPE_ID_STRUCT`, `LOGICAL_TYPE_ID_TUPLE`
+ * or `LOGICAL_TYPE_ID_UNION`.
+ * @param out_type Receives the new logical type handle.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via error_info_destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_factory_create_wildcard_type(duckdb_v2_factory_handle factory,
+                                                                    DUCKDB_V2_LOGICAL_TYPE_ID type_id,
+                                                                    duckdb_v2_logical_type_handle *out_type,
+                                                                    duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE

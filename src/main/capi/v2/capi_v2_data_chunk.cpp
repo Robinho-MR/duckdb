@@ -22,6 +22,7 @@ static void CreateDataChunk(Allocator &allocator, const duckdb_v2_logical_type_h
 		if (TypeVisitor::Contains(ltype, LogicalTypeId::ANY)) {
 			throw InvalidInputException("logical type at index %llu cannot be ANY", i);
 		}
+		CheckNoWildcardType(ltype, "a column type");
 		logical_types.push_back(ltype);
 	}
 	auto chunk = make_uniq<CV2DataChunk>();
