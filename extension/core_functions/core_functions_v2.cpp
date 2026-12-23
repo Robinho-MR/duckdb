@@ -8,6 +8,7 @@ namespace {
 
 void LoadFunctions(cxx::Extension &extension, cxx::Context &context) {
 	core_functions_v2::RegisterListLambdaFunctions(extension, context.GetFactory());
+	core_functions_v2::RegisterListAggregateFunctions(extension, context.GetFactory());
 }
 
 } // namespace

@@ -177,40 +177,6 @@ struct ArrayExtractFun {
 	static ScalarFunctionSet GetFunctions();
 };
 
-struct ListAggregateFun {
-	static constexpr const char *Name = "list_aggregate";
-	static constexpr const char *Parameters = "list,function_name";
-	static constexpr const char *Description = "Executes the aggregate function `function_name` on the elements of `list`.";
-	static constexpr const char *Example = "list_aggregate([1, 2, NULL], 'min')";
-	static constexpr const char *Categories = "list";
-
-	static ScalarFunction GetFunction();
-};
-
-struct ArrayAggregateFun {
-	using ALIAS = ListAggregateFun;
-
-	static constexpr const char *Name = "array_aggregate";
-};
-
-struct ListAggrFun {
-	using ALIAS = ListAggregateFun;
-
-	static constexpr const char *Name = "list_aggr";
-};
-
-struct ArrayAggrFun {
-	using ALIAS = ListAggregateFun;
-
-	static constexpr const char *Name = "array_aggr";
-};
-
-struct AggregateFun {
-	using ALIAS = ListAggregateFun;
-
-	static constexpr const char *Name = "aggregate";
-};
-
 struct ListDistinctFun {
 	static constexpr const char *Name = "list_distinct";
 	static constexpr const char *Parameters = "list";

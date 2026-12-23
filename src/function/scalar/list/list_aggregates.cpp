@@ -160,12 +160,6 @@ struct FinalizeGenericValueFunctor {
 	}
 };
 
-struct AggregateFunctor {
-	template <class OP, class T, class MAP_TYPE = arena_sql_value_map_t<T, idx_t>>
-	static void ListExecuteFunction(Vector &result, const Vector &state_vector, idx_t count) {
-	}
-};
-
 struct DistinctFunctor {
 	template <class OP, class T, class MAP_TYPE = arena_sql_value_map_t<T, idx_t>>
 	static void ListExecuteFunction(Vector &result, const Vector &state_vector, idx_t count) {
@@ -431,11 +425,6 @@ void ListAggregatesFunction(DataChunk &args, ExpressionState &state, Vector &res
 	}
 }
 
-void ListAggregateFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	D_ASSERT(args.ColumnCount() >= 2);
-	ListAggregatesFunction<AggregateFunctor, true>(args, state, result);
-}
-
 void ListDistinctFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	D_ASSERT(args.ColumnCount() == 1);
 	ListAggregatesFunction<DistinctFunctor>(args, state, result);
@@ -574,30 +563,7 @@ unique_ptr<FunctionData> ListAggregatesBind(BindScalarFunctionInput &input) {
 	return make_uniq<ListAggregatesBindData>(bound_function.GetReturnType(), std::move(bound_aggr_function));
 }
 
-unique_ptr<FunctionData> ListAggregateBind(BindScalarFunctionInput &input) {
-	// the list column and the name of the aggregate function
-	D_ASSERT(input.GetBoundFunction().GetArguments().size() >= 2);
-	D_ASSERT(input.GetArguments().size() >= 2);
-
-	return ListAggregatesBind<true>(input);
-}
-
 } // namespace
-
-ScalarFunction ListAggregateFun::GetFunction() {
-	auto result = ScalarFunction({}, LogicalType::ANY, ListAggregateFunction, ListAggregateBind, nullptr,
-	                             ListAggregatesInitLocalState);
-	result.GetSignature()
-	    .AddParameter("list", LogicalType::LIST(LogicalType::ANY))
-	    .AddParameter("function_name", LogicalType::VARCHAR);
-	result.SetFallible();
-	result.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-	result.GetSignature().AddArgs("args", LogicalType::ANY);
-	result.SetResolveTypesCallback(ListAggregatesResolveTypes<true>);
-	result.SetSerializeCallback(ListAggregatesBindData::SerializeFunction);
-	result.SetDeserializeCallback(ListAggregatesBindData::DeserializeFunction);
-	return result;
-}
 
 //! The distinct non-NULL elements of a list are at most as many as its elements
 static unique_ptr<BaseStatistics> ListDistinctStats(ClientContext &context, FunctionStatisticsInput &input) {

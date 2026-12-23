@@ -115,15 +115,6 @@
         "aliases": []
     },
     {
-        "name": "list_aggregate",
-        "parameters": "list,function_name",
-        "description": "Executes the aggregate function `function_name` on the elements of `list`.",
-        "example": "list_aggregate([1, 2, NULL], 'min')",
-        "categories": ["list"],
-        "type": "scalar_function",
-        "aliases": ["array_aggregate", "list_aggr", "array_aggr", "aggregate"]
-    },
-    {
         "name": "list_distinct",
         "parameters": "list",
         "description": "Removes all duplicates and `NULL` values from a list. Does not preserve the original order.",

@@ -8,13 +8,14 @@ left in `extension/core_functions` can be ported with the API of the integration
 port itself is a follow-up, one directory at a time.
 
 Audit: 299 `functions.json` entries. The first pass (API as of main `bef405e32c2`) moved 99 into core. 83 of them are
-back in the extension, unblocked by the component PRs below, so **16 stay in core**: 7 blocked by missing API calls
-and 9 by structural issues. 283 are in the extension.
+back in the extension, unblocked by the component PRs below, so **15 stay in core**: 7 blocked by missing API calls
+and 8 by structural issues. 284 are in the extension.
 
 list_transform, list_filter and list_reduce (with their aliases) are the first functions back as stable C++ API code
 rather than main's engine code: `scalar/list/list_lambdas.cpp`, registered by `core_functions_v2.cpp`, which the
 extension's `Load` runs as a statically linked V2 extension of the same name. They and the files they are built from
-include nothing of the engine.
+include nothing of the engine. list_aggregate (with its aliases) follows in `scalar/list/list_aggregate.cpp`: the
+engine binds the catalog aggregate the call names and runs it over the lists of each chunk.
 
 ## API this port builds on
 
@@ -45,16 +46,19 @@ include nothing of the engine.
 | Robinho-MR/duckdb#661 | `aggregate_function_bind_set_property` / `aggregate_function_stats_set_property` and `FUNCTION_PROPERTY_FALLIBILITY` in `scalar_function_bind_set_property` (C++ `BindInput::SetFallibility`, `StatsInput::SetFallibility`): the fallibility of a call site, from its constant arguments, its types or its input bounds | avg (infallible HUGEINT/DECIMAL calls when the input bounds fit the accumulator) |
 | vector_copy, alias_of and lambda PRs (numbers pending) | Scalar functions that take a lambda: a `LAMBDA` parameter, `scalar_function_set_lambda_callback` (C++ `SetLambdaCallback`) that types the lambda's parameters, and the bound lambda as a `bound_expression` (`function_bind_get_lambda`, `scalar_function_init_get_lambda`) run by `bound_expression_executor_execute_lambda` over parameter and capture rows; `scalar_function_bind_set_lambda_return_type` casts the body. Also `vector_copy` (C++ `Vector::CopyFrom`) and `{scalar,aggregate}_function_set_alias_of` (C++ `SetAliasOf`) | list_transform (+ array_transform, list_apply, array_apply, apply), list_filter (+ array_filter, filter), list_reduce (+ array_reduce, reduce) |
 | Robinho-MR/duckdb#654 | `function_bind_create_collation_key` and the `bound_expression` / `bound_expression_executor` handles (C++ `FunctionBindInput::CreateCollationKey`, `BoundExpression`, `BoundExpressionExecutor`): the key the engine sorts a type by (default_collation, NOCASE/ICU, INTERVAL normalization, nested types), run on windows of a vector without copying. A deserialized plan creates the key again under the settings in effect; V2 has no unbind hook for SQL export | list_sort, list_reverse_sort, list_grade_up. Equal elements keep their order through an explicit position tie-break for all three (core's Sort keeps it only while a list's elements fit one vector; Robinho-MR/duckdb#655) |
+| bound aggregate PR (number pending) | `function_bind_create_aggregate` and `bound_expression_executor_execute_aggregate` (C++ `FunctionBindInput::CreateAggregate`, `BoundExpressionExecutor::ExecuteAggregate` / `ExecuteAggregateOverLists`): a catalog aggregate bound by name over inputs of given types and the constant arguments of the call, run over groups of rows; the engine owns the states, updates them in vectorized batches and destroys them | list_aggregate (+ array_aggregate, list_aggr, array_aggr, aggregate) |
 
 Splits: `avg.cpp` (with `favg`), `sum.cpp` (with `kahan_sum`) and `sum_helpers.hpp` are back in the extension as on
 main. Files split by the first pass so that portable code stays in the extension: `math/numeric.cpp`,
 `generic/system_functions.cpp` and `generic/type_functions.cpp` are whole again in the extension, as on main.
 `is_histogram_other_bin` moved out of `binned_histogram.cpp` (which stays in core with `histogram`) into
 `scalar/generic/is_histogram_other_bin.cpp`, with a copy of the two "other bin" helpers the histogram finalize shares.
-`histogram_exact` (the histogram's bin bind) and `list_distinct`/`list_unique` (`list_aggregate`'s bind, through the
-histogram map) share their implementation with the multi-stage group and stay with it.
+`histogram_exact` (the histogram's bin bind) and `list_distinct`/`list_unique` (the unordered histogram map, which
+they bind directly and read in their own finalize) share their implementation with the multi-stage group and stay with
+it. The bound aggregate does not move them: it binds catalog aggregates, and the catalog `histogram` keeps an ordered
+map, so list_distinct would change its element order and pay an ordered insert per element.
 
-## Why the 16 functions stay in core
+## Why the 15 functions stay in core
 
 ### Missing API calls
 
@@ -71,8 +75,6 @@ Each row lists the blocker that is left; a function can have several.
 
 ### Structural (needs a design change, not just a new call)
 
-- **Invoking another aggregate**: list_aggregate (`list_aggr`, ...) binds any catalog aggregate and drives its
-  states. V2 can register an aggregate but cannot look one up or call it.
 - **Mandatory multi-stage aggregate rewrite**: mode, entropy and histogram (with histogram_exact, list_distinct and
   list_unique, which share its bind and its map) use `SetRewriteCallback` (MANDATORY)
   through `FrequencyAggregateRewrite`, which builds bound expressions and aggregate stages
