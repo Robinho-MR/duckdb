@@ -1,5 +1,6 @@
 #include "test_capi_v2.hpp"
 
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -456,9 +457,12 @@ struct LxStatsState {
 };
 
 LxStatsState lx_stats;
+//! Scans call the stats callback from their threads to prune row groups
+std::mutex lx_stats_lock;
 
 void LxCallStats(duckdb_v2_scalar_function_stats_info_handle info, duckdb_v2_context_handle context,
                  duckdb_v2_error_info_handle *err) {
+	std::lock_guard<std::mutex> guard(lx_stats_lock);
 	duckdb_v2_stats_handle x_stats = nullptr;
 	duckdb_v2_stats_handle result_stats = nullptr;
 	duckdb_v2_value_handle x_value = nullptr;
