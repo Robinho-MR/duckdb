@@ -79,6 +79,11 @@ cxx::Stats GetRowGroupNumberStats(Factory &factory, idx_t row_group);
 
 //! The statistics of a column in a row group as owned statistics
 cxx::Stats ToStats(Factory &factory, const ParquetColumnSchema &schema, const RowGroupColumnStats &stats);
+//! The statistics of a column in a row group as ToStats converts them, nullptr when there are none: those of a leaf
+//! column through the file's cache, the others converted into `storage`
+const cxx::Stats *GetRowGroupStats(Factory &factory, const ParquetFile &file, const ParquetColumnSchema &schema,
+                                   idx_t row_group_idx, const ParquetOptions &options,
+                                   std::optional<cxx::Stats> &storage);
 
 //===--------------------------------------------------------------------===//
 // Bloom filters

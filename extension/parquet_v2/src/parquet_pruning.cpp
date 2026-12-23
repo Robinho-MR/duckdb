@@ -643,29 +643,35 @@ public:
 	FilterPropagateResult Check(const ParquetScanPredicate &predicate) {
 		auto entry = column_stats.find(predicate.column_id);
 		if (entry == column_stats.end()) {
-			entry = column_stats.emplace(predicate.column_id, Compute(predicate.column_id)).first;
+			entry = column_stats.emplace(predicate.column_id, ColumnStats()).first;
+			entry->second.stats = Compute(predicate.column_id, entry->second.storage);
 		}
-		return entry->second ? predicate.expression.CheckStatistics(context, *entry->second)
-		                     : FilterPropagateResult::NO_PRUNING_POSSIBLE;
+		return entry->second.stats ? predicate.expression.CheckStatistics(context, *entry->second.stats)
+		                           : FilterPropagateResult::NO_PRUNING_POSSIBLE;
 	}
 
 private:
-	std::optional<cxx::Stats> Compute(idx_t column_id) {
+	struct ColumnStats {
+		//! The statistics, in `storage` or in the file's cache: nullptr when there are none
+		const cxx::Stats *stats = nullptr;
+		std::optional<cxx::Stats> storage;
+	};
+
+	const cxx::Stats *Compute(idx_t column_id, std::optional<cxx::Stats> &storage) {
 		auto &factory = context.GetFactory();
 		auto &group = file.GetFileMetadata().row_groups[row_group_idx];
 		if (IsFileRowGroupNumberColumn(column_id)) {
 			// the scan emits the index of the row group in the file as file_row_group_number
-			return GetRowGroupNumberStats(factory, row_group_idx);
+			storage = GetRowGroupNumberStats(factory, row_group_idx);
+			return &*storage;
 		}
 		if (TableFunction::IsVirtualColumn(column_id)) {
-			return GetRowNumberStats(factory, row_group_first_row,
-			                         row_group_first_row + static_cast<idx_t>(group.num_rows));
+			storage = GetRowNumberStats(factory, row_group_first_row,
+			                            row_group_first_row + static_cast<idx_t>(group.num_rows));
+			return &*storage;
 		}
 		auto &schema = file.GetRootSchema().children[column_id];
-		if (auto row_group_stats = GetRowGroupColumnStats(factory, schema, group, options)) {
-			return ToStats(factory, schema, *row_group_stats);
-		}
-		return std::nullopt;
+		return GetRowGroupStats(factory, file, schema, row_group_idx, options, storage);
 	}
 
 private:
@@ -674,7 +680,8 @@ private:
 	const ParquetOptions &options;
 	idx_t row_group_idx;
 	idx_t row_group_first_row;
-	std::unordered_map<idx_t, std::optional<cxx::Stats>> column_stats;
+	//! Nodes are stable, so a pointer into an entry's storage stays valid
+	std::unordered_map<idx_t, ColumnStats> column_stats;
 };
 
 } // namespace

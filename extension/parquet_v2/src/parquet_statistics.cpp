@@ -1068,6 +1068,28 @@ cxx::Stats ToStats(Factory &factory, const ParquetColumnSchema &schema, const Ro
 	return result;
 }
 
+const cxx::Stats *GetRowGroupStats(Factory &factory, const ParquetFile &file, const ParquetColumnSchema &schema,
+                                   idx_t row_group_idx, const ParquetOptions &options,
+                                   std::optional<cxx::Stats> &storage) {
+	auto &row_group = file.GetFileMetadata().row_groups[row_group_idx];
+	auto convert = [&]() -> std::optional<cxx::Stats> {
+		if (auto stats = GetRowGroupColumnStats(factory, schema, row_group, options)) {
+			return ToStats(factory, schema, *stats);
+		}
+		return std::nullopt;
+	};
+	if (schema.schema_type != ParquetColumnSchemaType::COLUMN || !schema.children.empty()) {
+		// nested and VARIANT statistics read more of the options: they are converted for each use
+		storage = convert();
+		return storage ? &*storage : nullptr;
+	}
+	// the conversion of a leaf column chunk only depends on how strings are validated and on can_have_nan
+	const auto option_key =
+	    static_cast<uint8_t>(static_cast<uint8_t>(options.utf8_validation) * 2 + (options.can_have_nan ? 1 : 0));
+	auto &cached = file.GetRowGroupStatsCache().Get(row_group_idx, schema.column_index, option_key, convert);
+	return cached ? &*cached : nullptr;
+}
+
 std::optional<cxx::Stats> GetFileColumnStats(Factory &factory, const ParquetColumnSchema &schema,
                                              const FileMetaData &metadata, const ParquetOptions &options) {
 	std::optional<cxx::Stats> result;

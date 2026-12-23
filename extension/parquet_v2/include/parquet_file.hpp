@@ -14,7 +14,10 @@
 #include "parquet_types.h"
 #include "thrift_file_transport.hpp"
 
+#include <functional>
 #include <map>
+#include <mutex>
+#include <tuple>
 
 namespace duckdb {
 namespace parquet_v2 {
@@ -125,6 +128,34 @@ struct ParquetFileMetadata {
 	idx_t file_size = 0;
 };
 
+//! The statistics of the column chunks of a file as the engine takes them, per row group and column, converted once
+//! for the scan's row group checks, bloom filter planning and statistics: they only depend on the footer and on the
+//! options that change how bounds are taken, which are part of the key
+class ParquetRowGroupStatsCache {
+public:
+	//! The statistics of a column chunk, from `convert` on first use. Nothing is kept when it throws
+	const std::optional<cxx::Stats> &Get(idx_t row_group, idx_t column_id, uint8_t option_key,
+	                                     const std::function<std::optional<cxx::Stats>()> &convert) {
+		const auto key = std::make_tuple(row_group, column_id, option_key);
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			auto entry = entries.find(key);
+			if (entry != entries.end()) {
+				return *entry->second;
+			}
+		}
+		// converted outside the lock: a thread that converts the same chunk at the same time keeps the first result
+		auto stats = std::make_unique<std::optional<cxx::Stats>>(convert());
+		std::lock_guard<std::mutex> guard(lock);
+		return *entries.emplace(key, std::move(stats)).first->second;
+	}
+
+private:
+	std::mutex lock;
+	//! Never erased, so a returned reference stays valid as long as the file
+	std::map<std::tuple<idx_t, idx_t, uint8_t>, std::unique_ptr<std::optional<cxx::Stats>>> entries;
+};
+
 //! An open Parquet file, as the metadata functions read it
 class ParquetFile {
 public:
@@ -172,6 +203,10 @@ public:
 	}
 	//! The version of the interval bloom filter hashing the file was written with
 	idx_t GetIntervalBloomFilterVersion() const;
+	//! The converted statistics of the file's column chunks, shared by the threads of a scan
+	ParquetRowGroupStatsCache &GetRowGroupStatsCache() const {
+		return *row_group_stats;
+	}
 
 private:
 	void Open(Context &context, unique_ptr<cxx::FileHandle> file_handle);
@@ -198,6 +233,7 @@ private:
 	idx_t file_size = 0;
 	std::shared_ptr<const ParquetFileMetadata> metadata;
 	unique_ptr<ParquetColumnSchema> root_schema;
+	std::unique_ptr<ParquetRowGroupStatsCache> row_group_stats = std::make_unique<ParquetRowGroupStatsCache>();
 };
 
 //===--------------------------------------------------------------------===//
