@@ -1090,8 +1090,173 @@ const cxx::Stats *GetRowGroupStats(Factory &factory, const ParquetFile &file, co
 	return cached ? &*cached : nullptr;
 }
 
+//===--------------------------------------------------------------------===//
+// File statistics of numeric columns
+//===--------------------------------------------------------------------===//
+//! How the bounds of a numeric leaf column are compared without converting them, when converting them is exact: the
+//! value is the stored one and the cast to the column type cannot fail
+enum class NumericBoundKind : uint8_t { NONE, INT32, INT64, UINT32, UINT64, FLOAT, DOUBLE };
+
+static NumericBoundKind GetNumericBoundKind(const ParquetColumnSchema &schema) {
+	if (schema.schema_type != ParquetColumnSchemaType::COLUMN || !schema.children.empty() ||
+	    schema.parquet_type == ParquetType::INT96) {
+		return NumericBoundKind::NONE;
+	}
+	switch (schema.TypeId()) {
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::DATE:
+		return NumericBoundKind::INT32;
+	case LogicalTypeId::BIGINT:
+		return NumericBoundKind::INT64;
+	case LogicalTypeId::UINTEGER:
+		return NumericBoundKind::UINT32;
+	case LogicalTypeId::UBIGINT:
+		return NumericBoundKind::UINT64;
+	case LogicalTypeId::FLOAT:
+		return schema.type_info == ParquetExtraTypeInfo::FLOAT16 ? NumericBoundKind::NONE : NumericBoundKind::FLOAT;
+	case LogicalTypeId::DOUBLE:
+		return NumericBoundKind::DOUBLE;
+	case LogicalTypeId::DECIMAL:
+		if (DecimalStorageSize(schema.GetType().GetDecimalWidth()) == 0) {
+			return NumericBoundKind::NONE;
+		}
+		if (schema.type_info == ParquetExtraTypeInfo::DECIMAL_INT32) {
+			return NumericBoundKind::INT32;
+		}
+		return schema.type_info == ParquetExtraTypeInfo::DECIMAL_INT64 ? NumericBoundKind::INT64
+		                                                               : NumericBoundKind::NONE;
+	default:
+		return NumericBoundKind::NONE;
+	}
+}
+
+//! A bound as the value it converts to, when the conversion keeps it: nothing when it would be dropped or would throw
+template <class T>
+static std::optional<T> LoadNumericBound(const ParquetColumnSchema &schema, const string &bound) {
+	if (bound.size() != sizeof(T)) {
+		return std::nullopt;
+	}
+	auto value = Load<T>(reinterpret_cast<const_data_ptr_t>(bound.data()));
+	if (std::is_floating_point<T>::value && !std::isfinite(static_cast<double>(value))) {
+		return std::nullopt;
+	}
+	if (schema.TypeId() == LogicalTypeId::DECIMAL) {
+		auto &type = schema.GetType();
+		if (!DecimalIntegerToString(static_cast<int64_t>(value), type.GetDecimalWidth(), type.GetDecimalScale())) {
+			return std::nullopt;
+		}
+	}
+	return value;
+}
+
+//! What merging the statistics of every row group would give, from the row groups with the smallest minimum and the
+//! largest maximum only: nothing when a row group needs the general path (a missing or dropped bound, NaN, min > max)
+template <class T>
+static std::optional<std::optional<cxx::Stats>>
+MergeNumericFileStats(Factory &factory, const ParquetColumnSchema &schema, const FileMetaData &metadata,
+                      const ParquetOptions &options) {
+	std::optional<idx_t> min_group;
+	std::optional<idx_t> max_group;
+	T min_value {};
+	T max_value {};
+	bool can_have_null = false;
+	bool has_empty = false;
+	auto &row_groups = metadata.row_groups;
+	for (idx_t g = 0; g < row_groups.size(); g++) {
+		auto &row_group = row_groups[g];
+		if (schema.column_index >= row_group.columns.size()) {
+			return std::nullopt;
+		}
+		auto &column_chunk = row_group.columns[schema.column_index];
+		ValidateColumnMetadata(schema, column_chunk, row_group.num_rows);
+		if (!column_chunk.__isset.meta_data || !column_chunk.meta_data.__isset.statistics) {
+			// as the general path: a row group without statistics leaves the file without them
+			return std::optional<cxx::Stats>();
+		}
+		ValidateNullCount(schema, column_chunk);
+		auto &chunk_metadata = column_chunk.meta_data;
+		auto bounds = ParquetStatsBounds::FromStatistics(chunk_metadata.statistics);
+		if (bounds.null_count && *bounds.null_count == chunk_metadata.num_values) {
+			// a row group without values: left to the general path
+			has_empty = true;
+			break;
+		}
+		if (std::is_floating_point<T>::value && StatsCanHaveNaN(bounds, options.can_have_nan)) {
+			return std::nullopt;
+		}
+		const bool use_deprecated = CanUseDeprecatedMinMax(schema, bounds);
+		auto &min = PickBound(bounds.min_value, bounds.min, use_deprecated);
+		auto &max = PickBound(bounds.max_value, bounds.max, use_deprecated);
+		if (!min || !max) {
+			return std::nullopt;
+		}
+		auto group_min = LoadNumericBound<T>(schema, *min);
+		auto group_max = LoadNumericBound<T>(schema, *max);
+		if (!group_min || !group_max || *group_max < *group_min) {
+			return std::nullopt;
+		}
+		// a row group states it has no NULL only with a NULL count of 0
+		can_have_null = can_have_null || !bounds.null_count || *bounds.null_count != 0;
+		// the first row group that holds the bound wins, as the merge keeps the bound it has on a tie
+		if (!min_group || *group_min < min_value) {
+			min_group = g;
+			min_value = *group_min;
+		}
+		if (!max_group || *group_max > max_value) {
+			max_group = g;
+			max_value = *group_max;
+		}
+	}
+	if (!min_group || has_empty) {
+		return std::nullopt;
+	}
+	auto convert = [&](idx_t g) {
+		auto stats = GetRowGroupColumnStats(factory, schema, row_groups[g], options);
+		if (!stats || stats->empty) {
+			throw cxx::InternalException("Parquet statistics of a row group changed while they were merged");
+		}
+		return ToStats(factory, schema, *stats);
+	};
+	// merged in row group order, as the general path merges them
+	const auto first = std::min(*min_group, *max_group);
+	const auto second = std::max(*min_group, *max_group);
+	auto result = convert(first);
+	if (second != first) {
+		result.Merge(convert(second));
+	}
+	if (can_have_null) {
+		result.SetCanHaveNull(true);
+	}
+	return std::optional<cxx::Stats>(std::move(result));
+}
+
+static std::optional<std::optional<cxx::Stats>> TryMergeNumericFileStats(Factory &factory,
+                                                                         const ParquetColumnSchema &schema,
+                                                                         const FileMetaData &metadata,
+                                                                         const ParquetOptions &options) {
+	switch (GetNumericBoundKind(schema)) {
+	case NumericBoundKind::INT32:
+		return MergeNumericFileStats<int32_t>(factory, schema, metadata, options);
+	case NumericBoundKind::INT64:
+		return MergeNumericFileStats<int64_t>(factory, schema, metadata, options);
+	case NumericBoundKind::UINT32:
+		return MergeNumericFileStats<uint32_t>(factory, schema, metadata, options);
+	case NumericBoundKind::UINT64:
+		return MergeNumericFileStats<uint64_t>(factory, schema, metadata, options);
+	case NumericBoundKind::FLOAT:
+		return MergeNumericFileStats<float>(factory, schema, metadata, options);
+	case NumericBoundKind::DOUBLE:
+		return MergeNumericFileStats<double>(factory, schema, metadata, options);
+	default:
+		return std::nullopt;
+	}
+}
+
 std::optional<cxx::Stats> GetFileColumnStats(Factory &factory, const ParquetColumnSchema &schema,
                                              const FileMetaData &metadata, const ParquetOptions &options) {
+	if (auto merged = TryMergeNumericFileStats(factory, schema, metadata, options)) {
+		return std::move(*merged);
+	}
 	std::optional<cxx::Stats> result;
 	// a row group without values only adds whether NULLs occur, its bounds are not those of any value
 	std::optional<cxx::Stats> empty;
