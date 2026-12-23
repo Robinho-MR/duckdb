@@ -228,6 +228,40 @@ functions:
     return_type: ERROR
 
 
+  scalar_function_set_alias_of:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Marks the scalar function as an alias of another function, by that function's name.
+
+      The name is borrowed and copied. Calling this again replaces it; an empty name clears it. Register an alias as a
+      function of its own, with its own name and the same callbacks as the function it is an alias of. The alias then
+      behaves as that function, and `duckdb_functions()` reports the name in its `alias_of` column, as for the engine's
+      own aliases. Rewrites that the engine applies to a function by name also apply to its aliases, e.g. a list
+      comprehension, which calls `list_apply`, is rewritten as one of `list_transform`. The function named need not
+      exist when the alias is registered.
+    parameters:
+      function:
+        type: scalar_function
+        description: The function to mark as an alias.
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name of the function this one is an alias of, in the same schema. Borrowed and copied.
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+
   scalar_function_get_docs:
     lifecycle:
       - ["unstable", "v2.0.0", "2026-10-09"]

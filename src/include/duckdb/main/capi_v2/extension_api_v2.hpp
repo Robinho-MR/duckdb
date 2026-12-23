@@ -2401,6 +2401,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_bind_set_property)
 	(duckdb_v2_aggregate_function_bind_info_handle info, DUCKDB_V2_FUNCTION_PROPERTY_KEY key,
 	 DUCKDB_V2_FUNCTION_PROPERTY_VALUE value, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_set_alias_of)
+	(duckdb_v2_aggregate_function_handle function, const char *name, idx_t name_length,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_stats_replace_call)
 	(duckdb_v2_aggregate_function_stats_info_handle info, const char *name, idx_t name_length,
 	 duckdb_v2_error_info_handle *err);
@@ -2409,6 +2412,8 @@ typedef struct {
 	 DUCKDB_V2_FUNCTION_PROPERTY_VALUE value, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_function_bind_get_decimal_width_limit)
 	(duckdb_v2_function_bind_info_handle info, uint32_t *width, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_set_alias_of)
+	(duckdb_v2_scalar_function_handle function, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vector_copy)
 	(duckdb_v2_vector_handle source, const idx_t *rows, idx_t count, duckdb_v2_vector_handle target,
 	 idx_t target_offset, duckdb_v2_error_info_handle *err);
@@ -3474,9 +3479,11 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_scalar_function_stats_replace_with_argument =
 	    duckdb_v2_scalar_function_stats_replace_with_argument;
 	result.duckdb_v2_aggregate_function_bind_set_property = duckdb_v2_aggregate_function_bind_set_property;
+	result.duckdb_v2_aggregate_function_set_alias_of = duckdb_v2_aggregate_function_set_alias_of;
 	result.duckdb_v2_aggregate_function_stats_replace_call = duckdb_v2_aggregate_function_stats_replace_call;
 	result.duckdb_v2_aggregate_function_stats_set_property = duckdb_v2_aggregate_function_stats_set_property;
 	result.duckdb_v2_function_bind_get_decimal_width_limit = duckdb_v2_function_bind_get_decimal_width_limit;
+	result.duckdb_v2_scalar_function_set_alias_of = duckdb_v2_scalar_function_set_alias_of;
 	result.duckdb_v2_vector_copy = duckdb_v2_vector_copy;
 	return result;
 }
