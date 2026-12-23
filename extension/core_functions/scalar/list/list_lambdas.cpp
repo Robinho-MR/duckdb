@@ -260,6 +260,45 @@ void TransformResolveTypes(ScalarFunction::ResolveTypesInput &input) {
 	input.SetReturnType(ListOf(input.GetContext().GetFactory(), lambda.GetReturnType()));
 }
 
+//! A field of a STRUCT value, if it has one of that name
+std::optional<Value> StructField(const Value &value, const std::string &name) {
+	if (value.IsNull()) {
+		return std::nullopt;
+	}
+	auto type = value.GetLogicalType();
+	if (type.GetTypeId() != LogicalTypeId::STRUCT) {
+		return std::nullopt;
+	}
+	for (idx_t i = 0; i < type.GetStructChildCount(); i++) {
+		if (type.GetStructChildName(i) == name) {
+			return value.GetChild(i);
+		}
+	}
+	return std::nullopt;
+}
+
+//! The elements of the result have the statistics of the body for those of the elements of the list, where the
+//! engine can derive them: a lambda without an index that reads only the element
+void TransformStats(ScalarFunction::StatsInput &input) {
+	auto list_stats = input.GetArgStats(LIST_ARGUMENT);
+	auto element_stats = StructField(list_stats.GetValue(), "child_stats");
+	if (!element_stats) {
+		return;
+	}
+	std::vector<Value> parameter_stats;
+	parameter_stats.push_back(std::move(*element_stats));
+	auto body_stats = input.GetLambdaStats(LAMBDA_ARGUMENT, parameter_stats);
+	if (!body_stats) {
+		return;
+	}
+	std::vector<std::pair<std::string, Value>> fields;
+	fields.emplace_back("child_stats", std::move(*body_stats));
+	auto result = input.GetResultStats();
+	result.SetValue(Value::CreateStruct(input.GetContext().GetFactory(), fields));
+	result.SetCanHaveNull(list_stats.CanHaveNull());
+	result.SetCanHaveValid(list_stats.CanHaveValid());
+}
+
 void TransformExec(ScalarFunction::ExecInput &input) {
 	const auto row_count = input.GetRowCount();
 	auto result = input.GetResult();
@@ -641,7 +680,8 @@ void RegisterListLambdaFunctions(cxx::Extension &extension, cxx::Factory &factor
 		    function.SetLambdaCallback(ElementLambda)
 		        .SetResolveTypesCallback(TransformResolveTypes)
 		        .SetInitCallback(ElementLambdaInit)
-		        .SetExecCallback(TransformExec);
+		        .SetExecCallback(TransformExec)
+		        .SetStatsCallback(TransformStats);
 	    },
 	    false);
 	Register(
