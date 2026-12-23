@@ -520,6 +520,140 @@ TEST_CASE("V2 expression executor: selecting the rows a predicate is true for", 
 
 namespace {
 
+//! Makes the vector a dictionary vector of the values, nullptr standing in for NULL
+void SetDictionary(duckdb_v2_factory_handle factory, duckdb_v2_vector_handle vector, duckdb_v2_logical_type_handle type,
+                   const std::vector<const char *> &values, const std::vector<duckdb_v2_sel_t> &indices) {
+	duckdb_v2_vector_dictionary_handle dictionary = nullptr;
+	REQUIRE(duckdb_v2_vector_dictionary_create(factory, type, values.size(), &dictionary, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_vector_handle dictionary_values = nullptr;
+	REQUIRE(duckdb_v2_vector_dictionary_get_vector(dictionary, &dictionary_values, nullptr) == DUCKDB_V2_ERROR_NONE);
+	InputChunk::Fill(factory, dictionary_values, type, values);
+	REQUIRE(duckdb_v2_vector_set_dictionary(vector, dictionary, indices.data(), indices.size(), nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_vector_dictionary_destroy(&dictionary);
+}
+
+//! The rows whose index points at a value the predicate keeps
+Sel Expected(const std::vector<duckdb_v2_sel_t> &indices, const std::vector<bool> &keeps, const Sel &rows) {
+	Sel result;
+	for (auto row : rows) {
+		if (keeps[indices[row]]) {
+			result.push_back(row);
+		}
+	}
+	return result;
+}
+
+Sel AllRows(idx_t count) {
+	Sel result;
+	for (idx_t i = 0; i < count; i++) {
+		result.push_back(static_cast<duckdb_v2_sel_t>(i));
+	}
+	return result;
+}
+
+} // namespace
+
+TEST_CASE("V2 expression executor: selecting on a dictionary input", "[capi_v2][expression_executor]") {
+	EnvFixture fx;
+	Inputs inputs(fx.factory);
+	InputChunk input(fx.factory, inputs, {"5", "2", nullptr, "3", "1", "0"}, {});
+	const std::vector<duckdb_v2_sel_t> indices {0, 1, 2, 1, 0, 2};
+	SetDictionary(fx.factory, input.b, inputs.types[1], {"x", "y", nullptr}, indices);
+	duckdb_v2_expression_executor_handle executor = nullptr;
+	REQUIRE(Create(fx.factory, inputs, "b <> 'y'", &executor) == DUCKDB_V2_ERROR_NONE);
+	// every row, the first rows, the rows of a selection, and in place; NULL is not true
+	REQUIRE(Select(executor, input, {}, 6) == Sel {0, 4});
+	REQUIRE(Select(executor, input, {}, 6) == Sel {0, 4});
+	REQUIRE(Select(executor, input, {}, 3) == Sel {0});
+	REQUIRE(Select(executor, input, {1, 2, 4, 5}, 4) == Sel {4});
+	Sel in_place {0, 1, 3, 4};
+	idx_t count = 0;
+	REQUIRE(duckdb_v2_expression_executor_select(executor, input.chunk, in_place.data(), 4, in_place.data(), &count,
+	                                             nullptr) == DUCKDB_V2_ERROR_NONE);
+	in_place.resize(count);
+	REQUIRE(in_place == Sel {0, 4});
+
+	// another dictionary of the same size with other values: nothing of the previous one is reused
+	SetDictionary(fx.factory, input.b, inputs.types[1], {"y", "x", nullptr}, indices);
+	REQUIRE(Select(executor, input, {}, 6) == Sel {1, 3});
+	REQUIRE(Select(executor, input, {0, 3, 4}, 3) == Sel {3});
+	duckdb_v2_expression_executor_destroy(&executor);
+
+	// an expression of two columns, or of none
+	REQUIRE(Create(fx.factory, inputs, "a > 1 AND b <> 'y'", &executor) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(Select(executor, input, {}, 6) == Sel {1, 3});
+	REQUIRE(Select(executor, input, {0, 3, 4}, 3) == Sel {3});
+	duckdb_v2_expression_executor_destroy(&executor);
+	REQUIRE(Create(fx.factory, inputs, "1 < 2", &executor) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(Select(executor, input, {}, 6) == AllRows(6));
+	REQUIRE(Select(executor, input, {2, 5}, 2) == Sel {2, 5});
+	duckdb_v2_expression_executor_destroy(&executor);
+
+	// a cast that fails on a value no row refers to raises no error
+	SetDictionary(fx.factory, input.b, inputs.types[1], {"5", "oops", "2"}, {0, 2, 0, 2, 2, 0});
+	REQUIRE(Create(fx.factory, inputs, "CAST(b AS INTEGER) > 3", &executor) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(Select(executor, input, {}, 6) == Sel {0, 2, 5});
+	duckdb_v2_expression_executor_destroy(&executor);
+}
+
+TEST_CASE("V2 expression executor: a volatile predicate on a dictionary input", "[capi_v2][expression_executor]") {
+	EnvFixture fx;
+	Inputs inputs(fx.factory);
+	constexpr idx_t ROWS = 2048;
+	InputChunk input(fx.factory, inputs, {}, {});
+	REQUIRE(duckdb_v2_vector_set_size(input.a, ROWS, nullptr) == DUCKDB_V2_ERROR_NONE);
+	SetDictionary(fx.factory, input.b, inputs.types[1], {"x"}, std::vector<duckdb_v2_sel_t>(ROWS, 0));
+	duckdb_v2_expression_executor_handle executor = nullptr;
+	REQUIRE(Create(fx.factory, inputs, "b = 'x' AND random() < 0.5", &executor) == DUCKDB_V2_ERROR_NONE);
+	// evaluated per row rather than once for the one dictionary value
+	auto selected = Select(executor, input, {}, ROWS);
+	REQUIRE(!selected.empty());
+	REQUIRE(selected.size() < ROWS);
+	duckdb_v2_expression_executor_destroy(&executor);
+}
+
+TEST_CASE("V2 expression executor: selecting on large dictionaries", "[capi_v2][expression_executor]") {
+	EnvFixture fx;
+	Inputs inputs(fx.factory);
+	constexpr idx_t ROWS = 2048;
+	for (idx_t size : {idx_t(3000), idx_t(20000)}) {
+		INFO(size);
+		std::vector<std::string> texts;
+		for (idx_t i = 0; i < size; i++) {
+			texts.push_back("v" + std::to_string(i));
+		}
+		std::vector<const char *> values;
+		std::vector<bool> keeps;
+		for (auto &text : texts) {
+			values.push_back(text.c_str());
+			keeps.push_back(text.size() == 3);
+		}
+		std::vector<duckdb_v2_sel_t> indices;
+		for (idx_t row = 0; row < ROWS; row++) {
+			indices.push_back(static_cast<duckdb_v2_sel_t>((row * 7) % size));
+		}
+		InputChunk input(fx.factory, inputs, {}, {});
+		REQUIRE(duckdb_v2_vector_set_size(input.a, ROWS, nullptr) == DUCKDB_V2_ERROR_NONE);
+		SetDictionary(fx.factory, input.b, inputs.types[1], values, indices);
+		duckdb_v2_expression_executor_handle executor = nullptr;
+		REQUIRE(Create(fx.factory, inputs, "length(b) = 3", &executor) == DUCKDB_V2_ERROR_NONE);
+		// a few rows of a large dictionary first, then all of them
+		Sel few;
+		for (idx_t row = 0; row < ROWS; row += 3) {
+			few.push_back(static_cast<duckdb_v2_sel_t>(row));
+		}
+		REQUIRE(few.size() <= ROWS / 2);
+		REQUIRE(Select(executor, input, few, few.size()) == Expected(indices, keeps, few));
+		REQUIRE(Select(executor, input, {}, ROWS) == Expected(indices, keeps, AllRows(ROWS)));
+		REQUIRE(Select(executor, input, few, few.size()) == Expected(indices, keeps, few));
+		duckdb_v2_expression_executor_destroy(&executor);
+	}
+}
+
+namespace {
+
 // ---------------------------------------------------------------------------
 // expr_exec_probe(): columns a INTEGER, b VARCHAR and no rows. Its filter pushdown callback creates an executor from
 // every predicate it is offered, which the test evaluates after the query, when the predicates are gone.
@@ -647,8 +781,9 @@ void RegisterFromFilterProbe(duckdb_v2_connection_handle conn) {
 
 //! The rows of (a, b) every executor of the probe selects, evaluated one after the other on the columns laid out as
 //! the inputs of the executors
+//! Selects with the probe's executors; with `dictionary`, column b is a dictionary vector of its rows in reverse
 Sel SelectWithProbe(duckdb_v2_factory_handle factory, const std::vector<const char *> &a_rows,
-                    const std::vector<const char *> &b_rows) {
+                    const std::vector<const char *> &b_rows, bool dictionary = false) {
 	auto &probe = from_filter_probe;
 	Inputs function_columns(factory);
 	std::vector<duckdb_v2_logical_type_handle> types;
@@ -660,6 +795,15 @@ Sel SelectWithProbe(duckdb_v2_factory_handle factory, const std::vector<const ch
 	for (idx_t i = 0; i < probe.columns.size(); i++) {
 		duckdb_v2_vector_handle vector = nullptr;
 		REQUIRE(duckdb_v2_data_chunk_get_vector(chunk, i, &vector, nullptr) == DUCKDB_V2_ERROR_NONE);
+		if (dictionary && probe.columns[i] == 1) {
+			std::vector<const char *> values(b_rows.rbegin(), b_rows.rend());
+			std::vector<duckdb_v2_sel_t> indices;
+			for (idx_t row = 0; row < b_rows.size(); row++) {
+				indices.push_back(static_cast<duckdb_v2_sel_t>(b_rows.size() - 1 - row));
+			}
+			SetDictionary(factory, vector, types[i], values, indices);
+			continue;
+		}
 		InputChunk::Fill(factory, vector, types[i], probe.columns[i] == 0 ? a_rows : b_rows);
 	}
 	Sel selected;
@@ -704,6 +848,9 @@ TEST_CASE("V2 expression executor: created from the predicates offered to a tabl
 		REQUIRE(from_filter_probe.wrong_types_rejected == from_filter_probe.executors.size());
 		// the executors outlive the predicates they were created from
 		REQUIRE(SelectWithProbe(fx.factory, a_rows, b_rows) == test_case.expected);
+		// and select on a dictionary input, which a predicate on one column evaluates on the dictionary
+		REQUIRE(SelectWithProbe(fx.factory, a_rows, b_rows, true) == test_case.expected);
+		REQUIRE(SelectWithProbe(fx.factory, a_rows, b_rows, true) == test_case.expected);
 		from_filter_probe.Reset();
 	}
 
