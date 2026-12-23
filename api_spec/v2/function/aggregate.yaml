@@ -1385,6 +1385,42 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  aggregate_function_stats_replace_call:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Replaces the call site with a call of another aggregate function on the same arguments, once the statistics
+      callback returns.
+
+      A function whose input bounds allow a cheaper implementation uses it, e.g. a sum that switches to a narrower
+      accumulator when the bounds of its argument times the number of rows fit it, as core's `sum` becomes
+      `sum_no_overflow`. The engine binds the aggregate named `name`, from the schema the function was registered in, to
+      the arguments of the call site, like a call written in SQL; the call's DISTINCT, FILTER and ORDER BY stay. The
+      replacement must return the same type as the call site, or the query fails with an error. Its bind data and
+      properties replace those of the call site, and plans show its name. The result statistics the callback narrowed
+      apply to the replacement; the replacement's own statistics callback does not run. Binding it fails like such a
+      call when no aggregate of that name takes those arguments. A call site is replaced at most once: calling this
+      function again in the same callback fails with `ERROR_INPUT_INVALID`. An aggregate whose state is exported is not
+      replaced, as the engine computes no statistics for it.
+    parameters:
+      info:
+        type: aggregate_function_stats_info
+        description: The stats info handle.
+      name:
+        type: char
+        indirection: 1
+        const: true
+        description: The name of the aggregate to call instead. Not necessarily null-terminated.
+      name_length:
+        type: idx
+        description: The length of `name` in bytes.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
 
   #---------------------------------------------------------------------------------------------------------------------
   # Register
