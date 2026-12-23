@@ -846,8 +846,11 @@ public:
 
 	/// Called whenever the option is set or reset, after the new value is cast to the option's type and before it is
 	/// stored. May replace the value through `UpdateInput::SetValue`, or refuse it by throwing. Not called for the
-	/// default value at registration, nor for a value given to the database at startup. Must not write settings
-	/// itself.
+	/// default value at registration, nor for a value given to the database at startup. May write other options
+	/// through `UpdateInput::GetContext().GetConfig()`, e.g. so that a deprecated alias also sets the option that
+	/// replaces it: the write runs that option's update callback, and its error refuses the update. Such a write is not
+	/// undone when the update is refused later, so write only once it is known to succeed. Must not write its own
+	/// option: that calls the callback again, and the behaviour is undefined.
 	using UpdateCallback = void (*)(UpdateInput &input);
 
 	CustomOption(CustomOption &&) noexcept = default;

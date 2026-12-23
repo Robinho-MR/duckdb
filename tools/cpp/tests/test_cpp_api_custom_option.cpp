@@ -41,6 +41,11 @@ void ClampUpdate(CustomOption::UpdateInput &input) {
 	}
 }
 
+// A deprecated alias of cpp_new_budget: writes its value there, at the same scope.
+void AliasUpdate(CustomOption::UpdateInput &input) {
+	input.GetContext().GetConfig().SetOption("cpp_new_budget", input.GetValue(), input.GetScope());
+}
+
 auto ReadBudget(Config &config, const std::string &name) -> int64_t {
 	return config.GetOption(name).value.Get<int64_t>();
 }
@@ -101,6 +106,49 @@ TEST_CASE("Stable C++API: custom option scopes and update callback", "[cpp_api]"
 	conn.Execute("RESET cpp_budget").Drain();
 	REQUIRE(registered_log->last_reset);
 	REQUIRE(ReadBudget(db.GetConfig(), "cpp_budget") == 10);
+}
+
+TEST_CASE("Stable C++API: an update callback may write another option", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	auto target = CustomOption::Create(factory);
+	target.SetName("cpp_new_budget")
+	    .SetType(factory.ParseType("BIGINT"))
+	    .SetDefaultValue(Value::Create(factory, int64_t {10}))
+	    .SetUpdateCallback(ClampUpdate)
+	    .SetUserData<UpdateLog>();
+	conn.Register(target);
+	auto alias = CustomOption::Create(factory);
+	alias.SetName("cpp_old_budget")
+	    .SetType(factory.ParseType("BIGINT"))
+	    .SetDefaultValue(Value::Create(factory, int64_t {10}))
+	    .SetUpdateCallback(AliasUpdate);
+	conn.Register(alias);
+
+	// The write runs the target's own callback, which clamps it.
+	registered_log = nullptr;
+	conn.Execute("SET cpp_old_budget = 500").Drain();
+	REQUIRE(registered_log != nullptr);
+	REQUIRE(registered_log->last_scope == SettingScope::SESSION);
+	REQUIRE(ReadBudget(conn.GetConfig(), "cpp_old_budget") == 500);
+	REQUIRE(ReadBudget(conn.GetConfig(), "cpp_new_budget") == 100);
+
+	conn.Execute("SET GLOBAL cpp_old_budget = 7").Drain();
+	REQUIRE(registered_log->last_scope == SettingScope::GLOBAL);
+	REQUIRE(ReadBudget(db.GetConfig(), "cpp_new_budget") == 7);
+
+	// The target refusing the write refuses the update of the alias.
+	REQUIRE_THROWS_MATCHES(conn.Execute("SET cpp_old_budget = -1").Drain(), Exception,
+	                       HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
+	REQUIRE(ReadBudget(conn.GetConfig(), "cpp_old_budget") == 500);
+	REQUIRE(ReadBudget(conn.GetConfig(), "cpp_new_budget") == 100);
+
+	// A reset of the alias writes its default value to the target, which is written, not reset.
+	conn.Execute("RESET cpp_old_budget").Drain();
+	REQUIRE_FALSE(registered_log->last_reset);
+	REQUIRE(ReadBudget(conn.GetConfig(), "cpp_new_budget") == 10);
 }
 
 TEST_CASE("Stable C++API: custom option registration errors", "[cpp_api]") {
