@@ -645,7 +645,7 @@ DUCKDB_V2_ERROR duckdb_v2_bound_expression_executor_create(duckdb_v2_bound_expre
 	DUCKDB_CHECK_ARG(out_executor);
 	*out_executor = nullptr;
 	return WithErrorHandler(err, [&]() {
-		optional_ptr<ClientContext> client;
+		duckdb::optional_ptr<duckdb::ClientContext> client;
 		if (context) {
 			client = &Convert(context)->context;
 		}
