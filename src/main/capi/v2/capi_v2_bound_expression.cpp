@@ -8,6 +8,7 @@
 #include "duckdb/function/aggregate_state.hpp"
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_binder.hpp"
@@ -19,9 +20,10 @@ namespace duckdb::capiv2 {
 //! vector's rows, finalized into the result and destroyed
 class CV2AggregateRunner {
 public:
-	CV2AggregateRunner(ClientContext &context, const BoundAggregateExpression &aggr_p,
-	                   const vector<LogicalType> &input_types)
-	    : aggr(aggr_p), arena(BufferAllocator::Get(context)), update_states(LogicalType::POINTER),
+	//! Without a client context, e.g. for the keys of an index, only database-wide services are used
+	CV2AggregateRunner(DatabaseInstance &db, optional_ptr<ClientContext> context,
+	                   const BoundAggregateExpression &aggr_p, const vector<LogicalType> &input_types)
+	    : aggr(aggr_p), arena(BufferAllocator::Get(db)), update_states(LogicalType::POINTER),
 	      rows(STANDARD_VECTOR_SIZE) {
 		// children that are neither an input nor a constant, e.g. a cast of an input to the parameter type, or a
 		// collation the bind of the aggregate added, are evaluated over the inputs
@@ -32,7 +34,7 @@ public:
 				continue;
 			}
 			if (!derived) {
-				derived = make_uniq<ExpressionExecutor>(context);
+				derived = context ? make_uniq<ExpressionExecutor>(*context) : make_uniq<ExpressionExecutor>(db);
 			}
 			derived->AddExpression(*child);
 			derived_types.push_back(child->GetReturnType());
@@ -155,15 +157,24 @@ private:
 
 class CV2BoundExpressionExecutor {
 public:
-	CV2BoundExpressionExecutor(ClientContext &context, const CV2BoundExpression &source)
+	//! An aggregate runs without a client context; other expressions need one
+	CV2BoundExpressionExecutor(optional_ptr<ClientContext> context, const CV2BoundExpression &source)
 	    : source(source.Copy()), input_types(this->source->GetInputTypes()),
 	      capture_type(LogicalType::TUPLE(this->source->capture_types)) {
 		if (this->source->IsAggregate()) {
-			aggregate = make_uniq<CV2AggregateRunner>(
-			    context, this->source->expression->Cast<BoundAggregateExpression>(), this->source->parameter_types);
+			auto db = context ? context->db : this->source->db.lock();
+			if (!db) {
+				throw InvalidInputException("The database the aggregate was bound in is closed");
+			}
+			aggregate =
+			    make_uniq<CV2AggregateRunner>(*db, context, this->source->expression->Cast<BoundAggregateExpression>(),
+			                                  this->source->parameter_types);
 			return;
 		}
-		executor = make_uniq<ExpressionExecutor>(context, *this->source->expression);
+		if (!context) {
+			throw InvalidInputException("context is null: only an aggregate executor runs without a client context");
+		}
+		executor = make_uniq<ExpressionExecutor>(*context, *this->source->expression);
 		lambda_chunk.InitializeEmpty(input_types);
 		parameter_in_order.resize(this->source->parameter_types.size());
 	}
@@ -472,8 +483,19 @@ static auto CreateAggregate(const CV2FunctionBindInfo &info, const string &name,
 	    !function.HasStateInitCallback() || !function.HasStateSizeCallback()) {
 		throw InvalidInputException("Aggregate function %s cannot run over groups of rows", aggregate->ToString());
 	}
-	// the arguments of the call are passed to the aggregate as constants - children after them were added by its bind
+	// the inputs are read as passed, cast to the bound argument types: whatever the bind put in their place (a
+	// constant, a collation) is ignored, as list_aggregate does
 	auto &aggr_children = aggregate->GetChildrenMutable();
+	auto &argument_types = function.GetArguments();
+	for (idx_t i = 0; i < input_types.size() && i < aggr_children.size(); i++) {
+		unique_ptr<Expression> input = make_uniq<BoundReferenceExpression>(input_types[i], i);
+		if (i < argument_types.size() && argument_types[i].id() != LogicalTypeId::ANY &&
+		    argument_types[i] != input_types[i]) {
+			input = BoundCastExpression::AddCastToType(context, std::move(input), argument_types[i]);
+		}
+		aggr_children[i] = std::move(input);
+	}
+	// the arguments of the call are passed to the aggregate as constants - children after them were added by its bind
 	const auto end = MinValue<idx_t>(aggr_children.size(), input_types.size() + arg_indices.size());
 	for (idx_t child_idx = input_types.size(); child_idx < end; child_idx++) {
 		auto &child = aggr_children[child_idx];
@@ -484,7 +506,9 @@ static auto CreateAggregate(const CV2FunctionBindInfo &info, const string &name,
 		}
 		child = make_uniq<BoundConstantExpression>(ExpressionExecutor::EvaluateScalar(context, *child));
 	}
-	return make_uniq<CV2BoundExpression>(input_types, vector<LogicalType>(), std::move(aggregate));
+	auto result = make_uniq<CV2BoundExpression>(input_types, vector<LogicalType>(), std::move(aggregate));
+	result->db = context.db;
+	return result;
 }
 
 } // namespace duckdb::capiv2
@@ -614,11 +638,14 @@ DUCKDB_V2_ERROR duckdb_v2_bound_expression_executor_create(duckdb_v2_bound_expre
                                                            duckdb_v2_bound_expression_executor_handle *out_executor,
                                                            duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(expression);
-	DUCKDB_CHECK_ARG(context);
 	DUCKDB_CHECK_ARG(out_executor);
 	*out_executor = nullptr;
 	return WithErrorHandler(err, [&]() {
-		auto executor = duckdb::make_uniq<CV2BoundExpressionExecutor>(Convert(context)->context, *Convert(expression));
+		optional_ptr<ClientContext> client;
+		if (context) {
+			client = &Convert(context)->context;
+		}
+		auto executor = duckdb::make_uniq<CV2BoundExpressionExecutor>(client, *Convert(expression));
 		*out_executor = Convert(executor.release());
 	});
 }
