@@ -75,13 +75,12 @@ public:
 		}
 		CheckResult(result);
 		CheckCount(count);
-		// rows that read a vector in order are read in place, without a slice
 		for (idx_t p = 0; p < parameter_count; p++) {
 			auto in_order = CheckRows(parameter_rows ? parameter_rows + p * count : nullptr, count,
 			                          parameters[p]->size(), "parameter");
-			parameter_in_order[p] = in_order && CanReadInPlace(*parameters[p], count);
+			parameter_in_order[p] = in_order;
 		}
-		bool captures_in_order = false;
+		bool captures_in_order = true;
 		if (!capture_types.empty() && captures->GetVectorType() != VectorType::CONSTANT_VECTOR) {
 			captures_in_order = CheckRows(capture_rows, count, captures->size(), "capture");
 		}
@@ -93,19 +92,38 @@ public:
 		// the vectors the chunk slices, which must outlive the execution
 		vector<Vector> slices;
 		slices.reserve(parameter_count + capture_types.size());
+		// a vector read in order with exactly `count` rows is referenced in place; any other is sliced, as sizing the
+		// chunk resizes the vectors it references, which the caller still reads
+		SelectionVector identity;
+		auto read_rows = [&](Vector &target, const Vector &source, const SelectionVector *rows) {
+			if (!rows && source.size() == count) {
+				target.Reference(source);
+				return;
+			}
+			if (!rows) {
+				if (!identity.data()) {
+					identity.Initialize(count);
+					for (idx_t i = 0; i < count; i++) {
+						identity.set_index(i, i);
+					}
+				}
+				rows = &identity;
+			}
+			slices.emplace_back(source, *rows, count);
+			target.Reference(slices.back());
+		};
 		SelectionVector parameter_sel;
 		for (idx_t p = 0; p < parameter_count; p++) {
 			auto &target = chunk.data[parameter_count - p - 1];
-			if (parameter_rows && !parameter_in_order[p]) {
-				parameter_sel.Initialize(count);
-				for (idx_t i = 0; i < count; i++) {
-					parameter_sel.set_index(i, parameter_rows[p * count + i]);
-				}
-				slices.emplace_back(*parameters[p], parameter_sel, count);
-				target.Reference(slices.back());
-			} else {
-				target.Reference(*parameters[p]);
+			if (parameter_in_order[p]) {
+				read_rows(target, *parameters[p], nullptr);
+				continue;
 			}
+			parameter_sel.Initialize(count);
+			for (idx_t i = 0; i < count; i++) {
+				parameter_sel.set_index(i, parameter_rows[p * count + i]);
+			}
+			read_rows(target, *parameters[p], &parameter_sel);
 		}
 		// the captures are read in place, a vector of another layout is flattened into a copy
 		unique_ptr<Vector> flat_captures;
@@ -122,19 +140,17 @@ public:
 			for (idx_t c = 0; c < capture_types.size(); c++) {
 				auto &target = chunk.data[parameter_count + c];
 				auto &entry = entries[c];
-				if (entry.GetVectorType() == VectorType::CONSTANT_VECTOR || !capture_rows ||
-				    (captures_in_order && CanReadInPlace(entry, count))) {
-					target.Reference(entry);
-				} else {
-					if (!capture_sel.data()) {
-						capture_sel.Initialize(count);
-						for (idx_t i = 0; i < count; i++) {
-							capture_sel.set_index(i, capture_rows[i]);
-						}
-					}
-					slices.emplace_back(entry, capture_sel, count);
-					target.Reference(slices.back());
+				if (entry.GetVectorType() == VectorType::CONSTANT_VECTOR || captures_in_order) {
+					read_rows(target, entry, nullptr);
+					continue;
 				}
+				if (!capture_sel.data()) {
+					capture_sel.Initialize(count);
+					for (idx_t i = 0; i < count; i++) {
+						capture_sel.set_index(i, capture_rows[i]);
+					}
+				}
+				read_rows(target, entry, &capture_sel);
 			}
 		}
 		chunk.SetChildCardinality(count);
@@ -176,12 +192,6 @@ private:
 		return in_order;
 	}
 
-	//! Whether the chunk can reference the vector as it is: sizing the chunk to `count` rows would resize a vector of
-	//! another size, which the caller still reads
-	static bool CanReadInPlace(const Vector &vector, idx_t count) {
-		return vector.size() == count;
-	}
-
 	void Run(DataChunk &chunk, Vector &result) {
 		// a fresh vector per call, so that a result handed out earlier is never overwritten
 		Vector output(source->expression->GetReturnType());
@@ -197,7 +207,7 @@ private:
 	ExpressionExecutor executor;
 	//! The chunk of the lambda's inputs, reused across calls
 	DataChunk lambda_chunk;
-	//! Per parameter of the last call: whether its rows are read in place
+	//! Per parameter of the last call: whether it reads its first `count` rows in order
 	vector<bool> parameter_in_order;
 };
 
