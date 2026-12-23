@@ -38,9 +38,9 @@ and 12 by structural issues. 277 are in the extension.
 | Robinho-MR/duckdb#661 | `aggregate_function_bind_set_property` / `aggregate_function_stats_set_property` and `FUNCTION_PROPERTY_FALLIBILITY` in `scalar_function_bind_set_property` (C++ `BindInput::SetFallibility`, `StatsInput::SetFallibility`): the fallibility of a call site, from its constant arguments, its types or its input bounds | avg (infallible HUGEINT/DECIMAL calls when the input bounds fit the accumulator) |
 | Robinho-MR/duckdb#654 | `function_bind_create_collation_key` and the `bound_expression` / `bound_expression_executor` handles (C++ `FunctionBindInput::CreateCollationKey`, `BoundExpression`, `BoundExpressionExecutor`): the key the engine sorts a type by (default_collation, NOCASE/ICU, INTERVAL normalization, nested types), run on windows of a vector without copying. A deserialized plan creates the key again under the settings in effect; V2 has no unbind hook for SQL export | list_sort, list_reverse_sort, list_grade_up. Equal elements keep their order through an explicit position tie-break for all three (core's Sort keeps it only while a list's elements fit one vector; Robinho-MR/duckdb#655) |
 
-Splits: `favg` moved out of `avg.cpp` into `aggregate/algebraic/favg.cpp` (`avg.cpp` is back in the extension, without
-it), and `kahan_sum` out of `sum.cpp` into `aggregate/distributive/kahan_sum.cpp` (`sum` stays in core). Files split by
-the first pass so that portable code stays in the extension: `math/numeric.cpp`, `generic/system_functions.cpp` and
+Splits: `avg.cpp` (with `favg`) is back in the extension as on main, apart from the `sum_helpers.hpp` include.
+`kahan_sum` moved out of `sum.cpp` into `aggregate/distributive/kahan_sum.cpp` (`sum` stays in core). Files split by the
+first pass so that portable code stays in the extension: `math/numeric.cpp`, `generic/system_functions.cpp` and
 `generic/type_functions.cpp` are whole again in the extension, as on main. `is_histogram_other_bin` moved out of
 `binned_histogram.cpp` (which stays in core with `histogram`) into `scalar/generic/is_histogram_other_bin.cpp`, with a
 copy of the two "other bin" helpers the histogram finalize shares. `count_if` is `sum`'s BOOLEAN aggregate and stays

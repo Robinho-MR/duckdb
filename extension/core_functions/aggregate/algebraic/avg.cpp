@@ -46,6 +46,21 @@ struct IntervalAvgState {
 	}
 };
 
+struct KahanAvgState {
+	static constexpr const char *STATE_NAMES[] = {"count", "value", "err"};
+	using STATE_TYPE = StructStateType<uint64_t, double, double>;
+
+	uint64_t count;
+	double value;
+	double err;
+
+	void Combine(const KahanAvgState &other) {
+		this->count += other.count;
+		KahanAddInternal(other.value, this->value, this->err);
+		this->err += other.err;
+	}
+};
+
 struct AverageDecimalBindData : public FunctionData {
 	AverageDecimalBindData(double scale, uint32_t decimal_scale) : scale(scale), decimal_scale(decimal_scale) {
 	}
@@ -402,6 +417,17 @@ struct NumericAverageOperation : public BaseSumOperation<AverageSetOperation, Re
 			finalize_data.ReturnNull();
 		} else {
 			target = state.value / state.count;
+		}
+	}
+};
+
+struct KahanAverageOperation : public BaseSumOperation<AverageSetOperation, KahanAdd> {
+	template <class T, class STATE>
+	static void Finalize(STATE &state, T &target, AggregateFinalizeData &finalize_data) {
+		if (state.count == 0) {
+			finalize_data.ReturnNull();
+		} else {
+			target = KahanFinalize(state.value, state.err) / static_cast<double>(state.count);
 		}
 	}
 };
@@ -771,6 +797,13 @@ AggregateFunctionSet AvgFun::GetFunctions() {
 	avg.AddFunction(time_ns_avg);
 
 	return avg;
+}
+
+AggregateFunction FAvgFun::GetFunction() {
+	auto fun = AggregateFunction::UnaryAggregate<KahanAvgState, double, double, KahanAverageOperation>(
+	    LogicalType::DOUBLE, LogicalType::DOUBLE);
+	fun.GetSignature().GetParameter(0).SetName("x");
+	return fun;
 }
 
 } // namespace duckdb
