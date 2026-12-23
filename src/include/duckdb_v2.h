@@ -21928,10 +21928,14 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_stats_replace_with_argume
  *
  * The engine derives statistics only when they follow from the parameters alone and the call stays safe to fold away.
  * `*stats` is set to null otherwise: when `parameter_count` is not the lambda's number of parameters, the lambda reads
- * columns besides its parameters, the body is volatile or can throw, it is not a parameter or a chain of monotone
- * single-argument functions of one, or an argument of the call other than the lambda is not a column of the scan (the
- * statistics of anything else can stem from an expression with side effects). That makes it fit for pruning by a table
- * filter, the only place where all of these hold.
+ * columns besides its parameters, the body is volatile or can throw, or it is not a parameter or a chain of monotone
+ * single-argument functions of one.
+ *
+ * It also returns null unless every other argument of the call is a plain column reference of a table filter on a scan,
+ * e.g. `l` in `WHERE list_contains(list_transform(l, lambda x: floor(x)), 3)`. Statistics let the optimizer fold the
+ * call away, and the statistics of any other argument, even one that is a column of the query, can stem from an
+ * expression with side effects or errors that would be folded away with it. So outside table filters, e.g. in a
+ * projection or a WHERE clause that is not pushed into the scan, this returns null for any call.
  *
  * Not composable from other calls: the body is engine-internal. Fails with `ERROR_INPUT_INVALID` when `lambda_index` is
  * not the lambda argument of the call, or a parameter's statistics are not a STRUCT value of the shape

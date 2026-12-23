@@ -1684,7 +1684,7 @@ static unique_ptr<BaseStatistics> GetLambdaStats(CV2ScalarStatsInfo &stats_info,
 	if (body.IsVolatile() || body.CanThrow() || !IsMonotoneInParameter(body)) {
 		return nullptr;
 	}
-	// the statistics of anything but a scan column can stem from an expression with side effects
+	// only plain column references of a table filter: other arguments can stem from side effects folded away
 	for (idx_t i = 0; i < children.size(); i++) {
 		if (i == lambda_index) {
 			continue;

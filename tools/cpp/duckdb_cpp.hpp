@@ -4909,7 +4909,8 @@ public:
 		/// @return The statistics of the body, or none when they do not follow from the parameters alone or the call
 		/// could then be folded away despite side effects: unless `parameter_stats` has one entry per parameter, the
 		/// lambda reads no other columns, the body is neither volatile nor fallible and is a parameter or a chain of
-		/// monotone single-argument functions of one, and every other argument is a column of the scan.
+		/// monotone single-argument functions of one. None as well unless every other argument of the call is a plain
+		/// column reference of a table filter on a scan: outside table filters this returns none for any call.
 		/// @throws InvalidInputException When `lambda_index` is not the lambda argument of the call.
 		auto GetLambdaStats(idx_t lambda_index, const std::vector<Value> &parameter_stats) -> std::optional<Value>;
 
