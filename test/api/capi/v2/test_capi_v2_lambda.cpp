@@ -560,6 +560,13 @@ TEST_CASE("V2 lambda: a function runs its lambda with the captures it reads", "[
 		REQUIRE(LxQueryCell(fx.conn, "SELECT typeof(lx_call('a', lambda v: v || 'b'))") == "VARCHAR");
 		REQUIRE(LxQueryCell(fx.conn, "SELECT lx_call([1, 2], lambda v: len(v))") == "2");
 	}
+	SECTION("a prepared statement types the parameter once the argument is known") {
+		ExecSQL(fx.conn, "PREPARE lx_prepared AS SELECT lx_call(?, lambda v: v + 1)");
+		REQUIRE(LxQueryCell(fx.conn, "EXECUTE lx_prepared(41)") == "42");
+		REQUIRE(lx.parameter_types == "INTEGER");
+		REQUIRE(LxQueryCell(fx.conn, "EXECUTE lx_prepared(1.5::DOUBLE)") == "2.5");
+		REQUIRE(lx.parameter_types == "DOUBLE");
+	}
 	SECTION("the body reads columns of the query and the parameter") {
 		REQUIRE(LxQueryCell(fx.conn, "SELECT list(lx_call(i, lambda v: v + k) ORDER BY i) FROM lx_t") ==
 		        "[0, 101, 202, 303, 404]");
