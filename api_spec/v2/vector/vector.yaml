@@ -535,6 +535,54 @@ functions:
         description: Optional. On failure, receives an opaque info handle the caller must destroy via
           error_info_destroy.
     return_type: ERROR
+  vector_copy:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Copies rows of a vector into a window of another vector, for every type, nested types included.
+
+      Row `i` of the copy is row `rows[i]` of `source`, or row `i` when `rows` is NULL, for `i` in `[0, count)`. It is
+      written to row `target_offset + i` of `target`, with its NULL state. `source` may be of any representation;
+      `target` must be FLAT and of the same logical type, e.g. the result vector of a callback or the element vector of
+      a LIST result (`[[vector_get_child]]`). Rows of `target` outside the window keep their contents. When the window
+      ends past the size of `target`, `target` grows to `target_offset + count` rows, reallocating as
+      `[[vector_set_size]]` does, so a function can append to a LIST's elements chunk by chunk. The copied rows stay
+      valid after `source` is destroyed or written to again.
+
+      This covers what a per-row `[[vector_get_value]]` / `[[vector_set_value]]` loop would, for every type in one call:
+      gathering rows through a selection, appending computed rows to a list's elements, or keeping a subset of them.
+
+      Fails with `ERROR_INPUT_INVALID`, leaving `target` unchanged, when the logical types differ, `target` is not FLAT,
+      `source` and `target` are the same vector, `target_offset` exceeds the size of `target`, or a row index is not
+      below the size of `source` (with `rows` NULL: when `count` exceeds it). A `count` of 0 does nothing.
+    role: method
+    belongs_to: vector
+    parameters:
+      source:
+        type: vector
+        description: The vector to copy rows from. Left unchanged.
+      rows:
+        type: idx
+        indirection: 1
+        const: true
+        description: Optional. An array of `count` row indices into `source`, in any order and possibly repeating. NULL
+          copies the rows `[0, count)`.
+      count:
+        type: idx
+        description: The number of rows to copy.
+      target:
+        type: vector
+        description: The FLAT vector to write the rows into.
+      target_offset:
+        type: idx
+        description: The row of `target` that receives the first copied row. At most the size of `target`.
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          error_info_destroy.
+    return_type: ERROR
   vector_make_constant:
     lifecycle:
       - ["unstable", "v2.0.0", "2026-08-04"]

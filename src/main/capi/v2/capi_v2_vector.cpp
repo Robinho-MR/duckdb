@@ -137,6 +137,56 @@ DUCKDB_V2_ERROR duckdb_v2_vector_reference(duckdb_v2_vector_handle vector, duckd
 	});
 }
 
+DUCKDB_V2_ERROR duckdb_v2_vector_copy(duckdb_v2_vector_handle source, const idx_t *rows, idx_t count,
+                                      duckdb_v2_vector_handle target, idx_t target_offset,
+                                      duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(source);
+	DUCKDB_CHECK_ARG(target);
+	return WithErrorHandler(err, [&]() {
+		auto *src = Convert(source);
+		auto *dst = Convert(target);
+		if (src == dst) {
+			throw duckdb::InvalidInputException("duckdb_v2_vector_copy: source and target must be different vectors");
+		}
+		if (src->GetType() != dst->GetType()) {
+			throw duckdb::InvalidInputException("duckdb_v2_vector_copy: source type %s does not match target type %s",
+			                                    src->GetType().ToString(), dst->GetType().ToString());
+		}
+		if (dst->GetVectorType() != duckdb::VectorType::FLAT_VECTOR) {
+			throw duckdb::InvalidInputException("duckdb_v2_vector_copy: the target must be a FLAT vector");
+		}
+		const auto target_size = dst->size();
+		if (target_offset > target_size) {
+			throw duckdb::InvalidInputException(
+			    "duckdb_v2_vector_copy: target offset %llu exceeds the target size %llu", target_offset, target_size);
+		}
+		const auto source_size = src->size();
+		duckdb::SelectionVector sel;
+		if (rows) {
+			sel.Initialize(count);
+			for (idx_t i = 0; i < count; i++) {
+				if (rows[i] >= source_size) {
+					throw duckdb::InvalidInputException(
+					    "duckdb_v2_vector_copy: row %llu is out of range for a source of %llu rows", rows[i],
+					    source_size);
+				}
+				sel.set_index(i, rows[i]);
+			}
+		} else if (count > source_size) {
+			throw duckdb::InvalidInputException("duckdb_v2_vector_copy: %llu rows exceed the source size %llu", count,
+			                                    source_size);
+		}
+		if (count == 0) {
+			return;
+		}
+		const auto &copy_sel = rows ? sel : *duckdb::FlatVector::IncrementalSelectionVector();
+		const auto new_size = duckdb::MaxValue<idx_t>(target_size, target_offset + count);
+		dst->Reserve(new_size);
+		duckdb::VectorOperations::Copy(*src, *dst, copy_sel, count, 0, target_offset);
+		duckdb::FlatVector::SetSize(*dst, new_size);
+	});
+}
+
 // ---------------------------------------------------------------------------
 // The view-getter
 // ---------------------------------------------------------------------------
