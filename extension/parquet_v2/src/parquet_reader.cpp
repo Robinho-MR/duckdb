@@ -1319,10 +1319,12 @@ void PrimitiveColumnReader::DecodeDeltaByteArray(ByteBuffer &values) {
 
 void PrimitiveColumnReader::ReadDictionaryIndexes(uint32_t *indexes, idx_t count, idx_t dictionary_size) {
 	dictionary_indexes.GetBatch<uint32_t>(indexes, static_cast<uint32_t>(count));
+	uint32_t max_index = 0;
 	for (idx_t i = 0; i < count; i++) {
-		if (indexes[i] >= dictionary_size) {
-			throw cxx::InvalidInputException("Parquet file is likely corrupted, dictionary offset out of range");
-		}
+		max_index = std::max(max_index, indexes[i]);
+	}
+	if (count > 0 && max_index >= dictionary_size) {
+		throw cxx::InvalidInputException("Parquet file is likely corrupted, dictionary offset out of range");
 	}
 }
 
@@ -1748,8 +1750,8 @@ private:
 		}
 	}
 
-	//! VARCHAR rows of dictionary-encoded pages are produced as a dictionary vector
-	static constexpr bool DICTIONARY_OUTPUT = std::is_same<CONV, VarcharConvert>::value;
+	//! VARCHAR and fixed-width rows of dictionary-encoded pages are produced as a dictionary vector
+	static constexpr bool DICTIONARY_OUTPUT = std::is_same<CONV, VarcharConvert>::value || DIRECT;
 
 	//! The dictionary index of each of the count rows at the offset; a NULL row gets the NULL entry after the values
 	void CollectIndexes(idx_t count, const uint8_t *defines, idx_t valid_count, idx_t offset) {
@@ -1767,24 +1769,36 @@ private:
 		}
 	}
 
-	//! Writes the strings of the first count rows, collected as dictionary indexes, into the result
+	//! Writes the values of the first count rows, collected as dictionary indexes, into the result
 	void WriteCollected(cxx::Vector &result, idx_t count) {
 		if (count == 0) {
 			return;
 		}
 		const auto null_index = static_cast<uint32_t>(dictionary.size());
-		converted.resize(count);
-		collected_defines.resize(count);
-		idx_t valid_count = 0;
-		for (idx_t i = 0; i < count; i++) {
-			const bool valid = collected_indexes[i] != null_index;
-			collected_defines[i] = valid ? max_define : 0;
-			if (valid) {
-				converted[valid_count++] = dictionary[collected_indexes[i]];
+		if constexpr (DIRECT) {
+			// the rows that are NULL are already marked in the result's validity
+			auto out = result.GetDataMutable<OUT>();
+			auto dict = dictionary.data();
+			for (idx_t i = 0; i < count; i++) {
+				const auto index = collected_indexes[i];
+				if (index != null_index) {
+					out[i] = dict[index];
+				}
 			}
+		} else {
+			converted.resize(count);
+			collected_defines.resize(count);
+			idx_t valid_count = 0;
+			for (idx_t i = 0; i < count; i++) {
+				const bool valid = collected_indexes[i] != null_index;
+				collected_defines[i] = valid ? max_define : 0;
+				if (valid) {
+					converted[valid_count++] = dictionary[collected_indexes[i]];
+				}
+			}
+			WriteStrings(result, 0, converted.data(), valid_count == count ? nullptr : collected_defines.data(),
+			             max_define, count);
 		}
-		WriteStrings(result, 0, converted.data(), valid_count == count ? nullptr : collected_defines.data(), max_define,
-		             count);
 	}
 
 	//! The dictionary of the column chunk as the engine's, with a NULL entry after the values
@@ -1794,7 +1808,11 @@ private:
 			output_dictionary.emplace(
 			    cxx::VectorDictionary::Create(factory, result.GetLogicalType(), dictionary.size() + 1));
 			auto values = output_dictionary->GetVector();
-			WriteStrings(values, 0, dictionary.data(), nullptr, max_define, dictionary.size());
+			if constexpr (DIRECT) {
+				std::copy(dictionary.begin(), dictionary.end(), values.GetDataMutable<OUT>());
+			} else {
+				WriteStrings(values, 0, dictionary.data(), nullptr, max_define, dictionary.size());
+			}
 			values.SetNull(dictionary.size());
 		}
 		return *output_dictionary;
