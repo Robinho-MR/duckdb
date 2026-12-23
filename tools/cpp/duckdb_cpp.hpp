@@ -8790,6 +8790,13 @@ public:
 		return *this;
 	}
 
+	/// Sets whether `VirtualSchemaEntry::AlterTable` and `SetComment` validate an alteration against the columns of
+	/// the table themselves, so that their error messages are the ones a user sees. By default, DuckDB refuses an
+	/// alteration that does not apply to the columns of the table before they see it: see
+	/// `duckdb_v2_vcatalog_set_validates_alterations` for the checks it skips. `IF EXISTS` and `IF NOT EXISTS` of a
+	/// column or a field are then resolved by the callback too, see `TableAlterInput::GetIfExists`.
+	auto SetValidatesAlterations(bool validates) & -> VirtualCatalog &;
+
 private:
 	using AttachFunction = std::unique_ptr<VirtualDatabase> (*)(AttachInput &input);
 
@@ -9207,6 +9214,11 @@ public:
 		/// The partition keys or sort keys (`ORDER BY` items) as SQL text; empty for a `RESET`. Borrowed, valid only
 		/// for the call.
 		auto GetKeys() const -> std::vector<std::string_view>;
+		/// Whether a `DROP_COLUMN` / `DROP_FIELD` has `IF EXISTS`, or an `ADD_COLUMN` / `ADD_FIELD` has
+		/// `IF NOT EXISTS`. Throws for the other kinds. Only a catalog that validates alterations itself
+		/// (`VirtualCatalog::SetValidatesAlterations`) receives an alteration the clause makes a no-op, and resolves
+		/// the clause itself.
+		auto GetIfExists() const -> bool;
 
 	private:
 		TableAlterInput(void *info, void *transaction, void *context)
