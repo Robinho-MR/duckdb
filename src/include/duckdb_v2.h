@@ -26377,6 +26377,28 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_get_identity_
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves whether the plan the modification reads its rows from scans the table modified: whether a scan of this
+ * table entry, in any scan mode and with or without filters pushed into it, is anywhere in that plan, including its
+ * subqueries and joins. For an action of a `MERGE INTO` the plan is the whole source of the statement, the join of its
+ * `USING` clause with the table. The answer reflects the optimized plan: a `DELETE` or an `UPDATE` reads the rows of
+ * the table through a scan of it, unless the optimizer removed the scan, e.g. for `WHERE false`, and an `INSERT` scans
+ * the table only when its query reads it. A `CREATE TABLE ... AS` never scans the table it creates.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param scans Receives whether the plan the modification reads its rows from scans the table modified.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_source_scans_target(
+    duckdb_v2_vcatalog_table_modify_begin_info_handle info, bool *scans, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves which column the sink callback receives at the given position. A position below the column count is a
  * column the modification writes, given as its index in the table; the columns of an insert are those of the table, in
  * order. A position after those is a column of the row identity, given as in

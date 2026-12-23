@@ -31,6 +31,8 @@ struct StoreObserved {
 	std::vector<std::string> sunk_columns;
 	//! The identity values the sink callback received, one entry per row
 	std::vector<std::string> sunk_identities;
+	//! Whether the source of each modification begun scans the table modified
+	std::vector<bool> source_scans_target;
 };
 StoreObserved store_observed;
 
@@ -271,6 +273,7 @@ public:
 		std::vector<idx_t> columns;
 		std::vector<idx_t> identity;
 		store_observed.sunk_columns.clear();
+		store_observed.source_scans_target.push_back(input.SourceScansTarget());
 		for (idx_t i = 0; i < input.GetColumnCount() + input.GetIdentityCount(); i++) {
 			auto column = input.GetColumnIndex(i);
 			// The values arrive in the type asked for.
@@ -654,6 +657,29 @@ TEST_CASE("Stable C++API: virtual catalog modifies rows", "[cpp_api][cpp_api_vca
 		REQUIRE(store_observed.commits == commits + 1);
 		REQUIRE(StoreQueryBigint(conn, "SELECT count(*) FROM store.items") == 4);
 		REQUIRE(StoreQueryBigint(conn, "SELECT count(*) FROM store.pairs") == 2);
+	}
+
+	SECTION("a modification tells whether its source scans the table") {
+		conn.Execute("CREATE TABLE other AS SELECT * FROM (VALUES (1), (9)) t(id)").Drain();
+		auto scans = [&](const std::string &sql) {
+			store_observed.source_scans_target.clear();
+			conn.Execute(sql).Drain();
+			return store_observed.source_scans_target;
+		};
+		using Answers = std::vector<bool>;
+		REQUIRE(scans("DELETE FROM store.items WHERE id = NULL") == Answers {false});
+		REQUIRE(scans("UPDATE store.items SET qty = 0 WHERE false") == Answers {false});
+		REQUIRE(scans("UPDATE store.items SET qty = other.id FROM other WHERE items.id = other.id") == Answers {true});
+		REQUIRE(scans("DELETE FROM store.items USING other WHERE items.id = other.id") == Answers {true});
+		REQUIRE(scans("INSERT INTO store.items SELECT id + 10, 1 FROM other") == Answers {false});
+		REQUIRE(scans("INSERT INTO store.items SELECT id + 20, 2 FROM other WHERE id IN (SELECT id - 2 FROM "
+		              "store.items)") == Answers {true});
+		auto merge =
+		    scans("MERGE INTO store.items USING (SELECT id FROM store.items WHERE id = 2) s ON items.id = s.id "
+		          "WHEN MATCHED THEN DELETE");
+		REQUIRE(!merge.empty());
+		REQUIRE(std::all_of(merge.begin(), merge.end(), [](bool answer) { return answer; }));
+		REQUIRE(scans("DELETE FROM store.items") == Answers {true});
 	}
 
 	SECTION("a failed statement rolls back with its transaction") {

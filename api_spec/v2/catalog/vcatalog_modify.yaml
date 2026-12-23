@@ -400,6 +400,32 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_table_modify_begin_source_scans_target:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Retrieves whether the plan the modification reads its rows from scans the table modified: whether a scan of this
+      table entry, in any scan mode and with or without filters pushed into it, is anywhere in that plan, including its
+      subqueries and joins. For an action of a `MERGE INTO` the plan is the whole source of the statement, the join of
+      its `USING` clause with the table. The answer reflects the optimized plan: a `DELETE` or an `UPDATE` reads the
+      rows of the table through a scan of it, unless the optimizer removed the scan, e.g. for `WHERE false`, and an
+      `INSERT` scans the table only when its query reads it. A `CREATE TABLE ... AS` never scans the table it creates.
+    parameters:
+      info:
+        type: vcatalog_table_modify_begin_info
+        description: The info handle.
+      scans:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the plan the modification reads its rows from scans the table modified.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_table_modify_begin_get_column_index:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-17"]

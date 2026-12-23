@@ -12,6 +12,7 @@
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/execution/operator/persistent/physical_merge_into.hpp"
+#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/attached_database.hpp"
@@ -1593,6 +1594,8 @@ public:
 	const vector<idx_t> identity;
 	//! The types the sink callback receives the columns in
 	vector<LogicalType> column_types;
+	//! Whether the plan the modification reads its rows from scans the table modified
+	bool source_scans_target = false;
 	unique_ptr<CV2UserData> state;
 };
 
@@ -1662,6 +1665,8 @@ public:
 	vector<idx_t> source_columns;
 	//! Where the input holds the columns of the row identity, for an update or a delete
 	vector<idx_t> identity_columns;
+	//! Whether the optimized plan the modification reads its rows from scans the table modified
+	bool source_scans_target = false;
 
 public:
 	bool IsSink() const override {
@@ -1733,6 +1738,7 @@ public:
 		}
 		CV2VCatalogModifyBeginInfo info(*modified, kind, std::move(table_columns), std::move(identity),
 		                                std::move(column_types));
+		info.source_scans_target = source_scans_target;
 		auto &transaction = catalog.GetTransaction(catalog_transaction);
 		auto begin_cb = catalog.definition.modify_begin_cb;
 		InvokeCatalogCallback(context,
@@ -1823,6 +1829,22 @@ static void CheckRowIdentity(const CV2VCatalogTable &table, const char *statemen
 	}
 }
 
+//! Whether a plan scans the table: a table scan of the entry anywhere in it, also in a subquery or a join
+static bool ScansTable(const PhysicalOperator &plan, const TableCatalogEntry &table) {
+	if (plan.type == PhysicalOperatorType::TABLE_SCAN) {
+		auto &scan = plan.Cast<PhysicalTableScan>();
+		if (scan.function.get_table_entry && scan.function.get_table_entry(scan.bind_data.get()).get() == &table) {
+			return true;
+		}
+	}
+	for (auto &child : plan.GetChildren()) {
+		if (ScansTable(child.get(), table)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 //! Where the input of an UPDATE, a DELETE or an action of a MERGE INTO holds the row identity: the last columns
 static vector<idx_t> TrailingColumns(const PhysicalOperator &plan, idx_t count) {
 	auto column_count = plan.GetTypes().size();
@@ -1857,6 +1879,7 @@ PhysicalOperator &CV2VirtualCatalog::PlanInsert(ClientContext &context, Physical
 		result.columns.push_back(i);
 		result.source_columns.push_back(i);
 	}
+	result.source_scans_target = ScansTable(*plan, op.table);
 	result.children.push_back(*plan);
 	return result;
 }
@@ -1896,6 +1919,7 @@ PhysicalOperator &CV2VirtualCatalog::PlanDelete(ClientContext &context, Physical
 	for (auto &expr : op.expressions) {
 		result.identity_columns.push_back(expr->Cast<BoundReferenceExpression>().Index());
 	}
+	result.source_scans_target = ScansTable(plan, table);
 	result.children.push_back(plan);
 	return result;
 }
@@ -1928,6 +1952,7 @@ PhysicalOperator &CV2VirtualCatalog::PlanUpdate(ClientContext &context, Physical
 	}
 	// The binder appends the row identity as the last columns, with the values the scan read
 	result.identity_columns = TrailingColumns(plan, table.GetRowIdColumns().size());
+	result.source_scans_target = ScansTable(plan, table);
 	result.children.push_back(plan);
 	return result;
 }
@@ -1939,6 +1964,13 @@ PhysicalOperator &CV2VirtualCatalog::PlanMergeInto(ClientContext &context, Physi
 	CheckRowIdentity(op.table.Cast<CV2VCatalogTable>(), "MERGE INTO");
 	// Each action is planned as the INSERT, UPDATE or DELETE it is
 	auto &result = Catalog::PlanMergeInto(context, planner, op, plan).Cast<PhysicalMergeInto>();
+	// The actions read the rows of the plan the MERGE INTO joins, not the action sources they are planned over
+	const bool source_scans_target = ScansTable(plan, op.table);
+	for (auto &action : result.actions) {
+		if (action->op) {
+			action->op->Cast<PhysicalVCatalogModify>().source_scans_target = source_scans_target;
+		}
+	}
 	// The actions are modifications of their own: they run one after the other, as the statement's other callbacks do
 	result.serialize_actions = true;
 	return result;
@@ -3103,6 +3135,14 @@ duckdb_v2_vcatalog_table_modify_begin_get_identity_count(duckdb_v2_vcatalog_tabl
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(count);
 	return WithErrorHandler(err, [&]() { *count = Convert(info)->identity.size(); });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_begin_source_scans_target(duckdb_v2_vcatalog_table_modify_begin_info_handle info,
+                                                          bool *scans, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(scans);
+	return WithErrorHandler(err, [&]() { *scans = Convert(info)->source_scans_target; });
 }
 
 DUCKDB_V2_ERROR

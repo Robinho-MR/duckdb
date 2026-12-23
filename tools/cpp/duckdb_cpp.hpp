@@ -9364,6 +9364,10 @@ public:
 		/// How many columns of the row identity the batches hold after those: the row identity for an update or a
 		/// delete, none for an insert.
 		auto GetIdentityCount() const -> idx_t;
+		/// Whether the optimized plan the rows come from scans this table, anywhere in it (subqueries and joins
+		/// included; for a MERGE INTO, the whole source of the statement). False when the optimizer removed the scan,
+		/// e.g. for a `DELETE ... WHERE false`, and for an INSERT whose query does not read the table.
+		auto SourceScansTarget() const -> bool;
 		/// The column at a position of the batches: a column of the table for a position below `GetColumnCount()`,
 		/// a column of the row identity (as in `VirtualTableInfo::SetRowIdentity`) after it.
 		/// @param position Position in [0, GetColumnCount() + GetIdentityCount()).

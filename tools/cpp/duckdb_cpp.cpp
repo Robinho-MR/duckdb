@@ -10276,6 +10276,13 @@ auto VirtualTableEntry::ModifyBeginInput::GetIdentityCount() const -> idx_t {
 	return count;
 }
 
+auto VirtualTableEntry::ModifyBeginInput::SourceScansTarget() const -> bool {
+	bool scans = false;
+	CheckedAPICall(duckdb_v2_vcatalog_table_modify_begin_source_scans_target,
+	               static_cast<duckdb_v2_vcatalog_table_modify_begin_info_handle>(info), &scans);
+	return scans;
+}
+
 auto VirtualTableEntry::ModifyBeginInput::GetColumnIndex(idx_t position) const -> idx_t {
 	idx_t index = 0;
 	CheckedAPICall(duckdb_v2_vcatalog_table_modify_begin_get_column_index,
