@@ -50,6 +50,8 @@ struct ModStore {
 	bool fail_sink = false;
 	//! The row count finalize reports for a delete, if not zero
 	idx_t delete_row_count = 0;
+	//! Whether the source of every modification begun scans the table modified
+	std::vector<bool> source_scans_target;
 };
 
 struct CatalogState {
@@ -439,6 +441,14 @@ void ModifyBegin(duckdb_v2_vcatalog_table_modify_begin_info_handle info, duckdb_
 		return;
 	}
 	auto &store = *catalog_state->store;
+	bool scans_target = false;
+	if (duckdb_v2_vcatalog_table_modify_begin_source_scans_target(info, &scans_target, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	{
+		std::lock_guard<std::mutex> guard(store.lock);
+		store.source_scans_target.push_back(scans_target);
+	}
 	auto state = new ModifyState {&store, kind, {}, {}};
 	std::string rendered = kind == DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT   ? "INSERT"
 	                       : kind == DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_UPDATE ? "UPDATE"
@@ -771,6 +781,48 @@ TEST_CASE("V2 vcatalog modify: modifications need the callbacks", "[capi_v2][vca
 	REQUIRE(duckdb_v2_vcatalog_set_table_modify_sink_callback(nullptr, ModifySink, nullptr) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_table_modify_finalize_callback(nullptr, ModifyFinalize, nullptr) !=
 	        DUCKDB_V2_ERROR_NONE);
+}
+
+TEST_CASE("V2 vcatalog modify: the begin info tells whether the source scans the table", "[capi_v2][vcatalog]") {
+	ModFixture f;
+	REQUIRE(RunSql(f.fx.conn, "CREATE TABLE other AS SELECT * FROM (VALUES (1), (4)) t(k)") == DUCKDB_V2_ERROR_NONE);
+	// What the modifications the statement begins answer
+	auto scans = [&](std::string_view sql) {
+		{
+			std::lock_guard<std::mutex> guard(f.store.lock);
+			f.store.source_scans_target.clear();
+		}
+		REQUIRE(RunSql(f.fx.conn, sql) == DUCKDB_V2_ERROR_NONE);
+		std::lock_guard<std::mutex> guard(f.store.lock);
+		return f.store.source_scans_target;
+	};
+	using Answers = std::vector<bool>;
+	auto all_true = [](const Answers &answers) {
+		return !answers.empty() && std::all_of(answers.begin(), answers.end(), [](bool answer) { return answer; });
+	};
+
+	// The optimizer removes the scan of a filter that is never true
+	REQUIRE(scans("DELETE FROM db.by_rowid WHERE k = NULL") == Answers {false});
+	REQUIRE(scans("UPDATE db.by_rowid SET v = 0 WHERE false") == Answers {false});
+	REQUIRE(scans("UPDATE db.by_rowid SET v = 1 WHERE k = 1") == Answers {true});
+	REQUIRE(scans("UPDATE db.by_rowid SET v = other.k FROM other WHERE by_rowid.k = other.k") == Answers {true});
+	REQUIRE(scans("DELETE FROM db.by_rowid USING other WHERE by_rowid.k = other.k") == Answers {true});
+	REQUIRE(scans("DELETE FROM db.by_rowid WHERE k = 2") == Answers {true});
+
+	// An insert scans the table only when its query reads it, also in a subquery
+	REQUIRE(scans("INSERT INTO db.by_rowid SELECT k + 10, 1 FROM other") == Answers {false});
+	REQUIRE(scans("INSERT INTO db.by_rowid SELECT k + 20, v FROM db.by_rowid") == Answers {true});
+	REQUIRE(scans("INSERT INTO db.by_rowid SELECT k + 30, 2 FROM other WHERE k IN (SELECT k FROM db.by_rowid)") ==
+	        Answers {true});
+
+	// Every action of a MERGE INTO answers for the whole source of the statement
+	REQUIRE(
+	    all_true(scans("MERGE INTO db.by_rowid USING other ON by_rowid.k = other.k WHEN MATCHED THEN UPDATE SET v = 3 "
+	                   "WHEN NOT MATCHED THEN INSERT VALUES (other.k, 4)")));
+	REQUIRE(all_true(scans("MERGE INTO db.by_rowid USING (SELECT k FROM db.by_rowid WHERE k = 3) s ON by_rowid.k = s.k "
+	                       "WHEN MATCHED THEN DELETE")));
+
+	REQUIRE(scans("DELETE FROM db.by_rowid") == Answers {true});
 }
 
 } // namespace vcatalog_modify
