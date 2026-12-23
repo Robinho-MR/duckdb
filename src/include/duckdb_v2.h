@@ -21143,6 +21143,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_exec_callback(
  * statistics of the result, which the engine then uses to simplify the query. A function without a stats callback gives
  * the engine no statistics for its result.
  *
+ * The callback can also run during execution, and concurrently: parallel scan threads call it to prune row groups by a
+ * table filter on the function. It must not modify state it shares with other calls without synchronizing.
+ *
  * history:
  * - unstable: v2.0.0
  *
