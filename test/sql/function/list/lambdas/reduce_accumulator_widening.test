@@ -25,7 +25,8 @@ SELECT list_reduce([1, 2], lambda acc, x: acc + x, 10::TINYINT) AS r, typeof(r);
 ----
 13	INTEGER
 
+# the BIGINT index widens an INTEGER accumulator
 query II
 SELECT list_reduce([1, 2], lambda acc, x, i: acc + x * i) AS r, typeof(r);
 ----
-5	INTEGER
+5	BIGINT
