@@ -3,6 +3,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/common/type_visitor.hpp"
+#include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/aggregate_state.hpp"
@@ -463,6 +464,7 @@ static auto CreateAggregate(const CV2FunctionBindInfo &info, const string &name,
 		if (IsSignatureOnlyType(type)) {
 			throw InvalidInputException("An aggregate input needs a concrete type, not %s", type.ToString());
 		}
+		CheckNoWildcardType(type, "An aggregate input type");
 	}
 
 	vector<unique_ptr<Expression>> children;
@@ -472,7 +474,9 @@ static auto CreateAggregate(const CV2FunctionBindInfo &info, const string &name,
 	for (auto index : arg_indices) {
 		children.push_back(info.GetArgExpression(index));
 	}
-	FunctionBinder function_binder(context);
+	// the aggregate constructs DECIMAL types within the width the call is bound in
+	const auto decimal_width_limit = info.GetDecimalWidthLimit();
+	FunctionBinder function_binder(context, &decimal_width_limit);
 	ErrorData error;
 	auto aggregate = function_binder.BindAggregateFunction(entry, std::move(children), error);
 	if (!aggregate) {
