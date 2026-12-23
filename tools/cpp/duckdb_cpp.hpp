@@ -4205,6 +4205,11 @@ public:
 	/// @param expression The expression to run.
 	/// @param context The context to run in, e.g. the init callback's. The executor must not outlive its client.
 	BoundExpressionExecutor(const BoundExpression &expression, Context &context);
+	/// An aggregate executor without a client context, e.g. for the keys of an index. It must not outlive the database
+	/// the aggregate was bound in.
+	/// @param expression The aggregate to run, from `FunctionBindInput::CreateAggregate`.
+	/// @throws InvalidInputException When the expression is not an aggregate.
+	explicit BoundExpressionExecutor(const BoundExpression &expression);
 	BoundExpressionExecutor(BoundExpressionExecutor &&) noexcept = default;
 	BoundExpressionExecutor &operator=(BoundExpressionExecutor &&) noexcept = default;
 
