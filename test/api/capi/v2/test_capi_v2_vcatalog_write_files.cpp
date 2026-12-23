@@ -25,6 +25,8 @@ enum class PlanMode {
 	PARTITIONED,
 	PARTITION_PATH,
 	SINGLE_FILE,
+	ROW_GROUP_BYTES,
+	ROW_GROUP_BYTES_AND_ROWS,
 	ENCRYPTED,
 	UNKNOWN_FORMAT,
 	BAD_OPTION,
@@ -395,6 +397,19 @@ void ModifyPlan(duckdb_v2_vcatalog_table_modify_plan_info_handle info, duckdb_v2
 		duckdb_v2_vcatalog_table_modify_plan_write_files(info, parquet.data(), parquet.size(), path.data(), path.size(),
 		                                                 err);
 		return;
+	case PlanMode::ROW_GROUP_BYTES:
+	case PlanMode::ROW_GROUP_BYTES_AND_ROWS: {
+		// Row groups limited by their size in bytes only, or also by a row count
+		auto rc = duckdb_v2_vcatalog_table_modify_plan_write_files(info, parquet.data(), parquet.size(), path.data(),
+		                                                           path.size(), err);
+		if (rc == DUCKDB_V2_ERROR_NONE) {
+			rc = SetOption(info, "ROW_GROUP_SIZE_BYTES", VarcharValue(factory, "100MB"), err);
+		}
+		if (rc == DUCKDB_V2_ERROR_NONE && mode == PlanMode::ROW_GROUP_BYTES_AND_ROWS) {
+			SetOption(info, "ROW_GROUP_SIZE", BigintValue(factory, 100000), err);
+		}
+		return;
+	}
 	case PlanMode::PARTITION_PATH:
 	case PlanMode::BAD_PARTITION_PATH: {
 		// Partitioned by grp into directories named by an expression, not grp=<value>; without PARTITION_BY it fails
@@ -769,6 +784,25 @@ TEST_CASE("V2 vcatalog write files: a partitioned and rotated parquet write", "[
 	                                   files +
 	                                   ", filename = true) GROUP BY filename) y ON x.b = y.b AND x.filename < "
 	                                   "y.filename AND x.lo <= y.hi AND y.lo <= x.hi") == 0);
+}
+
+TEST_CASE("V2 vcatalog write files: the row group limits are the ones the write sets", "[capi_v2][vcatalog]") {
+	FilesFixture f;
+	auto row_groups = [&](PlanMode mode, const std::string &name) {
+		auto path = f.Path(name);
+		f.Use(mode, path);
+		REQUIRE(Changed(f.fx.conn, "INSERT INTO db.events SELECT range, 'g', range::INTEGER FROM range(300000)") ==
+		        300000);
+		REQUIRE(f.store.files.size() == 1);
+		REQUIRE(QueryBigint(f.fx.conn, "SELECT sum(val::BIGINT) FROM read_parquet('" + path + "')") == 44999850000);
+		return QueryBigint(f.fx.conn, "SELECT count(DISTINCT row_group_id) FROM parquet_metadata('" + path + "')");
+	};
+	// Only ROW_GROUP_SIZE_BYTES: the row groups are cut by their size alone, without the row default of COPY
+	REQUIRE(row_groups(PlanMode::ROW_GROUP_BYTES, "vcatalog_write_row_group_bytes.parquet") == 1);
+	// A row count set as well still cuts them
+	REQUIRE(row_groups(PlanMode::ROW_GROUP_BYTES_AND_ROWS, "vcatalog_write_row_group_rows.parquet") == 3);
+	// Neither: the row default of COPY applies
+	REQUIRE(row_groups(PlanMode::SINGLE_FILE, "vcatalog_write_row_group_default.parquet") == 3);
 }
 
 TEST_CASE("V2 vcatalog write files: a partition path names the partition directories", "[capi_v2][vcatalog]") {
