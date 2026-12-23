@@ -2655,6 +2655,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_multi_column_filter_callback)
 	(duckdb_v2_table_function_handle function, duckdb_v2_table_function_multi_column_filter_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vector_keep_alive)
+	(duckdb_v2_vector_handle vector, void *data, duckdb_v2_vector_keep_alive_destroy_callback_fn destroy,
+	 duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -6073,6 +6076,9 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_set_multi_column_filter_callback                                                      \
 	duckdb_ext_api.duckdb_v2_table_function_set_multi_column_filter_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vector_keep_alive duckdb_ext_api.duckdb_v2_vector_keep_alive
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

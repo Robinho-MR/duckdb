@@ -10608,6 +10608,8 @@ typedef struct _duckdb_v2_vector_dictionary {
 
 /* --- Function pointer typedefs for vector --- */
 
+typedef void (*duckdb_v2_vector_keep_alive_destroy_callback_fn)(void *data);
+
 /* --- Functions for vector --- */
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -11120,6 +11122,43 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vector_constant_set_valid(duckdb_v2_vecto
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vector_get_arena(duckdb_v2_vector_handle vector,
                                                         duckdb_v2_arena_handle *out_arena,
                                                         duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Makes a string-backed vector's string storage keep memory of the caller alive, so its strings can point into that
+ * memory without a copy into its arena.
+ *
+ * The keep-alive belongs to the vector's string storage, not to the vector handle: it survives everything that shares
+ * that storage (a slice, a dictionary over the vector, a reference or a shallow copy), but not a deep copy, which
+ * copies the strings themselves into storage of its own.
+ *
+ * The vector takes ownership of `data`: it calls `destroy(data)` exactly once, when the last holder of its string
+ * storage releases it. That can be long after the call, on any thread, and after the producer has finished: when the
+ * vector is reset or destroyed, and only once every vector, sorted run or materialized result that shares the storage
+ * has let go of it. Until `destroy` runs, `data` and every byte the vector's strings point into must stay valid and
+ * must not be modified, and `destroy` must not call back into DuckDB.
+ *
+ * A producer that hands out views of one buffer over several output chunks, a page that spans chunks for instance, adds
+ * one keep-alive per output chunk, e.g. a reference count it increments per call and `destroy` decrements.
+ *
+ * The vector must be FLAT or CONSTANT with a string-backed physical type (VARCHAR, BLOB, BIT, BIGNUM, GEOMETRY or
+ * GEOGRAPHY); any other vector fails with `ERROR_INPUT_INVALID`. On every failure but a NULL `destroy`, `destroy(data)`
+ * has already run when the call returns, so ownership is never ambiguous. A NULL `destroy` is refused with
+ * `ERROR_INPUT_INVALID` and `data` stays the caller's.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vector The vector whose strings may point into the memory `data` keeps alive.
+ * @param data Opaque owner of the memory, passed to `destroy`. May be NULL; `destroy` still runs.
+ * @param destroy Called exactly once with `data` when the vector's string storage is released. Must not be NULL.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via error_info_destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vector_keep_alive(duckdb_v2_vector_handle vector, void *data,
+                                                         duckdb_v2_vector_keep_alive_destroy_callback_fn destroy,
+                                                         duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
