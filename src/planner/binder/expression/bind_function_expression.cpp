@@ -482,9 +482,19 @@ BindResult ExpressionBinder::BindLambdaFunction(const FunctionExpression &functi
 
 	auto &args = function.GetArguments();
 
-	// list lambda functions use the existing (list, lambda) shape; invoke is the only lambda
-	// function that accepts the lambda expression as the first argument.
-	const idx_t lambda_expr_idx = func.name == "invoke" ? 0 : 1;
+	// the lambda is passed at the position of the function's LAMBDA parameter
+	auto &signature = scalar_function.GetSignature();
+	optional_idx lambda_param_idx;
+	for (idx_t i = 0; i < signature.GetParameterCount(); i++) {
+		if (signature.GetParameter(i).GetType().id() == LogicalTypeId::LAMBDA) {
+			lambda_param_idx = i;
+			break;
+		}
+	}
+	if (!lambda_param_idx.IsValid()) {
+		return BindResult("This scalar function does not support lambdas!");
+	}
+	const idx_t lambda_expr_idx = lambda_param_idx.GetIndex();
 	if (args.size() <= lambda_expr_idx ||
 	    args[lambda_expr_idx].GetExpression().GetExpressionClass() != ExpressionClass::LAMBDA) {
 		return BindResult("This scalar function requires a lambda expression!");
@@ -530,8 +540,9 @@ BindResult ExpressionBinder::BindLambdaFunction(const FunctionExpression &functi
 	// the aliases of list_reduce (e.g. reduce) are separate catalog entries
 	const bool is_list_reduce = func.name == "list_reduce" || func.alias_of == "list_reduce";
 
+	FunctionBindLambdaContext lambda_context(scalar_function);
 	BindResult bind_lambda_result =
-	    BindExpression(lambda_expr, depth, function_child_types, &bind_lambda_function, nullptr);
+	    BindExpression(lambda_expr, depth, function_child_types, &bind_lambda_function, &lambda_context);
 	bind_lambda_function_t override_bind_lambda_storage = nullptr;
 	optional_ptr<bind_lambda_function_t> capture_bind_lambda = &bind_lambda_function;
 	unique_ptr<BindLambdaContext> override_bind_lambda_context;
@@ -545,6 +556,29 @@ BindResult ExpressionBinder::BindLambdaFunction(const FunctionExpression &functi
 	        optional_ptr<bind_lambda_function_t> bind_lambda_fn, optional_ptr<BindLambdaContext> bind_lambda_context) {
 		    return BindExpression(expr, lambda_depth, types, bind_lambda_fn, bind_lambda_context);
 	    };
+
+	if (!is_list_reduce && lambda_context.reads_body_return_type) {
+		// the parameter types depend on the return type of the body: ask again now that it is known, and bind the
+		// body once more if they changed
+		vector<LogicalType> parameter_types;
+		for (idx_t i = 0; i < lambda_context.parameter_count; i++) {
+			parameter_types.push_back(bind_lambda_function(context, function_child_types, i, &lambda_context));
+		}
+		auto &bound_lambda = bind_lambda_result.expression->Cast<BoundLambdaExpression>();
+		lambda_context.body_return_type = bound_lambda.LambdaExpr()->GetReturnType();
+		bool changed = false;
+		for (idx_t i = 0; i < parameter_types.size(); i++) {
+			changed = changed ||
+			          bind_lambda_function(context, function_child_types, i, &lambda_context) != parameter_types[i];
+		}
+		if (changed) {
+			bind_lambda_result =
+			    BindExpression(lambda_expr, depth, function_child_types, &bind_lambda_function, &lambda_context);
+			if (bind_lambda_result.HasError()) {
+				return BindResult(bind_lambda_result.error);
+			}
+		}
+	}
 
 	if (is_list_reduce) {
 		// list_reduce requires binding the lambda function a second time as there is a cyclical dependency between its
@@ -582,8 +616,12 @@ BindResult ExpressionBinder::BindLambdaFunction(const FunctionExpression &functi
 	// capture the (lambda) columns: they stay on the lambda expression, so that the children of the function
 	// are the arguments that it was called with
 	auto &bound_lambda_expr = children[lambda_expr_idx]->Cast<BoundLambdaExpression>();
+	optional_ptr<BindLambdaContext> capture_bind_lambda_context = &lambda_context;
+	if (override_bind_lambda_context) {
+		capture_bind_lambda_context = override_bind_lambda_context.get();
+	}
 	CaptureLambdaColumns(bound_lambda_expr, bound_lambda_expr.LambdaExprMutable(), capture_bind_lambda,
-	                     override_bind_lambda_context, capture_child_types);
+	                     capture_bind_lambda_context, capture_child_types);
 
 	FunctionBinder function_binder(binder);
 	unique_ptr<Expression> result =

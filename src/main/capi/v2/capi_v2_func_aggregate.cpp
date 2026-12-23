@@ -950,12 +950,13 @@ public:
 			if (return_type.id() == LogicalTypeId::INVALID) {
 				throw InvalidInputException("Return type must be set for the function.");
 			}
-			if (!return_type.IsComplete()) {
+			if (!IsDataType(return_type)) {
 				throw InvalidInputException("Return type must be a fully defined concrete type");
 			}
 		}
 
 		signature.Verify();
+		RejectLambdaParameters(signature, "aggregate function");
 
 		AggregateFunction function(name, {}, return_type, CV2AggregateSize, CV2AggregateInit, CV2AggregateUpdate,
 		                           CV2AggregateCombine, CV2AggregateFinalize,
@@ -1001,6 +1002,8 @@ public:
 	CV2FunctionDocs docs;
 	CV2AggregateFunctionInfo info;
 	Identifier name;
+	//! The function this one is an alias of, empty if none
+	Identifier alias_of;
 	AggregateFunctionProperties properties;
 };
 
@@ -1037,6 +1040,17 @@ DUCKDB_V2_ERROR duckdb_v2_aggregate_function_set_name(duckdb_v2_aggregate_functi
 	DUCKDB_CHECK_STR_ARG(name, name_length);
 	return WithErrorHandler(
 	    err, [&]() { Convert(function)->name = duckdb::Identifier(ConvertIdentifierName(name, name_length)); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_set_alias_of(duckdb_v2_aggregate_function_handle function,
+                                                          const char *name, idx_t name_length,
+                                                          duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	DUCKDB_CHECK_STR_ARG(name, name_length);
+	return WithErrorHandler(err, [&]() {
+		auto alias_of = ConvertIdentifierName(name, name_length);
+		Convert(function)->alias_of = alias_of.empty() ? duckdb::Identifier() : duckdb::Identifier(alias_of);
+	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_aggregate_function_get_docs(duckdb_v2_aggregate_function_handle function,
@@ -1880,6 +1894,7 @@ DUCKDB_V2_ERROR duckdb_v2_connection_register_aggregate_function(duckdb_v2_conne
 			auto &self = *Convert(function);
 			auto info = duckdb::CreateAggregateFunctionInfo(self.Build(*context.db));
 			self.docs.AddTo(self.signature, info);
+			info.alias_of = self.alias_of;
 			info.on_conflict = duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
 			auto &catalog = duckdb::Catalog::GetSystemCatalog(context);
 			catalog.CreateFunction(context, info);
@@ -1897,6 +1912,7 @@ DUCKDB_V2_ERROR duckdb_v2_extension_register_aggregate_function(duckdb_v2_extens
 		auto &loader = GetExtensionLoader(extension);
 		duckdb::CreateAggregateFunctionInfo info(self.Build(loader.GetDatabaseInstance()));
 		self.docs.AddTo(self.signature, info);
+		info.alias_of = self.alias_of;
 		info.on_conflict = duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
 		loader.RegisterFunction(std::move(info));
 	});

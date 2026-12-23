@@ -97,8 +97,8 @@ LogicalType RequireValueType(duckdb_v2_logical_type_handle type) {
 	}
 	auto lt_ref = Convert(type);
 	auto &lt = *lt_ref;
-	if (lt.id() == LogicalTypeId::ANY) {
-		throw InvalidInputException("type cannot be ANY");
+	if (lt.id() == LogicalTypeId::ANY || lt.id() == LogicalTypeId::LAMBDA) {
+		throw InvalidInputException("type cannot be %s", lt.ToString());
 	}
 	CheckNoWildcardType(lt, "the type of a value");
 	return lt;

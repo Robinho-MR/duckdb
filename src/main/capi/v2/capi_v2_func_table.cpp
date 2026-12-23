@@ -754,6 +754,7 @@ private:
 	TableFunction CreateFunction(FunctionSignature function_signature) const {
 		CheckNoWildcardSignature(function_signature, "table function");
 		function_signature.Verify();
+		RejectLambdaParameters(function_signature, "table function");
 
 		// A table function holds a signature of its own, so the declared one is handed over as-is
 		TableFunction function(name, {}, CV2DataSourceExec, CV2TableBind, CV2DataSourceInitGlobal,
@@ -1138,7 +1139,7 @@ DUCKDB_V2_ERROR duckdb_v2_table_function_bind_add_result_column(duckdb_v2_table_
 		auto column_type_ref = Convert(type);
 		const auto &column_type = *column_type_ref;
 		// A result column carries data, so a wildcard or otherwise incomplete type has no meaning here.
-		if (!column_type.IsComplete()) {
+		if (!IsDataType(column_type)) {
 			throw duckdb::InvalidInputException("Result column type must be a fully defined concrete type");
 		}
 		auto &bind_info = *Convert(info);

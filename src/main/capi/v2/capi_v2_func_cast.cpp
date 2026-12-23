@@ -315,10 +315,10 @@ public:
 	//! Validates the configuration and builds the info the cast is registered with
 	unique_ptr<BindCastInfo> Build(DatabaseInstance &target) const {
 		CheckRegistrationTarget(db, target, "cast function");
-		if (!source_type.IsComplete()) {
+		if (!IsDataType(source_type)) {
 			throw InvalidInputException("Source type must be set to a fully defined concrete type");
 		}
-		if (!target_type.IsComplete()) {
+		if (!IsDataType(target_type)) {
 			throw InvalidInputException("Target type must be set to a fully defined concrete type");
 		}
 		if (!function || !try_function) {

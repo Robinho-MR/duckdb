@@ -23,7 +23,7 @@ namespace {
 // instantiates directly, without touching the catalog. Includes ANY, the
 // function-signature wildcard: it is constructible so it can be passed to
 // function parameter / varargs setters, while data-creating surfaces reject
-// it. Excludes:
+// it. LAMBDA likewise, for the lambda parameter of a scalar function. Excludes:
 //  - INVALID (sentinel),
 //  - the remaining bind-time-only ids (SQLNULL, UNKNOWN) which only exist
 //    inside the planner / UDF binding paths,
@@ -32,6 +32,7 @@ namespace {
 bool IsPrimitiveCreatable(LogicalTypeId id) {
 	switch (id) {
 	case LogicalTypeId::ANY:
+	case LogicalTypeId::LAMBDA:
 	case LogicalTypeId::BOOLEAN:
 	case LogicalTypeId::TINYINT:
 	case LogicalTypeId::SMALLINT:
@@ -250,6 +251,10 @@ bool IsWildcardType(const LogicalType &type) {
 }
 
 void CheckNoWildcardType(const LogicalType &type, const char *what) {
+	if (TypeVisitor::Contains(type, LogicalTypeId::LAMBDA)) {
+		throw InvalidInputException("%s cannot be %s: LAMBDA is only the type of a scalar function's lambda parameter",
+		                            what, type.ToString());
+	}
 	if (TypeVisitor::Contains(type, [](const LogicalType &child) { return IsWildcardType(child); })) {
 		throw InvalidInputException("%s cannot be the wildcard type %s: a wildcard is only a function parameter type, "
 		                            "or a return type that the function resolves",

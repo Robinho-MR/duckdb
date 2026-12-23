@@ -1885,7 +1885,7 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_builder_add_column(duckdb_v2_vcatalog_t
 	return WithErrorHandler(err, [&]() {
 		auto column_type_ref = Convert(type);
 		const auto &column_type = *column_type_ref;
-		if (!column_type.IsComplete()) {
+		if (!IsDataType(column_type)) {
 			throw duckdb::InvalidInputException("The type of a column must be a fully defined concrete type.");
 		}
 		Convert(builder)->AddColumn(

@@ -26,6 +26,7 @@ add_library_unity(
   test_capi_v2_file_system.cpp
   test_capi_v2_identifier.cpp
   test_capi_v2_index_type.cpp
+  test_capi_v2_lambda.cpp
   test_capi_v2_log_sink.cpp
   test_capi_v2_query_metrics.cpp
   test_capi_v2_logging.cpp
@@ -60,6 +61,7 @@ add_library_unity(
   test_capi_v2_static_extension.cpp
   test_capi_v2_value.cpp
   test_capi_v2_vector_cast.cpp
+  test_capi_v2_vector_copy.cpp
   test_capi_v2_vector_write.cpp
   test_capi_v2_virtual_file_system.cpp
   test_capi_v2_wildcard_type.cpp)
