@@ -948,8 +948,11 @@ public:
 
 	/// Called whenever the option is set or reset, after the new value is cast to the option's type and before it is
 	/// stored. May replace the value through `UpdateInput::SetValue`, or refuse it by throwing. Not called for the
-	/// default value at registration, nor for a value given to the database at startup. Must not write settings
-	/// itself.
+	/// default value at registration, nor for a value given to the database at startup. May write other options
+	/// through `UpdateInput::GetContext().GetConfig()`, e.g. so that a deprecated alias also sets the option that
+	/// replaces it: the write runs that option's update callback, and its error refuses the update. Such a write is not
+	/// undone when the update is refused later, so write only once it is known to succeed. Must not write its own
+	/// option: that calls the callback again, and the behaviour is undefined.
 	using UpdateCallback = void (*)(UpdateInput &input);
 
 	CustomOption(CustomOption &&) noexcept = default;
@@ -9311,6 +9314,12 @@ public:
 	/// not connected to one. Needs no transaction: use it e.g. in `ContextState::OnQueryEnd` to close the session of a
 	/// `CONNECT` once the connection disconnected.
 	static auto FindConnectedDatabase(Context &context, std::string_view type) -> VirtualDatabase *;
+	/// Sets whether `VirtualSchemaEntry::AlterTable` and `SetComment` validate an alteration against the columns of
+	/// the table themselves, so that their error messages are the ones a user sees. By default, DuckDB refuses an
+	/// alteration that does not apply to the columns of the table before they see it: see
+	/// `duckdb_v2_vcatalog_set_validates_alterations` for the checks it skips. `IF EXISTS` and `IF NOT EXISTS` of a
+	/// column or a field are then resolved by the callback too, see `TableAlterInput::GetIfExists`.
+	auto SetValidatesAlterations(bool validates) & -> VirtualCatalog &;
 
 private:
 	using AttachFunction = std::unique_ptr<VirtualDatabase> (*)(AttachInput &input);
@@ -10014,6 +10023,11 @@ public:
 		/// The partition keys or sort keys (`ORDER BY` items) as SQL text; empty for a `RESET`. Borrowed, valid only
 		/// for the call.
 		auto GetKeys() const -> std::vector<std::string_view>;
+		/// Whether a `DROP_COLUMN` / `DROP_FIELD` has `IF EXISTS`, or an `ADD_COLUMN` / `ADD_FIELD` has
+		/// `IF NOT EXISTS`. Throws for the other kinds. Only a catalog that validates alterations itself
+		/// (`VirtualCatalog::SetValidatesAlterations`) receives an alteration the clause makes a no-op, and resolves
+		/// the clause itself.
+		auto GetIfExists() const -> bool;
 
 	private:
 		TableAlterInput(void *info, void *transaction, void *context)
