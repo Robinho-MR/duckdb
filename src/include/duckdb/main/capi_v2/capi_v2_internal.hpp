@@ -1099,11 +1099,19 @@ struct CV2ErrorInfo {
 		if (const auto type = TryGetExceptionTypeFromErrorCode(code)) {
 			// The IO errors as their classes, so that `catch (IOException &)` sees them.
 			if (*type == ExceptionType::FILE_NOT_FOUND) {
+				if (!extra_info.empty()) {
+					throw FileNotFoundException(extra_info, text);
+				}
 				throw FileNotFoundException(text);
 			}
 			if (*type == ExceptionType::IO) {
 				if (code == DUCKDB_V2_ERROR_IO_FILE_EXISTS) {
-					throw IOException({{"errno", std::to_string(EEXIST)}}, text);
+					auto info = extra_info;
+					info["errno"] = std::to_string(EEXIST);
+					throw IOException(info, text);
+				}
+				if (!extra_info.empty()) {
+					throw IOException(extra_info, text);
 				}
 				throw IOException(ExceptionType::IO, text);
 			}

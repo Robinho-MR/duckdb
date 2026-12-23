@@ -328,6 +328,10 @@ IOException::IOException(const unordered_map<string, string> &extra_info, const 
 FileNotFoundException::FileNotFoundException(const string &msg) : IOException(ExceptionType::FILE_NOT_FOUND, msg) {
 }
 
+FileNotFoundException::FileNotFoundException(const unordered_map<string, string> &extra_info, const string &msg)
+    : IOException(extra_info, ExceptionType::FILE_NOT_FOUND, msg) {
+}
+
 DataCorruptionException::DataCorruptionException(const string &msg) : Exception(ExceptionType::DATA_CORRUPTION, msg) {
 }
 
