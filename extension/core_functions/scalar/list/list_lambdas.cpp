@@ -50,7 +50,9 @@ LogicalType ElementType(const LogicalType &type) {
 }
 
 LogicalType ListOf(Factory &factory, const LogicalType &element) {
-	return factory.CreateType().SetTypeId(LogicalTypeId::LIST).AddParam(element).Build();
+	std::vector<cxx::TypeParam> params;
+	params.emplace_back(Value::Create(factory, element));
+	return factory.CreateType(LogicalTypeId::LIST, params);
 }
 
 std::vector<LogicalType> TypeList(LogicalType first) {
@@ -69,17 +71,11 @@ bool IsNullList(const LogicalType &type) {
 	return type.GetTypeId() == LogicalTypeId::SQLNULL;
 }
 
-//! The list argument, read as a FLAT or CONSTANT LIST vector: an array is cast to a list, a dictionary flattened
+//! The list argument, read as a FLAT or CONSTANT LIST vector. The LIST(ANY) parameter casts an array to a list.
 class ListArgument {
 public:
-	ListArgument(Factory &factory, Vector list) : vector(std::move(list)) {
-		if (vector.GetLogicalType().GetTypeId() == LogicalTypeId::ARRAY) {
-			auto element = vector.GetLogicalType().GetArrayChildType();
-			cast_chunk.emplace(factory, TypeList(ListOf(factory, element)));
-			auto target = cast_chunk->GetVector(0);
-			vector.Cast(factory, target);
-			vector = std::move(target);
-		} else if (vector.GetVectorType() != VectorType::FLAT && vector.GetVectorType() != VectorType::CONSTANT) {
+	explicit ListArgument(Vector list) : vector(std::move(list)) {
+		if (vector.GetVectorType() != VectorType::FLAT && vector.GetVectorType() != VectorType::CONSTANT) {
 			vector.Flatten();
 		}
 		view = vector.GetView();
@@ -97,7 +93,6 @@ public:
 	}
 
 private:
-	std::optional<DataChunk> cast_chunk;
 	Vector vector;
 	cxx::VectorView view {};
 	std::optional<Vector> elements;
@@ -273,7 +268,7 @@ void TransformExec(ScalarFunction::ExecInput &input) {
 		return;
 	}
 	auto &state = input.GetInitData<ElementLambdaState>();
-	ListArgument lists(input.GetContext().GetFactory(), std::move(list));
+	ListArgument lists(std::move(list));
 	result.SetSize(row_count);
 
 	std::vector<idx_t> lengths(row_count, 0);
@@ -317,7 +312,7 @@ void FilterExec(ScalarFunction::ExecInput &input) {
 		return;
 	}
 	auto &state = input.GetInitData<ElementLambdaState>();
-	ListArgument lists(input.GetContext().GetFactory(), std::move(list));
+	ListArgument lists(std::move(list));
 	result.SetSize(row_count);
 
 	std::vector<idx_t> lengths(row_count, 0);
@@ -441,7 +436,7 @@ void ReduceExec(ScalarFunction::ExecInput &input) {
 	auto &context = input.GetContext();
 	auto &factory = context.GetFactory();
 	auto &state = input.GetInitData<ReduceState>();
-	ListArgument lists(factory, std::move(list));
+	ListArgument lists(std::move(list));
 	const auto captures = input.GetArg(LAMBDA_ARGUMENT);
 	const bool has_initial = input.GetArgCount() == 3;
 	const bool has_index = state.parameter_count == 3;
@@ -606,7 +601,7 @@ void Register(cxx::Extension &extension, Factory &factory, const LambdaFunctionI
 			}
 			function.SetNullHandling(cxx::FunctionNullHandling::SPECIAL);
 			auto signature = function.GetSignature();
-			signature.AddParameter("list", factory.CreateType(LogicalTypeId::ANY))
+			signature.AddParameter("list", ListOf(factory, factory.CreateType(LogicalTypeId::ANY)))
 			    .AddParameter("lambda", factory.CreateType(LogicalTypeId::LAMBDA));
 			if (has_initial) {
 				signature.AddParameter("initial_value", factory.CreateType(LogicalTypeId::ANY));
