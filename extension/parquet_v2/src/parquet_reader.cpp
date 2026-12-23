@@ -1531,6 +1531,13 @@ protected:
 
 	void LoadDictionary(ByteBuffer &buffer, idx_t count) override {
 		dictionary_storage.clear();
+		output_dictionary.reset();
+		if constexpr (DIRECT && std::is_same<CONV, Identity<P>>::value) {
+			// the values are stored as they are output: decoded straight into the dictionary
+			dictionary.resize(count);
+			PlainDecoder<P>::Decode(buffer, plain_bit_pos, schema, dictionary.data(), count);
+			return;
+		}
 		vector<P> values(count);
 		const auto buffer_start = buffer.GetCurrentLoc();
 		const auto buffer_size = buffer.GetRemaining();
