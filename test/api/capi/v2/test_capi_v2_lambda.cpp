@@ -679,6 +679,10 @@ TEST_CASE("V2 lambda: registration requires a lambda callback with exactly one L
 	duckdb_v2_data_chunk_handle chunk = nullptr;
 	REQUIRE(duckdb_v2_data_chunk_create(fx.factory, &lambda_type, 1, &chunk, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 	REQUIRE(chunk == nullptr);
+	duckdb_v2_logical_type_handle alias = nullptr;
+	REQUIRE(duckdb_v2_factory_create_type_with_alias(fx.factory, lambda_type, "lx_alias", 8, &alias, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(alias == nullptr);
 	duckdb_v2_logical_type_destroy(&lambda_type);
 
 	// a lambda the function does not take is not bound as one

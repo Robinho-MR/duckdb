@@ -327,7 +327,7 @@ void CheckDecimalWidthV2(CV2Factory &factory, const LogicalType &type);
 //! Whether the type is a wildcard of factory_create_wildcard_type: a DECIMAL, STRUCT, TUPLE or UNION without
 //! parameters, which accepts any type of its kind as a function parameter. Defined in capi_v2_logical_type.cpp.
 bool IsWildcardType(const LogicalType &type);
-//! Throws if the type is or holds a wildcard
+//! Throws if the type is or holds a wildcard, or LAMBDA
 void CheckNoWildcardType(const LogicalType &type, const char *what);
 //! Whether a parameter of the signature has a wildcard type
 bool HasWildcardParameter(const FunctionSignature &signature);
