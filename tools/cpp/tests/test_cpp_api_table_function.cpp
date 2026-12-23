@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -611,6 +613,107 @@ TEST_CASE("Stable C++API: all-valid masks written by callbacks are dropped", "[c
 	REQUIRE(masked_rows("SELECT count(*) FILTER (cpp_has_mask(cpp_mark_valid(i))) FROM cpp_range(6)") ==
 	        std::vector<int64_t> {0});
 	REQUIRE(masked_rows("SELECT sum(cpp_mark_valid(i)) FROM cpp_range(6)") == std::vector<int64_t> {15});
+}
+
+namespace {
+
+// cpp_kept(n): one VARCHAR column "s" whose strings point into a payload per batch, kept alive by the vector
+struct KeptPayloads {
+	std::atomic<idx_t> created {0};
+	std::atomic<idx_t> released {0};
+	//! released payloads are overwritten and kept until the end, so a string read after its release shows it
+	std::mutex lock;
+	std::vector<std::unique_ptr<std::string>> released_payloads;
+};
+
+std::string KeptString(int64_t row) {
+	auto digits = std::to_string(row);
+	return "kept-string-" + std::string(8 - digits.size(), '0') + digits;
+}
+
+void KeptExec(TableFunction::ExecInput &input) {
+	const auto &bind = input.GetBindData<RangeBind>();
+	auto &global = input.GetGlobalState<RangeGlobal>();
+	auto &payloads = *input.GetUserData<KeptPayloads *>();
+	const auto produced = static_cast<idx_t>(std::max<int64_t>(0, std::min(BATCH_ROWS, bind.count - global.position)));
+	auto vec = input.GetOutputChunk().GetVector(0);
+	vec.SetSize(produced);
+	if (produced == 0) {
+		return;
+	}
+	auto bytes = std::unique_ptr<std::string>(new std::string());
+	for (idx_t i = 0; i < produced; i++) {
+		*bytes += KeptString(global.position + static_cast<int64_t>(i));
+	}
+	const auto length = static_cast<uint32_t>(KeptString(0).size());
+	for (idx_t i = 0; i < produced; i++) {
+		vec.SetString(i, varchar_t(bytes->data() + i * length, length));
+	}
+	payloads.created++;
+	auto owner = std::shared_ptr<std::string>(bytes.release(), [&payloads](std::string *released) {
+		std::fill(released->begin(), released->end(), 'X');
+		std::lock_guard<std::mutex> guard(payloads.lock);
+		payloads.released_payloads.emplace_back(released);
+		payloads.released++;
+	});
+	vec.KeepAlive(std::move(owner));
+	global.position += static_cast<int64_t>(produced);
+}
+
+void RegisterKept(Connection &conn, KeptPayloads &payloads) {
+	auto &factory = conn.GetFactory();
+	auto function = TableFunction::Create(factory);
+	function.SetName("cpp_kept");
+	function.GetSignature().AddParameter("n", factory.ParseType("BIGINT"));
+	function.SetUserData<KeptPayloads *>(&payloads);
+	function
+	    .SetBindCallback([](TableFunction::BindInput &input) {
+		    const auto count = input.GetConstantArgument(0).Get<int64_t>();
+		    input.AddResultColumn("s", input.GetContext().GetFactory().ParseType("VARCHAR"));
+		    input.SetBindData<RangeBind>(RangeBind {count});
+	    })
+	    .SetInitGlobalCallback(RangeInitGlobal)
+	    .SetExecCallback(KeptExec);
+	conn.Register(function);
+}
+
+std::vector<std::string> KeptStrings(std::vector<int64_t> rows) {
+	std::vector<std::string> result;
+	for (auto row : rows) {
+		result.push_back(KeptString(row));
+	}
+	return result;
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: strings kept alive by a vector outlive the scan that produced them", "[cpp_api]") {
+	KeptPayloads payloads;
+	{
+		auto db = Instance(":memory:");
+		auto conn = db.Connect();
+		RegisterKept(conn, payloads);
+
+		REQUIRE(CollectStrings(conn.Execute("SELECT s FROM cpp_kept(5)")) == KeptStrings({0, 1, 2, 3, 4}));
+		// a filter slices the chunks the scan produced
+		REQUIRE(CollectStrings(conn.Execute("SELECT s FROM cpp_kept(9) WHERE s LIKE '%3' OR s LIKE '%6'")) ==
+		        KeptStrings({3, 6}));
+		REQUIRE(CollectStrings(conn.Execute("SELECT s FROM cpp_kept(9) ORDER BY s DESC")) ==
+		        KeptStrings({8, 7, 6, 5, 4, 3, 2, 1, 0}));
+		// a materialized result outlives the scan, and is read after it finished
+		auto result = conn.Execute("SELECT s, i FROM cpp_kept(7), (SELECT 1 i) ORDER BY s");
+		std::vector<std::string> rows;
+		while (auto chunk = result.FetchChunk()) {
+			auto view = chunk.GetVector(0).GetView();
+			for (idx_t i = 0; i < chunk.GetRowCount(); i++) {
+				rows.emplace_back(view.Data<varchar_t>()[view.SelAt(i)].view());
+			}
+		}
+		REQUIRE(rows == KeptStrings({0, 1, 2, 3, 4, 5, 6}));
+	}
+	// every batch's payload is released exactly once, and only after the last holder let go
+	REQUIRE(payloads.created == 3 + 5 + 5 + 4);
+	REQUIRE(payloads.released == payloads.created);
 }
 
 TEST_CASE("Stable C++API: table function with several result columns", "[cpp_api]") {
