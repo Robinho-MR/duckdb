@@ -28,6 +28,7 @@
 #include "duckdb/execution/operator/persistent/physical_copy_to_file.hpp"
 #include "duckdb/execution/operator/projection/physical_projection.hpp"
 #include "duckdb/execution/operator/persistent/physical_merge_into.hpp"
+#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/execution/expression_executor.hpp"
@@ -3183,6 +3184,8 @@ public:
 	idx_t max_threads = 1;
 	//! Whether the sink receives one row of statistics per file written instead of the rows
 	const bool writes_files;
+	//! Whether the plan the modification reads its rows from scans the table modified
+	bool source_scans_target = false;
 	unique_ptr<CV2UserData> state;
 	optional_ptr<ClientContext> context;
 	//! The copy function of the write stage, and the path and options of its copy this execution chooses
@@ -3815,6 +3818,8 @@ public:
 	unique_ptr<CV2VCatalogWriteStage> write_stage;
 	//! Holds back the rows of a small insert that writes files, which the sink then receives as rows
 	optional_ptr<PhysicalVCatalogInlineRows> inline_rows;
+	//! Whether the optimized plan the modification reads its rows from scans the table modified
+	bool source_scans_target = false;
 
 public:
 	//! Makes the copy of a write stage the input: the sink receives the statistics of the files it writes
@@ -3961,6 +3966,7 @@ public:
 		if (write_stage) {
 			info.write_function = write_stage->function;
 		}
+		info.source_scans_target = source_scans_target;
 		auto begin_cb = catalog.definition.modify_begin_cb;
 		InvokeCatalogCallback(context,
 		                      [&](duckdb_v2_context_handle callback_context, duckdb_v2_error_info_handle *err) {
@@ -4389,6 +4395,22 @@ static void SetReturning(PhysicalVCatalogModify &op, bool return_chunk) {
 	}
 }
 
+//! Whether a plan scans the table: a table scan of the entry anywhere in it, also in a subquery or a join
+static bool ScansTable(const PhysicalOperator &plan, const TableCatalogEntry &table) {
+	if (plan.type == PhysicalOperatorType::TABLE_SCAN) {
+		auto &scan = plan.Cast<PhysicalTableScan>();
+		if (scan.function.get_table_entry && scan.function.get_table_entry(scan.bind_data.get()).get() == &table) {
+			return true;
+		}
+	}
+	for (auto &child : plan.GetChildren()) {
+		if (ScansTable(child.get(), table)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 //! Where the input of an UPDATE, a DELETE or an action of a MERGE INTO holds the row identity: the last columns
 static vector<idx_t> TrailingColumns(const PhysicalOperator &plan, idx_t count) {
 	auto column_count = plan.GetTypes().size();
@@ -4461,6 +4483,7 @@ PhysicalOperator &CV2VirtualCatalog::PlanInsert(ClientContext &context, Physical
 	                                      DUCKDB_V2_VCATALOG_TABLE_MODIFICATION_INSERT, StatementType::INSERT_STATEMENT)
 	        .Cast<PhysicalVCatalogModify>();
 	result.table = table;
+	result.source_scans_target = ScansTable(*plan, op.table);
 	if (write_stage) {
 		if (op.return_chunk) {
 			throw NotImplementedException("RETURNING is not supported for an INSERT into %s, which writes files",
@@ -4553,6 +4576,7 @@ PhysicalOperator &CV2VirtualCatalog::PlanDelete(ClientContext &context, Physical
 	for (auto &expr : op.expressions) {
 		result.identity_columns.push_back(expr->Cast<BoundReferenceExpression>().Index());
 	}
+	result.source_scans_target = ScansTable(plan, table);
 	result.children.push_back(plan);
 	return result;
 }
@@ -4581,6 +4605,7 @@ PhysicalOperator &CV2VirtualCatalog::PlanUpdate(ClientContext &context, Physical
 	}
 	// The binder appends the row identity as the last columns, with the values the scan read
 	result.identity_columns = TrailingColumns(plan, table.GetRowIdColumns().size());
+	result.source_scans_target = ScansTable(plan, table);
 	// The binder projects the assigned values; an insert cast computes the value written from one
 	auto &input = ProjectAssignedValues(planner, plan, op.expressions, result.source_columns);
 	result.children.push_back(VerifyNotNull(planner, table, input, result.columns, result.source_columns));
@@ -4594,8 +4619,11 @@ PhysicalOperator &CV2VirtualCatalog::PlanMergeInto(ClientContext &context, Physi
 	CheckRowIdentity(op.table.Cast<CV2VCatalogTable>(), "MERGE INTO");
 	// Each action is planned as the INSERT, UPDATE or DELETE it is
 	auto &result = Catalog::PlanMergeInto(context, planner, op, plan).Cast<PhysicalMergeInto>();
+	// The actions read the rows of the plan the MERGE INTO joins, not the action sources they are planned over
+	const bool source_scans_target = ScansTable(plan, op.table);
 	for (auto &action : result.actions) {
 		if (action->op) {
+			action->op->Cast<PhysicalVCatalogModify>().source_scans_target = source_scans_target;
 			action->op->Cast<PhysicalVCatalogModify>().statement_type = StatementType::MERGE_INTO_STATEMENT;
 		}
 	}
@@ -6421,6 +6449,14 @@ duckdb_v2_vcatalog_table_modify_begin_get_identity_count(duckdb_v2_vcatalog_tabl
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(count);
 	return WithErrorHandler(err, [&]() { *count = Convert(info)->identity.size(); });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_modify_begin_source_scans_target(duckdb_v2_vcatalog_table_modify_begin_info_handle info,
+                                                          bool *scans, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(scans);
+	return WithErrorHandler(err, [&]() { *scans = Convert(info)->source_scans_target; });
 }
 
 DUCKDB_V2_ERROR

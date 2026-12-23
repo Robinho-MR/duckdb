@@ -2920,6 +2920,8 @@ typedef struct {
 	 bool *present, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_if_exists)
 	(duckdb_v2_vcatalog_table_alter_info_handle info, bool *if_exists, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_begin_source_scans_target)
+	(duckdb_v2_vcatalog_table_modify_begin_info_handle info, bool *scans, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -6639,6 +6641,10 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_table_alter_get_if_exists duckdb_ext_api.duckdb_v2_vcatalog_table_alter_get_if_exists
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_begin_source_scans_target                                                      \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_begin_source_scans_target
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION
