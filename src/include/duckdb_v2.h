@@ -17072,7 +17072,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_value_create_double(duckdb_v2_factory_han
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
- * Creates a TYPE value from a logical type.
+ * Creates a TYPE value from a logical type. The type may contain ANY, e.g. to create the parameter type LIST(ANY) of a
+ * function with `duckdb_v2_factory_create_type_from_id()`, but not LAMBDA.
  *
  * The logical type is borrowed and copied into the value, so the caller can destroy it independently.
  *

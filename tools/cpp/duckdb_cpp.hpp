@@ -3888,7 +3888,8 @@ public:
 	~FunctionSignature() override;
 
 	/// Adds a parameter without a default value. The signature orders its parameters by kind, and parameters of the
-	/// same kind in the order they were added. `LogicalTypeId::ANY` is accepted and leaves the argument un-cast.
+	/// same kind in the order they were added. `LogicalTypeId::ANY` is accepted and leaves the argument un-cast;
+	/// LIST(ANY) takes a LIST or, cast to a list, an ARRAY.
 	/// @param name The parameter's name.
 	/// @param type The parameter's type.
 	/// @param kind How a caller passes the argument.
