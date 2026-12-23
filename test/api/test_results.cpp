@@ -11,6 +11,8 @@
 #include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/main/result_format.hpp"
 
+#include <algorithm>
+
 using namespace duckdb;
 
 TEST_CASE("Test results API", "[api]") {
@@ -209,6 +211,47 @@ TEST_CASE("A retained result sink rejects results after the connection closes", 
 	}
 	SECTION("batch index ordered") {
 		test_collector(ResultOrdering::BATCH_INDEX_ORDERED);
+	}
+}
+
+TEST_CASE("Strings of a streamed parquet scan outlive the scan and its file", "[api][parquet]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("LOAD parquet"));
+	auto path = TestCreatePath("kept_strings.parquet");
+	const auto expected_sql = "SELECT repeat(md5(i::VARCHAR), 1 + i % 4) || '-' || i AS s FROM range(20000) t(i)";
+	for (auto codec : {"uncompressed", "zstd"}) {
+		REQUIRE_NO_FAIL(con.Query(string("COPY (") + expected_sql + ") TO '" + path +
+		                          "' (FORMAT PARQUET, COMPRESSION '" + codec +
+		                          "', DICTIONARY_SIZE_LIMIT 0, ROW_GROUP_SIZE 5000)"));
+		vector<unique_ptr<DataChunk>> chunks;
+		{
+			auto stream = OpenStream(con, "SELECT s FROM read_parquet('" + path + "')");
+			while (auto chunk = stream->Fetch()) {
+				chunks.push_back(std::move(chunk));
+			}
+			REQUIRE_FALSE(stream->HasError());
+		}
+		// the scan and its readers are gone: overwrite the file, then remove it
+		REQUIRE_NO_FAIL(con.Query("COPY (SELECT 'other' AS s) TO '" + path + "' (FORMAT PARQUET)"));
+		auto &fs = FileSystem::GetFileSystem(*con.context);
+		fs.RemoveFile(path);
+
+		vector<string> read;
+		for (auto &chunk : chunks) {
+			for (idx_t i = 0; i < chunk->size(); i++) {
+				read.push_back(chunk->GetValue(0, i).ToString());
+			}
+		}
+		auto expected = con.Query(string(expected_sql));
+		REQUIRE_NO_FAIL(*expected);
+		vector<string> written;
+		for (auto &row : *expected) {
+			written.push_back(row.GetValue<string>(0));
+		}
+		std::sort(read.begin(), read.end());
+		std::sort(written.begin(), written.end());
+		REQUIRE(read == written);
 	}
 }
 
