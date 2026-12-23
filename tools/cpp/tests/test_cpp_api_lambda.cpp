@@ -24,7 +24,10 @@ void TransformLambda(ScalarFunction::LambdaInput &input) {
 	if (parameter_count > 2) {
 		throw InvalidInputException("cpp_transform takes a lambda with one or two parameters");
 	}
-	input.SetParameterType(0, input.GetArgType(0).GetListChildType());
+	// the call binds first with the argument as passed, an ARRAY, and again with it cast to the LIST(ANY) parameter
+	auto list_type = input.GetArgType(0);
+	input.SetParameterType(0, list_type.GetTypeId() == LogicalTypeId::ARRAY ? list_type.GetArrayChildType()
+	                                                                        : list_type.GetListChildType());
 	if (parameter_count == 2) {
 		input.SetParameterType(1, input.GetContext().GetFactory().CreateType(LogicalTypeId::BIGINT));
 	}
@@ -37,7 +40,9 @@ void TransformResolveTypes(ScalarFunction::ResolveTypesInput &input) {
 		lambda_parameter_types += (i ? "," : "") + lambda.GetParameterType(i).ToText();
 	}
 	auto &factory = input.GetContext().GetFactory();
-	input.SetReturnType(factory.CreateType().SetTypeId(LogicalTypeId::LIST).AddParam(lambda.GetReturnType()).Build());
+	std::vector<TypeParam> params;
+	params.emplace_back(Value::Create(factory, lambda.GetReturnType()));
+	input.SetReturnType(factory.CreateType(LogicalTypeId::LIST, params));
 }
 
 struct TransformState {
@@ -66,7 +71,7 @@ void TransformExec(ScalarFunction::ExecInput &input) {
 
 	std::vector<LogicalType> scratch_types;
 	scratch_types.push_back(factory.CreateType(LogicalTypeId::BIGINT));
-	scratch_types.push_back(state.return_type);
+	scratch_types.push_back(state.return_type.Copy());
 	DataChunk scratch(factory, scratch_types);
 	auto positions = scratch.GetVector(0);
 	auto lambda_results = scratch.GetVector(1);
@@ -110,8 +115,10 @@ void LambdaRegister(Connection &conn) {
 	    .SetResolveTypesCallback(TransformResolveTypes);
 	transform.SetInitCallback(TransformInit).SetExecCallback(TransformExec);
 	transform.SetNullHandling(FunctionNullHandling::SPECIAL);
+	std::vector<TypeParam> any_element;
+	any_element.emplace_back(Value::Create(factory, factory.CreateType(LogicalTypeId::ANY)));
 	transform.GetSignature()
-	    .AddParameter("l", factory.CreateType(LogicalTypeId::ANY))
+	    .AddParameter("l", factory.CreateType(LogicalTypeId::LIST, any_element))
 	    .AddParameter("f", factory.CreateType(LogicalTypeId::LAMBDA))
 	    .SetReturnType(factory.CreateType(LogicalTypeId::ANY));
 	conn.Register(transform);
@@ -157,6 +164,15 @@ TEST_CASE("Stable C++API: a scalar function applies its lambda to the elements o
 
 	REQUIRE_THROWS_WITH(conn.Execute("SELECT cpp_transform([1], lambda a, b, c: a)").Drain(),
 	                    Catch::Contains("one or two parameters"));
+
+	// a LIST(ANY) parameter takes an array cast to a list, and refuses anything but a list when it binds the lambda
+	REQUIRE(LambdaFirstText(conn, "SELECT cpp_transform([1, 2, 3]::INTEGER[3], lambda x: x * 10)::VARCHAR") ==
+	        "[10, 20, 30]");
+	REQUIRE(lambda_parameter_types == "INTEGER");
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT cpp_transform(1, lambda x: x)").Drain(),
+	                    Catch::Contains("Invalid LIST argument during lambda function binding!"));
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT cpp_transform('abc', lambda x: x)").Drain(),
+	                    Catch::Contains("Invalid LIST argument during lambda function binding!"));
 }
 
 TEST_CASE("Stable C++API: a function with a LAMBDA parameter needs a lambda callback", "[cpp_api]") {
