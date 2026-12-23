@@ -1446,7 +1446,8 @@ static void VerifyArgumentCount(const BoundSimpleFunction &bound_function, idx_t
 
 //! The arguments are cast before the bind callback - verify that it did not change the argument types
 static void VerifyBindArgumentTypes(const BoundScalarFunction &bound_function,
-                                    const vector<unique_ptr<Expression>> &arguments) {
+                                    const vector<unique_ptr<Expression>> &arguments,
+                                    const vector<LogicalType> &types_before_bind) {
 	auto &argument_types = bound_function.GetArguments();
 	if (arguments.size() > argument_types.size()) {
 		throw InternalException("Function %s added arguments in its bind callback - argument types must be "
@@ -1463,11 +1464,13 @@ static void VerifyBindArgumentTypes(const BoundScalarFunction &bound_function,
 		if (target_type.id() == LogicalTypeId::UNKNOWN || target_type.id() == LogicalTypeId::INVALID) {
 			continue;
 		}
-		// an argument that cannot be cast to a type holding ANY (e.g. a NULL passed to LIST(ANY)) is passed as-is
-		if (TypeVisitor::Contains(target_type, LogicalTypeId::ANY)) {
-			continue;
-		}
 		if (RequiresCast(source_type, target_type) == LogicalTypeComparisonResult::DIFFERENT_TYPES) {
+			// an argument the binder could not cast to a type holding ANY (e.g. a NULL passed to LIST(ANY)) is left
+			// as it is - the callback must leave it so too
+			if (TypeVisitor::Contains(target_type, LogicalTypeId::ANY) && i < types_before_bind.size() &&
+			    source_type == types_before_bind[i]) {
+				continue;
+			}
 			throw InternalException("Function %s changed the type of argument %llu from %s to %s in its bind "
 			                        "callback - argument types must be resolved in the resolve_types callback",
 			                        bound_function.GetName(), i + 1, source_type, target_type);
@@ -1553,10 +1556,14 @@ FunctionBinder::ResolveScalarFunction(const FunctionBinding &binding, vector<uni
 		}
 	}
 	if (bound_function.HasBindCallback()) {
+		vector<LogicalType> types_before_bind;
+		for (auto &argument : arguments) {
+			types_before_bind.push_back(argument->GetReturnType());
+		}
 		BindScalarFunctionInput input(context, bound_function, arguments, binder, decimal_width_limit);
 		bind_info = bound_function.GetBindCallback()(input);
 		VerifyArgumentCount(bound_function, arguments.size());
-		VerifyBindArgumentTypes(bound_function, arguments);
+		VerifyBindArgumentTypes(bound_function, arguments, types_before_bind);
 	}
 
 	if (bound_function.HasModifiedDatabasesCallback() && binder) {
