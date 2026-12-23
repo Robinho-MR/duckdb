@@ -36,6 +36,10 @@ duckdb_v2_function_signature_add_parameter(duckdb_v2_function_signature_handle s
 			default_value = *Convert(value);
 		}
 		auto param_type = Convert(type);
+		if (default_value && duckdb::capiv2::IsWildcardType(*param_type)) {
+			throw duckdb::InvalidInputException("A parameter of the wildcard type %s cannot have a default value",
+			                                    param_type->ToString());
+		}
 		// parameters of different kinds can be added in any order, the signature orders them by kind
 		duckdb::CAPIFunctionSignature::AddParameter(
 		    signature,

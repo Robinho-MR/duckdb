@@ -280,6 +280,7 @@ DUCKDB_V2_ERROR duckdb_v2_secret_function_add_named_parameter(duckdb_v2_secret_f
 	DUCKDB_CHECK_ARG(type);
 	return WithErrorHandler(err, [&]() {
 		auto parameter_type = Convert(type);
+		CheckNoWildcardType(*parameter_type, "a secret parameter type");
 		Convert(function)->named_parameters[duckdb::Identifier(ConvertIdentifierName(name, name_length))] =
 		    *parameter_type;
 	});

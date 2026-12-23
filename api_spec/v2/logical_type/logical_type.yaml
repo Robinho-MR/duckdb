@@ -228,6 +228,55 @@ functions:
           error_info_destroy.
     return_type: ERROR
 
+  factory_create_wildcard_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-22"]
+    description: |
+      Creates the wildcard of a type kind: a function parameter type that accepts every type of that kind.
+
+      A DECIMAL wildcard accepts a DECIMAL of any width and scale, a STRUCT wildcard any STRUCT, a TUPLE wildcard any
+      TUPLE and a UNION wildcard any UNION, as the parameters of the engine's own functions do, e.g. `abs(DECIMAL)` or
+      `union_tag(UNION)`. Unlike an ANY parameter, a wildcard takes part in overload resolution like a concrete type of
+      its kind: an argument of another kind needs an implicit cast to reach it, so an overload of a closer type wins.
+
+      When a call is bound, a wildcard parameter resolves to the type of its argument, which the callbacks then see, so
+      the argument is not cast. An integer argument that reaches a DECIMAL wildcard by an implicit cast resolves to the
+      DECIMAL that holds every value of its type, e.g. DECIMAL(10,0) for an INTEGER, and is cast to it. Any other
+      argument, e.g. a VARCHAR, fails the bind with a binder error (ERROR_QUERY_BINDER). An untyped NULL argument folds
+      a scalar call with the default NULL handling to NULL before the types are resolved, as for any function.
+
+      A wildcard is only a parameter type of a scalar or aggregate function, added with
+      `[[function_signature_add_parameter]]` and without a default value, or the return type of such a function, which
+      its resolve types callback (scalar) or bind callback (aggregate) must replace with a concrete type. Everything
+      else that takes a type rejects it with ERROR_INPUT_INVALID, e.g. value, data chunk and statistics creation, casts,
+      table function result columns, the result types the callbacks set, and the other function families. A wildcard has
+      no parameters: `[[logical_type_get_param_count]]` reports 0.
+
+      Returns ERROR_INPUT_INVALID for any other type id. The returned logical type is caller-owned and must be destroyed
+      via logical_type_destroy.
+    role: constructor
+    belongs_to: factory
+    parameters:
+      factory:
+        type: factory
+        description: The factory to create the type in.
+      type_id:
+        type: LOGICAL_TYPE_ID
+        description: The kind of the wildcard, `LOGICAL_TYPE_ID_DECIMAL`, `LOGICAL_TYPE_ID_STRUCT`,
+          `LOGICAL_TYPE_ID_TUPLE` or `LOGICAL_TYPE_ID_UNION`.
+      out_type:
+        type: logical_type
+        indirection: 1
+        kind: OUT
+        description: Receives the new logical type handle.
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          error_info_destroy.
+    return_type: ERROR
+
   factory_create_type_from_name:
     lifecycle:
       - ["unstable", "v2.0.0", "2026-08-04"]

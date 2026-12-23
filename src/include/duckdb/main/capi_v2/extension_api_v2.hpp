@@ -2275,6 +2275,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_bound_expression_is_equal)
 	(duckdb_v2_bound_expression_handle left, duckdb_v2_bound_expression_handle right, bool *result,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_factory_create_wildcard_type)
+	(duckdb_v2_factory_handle factory, DUCKDB_V2_LOGICAL_TYPE_ID type_id, duckdb_v2_logical_type_handle *out_type,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_function_bind_create_collation_key)
 	(duckdb_v2_function_bind_info_handle info, duckdb_v2_logical_type_handle type,
 	 duckdb_v2_bound_expression_handle *out_expression, duckdb_v2_error_info_handle *err);
@@ -3329,6 +3332,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_bound_expression_executor_execute = duckdb_v2_bound_expression_executor_execute;
 	result.duckdb_v2_bound_expression_get_return_type = duckdb_v2_bound_expression_get_return_type;
 	result.duckdb_v2_bound_expression_is_equal = duckdb_v2_bound_expression_is_equal;
+	result.duckdb_v2_factory_create_wildcard_type = duckdb_v2_factory_create_wildcard_type;
 	result.duckdb_v2_function_bind_create_collation_key = duckdb_v2_function_bind_create_collation_key;
 	result.duckdb_v2_bound_expression_executor_execute_aggregate =
 	    duckdb_v2_bound_expression_executor_execute_aggregate;

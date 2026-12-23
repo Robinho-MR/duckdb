@@ -51,6 +51,7 @@ static void CreateColumnDataCollection(DatabaseInstance &db, const duckdb_v2_log
 		if (IsSignatureOnlyType(type)) {
 			throw InvalidInputException("logical type at index %llu cannot be ANY or LAMBDA", i);
 		}
+		CheckNoWildcardType(type, "a column type");
 		types.push_back(type);
 	}
 	auto collection = make_uniq<ColumnDataCollection>(BufferManager::GetBufferManager(db), std::move(types));

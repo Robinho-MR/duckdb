@@ -616,6 +616,13 @@ public:
 	/// Parameterless overload of the above.
 	auto CreateType(LogicalTypeId id) const -> LogicalType;
 
+	/// The wildcard of a type kind: a parameter type of a scalar or aggregate function that accepts every DECIMAL,
+	/// STRUCT, TUPLE or UNION, and resolves to the argument's type at bind. Also a return type the resolve types or
+	/// bind callback replaces. Unstable API.
+	/// @param id DECIMAL, STRUCT, TUPLE or UNION.
+	/// @throws InvalidInputException For any other id.
+	auto CreateWildcardType(LogicalTypeId id) const -> LogicalType;
+
 	/// Starts composing a type step by step.
 	/// @return A `TypeBuilder` over this factory, for composing a nested type without assembling the parameter vector
 	/// by hand.

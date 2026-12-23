@@ -94,6 +94,7 @@ public:
 			throw InvalidInputException("A pragma function signature cannot set a return type.");
 		}
 
+		CheckNoWildcardSignature(signature, "pragma function");
 		signature.Verify();
 		RejectLambdaParameters(signature, "pragma function");
 
