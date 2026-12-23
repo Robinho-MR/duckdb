@@ -2298,6 +2298,8 @@ typedef struct {
 	(duckdb_v2_function_bind_info_handle info, const char *name, idx_t name_length,
 	 const duckdb_v2_logical_type_handle *input_types, idx_t input_count, const idx_t *arg_indices, idx_t arg_count,
 	 duckdb_v2_bound_expression_handle *out_expression, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_function_bind_get_decimal_width_limit)
+	(duckdb_v2_function_bind_info_handle info, uint32_t *width, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_function_bind_get_lambda)
 	(duckdb_v2_function_bind_info_handle info, idx_t index, duckdb_v2_bound_expression_handle *out_expression,
 	 duckdb_v2_error_info_handle *err);
@@ -3340,6 +3342,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_bound_expression_get_parameter_count = duckdb_v2_bound_expression_get_parameter_count;
 	result.duckdb_v2_bound_expression_get_parameter_type = duckdb_v2_bound_expression_get_parameter_type;
 	result.duckdb_v2_function_bind_create_aggregate = duckdb_v2_function_bind_create_aggregate;
+	result.duckdb_v2_function_bind_get_decimal_width_limit = duckdb_v2_function_bind_get_decimal_width_limit;
 	result.duckdb_v2_function_bind_get_lambda = duckdb_v2_function_bind_get_lambda;
 	result.duckdb_v2_scalar_function_bind_set_lambda_return_type =
 	    duckdb_v2_scalar_function_bind_set_lambda_return_type;

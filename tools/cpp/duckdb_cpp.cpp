@@ -3784,6 +3784,12 @@ auto FunctionBindInput::FindArg(const std::string &name) const -> std::optional<
 	return index;
 }
 
+auto FunctionBindInput::GetDecimalWidthLimit() const -> uint32_t {
+	uint32_t width = 0;
+	CheckedAPICall(duckdb_v2_function_bind_get_decimal_width_limit, BindInfo(args), &width);
+	return width;
+}
+
 auto FunctionBindInput::GetContext() -> Context & {
 	return context;
 }

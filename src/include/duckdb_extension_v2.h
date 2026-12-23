@@ -2372,6 +2372,8 @@ typedef struct {
 	(duckdb_v2_function_bind_info_handle info, const char *name, idx_t name_length,
 	 const duckdb_v2_logical_type_handle *input_types, idx_t input_count, const idx_t *arg_indices, idx_t arg_count,
 	 duckdb_v2_bound_expression_handle *out_expression, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_function_bind_get_decimal_width_limit)
+	(duckdb_v2_function_bind_info_handle info, uint32_t *width, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_function_bind_get_lambda)
 	(duckdb_v2_function_bind_info_handle info, idx_t index, duckdb_v2_bound_expression_handle *out_expression,
 	 duckdb_v2_error_info_handle *err);
@@ -5414,6 +5416,9 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_function_bind_create_aggregate duckdb_ext_api.duckdb_v2_function_bind_create_aggregate
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_function_bind_get_decimal_width_limit duckdb_ext_api.duckdb_v2_function_bind_get_decimal_width_limit
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_function_bind_get_lambda duckdb_ext_api.duckdb_v2_function_bind_get_lambda

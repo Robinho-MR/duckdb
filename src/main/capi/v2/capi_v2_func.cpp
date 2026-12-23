@@ -186,3 +186,10 @@ DUCKDB_V2_ERROR duckdb_v2_function_bind_get_arg_index(duckdb_v2_function_bind_in
 		}
 	});
 }
+
+DUCKDB_V2_ERROR duckdb_v2_function_bind_get_decimal_width_limit(duckdb_v2_function_bind_info_handle info,
+                                                                uint32_t *width, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(width);
+	return WithErrorHandler(err, [&]() { *width = Convert(info)->GetDecimalWidthLimit().width; });
+}

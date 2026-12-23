@@ -267,3 +267,35 @@ functions:
         description: Optional. On failure, receives an opaque info handle the caller must destroy via
           `[[error_info_destroy]]`.
     return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Binding Context
+  #---------------------------------------------------------------------------------------------------------------------
+  function_bind_get_decimal_width_limit:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Retrieves the widest DECIMAL the call site being bound may construct.
+
+      A function whose result is a DECIMAL wider than its arguments, e.g. a sum that adds digits to the width of its
+      argument, narrows the width it computes to this limit, or fails when it needs more than the limit and the widest
+      DECIMAL among its arguments. The limit is usually the `max_decimal_width` setting, but not always: an index key is
+      bound within the width the storage version of its index supports, and a call rebound from a serialized plan within
+      the width it was bound in. A client cannot read those from a setting, so this function returns the limit the
+      engine binds the call within. It is at least 38, the widest fixed-size DECIMAL, and `UINT32_MAX` when nothing
+      bounds the width, e.g. for the key of an index whose storage version supports every DECIMAL width.
+    parameters:
+      info:
+        type: function_bind_info
+        description: The bind info handle.
+      width:
+        type: u32
+        indirection: 1
+        kind: OUT
+        description: Receives the widest DECIMAL width the call may construct.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
