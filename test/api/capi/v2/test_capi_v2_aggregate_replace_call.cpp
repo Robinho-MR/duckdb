@@ -59,6 +59,8 @@ struct ReplTarget {
 	std::string name;
 	//! Whether the callback replaces the call site a second time
 	bool twice = false;
+	//! Whether the callback also declares the call site infallible
+	bool infallible = false;
 };
 
 DUCKDB_V2_ERROR repl_rc = DUCKDB_V2_ERROR_NONE;
@@ -78,6 +80,10 @@ void ReplStats(duckdb_v2_aggregate_function_stats_info_handle info, duckdb_v2_co
 	}
 	repl_empty_rc = duckdb_v2_aggregate_function_stats_replace_call(info, "", 0, nullptr);
 	repl_rc = duckdb_v2_aggregate_function_stats_replace_call(info, target.name.data(), target.name.size(), err);
+	if (target.infallible) {
+		duckdb_v2_aggregate_function_stats_set_property(info, DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY,
+		                                                DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY_INFALLIBLE, err);
+	}
 	if (target.twice) {
 		repl_twice_rc =
 		    duckdb_v2_aggregate_function_stats_replace_call(info, target.name.data(), target.name.size(), nullptr);
@@ -171,6 +177,11 @@ void RegisterReplSum(EnvFixture &fx, std::string_view name, ReplTarget *target, 
 	                                                   DUCKDB_V2_FUNCTION_PARAMETER_KIND_STANDARD,
 	                                                   nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_function_signature_set_return_type(sig, result_type, nullptr) == DUCKDB_V2_ERROR_NONE);
+	// the int64 state exports as a BIGINT
+	auto bigint = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
+	REQUIRE(duckdb_v2_aggregate_function_set_state_type(function, bigint, DUCKDB_V2_AGGREGATE_STATE_LAYOUT_VALUE,
+	                                                    nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_logical_type_destroy(&bigint);
 	if (target) {
 		duckdb_v2_opaque data {target, nullptr, nullptr};
 		REQUIRE(duckdb_v2_aggregate_function_set_user_data(function, &data, nullptr) == DUCKDB_V2_ERROR_NONE);
@@ -190,6 +201,7 @@ void RegisterReplSum(EnvFixture &fx, std::string_view name, ReplTarget *target, 
 ReplTarget repl_to_fast {"c_repl_fast", true};
 ReplTarget repl_to_double {"c_repl_double"};
 ReplTarget repl_to_missing {"c_repl_missing"};
+ReplTarget repl_to_fast_infallible {"c_repl_fast", false, true};
 
 } // namespace
 
@@ -205,6 +217,8 @@ TEST_CASE("V2 aggregate: the statistics callback replaces the call site", "[capi
 	                ReplFinalize<int64_t>);
 	RegisterReplSum(fx, "c_repl_unknown", &repl_to_missing, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT, ReplUpdate,
 	                ReplFinalize<int64_t>);
+	RegisterReplSum(fx, "c_repl_infallible", &repl_to_fast_infallible, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT, ReplUpdate,
+	                ReplFinalize<int64_t>);
 
 	// the plan shows the replacement, and the replacement runs
 	REQUIRE(ReplExplainContains(fx.conn, "EXPLAIN SELECT c_repl_sum(v) FROM repl_t", "c_repl_fast"));
@@ -218,6 +232,20 @@ TEST_CASE("V2 aggregate: the statistics callback replaces the call site", "[capi
 	REQUIRE(ReplQueryBigint(fx.conn, "SELECT c_repl_sum(v) FROM repl_t GROUP BY k ORDER BY k LIMIT 1") == 1247500);
 	REQUIRE(ReplQueryBigint(fx.conn, "SELECT c_repl_sum(v) FILTER (WHERE v < 10) FROM repl_t") == 45);
 	REQUIRE(ReplQueryBigint(fx.conn, "SELECT c_repl_sum(DISTINCT k) FROM repl_t") == 45);
+
+	// an exported state is not replaced, as the engine computes no statistics for it; it rebinds the aggregate by name
+	REQUIRE(ReplQueryBigint(fx.conn, "SELECT finalize(c_repl_sum(v) EXPORT_STATE) FROM repl_t") == 12497500);
+	REQUIRE(ReplQueryBigint(fx.conn, "SELECT finalize(c_repl_fast(v) EXPORT_STATE) FROM repl_t") == 12497500);
+	// grouping sets combine the exported states of the replaced call site
+	REQUIRE(ReplQueryBigint(fx.conn, "SELECT sum(s)::BIGINT FROM (SELECT k, c_repl_sum(v) s FROM repl_t GROUP BY "
+	                                 "GROUPING SETS ((k), ()))") == 2 * 12497500);
+
+	// the fallibility the statistics set applies to the replacement, which is registered fallible
+	REQUIRE(!ReplExplainContains(fx.conn, "EXPLAIN SELECT k, c_repl_sum(v) FROM repl_t GROUP BY k ORDER BY k LIMIT 3",
+	                             "Top Key Filter"));
+	REQUIRE(ReplExplainContains(
+	    fx.conn, "EXPLAIN SELECT k, c_repl_infallible(v) FROM repl_t GROUP BY k ORDER BY k LIMIT 3", "Top Key Filter"));
+	REQUIRE(ReplExplainContains(fx.conn, "EXPLAIN SELECT c_repl_infallible(v) FROM repl_t", "c_repl_fast"));
 
 	// the replacement must return the call site's type, and must exist
 	REQUIRE(RunSql(fx.conn, "SELECT c_repl_wrong_type(v) FROM repl_t") != DUCKDB_V2_ERROR_NONE);
