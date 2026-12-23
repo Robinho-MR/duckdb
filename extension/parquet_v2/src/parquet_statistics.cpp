@@ -1093,8 +1093,9 @@ const cxx::Stats *GetRowGroupStats(Factory &factory, const ParquetFile &file, co
 //===--------------------------------------------------------------------===//
 // File statistics of numeric columns
 //===--------------------------------------------------------------------===//
-//! How the bounds of a numeric leaf column are compared without converting them, when converting them is exact: the
-//! value is the stored one and the cast to the column type cannot fail
+//! How the bounds of a numeric leaf column are compared without converting them, when converting them keeps their
+//! order: the value is the stored one, or a scale of it, and a bound out of the range of the column type is left to
+//! the general path
 enum class NumericBoundKind : uint8_t { NONE, INT32, INT64, UINT32, UINT64, FLOAT, DOUBLE };
 
 static NumericBoundKind GetNumericBoundKind(const ParquetColumnSchema &schema) {
@@ -1103,11 +1104,20 @@ static NumericBoundKind GetNumericBoundKind(const ParquetColumnSchema &schema) {
 		return NumericBoundKind::NONE;
 	}
 	switch (schema.TypeId()) {
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
 	case LogicalTypeId::INTEGER:
 	case LogicalTypeId::DATE:
 		return NumericBoundKind::INT32;
 	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
+		// a timestamp converts to its unit by a scale, which keeps the order of the stored values
 		return NumericBoundKind::INT64;
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
 	case LogicalTypeId::UINTEGER:
 		return NumericBoundKind::UINT32;
 	case LogicalTypeId::UBIGINT:
@@ -1130,6 +1140,22 @@ static NumericBoundKind GetNumericBoundKind(const ParquetColumnSchema &schema) {
 	}
 }
 
+//! Whether a stored integer lies in the range of a narrower column type
+static bool NumericBoundFitsType(LogicalTypeId type_id, double value) {
+	switch (type_id) {
+	case LogicalTypeId::TINYINT:
+		return value >= std::numeric_limits<int8_t>::min() && value <= std::numeric_limits<int8_t>::max();
+	case LogicalTypeId::SMALLINT:
+		return value >= std::numeric_limits<int16_t>::min() && value <= std::numeric_limits<int16_t>::max();
+	case LogicalTypeId::UTINYINT:
+		return value <= std::numeric_limits<uint8_t>::max();
+	case LogicalTypeId::USMALLINT:
+		return value <= std::numeric_limits<uint16_t>::max();
+	default:
+		return true;
+	}
+}
+
 //! A bound as the value it converts to, when the conversion keeps it: nothing when it would be dropped or would throw
 template <class T>
 static std::optional<T> LoadNumericBound(const ParquetColumnSchema &schema, const string &bound) {
@@ -1140,6 +1166,10 @@ static std::optional<T> LoadNumericBound(const ParquetColumnSchema &schema, cons
 	if (std::is_floating_point<T>::value && !std::isfinite(static_cast<double>(value))) {
 		return std::nullopt;
 	}
+	if (!NumericBoundFitsType(schema.TypeId(), static_cast<double>(value))) {
+		// the cast to the column type would drop the bound
+		return std::nullopt;
+	}
 	if (schema.TypeId() == LogicalTypeId::DECIMAL) {
 		auto &type = schema.GetType();
 		if (!DecimalIntegerToString(static_cast<int64_t>(value), type.GetDecimalWidth(), type.GetDecimalScale())) {
@@ -1147,6 +1177,33 @@ static std::optional<T> LoadNumericBound(const ParquetColumnSchema &schema, cons
 		}
 	}
 	return value;
+}
+
+//! The statistics of every row group merged, from the row groups with the smallest minimum and the largest maximum: the
+//! bounds of the others lie between theirs
+static std::optional<std::optional<cxx::Stats>> MergeFileStatsOf(Factory &factory, const ParquetColumnSchema &schema,
+                                                                 const FileMetaData &metadata,
+                                                                 const ParquetOptions &options, idx_t min_group,
+                                                                 idx_t max_group, bool can_have_null) {
+	auto &row_groups = metadata.row_groups;
+	auto convert = [&](idx_t g) {
+		auto stats = GetRowGroupColumnStats(factory, schema, row_groups[g], options);
+		if (!stats || stats->empty) {
+			throw cxx::InternalException("Parquet statistics of a row group changed while they were merged");
+		}
+		return ToStats(factory, schema, *stats);
+	};
+	// merged in row group order, as the general path merges them
+	const auto first = std::min(min_group, max_group);
+	const auto second = std::max(min_group, max_group);
+	auto result = convert(first);
+	if (second != first) {
+		result.Merge(convert(second));
+	}
+	if (can_have_null) {
+		result.SetCanHaveNull(true);
+	}
+	return std::optional<cxx::Stats>(std::move(result));
 }
 
 //! What merging the statistics of every row group would give, from the row groups with the smallest minimum and the
@@ -1210,24 +1267,7 @@ MergeNumericFileStats(Factory &factory, const ParquetColumnSchema &schema, const
 	if (!min_group || has_empty) {
 		return std::nullopt;
 	}
-	auto convert = [&](idx_t g) {
-		auto stats = GetRowGroupColumnStats(factory, schema, row_groups[g], options);
-		if (!stats || stats->empty) {
-			throw cxx::InternalException("Parquet statistics of a row group changed while they were merged");
-		}
-		return ToStats(factory, schema, *stats);
-	};
-	// merged in row group order, as the general path merges them
-	const auto first = std::min(*min_group, *max_group);
-	const auto second = std::max(*min_group, *max_group);
-	auto result = convert(first);
-	if (second != first) {
-		result.Merge(convert(second));
-	}
-	if (can_have_null) {
-		result.SetCanHaveNull(true);
-	}
-	return std::optional<cxx::Stats>(std::move(result));
+	return MergeFileStatsOf(factory, schema, metadata, options, *min_group, *max_group, can_have_null);
 }
 
 static std::optional<std::optional<cxx::Stats>> TryMergeNumericFileStats(Factory &factory,
@@ -1252,9 +1292,91 @@ static std::optional<std::optional<cxx::Stats>> TryMergeNumericFileStats(Factory
 	}
 }
 
+//! Whether a string upper bound is above another as the engine merges them: the bounds are taken as possibly truncated
+//! prefixes, so a bound that is a prefix of another bounds its extensions too
+static bool StringMaxIsAbove(const string &bound, const string &other) {
+	const auto common = std::min(bound.size(), other.size());
+	const auto comparison = common == 0 ? 0 : memcmp(bound.data(), other.data(), common);
+	if (comparison != 0) {
+		return comparison > 0;
+	}
+	return bound.size() < other.size();
+}
+
+//! What merging the statistics of every row group of a VARCHAR or BLOB leaf column would give, from the row groups with
+//! the smallest minimum and the largest maximum only, the bounds compared as the engine merges them: nothing when a row
+//! group needs the general path (a missing or unusable bound, a row group without values)
+static std::optional<std::optional<cxx::Stats>> TryMergeStringFileStats(Factory &factory,
+                                                                        const ParquetColumnSchema &schema,
+                                                                        const FileMetaData &metadata,
+                                                                        const ParquetOptions &options) {
+	const auto type_id = schema.TypeId();
+	if (schema.schema_type != ParquetColumnSchemaType::COLUMN || !schema.children.empty() ||
+	    (type_id != LogicalTypeId::VARCHAR && type_id != LogicalTypeId::BLOB)) {
+		return std::nullopt;
+	}
+	const bool is_varchar = type_id == LogicalTypeId::VARCHAR;
+	if (is_varchar && schema.GetType().GetName() != "JSON" &&
+	    options.utf8_validation != ParquetUtf8Validation::STRICT_UTF8) {
+		// the row groups have no bounds then: left to the general path
+		return std::nullopt;
+	}
+	std::optional<idx_t> min_group;
+	std::optional<idx_t> max_group;
+	string min_value;
+	string max_value;
+	bool can_have_null = false;
+	auto &row_groups = metadata.row_groups;
+	for (idx_t g = 0; g < row_groups.size(); g++) {
+		auto &row_group = row_groups[g];
+		if (schema.column_index >= row_group.columns.size()) {
+			return std::nullopt;
+		}
+		auto &column_chunk = row_group.columns[schema.column_index];
+		ValidateColumnMetadata(schema, column_chunk, row_group.num_rows);
+		if (!column_chunk.__isset.meta_data || !column_chunk.meta_data.__isset.statistics) {
+			// as the general path: a row group without statistics leaves the file without them
+			return std::optional<cxx::Stats>();
+		}
+		ValidateNullCount(schema, column_chunk);
+		auto &chunk_metadata = column_chunk.meta_data;
+		auto bounds = ParquetStatsBounds::FromStatistics(chunk_metadata.statistics);
+		if (bounds.null_count && *bounds.null_count == chunk_metadata.num_values) {
+			// a row group without values: left to the general path
+			return std::nullopt;
+		}
+		const bool use_deprecated = CanUseDeprecatedMinMax(schema, bounds);
+		auto &min =
+		    PickStringBound(bounds.min_value, bounds.min, use_deprecated, is_varchar, bounds.is_min_value_exact);
+		auto &max =
+		    PickStringBound(bounds.max_value, bounds.max, use_deprecated, is_varchar, bounds.is_max_value_exact);
+		if (!min || !max) {
+			return std::nullopt;
+		}
+		// a row group states it has no NULL only with a NULL count of 0
+		can_have_null = can_have_null || !bounds.null_count || *bounds.null_count != 0;
+		// the first row group that holds the bound wins, as the merge keeps the bound it has on a tie
+		if (!min_group || min->compare(min_value) < 0) {
+			min_group = g;
+			min_value = *min;
+		}
+		if (!max_group || StringMaxIsAbove(*max, max_value)) {
+			max_group = g;
+			max_value = *max;
+		}
+	}
+	if (!min_group) {
+		return std::nullopt;
+	}
+	return MergeFileStatsOf(factory, schema, metadata, options, *min_group, *max_group, can_have_null);
+}
+
 std::optional<cxx::Stats> GetFileColumnStats(Factory &factory, const ParquetColumnSchema &schema,
                                              const FileMetaData &metadata, const ParquetOptions &options) {
 	if (auto merged = TryMergeNumericFileStats(factory, schema, metadata, options)) {
+		return std::move(*merged);
+	}
+	if (auto merged = TryMergeStringFileStats(factory, schema, metadata, options)) {
 		return std::move(*merged);
 	}
 	std::optional<cxx::Stats> result;

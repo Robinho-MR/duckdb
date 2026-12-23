@@ -94,3 +94,94 @@ query I
 SELECT count(*) FROM merged WHERE null_group BETWEEN 4096 AND 6143;
 ----
 0
+
+# strings, narrow integers and timestamps: the bounds sit in different row groups, tie across them, or are absent
+statement ok
+COPY (
+	SELECT i::BIGINT AS id,
+		CASE i // 2048 WHEN 3 THEN 'aa' || (i % 10) WHEN 1 THEN 'zz' || (i % 10) ELSE 'm' || (i % 100) END AS s,
+		(i % 2048)::VARCHAR AS s_tie,
+		CASE WHEN i // 2048 = 4 THEN 'é' || i ELSE 'b' || i END AS s_unicode,
+		'a long shared prefix ' || lpad(((i * 7919) % 10240)::VARCHAR, 5, '0') AS s_long,
+		CASE WHEN i // 2048 = 2 THEN NULL ELSE 's' || i END AS s_null_group,
+		CASE WHEN i % 5 = 0 THEN NULL ELSE '' || (i % 3) END AS s_some_null,
+		CASE WHEN i // 2048 = 0 THEN '' ELSE 'x' || i END AS s_empty,
+		('k' || (10239 - i))::BLOB AS b,
+		(i % 300 - 150)::SMALLINT AS sm,
+		((i // 2048) * 10 - 20)::TINYINT AS ti,
+		(i % 60000)::USMALLINT AS usm,
+		(i % 200)::UTINYINT AS uti,
+		TIMESTAMP '2020-01-01' + to_seconds(((i * 7919) % 10240)::BIGINT) AS ts,
+		(TIMESTAMP '2020-01-01' + to_seconds(((i * 7919) % 10240)::BIGINT))::TIMESTAMP_NS AS ts_ns
+	FROM range(10240) t(i) ORDER BY i
+) TO '{TEST_DIR}/file_stats_merge_str.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 2048);
+
+statement ok
+CREATE VIEW merged_str AS FROM read_parquet('{TEST_DIR}/file_stats_merge_str.parquet');
+
+query III
+SELECT stats(s).min::VARCHAR, stats(s).max::VARCHAR, stats(s).has_null FROM merged_str LIMIT 1;
+----
+aa0	zz9	false
+
+query II
+SELECT stats(s_tie).min::VARCHAR, stats(s_tie).max::VARCHAR FROM merged_str LIMIT 1;
+----
+0	999
+
+query II
+SELECT stats(s_long).min::VARCHAR, stats(s_long).max::VARCHAR FROM merged_str LIMIT 1;
+----
+a long shared prefix 00000	a long shared prefix 10239
+
+query IIII
+SELECT stats(s_some_null).min::VARCHAR, stats(s_some_null).max::VARCHAR, stats(s_some_null).has_null,
+	stats(s_some_null).has_no_null FROM merged_str LIMIT 1;
+----
+0	2	true	true
+
+query III
+SELECT stats(s_unicode).min::VARCHAR, stats(s_null_group).min::VARCHAR, stats(s_null_group).has_null FROM merged_str LIMIT 1;
+----
+b0	s0	true
+
+query II
+SELECT stats(s_empty).min::VARCHAR, stats(b).min::VARCHAR FROM merged_str LIMIT 1;
+----
+(empty)	k0
+
+query IIII
+SELECT stats(sm).min::VARCHAR, stats(sm).max::VARCHAR, stats(ti).min::VARCHAR, stats(ti).max::VARCHAR FROM merged_str LIMIT 1;
+----
+-150	149	-20	20
+
+query IIII
+SELECT stats(usm).min::VARCHAR, stats(usm).max::VARCHAR, stats(uti).min::VARCHAR, stats(uti).max::VARCHAR FROM merged_str LIMIT 1;
+----
+0	10239	0	199
+
+query IIII
+SELECT stats(ts).min::VARCHAR, stats(ts).max::VARCHAR, stats(ts_ns).min::VARCHAR, stats(ts_ns).max::VARCHAR FROM merged_str LIMIT 1;
+----
+2020-01-01 00:00:00	2020-01-01 02:50:39	2020-01-01 00:00:00	2020-01-01 02:50:39
+
+# the statistics prune as before
+query I
+SELECT count(*) FROM merged_str WHERE s = 'zz3';
+----
+205
+
+query I
+SELECT count(*) FROM merged_str WHERE s_unicode > 'c';
+----
+2048
+
+query I
+SELECT count(*) FROM merged_str WHERE sm < -149;
+----
+35
+
+query I
+SELECT count(*) FROM merged_str WHERE ts >= TIMESTAMP '2020-01-01 02:50:00';
+----
+40
