@@ -2483,6 +2483,9 @@ typedef struct {
 	 DUCKDB_V2_FUNCTION_PROPERTY_VALUE value, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_function_bind_get_decimal_width_limit)
 	(duckdb_v2_function_bind_info_handle info, uint32_t *width, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vector_copy)
+	(duckdb_v2_vector_handle source, const idx_t *rows, idx_t count, duckdb_v2_vector_handle target,
+	 idx_t target_offset, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5649,6 +5652,9 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_function_bind_get_decimal_width_limit duckdb_ext_api.duckdb_v2_function_bind_get_decimal_width_limit
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vector_copy duckdb_ext_api.duckdb_v2_vector_copy
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

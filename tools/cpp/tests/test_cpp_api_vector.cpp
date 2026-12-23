@@ -889,3 +889,72 @@ TEST_CASE("Stable C++API: vector logical type and chunk clear", "[cpp_api]") {
 	vec.GetDataMutable<int32_t>()[0] = 9;
 	REQUIRE(vec.GetView().Data<int32_t>()[0] == 9);
 }
+
+namespace {
+
+// Resolves the return type LIST(T) of an argument of type T.
+void TwiceResolveTypes(duckdb::cxx::ScalarFunction::ResolveTypesInput &input) {
+	auto &factory = input.GetContext().GetFactory();
+	input.SetReturnType(
+	    factory.CreateType().SetTypeId(duckdb::cxx::LogicalTypeId::LIST).AddParam(input.GetArgType(0)).Build());
+}
+
+// out[i] = [x[i], x[i]], appending both copies of every row to the elements in one copy
+void TwiceExec(duckdb::cxx::ScalarFunction::ExecInput &input) {
+	const auto count = input.GetRowCount();
+	auto arg = input.GetArg(0);
+	auto result = input.GetResult();
+	std::vector<idx_t> rows;
+	for (idx_t i = 0; i < count; i++) {
+		rows.push_back(i);
+		rows.push_back(i);
+	}
+	auto elements = result.GetChild(0);
+	elements.CopyFrom(arg, rows.data(), rows.size(), 0);
+	auto *entries = result.GetDataMutable<duckdb::cxx::list_entry_t>();
+	for (idx_t i = 0; i < count; i++) {
+		entries[i].offset = 2 * i;
+		entries[i].length = 2;
+	}
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: Vector CopyFrom gathers rows of any type", "[cpp_api]") {
+	using namespace duckdb::cxx;
+
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	auto function = ScalarFunction::Create(factory);
+	function.SetName("cpp_twice").SetResolveTypesCallback(TwiceResolveTypes).SetExecCallback(TwiceExec);
+	function.GetSignature()
+	    .AddParameter("x", factory.CreateType(LogicalTypeId::ANY))
+	    .SetReturnType(factory.CreateType(LogicalTypeId::ANY));
+	function.SetNullHandling(FunctionNullHandling::SPECIAL);
+	conn.Register(function);
+
+	conn.Execute("CREATE TABLE t AS SELECT CASE WHEN i % 7 = 0 THEN NULL ELSE i END AS i, "
+	             "CASE WHEN i % 5 = 0 THEN NULL ELSE repeat('s', (i % 20)::INT) END AS s, "
+	             "CASE WHEN i % 11 = 0 THEN NULL ELSE range(i % 4) END AS l, "
+	             "{'a': i % 3, 'b': [i::VARCHAR, NULL]} AS st FROM range(5000) r(i)")
+	    .Drain();
+	for (auto column : {"i", "s", "l", "st", "42", "'constant string beyond the inline length'"}) {
+		auto sql = std::string("SELECT count(*)::INTEGER FROM t WHERE cpp_twice(") + column + ") IS DISTINCT FROM [" +
+		           column + ", " + column + "]";
+		INFO(sql);
+		auto result = conn.Execute(sql);
+		auto chunk = result.FetchChunk();
+		REQUIRE(chunk);
+		auto view = chunk.GetVector(0).GetView();
+		REQUIRE(view.Data<int32_t>()[view.SelAt(0)] == 0);
+	}
+
+	// A target of another type is refused.
+	std::vector<LogicalType> types {factory.ParseType("INTEGER"), factory.ParseType("BIGINT")};
+	DataChunk chunk(factory, types);
+	chunk.GetVector(0).SetSize(1);
+	REQUIRE_THROWS_MATCHES(chunk.GetVector(1).CopyFrom(chunk.GetVector(0), nullptr, 1, 0), Exception,
+	                       HasErrorCode(DUCKDB_V2_ERROR_INPUT_INVALID));
+}

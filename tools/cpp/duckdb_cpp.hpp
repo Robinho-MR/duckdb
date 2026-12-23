@@ -3108,6 +3108,15 @@ public:
 	/// @throws InvalidInputException When the source's type does not match the vector's.
 	auto Reference(const Vector &source) -> void;
 
+	/// Copies `count` rows of `source` into this FLAT vector, starting at row `target_offset`, for any type: row `i`
+	/// of the copy is `source` row `rows[i]`, or row `i` when `rows` is null. The vector grows when the copy ends past
+	/// its size, so a LIST's elements can be appended to chunk by chunk.
+	/// @param source A vector of the same logical type, of any layout.
+	/// @param rows Optional. `count` row indices into `source`.
+	/// @param count How many rows to copy.
+	/// @param target_offset The first row written. At most `GetSize()`.
+	auto CopyFrom(const Vector &source, const idx_t *rows, idx_t count, idx_t target_offset) -> void;
+
 	/// Casts every row into `target`, like SQL `CAST`, from this vector's type to the target's. `target` is replaced
 	/// by the result, taking this vector's size; pointers and views taken from it beforehand do not survive this.
 	/// A connection's or callback's factory casts with that client's cast functions and settings, an

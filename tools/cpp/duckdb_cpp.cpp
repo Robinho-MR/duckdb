@@ -2692,6 +2692,10 @@ auto Vector::Reference(const Vector &source) -> void {
 	CheckedAPICall(duckdb_v2_vector_reference, handle(), source.handle());
 }
 
+auto Vector::CopyFrom(const Vector &source, const idx_t *rows, idx_t count, idx_t target_offset) -> void {
+	CheckedAPICall(duckdb_v2_vector_copy, source.handle(), rows, count, handle(), target_offset);
+}
+
 auto Vector::Cast(Factory &factory, Vector &target) const -> void {
 	CheckedAPICall(duckdb_v2_vector_cast, factory.handle(), handle(), target.handle(), DUCKDB_V2_CAST_MODE_NORMAL,
 	               nullptr, nullptr);

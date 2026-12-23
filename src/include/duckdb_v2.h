@@ -10217,6 +10217,43 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vector_reference(duckdb_v2_vector_handle 
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Copies rows of a vector into a window of another vector, for every type, nested types included.
+ *
+ * Row `i` of the copy is row `rows[i]` of `source`, or row `i` when `rows` is NULL, for `i` in `[0, count)`. It is
+ * written to row `target_offset + i` of `target`, with its NULL state. `source` may be of any representation; `target`
+ * must be FLAT and of the same logical type, e.g. the result vector of a callback or the element vector of a LIST
+ * result (`duckdb_v2_vector_get_child()`). Rows of `target` outside the window keep their contents. When the window
+ * ends past the size of `target`, `target` grows to `target_offset + count` rows, reallocating as
+ * `duckdb_v2_vector_set_size()` does, so a function can append to a LIST's elements chunk by chunk. The copied rows
+ * stay valid after `source` is destroyed or written to again.
+ *
+ * This covers what a per-row `duckdb_v2_vector_get_value()` / `duckdb_v2_vector_set_value()` loop would, for every type
+ * in one call: gathering rows through a selection, appending computed rows to a list's elements, or keeping a subset of
+ * them.
+ *
+ * Fails with `ERROR_INPUT_INVALID`, leaving `target` unchanged, when the logical types differ, `target` is not FLAT,
+ * `source` and `target` are the same vector, `target_offset` exceeds the size of `target`, or a row index is not below
+ * the size of `source` (with `rows` NULL: when `count` exceeds it). A `count` of 0 does nothing.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param source The vector to copy rows from. Left unchanged.
+ * @param rows Optional. An array of `count` row indices into `source`, in any order and possibly repeating. NULL copies
+ * the rows `[0, count)`.
+ * @param count The number of rows to copy.
+ * @param target The FLAT vector to write the rows into.
+ * @param target_offset The row of `target` that receives the first copied row. At most the size of `target`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via error_info_destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vector_copy(duckdb_v2_vector_handle source, const idx_t *rows, idx_t count,
+                                                   duckdb_v2_vector_handle target, idx_t target_offset,
+                                                   duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Turns the vector into a CONSTANT vector holding the given value.
  *
  * Afterwards the vector holds a single element that applies to every logical row; write it through
