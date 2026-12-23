@@ -1,5 +1,9 @@
 #include "test_capi_v2.hpp"
 
+#include <atomic>
+#include <cstring>
+#include <string>
+
 // ---------------------------------------------------------------------------
 // V2 vector write API tests.
 //
@@ -210,6 +214,141 @@ TEST_CASE("V2: vector_reference rejects a type mismatch", "[capi_v2][vector_writ
 // ---------------------------------------------------------------------------
 // vector_flatten / vector_make_constant / vector_make_sequence
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// vector_keep_alive
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A single-column chunk of the given type, and its vector.
+struct KeepAliveChunk {
+	EnvFixture env;
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	duckdb_v2_vector_handle vec = nullptr;
+
+	explicit KeepAliveChunk(DUCKDB_V2_LOGICAL_TYPE_ID id) {
+		auto type = MakeType(env.factory, id);
+		duckdb_v2_logical_type_handle types[1] = {type};
+		auto rc = duckdb_v2_data_chunk_create(env.factory, types, 1, &chunk, nullptr);
+		duckdb_v2_logical_type_destroy(&type);
+		REQUIRE(rc == DUCKDB_V2_ERROR_NONE);
+		// a REQUIRE throw in a constructor skips the destructor: destroy before failing
+		auto vec_rc = duckdb_v2_data_chunk_get_vector(chunk, 0, &vec, nullptr);
+		if (vec_rc != DUCKDB_V2_ERROR_NONE) {
+			duckdb_v2_data_chunk_destroy(&chunk);
+		}
+		REQUIRE(vec_rc == DUCKDB_V2_ERROR_NONE);
+	}
+	~KeepAliveChunk() {
+		duckdb_v2_data_chunk_destroy(&chunk);
+	}
+};
+
+// Owns a payload the vector's strings point into, and counts how often it is destroyed.
+struct KeptPayload {
+	std::atomic<idx_t> *destroyed;
+	std::string bytes;
+};
+
+void DestroyKeptPayload(void *data) {
+	auto payload = static_cast<KeptPayload *>(data);
+	(*payload->destroyed)++;
+	delete payload;
+}
+
+void CountDestroy(void *data) {
+	(*static_cast<std::atomic<idx_t> *>(data))++;
+}
+
+// Points row 0 of a VARCHAR vector at the payload, without copying it into the arena.
+void PlaceReferenced(duckdb_v2_vector_handle vec, std::string &bytes) {
+	REQUIRE(duckdb_v2_vector_set_size(vec, 1, nullptr) == DUCKDB_V2_ERROR_NONE);
+	void *raw = nullptr;
+	REQUIRE(duckdb_v2_vector_get_data_mutable(vec, &raw, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_bytes storage {};
+	storage.value.pointer.length = static_cast<uint32_t>(bytes.size());
+	storage.value.pointer.ptr = &bytes[0];
+	std::memcpy(storage.value.pointer.prefix, bytes.data(), 4);
+	static_cast<duckdb_v2_bytes *>(raw)[0] = storage;
+}
+
+std::string ReadRow0(duckdb_v2_vector_handle vec) {
+	duckdb_v2_vector_view view {};
+	REQUIRE(duckdb_v2_vector_get_view(vec, &view, nullptr) == DUCKDB_V2_ERROR_NONE);
+	return std::string(Convert(static_cast<const duckdb_v2_varchar_t *>(view.data)[0]));
+}
+
+} // namespace
+
+TEST_CASE("V2: vector_keep_alive destroys once, with the vector", "[capi_v2][vector_write]") {
+	std::atomic<idx_t> destroyed {0};
+	{
+		KeepAliveChunk fixture(DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+		auto payload = new KeptPayload {&destroyed, std::string(100, 'k')};
+		PlaceReferenced(fixture.vec, payload->bytes);
+		REQUIRE(duckdb_v2_vector_keep_alive(fixture.vec, payload, DestroyKeptPayload, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(ReadRow0(fixture.vec) == std::string(100, 'k'));
+		REQUIRE(destroyed == 0);
+	}
+	REQUIRE(destroyed == 1);
+}
+
+TEST_CASE("V2: vector_keep_alive outlives the vector while a reference holds its strings", "[capi_v2][vector_write]") {
+	std::atomic<idx_t> destroyed {0};
+	{
+		KeepAliveChunk holder(DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+		{
+			KeepAliveChunk producer(DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+			auto payload = new KeptPayload {&destroyed, std::string(64, 'r')};
+			PlaceReferenced(producer.vec, payload->bytes);
+			REQUIRE(duckdb_v2_vector_keep_alive(producer.vec, payload, DestroyKeptPayload, nullptr) ==
+			        DUCKDB_V2_ERROR_NONE);
+			REQUIRE(duckdb_v2_vector_reference(holder.vec, producer.vec, nullptr) == DUCKDB_V2_ERROR_NONE);
+		}
+		// the producer is gone, its strings are not
+		REQUIRE(destroyed == 0);
+		REQUIRE(ReadRow0(holder.vec) == std::string(64, 'r'));
+	}
+	REQUIRE(destroyed == 1);
+}
+
+TEST_CASE("V2: vector_keep_alive adds one keep-alive per call", "[capi_v2][vector_write]") {
+	std::atomic<idx_t> destroyed {0};
+	{
+		KeepAliveChunk fixture(DUCKDB_V2_LOGICAL_TYPE_ID_BLOB);
+		for (idx_t i = 0; i < 3; i++) {
+			REQUIRE(duckdb_v2_vector_keep_alive(fixture.vec, &destroyed, CountDestroy, nullptr) ==
+			        DUCKDB_V2_ERROR_NONE);
+		}
+		REQUIRE(destroyed == 0);
+	}
+	REQUIRE(destroyed == 3);
+}
+
+TEST_CASE("V2: vector_keep_alive failures destroy the data before returning", "[capi_v2][vector_write]") {
+	std::atomic<idx_t> destroyed {0};
+	SECTION("a vector that is not string-backed") {
+		KeepAliveChunk fixture(DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
+		duckdb_v2_error_info_handle err = nullptr;
+		REQUIRE(duckdb_v2_vector_keep_alive(fixture.vec, &destroyed, CountDestroy, &err) ==
+		        DUCKDB_V2_ERROR_INPUT_INVALID);
+		REQUIRE(err != nullptr);
+		duckdb_v2_error_info_destroy(&err);
+		REQUIRE(destroyed == 1);
+	}
+	SECTION("a NULL vector") {
+		REQUIRE(duckdb_v2_vector_keep_alive(nullptr, &destroyed, CountDestroy, nullptr) ==
+		        DUCKDB_V2_ERROR_INPUT_INVALID);
+		REQUIRE(destroyed == 1);
+	}
+}
+
+TEST_CASE("V2: vector_keep_alive refuses a NULL destroy", "[capi_v2][vector_write]") {
+	KeepAliveChunk fixture(DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+	idx_t data = 0;
+	REQUIRE(duckdb_v2_vector_keep_alive(fixture.vec, &data, nullptr, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+}
 
 TEST_CASE("V2: vector_make_constant from value", "[capi_v2][vector_write]") {
 	EnvFixture fx;

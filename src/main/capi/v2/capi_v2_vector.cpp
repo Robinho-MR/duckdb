@@ -8,6 +8,7 @@
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/common/vector/map_vector.hpp"
+#include "duckdb/common/vector/string_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/common/vector/union_vector.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
@@ -43,6 +44,23 @@ DUCKDB_V2_VECTOR_TYPE MapVectorType(VectorType vt) {
 		return DUCKDB_V2_VECTOR_TYPE_OTHER;
 	}
 }
+
+//! Calls the destroy callback of a keep-alive once, when the string storage that holds it is released
+class KeepAliveHolder final : public AuxiliaryDataHolder {
+public:
+	KeepAliveHolder(void *data, duckdb_v2_vector_keep_alive_destroy_callback_fn destroy)
+	    : data(data), destroy(destroy) {
+	}
+	~KeepAliveHolder() override {
+		destroy(data);
+	}
+	KeepAliveHolder(const KeepAliveHolder &) = delete;
+	KeepAliveHolder &operator=(const KeepAliveHolder &) = delete;
+
+private:
+	void *data;
+	duckdb_v2_vector_keep_alive_destroy_callback_fn destroy;
+};
 
 } // anonymous namespace
 } // namespace duckdb::capiv2
@@ -311,6 +329,38 @@ DUCKDB_V2_ERROR duckdb_v2_vector_get_data_mutable(duckdb_v2_vector_handle vector
 // ---------------------------------------------------------------------------
 // Vector type setup
 // ---------------------------------------------------------------------------
+
+DUCKDB_V2_ERROR duckdb_v2_vector_keep_alive(duckdb_v2_vector_handle vector, void *data,
+                                            duckdb_v2_vector_keep_alive_destroy_callback_fn destroy,
+                                            duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(destroy);
+	return WithErrorHandler(err, [&]() {
+		// owns data from here on: every failure below runs destroy before returning
+		duckdb::unique_ptr<KeepAliveHolder> holder;
+		try {
+			holder = duckdb::make_uniq<KeepAliveHolder>(data, destroy);
+		} catch (...) {
+			destroy(data);
+			throw;
+		}
+		if (!vector) {
+			throw duckdb::InvalidInputException("duckdb_v2_vector_keep_alive: vector cannot be NULL");
+		}
+		auto &vec = *Convert(vector);
+		if (vec.GetType().InternalType() != duckdb::PhysicalType::VARCHAR) {
+			throw duckdb::InvalidInputException("duckdb_v2_vector_keep_alive: vector is not a string/blob-backed type");
+		}
+		auto vector_type = vec.GetVectorType();
+		if (vector_type != duckdb::VectorType::FLAT_VECTOR && vector_type != duckdb::VectorType::CONSTANT_VECTOR) {
+			throw duckdb::InvalidInputException("duckdb_v2_vector_keep_alive: vector is neither FLAT nor CONSTANT");
+		}
+		if (vec.GetBufferRef() && vec.Buffer().GetBufferType() != duckdb::VectorBufferType::STRING_BUFFER) {
+			throw duckdb::InvalidInputException("duckdb_v2_vector_keep_alive: vector has no string storage of its own");
+		}
+		duckdb::StringVector::GetStringBuffer(vec);
+		duckdb::StringVector::AddAuxiliaryData(vec, std::move(holder));
+	});
+}
 
 DUCKDB_V2_ERROR duckdb_v2_vector_make_constant(duckdb_v2_vector_handle vector, duckdb_v2_value_handle value,
                                                idx_t count, duckdb_v2_error_info_handle *err) {
