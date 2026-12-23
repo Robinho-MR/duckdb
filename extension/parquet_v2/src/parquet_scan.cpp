@@ -292,9 +292,6 @@ struct ParquetReaderFilterState {
 	//! The index of the predicate in the global state
 	idx_t index;
 	vector<idx_t> positions;
-	//! The rows it was evaluated on, and those it kept, which order the predicates
-	idx_t evaluated = 0;
-	idx_t kept = 0;
 };
 
 struct ParquetScanLocalState {
@@ -340,10 +337,9 @@ struct ParquetScanLocalState {
 	vector<bool> filter_columns_read;
 	//! Per predicate of the global state: whether it ever ruled out every row of a vector
 	vector<bool> eliminated_all;
-	//! The predicates the scan evaluates, created on the first vector, in the order they are evaluated
+	//! The predicates the scan evaluates, created on the first vector, in the order the engine gives them
 	vector<ParquetReaderFilterState> filters;
 	bool filters_created = false;
-	idx_t vectors_filtered = 0;
 	//! The rows of the vector the predicates kept
 	vector<uint32_t> selection;
 	//! Whether each column of the output chunk was read for the current vector
@@ -1372,20 +1368,6 @@ void CreateReaderFilters(TableFunction::ExecInput &input, ParquetScanGlobalState
 	local.selection.resize(STANDARD_VECTOR_SIZE);
 }
 
-//! Puts the predicates that keep the fewest rows first, every few vectors
-void OrderReaderFilters(ParquetScanLocalState &local) {
-	static constexpr idx_t REORDER_INTERVAL = 16;
-	if (local.filters.size() < 2 || ++local.vectors_filtered % REORDER_INTERVAL != 0) {
-		return;
-	}
-	std::stable_sort(local.filters.begin(), local.filters.end(),
-	                 [](const ParquetReaderFilterState &a, const ParquetReaderFilterState &b) {
-		                 // kept / evaluated, compared without dividing
-		                 return static_cast<double>(a.kept) * static_cast<double>(b.evaluated) <
-		                        static_cast<double>(b.kept) * static_cast<double>(a.evaluated);
-	                 });
-}
-
 void ParquetScanExec(TableFunction::ExecInput &input) {
 	auto &global = input.GetGlobalState<ParquetScanGlobalState>();
 	auto &local = input.GetLocalState<ParquetScanLocalState>();
@@ -1461,12 +1443,9 @@ void ParquetScanExec(TableFunction::ExecInput &input) {
 			if (!filter.executor) {
 				continue;
 			}
-			const auto evaluated = kept;
 			const bool first_evaluated = kept == count;
 			kept = filter.executor->Select(chunk, first_evaluated ? nullptr : local.selection.data(), kept,
 			                               local.selection.data());
-			filter.evaluated += evaluated;
-			filter.kept += kept;
 			if (kept == 0) {
 				local.eliminated_all[filter.index] = true;
 			}
@@ -1498,9 +1477,6 @@ void ParquetScanExec(TableFunction::ExecInput &input) {
 			// the column readers hold on to the heads they read from until the next row group begins
 			local.heads.reset();
 			FinishRowGroup(input.GetContext(), global, local);
-		}
-		if (filtered) {
-			OrderReaderFilters(local);
 		}
 		if (kept == count) {
 			return;
