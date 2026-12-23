@@ -868,7 +868,7 @@ class CV2AggregateFunction {
 public:
 	explicit CV2AggregateFunction(DatabaseInstance &db) : db(db) {
 		// The callbacks' error slots make failure part of the API contract, so the function defaults to fallible:
-		// a non-fallible function turns any execution error reported through the slot into an internal error.
+		// an infallible call site must never report an error, as the engine may compute it on rows it would skip.
 		properties.SetFallible();
 	}
 
