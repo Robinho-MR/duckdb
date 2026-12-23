@@ -646,12 +646,18 @@ StatsFields TransformParquetStatistics(Factory &factory, const ParquetColumnSche
 		    PickStringBound(bounds.min_value, bounds.min, use_deprecated, is_varchar, bounds.is_min_value_exact);
 		auto &max =
 		    PickStringBound(bounds.max_value, bounds.max, use_deprecated, is_varchar, bounds.is_max_value_exact);
-		// the bounds are taken as the bytes they are
+		// the bounds are taken as the bytes they are, and are truncated prefixes unless the file says otherwise
 		if (min) {
 			result.emplace_back("min", Value::Create(factory, blob_t(*min)));
+			if (bounds.is_min_value_exact) {
+				result.emplace_back("min_exact", Value::Create(factory, true));
+			}
 		}
 		if (max) {
 			result.emplace_back("max", Value::Create(factory, blob_t(*max)));
+			if (bounds.is_max_value_exact) {
+				result.emplace_back("max_exact", Value::Create(factory, true));
+			}
 		}
 		break;
 	}
@@ -1292,15 +1298,41 @@ static std::optional<std::optional<cxx::Stats>> TryMergeNumericFileStats(Factory
 	}
 }
 
-//! Whether a string upper bound is above another as the engine merges them: the bounds are taken as possibly truncated
-//! prefixes, so a bound that is a prefix of another bounds its extensions too
-static bool StringMaxIsAbove(const string &bound, const string &other) {
+//! Compares string upper bounds as the engine merges them: a truncated bound stands for its prefix followed by 0xFF
+//! bytes without end, as it bounds every extension of the prefix, an exact one for itself. Bounds that compare equal
+//! with different bytes or exactness are merged by rules this order does not describe
+static int CompareStringMax(const string &bound, bool bound_exact, const string &other, bool other_exact) {
 	const auto common = std::min(bound.size(), other.size());
 	const auto comparison = common == 0 ? 0 : memcmp(bound.data(), other.data(), common);
 	if (comparison != 0) {
-		return comparison > 0;
+		return comparison > 0 ? 1 : -1;
 	}
-	return bound.size() < other.size();
+	if (bound.size() == other.size()) {
+		if (bound_exact == other_exact) {
+			return 0;
+		}
+		return bound_exact ? -1 : 1;
+	}
+	const bool bound_shorter = bound.size() < other.size();
+	auto &shorter = bound_shorter ? bound : other;
+	auto &longer = bound_shorter ? other : bound;
+	const bool shorter_exact = bound_shorter ? bound_exact : other_exact;
+	const bool longer_exact = bound_shorter ? other_exact : bound_exact;
+	// > 0: the shorter bound is above the longer one
+	int shorter_vs_longer;
+	if (shorter_exact) {
+		shorter_vs_longer = -1;
+	} else {
+		bool rest_all_ff = true;
+		for (idx_t i = shorter.size(); i < longer.size(); i++) {
+			if (static_cast<uint8_t>(longer[i]) != 0xFF) {
+				rest_all_ff = false;
+				break;
+			}
+		}
+		shorter_vs_longer = rest_all_ff && !longer_exact ? 0 : 1;
+	}
+	return bound_shorter ? shorter_vs_longer : -shorter_vs_longer;
 }
 
 //! What merging the statistics of every row group of a VARCHAR or BLOB leaf column would give, from the row groups with
@@ -1325,6 +1357,8 @@ static std::optional<std::optional<cxx::Stats>> TryMergeStringFileStats(Factory 
 	std::optional<idx_t> max_group;
 	string min_value;
 	string max_value;
+	bool min_exact = false;
+	bool max_exact = false;
 	bool can_have_null = false;
 	auto &row_groups = metadata.row_groups;
 	for (idx_t g = 0; g < row_groups.size(); g++) {
@@ -1355,14 +1389,26 @@ static std::optional<std::optional<cxx::Stats>> TryMergeStringFileStats(Factory 
 		}
 		// a row group states it has no NULL only with a NULL count of 0
 		can_have_null = can_have_null || !bounds.null_count || *bounds.null_count != 0;
-		// the first row group that holds the bound wins, as the merge keeps the bound it has on a tie
-		if (!min_group || min->compare(min_value) < 0) {
+		// the first row group that holds the bound wins, as the merge keeps the bound it has on a tie; a tie of bounds
+		// that differ in exactness makes the merged bound truncated: left to the general path
+		const auto min_comparison = min_group ? min->compare(min_value) : -1;
+		if (min_comparison == 0 && bounds.is_min_value_exact != min_exact) {
+			return std::nullopt;
+		}
+		if (min_comparison < 0) {
 			min_group = g;
 			min_value = *min;
+			min_exact = bounds.is_min_value_exact;
 		}
-		if (!max_group || StringMaxIsAbove(*max, max_value)) {
+		const auto max_comparison =
+		    max_group ? CompareStringMax(*max, bounds.is_max_value_exact, max_value, max_exact) : 1;
+		if (max_comparison == 0 && (*max != max_value || bounds.is_max_value_exact != max_exact)) {
+			return std::nullopt;
+		}
+		if (max_comparison > 0) {
 			max_group = g;
 			max_value = *max;
+			max_exact = bounds.is_max_value_exact;
 		}
 	}
 	if (!min_group) {

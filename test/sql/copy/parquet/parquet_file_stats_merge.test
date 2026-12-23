@@ -150,6 +150,12 @@ SELECT stats(s_empty).min::VARCHAR, stats(b).min::VARCHAR FROM merged_str LIMIT 
 ----
 (empty)	k0
 
+# the file marks its bounds exact, so a bound that is a prefix of another one does not hide it
+query III
+SELECT stats(s_empty).max::VARCHAR, stats(b).max::VARCHAR, stats(s_null_group).max::VARCHAR FROM merged_str LIMIT 1;
+----
+x9999	k9999	s9999
+
 query IIII
 SELECT stats(sm).min::VARCHAR, stats(sm).max::VARCHAR, stats(ti).min::VARCHAR, stats(ti).max::VARCHAR FROM merged_str LIMIT 1;
 ----
