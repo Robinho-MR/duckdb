@@ -14080,7 +14080,13 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_custom_option_set_user_data(duckdb_v2_cus
  * The callback is invoked whenever the option is set or reset, from SQL as from `duckdb_v2_config_set_option_value()`,
  * after the new value is cast to the option's type and before it is stored. It may replace the value with
  * `duckdb_v2_custom_option_update_set_value()`, or refuse it by reporting an error. It is not invoked for the default
- * value at registration, nor for a value given to the instance at startup. The callback must not write options itself.
+ * value at registration, nor for a value given to the instance at startup.
+ *
+ * The callback may write other options through the config of its context (`duckdb_v2_context_get_config()`), e.g. so
+ * that a deprecated alias also sets the option that replaces it. Such a write runs the update callback of the written
+ * option, and an error it reports refuses the update. A write is not undone when the update is refused later, so write
+ * only once the update is known to succeed. The callback must not write its own option: that invokes it again, and the
+ * behaviour is undefined.
  *
  * history:
  * - unstable: v2.0.0
