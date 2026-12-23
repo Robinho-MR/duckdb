@@ -91,8 +91,14 @@ void ListAggregateBind(ScalarFunction::BindInput &input) {
 
 void ListAggregateInit(ScalarFunction::InitInput &input) {
 	auto &data = input.GetBindData<ListAggregateData>();
-	if (data.aggregate) {
+	if (!data.aggregate) {
+		return;
+	}
+	// an index maintains its keys without a client context
+	if (input.HasContext()) {
 		input.SetInitData<BoundExpressionExecutor>(*data.aggregate, input.GetContext());
+	} else {
+		input.SetInitData<BoundExpressionExecutor>(*data.aggregate);
 	}
 }
 
