@@ -21225,11 +21225,12 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_lambda_get_arg_count(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
- * Returns the type of an argument of the call: LAMBDA for the lambda, SQLNULL for a NULL literal, and UNKNOWN for an
- * unresolved parameter of a prepared statement. The types are those of the arguments as the caller passed them, or,
- * when the call is bound again, as they were cast to the parameter types: the callback must set the same parameter
- * types for both, e.g. for an ARRAY and the LIST it casts to. Fails with `ERROR_INPUT_INVALID` when the index is out of
- * range. The returned type is owned by the caller and must be destroyed via `duckdb_v2_logical_type_destroy()`.
+ * Returns the type of an argument of the call: LAMBDA for the lambda, and SQLNULL for a NULL literal. A call with an
+ * unresolved parameter of a prepared statement is bound again once the parameter is known, without calling the callback
+ * before. The types are those of the arguments as the caller passed them, or, when the call is bound again, as they
+ * were cast to the parameter types: the callback must set the same parameter types for both, e.g. for an ARRAY and the
+ * LIST it casts to. Fails with `ERROR_INPUT_INVALID` when the index is out of range. The returned type is owned by the
+ * caller and must be destroyed via `duckdb_v2_logical_type_destroy()`.
  *
  * history:
  * - unstable: v2.1.0
