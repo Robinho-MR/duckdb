@@ -80,7 +80,9 @@ public:
 		return result;
 	}
 	unique_ptr<CV2BoundExpression> Copy() const {
-		return make_uniq<CV2BoundExpression>(parameter_types, capture_types, expression->Copy());
+		auto result = make_uniq<CV2BoundExpression>(parameter_types, capture_types, expression->Copy());
+		result->db = db;
+		return result;
 	}
 	bool Equals(const CV2BoundExpression &other) const {
 		return parameter_types == other.parameter_types && capture_types == other.capture_types &&
@@ -94,6 +96,8 @@ public:
 	vector<LogicalType> parameter_types;
 	vector<LogicalType> capture_types;
 	unique_ptr<Expression> expression;
+	//! The database an aggregate was bound in, which runs it when no client context is at hand
+	weak_ptr<DatabaseInstance> db;
 };
 
 inline auto Convert(duckdb_v2_bound_expression_handle expression) -> CV2BoundExpression * {

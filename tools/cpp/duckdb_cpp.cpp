@@ -3876,6 +3876,10 @@ BoundExpressionExecutor::BoundExpressionExecutor(const BoundExpression &expressi
     : detail::Handle<BoundExpressionExecutor>(CreateBoundExpressionExecutor(expression.handle(), context.handle())) {
 }
 
+BoundExpressionExecutor::BoundExpressionExecutor(const BoundExpression &expression)
+    : detail::Handle<BoundExpressionExecutor>(CreateBoundExpressionExecutor(expression.handle(), nullptr)) {
+}
+
 BoundExpressionExecutor::~BoundExpressionExecutor() {
 	auto _h = handle();
 	duckdb_v2_bound_expression_executor_destroy(&_h);
