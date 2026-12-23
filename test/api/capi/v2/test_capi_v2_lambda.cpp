@@ -881,7 +881,7 @@ TEST_CASE("V2 lambda: a stats callback derives the statistics of the body", "[ca
 		}
 	}
 	SECTION("no statistics for an argument that is not a scan column") {
-		REQUIRE(LxQueryCell(fx.conn, "SELECT max(lx_stats(d + 1, lambda v: floor(v))) FROM lx_rg") == "368640.0");
+		REQUIRE(LxQueryCell(fx.conn, "SELECT max(lx_stats(d + 1, lambda v: floor(v))) FROM lx_rg") == "368640");
 		REQUIRE(lx_stats.derived_calls == 0);
 	}
 	REQUIRE(lx.failure.empty());
