@@ -1,7 +1,6 @@
 #include "duckdb/function/function_list.hpp"
 
 #include "duckdb/function/aggregate/distributive_functions.hpp"
-#include "duckdb/function/aggregate/algebraic_functions.hpp"
 #include "duckdb/function/aggregate/holistic_functions.hpp"
 #include "duckdb/function/aggregate/nested_functions.hpp"
 #include "duckdb/function/scalar/blob_functions.hpp"
@@ -166,7 +165,6 @@ static const StaticFunctionDefinition function[] = {
 	DUCKDB_SCALAR_FUNCTION_ALIAS(ArrayUniqueFun),
 	DUCKDB_SCALAR_FUNCTION_ALIAS(ArrayWhereFun),
 	DUCKDB_SCALAR_FUNCTION_ALIAS(ArrayZipFun),
-	DUCKDB_AGGREGATE_FUNCTION_SET(AvgFun),
 	DUCKDB_SCALAR_FUNCTION_SET(BitLengthFun),
 	DUCKDB_SCALAR_FUNCTION_SET_ALIAS(CharLengthFun),
 	DUCKDB_SCALAR_FUNCTION_SET_ALIAS(CharacterLengthFun),
@@ -248,7 +246,6 @@ static const StaticFunctionDefinition function[] = {
 	DUCKDB_AGGREGATE_FUNCTION_SET(MaxFun),
 	DUCKDB_SCALAR_FUNCTION_SET(MD5Fun),
 	DUCKDB_SCALAR_FUNCTION_SET(MD5NumberFun),
-	DUCKDB_AGGREGATE_FUNCTION_SET_ALIAS(MeanFun),
 	DUCKDB_AGGREGATE_FUNCTION_SET(MinFun),
 	DUCKDB_SCALAR_FUNCTION_SET_ALIAS(ModFun),
 	DUCKDB_AGGREGATE_FUNCTION_SET(ModeFun),

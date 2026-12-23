@@ -1,4 +1,4 @@
-#include "duckdb/function/aggregate/algebraic_functions.hpp"
+#include "core_functions/aggregate/algebraic_functions.hpp"
 #include "duckdb/function/aggregate/sum_helpers.hpp"
 #include "duckdb/common/bignum.hpp"
 #include "duckdb/common/types/decimal_helper.hpp"

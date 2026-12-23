@@ -1,5 +1,13 @@
 [
     {
+        "name": "avg",
+        "parameters": "x",
+        "description": "Calculates the average value for all tuples in x.",
+        "example": "SUM(x) / COUNT(*)",
+        "type": "aggregate_function_set",
+        "aliases": ["mean"]
+    },
+    {
         "name": "corr",
         "parameters": "y,x",
         "description": "Returns the correlation coefficient for non-NULL pairs in a group.",

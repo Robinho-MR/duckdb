@@ -15,6 +15,22 @@
 
 namespace duckdb {
 
+struct AvgFun {
+	static constexpr const char *Name = "avg";
+	static constexpr const char *Parameters = "x";
+	static constexpr const char *Description = "Calculates the average value for all tuples in x.";
+	static constexpr const char *Example = "SUM(x) / COUNT(*)";
+	static constexpr const char *Categories = "";
+
+	static AggregateFunctionSet GetFunctions();
+};
+
+struct MeanFun {
+	using ALIAS = AvgFun;
+
+	static constexpr const char *Name = "mean";
+};
+
 struct CorrFun {
 	static constexpr const char *Name = "corr";
 	static constexpr const char *Parameters = "y,x";
