@@ -911,8 +911,8 @@ functions:
       sum whose accumulator can only overflow for the widest input type, declares itself fallible at registration and
       `FUNCTION_PROPERTY_FALLIBILITY_INFALLIBLE` for the call sites that cannot fail, or the other way around. Some
       rewrites, e.g. pushing a partial aggregate below a join, apply only to infallible aggregates. A call site declared
-      infallible that reports an error through a callback's error slot raises an internal error instead. Any other key,
-      or a value that does not belong to the key, results in an error.
+      infallible must never report an error: the engine may compute it on rows the query would otherwise skip. Any other
+      key, or a value that does not belong to the key, results in an error.
     parameters:
       info:
         type: aggregate_function_bind_info
@@ -1955,8 +1955,8 @@ functions:
       out, e.g. when the bounds of the argument times the number of rows fit the accumulator, and
       `FUNCTION_PROPERTY_FALLIBILITY_FALLIBLE` otherwise. The engine may compute the statistics of a call site more than
       once; the value of the latest run applies. It takes effect only when the callback succeeds. A call site declared
-      infallible that reports an error through a callback's error slot raises an internal error instead. Any other key,
-      or a value that does not belong to the key, results in an error.
+      infallible must never report an error: the engine may compute it on rows the query would otherwise skip. Any other
+      key, or a value that does not belong to the key, results in an error.
     parameters:
       info:
         type: aggregate_function_stats_info
