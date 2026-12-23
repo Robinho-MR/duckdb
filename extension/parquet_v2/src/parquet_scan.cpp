@@ -285,6 +285,8 @@ struct ParquetScanGlobalState {
 	vector<ParquetReaderFilter> reader_filters;
 	//! The coalesced reads of the bloom filters of the row groups
 	ParquetBloomFilterReads bloom_reads;
+	//! Whether the first read-ahead put every bloom filter read on the I/O pool
+	std::atomic<bool> bloom_reads_scheduled {false};
 };
 
 //! How a thread evaluates a predicate the scan took over
@@ -1058,6 +1060,36 @@ void PlanReadHeads(Context &context, const ParquetScanBindData &bind_data, Parqu
 	local.heads = std::move(heads);
 }
 
+//! Puts the reads of the bloom filters on the I/O pool together, as the C++ reader fetches them: a claimed row group
+//! would otherwise wait for the read that holds its bloom filter while the others stay idle
+void ScheduleBloomFilterReads(TableFunction::ScheduleIOInput &input, ParquetScanGlobalState &global) {
+	if (!global.bloom_reads.enabled || global.bloom_reads_scheduled.exchange(true)) {
+		return;
+	}
+	vector<std::shared_ptr<ParquetReadHead>> heads;
+	{
+		std::lock_guard<std::mutex> guard(global.bloom_reads.lock);
+		for (auto &predicate : global.bloom_reads.planned) {
+			for (auto &entry : predicate.second) {
+				if (std::find(heads.begin(), heads.end(), entry.second) == heads.end()) {
+					heads.push_back(entry.second);
+				}
+			}
+		}
+	}
+	if (heads.size() <= 1) {
+		// a single read is made by the row group that needs it first
+		return;
+	}
+	auto file = global.file;
+	for (auto &head : heads) {
+		if (file->GetHandle().GetCacheState(head->offset, head->size).fully_cached) {
+			continue;
+		}
+		input.AddTask([head, file]() { head->Fetch(file->GetHandle(), file->GetFileSize(), 0); }, head->size);
+	}
+}
+
 //! Reads the read heads of the claimed row group ahead of its scan: on the I/O pool, or right here for the bytes the
 //! external file cache holds already
 void ParquetScanScheduleIO(TableFunction::ScheduleIOInput &input) {
@@ -1066,6 +1098,7 @@ void ParquetScanScheduleIO(TableFunction::ScheduleIOInput &input) {
 	if (local.rows_left == 0 || !global.prefetch.enabled) {
 		return;
 	}
+	ScheduleBloomFilterReads(input, global);
 	PlanReadHeads(input.GetContext(), input.GetBindData<ParquetScanBindData>(), global, local);
 	if (!local.heads) {
 		return;
