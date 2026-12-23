@@ -2357,6 +2357,15 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_expression_executor_select)
 	(duckdb_v2_expression_executor_handle executor, duckdb_v2_data_chunk_handle input, const duckdb_v2_sel_t *sel_in,
 	 idx_t count_in, duckdb_v2_sel_t *sel_out, idx_t *count_out, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vector_dictionary_create)
+	(duckdb_v2_factory_handle factory, duckdb_v2_logical_type_handle type, idx_t size,
+	 duckdb_v2_vector_dictionary_handle *dictionary, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR (*duckdb_v2_vector_dictionary_destroy)(duckdb_v2_vector_dictionary_handle *dictionary);
+	DUCKDB_V2_ERROR(*duckdb_v2_vector_dictionary_get_vector)
+	(duckdb_v2_vector_dictionary_handle dictionary, duckdb_v2_vector_handle *vector, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vector_set_dictionary)
+	(duckdb_v2_vector_handle vector, duckdb_v2_vector_dictionary_handle dictionary, const duckdb_v2_sel_t *indices,
+	 idx_t count, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5352,6 +5361,16 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_expression_executor_select duckdb_ext_api.duckdb_v2_expression_executor_select
+#define duckdb_v2_vector_dictionary_create duckdb_ext_api.duckdb_v2_vector_dictionary_create
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vector_dictionary_destroy duckdb_ext_api.duckdb_v2_vector_dictionary_destroy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vector_dictionary_get_vector duckdb_ext_api.duckdb_v2_vector_dictionary_get_vector
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vector_set_dictionary duckdb_ext_api.duckdb_v2_vector_set_dictionary
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

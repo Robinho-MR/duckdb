@@ -29,6 +29,7 @@
 #include "duckdb/main/db_instance_cache.hpp"
 #include "duckdb/common/open_file_info.hpp"
 
+#include <atomic>
 #include <cerrno>
 #include <deque>
 
@@ -744,6 +745,23 @@ inline auto Convert(duckdb_v2_vector_handle vec) -> CV2Vector * {
 
 inline auto Convert(CV2Vector *vec) -> duckdb_v2_vector_handle {
 	return reinterpret_cast<duckdb_v2_vector_handle>(vec);
+}
+
+//! The values vectors refer to by index (see duckdb_v2_vector_set_dictionary): a reusable dictionary entry, whose id
+//! the vectors made from it share, sealed against writes once a vector refers to it
+struct CV2VectorDictionary {
+	explicit CV2VectorDictionary(buffer_ptr<DictionaryEntry> entry_p) : entry(std::move(entry_p)) {
+	}
+	buffer_ptr<DictionaryEntry> entry;
+	std::atomic<bool> sealed {false};
+};
+
+inline auto Convert(duckdb_v2_vector_dictionary_handle dictionary) -> CV2VectorDictionary * {
+	return reinterpret_cast<CV2VectorDictionary *>(dictionary);
+}
+
+inline auto Convert(CV2VectorDictionary *dictionary) -> duckdb_v2_vector_dictionary_handle {
+	return reinterpret_cast<duckdb_v2_vector_dictionary_handle>(dictionary);
 }
 
 struct CV2Schema {

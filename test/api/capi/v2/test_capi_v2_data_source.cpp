@@ -1,7 +1,9 @@
 #include "test_capi_v2.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <string>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // V2 data source tests: a data source holds the callbacks that scan a source of
@@ -888,6 +890,248 @@ TEST_CASE("V2 data source: invalid result and task arguments", "[capi_v2][data_s
 	REQUIRE(ds_task_probe.task_data_destroyed == 1);
 	REQUIRE(duckdb_v2_data_source_exec_set_result(nullptr, DUCKDB_V2_DATA_SOURCE_RESULT_FINISHED, nullptr) !=
 	        DUCKDB_V2_ERROR_NONE);
+}
+
+// ===========================================================================
+// Dictionaries: vectors that refer to shared values by index
+// ===========================================================================
+
+namespace {
+
+// ds_dict(): DICT_ROWS VARCHAR rows, row i holding value i % 3 of one dictionary ['apple', 'banana', NULL] that every
+// output chunk refers to
+constexpr int64_t DICT_ROWS = 6000;
+
+struct DsDictProbe {
+	DUCKDB_V2_ERROR sealed_rc = DUCKDB_V2_ERROR_NONE;
+	DUCKDB_V2_VECTOR_TYPE produced_type = DUCKDB_V2_VECTOR_TYPE_FLAT;
+	bool view_has_sel = false;
+};
+DsDictProbe ds_dict_probe;
+
+struct DsDictGlobal {
+	duckdb_v2_vector_dictionary_handle dictionary = nullptr;
+	int64_t position = 0;
+	bool first_chunk = true;
+};
+
+void DsDeleteDictGlobal(void *ptr) {
+	auto global = static_cast<DsDictGlobal *>(ptr);
+	duckdb_v2_vector_dictionary_destroy(&global->dictionary);
+	delete global;
+}
+
+void DsDictBindCb(duckdb_v2_function_bind_info_handle, duckdb_v2_table_function_bind_info_handle result,
+                  duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_factory_handle factory = nullptr;
+	duckdb_v2_context_get_factory(context, &factory, nullptr);
+	auto varchar = MakeType(factory, DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+	std::string_view column = "s";
+	duckdb_v2_table_function_bind_add_result_column(result, column.data(), column.size(), varchar, err);
+	duckdb_v2_logical_type_destroy(&varchar);
+}
+
+//! Writes ['apple', 'banana', NULL] into a new dictionary
+DUCKDB_V2_ERROR DsFillDictionary(duckdb_v2_factory_handle factory, duckdb_v2_vector_dictionary_handle *dictionary,
+                                 duckdb_v2_error_info_handle *err) {
+	auto varchar = MakeType(factory, DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+	auto rc = duckdb_v2_vector_dictionary_create(factory, varchar, 3, dictionary, err);
+	duckdb_v2_logical_type_destroy(&varchar);
+	if (rc != DUCKDB_V2_ERROR_NONE) {
+		return rc;
+	}
+	duckdb_v2_vector_handle values = nullptr;
+	if ((rc = duckdb_v2_vector_dictionary_get_vector(*dictionary, &values, err)) != DUCKDB_V2_ERROR_NONE) {
+		return rc;
+	}
+	const char *texts[] = {"apple", "banana"};
+	for (idx_t i = 0; i < 2; i++) {
+		auto value = MakeVarcharValue(factory, texts[i]);
+		rc = duckdb_v2_vector_set_value(values, i, value, err);
+		duckdb_v2_value_destroy(&value);
+		if (rc != DUCKDB_V2_ERROR_NONE) {
+			return rc;
+		}
+	}
+	uint64_t *validity = nullptr;
+	if ((rc = duckdb_v2_vector_flat_get_validity_mutable(values, &validity, err)) != DUCKDB_V2_ERROR_NONE) {
+		return rc;
+	}
+	validity[0] &= ~(uint64_t(1) << 2);
+	return DUCKDB_V2_ERROR_NONE;
+}
+
+void DsDictInitGlobalCb(duckdb_v2_data_source_init_global_info_handle info, duckdb_v2_context_handle context,
+                        duckdb_v2_error_info_handle *err) {
+	duckdb_v2_factory_handle factory = nullptr;
+	duckdb_v2_context_get_factory(context, &factory, nullptr);
+	auto global = new DsDictGlobal();
+	if (DsFillDictionary(factory, &global->dictionary, err) != DUCKDB_V2_ERROR_NONE) {
+		DsDeleteDictGlobal(global);
+		return;
+	}
+	duckdb_v2_opaque state = {global, DsDeleteDictGlobal, nullptr};
+	duckdb_v2_data_source_init_global_set_global_state(info, &state, err);
+}
+
+void DsDictExecCb(duckdb_v2_data_source_exec_info_handle info, duckdb_v2_context_handle,
+                  duckdb_v2_error_info_handle *err) {
+	void *global_ptr = nullptr;
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	duckdb_v2_vector_handle vec = nullptr;
+	idx_t capacity = 0;
+	if (duckdb_v2_data_source_exec_get_global_state(info, &global_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_exec_get_output_chunk(info, &chunk, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_chunk_get_vector(chunk, 0, &vec, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_chunk_get_capacity(chunk, &capacity, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &global = *static_cast<DsDictGlobal *>(global_ptr);
+	auto count = std::min<int64_t>(static_cast<int64_t>(capacity), DICT_ROWS - global.position);
+	if (count <= 0) {
+		duckdb_v2_vector_set_size(vec, 0, err);
+		return;
+	}
+	std::vector<duckdb_v2_sel_t> indices(static_cast<size_t>(count));
+	for (int64_t i = 0; i < count; i++) {
+		indices[static_cast<size_t>(i)] = static_cast<duckdb_v2_sel_t>((global.position + i) % 3);
+	}
+	if (duckdb_v2_vector_set_dictionary(vec, global.dictionary, indices.data(), static_cast<idx_t>(count), err) !=
+	    DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	if (global.first_chunk) {
+		global.first_chunk = false;
+		// the dictionary is in use, so its values can no longer be written
+		duckdb_v2_vector_handle values = nullptr;
+		ds_dict_probe.sealed_rc = duckdb_v2_vector_dictionary_get_vector(global.dictionary, &values, nullptr);
+		duckdb_v2_vector_get_vector_type(vec, &ds_dict_probe.produced_type, nullptr);
+		duckdb_v2_vector_view view {};
+		duckdb_v2_vector_get_view(vec, &view, nullptr);
+		ds_dict_probe.view_has_sel = view.sel != nullptr;
+	}
+	global.position += count;
+}
+
+std::string DsQueryText(duckdb_v2_connection_handle conn, std::string_view sql) {
+	duckdb_v2_value_handle value = nullptr;
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(Query(conn, sql, &result) == DUCKDB_V2_ERROR_NONE);
+	auto chunk = StepChunk(result);
+	REQUIRE(chunk != nullptr);
+	duckdb_v2_vector_handle vec = nullptr;
+	duckdb_v2_data_chunk_get_vector(chunk, 0, &vec, nullptr);
+	REQUIRE(duckdb_v2_vector_get_value(vec, 0, &value, nullptr) == DUCKDB_V2_ERROR_NONE);
+	const char *text = nullptr;
+	idx_t text_length = 0;
+	REQUIRE(duckdb_v2_value_get_varchar(value, &text, &text_length, nullptr) == DUCKDB_V2_ERROR_NONE);
+	std::string out(text, text_length);
+	duckdb_v2_value_destroy(&value);
+	duckdb_v2_data_chunk_destroy(&chunk);
+	duckdb_v2_result_destroy(&result);
+	return out;
+}
+
+} // namespace
+
+TEST_CASE("V2 data source: vectors refer to the values of a shared dictionary", "[capi_v2][data_source][dictionary]") {
+	EnvFixture fx;
+	auto source = DsMakeSource(fx.factory);
+	REQUIRE(duckdb_v2_data_source_set_init_global_callback(source, DsDictInitGlobalCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_exec_callback(source, DsDictExecCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto function = DsMakeFunction(fx.factory, "ds_dict");
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(function, DsDictBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_data_source(function, source, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_table_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_table_function_destroy(&function);
+	duckdb_v2_data_source_destroy(&source);
+
+	ds_dict_probe = DsDictProbe {};
+	REQUIRE(DsQueryI64(fx.conn, "SELECT count(*) FROM ds_dict()") == DICT_ROWS);
+	REQUIRE(ds_dict_probe.sealed_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(ds_dict_probe.produced_type == DUCKDB_V2_VECTOR_TYPE_DICTIONARY);
+	REQUIRE(ds_dict_probe.view_has_sel);
+	// a NULL value of the dictionary is a NULL row
+	REQUIRE(DsQueryI64(fx.conn, "SELECT count(s) FROM ds_dict()") == DICT_ROWS / 3 * 2);
+	REQUIRE(DsQueryI64(fx.conn, "SELECT count(*) FROM ds_dict() WHERE s IS NULL") == DICT_ROWS / 3);
+	// filters, grouping and joins see the values the indices select
+	REQUIRE(DsQueryI64(fx.conn, "SELECT count(*) FROM ds_dict() WHERE s = 'banana'") == DICT_ROWS / 3);
+	REQUIRE(DsQueryI64(fx.conn, "SELECT count(DISTINCT s) FROM ds_dict()") == 2);
+	REQUIRE(DsQueryText(fx.conn, "SELECT string_agg(s || ':' || c, ',' ORDER BY s NULLS LAST) FROM (SELECT s, "
+	                             "count(*) c FROM ds_dict() GROUP BY s)") == "apple:2000,banana:2000");
+	REQUIRE(DsQueryI64(fx.conn, "SELECT count(*) FROM ds_dict() d JOIN (VALUES ('apple')) v(x) ON d.s = v.x") ==
+	        DICT_ROWS / 3);
+	// the engine receives the rows as a dictionary vector
+	REQUIRE(DsQueryText(fx.conn, "SELECT min(vector_type(s)) FROM ds_dict()") == "DICTIONARY_VECTOR");
+}
+
+TEST_CASE("V2 vector dictionary: refusals and lifetime", "[capi_v2][data_source][dictionary]") {
+	EnvFixture fx;
+	auto varchar = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+	auto bigint = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
+	duckdb_v2_vector_dictionary_handle dictionary = nullptr;
+
+	// a dictionary needs a value, and a STRUCT cannot be one
+	REQUIRE(duckdb_v2_vector_dictionary_create(fx.factory, varchar, 0, &dictionary, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(dictionary == nullptr);
+	auto row = MakeStructType(fx.factory, {"a"}, {DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER});
+	REQUIRE(duckdb_v2_vector_dictionary_create(fx.factory, row, 2, &dictionary, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_logical_type_destroy(&row);
+
+	REQUIRE(DsFillDictionary(fx.factory, &dictionary, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_logical_type_handle types[] = {varchar, bigint};
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	REQUIRE(duckdb_v2_data_chunk_create(fx.factory, types, 2, &chunk, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_vector_handle strings = nullptr;
+	duckdb_v2_vector_handle numbers = nullptr;
+	REQUIRE(duckdb_v2_data_chunk_get_vector(chunk, 0, &strings, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_chunk_get_vector(chunk, 1, &numbers, nullptr) == DUCKDB_V2_ERROR_NONE);
+
+	const duckdb_v2_sel_t indices[] = {1, 0, 2, 1};
+	// the types must match, and every index must be below the size: checked before the dictionary is sealed
+	REQUIRE(duckdb_v2_vector_set_dictionary(numbers, dictionary, indices, 4, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	const duckdb_v2_sel_t past_end[] = {0, 3};
+	REQUIRE(duckdb_v2_vector_set_dictionary(strings, dictionary, past_end, 2, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_vector_handle values = nullptr;
+	REQUIRE(duckdb_v2_vector_dictionary_get_vector(dictionary, &values, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vector_set_dictionary(strings, dictionary, nullptr, 2, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+
+	// the first use seals the values
+	REQUIRE(duckdb_v2_vector_set_dictionary(strings, dictionary, indices, 4, nullptr) == DUCKDB_V2_ERROR_NONE);
+	values = nullptr;
+	REQUIRE(duckdb_v2_vector_dictionary_get_vector(dictionary, &values, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(values == nullptr);
+
+	// the vector keeps the values alive after the dictionary is destroyed
+	REQUIRE(duckdb_v2_vector_dictionary_destroy(&dictionary) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(dictionary == nullptr);
+	REQUIRE(duckdb_v2_vector_dictionary_destroy(&dictionary) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vector_dictionary_destroy(nullptr) == DUCKDB_V2_ERROR_NONE);
+	const char *expected[] = {"banana", "apple", nullptr, "banana"};
+	for (idx_t i = 0; i < 4; i++) {
+		duckdb_v2_value_handle value = nullptr;
+		REQUIRE(duckdb_v2_vector_get_value(strings, i, &value, nullptr) == DUCKDB_V2_ERROR_NONE);
+		bool is_null = false;
+		REQUIRE(duckdb_v2_value_is_null(value, &is_null, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(is_null == (expected[i] == nullptr));
+		if (expected[i]) {
+			const char *text = nullptr;
+			idx_t text_length = 0;
+			REQUIRE(duckdb_v2_value_get_varchar(value, &text, &text_length, nullptr) == DUCKDB_V2_ERROR_NONE);
+			REQUIRE(std::string(text, text_length) == expected[i]);
+		}
+		duckdb_v2_value_destroy(&value);
+	}
+
+	REQUIRE(duckdb_v2_vector_set_dictionary(nullptr, nullptr, indices, 4, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_vector_dictionary_get_vector(nullptr, &values, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_data_chunk_destroy(&chunk);
+	duckdb_v2_logical_type_destroy(&bigint);
+	duckdb_v2_logical_type_destroy(&varchar);
 }
 
 } // namespace test_capi_v2

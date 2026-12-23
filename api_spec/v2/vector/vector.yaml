@@ -109,6 +109,22 @@ module: vector
 #   kind aliases — varchar_t / blob_t / bit_t / bignum_t — are semantic-marker
 #   typedefs of bytes.
 
+handles:
+  vector_dictionary:
+    description: |
+      An owned set of values that vectors refer to by index, without a copy of the values per vector.
+
+      A producer that reads dictionary-encoded data (a dictionary page of a column file, an Arrow dictionary array)
+      creates one with `[[vector_dictionary_create]]`, writes the values once through
+      `[[vector_dictionary_get_vector]]`, and makes each output vector refer to it with `[[vector_set_dictionary]]`.
+      Every vector made from the same dictionary shares its identity, so the engine can work on the values once rather
+      than once per row and keep what it learned across the vectors: a hash aggregate or a hash join over a dictionary
+      column then hashes and looks up each distinct value once, and a filter is evaluated once per value.
+
+      The values are written first and then used: the first `[[vector_set_dictionary]]` seals the dictionary, and its
+      values cannot be written afterwards. The caller owns the handle and destroys it with
+      `[[vector_dictionary_destroy]]`; the vectors that refer to it keep the values alive for as long as they need them.
+
 structs:
   vector_view:
     fields:
@@ -535,6 +551,127 @@ functions:
         description: Optional. On failure, receives an opaque info handle the caller must destroy via
           error_info_destroy.
     return_type: ERROR
+  vector_dictionary_create:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Creates a dictionary of `size` values of the given type, to be shared by vectors (see
+      `[[vector_set_dictionary]]`).
+
+      The values start out NULL-free and unset: write them through the vector `[[vector_dictionary_get_vector]]`
+      returns, before the dictionary is first used. A NULL is a value of the dictionary like any other, written as an
+      invalid entry, since a vector that refers to a dictionary has no validity of its own. The dictionary has an
+      identity of its own, which every vector made from it carries. The caller owns the returned handle and must destroy
+      it with `[[vector_dictionary_destroy]]`. Fails with `ERROR_INPUT_INVALID` for a size of `0`, or for a STRUCT type,
+      which cannot be a dictionary.
+    role: constructor
+    belongs_to: vector_dictionary
+    parameters:
+      factory:
+        type: factory
+        description: The factory to create the dictionary through.
+      type:
+        type: logical_type
+        description: The type of the values. Borrowed and copied.
+      size:
+        type: idx
+        description: The number of values. Must be at least 1.
+      dictionary:
+        type: vector_dictionary
+        indirection: 1
+        kind: OUT
+        description: On success, receives the new dictionary. Owned by the caller.
+      err:
+        type: error_info
+        indirection: 1
+        description: "Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`."
+    return_type: ERROR
+
+  vector_dictionary_destroy:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Destroys a dictionary created with `[[vector_dictionary_create]]`.
+
+      The vectors that refer to it are not affected: they keep its values alive for as long as they need them.
+      Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
+      double-destruction.
+    role: destructor
+    belongs_to: vector_dictionary
+    parameters:
+      dictionary:
+        type: vector_dictionary
+        indirection: 1
+        description: The dictionary to destroy.
+    return_type: ERROR
+
+  vector_dictionary_get_vector:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Retrieves the flat vector holding the values of a dictionary, to write them.
+
+      The vector has the dictionary's type and size, and is written like any flat vector: through
+      `[[vector_get_data_mutable]]` (with string bytes from `[[vector_get_arena]]`), `[[vector_set_value]]` and its
+      validity. It is borrowed and valid until the dictionary is destroyed. The values are written before the dictionary
+      is first used: once `[[vector_set_dictionary]]` has made a vector refer to it, the engine may already rely on the
+      values, and this fails with `ERROR_INPUT_INVALID` ("the dictionary is in use").
+    role: method
+    belongs_to: vector_dictionary
+    parameters:
+      dictionary:
+        type: vector_dictionary
+        description: The dictionary whose values to write.
+      vector:
+        type: vector
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the borrowed vector of the values, valid until the dictionary is destroyed.
+      err:
+        type: error_info
+        indirection: 1
+        description: "Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`."
+    return_type: ERROR
+
+  vector_set_dictionary:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-20"]
+    description: |
+      Makes a vector refer to the values of a dictionary: row `i` of the vector holds value `indices[i]`.
+
+      Nothing is copied but the indices: the vector shares the values with every other vector made from the dictionary,
+      and keeps them alive while it needs them. Handing out the same dictionary for consecutive output chunks lets the
+      engine reuse what it computed for its values, e.g. their hashes in an aggregate or a join, so a producer makes one
+      dictionary per dictionary it reads, not one per chunk. The vector's size becomes `count`. The first call seals the
+      dictionary: its values cannot be written afterwards (see `[[vector_dictionary_get_vector]]`).
+
+      Fails with `ERROR_INPUT_INVALID` when the dictionary's type differs from the vector's, or when an index is not
+      below the dictionary's size. The indices are checked in every build: an index past the values would read memory
+      that is not part of them, and the check, one maximum over the indices, costs little next to decoding them.
+    role: method
+    belongs_to: vector
+    parameters:
+      vector:
+        type: vector
+        description: The vector to make refer to the dictionary.
+      dictionary:
+        type: vector_dictionary
+        description: The dictionary whose values the vector refers to. Its type must equal the vector's.
+      indices:
+        type: sel
+        indirection: 1
+        const: true
+        kind: IN
+        description: The index into the dictionary of each row, `count` of them. Borrowed and copied.
+      count:
+        type: idx
+        description: The number of rows, which becomes the vector's size. At most the vector's capacity.
+      err:
+        type: error_info
+        indirection: 1
+        description: "Optional. On failure, receives an opaque info handle the caller must destroy via `[[error_info_destroy]]`."
+    return_type: ERROR
+
   vector_make_constant:
     lifecycle:
       - ["unstable", "v2.0.0", "2026-08-04"]
