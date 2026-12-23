@@ -1,0 +1,96 @@
+# name: test/sql/copy/parquet/parquet_file_stats_merge.test
+# description: The file statistics of a column are the merge of those of its row groups: ties, NULLs, decimals
+# group: [parquet]
+
+require parquet
+
+statement ok
+SET threads=1;
+
+# five row groups of 2048 rows; every row group of tie has the same bounds, z ties 0.0 and -0.0 across row groups
+statement ok
+COPY (
+	SELECT i::BIGINT AS id,
+		(i % 2048)::INTEGER AS tie,
+		CASE i // 2048 WHEN 0 THEN 0.0::DOUBLE WHEN 1 THEN '-0.0'::DOUBLE ELSE (i % 100 + 1)::DOUBLE END AS z,
+		(i * 1.5)::DECIMAL(18, 3) AS d64,
+		(i * 0.25)::DECIMAL(9, 2) AS d32,
+		CASE WHEN i % 7 = 0 THEN NULL ELSE i END AS some_null,
+		CASE WHEN i // 2048 = 2 THEN NULL ELSE i END AS null_group,
+		DATE '2000-01-01' + (i % 500)::INTEGER AS dt,
+		(i * 3)::UBIGINT AS u,
+		((i % 1000) / 4)::FLOAT AS f
+	FROM range(10240) t(i) ORDER BY i
+) TO '{TEST_DIR}/file_stats_merge.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 2048);
+
+query I
+SELECT count(DISTINCT row_group_id) FROM parquet_metadata('{TEST_DIR}/file_stats_merge.parquet');
+----
+5
+
+statement ok
+CREATE VIEW merged AS FROM read_parquet('{TEST_DIR}/file_stats_merge.parquet');
+
+query IIII
+SELECT stats(tie).min::VARCHAR, stats(tie).max::VARCHAR, stats(tie).has_null, stats(tie).has_no_null FROM merged LIMIT 1;
+----
+0	2047	false	true
+
+query III
+SELECT stats(z).min::VARCHAR, stats(z).max::VARCHAR, stats(z).has_null FROM merged LIMIT 1;
+----
+0.0	100.0	false
+
+query III
+SELECT stats(d64).min::VARCHAR, stats(d64).max::VARCHAR, stats(d64).has_null FROM merged LIMIT 1;
+----
+0.000	15358.500	false
+
+query III
+SELECT stats(d32).min::VARCHAR, stats(d32).max::VARCHAR, stats(d32).has_null FROM merged LIMIT 1;
+----
+0.00	2559.75	false
+
+query IIII
+SELECT stats(some_null).min::VARCHAR, stats(some_null).max::VARCHAR, stats(some_null).has_null,
+	stats(some_null).has_no_null FROM merged LIMIT 1;
+----
+1	10239	true	true
+
+# an all-NULL row group
+query IIII
+SELECT stats(null_group).min::VARCHAR, stats(null_group).max::VARCHAR, stats(null_group).has_null,
+	stats(null_group).has_no_null FROM merged LIMIT 1;
+----
+0	10239	true	true
+
+query III
+SELECT stats(dt).min::VARCHAR, stats(dt).max::VARCHAR, stats(dt).has_null FROM merged LIMIT 1;
+----
+2000-01-01	2001-05-14	false
+
+query III
+SELECT stats(u).min::VARCHAR, stats(u).max::VARCHAR, stats(u).has_null FROM merged LIMIT 1;
+----
+0	30717	false
+
+query III
+SELECT stats(f).min::VARCHAR, stats(f).max::VARCHAR, stats(f).has_null FROM merged LIMIT 1;
+----
+0.0	249.75	false
+
+# the statistics prune as before
+query II
+SELECT count(*), sum(id) FROM merged WHERE d64 > 15000;
+----
+239	2418680
+
+query I
+SELECT count(*) FROM merged WHERE tie = 5;
+----
+5
+
+query I
+SELECT count(*) FROM merged WHERE null_group BETWEEN 4096 AND 6143;
+----
+0
