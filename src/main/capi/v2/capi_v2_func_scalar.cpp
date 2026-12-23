@@ -103,6 +103,9 @@ public:
 	ClientContext &GetClientContext() const override {
 		return input.GetClientContext();
 	}
+	DecimalWidthLimit GetDecimalWidthLimit() const override {
+		return input.GetDecimalWidthLimit();
+	}
 
 private:
 	const ResolveScalarFunctionTypesInput &input;

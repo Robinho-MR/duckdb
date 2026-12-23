@@ -5205,6 +5205,32 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_function_bind_get_arg_index(duckdb_v2_fun
                                                                    bool *found, duckdb_v2_error_info_handle *err);
 #endif
 
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the widest DECIMAL the call site being bound may construct.
+ *
+ * A function whose result is a DECIMAL wider than its arguments, e.g. a sum that adds digits to the width of its
+ * argument, narrows the width it computes to this limit, or fails when it needs more than the limit and the widest
+ * DECIMAL among its arguments. The limit is usually the `max_decimal_width` setting, but not always: an index key is
+ * bound within the width the storage version of its index supports, and a call rebound from a serialized plan within
+ * the width it was bound in. A client cannot read those from a setting, so this function returns the limit the engine
+ * binds the call within. It is at least 38, the widest fixed-size DECIMAL, and `UINT32_MAX` when nothing bounds the
+ * width, e.g. for the key of an index whose storage version supports every DECIMAL width.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The bind info handle.
+ * @param width Receives the widest DECIMAL width the call may construct.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_function_bind_get_decimal_width_limit(duckdb_v2_function_bind_info_handle info,
+                                                                             uint32_t *width,
+                                                                             duckdb_v2_error_info_handle *err);
+#endif
+
 /* --- Struct definitions for function --- */
 
 /* ============================================================================
