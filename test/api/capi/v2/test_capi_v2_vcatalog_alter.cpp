@@ -38,6 +38,8 @@ struct Store {
 	//! Whether the alter info refused what does not apply to the kind of alteration
 	bool info_checks_passed = true;
 	bool fail_alter = false;
+	//! The IF [NOT] EXISTS clause of every add or drop of a column or field the callback was asked for
+	std::vector<bool> if_exists;
 };
 
 struct CatalogState {
@@ -347,6 +349,10 @@ void TableAlter(duckdb_v2_vcatalog_table_alter_info_handle info, duckdb_v2_vcata
 	}
 	auto &store = *state->store;
 	std::lock_guard<std::mutex> guard(store.lock);
+	bool if_exists = false;
+	if (duckdb_v2_vcatalog_table_alter_get_if_exists(info, &if_exists, nullptr) == DUCKDB_V2_ERROR_NONE) {
+		store.if_exists.push_back(if_exists);
+	}
 	if (store.fail_alter) {
 		Fail(err, "the store refused the alteration");
 		return;
@@ -748,7 +754,10 @@ TEST_CASE("V2 vcatalog alter: DuckDB checks the columns and fields", "[capi_v2][
 	auto conn = f.fx.conn;
 	REQUIRE(RunSql(conn, "ALTER TABLE db.t ADD COLUMN IF NOT EXISTS s.x BIGINT") == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(RunSql(conn, "ALTER TABLE db.t DROP COLUMN IF EXISTS s.missing") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "ALTER TABLE db.t DROP COLUMN IF EXISTS z") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "ALTER TABLE db.t ADD COLUMN IF NOT EXISTS a BIGINT") == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(f.store.alterations.empty());
+	REQUIRE(f.store.if_exists.empty());
 	REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t ALTER COLUMN z TYPE INTEGER"), "does not have a column"));
 	REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t ALTER COLUMN z SET DEFAULT 1"), "does not have a column"));
 	REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t ALTER COLUMN z SET NOT NULL"), "does not have a column"));
@@ -767,11 +776,19 @@ TEST_CASE("V2 vcatalog alter: callbacks that validate alterations receive them u
 	AlterFixture f(true, true);
 	f.store.struct_type = "STRUCT(x BIGINT, y STRUCT(z BIGINT)[])";
 	auto conn = f.fx.conn;
-	// DuckDB still resolves IF EXISTS and IF NOT EXISTS, and refuses what it does not support
-	REQUIRE(RunSql(conn, "ALTER TABLE db.t ADD COLUMN IF NOT EXISTS a BIGINT") == DUCKDB_V2_ERROR_NONE);
-	REQUIRE(RunSql(conn, "ALTER TABLE db.t DROP COLUMN IF EXISTS z") == DUCKDB_V2_ERROR_NONE);
-	REQUIRE(RunSql(conn, "ALTER TABLE db.t ADD COLUMN IF NOT EXISTS s.x BIGINT") == DUCKDB_V2_ERROR_NONE);
-	REQUIRE(RunSql(conn, "ALTER TABLE db.t DROP COLUMN IF EXISTS s.missing") == DUCKDB_V2_ERROR_NONE);
+	// the callbacks resolve IF EXISTS and IF NOT EXISTS themselves, and see the clause
+	f.store.fail_alter = true;
+	const char *conditional[] = {
+	    "ALTER TABLE db.t ADD COLUMN IF NOT EXISTS a BIGINT", "ALTER TABLE db.t DROP COLUMN IF EXISTS z",
+	    "ALTER TABLE db.t ADD COLUMN IF NOT EXISTS s.x BIGINT", "ALTER TABLE db.t DROP COLUMN IF EXISTS s.missing"};
+	for (auto statement : conditional) {
+		INFO(statement);
+		REQUIRE(Contains(ErrorText(conn, statement), "the store refused the alteration"));
+	}
+	REQUIRE(f.store.if_exists == std::vector<bool> {true, true, true, true});
+	f.store.if_exists.clear();
+	f.store.fail_alter = false;
+	// DuckDB still refuses what it does not support
 	REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.t ADD COLUMN g AS (a + 1)"), "generated column"));
 	REQUIRE(Contains(ErrorText(conn, "ALTER TABLE db.missing RENAME TO other"), "missing"));
 	REQUIRE(Contains(ErrorText(conn, "COMMENT ON VIEW db.t IS 'x'"), "is of type"));
@@ -792,6 +809,8 @@ TEST_CASE("V2 vcatalog alter: callbacks that validate alterations receive them u
 		INFO(statement);
 		REQUIRE(Contains(ErrorText(conn, statement), "the store refused the alteration"));
 	}
+	// the adds and drops among them have no clause
+	REQUIRE(f.store.if_exists == std::vector<bool> {false, false, false, false, false, false, false});
 	REQUIRE(Contains(ErrorText(conn, "COMMENT ON COLUMN db.t.z IS 'x'"), "the store refused the comment"));
 	REQUIRE(duckdb_v2_vcatalog_set_validates_alterations(nullptr, true, nullptr) != DUCKDB_V2_ERROR_NONE);
 }

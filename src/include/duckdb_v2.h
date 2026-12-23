@@ -29736,9 +29736,10 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_view_alter_callback(
  *
  * With validation by the callbacks, DuckDB skips those checks, and the callbacks receive such alterations and must
  * refuse them. DuckDB still resolves the table, refuses alterations of other kinds, and of an entry that is not a
- * table, refuses adding a generated column or a column with a constraint, and changing a type without naming it. `IF
- * EXISTS` and `IF NOT EXISTS` of a column or a field are still resolved: the callback does not see an alteration they
- * make a no-op.
+ * table, refuses adding a generated column or a column with a constraint, and changing a type without naming it. The
+ * callbacks also resolve `IF EXISTS` and `IF NOT EXISTS` of a column or a field, which
+ * `duckdb_v2_vcatalog_table_alter_get_if_exists()` reports: without validation by the callbacks, DuckDB resolves them,
+ * and the callback does not see an alteration they make a no-op.
  *
  * history:
  * - unstable: v2.1.0
@@ -29752,6 +29753,29 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_view_alter_callback(
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_validates_alterations(duckdb_v2_vcatalog_handle vcatalog,
                                                                           bool validates,
                                                                           duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves whether the alteration is conditional on its column or field: `IF EXISTS` of
+ * `VCATALOG_TABLE_ALTERATION_DROP_COLUMN` and `VCATALOG_TABLE_ALTERATION_DROP_FIELD`, `IF NOT EXISTS` of
+ * `VCATALOG_TABLE_ALTERATION_ADD_COLUMN` and `VCATALOG_TABLE_ALTERATION_ADD_FIELD`. Fails for the other kinds.
+ *
+ * Only a vcatalog whose callbacks validate alterations (see `duckdb_v2_vcatalog_set_validates_alterations()`) receives
+ * an alteration the clause makes a no-op: a drop of a column or field that does not exist, or an add of one that
+ * exists. Its callback then resolves the clause itself.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param if_exists Receives whether the alteration has the clause.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_if_exists(
+    duckdb_v2_vcatalog_table_alter_info_handle info, bool *if_exists, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE

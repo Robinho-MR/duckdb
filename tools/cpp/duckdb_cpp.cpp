@@ -11927,6 +11927,13 @@ auto VirtualSchemaEntry::TableAlterInput::GetUsingExpression() const -> std::opt
 	return std::string_view(sql, sql_length);
 }
 
+auto VirtualSchemaEntry::TableAlterInput::GetIfExists() const -> bool {
+	bool if_exists = false;
+	CheckedAPICall(duckdb_v2_vcatalog_table_alter_get_if_exists,
+	               static_cast<duckdb_v2_vcatalog_table_alter_info_handle>(info), &if_exists);
+	return if_exists;
+}
+
 auto VirtualSchemaEntry::TableAlterInput::GetKeys() const -> std::vector<std::string_view> {
 	auto handle = static_cast<duckdb_v2_vcatalog_table_alter_info_handle>(info);
 	idx_t count = 0;

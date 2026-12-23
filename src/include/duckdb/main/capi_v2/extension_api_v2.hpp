@@ -2844,6 +2844,8 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_create_get_column_compression)
 	(duckdb_v2_vcatalog_table_create_info_handle info, idx_t index, const char **name, idx_t *name_length,
 	 bool *present, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_if_exists)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, bool *if_exists, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -4098,6 +4100,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	    duckdb_v2_vcatalog_table_builder_set_column_insert_cast;
 	result.duckdb_v2_vcatalog_table_create_get_column_compression =
 	    duckdb_v2_vcatalog_table_create_get_column_compression;
+	result.duckdb_v2_vcatalog_table_alter_get_if_exists = duckdb_v2_vcatalog_table_alter_get_if_exists;
 	return result;
 }
 
