@@ -717,6 +717,16 @@ TEST_CASE("V2 lambda: registration requires a lambda callback with exactly one L
 	REQUIRE(duckdb_v2_connection_register_custom_type(fx.conn, custom, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 	duckdb_v2_custom_type_destroy(&custom);
 	REQUIRE(!LxQueryError(fx.conn, "SELECT NULL::any_list").empty());
+	// nor an alias base or a cast target
+	duckdb_v2_logical_type_handle alias = nullptr;
+	REQUIRE(duckdb_v2_factory_create_type_with_alias(fx.factory, list_any, "any_list", 8, &alias, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(alias == nullptr);
+	auto one = MakeInt32Value(fx.factory, 1);
+	duckdb_v2_value_handle cast = nullptr;
+	REQUIRE(duckdb_v2_value_cast(fx.factory, one, list_any, &cast, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(cast == nullptr);
+	duckdb_v2_value_destroy(&one);
 	duckdb_v2_logical_type_destroy(&list_any);
 	duckdb_v2_value_destroy(&any_value);
 	duckdb_v2_logical_type_destroy(&any_type);

@@ -250,10 +250,13 @@ bool IsWildcardType(const LogicalType &type) {
 	}
 }
 
-void CheckNoWildcardType(const LogicalType &type, const char *what) {
+void CheckNoWildcardType(const LogicalType &type, const char *what, bool allow_any) {
 	if (TypeVisitor::Contains(type, LogicalTypeId::LAMBDA)) {
 		throw InvalidInputException("%s cannot be %s: LAMBDA is only the type of a scalar function's lambda parameter",
 		                            what, type.ToString());
+	}
+	if (!allow_any && TypeVisitor::Contains(type, LogicalTypeId::ANY)) {
+		throw InvalidInputException("%s cannot be %s: ANY is only a function parameter type", what, type.ToString());
 	}
 	if (TypeVisitor::Contains(type, [](const LogicalType &child) { return IsWildcardType(child); })) {
 		throw InvalidInputException("%s cannot be the wildcard type %s: a wildcard is only a function parameter type, "

@@ -102,7 +102,7 @@ LogicalType RequireValueType(duckdb_v2_logical_type_handle type, bool allow_any 
 	    (!allow_any && TypeVisitor::Contains(lt, LogicalTypeId::ANY))) {
 		throw InvalidInputException("type cannot be %s", lt.ToString());
 	}
-	CheckNoWildcardType(lt, "the type of a value");
+	CheckNoWildcardType(lt, "the type of a value", allow_any);
 	return lt;
 }
 
