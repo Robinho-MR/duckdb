@@ -1108,6 +1108,8 @@ void PrimitiveColumnReader::PrepareDataPage(ColumnReadContext &read_context, con
 
 	ByteBuffer values(block.GetCurrentLoc(), block.GetRemaining());
 	plain_bit_pos = 0;
+	plain_page = false;
+	plain_ascii = PlainASCII::FIRST_READ;
 	switch (page_encoding) {
 	case Encoding::RLE_DICTIONARY:
 	case Encoding::PLAIN_DICTIONARY: {
@@ -1162,10 +1164,26 @@ void PrimitiveColumnReader::PrepareDataPage(ColumnReadContext &read_context, con
 	case Encoding::PLAIN:
 		plain_values = values;
 		encoding = PageEncoding::PLAIN;
+		plain_page = true;
 		break;
 	default:
 		Throw<cxx::InvalidInputException>("Failed to read file \"%s\": Unsupported page encoding", FilePath());
 	}
+}
+
+bool PrimitiveColumnReader::PlainRemainderIsASCII() {
+	if (!plain_page) {
+		return false;
+	}
+	if (plain_ascii == PlainASCII::FIRST_READ) {
+		// a small LIMIT reads a page once, and does not pay for the scan
+		plain_ascii = PlainASCII::CHECK_REMAINDER;
+	} else if (plain_ascii == PlainASCII::CHECK_REMAINDER) {
+		// with the length prefixes ASCII as well, every string that is left is valid UTF-8
+		plain_ascii = BytesAreASCII(plain_values.GetCurrentLoc(), plain_values.GetRemaining()) ? PlainASCII::ASCII
+		                                                                                       : PlainASCII::NOT_ASCII;
+	}
+	return plain_ascii == PlainASCII::ASCII;
 }
 
 void PrimitiveColumnReader::DecodeTransposed(ByteBuffer &values, idx_t width) {
@@ -1512,8 +1530,18 @@ protected:
 	void LoadDictionary(ByteBuffer &buffer, idx_t count) override {
 		dictionary_storage.clear();
 		vector<P> values(count);
+		const auto buffer_start = buffer.GetCurrentLoc();
+		const auto buffer_size = buffer.GetRemaining();
 		PlainDecoder<P>::Decode(buffer, plain_bit_pos, schema, values.data(), count);
 		dictionary.resize(count);
+		if constexpr (PLAIN_STRINGS) {
+			// as in the C++ reader, a dictionary page that is ASCII holds strings that need no UTF-8 check
+			if (!is_json && BytesAreASCII(buffer_start, buffer_size)) {
+				std::copy(values.begin(), values.end(), dictionary.begin());
+				output_dictionary.reset();
+				return;
+			}
+		}
 		auto state = MakeState(dictionary_storage);
 		for (idx_t i = 0; i < count; i++) {
 			dictionary[i] = CONV::Convert(values[i], state);
@@ -1553,6 +1581,13 @@ protected:
 				// a page that is not dictionary-encoded: the rows so far are written as strings, and so are the rest
 				collecting = false;
 				WriteCollected(result, result_offset);
+			}
+		}
+		if constexpr (PLAIN_STRINGS) {
+			if (encoding == PageEncoding::PLAIN && plain_page && shared_page && !is_json &&
+			    schema.parquet_type != ParquetType::FIXED_LEN_BYTE_ARRAY) {
+				ReadPlainStrings(count, defines, result, result_offset);
+				return;
 			}
 		}
 		if constexpr (DIRECT) {
@@ -1641,6 +1676,51 @@ private:
 				out[i] = CONV::Convert(physical[i], state);
 			}
 		}
+	}
+
+	//! VARCHAR values of a PLAIN page that is shared: decoded into the result in one pass, pointing into the page
+	static constexpr bool PLAIN_STRINGS = std::is_same<CONV, VarcharConvert>::value;
+
+	void ReadPlainStrings(idx_t count, const uint8_t *defines, cxx::Vector &result, idx_t offset) {
+		D_ASSERT(plain_values.GetCurrentLoc() >= reinterpret_cast<const_data_ptr_t>(shared_page_begin) &&
+		         plain_values.GetCurrentLoc() <= reinterpret_cast<const_data_ptr_t>(shared_page_end));
+		const bool validate = !PlainRemainderIsASCII();
+		auto out = result.GetDataMutable<cxx::blob_t>() + offset;
+		auto state = MakeState(row_storage);
+		bool references_page = false;
+		for (idx_t i = 0; i < count; i++) {
+			if (defines && defines[i] != max_define) {
+				out[i] = cxx::blob_t();
+				continue;
+			}
+			const auto length = plain_values.Read<uint32_t>();
+			plain_values.Available(length);
+			string_view value(reinterpret_cast<const char *>(plain_values.GetCurrentLoc()), length);
+			plain_values.UnsafeInc(length);
+			if (validate) {
+				auto valid = VarcharConvert::Convert(value, state);
+				if (valid.data() != value.data()) {
+					// repaired into row_storage: copied, as the repair does not outlive the read
+					out[i] = CopyToHeap(result, valid);
+					continue;
+				}
+			}
+			references_page = references_page || length > cxx::blob_t::INLINE_LENGTH;
+			out[i] = cxx::blob_t(value.data(), static_cast<uint32_t>(length));
+		}
+		if (references_page) {
+			result.KeepAlive(shared_page);
+		}
+	}
+
+	static cxx::blob_t CopyToHeap(cxx::Vector &result, const string_view &value) {
+		if (value.size() <= cxx::blob_t::INLINE_LENGTH) {
+			return cxx::blob_t(value.data(), static_cast<uint32_t>(value.size()));
+		}
+		auto arena = result.GetHeap();
+		auto heap = reinterpret_cast<char *>(arena.Allocate(value.size()));
+		std::memcpy(heap, value.data(), value.size());
+		return cxx::blob_t(heap, static_cast<uint32_t>(value.size()));
 	}
 
 	void WriteInt96Structs(cxx::Vector &result, idx_t offset, const Int96Struct *values, const uint8_t *defines,

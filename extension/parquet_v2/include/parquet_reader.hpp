@@ -165,8 +165,14 @@ protected:
 	void DecodeDeltaLengthByteArray(ByteBuffer &values);
 	void DecodeDeltaByteArray(ByteBuffer &values);
 
+	//! Whether the rest of the current PLAIN page is ASCII, so its strings need no UTF-8 check. As the C++ reader does,
+	//! the first read of a page checks its strings one by one and the second scans what is left of the page
+	bool PlainRemainderIsASCII();
+
 	//! The values of the current page
 	PageEncoding encoding = PageEncoding::PLAIN;
+	//! Whether the page is stored PLAIN, so plain_values holds its bytes as written
+	bool plain_page = false;
 	ByteBuffer plain_values;
 	uint8_t plain_bit_pos = 0;
 	RleBpDecoder dictionary_indexes;
@@ -211,6 +217,8 @@ private:
 	RleBpDecoder defines_decoder;
 	RleBpDecoder repeats_decoder;
 	bool page_has_defines = false;
+	enum class PlainASCII : uint8_t { FIRST_READ, CHECK_REMAINDER, ASCII, NOT_ASCII };
+	PlainASCII plain_ascii = PlainASCII::FIRST_READ;
 	idx_t bytes_read = 0;
 	//! The pages of the column chunk, when the page index rules out some of its rows
 	const ParquetOffsetIndex *offset_index = nullptr;

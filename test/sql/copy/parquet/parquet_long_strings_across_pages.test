@@ -12,13 +12,13 @@ FROM range(30000) t(i);
 foreach codec uncompressed snappy zstd
 
 statement ok
-COPY source TO '{TEST_DIR}/long_strings_${codec}.parquet'
-(FORMAT PARQUET, COMPRESSION '${codec}', DICTIONARY_SIZE_LIMIT 0, ROW_GROUP_SIZE 10000);
+COPY source TO '{TEST_DIR}/long_strings_{codec}.parquet'
+(FORMAT PARQUET, COMPRESSION '{codec}', DICTIONARY_SIZE_LIMIT 0, ROW_GROUP_SIZE 10000);
 
 # every row reads back as written
 query I
 SELECT count(*) FROM (
-	SELECT i, s, b FROM read_parquet('{TEST_DIR}/long_strings_${codec}.parquet')
+	SELECT i, s, b FROM read_parquet('{TEST_DIR}/long_strings_{codec}.parquet')
 	EXCEPT
 	SELECT i, s, b FROM source
 );
@@ -28,7 +28,7 @@ SELECT count(*) FROM (
 # a sort holds the strings of many chunks at once
 query I
 SELECT md5(string_agg(s, ',' ORDER BY s DESC)) = (SELECT md5(string_agg(s, ',' ORDER BY s DESC)) FROM source)
-FROM read_parquet('{TEST_DIR}/long_strings_${codec}.parquet');
+FROM read_parquet('{TEST_DIR}/long_strings_{codec}.parquet');
 ----
 true
 
@@ -36,23 +36,89 @@ true
 query II
 SELECT count(*) = (SELECT count(*) FROM source WHERE s LIKE '%7-%'),
 	sum(length(s)) = (SELECT sum(length(s)) FROM source WHERE s LIKE '%7-%')
-FROM read_parquet('{TEST_DIR}/long_strings_${codec}.parquet') WHERE s LIKE '%7-%';
+FROM read_parquet('{TEST_DIR}/long_strings_{codec}.parquet') WHERE s LIKE '%7-%';
 ----
 true	true
 
 # a join keeps the strings of its build side
 query I
-SELECT count(*) FROM read_parquet('{TEST_DIR}/long_strings_${codec}.parquet') p JOIN source USING (s) WHERE p.b = source.b;
+SELECT count(*) FROM read_parquet('{TEST_DIR}/long_strings_{codec}.parquet') p JOIN source USING (s) WHERE p.b = source.b;
 ----
 30000
 
 # a table keeps them after the scan is gone
 statement ok
-CREATE TABLE copied_${codec} AS SELECT * FROM read_parquet('{TEST_DIR}/long_strings_${codec}.parquet') ORDER BY i DESC;
+CREATE TABLE copied_{codec} AS SELECT * FROM read_parquet('{TEST_DIR}/long_strings_{codec}.parquet') ORDER BY i DESC;
 
 query I
-SELECT count(*) FROM (SELECT * FROM copied_${codec} EXCEPT SELECT * FROM source);
+SELECT count(*) FROM (SELECT * FROM copied_{codec} EXCEPT SELECT * FROM source);
 ----
 0
+
+endloop
+
+# a row group of 8192 rows is one page per column, which a scan reads in several chunks
+statement ok
+SET threads=1;
+
+statement ok
+CREATE TABLE unicode AS
+SELECT i,
+	repeat('é漢', 1 + i % 4) || '-' || i AS everywhere,
+	CASE WHEN i % 97 = 0 THEN NULL WHEN i % 8192 >= 6144 THEN 'ü-' || repeat('x', 20) || i
+		ELSE 'ascii-' || repeat('y', 20) || i END AS later,
+	CASE WHEN i % 8192 < 1000 THEN 'ü-' || repeat('x', 20) || i ELSE 'ascii-' || repeat('y', 20) || i END AS first
+FROM range(32768) t(i);
+
+statement ok
+COPY unicode TO '{TEST_DIR}/unicode_pages.parquet'
+(FORMAT PARQUET, COMPRESSION 'snappy', DICTIONARY_SIZE_LIMIT 0, ROW_GROUP_SIZE 8192);
+
+query I
+SELECT count(*) FROM parquet_metadata('{TEST_DIR}/unicode_pages.parquet')
+WHERE path_in_schema IN ('everywhere', 'later', 'first') AND encodings != 'PLAIN';
+----
+0
+
+foreach validation strict replace ignore
+
+query I
+SELECT count(*) FROM (
+	(SELECT * FROM read_parquet('{TEST_DIR}/unicode_pages.parquet', utf8_validation='{validation}')
+	 EXCEPT ALL SELECT * FROM unicode)
+	UNION ALL
+	(SELECT * FROM unicode
+	 EXCEPT ALL SELECT * FROM read_parquet('{TEST_DIR}/unicode_pages.parquet', utf8_validation='{validation}'))
+);
+----
+0
+
+endloop
+
+# invalid UTF-8 in the first chunk of a page that is ASCII afterwards, and in its last chunk after ASCII
+foreach row 100 8000
+
+statement ok
+COPY (
+	SELECT CASE WHEN i % 8192 = {row} THEN from_hex('C3') ELSE 'ascii'::BLOB END AS s FROM range(16384) t(i)
+) TO '{TEST_DIR}/invalid_at_{row}.parquet'
+(FORMAT PARQUET, COMPRESSION 'uncompressed', DICTIONARY_SIZE_LIMIT 0, ROW_GROUP_SIZE 8192);
+
+statement error
+SELECT bit_xor(hash(s)) FROM read_parquet('{TEST_DIR}/invalid_at_{row}.parquet', binary_as_string=true);
+----
+is not valid UTF8
+
+query I
+SELECT sum(length(s)) FROM read_parquet('{TEST_DIR}/invalid_at_{row}.parquet', binary_as_string=true,
+	utf8_validation='replace');
+----
+81912
+
+query I
+SELECT sum(length(s)) FROM read_parquet('{TEST_DIR}/invalid_at_{row}.parquet', binary_as_string=true,
+	utf8_validation='ignore');
+----
+81910
 
 endloop
