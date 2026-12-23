@@ -83,6 +83,11 @@ public:
 		REQUIRE_FALSE(input.IsCreateTableAs());
 		REQUIRE_THROWS_WITH(input.GetColumnCount(), Catch::Contains("no CREATE TABLE AS"));
 		input.WriteFiles(format, directory);
+		if (GetName() == "grouped") {
+			// One file whose row groups are limited by their size in bytes only
+			input.SetWriteOption("ROW_GROUP_SIZE_BYTES", Value::Create(factory, varchar_t("100MB")));
+			return;
+		}
 		input.SetWriteOption("FILENAME_PATTERN", Value::Create(factory, varchar_t("data_{uuidv7}")));
 		// Each insert adds files to the directory that earlier inserts wrote to
 		input.SetWriteOption("OVERWRITE_OR_IGNORE", Value::Create(factory, true));
@@ -122,6 +127,11 @@ public:
 		broken_info.AddColumn("id", factory.ParseType("BIGINT"));
 		broken_info.SetScanFunction(scan);
 		tables["broken"] = std::make_unique<LakeTable>(*this, broken_info, this->root + "/broken", "no_such_format");
+		VirtualTableInfo grouped_info("grouped");
+		grouped_info.AddColumn("id", factory.ParseType("BIGINT"));
+		grouped_info.SetScanFunction(scan);
+		tables["grouped"] =
+		    std::make_unique<LakeTable>(*this, grouped_info, this->root + "/grouped.parquet", "parquet");
 	}
 
 	VirtualCatalogEntry *FindTable(TableFindInput &input) override {
@@ -258,6 +268,14 @@ TEST_CASE("Stable C++API: virtual catalog inserts write files", "[cpp_api][cpp_a
 		REQUIRE(lake_observed.plans == 4);
 		REQUIRE(lake_observed.files.size() == 2);
 		REQUIRE(lake_observed.files[0].path != lake_observed.files[1].path);
+	}
+
+	SECTION("ROW_GROUP_SIZE_BYTES alone cuts the row groups by their size, without the row default of COPY") {
+		REQUIRE(LakeQueryBigint(conn, "INSERT INTO lake.grouped SELECT range FROM range(300000)") == 300000);
+		REQUIRE(lake_observed.files.size() == 1);
+		REQUIRE(lake_observed.files[0].row_count == 300000);
+		REQUIRE(LakeQueryBigint(conn, "SELECT count(DISTINCT row_group_id) FROM parquet_metadata('" + lake_root +
+		                                  "/grouped.parquet')") == 1);
 	}
 
 	SECTION("PARTITION_PATH names the partition directories") {
