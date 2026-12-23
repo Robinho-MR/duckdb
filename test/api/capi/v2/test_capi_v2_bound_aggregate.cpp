@@ -1,6 +1,7 @@
 #include "test_capi_v2.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -51,6 +52,8 @@ struct BaBindProbe {
 	std::string return_type;
 	//! A collation key of VARCHAR, which is no aggregate; owned
 	duckdb_v2_bound_expression_handle key = nullptr;
+	//! The aggregate of the probed call; owned
+	duckdb_v2_bound_expression_handle aggregate = nullptr;
 };
 
 BaBindProbe ba_bind_probe;
@@ -130,6 +133,10 @@ DUCKDB_V2_ERROR BaCreateAggregate(duckdb_v2_function_bind_info_handle info,
 		}
 		rc = duckdb_v2_function_bind_create_aggregate(info, name, name_length, &element_type, 1, extra.data(),
 		                                              extra.size(), aggregate, err);
+		if (rc == DUCKDB_V2_ERROR_NONE && ba_bind_probe.enabled && !ba_bind_probe.aggregate) {
+			duckdb_v2_function_bind_create_aggregate(info, name, name_length, &element_type, 1, extra.data(),
+			                                         extra.size(), &ba_bind_probe.aggregate, nullptr);
+		}
 	}
 	duckdb_v2_value_destroy(&name_value);
 	duckdb_v2_logical_type_destroy(&element_type);
@@ -200,6 +207,10 @@ struct BaExecProbe {
 	DUCKDB_V2_ERROR too_many_rc = DUCKDB_V2_ERROR_NONE;
 	DUCKDB_V2_ERROR zero_rc = DUCKDB_V2_ERROR_API;
 	DUCKDB_V2_ERROR not_aggregate_rc = DUCKDB_V2_ERROR_NONE;
+	//! An aggregate executor created without a context, and a non-aggregate one
+	DUCKDB_V2_ERROR no_context_rc = DUCKDB_V2_ERROR_API;
+	std::string no_context_value;
+	DUCKDB_V2_ERROR key_no_context_rc = DUCKDB_V2_ERROR_NONE;
 	idx_t zero_size_before = 0;
 	idx_t zero_size_after = 0;
 	idx_t too_many_count = 0;
@@ -268,6 +279,35 @@ void BaRunExecProbe(duckdb_v2_bound_expression_executor_handle executor, duckdb_
 		    key_executor, &varchar_vector, 1, &group, 1, result, nullptr);
 	}
 	duckdb_v2_bound_expression_executor_destroy(&key_executor);
+	if (ba_bind_probe.key) {
+		ba_exec_probe.key_no_context_rc =
+		    duckdb_v2_bound_expression_executor_create(ba_bind_probe.key, nullptr, &key_executor, nullptr);
+		duckdb_v2_bound_expression_executor_destroy(&key_executor);
+	}
+	if (ba_bind_probe.aggregate) {
+		duckdb_v2_bound_expression_executor_handle no_context = nullptr;
+		ba_exec_probe.no_context_rc =
+		    duckdb_v2_bound_expression_executor_create(ba_bind_probe.aggregate, nullptr, &no_context, nullptr);
+		if (ba_exec_probe.no_context_rc == DUCKDB_V2_ERROR_NONE) {
+			duckdb_v2_logical_type_handle result_type = nullptr;
+			duckdb_v2_vector_get_logical_type(result, &result_type, nullptr);
+			duckdb_v2_data_chunk_handle out_chunk = nullptr;
+			duckdb_v2_data_chunk_create(factory, &result_type, 1, &out_chunk, nullptr);
+			duckdb_v2_vector_handle out = nullptr;
+			duckdb_v2_data_chunk_get_vector(out_chunk, 0, &out, nullptr);
+			ba_exec_probe.no_context_rc = duckdb_v2_bound_expression_executor_execute_aggregate(
+			    no_context, &elements, 1, &group, 1, out, nullptr);
+			if (ba_exec_probe.no_context_rc == DUCKDB_V2_ERROR_NONE) {
+				duckdb_v2_value_handle value = nullptr;
+				duckdb_v2_vector_get_value(out, 0, &value, nullptr);
+				ba_exec_probe.no_context_value = Render(value);
+				duckdb_v2_value_destroy(&value);
+			}
+			duckdb_v2_data_chunk_destroy(&out_chunk);
+			duckdb_v2_logical_type_destroy(&result_type);
+		}
+		duckdb_v2_bound_expression_executor_destroy(&no_context);
+	}
 	duckdb_v2_data_chunk_destroy(&varchar_chunk);
 	duckdb_v2_logical_type_destroy(&varchar);
 
@@ -386,10 +426,17 @@ void RegisterBaAggr(EnvFixture &fx) {
 // ba_counted(BIGINT) -> BIGINT: a sum that counts its state inits and destroys, and fails on the value -1
 //----------------------------------------------------------------------------------------------------------------------
 
+//! Updated from every thread running the query
 struct BaCounts {
-	idx_t inits = 0;
-	idx_t destroys = 0;
-	idx_t updates = 0;
+	std::atomic<idx_t> inits {0};
+	std::atomic<idx_t> destroys {0};
+	std::atomic<idx_t> updates {0};
+
+	void Reset() {
+		inits = 0;
+		destroys = 0;
+		updates = 0;
+	}
 };
 
 BaCounts ba_counts;
@@ -679,6 +726,7 @@ TEST_CASE("V2 bound aggregate refuses invalid calls", "[capi_v2]") {
 	RegisterBaAggr(fx);
 
 	duckdb_v2_bound_expression_destroy(&ba_bind_probe.key);
+	duckdb_v2_bound_expression_destroy(&ba_bind_probe.aggregate);
 	ba_bind_probe = BaBindProbe();
 	ba_bind_probe.enabled = true;
 	ba_exec_probe = BaExecProbe();
@@ -710,9 +758,35 @@ TEST_CASE("V2 bound aggregate refuses invalid calls", "[capi_v2]") {
 	REQUIRE(ba_exec_probe.zero_size_after == ba_exec_probe.zero_size_before);
 	REQUIRE(ba_bind_probe.key != nullptr);
 	REQUIRE(ba_exec_probe.not_aggregate_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(ba_exec_probe.key_no_context_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(ba_exec_probe.no_context_rc == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(ba_exec_probe.no_context_value == "6");
 	duckdb_v2_bound_expression_destroy(&ba_bind_probe.key);
+	duckdb_v2_bound_expression_destroy(&ba_bind_probe.aggregate);
 	REQUIRE(ba_exec_probe.overlapping_size == 4);
 	REQUIRE(ba_exec_probe.overlapping == std::vector<std::string> {"6", "5", "NULL", "3"});
+}
+
+TEST_CASE("V2 bound aggregate reads its inputs as passed", "[capi_v2]") {
+	EnvFixture fx;
+	RegisterBaAggr(fx);
+
+	// string_agg's bind replaces its input by NULL for a NULL separator; the input is read as passed regardless
+	REQUIRE(BaQueryCell(fx.conn, "SELECT ba_aggr(['a', 'b'], 'string_agg', NULL)") == "a,b");
+	REQUIRE(BaQueryCell(fx.conn, "SELECT ba_aggr(['a', 'b'], 'string_agg', NULL::VARCHAR)") == "a,b");
+	REQUIRE(BaQueryCell(fx.conn, "SELECT string_agg(x, NULL) FROM (VALUES ('a'), ('b')) t(x)") == "NULL");
+}
+
+TEST_CASE("V2 bound aggregate maintains the keys of an index without a client context", "[capi_v2]") {
+	EnvFixture fx;
+	RegisterBaAggr(fx);
+
+	REQUIRE(BaQueryError(fx.conn, "CREATE TABLE ba_keys (a BIGINT)").empty());
+	REQUIRE(BaQueryError(fx.conn, "INSERT INTO ba_keys VALUES (1), (2)").empty());
+	REQUIRE(BaQueryError(fx.conn, "CREATE UNIQUE INDEX ba_keys_sum ON ba_keys ((ba_aggr([a, a], 'sum')))").empty());
+	REQUIRE(BaQueryError(fx.conn, "INSERT INTO ba_keys VALUES (3)").empty());
+	REQUIRE(BaContains(BaQueryError(fx.conn, "INSERT INTO ba_keys VALUES (2)"), "Duplicate key"));
+	REQUIRE(BaQueryCell(fx.conn, "SELECT count(*) FROM ba_keys") == "3");
 }
 
 TEST_CASE("V2 bound aggregate destroys every state it creates", "[capi_v2]") {
@@ -721,44 +795,44 @@ TEST_CASE("V2 bound aggregate destroys every state it creates", "[capi_v2]") {
 	RegisterBaCounted(fx);
 
 	SECTION("success") {
-		ba_counts = BaCounts();
+		ba_counts.Reset();
 		REQUIRE(BaQueryCell(fx.conn,
 		                    "SELECT string_agg(coalesce(ba_aggr(l, 'ba_counted')::VARCHAR, 'N'), ',' ORDER "
 		                    "BY i) FROM (VALUES (1, [1, 2]::BIGINT[]), (2, NULL), (3, []), (4, [5])) t(i, l)") ==
 		        "3,N,0,5");
-		REQUIRE(ba_counts.inits == 4);
-		REQUIRE(ba_counts.destroys == ba_counts.inits);
+		REQUIRE(ba_counts.inits.load() == 4);
+		REQUIRE(ba_counts.destroys.load() == ba_counts.inits.load());
 	}
 	SECTION("a group longer than a vector") {
-		ba_counts = BaCounts();
+		ba_counts.Reset();
 		REQUIRE(BaQueryCell(fx.conn, "SELECT ba_aggr(list(i), 'ba_counted') FROM range(50000) t(i)") == "1249975000");
-		REQUIRE(ba_counts.inits == 1);
-		REQUIRE(ba_counts.updates > 1);
-		REQUIRE(ba_counts.destroys == ba_counts.inits);
+		REQUIRE(ba_counts.inits.load() == 1);
+		REQUIRE(ba_counts.updates.load() > 1);
+		REQUIRE(ba_counts.destroys.load() == ba_counts.inits.load());
 	}
 	SECTION("many groups spanning batches") {
-		ba_counts = BaCounts();
+		ba_counts.Reset();
 		REQUIRE(BaQueryCell(fx.conn, "SELECT sum(ba_aggr(l, 'ba_counted')) FROM (SELECT list(i) l FROM "
 		                             "range(100000) t(i) GROUP BY i % 3000)") == "4999950000");
-		REQUIRE(ba_counts.inits == 3000);
-		REQUIRE(ba_counts.destroys == ba_counts.inits);
+		REQUIRE(ba_counts.inits.load() == 3000);
+		REQUIRE(ba_counts.destroys.load() == ba_counts.inits.load());
 	}
 	SECTION("a failure in the middle of a batch") {
-		ba_counts = BaCounts();
+		ba_counts.Reset();
 		REQUIRE(BaContains(BaQueryError(fx.conn, "SELECT ba_aggr(l, 'ba_counted') FROM (SELECT list(CASE WHEN i = "
 		                                         "3000 THEN -1 ELSE i END ORDER BY i) l FROM range(5000) t(i) GROUP "
 		                                         "BY i % 4)"),
 		                   "marker value"));
-		REQUIRE(ba_counts.inits > 0);
-		REQUIRE(ba_counts.destroys == ba_counts.inits);
+		REQUIRE(ba_counts.inits.load() > 0);
+		REQUIRE(ba_counts.destroys.load() == ba_counts.inits.load());
 	}
 	SECTION("a failure in a later group") {
-		ba_counts = BaCounts();
+		ba_counts.Reset();
 		REQUIRE(BaContains(BaQueryError(fx.conn, "SELECT ba_aggr(l, 'ba_counted') FROM (VALUES (1, [1, 2]::BIGINT[]), "
 		                                         "(2, [3]), (3, [4, -1, 5]), (4, [6])) t(i, l)"),
 		                   "marker value"));
-		REQUIRE(ba_counts.inits > 0);
-		REQUIRE(ba_counts.destroys == ba_counts.inits);
+		REQUIRE(ba_counts.inits.load() > 0);
+		REQUIRE(ba_counts.destroys.load() == ba_counts.inits.load());
 	}
 }
 

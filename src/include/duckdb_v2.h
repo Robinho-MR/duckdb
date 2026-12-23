@@ -12821,9 +12821,10 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_function_bind_create_collation_key(
  * bound at `arg_indices`, in that order. The inputs are the parameters of the expression: an execution passes a vector
  * per input. The arguments of the call are passed to the aggregate's own bind as the expressions of the call, so it
  * reports its errors for them as it does in SQL, and they must then be constant: the engine evaluates them once and
- * passes their values to every execution. The overload is chosen by these types as for a call written in SQL, and an
- * input whose type differs from the overload's parameter is cast within the expression. The return type of the
- * expression is that of the aggregate; read it with `duckdb_v2_bound_expression_get_return_type()`.
+ * passes their values to every execution. The overload is chosen by these types as for a call written in SQL. Inputs
+ * are read as passed, cast to the bound aggregate's argument types; an aggregate's bind cannot replace them (as in
+ * list_aggregate), e.g. string_agg with a NULL separator joins with ','. The return type of the expression is that of
+ * the aggregate; read it with `duckdb_v2_bound_expression_get_return_type()`.
  *
  * Fails, with the error the engine reports for the same call in SQL, when:
  *
@@ -13005,15 +13006,17 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_bound_expression_is_equal(duckdb_v2_bound
 /*!
  * Creates an executor that runs a bound expression, in a context: typically the context of a scalar function's init
  * callback, with the executor kept in the init data, so each execution thread has its own. The executor must not
- * outlive the context's client, and is used by one thread at a time. The returned executor is owned by the caller and
- * must be destroyed via `duckdb_v2_bound_expression_executor_destroy()`.
+ * outlive the context's client, and is used by one thread at a time. An aggregate executor may be created without a
+ * client context, e.g. for the keys of an index: it then allocates from the database the aggregate was bound in and
+ * must not outlive it. Other expressions still require a context. The returned executor is owned by the caller and must
+ * be destroyed via `duckdb_v2_bound_expression_executor_destroy()`.
  *
  * history:
  * - unstable: v2.1.0
  *
  * @param expression The expression to run. The executor copies it.
- * @param context The context to run in. Fails with `ERROR_INPUT_INVALID` when null, e.g. in the init callback of a
- * function that maintains the keys of an index.
+ * @param context Optional for an aggregate. The context to run in. Fails with `ERROR_INPUT_INVALID` when null for an
+ * expression that is not an aggregate, e.g. in the init callback of a function that maintains the keys of an index.
  * @param out_executor Receives the executor. Owned by the caller; destroy via
  * `duckdb_v2_bound_expression_executor_destroy()`.
  * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
