@@ -3616,6 +3616,17 @@ static CV2VCatalogPlannedWriteStage PlanWriteStage(ClientContext &context, Physi
 	query.types = types;
 	query.plan = std::move(stand_in);
 	auto copy = binder->BindCopyToFile(function, std::move(copy_info), std::move(query), CopyToType::COPY_TO_FILE);
+	// The write gets the row group limits it set: the row default of COPY applies only when it set neither
+	if (copy->batch_size_bytes.IsValid()) {
+		bool sets_rows = false;
+		for (auto &option : info.options) {
+			auto name = StringUtil::Lower(option.first.GetIdentifierName());
+			sets_rows = sets_rows || name == "row_group_size" || name == "batch_size";
+		}
+		if (!sets_rows) {
+			copy->batch_size = optional_idx();
+		}
+	}
 	if (copy->children[0].get() != stand_in_ptr) {
 		// The copy function projects the rows, e.g. to cast the types it cannot write
 		auto &projection = copy->children[0]->Cast<LogicalProjection>();
