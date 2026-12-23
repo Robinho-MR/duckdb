@@ -187,3 +187,47 @@ TEST_CASE("Stable C++API: a function with a LAMBDA parameter needs a lambda call
 	    .SetReturnType(factory.CreateType(LogicalTypeId::BIGINT));
 	REQUIRE_THROWS_WITH(conn.Register(function), Catch::Contains("must set a lambda callback"));
 }
+
+namespace {
+
+//! The argument type the last resolve types callback of cpp_list_any_len saw
+std::string list_any_arg_type;
+
+void ListAnyLenResolveTypes(ScalarFunction::ResolveTypesInput &input) {
+	list_any_arg_type = input.GetArgType(0).ToText();
+	input.SetReturnType(input.GetContext().GetFactory().CreateType(LogicalTypeId::BIGINT));
+}
+
+void ListAnyLenExec(ScalarFunction::ExecInput &input) {
+	auto &factory = input.GetContext().GetFactory();
+	const auto list_view = input.GetArg(0).GetView();
+	auto result = input.GetResult();
+	result.SetSize(input.GetRowCount());
+	for (idx_t row = 0; row < input.GetRowCount(); row++) {
+		const auto &entry = list_view.Data<list_entry_t>()[list_view.SelAt(row)];
+		result.SetValue(row, Value::Create(factory, static_cast<int64_t>(entry.length)));
+	}
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a LIST(ANY) parameter takes a list of any element type", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	auto function = ScalarFunction::Create(factory);
+	function.SetName("cpp_list_any_len")
+	    .SetResolveTypesCallback(ListAnyLenResolveTypes)
+	    .SetExecCallback(ListAnyLenExec);
+	std::vector<TypeParam> any_element;
+	any_element.emplace_back(Value::Create(factory, factory.CreateType(LogicalTypeId::ANY)));
+	function.GetSignature()
+	    .AddParameter("l", factory.CreateType(LogicalTypeId::LIST, any_element))
+	    .SetReturnType(factory.CreateType(LogicalTypeId::ANY));
+	conn.Register(function);
+
+	REQUIRE(LambdaFirstText(conn, "SELECT cpp_list_any_len([1, 2, 3])::VARCHAR") == "3");
+	REQUIRE(list_any_arg_type == "INTEGER[]");
+	REQUIRE(LambdaFirstText(conn, "SELECT cpp_list_any_len(['a', 'b'])::VARCHAR") == "2");
+	REQUIRE(list_any_arg_type == "VARCHAR[]");
+}
