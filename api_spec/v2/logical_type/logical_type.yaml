@@ -130,6 +130,11 @@ enums:
         value: 102
       LOGICAL_TYPE_ID_ENUM:
         value: 104
+      LOGICAL_TYPE_ID_LAMBDA:
+        value: 106
+        description: |
+          A lambda argument, e.g. `lambda x: x + 1`. Only a parameter of a scalar function with a lambda callback takes
+          one: see `[[scalar_function_set_lambda_callback]]`.
       LOGICAL_TYPE_ID_UNION:
         value: 107
       LOGICAL_TYPE_ID_ARRAY:
@@ -152,12 +157,16 @@ functions:
       The id-keyed twin of factory_create_type_from_name: the type id names the kind, and the parameters bind it. With
       param_count 0 it instantiates a primitive directly, without touching the catalog: BOOLEAN, TINYINT..BIGINT,
       UTINYINT..UBIGINT, HUGEINT, UHUGEINT, FLOAT, DOUBLE, DATE, every TIME and TIMESTAMP variant, INTERVAL, VARCHAR,
-      BLOB, BIT, BIGNUM, and UUID. ANY is accepted as well.
+      BLOB, BIT, BIGNUM, and UUID. ANY and LAMBDA are accepted as well.
 
       ANY is a function-signature wildcard, constructible here so it can be passed to the function parameter and varargs
       setters, as a fixed-arity ANY parameter or an ANY varargs type. Data-creating surfaces reject it: value and data
       chunk creation, scalar and aggregate return types, table function result columns, cast source and target types,
       and custom type registration.
+
+      LAMBDA is the type of a scalar function parameter that takes a lambda: only the parameter setters of a scalar
+      function accept it, and the function must set a lambda callback (`[[scalar_function_set_lambda_callback]]`). Every
+      surface that rejects ANY rejects it too.
 
       With parameters, the id resolves to its canonical built-in type and binds through the same constructors as
       factory_create_type_from_name, so the parameterized kinds construct here too:

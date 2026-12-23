@@ -23,7 +23,7 @@ namespace {
 // instantiates directly, without touching the catalog. Includes ANY, the
 // function-signature wildcard: it is constructible so it can be passed to
 // function parameter / varargs setters, while data-creating surfaces reject
-// it. Excludes:
+// it. LAMBDA likewise, for the lambda parameter of a scalar function. Excludes:
 //  - INVALID (sentinel),
 //  - the remaining bind-time-only ids (SQLNULL, UNKNOWN) which only exist
 //    inside the planner / UDF binding paths,
@@ -32,6 +32,7 @@ namespace {
 bool IsPrimitiveCreatable(LogicalTypeId id) {
 	switch (id) {
 	case LogicalTypeId::ANY:
+	case LogicalTypeId::LAMBDA:
 	case LogicalTypeId::BOOLEAN:
 	case LogicalTypeId::TINYINT:
 	case LogicalTypeId::SMALLINT:

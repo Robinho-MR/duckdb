@@ -6,12 +6,16 @@
 #include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/function/function_binder.hpp"
+#include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/optimizer/statistics_propagator.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_lambda_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 
 namespace duckdb::capiv2 {
 
@@ -31,6 +35,52 @@ public:
 		return handle && other_data.handle && handle->Equals(*other_data.handle);
 	}
 };
+
+//! The bind data of a call of a function with a lambda: the bind data set by the user, and the lambda the engine
+//! keeps with the call, so that its rewrites of the lambda reach the expression that runs
+class CV2LambdaFunctionData final : public LambdaFunctionData {
+public:
+	CV2LambdaFunctionData(shared_ptr<CV2UserData> handle_p, idx_t lambda_index_p,
+	                      unique_ptr<CV2BoundExpression> lambda_p)
+	    : handle(std::move(handle_p)), lambda_index(lambda_index_p), lambda(std::move(lambda_p)) {
+	}
+
+	shared_ptr<CV2UserData> handle;
+	//! The argument the lambda is passed at
+	idx_t lambda_index;
+	unique_ptr<CV2BoundExpression> lambda;
+
+	auto Copy() const -> unique_ptr<FunctionData> override {
+		return make_uniq<CV2LambdaFunctionData>(handle, lambda_index, lambda->Copy());
+	}
+
+	auto Equals(const FunctionData &other_p) const -> bool override {
+		const auto &other = other_p.Cast<CV2LambdaFunctionData>();
+		const bool handles_equal = handle == other.handle || (handle && other.handle && handle->Equals(*other.handle));
+		return handles_equal && lambda_index == other.lambda_index && lambda->Equals(*other.lambda);
+	}
+
+	auto GetLambdaExpression() const -> optional_ptr<const Expression> override {
+		return lambda->expression.get();
+	}
+
+	//! The lambda is always one of the children: the call binds again when a plan is read back
+	auto RecoverLambdaChild() const -> unique_ptr<Expression> override {
+		return nullptr;
+	}
+};
+
+//! The bind data set by the user, of either kind of bind data
+static auto UserBindData(const BoundScalarFunction &function, optional_ptr<const FunctionData> bind_data)
+    -> optional_ptr<const shared_ptr<CV2UserData>> {
+	if (!bind_data) {
+		return nullptr;
+	}
+	if (function.HasBindLambdaCallback()) {
+		return &bind_data->Cast<CV2LambdaFunctionData>().handle;
+	}
+	return &bind_data->Cast<CV2FunctionData>().handle;
+}
 
 //! The bind data of a call replaced by another call: the bound replacement, which bind_expression emits instead
 class CV2ReplacementData final : public FunctionData {
@@ -143,6 +193,11 @@ public:
 			                            "replaces its call at most once");
 		}
 	}
+
+	//! The argument the lambda is passed at, for a function with a lambda
+	optional_idx lambda_index;
+	//! The type the callback cast the result of the lambda's body to, if any
+	optional<LogicalType> lambda_return_type;
 };
 
 static auto Convert(duckdb_v2_scalar_function_bind_info_handle info) -> CV2BindInfo * {
@@ -171,6 +226,8 @@ class CV2InitInfo {
 public:
 	void *in_user_data = nullptr;
 	void *in_bind_data = nullptr;
+	//! The bind data of a function with a lambda, which holds the lambda
+	optional_ptr<const CV2LambdaFunctionData> lambda_data;
 
 	duckdb_v2_opaque out_init_data = {};
 };
@@ -235,10 +292,138 @@ public:
 	duckdb_v2_scalar_function_init_callback_fn init_cb = nullptr;
 	duckdb_v2_scalar_function_exec_callback_fn exec_cb = nullptr;
 	duckdb_v2_scalar_function_stats_callback_fn stats_cb = nullptr;
+	duckdb_v2_scalar_function_lambda_callback_fn lambda_cb = nullptr;
 	shared_ptr<CV2UserData> user_data = nullptr;
 	//! The schema the function is registered in, where a replacement call is looked up
 	Identifier schema = Identifier::DefaultSchema();
 };
+
+//! What the lambda callback reads, and the parameter types it sets
+class CV2LambdaInfo {
+public:
+	CV2LambdaInfo(void *user_data, const vector<LogicalType> &arg_types, idx_t parameter_count,
+	              LogicalType body_return_type)
+	    : in_user_data(user_data), arg_types(arg_types), parameter_count(parameter_count),
+	      body_return_type(std::move(body_return_type)), out_parameter_types(parameter_count) {
+	}
+
+	void *in_user_data;
+	const vector<LogicalType> &arg_types;
+	idx_t parameter_count;
+	//! INVALID while the body is not bound
+	LogicalType body_return_type;
+	//! Whether the callback read the return type of the body before it was known
+	bool read_unknown_body_return_type = false;
+	//! INVALID for a parameter the callback did not set
+	vector<LogicalType> out_parameter_types;
+};
+
+static auto Convert(duckdb_v2_scalar_function_lambda_info_handle info) -> CV2LambdaInfo * {
+	return reinterpret_cast<CV2LambdaInfo *>(info);
+}
+static auto Convert(CV2LambdaInfo *info) -> duckdb_v2_scalar_function_lambda_info_handle {
+	return reinterpret_cast<duckdb_v2_scalar_function_lambda_info_handle>(info);
+}
+
+//! Calls the lambda callback, returning the parameter types it set
+static auto ResolveLambdaParameterTypes(const CV2ScalarFunctionInfo &info, ClientContext &context,
+                                        const vector<LogicalType> &arg_types, idx_t parameter_count,
+                                        const LogicalType &body_return_type, bool &read_unknown_body_return_type)
+    -> vector<LogicalType> {
+	// a literal argument is reported as the type its value takes
+	vector<LogicalType> normalized_types;
+	for (auto &type : arg_types) {
+		const bool is_literal =
+		    type.id() == LogicalTypeId::STRING_LITERAL || type.id() == LogicalTypeId::INTEGER_LITERAL;
+		normalized_types.push_back(is_literal ? LogicalType::NormalizeType(type) : type);
+	}
+	CV2LambdaInfo lambda_info(info.user_data ? info.user_data->GetData() : nullptr, normalized_types, parameter_count,
+	                          body_return_type);
+	CV2ErrorInfo err = {};
+	auto err_ptr = Convert(&err);
+	CV2CallbackContext callback_context(context);
+	info.lambda_cb(Convert(&lambda_info), Convert(&callback_context), &err_ptr);
+	if (err.HasError()) {
+		err.ThrowAsException();
+	}
+	for (idx_t i = 0; i < parameter_count; i++) {
+		if (lambda_info.out_parameter_types[i].id() == LogicalTypeId::INVALID) {
+			throw BinderException("The lambda callback did not set the type of lambda parameter %llu", i);
+		}
+	}
+	read_unknown_body_return_type = lambda_info.read_unknown_body_return_type;
+	return std::move(lambda_info.out_parameter_types);
+}
+
+//! The lambda callback of the engine: asks the function's callback for the type of one parameter
+static auto CV2ScalarBindLambda(ClientContext &context, const vector<LogicalType> &function_child_types,
+                                idx_t parameter_idx, optional_ptr<BindLambdaContext> bind_lambda_context)
+    -> LogicalType {
+	if (!bind_lambda_context) {
+		throw InternalException("A stable API lambda function is bound without the context of its call");
+	}
+	auto &lambda_context = bind_lambda_context->Cast<FunctionBindLambdaContext>();
+	const auto &info = lambda_context.function.GetExtraFunctionInfo().Cast<CV2ScalarFunctionInfo>();
+	bool read_unknown_body_return_type = false;
+	auto types = ResolveLambdaParameterTypes(info, context, function_child_types, lambda_context.parameter_count,
+	                                         lambda_context.body_return_type, read_unknown_body_return_type);
+	if (read_unknown_body_return_type) {
+		lambda_context.reads_body_return_type = true;
+	}
+	D_ASSERT(parameter_idx < types.size());
+	return types[parameter_idx];
+}
+
+//! Records the types the body of a lambda reads its own parameters as, not counting the lambdas nested in it
+static void CollectParameterReads(const Expression &expr, idx_t parameter_count, vector<LogicalType> &types) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+		auto &ref = expr.Cast<BoundReferenceExpression>();
+		if (ref.Index() < parameter_count) {
+			types[parameter_count - ref.Index() - 1] = ref.GetReturnType();
+		}
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
+		for (auto &capture : expr.Cast<BoundLambdaExpression>().Captures()) {
+			CollectParameterReads(*capture, parameter_count, types);
+		}
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(
+	    expr, [&](const Expression &child) { CollectParameterReads(child, parameter_count, types); });
+}
+
+//! The lambda of a call, as the function's expressions see it
+static auto CreateLambda(const CV2ScalarFunctionInfo &info, ClientContext &context,
+                         const vector<LogicalType> &arg_types, const Expression &argument)
+    -> unique_ptr<CV2BoundExpression> {
+	if (argument.GetExpressionClass() != ExpressionClass::BOUND_LAMBDA) {
+		throw BinderException("Invalid lambda expression!");
+	}
+	auto &lambda = argument.Cast<BoundLambdaExpression>();
+	auto &body = *lambda.LambdaExpr();
+	bool read_unknown_body_return_type = false;
+	auto parameter_types = ResolveLambdaParameterTypes(info, context, arg_types, lambda.ParameterCount(),
+	                                                   body.GetReturnType(), read_unknown_body_return_type);
+	// the body was bound with the types it reads, which are the types it must be run with
+	CollectParameterReads(body, parameter_types.size(), parameter_types);
+	vector<LogicalType> capture_types;
+	for (auto &capture : lambda.Captures()) {
+		capture_types.push_back(capture->GetReturnType());
+	}
+	return make_uniq<CV2BoundExpression>(std::move(parameter_types), std::move(capture_types), body.Copy());
+}
+
+//! Throws unless the argument at `index` is the lambda of a function with a lambda callback
+static void CheckLambdaIndex(const CV2ScalarFunctionInfo &info, const BoundScalarFunction &function, idx_t index) {
+	if (!info.lambda_cb) {
+		throw InvalidInputException("The function takes no lambda");
+	}
+	auto &arguments = function.GetArguments();
+	if (index >= arguments.size() || arguments[index].id() != LogicalTypeId::LAMBDA) {
+		throw InvalidInputException("Argument %llu is not the lambda of the call", index);
+	}
+}
 
 static auto CV2ScalarResolveTypes(ResolveScalarFunctionTypesInput &input) -> void {
 	auto &bound_function = input.GetBoundFunction();
@@ -253,6 +438,16 @@ static auto CV2ScalarResolveTypes(ResolveScalarFunctionTypesInput &input) -> voi
 	CV2ResolveTypesBindInfo bind_info(bound_function, info.user_data ? info.user_data->GetData() : nullptr, input,
 	                                  std::move(converted));
 	CV2ResolveTypesInfo result_info(bound_function);
+	if (info.lambda_cb) {
+		bind_info.get_lambda = [&](idx_t index) {
+			CheckLambdaIndex(info, bound_function, index);
+			vector<LogicalType> arg_types;
+			for (idx_t i = 0; i < input.GetArgumentCount(); i++) {
+				arg_types.push_back(input.GetArgumentType(i));
+			}
+			return CreateLambda(info, input.GetClientContext(), arg_types, *input.GetArguments()[index]);
+		};
+	}
 
 	CV2ErrorInfo err = {};
 	auto err_ptr = Convert(&err);
@@ -354,24 +549,78 @@ static auto CV2ScalarBind(BindScalarFunctionInput &input) -> unique_ptr<Function
 	const auto &info = input.GetBoundFunction().GetExtraFunctionInfo().Cast<CV2ScalarFunctionInfo>();
 
 	auto &bound_function = input.GetBoundFunction();
+	auto &arguments = input.GetArguments();
 	CV2ExpressionBindInfo bind_info(bound_function, info.user_data ? info.user_data->GetData() : nullptr, input);
 	bind_info.bind_data_error = SCALAR_BIND_DATA_ERROR;
-	CV2BindInfo result_info(input.GetArguments().size());
-
-	CV2ErrorInfo err = {};
-	auto err_ptr = Convert(&err);
-	CV2CallbackContext callback_context(input.GetClientContext());
-	info.bind_cb(Convert(&bind_info), Convert(&result_info), Convert(&callback_context), &err_ptr);
-
-	unique_ptr<FunctionData> result = nullptr;
-	if (result_info.out_bind_data) {
-		auto set_result = make_uniq<CV2FunctionData>();
-		set_result->handle = std::move(result_info.out_bind_data);
-		result = std::move(set_result);
+	CV2BindInfo result_info(arguments.size());
+	auto argument_types = [&]() {
+		vector<LogicalType> arg_types;
+		for (auto &argument : arguments) {
+			arg_types.push_back(argument->GetReturnType());
+		}
+		return arg_types;
+	};
+	if (info.lambda_cb) {
+		// the lambda is passed at the function's LAMBDA parameter
+		auto &parameters = bound_function.GetArguments();
+		for (idx_t i = 0; i < parameters.size(); i++) {
+			if (parameters[i].id() == LogicalTypeId::LAMBDA) {
+				result_info.lambda_index = i;
+				break;
+			}
+		}
+		if (!result_info.lambda_index.IsValid() || result_info.lambda_index.GetIndex() >= arguments.size() ||
+		    arguments[result_info.lambda_index.GetIndex()]->GetExpressionClass() != ExpressionClass::BOUND_LAMBDA) {
+			throw BinderException("Invalid lambda expression!");
+		}
+		bind_info.get_lambda = [&](idx_t index) {
+			CheckLambdaIndex(info, bound_function, index);
+			return CreateLambda(info, input.GetClientContext(), argument_types(), *arguments[index]);
+		};
 	}
 
-	if (err.HasError()) {
-		err.ThrowAsException();
+	unique_ptr<FunctionData> result = nullptr;
+	if (info.bind_cb) {
+		CV2ErrorInfo err = {};
+		auto err_ptr = Convert(&err);
+		CV2CallbackContext callback_context(input.GetClientContext());
+		info.bind_cb(Convert(&bind_info), Convert(&result_info), Convert(&callback_context), &err_ptr);
+
+		if (result_info.out_bind_data && !info.lambda_cb) {
+			auto set_result = make_uniq<CV2FunctionData>();
+			set_result->handle = result_info.out_bind_data;
+			result = std::move(set_result);
+		}
+
+		if (err.HasError()) {
+			err.ThrowAsException();
+		}
+	}
+
+	if (info.lambda_cb) {
+		if (result_info.replacement_name || result_info.replacement_constant || result_info.replacement_cast) {
+			throw BinderException("A scalar function with a lambda cannot replace its call");
+		}
+		const auto lambda_index = result_info.lambda_index.GetIndex();
+		auto &lambda = arguments[lambda_index]->Cast<BoundLambdaExpression>();
+		if (result_info.lambda_return_type) {
+			auto &body = lambda.LambdaExprMutable();
+			auto body_type = body->GetReturnType();
+			auto cast = BoundCastExpression::AddCastToType(input.GetClientContext(), std::move(body),
+			                                               *result_info.lambda_return_type);
+			if (!cast) {
+				throw BinderException("Could not cast lambda return type %s to %s", body_type.ToString(),
+				                      result_info.lambda_return_type->ToString());
+			}
+			// cast in place, so that the lambda stays intact as a child of the function
+			body = std::move(cast);
+		}
+		auto lambda_expression = CreateLambda(info, input.GetClientContext(), argument_types(), lambda);
+		if (lambda_expression->expression->IsVolatile()) {
+			bound_function.SetVolatile();
+		}
+		result = make_uniq<CV2LambdaFunctionData>(std::move(result_info.out_bind_data), lambda_index,
+		                                          std::move(lambda_expression));
 	}
 
 	if (result_info.stability) {
@@ -408,12 +657,10 @@ static auto CV2ScalarBind(BindScalarFunctionInput &input) -> unique_ptr<Function
 	return result;
 }
 
-static auto CV2BindDataPointer(optional_ptr<const FunctionData> bind_data) -> void * {
-	if (!bind_data) {
-		return nullptr;
-	}
-	auto &handle = bind_data->Cast<CV2FunctionData>().handle;
-	return handle ? handle->GetData() : nullptr;
+static auto CV2BindDataPointer(const BoundScalarFunction &function, optional_ptr<const FunctionData> bind_data)
+    -> void * {
+	auto handle = UserBindData(function, bind_data);
+	return handle && *handle ? (*handle)->GetData() : nullptr;
 }
 
 unique_ptr<FunctionLocalState> CV2ScalarInitState(const BoundScalarFunction &function,
@@ -426,7 +673,10 @@ unique_ptr<FunctionLocalState> CV2ScalarInitState(const BoundScalarFunction &fun
 
 	CV2InitInfo args = {};
 	args.in_user_data = info.user_data ? info.user_data->GetData() : nullptr;
-	args.in_bind_data = CV2BindDataPointer(bind_data);
+	args.in_bind_data = CV2BindDataPointer(function, bind_data);
+	if (info.lambda_cb && bind_data) {
+		args.lambda_data = bind_data->Cast<CV2LambdaFunctionData>();
+	}
 
 	CV2ErrorInfo err = {};
 	auto err_ptr = Convert(&err);
@@ -458,7 +708,7 @@ void CV2ScalarInvoke(const BoundScalarFunction &function, optional_ptr<const Fun
 
 	CV2ExecInfo args;
 	args.in_user_data = info.user_data ? info.user_data->GetData() : nullptr;
-	args.in_bind_data = CV2BindDataPointer(bind_data);
+	args.in_bind_data = CV2BindDataPointer(function, bind_data);
 	if (local_state) {
 		args.in_init_data = local_state->Cast<CV2FunctionLocalState>().handle.GetData();
 	}
@@ -501,10 +751,7 @@ static auto CV2ScalarStats(ClientContext &context, FunctionStatisticsInput &inpu
 	args.context = &context;
 	args.input = &input;
 	args.in_user_data = info.user_data ? info.user_data->GetData() : nullptr;
-	if (input.bind_data) {
-		const auto &bind_data = input.bind_data->Cast<CV2FunctionData>();
-		args.in_bind_data = bind_data.handle ? bind_data.handle->GetData() : nullptr;
-	}
+	args.in_bind_data = CV2BindDataPointer(function, input.bind_data);
 	args.arg_stats.reserve(input.child_stats.size());
 	for (const auto &child_stats : input.child_stats) {
 		args.arg_stats.emplace_back(child_stats);
@@ -558,11 +805,14 @@ public:
 		    !signature.GetParameter(0).AcceptsPosition()) {
 			throw InvalidInputException("A cast function must take exactly one standard parameter: the value to cast.");
 		}
-		if (!signature.GetParameter(0).GetType().IsComplete()) {
+		if (!IsDataType(signature.GetParameter(0).GetType())) {
 			throw InvalidInputException("The parameter of a cast function must be a fully defined concrete type");
 		}
 		if (info.resolve_types_cb) {
 			throw InvalidInputException("A cast function cannot have a resolve types callback: its types are fixed.");
+		}
+		if (info.lambda_cb) {
+			throw InvalidInputException("A cast function cannot take a lambda.");
 		}
 		// a cast converts its input as it is: there is no call whose arguments a collation could be pushed into
 		if (properties.GetCollationHandling() != FunctionCollationHandling::PROPAGATE_COLLATIONS) {
@@ -600,12 +850,13 @@ private:
 			if (return_type.id() == LogicalTypeId::INVALID) {
 				throw InvalidInputException("Return type must be set for the function.");
 			}
-			if (!return_type.IsComplete()) {
+			if (!IsDataType(return_type)) {
 				throw InvalidInputException("Return type must be a fully defined concrete type");
 			}
 		}
 
 		signature.Verify();
+		ValidateLambda();
 		if (!signature.IsVariadic() && arg_properties.size() > signature.GetParameterCount()) {
 			throw InvalidInputException(
 			    "Argument monotonicity or integer rounding was set for argument %llu, but the function has %llu "
@@ -622,6 +873,33 @@ private:
 		}
 	}
 
+	//! Throws unless the function has a lambda callback exactly when it has a LAMBDA parameter, and only one
+	void ValidateLambda() const {
+		optional_idx lambda_index;
+		for (idx_t i = 0; i < signature.GetParameterCount(); i++) {
+			auto &parameter = signature.GetParameter(i);
+			if (!TypeVisitor::Contains(parameter.GetType(), LogicalTypeId::LAMBDA)) {
+				continue;
+			}
+			if (parameter.GetType().id() != LogicalTypeId::LAMBDA || parameter.IsVariadic() ||
+			    !parameter.AcceptsPosition() || parameter.HasDefaultValue()) {
+				throw InvalidInputException(
+				    "A LAMBDA parameter takes its argument by position, without a default value, "
+				    "and is the type of the parameter itself");
+			}
+			if (lambda_index.IsValid()) {
+				throw InvalidInputException("A scalar function takes at most one lambda");
+			}
+			lambda_index = i;
+		}
+		if (lambda_index.IsValid() && !info.lambda_cb) {
+			throw InvalidInputException("A function with a LAMBDA parameter must set a lambda callback");
+		}
+		if (!lambda_index.IsValid() && info.lambda_cb) {
+			throw InvalidInputException("A function with a lambda callback must have a LAMBDA parameter");
+		}
+	}
+
 	//! The scalar function made of the validated configuration and `function_info`
 	ScalarFunction Assemble(CV2ScalarFunctionInfo function_info) {
 		const auto &return_type = signature.GetReturnType();
@@ -635,8 +913,11 @@ private:
 		if (function_info.resolve_types_cb || HasWildcardParameter(signature)) {
 			function.SetResolveTypesCallback(CV2ScalarResolveTypes);
 		}
-		if (function_info.bind_cb) {
+		if (function_info.bind_cb || function_info.lambda_cb) {
 			function.SetBindCallback(CV2ScalarBind);
+		}
+		if (function_info.lambda_cb) {
+			function.SetBindLambdaCallback(CV2ScalarBindLambda);
 		}
 		if (function_info.init_cb) {
 			function.SetInitStateCallback(CV2ScalarInit);
@@ -854,6 +1135,98 @@ DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_stats_callback(duckdb_v2_scalar_fu
 	return WithErrorHandler(err, [&]() { Convert(function)->info.stats_cb = callback; });
 }
 
+DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_lambda_callback(duckdb_v2_scalar_function_handle function,
+                                                              duckdb_v2_scalar_function_lambda_callback_fn callback,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() { Convert(function)->info.lambda_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_scalar_function_lambda_get_user_data(duckdb_v2_scalar_function_lambda_info_handle info,
+                                                               void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_user_data; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_scalar_function_lambda_get_arg_count(duckdb_v2_scalar_function_lambda_info_handle info,
+                                                               idx_t *count, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(info)->arg_types.size(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_scalar_function_lambda_get_arg_type(duckdb_v2_scalar_function_lambda_info_handle info,
+                                                              idx_t index, duckdb_v2_logical_type_handle *type,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(type);
+	*type = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &arg_types = Convert(info)->arg_types;
+		if (index >= arg_types.size()) {
+			throw duckdb::InvalidInputException("Argument index %llu is out of range: the call has %llu arguments",
+			                                    index, arg_types.size());
+		}
+		*type = Convert(arg_types[index]);
+	});
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_scalar_function_lambda_get_parameter_count(duckdb_v2_scalar_function_lambda_info_handle info, idx_t *count,
+                                                     duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(info)->parameter_count; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_scalar_function_lambda_get_body_return_type(duckdb_v2_scalar_function_lambda_info_handle info,
+                                                      duckdb_v2_logical_type_handle *type,
+                                                      duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(type);
+	*type = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &lambda_info = *Convert(info);
+		if (lambda_info.body_return_type.id() == duckdb::LogicalTypeId::INVALID) {
+			lambda_info.read_unknown_body_return_type = true;
+			return;
+		}
+		*type = Convert(lambda_info.body_return_type);
+	});
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_scalar_function_lambda_set_parameter_type(duckdb_v2_scalar_function_lambda_info_handle info, idx_t index,
+                                                    duckdb_v2_logical_type_handle type,
+                                                    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(type);
+	return WithErrorHandler(err, [&]() {
+		auto &lambda_info = *Convert(info);
+		if (index >= lambda_info.parameter_count) {
+			throw duckdb::InvalidInputException("Parameter index %llu is out of range: the lambda has %llu parameters",
+			                                    index, lambda_info.parameter_count);
+		}
+		auto type_ref = Convert(type);
+		if (!IsDataType(*type_ref)) {
+			throw duckdb::InvalidInputException("The type of a lambda parameter must hold data, not %s",
+			                                    type_ref->ToString());
+		}
+		lambda_info.out_parameter_types[index] = *type_ref;
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_function_bind_get_lambda(duckdb_v2_function_bind_info_handle info, idx_t index,
+                                                   duckdb_v2_bound_expression_handle *out_expression,
+                                                   duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(out_expression);
+	*out_expression = nullptr;
+	return WithErrorHandler(err, [&]() { *out_expression = Convert(Convert(info)->GetLambda(index).release()); });
+}
+
 DUCKDB_V2_ERROR
 duckdb_v2_scalar_function_resolve_types_set_return_type(duckdb_v2_scalar_function_resolve_types_info_handle info,
                                                         duckdb_v2_logical_type_handle return_type,
@@ -1005,6 +1378,26 @@ DUCKDB_V2_ERROR duckdb_v2_scalar_function_bind_replace_with_cast(duckdb_v2_scala
 	});
 }
 
+DUCKDB_V2_ERROR
+duckdb_v2_scalar_function_bind_set_lambda_return_type(duckdb_v2_scalar_function_bind_info_handle info, idx_t index,
+                                                      duckdb_v2_logical_type_handle type,
+                                                      duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(type);
+	return WithErrorHandler(err, [&]() {
+		auto &bind_info = *Convert(info);
+		auto type_ref = Convert(type);
+		if (!IsDataType(*type_ref)) {
+			throw duckdb::InvalidInputException("The return type of a lambda must hold data, not %s",
+			                                    type_ref->ToString());
+		}
+		if (!bind_info.lambda_index.IsValid() || bind_info.lambda_index.GetIndex() != index) {
+			throw duckdb::InvalidInputException("Argument %llu is not the lambda of the call", index);
+		}
+		bind_info.lambda_return_type = *type_ref;
+	});
+}
+
 DUCKDB_V2_ERROR duckdb_v2_scalar_function_init_get_user_data(duckdb_v2_scalar_function_init_info_handle info,
                                                              void **data, duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(info);
@@ -1017,6 +1410,21 @@ DUCKDB_V2_ERROR duckdb_v2_scalar_function_init_get_bind_data(duckdb_v2_scalar_fu
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(data);
 	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_bind_data; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_scalar_function_init_get_lambda(duckdb_v2_scalar_function_init_info_handle info, idx_t index,
+                                                          duckdb_v2_bound_expression_handle *out_expression,
+                                                          duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(out_expression);
+	*out_expression = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &lambda_data = Convert(info)->lambda_data;
+		if (!lambda_data || lambda_data->lambda_index != index) {
+			throw duckdb::InvalidInputException("Argument %llu is not the lambda of the call", index);
+		}
+		*out_expression = Convert(lambda_data->lambda->Copy().release());
+	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_scalar_function_init_set_init_data(duckdb_v2_scalar_function_init_info_handle info,

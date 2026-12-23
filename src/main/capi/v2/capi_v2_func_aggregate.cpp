@@ -950,12 +950,13 @@ public:
 			if (return_type.id() == LogicalTypeId::INVALID) {
 				throw InvalidInputException("Return type must be set for the function.");
 			}
-			if (!return_type.IsComplete()) {
+			if (!IsDataType(return_type)) {
 				throw InvalidInputException("Return type must be a fully defined concrete type");
 			}
 		}
 
 		signature.Verify();
+		RejectLambdaParameters(signature, "aggregate function");
 
 		AggregateFunction function(name, {}, return_type, CV2AggregateSize, CV2AggregateInit, CV2AggregateUpdate,
 		                           CV2AggregateCombine, CV2AggregateFinalize,

@@ -19,8 +19,8 @@ static void CreateDataChunk(Allocator &allocator, const duckdb_v2_logical_type_h
 		const auto &ltype = *ltype_ref;
 		// ANY is a signature wildcard with no physical layout; a chunk allocates
 		// storage, so reject it (an ANY vector throws InternalException).
-		if (TypeVisitor::Contains(ltype, LogicalTypeId::ANY)) {
-			throw InvalidInputException("logical type at index %llu cannot be ANY", i);
+		if (IsSignatureOnlyType(ltype)) {
+			throw InvalidInputException("logical type at index %llu cannot be ANY or LAMBDA", i);
 		}
 		CheckNoWildcardType(ltype, "a column type");
 		logical_types.push_back(ltype);

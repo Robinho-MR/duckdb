@@ -96,6 +96,7 @@ public:
 
 		CheckNoWildcardSignature(signature, "pragma function");
 		signature.Verify();
+		RejectLambdaParameters(signature, "pragma function");
 
 		auto function = info.query_cb ? PragmaFunction::PragmaCall(name, CV2PragmaQuery, signature)
 		                              : PragmaFunction::PragmaCall(name, CV2PragmaExec, signature);

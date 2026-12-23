@@ -41,6 +41,12 @@ handles:
       optimization. The "stats" callback receives this handle and can use it to read the statistics of the arguments of
       the call site and narrow the statistics of its result.
 
+  scalar_function_lambda_info:
+    description: |
+      A borrowed opaque handle to the lambda argument of a call being bound. The lambda callback receives it, reads the
+      types of the other arguments and the number of parameters the lambda declares, and sets the type of each
+      parameter.
+
 #-----------------------------------------------------------------------------------------------------------------------
 # Callbacks
 #-----------------------------------------------------------------------------------------------------------------------
@@ -118,6 +124,20 @@ callbacks:
       info:
         type: scalar_function_stats_info
         description: Borrowed opaque handle providing access to the information available to the callback.
+      context:
+        type: context
+        description: Borrowed handle to the context of the query currently executing the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Borrowed error info handle to use to report errors that occur during the callback.
+    return_type: void
+
+  scalar_function_lambda_callback:
+    parameters:
+      info:
+        type: scalar_function_lambda_info
+        description: Borrowed opaque handle to read the call through and set the types of the lambda's parameters.
       context:
         type: context
         description: Borrowed handle to the context of the query currently executing the callback.
@@ -611,6 +631,189 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  scalar_function_set_lambda_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Sets the lambda callback of the scalar function, which makes the function take a lambda, e.g. `lambda x: x + 1`,
+      at its parameter of type LAMBDA (`[[factory_create_type_from_id]]`). A function with a LAMBDA parameter must set
+      one, and a function that sets one must have exactly one LAMBDA parameter, which takes its argument by position and
+      has no default value.
+
+      The engine binds the body of a lambda before it binds the call: it calls the callback to learn the types of the
+      lambda's parameters, binds the body with them, and passes the call the bound lambda as the argument. The body may
+      read columns of the query, its captures. The callback may run more than once for a call, also while a serialized
+      plan is read back, so the types it sets must follow from what its `[[scalar_function_lambda_info]]` reports.
+
+      While the call is bound, `[[function_bind_get_lambda]]` reads the lambda, e.g. to derive the return type from the
+      body's. `[[scalar_function_init_get_lambda]]` gives the init callback the lambda to run, and at execution the
+      argument vector of the lambda holds its captures, which `[[bound_expression_executor_execute_lambda]]` reads. The
+      engine keeps the lambda with the call: bind data needs no copy of it, and a serialized plan binds the call again.
+      A lambda function cannot replace its call (`[[scalar_function_bind_replace_call]]`).
+    parameters:
+      function:
+        type: scalar_function
+        description: The function to set the lambda callback of.
+      callback:
+        type: scalar_function_lambda_callback
+        description: The lambda callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Lambda Callback Functions
+  #---------------------------------------------------------------------------------------------------------------------
+  scalar_function_lambda_get_user_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: Retrieves the user data set via `[[scalar_function_set_user_data]]`.
+    parameters:
+      info:
+        type: scalar_function_lambda_info
+        description: The lambda info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the user data pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  scalar_function_lambda_get_arg_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Returns the number of arguments of the call, the lambda included, in the order the caller passed them. Valid
+      indices for `[[scalar_function_lambda_get_arg_type]]` are `[0, count)`.
+    parameters:
+      info:
+        type: scalar_function_lambda_info
+        description: The lambda info handle.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of arguments.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  scalar_function_lambda_get_arg_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Returns the type of an argument of the call: LAMBDA for the lambda, SQLNULL for a NULL literal, and UNKNOWN for an
+      unresolved parameter of a prepared statement. The types are those of the arguments as the caller passed them, or,
+      when the call is bound again, as they were cast to the parameter types: the callback must set the same parameter
+      types for both, e.g. for an ARRAY and the LIST it casts to. Fails with `ERROR_INPUT_INVALID` when the index is out
+      of range. The returned type is owned by the caller and must be destroyed via `[[logical_type_destroy]]`.
+    parameters:
+      info:
+        type: scalar_function_lambda_info
+        description: The lambda info handle.
+      index:
+        type: idx
+        description: The index of the argument.
+      type:
+        type: logical_type
+        indirection: 1
+        kind: OUT
+        description: Receives the owned type of the argument.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  scalar_function_lambda_get_parameter_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Returns the number of parameters the lambda declares, e.g. 2 for `lambda x, i: x + i`. Valid indices for
+      `[[scalar_function_lambda_set_parameter_type]]` are `[0, count)`. A callback that does not support the number
+      fails through its error info (`[[error_info_set_text]]`), and the call fails to bind with its error.
+    parameters:
+      info:
+        type: scalar_function_lambda_info
+        description: The lambda info handle.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of parameters.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  scalar_function_lambda_get_body_return_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Returns the return type of the lambda's body, for a parameter type that depends on it, such as the accumulator of
+      a reduction that holds the results of the body.
+
+      Until the body is bound the type is unknown and `type` receives NULL. Reading it then asks the engine to bind the
+      body with the parameter types set by this call, to call the callback again with the body's return type, and to
+      bind the body once more when the parameter types it sets then differ. That happens once: the engine binds the body
+      at most twice, and calls that follow see the return type of the first binding. Once the call is bound, e.g. when
+      it is bound again, `type` receives the return type of its body.
+    parameters:
+      info:
+        type: scalar_function_lambda_info
+        description: The lambda info handle.
+      type:
+        type: logical_type
+        indirection: 1
+        kind: OUT
+        description: Receives the owned return type of the body, or NULL when it is not known yet. Destroy it via
+          `[[logical_type_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  scalar_function_lambda_set_parameter_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Sets the type of a parameter of the lambda: the type of the vector its body reads the parameter from. The callback
+      must set every parameter; the call fails to bind when it leaves one unset. Fails with `ERROR_INPUT_INVALID` when
+      the index is not below `[[scalar_function_lambda_get_parameter_count]]`, or the type holds no data, e.g. ANY or
+      LAMBDA.
+    parameters:
+      info:
+        type: scalar_function_lambda_info
+        description: The lambda info handle.
+      index:
+        type: idx
+        description: The index of the parameter, in the order the lambda declares them.
+      type:
+        type: logical_type
+        description: The type of the parameter. Copied.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Resolve Types Callback Functions
   #---------------------------------------------------------------------------------------------------------------------
@@ -834,6 +1037,31 @@ functions:
   #---------------------------------------------------------------------------------------------------------------------
   # Init Callback Functions
   #---------------------------------------------------------------------------------------------------------------------
+  scalar_function_bind_set_lambda_return_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Casts the result of the lambda's body to `type` for this call, e.g. to the accumulator type of a reduction. The
+      lambda `[[scalar_function_init_get_lambda]]` returns then evaluates to `type`. Fails with `ERROR_INPUT_INVALID`
+      when the argument at `index` is not the lambda; the call fails to bind when the body's type does not cast to
+      `type`.
+    parameters:
+      info:
+        type: scalar_function_bind_info
+        description: The bind info handle.
+      index:
+        type: idx
+        description: The index of the lambda argument.
+      type:
+        type: logical_type
+        description: The type to cast the body's result to. Copied.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   scalar_function_init_get_user_data:
     lifecycle:
       - ["unstable", "v2.0.0", "2026-08-11"]
@@ -867,6 +1095,36 @@ functions:
         indirection: 2
         kind: OUT
         description: Receives the bind data pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  scalar_function_init_get_lambda:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Creates the lambda of the call: an expression over the lambda's parameters and its captures that returns the
+      body's result, cast to the type `[[scalar_function_bind_set_lambda_return_type]]` set. Run it with
+      `[[bound_expression_executor_execute_lambda]]` through an executor created here. Fails with `ERROR_INPUT_INVALID`
+      when the argument at `index` is not the lambda. The returned expression is owned by the caller and must be
+      destroyed via `[[bound_expression_destroy]]`.
+    role: constructor
+    belongs_to: bound_expression
+    parameters:
+      info:
+        type: scalar_function_init_info
+        description: The init info handle.
+      index:
+        type: idx
+        description: The index of the lambda argument.
+      out_expression:
+        type: bound_expression
+        indirection: 1
+        kind: OUT
+        description: Receives the lambda. Owned by the caller; destroy via `[[bound_expression_destroy]]`.
       err:
         type: error_info
         indirection: 1

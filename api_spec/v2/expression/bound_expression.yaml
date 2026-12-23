@@ -4,9 +4,10 @@ module: bound_expression
 # bind data and runs on its own vectors. A function gets one where the expression is engine policy it cannot rebuild
 # from other calls, e.g. the collation key the engine sorts and compares a type by.
 #
-# A bound expression reads one input column and has a return type. It is immutable, so it can be shared between
-# threads; running it needs an executor, which holds the per-thread state, so each thread creates its own, typically
-# in the init callback.
+# A bound expression reads its parameters and has a return type: a collation key has one parameter, the value to
+# collate, and the lambda of a scalar function call has the parameters the lambda declares, plus the captures, the
+# columns of the query its body reads. It is immutable, so it can be shared between threads; running it needs an
+# executor, which holds the per-thread state, so each thread creates its own, typically in the init callback.
 #
 # A function that holds a bound expression in its bind data does not serialize it: the engine binds the call again
 # when it reads a serialized plan, so the expression is created again under the settings in effect at that point.
@@ -17,9 +18,10 @@ module: bound_expression
 handles:
   bound_expression:
     description: |
-      An owned, immutable expression bound by the engine over one input column. Create one with
-      `[[function_bind_create_collation_key]]`, run it through a `[[bound_expression_executor_create]]`, and destroy it
-      with `[[bound_expression_destroy]]`. Safe to share between threads.
+      An owned, immutable expression bound by the engine over its parameters. Create one with
+      `[[function_bind_create_collation_key]]`, `[[function_bind_get_lambda]]` or `[[scalar_function_init_get_lambda]]`,
+      run it through a `[[bound_expression_executor_create]]`, and destroy it with `[[bound_expression_destroy]]`. Safe
+      to share between threads.
 
   bound_expression_executor:
     description: |
@@ -69,6 +71,37 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives the key. Owned by the caller; destroy via `[[bound_expression_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  function_bind_get_lambda:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Creates the lambda of a scalar function call being bound, from the resolve types or the bind callback of a
+      function with a lambda callback: an expression over the lambda's parameters and its captures, whose return type is
+      that of the body, e.g. for a function returning a list of the body's results. A return type set with
+      `[[scalar_function_bind_set_lambda_return_type]]` does not apply to it. Fails with `ERROR_INPUT_INVALID` when the
+      argument at `index` is not the lambda. The returned expression is owned by the caller and must be destroyed via
+      `[[bound_expression_destroy]]`.
+    role: constructor
+    belongs_to: bound_expression
+    parameters:
+      info:
+        type: function_bind_info
+        description: The bind info handle of the call being bound.
+      index:
+        type: idx
+        description: The index of the lambda argument.
+      out_expression:
+        type: bound_expression
+        indirection: 1
+        kind: OUT
+        description: Receives the lambda. Owned by the caller; destroy via `[[bound_expression_destroy]]`.
       err:
         type: error_info
         indirection: 1
@@ -136,6 +169,57 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives the owned return type.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  bound_expression_get_parameter_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Returns the number of parameters of the expression: 1 for a collation key, the value to collate, and the number
+      the lambda declares for a lambda.
+    belongs_to: bound_expression
+    parameters:
+      expression:
+        type: bound_expression
+        description: The expression.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of parameters.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  bound_expression_get_parameter_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Returns the type of a parameter of the expression: the type of the vector
+      `[[bound_expression_executor_execute_lambda]]` reads it from. Fails with `ERROR_INPUT_INVALID` when the index is
+      not below `[[bound_expression_get_parameter_count]]`. The returned type is owned by the caller and must be
+      destroyed via `[[logical_type_destroy]]`.
+    belongs_to: bound_expression
+    parameters:
+      expression:
+        type: bound_expression
+        description: The expression.
+      index:
+        type: idx
+        description: The index of the parameter, in the order the lambda declares them.
+      type:
+        type: logical_type
+        indirection: 1
+        kind: OUT
+        description: Receives the owned type of the parameter.
       err:
         type: error_info
         indirection: 1
@@ -219,7 +303,9 @@ functions:
 
       Fails with `ERROR_INPUT_INVALID`, leaving `result` unchanged, when:
 
-      - the type of `input` is not the input type the expression was created for, or the type of `result` is not the
+      - the expression does not have exactly one parameter and no captures: run a lambda with
+        `[[bound_expression_executor_execute_lambda]]`;
+      - the type of `input` is not the parameter type the expression was created for, or the type of `result` is not the
         expression's return type (`[[bound_expression_get_return_type]]`);
       - `offset + count` exceeds the size of `input`;
       - `count` exceeds the standard vector size, 2048 rows by default and the capacity of a chunk from
@@ -241,6 +327,76 @@ functions:
       count:
         type: idx
         description: The number of rows in the window.
+      result:
+        type: vector
+        description: The vector that receives the results.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  bound_expression_executor_execute_lambda:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Runs a lambda on `count` rows. Row `i` reads parameter `p` from row `parameter_rows[p * count + i]` of
+      `parameters[p]`, or from row `i` when `parameter_rows` is NULL, and reads the captures from row `capture_rows[i]`
+      of `captures`, or from row `i` when `capture_rows` is NULL. A list function e.g. passes the child vector of its
+      list argument as the element parameter, with the offsets of the elements as its rows, and the lambda's argument
+      vector as the captures, with the row of each element's list as its row. Every vector is read in place, without
+      copying, and may be of any vector type; a CONSTANT capture is read for every row.
+
+      `captures` is the argument vector of the lambda in the exec callback of the function the lambda is passed to. Pass
+      it as it is, its layout is not part of the API. It may be NULL when the lambda has no captures.
+
+      On success `result` holds exactly `count` rows, the result of row `i` at row `i`, and its size is set to `count`.
+      As for `[[bound_expression_executor_execute]]`, the call repoints `result` at data the executor allocated, or at a
+      parameter the lambda returns as it is, and `result` stays valid after the executor runs again or is destroyed.
+
+      Fails with `ERROR_INPUT_INVALID`, leaving `result` unchanged, when:
+
+      - `parameter_count` is not the expression's parameter count (`[[bound_expression_get_parameter_count]]`), the type
+        of a parameter vector is not its parameter type (`[[bound_expression_get_parameter_type]]`), or the type of
+        `result` is not the expression's return type;
+      - a row is not below the size of the vector it is read from;
+      - `captures` is NULL and the lambda has captures, or it is not the argument vector of a lambda with the
+        expression's captures;
+      - `count` exceeds the standard vector size, 2048 rows by default: run more rows in parts.
+
+      A `count` of 0 succeeds without doing anything. Fails with the error of the body when it fails on a row.
+    belongs_to: bound_expression_executor
+    parameters:
+      executor:
+        type: bound_expression_executor
+        description: The executor of a lambda.
+      count:
+        type: idx
+        description: The number of rows to run the lambda on.
+      parameters:
+        type: vector
+        indirection: 1
+        const: true
+        description: An array of `parameter_count` vectors, one per parameter in the order the lambda declares them.
+          Left unchanged.
+      parameter_rows:
+        type: idx
+        indirection: 1
+        const: true
+        description: Optional. An array of `parameter_count * count` rows, `count` per parameter, or NULL to read row
+          `i` of every parameter vector for row `i`.
+      parameter_count:
+        type: idx
+        description: The number of parameter vectors.
+      captures:
+        type: vector
+        description: Optional. The argument vector of the lambda, holding its captures. Left unchanged.
+      capture_rows:
+        type: idx
+        indirection: 1
+        const: true
+        description: Optional. An array of `count` rows of `captures`, or NULL to read row `i` for row `i`.
       result:
         type: vector
         description: The vector that receives the results.

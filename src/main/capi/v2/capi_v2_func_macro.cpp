@@ -33,6 +33,7 @@ public:
 		}
 		CheckNoWildcardSignature(signature, "macro");
 		signature.Verify();
+		RejectLambdaParameters(signature, "macro");
 
 		auto macro = ParseBody();
 		for (idx_t i = 0; i < signature.GetParameterCount(); i++) {
