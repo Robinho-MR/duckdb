@@ -208,12 +208,14 @@ struct ParquetScanPrefetch {
 };
 
 //! A predicate the scan evaluates on the rows as they are read, so that the other columns of the rows it rules out are
-//! skipped: one it took over from the engine, or the bound of an ORDER BY ... LIMIT the engine keeps applying too
+//! skipped: one it took over from the engine. The bound of an ORDER BY ... LIMIT the engine keeps applying is one too,
+//! but only orders the reads: its columns are read with those of the predicates, and it prunes row groups and pages
+//! through the scan's predicates, as the C++ reader does with it
 struct ParquetReaderFilter {
 	cxx::Expression expression;
 	//! The positions, in the output chunk, of the columns the predicate reads
 	vector<idx_t> positions;
-	//! Whether the engine no longer applies it
+	//! Whether the engine no longer applies it: only such a predicate is evaluated on the rows
 	bool taken_over;
 };
 
@@ -285,7 +287,8 @@ struct ParquetScanGlobalState {
 
 //! How a thread evaluates a predicate the scan took over
 struct ParquetReaderFilterState {
-	cxx::ExpressionExecutor executor;
+	//! Nothing for a predicate that is not evaluated on the rows
+	std::optional<cxx::ExpressionExecutor> executor;
 	//! The index of the predicate in the global state
 	idx_t index;
 	vector<idx_t> positions;
@@ -462,9 +465,9 @@ void ParquetScanInitGlobal(TableFunction::InitGlobalInput &input) {
 			if (input.AcceptFilter(i)) {
 				reader_filters.push_back({std::move(expression), std::move(positions), true});
 			} else if (input.GetFilterRefusal(i) == TableFunction::FilterRefusal::DYNAMIC) {
-				// evaluated, not taken over: it is the engine's own expression, so ties and NULLS FIRST behave the
-				// same, and the bound only tightens, so it is sound whether the copy sees the value it had when it was
-				// copied or the current one
+				// the bound of an ORDER BY ... LIMIT: not taken over, and not evaluated on the rows either, as the
+				// engine evaluates it value by value. Its columns are read first, and its bound prunes row groups and
+				// pages through the scan's predicates
 				reader_filters.push_back({std::move(expression), std::move(positions), false});
 			}
 		}
@@ -1360,8 +1363,11 @@ void CreateReaderFilters(TableFunction::ExecInput &input, ParquetScanGlobalState
 	auto &factory = input.GetContext().GetFactory();
 	for (idx_t f = 0; f < global.reader_filters.size(); f++) {
 		auto &filter = global.reader_filters[f];
-		local.filters.push_back(
-		    {cxx::ExpressionExecutor::Create(factory, filter.expression, types), f, filter.positions});
+		std::optional<cxx::ExpressionExecutor> executor;
+		if (filter.taken_over) {
+			executor = cxx::ExpressionExecutor::Create(factory, filter.expression, types);
+		}
+		local.filters.push_back({std::move(executor), f, filter.positions});
 	}
 	local.selection.resize(STANDARD_VECTOR_SIZE);
 }
@@ -1452,9 +1458,13 @@ void ParquetScanExec(TableFunction::ExecInput &input) {
 				}
 				local.filter_columns_read[position] = true;
 			}
+			if (!filter.executor) {
+				continue;
+			}
 			const auto evaluated = kept;
-			kept =
-			    filter.executor.Select(chunk, f == 0 ? nullptr : local.selection.data(), kept, local.selection.data());
+			const bool first_evaluated = kept == count;
+			kept = filter.executor->Select(chunk, first_evaluated ? nullptr : local.selection.data(), kept,
+			                               local.selection.data());
 			filter.evaluated += evaluated;
 			filter.kept += kept;
 			if (kept == 0) {
