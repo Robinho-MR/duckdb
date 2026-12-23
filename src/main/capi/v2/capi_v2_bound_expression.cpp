@@ -176,10 +176,10 @@ private:
 		return in_order;
 	}
 
-	//! Whether the chunk can reference the vector as it is for `count` rows
+	//! Whether the chunk can reference the vector as it is: sizing the chunk to `count` rows would resize a vector of
+	//! another size, which the caller still reads
 	static bool CanReadInPlace(const Vector &vector, idx_t count) {
-		auto type = vector.GetVectorType();
-		return type == VectorType::FLAT_VECTOR || type == VectorType::CONSTANT_VECTOR || vector.size() == count;
+		return vector.size() == count;
 	}
 
 	void Run(DataChunk &chunk, Vector &result) {
