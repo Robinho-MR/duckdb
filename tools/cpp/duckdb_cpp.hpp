@@ -4635,6 +4635,9 @@ public:
 		/// Overrides the stability the function was registered with, for this call: e.g. a call whose constant
 		/// arguments make it read a setting is `CONSISTENT_WITHIN_QUERY`.
 		auto SetStability(FunctionStability value) -> void;
+		/// Overrides the fallibility the function was registered with, for this call: e.g. a call whose constant
+		/// arguments rule every error out is `INFALLIBLE`. Ignored when the call is replaced.
+		auto SetFallibility(FunctionFallibility value) -> void;
 		/// Overrides the monotonicity the function was registered with in the argument at `index`, for this call.
 		auto SetArgumentMonotonicity(idx_t index, FunctionMonotonicity value) -> void;
 
@@ -5111,6 +5114,9 @@ public:
 		/// Resolves the declared return type; required, and only permitted, when the signature declared it as ANY.
 		/// @param type The concrete return type of this bound call.
 		auto SetReturnType(const LogicalType &type) -> void;
+		/// Overrides the fallibility the function was registered with, for this call site: e.g. a sum whose
+		/// accumulator cannot overflow for the argument type is `INFALLIBLE`.
+		auto SetFallibility(FunctionFallibility value) -> void;
 
 		/// Replaces the state type of this bound call, and how its states relate to it. Unstable API.
 		/// @param type The state type, a fully defined concrete type.
@@ -5467,6 +5473,9 @@ public:
 
 		/// The statistics of the result, for the callback to narrow.
 		auto GetResultStats() const -> Stats;
+		/// Sets the fallibility of the call site from the statistics: e.g. `INFALLIBLE` when the bounds of the argument
+		/// rule an overflow out. The latest statistics run applies.
+		auto SetFallibility(FunctionFallibility value) -> void;
 
 		/// An upper bound on the number of input rows of the call site, which bounds every group too, when the
 		/// optimizer has one. Unstable API.
