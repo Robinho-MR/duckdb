@@ -566,6 +566,49 @@ TEST_CASE("V2 buffer: null arguments", "[capi_v2][memory]") {
 	REQUIRE(duckdb_v2_pinned_file_range_destroy(&range) == DUCKDB_V2_ERROR_NONE);
 }
 
+//! A metric of the root of the profile of the last query, as a number
+double RootMetric(duckdb_v2_connection_handle conn, const std::string &name) {
+	duckdb_v2_query_metrics_handle metrics = nullptr;
+	REQUIRE(duckdb_v2_connection_get_query_metrics(conn, &metrics, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_query_metrics_node_handle root = nullptr;
+	REQUIRE(duckdb_v2_query_metrics_get_root(metrics, &root, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_value_handle value = nullptr;
+	bool present = false;
+	REQUIRE(duckdb_v2_query_metrics_node_get_metric(root, name.data(), name.size(), &value, &present, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(present);
+	double number = -1;
+	REQUIRE(duckdb_v2_value_get_double(value, &number, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_value_destroy(&value);
+	duckdb_v2_query_metrics_destroy(&metrics);
+	return number;
+}
+
+TEST_CASE("V2 buffer: an allocation counts in the memory the query allocated", "[capi_v2][memory]") {
+	EnvFixture fx;
+	ExecSQL(fx.conn, "SET threads=1");
+	ExecSQL(fx.conn, "SET memory_limit='20MB'");
+	ExecSQL(fx.conn, "SET enable_profiling='no_output'");
+	RegisterScenarioFunction(fx.conn);
+
+	std::vector<Allocation> results;
+	scenario = [&](duckdb_v2_context_handle context) {
+		results.push_back(Allocate(context, DUCKDB_V2_MEMORY_TAG_EXTENSION, 12 * MiB));
+		// the memory limit holds as before: a second block of the size does not fit
+		results.push_back(Allocate(context, DUCKDB_V2_MEMORY_TAG_EXTENSION, 12 * MiB));
+	};
+	ExecSQL(fx.conn, "SELECT * FROM capi_buffer()");
+	scenario = nullptr;
+	REQUIRE(results.size() == 2);
+	REQUIRE(results[0].rc == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(results[1].rc == DUCKDB_V2_ERROR_RESOURCE_OUT_OF_MEMORY);
+	REQUIRE(results[1].block == nullptr);
+	REQUIRE(RootMetric(fx.conn, "system.total_memory_allocated") >= static_cast<double>(12 * MiB));
+	duckdb_v2_buffer_pin_destroy(&results[0].pin);
+	duckdb_v2_buffer_block_destroy(&results[0].block);
+	REQUIRE(TagUsage(fx.conn, "EXTENSION") == 0);
+}
+
 } // namespace buffer_tests
 
 } // namespace test_capi_v2

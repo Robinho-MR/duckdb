@@ -177,8 +177,10 @@ DUCKDB_V2_ERROR duckdb_v2_context_buffer_allocate(duckdb_v2_context_handle conte
 		auto engine_tag = ConvertMemoryTag(tag);
 		auto &ctx = *Convert(context);
 		auto &buffer_manager = duckdb::BufferManager::GetBufferManager(ctx.factory.GetDatabase());
-		// spilled to the temporary directory rather than dropped, so the contents survive being unpinned
-		auto handle = buffer_manager.Allocate(ctx.context.GetContext(), engine_tag, size, false);
+		// allocated through the buffer manager of the client, which counts it in the query's profile; spilled to the
+		// temporary directory rather than dropped, so the contents survive being unpinned
+		auto &client = ctx.context.GetContext();
+		auto handle = client.GetBufferManager().Allocate(client, engine_tag, size, false);
 		auto result_block = duckdb::make_uniq<CV2BufferBlock>(buffer_manager, handle.GetBlockHandle());
 		auto result_pin = duckdb::make_uniq<CV2BufferPin>(std::move(handle));
 		*block = Convert(result_block.release());
