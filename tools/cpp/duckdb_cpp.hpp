@@ -4903,6 +4903,16 @@ public:
 		/// call's return type.
 		auto ReplaceWithArgument(idx_t index) -> void;
 
+		/// The statistics of the body of the lambda argument at `lambda_index`, given the statistics of its
+		/// parameters, as values in the shape of `Stats::GetValue` (the elements of a list argument are its
+		/// `child_stats`; a NULL value is unknown). Unstable API.
+		/// @return The statistics of the body, or none when they do not follow from the parameters alone or the call
+		/// could then be folded away despite side effects: unless `parameter_stats` has one entry per parameter, the
+		/// lambda reads no other columns, the body is neither volatile nor fallible and is a parameter or a chain of
+		/// monotone single-argument functions of one, and every other argument is a column of the scan.
+		/// @throws InvalidInputException When `lambda_index` is not the lambda argument of the call.
+		auto GetLambdaStats(idx_t lambda_index, const std::vector<Value> &parameter_stats) -> std::optional<Value>;
+
 		/// The query's context. Borrowed, valid only for the callback duration.
 		auto GetContext() -> Context &;
 

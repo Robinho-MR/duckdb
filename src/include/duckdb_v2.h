@@ -21920,6 +21920,44 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_stats_replace_with_argume
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Returns the statistics of the body of a lambda argument, given the statistics of its parameters: for
+ * `list_transform(l, lambda x: floor(x))` the bounds of `floor(x)` for the bounds of the elements of `l`. A stats
+ * callback hands the result on, e.g. as the `child_stats` of a list result with `duckdb_v2_stats_set_value()`.
+ * Statistics are passed in and out as values in the shape of `duckdb_v2_stats_get_value()`, so the statistics of the
+ * elements of a list argument are the `child_stats` field of its statistics.
+ *
+ * The engine derives statistics only when they follow from the parameters alone and the call stays safe to fold away.
+ * `*stats` is set to null otherwise: when `parameter_count` is not the lambda's number of parameters, the lambda reads
+ * columns besides its parameters, the body is volatile or can throw, it is not a parameter or a chain of monotone
+ * single-argument functions of one, or an argument of the call other than the lambda is not a column of the scan (the
+ * statistics of anything else can stem from an expression with side effects). That makes it fit for pruning by a table
+ * filter, the only place where all of these hold.
+ *
+ * Not composable from other calls: the body is engine-internal. Fails with `ERROR_INPUT_INVALID` when `lambda_index` is
+ * not the lambda argument of the call, or a parameter's statistics are not a STRUCT value of the shape
+ * `duckdb_v2_stats_get_value()` returns for the parameter's type. On success with statistics, the caller owns `*stats`
+ * and destroys it via `duckdb_v2_value_destroy()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The stats info handle.
+ * @param lambda_index The index of the lambda argument.
+ * @param parameter_stats An array of `parameter_count` statistics values, one per parameter in the order the lambda
+ * declares them. A NULL value means unknown statistics. Borrowed.
+ * @param parameter_count The number of entries in `parameter_stats`.
+ * @param stats Receives the statistics of the body as an owned STRUCT value, or null when the engine derives none.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_stats_get_lambda_stats(
+    duckdb_v2_scalar_function_stats_info_handle info, idx_t lambda_index, const duckdb_v2_value_handle *parameter_stats,
+    idx_t parameter_count, duckdb_v2_value_handle *stats, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Registers the scalar function, making it available for use in SQL queries.
  *
  * The function is registered on the connection's database, visible to every connection, in the connection's
