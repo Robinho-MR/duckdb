@@ -161,6 +161,8 @@ public:
 	const BoundAggregateFunction &function;
 	vector<CV2Stats> arg_stats;
 	CV2Stats result_stats;
+	//! The fallibility the callback set for the call site, if any
+	optional<FunctionErrors> error_mode;
 };
 
 static auto Convert(duckdb_v2_aggregate_function_stats_info_handle info) -> CV2AggregateStatsInfo * {
@@ -369,6 +371,9 @@ static auto CV2AggregateStats(ClientContext &context, BoundAggregateExpression &
 
 	if (err.HasError()) {
 		err.ThrowAsException();
+	}
+	if (args.error_mode) {
+		expr.FunctionMutable().SetErrorMode(*args.error_mode);
 	}
 
 	return result.ToUnique();
@@ -614,6 +619,29 @@ DUCKDB_V2_ERROR duckdb_v2_aggregate_function_bind_set_return_type(duckdb_v2_aggr
 	return WithErrorHandler(err, [&]() {
 		auto type = Convert(return_type);
 		Convert(info)->in_input->GetBoundFunction().SetReturnType(*type);
+	});
+}
+
+//! The fallibility a (key, value) pair sets, for the property setters of a call site
+static auto GetCallSiteErrorMode(DUCKDB_V2_FUNCTION_PROPERTY_KEY key, DUCKDB_V2_FUNCTION_PROPERTY_VALUE value,
+                                 const char *phase) -> duckdb::FunctionErrors {
+	if (key != DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY) {
+		throw duckdb::InvalidInputException("Only the fallibility of an aggregate function call can be set at %s time",
+		                                    phase);
+	}
+	duckdb::AggregateFunctionProperties props;
+	SetAggregateFunctionProperty(props, key, value);
+	return props.GetErrorMode();
+}
+
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_bind_set_property(duckdb_v2_aggregate_function_bind_info_handle info,
+                                                               DUCKDB_V2_FUNCTION_PROPERTY_KEY key,
+                                                               DUCKDB_V2_FUNCTION_PROPERTY_VALUE value,
+                                                               duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() {
+		auto error_mode = GetCallSiteErrorMode(key, value, "bind");
+		Convert(info)->in_input->GetBoundFunction().SetErrorMode(error_mode);
 	});
 }
 
@@ -903,6 +931,14 @@ DUCKDB_V2_ERROR duckdb_v2_aggregate_function_stats_get_result_stats(duckdb_v2_ag
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(stats);
 	return WithErrorHandler(err, [&]() { *stats = Convert(&Convert(info)->result_stats); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_stats_set_property(duckdb_v2_aggregate_function_stats_info_handle info,
+                                                                DUCKDB_V2_FUNCTION_PROPERTY_KEY key,
+                                                                DUCKDB_V2_FUNCTION_PROPERTY_VALUE value,
+                                                                duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() { Convert(info)->error_mode = GetCallSiteErrorMode(key, value, "statistics"); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_connection_register_aggregate_function(duckdb_v2_connection_handle conn,

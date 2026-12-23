@@ -10803,6 +10803,33 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_bind_set_return_type(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Sets a property of the call site being bound, overriding the one the function was registered with
+ * (`duckdb_v2_aggregate_function_set_property()`) for this call site only.
+ *
+ * Only `FUNCTION_PROPERTY_FALLIBILITY` can be set: an aggregate whose errors depend on its argument types, e.g. a sum
+ * whose accumulator can only overflow for the widest input type, declares itself fallible at registration and
+ * `FUNCTION_PROPERTY_FALLIBILITY_INFALLIBLE` for the call sites that cannot fail, or the other way around. Some
+ * rewrites, e.g. pushing a partial aggregate below a join, apply only to infallible aggregates. A call site declared
+ * infallible that reports an error through a callback's error slot raises an internal error instead. Any other key, or
+ * a value that does not belong to the key, results in an error.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The bind info handle.
+ * @param key The property to set. Must be `FUNCTION_PROPERTY_FALLIBILITY`.
+ * @param value The value to set for the property. Must belong to `key`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_bind_set_property(
+    duckdb_v2_aggregate_function_bind_info_handle info, DUCKDB_V2_FUNCTION_PROPERTY_KEY key,
+    DUCKDB_V2_FUNCTION_PROPERTY_VALUE value, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves the user data set via `duckdb_v2_aggregate_function_set_user_data()`.
  *
  * history:
@@ -11412,6 +11439,34 @@ duckdb_v2_aggregate_function_stats_get_arg_stats(duckdb_v2_aggregate_function_st
 DUCKDB_C_API DUCKDB_V2_ERROR
 duckdb_v2_aggregate_function_stats_get_result_stats(duckdb_v2_aggregate_function_stats_info_handle info,
                                                     duckdb_v2_stats_handle *stats, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets a property of the call site from the statistics of its arguments, overriding the one the function was registered
+ * with or the bind set (`duckdb_v2_aggregate_function_bind_set_property()`).
+ *
+ * Only `FUNCTION_PROPERTY_FALLIBILITY` can be set: an aggregate that can only fail on some inputs, e.g. a sum whose
+ * accumulator overflows, declares `FUNCTION_PROPERTY_FALLIBILITY_INFALLIBLE` when the statistics rule the failure out,
+ * e.g. when the bounds of the argument times the number of rows fit the accumulator, and
+ * `FUNCTION_PROPERTY_FALLIBILITY_FALLIBLE` otherwise. The engine may compute the statistics of a call site more than
+ * once; the value of the latest run applies. It takes effect only when the callback succeeds. A call site declared
+ * infallible that reports an error through a callback's error slot raises an internal error instead. Any other key, or
+ * a value that does not belong to the key, results in an error.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The stats info handle.
+ * @param key The property to set. Must be `FUNCTION_PROPERTY_FALLIBILITY`.
+ * @param value The value to set for the property. Must belong to `key`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_stats_set_property(
+    duckdb_v2_aggregate_function_stats_info_handle info, DUCKDB_V2_FUNCTION_PROPERTY_KEY key,
+    DUCKDB_V2_FUNCTION_PROPERTY_VALUE value, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -15922,16 +15977,26 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_bind_set_bind_data(
  * Sets a property of the call being bound, overriding the one the function was registered with
  * (`duckdb_v2_scalar_function_set_property()`) for this call only.
  *
- * Only `FUNCTION_PROPERTY_STABILITY` can be set: a function whose result depends on a setting for some arguments only,
- * e.g. on the time zone for some formats, declares `FUNCTION_PROPERTY_STABILITY_CONSISTENT` at registration and
+ * Two properties can be set:
+ *
+ * - `FUNCTION_PROPERTY_STABILITY`: a function whose result depends on a setting for some arguments only, e.g. on the
+ * time zone for some formats, declares `FUNCTION_PROPERTY_STABILITY_CONSISTENT` at registration and
  * `FUNCTION_PROPERTY_STABILITY_CONSISTENT_WITHIN_QUERY` for the calls that read the setting, or the other way around.
- * Any other key, or a value that does not belong to the key, results in an error.
+ * - `FUNCTION_PROPERTY_FALLIBILITY`: a function whose errors depend on a constant argument, e.g. a format that the bind
+ * validates when it is a constant, declares itself fallible at registration and
+ * `FUNCTION_PROPERTY_FALLIBILITY_INFALLIBLE` for the calls whose constant arguments rule every error out. Some
+ * rewrites, e.g. reordering filters, apply only to infallible calls. A call declared infallible that reports an error
+ * through a callback's error slot raises an internal error instead.
+ *
+ * When the callback also replaces the call (e.g. with `duckdb_v2_scalar_function_bind_replace_call()`), the fallibility
+ * of the replacement applies, and the fallibility set here is ignored. Any other key, or a value that does not belong
+ * to the key, results in an error.
  *
  * history:
  * - unstable: v2.1.0
  *
  * @param info The bind info handle.
- * @param key The property to set. Must be `FUNCTION_PROPERTY_STABILITY`.
+ * @param key The property to set. Must be `FUNCTION_PROPERTY_STABILITY` or `FUNCTION_PROPERTY_FALLIBILITY`.
  * @param value The value to set for the property. Must belong to `key`.
  * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
  * `duckdb_v2_error_info_destroy()`.

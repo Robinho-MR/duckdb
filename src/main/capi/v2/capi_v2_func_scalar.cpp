@@ -109,6 +109,8 @@ public:
 	shared_ptr<CV2UserData> out_bind_data;
 	//! The stability the callback set for this call, if any
 	optional<FunctionStability> stability;
+	//! The fallibility the callback set for this call, if any
+	optional<FunctionErrors> error_mode;
 	//! The monotonicity the callback set for this call, per argument
 	vector<pair<idx_t, Monotonicity>> monotonicity;
 	//! The function the callback replaced the call with, if any
@@ -333,6 +335,9 @@ static auto CV2ScalarBind(BindScalarFunctionInput &input) -> unique_ptr<Function
 
 	if (result_info.stability) {
 		bound_function.SetStability(*result_info.stability);
+	}
+	if (result_info.error_mode) {
+		bound_function.SetErrorMode(*result_info.error_mode);
 	}
 	for (auto &entry : result_info.monotonicity) {
 		auto props = bound_function.GetArgProperties(entry.first);
@@ -790,12 +795,17 @@ DUCKDB_V2_ERROR duckdb_v2_scalar_function_bind_set_property(duckdb_v2_scalar_fun
                                                             duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(info);
 	return WithErrorHandler(err, [&]() {
-		if (key != DUCKDB_V2_FUNCTION_PROPERTY_STABILITY) {
-			throw duckdb::InvalidInputException("Only the stability of a scalar function call can be set at bind time");
+		if (key != DUCKDB_V2_FUNCTION_PROPERTY_STABILITY && key != DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY) {
+			throw duckdb::InvalidInputException(
+			    "Only the stability and the fallibility of a scalar function call can be set at bind time");
 		}
 		duckdb::FunctionProperties props;
 		SetScalarFunctionProperty(props, key, value);
-		Convert(info)->stability = props.GetStability();
+		if (key == DUCKDB_V2_FUNCTION_PROPERTY_STABILITY) {
+			Convert(info)->stability = props.GetStability();
+		} else {
+			Convert(info)->error_mode = props.GetErrorMode();
+		}
 	});
 }
 
