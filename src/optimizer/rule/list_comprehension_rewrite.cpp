@@ -22,7 +22,9 @@ namespace {
 
 bool IsTargetListFunction(ClientContext &context, const BoundFunctionExpression &expr, const string &target_name) {
 	if (expr.Function().GetName() == target_name) {
-		D_ASSERT(!expr.GetChildren().empty() && expr.GetChildren()[0]->GetReturnType().id() == LogicalTypeId::LIST);
+		// a function that takes ANY instead of LIST(ANY) receives an array as it is
+		D_ASSERT(!expr.GetChildren().empty() && (expr.GetChildren()[0]->GetReturnType().id() == LogicalTypeId::LIST ||
+		                                         expr.GetChildren()[0]->GetReturnType().id() == LogicalTypeId::ARRAY));
 		return true;
 	}
 
