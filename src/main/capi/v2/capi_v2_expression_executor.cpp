@@ -1,5 +1,7 @@
 #include "duckdb/main/capi_v2/capi_v2_internal.hpp"
 
+#include <cstring>
+
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/storage/arena_allocator.hpp"
@@ -20,6 +22,7 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_binder.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/table_filter_state.hpp"
 
 namespace duckdb::capiv2 {
 namespace {
@@ -132,6 +135,18 @@ struct CV2ExpressionExecutor {
 	//! Select only: the input columns the expression reads
 	vector<idx_t> referenced;
 	bool referenced_known = false;
+	//! Select only: the expression as a filter on the one column it reads, evaluated once per dictionary. The
+	//! filter state refers to the expression, so it is destroyed first
+	unique_ptr<Expression> dictionary_filter_expression;
+	unique_ptr<ExpressionFilterState> dictionary_filter;
+	bool dictionary_filter_known = false;
+	//! Select only: the selection buffers and the view of the input, kept across calls
+	SelectionVector select_rows;
+	SelectionVector select_result;
+	DataChunk select_view;
+	//! Vectors that hold no data, which the view refers to between calls so that it keeps no input alive
+	DataChunk select_empty;
+	bool select_view_ready = false;
 
 	bool IsAggregate() const {
 		return expression->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE;
@@ -493,9 +508,11 @@ DUCKDB_V2_ERROR duckdb_v2_expression_executor_select(duckdb_v2_expression_execut
 		if (count_in == 0) {
 			return;
 		}
-		SelectionVector current;
+		auto &current = exec.select_rows;
+		if (!current.IsSet() || current.Capacity() < count_in) {
+			current.Initialize(MaxValue<idx_t>(count_in, STANDARD_VECTOR_SIZE));
+		}
 		if (sel_in) {
-			current.Initialize(count_in);
 			for (idx_t i = 0; i < count_in; i++) {
 				if (sel_in[i] >= rows) {
 					throw InvalidInputException("%s: row %llu of the selection is %llu, but the chunk has %llu rows",
@@ -504,20 +521,64 @@ DUCKDB_V2_ERROR duckdb_v2_expression_executor_select(duckdb_v2_expression_execut
 				if (i > 0 && sel_in[i] <= sel_in[i - 1]) {
 					throw InvalidInputException("%s: the selection is not increasing at row %llu", NAME, i);
 				}
-				current.set_index(i, sel_in[i]);
 			}
+			std::memcpy(current.data(), sel_in, count_in * sizeof(sel_t));
 		}
 		// a subset of the rows is evaluated through a selection, as the engine would otherwise resize the inputs
 		const bool subset = sel_in || count_in < rows;
 		if (!sel_in && subset) {
-			current.Initialize(count_in);
 			for (idx_t i = 0; i < count_in; i++) {
 				current.set_index(i, i);
 			}
 		}
+		if (!exec.dictionary_filter_known) {
+			exec.dictionary_filter_known = true;
+			if (exec.referenced.size() == 1) {
+				// the filter reads its column as column 0
+				auto filter = exec.expression->Copy();
+				ExpressionIterator::VisitExpressionMutable<BoundReferenceExpression>(
+				    filter,
+				    [&](BoundReferenceExpression &ref, unique_ptr<Expression> &child) { child = ref.WithIndex(0); });
+				exec.dictionary_filter_expression = std::move(filter);
+				exec.dictionary_filter =
+				    make_uniq<ExpressionFilterState>(exec.context->GetContext(), *exec.dictionary_filter_expression);
+			}
+		}
+		if (exec.dictionary_filter) {
+			auto &column = chunk.data[exec.referenced[0]];
+			// the filter caches which dictionary values pass, under the conditions of the storage scans
+			SelectionVector filtered;
+			if (subset) {
+				filtered.Initialize(current);
+			}
+			idx_t count = count_in;
+			if (exec.dictionary_filter->TryFilterDictionary(filtered, column, count)) {
+				if (!filtered.IsSet()) {
+					for (idx_t i = 0; i < count; i++) {
+						sel_out[i] = static_cast<duckdb_v2_sel_t>(i);
+					}
+				} else if (filtered.data() != sel_out) {
+					std::memcpy(sel_out, filtered.data(), count * sizeof(sel_t));
+				}
+				*count_out = count;
+				return;
+			}
+		}
 		// evaluated on the input's columns with the row count of those the expression reads
-		DataChunk view;
-		view.InitializeEmpty(exec.input_types);
+		auto &view = exec.select_view;
+		if (!exec.select_view_ready) {
+			view.InitializeEmpty(exec.input_types);
+			exec.select_empty.InitializeEmpty(exec.input_types);
+			exec.select_view_ready = true;
+		}
+		struct ViewRelease {
+			CV2ExpressionExecutor &exec;
+			~ViewRelease() {
+				for (idx_t i = 0; i < exec.select_view.ColumnCount(); i++) {
+					exec.select_view.data[i].Reference(exec.select_empty.data[i]);
+				}
+			}
+		} release {exec};
 		for (idx_t i = 0; i < view.ColumnCount(); i++) {
 			auto &source = chunk.data[i];
 			const bool read = std::find(exec.referenced.begin(), exec.referenced.end(), i) != exec.referenced.end();
@@ -529,11 +590,12 @@ DUCKDB_V2_ERROR duckdb_v2_expression_executor_select(duckdb_v2_expression_execut
 			}
 		}
 		view.SetCardinality(rows);
-		SelectionVector selected(count_in);
-		const auto count = exec.executor->SelectExpression(view, selected, subset ? &current : nullptr, count_in);
-		for (idx_t i = 0; i < count; i++) {
-			sel_out[i] = static_cast<duckdb_v2_sel_t>(selected.get_index(i));
+		auto &selected = exec.select_result;
+		if (!selected.IsSet() || selected.Capacity() < count_in) {
+			selected.Initialize(MaxValue<idx_t>(count_in, STANDARD_VECTOR_SIZE));
 		}
+		const auto count = exec.executor->SelectExpression(view, selected, subset ? &current : nullptr, count_in);
+		std::memcpy(sel_out, selected.data(), count * sizeof(sel_t));
 		*count_out = count;
 	});
 }
