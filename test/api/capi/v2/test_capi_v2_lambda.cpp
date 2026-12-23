@@ -456,15 +456,11 @@ void LxCallStats(duckdb_v2_scalar_function_stats_info_handle info, duckdb_v2_con
 	lx_stats.null_out_rc = duckdb_v2_scalar_function_stats_get_lambda_stats(info, 1, &x_value, 1, nullptr, nullptr);
 	duckdb_v2_value_destroy(&not_struct);
 
-	// the second parameter, if any, has unknown statistics
-	duckdb_v2_value_handle parameter_stats[] = {x_value, nullptr};
-	auto sql_null = LxMakeType(factory, DUCKDB_V2_LOGICAL_TYPE_ID_SQLNULL, err);
-	duckdb_v2_value_create_null(factory, sql_null, &parameter_stats[1], err);
-	duckdb_v2_logical_type_destroy(&sql_null);
+	// with a parameter_count of 2, the count no longer matches the lambda's
+	duckdb_v2_value_handle parameter_stats[] = {x_value, x_value};
 	duckdb_v2_value_handle body_stats = nullptr;
 	auto rc = duckdb_v2_scalar_function_stats_get_lambda_stats(info, 1, parameter_stats, lx_stats.parameter_count,
 	                                                           &body_stats, err);
-	duckdb_v2_value_destroy(&parameter_stats[1]);
 	duckdb_v2_value_destroy(&x_value);
 	if (rc != DUCKDB_V2_ERROR_NONE) {
 		return;
