@@ -18,6 +18,7 @@ add_library_unity(
   test_capi_v2_decimal_width_limit.cpp
   test_capi_v2_error_info.cpp
   test_capi_v2_expression.cpp
+  test_capi_v2_bound_aggregate.cpp
   test_capi_v2_bound_expression.cpp
   test_capi_v2_extension_footer.cpp
   test_capi_v2_fallibility.cpp
