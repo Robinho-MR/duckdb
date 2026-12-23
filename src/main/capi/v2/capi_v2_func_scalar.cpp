@@ -305,6 +305,10 @@ static auto ResolveLambdaParameterTypes(const CV2ScalarFunctionInfo &info, Clien
 	// a literal argument is reported as the type its value takes
 	vector<LogicalType> normalized_types;
 	for (auto &type : arg_types) {
+		if (TypeVisitor::Contains(type, LogicalTypeId::UNKNOWN)) {
+			// a prepared statement binds the call again once its parameters are known
+			throw ParameterNotResolvedException();
+		}
 		const bool is_literal =
 		    type.id() == LogicalTypeId::STRING_LITERAL || type.id() == LogicalTypeId::INTEGER_LITERAL;
 		normalized_types.push_back(is_literal ? LogicalType::NormalizeType(type) : type);
