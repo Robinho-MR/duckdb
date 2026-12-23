@@ -63,7 +63,8 @@ public:
 };
 
 //! An immutable expression the engine bound for a function. Its input chunk holds the parameters in reverse order,
-//! as the engine binds a lambda's parameters, and then the captures: the columns of the query a lambda body reads
+//! as the engine binds a lambda's parameters, and then the captures: the columns of the query a lambda body reads.
+//! An aggregate is a BoundAggregateExpression whose children read its inputs, the parameters, in order
 class CV2BoundExpression {
 public:
 	CV2BoundExpression(vector<LogicalType> parameter_types_p, vector<LogicalType> capture_types_p,
@@ -79,17 +80,24 @@ public:
 		return result;
 	}
 	unique_ptr<CV2BoundExpression> Copy() const {
-		return make_uniq<CV2BoundExpression>(parameter_types, capture_types, expression->Copy());
+		auto result = make_uniq<CV2BoundExpression>(parameter_types, capture_types, expression->Copy());
+		result->db = db;
+		return result;
 	}
 	bool Equals(const CV2BoundExpression &other) const {
 		return parameter_types == other.parameter_types && capture_types == other.capture_types &&
 		       expression->Equals(*other.expression);
+	}
+	bool IsAggregate() const {
+		return expression->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE;
 	}
 
 	//! The parameter types, in the order a lambda declares them
 	vector<LogicalType> parameter_types;
 	vector<LogicalType> capture_types;
 	unique_ptr<Expression> expression;
+	//! The database an aggregate was bound in, which runs it when no client context is at hand
+	weak_ptr<DatabaseInstance> db;
 };
 
 inline auto Convert(duckdb_v2_bound_expression_handle expression) -> CV2BoundExpression * {
@@ -144,6 +152,8 @@ public:
 
 	virtual LogicalType GetArgType(idx_t index) const = 0;
 	virtual Value GetArgValue(idx_t index) const = 0;
+	//! A copy of the argument as an expression: a constant for the arguments of a table or pragma function
+	virtual unique_ptr<Expression> GetArgExpression(idx_t index) const = 0;
 	//! The client binding the call
 	virtual ClientContext &GetClientContext() const = 0;
 	//! The lambda of the call at the given argument, for a scalar function with a lambda callback
@@ -170,6 +180,8 @@ public:
 	shared_ptr<CV2UserData> out_bind_data;
 	//! Creates the lambda of the call, set for a scalar function with a lambda callback
 	std::function<unique_ptr<CV2BoundExpression>(idx_t)> get_lambda;
+	//! The schema of the system catalog the function is registered in, where functions it binds by name are looked up
+	Identifier schema = Identifier::DefaultSchema();
 
 	const BoundSimpleFunction &function;
 	const FunctionSignature &signature;
@@ -186,6 +198,7 @@ public:
 
 	LogicalType GetArgType(idx_t index) const override;
 	Value GetArgValue(idx_t index) const override;
+	unique_ptr<Expression> GetArgExpression(idx_t index) const override;
 	ClientContext &GetClientContext() const override {
 		return input.GetClientContext();
 	}
@@ -202,6 +215,7 @@ public:
 
 	LogicalType GetArgType(idx_t index) const override;
 	Value GetArgValue(idx_t index) const override;
+	unique_ptr<Expression> GetArgExpression(idx_t index) const override;
 	ClientContext &GetClientContext() const override {
 		return context;
 	}
