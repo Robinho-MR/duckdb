@@ -7,9 +7,9 @@ This change moves every function that **cannot** be ported with the API into cor
 left in `extension/core_functions` can be ported with the API of the integration branch `core-functions-v2-deps`. The
 port itself is a follow-up, one directory at a time.
 
-Audit: 299 `functions.json` entries. The first pass (API as of main `bef405e32c2`) moved 99 into core. 77 of them are
-back in the extension, unblocked by the component PRs below, so **22 stay in core**: 10 blocked by missing API calls
-and 12 by structural issues. 277 are in the extension.
+Audit: 299 `functions.json` entries. The first pass (API as of main `bef405e32c2`) moved 99 into core. 80 of them are
+back in the extension, unblocked by the component PRs below, so **19 stay in core**: 7 blocked by missing API calls
+and 12 by structural issues. 280 are in the extension.
 
 ## API this port builds on
 
@@ -35,19 +35,20 @@ and 12 by structural issues. 277 are in the extension.
 | Robinho-MR/duckdb#652 | `scalar_function_set_argument_integer_rounding` (C++ `SetArgumentIntegerRounding`): `ArgProperties::integer_rounding`, read by `monotone_preimage.cpp` | ceil, floor, trunc |
 | Robinho-MR/duckdb#653 | `scalar_function_stats_replace_with_argument` (C++ `StatsInput::ReplaceWithArgument`): the stats-time `expr_ptr` rewrite | abs (dropped for inputs >= 0); isnan can fold too, through the replacement by a constant still missing |
 | Robinho-MR/duckdb#484 with #492 | No new API: the C++ VARIANT reader/writer and the CUSTOM state layout. Nothing hashes or sorts VARIANT values; duplicates are checked on the VARCHAR keys | variant_group_object |
+| PR_REPLACE (with #661) | `aggregate_function_stats_replace_call` (C++ `StatsInput::ReplaceCall`): at stats time, the call site becomes a call of another aggregate of the same schema on the same arguments, with the same return type; the fallibility set at stats time applies to it | with the next row: sum, sum_no_overflow (what `sum` becomes when the input bounds fit an int64 accumulator), count_if (`sum`'s BOOLEAN aggregate) |
+| PR_WIDTH | `function_bind_get_decimal_width_limit` (C++ `FunctionBindInput::GetDecimalWidthLimit`): the widest DECIMAL a call may construct, which is not always the setting (index keys, calls rebound from a serialized plan) | with the previous row: sum (DECIMAL overloads) |
 | Robinho-MR/duckdb#661 | `aggregate_function_bind_set_property` / `aggregate_function_stats_set_property` and `FUNCTION_PROPERTY_FALLIBILITY` in `scalar_function_bind_set_property` (C++ `BindInput::SetFallibility`, `StatsInput::SetFallibility`): the fallibility of a call site, from its constant arguments, its types or its input bounds | avg (infallible HUGEINT/DECIMAL calls when the input bounds fit the accumulator) |
 | Robinho-MR/duckdb#654 | `function_bind_create_collation_key` and the `bound_expression` / `bound_expression_executor` handles (C++ `FunctionBindInput::CreateCollationKey`, `BoundExpression`, `BoundExpressionExecutor`): the key the engine sorts a type by (default_collation, NOCASE/ICU, INTERVAL normalization, nested types), run on windows of a vector without copying. A deserialized plan creates the key again under the settings in effect; V2 has no unbind hook for SQL export | list_sort, list_reverse_sort, list_grade_up. Equal elements keep their order through an explicit position tie-break for all three (core's Sort keeps it only while a list's elements fit one vector; Robinho-MR/duckdb#655) |
 
-Splits: `avg.cpp` (with `favg`) is back in the extension as on main, apart from the `sum_helpers.hpp` include.
-`kahan_sum` moved out of `sum.cpp` into `aggregate/distributive/kahan_sum.cpp` (`sum` stays in core). Files split by the
-first pass so that portable code stays in the extension: `math/numeric.cpp`, `generic/system_functions.cpp` and
-`generic/type_functions.cpp` are whole again in the extension, as on main. `is_histogram_other_bin` moved out of
-`binned_histogram.cpp` (which stays in core with `histogram`) into `scalar/generic/is_histogram_other_bin.cpp`, with a
-copy of the two "other bin" helpers the histogram finalize shares. `count_if` is `sum`'s BOOLEAN aggregate and stays
-with `sum`. `histogram_exact` (the histogram's bin bind) and `list_distinct`/`list_unique` (`list_aggregate`'s bind,
-through the histogram map) share their implementation with the multi-stage group and stay with it.
+Splits: `avg.cpp` (with `favg`), `sum.cpp` (with `kahan_sum`) and `sum_helpers.hpp` are back in the extension as on
+main. Files split by the first pass so that portable code stays in the extension: `math/numeric.cpp`,
+`generic/system_functions.cpp` and `generic/type_functions.cpp` are whole again in the extension, as on main.
+`is_histogram_other_bin` moved out of `binned_histogram.cpp` (which stays in core with `histogram`) into
+`scalar/generic/is_histogram_other_bin.cpp`, with a copy of the two "other bin" helpers the histogram finalize shares.
+`histogram_exact` (the histogram's bin bind) and `list_distinct`/`list_unique` (`list_aggregate`'s bind, through the
+histogram map) share their implementation with the multi-stage group and stay with it.
 
-## Why the 22 functions stay in core
+## Why the 19 functions stay in core
 
 ### Missing API calls
 
@@ -55,7 +56,6 @@ Each row lists the blocker that is left; a function can have several.
 
 | Missing call / capability | Functions |
 | --- | --- |
-| **Swap the aggregate implementation from statistics** (`ReplaceImplementation`: statistics propagation installs the int64 accumulator of `sum_no_overflow`) and the binder's decimal width limit. The generic DECIMAL parameter (Robinho-MR/duckdb#651) and the stats-time fallibility (Robinho-MR/duckdb#661) are in | sum/sum_no_overflow/count_if (`count_if` is `sum`'s BOOLEAN aggregate) |
 | **Schema-qualified `ReplaceCall`** (today it only resolves names in the function's own schema) and zero-copy VARCHAR<->BLOB (no heap-reference API; `regex_range_filter.cpp` inserts `encode()` automatically) | encode, decode |
 | **Autoload an extension by setting name** (the value lookup itself works through `Config::TryGetOption`). Not added: `config_get_option_value` would have to autoload and report core's "unrecognized configuration parameter" error with its suggestions instead of `ERROR_INPUT_INVALID` "unknown configuration option", a change of its error contract; a separate autoload call would serve only this function | current_setting |
 | **Filter-prune callback** (perf only) | `^@` / starts_with |
@@ -112,6 +112,11 @@ Each row lists the blocker that is left; a function can have several.
   implementation (e.g. instr loses its ASCII fast path).
 - **Aliases** have to be registered as separate functions (no `alias_of`). V2 functions default to fallible, and
   `BindInput` / `StatsInput::SetFallibility` (Robinho-MR/duckdb#661) set it per call site.
+- **sum**: a V2 port replaces the call site with `sum_no_overflow` from its statistics callback, which core does with
+  `ReplaceImplementation` in place. Core's `sum_no_overflow` serializes whether it was installed without a statistics
+  proof, and rebinds within the width limit of the stored return type; V2 has no serialize callback, so a V2
+  `sum_no_overflow` rebinds by name on deserialization, where its bind reads the limit from
+  `function_bind_get_decimal_width_limit` and installs the checked accumulator.
 - **avg**: `avg(DATE)`, `avg(TIMESTAMP_S)` and `avg(TIMESTAMP_MS)` cast the argument to TIMESTAMP at bind, so their
   exported states record `avg(TIMESTAMP)`. V2 has no bind-time argument cast, so a V2 port registers them with their
   own argument type and widens in update: their exported states then record `avg(DATE)` etc., and states exported by
