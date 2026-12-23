@@ -736,7 +736,8 @@ typedef enum DUCKDB_V2_FUNCTION_PROPERTY_VALUE {
 
 	/*!
 	 * The function never raises a runtime error. Declaring this promises that the callbacks never report an error: the
-	 * engine may compute the function on rows the query would otherwise skip.
+	 * engine may compute the function on rows the query would otherwise skip, and turns an execution error a scalar
+	 * function reports anyway into an internal error.
 	 */
 	DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY_INFALLIBLE = 66048,
 
@@ -17358,7 +17359,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_bind_set_bind_data(
  * validates when it is a constant, declares itself fallible at registration and
  * `FUNCTION_PROPERTY_FALLIBILITY_INFALLIBLE` for the calls whose constant arguments rule every error out. Some
  * rewrites, e.g. reordering filters, apply only to infallible calls. A call declared infallible must never report an
- * error: the engine may compute it on rows the query would otherwise skip.
+ * error: the engine may compute it on rows the query would otherwise skip, and an execution error it reports anyway
+ * becomes an internal error.
  *
  * When the callback also replaces the call (e.g. with `duckdb_v2_scalar_function_bind_replace_call()`), the fallibility
  * of the replacement applies, and the fallibility set here is ignored. Any other key, or a value that does not belong
