@@ -634,7 +634,7 @@ DUCKDB_V2_ERROR duckdb_v2_index_strategy_add_argument_type(duckdb_v2_index_strat
 			return;
 		}
 		auto argument_type = Convert(type);
-		CheckNoWildcardType(*argument_type, "an index strategy argument type");
+		CheckNoWildcardType(*argument_type, "an index strategy argument type", true);
 		argument_types.push_back(*argument_type);
 	});
 }

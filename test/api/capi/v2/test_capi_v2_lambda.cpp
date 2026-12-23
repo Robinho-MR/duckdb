@@ -709,6 +709,24 @@ TEST_CASE("V2 lambda: registration requires a lambda callback with exactly one L
 	duckdb_v2_value_handle null_list = nullptr;
 	REQUIRE(duckdb_v2_value_create_null(fx.factory, list_any, &null_list, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 	REQUIRE(duckdb_v2_data_chunk_create(fx.factory, &list_any, 1, &chunk, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	// nor is it the base of a CREATE TYPE
+	duckdb_v2_custom_type_handle custom = nullptr;
+	REQUIRE(duckdb_v2_custom_type_create(fx.factory, &custom, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_custom_type_set_name(custom, "any_list", 8, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_custom_type_set_base_type(custom, list_any, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_custom_type(fx.conn, custom, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_custom_type_destroy(&custom);
+	REQUIRE(!LxQueryError(fx.conn, "SELECT NULL::any_list").empty());
+	// nor an alias base or a cast target
+	duckdb_v2_logical_type_handle alias = nullptr;
+	REQUIRE(duckdb_v2_factory_create_type_with_alias(fx.factory, list_any, "any_list", 8, &alias, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(alias == nullptr);
+	auto one = MakeInt32Value(fx.factory, 1);
+	duckdb_v2_value_handle cast = nullptr;
+	REQUIRE(duckdb_v2_value_cast(fx.factory, one, list_any, &cast, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(cast == nullptr);
+	duckdb_v2_value_destroy(&one);
 	duckdb_v2_logical_type_destroy(&list_any);
 	duckdb_v2_value_destroy(&any_value);
 	duckdb_v2_logical_type_destroy(&any_type);
