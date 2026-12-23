@@ -3999,10 +3999,11 @@ public:
 	/// The type the expression evaluates to: the type of the vector `BoundExpressionExecutor::Execute` writes.
 	auto GetReturnType() const -> LogicalType;
 
-	/// The number of parameters: 1 for a collation key, the number a lambda declares for a lambda.
+	/// The number of parameters: 1 for a collation key, the number a lambda declares for a lambda, the number of inputs
+	/// for an aggregate.
 	auto GetParameterCount() const -> idx_t;
 
-	/// The type of a parameter, in the order a lambda declares them.
+	/// The type of a parameter, in the order a lambda declares them or an aggregate was created with.
 	/// @throws InvalidInputException When the index is not below `GetParameterCount()`.
 	auto GetParameterType(idx_t index) const -> LogicalType;
 
@@ -4057,6 +4058,28 @@ public:
 	/// `result` is then unchanged.
 	auto ExecuteLambda(idx_t count, const std::vector<const Vector *> &parameters, const idx_t *parameter_rows,
 	                   const Vector *captures, const idx_t *capture_rows, Vector &result) -> void;
+
+	/// Runs an aggregate from `FunctionBindInput::CreateAggregate` over groups of rows: group `g` aggregates the rows
+	/// `[offset, offset + length)` of `groups[g]` of every input, in that order. The engine creates, updates,
+	/// finalizes and destroys one state per group; a group of length 0 gives the aggregate's result for no rows.
+	/// `result` then holds exactly `group_count` rows, its size set to `group_count`.
+	/// @param inputs One vector per input of the aggregate, read in place from any layout.
+	/// @param groups `group_count` groups of rows of the inputs.
+	/// @param group_count The number of groups, at most the standard vector size.
+	/// @param result A vector of the aggregate's return type.
+	/// @throws InvalidInputException On a type mismatch, a group outside the inputs, or too many groups; `result` is
+	/// then unchanged.
+	/// @throws Exception The error of the aggregate when it fails on a row.
+	auto ExecuteAggregate(const std::vector<const Vector *> &inputs, const list_entry_t *groups, idx_t group_count,
+	                      Vector &result) -> void;
+
+	/// Runs an aggregate of one input over the elements of each of the first `count` lists of `lists`: row `i` of
+	/// `result` is the aggregate of list `i`'s elements in order, and NULL for a NULL list. A DICTIONARY or other
+	/// non-FLAT, non-CONSTANT `lists` vector is flattened in place first.
+	/// @param lists A LIST vector whose element type is the aggregate's input type.
+	/// @param count The number of lists, at most the standard vector size.
+	/// @param result A vector of the aggregate's return type.
+	auto ExecuteAggregateOverLists(const Vector &lists, idx_t count, Vector &result) -> void;
 
 private:
 	explicit BoundExpressionExecutor(void *impl);
@@ -4125,6 +4148,18 @@ public:
 	/// @param type The type of the values to collate.
 	/// @throws InvalidInputException When the type contains ANY.
 	auto CreateCollationKey(const LogicalType &type) const -> BoundExpression;
+
+	/// Binds an aggregate function of the catalog by name, from the schema the function being bound is registered in,
+	/// to run with `BoundExpressionExecutor::ExecuteAggregate`. Its arguments are the inputs, of `input_types`, then
+	/// the arguments of the call at `arg_indices`, which its bind sees as in SQL and which must be constant. Keep it in
+	/// the bind data. Unstable API.
+	/// @param name The name of the aggregate function.
+	/// @param input_types The types of the inputs: the vectors each execution passes.
+	/// @param arg_indices The arguments of the call to pass to the aggregate after its inputs.
+	/// @throws Exception The catalog error for an unknown name or a function that is not an aggregate, the bind error
+	/// when no overload takes the arguments, `InvalidInputException` when an argument is not constant.
+	auto CreateAggregate(const std::string &name, const std::vector<LogicalType> &input_types,
+	                     const std::vector<idx_t> &arg_indices = {}) const -> BoundExpression;
 
 	/// The lambda of a call of a scalar function with a lambda callback: an expression over the lambda's parameters
 	/// and captures, returning the result of its body, e.g. to derive the return type from the body's. Unstable API.

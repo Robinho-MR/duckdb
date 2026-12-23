@@ -1,5 +1,6 @@
 #include "duckdb/main/capi_v2/capi_v2_function_internal.hpp"
 #include "duckdb/common/no_destructor.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 
 namespace duckdb::capiv2 {
 
@@ -31,6 +32,10 @@ LogicalType CV2ExpressionBindInfo::GetArgType(idx_t index) const {
 
 Value CV2ExpressionBindInfo::GetArgValue(idx_t index) const {
 	return input.GetConstant(index);
+}
+
+unique_ptr<Expression> CV2ExpressionBindInfo::GetArgExpression(idx_t index) const {
+	return input.GetArguments()[index]->Copy();
 }
 
 CV2ConstantBindInfo::CV2ConstantBindInfo(ClientContext &context, const BoundSimpleFunction &function,
@@ -65,6 +70,10 @@ LogicalType CV2ConstantBindInfo::GetArgType(idx_t index) const {
 
 Value CV2ConstantBindInfo::GetArgValue(idx_t index) const {
 	return GetArg(index);
+}
+
+unique_ptr<Expression> CV2ConstantBindInfo::GetArgExpression(idx_t index) const {
+	return make_uniq<BoundConstantExpression>(GetArg(index));
 }
 
 static void CheckArgIndex(const CV2FunctionBindInfo &info, idx_t index, const char *function_name) {

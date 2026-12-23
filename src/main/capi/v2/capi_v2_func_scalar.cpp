@@ -145,6 +145,9 @@ public:
 	Value GetArgValue(idx_t index) const override {
 		return input.GetConstant(index);
 	}
+	unique_ptr<Expression> GetArgExpression(idx_t index) const override {
+		return input.GetArguments()[index]->Copy();
+	}
 	ClientContext &GetClientContext() const override {
 		return input.GetClientContext();
 	}
@@ -408,6 +411,7 @@ static auto CV2ScalarResolveTypes(ResolveScalarFunctionTypesInput &input) -> voi
 
 	CV2ResolveTypesBindInfo bind_info(bound_function, info.user_data ? info.user_data->GetData() : nullptr, input);
 	CV2ResolveTypesInfo result_info(bound_function);
+	bind_info.schema = info.schema;
 	if (info.lambda_cb) {
 		bind_info.get_lambda = [&](idx_t index) {
 			CheckLambdaIndex(info, bound_function, index);
@@ -517,6 +521,7 @@ static auto CV2ScalarBind(BindScalarFunctionInput &input) -> unique_ptr<Function
 	auto &arguments = input.GetArguments();
 	CV2ExpressionBindInfo bind_info(bound_function, info.user_data ? info.user_data->GetData() : nullptr, input);
 	bind_info.bind_data_error = SCALAR_BIND_DATA_ERROR;
+	bind_info.schema = info.schema;
 	CV2BindInfo result_info(arguments.size());
 	auto argument_types = [&]() {
 		vector<LogicalType> arg_types;

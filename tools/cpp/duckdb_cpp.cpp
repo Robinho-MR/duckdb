@@ -3788,6 +3788,19 @@ auto FunctionBindInput::CreateCollationKey(const LogicalType &type) const -> Bou
 	return detail::HandleFactory::Make<BoundExpression>(key);
 }
 
+auto FunctionBindInput::CreateAggregate(const std::string &name, const std::vector<LogicalType> &input_types,
+                                        const std::vector<idx_t> &arg_indices) const -> BoundExpression {
+	std::vector<duckdb_v2_logical_type_handle> type_handles;
+	type_handles.reserve(input_types.size());
+	for (auto &type : input_types) {
+		type_handles.push_back(type.handle());
+	}
+	duckdb_v2_bound_expression_handle aggregate = nullptr;
+	CheckedAPICall(duckdb_v2_function_bind_create_aggregate, BindInfo(args), name.data(), name.size(),
+	               type_handles.data(), type_handles.size(), arg_indices.data(), arg_indices.size(), &aggregate);
+	return detail::HandleFactory::Make<BoundExpression>(aggregate);
+}
+
 auto FunctionBindInput::GetLambda(idx_t index) const -> BoundExpression {
 	duckdb_v2_bound_expression_handle lambda = nullptr;
 	CheckedAPICall(duckdb_v2_function_bind_get_lambda, BindInfo(args), index, &lambda);
@@ -3884,6 +3897,45 @@ auto BoundExpressionExecutor::ExecuteLambda(idx_t count, const std::vector<const
 	CheckedAPICall(duckdb_v2_bound_expression_executor_execute_lambda, handle(), count, parameter_handles.data(),
 	               parameter_rows, parameter_handles.size(), captures ? captures->handle() : nullptr, capture_rows,
 	               result.handle());
+}
+
+auto BoundExpressionExecutor::ExecuteAggregate(const std::vector<const Vector *> &inputs, const list_entry_t *groups,
+                                               idx_t group_count, Vector &result) -> void {
+	static_assert(sizeof(list_entry_t) == sizeof(duckdb_v2_list_entry), "list_entry_t is duckdb_v2_list_entry");
+	std::vector<duckdb_v2_vector_handle> input_handles;
+	input_handles.reserve(inputs.size());
+	for (auto input : inputs) {
+		input_handles.push_back(input ? input->handle() : nullptr);
+	}
+	std::vector<duckdb_v2_list_entry> group_entries;
+	group_entries.reserve(group_count);
+	for (idx_t g = 0; g < group_count; g++) {
+		group_entries.push_back({groups[g].offset, groups[g].length});
+	}
+	CheckedAPICall(duckdb_v2_bound_expression_executor_execute_aggregate, handle(), input_handles.data(),
+	               input_handles.size(), group_entries.data(), group_count, result.handle());
+}
+
+auto BoundExpressionExecutor::ExecuteAggregateOverLists(const Vector &lists, idx_t count, Vector &result) -> void {
+	if (lists.GetVectorType() != VectorType::FLAT && lists.GetVectorType() != VectorType::CONSTANT) {
+		lists.Flatten();
+	}
+	auto view = lists.GetView();
+	auto entries = view.Data<list_entry_t>();
+	std::vector<list_entry_t> groups(count);
+	std::vector<idx_t> null_rows;
+	for (idx_t row = 0; row < count; row++) {
+		if (!view.IsValid(row)) {
+			null_rows.push_back(row);
+			continue;
+		}
+		groups[row] = entries[view.SelAt(row)];
+	}
+	auto elements = lists.GetChild(0);
+	ExecuteAggregate({&elements}, groups.data(), count, result);
+	for (auto row : null_rows) {
+		result.SetNull(row);
+	}
 }
 
 auto FunctionSignature::SetReturnType(const LogicalType &type) -> FunctionSignature & {
