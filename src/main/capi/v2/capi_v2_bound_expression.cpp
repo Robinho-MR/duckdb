@@ -12,7 +12,9 @@ class CV2BoundExpressionExecutor {
 public:
 	CV2BoundExpressionExecutor(ClientContext &context, const CV2BoundExpression &source)
 	    : source(source.Copy()), input_types(this->source->GetInputTypes()),
-	      executor(context, *this->source->expression) {
+	      capture_type(LogicalType::TUPLE(this->source->capture_types)), executor(context, *this->source->expression) {
+		lambda_chunk.InitializeEmpty(input_types);
+		parameter_in_order.resize(this->source->parameter_types.size());
 	}
 
 	void Execute(const Vector &input, idx_t offset, idx_t count, Vector &result) {
@@ -66,32 +68,35 @@ public:
 				throw InvalidInputException("The lambda has %llu captures, but no capture vector was passed",
 				                            capture_types.size());
 			}
-			if (captures->GetType() != LogicalType::TUPLE(capture_types)) {
+			if (captures->GetType() != capture_type) {
 				throw InvalidInputException("The capture vector is of type %s, not the argument of the lambda",
 				                            captures->GetType().ToString());
 			}
 		}
 		CheckResult(result);
 		CheckCount(count);
+		// rows that read a vector in order are read in place, without a slice
 		for (idx_t p = 0; p < parameter_count; p++) {
-			CheckRows(parameter_rows ? parameter_rows + p * count : nullptr, count, parameters[p]->size(), "parameter");
+			auto in_order = CheckRows(parameter_rows ? parameter_rows + p * count : nullptr, count,
+			                          parameters[p]->size(), "parameter");
+			parameter_in_order[p] = in_order && CanReadInPlace(*parameters[p], count);
 		}
+		bool captures_in_order = false;
 		if (!capture_types.empty() && captures->GetVectorType() != VectorType::CONSTANT_VECTOR) {
-			CheckRows(capture_rows, count, captures->size(), "capture");
+			captures_in_order = CheckRows(capture_rows, count, captures->size(), "capture");
 		}
 		if (count == 0) {
 			return;
 		}
 
-		DataChunk chunk;
-		chunk.InitializeEmpty(input_types);
+		auto &chunk = lambda_chunk;
 		// the vectors the chunk slices, which must outlive the execution
 		vector<Vector> slices;
 		slices.reserve(parameter_count + capture_types.size());
 		SelectionVector parameter_sel;
 		for (idx_t p = 0; p < parameter_count; p++) {
 			auto &target = chunk.data[parameter_count - p - 1];
-			if (parameter_rows) {
+			if (parameter_rows && !parameter_in_order[p]) {
 				parameter_sel.Initialize(count);
 				for (idx_t i = 0; i < count; i++) {
 					parameter_sel.set_index(i, parameter_rows[p * count + i]);
@@ -114,18 +119,19 @@ public:
 		if (!capture_types.empty()) {
 			auto &entries = StructVector::GetEntries(*captures);
 			SelectionVector capture_sel;
-			if (capture_rows) {
-				capture_sel.Initialize(count);
-				for (idx_t i = 0; i < count; i++) {
-					capture_sel.set_index(i, capture_rows[i]);
-				}
-			}
 			for (idx_t c = 0; c < capture_types.size(); c++) {
 				auto &target = chunk.data[parameter_count + c];
 				auto &entry = entries[c];
-				if (entry.GetVectorType() == VectorType::CONSTANT_VECTOR || !capture_rows) {
+				if (entry.GetVectorType() == VectorType::CONSTANT_VECTOR || !capture_rows ||
+				    (captures_in_order && CanReadInPlace(entry, count))) {
 					target.Reference(entry);
 				} else {
+					if (!capture_sel.data()) {
+						capture_sel.Initialize(count);
+						for (idx_t i = 0; i < count; i++) {
+							capture_sel.set_index(i, capture_rows[i]);
+						}
+					}
 					slices.emplace_back(entry, capture_sel, count);
 					target.Reference(slices.back());
 				}
@@ -151,19 +157,29 @@ private:
 		}
 	}
 
-	static void CheckRows(const idx_t *rows, idx_t count, idx_t size, const char *what) {
+	//! Checks the rows read from a vector, and returns whether they are its first `count` rows in order
+	static bool CheckRows(const idx_t *rows, idx_t count, idx_t size, const char *what) {
 		if (!rows) {
 			if (count > size) {
 				throw InvalidInputException("The %llu rows exceed the %llu rows of a %s vector", count, size, what);
 			}
-			return;
+			return true;
 		}
+		bool in_order = true;
 		for (idx_t i = 0; i < count; i++) {
 			if (rows[i] >= size) {
 				throw InvalidInputException("Row %llu of a %s vector is out of range: it has %llu rows", rows[i], what,
 				                            size);
 			}
+			in_order = in_order && rows[i] == i;
 		}
+		return in_order;
+	}
+
+	//! Whether the chunk can reference the vector as it is for `count` rows
+	static bool CanReadInPlace(const Vector &vector, idx_t count) {
+		auto type = vector.GetVectorType();
+		return type == VectorType::FLAT_VECTOR || type == VectorType::CONSTANT_VECTOR || vector.size() == count;
 	}
 
 	void Run(DataChunk &chunk, Vector &result) {
@@ -176,7 +192,13 @@ private:
 private:
 	unique_ptr<CV2BoundExpression> source;
 	vector<LogicalType> input_types;
+	//! The type of the capture vector: a TUPLE of the capture types
+	LogicalType capture_type;
 	ExpressionExecutor executor;
+	//! The chunk of the lambda's inputs, reused across calls
+	DataChunk lambda_chunk;
+	//! Per parameter of the last call: whether its rows are read in place
+	vector<bool> parameter_in_order;
 };
 
 static auto Convert(duckdb_v2_bound_expression_executor_handle executor) -> CV2BoundExpressionExecutor * {
