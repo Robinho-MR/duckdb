@@ -1,6 +1,7 @@
 #include "test_capi_v2.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -386,10 +387,17 @@ void RegisterBaAggr(EnvFixture &fx) {
 // ba_counted(BIGINT) -> BIGINT: a sum that counts its state inits and destroys, and fails on the value -1
 //----------------------------------------------------------------------------------------------------------------------
 
+//! Updated from every thread running the query
 struct BaCounts {
-	idx_t inits = 0;
-	idx_t destroys = 0;
-	idx_t updates = 0;
+	std::atomic<idx_t> inits {0};
+	std::atomic<idx_t> destroys {0};
+	std::atomic<idx_t> updates {0};
+
+	void Reset() {
+		inits = 0;
+		destroys = 0;
+		updates = 0;
+	}
 };
 
 BaCounts ba_counts;
@@ -721,44 +729,44 @@ TEST_CASE("V2 bound aggregate destroys every state it creates", "[capi_v2]") {
 	RegisterBaCounted(fx);
 
 	SECTION("success") {
-		ba_counts = BaCounts();
+		ba_counts.Reset();
 		REQUIRE(BaQueryCell(fx.conn,
 		                    "SELECT string_agg(coalesce(ba_aggr(l, 'ba_counted')::VARCHAR, 'N'), ',' ORDER "
 		                    "BY i) FROM (VALUES (1, [1, 2]::BIGINT[]), (2, NULL), (3, []), (4, [5])) t(i, l)") ==
 		        "3,N,0,5");
-		REQUIRE(ba_counts.inits == 4);
-		REQUIRE(ba_counts.destroys == ba_counts.inits);
+		REQUIRE(ba_counts.inits.load() == 4);
+		REQUIRE(ba_counts.destroys.load() == ba_counts.inits.load());
 	}
 	SECTION("a group longer than a vector") {
-		ba_counts = BaCounts();
+		ba_counts.Reset();
 		REQUIRE(BaQueryCell(fx.conn, "SELECT ba_aggr(list(i), 'ba_counted') FROM range(50000) t(i)") == "1249975000");
-		REQUIRE(ba_counts.inits == 1);
-		REQUIRE(ba_counts.updates > 1);
-		REQUIRE(ba_counts.destroys == ba_counts.inits);
+		REQUIRE(ba_counts.inits.load() == 1);
+		REQUIRE(ba_counts.updates.load() > 1);
+		REQUIRE(ba_counts.destroys.load() == ba_counts.inits.load());
 	}
 	SECTION("many groups spanning batches") {
-		ba_counts = BaCounts();
+		ba_counts.Reset();
 		REQUIRE(BaQueryCell(fx.conn, "SELECT sum(ba_aggr(l, 'ba_counted')) FROM (SELECT list(i) l FROM "
 		                             "range(100000) t(i) GROUP BY i % 3000)") == "4999950000");
-		REQUIRE(ba_counts.inits == 3000);
-		REQUIRE(ba_counts.destroys == ba_counts.inits);
+		REQUIRE(ba_counts.inits.load() == 3000);
+		REQUIRE(ba_counts.destroys.load() == ba_counts.inits.load());
 	}
 	SECTION("a failure in the middle of a batch") {
-		ba_counts = BaCounts();
+		ba_counts.Reset();
 		REQUIRE(BaContains(BaQueryError(fx.conn, "SELECT ba_aggr(l, 'ba_counted') FROM (SELECT list(CASE WHEN i = "
 		                                         "3000 THEN -1 ELSE i END ORDER BY i) l FROM range(5000) t(i) GROUP "
 		                                         "BY i % 4)"),
 		                   "marker value"));
-		REQUIRE(ba_counts.inits > 0);
-		REQUIRE(ba_counts.destroys == ba_counts.inits);
+		REQUIRE(ba_counts.inits.load() > 0);
+		REQUIRE(ba_counts.destroys.load() == ba_counts.inits.load());
 	}
 	SECTION("a failure in a later group") {
-		ba_counts = BaCounts();
+		ba_counts.Reset();
 		REQUIRE(BaContains(BaQueryError(fx.conn, "SELECT ba_aggr(l, 'ba_counted') FROM (VALUES (1, [1, 2]::BIGINT[]), "
 		                                         "(2, [3]), (3, [4, -1, 5]), (4, [6])) t(i, l)"),
 		                   "marker value"));
-		REQUIRE(ba_counts.inits > 0);
-		REQUIRE(ba_counts.destroys == ba_counts.inits);
+		REQUIRE(ba_counts.inits.load() > 0);
+		REQUIRE(ba_counts.destroys.load() == ba_counts.inits.load());
 	}
 }
 
