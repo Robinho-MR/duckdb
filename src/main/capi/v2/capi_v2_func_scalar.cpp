@@ -16,6 +16,7 @@
 #include "duckdb/planner/expression/bound_lambda_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
 
 namespace duckdb::capiv2 {
 
@@ -1632,6 +1633,113 @@ DUCKDB_V2_ERROR duckdb_v2_scalar_function_stats_replace_with_argument(duckdb_v2_
 			                                    index, argument_type.ToString(), call.GetReturnType().ToString());
 		}
 		stats_info.replacement_argument = index;
+	});
+}
+
+namespace duckdb::capiv2 {
+
+//! Whether the expression is a parameter, or a chain of monotone single-argument functions of one: then its bounds
+//! follow from those of the parameter alone
+static bool IsMonotoneInParameter(const Expression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+		return true;
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<BoundFunctionExpression>();
+	auto &children = func.GetChildren();
+	if (children.size() != 1 || func.Function().HasStatisticsCallback()) {
+		return false;
+	}
+	auto monotonicity = func.Function().GetArgProperties(0).monotonicity;
+	if (!IsMonotonicIncreasing(monotonicity) && !IsMonotonicDecreasing(monotonicity)) {
+		return false;
+	}
+	return IsMonotoneInParameter(*children[0]);
+}
+
+//! The statistics of the body of the lambda for the statistics of its parameters, or none when they do not follow
+//! from the parameters alone or the call could then be folded away despite side effects
+static unique_ptr<BaseStatistics> GetLambdaStats(CV2ScalarStatsInfo &stats_info, idx_t lambda_index,
+                                                 const vector<Value> &parameter_stats) {
+	auto &expr = stats_info.input->expr;
+	auto &children = expr.GetChildren();
+	auto bind_data = stats_info.input->bind_data;
+	if (lambda_index >= children.size() || !bind_data ||
+	    !dynamic_cast<const CV2LambdaFunctionData *>(bind_data.get()) ||
+	    bind_data->Cast<CV2LambdaFunctionData>().lambda_index != lambda_index) {
+		throw InvalidInputException("Argument %llu is not the lambda argument of the call", lambda_index);
+	}
+	auto &lambda = *bind_data->Cast<CV2LambdaFunctionData>().lambda;
+	auto &lambda_child = *children[lambda_index];
+	if (lambda_child.GetExpressionClass() != ExpressionClass::BOUND_LAMBDA ||
+	    !lambda_child.Cast<BoundLambdaExpression>().Captures().empty() || !lambda.capture_types.empty()) {
+		return nullptr;
+	}
+	if (parameter_stats.size() != lambda.parameter_types.size()) {
+		return nullptr;
+	}
+	auto &body = *lambda.expression;
+	if (body.IsVolatile() || body.CanThrow() || !IsMonotoneInParameter(body)) {
+		return nullptr;
+	}
+	// the statistics of anything but a scan column can stem from an expression with side effects
+	for (idx_t i = 0; i < children.size(); i++) {
+		if (i == lambda_index) {
+			continue;
+		}
+		auto &child = *children[i];
+		if (child.GetExpressionClass() != ExpressionClass::BOUND_REF || child.IsVolatile() || child.CanThrow()) {
+			return nullptr;
+		}
+	}
+	// the body reads the parameters in reverse order
+	vector<BaseStatistics> input_stats;
+	input_stats.reserve(parameter_stats.size());
+	for (idx_t i = parameter_stats.size(); i > 0; i--) {
+		auto &type = lambda.parameter_types[i - 1];
+		auto stats = BaseStatistics::CreateUnknown(type);
+		auto &value = parameter_stats[i - 1];
+		if (!value.IsNull()) {
+			stats.SetFromStruct(value);
+		}
+		input_stats.push_back(std::move(stats));
+	}
+	return ExpressionFilter::TryGetExpressionStatistics(
+	    *stats_info.context, body, array_ptr<const BaseStatistics>(input_stats.data(), input_stats.size()));
+}
+
+} // namespace duckdb::capiv2
+
+DUCKDB_V2_ERROR duckdb_v2_scalar_function_stats_get_lambda_stats(duckdb_v2_scalar_function_stats_info_handle info,
+                                                                 idx_t lambda_index,
+                                                                 const duckdb_v2_value_handle *parameter_stats,
+                                                                 idx_t parameter_count, duckdb_v2_value_handle *stats,
+                                                                 duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(stats);
+	*stats = nullptr;
+	if (parameter_count > 0) {
+		DUCKDB_CHECK_ARG(parameter_stats);
+	}
+	return WithErrorHandler(err, [&]() {
+		duckdb::vector<duckdb::Value> values;
+		values.reserve(parameter_count);
+		for (idx_t i = 0; i < parameter_count; i++) {
+			if (!parameter_stats[i]) {
+				throw duckdb::InvalidInputException("The statistics of parameter %llu are null", i);
+			}
+			auto &value = *Convert(parameter_stats[i]);
+			if (!value.IsNull() && value.type().id() != duckdb::LogicalTypeId::STRUCT) {
+				throw duckdb::InvalidInputException("The statistics of parameter %llu are not a STRUCT value", i);
+			}
+			values.push_back(value);
+		}
+		auto result = GetLambdaStats(*Convert(info), lambda_index, values);
+		if (result) {
+			*stats = Convert(new duckdb::Value(result->ToStruct(true)));
+		}
 	});
 }
 

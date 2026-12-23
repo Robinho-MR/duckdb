@@ -4,6 +4,7 @@
 #include "test_cpp_api.hpp"
 #include "test_helpers.hpp"
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -242,4 +243,91 @@ TEST_CASE("Stable C++API: a LIST(ANY) parameter takes a list of any element type
 	// a NULL cannot be cast to LIST(ANY), so the bind callback sees it as it is
 	REQUIRE(LambdaFirstText(conn, "SELECT (cpp_list_any_len(NULL) IS NULL)::VARCHAR") == "true");
 	REQUIRE(list_any_arg_type.find("NULL") != std::string::npos);
+}
+
+namespace {
+
+//! A field of a STRUCT value, if it has one of that name
+std::optional<Value> StructField(const Value &value, const std::string &name) {
+	if (value.IsNull()) {
+		return std::nullopt;
+	}
+	auto type = value.GetLogicalType();
+	for (idx_t i = 0; i < type.GetStructChildCount(); i++) {
+		if (type.GetStructChildName(i) == name) {
+			return value.GetChild(i);
+		}
+	}
+	return std::nullopt;
+}
+
+//! The elements of the result have the statistics of the body for those of the elements of the list
+void TransformStats(ScalarFunction::StatsInput &input) {
+	auto list_stats = input.GetArgStats(0);
+	auto element_stats = StructField(list_stats.GetValue(), "child_stats");
+	if (!element_stats) {
+		return;
+	}
+	std::vector<Value> parameter_stats;
+	parameter_stats.push_back(std::move(*element_stats));
+	auto body_stats = input.GetLambdaStats(1, parameter_stats);
+	if (!body_stats) {
+		return;
+	}
+	std::vector<std::pair<std::string, Value>> fields;
+	fields.emplace_back("child_stats", std::move(*body_stats));
+	auto result = input.GetResultStats();
+	result.SetValue(Value::CreateStruct(input.GetContext().GetFactory(), fields));
+	result.SetCanHaveNull(list_stats.CanHaveNull());
+	result.SetCanHaveValid(list_stats.CanHaveValid());
+}
+
+std::string LambdaAnalyzedPlan(Connection &conn, const std::string &sql) {
+	auto result = conn.Execute("EXPLAIN ANALYZE " + sql);
+	auto chunk = result.FetchChunk();
+	REQUIRE(chunk);
+	auto value = chunk.GetVector(1).GetValue(0);
+	REQUIRE_FALSE(value.IsNull());
+	return std::string(value.Get<varchar_t>().view());
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a lambda function prunes row groups by the statistics of its body", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	auto transform = ScalarFunction::Create(factory);
+	transform.SetName("cpp_transform_stats")
+	    .SetLambdaCallback(TransformLambda)
+	    .SetResolveTypesCallback(TransformResolveTypes);
+	transform.SetInitCallback(TransformInit).SetExecCallback(TransformExec).SetStatsCallback(TransformStats);
+	transform.SetNullHandling(FunctionNullHandling::SPECIAL);
+	std::vector<TypeParam> any_element;
+	any_element.emplace_back(Value::Create(factory, factory.CreateType(LogicalTypeId::ANY)));
+	transform.GetSignature()
+	    .AddParameter("l", factory.CreateType(LogicalTypeId::LIST, any_element))
+	    .AddParameter("f", factory.CreateType(LogicalTypeId::LAMBDA))
+	    .SetReturnType(factory.CreateType(LogicalTypeId::ANY));
+	conn.Register(transform);
+
+	// three row groups
+	conn.Execute("CREATE TABLE cpp_lambda_rg AS SELECT [i + 0.5] AS ld, i % 2 AS c FROM range(368640) t(i)").Drain();
+	const std::string pruned = " FROM cpp_lambda_rg WHERE list_contains(cpp_transform_stats(ld, lambda x: floor(x)), "
+	                           "300000)";
+	REQUIRE(LambdaFirstText(conn, "SELECT count(*)::VARCHAR" + pruned) == "1");
+	REQUIRE(LambdaAnalyzedPlan(conn, "SELECT count(*)" + pruned).find("Row Groups Scanned: 1 / 3") !=
+	        std::string::npos);
+
+	// a lambda that reads another column or the index scans every row group
+	const std::string with_column =
+	    " FROM cpp_lambda_rg WHERE list_contains(cpp_transform_stats(ld, lambda x: floor(x) + c), 300000)";
+	REQUIRE(LambdaFirstText(conn, "SELECT count(*)::VARCHAR" + with_column) == "2");
+	REQUIRE(LambdaAnalyzedPlan(conn, "SELECT count(*)" + with_column).find("Row Groups Scanned: 1 / 3") ==
+	        std::string::npos);
+	const std::string with_index =
+	    " FROM cpp_lambda_rg WHERE list_contains(cpp_transform_stats(ld, lambda x, i: floor(x) + i), 300001)";
+	REQUIRE(LambdaFirstText(conn, "SELECT count(*)::VARCHAR" + with_index) == "1");
+	REQUIRE(LambdaAnalyzedPlan(conn, "SELECT count(*)" + with_index).find("Row Groups Scanned: 1 / 3") ==
+	        std::string::npos);
 }
