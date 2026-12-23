@@ -4933,8 +4933,9 @@ public:
 		/// The number of arguments of the call, the lambda included.
 		auto GetArgCount() const -> idx_t;
 
-		/// The type of an argument: LAMBDA for the lambda, SQLNULL for a NULL literal, UNKNOWN for an unresolved
-		/// prepared-statement parameter. When the call binds again the types are those the arguments were cast to,
+		/// The type of an argument: LAMBDA for the lambda, SQLNULL for a NULL literal. A call with an unresolved
+		/// prepared-statement parameter binds again once it is known, without calling the callback before. When the
+		/// call binds again the types are those the arguments were cast to,
 		/// e.g. LIST for an ARRAY, and the callback must set the same parameter types for both.
 		/// @param index Argument index in [0, GetArgCount()).
 		auto GetArgType(idx_t index) const -> LogicalType;
