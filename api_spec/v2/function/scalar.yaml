@@ -618,7 +618,8 @@ functions:
         bind validates when it is a constant, declares itself fallible at registration and
         `FUNCTION_PROPERTY_FALLIBILITY_INFALLIBLE` for the calls whose constant arguments rule every error out. Some
         rewrites, e.g. reordering filters, apply only to infallible calls. A call declared infallible must never report
-        an error: the engine may compute it on rows the query would otherwise skip.
+        an error: the engine may compute it on rows the query would otherwise skip, and an execution error it reports
+        anyway becomes an internal error.
 
       When the callback also replaces the call (e.g. with `[[scalar_function_bind_replace_call]]`), the fallibility of
       the replacement applies, and the fallibility set here is ignored. Any other key, or a value that does not belong
