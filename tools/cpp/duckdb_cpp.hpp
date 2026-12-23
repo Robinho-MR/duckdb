@@ -3119,6 +3119,11 @@ public:
 	/// @return The heap. The vector must be of a string-backed type such as VARCHAR, BLOB, BIT or BIGNUM.
 	auto GetHeap() -> Arena;
 
+	/// Keeps `owner` alive for as long as the vector's string storage, so its strings can point into memory it owns
+	/// instead of being copied into the heap. Slices, dictionaries and references that share the storage keep it too.
+	/// @throws InvalidInputException On a vector that is not FLAT or CONSTANT of a string-backed type.
+	auto KeepAlive(std::shared_ptr<const void> owner) -> void;
+
 	/// Copies bytes into the vector's heap and places the string value with `SetString`.
 	/// VARCHAR values are constructed with `Arena::AddString`; binary values are copied without UTF-8 validation.
 	/// Looks the heap up per call, so flattening in between is safe.
