@@ -519,14 +519,18 @@ void ReduceExec(ScalarFunction::ExecInput &input) {
 	std::vector<idx_t> parameter_rows;
 	std::vector<idx_t> capture_rows;
 	std::vector<idx_t> next_active;
-	const std::vector<const Vector *> element_parameters {&lists.Elements(), &positions};
+	std::vector<idx_t> element_rows;
+	std::vector<const Vector *> parameters {nullptr, &lists.Elements()};
+	if (has_index) {
+		parameters.push_back(&positions);
+	}
 	idx_t turn = 0;
 	while (!active.empty()) {
 		context.InterruptCheck();
 		next_active.clear();
 		parameter_rows.clear();
 		capture_rows.clear();
-		std::vector<idx_t> element_rows;
+		element_rows.clear();
 		for (idx_t i = 0; i < active.size(); i++) {
 			const auto row = active[i];
 			const auto &entry = lists.Entry(row);
@@ -546,10 +550,9 @@ void ReduceExec(ScalarFunction::ExecInput &input) {
 			break;
 		}
 		parameter_rows.insert(parameter_rows.end(), element_rows.begin(), element_rows.end());
-		std::vector<const Vector *> parameters {accumulator, element_parameters[0]};
+		parameters[0] = accumulator;
 		if (has_index) {
 			positions.MakeConstant(Value::Create(factory, static_cast<int64_t>(position + 1)), count);
-			parameters.push_back(element_parameters[1]);
 			for (idx_t i = 0; i < count; i++) {
 				parameter_rows.push_back(i);
 			}
