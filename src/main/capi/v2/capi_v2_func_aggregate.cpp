@@ -1,6 +1,8 @@
 #include "duckdb/main/capi_v2/capi_v2_internal.hpp"
 #include "duckdb/main/capi_v2/capi_v2_function_internal.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
+#include "duckdb/function/function_binder.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/function/aggregate_function.hpp"
@@ -220,6 +222,8 @@ public:
 	optional_ptr<AggregateStatisticsInput> input;
 	//! The fallibility the callback set for the call site, if any
 	optional<FunctionErrors> error_mode;
+	//! The aggregate the callback replaced the call site with, if any
+	optional<string> replacement_name;
 };
 
 static auto Convert(duckdb_v2_aggregate_function_stats_info_handle info) -> CV2AggregateStatsInfo * {
@@ -760,6 +764,34 @@ static auto CV2AggregateDestroy(Vector &state, AggregateInputData &aggr_input_da
 	// The destructor path may not throw: an error reported through the slot is dropped.
 }
 
+//! Binds the aggregate `name` of the function's schema to the arguments of the call site, and swaps it in. The
+//! DISTINCT, FILTER and ORDER BY of the call site stay.
+static auto CV2AggregateReplaceCall(ClientContext &context, BoundAggregateExpression &expr, const string &name)
+    -> void {
+	auto &catalog = Catalog::GetSystemCatalog(context);
+	QualifiedName qualified_name(catalog.GetName(), Identifier::DefaultSchema(), Identifier(name));
+	auto &entry = catalog.GetEntry<AggregateFunctionCatalogEntry>(context, qualified_name);
+	vector<unique_ptr<Expression>> children;
+	for (auto &child : expr.GetChildren()) {
+		children.push_back(child->Copy());
+	}
+	FunctionBinder binder(context);
+	ErrorData error;
+	auto replacement =
+	    binder.BindAggregateFunction(entry, std::move(children), error, nullptr, expr.GetAggregateType());
+	if (!replacement) {
+		error.Throw();
+	}
+	if (replacement->GetReturnType() != expr.GetReturnType()) {
+		throw InvalidInputException("The replacement %s of aggregate %s returns %s, but the call returns %s", name,
+		                            expr.Function().GetName(), replacement->GetReturnType().ToString(),
+		                            expr.GetReturnType().ToString());
+	}
+	expr.FunctionMutable() = replacement->Function();
+	expr.BindInfoMutable() = replacement->BindInfo();
+	expr.GetChildrenMutable() = std::move(replacement->GetChildrenMutable());
+}
+
 static auto CV2AggregateStats(ClientContext &context, BoundAggregateExpression &expr, AggregateStatisticsInput &input)
     -> unique_ptr<BaseStatistics> {
 	const auto &function = expr.Function();
@@ -783,6 +815,10 @@ static auto CV2AggregateStats(ClientContext &context, BoundAggregateExpression &
 	if (err.HasError()) {
 		err.ThrowAsException();
 	}
+	if (args.replacement_name) {
+		CV2AggregateReplaceCall(context, expr, *args.replacement_name);
+	}
+	// the fallibility set from the statistics applies to the replacement too
 	if (args.error_mode) {
 		expr.FunctionMutable().SetErrorMode(*args.error_mode);
 	}
@@ -1595,6 +1631,25 @@ DUCKDB_V2_ERROR duckdb_v2_aggregate_function_stats_get_result_stats(duckdb_v2_ag
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(stats);
 	return WithErrorHandler(err, [&]() { *stats = Convert(&Convert(info)->result_stats); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_stats_replace_call(duckdb_v2_aggregate_function_stats_info_handle info,
+                                                                const char *name, idx_t name_length,
+                                                                duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_STR_ARG(name, name_length);
+	return WithErrorHandler(err, [&]() {
+		auto function_name = ConvertIdentifierName(name, name_length);
+		if (function_name.empty()) {
+			throw duckdb::InvalidInputException("The name of the replacement aggregate cannot be empty");
+		}
+		auto &stats_info = *Convert(info);
+		if (stats_info.replacement_name) {
+			throw duckdb::InvalidInputException("The call site is already replaced with %s",
+			                                    *stats_info.replacement_name);
+		}
+		stats_info.replacement_name = duckdb::string(function_name);
+	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_aggregate_function_stats_set_property(duckdb_v2_aggregate_function_stats_info_handle info,

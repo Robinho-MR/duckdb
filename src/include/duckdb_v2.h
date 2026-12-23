@@ -12116,6 +12116,37 @@ duckdb_v2_aggregate_function_stats_get_result_stats(duckdb_v2_aggregate_function
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Replaces the call site with a call of another aggregate function on the same arguments, once the statistics callback
+ * returns.
+ *
+ * A function whose input bounds allow a cheaper implementation uses it, e.g. a sum that switches to a narrower
+ * accumulator when the bounds of its argument times the number of rows fit it, as core's `sum` becomes
+ * `sum_no_overflow`. The engine binds the aggregate named `name`, from the schema the function was registered in, to
+ * the arguments of the call site, like a call written in SQL; the call's DISTINCT, FILTER and ORDER BY stay. The
+ * replacement must return the same type as the call site, or the query fails with an error. Its bind data and
+ * properties replace those of the call site, and plans show its name. The result statistics the callback narrowed apply
+ * to the replacement; the replacement's own statistics callback does not run. Binding it fails like such a call when no
+ * aggregate of that name takes those arguments. A call site is replaced at most once: calling this function again in
+ * the same callback fails with `ERROR_INPUT_INVALID`. An aggregate whose state is exported is not replaced, as the
+ * engine computes no statistics for it.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The stats info handle.
+ * @param name The name of the aggregate to call instead. Not necessarily null-terminated.
+ * @param name_length The length of `name` in bytes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_stats_replace_call(duckdb_v2_aggregate_function_stats_info_handle info, const char *name,
+                                                idx_t name_length, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Sets a property of the call site from the statistics of its arguments, overriding the one the function was registered
  * with or the bind set (`duckdb_v2_aggregate_function_bind_set_property()`).
  *

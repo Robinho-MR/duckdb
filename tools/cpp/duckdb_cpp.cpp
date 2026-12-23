@@ -5570,6 +5570,11 @@ auto AggregateFunction::WindowInput::GetResult() const -> Vector {
 	return detail::HandleFactory::Make<Vector>(vector);
 }
 
+auto AggregateFunction::StatsInput::ReplaceCall(const std::string &name) -> void {
+	CheckedAPICall(duckdb_v2_aggregate_function_stats_replace_call,
+	               static_cast<duckdb_v2_aggregate_function_stats_info_handle>(args), name.data(), name.size());
+}
+
 auto AggregateFunction::StatsInput::GetContext() -> Context & {
 	return context;
 }

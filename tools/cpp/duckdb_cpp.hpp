@@ -5486,6 +5486,12 @@ public:
 		/// optimizer has one. Unstable API.
 		auto GetMaxCardinality() const -> std::optional<idx_t>;
 
+		/// Replaces the call site, once the callback returns, with a call of the aggregate `name` from the function's
+		/// schema on the same arguments (e.g. a cheaper implementation the input bounds allow). The replacement must
+		/// return the same type as the call site. A call site is replaced at most once.
+		/// @throws InvalidInputException When the name is empty or the call site is already replaced.
+		auto ReplaceCall(const std::string &name) -> void;
+
 		/// The query's context. Borrowed, valid only for the callback duration.
 		auto GetContext() -> Context &;
 
