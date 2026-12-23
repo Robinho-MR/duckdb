@@ -16,7 +16,7 @@ namespace test_capi_v2 {
 namespace {
 
 //! How a function reads the rows of its lambda's parameters and captures
-enum class LxRows { IDENTITY, REVERSED };
+enum class LxRows { IDENTITY, IN_ORDER, REVERSED };
 
 struct LxState {
 	//! The first call that failed unexpectedly
@@ -231,16 +231,22 @@ void LxCallExecRows(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_c
 		rows[count + i] = i;
 	}
 	duckdb_v2_vector_handle parameters[] = {x, index};
-	const bool reversed = order == LxRows::REVERSED;
-	duckdb_v2_bound_expression_executor_execute_lambda(init_data.executor, count, parameters,
-	                                                   reversed ? rows.data() : nullptr, init_data.parameter_count,
-	                                                   captures, reversed ? capture_rows.data() : nullptr, result, err);
+	// IN_ORDER passes the rows of IDENTITY explicitly
+	const bool pass_rows = order != LxRows::IDENTITY;
+	duckdb_v2_bound_expression_executor_execute_lambda(
+	    init_data.executor, count, parameters, pass_rows ? rows.data() : nullptr, init_data.parameter_count, captures,
+	    pass_rows ? capture_rows.data() : nullptr, result, err);
 	duckdb_v2_data_chunk_destroy(&index_chunk);
 }
 
 void LxCallExec(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_context_handle context,
                 duckdb_v2_error_info_handle *err) {
 	LxCallExecRows(info, context, err, LxRows::IDENTITY);
+}
+
+void LxCallInOrderExec(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_context_handle context,
+                       duckdb_v2_error_info_handle *err) {
+	LxCallExecRows(info, context, err, LxRows::IN_ORDER);
 }
 
 void LxCallReversedExec(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_context_handle context,
@@ -632,6 +638,9 @@ TEST_CASE("V2 lambda: a function runs its lambda with the captures it reads", "[
 	auto reversed = LX_CALL;
 	reversed.exec = LxCallReversedExec;
 	LxRegister(fx, "lx_call_reversed", {DUCKDB_V2_LOGICAL_TYPE_ID_ANY, DUCKDB_V2_LOGICAL_TYPE_ID_LAMBDA}, reversed);
+	auto in_order = LX_CALL;
+	in_order.exec = LxCallInOrderExec;
+	LxRegister(fx, "lx_call_in_order", {DUCKDB_V2_LOGICAL_TYPE_ID_ANY, DUCKDB_V2_LOGICAL_TYPE_ID_LAMBDA}, in_order);
 	ExecSQL(fx.conn, "CREATE TABLE lx_t AS SELECT i::INTEGER AS i, (i * 100)::BIGINT AS k, 'v' || i AS s "
 	                 "FROM range(5) t(i)");
 
@@ -666,6 +675,15 @@ TEST_CASE("V2 lambda: a function runs its lambda with the captures it reads", "[
 		REQUIRE(LxQueryCell(fx.conn, "SELECT list(r ORDER BY i) FROM (SELECT i, lx_call_reversed(i, lambda v: v * "
 		                             "1000 + k) AS r FROM (SELECT * FROM lx_t ORDER BY i LIMIT 5))") ==
 		        "[4400, 3300, 2200, 1100, 0]");
+	}
+	SECTION("rows passed in order") {
+		REQUIRE(LxQueryCell(fx.conn, "SELECT list(r ORDER BY i) FROM (SELECT i, lx_call_in_order(i, lambda v, n: "
+		                             "v * 1000 + k + n) AS r FROM (SELECT * FROM lx_t ORDER BY i LIMIT 5))") ==
+		        "[1, 1102, 2203, 3304, 4405]");
+		// a constant argument and a dictionary of the rows of a filter
+		REQUIRE(LxQueryCell(fx.conn, "SELECT lx_call_in_order(7, lambda v: v + 1)") == "8");
+		REQUIRE(LxQueryCell(fx.conn, "SELECT list(lx_call_in_order(s, lambda v: v || k) ORDER BY i) FROM lx_t "
+		                             "WHERE i % 2 = 1") == "[v1100, v3300]");
 	}
 	SECTION("a second parameter") {
 		REQUIRE(LxQueryCell(fx.conn, "SELECT lx_call(10, lambda v, n: v + n)") == "11");
