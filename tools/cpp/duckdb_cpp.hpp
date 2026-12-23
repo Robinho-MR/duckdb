@@ -4258,6 +4258,11 @@ public:
 	/// @param name The name to look up.
 	auto FindArg(const std::string &name) const -> std::optional<idx_t>;
 
+	/// The widest DECIMAL width the call may construct: the max_decimal_width setting, or the fixed width the engine
+	/// binds the call within (an index key, a call rebound from a serialized plan). At least 38, and UINT32_MAX when
+	/// nothing bounds the width.
+	auto GetDecimalWidthLimit() const -> uint32_t;
+
 	/// The binding context. Borrowed, valid only for the callback duration.
 	auto GetContext() -> Context &;
 
@@ -5480,6 +5485,12 @@ public:
 		/// An upper bound on the number of input rows of the call site, which bounds every group too, when the
 		/// optimizer has one. Unstable API.
 		auto GetMaxCardinality() const -> std::optional<idx_t>;
+
+		/// Replaces the call site, once the callback returns, with a call of the aggregate `name` from the function's
+		/// schema on the same arguments (e.g. a cheaper implementation the input bounds allow). The replacement must
+		/// return the same type as the call site. A call site is replaced at most once.
+		/// @throws InvalidInputException When the name is empty or the call site is already replaced.
+		auto ReplaceCall(const std::string &name) -> void;
 
 		/// The query's context. Borrowed, valid only for the callback duration.
 		auto GetContext() -> Context &;

@@ -10,6 +10,7 @@ include_directories(${CMAKE_SOURCE_DIR}/tools/cpp
 add_library(
   test_cpp_api OBJECT
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_aggregate_function.cpp
+  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_aggregate_replace_call.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_aggregate_state.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_aggregate_window.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_appender.cpp
@@ -24,6 +25,7 @@ add_library(
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_core.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_context_state.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_custom_option.cpp
+  ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_decimal_width_limit.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_fallibility.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_file_system.cpp
   ${CMAKE_SOURCE_DIR}/tools/cpp/tests/test_cpp_api_function_binding.cpp

@@ -11,6 +11,7 @@
 #include "duckdb/main/capi_v2/capi_v2_internal.hpp"
 #include "duckdb/common/enums/operator_result_type.hpp"
 #include "duckdb/common/named_parameter_map.hpp"
+#include "duckdb/common/types/decimal.hpp"
 #include "duckdb/function/function.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/function/scalar_function.hpp"
@@ -99,6 +100,10 @@ public:
 	virtual Value GetArgValue(idx_t index) const = 0;
 	//! The client binding the call
 	virtual ClientContext &GetClientContext() const = 0;
+	//! The widest DECIMAL the call may construct: the setting, unless the engine binds the call within a fixed limit
+	virtual DecimalWidthLimit GetDecimalWidthLimit() const {
+		return DecimalWidthLimit::FromSetting(&GetClientContext());
+	}
 
 	idx_t GetArgCount() const {
 		return function.GetPositionalArgumentCount() + function.GetNamedArguments().size();
@@ -132,6 +137,9 @@ public:
 	Value GetArgValue(idx_t index) const override;
 	ClientContext &GetClientContext() const override {
 		return input.GetClientContext();
+	}
+	DecimalWidthLimit GetDecimalWidthLimit() const override {
+		return input.GetDecimalWidthLimit();
 	}
 
 private:

@@ -15,6 +15,7 @@ add_library_unity(
   test_capi_v2_custom_option.cpp
   test_capi_v2_custom_type.cpp
   test_capi_v2_data_chunk.cpp
+  test_capi_v2_decimal_width_limit.cpp
   test_capi_v2_error_info.cpp
   test_capi_v2_expression.cpp
   test_capi_v2_bound_expression.cpp
@@ -40,6 +41,7 @@ add_library_unity(
   test_capi_v2_replacement_scan.cpp
   test_capi_v2_result.cpp
   test_capi_v2_aggregate_function.cpp
+  test_capi_v2_aggregate_replace_call.cpp
   test_capi_v2_aggregate_window.cpp
   test_capi_v2_data_source.cpp
   test_capi_v2_scalar_function.cpp
