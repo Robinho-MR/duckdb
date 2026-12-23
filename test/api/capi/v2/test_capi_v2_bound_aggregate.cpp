@@ -73,7 +73,7 @@ DUCKDB_V2_ERROR BaElementType(duckdb_v2_logical_type_handle type, duckdb_v2_logi
 	if (rc != DUCKDB_V2_ERROR_NONE) {
 		return rc;
 	}
-	rc = duckdb_v2_value_get_logical_type(param, element, err);
+	rc = duckdb_v2_value_get_type(param, element, err);
 	duckdb_v2_value_destroy(&param);
 	return rc;
 }
@@ -515,9 +515,33 @@ void RegisterBaCounted(EnvFixture &fx) {
 // Renders the first cell of a query as text.
 std::string BaQueryCell(duckdb_v2_connection_handle conn, std::string_view sql) {
 	duckdb_v2_result_handle result = nullptr;
-	REQUIRE(Query(conn, sql, &result) == DUCKDB_V2_ERROR_NONE);
-	auto chunk = StepChunk(result);
-	REQUIRE(chunk != nullptr);
+	duckdb_v2_error_info_handle err = nullptr;
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	auto rc = Query(conn, sql, &result, &err);
+	while (rc == DUCKDB_V2_ERROR_NONE && !chunk) {
+		DUCKDB_V2_RESULT_STEP_STATUS status = DUCKDB_V2_RESULT_STEP_STATUS_WAITING;
+		rc = duckdb_v2_result_step(result, &chunk, &status, &err);
+		if (rc != DUCKDB_V2_ERROR_NONE || chunk || status == DUCKDB_V2_RESULT_STEP_STATUS_FINISHED ||
+		    status == DUCKDB_V2_RESULT_STEP_STATUS_CANCELLED) {
+			break;
+		}
+		if (status == DUCKDB_V2_RESULT_STEP_STATUS_WAITING) {
+			rc = duckdb_v2_result_wait(result, &err);
+		}
+	}
+	if (rc != DUCKDB_V2_ERROR_NONE || !chunk) {
+		std::string message;
+		if (err) {
+			const char *text = nullptr;
+			idx_t text_length = 0;
+			duckdb_v2_error_info_get_text(err, &text, &text_length);
+			message = std::string(text, text_length);
+		}
+		duckdb_v2_error_info_destroy(&err);
+		duckdb_v2_data_chunk_destroy(&chunk);
+		duckdb_v2_result_destroy(&result);
+		FAIL(sql << " failed with " << static_cast<int>(rc) << ": " << message);
+	}
 	duckdb_v2_vector_handle vec = nullptr;
 	REQUIRE(duckdb_v2_data_chunk_get_vector(chunk, 0, &vec, nullptr) == DUCKDB_V2_ERROR_NONE);
 	duckdb_v2_value_handle value = nullptr;
