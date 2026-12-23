@@ -422,6 +422,42 @@ TEST_CASE("V2 scalar: register on connection and execute", "[capi_v2][scalar_fun
 	        static_cast<int32_t>(5000LL * 4999 / 2 + 5000));
 }
 
+TEST_CASE("V2 scalar: an alias reports the function it is an alias of", "[capi_v2][scalar_function]") {
+	EnvFixture fx;
+	auto integer = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
+	for (auto name : {"alias_add", "alias_add_alias", "alias_add_cleared"}) {
+		auto function = MakeScalar(fx.conn, name);
+		auto sig = SigOf(function);
+		SigParam(sig, "a", integer);
+		SigParam(sig, "b", integer);
+		REQUIRE(duckdb_v2_function_signature_set_return_type(sig, integer, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_scalar_function_set_exec_callback(function, AddExec, nullptr) == DUCKDB_V2_ERROR_NONE);
+		if (std::string(name) != "alias_add") {
+			const std::string target = "alias_add";
+			REQUIRE(duckdb_v2_scalar_function_set_alias_of(function, target.data(), target.size(), nullptr) ==
+			        DUCKDB_V2_ERROR_NONE);
+		}
+		if (std::string(name) == "alias_add_cleared") {
+			// an empty name clears it
+			REQUIRE(duckdb_v2_scalar_function_set_alias_of(function, nullptr, 0, nullptr) == DUCKDB_V2_ERROR_NONE);
+		}
+		REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+		duckdb_v2_scalar_function_destroy(&function);
+	}
+	duckdb_v2_logical_type_destroy(&integer);
+
+	REQUIRE(QueryI32(fx.conn, "SELECT alias_add_alias(4, 5)") == 9);
+	REQUIRE(QueryI32(fx.conn, "SELECT count(*)::INTEGER FROM duckdb_functions() WHERE function_name = "
+	                          "'alias_add_alias' AND alias_of = 'alias_add'") == 1);
+	REQUIRE(QueryI32(fx.conn, "SELECT count(*)::INTEGER FROM duckdb_functions() WHERE function_name IN "
+	                          "('alias_add', 'alias_add_cleared') AND alias_of IS NULL") == 2);
+
+	REQUIRE(duckdb_v2_scalar_function_set_alias_of(nullptr, "x", 1, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	auto function = MakeScalar(fx.conn, "alias_null_name");
+	REQUIRE(duckdb_v2_scalar_function_set_alias_of(function, nullptr, 1, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_scalar_function_destroy(&function);
+}
+
 TEST_CASE("V2 scalar: parameter defaults and named-argument calls", "[capi_v2][scalar_function]") {
 	EnvFixture fx;
 	auto integer = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
