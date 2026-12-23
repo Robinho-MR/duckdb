@@ -4176,7 +4176,20 @@ auto ToCValue(AggregateFunction::DistinctDependence value) -> DUCKDB_V2_FUNCTION
 // Statistics
 //----------------------------------------------------------------------------------------------------------------------
 
-Stats::Stats(void *impl) : detail::Handle<Stats>(impl) {
+Stats::Stats(void *impl, bool owned) : detail::Handle<Stats>(impl), owned(owned) {
+}
+
+Stats::~Stats() {
+	if (owned) {
+		auto _h = handle();
+		duckdb_v2_stats_destroy(&_h);
+	}
+}
+
+auto Stats::Create(Factory &factory, const LogicalType &type) -> Stats {
+	duckdb_v2_stats_handle _h = nullptr;
+	CheckedAPICall(duckdb_v2_stats_create, factory.handle(), type.handle(), &_h);
+	return detail::HandleFactory::Make<Stats>(static_cast<void *>(_h), true);
 }
 
 auto Stats::CanHaveNull() const -> bool {
@@ -7049,6 +7062,12 @@ auto Expression::GetCastMode() const -> CastMode {
 	auto mode = DUCKDB_V2_CAST_MODE_NORMAL;
 	CheckedAPICall(duckdb_v2_expression_cast_get_mode, handle(), &mode);
 	return static_cast<CastMode>(mode);
+}
+
+auto Expression::CheckStatistics(Context &context, const Stats &stats) const -> FilterPropagateResult {
+	auto result = DUCKDB_V2_FILTER_PROPAGATE_RESULT_NO_PRUNING_POSSIBLE;
+	CheckedAPICall(duckdb_v2_expression_check_statistics, context.handle(), handle(), stats.handle(), &result);
+	return static_cast<FilterPropagateResult>(result);
 }
 
 //----------------------------------------------------------------------------------------------------------------------

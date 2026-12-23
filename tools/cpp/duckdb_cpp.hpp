@@ -4395,14 +4395,19 @@ auto AddScanTask(void *exec_info, std::function<void()> task) -> void;
 ///
 /// Every statistic states what can occur: `true` means a kind of value may be present, `false` guarantees it is
 /// absent. The engine relies on the guarantees, so claiming less than the data holds produces wrong query results.
-/// Borrowed: valid only for the duration of the callback that handed it out. Unstable API.
+/// The statistics a callback receives are borrowed: valid only for the duration of the callback that handed them out.
+/// Those made with `Create` are owned and destroyed with the object. Unstable API.
 class Stats final : public detail::Handle<Stats> {
 	friend detail::HandleFactory;
 
 public:
 	Stats(Stats &&) noexcept = default;
 	Stats &operator=(Stats &&) noexcept = default;
-	~Stats() override = default;
+	~Stats() override;
+
+	/// Creates the statistics of a column of `type`, e.g. those of a file of a scan, to check a pushed-down predicate
+	/// against with `Expression::CheckStatistics`. They start out unknown: narrow them with the setters.
+	static auto Create(Factory &factory, const LogicalType &type) -> Stats;
 
 	/// Whether a value can be NULL. False guarantees every value is non-NULL.
 	auto CanHaveNull() const -> bool;
@@ -4434,7 +4439,9 @@ public:
 	auto SetValue(const Value &value) -> void;
 
 private:
-	explicit Stats(void *impl);
+	explicit Stats(void *impl, bool owned = false);
+
+	bool owned;
 };
 
 //----------------------------------------------------------------------------------------------------------------------
@@ -5333,6 +5340,20 @@ enum class ExpressionType : uint8_t {
 	BOUND_COLUMN_REF = 228,
 };
 
+/// What checking a predicate against the statistics of its column found out (see `Expression::CheckStatistics`).
+enum class FilterPropagateResult : uint8_t {
+	/// The statistics do not decide the predicate.
+	NO_PRUNING_POSSIBLE = 0,
+	/// Every row passes the predicate.
+	ALWAYS_TRUE = 1,
+	/// No row passes the predicate.
+	ALWAYS_FALSE = 2,
+	/// Every row passes the predicate or evaluates it to NULL.
+	TRUE_OR_NULL = 3,
+	/// No row passes the predicate: each evaluates it to false or to NULL.
+	FALSE_OR_NULL = 4,
+};
+
 /// A node of a bound expression tree: an expression the engine has resolved every column and function of, handed
 /// to callbacks that may want to look inside a predicate (see `TableFunction::FilterPushdownInput`). Borrowed and
 /// read-only: valid only for the duration of the callback that handed it out, and the children obtained via
@@ -5374,6 +5395,11 @@ public:
 	/// Whether an `OPERATOR_CAST` node is a regular `CAST` or a `TRY_CAST`.
 	/// @throws InvalidInputException When the node is not a cast.
 	auto GetCastMode() const -> CastMode;
+	/// Checks a predicate over one column against the statistics of that column, e.g. to skip a file whose bounds
+	/// make a pushed-down filter false for every row. Every column reference of the predicate stands for the column
+	/// `stats` describes. Unstable API.
+	/// @throws InvalidInputException When the statistics are not of the type of the column the predicate references.
+	auto CheckStatistics(Context &context, const Stats &stats) const -> FilterPropagateResult;
 
 private:
 	explicit Expression(void *impl);

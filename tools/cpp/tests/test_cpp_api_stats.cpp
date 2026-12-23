@@ -225,6 +225,56 @@ void RegisterPairValue(Connection &conn, const std::string &name) {
 	conn.Register(function);
 }
 
+// ---------------------------------------------------------------------------
+// cpp_stats_check(): the pair, whose filter pushdown checks each predicate against owned statistics of [20, 30]
+// without NULLs, the way a scan checks the bounds of a file.
+// ---------------------------------------------------------------------------
+
+struct CheckProbe {
+	int checks = 0;
+	FilterPropagateResult result = FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	bool mismatch_refused = false;
+};
+CheckProbe check_probe;
+
+Stats BoundedStats(Factory &factory) {
+	auto stats = Stats::Create(factory, factory.ParseType("INTEGER"));
+	// Created statistics start out unknown
+	REQUIRE(stats.CanHaveNull());
+	REQUIRE(stats.CanHaveValid());
+	std::vector<std::pair<std::string, Value>> fields;
+	fields.emplace_back("min", Value::Create(factory, int32_t(20)));
+	fields.emplace_back("max", Value::Create(factory, int32_t(30)));
+	fields.emplace_back("has_null", Value::Create(factory, false));
+	stats.SetValue(Value::CreateStruct(factory, fields));
+	return stats;
+}
+
+void CheckPushdown(TableFunction::FilterPushdownInput &input) {
+	auto &factory = input.GetContext().GetFactory();
+	// Moved out of the helper: still owned, destroyed once
+	auto stats = BoundedStats(factory);
+	REQUIRE(!stats.CanHaveNull());
+	for (idx_t i = 0; i < input.GetFilterCount(); i++) {
+		auto filter = input.GetFilter(i);
+		check_probe.checks++;
+		check_probe.result = filter.CheckStatistics(input.GetContext(), stats);
+		auto other = Stats::Create(factory, factory.ParseType("DOUBLE"));
+		REQUIRE_THROWS(filter.CheckStatistics(input.GetContext(), other));
+		check_probe.mismatch_refused = true;
+	}
+}
+
+void RegisterCheck(Connection &conn, const std::string &name) {
+	auto function = TableFunction::Create(conn.GetFactory());
+	function.SetName(name)
+	    .SetBindCallback(PairBind)
+	    .SetInitGlobalCallback(PairInitGlobal)
+	    .SetExecCallback(PairExec)
+	    .SetFilterPushdownCallback(CheckPushdown);
+	conn.Register(function);
+}
+
 // Tables whose column statistics the engine knows from storage: "t" has no NULLs, "tn" has one.
 void CreateTables(Connection &conn) {
 	conn.Execute("CREATE TABLE t AS SELECT range::INTEGER AS i FROM range(3)").Drain();
@@ -331,4 +381,36 @@ TEST_CASE("Stable C++API: table stats callback sets min and max from a value", "
 	REQUIRE(CountOf(conn, "SELECT count(*) FROM cpp_stats_pair_value() WHERE b > 100") == 0);
 	// "a" is unknown, so its filter is evaluated
 	REQUIRE(CountOf(conn, "SELECT count(*) FROM cpp_stats_pair_value() WHERE a < 10") == 3);
+}
+
+TEST_CASE("Stable C++API: a predicate is checked against created statistics", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterCheck(conn, "cpp_stats_check");
+
+	struct Case {
+		const char *predicate;
+		FilterPropagateResult result;
+		int64_t count;
+	};
+	// The statistics claim [20, 30] while every row holds 7: the function only reports the check and applies no
+	// filter, so the engine still filters the rows as usual
+	const Case cases[] = {
+	    {"b < 10", FilterPropagateResult::ALWAYS_FALSE, 3},
+	    {"b > 100", FilterPropagateResult::ALWAYS_FALSE, 0},
+	    {"b >= 20", FilterPropagateResult::ALWAYS_TRUE, 0},
+	    {"b > 25", FilterPropagateResult::NO_PRUNING_POSSIBLE, 0},
+	};
+	for (const auto &entry : cases) {
+		INFO(entry.predicate);
+		check_probe = {};
+		REQUIRE(CountOf(conn, std::string("SELECT count(*) FROM cpp_stats_check() WHERE ") + entry.predicate) ==
+		        entry.count);
+		REQUIRE(check_probe.checks >= 1);
+		REQUIRE(check_probe.result == entry.result);
+		REQUIRE(check_probe.mismatch_refused);
+	}
+	check_probe = {};
+	REQUIRE(CountOf(conn, "SELECT count(*) FROM cpp_stats_check() WHERE b = 7") == 3);
+	REQUIRE(check_probe.result == FilterPropagateResult::ALWAYS_FALSE);
 }
