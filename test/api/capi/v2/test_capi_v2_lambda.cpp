@@ -43,6 +43,12 @@ struct LxState {
 	DUCKDB_V2_ERROR row_out_of_range_rc = DUCKDB_V2_ERROR_NONE;
 	DUCKDB_V2_ERROR too_many_rows_rc = DUCKDB_V2_ERROR_NONE;
 	DUCKDB_V2_ERROR zero_rows_rc = DUCKDB_V2_ERROR_API;
+	//! A run on fewer rows than the vectors hold: the sizes of the vectors after it, and the last row of its result
+	idx_t probe_count = 0;
+	idx_t fewer_x_size = 0;
+	idx_t fewer_captures_size = 0;
+	idx_t fewer_result_size = 0;
+	std::string fewer_last;
 
 	void Fail(const std::string &what) {
 		if (failure.empty()) {
@@ -288,6 +294,19 @@ void LxProbeExec(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_cont
 		                                                                         captures, nullptr, result, nullptr);
 		lx.zero_rows_rc = duckdb_v2_bound_expression_executor_execute_lambda(executor, 0, parameters, nullptr, 1,
 		                                                                     captures, nullptr, result, nullptr);
+		// the first count - 1 rows, of vectors that keep their size
+		lx.probe_count = count;
+		if (count > 1 &&
+		    duckdb_v2_bound_expression_executor_execute_lambda(executor, count - 1, parameters, nullptr, 1, captures,
+		                                                       nullptr, result, err) == DUCKDB_V2_ERROR_NONE) {
+			duckdb_v2_vector_get_size(x, &lx.fewer_x_size, err);
+			duckdb_v2_vector_get_size(captures, &lx.fewer_captures_size, err);
+			duckdb_v2_vector_get_size(result, &lx.fewer_result_size, err);
+			duckdb_v2_value_handle last = nullptr;
+			duckdb_v2_vector_get_value(result, count - 2, &last, err);
+			lx.fewer_last = Render(last);
+			duckdb_v2_value_destroy(&last);
+		}
 	}
 	duckdb_v2_vector_handle parameters[] = {x};
 	duckdb_v2_bound_expression_executor_execute_lambda(executor, count, parameters, nullptr, 1, captures, nullptr,
@@ -726,6 +745,12 @@ TEST_CASE("V2 lambda: execute_lambda refuses vectors that do not match the lambd
 	REQUIRE(lx.row_out_of_range_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
 	REQUIRE(lx.too_many_rows_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
 	REQUIRE(lx.zero_rows_rc == DUCKDB_V2_ERROR_NONE);
+	// without rows, fewer rows than the vectors hold leave the vectors as they are
+	REQUIRE(lx.probe_count == 10);
+	REQUIRE(lx.fewer_x_size == 10);
+	REQUIRE(lx.fewer_captures_size == 10);
+	REQUIRE(lx.fewer_result_size == 9);
+	REQUIRE(lx.fewer_last == "16");
 }
 
 TEST_CASE("V2 lambda: a parameter type from the return type of the body binds the body again", "[capi_v2]") {
