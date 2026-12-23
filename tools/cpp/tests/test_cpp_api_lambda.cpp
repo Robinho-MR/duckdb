@@ -198,12 +198,19 @@ void ListAnyLenResolveTypes(ScalarFunction::ResolveTypesInput &input) {
 	input.SetReturnType(input.GetContext().GetFactory().CreateType(LogicalTypeId::BIGINT));
 }
 
+void ListAnyLenBind(ScalarFunction::BindInput &input) {
+}
+
 void ListAnyLenExec(ScalarFunction::ExecInput &input) {
 	auto &factory = input.GetContext().GetFactory();
 	const auto list_view = input.GetArg(0).GetView();
 	auto result = input.GetResult();
 	result.SetSize(input.GetRowCount());
 	for (idx_t row = 0; row < input.GetRowCount(); row++) {
+		if (!list_view.IsValid(row)) {
+			result.SetNull(row);
+			continue;
+		}
 		const auto &entry = list_view.Data<list_entry_t>()[list_view.SelAt(row)];
 		result.SetValue(row, Value::Create(factory, static_cast<int64_t>(entry.length)));
 	}
@@ -218,7 +225,9 @@ TEST_CASE("Stable C++API: a LIST(ANY) parameter takes a list of any element type
 	auto function = ScalarFunction::Create(factory);
 	function.SetName("cpp_list_any_len")
 	    .SetResolveTypesCallback(ListAnyLenResolveTypes)
-	    .SetExecCallback(ListAnyLenExec);
+	    .SetBindCallback(ListAnyLenBind)
+	    .SetExecCallback(ListAnyLenExec)
+	    .SetNullHandling(FunctionNullHandling::SPECIAL);
 	std::vector<TypeParam> any_element;
 	any_element.emplace_back(Value::Create(factory, factory.CreateType(LogicalTypeId::ANY)));
 	function.GetSignature()
@@ -230,4 +239,7 @@ TEST_CASE("Stable C++API: a LIST(ANY) parameter takes a list of any element type
 	REQUIRE(list_any_arg_type == "INTEGER[]");
 	REQUIRE(LambdaFirstText(conn, "SELECT cpp_list_any_len(['a', 'b'])::VARCHAR") == "2");
 	REQUIRE(list_any_arg_type == "VARCHAR[]");
+	// a NULL cannot be cast to LIST(ANY), so the bind callback sees it as it is
+	REQUIRE(LambdaFirstText(conn, "SELECT (cpp_list_any_len(NULL) IS NULL)::VARCHAR") == "true");
+	REQUIRE(list_any_arg_type.find("NULL") != std::string::npos);
 }

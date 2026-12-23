@@ -146,7 +146,7 @@ private:
 
 	static void CheckCount(idx_t count) {
 		if (count > STANDARD_VECTOR_SIZE) {
-			throw InvalidInputException("The %llu rows exceed the vector size of %llu rows", count,
+			throw InvalidInputException("A batch of %llu rows exceeds the vector size of %llu rows", count,
 			                            idx_t(STANDARD_VECTOR_SIZE));
 		}
 	}
