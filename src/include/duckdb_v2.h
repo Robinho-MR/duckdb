@@ -10810,8 +10810,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_bind_set_return_type(
  * whose accumulator can only overflow for the widest input type, declares itself fallible at registration and
  * `FUNCTION_PROPERTY_FALLIBILITY_INFALLIBLE` for the call sites that cannot fail, or the other way around. Some
  * rewrites, e.g. pushing a partial aggregate below a join, apply only to infallible aggregates. A call site declared
- * infallible that reports an error through a callback's error slot raises an internal error instead. Any other key, or
- * a value that does not belong to the key, results in an error.
+ * infallible must never report an error: the engine may compute it on rows the query would otherwise skip. Any other
+ * key, or a value that does not belong to the key, results in an error.
  *
  * history:
  * - unstable: v2.1.0
@@ -11451,8 +11451,8 @@ duckdb_v2_aggregate_function_stats_get_result_stats(duckdb_v2_aggregate_function
  * e.g. when the bounds of the argument times the number of rows fit the accumulator, and
  * `FUNCTION_PROPERTY_FALLIBILITY_FALLIBLE` otherwise. The engine may compute the statistics of a call site more than
  * once; the value of the latest run applies. It takes effect only when the callback succeeds. A call site declared
- * infallible that reports an error through a callback's error slot raises an internal error instead. Any other key, or
- * a value that does not belong to the key, results in an error.
+ * infallible must never report an error: the engine may compute it on rows the query would otherwise skip. Any other
+ * key, or a value that does not belong to the key, results in an error.
  *
  * history:
  * - unstable: v2.1.0
@@ -15985,8 +15985,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_bind_set_bind_data(
  * - `FUNCTION_PROPERTY_FALLIBILITY`: a function whose errors depend on a constant argument, e.g. a format that the bind
  * validates when it is a constant, declares itself fallible at registration and
  * `FUNCTION_PROPERTY_FALLIBILITY_INFALLIBLE` for the calls whose constant arguments rule every error out. Some
- * rewrites, e.g. reordering filters, apply only to infallible calls. A call declared infallible that reports an error
- * through a callback's error slot raises an internal error instead.
+ * rewrites, e.g. reordering filters, apply only to infallible calls. A call declared infallible must never report an
+ * error: the engine may compute it on rows the query would otherwise skip.
  *
  * When the callback also replaces the call (e.g. with `duckdb_v2_scalar_function_bind_replace_call()`), the fallibility
  * of the replacement applies, and the fallibility set here is ignored. Any other key, or a value that does not belong
