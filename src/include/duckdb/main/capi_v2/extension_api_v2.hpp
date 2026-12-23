@@ -2314,6 +2314,10 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_set_lambda_callback)
 	(duckdb_v2_scalar_function_handle function, duckdb_v2_scalar_function_lambda_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_stats_get_lambda_stats)
+	(duckdb_v2_scalar_function_stats_info_handle info, idx_t lambda_index,
+	 const duckdb_v2_value_handle *parameter_stats, idx_t parameter_count, duckdb_v2_value_handle *stats,
+	 duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3333,6 +3337,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_scalar_function_lambda_get_user_data = duckdb_v2_scalar_function_lambda_get_user_data;
 	result.duckdb_v2_scalar_function_lambda_set_parameter_type = duckdb_v2_scalar_function_lambda_set_parameter_type;
 	result.duckdb_v2_scalar_function_set_lambda_callback = duckdb_v2_scalar_function_set_lambda_callback;
+	result.duckdb_v2_scalar_function_stats_get_lambda_stats = duckdb_v2_scalar_function_stats_get_lambda_stats;
 	return result;
 }
 

@@ -2388,6 +2388,10 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_set_lambda_callback)
 	(duckdb_v2_scalar_function_handle function, duckdb_v2_scalar_function_lambda_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_scalar_function_stats_get_lambda_stats)
+	(duckdb_v2_scalar_function_stats_info_handle info, idx_t lambda_index,
+	 const duckdb_v2_value_handle *parameter_stats, idx_t parameter_count, duckdb_v2_value_handle *stats,
+	 duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5423,6 +5427,9 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_scalar_function_set_lambda_callback duckdb_ext_api.duckdb_v2_scalar_function_set_lambda_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_scalar_function_stats_get_lambda_stats duckdb_ext_api.duckdb_v2_scalar_function_stats_get_lambda_stats
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

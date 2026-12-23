@@ -4572,6 +4572,23 @@ auto ScalarFunction::StatsInput::PropagateMonotoneBounds() -> bool {
 	return propagated;
 }
 
+auto ScalarFunction::StatsInput::GetLambdaStats(idx_t lambda_index, const std::vector<Value> &parameter_stats)
+    -> std::optional<Value> {
+	std::vector<duckdb_v2_value_handle> handles;
+	handles.reserve(parameter_stats.size());
+	for (auto &stats : parameter_stats) {
+		handles.push_back(stats.handle());
+	}
+	duckdb_v2_value_handle out = nullptr;
+	CheckedAPICall(duckdb_v2_scalar_function_stats_get_lambda_stats,
+	               static_cast<duckdb_v2_scalar_function_stats_info_handle>(args), lambda_index, handles.data(),
+	               static_cast<idx_t>(handles.size()), &out);
+	if (!out) {
+		return std::nullopt;
+	}
+	return detail::HandleFactory::Make<Value>(out);
+}
+
 auto ScalarFunction::StatsInput::GetContext() -> Context & {
 	return context;
 }

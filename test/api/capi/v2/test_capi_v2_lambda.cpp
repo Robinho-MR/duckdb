@@ -415,6 +415,69 @@ void LxStepExec(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_conte
 }
 
 //----------------------------------------------------------------------------------------------------------------------
+// lx_call with statistics: the result has the statistics of the body for those of x
+//----------------------------------------------------------------------------------------------------------------------
+
+struct LxStatsState {
+	//! The number of parameter statistics passed, or the lambda's number of parameters when unset
+	idx_t parameter_count = 1;
+	idx_t derived_calls = 0;
+	idx_t none_calls = 0;
+	std::string derived;
+	DUCKDB_V2_ERROR not_lambda_rc = DUCKDB_V2_ERROR_NONE;
+	DUCKDB_V2_ERROR not_struct_rc = DUCKDB_V2_ERROR_NONE;
+	DUCKDB_V2_ERROR null_entry_rc = DUCKDB_V2_ERROR_NONE;
+	DUCKDB_V2_ERROR null_out_rc = DUCKDB_V2_ERROR_NONE;
+};
+
+LxStatsState lx_stats;
+
+void LxCallStats(duckdb_v2_scalar_function_stats_info_handle info, duckdb_v2_context_handle context,
+                 duckdb_v2_error_info_handle *err) {
+	duckdb_v2_stats_handle x_stats = nullptr;
+	duckdb_v2_stats_handle result_stats = nullptr;
+	duckdb_v2_value_handle x_value = nullptr;
+	if (duckdb_v2_scalar_function_stats_get_arg_stats(info, 0, &x_stats, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_stats_get_result_stats(info, &result_stats, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_stats_get_value(x_stats, &x_value, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_factory_handle factory = nullptr;
+	duckdb_v2_value_handle not_struct = nullptr;
+	duckdb_v2_context_get_factory(context, &factory, err);
+	duckdb_v2_value_create_int(factory, 1, &not_struct, err);
+	duckdb_v2_value_handle no_stats = nullptr;
+	lx_stats.not_lambda_rc = duckdb_v2_scalar_function_stats_get_lambda_stats(info, 0, &x_value, 1, &no_stats, nullptr);
+	lx_stats.not_struct_rc =
+	    duckdb_v2_scalar_function_stats_get_lambda_stats(info, 1, &not_struct, 1, &no_stats, nullptr);
+	duckdb_v2_value_handle null_entry = nullptr;
+	lx_stats.null_entry_rc =
+	    duckdb_v2_scalar_function_stats_get_lambda_stats(info, 1, &null_entry, 1, &no_stats, nullptr);
+	lx_stats.null_out_rc = duckdb_v2_scalar_function_stats_get_lambda_stats(info, 1, &x_value, 1, nullptr, nullptr);
+	duckdb_v2_value_destroy(&not_struct);
+
+	// the second parameter, if any, has unknown statistics
+	duckdb_v2_value_handle parameter_stats[] = {x_value, nullptr};
+	duckdb_v2_value_create_null(factory, &parameter_stats[1], err);
+	duckdb_v2_value_handle body_stats = nullptr;
+	auto rc = duckdb_v2_scalar_function_stats_get_lambda_stats(info, 1, parameter_stats, lx_stats.parameter_count,
+	                                                           &body_stats, err);
+	duckdb_v2_value_destroy(&parameter_stats[1]);
+	duckdb_v2_value_destroy(&x_value);
+	if (rc != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	if (!body_stats) {
+		lx_stats.none_calls++;
+		return;
+	}
+	lx_stats.derived_calls++;
+	lx_stats.derived = Render(body_stats);
+	duckdb_v2_stats_set_value(result_stats, body_stats, err);
+	duckdb_v2_value_destroy(&body_stats);
+}
+
+//----------------------------------------------------------------------------------------------------------------------
 // Registration
 //----------------------------------------------------------------------------------------------------------------------
 
@@ -424,6 +487,7 @@ struct LxCallbacks {
 	duckdb_v2_scalar_function_bind_callback_fn bind = nullptr;
 	duckdb_v2_scalar_function_init_callback_fn init = nullptr;
 	duckdb_v2_scalar_function_exec_callback_fn exec = nullptr;
+	duckdb_v2_scalar_function_stats_callback_fn stats = nullptr;
 };
 
 //! Creates `name(<parameters>) -> ANY`; a parameter of type id LAMBDA takes a lambda
@@ -464,6 +528,10 @@ duckdb_v2_scalar_function_handle LxCreate(EnvFixture &fx, std::string_view name,
 		REQUIRE(duckdb_v2_scalar_function_set_init_callback(function, callbacks.init, nullptr) == DUCKDB_V2_ERROR_NONE);
 	}
 	REQUIRE(duckdb_v2_scalar_function_set_exec_callback(function, callbacks.exec, nullptr) == DUCKDB_V2_ERROR_NONE);
+	if (callbacks.stats) {
+		REQUIRE(duckdb_v2_scalar_function_set_stats_callback(function, callbacks.stats, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+	}
 	duckdb_v2_opaque user_data = {&lx, nullptr, nullptr};
 	REQUIRE(duckdb_v2_scalar_function_set_user_data(function, &user_data, nullptr) == DUCKDB_V2_ERROR_NONE);
 	return function;
@@ -529,6 +597,23 @@ std::string LxQueryCell(duckdb_v2_connection_handle conn, std::string_view sql) 
 	REQUIRE(chunk != nullptr);
 	duckdb_v2_vector_handle vec = nullptr;
 	REQUIRE(duckdb_v2_data_chunk_get_vector(chunk, 0, &vec, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_value_handle value = nullptr;
+	REQUIRE(duckdb_v2_vector_get_value(vec, 0, &value, nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto out = Render(value);
+	duckdb_v2_value_destroy(&value);
+	duckdb_v2_data_chunk_destroy(&chunk);
+	duckdb_v2_result_destroy(&result);
+	return out;
+}
+
+// The analyzed plan of EXPLAIN ANALYZE
+std::string LxAnalyzedPlan(duckdb_v2_connection_handle conn, std::string_view sql) {
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(Query(conn, "EXPLAIN ANALYZE " + std::string(sql), &result) == DUCKDB_V2_ERROR_NONE);
+	auto chunk = StepChunk(result);
+	REQUIRE(chunk != nullptr);
+	duckdb_v2_vector_handle vec = nullptr;
+	REQUIRE(duckdb_v2_data_chunk_get_vector(chunk, 1, &vec, nullptr) == DUCKDB_V2_ERROR_NONE);
 	duckdb_v2_value_handle value = nullptr;
 	REQUIRE(duckdb_v2_vector_get_value(vec, 0, &value, nullptr) == DUCKDB_V2_ERROR_NONE);
 	auto out = Render(value);
@@ -721,6 +806,55 @@ TEST_CASE("V2 lambda: registration requires a lambda callback with exactly one L
 	// a lambda the function does not take is not bound as one
 	LxRegister(fx, "lx_ok", {DUCKDB_V2_LOGICAL_TYPE_ID_ANY, DUCKDB_V2_LOGICAL_TYPE_ID_LAMBDA}, LX_CALL);
 	REQUIRE(!LxQueryError(fx.conn, "SELECT lx_ok(lambda v: v, 1)").empty());
+}
+
+TEST_CASE("V2 lambda: a stats callback derives the statistics of the body", "[capi_v2]") {
+	EnvFixture fx;
+	lx = LxState();
+	lx_stats = LxStatsState();
+	auto with_stats = LX_CALL;
+	with_stats.stats = LxCallStats;
+	LxRegister(fx, "lx_stats", {DUCKDB_V2_LOGICAL_TYPE_ID_ANY, DUCKDB_V2_LOGICAL_TYPE_ID_LAMBDA}, with_stats);
+	// three row groups, of the values [0.5, 122879.5], [122880.5, ...] and [245760.5, ...]
+	ExecSQL(fx.conn, "CREATE TABLE lx_rg AS SELECT i + 0.5 AS d, i::INTEGER AS n, i % 2 AS c FROM range(368640) t(i)");
+	const std::string pruned = "SELECT count(*) FROM lx_rg WHERE lx_stats(d, lambda v: floor(v)) = 300000";
+
+	SECTION("a table filter prunes row groups by the statistics of the body") {
+		REQUIRE(LxQueryCell(fx.conn, pruned) == "1");
+		REQUIRE(lx_stats.derived_calls > 0);
+		REQUIRE(lx_stats.derived.find("'min': ") != std::string::npos);
+		REQUIRE(lx_stats.derived.find("'has_null': false") != std::string::npos);
+		REQUIRE(LxAnalyzedPlan(fx.conn, pruned).find("Row Groups Scanned: 1 / 3") != std::string::npos);
+		REQUIRE(lx_stats.not_lambda_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+		REQUIRE(lx_stats.not_struct_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+		REQUIRE(lx_stats.null_entry_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+		REQUIRE(lx_stats.null_out_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+	}
+	SECTION("no statistics for a parameter count that is not the lambda's") {
+		lx_stats.parameter_count = 2;
+		REQUIRE(LxQueryCell(fx.conn, pruned) == "1");
+		REQUIRE(lx_stats.derived_calls == 0);
+		REQUIRE(lx_stats.none_calls > 0);
+		REQUIRE(LxAnalyzedPlan(fx.conn, pruned).find("Row Groups Scanned: 1 / 3") == std::string::npos);
+	}
+	SECTION("no statistics for a body that reads a column, can throw, is volatile or is not monotone") {
+		const char *queries[] = {
+		    "SELECT count(*) FROM lx_rg WHERE lx_stats(d, lambda v: floor(v) + c) = 300000",
+		    "SELECT count(*) FROM lx_rg WHERE lx_stats(n, lambda v: v + 1) = 300000",
+		    "SELECT count(*) FROM lx_rg WHERE lx_stats(d, lambda v: floor(v) + random() * 0) = 300000",
+		    "SELECT count(*) FROM lx_rg WHERE lx_stats(d, lambda v: v % 2) = 300000",
+		};
+		for (auto query : queries) {
+			lx_stats = LxStatsState();
+			REQUIRE(LxQueryError(fx.conn, query).empty());
+			REQUIRE(lx_stats.derived_calls == 0);
+		}
+	}
+	SECTION("no statistics for an argument that is not a scan column") {
+		REQUIRE(LxQueryCell(fx.conn, "SELECT max(lx_stats(d + 1, lambda v: floor(v))) FROM lx_rg") == "368640.0");
+		REQUIRE(lx_stats.derived_calls == 0);
+	}
+	REQUIRE(lx.failure.empty());
 }
 
 } // namespace test_capi_v2

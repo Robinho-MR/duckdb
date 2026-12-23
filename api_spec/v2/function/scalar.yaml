@@ -1367,6 +1367,55 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  scalar_function_stats_get_lambda_stats:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Returns the statistics of the body of a lambda argument, given the statistics of its parameters: for
+      `list_transform(l, lambda x: floor(x))` the bounds of `floor(x)` for the bounds of the elements of `l`. A stats
+      callback hands the result on, e.g. as the `child_stats` of a list result with `[[stats_set_value]]`. Statistics
+      are passed in and out as values in the shape of `[[stats_get_value]]`, so the statistics of the elements of a list
+      argument are the `child_stats` field of its statistics.
+
+      The engine derives statistics only when they follow from the parameters alone and the call stays safe to fold
+      away. `*stats` is set to null otherwise: when `parameter_count` is not the lambda's number of parameters, the
+      lambda reads columns besides its parameters, the body is volatile or can throw, it is not a parameter or a chain
+      of monotone single-argument functions of one, or an argument of the call other than the lambda is not a column of
+      the scan (the statistics of anything else can stem from an expression with side effects). That makes it fit for
+      pruning by a table filter, the only place where all of these hold.
+
+      Not composable from other calls: the body is engine-internal. Fails with `ERROR_INPUT_INVALID` when `lambda_index`
+      is not the lambda argument of the call, or a parameter's statistics are not a STRUCT value of the shape
+      `[[stats_get_value]]` returns for the parameter's type. On success with statistics, the caller owns `*stats` and
+      destroys it via `[[value_destroy]]`.
+    parameters:
+      info:
+        type: scalar_function_stats_info
+        description: The stats info handle.
+      lambda_index:
+        type: idx
+        description: The index of the lambda argument.
+      parameter_stats:
+        type: value
+        indirection: 1
+        const: true
+        description: An array of `parameter_count` statistics values, one per parameter in the order the lambda declares
+          them. A NULL value means unknown statistics. Borrowed.
+      parameter_count:
+        type: idx
+        description: The number of entries in `parameter_stats`.
+      stats:
+        type: value
+        indirection: 1
+        kind: OUT
+        description: Receives the statistics of the body as an owned STRUCT value, or null when the engine derives none.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Register
   #---------------------------------------------------------------------------------------------------------------------
