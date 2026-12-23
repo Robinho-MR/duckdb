@@ -4,6 +4,8 @@
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 
 using namespace duckdb;
 
@@ -297,4 +299,43 @@ TEST_CASE("A parameter value cast to an aggregate state keeps the state type", "
 	    FunctionBinder::CastToParameterType(*con.context, chunk->GetValue(0, 0), LogicalType::LIST(LogicalType::ANY));
 	REQUIRE(any_value.type() == chunk->GetValue(0, 0).type());
 	con.Rollback();
+}
+
+static void ReturnOne(DataChunk &args, ExpressionState &state, Vector &result) {
+	result.Reference(Value::BIGINT(1), count_t(args.size()));
+}
+
+static unique_ptr<FunctionData> KeepArgumentBind(BindScalarFunctionInput &input) {
+	return nullptr;
+}
+
+static unique_ptr<FunctionData> CastArgumentBind(BindScalarFunctionInput &input) {
+	auto &arguments = input.GetArguments();
+	arguments[0] =
+	    BoundCastExpression::AddCastToType(input.GetClientContext(), std::move(arguments[0]), LogicalType::VARCHAR);
+	return nullptr;
+}
+
+static void RegisterListAnyFunction(Connection &con, const string &name, bind_scalar_function_t bind) {
+	ScalarFunction function(Identifier(name), vector<LogicalType> {LogicalType::LIST(LogicalType::ANY)},
+	                        LogicalType::BIGINT, ReturnOne, bind);
+	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	CreateScalarFunctionInfo info(std::move(function));
+	con.context->RegisterFunction(info);
+}
+
+TEST_CASE("A bind callback sees an argument a LIST(ANY) parameter cannot cast as it is", "[api][function_binding]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	RegisterListAnyFunction(con, "list_any_keep", KeepArgumentBind);
+	RegisterListAnyFunction(con, "list_any_cast", CastArgumentBind);
+
+	// a NULL is not cast to LIST(ANY), and a callback that leaves it so passes
+	auto result = con.Query("SELECT list_any_keep(NULL), list_any_keep([1, 2])");
+	REQUIRE(CHECK_COLUMN(result, 0, {1}));
+	REQUIRE(CHECK_COLUMN(result, 1, {1}));
+	// a callback that changes the type of the argument is refused
+	result = con.Query("SELECT list_any_cast(NULL)");
+	REQUIRE(result->HasError());
+	REQUIRE_THAT(result->GetError(), Catch::Contains("changed the type of argument 1"));
 }
