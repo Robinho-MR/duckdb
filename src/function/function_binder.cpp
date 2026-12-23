@@ -1463,6 +1463,10 @@ static void VerifyBindArgumentTypes(const BoundScalarFunction &bound_function,
 		if (target_type.id() == LogicalTypeId::UNKNOWN || target_type.id() == LogicalTypeId::INVALID) {
 			continue;
 		}
+		// an argument that cannot be cast to a type holding ANY (e.g. a NULL passed to LIST(ANY)) is passed as-is
+		if (TypeVisitor::Contains(target_type, LogicalTypeId::ANY)) {
+			continue;
+		}
 		if (RequiresCast(source_type, target_type) == LogicalTypeComparisonResult::DIFFERENT_TYPES) {
 			throw InternalException("Function %s changed the type of argument %llu from %s to %s in its bind "
 			                        "callback - argument types must be resolved in the resolve_types callback",
