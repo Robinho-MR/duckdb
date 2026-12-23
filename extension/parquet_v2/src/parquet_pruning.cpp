@@ -590,8 +590,8 @@ idx_t PageRowCount(const ParquetOffsetIndex &offset_index, idx_t page_idx, idx_t
 	return end - begin;
 }
 
-std::shared_ptr<const ParquetScanPredicates> GetParquetScanPredicates(TableFunction::InitGlobalInput &input,
-                                                                      ParquetFile &file) {
+std::shared_ptr<ParquetScanPredicates> GetParquetScanPredicates(TableFunction::InitGlobalInput &input,
+                                                                ParquetFile &file) {
 	auto &context = input.GetContext();
 	auto &columns = file.GetRootSchema().children;
 	auto result = std::make_shared<ParquetScanPredicates>();
@@ -612,7 +612,8 @@ std::shared_ptr<const ParquetScanPredicates> GetParquetScanPredicates(TableFunct
 		} else if (column_id >= columns.size()) {
 			continue;
 		}
-		result->predicates.push_back({std::move(expression), column_id});
+		const bool dynamic = input.GetFilterRefusal(i) == TableFunction::FilterRefusal::DYNAMIC;
+		result->predicates.push_back({std::move(expression), column_id, dynamic});
 	}
 	if (result->predicates.empty()) {
 		return nullptr;
@@ -698,8 +699,10 @@ ParquetRowGroupPlan PlanParquetRowGroup(Context &context, ParquetFile &file, con
 	// the statistics of every filter column first
 	vector<FilterPropagateResult> results;
 	RowGroupPredicateStats stats(context, file, options, row_group_idx, row_group_first_row);
-	for (auto &predicate : predicates) {
-		auto result = stats.Check(predicate);
+	const auto *static_results = scan.static_results.empty() ? nullptr : &scan.static_results[row_group_idx];
+	for (idx_t i = 0; i < predicates.size(); i++) {
+		auto &predicate = predicates[i];
+		auto result = static_results && !predicate.dynamic ? (*static_results)[i] : stats.Check(predicate);
 		if (RulesOut(result)) {
 			row_group_plan.skip = true;
 			return row_group_plan;
@@ -718,7 +721,8 @@ bool PredicatesRuleOut(Context &context, ParquetFile &file, const ParquetOptions
 	}
 	RowGroupPredicateStats stats(context, file, options, row_group_idx, row_group_first_row);
 	for (auto &predicate : scan.predicates) {
-		if (RulesOut(stats.Check(predicate))) {
+		// the claim already checked the others, whose values do not change
+		if (predicate.dynamic && RulesOut(stats.Check(predicate))) {
 			return true;
 		}
 	}
@@ -742,8 +746,8 @@ bool BloomFilterRange(const duckdb_parquet::ColumnMetaData &meta_data, idx_t fil
 //! predicate do not rule out, as the C++ reader plans them: adjacent filters merge up to a share of the bytes per
 //! thread, and nothing is coalesced past the memory budget
 std::unordered_map<idx_t, std::shared_ptr<ParquetReadHead>>
-PlanBloomFilterReads(Context &context, ParquetFile &file, const ParquetOptions &options,
-                     const ParquetScanPredicate &predicate, idx_t column_index, const ParquetBloomFilterReads &reads) {
+PlanBloomFilterReads(ParquetFile &file, const vector<vector<FilterPropagateResult>> &static_results,
+                     idx_t predicate_idx, idx_t column_index, const ParquetBloomFilterReads &reads) {
 	struct Range {
 		idx_t offset;
 		idx_t length;
@@ -771,8 +775,9 @@ PlanBloomFilterReads(Context &context, ParquetFile &file, const ParquetOptions &
 		if (!BloomFilterRange(group.columns[column_index].meta_data, file_size, offset, length)) {
 			continue;
 		}
-		RowGroupPredicateStats stats(context, file, options, g, group_first_row);
-		if (stats.Check(predicate) != FilterPropagateResult::NO_PRUNING_POSSIBLE) {
+		auto &results = static_results[g];
+		if (std::any_of(results.begin(), results.end(), RulesOut) ||
+		    results[predicate_idx] != FilterPropagateResult::NO_PRUNING_POSSIBLE) {
 			continue;
 		}
 		if (length > MAXIMUM_COALESCED_BYTES - filter_bytes) {
@@ -814,7 +819,84 @@ PlanBloomFilterReads(Context &context, ParquetFile &file, const ParquetOptions &
 	return result;
 }
 
+//! The leaf column whose bloom filters a predicate can be checked against, and how its values are hashed: nullptr
+//! when there is none
+const ParquetColumnSchema *GetBloomFilterColumn(ParquetFile &file, const ParquetOptions &options,
+                                                const ParquetScanPredicates &scan,
+                                                const ParquetScanPredicate &predicate,
+                                                std::optional<ParquetBloomFilterHashStrategy> &hash_strategy) {
+	if (TableFunction::IsVirtualColumn(predicate.column_id)) {
+		return nullptr;
+	}
+	const ParquetColumnSchema *leaf = &file.GetRootSchema().children[predicate.column_id];
+	if (!leaf->children.empty()) {
+		leaf = GetNestedBloomFilterLeaf(predicate.expression, *leaf);
+	}
+	if (!leaf || leaf->schema_type != ParquetColumnSchemaType::COLUMN || !leaf->children.empty()) {
+		return nullptr;
+	}
+	if (leaf->TypeId() == LogicalTypeId::VARCHAR && options.utf8_validation != ParquetUtf8Validation::STRICT_UTF8) {
+		// a repaired value is not the value the bloom filter hashed
+		return nullptr;
+	}
+	hash_strategy = GetBloomFilterHashStrategy(*leaf, scan.interval_bloom_filter_version);
+	if (!hash_strategy || !HasBloomFilterConstants(predicate.expression, *hash_strategy)) {
+		return nullptr;
+	}
+	return leaf;
+}
+
 } // namespace
+
+void PlanParquetBloomFilterReads(Context &context, ParquetFile &file, const ParquetOptions &options,
+                                 ParquetScanPredicates &scan, ParquetBloomFilterReads &reads) {
+	if (!reads.enabled) {
+		return;
+	}
+	auto &predicates = scan.predicates;
+	auto &row_groups = file.GetFileMetadata().row_groups;
+	const auto file_size = file.GetFileSize();
+	vector<std::pair<idx_t, idx_t>> columns;
+	for (idx_t i = 0; i < predicates.size(); i++) {
+		std::optional<ParquetBloomFilterHashStrategy> hash_strategy;
+		auto leaf = GetBloomFilterColumn(file, options, scan, predicates[i], hash_strategy);
+		if (!leaf) {
+			continue;
+		}
+		const bool has_filters =
+		    std::any_of(row_groups.begin(), row_groups.end(), [&](const duckdb_parquet::RowGroup &group) {
+			    idx_t offset;
+			    idx_t length;
+			    return leaf->column_index < group.columns.size() &&
+			           group.columns[leaf->column_index].__isset.meta_data &&
+			           BloomFilterRange(group.columns[leaf->column_index].meta_data, file_size, offset, length);
+		    });
+		if (has_filters) {
+			columns.emplace_back(i, leaf->column_index);
+		}
+	}
+	if (columns.empty()) {
+		return;
+	}
+	// the statistics of every row group, checked once: the claims use them too
+	idx_t first_row = 0;
+	scan.static_results.resize(row_groups.size());
+	for (idx_t g = 0; g < row_groups.size(); g++) {
+		const bool empty = row_groups[g].num_rows <= 0;
+		RowGroupPredicateStats stats(context, file, options, g, first_row);
+		first_row += empty ? 0 : static_cast<idx_t>(row_groups[g].num_rows);
+		auto &results = scan.static_results[g];
+		for (auto &predicate : predicates) {
+			// an empty row group is never claimed, and its statistics are not read
+			const bool check = !empty && !predicate.dynamic;
+			results.push_back(check ? stats.Check(predicate) : FilterPropagateResult::NO_PRUNING_POSSIBLE);
+		}
+	}
+	for (auto &column : columns) {
+		reads.planned.emplace(column.first,
+		                      PlanBloomFilterReads(file, scan.static_results, column.first, column.second, reads));
+	}
+}
 
 void FinishParquetRowGroupPlan(Context &context, ParquetFile &file, const ParquetOptions &options,
                                const ParquetScanPredicates &scan, idx_t row_group_idx,
@@ -827,47 +909,31 @@ void FinishParquetRowGroupPlan(Context &context, ParquetFile &file, const Parque
 	// the bloom filters of the columns the statistics could not rule out
 	for (idx_t i = 0; i < predicates.size(); i++) {
 		auto &predicate = predicates[i];
-		if (results[i] != FilterPropagateResult::NO_PRUNING_POSSIBLE ||
-		    TableFunction::IsVirtualColumn(predicate.column_id)) {
+		if (results[i] != FilterPropagateResult::NO_PRUNING_POSSIBLE) {
 			continue;
 		}
-		const ParquetColumnSchema *leaf = &columns[predicate.column_id];
-		if (!leaf->children.empty()) {
-			leaf = GetNestedBloomFilterLeaf(predicate.expression, *leaf);
-		}
-		if (!leaf || leaf->schema_type != ParquetColumnSchemaType::COLUMN || !leaf->children.empty() ||
-		    leaf->column_index >= group.columns.size()) {
+		std::optional<ParquetBloomFilterHashStrategy> hash_strategy;
+		auto leaf = GetBloomFilterColumn(file, options, scan, predicate, hash_strategy);
+		if (!leaf || leaf->column_index >= group.columns.size()) {
 			continue;
 		}
 		auto &schema = *leaf;
-		if (schema.TypeId() == LogicalTypeId::VARCHAR &&
-		    options.utf8_validation != ParquetUtf8Validation::STRICT_UTF8) {
-			// a repaired value is not the value the bloom filter hashed
-			continue;
-		}
-		auto hash_strategy = GetBloomFilterHashStrategy(schema, scan.interval_bloom_filter_version);
-		if (!hash_strategy || !HasBloomFilterConstants(predicate.expression, *hash_strategy)) {
-			continue;
-		}
 		auto &column_chunk = group.columns[schema.column_index];
 		if (!column_chunk.__isset.meta_data) {
 			continue;
 		}
 		std::shared_ptr<ParquetReadHead> head;
 		if (bloom_reads && bloom_reads->enabled) {
+			// planned as the scan started (PlanParquetBloomFilterReads): only the claim of a read holds the lock
 			std::lock_guard<std::mutex> guard(bloom_reads->lock);
 			auto planned = bloom_reads->planned.find(i);
-			if (planned == bloom_reads->planned.end()) {
-				planned = bloom_reads->planned
-				              .emplace(i, PlanBloomFilterReads(context, file, options, predicate, schema.column_index,
-				                                               *bloom_reads))
-				              .first;
-			}
-			auto entry = planned->second.find(row_group_idx);
-			if (entry != planned->second.end()) {
-				// a row group is claimed once: the read lives on in the threads that use it
-				head = std::move(entry->second);
-				planned->second.erase(entry);
+			if (planned != bloom_reads->planned.end()) {
+				auto entry = planned->second.find(row_group_idx);
+				if (entry != planned->second.end()) {
+					// a row group is claimed once: the read lives on in the threads that use it
+					head = std::move(entry->second);
+					planned->second.erase(entry);
+				}
 			}
 		}
 		auto bloom_filter = ReadBloomFilter(&context, file, column_chunk.meta_data, group.ordinal,

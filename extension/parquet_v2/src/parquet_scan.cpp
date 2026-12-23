@@ -254,14 +254,16 @@ struct ParquetScanGlobalState {
 	ParquetScanGlobalState(std::shared_ptr<ParquetFile> file_p, vector<idx_t> column_ids_p,
 	                       vector<idx_t> row_group_first_row_p, idx_t total_rows_p,
 	                       std::shared_ptr<const ParquetScanPredicates> predicates_p, bool log_enabled_p,
-	                       ParquetScanPrefetch prefetch_p, vector<ParquetReaderFilter> reader_filters_p)
+	                       ParquetScanPrefetch prefetch_p, vector<ParquetReaderFilter> reader_filters_p,
+	                       ParquetBloomFilterReads &bloom_reads_p)
 	    : file(std::move(file_p)), column_ids(std::move(column_ids_p)),
 	      row_group_first_row(std::move(row_group_first_row_p)), total_rows(total_rows_p),
 	      predicates(std::move(predicates_p)), log_enabled(log_enabled_p), prefetch(std::move(prefetch_p)),
 	      reader_filters(std::move(reader_filters_p)) {
-		bloom_reads.enabled = prefetch.enabled;
-		bloom_reads.accepted_column_gap = prefetch.accepted_column_gap;
-		bloom_reads.concurrency = prefetch.threads;
+		bloom_reads.enabled = bloom_reads_p.enabled;
+		bloom_reads.accepted_column_gap = bloom_reads_p.accepted_column_gap;
+		bloom_reads.concurrency = bloom_reads_p.concurrency;
+		bloom_reads.planned = std::move(bloom_reads_p.planned);
 	}
 
 	std::shared_ptr<ParquetFile> file;
@@ -475,9 +477,17 @@ void ParquetScanInitGlobal(TableFunction::InitGlobalInput &input) {
 			}
 		}
 	}
+	// the bloom filters are planned before the scan starts, so no claim waits for it
+	ParquetBloomFilterReads bloom_reads;
+	bloom_reads.enabled = prefetch.enabled;
+	bloom_reads.accepted_column_gap = prefetch.accepted_column_gap;
+	bloom_reads.concurrency = prefetch.threads;
+	if (predicates) {
+		PlanParquetBloomFilterReads(input.GetContext(), file, bind_data.options, *predicates, bloom_reads);
+	}
 	input.SetGlobalState<ParquetScanGlobalState>(bind_data.file, std::move(column_ids), std::move(row_group_first_row),
 	                                             first_row, std::move(predicates), log_enabled, std::move(prefetch),
-	                                             std::move(reader_filters));
+	                                             std::move(reader_filters), bloom_reads);
 }
 
 //! Produces the byte length of a string column, as strlen and octet_length return it, in place of the strings: as the

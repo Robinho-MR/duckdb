@@ -67,6 +67,8 @@ struct ParquetScanPredicate {
 	cxx::Expression expression;
 	//! The column of the file, or the virtual column, the predicate reads
 	idx_t column_id;
+	//! Whether its value can change during the scan, as the bound of an ORDER BY ... LIMIT does
+	bool dynamic = false;
 };
 
 //! The predicates of a scan, and what planning a row group with them needs
@@ -76,19 +78,22 @@ struct ParquetScanPredicates {
 	vector<idx_t> scanned_column_chunks;
 	bool use_page_index = false;
 	idx_t interval_bloom_filter_version = 0;
+	//! What the statistics of each row group find for each predicate that is not dynamic, when the scan planned its
+	//! bloom filter reads as it started; empty otherwise
+	vector<vector<cxx::FilterPropagateResult>> static_results;
 };
 
 //! The predicates of the scan that is starting, nullptr when there are none
-std::shared_ptr<const ParquetScanPredicates> GetParquetScanPredicates(cxx::TableFunction::InitGlobalInput &input,
-                                                                      ParquetFile &file);
+std::shared_ptr<ParquetScanPredicates> GetParquetScanPredicates(cxx::TableFunction::InitGlobalInput &input,
+                                                                ParquetFile &file);
 
 //! Plans the scan of a row group as it is claimed: the predicates are checked against its statistics, bloom filters
 //! and page index. A dynamic predicate is checked with its value at this point
 ParquetRowGroupPlan PlanParquetRowGroup(Context &context, ParquetFile &file, const ParquetOptions &options,
                                         const ParquetScanPredicates &predicates, idx_t row_group_idx,
                                         idx_t row_group_first_row);
-//! Whether the statistics of a row group rule it out with the current values of the predicates: a row group claimed
-//! ahead of its scan is checked again as its scan starts, as a dynamic predicate may have changed since
+//! Whether the statistics of a row group rule it out with the current values of its dynamic predicates: a row group
+//! claimed ahead of its scan is checked again as its scan starts, as a dynamic predicate may have tightened since
 bool PredicatesRuleOut(Context &context, ParquetFile &file, const ParquetOptions &options,
                        const ParquetScanPredicates &predicates, idx_t row_group_idx, idx_t row_group_first_row);
 //! The bloom filters of a predicate's column are read for every row group its statistics do not rule out at once, in
@@ -101,9 +106,15 @@ struct ParquetBloomFilterReads {
 	//! The threads the reads are spread over
 	idx_t concurrency = 1;
 	std::mutex lock;
-	//! Per predicate, once planned: the read that holds the bloom filter of each row group not claimed yet
+	//! Per predicate: the read that holds the bloom filter of each row group not claimed yet
 	std::unordered_map<idx_t, std::unordered_map<idx_t, std::shared_ptr<ParquetReadHead>>> planned;
 };
+
+//! Plans the coalesced reads of the bloom filters as the scan starts, when it reads ahead and a predicate can use
+//! them. The statistics of every row group are checked once for that, and kept in `scan.static_results` for the
+//! claims
+void PlanParquetBloomFilterReads(Context &context, ParquetFile &file, const ParquetOptions &options,
+                                 ParquetScanPredicates &scan, ParquetBloomFilterReads &reads);
 
 //! Completes a plan the statistics did not rule out with the bloom filters and the page index of the row group, which
 //! are read from the file: done as the row group is scanned rather than as it is claimed, which holds the scan's lock
