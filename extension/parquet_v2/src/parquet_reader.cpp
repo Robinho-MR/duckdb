@@ -570,6 +570,8 @@ void PrimitiveColumnReader::SetOffsetIndexes(const std::unordered_map<idx_t, Par
 static constexpr idx_t WHOLE_CHUNK_AFTER_CACHED_BLOCKS = 4;
 //! ... when it is at most this share of the memory limit
 static constexpr idx_t WHOLE_CHUNK_MAX_MEMORY_SHARE = 4;
+//! How many page buffers a reader that shares its pages keeps for reuse
+static constexpr idx_t SHARED_PAGE_POOL_SIZE = 8;
 
 //! The memory limit, from the setting as `duckdb_settings()` shows it (e.g. "8.0 MiB"); 0 when it cannot be read
 static idx_t MemoryLimit(Context &context) {
@@ -1043,8 +1045,37 @@ void PrimitiveColumnReader::PrepareDataPage(ColumnReadContext &read_context, con
 		Throw<cxx::InvalidInputException>("Failed to read file \"%s\": Missing data page header from data page v2",
 		                                  FilePath());
 	}
-	auto body = ReadPageBody(read_context, page_header, page_buffer);
-	ByteBuffer block(body, static_cast<idx_t>(page_header.uncompressed_page_size));
+	const_data_ptr_t body;
+	const auto page_size = static_cast<idx_t>(page_header.uncompressed_page_size);
+	if (SharesPages()) {
+		// a buffer no vector holds any more, as the vectors keep the pages their strings point into
+		shared_page.reset();
+		for (auto &buffer : shared_page_pool) {
+			if (buffer.use_count() == 1) {
+				shared_page = buffer;
+				break;
+			}
+		}
+		if (!shared_page) {
+			shared_page = std::make_shared<DecodeBuffer>();
+			shared_page->SetContextSlot(&active_context, small_buffers);
+			if (shared_page_pool.size() < SHARED_PAGE_POOL_SIZE) {
+				shared_page_pool.push_back(shared_page);
+			}
+		}
+		body = ReadPageBody(read_context, page_header, *shared_page);
+		if (body != shared_page->Data()) {
+			// stored uncompressed: the page is in a buffer of the reader, which the next page reuses
+			auto copy = shared_page->Resize(page_size);
+			std::memcpy(copy, body, page_size);
+			body = copy;
+		}
+		shared_page_begin = reinterpret_cast<const char *>(body);
+		shared_page_end = shared_page_begin + page_size;
+	} else {
+		body = ReadPageBody(read_context, page_header, page_buffer);
+	}
+	ByteBuffer block(body, page_size);
 	auto &v1 = page_header.data_page_header;
 	auto &v2 = page_header.data_page_header_v2;
 	auto num_values = is_v1 ? v1.num_values : v2.num_values;
@@ -1398,20 +1429,40 @@ static void ScatterValues(const S *values, const uint8_t *defines, uint8_t max_d
 	}
 }
 
-//! Writes strings to rows of a VARCHAR or BLOB vector, the ones that are not inlined copied into its heap
+//! The page a vector's strings may point into instead of being copied, which the vector then keeps alive
+struct SharedPage {
+	const std::shared_ptr<DecodeBuffer> &buffer;
+	const char *begin;
+	const char *end;
+
+	bool Holds(const string_view &value) const {
+		return value.data() >= begin && value.data() + value.size() <= end;
+	}
+};
+
+//! Writes strings to rows of a VARCHAR or BLOB vector. The ones that are not inlined point into the page when they
+//! are in it, and are copied into the vector's heap otherwise
 static void WriteStrings(cxx::Vector &result, idx_t offset, const string_view *values, const uint8_t *defines,
-                         uint8_t max_define, idx_t count) {
+                         uint8_t max_define, idx_t count, const SharedPage *page = nullptr) {
 	auto out = result.GetDataMutable<cxx::blob_t>() + offset;
 	idx_t heap_size = 0;
 	idx_t valid_count = 0;
+	bool references_page = false;
 	for (idx_t i = 0; i < count; i++) {
 		if (defines && defines[i] != max_define) {
 			continue;
 		}
 		auto &value = values[valid_count++];
 		if (value.size() > cxx::blob_t::INLINE_LENGTH) {
-			heap_size += value.size();
+			if (page && page->Holds(value)) {
+				references_page = true;
+			} else {
+				heap_size += value.size();
+			}
 		}
+	}
+	if (references_page) {
+		result.KeepAlive(page->buffer);
 	}
 	char *heap = nullptr;
 	if (heap_size > 0) {
@@ -1425,7 +1476,9 @@ static void WriteStrings(cxx::Vector &result, idx_t offset, const string_view *v
 			continue;
 		}
 		auto &value = values[value_idx++];
-		if (value.size() > cxx::blob_t::INLINE_LENGTH) {
+		if (value.size() > cxx::blob_t::INLINE_LENGTH && page && page->Holds(value)) {
+			out[i] = cxx::blob_t(value.data(), static_cast<uint32_t>(value.size()));
+		} else if (value.size() > cxx::blob_t::INLINE_LENGTH) {
 			std::memcpy(heap, value.data(), value.size());
 			out[i] = cxx::blob_t(heap, static_cast<uint32_t>(value.size()));
 			heap += value.size();
@@ -1448,6 +1501,10 @@ public:
 	}
 
 protected:
+	bool SharesPages() const override {
+		return std::is_same<OUT, string_view>::value;
+	}
+
 	ConvertState MakeState(std::deque<string> &storage) {
 		return ConvertState {schema, options, FilePath(), is_json, &storage};
 	}
@@ -1544,7 +1601,12 @@ protected:
 			break;
 		}
 		if constexpr (std::is_same<OUT, string_view>::value) {
-			WriteStrings(result, result_offset, converted.data(), defines, max_define, count);
+			if (shared_page) {
+				SharedPage page {shared_page, shared_page_begin, shared_page_end};
+				WriteStrings(result, result_offset, converted.data(), defines, max_define, count, &page);
+			} else {
+				WriteStrings(result, result_offset, converted.data(), defines, max_define, count);
+			}
 		} else if constexpr (std::is_same<OUT, Int96Struct>::value) {
 			WriteInt96Structs(result, result_offset, converted.data(), defines, count);
 		} else {

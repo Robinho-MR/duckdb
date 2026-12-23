@@ -141,6 +141,15 @@ public:
 protected:
 	enum class PageEncoding : uint8_t { PLAIN, DICTIONARY, RLE_BOOLEAN, DECODED_STRINGS };
 
+	//! Whether the strings the reader produces may point into its data pages, which the vectors then keep alive
+	virtual bool SharesPages() const {
+		return false;
+	}
+	//! The buffer of the current data page when the reader shares its pages, and the bytes of the page in it
+	std::shared_ptr<DecodeBuffer> shared_page;
+	const char *shared_page_begin = nullptr;
+	const char *shared_page_end = nullptr;
+
 	//! Converts the dictionary of the column chunk, PLAIN-encoded in the buffer
 	virtual void LoadDictionary(ByteBuffer &buffer, idx_t count) = 0;
 	//! Reads count entries of the current page, of which the defines (nullptr when all are valid) say which are NULL,
@@ -233,6 +242,8 @@ private:
 	DecodeBuffer decoded_buffer;
 	vector<uint8_t> defines_buffer;
 	DecodeBuffer dictionary_page_buffer;
+	//! The page buffers a reader that shares its pages reuses once no vector holds them
+	vector<std::shared_ptr<DecodeBuffer>> shared_page_pool;
 };
 
 //! The reader of a column of the file, and of the columns nested in it. Throws for the columns of types that are not
