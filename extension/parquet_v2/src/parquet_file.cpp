@@ -1144,8 +1144,46 @@ static bool UTF8ExtraBytes(const char *s, idx_t len, idx_t &i, int nextra_bytes,
 	return true;
 }
 
+static constexpr uint64_t HIGH_BITS = 0x8080808080808080ULL;
+
+bool BytesAreASCII(const uint8_t *data, idx_t length) {
+	idx_t i = 0;
+	for (; i + 4 * sizeof(uint64_t) <= length; i += 4 * sizeof(uint64_t)) {
+		uint64_t words[4];
+		std::memcpy(words, data + i, sizeof(words));
+		if ((words[0] | words[1] | words[2] | words[3]) & HIGH_BITS) {
+			return false;
+		}
+	}
+	for (; i + sizeof(uint64_t) <= length; i += sizeof(uint64_t)) {
+		uint64_t word;
+		std::memcpy(&word, data + i, sizeof(word));
+		if (word & HIGH_BITS) {
+			return false;
+		}
+	}
+	for (; i < length; i++) {
+		if (data[i] & 0x80) {
+			return false;
+		}
+	}
+	return true;
+}
+
 bool StringIsValidUTF8(const char *s, idx_t len) {
 	for (idx_t i = 0; i < len; i++) {
+		// a word of ASCII bytes is skipped at once
+		while (i + sizeof(uint64_t) <= len) {
+			uint64_t word;
+			std::memcpy(&word, s + i, sizeof(word));
+			if (word & HIGH_BITS) {
+				break;
+			}
+			i += sizeof(uint64_t);
+		}
+		if (i == len) {
+			break;
+		}
 		int c = static_cast<unsigned char>(s[i]);
 		if ((c & 0x80) == 0) {
 			continue;

@@ -176,6 +176,8 @@ struct StringUtil {
 	}
 };
 
+//! Whether none of the bytes has the high bit set, so that any string made of them is valid UTF-8
+bool BytesAreASCII(const uint8_t *data, idx_t length);
 //! Whether a string is valid UTF-8, as the engine checks VARCHAR values
 bool StringIsValidUTF8(const char *str, idx_t length);
 inline bool StringIsValidUTF8(const string &str) {
