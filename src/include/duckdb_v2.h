@@ -726,8 +726,8 @@ typedef enum DUCKDB_V2_FUNCTION_PROPERTY_VALUE {
 	DUCKDB_V2_FUNCTION_PROPERTY_NULL_HANDLING_SPECIAL = 65793,
 
 	/*!
-	 * The function never raises a runtime error. Declaring this promises that the callbacks never report an error; an
-	 * error reported anyway becomes an internal error.
+	 * The function never raises a runtime error. Declaring this promises that the callbacks never report an error: the
+	 * engine may compute the function on rows the query would otherwise skip.
 	 */
 	DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY_INFALLIBLE = 66048,
 
