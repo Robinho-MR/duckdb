@@ -101,8 +101,9 @@ private:
 //! Writes every row of the result as NULL
 void WriteNullRows(Vector &result, idx_t count) {
 	result.SetSize(count);
-	auto validity = result.GetValidityMutable();
-	validity.SetAllInvalid(count);
+	for (idx_t row = 0; row < count; row++) {
+		result.SetNull(row);
+	}
 }
 
 //! The lambda of a call, per thread
@@ -352,12 +353,14 @@ void ReduceLambda(ScalarFunction::LambdaInput &input) {
 	if (parameter_count > 3) {
 		throw BinderException("This lambda function only supports up to three lambda parameters!");
 	}
+	auto element = ElementType(input.GetArgType(LIST_ARGUMENT));
 	if (parameter_count < 2) {
-		throw BinderException("list_reduce expects a function with 2 or 3 arguments");
+		// the body binds first, so its errors come first; ResolveTypes refuses the lambda
+		input.SetParameterType(0, element);
+		return;
 	}
 	auto &factory = input.GetContext().GetFactory();
 	const bool has_initial = input.GetArgCount() == 3;
-	auto element = ElementType(input.GetArgType(LIST_ARGUMENT));
 	auto accumulator = has_initial ? input.GetArgType(INITIAL_ARGUMENT) : element.Copy();
 	auto body = input.GetBodyReturnType();
 	if (body) {
@@ -375,6 +378,9 @@ void ReduceLambda(ScalarFunction::LambdaInput &input) {
 }
 
 void ReduceResolveTypes(ScalarFunction::ResolveTypesInput &input) {
+	if (input.GetLambda(LAMBDA_ARGUMENT).GetParameterCount() < 2) {
+		throw BinderException("list_reduce expects a function with 2 or 3 arguments");
+	}
 	auto list_type = input.GetArgType(LIST_ARGUMENT);
 	if (IsNullList(list_type)) {
 		input.SetReturnType(list_type);
@@ -572,10 +578,10 @@ void ReduceExec(ScalarFunction::ExecInput &input) {
 	if (finished_count > 0) {
 		result.CopyFrom(finished, finished_row.data(), row_count, 0);
 	}
-	auto validity = result.GetValidityMutable();
+	// a NULL row of a STRUCT result also needs its children NULL
 	for (idx_t row = 0; row < row_count; row++) {
 		if (is_null[row]) {
-			validity.SetInvalid(row);
+			result.SetNull(row);
 		}
 	}
 }
