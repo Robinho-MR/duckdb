@@ -2410,6 +2410,10 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_stats_set_property)
 	(duckdb_v2_aggregate_function_stats_info_handle info, DUCKDB_V2_FUNCTION_PROPERTY_KEY key,
 	 DUCKDB_V2_FUNCTION_PROPERTY_VALUE value, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_bound_expression_executor_execute_aggregate)
+	(duckdb_v2_bound_expression_executor_handle executor, const duckdb_v2_vector_handle *inputs, idx_t input_count,
+	 const duckdb_v2_list_entry *groups, idx_t group_count, duckdb_v2_vector_handle result,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_bound_expression_executor_execute_lambda)
 	(duckdb_v2_bound_expression_executor_handle executor, idx_t count, const duckdb_v2_vector_handle *parameters,
 	 const idx_t *parameter_rows, idx_t parameter_count, duckdb_v2_vector_handle captures, const idx_t *capture_rows,
@@ -2419,6 +2423,10 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_bound_expression_get_parameter_type)
 	(duckdb_v2_bound_expression_handle expression, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_function_bind_create_aggregate)
+	(duckdb_v2_function_bind_info_handle info, const char *name, idx_t name_length,
+	 const duckdb_v2_logical_type_handle *input_types, idx_t input_count, const idx_t *arg_indices, idx_t arg_count,
+	 duckdb_v2_bound_expression_handle *out_expression, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_function_bind_get_decimal_width_limit)
 	(duckdb_v2_function_bind_info_handle info, uint32_t *width, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_function_bind_get_lambda)
@@ -3522,9 +3530,12 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_aggregate_function_set_alias_of = duckdb_v2_aggregate_function_set_alias_of;
 	result.duckdb_v2_aggregate_function_stats_replace_call = duckdb_v2_aggregate_function_stats_replace_call;
 	result.duckdb_v2_aggregate_function_stats_set_property = duckdb_v2_aggregate_function_stats_set_property;
+	result.duckdb_v2_bound_expression_executor_execute_aggregate =
+	    duckdb_v2_bound_expression_executor_execute_aggregate;
 	result.duckdb_v2_bound_expression_executor_execute_lambda = duckdb_v2_bound_expression_executor_execute_lambda;
 	result.duckdb_v2_bound_expression_get_parameter_count = duckdb_v2_bound_expression_get_parameter_count;
 	result.duckdb_v2_bound_expression_get_parameter_type = duckdb_v2_bound_expression_get_parameter_type;
+	result.duckdb_v2_function_bind_create_aggregate = duckdb_v2_function_bind_create_aggregate;
 	result.duckdb_v2_function_bind_get_decimal_width_limit = duckdb_v2_function_bind_get_decimal_width_limit;
 	result.duckdb_v2_function_bind_get_lambda = duckdb_v2_function_bind_get_lambda;
 	result.duckdb_v2_scalar_function_bind_set_lambda_return_type =

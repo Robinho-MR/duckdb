@@ -12749,9 +12749,10 @@ struct duckdb_v2_window_partition_info {
 
 /*!
  * An owned, immutable expression bound by the engine over its parameters. Create one with
- * `duckdb_v2_function_bind_create_collation_key()`, `duckdb_v2_function_bind_get_lambda()` or
- * `duckdb_v2_scalar_function_init_get_lambda()`, run it through a `duckdb_v2_bound_expression_executor_create()`, and
- * destroy it with `duckdb_v2_bound_expression_destroy()`. Safe to share between threads.
+ * `duckdb_v2_function_bind_create_collation_key()`, `duckdb_v2_function_bind_create_aggregate()`,
+ * `duckdb_v2_function_bind_get_lambda()` or `duckdb_v2_scalar_function_init_get_lambda()`, run it through a
+ * `duckdb_v2_bound_expression_executor_create()`, and destroy it with `duckdb_v2_bound_expression_destroy()`. Safe to
+ * share between threads.
  */
 typedef struct _duckdb_v2_bound_expression {
 	void *internal_ptr;
@@ -12760,7 +12761,8 @@ typedef struct _duckdb_v2_bound_expression {
 /*!
  * The per-thread state that runs a bound expression. Owned by the caller, and used by one thread at a time; destroy it
  * with `duckdb_v2_bound_expression_executor_destroy()`. It holds its own copy of the expression, so the bound
- * expression it was created from may be destroyed first.
+ * expression it was created from may be destroyed first. The executor of an aggregate also holds the memory of the
+ * aggregate states, which is not shared with other executors and must not be used from two threads at once.
  */
 typedef struct _duckdb_v2_bound_expression_executor {
 	void *internal_ptr;
@@ -12804,6 +12806,58 @@ typedef struct _duckdb_v2_bound_expression_executor {
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_function_bind_create_collation_key(
     duckdb_v2_function_bind_info_handle info, duckdb_v2_logical_type_handle type,
+    duckdb_v2_bound_expression_handle *out_expression, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Binds an aggregate function of the catalog by name, to run it over groups of rows with
+ * `duckdb_v2_bound_expression_executor_execute_aggregate()`, e.g. for a function that aggregates the elements of each
+ * list. The aggregate is looked up as `name` in the schema of the system catalog the function being bound is registered
+ * in, the default schema unless set with `duckdb_v2_scalar_function_set_schema()`, and an extension providing it is
+ * loaded automatically, as for a call written in SQL.
+ *
+ * The aggregate's arguments are its `input_count` inputs, of `input_types`, followed by the arguments of the call being
+ * bound at `arg_indices`, in that order. The inputs are the parameters of the expression: an execution passes a vector
+ * per input. The arguments of the call are passed to the aggregate's own bind as the expressions of the call, so it
+ * reports its errors for them as it does in SQL, and they must then be constant: the engine evaluates them once and
+ * passes their values to every execution. The overload is chosen by these types as for a call written in SQL, and an
+ * input whose type differs from the overload's parameter is cast within the expression. The return type of the
+ * expression is that of the aggregate; read it with `duckdb_v2_bound_expression_get_return_type()`.
+ *
+ * Fails, with the error the engine reports for the same call in SQL, when:
+ *
+ * - no function of that name exists, or it is not an aggregate function (`ERROR_DATABASE_CATALOG`);
+ * - no overload of it takes these arguments, or its bind fails;
+ * - an argument at `arg_indices` is not constant after its bind (`ERROR_INPUT_INVALID`).
+ *
+ * An input type that contains an unresolved prepared statement parameter fails with
+ * `ERROR_QUERY_PARAMETER_NOT_RESOLVED` once the aggregate has been looked up, so that the call binds again when the
+ * statement runs. Fails with `ERROR_INPUT_INVALID` when an index is not below the argument count of the call, or when
+ * the aggregate cannot run over groups. Create the aggregate while binding, and keep it in the bind data: the engine
+ * binds the call again when it reads a serialized plan. The returned expression is owned by the caller and must be
+ * destroyed via `duckdb_v2_bound_expression_destroy()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The bind info handle of the call being bound.
+ * @param name The name of the aggregate function. Not necessarily null-terminated.
+ * @param name_length The length of `name` in bytes.
+ * @param input_types An array of `input_count` types, one per input. May be null when `input_count` is 0.
+ * @param input_count The number of inputs.
+ * @param arg_indices The indices of the arguments of the call being bound to pass to the aggregate after its inputs, in
+ * order. May be null when `arg_count` is 0.
+ * @param arg_count The number of entries in `arg_indices`.
+ * @param out_expression Receives the aggregate. Owned by the caller; destroy via
+ * `duckdb_v2_bound_expression_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_function_bind_create_aggregate(
+    duckdb_v2_function_bind_info_handle info, const char *name, idx_t name_length,
+    const duckdb_v2_logical_type_handle *input_types, idx_t input_count, const idx_t *arg_indices, idx_t arg_count,
     duckdb_v2_bound_expression_handle *out_expression, duckdb_v2_error_info_handle *err);
 #endif
 
@@ -12887,8 +12941,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_bound_expression_get_return_type(duckdb_v
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
- * Returns the number of parameters of the expression: 1 for a collation key, the value to collate, and the number the
- * lambda declares for a lambda.
+ * Returns the number of parameters of the expression: 1 for a collation key, the value to collate, the number the
+ * lambda declares for a lambda, and the number of inputs for an aggregate.
  *
  * history:
  * - unstable: v2.1.0
@@ -13061,6 +13115,55 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_bound_expression_executor_execute_lambda(
     duckdb_v2_bound_expression_executor_handle executor, idx_t count, const duckdb_v2_vector_handle *parameters,
     const idx_t *parameter_rows, idx_t parameter_count, duckdb_v2_vector_handle captures, const idx_t *capture_rows,
     duckdb_v2_vector_handle result, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Runs an aggregate from `duckdb_v2_function_bind_create_aggregate()` over `group_count` groups of rows: group `g`
+ * aggregates the rows `[offset, offset + length)` of `groups[g]` of every input vector, in that order, so an aggregate
+ * that depends on the order of its input, e.g. `string_agg` or `first`, sees the rows in order. A list function e.g.
+ * passes the child vector of its list argument as the input and the entries of its lists as the groups. The inputs are
+ * read in place, without copying, and may be of any vector type. A group may have any length, and groups may overlap; a
+ * group of length 0 gives the aggregate's result for no rows, e.g. 0 for `count` and NULL for `sum`.
+ *
+ * The engine owns the aggregate states: it creates one per group, updates it with the rows of the group in vectorized
+ * batches, writes its result and destroys it, also when the aggregate fails. The memory of the states belongs to the
+ * executor and is reused by its next call.
+ *
+ * On success `result` holds exactly `group_count` rows, the result of group `g` at row `g`, and its size is set to
+ * `group_count`. As for `duckdb_v2_bound_expression_executor_execute()`, the call repoints `result` at data the
+ * executor allocated, which stays valid after the executor runs again or is destroyed.
+ *
+ * Fails with `ERROR_INPUT_INVALID`, leaving `result` unchanged, when:
+ *
+ * - the expression is not an aggregate: run it with `duckdb_v2_bound_expression_executor_execute()` or
+ * `duckdb_v2_bound_expression_executor_execute_lambda()`;
+ * - `input_count` is not the expression's parameter count, the type of an input is not its parameter type
+ * (`duckdb_v2_bound_expression_get_parameter_type()`), or the type of `result` is not the expression's return type;
+ * - a group is not within the size of every input;
+ * - `group_count` exceeds the standard vector size, 2048 groups by default: run more groups in parts.
+ *
+ * A `group_count` of 0 succeeds without doing anything. Fails with the error of the aggregate when it fails on a row.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param executor The executor of an aggregate.
+ * @param inputs An array of `input_count` vectors, one per input in the order the aggregate was created with. Left
+ * unchanged.
+ * @param input_count The number of input vectors.
+ * @param groups An array of `group_count` groups, each the offset and the number of its rows in the inputs. May be null
+ * when `group_count` is 0.
+ * @param group_count The number of groups.
+ * @param result The vector that receives the results.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_bound_expression_executor_execute_aggregate(
+    duckdb_v2_bound_expression_executor_handle executor, const duckdb_v2_vector_handle *inputs, idx_t input_count,
+    const duckdb_v2_list_entry *groups, idx_t group_count, duckdb_v2_vector_handle result,
+    duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE

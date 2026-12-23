@@ -6,7 +6,8 @@ module: bound_expression
 #
 # A bound expression reads its parameters and has a return type: a collation key has one parameter, the value to
 # collate, and the lambda of a scalar function call has the parameters the lambda declares, plus the captures, the
-# columns of the query its body reads. It is immutable, so it can be shared between threads; running it needs an
+# columns of the query its body reads. An aggregate binds a catalog aggregate function over its inputs: it reduces
+# groups of rows to one result per group. It is immutable, so it can be shared between threads; running it needs an
 # executor, which holds the per-thread state, so each thread creates its own, typically in the init callback.
 #
 # A function that holds a bound expression in its bind data does not serialize it: the engine binds the call again
@@ -19,15 +20,16 @@ handles:
   bound_expression:
     description: |
       An owned, immutable expression bound by the engine over its parameters. Create one with
-      `[[function_bind_create_collation_key]]`, `[[function_bind_get_lambda]]` or `[[scalar_function_init_get_lambda]]`,
-      run it through a `[[bound_expression_executor_create]]`, and destroy it with `[[bound_expression_destroy]]`. Safe
-      to share between threads.
+      `[[function_bind_create_collation_key]]`, `[[function_bind_create_aggregate]]`, `[[function_bind_get_lambda]]` or
+      `[[scalar_function_init_get_lambda]]`, run it through a `[[bound_expression_executor_create]]`, and destroy it
+      with `[[bound_expression_destroy]]`. Safe to share between threads.
 
   bound_expression_executor:
     description: |
       The per-thread state that runs a bound expression. Owned by the caller, and used by one thread at a time; destroy
       it with `[[bound_expression_executor_destroy]]`. It holds its own copy of the expression, so the bound expression
-      it was created from may be destroyed first.
+      it was created from may be destroyed first. The executor of an aggregate also holds the memory of the aggregate
+      states, which is not shared with other executors and must not be used from two threads at once.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Functions
@@ -71,6 +73,79 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives the key. Owned by the caller; destroy via `[[bound_expression_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  function_bind_create_aggregate:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Binds an aggregate function of the catalog by name, to run it over groups of rows with
+      `[[bound_expression_executor_execute_aggregate]]`, e.g. for a function that aggregates the elements of each list.
+      The aggregate is looked up as `name` in the schema of the system catalog the function being bound is registered
+      in, the default schema unless set with `[[scalar_function_set_schema]]`, and an extension providing it is loaded
+      automatically, as for a call written in SQL.
+
+      The aggregate's arguments are its `input_count` inputs, of `input_types`, followed by the arguments of the call
+      being bound at `arg_indices`, in that order. The inputs are the parameters of the expression: an execution passes
+      a vector per input. The arguments of the call are passed to the aggregate's own bind as the expressions of the
+      call, so it reports its errors for them as it does in SQL, and they must then be constant: the engine evaluates
+      them once and passes their values to every execution. The overload is chosen by these types as for a call written
+      in SQL, and an input whose type differs from the overload's parameter is cast within the expression. The return
+      type of the expression is that of the aggregate; read it with `[[bound_expression_get_return_type]]`.
+
+      Fails, with the error the engine reports for the same call in SQL, when:
+
+      - no function of that name exists, or it is not an aggregate function (`ERROR_DATABASE_CATALOG`);
+      - no overload of it takes these arguments, or its bind fails;
+      - an argument at `arg_indices` is not constant after its bind (`ERROR_INPUT_INVALID`).
+
+      An input type that contains an unresolved prepared statement parameter fails with
+      `ERROR_QUERY_PARAMETER_NOT_RESOLVED` once the aggregate has been looked up, so that the call binds again when the
+      statement runs. Fails with `ERROR_INPUT_INVALID` when an index is not below the argument count of the call, or
+      when the aggregate cannot run over groups. Create the aggregate while binding, and keep it in the bind data: the
+      engine binds the call again when it reads a serialized plan. The returned expression is owned by the caller and
+      must be destroyed via `[[bound_expression_destroy]]`.
+    role: constructor
+    belongs_to: bound_expression
+    parameters:
+      info:
+        type: function_bind_info
+        description: The bind info handle of the call being bound.
+      name:
+        type: char
+        indirection: 1
+        const: true
+        description: The name of the aggregate function. Not necessarily null-terminated.
+      name_length:
+        type: idx
+        description: The length of `name` in bytes.
+      input_types:
+        type: logical_type
+        indirection: 1
+        const: true
+        description: An array of `input_count` types, one per input. May be null when `input_count` is 0.
+      input_count:
+        type: idx
+        description: The number of inputs.
+      arg_indices:
+        type: idx
+        indirection: 1
+        const: true
+        description: The indices of the arguments of the call being bound to pass to the aggregate after its inputs, in
+          order. May be null when `arg_count` is 0.
+      arg_count:
+        type: idx
+        description: The number of entries in `arg_indices`.
+      out_expression:
+        type: bound_expression
+        indirection: 1
+        kind: OUT
+        description: Receives the aggregate. Owned by the caller; destroy via `[[bound_expression_destroy]]`.
       err:
         type: error_info
         indirection: 1
@@ -180,8 +255,8 @@ functions:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-23"]
     description: |
-      Returns the number of parameters of the expression: 1 for a collation key, the value to collate, and the number
-      the lambda declares for a lambda.
+      Returns the number of parameters of the expression: 1 for a collation key, the value to collate, the number the
+      lambda declares for a lambda, and the number of inputs for an aggregate.
     belongs_to: bound_expression
     parameters:
       expression:
@@ -397,6 +472,70 @@ functions:
         indirection: 1
         const: true
         description: Optional. An array of `count` rows of `captures`, or NULL to read row `i` for row `i`.
+      result:
+        type: vector
+        description: The vector that receives the results.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  bound_expression_executor_execute_aggregate:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Runs an aggregate from `[[function_bind_create_aggregate]]` over `group_count` groups of rows: group `g`
+      aggregates the rows `[offset, offset + length)` of `groups[g]` of every input vector, in that order, so an
+      aggregate that depends on the order of its input, e.g. `string_agg` or `first`, sees the rows in order. A list
+      function e.g. passes the child vector of its list argument as the input and the entries of its lists as the
+      groups. The inputs are read in place, without copying, and may be of any vector type. A group may have any length,
+      and groups may overlap; a group of length 0 gives the aggregate's result for no rows, e.g. 0 for `count` and NULL
+      for `sum`.
+
+      The engine owns the aggregate states: it creates one per group, updates it with the rows of the group in
+      vectorized batches, writes its result and destroys it, also when the aggregate fails. The memory of the states
+      belongs to the executor and is reused by its next call.
+
+      On success `result` holds exactly `group_count` rows, the result of group `g` at row `g`, and its size is set to
+      `group_count`. As for `[[bound_expression_executor_execute]]`, the call repoints `result` at data the executor
+      allocated, which stays valid after the executor runs again or is destroyed.
+
+      Fails with `ERROR_INPUT_INVALID`, leaving `result` unchanged, when:
+
+      - the expression is not an aggregate: run it with `[[bound_expression_executor_execute]]` or
+        `[[bound_expression_executor_execute_lambda]]`;
+      - `input_count` is not the expression's parameter count, the type of an input is not its parameter type
+        (`[[bound_expression_get_parameter_type]]`), or the type of `result` is not the expression's return type;
+      - a group is not within the size of every input;
+      - `group_count` exceeds the standard vector size, 2048 groups by default: run more groups in parts.
+
+      A `group_count` of 0 succeeds without doing anything. Fails with the error of the aggregate when it fails on a
+      row.
+    belongs_to: bound_expression_executor
+    parameters:
+      executor:
+        type: bound_expression_executor
+        description: The executor of an aggregate.
+      inputs:
+        type: vector
+        indirection: 1
+        const: true
+        description: An array of `input_count` vectors, one per input in the order the aggregate was created with. Left
+          unchanged.
+      input_count:
+        type: idx
+        description: The number of input vectors.
+      groups:
+        type: list_entry
+        indirection: 1
+        const: true
+        description: An array of `group_count` groups, each the offset and the number of its rows in the inputs. May be
+          null when `group_count` is 0.
+      group_count:
+        type: idx
+        description: The number of groups.
       result:
         type: vector
         description: The vector that receives the results.
