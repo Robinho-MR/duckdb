@@ -48,8 +48,8 @@ static void CreateColumnDataCollection(DatabaseInstance &db, const duckdb_v2_log
 		const auto &type = *type_ref;
 		// ANY is a signature wildcard with no physical layout; a collection
 		// allocates storage, so reject it (mirrors data_chunk_create).
-		if (TypeVisitor::Contains(type, LogicalTypeId::ANY)) {
-			throw InvalidInputException("logical type at index %llu cannot be ANY", i);
+		if (IsSignatureOnlyType(type)) {
+			throw InvalidInputException("logical type at index %llu cannot be ANY or LAMBDA", i);
 		}
 		types.push_back(type);
 	}

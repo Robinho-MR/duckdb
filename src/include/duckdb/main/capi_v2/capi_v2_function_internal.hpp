@@ -62,6 +62,53 @@ public:
 	vector<string> categories;
 };
 
+//! An immutable expression the engine bound for a function. Its input chunk holds the parameters in reverse order,
+//! as the engine binds a lambda's parameters, and then the captures: the columns of the query a lambda body reads
+class CV2BoundExpression {
+public:
+	CV2BoundExpression(vector<LogicalType> parameter_types_p, vector<LogicalType> capture_types_p,
+	                   unique_ptr<Expression> expression_p)
+	    : parameter_types(std::move(parameter_types_p)), capture_types(std::move(capture_types_p)),
+	      expression(std::move(expression_p)) {
+	}
+
+	//! The types of the input chunk of the expression
+	vector<LogicalType> GetInputTypes() const {
+		vector<LogicalType> result(parameter_types.rbegin(), parameter_types.rend());
+		result.insert(result.end(), capture_types.begin(), capture_types.end());
+		return result;
+	}
+	unique_ptr<CV2BoundExpression> Copy() const {
+		return make_uniq<CV2BoundExpression>(parameter_types, capture_types, expression->Copy());
+	}
+	bool Equals(const CV2BoundExpression &other) const {
+		return parameter_types == other.parameter_types && capture_types == other.capture_types &&
+		       expression->Equals(*other.expression);
+	}
+
+	//! The parameter types, in the order a lambda declares them
+	vector<LogicalType> parameter_types;
+	vector<LogicalType> capture_types;
+	unique_ptr<Expression> expression;
+};
+
+inline auto Convert(duckdb_v2_bound_expression_handle expression) -> CV2BoundExpression * {
+	return reinterpret_cast<CV2BoundExpression *>(expression);
+}
+inline auto Convert(CV2BoundExpression *expression) -> duckdb_v2_bound_expression_handle {
+	return reinterpret_cast<duckdb_v2_bound_expression_handle>(expression);
+}
+
+//! Throws when a signature has a LAMBDA parameter, which only a scalar function with a lambda callback takes
+inline void RejectLambdaParameters(const FunctionSignature &signature, const char *function_kind) {
+	for (idx_t i = 0; i < signature.GetParameterCount(); i++) {
+		if (TypeVisitor::Contains(signature.GetParameter(i).GetType(), LogicalTypeId::LAMBDA)) {
+			throw InvalidInputException("A %s cannot take a lambda: only a scalar function with a lambda callback can",
+			                            function_kind);
+		}
+	}
+}
+
 //! Runs the init callback of a stable API scalar function, if it has one
 unique_ptr<FunctionLocalState> CV2ScalarInitState(const BoundScalarFunction &function,
                                                   optional_ptr<const FunctionData> bind_data,
@@ -99,6 +146,13 @@ public:
 	virtual Value GetArgValue(idx_t index) const = 0;
 	//! The client binding the call
 	virtual ClientContext &GetClientContext() const = 0;
+	//! The lambda of the call at the given argument, for a scalar function with a lambda callback
+	unique_ptr<CV2BoundExpression> GetLambda(idx_t index) const {
+		if (!get_lambda) {
+			throw InvalidInputException("The function takes no lambda");
+		}
+		return get_lambda(index);
+	}
 
 	idx_t GetArgCount() const {
 		return function.GetPositionalArgumentCount() + function.GetNamedArguments().size();
@@ -114,6 +168,8 @@ public:
 	string bind_data_error;
 	//! The bind data the callback set, or nullptr
 	shared_ptr<CV2UserData> out_bind_data;
+	//! Creates the lambda of the call, set for a scalar function with a lambda callback
+	std::function<unique_ptr<CV2BoundExpression>(idx_t)> get_lambda;
 
 	const BoundSimpleFunction &function;
 	const FunctionSignature &signature;

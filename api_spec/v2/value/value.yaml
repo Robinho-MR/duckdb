@@ -1398,7 +1398,8 @@ functions:
     lifecycle:
       - ["unstable", "v2.0.0", "2026-08-04"]
     description: |
-      Creates a TYPE value from a logical type.
+      Creates a TYPE value from a logical type. The type may contain ANY, e.g. to create the parameter type LIST(ANY) of
+      a function with `[[factory_create_type_from_id]]`, but not LAMBDA.
 
       The logical type is borrowed and copied into the value, so the caller can destroy it independently.
     role: constructor

@@ -18,6 +18,9 @@
 #include "duckdb/function/function_binder.hpp"
 #include "duckdb/planner/collation_binding.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/planner/expression/bound_lambda_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 
 namespace duckdb {
 class ClientContext;
@@ -199,6 +202,87 @@ public:
 			return true;
 		}
 		return false;
+	}
+
+	//! Reads the bind data of the built-in list lambda functions, which a plan wrote for a lambda function that now
+	//! binds again on load instead: the body it executes and whether the lambda takes an index
+	static void SkipBuiltInLambdaBindData(Deserializer &deserializer, unique_ptr<Expression> &body, bool &has_index) {
+		deserializer.ReadObject(504, "function_data", [&](Deserializer &obj) {
+			obj.ReadProperty<LogicalType>(100, "return_type");
+			body = obj.ReadPropertyWithExplicitDefault<unique_ptr<Expression>>(101, "lambda_expr",
+			                                                                   unique_ptr<Expression>());
+			has_index = obj.ReadProperty<bool>(102, "has_index");
+			obj.ReadPropertyWithExplicitDefault<bool>(103, "has_initial", false);
+		});
+	}
+
+	//! The highest input column a lambda body reads, not counting the bodies of the lambdas nested in it
+	static optional_idx MaxLambdaInputIndex(const Expression &expr) {
+		optional_idx result;
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+			result = expr.Cast<BoundReferenceExpression>().Index();
+		}
+		if (expr.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
+			for (auto &capture : expr.Cast<BoundLambdaExpression>().Captures()) {
+				auto index = MaxLambdaInputIndex(*capture);
+				if (index.IsValid() && (!result.IsValid() || index.GetIndex() > result.GetIndex())) {
+					result = index;
+				}
+			}
+			return result;
+		}
+		ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+			auto index = MaxLambdaInputIndex(child);
+			if (index.IsValid() && (!result.IsValid() || index.GetIndex() > result.GetIndex())) {
+				result = index;
+			}
+		});
+		return result;
+	}
+
+	//! A lambda function that binds again on load is bound with its lambda in the children, holding its captures.
+	//! Plans written before v2.1.0 hold the captures as trailing children, and older plans held the lambda only in
+	//! the bind data of the built-in list functions: move both back into the lambda
+	static void RestoreLambdaChild(const ScalarFunction &function, idx_t argument_count,
+	                               vector<unique_ptr<Expression>> &children, unique_ptr<Expression> legacy_body,
+	                               bool legacy_has_index) {
+		auto &signature = function.GetSignature();
+		optional_idx lambda_idx;
+		for (idx_t i = 0; i < signature.GetParameterCount(); i++) {
+			if (signature.GetParameter(i).GetType().id() == LogicalTypeId::LAMBDA) {
+				lambda_idx = i;
+				break;
+			}
+		}
+		if (!lambda_idx.IsValid()) {
+			return;
+		}
+		const auto index = lambda_idx.GetIndex();
+		const bool has_lambda =
+		    index < children.size() && children[index]->GetExpressionClass() == ExpressionClass::BOUND_LAMBDA;
+		if (!has_lambda) {
+			if (!legacy_body || index > children.size()) {
+				return;
+			}
+			// the trailing children are the captures, the body reads them after the parameters
+			const idx_t capture_count = children.size() + 1 > argument_count ? children.size() + 1 - argument_count : 0;
+			idx_t parameter_count = legacy_has_index ? 2 : 1;
+			auto max_index = MaxLambdaInputIndex(*legacy_body);
+			if (max_index.IsValid() && max_index.GetIndex() + 1 > capture_count + parameter_count) {
+				parameter_count = max_index.GetIndex() + 1 - capture_count;
+			}
+			children.insert(children.begin() + NumericCast<int64_t>(index),
+			                make_uniq<BoundLambdaExpression>(ExpressionType::LAMBDA, LogicalType::LAMBDA,
+			                                                 std::move(legacy_body), parameter_count));
+		}
+		if (children.size() <= argument_count) {
+			return;
+		}
+		auto &captures = children[index]->Cast<BoundLambdaExpression>().CapturesMutable();
+		for (idx_t i = argument_count; i < children.size(); i++) {
+			captures.push_back(std::move(children[i]));
+		}
+		children.erase(children.begin() + NumericCast<int64_t>(argument_count), children.end());
 	}
 
 	//! Plans written by versions whose binds erased the arguments they folded into their bind data record the
@@ -523,9 +607,18 @@ public:
 
 		// A plan written while the function was built in holds bind data the function no longer reads: skip it and bind
 		if constexpr (std::is_same_v<FUNC, BoundScalarFunction>) {
-			if (has_serialize && !function->GetDeserializeCallback() &&
-			    SkipBuiltInBindData(deserializer, func_catalog, *function)) {
-				has_serialize = false;
+			unique_ptr<Expression> legacy_body;
+			bool legacy_has_index = false;
+			if (has_serialize && !function->GetDeserializeCallback()) {
+				if (SkipBuiltInBindData(deserializer, func_catalog, *function)) {
+					has_serialize = false;
+				} else if (function->HasBindLambdaCallback()) {
+					SkipBuiltInLambdaBindData(deserializer, legacy_body, legacy_has_index);
+					has_serialize = false;
+				}
+			}
+			if (!has_serialize && function->HasBindLambdaCallback()) {
+				RestoreLambdaChild(*function, arguments.size(), children, std::move(legacy_body), legacy_has_index);
 			}
 		}
 

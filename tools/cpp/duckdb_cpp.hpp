@@ -1841,6 +1841,8 @@ enum class LogicalTypeId : uint32_t {
 	LIST = 101,
 	MAP = 102,
 	ENUM = 104,
+	/// A lambda argument: only the parameter of a scalar function with a lambda callback takes one. Unstable API.
+	LAMBDA = 106,
 	UNION = 107,
 	ARRAY = 108,
 	VARIANT = 109,
@@ -3886,7 +3888,8 @@ public:
 	~FunctionSignature() override;
 
 	/// Adds a parameter without a default value. The signature orders its parameters by kind, and parameters of the
-	/// same kind in the order they were added. `LogicalTypeId::ANY` is accepted and leaves the argument un-cast.
+	/// same kind in the order they were added. `LogicalTypeId::ANY` is accepted and leaves the argument un-cast;
+	/// LIST(ANY) takes a LIST or, cast to a list, an ARRAY.
 	/// @param name The parameter's name.
 	/// @param type The parameter's type.
 	/// @param kind How a caller passes the argument.
@@ -3979,8 +3982,9 @@ struct ArgumentCounts {
 // vectors, e.g. the collation key of a type from `FunctionBindInput::CreateCollationKey`. A function holding one in its
 // bind data does not serialize it: the engine binds the call again when it reads a serialized plan. Unstable API.
 
-/// An immutable expression bound by the engine over one input column. Copyable, comparable and safe to share between
-/// threads; run it through a `BoundExpressionExecutor`. Unstable API.
+/// An immutable expression bound by the engine over its parameters: the value of a collation key, or the parameters
+/// of a lambda, which also reads its captures. Copyable, comparable and safe to share between threads; run it through
+/// a `BoundExpressionExecutor`. Unstable API.
 class BoundExpression final : public detail::Handle<BoundExpression> {
 	friend detail::HandleFactory;
 
@@ -3994,6 +3998,13 @@ public:
 
 	/// The type the expression evaluates to: the type of the vector `BoundExpressionExecutor::Execute` writes.
 	auto GetReturnType() const -> LogicalType;
+
+	/// The number of parameters: 1 for a collation key, the number a lambda declares for a lambda.
+	auto GetParameterCount() const -> idx_t;
+
+	/// The type of a parameter, in the order a lambda declares them.
+	/// @throws InvalidInputException When the index is not below `GetParameterCount()`.
+	auto GetParameterType(idx_t index) const -> LogicalType;
 
 	/// Whether both expressions compute the same result from the same input.
 	bool operator==(const BoundExpression &other) const;
@@ -4031,6 +4042,21 @@ public:
 	/// @throws InvalidInputException On a type mismatch, or a window outside `input` or larger than a vector; `result`
 	/// is then unchanged.
 	auto Execute(const Vector &input, idx_t offset, idx_t count, Vector &result) -> void;
+
+	/// Runs a lambda on `count` rows: row `i` reads parameter `p` from row `parameter_rows[p * count + i]` of
+	/// `*parameters[p]`, or from row `i` when `parameter_rows` is null, and the captures from row `capture_rows[i]` of
+	/// `*captures`, or from row `i` when `capture_rows` is null. The vectors are read in place; `result` then holds
+	/// exactly `count` rows, its size set to `count`.
+	/// @param count The number of rows, at most the standard vector size.
+	/// @param parameters One vector per parameter, in the order the lambda declares them.
+	/// @param parameter_rows Null, or `parameters.size() * count` rows, `count` per parameter.
+	/// @param captures The argument vector of the lambda in the exec callback, or null for a lambda without captures.
+	/// @param capture_rows Null, or `count` rows of `*captures`.
+	/// @param result A vector of the expression's return type.
+	/// @throws InvalidInputException On a type mismatch, a row out of range, missing captures, or too many rows;
+	/// `result` is then unchanged.
+	auto ExecuteLambda(idx_t count, const std::vector<const Vector *> &parameters, const idx_t *parameter_rows,
+	                   const Vector *captures, const idx_t *capture_rows, Vector &result) -> void;
 
 private:
 	explicit BoundExpressionExecutor(void *impl);
@@ -4099,6 +4125,12 @@ public:
 	/// @param type The type of the values to collate.
 	/// @throws InvalidInputException When the type contains ANY.
 	auto CreateCollationKey(const LogicalType &type) const -> BoundExpression;
+
+	/// The lambda of a call of a scalar function with a lambda callback: an expression over the lambda's parameters
+	/// and captures, returning the result of its body, e.g. to derive the return type from the body's. Unstable API.
+	/// @param index The index of the lambda argument.
+	/// @throws InvalidInputException When the argument is not the lambda.
+	auto GetLambda(idx_t index) const -> BoundExpression;
 
 protected:
 	FunctionBindInput(void *args, void *context) : args(args), context(detail::HandleFactory::Make<Context>(context)) {
@@ -4294,6 +4326,7 @@ public:
 	class InitInput;
 	class ExecInput;
 	class StatsInput;
+	class LambdaInput;
 
 	/// Called once per query while the function call is bound, before the arguments are cast to the parameter types.
 	/// Optional; required when the return type is ANY.
@@ -4308,6 +4341,10 @@ public:
 	/// Called while the query is optimized, possibly more than once, to narrow the statistics of the result from
 	/// those of the arguments. Optional; without it the engine knows nothing about the result. Unstable API.
 	using StatsCallback = void (*)(StatsInput &input);
+	/// Called while a call is bound, possibly more than once, to set the types of the parameters of its lambda: a
+	/// function with a LAMBDA parameter takes a lambda there, e.g. `lambda x: x + 1`. The types must follow from what
+	/// the input reports. Unstable API.
+	using LambdaCallback = void (*)(LambdaInput &input);
 
 	ScalarFunction(ScalarFunction &&) noexcept = default;
 	ScalarFunction &operator=(ScalarFunction &&) noexcept = default;
@@ -4363,6 +4400,8 @@ public:
 	auto SetInitCallback(InitCallback callback) & -> ScalarFunction &;
 	auto SetExecCallback(ExecCallback callback) & -> ScalarFunction &;
 	auto SetStatsCallback(StatsCallback callback) & -> ScalarFunction &;
+	/// Makes the function take a lambda at its one LAMBDA parameter: see `LambdaCallback`. Unstable API.
+	auto SetLambdaCallback(LambdaCallback callback) & -> ScalarFunction &;
 
 	/// How stable the function's result is across rows and queries. Defaults to `CONSISTENT`.
 	auto SetStability(FunctionStability value) & -> ScalarFunction &;
@@ -4391,6 +4430,7 @@ private:
 	InitCallback init_callback = nullptr;
 	ExecCallback exec_callback = nullptr;
 	StatsCallback stats_callback = nullptr;
+	LambdaCallback lambda_callback = nullptr;
 	detail::UserData user_data;
 	//! The callback table the last registration attempt handed the C handle, which owns it
 	void *prepared_info = nullptr;
@@ -4459,6 +4499,12 @@ public:
 		/// discarded.
 		auto ReplaceCall(const std::string &name, const std::vector<idx_t> &arg_indices) -> void;
 
+		/// Casts the result of the lambda's body to `type` for this call, e.g. to the accumulator of a reduction:
+		/// the lambda `InitInput::GetLambda` returns then evaluates to `type`. Unstable API.
+		/// @param index The index of the lambda argument.
+		/// @param type The type to cast to; the call fails to bind when the body's type does not cast to it.
+		auto SetLambdaReturnType(idx_t index, const LogicalType &type) -> void;
+
 	private:
 		BindInput(void *args, void *result, void *context) : FunctionBindInput(args, context), result(result) {
 		}
@@ -4495,6 +4541,12 @@ public:
 		auto GetUserData() const -> T & {
 			return *static_cast<T *>(GetUserDataInternal());
 		}
+
+		/// The lambda of the call, to run with a `BoundExpressionExecutor` created here: its result is cast to the
+		/// type `BindInput::SetLambdaReturnType` set. Unstable API.
+		/// @param index The index of the lambda argument.
+		/// @throws InvalidInputException When the argument is not the lambda.
+		auto GetLambda(idx_t index) const -> BoundExpression;
 
 		/// Whether the function runs with a context. It runs without one e.g. to maintain the keys of an index.
 		auto HasContext() const -> bool {
@@ -4622,6 +4674,17 @@ public:
 		/// unknown, or a corner of the bounds evaluates to NULL.
 		auto PropagateMonotoneBounds() -> bool;
 
+		/// The statistics of the body of the lambda argument at `lambda_index`, given the statistics of its
+		/// parameters, as values in the shape of `Stats::GetValue` (the elements of a list argument are its
+		/// `child_stats`; a NULL value is unknown). Unstable API.
+		/// @return The statistics of the body, or none when they do not follow from the parameters alone or the call
+		/// could then be folded away despite side effects: unless `parameter_stats` has one entry per parameter, the
+		/// lambda reads no other columns, the body is neither volatile nor fallible and is a parameter or a chain of
+		/// monotone single-argument functions of one. None as well unless every other argument of the call is a plain
+		/// column reference of a table filter on a scan: outside table filters this returns none for any call.
+		/// @throws InvalidInputException When `lambda_index` is not the lambda argument of the call.
+		auto GetLambdaStats(idx_t lambda_index, const std::vector<Value> &parameter_stats) -> std::optional<Value>;
+
 		/// The query's context. Borrowed, valid only for the callback duration.
 		auto GetContext() -> Context &;
 
@@ -4633,6 +4696,57 @@ public:
 		Context context;
 
 		void *GetBindDataInternal() const;
+		void *GetUserDataInternal() const;
+	};
+
+	/// What the lambda callback works with: the call whose lambda is bound. Borrowed, valid only for the callback
+	/// duration. Unstable API.
+	class LambdaInput {
+		friend detail::HandleFactory;
+
+	public:
+		/// The user data set via `ScalarFunction::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+
+		/// The number of arguments of the call, the lambda included.
+		auto GetArgCount() const -> idx_t;
+
+		/// The type of an argument: LAMBDA for the lambda, SQLNULL for a NULL literal. A call with an unresolved
+		/// prepared-statement parameter binds again once it is known, without calling the callback before. When the
+		/// call binds again the types are those the arguments were cast to,
+		/// e.g. LIST for an ARRAY, and the callback must set the same parameter types for both.
+		/// @param index Argument index in [0, GetArgCount()).
+		auto GetArgType(idx_t index) const -> LogicalType;
+
+		/// The number of parameters the lambda declares. Throw to refuse a number the function does not support.
+		auto GetParameterCount() const -> idx_t;
+
+		/// The return type of the body, or nullopt before it is bound: reading nullopt makes the engine bind the
+		/// body, call the callback again with its return type, and bind the body once more when the parameter types
+		/// change, e.g. for the accumulator of a reduction.
+		auto GetBodyReturnType() const -> std::optional<LogicalType>;
+
+		/// Sets the type of a parameter. The callback must set every parameter.
+		/// @param index Parameter index in [0, GetParameterCount()).
+		/// @param type A type that holds data, not ANY or LAMBDA.
+		auto SetParameterType(idx_t index, const LogicalType &type) -> void;
+
+		/// The binding context. Borrowed, valid only for the callback duration.
+		auto GetContext() -> Context & {
+			return context;
+		}
+
+	private:
+		LambdaInput(void *args, void *context) : args(args), context(detail::HandleFactory::Make<Context>(context)) {
+		}
+
+		void *args;
+		Context context;
+
 		void *GetUserDataInternal() const;
 	};
 };

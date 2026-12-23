@@ -16,6 +16,10 @@ namespace duckdb {
 struct BindLambdaContext {
 	virtual ~BindLambdaContext() = default;
 
+	//! Called with the number of parameters of the lambda before their types are bound
+	virtual void SetParameterCount(idx_t parameter_count) {
+	}
+
 	template <class TARGET>
 	TARGET &Cast() {
 		DynamicCastCheck<TARGET>(this);
@@ -26,6 +30,26 @@ struct BindLambdaContext {
 		DynamicCastCheck<TARGET>(this);
 		return reinterpret_cast<const TARGET &>(*this);
 	}
+};
+
+//! The context the binder passes to the lambda callback of the function a lambda is passed to
+struct FunctionBindLambdaContext final : public BindLambdaContext {
+	explicit FunctionBindLambdaContext(const ScalarFunction &function_p) : function(function_p) {
+	}
+
+	void SetParameterCount(idx_t parameter_count_p) override {
+		parameter_count = parameter_count_p;
+	}
+
+	//! The function the lambda is passed to
+	const ScalarFunction &function;
+	//! The number of parameters of the lambda
+	idx_t parameter_count = 0;
+	//! The return type of the body once it is bound, INVALID before
+	LogicalType body_return_type;
+	//! Set by a callback that read the return type of the body before it was known: the binder then binds the body,
+	//! asks for the parameter types again with its return type, and binds the body once more if they changed
+	bool reads_body_return_type = false;
 };
 
 struct FunctionStatisticsPruneInput {

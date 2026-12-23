@@ -28,6 +28,7 @@
 #include "duckdb/planner/expression/bound_parameter_data.hpp"
 #include "duckdb/main/db_instance_cache.hpp"
 #include "duckdb/common/open_file_info.hpp"
+#include "duckdb/common/type_visitor.hpp"
 
 #include <cerrno>
 #include <deque>
@@ -71,6 +72,16 @@ namespace duckdb {
 class AggregateFunctionProperties;
 
 namespace capiv2 {
+
+//! Whether a type can only appear in a function signature: ANY, or LAMBDA, the type of a lambda argument
+inline bool IsSignatureOnlyType(const LogicalType &type) {
+	return TypeVisitor::Contains(type, LogicalTypeId::ANY) || TypeVisitor::Contains(type, LogicalTypeId::LAMBDA);
+}
+
+//! Whether a type holds data: fully defined, and no LAMBDA
+inline bool IsDataType(const LogicalType &type) {
+	return type.IsComplete() && !TypeVisitor::Contains(type, LogicalTypeId::LAMBDA);
+}
 
 //----------------------------------------------------------------------------------------------------------------------
 // Conversion Helpers
