@@ -895,8 +895,9 @@ namespace {
 // Resolves the return type LIST(T) of an argument of type T.
 void TwiceResolveTypes(duckdb::cxx::ScalarFunction::ResolveTypesInput &input) {
 	auto &factory = input.GetContext().GetFactory();
-	input.SetReturnType(
-	    factory.CreateType().SetTypeId(duckdb::cxx::LogicalTypeId::LIST).AddParam(input.GetArgType(0)).Build());
+	std::vector<duckdb::cxx::TypeParam> params;
+	params.emplace_back(duckdb::cxx::Value::Create(factory, input.GetArgType(0)));
+	input.SetReturnType(factory.CreateType(duckdb::cxx::LogicalTypeId::LIST, params));
 }
 
 // out[i] = [x[i], x[i]], appending both copies of every row to the elements in one copy
@@ -952,7 +953,9 @@ TEST_CASE("Stable C++API: Vector CopyFrom gathers rows of any type", "[cpp_api]"
 	}
 
 	// A target of another type is refused.
-	std::vector<LogicalType> types {factory.ParseType("INTEGER"), factory.ParseType("BIGINT")};
+	std::vector<LogicalType> types;
+	types.push_back(factory.ParseType("INTEGER"));
+	types.push_back(factory.ParseType("BIGINT"));
 	DataChunk chunk(factory, types);
 	chunk.GetVector(0).SetSize(1);
 	REQUIRE_THROWS_MATCHES(chunk.GetVector(1).CopyFrom(chunk.GetVector(0), nullptr, 1, 0), Exception,
