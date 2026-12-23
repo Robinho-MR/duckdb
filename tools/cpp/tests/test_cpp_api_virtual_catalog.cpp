@@ -414,6 +414,12 @@ void MemSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 		new_name = std::string(input.GetNewName());
 	}
 	std::string record;
+	if ((kind == Alteration::ADD_COLUMN || kind == Alteration::DROP_COLUMN || kind == Alteration::ADD_FIELD ||
+	     kind == Alteration::DROP_FIELD) &&
+	    input.GetIfExists()) {
+		// only a catalog that validates alterations is asked for one its clause makes a no-op
+		record = "if exists: ";
+	}
 	switch (kind) {
 	case Alteration::RENAME_TABLE:
 		record = "rename " + table_name + " to " + new_name;
@@ -422,7 +428,7 @@ void MemSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 		record = "rename column " + column_name + " to " + new_name;
 		break;
 	case Alteration::ADD_COLUMN: {
-		record = "add " + new_name + " " + input.GetColumnType().ToText();
+		record += "add " + new_name + " " + input.GetColumnType().ToText();
 		auto column_default = input.GetColumnDefault();
 		if (column_default) {
 			record += " default " + std::string(*column_default);
@@ -430,7 +436,7 @@ void MemSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 		break;
 	}
 	case Alteration::DROP_COLUMN:
-		record = "drop " + column_name;
+		record += "drop " + column_name;
 		break;
 	default: {
 		// Recorded only: the table stays as it is
@@ -461,10 +467,10 @@ void MemSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 			record = "drop not null " + path;
 			break;
 		case Alteration::ADD_FIELD:
-			record = "add field " + path + " " + new_name + " " + input.GetColumnType().ToText();
+			record += "add field " + path + " " + new_name + " " + input.GetColumnType().ToText();
 			break;
 		case Alteration::DROP_FIELD:
-			record = "drop field " + path;
+			record += "drop field " + path;
 			break;
 		case Alteration::RENAME_FIELD:
 			record = "rename field " + path + " to " + new_name;
@@ -1004,10 +1010,12 @@ TEST_CASE("Stable C++API: a virtual catalog that validates alterations receives 
 	RegisterMem(conn, true);
 	conn.Execute("ATTACH 'x' AS mem (TYPE vmem)").Drain();
 	conn.Execute("CREATE TABLE mem.main.made (id BIGINT, s STRUCT(x BIGINT))").Drain();
-	// DuckDB still resolves IF EXISTS and IF NOT EXISTS
+	// the catalog resolves IF EXISTS and IF NOT EXISTS itself, and sees the clause
 	conn.Execute("ALTER TABLE mem.main.made DROP COLUMN IF EXISTS gone").Drain();
 	conn.Execute("ALTER TABLE mem.main.made ADD COLUMN IF NOT EXISTS s.x BIGINT").Drain();
-	REQUIRE(observed.alterations.empty());
+	REQUIRE(observed.alterations ==
+	        std::vector<std::string> {"if exists: drop gone", "if exists: add field s x BIGINT"});
+	observed.alterations.clear();
 
 	conn.Execute("ALTER TABLE mem.main.made ALTER COLUMN gone TYPE INTEGER").Drain();
 	conn.Execute("ALTER TABLE mem.main.made DROP COLUMN s.q").Drain();

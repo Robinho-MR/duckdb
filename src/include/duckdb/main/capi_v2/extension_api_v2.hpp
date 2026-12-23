@@ -2308,6 +2308,8 @@ typedef struct {
 	 idx_t comment_length, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_validates_alterations)
 	(duckdb_v2_vcatalog_handle vcatalog, bool validates, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_if_exists)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, bool *if_exists, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3324,6 +3326,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_vcatalog_table_alter_get_using_expression = duckdb_v2_vcatalog_table_alter_get_using_expression;
 	result.duckdb_v2_vcatalog_view_builder_set_column_comment = duckdb_v2_vcatalog_view_builder_set_column_comment;
 	result.duckdb_v2_vcatalog_set_validates_alterations = duckdb_v2_vcatalog_set_validates_alterations;
+	result.duckdb_v2_vcatalog_table_alter_get_if_exists = duckdb_v2_vcatalog_table_alter_get_if_exists;
 	return result;
 }
 

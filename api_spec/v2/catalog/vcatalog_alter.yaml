@@ -200,9 +200,10 @@ functions:
 
       With validation by the callbacks, DuckDB skips those checks, and the callbacks receive such alterations and must
       refuse them. DuckDB still resolves the table, refuses alterations of other kinds, and of an entry that is not a
-      table, refuses adding a generated column or a column with a constraint, and changing a type without naming it.
-      `IF EXISTS` and `IF NOT EXISTS` of a column or a field are still resolved: the callback does not see an alteration
-      they make a no-op.
+      table, refuses adding a generated column or a column with a constraint, and changing a type without naming it. The
+      callbacks also resolve `IF EXISTS` and `IF NOT EXISTS` of a column or a field, which
+      `[[vcatalog_table_alter_get_if_exists]]` reports: without validation by the callbacks, DuckDB resolves them, and
+      the callback does not see an alteration they make a no-op.
     parameters:
       vcatalog:
         type: vcatalog
@@ -210,6 +211,33 @@ functions:
       validates:
         type: bool
         description: Whether the callbacks validate alterations against the columns of the table.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_alter_get_if_exists:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Retrieves whether the alteration is conditional on its column or field: `IF EXISTS` of
+      `VCATALOG_TABLE_ALTERATION_DROP_COLUMN` and `VCATALOG_TABLE_ALTERATION_DROP_FIELD`, `IF NOT EXISTS` of
+      `VCATALOG_TABLE_ALTERATION_ADD_COLUMN` and `VCATALOG_TABLE_ALTERATION_ADD_FIELD`. Fails for the other kinds.
+
+      Only a vcatalog whose callbacks validate alterations (see `[[vcatalog_set_validates_alterations]]`) receives an
+      alteration the clause makes a no-op: a drop of a column or field that does not exist, or an add of one that
+      exists. Its callback then resolves the clause itself.
+    parameters:
+      info:
+        type: vcatalog_table_alter_info
+        description: The info handle.
+      if_exists:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the alteration has the clause.
       err:
         type: error_info
         indirection: 1
