@@ -832,6 +832,13 @@ child_list_t<Value> StringStats::ToStruct(const BaseStatistics &stats, bool exac
 		if (exact) {
 			result.emplace_back("min", StringStatsBoundValue(stats.GetType(), string_data.min));
 			result.emplace_back("max", StringStatsBoundValue(stats.GetType(), string_data.max));
+			// a bound without its flag may be a truncated prefix
+			if (string_data.min_type == StringStatsType::EXACT_STATS) {
+				result.emplace_back("min_exact", Value::BOOLEAN(true));
+			}
+			if (string_data.max_type == StringStatsType::EXACT_STATS) {
+				result.emplace_back("max_exact", Value::BOOLEAN(true));
+			}
 		} else {
 			result.emplace_back("min", Blob::ToString(string_data.min));
 			result.emplace_back("max", Blob::ToString(string_data.max));
@@ -871,12 +878,19 @@ void StringStats::SetFromStruct(BaseStatistics &stats, StatsStructFields &fields
 	auto &string_data = GetDataUnsafe(stats);
 	Value field;
 	string bound;
-	// a bound may be a truncated prefix, as a file format stores them
+	// a bound is a truncated prefix, as a file format may store them, unless its flag says it is exact
+	auto bound_type = [&](const char *flag) {
+		return fields.TryGet(flag, LogicalType::BOOLEAN, field) && BooleanValue::Get(field)
+		           ? StringStatsType::EXACT_STATS
+		           : StringStatsType::TRUNCATED_STATS;
+	};
+	const auto min_type = bound_type("min_exact");
+	const auto max_type = bound_type("max_exact");
 	if (TryGetStringBound(fields, "min", bound)) {
-		SetMin(stats, string_t(bound), StringStatsType::TRUNCATED_STATS);
+		SetMin(stats, string_t(bound), min_type);
 	}
 	if (TryGetStringBound(fields, "max", bound)) {
-		SetMax(stats, string_t(bound), StringStatsType::TRUNCATED_STATS);
+		SetMax(stats, string_t(bound), max_type);
 	}
 	if (fields.TryGet("has_unicode", LogicalType::BOOLEAN, field)) {
 		string_data.has_unicode = BooleanValue::Get(field);

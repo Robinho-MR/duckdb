@@ -346,6 +346,65 @@ TEST_CASE("Stable C++API: scalar stats callback narrows the result", "[cpp_api]"
 	REQUIRE(stats_probe.result_can_have_valid);
 }
 
+namespace {
+
+// cpp_stats_abc(x INTEGER) -> VARCHAR: 'abc' in every row, while the stats callback bounds the result by 'ab'
+struct AbcMode {
+	AbcMode(bool exact_p, Factory &factory_p) : exact(exact_p), factory(factory_p) {
+	}
+	bool exact;
+	// the connection's, which outlives the queries
+	Factory &factory;
+};
+
+void AbcExec(ScalarFunction::ExecInput &input) {
+	auto result = input.GetResult();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		result.AssignString(i, "abc");
+	}
+}
+
+void AbcStats(ScalarFunction::StatsInput &input) {
+	auto &mode = input.GetUserData<AbcMode>();
+	auto &factory = mode.factory;
+	std::vector<std::pair<std::string, Value>> fields;
+	fields.emplace_back("min", Value::Create(factory, varchar_t("a")));
+	fields.emplace_back("max", Value::Create(factory, varchar_t("ab")));
+	if (mode.exact) {
+		fields.emplace_back("max_exact", Value::Create(factory, true));
+	}
+	auto stats = input.GetResultStats();
+	stats.SetValue(Value::CreateStruct(factory, fields));
+	stats_probe.calls++;
+}
+
+void RegisterAbc(Connection &conn, const std::string &name, bool exact) {
+	auto &factory = conn.GetFactory();
+	auto function = ScalarFunction::Create(factory);
+	function.SetName(name).SetExecCallback(AbcExec).SetStatsCallback(AbcStats).SetUserData<AbcMode>(exact, factory);
+	function.GetSignature().AddParameter("x", factory.ParseType("INTEGER")).SetReturnType(factory.ParseType("VARCHAR"));
+	conn.Register(function);
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: an exact string bound rules out its extensions", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	CreateTables(conn);
+	RegisterAbc(conn, "cpp_stats_abc_exact", true);
+	RegisterAbc(conn, "cpp_stats_abc_truncated", false);
+
+	// The exact maximum 'ab' lies below 'abc': the optimizer drops every row
+	stats_probe = {};
+	REQUIRE(CountOf(conn, "SELECT count(*) FROM t WHERE cpp_stats_abc_exact(i) = 'abc'") == 0);
+	REQUIRE(stats_probe.calls > 0);
+	// A truncated maximum 'ab' bounds 'abc' too: the rows stay
+	stats_probe = {};
+	REQUIRE(CountOf(conn, "SELECT count(*) FROM t WHERE cpp_stats_abc_truncated(i) = 'abc'") == 3);
+	REQUIRE(stats_probe.calls > 0);
+}
+
 TEST_CASE("Stable C++API: aggregate stats callback narrows the result", "[cpp_api]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();

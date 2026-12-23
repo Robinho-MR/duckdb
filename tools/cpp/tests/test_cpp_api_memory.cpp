@@ -214,6 +214,28 @@ TEST_CASE("Stable C++API: buffer blocks and ManagedBuffer", "[cpp_api]") {
 	buffer_scenario = nullptr;
 }
 
+TEST_CASE("Stable C++API: a buffer block counts in the memory the query allocated", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	conn.Execute("SET threads = 1").Drain();
+	RegisterBuffer(conn);
+	conn.EnableProfiling();
+
+	std::unique_ptr<BufferBlock> kept;
+	buffer_scenario = [&](const Context &context) {
+		auto allocation = context.AllocateBuffer(MemoryTag::EXTENSION, 3000000);
+		kept = std::unique_ptr<BufferBlock>(new BufferBlock(std::move(allocation.block)));
+	};
+	conn.Execute("SELECT * FROM cpp_buffer()").Drain();
+	buffer_scenario = nullptr;
+	auto metrics = conn.GetQueryMetrics();
+	auto allocated = metrics.GetRoot().GetMetric("system.total_memory_allocated");
+	REQUIRE(allocated.has_value());
+	REQUIRE(allocated->Get<uint64_t>() >= 3000000);
+	kept.reset();
+	REQUIRE(TagUsage(conn, "EXTENSION") == 0);
+}
+
 TEST_CASE("Stable C++API: pinned file reads", "[cpp_api]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
