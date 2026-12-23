@@ -7,6 +7,7 @@
 #include "duckdb/common/assert.hpp"
 #include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/types.hpp"
+#include "duckdb/function/function_binder.hpp"
 #include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/planner/expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
@@ -118,7 +119,7 @@ struct ListComprehensionMatch {
 	optional_ptr<BoundFunctionExpression> root;
 	optional_ptr<BoundFunctionExpression> list_filter_expr;
 	optional_ptr<BoundFunctionExpression> inner_apply;
-	optional_ptr<const ListLambdaBindData> inner_bind;
+	bool inner_has_index = false;
 	optional_ptr<const Expression> filter_expr;
 	optional_ptr<const Expression> result_expr;
 };
@@ -134,6 +135,14 @@ optional_ptr<const BoundLambdaExpression> GetLambdaChild(const BoundFunctionExpr
 		return nullptr;
 	}
 	return lambda_child.Cast<BoundLambdaExpression>();
+}
+
+//! Returns the body a bound list function executes, if it has one
+optional_ptr<const Expression> GetLambdaBody(const BoundFunctionExpression &expr) {
+	if (!expr.Function().HasBindLambdaCallback() || !expr.BindInfo()) {
+		return nullptr;
+	}
+	return expr.BindInfo()->Cast<LambdaFunctionData>().GetLambdaExpression();
 }
 
 //! Builds the lambda child that accompanies a rewritten list function. The bind data keeps its own copy
@@ -172,16 +181,13 @@ unique_ptr<ListComprehensionMatch> MatchListComprehensionRewrite(ClientContext &
 	if (!IsTargetListFunction(context, list_filter_expr, "list_filter")) {
 		return nullptr;
 	}
-	if (!list_filter_expr.BindInfo() || !root.BindInfo()) {
+	auto list_filter_body = GetLambdaBody(list_filter_expr);
+	auto root_body = GetLambdaBody(root);
+	if (!list_filter_body || !root_body) {
 		return nullptr;
 	}
-	auto &list_filter_bind = list_filter_expr.BindInfo()->Cast<ListLambdaBindData>();
-	auto &root_bind = root.BindInfo()->Cast<ListLambdaBindData>();
-	if (!list_filter_bind.lambda_expr || !root_bind.lambda_expr) {
-		return nullptr;
-	}
-	if (!MatchesStructFieldProjection(*list_filter_bind.lambda_expr, "filter", true) ||
-	    !MatchesStructFieldProjection(*root_bind.lambda_expr, "result")) {
+	if (!MatchesStructFieldProjection(*list_filter_body, "filter", true) ||
+	    !MatchesStructFieldProjection(*root_body, "result")) {
 		return nullptr;
 	}
 	if (list_filter_expr.GetChildren().empty()) {
@@ -191,17 +197,18 @@ unique_ptr<ListComprehensionMatch> MatchListComprehensionRewrite(ClientContext &
 		return nullptr;
 	}
 	auto &inner_apply = list_filter_expr.GetChildren()[0]->Cast<BoundFunctionExpression>();
-	if (!IsTargetListFunction(context, inner_apply, "list_transform") || !inner_apply.BindInfo()) {
+	if (!IsTargetListFunction(context, inner_apply, "list_transform")) {
 		return nullptr;
 	}
-	if (inner_apply.GetChildren().size() != 2 || !GetLambdaChild(inner_apply)) {
+	auto inner_lambda = GetLambdaChild(inner_apply);
+	if (inner_apply.GetChildren().size() != 2 || !inner_lambda) {
 		return nullptr;
 	}
-	auto &inner_bind = inner_apply.BindInfo()->Cast<ListLambdaBindData>();
-	if (!inner_bind.lambda_expr) {
+	auto inner_base = GetLambdaBody(inner_apply);
+	if (!inner_base) {
 		return nullptr;
 	}
-	auto &inner_base = inner_bind.lambda_expr;
+	const bool inner_has_index = inner_lambda->ParameterCount() == 2;
 	if (inner_base->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return nullptr;
 	}
@@ -214,7 +221,7 @@ unique_ptr<ListComprehensionMatch> MatchListComprehensionRewrite(ClientContext &
 	if (!filter_expr || !result_expr) {
 		return nullptr;
 	}
-	if (inner_bind.has_index && UsesIndexParameter(*result_expr)) {
+	if (inner_has_index && UsesIndexParameter(*result_expr)) {
 		return nullptr;
 	}
 	if (result_expr->IsVolatile()) {
@@ -225,7 +232,7 @@ unique_ptr<ListComprehensionMatch> MatchListComprehensionRewrite(ClientContext &
 	match->root = root;
 	match->list_filter_expr = list_filter_expr;
 	match->inner_apply = inner_apply;
-	match->inner_bind = inner_bind;
+	match->inner_has_index = inner_has_index;
 	match->filter_expr = filter_expr;
 	match->result_expr = result_expr;
 	return match;
@@ -235,34 +242,29 @@ unique_ptr<Expression> BuildListComprehensionRewrite(ClientContext &context, Lis
 	auto &inner_apply = *match.inner_apply;
 	auto &list_filter_expr = *match.list_filter_expr;
 	auto &root = *match.root;
-	auto &inner_bind = *match.inner_bind;
+	const auto inner_has_index = match.inner_has_index;
 	auto &filter_expr = *match.filter_expr;
 	auto &result_expr = *match.result_expr;
 
 	auto &inner_lambda = *GetLambdaChild(inner_apply);
 
+	// the rewritten calls are bound like the calls they replace, so that each function builds its own bind data
+	FunctionBinder function_binder(context);
+
 	// Build list_filter(list, lambda filter_expr)
-	auto filter_return_type = inner_apply.GetChildren()[0]->GetReturnType();
 	auto filter_lambda = filter_expr.Copy();
 	if (filter_lambda->GetReturnType() != LogicalType::BOOLEAN) {
 		filter_lambda = BoundCastExpression::AddCastToType(context, std::move(filter_lambda), LogicalType::BOOLEAN);
 	}
 	vector<unique_ptr<Expression>> filter_children;
 	filter_children.push_back(std::move(inner_apply.GetChildrenMutable()[0]));
-	filter_children.push_back(MakeLambdaChild(*filter_lambda, inner_bind.has_index, inner_lambda));
-	auto filter_bind_info =
-	    make_uniq<ListLambdaBindData>(filter_return_type, std::move(filter_lambda), inner_bind.has_index);
-
-	auto new_func = list_filter_expr.Function();
-	new_func.SetReturnType(filter_return_type);
-
-	auto new_filter = make_uniq<BoundFunctionExpression>(std::move(new_func), std::move(filter_children),
-	                                                     std::move(filter_bind_info), list_filter_expr.IsOperator());
+	filter_children.push_back(MakeLambdaChild(*filter_lambda, inner_has_index, inner_lambda));
+	auto new_filter = function_binder.BindScalarFunction(list_filter_expr.Function().GetDefinition(),
+	                                                     std::move(filter_children), list_filter_expr.IsOperator());
 
 	// Build list_apply(list_filter(...), lambda result_expr)
-	auto apply_return_type = LogicalType::LIST(result_expr.GetReturnType());
 	auto apply_lambda = result_expr.Copy();
-	if (inner_bind.has_index) {
+	if (inner_has_index) {
 		// The apply function included an index but it was not used. Adapt references to exclude index
 		RemoveIndexInputSlot(apply_lambda);
 	}
@@ -271,8 +273,7 @@ unique_ptr<Expression> BuildListComprehensionRewrite(ClientContext &context, Lis
 	apply_children.push_back(std::move(new_filter));
 	apply_children.push_back(MakeLambdaChild(*apply_lambda, false, inner_lambda));
 
-	auto apply_bind_info = make_uniq<ListLambdaBindData>(apply_return_type, std::move(apply_lambda));
-	return make_uniq<BoundFunctionExpression>(root.Function(), std::move(apply_children), std::move(apply_bind_info),
+	return function_binder.BindScalarFunction(root.Function().GetDefinition(), std::move(apply_children),
 	                                          root.IsOperator());
 }
 

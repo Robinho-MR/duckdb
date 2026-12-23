@@ -70,7 +70,7 @@ public:
 			throw InvalidInputException(
 			    "A type, or a default value to take the type from, must be set for the option.");
 		}
-		if (!option_type.IsComplete()) {
+		if (!IsDataType(option_type)) {
 			throw InvalidInputException("The type of the option must be a fully defined concrete type.");
 		}
 		if (!supports_global && !supports_session) {

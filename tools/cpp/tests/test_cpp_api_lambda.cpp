@@ -1,0 +1,173 @@
+#include "catch.hpp"
+#include "duckdb_cpp.hpp"
+#include "duckdb_v2.h"
+#include "test_cpp_api.hpp"
+#include "test_helpers.hpp"
+
+#include <string>
+#include <vector>
+
+// ---------------------------------------------------------------------------
+// Stable C++ API tests: a scalar function that takes a lambda, cpp_transform(l, lambda x[, i]), which applies the
+// lambda to the elements of a list, with i the 1-based position of the element.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+using namespace duckdb::cxx;
+
+//! The parameter types of the lambda the last resolve types callback saw
+std::string lambda_parameter_types;
+
+void TransformLambda(ScalarFunction::LambdaInput &input) {
+	const auto parameter_count = input.GetParameterCount();
+	if (parameter_count > 2) {
+		throw InvalidInputException("cpp_transform takes a lambda with one or two parameters");
+	}
+	input.SetParameterType(0, input.GetArgType(0).GetListChildType());
+	if (parameter_count == 2) {
+		input.SetParameterType(1, input.GetContext().GetFactory().CreateType(LogicalTypeId::BIGINT));
+	}
+}
+
+void TransformResolveTypes(ScalarFunction::ResolveTypesInput &input) {
+	auto lambda = input.GetLambda(1);
+	lambda_parameter_types.clear();
+	for (idx_t i = 0; i < lambda.GetParameterCount(); i++) {
+		lambda_parameter_types += (i ? "," : "") + lambda.GetParameterType(i).ToText();
+	}
+	auto &factory = input.GetContext().GetFactory();
+	input.SetReturnType(factory.CreateType().SetTypeId(LogicalTypeId::LIST).AddParam(lambda.GetReturnType()).Build());
+}
+
+struct TransformState {
+	TransformState(const BoundExpression &lambda, Context &context)
+	    : executor(lambda, context), parameter_count(lambda.GetParameterCount()), return_type(lambda.GetReturnType()) {
+	}
+
+	BoundExpressionExecutor executor;
+	idx_t parameter_count;
+	LogicalType return_type;
+};
+
+void TransformInit(ScalarFunction::InitInput &input) {
+	input.SetInitData<TransformState>(input.GetLambda(1), input.GetContext());
+}
+
+void TransformExec(ScalarFunction::ExecInput &input) {
+	auto &factory = input.GetContext().GetFactory();
+	auto &state = input.GetInitData<TransformState>();
+	auto lists = input.GetArg(0);
+	auto children = lists.GetChild(0);
+	auto captures = input.GetArg(1);
+	const auto list_view = lists.GetView();
+	auto result = input.GetResult();
+	result.SetSize(input.GetRowCount());
+
+	std::vector<LogicalType> scratch_types;
+	scratch_types.push_back(factory.CreateType(LogicalTypeId::BIGINT));
+	scratch_types.push_back(state.return_type);
+	DataChunk scratch(factory, scratch_types);
+	auto positions = scratch.GetVector(0);
+	auto lambda_results = scratch.GetVector(1);
+	for (idx_t row = 0; row < input.GetRowCount(); row++) {
+		if (!list_view.IsValid(row)) {
+			result.SetNull(row);
+			continue;
+		}
+		const auto &entry = list_view.Data<list_entry_t>()[list_view.SelAt(row)];
+		if (entry.length == 0) {
+			result.SetValue(row, Value::CreateList(factory, state.return_type));
+			continue;
+		}
+		positions.SetSize(entry.length);
+		std::vector<idx_t> rows(state.parameter_count * entry.length);
+		std::vector<idx_t> capture_rows(entry.length, row);
+		for (idx_t i = 0; i < entry.length; i++) {
+			rows[i] = entry.offset + i;
+			if (state.parameter_count == 2) {
+				positions.SetValue(i, Value::Create(factory, static_cast<int64_t>(i + 1)));
+				rows[entry.length + i] = i;
+			}
+		}
+		std::vector<const Vector *> parameters {&children, &positions};
+		parameters.resize(state.parameter_count);
+		state.executor.ExecuteLambda(entry.length, parameters, rows.data(), &captures, capture_rows.data(),
+		                             lambda_results);
+		std::vector<Value> values;
+		for (idx_t i = 0; i < entry.length; i++) {
+			values.push_back(lambda_results.GetValue(i));
+		}
+		result.SetValue(row, Value::CreateList(factory, values));
+	}
+}
+
+void LambdaRegister(Connection &conn) {
+	auto &factory = conn.GetFactory();
+	auto transform = ScalarFunction::Create(factory);
+	transform.SetName("cpp_transform")
+	    .SetLambdaCallback(TransformLambda)
+	    .SetResolveTypesCallback(TransformResolveTypes);
+	transform.SetInitCallback(TransformInit).SetExecCallback(TransformExec);
+	transform.SetNullHandling(FunctionNullHandling::SPECIAL);
+	transform.GetSignature()
+	    .AddParameter("l", factory.CreateType(LogicalTypeId::ANY))
+	    .AddParameter("f", factory.CreateType(LogicalTypeId::LAMBDA))
+	    .SetReturnType(factory.CreateType(LogicalTypeId::ANY));
+	conn.Register(transform);
+}
+
+std::string LambdaFirstText(Connection &conn, const std::string &sql) {
+	auto result = conn.Execute(sql);
+	auto chunk = result.FetchChunk();
+	REQUIRE(chunk);
+	auto value = chunk.GetVector(0).GetValue(0);
+	REQUIRE_FALSE(value.IsNull());
+	return std::string(value.Get<varchar_t>().view());
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a scalar function applies its lambda to the elements of a list", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	LambdaRegister(conn);
+
+	REQUIRE(LambdaFirstText(conn, "SELECT cpp_transform([1, 2, 3], lambda x: x * 10)::VARCHAR") == "[10, 20, 30]");
+	REQUIRE(lambda_parameter_types == "INTEGER");
+	REQUIRE(LambdaFirstText(conn, "SELECT cpp_transform(['a', 'b'], lambda x, i: x || i)::VARCHAR") == "[a1, b2]");
+	REQUIRE(lambda_parameter_types == "VARCHAR,BIGINT");
+	REQUIRE(LambdaFirstText(conn, "SELECT typeof(cpp_transform([1, 2], lambda x: x::VARCHAR))") == "VARCHAR[]");
+	REQUIRE(LambdaFirstText(conn, "SELECT cpp_transform([]::INTEGER[], lambda x: x + 1)::VARCHAR") == "[]");
+	REQUIRE(LambdaFirstText(conn, "SELECT (cpp_transform(NULL::INTEGER[], lambda x: x + 1) IS NULL)::VARCHAR") ==
+	        "true");
+
+	// the body reads the columns of each row
+	conn.Execute("CREATE TABLE cpp_lambda_t AS SELECT i, [i, i * 2, NULL] AS l, 'r' || i AS s FROM range(3) t(i)")
+	    .Drain();
+	REQUIRE(LambdaFirstText(conn,
+	                        "SELECT list(cpp_transform(l, lambda x, i: x + i * 100 + len(s)) ORDER BY i)::VARCHAR "
+	                        "FROM cpp_lambda_t") == "[[102, 202, NULL], [103, 204, NULL], [104, 206, NULL]]");
+	REQUIRE(LambdaFirstText(conn, "SELECT list(cpp_transform(l, lambda x: s) ORDER BY i)::VARCHAR FROM cpp_lambda_t") ==
+	        "[[r0, r0, r0], [r1, r1, r1], [r2, r2, r2]]");
+	// nested lambdas: the inner lambda reads the parameter of the outer one
+	REQUIRE(LambdaFirstText(conn,
+	                        "SELECT cpp_transform([[1, 2], [3]], lambda x: cpp_transform(x, lambda y: y + len(x)))"
+	                        "::VARCHAR") == "[[3, 4], [4]]");
+
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT cpp_transform([1], lambda a, b, c: a)").Drain(),
+	                    Catch::Contains("one or two parameters"));
+}
+
+TEST_CASE("Stable C++API: a function with a LAMBDA parameter needs a lambda callback", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	auto function = ScalarFunction::Create(factory);
+	function.SetName("cpp_no_lambda_callback").SetExecCallback(TransformExec);
+	function.GetSignature()
+	    .AddParameter("l", factory.CreateType(LogicalTypeId::ANY))
+	    .AddParameter("f", factory.CreateType(LogicalTypeId::LAMBDA))
+	    .SetReturnType(factory.CreateType(LogicalTypeId::BIGINT));
+	REQUIRE_THROWS_WITH(conn.Register(function), Catch::Contains("must set a lambda callback"));
+}

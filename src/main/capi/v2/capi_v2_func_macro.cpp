@@ -32,6 +32,7 @@ public:
 			throw InvalidInputException("A macro function cannot have variadic parameters.");
 		}
 		signature.Verify();
+		RejectLambdaParameters(signature, "macro");
 
 		auto macro = ParseBody();
 		for (idx_t i = 0; i < signature.GetParameterCount(); i++) {

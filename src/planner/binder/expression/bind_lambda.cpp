@@ -59,6 +59,9 @@ BindResult ExpressionBinder::BindExpression(const LambdaExpression &expr, idx_t 
 	vector<Identifier> column_names;
 	vector<string> column_aliases;
 	ExtractParameters(expr, column_names, column_aliases);
+	if (bind_lambda_context) {
+		bind_lambda_context->SetParameterCount(column_names.size());
+	}
 	auto column_types = vector<LogicalType>::WithCapacity(column_names.size());
 	for (idx_t i = 0; i < column_names.size(); i++) {
 		column_types.push_back((*bind_lambda_function)(context, function_child_types, i, bind_lambda_context));

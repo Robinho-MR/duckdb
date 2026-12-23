@@ -19,7 +19,7 @@ public:
 		if (base_type.id() == LogicalTypeId::INVALID) {
 			throw InvalidInputException("Base type must be set for the type.");
 		}
-		if (!base_type.IsComplete()) {
+		if (!IsDataType(base_type)) {
 			throw InvalidInputException("Base type must be a fully defined concrete type");
 		}
 		return base_type.WithAlias(name.GetIdentifierName());

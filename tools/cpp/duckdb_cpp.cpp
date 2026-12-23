@@ -1729,6 +1729,7 @@ DUCKDB_CPP_ASSERT_TYPE_ID(STRUCT);
 DUCKDB_CPP_ASSERT_TYPE_ID(LIST);
 DUCKDB_CPP_ASSERT_TYPE_ID(MAP);
 DUCKDB_CPP_ASSERT_TYPE_ID(ENUM);
+DUCKDB_CPP_ASSERT_TYPE_ID(LAMBDA);
 DUCKDB_CPP_ASSERT_TYPE_ID(UNION);
 DUCKDB_CPP_ASSERT_TYPE_ID(ARRAY);
 DUCKDB_CPP_ASSERT_TYPE_ID(VARIANT);
@@ -3787,6 +3788,12 @@ auto FunctionBindInput::CreateCollationKey(const LogicalType &type) const -> Bou
 	return detail::HandleFactory::Make<BoundExpression>(key);
 }
 
+auto FunctionBindInput::GetLambda(idx_t index) const -> BoundExpression {
+	duckdb_v2_bound_expression_handle lambda = nullptr;
+	CheckedAPICall(duckdb_v2_function_bind_get_lambda, BindInfo(args), index, &lambda);
+	return detail::HandleFactory::Make<BoundExpression>(lambda);
+}
+
 //----------------------------------------------------------------------------------------------------------------------
 // Bound Expressions
 //----------------------------------------------------------------------------------------------------------------------
@@ -3823,6 +3830,18 @@ auto BoundExpression::GetReturnType() const -> LogicalType {
 	return detail::HandleFactory::Make<LogicalType>(type);
 }
 
+auto BoundExpression::GetParameterCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_bound_expression_get_parameter_count, handle(), &count);
+	return count;
+}
+
+auto BoundExpression::GetParameterType(idx_t index) const -> LogicalType {
+	duckdb_v2_logical_type_handle type = nullptr;
+	CheckedAPICall(duckdb_v2_bound_expression_get_parameter_type, handle(), index, &type);
+	return detail::HandleFactory::Make<LogicalType>(type);
+}
+
 bool BoundExpression::operator==(const BoundExpression &other) const {
 	bool equal = false;
 	CheckedAPICall(duckdb_v2_bound_expression_is_equal, handle(), other.handle(), &equal);
@@ -3851,6 +3870,19 @@ BoundExpressionExecutor::~BoundExpressionExecutor() {
 
 auto BoundExpressionExecutor::Execute(const Vector &input, idx_t offset, idx_t count, Vector &result) -> void {
 	CheckedAPICall(duckdb_v2_bound_expression_executor_execute, handle(), input.handle(), offset, count,
+	               result.handle());
+}
+
+auto BoundExpressionExecutor::ExecuteLambda(idx_t count, const std::vector<const Vector *> &parameters,
+                                            const idx_t *parameter_rows, const Vector *captures,
+                                            const idx_t *capture_rows, Vector &result) -> void {
+	std::vector<duckdb_v2_vector_handle> parameter_handles;
+	parameter_handles.reserve(parameters.size());
+	for (auto parameter : parameters) {
+		parameter_handles.push_back(parameter ? parameter->handle() : nullptr);
+	}
+	CheckedAPICall(duckdb_v2_bound_expression_executor_execute_lambda, handle(), count, parameter_handles.data(),
+	               parameter_rows, parameter_handles.size(), captures ? captures->handle() : nullptr, capture_rows,
 	               result.handle());
 }
 
@@ -3986,20 +4018,23 @@ struct ScalarFunctionInfo {
 	ScalarFunction::InitCallback init_callback = nullptr;
 	ScalarFunction::ExecCallback exec_callback = nullptr;
 	ScalarFunction::StatsCallback stats_callback = nullptr;
+	ScalarFunction::LambdaCallback lambda_callback = nullptr;
 	detail::UserData user_data;
 
 	ScalarFunctionInfo(ScalarFunction::ResolveTypesCallback resolve_types_callback,
 	                   ScalarFunction::BindCallback bind_callback, ScalarFunction::InitCallback init_callback,
 	                   ScalarFunction::ExecCallback exec_callback, ScalarFunction::StatsCallback stats_callback,
-	                   detail::UserData user_data)
+	                   ScalarFunction::LambdaCallback lambda_callback, detail::UserData user_data)
 	    : resolve_types_callback(resolve_types_callback), bind_callback(bind_callback), init_callback(init_callback),
-	      exec_callback(exec_callback), stats_callback(stats_callback), user_data(std::move(user_data)) {
+	      exec_callback(exec_callback), stats_callback(stats_callback), lambda_callback(lambda_callback),
+	      user_data(std::move(user_data)) {
 	}
 
 	bool operator==(const ScalarFunctionInfo &other) const {
 		return resolve_types_callback == other.resolve_types_callback && bind_callback == other.bind_callback &&
 		       init_callback == other.init_callback && exec_callback == other.exec_callback &&
-		       stats_callback == other.stats_callback && user_data.get() == other.user_data.get();
+		       stats_callback == other.stats_callback && lambda_callback == other.lambda_callback &&
+		       user_data.get() == other.user_data.get();
 	}
 };
 
@@ -4203,6 +4238,85 @@ auto ScalarFunction::SetStatsCallback(StatsCallback callback) & -> ScalarFunctio
 	return *this;
 }
 
+auto ScalarFunction::SetLambdaCallback(LambdaCallback callback) & -> ScalarFunction & {
+	if (!callback) {
+		CheckedAPICall(duckdb_v2_scalar_function_set_lambda_callback, handle(), nullptr);
+		lambda_callback = nullptr;
+		return *this;
+	}
+
+	static auto trampoline = [](duckdb_v2_scalar_function_lambda_info_handle info, duckdb_v2_context_handle context,
+	                            duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *user_data = nullptr;
+			CheckedAPICall(duckdb_v2_scalar_function_lambda_get_user_data, info, &user_data);
+			const auto &function = *static_cast<ScalarFunctionInfo *>(user_data);
+
+			auto input =
+			    detail::HandleFactory::Make<LambdaInput>(static_cast<void *>(info), static_cast<void *>(context));
+			function.lambda_callback(input);
+		});
+	};
+
+	CheckedAPICall(duckdb_v2_scalar_function_set_lambda_callback, handle(), trampoline);
+	lambda_callback = callback;
+	return *this;
+}
+
+static auto LambdaInfo(void *args) -> duckdb_v2_scalar_function_lambda_info_handle {
+	return static_cast<duckdb_v2_scalar_function_lambda_info_handle>(args);
+}
+
+void *ScalarFunction::LambdaInput::GetUserDataInternal() const {
+	void *user_data = nullptr;
+	CheckedAPICall(duckdb_v2_scalar_function_lambda_get_user_data, LambdaInfo(args), &user_data);
+	const auto &function = *static_cast<const ScalarFunctionInfo *>(user_data);
+	return RequireUserData(function.user_data);
+}
+
+auto ScalarFunction::LambdaInput::GetArgCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_scalar_function_lambda_get_arg_count, LambdaInfo(args), &count);
+	return count;
+}
+
+auto ScalarFunction::LambdaInput::GetArgType(idx_t index) const -> LogicalType {
+	duckdb_v2_logical_type_handle type = nullptr;
+	CheckedAPICall(duckdb_v2_scalar_function_lambda_get_arg_type, LambdaInfo(args), index, &type);
+	return detail::HandleFactory::Make<LogicalType>(type);
+}
+
+auto ScalarFunction::LambdaInput::GetParameterCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_scalar_function_lambda_get_parameter_count, LambdaInfo(args), &count);
+	return count;
+}
+
+auto ScalarFunction::LambdaInput::GetBodyReturnType() const -> std::optional<LogicalType> {
+	duckdb_v2_logical_type_handle type = nullptr;
+	CheckedAPICall(duckdb_v2_scalar_function_lambda_get_body_return_type, LambdaInfo(args), &type);
+	if (!type) {
+		return std::nullopt;
+	}
+	return detail::HandleFactory::Make<LogicalType>(type);
+}
+
+auto ScalarFunction::LambdaInput::SetParameterType(idx_t index, const LogicalType &type) -> void {
+	CheckedAPICall(duckdb_v2_scalar_function_lambda_set_parameter_type, LambdaInfo(args), index, type.handle());
+}
+
+auto ScalarFunction::BindInput::SetLambdaReturnType(idx_t index, const LogicalType &type) -> void {
+	CheckedAPICall(duckdb_v2_scalar_function_bind_set_lambda_return_type,
+	               static_cast<duckdb_v2_scalar_function_bind_info_handle>(result), index, type.handle());
+}
+
+auto ScalarFunction::InitInput::GetLambda(idx_t index) const -> BoundExpression {
+	duckdb_v2_bound_expression_handle lambda = nullptr;
+	CheckedAPICall(duckdb_v2_scalar_function_init_get_lambda,
+	               static_cast<duckdb_v2_scalar_function_init_info_handle>(args), index, &lambda);
+	return detail::HandleFactory::Make<BoundExpression>(lambda);
+}
+
 static_assert(static_cast<int>(FunctionMonotonicity::UNKNOWN) == DUCKDB_V2_FUNCTION_MONOTONICITY_UNKNOWN &&
                   static_cast<int>(FunctionMonotonicity::CONSTANT) == DUCKDB_V2_FUNCTION_MONOTONICITY_CONSTANT &&
                   static_cast<int>(FunctionMonotonicity::NON_DECREASING) ==
@@ -4270,8 +4384,9 @@ auto ScalarFunction::SetCollationHandling(FunctionCollationHandling value) & -> 
 auto ScalarFunction::PrepareRegistration() -> void {
 	// The callback table rides the C user_data slot so the trampolines can find
 	// it; the user's own data (SetUserData, moved out here) rides inside it.
-	auto info = std::unique_ptr<ScalarFunctionInfo>(new ScalarFunctionInfo(
-	    resolve_types_callback, bind_callback, init_callback, exec_callback, stats_callback, std::move(user_data)));
+	auto info = std::unique_ptr<ScalarFunctionInfo>(new ScalarFunctionInfo(resolve_types_callback, bind_callback,
+	                                                                       init_callback, exec_callback, stats_callback,
+	                                                                       lambda_callback, std::move(user_data)));
 	duckdb_v2_opaque opaque {info.get(), detail::TypedDelete<ScalarFunctionInfo>,
 	                         detail::TypedEquals<ScalarFunctionInfo>};
 	CheckedAPICall(duckdb_v2_scalar_function_set_user_data, handle(), &opaque);
