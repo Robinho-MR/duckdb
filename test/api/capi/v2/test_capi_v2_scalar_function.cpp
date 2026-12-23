@@ -197,6 +197,61 @@ void FailingExec(duckdb_v2_scalar_function_exec_info_handle, duckdb_v2_context_h
 	duckdb_v2_error_info_set_text(*err, text_str.data(), text_str.size());
 }
 
+// Fails the query with an IO error of the code in the function's user data, carrying a `sqlstate` pair.
+void FailingIOExecWithExtraInfo(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_context_handle,
+                                duckdb_v2_error_info_handle *err) {
+	void *user_data = nullptr;
+	if (duckdb_v2_scalar_function_exec_get_user_data(info, &user_data, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_error_info_set_code(*err, *static_cast<const DUCKDB_V2_ERROR *>(user_data));
+	std::string_view text_str = "io exec failed on purpose";
+	duckdb_v2_error_info_set_text(*err, text_str.data(), text_str.size());
+	std::string_view key = "sqlstate";
+	std::string_view value = "58030";
+	duckdb_v2_error_info_set_extra_info(*err, key.data(), key.size(), value.data(), value.size());
+}
+
+// Steps the result of `sql` until it fails; returns the error info (caller destroys).
+duckdb_v2_error_info_handle StepUntilError(duckdb_v2_connection_handle conn, std::string_view sql) {
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(Query(conn, sql, &result) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_error_info_handle err = nullptr;
+	auto rc = DUCKDB_V2_ERROR_NONE;
+	auto status = DUCKDB_V2_RESULT_STEP_STATUS_WAITING;
+	for (int i = 0; i < 100000 && rc == DUCKDB_V2_ERROR_NONE && status != DUCKDB_V2_RESULT_STEP_STATUS_FINISHED; i++) {
+		duckdb_v2_data_chunk_handle chunk = nullptr;
+		rc = duckdb_v2_result_step(result, &chunk, &status, &err);
+		if (chunk) {
+			duckdb_v2_data_chunk_destroy(&chunk);
+		}
+		if (rc == DUCKDB_V2_ERROR_NONE && status == DUCKDB_V2_RESULT_STEP_STATUS_WAITING) {
+			rc = duckdb_v2_result_wait(result, &err);
+		}
+	}
+	duckdb_v2_result_destroy(&result);
+	REQUIRE(rc != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(err != nullptr);
+	return err;
+}
+
+// The value of `key` in the extra info of `err`, or "<none>".
+std::string ExtraInfoValue(duckdb_v2_error_info_handle err, std::string_view key) {
+	idx_t count = 0;
+	REQUIRE(duckdb_v2_error_info_get_extra_info_count(err, &count) == DUCKDB_V2_ERROR_NONE);
+	for (idx_t i = 0; i < count; i++) {
+		const char *k = nullptr;
+		const char *v = nullptr;
+		idx_t k_length = 0;
+		idx_t v_length = 0;
+		REQUIRE(duckdb_v2_error_info_get_extra_info_at(err, i, &k, &k_length, &v, &v_length) == DUCKDB_V2_ERROR_NONE);
+		if (std::string_view(k, k_length) == key) {
+			return std::string(v, v_length);
+		}
+	}
+	return "<none>";
+}
+
 // ---------------------------------------------------------------------------
 // Bind / init / exec data-flow probes. The bind callback resolves an ANY
 // return type to INTEGER and plants bind data; init plants init data; exec
@@ -694,6 +749,40 @@ TEST_CASE("V2 scalar: exec error propagates to the result", "[capi_v2][scalar_fu
 	duckdb_v2_result_destroy(&result);
 	// The callback's code round-trips through the engine's exception machinery.
 	REQUIRE(rc == DUCKDB_V2_ERROR_IO_GENERAL);
+}
+
+// The extra info an exec callback sets on an IO error reaches the caller, for each IO code.
+TEST_CASE("V2 scalar: an IO error keeps its extra info", "[capi_v2][scalar_function][error]") {
+	EnvFixture fx;
+	auto integer = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
+
+	DUCKDB_V2_ERROR codes[] = {DUCKDB_V2_ERROR_IO_GENERAL, DUCKDB_V2_ERROR_IO_FILE_NOT_FOUND,
+	                           DUCKDB_V2_ERROR_IO_FILE_EXISTS};
+	for (auto &code : codes) {
+		auto name = "io_fails_" + std::to_string(static_cast<int>(code));
+		auto function = MakeScalar(fx.conn, name);
+		auto sig = SigOf(function);
+		SigParam(sig, "x", integer);
+		REQUIRE(duckdb_v2_function_signature_set_return_type(sig, integer, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_scalar_function_set_exec_callback(function, FailingIOExecWithExtraInfo, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+		duckdb_v2_opaque user_data = {&code, nullptr, nullptr};
+		REQUIRE(duckdb_v2_scalar_function_set_user_data(function, &user_data, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+		duckdb_v2_scalar_function_destroy(&function);
+
+		auto err = StepUntilError(fx.conn, "SELECT " + name + "(i::INTEGER) FROM range(3) t(i)");
+		DUCKDB_V2_ERROR got = DUCKDB_V2_ERROR_NONE;
+		REQUIRE(duckdb_v2_error_info_get_code(err, &got) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(got == code);
+		REQUIRE(ExtraInfoValue(err, "sqlstate") == "58030");
+		if (code == DUCKDB_V2_ERROR_IO_FILE_EXISTS) {
+			// the errno that tells a file that exists apart is kept besides it
+			REQUIRE(ExtraInfoValue(err, "errno") != "<none>");
+		}
+		duckdb_v2_error_info_destroy(&err);
+	}
+	duckdb_v2_logical_type_destroy(&integer);
 }
 
 TEST_CASE("V2 scalar: registration refusals", "[capi_v2][scalar_function]") {

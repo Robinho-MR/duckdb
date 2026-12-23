@@ -67,6 +67,23 @@ void ClampUpdate(duckdb_v2_custom_option_update_info_handle info, duckdb_v2_cont
 	log.last_value = number;
 }
 
+// A deprecated alias: writes its value to "new_budget" at the same scope, through the config of the context.
+void AliasUpdate(duckdb_v2_custom_option_update_info_handle info, duckdb_v2_context_handle context,
+                 duckdb_v2_error_info_handle *err) {
+	duckdb_v2_value_handle value = nullptr;
+	DUCKDB_V2_SETTING_SCOPE scope = DUCKDB_V2_SETTING_SCOPE_DEFAULT;
+	duckdb_v2_config_handle config = nullptr;
+	if (duckdb_v2_custom_option_update_get_value(info, &value, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	if (duckdb_v2_custom_option_update_get_scope(info, &scope, err) == DUCKDB_V2_ERROR_NONE &&
+	    duckdb_v2_context_get_config(context, &config, err) == DUCKDB_V2_ERROR_NONE) {
+		std::string_view target = "new_budget";
+		duckdb_v2_config_set_option_value(config, target.data(), target.size(), value, scope, err);
+	}
+	duckdb_v2_value_destroy(&value);
+}
+
 // Builds an option with a name and, optionally, a BIGINT type and default value.
 duckdb_v2_custom_option_handle MakeOption(duckdb_v2_factory_handle factory, std::string_view name, bool typed,
                                           duckdb_v2_value_handle default_value) {
@@ -263,6 +280,48 @@ TEST_CASE("V2 custom option: the update callback validates and normalizes", "[ca
 	REQUIRE(RunSql(fx.conn, "RESET cpu_budget") == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(log->last_reset);
 	REQUIRE(log->last_value == 10);
+}
+
+TEST_CASE("V2 custom option: the update callback may write another option", "[capi_v2][custom_option]") {
+	EnvFixture fx;
+	auto log = new UpdateLog();
+	auto default_value = MakeInt64Value(fx.factory, 10);
+	auto target = MakeOption(fx.factory, "new_budget", true, default_value);
+	duckdb_v2_opaque user_data = {log, [](void *ptr) { delete static_cast<UpdateLog *>(ptr); }, nullptr};
+	REQUIRE(duckdb_v2_custom_option_set_user_data(target, &user_data, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_custom_option_set_update_callback(target, ClampUpdate, nullptr) == DUCKDB_V2_ERROR_NONE);
+	RegisterOption(fx.conn, target);
+	auto alias = MakeOption(fx.factory, "old_budget", true, default_value);
+	REQUIRE(duckdb_v2_custom_option_set_update_callback(alias, AliasUpdate, nullptr) == DUCKDB_V2_ERROR_NONE);
+	RegisterOption(fx.conn, alias);
+	duckdb_v2_value_destroy(&default_value);
+
+	// The write goes through the target's own update callback, which clamps it.
+	REQUIRE(RunSql(fx.conn, "SET old_budget = 500") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(log->calls == 1);
+	REQUIRE(log->last_scope == DUCKDB_V2_SETTING_SCOPE_SESSION);
+	REQUIRE(ReadOption(fx.config, "old_budget") == 500);
+	REQUIRE(ReadOption(fx.config, "new_budget") == 100);
+
+	// At the scope of the update.
+	REQUIRE(RunSql(fx.conn, "SET GLOBAL old_budget = 7") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(log->last_scope == DUCKDB_V2_SETTING_SCOPE_GLOBAL);
+	REQUIRE(ReadOption(fx.instance_config, "new_budget") == 7);
+
+	// Through a config write as through SQL.
+	auto value = MakeInt64Value(fx.factory, 42);
+	REQUIRE(WriteOption(fx.config, "old_budget", value, DUCKDB_V2_SETTING_SCOPE_SESSION) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_value_destroy(&value);
+	REQUIRE(ReadOption(fx.config, "new_budget") == 42);
+
+	// The target refusing the write refuses the update of the alias.
+	REQUIRE(RunSql(fx.conn, "SET old_budget = -1") == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(ReadOption(fx.config, "old_budget") == 42);
+	REQUIRE(ReadOption(fx.config, "new_budget") == 42);
+
+	// A reset passes the alias's default value on.
+	REQUIRE(RunSql(fx.conn, "RESET old_budget") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(ReadOption(fx.config, "new_budget") == 10);
 }
 
 TEST_CASE("V2 custom option: registration validates the option", "[capi_v2][custom_option]") {
