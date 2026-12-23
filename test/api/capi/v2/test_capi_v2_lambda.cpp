@@ -447,7 +447,7 @@ duckdb_v2_scalar_function_handle LxCreate(EnvFixture &fx, std::string_view name,
 	REQUIRE(duckdb_v2_function_signature_set_return_type(sig, any, nullptr) == DUCKDB_V2_ERROR_NONE);
 	duckdb_v2_logical_type_destroy(&any);
 	REQUIRE(duckdb_v2_scalar_function_set_property(function, DUCKDB_V2_FUNCTION_PROPERTY_NULL_HANDLING,
-	                                               DUCKDB_V2_FUNCTION_PROPERTY_VALUE_SPECIAL_NULL_HANDLING,
+	                                               DUCKDB_V2_FUNCTION_PROPERTY_NULL_HANDLING_SPECIAL,
 	                                               nullptr) == DUCKDB_V2_ERROR_NONE);
 	if (callbacks.lambda) {
 		REQUIRE(duckdb_v2_scalar_function_set_lambda_callback(function, callbacks.lambda, nullptr) ==
@@ -690,6 +690,28 @@ TEST_CASE("V2 lambda: registration requires a lambda callback with exactly one L
 	REQUIRE(duckdb_v2_factory_create_type_with_alias(fx.factory, lambda_type, "lx_alias", 8, &alias, nullptr) ==
 	        DUCKDB_V2_ERROR_INPUT_INVALID);
 	REQUIRE(alias == nullptr);
+
+	// LIST(ANY) is a parameter type, built from a TYPE value of ANY, and holds no data either
+	auto any_type = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_ANY);
+	duckdb_v2_value_handle any_value = nullptr;
+	REQUIRE(duckdb_v2_value_create_type(fx.factory, any_type, &any_value, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_value_handle lambda_value = nullptr;
+	REQUIRE(duckdb_v2_value_create_type(fx.factory, lambda_type, &lambda_value, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(lambda_value == nullptr);
+	duckdb_v2_logical_type_handle list_any = nullptr;
+	const char *positional[] = {""};
+	const idx_t positional_lengths[] = {0};
+	REQUIRE(duckdb_v2_factory_create_type_from_id(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_LIST, positional,
+	                                              positional_lengths, &any_value, 1, &list_any,
+	                                              nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(Render(list_any) == "ANY[]");
+	duckdb_v2_value_handle null_list = nullptr;
+	REQUIRE(duckdb_v2_value_create_null(fx.factory, list_any, &null_list, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_data_chunk_create(fx.factory, &list_any, 1, &chunk, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_logical_type_destroy(&list_any);
+	duckdb_v2_value_destroy(&any_value);
+	duckdb_v2_logical_type_destroy(&any_type);
 	duckdb_v2_logical_type_destroy(&lambda_type);
 
 	// a lambda the function does not take is not bound as one

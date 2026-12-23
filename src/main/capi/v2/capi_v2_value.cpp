@@ -90,14 +90,16 @@ duckdb_v2_value_handle Emit(Value value) {
 }
 
 // Gate for the constructors that take a type rather than a payload. ANY is a
-// signature wildcard; a value carries data, so reject it.
-LogicalType RequireValueType(duckdb_v2_logical_type_handle type) {
+// signature wildcard; a value carries data, so reject it. A TYPE value may hold
+// ANY, to build parameter types such as LIST(ANY).
+LogicalType RequireValueType(duckdb_v2_logical_type_handle type, bool allow_any = false) {
 	if (!type) {
 		throw InvalidInputException("logical type handle cannot be null");
 	}
 	auto lt_ref = Convert(type);
 	auto &lt = *lt_ref;
-	if (lt.id() == LogicalTypeId::ANY || lt.id() == LogicalTypeId::LAMBDA) {
+	if (TypeVisitor::Contains(lt, LogicalTypeId::LAMBDA) ||
+	    (!allow_any && TypeVisitor::Contains(lt, LogicalTypeId::ANY))) {
 		throw InvalidInputException("type cannot be %s", lt.ToString());
 	}
 	CheckNoWildcardType(lt, "the type of a value");
@@ -610,7 +612,7 @@ DUCKDB_V2_ERROR duckdb_v2_value_create_type(duckdb_v2_factory_handle factory, du
 	DUCKDB_CHECK_ARG(factory);
 	DUCKDB_CHECK_ARG(out_value);
 	*out_value = nullptr;
-	return WithErrorHandler(err, [&]() { *out_value = Emit(duckdb::Value::TYPE(RequireValueType(in_type))); });
+	return WithErrorHandler(err, [&]() { *out_value = Emit(duckdb::Value::TYPE(RequireValueType(in_type, true))); });
 }
 
 // ---------------------------------------------------------------------------

@@ -352,7 +352,7 @@ BindResult ExpressionBinder::BindLambdaFunction(const FunctionExpression &functi
 		function_child_types.push_back(bound_children[i]->GetReturnType());
 	}
 
-	if (lambda_expr_idx == 1) {
+	if (lambda_expr_idx == 1 && signature.GetParameter(0).GetType().id() == LogicalTypeId::LIST) {
 		// get the logical type of the children of the list
 		auto &list_child = *bound_children[0];
 		if (list_child.GetReturnType().id() != LogicalTypeId::LIST &&
