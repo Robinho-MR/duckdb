@@ -4,12 +4,9 @@ add_library_unity(
   contains_or_position.cpp
   list_aggregates.cpp
   list_extract.cpp
-  list_filter.cpp
   list_intersect.cpp
-  list_reduce.cpp
   list_resize.cpp
   list_select.cpp
-  list_transform.cpp
   list_zip.cpp)
 set(ALL_OBJECT_FILES
     ${ALL_OBJECT_FILES} $<TARGET_OBJECTS:duckdb_func_list_nested>

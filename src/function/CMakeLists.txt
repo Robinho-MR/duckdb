@@ -30,7 +30,6 @@ add_library_unity(
   function_binder_result.cpp
   function_list.cpp
   function_set.cpp
-  lambda_functions.cpp
   pragma_function.cpp
   macro_function.cpp
   register_function_list.cpp

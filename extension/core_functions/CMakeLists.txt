@@ -10,11 +10,22 @@ include_directories(include)
 add_subdirectory(aggregate)
 add_subdirectory(scalar)
 
+# The functions written against the stable C++ API (tools/cpp/duckdb_cpp.hpp),
+# which include nothing of the engine. Both flavors bind DuckDB's symbols at
+# link time, as the rest of the extension does, so they link the static flavor
+# of the C++ API.
+add_library(core_functions_v2 OBJECT core_functions_v2.cpp
+                                     scalar/list/list_lambdas.cpp)
+target_include_directories(core_functions_v2
+                           PRIVATE ${DUCKDB_MODULE_BASE_DIR}/tools/cpp)
+
 set(CORE_FUNCTION_FILES ${CORE_FUNCTION_FILES} core_functions_extension.cpp
-                        function_list.cpp)
+                        function_list.cpp $<TARGET_OBJECTS:core_functions_v2>)
 
 build_extension_library(core_functions ${CORE_FUNCTION_FILES})
-target_link_libraries(core_functions_loadable_extension duckdb_skiplistlib)
+target_link_libraries(core_functions_extension duckdb_cpp_api)
+target_link_libraries(core_functions_loadable_extension duckdb_skiplistlib
+                      duckdb_cpp_api)
 
 install(
   TARGETS core_functions_extension

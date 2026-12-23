@@ -7,9 +7,14 @@ This change moves every function that **cannot** be ported with the API into cor
 left in `extension/core_functions` can be ported with the API of the integration branch `core-functions-v2-deps`. The
 port itself is a follow-up, one directory at a time.
 
-Audit: 299 `functions.json` entries. The first pass (API as of main `bef405e32c2`) moved 99 into core. 80 of them are
-back in the extension, unblocked by the component PRs below, so **19 stay in core**: 7 blocked by missing API calls
-and 12 by structural issues. 280 are in the extension.
+Audit: 299 `functions.json` entries. The first pass (API as of main `bef405e32c2`) moved 99 into core. 83 of them are
+back in the extension, unblocked by the component PRs below, so **16 stay in core**: 7 blocked by missing API calls
+and 9 by structural issues. 283 are in the extension.
+
+list_transform, list_filter and list_reduce (with their aliases) are the first functions back as stable C++ API code
+rather than main's engine code: `scalar/list/list_lambdas.cpp`, registered by `core_functions_v2.cpp`, which the
+extension's `Load` runs as a statically linked V2 extension of the same name. They and the files they are built from
+include nothing of the engine.
 
 ## API this port builds on
 
@@ -38,6 +43,7 @@ and 12 by structural issues. 280 are in the extension.
 | Robinho-MR/duckdb#663 (with #661) | `aggregate_function_stats_replace_call` (C++ `StatsInput::ReplaceCall`): at stats time, the call site becomes a call of another aggregate of the same schema on the same arguments, with the same return type; the fallibility set at stats time applies to it | with the next row: sum, sum_no_overflow (what `sum` becomes when the input bounds fit an int64 accumulator), count_if (`sum`'s BOOLEAN aggregate) |
 | Robinho-MR/duckdb#662 | `function_bind_get_decimal_width_limit` (C++ `FunctionBindInput::GetDecimalWidthLimit`): the widest DECIMAL a call may construct, which is not always the setting (index keys, calls rebound from a serialized plan) | with the previous row: sum (DECIMAL overloads) |
 | Robinho-MR/duckdb#661 | `aggregate_function_bind_set_property` / `aggregate_function_stats_set_property` and `FUNCTION_PROPERTY_FALLIBILITY` in `scalar_function_bind_set_property` (C++ `BindInput::SetFallibility`, `StatsInput::SetFallibility`): the fallibility of a call site, from its constant arguments, its types or its input bounds | avg (infallible HUGEINT/DECIMAL calls when the input bounds fit the accumulator) |
+| vector_copy, alias_of and lambda PRs (numbers pending) | Scalar functions that take a lambda: a `LAMBDA` parameter, `scalar_function_set_lambda_callback` (C++ `SetLambdaCallback`) that types the lambda's parameters, and the bound lambda as a `bound_expression` (`function_bind_get_lambda`, `scalar_function_init_get_lambda`) run by `bound_expression_executor_execute_lambda` over parameter and capture rows; `scalar_function_bind_set_lambda_return_type` casts the body. Also `vector_copy` (C++ `Vector::CopyFrom`) and `{scalar,aggregate}_function_set_alias_of` (C++ `SetAliasOf`) | list_transform (+ array_transform, list_apply, array_apply, apply), list_filter (+ array_filter, filter), list_reduce (+ array_reduce, reduce) |
 | Robinho-MR/duckdb#654 | `function_bind_create_collation_key` and the `bound_expression` / `bound_expression_executor` handles (C++ `FunctionBindInput::CreateCollationKey`, `BoundExpression`, `BoundExpressionExecutor`): the key the engine sorts a type by (default_collation, NOCASE/ICU, INTERVAL normalization, nested types), run on windows of a vector without copying. A deserialized plan creates the key again under the settings in effect; V2 has no unbind hook for SQL export | list_sort, list_reverse_sort, list_grade_up. Equal elements keep their order through an explicit position tie-break for all three (core's Sort keeps it only while a list's elements fit one vector; Robinho-MR/duckdb#655) |
 
 Splits: `avg.cpp` (with `favg`), `sum.cpp` (with `kahan_sum`) and `sum_helpers.hpp` are back in the extension as on
@@ -48,7 +54,7 @@ main. Files split by the first pass so that portable code stays in the extension
 `histogram_exact` (the histogram's bin bind) and `list_distinct`/`list_unique` (`list_aggregate`'s bind, through the
 histogram map) share their implementation with the multi-stage group and stay with it.
 
-## Why the 19 functions stay in core
+## Why the 16 functions stay in core
 
 ### Missing API calls
 
@@ -65,11 +71,6 @@ Each row lists the blocker that is left; a function can have several.
 
 ### Structural (needs a design change, not just a new call)
 
-- **Lambdas**: list_transform, list_filter, list_reduce, and the lambda infrastructure (`lambda_functions.cpp`, now
-  `src/function/lambda_functions.cpp`). V2 has no lambda parameters and no `BoundLambdaExpression`. The engine casts
-  their bind data or special-cases them: `list_comprehension_rewrite.cpp`, `collation_binding.cpp` (core binds
-  `list_transform` with a lambda to push nested collations), `bind_function_expression.cpp` (`list_reduce` rebind),
-  `bind_star_expression.cpp`, `bound_function_expression.cpp`, `propagate_function.cpp`.
 - **Invoking another aggregate**: list_aggregate (`list_aggr`, ...) binds any catalog aggregate and drives its
   states. V2 can register an aggregate but cannot look one up or call it.
 - **Mandatory multi-stage aggregate rewrite**: mode, entropy and histogram (with histogram_exact, list_distinct and
@@ -110,7 +111,7 @@ Each row lists the blocker that is left; a function can have several.
   (`duckdb_v2_stats_get_value` returns string bounds as values, `stats()` renders them as text).
 - **Stats callbacks** can still produce exact min/max (date_part, year, ..., list lengths), but can't swap the
   implementation (e.g. instr loses its ASCII fast path).
-- **Aliases** have to be registered as separate functions (no `alias_of`). V2 functions default to fallible, and
+- **Aliases** are registered as separate functions, marked with `SetAliasOf`. V2 functions default to fallible, and
   `BindInput` / `StatsInput::SetFallibility` (Robinho-MR/duckdb#661) set it per call site.
 - **sum**: a V2 port replaces the call site with `sum_no_overflow` from its statistics callback, which core does with
   `ReplaceImplementation` in place. Core's `sum_no_overflow` serializes whether it was installed without a statistics
