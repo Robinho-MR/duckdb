@@ -15,7 +15,8 @@
 
 // list_distinct and list_unique, written against the stable C++ API. Elements compare as the engine's histogram does:
 // fixed-size values by their value (NaN equal to NaN, -0.0 to 0.0), strings by their bytes and every other type by
-// its sort key. list_distinct keeps the first occurrence of each distinct element, in list order.
+// its sort key, or a type holding a VARIANT by a key built from its values. list_distinct keeps the first occurrence of
+// each distinct element, in list order.
 
 namespace duckdb {
 namespace core_functions_v2 {
@@ -43,7 +44,7 @@ bool IsNullList(const LogicalType &type) {
 }
 
 //! How the elements of a type are compared
-enum class KeyKind { FIXED_1, FIXED_2, FIXED_4, FIXED_8, FLOAT, DOUBLE, STRING, SORT_KEY };
+enum class KeyKind { FIXED_1, FIXED_2, FIXED_4, FIXED_8, FLOAT, DOUBLE, STRING, SORT_KEY, VALUE_KEY };
 
 KeyKind KeyKindOf(LogicalTypeId id) {
 	switch (id) {
@@ -83,6 +84,10 @@ KeyKind KeyKindOf(LogicalTypeId id) {
 }
 
 KeyKind KeyKindOf(const LogicalType &type) {
+	if (ContainsVariant(type)) {
+		// SortKeyEncoder has no VARIANT case
+		return KeyKind::VALUE_KEY;
+	}
 	switch (type.GetTypeId()) {
 	case LogicalTypeId::DECIMAL: {
 		auto internal = type.GetDecimalInternalTypeId();
@@ -130,7 +135,7 @@ public:
 	}
 
 	bool IsString() const {
-		return kind == KeyKind::STRING || kind == KeyKind::SORT_KEY;
+		return kind == KeyKind::STRING || kind == KeyKind::SORT_KEY || kind == KeyKind::VALUE_KEY;
 	}
 
 	//! The key of a fixed-size element
@@ -152,10 +157,15 @@ public:
 		}
 	}
 
-	//! The key of a string element, or the sort key of any other element, valid until the next call
+	//! The key of a string element, or the sort or value key of any other element, valid until the next call
 	std::string_view String(idx_t row) {
 		if (kind == KeyKind::STRING) {
 			return view.Data<cxx::blob_t>()[view.SelAt(row)].view();
+		}
+		if (kind == KeyKind::VALUE_KEY) {
+			buffer.clear();
+			AppendValueKey(elements.GetValue(row), buffer);
+			return buffer;
 		}
 		if (!encoder) {
 			// built on the first non-NULL element: a list of only NULLs may have a type without sort keys
@@ -270,14 +280,6 @@ LogicalType ListOf(Factory &factory, const LogicalType &element) {
 	return factory.CreateType(LogicalTypeId::LIST, params);
 }
 
-//! An element type without sort keys, such as VARIANT, fails at execution
-void DistinctBind(ScalarFunction::BindInput &input) {
-	auto list_type = input.GetArgType(LIST_ARGUMENT);
-	if (list_type.ToText().find("VARIANT") != std::string::npos) {
-		input.SetFallibility(cxx::FunctionFallibility::FALLIBLE);
-	}
-}
-
 void DistinctResolveTypes(ScalarFunction::ResolveTypesInput &input) {
 	auto list_type = input.GetArgType(LIST_ARGUMENT);
 	if (list_type.GetTypeId() == LogicalTypeId::ARRAY) {
@@ -388,7 +390,7 @@ void Register(cxx::Extension &extension, Factory &factory, const char *name, con
 		if (function_name != name) {
 			function.SetAliasOf(name);
 		}
-		function.SetFallibility(cxx::FunctionFallibility::INFALLIBLE).SetBindCallback(DistinctBind);
+		function.SetFallibility(cxx::FunctionFallibility::INFALLIBLE);
 		function.GetSignature()
 		    .AddParameter("list", ListOfAny(factory))
 		    .SetReturnType(distinct ? factory.CreateType(LogicalTypeId::ANY)

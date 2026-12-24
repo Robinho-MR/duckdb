@@ -1,0 +1,126 @@
+# name: test/sql/function/list/list_distinct_variant.test
+# description: list_distinct and list_unique over lists of VARIANT
+# group: [list]
+
+query II
+SELECT len(list_distinct([1::VARIANT, 1::VARIANT, 'a'::VARIANT, 'a'::VARIANT, true::VARIANT, true::VARIANT])), list_unique([1::VARIANT, 1::VARIANT, 'a'::VARIANT, 'a'::VARIANT, true::VARIANT, true::VARIANT]);
+----
+3	3
+
+# values of different stored types are distinct, even when they print alike
+query II
+SELECT v, variant_typeof(v) FROM (SELECT unnest(list_distinct([1::TINYINT::VARIANT, 1::INTEGER::VARIANT, 1::BIGINT::VARIANT, 1::DOUBLE::VARIANT, 1.0::VARIANT, 1::DECIMAL(4,1)::VARIANT, 1::DECIMAL(5,2)::VARIANT, '1'::VARIANT, true::VARIANT, 1::INTEGER::VARIANT])) AS v) ORDER BY 2, 1::VARCHAR;
+----
+true	BOOL_TRUE
+1.0	DECIMAL(2, 1)
+1.0	DECIMAL(4, 1)
+1.00	DECIMAL(5, 2)
+1.0	DOUBLE
+1	INT32
+1	INT64
+1	INT8
+1	VARCHAR
+
+# -0.0 equals 0.0 and NaN equals NaN
+query I
+SELECT list_unique([0.0::DOUBLE::VARIANT, (-0.0)::DOUBLE::VARIANT, 'nan'::DOUBLE::VARIANT, 'nan'::DOUBLE::VARIANT, 'inf'::DOUBLE::VARIANT]);
+----
+3
+
+# objects: the field types are part of the value. Fields compare in key order, as the stable API reads them, so
+# objects that differ only in their field order are one value; core's sort key keeps them apart.
+query I
+SELECT v FROM (SELECT unnest(list_distinct([{'a': 1, 'b': 2}::VARIANT, {'b': 2, 'a': 1}::VARIANT, {'a': 1, 'b': 2}::VARIANT, {'a': 1}::VARIANT, {'a': 1::BIGINT}::VARIANT, {'a': [1, {'c': 'x'}::VARIANT]}::VARIANT, {'a': [1, {'c': 'x'}::VARIANT]}::VARIANT])) AS v) ORDER BY v::VARCHAR;
+----
+{'a': 1, 'b': 2}
+{'a': 1}
+{'a': 1}
+{'a': [1, {'c': x}]}
+
+query I
+SELECT v FROM (SELECT unnest(list_distinct([[1, 2]::VARIANT, [1, 2]::VARIANT, [2, 1]::VARIANT, []::INTEGER[]::VARIANT, []::INTEGER[]::VARIANT, [[1], [2, 3]]::VARIANT, [[1], [2, 3]]::VARIANT, [1, 'a'::VARIANT]::VARIANT])) AS v) ORDER BY v::VARCHAR;
+----
+[1, 2]
+[1, a]
+[2, 1]
+[[1], [2, 3]]
+[]
+
+# NULL elements are skipped, and a NULL list stays NULL
+query IIII
+SELECT list_distinct([NULL::VARIANT, NULL]), list_unique([NULL::VARIANT, NULL]), list_distinct(NULL::VARIANT[]), list_unique(NULL::VARIANT[]);
+----
+[]	0	NULL	NULL
+
+query II
+SELECT len(list_distinct([NULL::VARIANT, 1::VARIANT, NULL::VARIANT, 1::VARIANT])), list_unique([NULL::VARIANT, 1::VARIANT, NULL::VARIANT, 1::VARIANT]);
+----
+1	1
+
+# a VARIANT null inside a value
+query II
+SELECT v, variant_typeof(v) FROM (SELECT unnest(list_distinct(['null'::JSON::VARIANT, 'null'::JSON::VARIANT, {'a': NULL}::VARIANT, {'a': NULL}::VARIANT, [NULL::INTEGER]::VARIANT, [NULL::INTEGER]::VARIANT, {'a': NULL::INTEGER}::VARIANT])) AS v) ORDER BY v::VARCHAR;
+----
+[NULL]	ARRAY(1)
+{'a': NULL}	OBJECT(a)
+
+query I
+SELECT v FROM (SELECT unnest(list_distinct(['2024-01-01'::DATE::VARIANT, '2024-01-01'::DATE::VARIANT, '2024-01-01'::VARIANT, 'ab'::BLOB::VARIANT, 'ab'::BLOB::VARIANT, 'ab'::VARIANT, '00000000-0000-0000-0000-000000000001'::UUID::VARIANT, INTERVAL 1 DAY::VARIANT, INTERVAL 1 DAY::VARIANT, 12345678901234567890::HUGEINT::VARIANT])) AS v) ORDER BY v::VARCHAR;
+----
+00000000-0000-0000-0000-000000000001
+1 day
+12345678901234567890
+2024-01-01
+2024-01-01
+ab
+ab
+
+query III
+SELECT i, list_unique(l), len(list_distinct(l)) FROM (SELECT i, list((j % 3)::VARIANT) AS l FROM range(5) r(i), range(10) s(j) WHERE j < i * 2 GROUP BY i) ORDER BY i;
+----
+1	2	2
+2	3	3
+3	3	3
+4	3	3
+
+query II
+SELECT list_unique(l), len(list_distinct(l)) FROM (SELECT [x::VARIANT, (x::VARCHAR)::VARIANT, x::VARIANT] AS l FROM range(3) t(x)) ORDER BY 2, 1;
+----
+2	2
+2	2
+2	2
+
+# a STRUCT holding a VARIANT
+query I
+SELECT x FROM (SELECT unnest(list_distinct([{'x': 1::VARIANT}, {'x': 1::VARIANT}, {'x': 'a'::VARIANT}, {'x': 1::BIGINT::VARIANT}, NULL])) AS x) ORDER BY x::VARCHAR, variant_typeof(x.x);
+----
+{'x': 1}
+{'x': 1}
+{'x': a}
+
+# lists of VARIANT, compared element by element
+query I
+SELECT list_unique([[1::VARIANT, 'a'::VARIANT], [1::VARIANT, 'a'::VARIANT], ['a'::VARIANT, 1::VARIANT], [NULL::VARIANT], [NULL::VARIANT]]);
+----
+3
+
+query I
+SELECT list_unique([(-0.0)::FLOAT::VARIANT, 0.0::FLOAT::VARIANT, 'nan'::FLOAT::VARIANT, 0.0::DOUBLE::VARIANT]);
+----
+3
+
+query I
+SELECT list_unique([INTERVAL 1 MONTH::VARIANT, INTERVAL 30 DAY::VARIANT]);
+----
+2
+
+# a long list, deduplicated through a hash set
+query II
+SELECT len(list_distinct(l)), list_unique(l) FROM (SELECT list(CASE WHEN i % 3 = 0 THEN i::VARIANT WHEN i % 3 = 1 THEN (i % 7)::VARCHAR::VARIANT ELSE [i % 5]::VARIANT END) AS l FROM range(3000) r(i));
+----
+1012	1012
+
+query II
+SELECT list_distinct(['x'::VARIANT, 'x'::VARIANT]::VARIANT[2]), list_unique(['x'::VARIANT, 'y'::VARIANT]::VARIANT[2]);
+----
+[x]	2

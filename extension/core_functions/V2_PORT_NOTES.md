@@ -50,7 +50,7 @@ list_unique (with their aliases) are in `scalar/list/list_distinct.cpp`, and `^@
 | Robinho-MR/duckdb#654 | `function_bind_create_collation_key` and the `bound_expression` / `bound_expression_executor` handles (C++ `FunctionBindInput::CreateCollationKey`, `BoundExpression`, `BoundExpressionExecutor`): the key the engine sorts a type by (default_collation, NOCASE/ICU, INTERVAL normalization, nested types), run on windows of a vector without copying. A deserialized plan creates the key again under the settings in effect; V2 has no unbind hook for SQL export | list_sort, list_reverse_sort, list_grade_up. Equal elements keep their order through an explicit position tie-break for all three (core's Sort keeps it only while a list's elements fit one vector; Robinho-MR/duckdb#655) |
 | bound aggregate PR (number pending) | `function_bind_create_aggregate` and `bound_expression_executor_execute_aggregate` (C++ `FunctionBindInput::CreateAggregate`, `BoundExpressionExecutor::ExecuteAggregate` / `ExecuteAggregateOverLists`): a catalog aggregate bound by name over inputs of given types and the constant arguments of the call, run over groups of rows; the engine owns the states, updates them in vectorized batches and destroys them | list_aggregate (+ array_aggregate, list_aggr, array_aggr, aggregate) |
 | filter-prune bridge PR (number pending) | No new C symbol: a scalar function with a BOOLEAN return type and a stats callback also prunes filters (row groups, the whole scan) from the result statistics the callback derives, when the call cannot fail | `^@` (+ starts_with) |
-| Robinho-MR/duckdb#544 with the vector_copy PR | No new API: elements compared by value (fixed-size types, NaN = NaN, -0.0 = 0.0), by bytes (VARCHAR, BLOB) or by `SortKeyEncoder` key, gathered with `Vector::CopyFrom` | list_distinct (+ array_distinct), list_unique (+ array_unique) |
+| Robinho-MR/duckdb#544 with the vector_copy PR | No new API: elements compared by value (fixed-size types, NaN = NaN, -0.0 = 0.0), by bytes (VARCHAR, BLOB), by `SortKeyEncoder` key, or for types holding a VARIANT by a key built from their values (`value_key.cpp`), gathered with `Vector::CopyFrom` | list_distinct (+ array_distinct), list_unique (+ array_unique) |
 
 Splits: `avg.cpp` (with `favg`), `sum.cpp` (with `kahan_sum`) and `sum_helpers.hpp` are back in the extension as on
 main. Files split by the first pass so that portable code stays in the extension: `math/numeric.cpp`,
@@ -117,6 +117,9 @@ Each row lists the blocker that is left; a function can have several.
   implementation (e.g. instr loses its ASCII fast path).
 - **list_distinct** returns the distinct elements in the order of their first occurrence, deterministic where
   core's order was unspecified. Results that relied on core's order change.
+- **list_distinct over VARIANT** compares values through `Value::VariantToValue`, which gives object fields sorted
+  by key: objects that differ only in their field order are one value, where core's sort key of the storage keeps
+  them apart. `SortKeyEncoder` has no VARIANT case.
 - **`^@`** proves its prefix from string bounds that may be truncated, so it compares only the stored bytes: a prefix
   longer than an exact bound prunes less than core, which knows the bound is exact.
 - **Aliases** are registered as separate functions, marked with `SetAliasOf`. V2 functions default to fallible, and

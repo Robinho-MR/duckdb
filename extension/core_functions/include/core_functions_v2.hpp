@@ -14,6 +14,7 @@
 
 #include <functional>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace duckdb {
@@ -55,6 +56,15 @@ private:
 	std::optional<cxx::Vector> copy;
 	std::reference_wrapper<const cxx::Vector> vector;
 };
+
+//! Whether a type is or holds a VARIANT, which `cxx::SortKeyEncoder` does not support
+bool ContainsVariant(const cxx::LogicalType &type);
+
+//! Appends a comparison key of `value` to `out`, for types without a sort key such as VARIANT. Equal values give equal
+//! keys; the stored type of every part is in the key, so values of different types never compare equal. FLOAT and
+//! DOUBLE compare as the engine's sort key does: -0.0 equals 0.0 and NaN equals NaN. A NULL is a key of its own. The
+//! fields of a VARIANT object compare in key order, so objects that differ only in their field order are equal.
+void AppendValueKey(const cxx::Value &value, std::string &out);
 
 //! list_transform, list_filter and list_reduce, with their aliases
 void RegisterListLambdaFunctions(cxx::Extension &extension, cxx::Factory &factory);
