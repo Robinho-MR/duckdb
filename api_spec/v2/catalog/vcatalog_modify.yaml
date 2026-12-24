@@ -458,6 +458,39 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_set_operator_prefix:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-24"]
+    description: |
+      Sets the prefix of the names of the operators that modify the tables of the vcatalog, as `EXPLAIN` and the
+      profiler show them. With the prefix `PG`, an `INSERT` runs as `PG_INSERT`, a `CREATE TABLE ... AS` as
+      `PG_CREATE_TABLE_AS`, an `UPDATE` as `PG_UPDATE` and a `DELETE` as `PG_DELETE`. Without a prefix they are named
+      `INSERT`, `CREATE_TABLE_AS`, `UPDATE` and `DELETE`.
+
+      The prefix only names the operators: it may be set on a vcatalog without modify callbacks, where it has no effect.
+      Calling this again replaces the previous prefix.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the prefix of.
+      prefix:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The prefix. Borrowed and copied. It must not be empty and may contain only upper-case ASCII
+          letters, digits and underscores.
+      prefix_length:
+        type: idx
+        description: The length of `prefix` in bytes. `prefix` need not be null-terminated, and may be NULL only when
+          this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, including a prefix that is empty or contains another character, receives an
+          opaque info handle the caller must destroy via `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Table Builder
   #---------------------------------------------------------------------------------------------------------------------
