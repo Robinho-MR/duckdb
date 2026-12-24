@@ -23857,7 +23857,8 @@ typedef struct _duckdb_v2_vcatalog_view_create_info {
 
 /*!
  * A borrowed opaque handle to what dropping a schema, a table and a view have in common, received by every drop
- * callback, and valid only for the duration of that call. It tells whether the drop cascades.
+ * callback, and valid only for the duration of that call. It tells whether the drop cascades, and which kind of entry
+ * the statement names.
  */
 typedef struct _duckdb_v2_vcatalog_entry_drop_info {
 	void *internal_ptr;
@@ -24409,6 +24410,36 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_view_create_callback(
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_view_drop_callback(
     duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_view_drop_callback_fn callback,
     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets whether the table and view drop callbacks check the kind of entry a statement names themselves, so that the
+ * backing store decides, with its own error messages, what dropping an entry of the other kind does.
+ *
+ * By default, DuckDB refuses `DROP VIEW` of a table and `DROP TABLE` of a view, and `CREATE OR REPLACE VIEW` over a
+ * table and `CREATE OR REPLACE TABLE` over a view, before any callback sees them.
+ *
+ * With validation by the callbacks, DuckDB invokes the drop callback of the kind of the entry it found, the table drop
+ * callback for a table and the view drop callback for a view, also when the statement names the other kind.
+ * `duckdb_v2_vcatalog_entry_drop_get_requested_kind()` reports the kind the statement names. The callback must then
+ * drop the entry only as the backing store would for that kind, for instance by sending it a `DROP` of the requested
+ * kind, or refuse. For `CREATE OR REPLACE`, the create callback runs once the drop callback has returned. DuckDB still
+ * resolves the entry and `IF EXISTS`: a statement naming a missing entry is resolved as without validation. Schemas and
+ * the other kinds of entry keep their checks.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set validation for.
+ * @param validates Whether the table and view drop callbacks check the kind of entry the statement names.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_validates_drop_kinds(duckdb_v2_vcatalog_handle vcatalog,
+                                                                         bool validates,
+                                                                         duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -26031,6 +26062,27 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_view_create_set_entry(duckdb_v2_
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_drop_is_cascade(duckdb_v2_vcatalog_entry_drop_info_handle info,
                                                                       bool *cascade, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the kind of entry the statement names: `VCATALOG_ENTRY_KIND_TABLE` for `DROP TABLE` and `CREATE OR REPLACE
+ * TABLE`, `VCATALOG_ENTRY_KIND_VIEW` for `DROP VIEW` and `CREATE OR REPLACE VIEW`. It differs from the kind of the
+ * entry to drop only with `duckdb_v2_vcatalog_set_validates_drop_kinds()`. Fails for the drop of an entry that is
+ * neither a table nor a view, such as a schema.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The drop info handle.
+ * @param kind Receives the kind of entry the statement names. Left untouched on failure.
+ * @param err Optional. On failure, including the drop of an entry that is neither a table nor a view, receives an
+ * opaque info handle the caller must destroy via `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_entry_drop_get_requested_kind(duckdb_v2_vcatalog_entry_drop_info_handle info,
+                                                 DUCKDB_V2_VCATALOG_ENTRY_KIND *kind, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE

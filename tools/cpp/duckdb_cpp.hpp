@@ -8739,6 +8739,9 @@ public:
 protected:
 	VirtualCatalogDropInput(void *info, void *transaction, void *context);
 
+	//! Whether the statement names a view rather than a table. Fails for the drop of a schema.
+	auto RequestsView() const -> bool;
+
 private:
 	void *info;
 };
@@ -8789,6 +8792,14 @@ public:
 		user_data = detail::UserData(ptr, detail::TypedDelete<T>);
 		return *this;
 	}
+
+	/// Sets whether `VirtualSchemaEntry::DropTable` and `DropView` check the kind of entry a statement names
+	/// themselves. By default, DuckDB refuses `DROP VIEW` of a table, `DROP TABLE` of a view, and `CREATE OR REPLACE`
+	/// of one kind over the other before they see it. With validation, DuckDB calls the function of the kind of the
+	/// entry it found, and `GetRequestedKind` of its input tells the kind the statement names: the function must drop
+	/// the entry as the backing store does for that kind, or refuse. Missing entries and `IF EXISTS` are still
+	/// resolved by DuckDB.
+	auto SetValidatesDropKinds(bool validates) & -> VirtualCatalog &;
 
 private:
 	using AttachFunction = std::unique_ptr<VirtualDatabase> (*)(AttachInput &input);
@@ -9120,6 +9131,14 @@ public:
 	class TableDropInput final : public VirtualCatalogDropInput {
 		friend struct detail::VirtualCatalogAccess;
 
+	public:
+		/// The kinds of entry a statement can name.
+		enum class Kind : uint8_t { TABLE, VIEW };
+
+		/// The kind of entry the statement names: `VIEW` for `DROP VIEW` or `CREATE OR REPLACE VIEW` of the table,
+		/// which only a virtual catalog set up with `VirtualCatalog::SetValidatesDropKinds` receives.
+		auto GetRequestedKind() const -> Kind;
+
 	private:
 		TableDropInput(void *info, void *transaction, void *context)
 		    : VirtualCatalogDropInput(info, transaction, context) {
@@ -9129,6 +9148,14 @@ public:
 	/// What `DropView` works with. Borrowed, valid only for the call.
 	class ViewDropInput final : public VirtualCatalogDropInput {
 		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The kinds of entry a statement can name.
+		enum class Kind : uint8_t { TABLE, VIEW };
+
+		/// The kind of entry the statement names: `TABLE` for `DROP TABLE` or `CREATE OR REPLACE TABLE` of the view,
+		/// which only a virtual catalog set up with `VirtualCatalog::SetValidatesDropKinds` receives.
+		auto GetRequestedKind() const -> Kind;
 
 	private:
 		ViewDropInput(void *info, void *transaction, void *context)
