@@ -19795,6 +19795,14 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_exec_callback(
  * The callback can also run during execution, and concurrently: parallel scan threads call it to prune row groups by a
  * table filter on the function. It must not modify state it shares with other calls without synchronizing.
  *
+ * For a function declared to return BOOLEAN, the result statistics also decide whether a filter on the call can skip a
+ * row group, or the whole scan, without evaluating it: result statistics that allow only `false`, only `true` or only
+ * NULL, and say whether NULL can occur, let the engine prune. The statistics must therefore be a sound superset of
+ * every result the call can give for arguments within the argument statistics. Statistics that leave the result
+ * unknown, or that allow no value at all, never prune. Only a call that cannot fail is pruned, also by a filter on a
+ * single column: functions are fallible by default, see `FUNCTION_PROPERTY_FALLIBILITY`, and a call site declared
+ * fallible is not pruned either.
+ *
  * history:
  * - unstable: v2.0.0
  *
