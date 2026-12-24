@@ -88,6 +88,8 @@ struct MemObserved {
 	std::vector<std::string> dropped_indexes;
 	//! Whether the connection was connected to the database "mem" when its last query ended
 	bool connected_at_query_end = false;
+	//! Whether the statement of the last table or view drop named a view
+	bool last_drop_requested_view = false;
 };
 MemObserved observed;
 
@@ -543,6 +545,10 @@ VirtualViewEntry &MemSchema::CreateView(ViewCreateInput &input) {
 }
 
 void MemSchema::DropTable(VirtualTableEntry &table, TableDropInput &input) {
+	observed.last_drop_requested_view = input.GetRequestedKind() == TableDropInput::Kind::VIEW;
+	if (observed.last_drop_requested_view) {
+		throw InvalidInputException("mem: " + std::string(table.GetName()) + " is not a view");
+	}
 	if (input.IsCascade()) {
 		observed.cascade_drops++;
 	}
@@ -551,7 +557,11 @@ void MemSchema::DropTable(VirtualTableEntry &table, TableDropInput &input) {
 	tables.erase(entry);
 }
 
-void MemSchema::DropView(VirtualViewEntry &view, ViewDropInput &) {
+void MemSchema::DropView(VirtualViewEntry &view, ViewDropInput &input) {
+	observed.last_drop_requested_view = input.GetRequestedKind() == ViewDropInput::Kind::VIEW;
+	if (!observed.last_drop_requested_view) {
+		throw InvalidInputException("mem: " + std::string(view.GetName()) + " is not a table");
+	}
 	auto entry = views.find(std::string(view.GetName()));
 	mem.dropped_entries.push_back(std::move(entry->second));
 	views.erase(entry);
@@ -725,12 +735,15 @@ void MemSchema::DropIndex(VirtualIndexEntry &index, IndexDropInput &) {
 	indexes.erase(entry);
 }
 
-void RegisterMem(Connection &conn, bool validates_alterations = false) {
+void RegisterMem(Connection &conn, bool validates_alterations = false, bool validates_drop_kinds = false) {
 	observed = MemObserved();
 	auto catalog = VirtualCatalog::Create<MemDatabase>(conn.GetFactory(), "vmem");
 	catalog.SetUserData<MemUserData>(MemUserData {"shared"});
 	if (validates_alterations) {
 		catalog.SetValidatesAlterations(true);
+	}
+	if (validates_drop_kinds) {
+		catalog.SetValidatesDropKinds(true);
 	}
 	conn.Register(catalog);
 }
@@ -1241,9 +1254,41 @@ TEST_CASE("Stable C++API: virtual catalog DDL", "[cpp_api][cpp_api_vcatalog]") {
 		REQUIRE(QueryBigint(conn, "SELECT sum(thrice)::BIGINT FROM mem.main.tripled") == 99);
 
 		conn.Execute("DROP VIEW mem.main.tripled").Drain();
+		REQUIRE(observed.last_drop_requested_view);
 		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM mem.main.tripled").Drain(),
 		                    Catch::Matchers::Contains("does not exist"));
 	}
+}
+
+TEST_CASE("Stable C++API: virtual catalog drop functions that validate drop kinds", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn, false, true);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem)").Drain();
+	conn.Execute("CREATE TABLE mem.main.made (i INTEGER)").Drain();
+	conn.Execute("CREATE VIEW mem.main.answer AS SELECT 42 AS i").Drain();
+
+	// A drop of the other kind reaches the function of the entry's kind, which refuses it
+	REQUIRE_THROWS_WITH(conn.Execute("DROP VIEW mem.main.made").Drain(),
+	                    Catch::Matchers::Contains("made is not a view"));
+	REQUIRE(observed.last_drop_requested_view);
+	REQUIRE_THROWS_WITH(conn.Execute("DROP TABLE mem.main.answer").Drain(),
+	                    Catch::Matchers::Contains("answer is not a table"));
+	REQUIRE_FALSE(observed.last_drop_requested_view);
+	REQUIRE_THROWS_WITH(conn.Execute("CREATE OR REPLACE VIEW mem.main.made AS SELECT 1").Drain(),
+	                    Catch::Matchers::Contains("made is not a view"));
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.main.made") == 0);
+
+	// A missing entry is still resolved by DuckDB
+	REQUIRE_THROWS_WITH(conn.Execute("DROP VIEW mem.main.missing").Drain(),
+	                    Catch::Matchers::Contains("does not exist"));
+	conn.Execute("DROP TABLE IF EXISTS mem.main.missing").Drain();
+
+	// A drop of the entry's own kind is unchanged
+	conn.Execute("DROP TABLE mem.main.made").Drain();
+	REQUIRE_FALSE(observed.last_drop_requested_view);
+	conn.Execute("DROP VIEW mem.main.answer").Drain();
+	REQUIRE(observed.last_drop_requested_view);
 }
 
 TEST_CASE("Stable C++API: virtual catalog alters tables", "[cpp_api][cpp_api_vcatalog]") {

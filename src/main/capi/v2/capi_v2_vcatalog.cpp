@@ -128,6 +128,8 @@ struct CV2VCatalogDefinition {
 	bool validates_alterations = false;
 	duckdb_v2_vcatalog_view_create_callback_fn view_create_cb = nullptr;
 	duckdb_v2_vcatalog_view_drop_callback_fn view_drop_cb = nullptr;
+	//! Whether the table and view drop callbacks check the kind of entry a statement names
+	bool validates_drop_kinds = false;
 	duckdb_v2_vcatalog_table_modify_begin_callback_fn modify_begin_cb = nullptr;
 	duckdb_v2_vcatalog_table_modify_sink_callback_fn modify_sink_cb = nullptr;
 	duckdb_v2_vcatalog_table_modify_finalize_callback_fn modify_finalize_cb = nullptr;
@@ -845,6 +847,9 @@ private:
 
 	//! Drops an entry the find callbacks handed out, through the drop callback of its kind.
 	void DropEntry(CatalogTransaction transaction, CatalogEntry &entry, bool cascade);
+	//! As above, for a statement naming the kind `requested_type`, which differs from the kind of the entry only for
+	//! a vcatalog whose callbacks validate drop kinds
+	void DropEntry(CatalogTransaction transaction, CatalogEntry &entry, bool cascade, CatalogType requested_type);
 	//! Resolves a create finding `existing` under its name: throws unless the statement provides for it, and returns
 	//! whether to go on creating, having dropped the existing entry, rather than to keep it.
 	bool ReplaceExisting(CatalogTransaction transaction, CatalogEntry &existing, CatalogType type,
@@ -2144,12 +2149,14 @@ static auto Convert(CV2VCatalogViewCreateInfo *info) -> duckdb_v2_vcatalog_view_
 //! Backs the drop info handle every drop callback receives: what dropping a schema, a table and a view have in common.
 class CV2VCatalogEntryDropInfo {
 public:
-	CV2VCatalogEntryDropInfo(CV2VCatalogTransaction &transaction, bool cascade)
-	    : transaction(transaction), cascade(cascade) {
+	CV2VCatalogEntryDropInfo(CV2VCatalogTransaction &transaction, bool cascade, CatalogType requested_type)
+	    : transaction(transaction), cascade(cascade), requested_type(requested_type) {
 	}
 
 	CV2VCatalogTransaction &transaction;
 	const bool cascade;
+	//! The kind of entry the statement names
+	const CatalogType requested_type;
 };
 
 static auto Convert(duckdb_v2_vcatalog_entry_drop_info_handle info) -> CV2VCatalogEntryDropInfo * {
@@ -2227,7 +2234,12 @@ static auto Convert(CV2VCatalogMacroCreateInfo *info) -> duckdb_v2_vcatalog_macr
 }
 
 void CV2VirtualCatalog::DropEntry(CatalogTransaction transaction, CatalogEntry &entry, bool cascade) {
-	CV2VCatalogEntryDropInfo info(GetTransaction(transaction), cascade);
+	DropEntry(transaction, entry, cascade, entry.type);
+}
+
+void CV2VirtualCatalog::DropEntry(CatalogTransaction transaction, CatalogEntry &entry, bool cascade,
+                                  CatalogType requested_type) {
+	CV2VCatalogEntryDropInfo info(GetTransaction(transaction), cascade, requested_type);
 	auto check = [&](auto drop_cb, const char *what) {
 		if (!drop_cb) {
 			throw NotImplementedException("Dropping %s is not supported in %s databases", what, definition.name);
@@ -2304,11 +2316,12 @@ bool CV2VirtualCatalog::ReplaceExisting(CatalogTransaction transaction, CatalogE
 	case OnCreateConflict::IGNORE_ON_CONFLICT:
 		return false;
 	case OnCreateConflict::REPLACE_ON_CONFLICT:
-		if (existing.type != type) {
+		if (existing.type != type &&
+		    !(definition.validates_drop_kinds && IsTableOrView(existing.type) && IsTableOrView(type))) {
 			throw CatalogException("Existing object %s is of type %s, trying to replace with type %s", existing.name,
 			                       CatalogTypeToString(existing.type), CatalogTypeToString(type));
 		}
-		DropEntry(transaction, existing, false);
+		DropEntry(transaction, existing, false, type);
 		return true;
 	default:
 		throw CatalogException::EntryAlreadyExists(type, existing.name);
@@ -2424,11 +2437,11 @@ void CV2VirtualCatalog::DropTableOrView(ClientContext &context, CV2VCatalogSchem
 		}
 		throw CatalogException::MissingEntry(info.type, name, string());
 	}
-	if (entry->type != info.type) {
+	if (entry->type != info.type && !definition.validates_drop_kinds) {
 		throw CatalogException("Existing object %s is of type %s, trying to drop type %s", name,
 		                       CatalogTypeToString(entry->type), CatalogTypeToString(info.type));
 	}
-	DropEntry(transaction, *entry, info.cascade);
+	DropEntry(transaction, *entry, info.cascade, info.type);
 }
 
 optional_ptr<CatalogEntry> CV2VirtualCatalog::CreateMacro(CatalogTransaction transaction, CV2VCatalogSchema &schema,
@@ -6266,6 +6279,12 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_view_drop_callback(duckdb_v2_vcatalog_han
 	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.view_drop_cb = callback; });
 }
 
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_validates_drop_kinds(duckdb_v2_vcatalog_handle vcatalog, bool validates,
+                                                            duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err, [&]() { Convert(vcatalog)->definition.validates_drop_kinds = validates; });
+}
+
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_type_find_callback(duckdb_v2_vcatalog_handle vcatalog,
                                                           duckdb_v2_vcatalog_type_find_callback_fn callback,
                                                           duckdb_v2_error_info_handle *err) {
@@ -6503,6 +6522,25 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_drop_is_cascade(duckdb_v2_vcatalog_entr
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(cascade);
 	return WithErrorHandler(err, [&]() { *cascade = Convert(info)->cascade; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_drop_get_requested_kind(duckdb_v2_vcatalog_entry_drop_info_handle info,
+                                                                 DUCKDB_V2_VCATALOG_ENTRY_KIND *kind,
+                                                                 duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(kind);
+	return WithErrorHandler(err, [&]() {
+		switch (Convert(info)->requested_type) {
+		case duckdb::CatalogType::TABLE_ENTRY:
+			*kind = DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE;
+			break;
+		case duckdb::CatalogType::VIEW_ENTRY:
+			*kind = DUCKDB_V2_VCATALOG_ENTRY_KIND_VIEW;
+			break;
+		default:
+			throw duckdb::InvalidInputException("The drop is neither of a table nor of a view.");
+		}
+	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_connection_register_vcatalog(duckdb_v2_connection_handle conn,
