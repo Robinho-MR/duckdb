@@ -16,12 +16,16 @@ namespace {
 using namespace duckdb::cxx;
 
 LogicalType ListOf(Factory &factory, const LogicalType &child) {
-	return factory.CreateType(LogicalTypeId::LIST, {TypeParam(Value::Create(factory, child))});
+	std::vector<TypeParam> params;
+	params.emplace_back(Value::Create(factory, child));
+	return factory.CreateType(LogicalTypeId::LIST, params);
 }
 
 LogicalType MapOf(Factory &factory, const LogicalType &key, const LogicalType &value) {
-	return factory.CreateType(LogicalTypeId::MAP,
-	                          {TypeParam(Value::Create(factory, key)), TypeParam(Value::Create(factory, value))});
+	std::vector<TypeParam> params;
+	params.emplace_back(Value::Create(factory, key));
+	params.emplace_back(Value::Create(factory, value));
+	return factory.CreateType(LogicalTypeId::MAP, params);
 }
 
 // The argument types the callbacks of the last call saw
@@ -57,7 +61,7 @@ void ConstantExec(ScalarFunction::ExecInput &input) {
 	}
 }
 
-std::string ResultType(QueryResult result) {
+std::string FirstColumnType(QueryResult result) {
 	return result.GetSchema().GetFieldType(0).ToText();
 }
 
@@ -178,17 +182,18 @@ TEST_CASE("Stable C++API: a scalar template is bound to the common type of its a
 	conn.Register(function);
 
 	// T is promoted from INTEGER and DECIMAL(3,1), and both arguments are cast to it
-	REQUIRE(ResultType(conn.Execute("SELECT cpp_tmpl_with(1::INTEGER, [2.5::DECIMAL(3,1)])")) == "DECIMAL(11,1)[]");
+	REQUIRE(FirstColumnType(conn.Execute("SELECT cpp_tmpl_with(1::INTEGER, [2.5::DECIMAL(3,1)])")) ==
+	        "DECIMAL(11,1)[]");
 	REQUIRE(bind_types == std::vector<std::string> {"DECIMAL(11,1)", "DECIMAL(11,1)[]"});
 	REQUIRE(exec_types == std::vector<std::string> {"DECIMAL(11,1)", "DECIMAL(11,1)[]"});
 
 	// an ARRAY argument of a LIST(T) parameter is cast to a LIST
-	REQUIRE(ResultType(conn.Execute("SELECT cpp_tmpl_with(1::INTEGER, [1, 2, 3]::INTEGER[3])")) == "INTEGER[]");
+	REQUIRE(FirstColumnType(conn.Execute("SELECT cpp_tmpl_with(1::INTEGER, [1, 2, 3]::INTEGER[3])")) == "INTEGER[]");
 	REQUIRE(bind_types == std::vector<std::string> {"INTEGER", "INTEGER[]"});
 	REQUIRE(exec_types == std::vector<std::string> {"INTEGER", "INTEGER[]"});
 
 	// a column, so that the call is not folded
-	REQUIRE(ResultType(conn.Execute("SELECT cpp_tmpl_with(i, [1::BIGINT]) FROM range(3) t(i)")) == "BIGINT[]");
+	REQUIRE(FirstColumnType(conn.Execute("SELECT cpp_tmpl_with(i, [1::BIGINT]) FROM range(3) t(i)")) == "BIGINT[]");
 
 	// the binder names the template and the chain of types it inferred
 	REQUIRE_THROWS_WITH(conn.Execute("SELECT cpp_tmpl_with([1]::INTEGER[], [1]::INTEGER[])"),
@@ -199,13 +204,13 @@ TEST_CASE("Stable C++API: a scalar template is bound to the common type of its a
 	                       HasErrorCode(DUCKDB_V2_ERROR_QUERY_BINDER));
 
 	// an untyped NULL folds the call to NULL, as for every function with the default NULL handling
-	REQUIRE(ResultType(conn.Execute("SELECT cpp_tmpl_with(NULL, [1])")) != "T[]");
+	REQUIRE(FirstColumnType(conn.Execute("SELECT cpp_tmpl_with(NULL, [1])")) != "T[]");
 	// a NULL element does not determine T
-	REQUIRE(ResultType(conn.Execute("SELECT cpp_tmpl_with(i, [NULL]) FROM range(1) t(i)")) == "BIGINT[]");
+	REQUIRE(FirstColumnType(conn.Execute("SELECT cpp_tmpl_with(i, [NULL]) FROM range(1) t(i)")) == "BIGINT[]");
 
 	// a prepared statement parameter is typed by the other occurrence, and the call rebinds at EXECUTE
 	conn.Execute("PREPARE p AS SELECT cpp_tmpl_with(?, [1.5])").Drain();
-	auto prepared_type = ResultType(conn.Execute("EXECUTE p(2)"));
+	auto prepared_type = FirstColumnType(conn.Execute("EXECUTE p(2)"));
 	REQUIRE(prepared_type.rfind("DECIMAL", 0) == 0);
 	REQUIRE(bind_types.size() == 2);
 	REQUIRE(bind_types[1] == bind_types[0] + "[]");
@@ -223,7 +228,7 @@ TEST_CASE("Stable C++API: nested templates and several templates", "[cpp_api]") 
 	auto flatten = MakeRecorder(factory, "cpp_tmpl_flatten");
 	flatten.GetSignature().AddParameter("xss", ListOf(factory, ListOf(factory, t))).SetReturnType(ListOf(factory, t));
 	conn.Register(flatten);
-	REQUIRE(ResultType(conn.Execute("SELECT cpp_tmpl_flatten([[1], [2, 3]])")) == "INTEGER[]");
+	REQUIRE(FirstColumnType(conn.Execute("SELECT cpp_tmpl_flatten([[1], [2, 3]])")) == "INTEGER[]");
 	REQUIRE(bind_types == std::vector<std::string> {"INTEGER[][]"});
 
 	// MAP(K, V) -> LIST(V); the names compare case-insensitively
@@ -232,14 +237,14 @@ TEST_CASE("Stable C++API: nested templates and several templates", "[cpp_api]") 
 	    .AddParameter("m", MapOf(factory, k, v))
 	    .SetReturnType(ListOf(factory, factory.CreateTemplateType("v")));
 	conn.Register(values);
-	REQUIRE(ResultType(conn.Execute("SELECT cpp_tmpl_values(MAP {'a': 1.5})")) == "DECIMAL(2,1)[]");
+	REQUIRE(FirstColumnType(conn.Execute("SELECT cpp_tmpl_values(MAP {'a': 1.5})")) == "DECIMAL(2,1)[]");
 	REQUIRE(bind_types == std::vector<std::string> {"MAP(VARCHAR, DECIMAL(2,1))"});
 
 	// MAP(K, V) and K -> V, as map_extract_value: the key argument is cast to the key type
 	auto extract = MakeRecorder(factory, "cpp_tmpl_extract");
 	extract.GetSignature().AddParameter("m", MapOf(factory, k, v)).AddParameter("key", k).SetReturnType(v);
 	conn.Register(extract);
-	REQUIRE(ResultType(conn.Execute("SELECT cpp_tmpl_extract(MAP {1::BIGINT: 'x'}, 1::INTEGER)")) == "VARCHAR");
+	REQUIRE(FirstColumnType(conn.Execute("SELECT cpp_tmpl_extract(MAP {1::BIGINT: 'x'}, 1::INTEGER)")) == "VARCHAR");
 	REQUIRE(bind_types == std::vector<std::string> {"MAP(BIGINT, VARCHAR)", "BIGINT"});
 	REQUIRE(exec_types == std::vector<std::string> {"MAP(BIGINT, VARCHAR)", "BIGINT"});
 }
@@ -254,7 +259,7 @@ TEST_CASE("Stable C++API: a variadic template", "[cpp_api]") {
 	auto pick = MakeRecorder(factory, "cpp_tmpl_pick");
 	pick.GetSignature().AddArgs("args", t).SetReturnType(t);
 	conn.Register(pick);
-	REQUIRE(ResultType(conn.Execute("SELECT cpp_tmpl_pick(1::INTEGER, 2::BIGINT, 3::SMALLINT)")) == "BIGINT");
+	REQUIRE(FirstColumnType(conn.Execute("SELECT cpp_tmpl_pick(1::INTEGER, 2::BIGINT, 3::SMALLINT)")) == "BIGINT");
 	REQUIRE(bind_types == std::vector<std::string> {"BIGINT", "BIGINT", "BIGINT"});
 	REQUIRE(exec_types == std::vector<std::string> {"BIGINT", "BIGINT", "BIGINT"});
 
@@ -376,7 +381,9 @@ TEST_CASE("Stable C++API: template signatures that a call cannot determine are r
 	{
 		auto function = ScalarFunction::Create(factory);
 		function.SetName("cpp_tmpl_struct").SetExecCallback(ConstantExec<1>);
-		auto struct_type = factory.CreateType(LogicalTypeId::STRUCT, {TypeParam("a", Value::Create(factory, t))});
+		std::vector<TypeParam> fields;
+		fields.emplace_back("a", Value::Create(factory, t));
+		auto struct_type = factory.CreateType(LogicalTypeId::STRUCT, fields);
 		function.GetSignature().AddParameter("s", struct_type).SetReturnType(integer);
 		REQUIRE_THROWS_WITH(conn.Register(function), Catch::Contains("nests a template in another type"));
 	}
