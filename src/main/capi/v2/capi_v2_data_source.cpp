@@ -543,21 +543,28 @@ static auto CV2TableOfferFilters(ClientContext &context, const CV2DataSourceBind
 	const auto &scan = *bind_data.scan;
 	const auto &file_input = TableFunctionFileInitInput::Get(input);
 	auto filters = CV2TableFilters(input);
-	if (file_input.expression_map) {
-		// the predicate on a converted column is written against the converted values, not those of the file
-		vector<CV2TableFilter> on_file_columns;
-		for (auto &entry : filters) {
-			bool converted = false;
-			for (auto column : entry.inputs) {
-				converted = converted || file_input.expression_map->find(ProjectionIndex(column)) !=
-				                             file_input.expression_map->end();
-			}
-			if (!converted) {
-				on_file_columns.push_back(entry);
-			}
+	//! The conversion of the column at a position of the scan, if the function produces it in the type of its file
+	auto conversion = [&](idx_t column) -> optional_ptr<const BaseFileReaderExpression> {
+		if (!file_input.expression_map) {
+			return nullptr;
 		}
-		filters = std::move(on_file_columns);
+		auto entry = file_input.expression_map->find(ProjectionIndex(column));
+		return entry == file_input.expression_map->end() ? nullptr : &entry->second;
+	};
+	// the predicate on a converted column is written against the converted values: it is offered with the conversion
+	// applied to the values of the file, which needs a conversion of that column alone
+	vector<CV2TableFilter> offered;
+	for (auto &entry : filters) {
+		bool single_input = true;
+		for (auto column : entry.inputs) {
+			auto converted = conversion(column);
+			single_input = single_input && (!converted || converted->column_indexes.size() == 1);
+		}
+		if (single_input) {
+			offered.push_back(entry);
+		}
 	}
+	filters = std::move(offered);
 	if (filters.empty()) {
 		return;
 	}
@@ -577,8 +584,26 @@ static auto CV2TableOfferFilters(ClientContext &context, const CV2DataSourceBind
 					throw InternalException("Multi-column filter reference is out of range");
 				}
 				const auto column = entry.inputs.size() == 1 ? entry.inputs[0] : entry.inputs[index];
-				child = make_uniq<BoundColumnRefExpression>(child->GetAlias(), child->GetReturnType(),
-				                                            ColumnBinding(TableIndex(0), ProjectionIndex(column)));
+				auto converted = conversion(column);
+				if (!converted) {
+					child = make_uniq<BoundColumnRefExpression>(child->GetAlias(), child->GetReturnType(),
+					                                            ColumnBinding(TableIndex(0), ProjectionIndex(column)));
+					return;
+				}
+				// the conversion reads the column in the type of the file
+				auto value = converted->expression->Copy();
+				ExpressionIterator::EnumerateExpression(value, [&](unique_ptr<Expression> &file_value) {
+					if (file_value->GetExpressionClass() != ExpressionClass::BOUND_REF) {
+						return;
+					}
+					if (file_value->Cast<BoundReferenceExpression>().Index() != 0) {
+						throw InternalException("Conversion of a single column reads another column");
+					}
+					file_value =
+					    make_uniq<BoundColumnRefExpression>(file_value->GetAlias(), file_value->GetReturnType(),
+					                                        ColumnBinding(TableIndex(0), ProjectionIndex(column)));
+				});
+				child = std::move(value);
 			}
 		});
 		predicates.push_back(std::move(predicate));
