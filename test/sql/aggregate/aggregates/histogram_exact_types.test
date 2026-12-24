@@ -65,14 +65,14 @@ SELECT histogram_exact(x, ['\xFF'::BLOB, '\x00'::BLOB, 'a'::BLOB]) FROM (VALUES 
 ----
 {'\\x00'=1, a=0, '\\xFF'=0, ''=1}
 
-# an alias type has no "other values" bucket
+# a type created as INTEGER binds as INTEGER, with its "other values" bucket
 statement ok
 CREATE TYPE alias_int AS INTEGER;
 
 query I
 SELECT histogram_exact(x, [1::alias_int]) FROM (VALUES (1::alias_int), (2::alias_int)) t(x);
 ----
-{1=1}
+{1=1, 2147483647=1}
 
 # nested types and the remaining types compare by sort key
 query I
