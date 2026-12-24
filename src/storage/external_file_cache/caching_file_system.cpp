@@ -24,10 +24,13 @@ namespace duckdb {
 // Forward declaration.
 class DatabaseInstance;
 
-namespace {
-
 // Destroy the uncached buffer and its metadata on unpin; its allocation can still be reused.
-BufferHandle AllocateUncachedReadBuffer(BufferManager &buffer_manager, idx_t size) {
+BufferHandle AllocateUncachedReadBuffer(BufferManager &buffer_manager, idx_t size, MemoryTag tag,
+                                        optional_ptr<Context> context) {
+	auto allocate = [&](idx_t allocation_size) {
+		return context ? buffer_manager.Allocate(*context, tag, allocation_size)
+		               : buffer_manager.Allocate(tag, allocation_size);
+	};
 	BufferHandle buffer;
 	const auto header_size = Storage::DEFAULT_BLOCK_HEADER_SIZE;
 	if (size >= 256ULL * 1024 && size <= 64ULL * 1024 * 1024 - header_size) {
@@ -41,18 +44,20 @@ BufferHandle AllocateUncachedReadBuffer(BufferManager &buffer_manager, idx_t siz
 		// Changes to rounding should be tested with ClickBench on Parquet on a 192-core machine.
 		if (capacity <= available / workers / 2) {
 			try {
-				buffer = buffer_manager.Allocate(MemoryTag::EXTERNAL_FILE_CACHE, capacity - header_size);
+				buffer = allocate(capacity - header_size);
 			} catch (const OutOfMemoryException &) {
 				// Concurrent allocations may have consumed the headroom.
 			}
 		}
 	}
 	if (!buffer.IsValid()) {
-		buffer = buffer_manager.Allocate(MemoryTag::EXTERNAL_FILE_CACHE, size);
+		buffer = allocate(size);
 	}
 	buffer.GetBlockHandle()->GetMemory().SetDestroyBufferUpon(DestroyBufferUpon::UNPIN);
 	return buffer;
 }
+
+namespace {
 
 // IO operation is performed to stat the file.
 CacheValidationInfo GetValidationInfo(FileSystem &file_system, FileHandle &handle) {
@@ -541,7 +546,7 @@ optional<FileBufferHandleGroup> CachingFileHandle::ReadInternal(const idx_t nr_b
 		}
 		blocks = acquire_blocks(*current_cached_file, file_size);
 	} else if (!ReadsAreCached()) {
-		auto buf = AllocateUncachedReadBuffer(external_file_cache.GetBufferManager(), nr_bytes);
+		auto buf = AllocateUncachedReadBuffer(external_file_cache.GetBufferManager(), nr_bytes, MemoryTag::EXTERNAL_FILE_CACHE);
 		ReadUncached(buf.GetDataMutable(), nr_bytes, location);
 		vector<FileBufferHandleGroup::MemoryHandle> mem_handles;
 		mem_handles.push_back({std::move(buf), 0, nr_bytes});
@@ -665,7 +670,7 @@ FileBufferHandleGroup CachingFileHandle::Read(idx_t &nr_bytes) {
 	// If we can't seek, we can't use the cache for these calls,
 	// because we won't be able to seek over any parts we skipped by reading from the cache
 	if (!external_file_cache.IsEnabled() || !CanSeek() || !CanUseCache()) {
-		auto buf = AllocateUncachedReadBuffer(external_file_cache.GetBufferManager(), nr_bytes);
+		auto buf = AllocateUncachedReadBuffer(external_file_cache.GetBufferManager(), nr_bytes, MemoryTag::EXTERNAL_FILE_CACHE);
 		auto file_handle = GetFileHandle();
 		// Do positional read if handle can seek, otherwise have to fallback to sequential read.
 		if (file_handle->CanSeek()) {
