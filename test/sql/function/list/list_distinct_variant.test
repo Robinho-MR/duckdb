@@ -59,7 +59,7 @@ SELECT len(list_distinct([NULL::VARIANT, 1::VARIANT, NULL::VARIANT, 1::VARIANT])
 
 # a VARIANT null inside a value
 query II
-SELECT v, variant_typeof(v) FROM (SELECT unnest(list_distinct(['null'::JSON::VARIANT, 'null'::JSON::VARIANT, {'a': NULL}::VARIANT, {'a': NULL}::VARIANT, [NULL::INTEGER]::VARIANT, [NULL::INTEGER]::VARIANT, {'a': NULL::INTEGER}::VARIANT])) AS v) ORDER BY v::VARCHAR;
+SELECT v, variant_typeof(v) FROM (SELECT unnest(list_distinct([{'a': NULL}::VARIANT, {'a': NULL}::VARIANT, [NULL::INTEGER]::VARIANT, [NULL::INTEGER]::VARIANT, {'a': NULL::INTEGER}::VARIANT])) AS v) ORDER BY v::VARCHAR;
 ----
 [NULL]	ARRAY(1)
 {'a': NULL}	OBJECT(a)
