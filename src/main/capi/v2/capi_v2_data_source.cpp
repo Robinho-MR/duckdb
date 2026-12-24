@@ -175,6 +175,29 @@ static auto Convert(CV2TableInitLocalInfo *info) -> duckdb_v2_data_source_init_l
 	return reinterpret_cast<duckdb_v2_data_source_init_local_info_handle>(info);
 }
 
+//! The states the data of a task a callback adds may refer to: copied into the task only when one is added
+class CV2TaskStates {
+public:
+	void Add(const shared_ptr<CV2UserData> &state) {
+		D_ASSERT(count < MAX_STATES);
+		states[count++] = state;
+	}
+	auto Copy() const -> vector<shared_ptr<CV2UserData>> {
+		vector<shared_ptr<CV2UserData>> result;
+		result.reserve(count);
+		for (idx_t i = 0; i < count; i++) {
+			result.push_back(*states[i]);
+		}
+		return result;
+	}
+
+private:
+	static constexpr idx_t MAX_STATES = 3;
+	//! The local, global and bind states, which outlive the callback
+	optional_ptr<const shared_ptr<CV2UserData>> states[MAX_STATES];
+	idx_t count = 0;
+};
+
 class CV2TableExecInfo {
 public:
 	void *in_user_data = nullptr;
@@ -184,7 +207,7 @@ public:
 	const vector<column_t> *in_scan_columns = nullptr;
 
 	//! The states the data of an added task may refer to, kept alive by the task
-	vector<shared_ptr<CV2UserData>> task_states;
+	CV2TaskStates task_states;
 
 	DataChunk *output = nullptr;
 	DUCKDB_V2_DATA_SOURCE_RESULT out_result = DUCKDB_V2_DATA_SOURCE_RESULT_IMPLICIT;
@@ -316,7 +339,7 @@ public:
 	void *in_local_state = nullptr;
 
 	//! The states the data of an added task may refer to, kept alive by the task
-	vector<shared_ptr<CV2UserData>> task_states;
+	CV2TaskStates task_states;
 
 	vector<unique_ptr<AsyncTask>> out_tasks;
 	//! The bytes of the batch that are already resident, which need no task to load
@@ -815,14 +838,14 @@ auto CV2DataSourceScheduleIO(ClientContext &context, TableFunctionInput &input) 
 	args.in_user_data = info.user_data ? info.user_data->GetData() : nullptr;
 	args.in_bind_data = bind_data.handle ? bind_data.handle->GetData() : nullptr;
 	args.in_local_state = local_state.handle->GetData();
-	args.task_states.push_back(local_state.handle);
+	args.task_states.Add(local_state.handle);
 	if (input.global_state) {
 		auto &global_state = input.global_state->Cast<CV2DataSourceGlobalState>();
 		args.in_global_state = global_state.handle->GetData();
-		args.task_states.push_back(global_state.handle);
+		args.task_states.Add(global_state.handle);
 	}
 	if (bind_data.handle) {
-		args.task_states.push_back(bind_data.handle);
+		args.task_states.Add(bind_data.handle);
 	}
 
 	CV2ErrorInfo err = {};
@@ -987,12 +1010,12 @@ static auto CV2TableExecBatchOnce(ClientContext &context, TableFunctionInput &in
 	}
 	auto &local_state = input.local_state->Cast<CV2DataSourceLocalState>();
 	args.in_local_state = local_state.handle->GetData();
-	args.task_states.push_back(local_state.handle);
+	args.task_states.Add(local_state.handle);
 	if (input.global_state) {
-		args.task_states.push_back(input.global_state->Cast<CV2DataSourceGlobalState>().handle);
+		args.task_states.Add(input.global_state->Cast<CV2DataSourceGlobalState>().handle);
 	}
 	if (bind_data.handle) {
-		args.task_states.push_back(bind_data.handle);
+		args.task_states.Add(bind_data.handle);
 	}
 	reference<DataChunk> target(output);
 	if (output.ColumnCount() == 0) {
@@ -1424,7 +1447,7 @@ DUCKDB_V2_ERROR duckdb_v2_data_source_exec_add_task(duckdb_v2_data_source_exec_i
 	return WithErrorHandler(err, [&]() {
 		auto &exec_info = *Convert(info);
 		exec_info.out_tasks.push_back(
-		    duckdb::make_uniq<CV2DataSourceTask>(task, std::move(task_data), exec_info.task_states));
+		    duckdb::make_uniq<CV2DataSourceTask>(task, std::move(task_data), exec_info.task_states.Copy()));
 		exec_info.out_result = DUCKDB_V2_DATA_SOURCE_RESULT_BLOCKED;
 	});
 }
@@ -1700,8 +1723,8 @@ DUCKDB_V2_ERROR duckdb_v2_data_source_schedule_io_add_task(duckdb_v2_data_source
 	DUCKDB_CHECK_ARG(task);
 	return WithErrorHandler(err, [&]() {
 		auto &schedule_info = *Convert(info);
-		schedule_info.out_tasks.push_back(
-		    duckdb::make_uniq<CV2DataSourceTask>(task, std::move(task_data), schedule_info.task_states, io_size));
+		schedule_info.out_tasks.push_back(duckdb::make_uniq<CV2DataSourceTask>(
+		    task, std::move(task_data), schedule_info.task_states.Copy(), io_size));
 	});
 }
 

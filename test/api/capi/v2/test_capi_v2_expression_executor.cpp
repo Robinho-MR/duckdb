@@ -483,6 +483,22 @@ TEST_CASE("V2 expression executor: selecting the rows a predicate is true for", 
 	REQUIRE(in_place == Sel {0});
 	duckdb_v2_expression_executor_destroy(&second);
 
+	// a conjunction refines a selection in place, and writes no entry past the rows it evaluates
+	duckdb_v2_expression_executor_handle conjunction = nullptr;
+	REQUIRE(Create(fx.factory, inputs, "a > 1 AND b <> 'y'", &conjunction) == DUCKDB_V2_ERROR_NONE);
+	Sel guarded {0, 1, 3, 4, 5, 77};
+	REQUIRE(duckdb_v2_expression_executor_select(conjunction, input.chunk, guarded.data(), 5, guarded.data(), &count,
+	                                             nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(count == 1);
+	REQUIRE(guarded[0] == 0);
+	REQUIRE(guarded[5] == 77);
+	Sel exact(3);
+	REQUIRE(duckdb_v2_expression_executor_select(conjunction, input.chunk, nullptr, 3, exact.data(), &count, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(count == 1);
+	REQUIRE(exact[0] == 0);
+	duckdb_v2_expression_executor_destroy(&conjunction);
+
 	// a column the expression does not read need not be filled in yet: the rows are those of the columns it reads
 	InputChunk only_a(fx.factory, inputs, {"5", "2", nullptr, "3", "1", "0"}, {});
 	REQUIRE(Select(executor, only_a, {}, 6) == Sel {0, 1, 3});
