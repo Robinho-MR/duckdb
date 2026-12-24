@@ -125,6 +125,36 @@ SELECT histogram_exact(x, ['happy'::mood, 'sad'::mood]) FROM (VALUES ('sad'::moo
 ----
 {sad=1, happy=0}
 
+# strings that share their first 8 bytes, inlined and not
+query I
+SELECT histogram_exact(x, ['prefix_aaa_2', 'prefix_aaa_1', 'prefix_aaa_long_value_1', 'prefix_aaa_long_value_0']) FROM (VALUES ('prefix_aaa_1'), ('prefix_aaa_long_value_0'), ('prefix_aaa_long_value_0'), ('prefix_aaa_3')) t(x);
+----
+{prefix_aaa_1=1, prefix_aaa_2=0, prefix_aaa_long_value_0=2, prefix_aaa_long_value_1=0, ''=1}
+
+# a BLOB that is a prefix of another up to a zero byte
+query I
+SELECT histogram_exact(x, ['a'::BLOB, 'a\x00'::BLOB, '\x00'::BLOB]) FROM (VALUES ('a'::BLOB), ('a\x00'::BLOB), ('a\x00'::BLOB), ('\x00\x00'::BLOB)) t(x);
+----
+{'\\x00'=0, a=1, 'a\\x00'=2, ''=1}
+
+# UUIDs in UUID order, across the sign bit of their stored integer
+query I
+SELECT histogram_exact(x, ['ffffffff-ffff-ffff-ffff-ffffffffffff'::UUID, '00000000-0000-0000-0000-000000000001'::UUID, '80000000-0000-0000-0000-000000000000'::UUID, '7fffffff-ffff-ffff-ffff-ffffffffffff'::UUID]) FROM (VALUES ('80000000-0000-0000-0000-000000000000'::UUID), ('ffffffff-ffff-ffff-ffff-ffffffffffff'::UUID), ('12345678-0000-0000-0000-000000000000'::UUID)) t(x);
+----
+{00000000-0000-0000-0000-000000000001=0, 7fffffff-ffff-ffff-ffff-ffffffffffff=0, 80000000-0000-0000-0000-000000000000=1, ffffffff-ffff-ffff-ffff-ffffffffffff=1}
+
+# a bin that is a strict prefix of another: 8 bytes and 9
+query I
+SELECT histogram_exact(x, ['abcdefgh1', 'abcdefgh']) FROM (VALUES ('abcdefgh'), ('abcdefgh1'), ('abcdefgh1'), ('abcdefg')) t(x);
+----
+{abcdefgh=1, abcdefgh1=2, ''=1}
+
+# 128-bit integers on both sides of zero and of 2^64
+query I
+SELECT histogram_exact(x, [18446744073709551616::HUGEINT, -1, -18446744073709551617, 0, 1]) FROM (VALUES (-1::HUGEINT), (18446744073709551616::HUGEINT), (-18446744073709551617::HUGEINT), (2::HUGEINT)) t(x);
+----
+{-18446744073709551617=1, -1=1, 0=0, 1=0, 18446744073709551616=1, 170141183460469231731687303715884105727=1}
+
 # types holding a VARIANT, ordered by their value key (core orders this one {1=1, a=0})
 query I
 SELECT histogram_exact(x, [1::VARIANT, 'a'::VARIANT, 1::VARIANT]) FROM (VALUES (1::VARIANT), ('b'::VARIANT)) t(x);
