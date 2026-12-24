@@ -9314,6 +9314,10 @@ public:
 	/// not connected to one. Needs no transaction: use it e.g. in `ContextState::OnQueryEnd` to close the session of a
 	/// `CONNECT` once the connection disconnected.
 	static auto FindConnectedDatabase(Context &context, std::string_view type) -> VirtualDatabase *;
+	/// Sets the prefix of the names of the operators that modify the tables of the catalog, as `EXPLAIN` and the
+	/// profiler show them: with `"PG"`, an `INSERT` runs as `PG_INSERT`. Upper-case ASCII letters, digits and
+	/// underscores; throws for an empty prefix or another character.
+	auto SetOperatorPrefix(std::string_view prefix) & -> VirtualCatalog &;
 
 private:
 	using AttachFunction = std::unique_ptr<VirtualDatabase> (*)(AttachInput &input);

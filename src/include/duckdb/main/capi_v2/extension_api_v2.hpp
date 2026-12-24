@@ -2812,6 +2812,8 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_type_list_add_type)
 	(duckdb_v2_vcatalog_type_list_info_handle info, const char *name, idx_t name_length,
 	 duckdb_v2_logical_type_handle type, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_operator_prefix)
+	(duckdb_v2_vcatalog_handle vcatalog, const char *prefix, idx_t prefix_length, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -4044,6 +4046,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_vcatalog_set_type_list_callback = duckdb_v2_vcatalog_set_type_list_callback;
 	result.duckdb_v2_vcatalog_type_find_set_type = duckdb_v2_vcatalog_type_find_set_type;
 	result.duckdb_v2_vcatalog_type_list_add_type = duckdb_v2_vcatalog_type_list_add_type;
+	result.duckdb_v2_vcatalog_set_operator_prefix = duckdb_v2_vcatalog_set_operator_prefix;
 	return result;
 }
 
