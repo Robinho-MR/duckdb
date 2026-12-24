@@ -1,0 +1,31 @@
+# name: test/sql/function/list/list_distinct_vector_types.test
+# description: Test list_distinct, list_unique and starts_with with different vector types
+# group: [list]
+
+foreach flatten true false
+
+query I rowsort distinctintarray
+SELECT list_distinct(l) FROM test_vector_types(NULL::INT[], all_flat={flatten}) tbl(l)
+----
+
+query I rowsort distinctnestedintarray
+SELECT list_distinct(l) FROM test_vector_types(NULL::INT[][], all_flat={flatten}) tbl(l)
+----
+
+query I rowsort distinctvarchararray
+SELECT list_distinct(l) FROM test_vector_types(NULL::VARCHAR[], all_flat={flatten}) tbl(l)
+----
+
+query I rowsort uniqueintarray
+SELECT list_unique(l) FROM test_vector_types(NULL::INT[], all_flat={flatten}) tbl(l)
+----
+
+query I rowsort uniquevarchararray
+SELECT list_unique(l) FROM test_vector_types(NULL::VARCHAR[], all_flat={flatten}) tbl(l)
+----
+
+query II rowsort startswithvarchar
+SELECT s, starts_with(s, 'a') FROM test_vector_types(NULL::VARCHAR, all_flat={flatten}) tbl(s)
+----
+
+endloop

@@ -235,12 +235,9 @@ private:
 //! The list argument, read as a FLAT or CONSTANT LIST vector. The LIST(ANY) parameter casts an array to a list.
 class ListArgument {
 public:
-	explicit ListArgument(Vector list) : vector(std::move(list)) {
-		if (vector.GetVectorType() != VectorType::FLAT && vector.GetVectorType() != VectorType::CONSTANT) {
-			vector.Flatten();
-		}
-		view = vector.GetView();
-		elements.emplace(vector.GetChild(0));
+	ListArgument(ScalarFunction::ExecInput &input, Vector list) : vector(std::move(list)), readable(input, vector) {
+		view = readable.Get().GetView();
+		elements.emplace(readable.Get().GetChild(0));
 	}
 
 	bool IsValid(idx_t row) const {
@@ -255,6 +252,7 @@ public:
 
 private:
 	Vector vector;
+	ReadableVector readable;
 	VectorView view {};
 	std::optional<Vector> elements;
 };
@@ -270,6 +268,14 @@ LogicalType ListOf(Factory &factory, const LogicalType &element) {
 	std::vector<cxx::TypeParam> params;
 	params.emplace_back(Value::Create(factory, element));
 	return factory.CreateType(LogicalTypeId::LIST, params);
+}
+
+//! An element type without sort keys, such as VARIANT, fails at execution
+void DistinctBind(ScalarFunction::BindInput &input) {
+	auto list_type = input.GetArgType(LIST_ARGUMENT);
+	if (list_type.ToText().find("VARIANT") != std::string::npos) {
+		input.SetFallibility(cxx::FunctionFallibility::FALLIBLE);
+	}
 }
 
 void DistinctResolveTypes(ScalarFunction::ResolveTypesInput &input) {
@@ -289,8 +295,9 @@ void DistinctExec(ScalarFunction::ExecInput &input) {
 		WriteNullRows(result, row_count);
 		return;
 	}
-	ListArgument lists(std::move(list));
-	ElementKeys keys(lists.Elements());
+	ListArgument lists(input, std::move(list));
+	ReadableVector elements(input, lists.Elements());
+	ElementKeys keys(elements.Get());
 	Deduplicator deduplicator;
 	result.SetSize(row_count);
 	std::vector<idx_t> kept_rows;
@@ -307,7 +314,7 @@ void DistinctExec(ScalarFunction::ExecInput &input) {
 	}
 	auto result_elements = result.GetChild(0);
 	if (!kept_rows.empty()) {
-		result_elements.CopyFrom(lists.Elements(), kept_rows.data(), kept_rows.size(), 0);
+		result_elements.CopyFrom(elements.Get(), kept_rows.data(), kept_rows.size(), 0);
 	}
 	result_elements.SetSize(kept_rows.size());
 	auto out = result.GetDataMutable<list_entry_t>();
@@ -351,8 +358,9 @@ void UniqueExec(ScalarFunction::ExecInput &input) {
 		WriteNullRows(result, row_count);
 		return;
 	}
-	ListArgument lists(std::move(list));
-	ElementKeys keys(lists.Elements());
+	ListArgument lists(input, std::move(list));
+	ReadableVector elements(input, lists.Elements());
+	ElementKeys keys(elements.Get());
 	Deduplicator deduplicator;
 	result.SetSize(row_count);
 	auto out = result.GetDataMutable<uint64_t>();
@@ -380,7 +388,7 @@ void Register(cxx::Extension &extension, Factory &factory, const char *name, con
 		if (function_name != name) {
 			function.SetAliasOf(name);
 		}
-		function.SetFallibility(cxx::FunctionFallibility::INFALLIBLE);
+		function.SetFallibility(cxx::FunctionFallibility::INFALLIBLE).SetBindCallback(DistinctBind);
 		function.GetSignature()
 		    .AddParameter("list", ListOfAny(factory))
 		    .SetReturnType(distinct ? factory.CreateType(LogicalTypeId::ANY)

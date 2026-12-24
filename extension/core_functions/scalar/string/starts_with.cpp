@@ -56,8 +56,12 @@ void StartsWithBind(ScalarFunction::BindInput &input) {
 
 void StartsWithExec(ScalarFunction::ExecInput &input) {
 	const auto row_count = input.GetRowCount();
-	auto strings = input.GetArg(STRING_ARGUMENT).GetView();
-	auto prefixes = input.GetArg(PREFIX_ARGUMENT).GetView();
+	auto string_arg = input.GetArg(STRING_ARGUMENT);
+	auto prefix_arg = input.GetArg(PREFIX_ARGUMENT);
+	ReadableVector readable_strings(input, string_arg);
+	ReadableVector readable_prefixes(input, prefix_arg);
+	auto strings = readable_strings.Get().GetView();
+	auto prefixes = readable_prefixes.Get().GetView();
 	auto result = input.GetResult();
 	result.SetSize(row_count);
 	auto out = result.GetDataMutable<bool>();
