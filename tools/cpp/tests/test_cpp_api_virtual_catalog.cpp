@@ -78,6 +78,7 @@ struct MemObserved {
 	std::string created_sql;
 	int pushdowns = 0;
 	bool claim_pushdown = false;
+	std::string pushdown_function = "range";
 	bool pushdown_in_transaction = false;
 	std::string pushdown_query;
 	std::vector<std::string> pushdown_columns;
@@ -401,8 +402,9 @@ public:
 			                                    input.GetColumnType(i).ToText());
 		}
 		if (observed.claim_pushdown) {
-			input.SetFunctionName("range");
-			input.AddArgument(Value::Create(input.GetContext().GetFactory(), int64_t {7}));
+			input.SetFunctionName(observed.pushdown_function);
+			auto argument = observed.pushdown_function == "range" ? int64_t {7} : int64_t(input.GetColumnCount());
+			input.AddArgument(Value::Create(input.GetContext().GetFactory(), argument));
 		}
 	}
 
@@ -2963,4 +2965,67 @@ TEST_CASE("Stable C++API: virtual catalog types are not created or dropped unles
 	                    Catch::Matchers::Contains("Creating types is not supported"));
 	REQUIRE_THROWS_WITH(conn.Execute("SELECT NULL::bare.main.mood").Drain(), Catch::Matchers::Contains("mood"));
 	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_types() WHERE database_name = 'bare'") == 0);
+}
+
+// mem_pushed(columns): one row of BIGINT columns x0, x1, ..., with projection pushdown
+static void MemPushedBind(TableFunction::BindInput &input) {
+	auto &factory = input.GetContext().GetFactory();
+	auto columns = input.GetConstantArgument(0).Get<int64_t>();
+	for (int64_t i = 0; i < columns; i++) {
+		input.AddResultColumn("x" + std::to_string(i), factory.ParseType("BIGINT"));
+	}
+}
+
+static void MemPushedExec(TableFunction::ExecInput &input) {
+	auto &done = input.GetGlobalState<bool>();
+	auto chunk = input.GetOutputChunk();
+	for (idx_t i = 0; i < chunk.GetVectorCount(); i++) {
+		auto vec = chunk.GetVector(i);
+		if (!done) {
+			vec.GetDataMutable<int64_t>()[0] = 1;
+		}
+		vec.SetSize(done ? 0 : 1);
+	}
+	done = true;
+}
+
+static std::string ExplainText(Connection &conn, const std::string &sql) {
+	auto result = conn.Execute("EXPLAIN " + sql);
+	auto chunk = result.FetchChunk();
+	REQUIRE(static_cast<bool>(chunk));
+	return chunk.GetVector(1).GetValue(0).ToText();
+}
+
+TEST_CASE("Stable C++API: virtual catalog query pushdown names the columns of the query",
+          "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	auto &factory = conn.GetFactory();
+	auto function = TableFunction::Create(factory);
+	function.SetName("mem_pushed").SetProjectionPushdown(true);
+	function.GetSignature().AddParameter("columns", factory.ParseType("BIGINT"));
+	function.SetBindCallback(MemPushedBind).SetInitGlobalCallback(AccessInitGlobal).SetExecCallback(MemPushedExec);
+	conn.Register(function);
+	observed.claim_pushdown = true;
+	observed.pushdown_function = "mem_pushed";
+	conn.Execute("ATTACH 'somewhere' AS mem (TYPE vmem, rows 5, pushdown true)").Drain();
+
+	SECTION("unique names name the columns of the function") {
+		auto plan = ExplainText(conn, "SELECT value AS total FROM mem.main.numbers");
+		REQUIRE(plan.find("Projections: total") != std::string::npos);
+		REQUIRE(plan.find("c0") == std::string::npos);
+		REQUIRE(QueryBigint(conn, "SELECT value AS total FROM mem.main.numbers") == 1);
+	}
+
+	SECTION("duplicate names fall back to positional names") {
+		auto plan = ExplainText(conn, "SELECT value AS v, value AS V FROM mem.main.numbers");
+		REQUIRE(plan.find("Projections:") != std::string::npos);
+		REQUIRE(plan.find("c0") != std::string::npos);
+		REQUIRE(plan.find("c1") != std::string::npos);
+		auto result = conn.Execute("SELECT value AS v, value AS V FROM mem.main.numbers");
+		auto chunk = result.FetchChunk();
+		REQUIRE(chunk.GetRowCount() == 1);
+		REQUIRE(chunk.GetVector(1).GetValue(0).Get<int64_t>() == 1);
+	}
 }
