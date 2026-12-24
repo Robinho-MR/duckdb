@@ -6565,15 +6565,16 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_operator_prefix(duckdb_v2_vcatalog_handle
 	DUCKDB_CHECK_ARG(vcatalog);
 	DUCKDB_CHECK_STR_ARG(prefix, prefix_length);
 	return WithErrorHandler(err, [&]() {
-		auto value = string(prefix, prefix_length);
+		auto value = duckdb::string(prefix, prefix_length);
 		if (value.empty()) {
-			throw InvalidInputException("The operator prefix of a vcatalog must not be empty.");
+			throw duckdb::InvalidInputException("The operator prefix of a vcatalog must not be empty.");
 		}
 		for (auto c : value) {
 			if (!(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') && c != '_') {
-				throw InvalidInputException("Invalid operator prefix \"%s\": it may contain only upper-case letters, "
-				                            "digits and underscores.",
-				                            value);
+				throw duckdb::InvalidInputException(
+				    "Invalid operator prefix \"%s\": it may contain only upper-case letters, "
+				    "digits and underscores.",
+				    value);
 			}
 		}
 		Convert(vcatalog)->definition.operator_prefix = std::move(value);
