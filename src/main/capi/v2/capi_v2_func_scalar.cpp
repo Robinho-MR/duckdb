@@ -17,6 +17,7 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/storage/statistics/numeric_stats.hpp"
 
 namespace duckdb::capiv2 {
 
@@ -787,6 +788,58 @@ static auto CV2ScalarStats(ClientContext &context, FunctionStatisticsInput &inpu
 	return result.ToUnique();
 }
 
+//! What BOOLEAN result statistics prove about a filter: a definite answer needs a known non-NULL value
+static auto CV2FilterResultFromStats(const BaseStatistics &stats) -> FilterPropagateResult {
+	if (stats.GetType().id() != LogicalTypeId::BOOLEAN) {
+		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	}
+	if (!stats.CanHaveNoNull()) {
+		// only NULLs pass no row; statistics that admit no value at all prove nothing
+		return stats.CanHaveNull() ? FilterPropagateResult::FILTER_FALSE_OR_NULL
+		                           : FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	}
+	if (!NumericStats::HasMinMax(stats)) {
+		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	}
+	const auto min_value = NumericStats::Min(stats).GetValue<bool>();
+	const auto max_value = NumericStats::Max(stats).GetValue<bool>();
+	if (min_value != max_value) {
+		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	}
+	if (min_value) {
+		return stats.CanHaveNull() ? FilterPropagateResult::FILTER_TRUE_OR_NULL
+		                           : FilterPropagateResult::FILTER_ALWAYS_TRUE;
+	}
+	return stats.CanHaveNull() ? FilterPropagateResult::FILTER_FALSE_OR_NULL
+	                           : FilterPropagateResult::FILTER_ALWAYS_FALSE;
+}
+
+//! A BOOLEAN function prunes a filter on itself with the statistics its stats callback gives its result
+static auto CV2ScalarFilterPrune(const FunctionStatisticsPruneInput &input) -> FilterPropagateResult {
+	optional_ptr<ClientContext> context = input.context;
+	// a single-column zonemap check does not ask whether the filter can fail, so ask here
+	if (!context || input.function.CanThrow()) {
+		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	}
+	vector<BaseStatistics> child_stats;
+	child_stats.reserve(input.child_stats.size());
+	for (auto &stats : input.child_stats) {
+		if (!stats) {
+			return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+		}
+		child_stats.push_back(stats->Copy());
+	}
+	// the callback runs on a copy, so that a replacement it asks for leaves the filter intact
+	auto expr_copy = input.function.Copy();
+	auto &function_copy = expr_copy->Cast<BoundFunctionExpression>();
+	FunctionStatisticsInput stats_input(function_copy, function_copy.BindInfoMutable(), child_stats, nullptr);
+	auto result = CV2ScalarStats(*context, stats_input);
+	if (!result) {
+		return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+	}
+	return CV2FilterResultFromStats(*result);
+}
+
 class CV2ScalarFunction {
 public:
 	explicit CV2ScalarFunction(DatabaseInstance &db) : db(db) {
@@ -934,6 +987,9 @@ private:
 		}
 		if (function_info.stats_cb) {
 			function.SetStatisticsCallback(CV2ScalarStats);
+			if (return_type.id() == LogicalTypeId::BOOLEAN) {
+				function.SetFilterPruneCallback(CV2ScalarFilterPrune);
+			}
 		}
 		function_info.schema = schema;
 		function.SetExtraFunctionInfo<CV2ScalarFunctionInfo>(std::move(function_info));
