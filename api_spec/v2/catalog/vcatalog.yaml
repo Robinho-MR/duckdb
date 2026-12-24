@@ -53,7 +53,9 @@ module: vcatalog
 # create callback receives a `[[vcatalog_entry_create_info]]` with what creating any kind of entry has in common, and
 # an info of its own kind; the drop callbacks receive a `[[vcatalog_entry_drop_info]]` and the entry to drop. DuckDB resolves `IF NOT EXISTS`, `OR REPLACE` and `IF EXISTS` itself, through the find callbacks, before it
 # invokes a create or drop callback: a create callback is invoked only for a name that is free, and a drop callback
-# only for an entry that exists. A statement without a callback for it fails as not supported.
+# only for an entry that exists. A statement without a callback for it fails as not supported. By default DuckDB also
+# refuses a `DROP` or `CREATE OR REPLACE` naming a table that is a view, or a view that is a table, see
+# `[[vcatalog_set_validates_drop_kinds]]`.
 #
 # Registration is not transactional: a registered vcatalog lives for as long as the instance does.
 
@@ -212,7 +214,8 @@ handles:
   vcatalog_entry_drop_info:
     description: |
       A borrowed opaque handle to what dropping a schema, a table and a view have in common, received by every drop
-      callback, and valid only for the duration of that call. It tells whether the drop cascades.
+      callback, and valid only for the duration of that call. It tells whether the drop cascades, and which kind of
+      entry the statement names.
 
   vcatalog_table_scan_bind_info:
     description: |
@@ -1324,6 +1327,37 @@ functions:
       callback:
         type: vcatalog_table_cardinality_callback
         description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_validates_drop_kinds:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-24"]
+    description: |
+      Sets whether the table and view drop callbacks check the kind of entry a statement names themselves, so that the
+      backing store decides, with its own error messages, what dropping an entry of the other kind does.
+
+      By default, DuckDB refuses `DROP VIEW` of a table and `DROP TABLE` of a view, and `CREATE OR REPLACE VIEW` over a
+      table and `CREATE OR REPLACE TABLE` over a view, before any callback sees them.
+
+      With validation by the callbacks, DuckDB invokes the drop callback of the kind of the entry it found, the table
+      drop callback for a table and the view drop callback for a view, also when the statement names the other kind.
+      `[[vcatalog_entry_drop_get_requested_kind]]` reports the kind the statement names. The callback must then drop the
+      entry only as the backing store would for that kind, for instance by sending it a `DROP` of the requested kind, or
+      refuse. For `CREATE OR REPLACE`, the create callback runs once the drop callback has returned. DuckDB still
+      resolves the entry and `IF EXISTS`: a statement naming a missing entry is resolved as without validation. Schemas
+      and the other kinds of entry keep their checks.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set validation for.
+      validates:
+        type: bool
+        description: Whether the table and view drop callbacks check the kind of entry the statement names.
       err:
         type: error_info
         indirection: 1
@@ -3933,6 +3967,30 @@ functions:
         indirection: 1
         description: Optional. On failure, receives an opaque info handle the caller must destroy via
           `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_entry_drop_get_requested_kind:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-24"]
+    description: |
+      Retrieves the kind of entry the statement names: `VCATALOG_ENTRY_KIND_TABLE` for `DROP TABLE` and
+      `CREATE OR REPLACE TABLE`, `VCATALOG_ENTRY_KIND_VIEW` for `DROP VIEW` and `CREATE OR REPLACE VIEW`. It differs
+      from the kind of the entry to drop only with `[[vcatalog_set_validates_drop_kinds]]`. Fails for the drop of an
+      entry that is neither a table nor a view, such as a schema.
+    parameters:
+      info:
+        type: vcatalog_entry_drop_info
+        description: The drop info handle.
+      kind:
+        type: VCATALOG_ENTRY_KIND
+        indirection: 1
+        kind: OUT
+        description: Receives the kind of entry the statement names. Left untouched on failure.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, including the drop of an entry that is neither a table nor a view, receives
+          an opaque info handle the caller must destroy via `[[error_info_destroy]]`.
     return_type: ERROR
 
   #---------------------------------------------------------------------------------------------------------------------
