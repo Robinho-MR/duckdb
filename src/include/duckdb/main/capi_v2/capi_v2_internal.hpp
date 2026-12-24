@@ -28,6 +28,7 @@
 #include "duckdb/planner/expression/bound_parameter_data.hpp"
 #include "duckdb/main/db_instance_cache.hpp"
 #include "duckdb/common/open_file_info.hpp"
+#include "duckdb/common/enums/memory_tag.hpp"
 
 #include <cerrno>
 #include <deque>
@@ -835,6 +836,9 @@ inline auto Convert(CV2File *handle) -> duckdb_v2_file_handle {
 //! Reads from a file of a registered virtual file system until the buffer is full or the file ends, without asking
 //! for its size; nothing for any other file.
 optional<idx_t> TryReadVirtualFileAt(FileHandle &handle, void *buffer, idx_t count, idx_t location);
+
+//! The engine's tag for a V2 memory tag; throws InvalidInputException for a value that names no tag.
+MemoryTag ConvertMemoryTag(DUCKDB_V2_MEMORY_TAG tag);
 
 // What is known about one file or directory: the engine's own metadata, whose extended info holds the named values.
 // Behind both an owned file_metadata handle and a read-only file_metadata_view.

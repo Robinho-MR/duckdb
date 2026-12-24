@@ -3891,6 +3891,16 @@ typedef enum DUCKDB_V2_FILE_FLAG {
 	 * forwards to another passes it on.
 	 */
 	DUCKDB_V2_FILE_FLAG_DISABLE_LOGGING = 12,
+
+	/*!
+	 * A modifier on `FILE_FLAG_EXTERNAL_FILE_CACHE`, and a no-op without it: the cache keeps the ranges the reader asks
+	 * for, rather than rounding each read out to its block grid. This is the engine's `BY_READER` request sizing, which
+	 * its Parquet reader uses. Meant for a reader that reads a page at a time and, from the number of small blocks the
+	 * cache holds (`duckdb_v2_file_get_cache_state()`), decides when to read a larger range at once. The
+	 * `external_file_cache_request_sizing` setting overrides it. Like `FILE_FLAG_EXTERNAL_FILE_CACHE`, it concerns the
+	 * cache only, and is not passed on to the file system that opens the file.
+	 */
+	DUCKDB_V2_FILE_FLAG_EXACT_READS = 13,
 	DUCKDB_V2_FILE_FLAG_MAX_ENUM = 0x7FFFFFFF,
 } DUCKDB_V2_FILE_FLAG;
 
@@ -7237,112 +7247,6 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_connection_log(duckdb_v2_connection_handl
 #endif
 
 /* --- Struct definitions for logging --- */
-
-/* ============================================================================
- * MODULE: memory
- * ============================================================================ */
-
-/* --- Enums for memory --- */
-
-/* --- Struct forward declarations for memory --- */
-
-/* --- Types for memory --- */
-
-/*!
- * An owned opaque handle to memory reserved with `duckdb_v2_context_reserve_memory()`. The reservation is released with
- * `duckdb_v2_memory_reservation_destroy()`. It belongs to the database of the context it was reserved in, and must be
- * destroyed before that database is.
- */
-typedef struct _duckdb_v2_memory_reservation {
-	void *internal_ptr;
-} * duckdb_v2_memory_reservation_handle;
-
-/* --- Constants for memory --- */
-
-/* --- Function pointer typedefs for memory --- */
-
-/* --- Functions for memory --- */
-
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
-/*!
- * Reserves memory in the buffer manager of the database of the context.
- *
- * The reservation only accounts for memory: it does not allocate any. The caller allocates the memory itself and keeps
- * the reservation for as long as it holds on to it. The bytes count against `memory_limit` and are tagged `EXTENSION`
- * in `duckdb_memory()`. If they do not fit, the buffer manager first evicts what it can, and fails with an out of
- * memory error when that is not enough; the call then fails with that error and nothing is reserved. Reserve before
- * allocating, so a query over the limit fails before the memory is used.
- *
- * history:
- * - unstable: v2.1.0
- *
- * @param context The context whose database to reserve in.
- * @param size The number of bytes to reserve. May be 0.
- * @param reservation On success, receives the reservation. Owned by the caller; destroy via
- * `duckdb_v2_memory_reservation_destroy()`.
- * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
- * `duckdb_v2_error_info_destroy()`.
- * @return DUCKDB_V2_ERROR
- */
-DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_reserve_memory(duckdb_v2_context_handle context, idx_t size,
-                                                              duckdb_v2_memory_reservation_handle *reservation,
-                                                              duckdb_v2_error_info_handle *err);
-#endif
-
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
-/*!
- * Grows or shrinks the reservation to `size` bytes.
- *
- * Growing reserves the additional bytes as `duckdb_v2_context_reserve_memory()` does, and fails the same way, leaving
- * the reservation as it was. Shrinking releases the difference and cannot fail.
- *
- * history:
- * - unstable: v2.1.0
- *
- * @param reservation The reservation to resize.
- * @param size The new number of bytes the reservation holds in all.
- * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
- * `duckdb_v2_error_info_destroy()`.
- * @return DUCKDB_V2_ERROR
- */
-DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_memory_reservation_resize(duckdb_v2_memory_reservation_handle reservation,
-                                                                 idx_t size, duckdb_v2_error_info_handle *err);
-#endif
-
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
-/*!
- * Returns the number of bytes the reservation holds.
- *
- * history:
- * - unstable: v2.1.0
- *
- * @param reservation The reservation to query.
- * @param size Receives the number of bytes.
- * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
- * `duckdb_v2_error_info_destroy()`.
- * @return DUCKDB_V2_ERROR
- */
-DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_memory_reservation_get_size(duckdb_v2_memory_reservation_handle reservation,
-                                                                   idx_t *size, duckdb_v2_error_info_handle *err);
-#endif
-
-#if DUCKDB_V2_API_ALLOW_UNSTABLE
-/*!
- * Destroys the reservation, releasing the bytes it holds.
- *
- * Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
- * double-destruction.
- *
- * history:
- * - unstable: v2.1.0
- *
- * @param reservation The reservation to destroy.
- * @return DUCKDB_V2_ERROR
- */
-DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_memory_reservation_destroy(duckdb_v2_memory_reservation_handle *reservation);
-#endif
-
-/* --- Struct definitions for memory --- */
 
 /* ============================================================================
  * MODULE: object cache
@@ -15181,6 +15085,437 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_macro_function_destroy(duckdb_v2_macro_fu
 #endif
 
 /* --- Struct definitions for macro --- */
+
+/* ============================================================================
+ * MODULE: memory
+ * ============================================================================ */
+
+/* --- Enums for memory --- */
+
+/*!
+ * What a buffer-managed block holds, which is the `tag` it is listed under in `duckdb_memory()`. The values are fixed
+ * by this API: they are mapped onto the engine's own tags by name, so the numbers never change.
+ */
+typedef enum DUCKDB_V2_MEMORY_TAG {
+	//! Not a tag. The zero value, so that an uninitialized variable names no tag; passing it is an error.
+	DUCKDB_V2_MEMORY_TAG_INVALID = 0,
+
+	//! Blocks of the persistent tables of a database.
+	DUCKDB_V2_MEMORY_TAG_BASE_TABLE = 1,
+
+	//! Hash tables of joins and aggregates.
+	DUCKDB_V2_MEMORY_TAG_HASH_TABLE = 2,
+
+	//! Buffers of the Parquet reader.
+	DUCKDB_V2_MEMORY_TAG_PARQUET_READER = 3,
+
+	//! Buffers of the CSV reader.
+	DUCKDB_V2_MEMORY_TAG_CSV_READER = 4,
+
+	//! Sorting.
+	DUCKDB_V2_MEMORY_TAG_ORDER_BY = 5,
+
+	//! ART indexes.
+	DUCKDB_V2_MEMORY_TAG_ART_INDEX = 6,
+
+	//! Column data collections.
+	DUCKDB_V2_MEMORY_TAG_COLUMN_DATA = 7,
+
+	//! Metadata of the database file.
+	DUCKDB_V2_MEMORY_TAG_METADATA = 8,
+
+	//! Strings stored outside their vectors.
+	DUCKDB_V2_MEMORY_TAG_OVERFLOW_STRINGS = 9,
+
+	//! Tables of in-memory databases.
+	DUCKDB_V2_MEMORY_TAG_IN_MEMORY_TABLE = 10,
+
+	//! Memory of the buffer allocator.
+	DUCKDB_V2_MEMORY_TAG_ALLOCATOR = 11,
+
+	//! Memory of extensions that has no more specific tag; `duckdb_v2_context_reserve_memory()` reserves under it.
+	DUCKDB_V2_MEMORY_TAG_EXTENSION = 12,
+
+	//! Transaction-local storage.
+	DUCKDB_V2_MEMORY_TAG_TRANSACTION = 13,
+
+	//! The external file cache.
+	DUCKDB_V2_MEMORY_TAG_EXTERNAL_FILE_CACHE = 14,
+
+	//! Window functions.
+	DUCKDB_V2_MEMORY_TAG_WINDOW = 15,
+
+	//! The object cache.
+	DUCKDB_V2_MEMORY_TAG_OBJECT_CACHE = 16,
+	DUCKDB_V2_MEMORY_TAG_MAX_ENUM = 0x7FFFFFFF,
+} DUCKDB_V2_MEMORY_TAG;
+
+/* --- Struct forward declarations for memory --- */
+
+/* --- Types for memory --- */
+
+/*!
+ * An owned opaque handle to a block of memory managed by DuckDB's buffer manager, allocated with
+ * `duckdb_v2_context_buffer_allocate()` and destroyed with `duckdb_v2_buffer_block_destroy()`.
+ *
+ * Unlike a reservation, a block is memory DuckDB allocates and owns. While it is pinned its bytes stay in memory at a
+ * fixed address. While nothing pins it, DuckDB may write it to the temporary directory to make room, and reads it back
+ * when it is pinned again; its contents are kept either way. A pinned block counts against `memory_limit` under its tag
+ * in `duckdb_memory()`, an unpinned one only for as long as it is still in memory.
+ *
+ * A block belongs to the database of the context it was allocated in, not to that context: it may be kept after the
+ * query, the context and the connection it was allocated through are gone - in a function's bind data or global state,
+ * say, or across queries - and must be destroyed before the database is closed. Pinning one block from several threads
+ * at once is safe; each pin is a handle of its own.
+ */
+typedef struct _duckdb_v2_buffer_block {
+	void *internal_ptr;
+} * duckdb_v2_buffer_block_handle;
+
+/*!
+ * An owned opaque handle that keeps a block in memory, from `duckdb_v2_context_buffer_allocate()` or
+ * `duckdb_v2_buffer_block_pin()`, and destroyed with `duckdb_v2_buffer_pin_destroy()`. Its data is valid until the pin
+ * is destroyed, and is not to be used by one thread while another destroys the pin. The pin keeps its block alive: the
+ * block may be destroyed first. Like its block, a pin must be destroyed before the database is closed.
+ */
+typedef struct _duckdb_v2_buffer_pin {
+	void *internal_ptr;
+} * duckdb_v2_buffer_pin_handle;
+
+/*!
+ * An owned opaque handle to memory reserved with `duckdb_v2_context_reserve_memory()`. The reservation is released with
+ * `duckdb_v2_memory_reservation_destroy()`. It belongs to the database of the context it was reserved in, and must be
+ * destroyed before that database is.
+ */
+typedef struct _duckdb_v2_memory_reservation {
+	void *internal_ptr;
+} * duckdb_v2_memory_reservation_handle;
+
+/*!
+ * An owned opaque handle to bytes of a file read by `duckdb_v2_file_read_pinned()`, held in memory managed by DuckDB's
+ * buffer manager and destroyed with `duckdb_v2_pinned_file_range_destroy()`. The bytes are split into one or more
+ * parts, read in order with `duckdb_v2_pinned_file_range_get_part()`.
+ *
+ * Parts of a file read through the external file cache are borrowed from the cache: they are the cache's own blocks,
+ * shared with every other reader of those bytes, and must not be written to. Holding the range keeps those blocks
+ * pinned, so they count against `memory_limit` and the cache cannot evict them until the range is destroyed. Any other
+ * part is a block of its own, tagged as `duckdb_v2_file_read_pinned()` was asked to. The range does not need the file
+ * to stay open, but must be destroyed before the database is closed.
+ */
+typedef struct _duckdb_v2_pinned_file_range {
+	void *internal_ptr;
+} * duckdb_v2_pinned_file_range_handle;
+
+/* --- Constants for memory --- */
+
+/* --- Function pointer typedefs for memory --- */
+
+/* --- Functions for memory --- */
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reserves memory in the buffer manager of the database of the context.
+ *
+ * The reservation only accounts for memory: it does not allocate any. The caller allocates the memory itself and keeps
+ * the reservation for as long as it holds on to it. The bytes count against `memory_limit` and are tagged `EXTENSION`
+ * in `duckdb_memory()`. If they do not fit, the buffer manager first evicts what it can, and fails with an out of
+ * memory error when that is not enough; the call then fails with that error and nothing is reserved. Reserve before
+ * allocating, so a query over the limit fails before the memory is used.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param context The context whose database to reserve in.
+ * @param size The number of bytes to reserve. May be 0.
+ * @param reservation On success, receives the reservation. Owned by the caller; destroy via
+ * `duckdb_v2_memory_reservation_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_reserve_memory(duckdb_v2_context_handle context, idx_t size,
+                                                              duckdb_v2_memory_reservation_handle *reservation,
+                                                              duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Grows or shrinks the reservation to `size` bytes.
+ *
+ * Growing reserves the additional bytes as `duckdb_v2_context_reserve_memory()` does, and fails the same way, leaving
+ * the reservation as it was. Shrinking releases the difference and cannot fail.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param reservation The reservation to resize.
+ * @param size The new number of bytes the reservation holds in all.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_memory_reservation_resize(duckdb_v2_memory_reservation_handle reservation,
+                                                                 idx_t size, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the number of bytes the reservation holds.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param reservation The reservation to query.
+ * @param size Receives the number of bytes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_memory_reservation_get_size(duckdb_v2_memory_reservation_handle reservation,
+                                                                   idx_t *size, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys the reservation, releasing the bytes it holds.
+ *
+ * Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
+ * double-destruction.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param reservation The reservation to destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_memory_reservation_destroy(duckdb_v2_memory_reservation_handle *reservation);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Allocates a block of at least `size` bytes in the buffer manager of the database of the context, and pins it.
+ *
+ * Use a block, rather than memory of your own with a `duckdb_v2_context_reserve_memory()` reservation, for buffers that
+ * may be set aside between uses: an unpinned block can be written to the temporary directory when memory is needed,
+ * which a reservation, which only accounts for memory, cannot. If the block does not fit in `memory_limit`, the buffer
+ * manager first evicts what it can, and fails with an out of memory error when that is not enough; the call then fails
+ * with that error and allocates nothing. The contents of a new block are undefined.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param context The context whose database to allocate in. The block outlives it, see `duckdb_v2_buffer_block_handle`.
+ * @param tag What the block holds, under which `duckdb_memory()` lists it. `MEMORY_TAG_INVALID` or a value that is not
+ * a tag is an error.
+ * @param size The number of bytes the block must hold at least. May be 0.
+ * @param block On success, receives the block. Owned by the caller; destroy via `duckdb_v2_buffer_block_destroy()`.
+ * @param pin On success, receives a pin of the block. Owned by the caller; destroy via
+ * `duckdb_v2_buffer_pin_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_buffer_allocate(duckdb_v2_context_handle context,
+                                                               DUCKDB_V2_MEMORY_TAG tag, idx_t size,
+                                                               duckdb_v2_buffer_block_handle *block,
+                                                               duckdb_v2_buffer_pin_handle *pin,
+                                                               duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Pins the block, reading it back from the temporary directory if it was written there.
+ *
+ * A block may be pinned several times, from several threads; it stays in memory until all its pins are destroyed.
+ * Reading the block back needs memory, and the call fails with an out of memory error when it does not fit, as
+ * `duckdb_v2_context_buffer_allocate()` does.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param block The block to pin.
+ * @param pin On success, receives the pin. Owned by the caller; destroy via `duckdb_v2_buffer_pin_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_buffer_block_pin(duckdb_v2_buffer_block_handle block,
+                                                        duckdb_v2_buffer_pin_handle *pin,
+                                                        duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the address and size of the pinned block's data.
+ *
+ * The data is writable, valid until the pin is destroyed, and keeps what was written to it across unpinning and pinning
+ * again. Another pin of the same block may see it at another address.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param pin The pin to query.
+ * @param data Receives the address of the data.
+ * @param size Receives the number of bytes the block holds, at least the size it was allocated with.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_buffer_pin_get_data(duckdb_v2_buffer_pin_handle pin, void **data, idx_t *size,
+                                                           duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys the pin. Once a block has no pins, it may be written to the temporary directory.
+ *
+ * Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
+ * double-destruction.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param pin The pin to destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_buffer_pin_destroy(duckdb_v2_buffer_pin_handle *pin);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys the handle to the block. The block itself is freed once its pins are destroyed too, and its memory and any
+ * copy in the temporary directory are released then.
+ *
+ * Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
+ * double-destruction.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param block The block to destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_buffer_block_destroy(duckdb_v2_buffer_block_handle *block);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads from a fixed offset into memory managed by DuckDB, without moving the file's position.
+ *
+ * Reads up to `size` bytes starting at `location`, as `duckdb_v2_file_read_at()` does: fewer bytes only at the end of
+ * the file, and none at or past it. Where `duckdb_v2_file_read_at()` copies into a buffer of the caller, this hands out
+ * the memory the bytes were read into. For a file opened with `FILE_FLAG_EXTERNAL_FILE_CACHE` whose reads the cache
+ * serves, that is the cache's own blocks, with no copy, and bytes the cache already holds are not read again. Any other
+ * file is read into a block of `tag`. Either way the bytes count against `memory_limit` while the range is held. The
+ * same rules as `duckdb_v2_file_read_at()` apply to the file and to reading from several threads.
+ *
+ * An exception, for performance: only the engine can hand out its cache's blocks without copying them.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param file The file to read from.
+ * @param size The maximum number of bytes to read.
+ * @param location The absolute byte offset to read from, measured from the start of the file.
+ * @param tag The tag of a block the bytes are read into when the cache does not serve them. Must be a tag, also when
+ * the cache serves them.
+ * @param range On success, receives the bytes read. Owned by the caller; destroy via
+ * `duckdb_v2_pinned_file_range_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_read_pinned(duckdb_v2_file_handle file, idx_t size, idx_t location,
+                                                        DUCKDB_V2_MEMORY_TAG tag,
+                                                        duckdb_v2_pinned_file_range_handle *range,
+                                                        duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reports how much of a range of the file the external file cache holds, without reading anything.
+ *
+ * Meant for a reader deciding how much to read at once, e.g. a whole column chunk rather than its pages once the cache
+ * holds several pieces of it. The answer is advisory: other readers fill and evict the cache concurrently, so it may be
+ * out of date by the time the call returns. A file that is not read through the cache reports no cached blocks and not
+ * cached.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param file The file to query.
+ * @param location The absolute byte offset the range starts at.
+ * @param size The number of bytes in the range.
+ * @param cached_block_count Receives the number of the cache's small blocks that overlap the range and whose bytes it
+ * still holds. A block is small when it is smaller than the cache's maximum block size
+ * (`external_file_cache_local_max_block_size` or `external_file_cache_remote_max_block_size`), so the pieces a large
+ * read is split into do not count. Many small blocks are what makes reading the range at once cheaper.
+ * @param fully_cached Receives whether the cache holds every byte of the range, so that reading it needs no I/O. True
+ * for an empty range of a cached file.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_file_get_cache_state(duckdb_v2_file_handle file, idx_t location, idx_t size,
+                                                            idx_t *cached_block_count, bool *fully_cached,
+                                                            duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the number of parts the bytes of the range are split into, 0 for a range of no bytes.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param range The range to query.
+ * @param count Receives the number of parts.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_pinned_file_range_get_part_count(duckdb_v2_pinned_file_range_handle range,
+                                                                        idx_t *count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Returns the bytes of one part of the range. The parts follow each other in the file, and their sizes add up to the
+ * number of bytes read. The bytes are valid until the range is destroyed and must not be written to.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param range The range to query.
+ * @param index The index of the part, in `[0, count)`. An index out of range is an error.
+ * @param data Receives the address of the part's bytes.
+ * @param size Receives the number of bytes in the part.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_pinned_file_range_get_part(duckdb_v2_pinned_file_range_handle range, idx_t index,
+                                                                  const void **data, idx_t *size,
+                                                                  duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Destroys the range, unpinning the cache blocks it borrowed and freeing the blocks of its own.
+ *
+ * Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
+ * double-destruction.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param range The range to destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_pinned_file_range_destroy(duckdb_v2_pinned_file_range_handle *range);
+#endif
+
+/* --- Struct definitions for memory --- */
 
 /* ============================================================================
  * MODULE: pragma

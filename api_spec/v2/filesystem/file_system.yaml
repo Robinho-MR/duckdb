@@ -77,6 +77,15 @@ enums:
           Do not log the file's operations to the `FileSystem` log. The engine opens its own log files with it, since
           logging a write to the log would wait on the log itself. A file system that logs nothing may ignore it; one
           that forwards to another passes it on.
+      FILE_FLAG_EXACT_READS:
+        value: 13
+        description: |
+          A modifier on `FILE_FLAG_EXTERNAL_FILE_CACHE`, and a no-op without it: the cache keeps the ranges the reader
+          asks for, rather than rounding each read out to its block grid. This is the engine's `BY_READER` request
+          sizing, which its Parquet reader uses. Meant for a reader that reads a page at a time and, from the number of
+          small blocks the cache holds (`[[file_get_cache_state]]`), decides when to read a larger range at once. The
+          `external_file_cache_request_sizing` setting overrides it. Like `FILE_FLAG_EXTERNAL_FILE_CACHE`, it concerns
+          the cache only, and is not passed on to the file system that opens the file.
 
   FILE_TYPE:
     description: |

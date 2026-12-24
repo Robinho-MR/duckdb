@@ -56,6 +56,9 @@ public:
 
 	DUCKDB_API std::string GetName() const override;
 
+	//! The external file cache handle a handle opened through a caching file system wrapper reads through, if any
+	DUCKDB_API static optional_ptr<CachingFileHandle> TryGetCachingHandle(FileHandle &handle);
+
 	DUCKDB_API unique_ptr<FileHandle> OpenFile(Context &context, const string &path, FileOpenFlags flags) override;
 	DUCKDB_API unique_ptr<FileHandle> OpenFile(Context &context, const OpenFileInfo &path, FileOpenFlags flags);
 
