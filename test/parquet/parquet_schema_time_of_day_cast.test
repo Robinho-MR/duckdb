@@ -183,3 +183,60 @@ SELECT event, count(*) FROM duckdb_logs_parsed('PhysicalOperator') WHERE class =
 ----
 ReadRowGroup	1
 SkipRowGroup	7
+
+statement ok
+CALL truncate_duckdb_logs();
+
+# a predicate on two converted columns reads both in the types of the file
+statement ok
+CREATE TEMPORARY VIEW i_and_t AS FROM read_parquet('{TEMP_DIR}/time_of_day_ns.parquet',
+	schema = MAP {'i': {name: 'a', type: 'BIGINT', default_value: NULL}, 't': {name: 'b', type: 'TIME_NS', default_value: NULL}});
+
+query III
+SELECT count(*), min(a), max(a) FROM i_and_t WHERE a > 16000 OR b < TIME_NS '00:00:10';
+----
+385	0	16383
+
+query II
+SELECT count(*), min(b) FROM i_and_t WHERE a > 16000 AND b > TIME_NS '22:40:00';
+----
+63	22:40:05
+
+# a conversion that fails for some values of the file fails the same with the filter offered to the scan or not:
+# the first row group fits a TINYINT, the others do not
+statement ok
+COPY (
+	SELECT CASE WHEN i < 2048 THEN i % 100 ELSE 1000 + i END::INTEGER AS s
+	FROM range(16384) r(i)
+) TO '{TEMP_DIR}/narrowing.parquet' (ROW_GROUP_SIZE 2048);
+
+statement ok
+CREATE TEMPORARY VIEW s_as_tinyint AS FROM read_parquet('{TEMP_DIR}/narrowing.parquet',
+	schema = MAP {'s': {name: 'x', type: 'TINYINT', default_value: NULL}});
+
+statement error
+SELECT count(*) FROM s_as_tinyint WHERE x < 50;
+----
+<REGEX>:.*Conversion Error.*out of range.*
+
+statement error
+SELECT count(*) FROM s_as_tinyint WHERE x > 1000;
+----
+<REGEX>:.*Conversion Error.*out of range.*
+
+# the same without the filter pushed into the scan
+statement ok
+SET disabled_optimizers = 'filter_pushdown';
+
+statement error
+SELECT count(*) FROM s_as_tinyint WHERE x < 50;
+----
+<REGEX>:.*Conversion Error.*out of range.*
+
+statement error
+SELECT count(*) FROM s_as_tinyint WHERE x > 1000;
+----
+<REGEX>:.*Conversion Error.*out of range.*
+
+statement ok
+RESET disabled_optimizers;

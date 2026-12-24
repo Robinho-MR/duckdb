@@ -26311,6 +26311,11 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_data_source_init_global_get_filter_count(
  * current bound of an `ORDER BY ... LIMIT`. Evaluating the same predicate from several threads at once is safe, also
  * while the engine changes the value of a dynamic predicate.
  *
+ * When the engine converts a column the function produces, as a multi-file scan does to read a file's column in the
+ * type of the scan, a predicate on the converted column is retrieved with the conversion applied: its column reference
+ * has the type the function produces, so the predicate holds for the values of the function. A function that cannot
+ * evaluate the conversion leaves the predicate to the engine, which is always correct.
+ *
  * The engine keeps applying each predicate to the rows the function produces, so a function may skip rows no predicate
  * can match but never has to, unless it takes the predicate over with
  * `duckdb_v2_data_source_init_global_accept_filter()`. Fails if the index is out of bounds.
