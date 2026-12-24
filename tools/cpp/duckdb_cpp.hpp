@@ -991,7 +991,7 @@ struct BufferAllocation {
 	BufferPin pin;
 };
 
-/// A growable buffer in buffer-managed memory, for buffers reused across reads: it grows to the next power of two and
+/// A growable buffer in buffer-managed memory, for buffers reused across reads: it at least doubles when it grows, and
 /// releases the old block before allocating the new one. It is pinned after `Resize` until `Unpin`, and its contents
 /// survive `Unpin` and `Pin`. Unstable API.
 class ManagedBuffer {
@@ -1018,7 +1018,8 @@ public:
 		return data;
 	}
 
-	/// The number of bytes the buffer can hold without growing.
+	/// The number of bytes the buffer can hold without growing: all the bytes of its block, which may be more than was
+	/// asked for.
 	auto Capacity() const -> idx_t {
 		return capacity;
 	}

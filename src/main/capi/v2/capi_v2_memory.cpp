@@ -3,6 +3,7 @@
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/buffer/block_handle.hpp"
 #include "duckdb/storage/buffer/buffer_handle.hpp"
+#include "duckdb/storage/storage_info.hpp"
 
 namespace duckdb {
 namespace capiv2 {
@@ -119,6 +120,23 @@ static auto Convert(CV2BufferPin *pin) -> duckdb_v2_buffer_pin_handle {
 	return reinterpret_cast<duckdb_v2_buffer_pin_handle>(pin);
 }
 
+//! From this size, header and payload of a block fill a power of two, as the built-in readers' buffers do: the memory
+//! of a freed block is then reused as it is rather than trimmed to the next size.
+static constexpr idx_t ROUNDED_BLOCK_THRESHOLD = 131072;
+static constexpr idx_t ROUNDED_BLOCK_LIMIT = idx_t(1) << 62;
+
+static BufferHandle AllocateBlock(BufferManager &buffer_manager, Context &context, MemoryTag tag, idx_t size) {
+	if (size >= ROUNDED_BLOCK_THRESHOLD && size <= ROUNDED_BLOCK_LIMIT) {
+		const auto header_size = Storage::DEFAULT_BLOCK_HEADER_SIZE;
+		try {
+			return buffer_manager.Allocate(context, tag, NextPowerOfTwo(size + header_size) - header_size, false);
+		} catch (const OutOfMemoryException &) {
+			// the size asked for may still fit
+		}
+	}
+	return buffer_manager.Allocate(context, tag, size, false);
+}
+
 } // namespace capiv2
 } // namespace duckdb
 
@@ -180,7 +198,7 @@ DUCKDB_V2_ERROR duckdb_v2_context_buffer_allocate(duckdb_v2_context_handle conte
 		// allocated through the buffer manager of the client, which counts it in the query's profile; spilled to the
 		// temporary directory rather than dropped, so the contents survive being unpinned
 		auto &client = ctx.context.GetContext();
-		auto handle = client.GetBufferManager().Allocate(client, engine_tag, size, false);
+		auto handle = AllocateBlock(client.GetBufferManager(), client, engine_tag, size);
 		auto result_block = duckdb::make_uniq<CV2BufferBlock>(buffer_manager, handle.GetBlockHandle());
 		auto result_pin = duckdb::make_uniq<CV2BufferPin>(std::move(handle));
 		*block = Convert(result_block.release());

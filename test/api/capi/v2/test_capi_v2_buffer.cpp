@@ -235,6 +235,65 @@ TEST_CASE("V2 buffer: allocate, write, unpin and pin again", "[capi_v2][memory]"
 	REQUIRE(TagUsage(fx.conn, "PARQUET_READER") == 0);
 }
 
+TEST_CASE("V2 buffer: a large block fills a power of two", "[capi_v2][memory]") {
+	EnvFixture fx;
+	ExecSQL(fx.conn, "SET threads=1");
+	RegisterScenarioFunction(fx.conn);
+
+	constexpr idx_t KiB = 1024;
+	const std::vector<idx_t> sizes {100 * KiB, 200 * KiB, 256 * KiB, 12 * MiB};
+	std::vector<idx_t> pin_sizes;
+	bool all_ok = true;
+	scenario = [&](duckdb_v2_context_handle context) {
+		for (auto size : sizes) {
+			auto allocation = Allocate(context, DUCKDB_V2_MEMORY_TAG_EXTENSION, size);
+			all_ok = all_ok && allocation.rc == DUCKDB_V2_ERROR_NONE;
+			idx_t pin_size = 0;
+			if (allocation.rc == DUCKDB_V2_ERROR_NONE) {
+				PinData(allocation.pin, &pin_size);
+			}
+			pin_sizes.push_back(pin_size);
+			duckdb_v2_buffer_pin_destroy(&allocation.pin);
+			duckdb_v2_buffer_block_destroy(&allocation.block);
+		}
+	};
+	ExecSQL(fx.conn, "SELECT * FROM capi_buffer()");
+	REQUIRE(all_ok);
+	REQUIRE(pin_sizes.size() == sizes.size());
+	// a small block keeps about the size asked for
+	REQUIRE(pin_sizes[0] >= 100 * KiB);
+	REQUIRE(pin_sizes[0] < 128 * KiB);
+	// from 128 KiB, a block with its header fills a power of two, so it can hold more than was asked for
+	REQUIRE(pin_sizes[1] > 252 * KiB);
+	REQUIRE(pin_sizes[1] < 256 * KiB);
+	REQUIRE(pin_sizes[2] > 508 * KiB);
+	REQUIRE(pin_sizes[2] < 512 * KiB);
+	REQUIRE(pin_sizes[3] > 16 * MiB - 4 * KiB);
+	REQUIRE(pin_sizes[3] < 16 * MiB);
+
+	// when the larger block does not fit, the block gets the size asked for
+	ExecSQL(fx.conn, "SET memory_limit='16MB'");
+	pin_sizes.clear();
+	scenario = [&](duckdb_v2_context_handle context) {
+		auto allocation = Allocate(context, DUCKDB_V2_MEMORY_TAG_EXTENSION, 12 * MiB);
+		all_ok = allocation.rc == DUCKDB_V2_ERROR_NONE;
+		idx_t pin_size = 0;
+		if (all_ok) {
+			PinData(allocation.pin, &pin_size);
+		}
+		pin_sizes.push_back(pin_size);
+		duckdb_v2_buffer_pin_destroy(&allocation.pin);
+		duckdb_v2_buffer_block_destroy(&allocation.block);
+	};
+	ExecSQL(fx.conn, "SELECT * FROM capi_buffer()");
+	scenario = nullptr;
+	REQUIRE(all_ok);
+	REQUIRE(pin_sizes.size() == 1);
+	REQUIRE(pin_sizes[0] >= 12 * MiB);
+	REQUIRE(pin_sizes[0] < 13 * MiB);
+	REQUIRE(TagUsage(fx.conn, "EXTENSION") == 0);
+}
+
 TEST_CASE("V2 buffer: tags are listed in duckdb_memory", "[capi_v2][memory]") {
 	EnvFixture fx;
 	ExecSQL(fx.conn, "SET threads=1");
