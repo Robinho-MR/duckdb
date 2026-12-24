@@ -10904,6 +10904,11 @@ auto VirtualCatalog::FindConnectedDatabase(Context &context, std::string_view ty
 	return &detail::VirtualCatalogAccess::GetDatabase(database);
 }
 
+auto VirtualCatalog::SetOperatorPrefix(std::string_view prefix) & -> VirtualCatalog & {
+	CheckedAPICall(duckdb_v2_vcatalog_set_operator_prefix, handle(), prefix.data(), prefix.size());
+	return *this;
+}
+
 auto VirtualCatalog::SetValidatesAlterations(bool validates) & -> VirtualCatalog & {
 	CheckedAPICall(duckdb_v2_vcatalog_set_validates_alterations, handle(), validates);
 	return *this;
