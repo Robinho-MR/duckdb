@@ -9320,6 +9320,10 @@ public:
 	/// `duckdb_v2_vcatalog_set_validates_alterations` for the checks it skips. `IF EXISTS` and `IF NOT EXISTS` of a
 	/// column or a field are then resolved by the callback too, see `TableAlterInput::GetIfExists`.
 	auto SetValidatesAlterations(bool validates) & -> VirtualCatalog &;
+	/// Sets the prefix of the names of the operators that modify the tables of the catalog, as `EXPLAIN` and the
+	/// profiler show them: with `"PG"`, an `INSERT` runs as `PG_INSERT`. Upper-case ASCII letters, digits and
+	/// underscores; throws for an empty prefix or another character.
+	auto SetOperatorPrefix(std::string_view prefix) & -> VirtualCatalog &;
 
 private:
 	using AttachFunction = std::unique_ptr<VirtualDatabase> (*)(AttachInput &input);

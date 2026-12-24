@@ -10909,6 +10909,11 @@ auto VirtualCatalog::SetValidatesAlterations(bool validates) & -> VirtualCatalog
 	return *this;
 }
 
+auto VirtualCatalog::SetOperatorPrefix(std::string_view prefix) & -> VirtualCatalog & {
+	CheckedAPICall(duckdb_v2_vcatalog_set_operator_prefix, handle(), prefix.data(), prefix.size());
+	return *this;
+}
+
 auto VirtualCatalog::PrepareRegistration() -> void {
 	// The attach function rides the C user_data slot so the attach callback can find it; the user's own data
 	// (SetUserData, moved out here) rides inside it.
