@@ -572,6 +572,8 @@ unique_ptr<MergeIntoStatement> Binder::GenerateMergeInto(InsertQueryNode &node, 
 	// the MERGE INTO only uses the column list as aliases of its source, so check it like a plain INSERT
 	vector<LogicalIndex> named_column_map;
 	auto values_list = node.GetValuesList();
+	// the implicit column list of a table with remote column values is no column list of the statement
+	const bool columns_provided = !node.columns.empty();
 	if (node.column_order == InsertColumnOrder::INSERT_BY_POSITION) {
 		vector<LogicalType> expected_types;
 		physical_index_vector_t<idx_t> column_index_map;
@@ -585,6 +587,11 @@ unique_ptr<MergeIntoStatement> Binder::GenerateMergeInto(InsertQueryNode &node, 
 				named_column_map.push_back(col.Logical());
 			}
 		}
+		if (!values_list->values.empty()) {
+			auto expected_columns = node.columns.empty() ? columns.PhysicalColumnCount() : node.columns.size();
+			CheckInsertColumnCountMismatch(expected_columns, values_list->values[0].size(), columns_provided,
+			                               table.name);
+		}
 		ExpandDefaultInValuesList(node, table, values_list, named_column_map);
 	}
 	// set up the data source
@@ -595,7 +602,7 @@ unique_ptr<MergeIntoStatement> Binder::GenerateMergeInto(InsertQueryNode &node, 
 		SubqueryRef select_ref(std::move(node.select_statement), "excluded");
 		auto bound_select = select_binder->Bind(select_ref);
 		auto expected_columns = node.columns.empty() ? columns.PhysicalColumnCount() : node.columns.size();
-		CheckInsertColumnCountMismatch(expected_columns, bound_select.types.size(), !node.columns.empty(), table.name);
+		CheckInsertColumnCountMismatch(expected_columns, bound_select.types.size(), columns_provided, table.name);
 		// a parsed subquery around it takes the column aliases
 		auto select_stmt = make_uniq<SelectStatement>();
 		auto select_node = make_uniq<SelectNode>();
@@ -828,6 +835,8 @@ BoundStatement Binder::BindNode(InsertQueryNode &node) {
 
 	physical_index_vector_t<idx_t> column_index_map;
 	vector<LogicalIndex> named_column_map;
+	// the implicit column list of a table with remote column values is no column list of the statement
+	const bool columns_provided = !node.columns.empty();
 	BindInsertColumnList(table, node.columns, node.default_values, named_column_map, insert->expected_types,
 	                     column_index_map);
 
@@ -840,6 +849,10 @@ BoundStatement Binder::BindNode(InsertQueryNode &node) {
 	}
 	// Exclude the generated columns from this amount
 	idx_t expected_columns = node.columns.empty() ? table.GetColumns().PhysicalColumnCount() : node.columns.size();
+	if (values_list && !values_list->values.empty()) {
+		// before ExpandDefaultInValuesList checks it against the filled-in column list
+		CheckInsertColumnCountMismatch(expected_columns, values_list->values[0].size(), columns_provided, table.name);
+	}
 	LeaveOutRemoteDefaults(table, values_list, named_column_map, column_index_map);
 	ExpandDefaultInValuesList(node, table, values_list, named_column_map);
 	if (!column_index_map.empty()) {
@@ -860,7 +873,7 @@ BoundStatement Binder::BindNode(InsertQueryNode &node) {
 			MoveCorrelatedExpressions(*select_binder);
 		}
 		// inserting from a select - check if the column count matches
-		CheckInsertColumnCountMismatch(expected_columns, root_select.types.size(), !node.columns.empty(), table.name);
+		CheckInsertColumnCountMismatch(expected_columns, root_select.types.size(), columns_provided, table.name);
 
 		auto source_types = root_select.types;
 		auto target_types = insert->expected_types;

@@ -750,6 +750,30 @@ TEST_CASE("V2 vcatalog column values: what DuckDB cannot write fails", "[capi_v2
 	REQUIRE(Items(f.store) == "1:10 2:7");
 }
 
+TEST_CASE("V2 vcatalog column values: too many values are reported as for a native table", "[capi_v2][vcatalog]") {
+	ValueFixture f;
+	auto conn = f.fx.conn;
+	// A native table with a generated column takes values for its other columns
+	REQUIRE(RunSql(conn, "CREATE TABLE native (id BIGINT, v BIGINT, twice AS (v * 2))") == DUCKDB_V2_ERROR_NONE);
+	auto native = ErrorText(conn, "INSERT INTO native VALUES (1, 2, 3)");
+	CAPTURE(native);
+	REQUIRE(native.find("table \"native\" has 2 columns but 3 values were supplied") != std::string::npos);
+	// So does a table whose store fills in a column, without a column list in the statement
+	for (auto sql : {"INSERT INTO db.items VALUES (1, 2, 3)", "INSERT INTO db.items SELECT 1, 2, 3",
+	                 "INSERT INTO db.items VALUES (1, 2, 3) ON CONFLICT DO NOTHING",
+	                 "INSERT INTO db.items SELECT 1, 2, 3 ON CONFLICT DO NOTHING"}) {
+		auto error = ErrorText(conn, sql);
+		CAPTURE(sql, error);
+		REQUIRE(error.find("table \"items\" has 2 columns but 3 values were supplied") != std::string::npos);
+	}
+	// A column list of the statement is reported as one
+	auto listed = ErrorText(conn, "INSERT INTO db.items (v) VALUES (1, 2)");
+	CAPTURE(listed);
+	REQUIRE(listed.find("Column name/value mismatch for insert on \"items\": expected 1 columns but 2 values were "
+	                    "supplied") != std::string::npos);
+	REQUIRE(Items(f.store) == "1:10 2:20");
+}
+
 TEST_CASE("V2 vcatalog column values: DESCRIBE shows the defaults of the store", "[capi_v2][vcatalog]") {
 	ValueFixture f;
 	auto conn = f.fx.conn;
