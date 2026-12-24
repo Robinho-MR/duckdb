@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include "parquet_bitpacking.hpp"
 #include "parquet_v2_common.hpp"
 
 #include <algorithm>
@@ -196,19 +197,28 @@ struct DecodeUtils {
 		const idx_t total_bits = bit_pos + count * width;
 		src.Available((total_bits + 7) / 8);
 		const auto base = src.GetCurrentLoc();
+		// as in the C++ reader, whole groups of 32 that start on a byte are unpacked by the group kernels
+		idx_t first = 0;
+		if constexpr (std::is_unsigned<T>::value) {
+			if (bit_pos == 0 && width > 0 && count >= bitpacking::BITPACKING_GROUP_SIZE) {
+				const auto groups = count / bitpacking::BITPACKING_GROUP_SIZE;
+				bitpacking::UnpackGroups<T>(base, dst, groups, width);
+				first = groups * bitpacking::BITPACKING_GROUP_SIZE;
+			}
+		}
 		if (width == 0) {
 			std::fill_n(dst, count, static_cast<T>(0));
 		} else if (width <= 56) {
 			const uint64_t mask = (uint64_t(1) << width) - 1;
-			idx_t bit = bit_pos;
-			for (idx_t i = 0; i < count; i++, bit += width) {
+			idx_t bit = bit_pos + first * width;
+			for (idx_t i = first; i < count; i++, bit += width) {
 				auto word = Load<uint64_t>(base + (bit >> 3));
 				dst[i] = static_cast<T>((word >> (bit & 7)) & mask);
 			}
 		} else {
 			const uint64_t mask = width == 64 ? ~uint64_t(0) : (uint64_t(1) << width) - 1;
-			idx_t bit = bit_pos;
-			for (idx_t i = 0; i < count; i++, bit += width) {
+			idx_t bit = bit_pos + first * width;
+			for (idx_t i = first; i < count; i++, bit += width) {
 				auto p = base + (bit >> 3);
 				auto shift = bit & 7;
 				auto word = Load<uint64_t>(p);
