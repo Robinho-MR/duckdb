@@ -50,8 +50,6 @@ public:
 	shared_ptr<BaseFileReader> reader;
 	//! The local state of the wrapped function
 	unique_ptr<LocalTableFunctionState> local_state;
-	//! Whether what the first scan of the current batch counted has been collected
-	bool batch_metrics_collected = true;
 };
 
 //===--------------------------------------------------------------------===//
@@ -344,7 +342,6 @@ bool TableFunctionFileReader::TryInitializeScan(ClientContext &context, GlobalTa
 	SetScanState(gstate);
 	InitializeFunctionState(context);
 	auto &lstate = lstate_p.Cast<TableFunctionMultiFileLocalState>();
-	lstate.batch_metrics_collected = false;
 	if (!function.init_local) {
 		// the wrapped function has no local state - it can only be scanned by a single thread
 		bool expected = false;
@@ -428,12 +425,10 @@ AsyncResult TableFunctionFileReader::ScanOrPark(ClientContext &context, GlobalTa
 		}
 		return std::move(input.async_result);
 	}
-	if (!lstate.batch_metrics_collected || chunk.size() == 0) {
+	if (chunk.size() == 0) {
 		// the file may already have been finished while this batch was scanned, so what the scan counted is collected
-		// here - once the first scan of the batch has run (Parquet counts a row group then), and again when the batch
-		// ends (a function that counts as it reads, like CSV, counts until then)
+		// when the batch ends - a batch stopped short is collected when the metrics are asked for (GetMetrics)
 		CollectMetrics(context, gstate);
-		lstate.batch_metrics_collected = true;
 	}
 	if (chunk.size() == 0 && !settings.claim_batch) {
 		// an empty chunk signals the end of the scan for this thread - when the function scans in batches it only
