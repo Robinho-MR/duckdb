@@ -22,7 +22,6 @@ add_library_unity(
   string_common.cpp
   string_split.cpp
   string_slice.cpp
-  starts_with.cpp
   suffix.cpp
   contains.cpp)
 set(ALL_OBJECT_FILES

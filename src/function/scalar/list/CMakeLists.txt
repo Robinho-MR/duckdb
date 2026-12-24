@@ -2,7 +2,6 @@ add_library_unity(
   duckdb_func_list_nested
   OBJECT
   contains_or_position.cpp
-  list_aggregates.cpp
   list_extract.cpp
   list_intersect.cpp
   list_resize.cpp

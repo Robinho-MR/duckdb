@@ -7,15 +7,17 @@ This change moves every function that **cannot** be ported with the API into cor
 left in `extension/core_functions` can be ported with the API of the integration branch `core-functions-v2-deps`. The
 port itself is a follow-up, one directory at a time.
 
-Audit: 299 `functions.json` entries. The first pass (API as of main `bef405e32c2`) moved 99 into core. 83 of them are
-back in the extension, unblocked by the component PRs below, so **15 stay in core**: 7 blocked by missing API calls
-and 8 by structural issues. 284 are in the extension.
+Audit: 299 `functions.json` entries. The first pass (API as of main `bef405e32c2`) moved 99 into core. 87 of them are
+back in the extension, unblocked by the component PRs below, so **12 stay in core**: 7 blocked by missing API calls
+and 5 by structural issues. 287 are in the extension.
 
 list_transform, list_filter and list_reduce (with their aliases) are the first functions back as stable C++ API code
 rather than main's engine code: `scalar/list/list_lambdas.cpp`, registered by `core_functions_v2.cpp`, which the
 extension's `Load` runs as a statically linked V2 extension of the same name. They and the files they are built from
 include nothing of the engine. list_aggregate (with its aliases) follows in `scalar/list/list_aggregate.cpp`: the
-engine binds the catalog aggregate the call names and runs it over the lists of each chunk.
+engine binds the catalog aggregate the call names and runs it over the lists of each chunk. list_distinct and
+list_unique (with their aliases) are in `scalar/list/list_distinct.cpp`, and `^@` (with its alias starts_with) in
+`scalar/string/starts_with.cpp`.
 
 ## API this port builds on
 
@@ -47,18 +49,19 @@ engine binds the catalog aggregate the call names and runs it over the lists of 
 | vector_copy, alias_of and lambda PRs (numbers pending) | Scalar functions that take a lambda: a `LAMBDA` parameter, `scalar_function_set_lambda_callback` (C++ `SetLambdaCallback`) that types the lambda's parameters, and the bound lambda as a `bound_expression` (`function_bind_get_lambda`, `scalar_function_init_get_lambda`) run by `bound_expression_executor_execute_lambda` over parameter and capture rows; `scalar_function_bind_set_lambda_return_type` casts the body. Also `vector_copy` (C++ `Vector::CopyFrom`) and `{scalar,aggregate}_function_set_alias_of` (C++ `SetAliasOf`) | list_transform (+ array_transform, list_apply, array_apply, apply), list_filter (+ array_filter, filter), list_reduce (+ array_reduce, reduce) |
 | Robinho-MR/duckdb#654 | `function_bind_create_collation_key` and the `bound_expression` / `bound_expression_executor` handles (C++ `FunctionBindInput::CreateCollationKey`, `BoundExpression`, `BoundExpressionExecutor`): the key the engine sorts a type by (default_collation, NOCASE/ICU, INTERVAL normalization, nested types), run on windows of a vector without copying. A deserialized plan creates the key again under the settings in effect; V2 has no unbind hook for SQL export | list_sort, list_reverse_sort, list_grade_up. Equal elements keep their order through an explicit position tie-break for all three (core's Sort keeps it only while a list's elements fit one vector; Robinho-MR/duckdb#655) |
 | bound aggregate PR (number pending) | `function_bind_create_aggregate` and `bound_expression_executor_execute_aggregate` (C++ `FunctionBindInput::CreateAggregate`, `BoundExpressionExecutor::ExecuteAggregate` / `ExecuteAggregateOverLists`): a catalog aggregate bound by name over inputs of given types and the constant arguments of the call, run over groups of rows; the engine owns the states, updates them in vectorized batches and destroys them | list_aggregate (+ array_aggregate, list_aggr, array_aggr, aggregate) |
+| filter-prune bridge PR (number pending) | No new C symbol: a scalar function with a BOOLEAN return type and a stats callback also prunes filters (row groups, the whole scan) from the result statistics the callback derives, when the call cannot fail | `^@` (+ starts_with) |
+| Robinho-MR/duckdb#544 with the vector_copy PR | No new API: elements compared by value (fixed-size types, NaN = NaN, -0.0 = 0.0), by bytes (VARCHAR, BLOB) or by `SortKeyEncoder` key, gathered with `Vector::CopyFrom` | list_distinct (+ array_distinct), list_unique (+ array_unique) |
 
 Splits: `avg.cpp` (with `favg`), `sum.cpp` (with `kahan_sum`) and `sum_helpers.hpp` are back in the extension as on
 main. Files split by the first pass so that portable code stays in the extension: `math/numeric.cpp`,
 `generic/system_functions.cpp` and `generic/type_functions.cpp` are whole again in the extension, as on main.
 `is_histogram_other_bin` moved out of `binned_histogram.cpp` (which stays in core with `histogram`) into
 `scalar/generic/is_histogram_other_bin.cpp`, with a copy of the two "other bin" helpers the histogram finalize shares.
-`histogram_exact` (the histogram's bin bind) and `list_distinct`/`list_unique` (the unordered histogram map, which
-they bind directly and read in their own finalize) share their implementation with the multi-stage group and stay with
-it. The bound aggregate does not move them: it binds catalog aggregates, and the catalog `histogram` keeps an ordered
-map, so list_distinct would change its element order and pay an ordered insert per element.
+`histogram_exact` (the histogram's bin bind) stays in core with `histogram`. list_distinct and list_unique no longer
+use the histogram map: the port deduplicates each list itself and keeps the first occurrence of each element in list
+order, where core's order follows its unordered map.
 
-## Why the 15 functions stay in core
+## Why the 12 functions stay in core
 
 ### Missing API calls
 
@@ -68,15 +71,14 @@ Each row lists the blocker that is left; a function can have several.
 | --- | --- |
 | **Schema-qualified `ReplaceCall`** (today it only resolves names in the function's own schema) and zero-copy VARCHAR<->BLOB (no heap-reference API; `regex_range_filter.cpp` inserts `encode()` automatically) | encode, decode |
 | **Autoload an extension by setting name** (the value lookup itself works through `Config::TryGetOption`). Not added: `config_get_option_value` would have to autoload and report core's "unrecognized configuration parameter" error with its suggestions instead of `ERROR_INPUT_INVALID` "unknown configuration option", a change of its error contract; a separate autoload call would serve only this function | current_setting |
-| **Filter-prune callback** (perf only) | `^@` / starts_with |
+| **Template parameter types**: `T` and `LIST(T)` unified by the binder, which casts both arguments to the common type (`histogram_exact(BIGINT, INTEGER[])`, `histogram_exact(1::INTEGER, [0.6])`). An aggregate cannot cast at exec time: its update gets no factory | histogram_exact |
 | **Full engine `VectorType`** (V2 collapses SEQUENCE/FSST/SHREDDED/... to OTHER) | vector_type |
 | **Rewrite the call into an arbitrary expression** (`bind_expression`; `ReplaceCall` only forwards a subset of the arguments) | switch (lazy CASE) |
 | **Flag the binder** (`Binder::SetExtractsEmptyMemberName`, checked by the storage manager) | union_extract |
 
 ### Structural (needs a design change, not just a new call)
 
-- **Mandatory multi-stage aggregate rewrite**: mode, entropy and histogram (with histogram_exact, list_distinct and
-  list_unique, which share its bind and its map) use `SetRewriteCallback` (MANDATORY)
+- **Mandatory multi-stage aggregate rewrite**: mode, entropy and histogram use `SetRewriteCallback` (MANDATORY)
   through `FrequencyAggregateRewrite`, which builds bound expressions and aggregate stages
   (`aggregate_rewrite.hpp`, `multi_stage_aggregate_rewriter.cpp`).
 - **alias**: needs the argument expression's name, the call's own alias at exec, `RequiresExpressionNames` and an
@@ -113,6 +115,10 @@ Each row lists the blocker that is left; a function can have several.
   (`duckdb_v2_stats_get_value` returns string bounds as values, `stats()` renders them as text).
 - **Stats callbacks** can still produce exact min/max (date_part, year, ..., list lengths), but can't swap the
   implementation (e.g. instr loses its ASCII fast path).
+- **list_distinct** returns the distinct elements in the order of their first occurrence, deterministic where
+  core's order was unspecified. Results that relied on core's order change.
+- **`^@`** proves its prefix from string bounds that may be truncated, so it compares only the stored bytes: a prefix
+  longer than an exact bound prunes less than core, which knows the bound is exact.
 - **Aliases** are registered as separate functions, marked with `SetAliasOf`. V2 functions default to fallible, and
   `BindInput` / `StatsInput::SetFallibility` (Robinho-MR/duckdb#661) set it per call site.
 - **sum**: a V2 port replaces the call site with `sum_no_overflow` from its statistics callback, which core does with

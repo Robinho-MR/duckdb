@@ -557,15 +557,5 @@
         ],
         "type": "scalar_function_set",
         "struct": "SHA256Fun"
-    },
-    {
-        "name": "^@",
-        "parameters": "string,search_string",
-        "description": "Returns `true` if `string` begins with `search_string`.",
-        "example": "starts_with('abc', 'a')",
-        "categories": ["string"],
-        "type": "scalar_function",
-        "struct": "StartsWithOperatorFun",
-        "aliases": ["starts_with"]
     }
 ]

@@ -19,6 +19,10 @@ namespace core_functions_v2 {
 void RegisterListLambdaFunctions(cxx::Extension &extension, cxx::Factory &factory);
 //! list_aggregate, with its aliases
 void RegisterListAggregateFunctions(cxx::Extension &extension, cxx::Factory &factory);
+//! list_distinct and list_unique, with their aliases
+void RegisterListDistinctFunctions(cxx::Extension &extension, cxx::Factory &factory);
+//! ^@, with its alias starts_with
+void RegisterStartsWithFunctions(cxx::Extension &extension, cxx::Factory &factory);
 
 } // namespace core_functions_v2
 } // namespace duckdb

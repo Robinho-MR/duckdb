@@ -15,8 +15,10 @@ add_subdirectory(scalar)
 # link time, as the rest of the extension does, so they link the static flavor
 # of the C++ API.
 add_library(
-  core_functions_v2 OBJECT core_functions_v2.cpp scalar/list/list_aggregate.cpp
-                           scalar/list/list_lambdas.cpp)
+  core_functions_v2 OBJECT
+  core_functions_v2.cpp scalar/list/list_aggregate.cpp
+  scalar/list/list_distinct.cpp scalar/list/list_lambdas.cpp
+  scalar/string/starts_with.cpp)
 target_include_directories(core_functions_v2
                            PRIVATE ${DUCKDB_MODULE_BASE_DIR}/tools/cpp)
 

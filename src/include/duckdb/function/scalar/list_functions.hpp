@@ -177,36 +177,4 @@ struct ArrayExtractFun {
 	static ScalarFunctionSet GetFunctions();
 };
 
-struct ListDistinctFun {
-	static constexpr const char *Name = "list_distinct";
-	static constexpr const char *Parameters = "list";
-	static constexpr const char *Description = "Removes all duplicates and `NULL` values from a list. Does not preserve the original order.";
-	static constexpr const char *Example = "list_distinct([1, 1, NULL, -3, 1, 5])";
-	static constexpr const char *Categories = "list";
-
-	static ScalarFunction GetFunction();
-};
-
-struct ArrayDistinctFun {
-	using ALIAS = ListDistinctFun;
-
-	static constexpr const char *Name = "array_distinct";
-};
-
-struct ListUniqueFun {
-	static constexpr const char *Name = "list_unique";
-	static constexpr const char *Parameters = "list";
-	static constexpr const char *Description = "Counts the unique elements of a `list`.";
-	static constexpr const char *Example = "list_unique([1, 1, NULL, -3, 1, 5])";
-	static constexpr const char *Categories = "list";
-
-	static ScalarFunction GetFunction();
-};
-
-struct ArrayUniqueFun {
-	using ALIAS = ListUniqueFun;
-
-	static constexpr const char *Name = "array_unique";
-};
-
 } // namespace duckdb

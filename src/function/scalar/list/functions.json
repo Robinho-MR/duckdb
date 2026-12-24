@@ -113,23 +113,5 @@
         ],
         "type": "scalar_function_set",
         "aliases": []
-    },
-    {
-        "name": "list_distinct",
-        "parameters": "list",
-        "description": "Removes all duplicates and `NULL` values from a list. Does not preserve the original order.",
-        "example": "list_distinct([1, 1, NULL, -3, 1, 5])",
-        "categories": ["list"],
-        "type": "scalar_function",
-        "aliases": ["array_distinct"]
-    },
-    {
-        "name": "list_unique",
-        "parameters": "list",
-        "description": "Counts the unique elements of a `list`.",
-        "example": "list_unique([1, 1, NULL, -3, 1, 5])",
-        "categories": ["list"],
-        "type": "scalar_function",
-        "aliases": ["array_unique"]
     }
 ]
