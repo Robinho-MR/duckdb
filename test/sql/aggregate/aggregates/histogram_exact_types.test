@@ -1,0 +1,206 @@
+# name: test/sql/aggregate/aggregates/histogram_exact_types.test
+# description: histogram_exact over the types it compares by value, by bytes, by sort key and by value key
+# group: [aggregates]
+
+# FLOAT and DOUBLE: NaN is one bin after every number, -0.0 and 0.0 are one bin
+query I
+SELECT histogram_exact(x, [1.5::FLOAT, 'nan'::FLOAT, -0.0::FLOAT]) FROM (VALUES (1.5::FLOAT), ('nan'::FLOAT), (0.0::FLOAT), (-0.0::FLOAT), (2::FLOAT)) t(x);
+----
+{-0.0=2, 1.5=1, nan=1, inf=1}
+
+query I
+SELECT histogram_exact(x, ['nan'::DOUBLE, -1e300, 0.0]) FROM (VALUES (-0.0::DOUBLE), ('nan'::DOUBLE), (7::DOUBLE)) t(x);
+----
+{-1e+300=0, 0.0=1, nan=1, inf=1}
+
+statement error
+SELECT histogram_exact(x, [(-170141183460469231731687303715884105728)::HUGEINT, 5, 170141183460469231731687303715884105727]) FROM (VALUES (5::HUGEINT), (6::HUGEINT), ((-170141183460469231731687303715884105728)::HUGEINT)) t(x);
+----
+Histogram bin 170141183460469231731687303715884105727 collides with the key of the "other values" bucket
+
+query I
+SELECT histogram_exact(x, [3::UHUGEINT, 1]) FROM (VALUES (1::UHUGEINT), (2::UHUGEINT)) t(x);
+----
+{1=1, 3=0, 340282366920938463463374607431768211455=1}
+
+query I
+SELECT histogram_exact(x, [(-128)::TINYINT, 3]) FROM (VALUES (3::TINYINT), ((-128)::TINYINT), (4::TINYINT)) t(x);
+----
+{-128=1, 3=1, 127=1}
+
+query I
+SELECT histogram_exact(x, [true]) FROM (VALUES (true), (false)) t(x);
+----
+{true=1}
+
+# DECIMAL: stored as an integer up to 18 digits, binned by sort key above
+query I
+SELECT histogram_exact(x, [-1.25::DECIMAL(4,2), 3.5]) FROM (VALUES (-1.25::DECIMAL(4,2)), (0::DECIMAL(4,2))) t(x);
+----
+{-1.25=1, 3.50=0, 99.99=1}
+
+query I
+SELECT histogram_exact(x, [1.5::DECIMAL(30,1), -2]) FROM (VALUES (1.5::DECIMAL(30,1)), (3::DECIMAL(30,1))) t(x);
+----
+{-2.0=0, 1.5=1, 99999999999999999999999999999.9=1}
+
+query I
+SELECT histogram_exact(x, [1::DECIMAL(50,2), 2.25]) FROM (VALUES (2.25::DECIMAL(50,2)), (3::DECIMAL(50,2))) t(x);
+----
+{1.00=0, 2.25=1, 999999999999999999999999999999999999999999999999.99=1}
+
+# strings and blobs compare by their bytes
+statement error
+SELECT histogram_exact(x, ['b', 'a', 'B', '', 'ab']) FROM (VALUES ('a'), ('ab'), ('c'), ('')) t(x);
+----
+Histogram bin '' collides with the key of the "other values" bucket
+
+query I
+SELECT histogram_exact(x, ['b', 'a', 'B', 'ab']) FROM (VALUES ('a'), ('ab'), ('c'), ('B')) t(x);
+----
+{B=1, a=1, ab=1, b=0, ''=1}
+
+query I
+SELECT histogram_exact(x, ['\xFF'::BLOB, '\x00'::BLOB, 'a'::BLOB]) FROM (VALUES ('\x00'::BLOB), ('b'::BLOB)) t(x);
+----
+{'\\x00'=1, a=0, '\\xFF'=0, ''=1}
+
+# an alias type has no "other values" bucket
+query I
+SELECT histogram_exact(x, ['"a"']::JSON[]) FROM (VALUES ('"b"'::JSON), ('"a"'::JSON)) t(x);
+----
+{'"a"'=1}
+
+# nested types and the remaining types compare by sort key
+query I
+SELECT histogram_exact(x, [{'a': 2, 'b': 'x'}, {'a': 1, 'b': 'y'}]) FROM (VALUES ({'a': 1, 'b': 'y'}), ({'a': 3, 'b': 'z'})) t(x);
+----
+{{'a': 1, 'b': y}=1, {'a': 2, 'b': x}=0, {'a': NULL, 'b': NULL}=1}
+
+statement error
+SELECT histogram_exact(x, [[2, 1], [1], []]) FROM (VALUES ([1]), ([3])) t(x);
+----
+Histogram bin [] collides with the key of the "other values" bucket
+
+query I
+SELECT histogram_exact(x, [[2, 1], [1]]) FROM (VALUES ([1]), ([3])) t(x);
+----
+{[1]=1, [2, 1]=0, []=1}
+
+query I
+SELECT histogram_exact(x, [[1, 2]::INTEGER[2], [3, 4]::INTEGER[2]]) FROM (VALUES ([1, 2]::INTEGER[2]), ([5, 6]::INTEGER[2])) t(x);
+----
+{[1, 2]=1, [3, 4]=0}
+
+query I
+SELECT histogram_exact(x, [INTERVAL 1 DAY, INTERVAL 24 HOUR, INTERVAL 1 MONTH]) FROM (VALUES (INTERVAL 1 DAY), (INTERVAL 2 DAY)) t(x);
+----
+{'24:00:00'=0, 1 day=1, 1 month=0}
+
+query I
+SELECT histogram_exact(x, ['550e8400-e29b-41d4-a716-446655440000'::UUID]) FROM (VALUES ('550e8400-e29b-41d4-a716-446655440000'::UUID), ('00000000-0000-0000-0000-000000000000'::UUID)) t(x);
+----
+{550e8400-e29b-41d4-a716-446655440000=1}
+
+query I
+SELECT histogram_exact(x, [TIME '10:00', TIME '01:00']) FROM (VALUES (TIME '01:00'), (TIME '02:00')) t(x);
+----
+{'01:00:00'=1, '10:00:00'=0, '24:00:00'=1}
+
+query I
+SELECT histogram_exact(x, [TIMESTAMP '2020-01-01', TIMESTAMP '1990-01-01']) FROM (VALUES (TIMESTAMP '2020-01-01'), (TIMESTAMP '2021-01-01')) t(x);
+----
+{'1990-01-01 00:00:00'=0, '2020-01-01 00:00:00'=1, infinity=1}
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+
+query I
+SELECT histogram_exact(x, ['happy'::mood, 'sad'::mood]) FROM (VALUES ('sad'::mood), ('ok'::mood)) t(x);
+----
+{sad=1, happy=0}
+
+# types holding a VARIANT
+query I
+SELECT histogram_exact(x, [1::VARIANT, 'a'::VARIANT, 1::VARIANT]) FROM (VALUES (1::VARIANT), ('b'::VARIANT)) t(x);
+----
+{1=1, a=0}
+
+query I
+SELECT histogram_exact(x, [{'a': 1}::VARIANT, [1, 2]::VARIANT]) FROM (VALUES ([1, 2]::VARIANT), ({'a': 1}::VARIANT)) t(x);
+----
+{[1, 2]=1, {'a': 1}=1}
+
+query I
+SELECT histogram_exact(x, [[1::VARIANT]]) FROM (VALUES ([1::VARIANT]), ([2::VARIANT])) t(x);
+----
+{[1]=1, []=1}
+
+# groups, NULL inputs and NULL bins
+query II
+SELECT k, histogram_exact(x, [1, 2]) FROM (VALUES (1, 1), (1, 3), (2, NULL), (3, 2)) t(k, x) GROUP BY k ORDER BY k;
+----
+1	{1=1, 2=0, 2147483647=1}
+2	NULL
+3	{1=0, 2=1}
+
+statement error
+SELECT histogram_exact(x, NULL::INTEGER[]) FROM (VALUES (1)) t(x);
+----
+Binder Error: Histogram bin list cannot be NULL
+
+statement error
+SELECT histogram_exact(x, [1, NULL]) FROM (VALUES (1)) t(x);
+----
+Binder Error: Histogram bin entry cannot be NULL
+
+query I
+SELECT histogram_exact(x, NULL::INTEGER[]) FROM (VALUES (NULL::INTEGER)) t(x);
+----
+NULL
+
+query I
+SELECT histogram_exact(x, [1, 2]) FROM range(0) t(x);
+----
+NULL
+
+# the key of the "other values" bucket per type, when a bin collides with it
+statement error
+SELECT histogram_exact(x, [{'a': NULL}::STRUCT(a INTEGER), {'a': 1}]) FROM (VALUES ({'a': 2}::STRUCT(a INTEGER))) t(x);
+----
+Histogram bin {'a': NULL::INTEGER} collides
+
+statement error
+SELECT histogram_exact(x, ['inf'::FLOAT, 1]) FROM (VALUES (2::FLOAT)) t(x);
+----
+Histogram bin 'inf'::FLOAT collides
+
+statement error
+SELECT histogram_exact(x, [DATE 'infinity', DATE '2020-01-01']) FROM (VALUES (DATE '2021-01-01')) t(x);
+----
+Histogram bin 'infinity'::DATE collides
+
+statement error
+SELECT histogram_exact(x, [''::BLOB]) FROM (VALUES ('a'::BLOB)) t(x);
+----
+Histogram bin ''::BLOB collides
+
+statement error
+SELECT histogram_exact(x, [[]::INTEGER[]]) FROM (VALUES ([1])) t(x);
+----
+Histogram bin [] collides
+
+statement error
+SELECT histogram_exact(x, [99.9::DECIMAL(3,1)]) FROM (VALUES (1::DECIMAL(3,1))) t(x);
+----
+Histogram bin 99.9 collides
+
+statement error
+SELECT histogram_exact(x, ['24:00:00'::TIME]) FROM (VALUES ('01:00:00'::TIME)) t(x);
+----
+Histogram bin '24:00:00'::TIME collides
+
+statement error
+SELECT histogram_exact(x, [255::UTINYINT]) FROM (VALUES (1::UTINYINT)) t(x);
+----
+Histogram bin 255 collides
