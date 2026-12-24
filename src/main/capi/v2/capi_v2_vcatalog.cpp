@@ -4963,9 +4963,17 @@ unique_ptr<TableRef> CV2VirtualCatalog::RemoteExecute(ClientContext &context, un
 	const Identifier relation("remote_query");
 	function->alias = relation;
 	// take the columns of the function in order, as the types and under the names of the query
+	bool names_are_unique = true;
+	case_insensitive_set_t seen_names;
+	for (auto &name : info.names) {
+		if (name.empty() || !seen_names.insert(name.GetIdentifierName()).second) {
+			names_are_unique = false;
+			break;
+		}
+	}
 	auto select_node = make_uniq<SelectNode>();
 	for (idx_t i = 0; i < info.types.size(); i++) {
-		Identifier column_name("c" + to_string(i));
+		Identifier column_name = names_are_unique ? info.names[i] : Identifier("c" + to_string(i));
 		function->column_name_alias.push_back(column_name);
 		auto column = make_uniq<ColumnRefExpression>(column_name, relation);
 		auto cast = make_uniq<CastExpression>(info.types[i], std::move(column));
