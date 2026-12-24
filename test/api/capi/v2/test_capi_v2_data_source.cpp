@@ -1134,4 +1134,67 @@ TEST_CASE("V2 vector dictionary: refusals and lifetime", "[capi_v2][data_source]
 	duckdb_v2_logical_type_destroy(&varchar);
 }
 
+TEST_CASE("V2 vector dictionary: the indices of a full vector are checked", "[capi_v2][data_source][dictionary]") {
+	EnvFixture fx;
+	duckdb_v2_vector_dictionary_handle dictionary = nullptr;
+	REQUIRE(DsFillDictionary(fx.factory, &dictionary, nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto varchar = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	REQUIRE(duckdb_v2_data_chunk_create(fx.factory, &varchar, 1, &chunk, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_vector_handle strings = nullptr;
+	REQUIRE(duckdb_v2_data_chunk_get_vector(chunk, 0, &strings, nullptr) == DUCKDB_V2_ERROR_NONE);
+
+	static constexpr idx_t ROWS = 2048;
+	std::vector<duckdb_v2_sel_t> indices(ROWS);
+	for (idx_t i = 0; i < ROWS; i++) {
+		indices[i] = static_cast<duckdb_v2_sel_t>(i % 3);
+	}
+	auto error_text = [&](const std::vector<duckdb_v2_sel_t> &bad) {
+		duckdb_v2_error_info_handle err = nullptr;
+		REQUIRE(duckdb_v2_vector_set_dictionary(strings, dictionary, bad.data(), bad.size(), &err) ==
+		        DUCKDB_V2_ERROR_INPUT_INVALID);
+		const char *text = nullptr;
+		idx_t length = 0;
+		REQUIRE(duckdb_v2_error_info_get_text(err, &text, &length) == DUCKDB_V2_ERROR_NONE);
+		std::string result(text, length);
+		duckdb_v2_error_info_destroy(&err);
+		return result;
+	};
+	// the largest index is reported, wherever it is
+	auto last = indices;
+	last[ROWS - 1] = 3;
+	REQUIRE_THAT(error_text(last), Catch::Matchers::Contains("duckdb_v2_vector_set_dictionary: index 3 is out of "
+	                                                         "range for a dictionary of 3 values"));
+	auto two = indices;
+	two[1000] = 5000;
+	two[ROWS - 1] = 4;
+	REQUIRE_THAT(error_text(two), Catch::Matchers::Contains("duckdb_v2_vector_set_dictionary: index 5000 is out of "
+	                                                        "range for a dictionary of 3 values"));
+
+	// the refusals leave the values open; a full vector of valid indices uses them
+	duckdb_v2_vector_handle values = nullptr;
+	REQUIRE(duckdb_v2_vector_dictionary_get_vector(dictionary, &values, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vector_set_dictionary(strings, dictionary, indices.data(), ROWS, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	const char *expected[] = {"apple", "banana", nullptr};
+	for (idx_t row : {idx_t(0), idx_t(1), idx_t(2), idx_t(1000), ROWS - 1}) {
+		duckdb_v2_value_handle value = nullptr;
+		REQUIRE(duckdb_v2_vector_get_value(strings, row, &value, nullptr) == DUCKDB_V2_ERROR_NONE);
+		bool is_null = false;
+		REQUIRE(duckdb_v2_value_is_null(value, &is_null, nullptr) == DUCKDB_V2_ERROR_NONE);
+		const auto want = expected[row % 3];
+		REQUIRE(is_null == (want == nullptr));
+		if (want) {
+			const char *text = nullptr;
+			idx_t text_length = 0;
+			REQUIRE(duckdb_v2_value_get_varchar(value, &text, &text_length, nullptr) == DUCKDB_V2_ERROR_NONE);
+			REQUIRE(std::string(text, text_length) == want);
+		}
+		duckdb_v2_value_destroy(&value);
+	}
+	duckdb_v2_vector_dictionary_destroy(&dictionary);
+	duckdb_v2_data_chunk_destroy(&chunk);
+	duckdb_v2_logical_type_destroy(&varchar);
+}
+
 } // namespace test_capi_v2
