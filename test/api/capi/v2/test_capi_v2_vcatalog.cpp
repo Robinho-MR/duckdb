@@ -4192,6 +4192,10 @@ TEST_CASE("V2 vcatalog: queries are offered to the query pushdown callback", "[c
 		                        "local_one) WHERE x = '4'") == 1);
 		REQUIRE(CountRows(conn, "SELECT x FROM (SELECT name AS x FROM v.main.t1 UNION ALL SELECT 'local' FROM "
 		                        "local_one) WHERE typeof(x) = 'VARCHAR'") == 6);
+		// a query with a recursive CTE is offered whole
+		REQUIRE(CountRows(conn, "WITH RECURSIVE r(n) AS (SELECT id FROM v.main.t1 UNION ALL SELECT n + 1 FROM r "
+		                        "WHERE n < 3) SELECT n FROM r") == 5);
+		REQUIRE(recorder.last_pushdown_query.find("\"RECURSIVE_CTE_NODE\"") != std::string::npos);
 		// a join with a local table is not offered
 		recorder.pushdowns = 0;
 		REQUIRE(CountRows(conn, "SELECT name FROM v.main.t1 JOIN local_one ON true") == 3);
@@ -4253,10 +4257,11 @@ TEST_CASE("V2 vcatalog: statements are offered to the query pushdown callback", 
 		recorder.claim_pushdown = false;
 		REQUIRE(Contains(ErrorText(conn, "SELECT only_remote_function(name) FROM v.main.t1"), "only_remote_function"));
 	}
-	SECTION("a modification is offered, and fails when not claimed") {
+	SECTION("a modification is offered, and runs as without pushdown when not claimed") {
 		recorder.pushdowns = 0;
+		// the vcatalog has no modify callbacks
 		auto error = ErrorText(conn, "DELETE FROM v.main.t1 WHERE id = 1");
-		REQUIRE(Contains(error, "did not take the statement"));
+		REQUIRE(Contains(error, "DELETE is not supported"));
 		REQUIRE(recorder.pushdowns >= 1);
 		REQUIRE(recorder.last_pushdown_kind == DUCKDB_V2_VCATALOG_PUSHDOWN_KIND_QUERY);
 		REQUIRE(Contains(recorder.last_pushdown_sql, "DELETE FROM main.t1"));
@@ -4276,8 +4281,19 @@ TEST_CASE("V2 vcatalog: statements are offered to the query pushdown callback", 
 		REQUIRE(Contains(recorder.last_pushdown_sql, "DROP TABLE"));
 		REQUIRE(RunSql(conn, "ALTER TABLE v.main.t1 ADD COLUMN k INTEGER") == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(Contains(recorder.last_pushdown_sql, "ALTER TABLE"));
+		// a statement that is not claimed goes through the callbacks, as without pushdown
 		recorder.claim_pushdown = false;
-		REQUIRE(Contains(ErrorText(conn, "DROP TABLE v.main.t1"), "did not take the statement"));
+		REQUIRE(RunSql(conn, "CREATE TABLE v.main.made_here(i INTEGER)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.table_creates == 1);
+		REQUIRE(recorder.last_create == "made_here");
+		REQUIRE(Contains(recorder.last_pushdown_sql, "CREATE TABLE"));
+		auto drops = recorder.table_drops;
+		REQUIRE(RunSql(conn, "DROP TABLE v.main.made_here") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.table_drops == drops + 1);
+		REQUIRE(Contains(ErrorText(conn, "DROP TABLE v.main.t1"), "the table is built in"));
+		// the vcatalog has no alter callback
+		REQUIRE(Contains(ErrorText(conn, "ALTER TABLE v.main.t2 ADD COLUMN k INTEGER"), "not supported"));
+		REQUIRE(Contains(recorder.last_pushdown_sql, "ALTER TABLE"));
 	}
 	SECTION("CONNECT needs to be enabled") {
 		REQUIRE(Contains(ErrorText(conn, "CONNECT v"), "does not support CONNECT"));
@@ -4356,6 +4372,83 @@ TEST_CASE("V2 vcatalog: without a cardinality callback no number of rows is repo
 TEST_CASE("V2 vcatalog: cardinality callback arguments are checked", "[capi_v2][vcatalog]") {
 	REQUIRE(duckdb_v2_vcatalog_set_table_cardinality_callback(nullptr, TableCardinality, nullptr) !=
 	        DUCKDB_V2_ERROR_NONE);
+}
+
+TEST_CASE("V2 vcatalog: a declined query keeps tables named like its CTEs", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	// "w" is read without pushdown, "v" declines every query it is offered
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS w (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+	recorder.enable_pushdown = true;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE_FALSE(recorder.pushdown_enable_failed);
+
+	// The query, with {db} replaced, returns `expected` as the sorted list of its single column, in "w" and in "v"
+	auto check = [&](std::string sql, const std::string &expected, bool offered = true) {
+		INFO(sql);
+		for (std::string db : {"w", "v"}) {
+			auto query = sql;
+			for (auto pos = query.find("{db}"); pos != std::string::npos; pos = query.find("{db}")) {
+				query.replace(pos, 4, db);
+			}
+			recorder.pushdowns = 0;
+			REQUIRE(CountRows(conn, "SELECT 1 FROM (SELECT string_agg(CAST(x AS VARCHAR), ',' ORDER BY x) AS s FROM (" +
+			                            query + ") q(x)) WHERE s = '" + expected + "'") == 1);
+			if (offered) {
+				REQUIRE((recorder.pushdowns > 0) == (db == "v"));
+			}
+		}
+	};
+	for (std::string table : {"{db}.t1", "{db}.main.t1"}) {
+		// a CTE does not see itself: the table of its body is the table of the database
+		check("WITH t1 AS (SELECT id + 10 AS id FROM " + table + ") SELECT id FROM t1", "10,11,12");
+		check("WITH t1 AS (SELECT 0 AS id UNION ALL SELECT id + 1 FROM " + table + " WHERE id < 2) SELECT id FROM t1",
+		      "0,1,2");
+		// the non-recursive term of a recursive CTE reads the table, the recursive term the CTE
+		check("WITH RECURSIVE t1(id) AS (SELECT id FROM " + table +
+		          " WHERE id = 2 UNION ALL SELECT id + 1 FROM t1 WHERE id < 4) SELECT id FROM t1",
+		      "2,3,4");
+		// the recursive term reads the recurring table of USING KEY; such a query is not offered
+		check("WITH RECURSIVE t1(id, n) USING KEY (id) AS (SELECT id, 0 FROM " + table +
+		          " UNION SELECT cur.id, cur.n + 1 FROM t1 cur, recurring.t1 rec WHERE cur.id = rec.id AND cur.n < 2) "
+		          "SELECT id * 10 + n FROM t1",
+		      "2,12,22", false);
+		REQUIRE(recorder.pushdowns == 0);
+		// a CTE body sees an outer CTE of the same name
+		check("WITH t1 AS (SELECT id + 10 AS id FROM " + table +
+		          ") SELECT x FROM (WITH t1 AS (SELECT id + 100 AS id FROM t1) SELECT id FROM t1) q(x)",
+		      "110,111,112");
+	}
+	// the tables next to other kinds of table reference are qualified once
+	check("SELECT x + t.id FROM (VALUES (100)) val(x), {db}.t1 t", "100,101,102");
+	check("SELECT r.range * 10 + t.id FROM range(2) r, {db}.t1 t", "0,1,2,10,11,12", false);
+	check("SELECT p.\"1\" FROM (PIVOT (SELECT id, id * 10 AS val FROM {db}.t1) ON id IN (1) USING sum(val)) p", "10",
+	      false);
+	check("SELECT len FROM {db}.t1 MATCH_RECOGNIZE(ORDER BY id MEASURES count(*) AS len ONE ROW PER MATCH AFTER MATCH "
+	      "SKIP PAST LAST ROW PATTERN (A+) DEFINE A AS A.id >= 0)",
+	      "3", false);
+	// a table whose stripped name a CTE would capture is not offered
+	for (std::string db : {"w", "v"}) {
+		recorder.pushdowns = 0;
+		REQUIRE(
+		    CountRows(conn, "SELECT 1 FROM (SELECT string_agg(CAST(x AS VARCHAR), ',' ORDER BY x) AS s FROM (WITH t1 "
+		                    "AS (SELECT 42 AS id) SELECT a.id + b.id FROM t1 a, " +
+		                        db + ".t1 b) q(x)) WHERE s = '42,43,44'") == 1);
+		REQUIRE(recorder.pushdowns == 0);
+	}
+	// unqualified, through the default database
+	for (std::string db : {"w", "v"}) {
+		REQUIRE(RunSql(conn, "USE " + db) == DUCKDB_V2_ERROR_NONE);
+		recorder.pushdowns = 0;
+		REQUIRE(CountRows(conn,
+		                  "SELECT 1 FROM (SELECT string_agg(CAST(id AS VARCHAR), ',' ORDER BY id) AS s FROM ("
+		                  "WITH t1 AS (SELECT id + 10 AS id FROM t1) SELECT id FROM t1)) WHERE s = '10,11,12'") == 1);
+		REQUIRE(CountRows(conn, "SELECT 1 FROM (SELECT string_agg(CAST(id AS VARCHAR), ',' ORDER BY id) AS s FROM ("
+		                        "WITH RECURSIVE t1(id) AS (SELECT id FROM t1 WHERE id = 2 UNION ALL SELECT id + 1 FROM "
+		                        "t1 WHERE id < 4) SELECT id FROM t1)) WHERE s = '2,3,4'") == 1);
+		REQUIRE((recorder.pushdowns > 0) == (db == "v"));
+	}
 }
 
 } // namespace test_capi_v2

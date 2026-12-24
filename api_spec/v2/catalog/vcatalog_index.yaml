@@ -1,0 +1,535 @@
+module: vcatalog_index
+#
+# The indexes of the schemas of a vcatalog (see the notes of the vcatalog module).
+#
+# An index is an entry of the index kind, `VCATALOG_ENTRY_KIND_INDEX`, handed out through the same `[[vcatalog_entry]]`
+# handle as tables and views and kept alive by the same rules. It is built with `[[vcatalog_index_builder_create]]` from
+# a `CREATE INDEX` statement, and carries a name, the table it indexes, its expressions and the implementation's own
+# state. DuckDB uses it to list and drop the index: it never reads or maintains an index of a vcatalog table itself.
+#
+# Indexes have a namespace of their own in a schema, resolved by the index find and list callbacks. `CREATE INDEX` and
+# `DROP INDEX` go to the index create and drop callbacks; DuckDB resolves `IF NOT EXISTS` and `IF EXISTS` through the
+# index find callback first. Without an index callback, what needs it fails as not supported, or lists no indexes.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Handles
+#-----------------------------------------------------------------------------------------------------------------------
+handles:
+  vcatalog_index_builder:
+    description: |
+      An owned opaque handle to an index being built. Created with `[[vcatalog_index_builder_create]]`, configured with
+      `[[vcatalog_index_builder_set_state]]`, and consumed by `[[vcatalog_index_builder_build]]`, which turns it into an
+      entry of the index kind.
+
+  vcatalog_index_find_info:
+    description: |
+      A borrowed opaque handle to a request to find an index of a schema by name, received by the index find callback
+      and valid only for the duration of that call. It gives the name, and receives the index found.
+
+  vcatalog_index_list_info:
+    description: |
+      A borrowed opaque handle to the listing of the indexes of a schema, received by the index list callback and valid
+      only for the duration of that call. It receives the indexes.
+
+  vcatalog_index_create_info:
+    description: |
+      A borrowed opaque handle to an index to create, received by the index create callback and valid only for the
+      duration of that call. It gives the expressions and the uniqueness of the index, and receives the index created.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Callbacks
+#-----------------------------------------------------------------------------------------------------------------------
+callbacks:
+  vcatalog_index_find_callback:
+    parameters:
+      info:
+        type: vcatalog_index_find_info
+        description: Borrowed opaque handle to the request.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      transaction:
+        type: vcatalog_transaction
+        description: Borrowed handle to the transaction the callback runs in.
+      schema:
+        type: vcatalog_schema
+        description: Borrowed handle to the schema to find the index in.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection the index is found for. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement that needed the index.
+    return_type: void
+
+  vcatalog_index_list_callback:
+    parameters:
+      info:
+        type: vcatalog_index_list_info
+        description: Borrowed opaque handle to the listing.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      transaction:
+        type: vcatalog_transaction
+        description: Borrowed handle to the transaction the callback runs in.
+      schema:
+        type: vcatalog_schema
+        description: Borrowed handle to the schema to list the indexes of.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection listing the indexes. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement listing the indexes.
+    return_type: void
+
+  vcatalog_index_create_callback:
+    parameters:
+      info:
+        type: vcatalog_entry_create_info
+        description: Borrowed opaque handle to what creating any kind of entry has in common, the name included.
+      index_info:
+        type: vcatalog_index_create_info
+        description: Borrowed opaque handle to the index to create.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      transaction:
+        type: vcatalog_transaction
+        description: Borrowed handle to the transaction the callback runs in.
+      table:
+        type: vcatalog_entry
+        description: Borrowed handle to the table to index, an entry of the table kind.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection creating the index. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement creating the index.
+    return_type: void
+
+  vcatalog_index_drop_callback:
+    parameters:
+      info:
+        type: vcatalog_entry_drop_info
+        description: Borrowed opaque handle to the drop.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      transaction:
+        type: vcatalog_transaction
+        description: Borrowed handle to the transaction the callback runs in.
+      index:
+        type: vcatalog_entry
+        description: Borrowed handle to the index to drop, an entry of the index kind.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection dropping the index. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement dropping the index.
+    return_type: void
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Functions
+#-----------------------------------------------------------------------------------------------------------------------
+functions:
+  #---------------------------------------------------------------------------------------------------------------------
+  # Callbacks
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_set_index_find_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the optional index find callback of the vcatalog, invoked whenever DuckDB resolves the name of an index in a
+      schema of a database of its type, e.g. for `DROP INDEX` and `CREATE INDEX IF NOT EXISTS`.
+
+      The callback resolves the name with `[[vcatalog_index_find_set_entry]]`, or leaves it unresolved when the schema
+      has no such index. Without an index find callback, no index of a database of the type is found by name.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_index_find_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_index_list_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the optional index list callback of the vcatalog, invoked whenever DuckDB lists the indexes of a schema of a
+      database of its type, e.g. for `duckdb_indexes()`.
+
+      The callback adds every index of the schema with `[[vcatalog_index_list_add_entry]]`. Without an index list
+      callback, the schemas of a database of the type list no indexes.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_index_list_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_index_create_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the optional index create callback of the vcatalog, invoked for `CREATE INDEX` on a table of a database of
+      its type, unless the index find callback finds an index of the name and the statement says `IF NOT EXISTS`.
+
+      The callback creates the index `[[vcatalog_index_create_info]]` describes in the backing store, and may report the
+      entry it built for it with `[[vcatalog_index_create_set_entry]]`. Without an index create callback, `CREATE INDEX`
+      fails as not supported.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_index_create_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_index_drop_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the optional index drop callback of the vcatalog, invoked for `DROP INDEX` of an index the index find
+      callback found.
+
+      The callback drops the index in the backing store. The entry stays owned by the implementation, which must keep it
+      alive as the notes of the vcatalog module describe. Without an index drop callback, `DROP INDEX` fails as not
+      supported.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_index_drop_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Index Builder
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_index_builder_create:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Creates a builder for an index of a table, described by a `CREATE INDEX` statement in DuckDB's dialect, e.g.
+      `CREATE UNIQUE INDEX i ON t(a, lower(b))`.
+
+      The index takes its name, its uniqueness and its expressions from the statement, and is an index of the schema of
+      the table. The catalog, schema and table the statement names are ignored: the index is one of `table`. Fails if
+      `table` is not of the table kind, the SQL is not a single `CREATE INDEX` statement, or an expression refers to a
+      column the table does not have. The caller owns the returned builder and must destroy it with
+      `[[vcatalog_index_builder_destroy]]` unless it is built, and before the schema.
+    role: constructor
+    belongs_to: vcatalog_index_builder
+    parameters:
+      table:
+        type: vcatalog_entry
+        description: The table the index is of, an entry of the table kind.
+      sql:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The `CREATE INDEX` statement. Borrowed and copied.
+      sql_length:
+        type: idx
+        description: The length of `sql` in bytes. `sql` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      builder:
+        type: vcatalog_index_builder
+        indirection: 1
+        kind: OUT
+        description: On success, receives the newly created builder. Owned by the caller.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_index_builder_destroy:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Destroys the index builder.
+
+      Destroys a builder that was not built: building consumes the builder. Null-safe: passing a null pointer or null
+      handle is a no-op. The handle is set to null on return to prevent double-destruction.
+    parameters:
+      builder:
+        type: vcatalog_index_builder
+        description: The builder to destroy.
+        indirection: 1
+    return_type: ERROR
+
+  vcatalog_index_builder_set_state:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the implementation's own state of the index being built, retrievable from the index via
+      `[[vcatalog_entry_get_state]]`.
+
+      DuckDB never reads the state itself. The entry takes it over when built. The opaque handle bundles the pointer
+      with an optional destructor, invoked once the entry is destroyed, or once the builder is destroyed without having
+      been built. Calling this again replaces the previous state, destroying it.
+    parameters:
+      builder:
+        type: vcatalog_index_builder
+        description: The builder to set the state of.
+      data:
+        type: opaque
+        indirection: 1
+        description: Opaque handle bundling the state pointer plus an optional destructor.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_index_builder_build:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Builds an index entry.
+
+      Building an entry does not make it visible: DuckDB only sees the indexes the index find and list callbacks hand
+      it. The caller owns the returned handle and must destroy it with `[[vcatalog_entry_destroy]]`, within the rules of
+      the notes of the vcatalog module, and before the schema.
+
+      Building consumes the builder: the handle is destroyed and set to null on return, also on failure.
+    role: constructor
+    belongs_to: vcatalog_entry
+    parameters:
+      builder:
+        type: vcatalog_index_builder
+        indirection: 1
+        description: The builder to build an index from. Consumed.
+      entry:
+        type: vcatalog_entry
+        indirection: 1
+        kind: OUT
+        description: On success, receives the newly built entry, of the index kind. Owned by the caller.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Index Find Info
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_index_find_get_name:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves the name to resolve, as written in the statement. How it is matched is up to the vcatalog. The name is
+      borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_index_find_info
+        description: The find info handle.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_index_find_set_entry:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Reports the index the name refers to.
+
+      The entry must be of the index kind, and have been built in the schema it is searched for in. It stays owned by
+      the caller, which must keep it alive as the notes of the vcatalog module describe. Calling this again replaces
+      what was reported before. If the callback reports none, nothing is found.
+    parameters:
+      info:
+        type: vcatalog_index_find_info
+        description: The find info handle.
+      entry:
+        type: vcatalog_entry
+        description: The index the name resolves to. Remains owned by the caller.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Index List Info
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_index_list_add_entry:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Adds an index to the listing.
+
+      The entry must be of the index kind, and have been built in the schema whose indexes are listed. It stays owned by
+      the caller, which must keep it alive as the notes of the vcatalog module describe. An index added twice is listed
+      once.
+    parameters:
+      info:
+        type: vcatalog_index_list_info
+        description: The list info handle.
+      entry:
+        type: vcatalog_entry
+        description: The index to add. Remains owned by the caller.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Index Create Info
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_index_create_is_unique:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: Retrieves whether the index is a `UNIQUE` index.
+    parameters:
+      info:
+        type: vcatalog_index_create_info
+        description: The index create info handle.
+      unique:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the index is unique.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_index_create_get_expression_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: Retrieves how many expressions the index has.
+    parameters:
+      info:
+        type: vcatalog_index_create_info
+        description: The index create info handle.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of expressions.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_index_create_get_expression:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves an expression of the index as SQL in DuckDB's dialect, with its column references unqualified, e.g. `a`
+      or `lower(b)`. Fails if the index is out of bounds. The SQL is borrowed and valid only for the duration of the
+      callback.
+    parameters:
+      info:
+        type: vcatalog_index_create_info
+        description: The index create info handle.
+      index:
+        type: idx
+        description: The index of the expression, in [0, count).
+      sql:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the SQL. Valid only for the duration of the callback.
+      sql_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*sql` in bytes. `*sql` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_index_create_set_entry:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Reports the index the callback created. Optional: the index find callback finds the index from then on either way.
+
+      The entry must be of the index kind, and have been built in the schema of the table. It stays owned by the caller,
+      which must keep it alive as the notes of the vcatalog module describe.
+    parameters:
+      info:
+        type: vcatalog_index_create_info
+        description: The index create info handle.
+      entry:
+        type: vcatalog_entry
+        description: The index created. Remains owned by the caller.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR

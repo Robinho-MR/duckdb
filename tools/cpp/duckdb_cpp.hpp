@@ -35,6 +35,7 @@
 #include <type_traits>
 #include <functional>
 #include <memory>
+#include <map>
 #include <optional>
 #include <tuple>
 #include <vector>
@@ -340,6 +341,12 @@ public:
 	Exception(const int code, const std::string &message, std::string raw_message = {})
 	    : std::runtime_error(message), code(code), raw_message(std::move(raw_message)) {
 	}
+	/// @param extra_info Structured detail that comes with the error, such as the status code of an HTTP error.
+	Exception(const int code, const std::string &message, std::string raw_message,
+	          std::map<std::string, std::string> extra_info)
+	    : std::runtime_error(message), code(code), raw_message(std::move(raw_message)),
+	      extra_info(std::move(extra_info)) {
+	}
 
 	/// The numeric error code identifying the kind of error. Prefer catching a typed subclass where one exists.
 	auto GetCode() const -> int {
@@ -352,9 +359,15 @@ public:
 		return raw_message;
 	}
 
+	/// The structured detail that came with the error, in the engine's key-value form. Empty for most errors.
+	auto GetExtraInfo() const -> const std::map<std::string, std::string> & {
+		return extra_info;
+	}
+
 private:
 	int code;
 	std::string raw_message;
+	std::map<std::string, std::string> extra_info;
 };
 
 /// Invalid input: a malformed SQL string, an argument of the wrong kind, a misused handle, and the like.
@@ -429,6 +442,30 @@ public:
 class IOException : public Exception {
 public:
 	explicit IOException(const std::string &message, std::string raw_message = {});
+};
+
+/// An HTTP request that came back with an error status, or failed on the way: what an HTTP-based file system reports.
+/// It is an I/O failure that callers can tell from a local one, e.g. to retry it.
+class HTTPException : public Exception {
+public:
+	explicit HTTPException(const std::string &message, std::string raw_message = {});
+	/// An error with the detail of the response that caused it, as the engine reports it: the keys of `extra_info`
+	/// are `status_code`, `reason`, `response_body` and a `header_<name>` for each response header.
+	HTTPException(const std::string &message, std::map<std::string, std::string> extra_info,
+	              std::string raw_message = {});
+	/// Builds the detail from a response: its status code, reason, body and headers.
+	static auto FromResponse(const std::string &message, int status_code, const std::string &reason,
+	                         const std::string &response_body,
+	                         const std::vector<std::pair<std::string, std::string>> &headers) -> HTTPException;
+
+	/// The status code of the response, or none when the error did not come with one.
+	auto GetStatusCode() const -> std::optional<int>;
+	/// The reason phrase of the response, empty when there is none.
+	auto GetReason() const -> std::string;
+	/// The body of the response, empty when there is none.
+	auto GetResponseBody() const -> std::string;
+	/// The response headers: the first value of each header name.
+	auto GetResponseHeaders() const -> std::vector<std::pair<std::string, std::string>>;
 };
 
 /// A configuration that is not valid, e.g. a setting or a secret option whose value cannot be used.
@@ -911,8 +948,11 @@ public:
 
 	/// Called whenever the option is set or reset, after the new value is cast to the option's type and before it is
 	/// stored. May replace the value through `UpdateInput::SetValue`, or refuse it by throwing. Not called for the
-	/// default value at registration, nor for a value given to the database at startup. Must not write settings
-	/// itself.
+	/// default value at registration, nor for a value given to the database at startup. May write other options
+	/// through `UpdateInput::GetContext().GetConfig()`, e.g. so that a deprecated alias also sets the option that
+	/// replaces it: the write runs that option's update callback, and its error refuses the update. Such a write is not
+	/// undone when the update is refused later, so write only once it is known to succeed. Must not write its own
+	/// option: that calls the callback again, and the behaviour is undefined.
 	using UpdateCallback = void (*)(UpdateInput &input);
 
 	CustomOption(CustomOption &&) noexcept = default;
@@ -9096,6 +9136,7 @@ class VirtualViewEntry;
 class VirtualFunctionEntry;
 class VirtualTableModification;
 class ModifyPlanInput;
+class VirtualIndexEntry;
 class VirtualScanFunction;
 class VirtualCatalog;
 
@@ -9273,6 +9314,12 @@ public:
 	/// not connected to one. Needs no transaction: use it e.g. in `ContextState::OnQueryEnd` to close the session of a
 	/// `CONNECT` once the connection disconnected.
 	static auto FindConnectedDatabase(Context &context, std::string_view type) -> VirtualDatabase *;
+	/// Sets whether `VirtualSchemaEntry::AlterTable` and `SetComment` validate an alteration against the columns of
+	/// the table themselves, so that their error messages are the ones a user sees. By default, DuckDB refuses an
+	/// alteration that does not apply to the columns of the table before they see it: see
+	/// `duckdb_v2_vcatalog_set_validates_alterations` for the checks it skips. `IF EXISTS` and `IF NOT EXISTS` of a
+	/// column or a field are then resolved by the callback too, see `TableAlterInput::GetIfExists`.
+	auto SetValidatesAlterations(bool validates) & -> VirtualCatalog &;
 
 private:
 	using AttachFunction = std::unique_ptr<VirtualDatabase> (*)(AttachInput &input);
@@ -9329,7 +9376,11 @@ public:
 		auto EnableQueryPushdown() -> void;
 		/// Enables query pushdown, and declares that the backing store runs DuckDB's SQL: DuckDB also offers
 		/// recursive CTEs, modifications of the database, queries it cannot bind itself and the `CREATE`, `DROP` and
-		/// `ALTER` statements on the database. Read them with `QueryPushdownInput::GetSQL`.
+		/// `ALTER` statements on the database. Read them with `QueryPushdownInput::GetSQL`. A statement or modification
+		/// that is not claimed is bound by DuckDB as without statement pushdown, e.g. through
+		/// `VirtualSchemaEntry::CreateTable` or `VirtualTableEntry::BeginModification`, and the query of an
+		/// `INSERT ... SELECT` is then offered on its own. To refuse a statement rather than leave it to DuckDB, throw
+		/// from `VirtualDatabase::PushdownQuery`.
 		auto EnableStatementPushdown() -> void;
 		/// Allows `CONNECT` to the database: every statement of a connected connection is offered to
 		/// `VirtualDatabase::PushdownQuery` as the SQL text the user wrote, and fails when not claimed.
@@ -9580,6 +9631,7 @@ class VirtualCatalogEntry : public detail::VirtualCatalogObject {
 	friend class VirtualTableEntry;
 	friend class VirtualViewEntry;
 	friend class VirtualFunctionEntry;
+	friend class VirtualIndexEntry;
 
 public:
 	~VirtualCatalogEntry() override;
@@ -9588,7 +9640,7 @@ public:
 	auto GetName() const -> std::string_view;
 
 private:
-	enum class Kind : uint8_t { SCHEMA, TABLE, VIEW, FUNCTION };
+	enum class Kind : uint8_t { SCHEMA, TABLE, VIEW, FUNCTION, INDEX };
 
 	explicit VirtualCatalogEntry(Kind kind) : kind(kind), entry(nullptr) {
 	}
@@ -9648,6 +9700,14 @@ public:
 		/// `SET SORTED BY` / `RESET SORTED BY`: the keys are `TableAlterInput::GetKeys`.
 		SET_SORTED_BY = 12,
 	};
+	class IndexFindInput;
+	class IndexListInput;
+	class IndexCreateInput;
+	class IndexDropInput;
+	class TypeFindInput;
+	class TypeListInput;
+	class TypeCreateInput;
+	class TypeDropInput;
 
 	/// The database the schema belongs to.
 	auto GetDatabase() const -> VirtualDatabase & {
@@ -9707,6 +9767,27 @@ public:
 	/// (`COMMENT ON`). DuckDB checks the kind of the entry and the column. `entry` is not changed: `FindTable` hands
 	/// out the entry with its new comment from then on. Fails as not supported unless overridden.
 	virtual auto SetComment(VirtualCatalogEntry &entry, CommentInput &input) -> void;
+	/// The index of the given name, or null when the schema has none. Indexes have a namespace of their own. Finds
+	/// none unless overridden.
+	virtual auto FindIndex(IndexFindInput &input) -> VirtualIndexEntry *;
+	/// Adds every index of the schema to the input, e.g. for `duckdb_indexes()`. Lists none unless overridden.
+	virtual auto ListIndexes(IndexListInput &input) -> void;
+	/// Creates the index `CREATE INDEX` asks for on `table` in the backing store, and may return the entry built for
+	/// it. Only called for a name `FindIndex` does not find. Fails as not supported unless overridden.
+	virtual auto CreateIndex(VirtualTableEntry &table, IndexCreateInput &input) -> VirtualIndexEntry *;
+	/// Drops an index `FindIndex` found: see `DropTable`. Fails as not supported unless overridden.
+	virtual auto DropIndex(VirtualIndexEntry &index, IndexDropInput &input) -> void;
+
+	/// The logical type a type name of the schema stands for, or nothing when the schema has no such type. DuckDB asks
+	/// for every statement that names it. Finds nothing unless overridden.
+	virtual auto FindType(TypeFindInput &input) -> std::optional<LogicalType>;
+	/// Adds every type of the schema to the input. Lists nothing unless overridden.
+	virtual auto ListTypes(TypeListInput &input) -> void;
+	/// Creates the type `CREATE TYPE` asks for. Only called for a name `FindType` does not find: DuckDB handles
+	/// `IF NOT EXISTS` and `OR REPLACE` itself, the latter by dropping first. Fails as not supported unless overridden.
+	virtual auto CreateType(TypeCreateInput &input) -> void;
+	/// Drops a type `FindType` found: DuckDB handles `IF EXISTS` itself. Fails as not supported unless overridden.
+	virtual auto DropType(TypeDropInput &input) -> void;
 
 protected:
 	/// Builds a schema of `database` named `name`.
@@ -9942,6 +10023,11 @@ public:
 		/// The partition keys or sort keys (`ORDER BY` items) as SQL text; empty for a `RESET`. Borrowed, valid only
 		/// for the call.
 		auto GetKeys() const -> std::vector<std::string_view>;
+		/// Whether a `DROP_COLUMN` / `DROP_FIELD` has `IF EXISTS`, or an `ADD_COLUMN` / `ADD_FIELD` has
+		/// `IF NOT EXISTS`. Throws for the other kinds. Only a catalog that validates alterations itself
+		/// (`VirtualCatalog::SetValidatesAlterations`) receives an alteration the clause makes a no-op, and resolves
+		/// the clause itself.
+		auto GetIfExists() const -> bool;
 
 	private:
 		TableAlterInput(void *info, void *transaction, void *context)
@@ -9968,6 +10054,136 @@ public:
 		}
 
 		void *info;
+	};
+
+	/// What `FindIndex` works with. Borrowed, valid only for the call.
+	class IndexFindInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The name to resolve, as written in the statement. Borrowed, valid only for the call.
+		auto GetName() const -> std::string_view;
+
+	private:
+		IndexFindInput(void *info, void *transaction, void *context)
+		    : VirtualCatalogInput(transaction, context), info(info) {
+		}
+
+		void *info;
+	};
+
+	/// What `ListIndexes` works with. Borrowed, valid only for the call.
+	class IndexListInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// Adds an index of this schema to the listing. An index added twice is listed once.
+		auto Add(VirtualIndexEntry &index) -> void;
+
+	private:
+		IndexListInput(void *info, void *transaction, void *context)
+		    : VirtualCatalogInput(transaction, context), info(info) {
+		}
+
+		void *info;
+	};
+
+	/// What `CreateIndex` works with: the index `CREATE INDEX` describes. Borrowed, valid only for the call.
+	class IndexCreateInput final : public VirtualCatalogCreateInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// Whether the index is a `UNIQUE` index.
+		auto IsUnique() const -> bool;
+		/// How many expressions the index has.
+		auto GetExpressionCount() const -> idx_t;
+		/// An expression as SQL text, in DuckDB's dialect, with unqualified column references, e.g. `lower(b)`.
+		/// Borrowed, valid only for the call.
+		/// @param index Expression index in [0, GetExpressionCount()).
+		auto GetExpression(idx_t index) const -> std::string_view;
+
+	private:
+		IndexCreateInput(void *info, void *index_info, void *transaction, void *context)
+		    : VirtualCatalogCreateInput(info, transaction, context), index_info(index_info) {
+		}
+
+		void *index_info;
+	};
+
+	/// What `DropIndex` works with. Borrowed, valid only for the call.
+	class IndexDropInput final : public VirtualCatalogDropInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	private:
+		IndexDropInput(void *info, void *transaction, void *context)
+		    : VirtualCatalogDropInput(info, transaction, context) {
+		}
+	};
+
+	/// What `FindType` works with. Borrowed, valid only for the call.
+	class TypeFindInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The name to resolve, as written in the statement. Borrowed, valid only for the call.
+		auto GetName() const -> std::string_view {
+			return name;
+		}
+
+	private:
+		TypeFindInput(std::string_view name, void *transaction, void *context)
+		    : VirtualCatalogInput(transaction, context), name(name) {
+		}
+
+		std::string_view name;
+	};
+
+	/// What `ListTypes` works with. Borrowed, valid only for the call.
+	class TypeListInput final : public detail::VirtualCatalogInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// Adds a type of this schema to the listing. A name added twice is listed once.
+		auto Add(std::string_view name, const LogicalType &type) -> void;
+
+	private:
+		TypeListInput(void *info, void *transaction, void *context);
+
+		void *info;
+	};
+
+	/// What `CreateType` works with: the name, and the type `CREATE TYPE` names. Borrowed, valid only for the call.
+	class TypeCreateInput final : public VirtualCatalogCreateInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// An owned copy of the type the new type names, e.g. an `ENUM` or a `STRUCT`.
+		auto GetType() const -> LogicalType;
+
+	private:
+		TypeCreateInput(void *info, void *type, void *transaction, void *context)
+		    : VirtualCatalogCreateInput(info, transaction, context), type(type) {
+		}
+
+		void *type;
+	};
+
+	/// What `DropType` works with. Borrowed, valid only for the call.
+	class TypeDropInput final : public VirtualCatalogDropInput {
+		friend struct detail::VirtualCatalogAccess;
+
+	public:
+		/// The name of the type to drop, as `FindType` found it. Borrowed, valid only for the call.
+		auto GetName() const -> std::string_view {
+			return name;
+		}
+
+	private:
+		TypeDropInput(std::string_view name, void *info, void *transaction, void *context)
+		    : VirtualCatalogDropInput(info, transaction, context), name(name) {
+		}
+
+		std::string_view name;
 	};
 };
 
@@ -10548,6 +10764,27 @@ public:
 private:
 	auto Build(void *builder) -> void;
 
+	VirtualSchemaEntry &schema;
+};
+
+/// An index of a table of a virtual catalog, described by a `CREATE INDEX` statement. Derive from it to carry the
+/// state of the index. DuckDB lists and drops it, and never reads or maintains it itself.
+class VirtualIndexEntry : public VirtualCatalogEntry {
+	friend struct detail::VirtualCatalogAccess;
+
+public:
+	/// Builds an index of `table` from a `CREATE INDEX` statement in DuckDB's dialect. The catalog, schema and table
+	/// the statement names are ignored.
+	/// @throws InvalidInputException When the SQL is not a single `CREATE INDEX`, or refers to a column the table
+	/// does not have.
+	VirtualIndexEntry(VirtualTableEntry &table, std::string_view sql);
+
+	/// The schema the index belongs to: the schema of its table.
+	auto GetSchema() const -> VirtualSchemaEntry & {
+		return schema;
+	}
+
+private:
 	VirtualSchemaEntry &schema;
 };
 

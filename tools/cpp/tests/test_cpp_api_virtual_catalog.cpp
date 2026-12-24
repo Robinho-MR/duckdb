@@ -83,6 +83,8 @@ struct MemObserved {
 	std::vector<std::string> pushdown_columns;
 	VirtualDatabase::QueryPushdownInput::Kind pushdown_kind = VirtualDatabase::QueryPushdownInput::Kind::QUERY;
 	std::string pushdown_sql;
+	std::vector<std::string> created_indexes;
+	std::vector<std::string> dropped_indexes;
 	//! Whether the connection was connected to the database "mem" when its last query ended
 	bool connected_at_query_end = false;
 };
@@ -263,9 +265,22 @@ public:
 	void AlterTable(VirtualTableEntry &table, TableAlterInput &input) override;
 	void SetComment(VirtualCatalogEntry &entry, CommentInput &input) override;
 
+	VirtualIndexEntry *FindIndex(IndexFindInput &input) override {
+		auto index = indexes.find(std::string(input.GetName()));
+		return index == indexes.end() ? nullptr : index->second.get();
+	}
+	void ListIndexes(IndexListInput &input) override {
+		for (auto &index : indexes) {
+			input.Add(*index.second);
+		}
+	}
+	VirtualIndexEntry *CreateIndex(VirtualTableEntry &table, IndexCreateInput &input) override;
+	void DropIndex(VirtualIndexEntry &index, IndexDropInput &input) override;
+
 	MemDatabase &mem;
 	std::map<std::string, std::unique_ptr<MemTable>> tables;
 	std::map<std::string, std::unique_ptr<VirtualViewEntry>> views;
+	std::map<std::string, std::unique_ptr<VirtualIndexEntry>> indexes;
 };
 
 class MemDatabase final : public VirtualDatabase {
@@ -555,6 +570,12 @@ void MemSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 		new_name = std::string(input.GetNewName());
 	}
 	std::string record;
+	if ((kind == Alteration::ADD_COLUMN || kind == Alteration::DROP_COLUMN || kind == Alteration::ADD_FIELD ||
+	     kind == Alteration::DROP_FIELD) &&
+	    input.GetIfExists()) {
+		// only a catalog that validates alterations is asked for one its clause makes a no-op
+		record = "if exists: ";
+	}
 	switch (kind) {
 	case Alteration::RENAME_TABLE:
 		record = "rename " + table_name + " to " + new_name;
@@ -563,7 +584,7 @@ void MemSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 		record = "rename column " + column_name + " to " + new_name;
 		break;
 	case Alteration::ADD_COLUMN: {
-		record = "add " + new_name + " " + input.GetColumnType().ToText();
+		record += "add " + new_name + " " + input.GetColumnType().ToText();
 		auto column_default = input.GetColumnDefault();
 		if (column_default) {
 			record += " default " + std::string(*column_default);
@@ -571,7 +592,7 @@ void MemSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 		break;
 	}
 	case Alteration::DROP_COLUMN:
-		record = "drop " + column_name;
+		record += "drop " + column_name;
 		break;
 	default: {
 		// Recorded only: the table stays as it is
@@ -602,10 +623,10 @@ void MemSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 			record = "drop not null " + path;
 			break;
 		case Alteration::ADD_FIELD:
-			record = "add field " + path + " " + new_name + " " + input.GetColumnType().ToText();
+			record += "add field " + path + " " + new_name + " " + input.GetColumnType().ToText();
 			break;
 		case Alteration::DROP_FIELD:
-			record = "drop field " + path;
+			record += "drop field " + path;
 			break;
 		case Alteration::RENAME_FIELD:
 			record = "rename field " + path + " to " + new_name;
@@ -680,10 +701,35 @@ void MemSchema::SetComment(VirtualCatalogEntry &entry, CommentInput &input) {
 	slot = std::make_unique<VirtualViewEntry>(*this, info);
 }
 
-void RegisterMem(Connection &conn) {
+//! Records the index and builds its entry from the CREATE INDEX statement the store would run
+VirtualIndexEntry *MemSchema::CreateIndex(VirtualTableEntry &table, IndexCreateInput &input) {
+	auto name = std::string(input.GetName());
+	std::string expressions;
+	for (idx_t i = 0; i < input.GetExpressionCount(); i++) {
+		expressions += (i ? ", " : "") + std::string(input.GetExpression(i));
+	}
+	auto sql = std::string("CREATE ") + (input.IsUnique() ? "UNIQUE " : "") + "INDEX " + name + " ON " +
+	           std::string(table.GetName()) + "(" + expressions + ")";
+	observed.created_indexes.push_back(sql);
+	auto &slot = indexes[name];
+	slot = std::make_unique<VirtualIndexEntry>(table, sql);
+	return slot.get();
+}
+
+void MemSchema::DropIndex(VirtualIndexEntry &index, IndexDropInput &) {
+	observed.dropped_indexes.emplace_back(index.GetName());
+	auto entry = indexes.find(std::string(index.GetName()));
+	mem.dropped_entries.push_back(std::move(entry->second));
+	indexes.erase(entry);
+}
+
+void RegisterMem(Connection &conn, bool validates_alterations = false) {
 	observed = MemObserved();
 	auto catalog = VirtualCatalog::Create<MemDatabase>(conn.GetFactory(), "vmem");
 	catalog.SetUserData<MemUserData>(MemUserData {"shared"});
+	if (validates_alterations) {
+		catalog.SetValidatesAlterations(true);
+	}
 	conn.Register(catalog);
 }
 
@@ -1316,6 +1362,30 @@ TEST_CASE("Stable C++API: virtual catalog alters columns, fields, partitioning a
 	                    Catch::Matchers::Contains("does not have a field"));
 }
 
+TEST_CASE("Stable C++API: a virtual catalog that validates alterations receives them unchecked",
+          "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn, true);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem)").Drain();
+	conn.Execute("CREATE TABLE mem.main.made (id BIGINT, s STRUCT(x BIGINT))").Drain();
+	// the catalog resolves IF EXISTS and IF NOT EXISTS itself, and sees the clause
+	conn.Execute("ALTER TABLE mem.main.made DROP COLUMN IF EXISTS gone").Drain();
+	conn.Execute("ALTER TABLE mem.main.made ADD COLUMN IF NOT EXISTS s.x BIGINT").Drain();
+	REQUIRE(observed.alterations ==
+	        std::vector<std::string> {"if exists: drop gone", "if exists: add field s x BIGINT"});
+	observed.alterations.clear();
+
+	conn.Execute("ALTER TABLE mem.main.made ALTER COLUMN gone TYPE INTEGER").Drain();
+	conn.Execute("ALTER TABLE mem.main.made DROP COLUMN s.q").Drain();
+	conn.Execute("ALTER TABLE mem.main.made ADD COLUMN id.y BIGINT").Drain();
+	conn.Execute("ALTER TABLE mem.main.made RENAME COLUMN gone TO other").Drain();
+	conn.Execute("COMMENT ON COLUMN mem.main.made.missing IS 'x'").Drain();
+	REQUIRE(observed.alterations == std::vector<std::string> {"set type gone INTEGER", "drop field s.q",
+	                                                          "add field id y BIGINT", "rename column gone to other"});
+	REQUIRE(observed.comments == std::vector<std::string> {"made.missing: none -> x"});
+}
+
 TEST_CASE("Stable C++API: virtual catalog tables are not altered unless the schema does",
           "[cpp_api][cpp_api_vcatalog]") {
 	auto db = Instance(":memory:");
@@ -1657,8 +1727,6 @@ TEST_CASE("Stable C++API: virtual catalog refuses DML and indexes", "[cpp_api][c
 	    "TRUNCATE mem.main.numbers",
 	    "MERGE INTO mem.main.numbers USING (SELECT 10 AS v) s ON value = v WHEN MATCHED THEN DELETE",
 	    "MERGE INTO mem.main.numbers USING (SELECT 1 AS v) s ON value = v WHEN NOT MATCHED THEN INSERT VALUES (v)",
-	    "CREATE INDEX idx ON mem.main.numbers (value)",
-	    "CREATE UNIQUE INDEX idx ON mem.main.pairs (a, b)",
 	    "ALTER TABLE mem.main.pairs ADD PRIMARY KEY (a)"};
 	for (auto statement : statements) {
 		INFO(statement);
@@ -1668,8 +1736,45 @@ TEST_CASE("Stable C++API: virtual catalog refuses DML and indexes", "[cpp_api][c
 		REQUIRE(QueryBigint(conn, "SELECT sum(value)::BIGINT FROM mem.main.numbers") == 33);
 		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_indexes() WHERE database_name = 'mem'") == 0);
 	}
-	REQUIRE_THROWS_WITH(conn.Execute("CREATE INDEX idx ON mem.main.numbers (value)").Drain(),
-	                    Catch::Matchers::Contains("Creating indexes is not supported in vmem databases"));
+}
+
+TEST_CASE("Stable C++API: virtual catalog indexes", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem)").Drain();
+
+	conn.Execute("CREATE INDEX by_sum ON mem.main.pairs (a, (pairs.b + 1))").Drain();
+	conn.Execute("CREATE UNIQUE INDEX by_value ON mem.numbers (value)").Drain();
+	REQUIRE(observed.created_indexes ==
+	        std::vector<std::string> {"CREATE INDEX by_sum ON pairs(a, (b + 1))",
+	                                  "CREATE UNIQUE INDEX by_value ON numbers(\"value\")"});
+	// The schema lists the indexes it built, with the SQL they were built from
+	{
+		auto result = conn.Execute("SELECT string_agg(index_name || ':' || table_name || ':' || is_unique, ',' "
+		                           "ORDER BY index_name) FROM duckdb_indexes() WHERE database_name = 'mem'");
+		auto chunk = result.FetchChunk();
+		REQUIRE(chunk.GetVector(0).GetValue(0).ToText() == "by_sum:pairs:false,by_value:numbers:true");
+	}
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_indexes() WHERE database_name = 'mem' AND "
+	                          "sql = 'CREATE INDEX by_sum ON pairs(a, (b + 1))'") == 1);
+
+	// DuckDB resolves IF NOT EXISTS and IF EXISTS through FindIndex
+	conn.Execute("CREATE INDEX IF NOT EXISTS by_sum ON mem.main.pairs (b)").Drain();
+	REQUIRE(observed.created_indexes.size() == 2);
+	REQUIRE_THROWS_WITH(conn.Execute("CREATE INDEX by_sum ON mem.main.pairs (b)").Drain(),
+	                    Catch::Matchers::Contains("already exists"));
+	REQUIRE_THROWS_AS(conn.Execute("CREATE INDEX bad ON mem.main.pairs (missing)").Drain(), Exception);
+	REQUIRE(observed.created_indexes.size() == 2);
+
+	conn.Execute("DROP INDEX mem.main.by_sum").Drain();
+	conn.Execute("DROP INDEX IF EXISTS mem.main.by_sum").Drain();
+	REQUIRE(observed.dropped_indexes == std::vector<std::string> {"by_sum"});
+	REQUIRE_THROWS_WITH(conn.Execute("DROP INDEX mem.main.by_sum").Drain(),
+	                    Catch::Matchers::Contains("does not exist"));
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_indexes() WHERE database_name = 'mem'") == 1);
+	// An index is not a table
+	REQUIRE_THROWS_AS(conn.Execute("SELECT * FROM mem.main.by_value").Drain(), Exception);
 }
 
 TEST_CASE("Stable C++API: virtual catalog refuses DML on tables with constraints", "[cpp_api][cpp_api_vcatalog]") {
@@ -1699,7 +1804,7 @@ TEST_CASE("Stable C++API: virtual catalog refuses DML on tables with constraints
 	    {"MERGE INTO v.main.t USING (SELECT 1 AS id) s ON value = id WHEN MATCHED THEN DELETE "
 	     "WHEN NOT MATCHED THEN INSERT VALUES (id)",
 	     "is not supported for the table \"t\", which has no row identity"},
-	    {"CREATE INDEX idx ON v.main.t (value)", "Creating indexes is not supported in vconstrained databases"}};
+	    {"CREATE INDEX idx ON v.main.t (value)", "Creating indexes is not supported"}};
 	for (auto constraint : constraints) {
 		conn.Execute(std::string("ATTACH 'x' AS v (TYPE vconstrained, constraint '") + constraint + "')").Drain();
 		// The table is readable, so each statement reaches the catalog that refuses it.
@@ -2689,10 +2794,16 @@ TEST_CASE("Stable C++API: virtual catalog statement pushdown and CONNECT", "[cpp
 		REQUIRE(observed.pushdown_kind == Kind::QUERY);
 		REQUIRE(observed.pushdown_sql.find("main.numbers") != std::string::npos);
 		REQUIRE(observed.pushdown_sql.find("mem.") == std::string::npos);
+		// a modification that is not claimed is bound as without pushdown: the table cannot be updated
 		REQUIRE_THROWS_WITH(conn.Execute("UPDATE mem.main.numbers SET value = 1").Drain(),
-		                    Catch::Matchers::Contains("did not take the statement"));
+		                    Catch::Matchers::Contains("not supported"));
 		REQUIRE(observed.pushdown_sql.find("UPDATE main.numbers") != std::string::npos);
 		REQUIRE(observed.pushdown_columns.empty());
+		// a statement that is not claimed goes through the schema, as without pushdown
+		conn.Execute("CREATE TABLE mem.main.made_here(i INTEGER)").Drain();
+		REQUIRE(observed.pushdown_kind == Kind::STATEMENT);
+		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'mem' AND "
+		                          "table_name = 'made_here'") == 1);
 		// references other than tables, joins and subqueries
 		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.main.numbers, (VALUES (1), (2)) v(x)") == 10);
 		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM mem.main.numbers, range(2)") == 10);
@@ -2732,6 +2843,18 @@ TEST_CASE("Stable C++API: virtual catalog statement pushdown and CONNECT", "[cpp
 	}
 }
 
+TEST_CASE("Stable C++API: virtual catalog indexes need the schema to create them", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto catalog = VirtualCatalog::Create<NullableDatabase>(conn.GetFactory(), "vnullable_index");
+	conn.Register(catalog);
+	conn.Execute("ATTACH 'x' AS n (TYPE vnullable_index)").Drain();
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_indexes() WHERE database_name = 'n'") == 0);
+	REQUIRE_THROWS_WITH(conn.Execute("DROP INDEX n.main.missing").Drain(), Catch::Matchers::Contains("does not exist"));
+	REQUIRE_THROWS_WITH(conn.Execute("CREATE INDEX idx ON n.main.numbers (value)").Drain(),
+	                    Catch::Matchers::Contains("Creating indexes is not supported"));
+}
+
 TEST_CASE("Stable C++API: virtual catalog tables report their number of rows", "[cpp_api][cpp_api_vcatalog]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
@@ -2744,4 +2867,133 @@ TEST_CASE("Stable C++API: virtual catalog tables report their number of rows", "
 	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'mem' AND table_name = "
 	                          "'opaque' AND estimated_size IS NULL") == 1);
 	REQUIRE(observed.cardinality_calls > calls);
+}
+
+namespace {
+
+// --- A database whose schema keeps user types ---
+
+struct TypeObserved {
+	int creates = 0;
+	int drops = 0;
+	int cascade_drops = 0;
+	int finds = 0;
+	std::string created_text;
+};
+TypeObserved type_observed;
+
+class TypeSchema final : public VirtualSchemaEntry {
+public:
+	TypeSchema(VirtualDatabase &database, Factory &factory) : VirtualSchemaEntry(database, "main") {
+		types.emplace("mood", factory.ParseType("ENUM('sad', 'ok', 'happy')"));
+	}
+
+	VirtualCatalogEntry *FindTable(TableFindInput &) override {
+		return nullptr;
+	}
+	void ListTables(TableListInput &) override {
+	}
+	std::optional<LogicalType> FindType(TypeFindInput &input) override {
+		type_observed.finds++;
+		std::lock_guard<std::mutex> guard(lock);
+		auto entry = types.find(std::string(input.GetName()));
+		if (entry == types.end()) {
+			return std::nullopt;
+		}
+		return entry->second.Copy();
+	}
+	void ListTypes(TypeListInput &input) override {
+		std::lock_guard<std::mutex> guard(lock);
+		for (auto &entry : types) {
+			input.Add(entry.first, entry.second);
+		}
+	}
+	void CreateType(TypeCreateInput &input) override {
+		auto type = input.GetType();
+		std::lock_guard<std::mutex> guard(lock);
+		type_observed.creates++;
+		type_observed.created_text = type.ToText();
+		types.erase(std::string(input.GetName()));
+		types.emplace(std::string(input.GetName()), std::move(type));
+	}
+	void DropType(TypeDropInput &input) override {
+		std::lock_guard<std::mutex> guard(lock);
+		type_observed.drops++;
+		if (input.IsCascade()) {
+			type_observed.cascade_drops++;
+		}
+		types.erase(std::string(input.GetName()));
+	}
+
+	std::mutex lock;
+	std::map<std::string, LogicalType> types;
+};
+
+class TypeDatabase final : public VirtualDatabase {
+public:
+	explicit TypeDatabase(VirtualCatalog::AttachInput &input)
+	    : VirtualDatabase(input), main(*this, input.GetContext().GetFactory()) {
+	}
+
+	std::unique_ptr<VirtualCatalogTransaction> BeginTransaction(BeginTransactionInput &) override {
+		return std::make_unique<BareTransaction>();
+	}
+	VirtualSchemaEntry *FindSchema(SchemaFindInput &input) override {
+		return input.GetName() == "main" ? &main : nullptr;
+	}
+	void ListSchemas(SchemaListInput &input) override {
+		input.Add(main);
+	}
+
+	TypeSchema main;
+};
+
+} // namespace
+
+TEST_CASE("Stable C++API: virtual catalog types are found, listed, created and dropped",
+          "[cpp_api][cpp_api_vcatalog]") {
+	type_observed = TypeObserved();
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto catalog = VirtualCatalog::Create<TypeDatabase>(conn.GetFactory(), "vtypes");
+	conn.Register(catalog);
+	conn.Execute("ATTACH 'x' AS v (TYPE vtypes)").Drain();
+
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM (SELECT UNNEST(enum_range(NULL::v.main.mood)))") == 3);
+	REQUIRE(type_observed.finds > 0);
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT 'meh'::v.main.mood").Drain(),
+	                    Catch::Matchers::Contains("Could not convert"));
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT NULL::v.main.nope").Drain(), Catch::Matchers::Contains("nope"));
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_types() WHERE database_name = 'v'") == 1);
+
+	conn.Execute("CREATE TYPE v.main.point AS STRUCT(x INTEGER, y INTEGER)").Drain();
+	REQUIRE(type_observed.creates == 1);
+	REQUIRE(type_observed.created_text == "STRUCT(x INTEGER, y INTEGER)");
+	REQUIRE(QueryBigint(conn, "SELECT ({'x': 1, 'y': 2}::v.main.point).y::BIGINT") == 2);
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_types() WHERE database_name = 'v'") == 2);
+	REQUIRE_THROWS_WITH(conn.Execute("CREATE TYPE v.main.point AS ENUM ('a')").Drain(),
+	                    Catch::Matchers::Contains("already exists"));
+	conn.Execute("CREATE TYPE IF NOT EXISTS v.main.point AS ENUM ('a')").Drain();
+	REQUIRE(type_observed.creates == 1);
+
+	conn.Execute("DROP TYPE v.main.point CASCADE").Drain();
+	REQUIRE(type_observed.drops == 1);
+	REQUIRE(type_observed.cascade_drops == 1);
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT NULL::v.main.point").Drain(), Catch::Matchers::Contains("point"));
+	conn.Execute("DROP TYPE IF EXISTS v.main.point").Drain();
+	REQUIRE(type_observed.drops == 1);
+}
+
+TEST_CASE("Stable C++API: virtual catalog types are not created or dropped unless supported",
+          "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto catalog = VirtualCatalog::Create<BareDatabase>(conn.GetFactory(), "vbare");
+	conn.Register(catalog);
+	conn.Execute("ATTACH 'x' AS bare (TYPE vbare)").Drain();
+
+	REQUIRE_THROWS_WITH(conn.Execute("CREATE TYPE bare.main.mood AS ENUM ('a')").Drain(),
+	                    Catch::Matchers::Contains("Creating types is not supported"));
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT NULL::bare.main.mood").Drain(), Catch::Matchers::Contains("mood"));
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_types() WHERE database_name = 'bare'") == 0);
 }

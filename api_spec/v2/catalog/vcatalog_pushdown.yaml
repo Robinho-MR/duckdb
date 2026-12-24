@@ -6,9 +6,10 @@ module: vcatalog_pushdown
 # A database opts in when it is attached, with `[[vcatalog_attach_enable_query_pushdown]]`. DuckDB then offers every
 # query whose tables all belong to that database to the query pushdown callback of its vcatalog, set with
 # `[[vcatalog_set_query_pushdown_callback]]`, before it binds the query: a `SELECT`, or a set operation such as
-# `UNION`, which may be the whole statement or a part of it, e.g. a subquery that reads only from the database while
-# the rest of the statement reads from elsewhere. The callback receives the query as the JSON DuckDB's
-# `json_serialize_sql` produces for a query node, and the names and types of the columns DuckDB would produce for it.
+# `UNION`, with its common table expressions, recursive ones included. The query may be the whole statement or a part
+# of it, e.g. a subquery that reads only from the database while the rest of the statement reads from elsewhere. The
+# callback receives the query as the JSON DuckDB's `json_serialize_sql` produces for a query node, and the names and
+# types of the columns DuckDB would produce for it.
 #
 # A query may be offered more than once, e.g. when its statement is bound again.
 #
@@ -25,8 +26,13 @@ module: vcatalog_pushdown
 # `ALTER` statements on the database. With `[[vcatalog_attach_enable_connect]]`, `CONNECT <database>` routes every
 # statement of the connection to the callback as the SQL text the user wrote. The callback reads what it is offered as
 # DuckDB's SQL with `[[vcatalog_query_pushdown_get_sql]]`, and tells the kinds apart with
-# `[[vcatalog_query_pushdown_get_kind]]`. A statement, a modification and the SQL of `CONNECT` cannot be left to DuckDB:
-# when the callback does not claim one, the statement fails.
+# `[[vcatalog_query_pushdown_get_kind]]`. A statement or a modification the callback does not claim is bound by DuckDB
+# as without statement pushdown, through the create, drop, alter and modify callbacks of the vcatalog, and fails as it
+# would without statement pushdown when the vcatalog lacks the callback. The query of an `INSERT ... SELECT` or a
+# `CREATE TABLE ... AS` that is not claimed is then offered on its own. A callback that must not leave a kind of
+# statement to DuckDB, e.g. because DuckDB cannot run it faithfully against the backing store, fails it by reporting an
+# error instead. The SQL of `CONNECT` cannot be left to DuckDB: when the callback does not claim it, the statement
+# fails.
 #-----------------------------------------------------------------------------------------------------------------------
 # Enums
 #-----------------------------------------------------------------------------------------------------------------------

@@ -255,6 +255,10 @@ public:
 	DUCKDB_API explicit IOException(const unordered_map<string, string> &extra_info, const string &msg);
 	explicit IOException(ExceptionType exception_type, const string &msg) : Exception(exception_type, msg) {
 	}
+	explicit IOException(const unordered_map<string, string> &extra_info, ExceptionType exception_type,
+	                     const string &msg)
+	    : Exception(extra_info, exception_type, msg) {
+	}
 
 	template <typename... ARGS>
 	explicit IOException(const string &msg, ARGS &&...params)
@@ -272,6 +276,7 @@ public:
 class FileNotFoundException : public IOException {
 public:
 	DUCKDB_API explicit FileNotFoundException(const string &msg);
+	DUCKDB_API explicit FileNotFoundException(const unordered_map<string, string> &extra_info, const string &msg);
 
 	template <typename... ARGS>
 	explicit FileNotFoundException(const string &msg, ARGS &&...params)
