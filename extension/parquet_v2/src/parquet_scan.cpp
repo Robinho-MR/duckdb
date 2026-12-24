@@ -21,6 +21,9 @@ using cxx::TableFunction;
 
 namespace {
 
+//! How many rows a thread reads before the progress counts them, besides at the end of a row group
+constexpr idx_t PROGRESS_ROWS = 65536;
+
 //===--------------------------------------------------------------------===//
 // Bind
 //===--------------------------------------------------------------------===//
@@ -337,6 +340,8 @@ struct ParquetScanLocalState {
 	//! The row groups predicates ran on, and those with a kept row: how selective the predicates look
 	idx_t row_groups_executed = 0;
 	idx_t row_groups_with_matches = 0;
+	//! The rows read that the progress does not count yet
+	idx_t rows_unreported = 0;
 	//! The output columns read to evaluate predicates in the claimed row group
 	vector<bool> filter_columns_read;
 	//! Per predicate of the global state: whether it ever ruled out every row of a vector
@@ -1514,8 +1519,15 @@ void ParquetScanExec(TableFunction::ExecInput &input) {
 		}
 		local.rows_left -= count;
 		local.row_in_group += count;
-		global.rows_read += count;
-		global.bytes_scanned_unreported += bytes_read;
+		// the progress counts the rows in steps, and the bytes as pages are read
+		local.rows_unreported += count;
+		if (bytes_read > 0) {
+			global.bytes_scanned_unreported += bytes_read;
+		}
+		if (local.rows_left == 0 || local.rows_unreported >= PROGRESS_ROWS) {
+			global.rows_read += local.rows_unreported;
+			local.rows_unreported = 0;
+		}
 		if (local.rows_left == 0) {
 			// the column readers hold on to the heads they read from until the next row group begins
 			local.heads.reset();
