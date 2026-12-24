@@ -1,0 +1,149 @@
+# name: test/sql/copy/parquet/bloom_filter_nested_leaves.test
+# description: A field of a STRUCT, the element of a LIST and the value of a MAP are checked against their leaf Bloom filter
+# group: [parquet]
+
+require parquet
+
+# every row group holds the even values 0 - 198 in a and k, and the odd values 1 - 199 in b
+statement ok
+COPY (
+	SELECT {'a': v, 'b': v + 1} AS s, [v, v + 2] AS l, MAP {'k': v} AS m, i AS payload
+	FROM (SELECT i, ((i % 100) * 2)::INTEGER AS v FROM range(20480) t(i))
+) TO '{TEST_DIR}/bloom_nested.parquet' (
+	FORMAT PARQUET,
+	ROW_GROUP_SIZE 2048,
+	DICTIONARY_SIZE_LIMIT 1000,
+	WRITE_BLOOM_FILTER TRUE
+);
+
+# the same rows with the fields of the struct in the other order
+statement ok
+COPY (
+	SELECT {'b': v + 1, 'a': v} AS s, i AS payload
+	FROM (SELECT i, ((i % 100) * 2)::INTEGER AS v FROM range(20480) t(i))
+) TO '{TEST_DIR}/bloom_nested_reordered.parquet' (
+	FORMAT PARQUET,
+	ROW_GROUP_SIZE 2048,
+	DICTIONARY_SIZE_LIMIT 1000,
+	WRITE_BLOOM_FILTER TRUE
+);
+
+statement ok
+CREATE VIEW renamed AS SELECT * FROM read_parquet('{TEST_DIR}/bloom_nested.parquet', schema=map {
+	's': {
+		name: 's', type: 'STRUCT(x INTEGER, y INTEGER)', default_value: NULL,
+		children: map {
+			'a': {name: 'x', type: 'INTEGER', default_value: NULL},
+			'b': {name: 'y', type: 'INTEGER', default_value: NULL}
+		}
+	}
+});
+
+# values within min/max of every row group that only the Bloom filter rules out
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE s.b = 100;
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 0 / 10.*
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE s.a IN (101, 103);
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 0 / 10.*
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE l[2] = 101;
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 0 / 10.*
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE m['k'] = 101;
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 0 / 10.*
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM read_parquet(['{TEST_DIR}/bloom_nested.parquet', '{TEST_DIR}/bloom_nested_reordered.parquet'], union_by_name = true) WHERE s.b = 100;
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 0 / 20.*
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM renamed WHERE s.y = 100;
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 0 / 10.*
+
+# values the Bloom filter holds are read
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE s.b = 101;
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 10 / 10.*
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE m['k'] = 100;
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 10 / 10.*
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM read_parquet(['{TEST_DIR}/bloom_nested.parquet', '{TEST_DIR}/bloom_nested_reordered.parquet'], union_by_name = true) WHERE s.b = 101;
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 20 / 20.*
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM renamed WHERE s.y = 101;
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 10 / 10.*
+
+# a predicate on two fields of the struct is not checked against one Bloom filter
+query I
+SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE s.a = 100 AND s.b = 101;
+----
+205
+
+# the same rows with and without filter pushdown
+query IIIIIII
+SELECT
+	(SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE s.b = 100),
+	(SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE s.a IN (101, 103)),
+	(SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE l[2] = 101),
+	(SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE m['k'] = 101),
+	(SELECT count(*) FROM read_parquet(['{TEST_DIR}/bloom_nested.parquet', '{TEST_DIR}/bloom_nested_reordered.parquet'], union_by_name = true) WHERE s.b = 100),
+	(SELECT count(*) FROM renamed WHERE s.y = 100),
+	(SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE s.a = 100 AND s.b = 101);
+----
+0	0	0	0	0	0	205
+
+query IIIII
+SELECT
+	(SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE s.b = 101),
+	(SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE l[2] = 102),
+	(SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE m['k'] = 100),
+	(SELECT count(*) FROM read_parquet(['{TEST_DIR}/bloom_nested.parquet', '{TEST_DIR}/bloom_nested_reordered.parquet'], union_by_name = true) WHERE s.b = 101),
+	(SELECT count(*) FROM renamed WHERE s.y = 101);
+----
+205	205	205	410	205
+
+statement ok
+SET disabled_optimizers='filter_pushdown';
+
+query IIIIIII
+SELECT
+	(SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE s.b = 100),
+	(SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE s.a IN (101, 103)),
+	(SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE l[2] = 101),
+	(SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE m['k'] = 101),
+	(SELECT count(*) FROM read_parquet(['{TEST_DIR}/bloom_nested.parquet', '{TEST_DIR}/bloom_nested_reordered.parquet'], union_by_name = true) WHERE s.b = 100),
+	(SELECT count(*) FROM renamed WHERE s.y = 100),
+	(SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE s.a = 100 AND s.b = 101);
+----
+0	0	0	0	0	0	205
+
+query IIIII
+SELECT
+	(SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE s.b = 101),
+	(SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE l[2] = 102),
+	(SELECT count(*) FROM '{TEST_DIR}/bloom_nested.parquet' WHERE m['k'] = 100),
+	(SELECT count(*) FROM read_parquet(['{TEST_DIR}/bloom_nested.parquet', '{TEST_DIR}/bloom_nested_reordered.parquet'], union_by_name = true) WHERE s.b = 101),
+	(SELECT count(*) FROM renamed WHERE s.y = 101);
+----
+205	205	205	410	205
+
+statement ok
+RESET disabled_optimizers;

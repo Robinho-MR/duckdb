@@ -1,0 +1,161 @@
+# name: test/sql/copy/parquet/parquet_reader_filters.test
+# description: Filters evaluated by the Parquet scan give the rows the engine gives without filter pushdown
+# group: [parquet]
+
+require parquet
+
+statement ok
+CREATE TABLE rf_values AS
+SELECT i AS id,
+       CASE WHEN i % 101 = 0 THEN NULL ELSE i % 1000 END AS k,
+       (i // 3)::DOUBLE AS d,
+       CASE WHEN i % 97 = 0 THEN 'nan'::DOUBLE WHEN i % 89 = 0 THEN NULL ELSE (i % 500)::DOUBLE END AS f,
+       CASE WHEN i % 13 = 0 THEN NULL ELSE 'name ' || (i % 77)::VARCHAR END AS s,
+       [i % 5, i % 7] AS l,
+       {'a': i % 11, 'b': 'v' || (i % 3)::VARCHAR} AS st,
+       repeat('payload-' || i::VARCHAR, 8) AS payload
+FROM range(30000) t(i)
+
+statement ok
+COPY (FROM rf_values ORDER BY id) TO '{TEST_DIR}/rf_ordered.parquet' (ROW_GROUP_SIZE 4096)
+
+statement ok
+COPY (FROM rf_values ORDER BY hash(id)) TO '{TEST_DIR}/rf_shuffled.parquet' (ROW_GROUP_SIZE 4096)
+
+# selective and unselective filters, on one or several columns, with NULLs, strings, nested columns and payload, and
+# the bound of an ORDER BY ... LIMIT, ascending or descending, NULLS FIRST or LAST, with ties and NaN
+statement ok
+CREATE MACRO rf_forms(src) AS TABLE
+SELECT 'eq' AS form, count(*)::BIGINT AS n, sum(id)::BIGINT AS s, max(payload) AS m FROM query_table(src) WHERE k = 17
+UNION ALL
+SELECT 'range', count(*), sum(id), max(payload) FROM query_table(src) WHERE k BETWEEN 100 AND 120
+UNION ALL
+SELECT 'two_columns', count(*), sum(id), max(payload) FROM query_table(src) WHERE k > 900 AND s = 'name 5'
+UNION ALL
+SELECT 'none_match', count(*), sum(id), max(payload) FROM query_table(src) WHERE k > 5000
+UNION ALL
+SELECT 'all_match', count(*), sum(id), max(payload) FROM query_table(src) WHERE id >= 0
+UNION ALL
+SELECT 'is_null', count(*), sum(id), max(payload) FROM query_table(src) WHERE s IS NULL
+UNION ALL
+SELECT 'in_list', count(*), sum(id), max(payload) FROM query_table(src) WHERE k IN (3, 333, 999)
+UNION ALL
+SELECT 'string_prefix', count(*), sum(id), max(payload) FROM query_table(src) WHERE s >= 'name 7'
+UNION ALL
+SELECT 'double', count(*), sum(id), max(payload) FROM query_table(src) WHERE d < 10.5 OR d > 9990
+UNION ALL
+SELECT 'struct_field', count(*), sum(id), max(payload) FROM query_table(src) WHERE st.a = 3 AND k < 50
+UNION ALL
+SELECT 'or_columns', count(*), sum(id), max(payload) FROM query_table(src) WHERE k = 1 OR s = 'name 2'
+UNION ALL
+SELECT 'columns_compared', count(*), sum(id), max(payload) FROM query_table(src) WHERE k < d AND k = 999
+UNION ALL
+SELECT 'top_n', count(*), sum(id), max(payload) FROM (FROM query_table(src) WHERE k > 10 ORDER BY k DESC, id LIMIT 7)
+UNION ALL
+SELECT 'join', count(*), sum(p.id), max(p.payload)
+FROM query_table(src) p JOIN (VALUES (5), (500), (995)) v(x) ON p.k = v.x
+UNION ALL
+SELECT 'lists', count(*), sum(id), max(list_sum(l)::VARCHAR) FROM query_table(src) WHERE k = 4
+UNION ALL
+SELECT 'top_n_asc', count(*), sum(id), max(payload) FROM (FROM query_table(src) ORDER BY k, id LIMIT 9)
+UNION ALL
+SELECT 'top_n_desc', count(*), sum(id), max(payload) FROM (FROM query_table(src) ORDER BY k DESC, id LIMIT 9)
+UNION ALL
+SELECT 'top_n_nulls_first', count(*), sum(id), max(payload)
+FROM (FROM query_table(src) ORDER BY k NULLS FIRST, id LIMIT 400)
+UNION ALL
+SELECT 'top_n_desc_nulls_last', count(*), sum(id), max(payload)
+FROM (FROM query_table(src) ORDER BY k DESC NULLS LAST, id DESC LIMIT 9)
+UNION ALL
+SELECT 'top_n_ties', count(*), sum(k), max(k)::VARCHAR FROM (FROM query_table(src) ORDER BY k LIMIT 45)
+UNION ALL
+SELECT 'top_n_nan', count(*), sum(id), max(payload) FROM (FROM query_table(src) ORDER BY f DESC, id LIMIT 5)
+UNION ALL
+SELECT 'top_n_nan_nulls_first', count(*), sum(id), max(f)::VARCHAR
+FROM (FROM query_table(src) ORDER BY f NULLS FIRST, id LIMIT 400)
+
+statement ok
+CREATE VIEW rf_ordered AS FROM read_parquet('{TEST_DIR}/rf_ordered.parquet', can_have_nan=true)
+
+statement ok
+CREATE VIEW rf_shuffled AS FROM read_parquet('{TEST_DIR}/rf_shuffled.parquet', can_have_nan=true)
+
+statement ok
+CREATE VIEW rf_both AS
+FROM read_parquet(['{TEST_DIR}/rf_ordered.parquet', '{TEST_DIR}/rf_shuffled.parquet'], can_have_nan=true)
+
+statement ok
+CREATE VIEW rf_doubled AS FROM rf_values UNION ALL FROM rf_values
+
+statement ok
+CREATE MACRO rf_all() AS TABLE
+SELECT 'ordered' AS file, * FROM rf_forms('rf_ordered')
+UNION ALL
+SELECT 'shuffled', * FROM rf_forms('rf_shuffled')
+UNION ALL
+SELECT 'both', * FROM rf_forms('rf_both')
+
+statement ok
+CREATE TABLE rf_expected AS
+SELECT 'ordered' AS file, * FROM rf_forms('rf_values')
+UNION ALL
+SELECT 'shuffled', * FROM rf_forms('rf_values')
+UNION ALL
+SELECT 'both', * FROM rf_forms('rf_doubled')
+
+statement ok
+CREATE TABLE rf_pushed AS FROM rf_all()
+
+statement ok
+SET disable_parquet_prefetching=true
+
+statement ok
+CREATE TABLE rf_no_prefetch AS FROM rf_all()
+
+statement ok
+RESET disable_parquet_prefetching
+
+statement ok
+SET disabled_optimizers='filter_pushdown'
+
+statement ok
+CREATE TABLE rf_not_pushed AS FROM rf_all()
+
+statement ok
+RESET disabled_optimizers
+
+query I
+SELECT count(*) FROM rf_pushed
+----
+66
+
+query IIIII
+FROM rf_pushed EXCEPT FROM rf_not_pushed
+----
+
+query IIIII
+FROM rf_not_pushed EXCEPT FROM rf_pushed
+----
+
+query IIIII
+FROM rf_pushed EXCEPT FROM rf_no_prefetch
+----
+
+query IIIII
+FROM rf_no_prefetch EXCEPT FROM rf_pushed
+----
+
+query IIIII
+FROM rf_pushed EXCEPT FROM rf_expected
+----
+
+query IIIII
+FROM rf_expected EXCEPT FROM rf_pushed
+----
+
+# a filter that rules out every row of a vector, followed by one that keeps some, in the same row group
+query II
+SELECT count(*), min(id) FROM rf_ordered WHERE id = 4095 OR id = 4096 OR id BETWEEN 10000 AND 10002
+----
+5	4095
+

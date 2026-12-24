@@ -1,0 +1,129 @@
+# name: test/sql/copy/parquet/read_ahead/readahead_topn_recheck.test
+# description: Top-N over row groups claimed ahead of their scan gives the rows it gives without read-ahead
+# group: [read_ahead]
+
+require parquet
+
+statement ok
+SET threads=1
+
+statement ok
+SET async_threads=1
+
+statement ok
+CREATE TABLE topn_values AS
+SELECT i AS id,
+       CASE WHEN i % 997 = 0 THEN NULL ELSE i END AS k,
+       CASE WHEN i % 5003 = 0 THEN 'nan'::DOUBLE ELSE (i // 100)::DOUBLE END AS f,
+       lpad((i // 7)::VARCHAR, 6, '0') AS s,
+       'payload-' || i::VARCHAR AS payload
+FROM range(20480) t(i)
+
+statement ok
+COPY (FROM topn_values ORDER BY id) TO '{TEST_DIR}/topn_ascending.parquet' (ROW_GROUP_SIZE 2048)
+
+statement ok
+COPY (FROM topn_values ORDER BY id DESC) TO '{TEST_DIR}/topn_descending.parquet' (ROW_GROUP_SIZE 2048)
+
+statement ok
+COPY (FROM topn_values WHERE id < 10240 ORDER BY id) TO '{TEST_DIR}/topn_split_1.parquet' (ROW_GROUP_SIZE 2048)
+
+statement ok
+COPY (FROM topn_values WHERE id >= 10240 ORDER BY id) TO '{TEST_DIR}/topn_split_2.parquet' (ROW_GROUP_SIZE 2048)
+
+# each Top-N form, over files whose first row groups hold the rows the Top-N keeps, and over files whose last do
+statement ok
+CREATE MACRO topn_forms(files) AS TABLE
+SELECT 'k_asc' AS form, list(id ORDER BY k, id) AS ids FROM (FROM read_parquet(files) ORDER BY k LIMIT 5)
+UNION ALL
+SELECT 'k_desc', list(id ORDER BY k DESC, id) FROM (FROM read_parquet(files) ORDER BY k DESC LIMIT 5)
+UNION ALL
+SELECT 'k_nulls_first', list(id ORDER BY id) FROM (FROM read_parquet(files) ORDER BY k NULLS FIRST, id LIMIT 5)
+UNION ALL
+SELECT 'f_desc', list(id ORDER BY f DESC, id) FROM (FROM read_parquet(files) ORDER BY f DESC, id LIMIT 3)
+UNION ALL
+SELECT 's_asc', list(payload ORDER BY s, id) FROM (FROM read_parquet(files) ORDER BY s, id LIMIT 4)
+UNION ALL
+SELECT 'filtered', list(id ORDER BY k DESC) FROM (FROM read_parquet(files) WHERE k < 15000 ORDER BY k DESC LIMIT 3)
+
+statement ok
+CREATE MACRO topn_all() AS TABLE
+SELECT 'ascending' AS file, * FROM topn_forms('{TEST_DIR}/topn_ascending.parquet')
+UNION ALL
+SELECT 'descending', * FROM topn_forms('{TEST_DIR}/topn_descending.parquet')
+UNION ALL
+SELECT 'split', * FROM topn_forms(['{TEST_DIR}/topn_split_1.parquet', '{TEST_DIR}/topn_split_2.parquet'])
+
+# the same Top-N forms, not read from Parquet
+statement ok
+CREATE TABLE topn_expected AS
+SELECT 'k_asc' AS form, list(id ORDER BY k, id) AS ids FROM (FROM topn_values ORDER BY k LIMIT 5)
+UNION ALL
+SELECT 'k_desc', list(id ORDER BY k DESC, id) FROM (FROM topn_values ORDER BY k DESC LIMIT 5)
+UNION ALL
+SELECT 'k_nulls_first', list(id ORDER BY id) FROM (FROM topn_values ORDER BY k NULLS FIRST, id LIMIT 5)
+UNION ALL
+SELECT 'f_desc', list(id ORDER BY f DESC, id) FROM (FROM topn_values ORDER BY f DESC, id LIMIT 3)
+UNION ALL
+SELECT 's_asc', list(payload ORDER BY s, id) FROM (FROM topn_values ORDER BY s, id LIMIT 4)
+UNION ALL
+SELECT 'filtered', list(id ORDER BY k DESC) FROM (FROM topn_values WHERE k < 15000 ORDER BY k DESC LIMIT 3)
+
+# row groups are claimed far ahead of their scan, before the Top-N has a value to prune them with
+statement ok
+SET read_ahead_depth=64
+
+statement ok
+CREATE TABLE topn_read_ahead AS FROM topn_all()
+
+statement ok
+SET read_ahead_depth=0
+
+statement ok
+CREATE TABLE topn_no_read_ahead AS FROM topn_all()
+
+statement ok
+SET read_ahead_depth=64
+
+statement ok
+SET disable_parquet_prefetching=true
+
+statement ok
+CREATE TABLE topn_no_prefetch AS FROM topn_all()
+
+statement ok
+RESET disable_parquet_prefetching
+
+query I
+SELECT count(*) FROM topn_read_ahead
+----
+18
+
+query III
+SELECT file, form, ids FROM topn_read_ahead
+EXCEPT
+SELECT file, form, ids FROM topn_no_read_ahead
+----
+
+query III
+SELECT file, form, ids FROM topn_no_read_ahead
+EXCEPT
+SELECT file, form, ids FROM topn_read_ahead
+----
+
+query III
+SELECT file, form, ids FROM topn_read_ahead
+EXCEPT
+SELECT file, form, ids FROM topn_no_prefetch
+----
+
+query III
+SELECT file, form, ids FROM topn_no_prefetch
+EXCEPT
+SELECT file, form, ids FROM topn_read_ahead
+----
+
+# every file gives the rows of the Top-N over the values themselves
+query III
+SELECT r.file, r.form, r.ids FROM topn_read_ahead r JOIN topn_expected e USING (form) WHERE r.ids IS DISTINCT FROM e.ids
+----

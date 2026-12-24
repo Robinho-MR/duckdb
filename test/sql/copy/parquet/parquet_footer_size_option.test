@@ -21,3 +21,18 @@ statement error
 SELECT * FROM read_parquet([{'filename': '{TEST_DIR}/footer_size.parquet', 'footer_size': 4294967295::UBIGINT}]);
 ----
 <REGEX>:Invalid Input Error.*Invalid footer length.*
+
+# a length within the file that is not the stored one
+statement error
+SELECT * FROM read_parquet([{'filename': '{TEST_DIR}/footer_size.parquet', 'footer_size': 10::UBIGINT}]);
+----
+<REGEX>:Invalid Input Error.*Parquet footer length stored in file is not equal to footer length provided.*
+
+# the stored length reads the file
+statement ok
+SET VARIABLE footer_len = (SELECT footer_size FROM parquet_file_metadata('{TEST_DIR}/footer_size.parquet'));
+
+query II
+SELECT * FROM read_parquet([{'filename': '{TEST_DIR}/footer_size.parquet', 'footer_size': getvariable('footer_len')}]);
+----
+42	hello

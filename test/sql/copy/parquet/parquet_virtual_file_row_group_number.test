@@ -192,3 +192,24 @@ query I
 select count(*) from read_parquet(['{TEST_DIR}/rg_a.parquet', '{TEST_DIR}/rg_b.parquet']) where file_row_group_number = 2;
 ----
 904
+
+# the same rows without filter pushdown
+query III
+select (select count(*) from '{TEST_DIR}/rg.parquet' where file_row_group_number = 2),
+       (select count(*) from '{TEST_DIR}/rg.parquet' where file_row_group_number in (1, 3)),
+       (select count(*) from read_parquet(['{TEST_DIR}/rg_a.parquet', '{TEST_DIR}/rg_b.parquet']) where file_row_group_number = 2);
+----
+2048	4096	904
+
+statement ok
+SET disabled_optimizers='filter_pushdown';
+
+query III
+select (select count(*) from '{TEST_DIR}/rg.parquet' where file_row_group_number = 2),
+       (select count(*) from '{TEST_DIR}/rg.parquet' where file_row_group_number in (1, 3)),
+       (select count(*) from read_parquet(['{TEST_DIR}/rg_a.parquet', '{TEST_DIR}/rg_b.parquet']) where file_row_group_number = 2);
+----
+2048	4096	904
+
+statement ok
+RESET disabled_optimizers;

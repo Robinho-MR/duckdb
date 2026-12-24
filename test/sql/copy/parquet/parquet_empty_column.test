@@ -1,0 +1,69 @@
+# name: test/sql/copy/parquet/parquet_empty_column.test
+# description: Scans that only produce rows, single file and multi-file, with differently typed first columns
+# group: [parquet]
+
+require parquet
+
+statement ok
+COPY (SELECT i AS a, 'v' || i AS b FROM range(5000) t(i)) TO '{TEST_DIR}/empty_col_int.parquet' (FORMAT parquet, ROW_GROUP_SIZE 1000);
+
+statement ok
+COPY (SELECT 'w' || i AS a, i::BOOLEAN AS c FROM range(3000) t(i)) TO '{TEST_DIR}/empty_col_varchar.parquet' (FORMAT parquet, ROW_GROUP_SIZE 1000);
+
+statement ok
+COPY (SELECT [i] AS l, i AS a FROM range(2000) t(i)) TO '{TEST_DIR}/empty_col_list.parquet' (FORMAT parquet, ROW_GROUP_SIZE 1000);
+
+statement ok
+CREATE TABLE expected AS
+SELECT * FROM (VALUES ('int', 5000), ('varchar', 3000), ('list', 2000)) t(f, n);
+
+query I
+SELECT count(*) FROM read_single_parquet_file('{TEST_DIR}/empty_col_int.parquet');
+----
+5000
+
+query I
+SELECT count(*) FROM (SELECT * FROM read_single_parquet_file('{TEST_DIR}/empty_col_int.parquet') LIMIT 2049);
+----
+2049
+
+query I
+SELECT count(*) FROM (SELECT * FROM read_single_parquet_file('{TEST_DIR}/empty_col_varchar.parquet') LIMIT 2049);
+----
+2049
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/empty_col_*.parquet', union_by_name = true);
+----
+10000
+
+query I
+SELECT count(*) FROM read_parquet(['{TEST_DIR}/empty_col_int.parquet', '{TEST_DIR}/empty_col_varchar.parquet', '{TEST_DIR}/empty_col_list.parquet'], union_by_name = true);
+----
+10000
+
+# per file, against the row counts written above
+query II
+SELECT s.f, s.n = expected.n
+FROM (SELECT split_part(parse_filename(filename, true), '_', 3) AS f, count(*) AS n
+      FROM read_parquet('{TEST_DIR}/empty_col_*.parquet', union_by_name = true, filename = true) GROUP BY ALL) s
+JOIN expected ON s.f = expected.f
+ORDER BY s.f;
+----
+int	true
+list	true
+varchar	true
+
+# the same scans without late materialization give the same counts
+statement ok
+SET disabled_optimizers = 'late_materialization';
+
+query I
+SELECT count(*) FROM (SELECT * FROM read_single_parquet_file('{TEST_DIR}/empty_col_int.parquet') LIMIT 2049);
+----
+2049
+
+query I
+SELECT count(*) FROM (SELECT * FROM read_parquet('{TEST_DIR}/empty_col_*.parquet', union_by_name = true) LIMIT 7001);
+----
+7001

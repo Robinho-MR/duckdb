@@ -78,12 +78,21 @@ if(TARGET shell)
 endif()
 
 if(${ENABLE_UNITTEST_CPP_TESTS})
-  if(TARGET parquet_extension)
+  if(TARGET parquet_extension AND NOT DUCKDB_PARQUET_V2)
     duckdb_add_test_bundle(parquet_dbp_tests SOURCES
                            parquet/test_dbp_decoder.cpp)
     target_include_directories(
       parquet_dbp_tests_loadable_extension
       PRIVATE "${PROJECT_SOURCE_DIR}/extension/parquet/include")
+  endif()
+  if(TARGET parquet_extension AND DUCKDB_PARQUET_V2)
+    duckdb_add_test_bundle(parquet_v2_decoding_tests SOURCES
+                           parquet/test_parquet_v2_bit_unpack.cpp)
+    target_include_directories(
+      parquet_v2_decoding_tests_loadable_extension
+      PRIVATE "${PROJECT_SOURCE_DIR}/extension/parquet_v2/include"
+              "${PROJECT_SOURCE_DIR}/extension/parquet_v2/include/util"
+              "${PROJECT_SOURCE_DIR}/tools/cpp")
   endif()
 
   duckdb_add_test_bundle(duckdb_tests SOURCES ${UNITTEST_OBJECT_FILES})

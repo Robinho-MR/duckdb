@@ -157,8 +157,6 @@ class ObjectCache;
 class CryptoProvider;
 class Cipher;
 enum class CryptoCipher : uint8_t;
-enum class CryptoMode : uint8_t;
-enum class CryptoHashFunction : uint8_t;
 
 /// What a buffer-managed block holds: the `tag` it is listed under in `duckdb_memory()`. Unstable API.
 enum class MemoryTag : uint8_t {
@@ -180,6 +178,8 @@ enum class MemoryTag : uint8_t {
 	WINDOW = 15,
 	OBJECT_CACHE = 16,
 };
+enum class CryptoMode : uint8_t;
+enum class CryptoHashFunction : uint8_t;
 
 //----------------------------------------------------------------------------------------------------------------------
 // Internal Implementation Details

@@ -1,0 +1,91 @@
+# name: test/sql/copy/parquet/page_index/page_index_prefetch_struct.test
+# description: With the page index a struct column reads only the pages of its fields that may match
+# group: [page_index]
+
+require parquet
+
+require vector_size 2048
+
+statement ok
+CREATE TABLE data AS
+	SELECT range AS id, {'a': range * 3, 'b': 'str_' || lpad(range::VARCHAR, 6, '0'), 'c': {'d': range % 1000}} AS st
+	FROM range(300000);
+
+statement ok
+COPY data TO '{TEST_DIR}/page_index_prefetch_struct.parquet' (ROW_GROUP_SIZE 100000, DATA_PAGE_SIZE_LIMIT 4096, WRITE_PAGE_INDEX true);
+
+statement ok
+SET threads = 1;
+
+statement ok
+SET parquet_prefetch_column_gap = 16384;
+
+statement ok
+CREATE MACRO bytes_read() AS (SELECT coalesce(sum(bytes), 0) FROM duckdb_logs_parsed('FileSystem') WHERE op = 'READ' AND parse_filename(path) = 'page_index_prefetch_struct.parquet');
+
+statement ok
+CREATE MACRO largest_read() AS (SELECT coalesce(max(bytes), 0) FROM duckdb_logs_parsed('FileSystem') WHERE op = 'READ' AND parse_filename(path) = 'page_index_prefetch_struct.parquet');
+
+foreach use_index true false
+
+statement ok
+SET parquet_use_page_index = {use_index};
+
+statement ok
+CALL enable_logging('FileSystem');
+
+query II
+SELECT id, st FROM '{TEST_DIR}/page_index_prefetch_struct.parquet' WHERE id = 177777
+----
+177777	{'a': 533331, 'b': str_177777, 'c': {'d': 777}}
+
+statement ok
+CALL disable_logging();
+
+statement ok
+CREATE TABLE read_{use_index} AS SELECT bytes_read() AS bytes, largest_read() AS largest;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+endloop
+
+statement ok
+SET parquet_use_page_index = true;
+
+# without the index the struct's chunks are read whole, with it the pages of each field that hold the row
+query III
+SELECT read_true.bytes * 5 < read_false.bytes, read_false.bytes > 1000000, read_true.largest < 500000
+FROM read_true, read_false
+----
+true	true	true
+
+# rows from several pages of each field, in two row groups
+query IIII
+SELECT count(*), sum(st.a), max(st.b), sum(st.c.d) FROM '{TEST_DIR}/page_index_prefetch_struct.parquet'
+WHERE id BETWEEN 50000 AND 54000 OR id BETWEEN 250000 AND 250010
+----
+4012	632406165	str_250010	1998055
+
+# the last pages of the file
+query II
+SELECT count(*), sum(st.a) FROM '{TEST_DIR}/page_index_prefetch_struct.parquet' WHERE id >= 299990
+----
+10	8999835
+
+# the prefetch log lists the struct's fields with the columns of a page-level read
+statement ok
+CALL enable_logging('ParquetPrefetch');
+
+query II
+SELECT id, st.b FROM '{TEST_DIR}/page_index_prefetch_struct.parquet' WHERE id = 177777
+----
+177777	str_177777
+
+statement ok
+CALL disable_logging();
+
+query II
+SELECT row_group_id, strategy FROM duckdb_logs_parsed('ParquetPrefetch') WHERE file_path LIKE '%page_index_prefetch_struct.parquet' ORDER BY row_group_id
+----
+1	column_wise_eager_pages

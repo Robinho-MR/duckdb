@@ -105,3 +105,28 @@ SELECT min(x), max(x), min(y), max(y), count(*)
 FROM read_parquet(['{TEMP_DIR}/stats_order_a.parquet', '{TEMP_DIR}/stats_missing_c.parquet'], union_by_name=true);
 ----
 1	1	100	300	2
+
+# a file whose column is narrower than the one of the scan
+statement ok
+COPY (SELECT 3000000000::BIGINT AS x) TO '{TEMP_DIR}/stats_width_a.parquet';
+
+statement ok
+COPY (SELECT 5::INTEGER AS x) TO '{TEMP_DIR}/stats_width_b.parquet';
+
+query I
+SELECT count(*) FROM read_parquet(['{TEMP_DIR}/stats_width_a.parquet', '{TEMP_DIR}/stats_width_b.parquet']);
+----
+2
+
+query III
+SELECT min(x), max(x), count(*)
+FROM read_parquet(['{TEMP_DIR}/stats_width_a.parquet', '{TEMP_DIR}/stats_width_b.parquet']);
+----
+5	3000000000	2
+
+# the statistics of files with the same columns still answer the query
+query II
+EXPLAIN ANALYZE SELECT min(x), max(x)
+FROM read_parquet(['{TEMP_DIR}/cache_list_1.parquet', '{TEMP_DIR}/cache_list_2.parquet']);
+----
+analyzed_plan	<!REGEX>:.*READ_PARQUET.*

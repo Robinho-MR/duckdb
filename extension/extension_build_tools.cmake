@@ -739,6 +739,13 @@ if(DEFINED CORE_EXTENSIONS)
     endif()
 endif()
 
+# Builds extension/parquet_v2, the port of parquet to the stable C++ API, as the parquet extension instead of
+# extension/parquet. Off by default until the port reaches parity.
+option(DUCKDB_PARQUET_V2 "Build extension/parquet_v2 as the parquet extension" OFF)
+if(DUCKDB_PARQUET_V2)
+    duckdb_extension_load(parquet SOURCE_DIR extension/parquet_v2 INCLUDE_DIR extension/parquet_v2/include)
+endif()
+
 # Explicit project configurations take precedence over named defaults.
 foreach(DUCKDB_EXTENSION_CONFIG IN LISTS DUCKDB_EXTENSION_CONFIGS)
     if (NOT "${DUCKDB_EXTENSION_CONFIG}" STREQUAL "")

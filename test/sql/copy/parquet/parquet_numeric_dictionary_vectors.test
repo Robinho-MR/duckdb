@@ -1,0 +1,96 @@
+# name: test/sql/copy/parquet/parquet_numeric_dictionary_vectors.test
+# description: Dictionary-encoded fixed-width columns with NULLs, read within and across pages
+# group: [parquet]
+
+require parquet
+
+statement ok
+SET threads=1
+
+statement ok
+CREATE TABLE expected AS
+SELECT i AS id,
+       CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 50)::INTEGER END AS i32,
+       CASE WHEN i % 17 = 0 THEN NULL ELSE (i % 40)::BIGINT * 1000000000 END AS i64,
+       CASE WHEN i % 19 = 0 THEN NULL ELSE ((i % 30) / 4)::DOUBLE END AS dbl,
+       CASE WHEN i % 23 = 0 THEN NULL ELSE ((i % 25) * 1.25)::DECIMAL(15,2) END AS dec,
+       CASE WHEN i % 29 = 0 THEN NULL ELSE DATE '2020-01-01' + (i % 60)::INTEGER END AS dt,
+       (i % 7)::SMALLINT AS i16
+FROM range(20000) t(i)
+
+statement ok
+COPY expected TO '{TEST_DIR}/numeric_dict.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 7000)
+
+# small pages: a vector spans several dictionary pages
+statement ok
+COPY expected TO '{TEST_DIR}/numeric_dict_pages.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 7000, DATA_PAGE_SIZE_LIMIT 1000)
+
+query I
+SELECT bool_and(encodings LIKE '%DICTIONARY%') FROM parquet_metadata('{TEST_DIR}/numeric_dict*.parquet') WHERE path_in_schema <> 'id'
+----
+true
+
+foreach file numeric_dict numeric_dict_pages
+
+statement ok
+CREATE OR REPLACE TABLE materialized AS SELECT * FROM '{TEST_DIR}/{file}.parquet'
+
+query I
+SELECT count(*) FROM ((TABLE expected EXCEPT ALL TABLE materialized) UNION ALL (TABLE materialized EXCEPT ALL TABLE expected))
+----
+0
+
+query IIIIIII
+SELECT count(*), count(i32), count(i64), count(dbl), count(dec), count(dt), count(i16) FROM '{TEST_DIR}/{file}.parquet'
+----
+20000	18461	18823	18947	19130	19310	20000
+
+# the dictionary vectors as aggregate keys
+query I
+SELECT count(*) FROM (
+	(SELECT i32, i64, dbl, dec, dt, count(*) FROM '{TEST_DIR}/{file}.parquet' GROUP BY ALL
+	 EXCEPT ALL SELECT i32, i64, dbl, dec, dt, count(*) FROM expected GROUP BY ALL)
+	UNION ALL
+	(SELECT i32, i64, dbl, dec, dt, count(*) FROM expected GROUP BY ALL
+	 EXCEPT ALL SELECT i32, i64, dbl, dec, dt, count(*) FROM '{TEST_DIR}/{file}.parquet' GROUP BY ALL))
+----
+0
+
+query IIIIII
+SELECT sum(i32), sum(i64), sum(dbl), sum(dec), max(dt), count(DISTINCT i16) FROM '{TEST_DIR}/{file}.parquet'
+----
+452317	367028000000000	68662.0	286912.50	2020-02-29	7
+
+# rows selected out of the dictionary vectors, then materialized
+query I
+SELECT count(*) FROM (
+	(SELECT * FROM '{TEST_DIR}/{file}.parquet' WHERE i16 = 3 AND id % 5 <> 0
+	 EXCEPT ALL SELECT * FROM expected WHERE i16 = 3 AND id % 5 <> 0)
+	UNION ALL
+	(SELECT * FROM expected WHERE i16 = 3 AND id % 5 <> 0
+	 EXCEPT ALL SELECT * FROM '{TEST_DIR}/{file}.parquet' WHERE i16 = 3 AND id % 5 <> 0))
+----
+0
+
+query IIIIII
+SELECT id, i32, i64, dbl, dec, dt FROM '{TEST_DIR}/{file}.parquet' WHERE id IN (0, 2047, 2048, 6999, 7000, 19999) ORDER BY id
+----
+0	NULL	NULL	NULL	NULL	NULL
+2047	47	7000000000	1.75	NULL	2020-01-08
+2048	48	8000000000	2.0	28.75	2020-01-09
+6999	49	39000000000	2.25	30.00	2020-02-09
+7000	0	0	2.5	0.00	2020-02-10
+19999	49	39000000000	4.75	30.00	2020-01-20
+
+endloop
+
+# within a page, the readers produce dictionary vectors
+query I
+SELECT current_setting('standard_vector_size') <> 2048 OR current_setting('debug_verify_vector') <> 'NONE'
+    OR current_setting('debug_disable_optimizer')
+    OR bool_and(vector_type(i32) = 'DICTIONARY_VECTOR' AND vector_type(i64) = 'DICTIONARY_VECTOR'
+                AND vector_type(dbl) = 'DICTIONARY_VECTOR' AND vector_type(dec) = 'DICTIONARY_VECTOR'
+                AND vector_type(dt) = 'DICTIONARY_VECTOR' AND vector_type(i16) = 'DICTIONARY_VECTOR')
+FROM '{TEST_DIR}/numeric_dict.parquet'
+----
+true

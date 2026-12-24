@@ -506,3 +506,46 @@ statement ok
 SET disabled_optimizers=''
 
 endloop
+
+# a DOUBLE column chunk with NaN besides the finite values [0, 10]: a filter only one domain matches reads it
+statement ok
+COPY (SELECT CASE WHEN range = 5 THEN 'nan'::DOUBLE ELSE range::DOUBLE END AS d FROM range(11)) TO '{TEST_DIR}/expr_prune_nan_domains.parquet'
+
+statement ok
+SET disabled_optimizers='statistics_propagation'
+
+query I
+SELECT d FROM '{TEST_DIR}/expr_prune_nan_domains.parquet' WHERE d > 100
+----
+nan
+
+query I
+SELECT d FROM '{TEST_DIR}/expr_prune_nan_domains.parquet' WHERE d = 'nan'::DOUBLE
+----
+nan
+
+query I
+SELECT d FROM '{TEST_DIR}/expr_prune_nan_domains.parquet' WHERE d < 2 ORDER BY d
+----
+0.0
+1.0
+
+query I
+SELECT d FROM '{TEST_DIR}/expr_prune_nan_domains.parquet' WHERE d >= 4 AND d <= 6 ORDER BY d
+----
+4.0
+6.0
+
+# neither [0, 10] nor NaN holds a value in (20, 30): the row group is skipped
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM '{TEST_DIR}/expr_prune_nan_domains.parquet' WHERE d > 20 AND d < 30
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 0 / 1.*
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM '{TEST_DIR}/expr_prune_nan_domains.parquet' WHERE d > 100
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 1 / 1.*
+
+statement ok
+SET disabled_optimizers=''

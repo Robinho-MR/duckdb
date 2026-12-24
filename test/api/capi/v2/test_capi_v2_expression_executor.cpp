@@ -229,6 +229,30 @@ TEST_CASE("V2 expression executor: constant and sequence inputs", "[capi_v2][exp
 	duckdb_v2_expression_executor_destroy(&executor);
 }
 
+TEST_CASE("V2 expression executor: constant and dictionary inputs", "[capi_v2][expression_executor]") {
+	EnvFixture fx;
+	Inputs inputs(fx.factory);
+	InputChunk input(fx.factory, inputs, {"1", "2", "3"}, {"x", "y", "z"});
+	auto five = MakeInt32Value(fx.factory, 5);
+	REQUIRE(duckdb_v2_vector_make_constant(input.a, five, 3, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_value_destroy(&five);
+
+	duckdb_v2_vector_dictionary_handle dictionary = nullptr;
+	REQUIRE(duckdb_v2_vector_dictionary_create(fx.factory, inputs.types[1], 2, &dictionary, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_vector_handle values = nullptr;
+	REQUIRE(duckdb_v2_vector_dictionary_get_vector(dictionary, &values, nullptr) == DUCKDB_V2_ERROR_NONE);
+	InputChunk::Fill(fx.factory, values, inputs.types[1], {"p", nullptr});
+	const duckdb_v2_sel_t indices[] = {1, 0, 0};
+	REQUIRE(duckdb_v2_vector_set_dictionary(input.b, dictionary, indices, 3, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_vector_dictionary_destroy(&dictionary);
+
+	duckdb_v2_expression_executor_handle executor = nullptr;
+	REQUIRE(Create(fx.factory, inputs, "b || a", &executor) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(Execute(fx.factory, executor, input) == std::vector<std::string> {"NULL", "p5", "p5"});
+	duckdb_v2_expression_executor_destroy(&executor);
+}
+
 TEST_CASE("V2 expression executor: what an expression may not contain", "[capi_v2][expression_executor]") {
 	EnvFixture fx;
 	Inputs inputs(fx.factory);

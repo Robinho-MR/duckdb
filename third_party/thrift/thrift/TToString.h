@@ -26,7 +26,7 @@
 #include <set>
 #include <sstream>
 #include <string>
-#include "duckdb/common/vector.hpp"
+#include "thrift/thrift_vector.h"
 
 namespace duckdb_apache {
 namespace thrift {
@@ -67,8 +67,13 @@ std::string to_string(const std::map<K, V>& m);
 template <typename T>
 std::string to_string(const std::set<T>& s);
 
+#ifdef DUCKDB_PARQUET_THRIFT_STANDALONE
+template <typename T, typename ALLOCATOR>
+std::string to_string(const std::vector<T, ALLOCATOR>& t);
+#else
 template <typename T, bool SAFE, typename ALLOCATOR>
 std::string to_string(const duckdb::vector<T, SAFE, ALLOCATOR>& t);
+#endif
 
 template <typename K, typename V>
 std::string to_string(const typename std::pair<K, V>& v) {
@@ -88,8 +93,13 @@ std::string to_string(const T& beg, const T& end) {
   return o.str();
 }
 
+#ifdef DUCKDB_PARQUET_THRIFT_STANDALONE
+template <typename T, typename ALLOCATOR>
+std::string to_string(const std::vector<T, ALLOCATOR>& t) {
+#else
 template <typename T, bool SAFE, typename ALLOCATOR>
 std::string to_string(const duckdb::vector<T, SAFE, ALLOCATOR>& t) {
+#endif
   std::ostringstream o;
   o << "[" << to_string(t.begin(), t.end()) << "]";
   return o.str();
