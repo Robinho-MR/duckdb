@@ -317,6 +317,8 @@ struct ParquetScanLocalState {
 	//! The read heads of the claimed row group, once they are planned
 	std::shared_ptr<ParquetReadHeads> heads;
 	bool heads_planned = false;
+	//! Whether the statistics of the claimed row group are still to be checked
+	bool plan_pending = false;
 	//! The page index plan of the claimed row group, nullptr when it reads every row
 	const ParquetRowGroupPlan *row_group_plan = nullptr;
 	idx_t row_range = 0;
@@ -856,6 +858,12 @@ void PlanReadHeads(Context &context, const ParquetScanBindData &bind_data, Parqu
                    ParquetScanLocalState &local) {
 	local.heads_planned = true;
 	local.heads.reset();
+	if (local.plan_pending) {
+		local.plan_pending = false;
+		local.claimed_plan = PlanParquetRowGroup(context, *global.file, bind_data.options, *global.predicates,
+		                                         local.row_group, global.row_group_first_row[local.row_group]);
+		local.row_group_plan = &local.claimed_plan;
+	}
 	local.strategy = ParquetPrefetchStrategy::NONE;
 	local.prefetch_groups.clear();
 	local.filter_head_count = 0;
@@ -1143,27 +1151,13 @@ void ParquetScanClaimBatch(TableFunction::ClaimBatchInput &input) {
 		if (num_rows == 0) {
 			continue;
 		}
-		const ParquetRowGroupPlan *plan = nullptr;
-		if (global.predicates) {
-			// only the statistics, which are in memory, are checked while the claim holds the scan's lock
-			local.claimed_plan =
-			    PlanParquetRowGroup(input.GetContext(), *global.file, input.GetBindData<ParquetScanBindData>().options,
-			                        *global.predicates, row_group, global.row_group_first_row[row_group]);
-			plan = &local.claimed_plan;
-		}
-		if (plan && plan->skip) {
-			if (global.log_enabled) {
-				LogScanEvent(input.GetContext(), "SkipRowGroup",
-				             {{"file", global.file->GetPath()}, {"row_group_id", std::to_string(row_group)}});
-			}
-			global.rows_read += static_cast<idx_t>(num_rows);
-			continue;
-		}
+		// as in the C++ reader, the statistics of the row group are checked after the claim releases the lock
 		local.row_group = row_group;
 		local.rows_left = static_cast<idx_t>(num_rows);
 		local.row_in_group = 0;
 		local.begin_row_group = true;
-		local.row_group_plan = plan;
+		local.row_group_plan = nullptr;
+		local.plan_pending = global.predicates != nullptr;
 		local.row_range = 0;
 		local.heads.reset();
 		local.heads_planned = false;
