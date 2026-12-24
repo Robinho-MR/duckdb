@@ -2,7 +2,10 @@
 #include "duckdb_cpp.hpp"
 #include "duckdb_v2.h"
 
+#include <atomic>
+#include <optional>
 #include <string>
+#include <vector>
 
 // ---------------------------------------------------------------------------
 // Stable C++ API tests: stats callbacks and Stats. The functions here produce data their stats callback denies: a
@@ -331,4 +334,94 @@ TEST_CASE("Stable C++API: table stats callback sets min and max from a value", "
 	REQUIRE(CountOf(conn, "SELECT count(*) FROM cpp_stats_pair_value() WHERE b > 100") == 0);
 	// "a" is unknown, so its filter is evaluated
 	REQUIRE(CountOf(conn, "SELECT count(*) FROM cpp_stats_pair_value() WHERE a < 10") == 3);
+}
+
+// ---------------------------------------------------------------------------
+// cpp_prune_lt(x BIGINT, c BIGINT) -> BOOLEAN: x < c. Its stats callback proves the result from the bounds, which
+// also prunes row groups: the exec callback counts the rows it evaluates.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::atomic<idx_t> prune_rows {0};
+constexpr idx_t PRUNE_ROWS = 4 * 122880;
+
+void PruneExec(ScalarFunction::ExecInput &input) {
+	const auto count = input.GetRowCount();
+	auto x = input.GetArg(0).GetView();
+	auto c = input.GetArg(1).GetView();
+	auto *out = input.GetResult().GetDataMutable<bool>();
+	for (idx_t i = 0; i < count; i++) {
+		out[i] = x.Data<int64_t>()[x.SelAt(i)] < c.Data<int64_t>()[c.SelAt(i)];
+	}
+	prune_rows += count;
+}
+
+//! The field `name` of statistics read as a value, if present
+std::optional<int64_t> PruneBound(const Stats &stats, const std::string &name) {
+	const auto value = stats.GetValue();
+	const auto type = value.GetLogicalType();
+	for (idx_t i = 0; i < type.GetStructChildCount(); i++) {
+		if (type.GetStructChildName(i) == name) {
+			return value.GetChild(i).Get<int64_t>();
+		}
+	}
+	return std::nullopt;
+}
+
+void PruneStats(ScalarFunction::StatsInput &input) {
+	auto x = input.GetArgStats(0);
+	auto c = input.GetArgStats(1);
+	if (x.CanHaveNull() || c.CanHaveNull()) {
+		return;
+	}
+	auto x_min = PruneBound(x, "min");
+	auto x_max = PruneBound(x, "max");
+	auto c_min = PruneBound(c, "min");
+	auto c_max = PruneBound(c, "max");
+	if (!x_min || !x_max || !c_min || !c_max) {
+		return;
+	}
+	std::optional<bool> only;
+	if (*x_max < *c_min) {
+		only = true;
+	} else if (*x_min >= *c_max) {
+		only = false;
+	}
+	if (!only) {
+		return;
+	}
+	auto &factory = input.GetContext().GetFactory();
+	std::vector<std::pair<std::string, Value>> fields;
+	fields.emplace_back("min", Value::Create(factory, *only));
+	fields.emplace_back("max", Value::Create(factory, *only));
+	fields.emplace_back("has_null", Value::Create(factory, false));
+	input.GetResultStats().SetValue(Value::CreateStruct(factory, fields));
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a BOOLEAN function's stats callback prunes row groups", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	const auto bigint = conn.GetFactory().ParseType("BIGINT");
+	auto function = ScalarFunction::Create(conn.GetFactory());
+	function.SetName("cpp_prune_lt")
+	    .SetExecCallback(PruneExec)
+	    .SetStatsCallback(PruneStats)
+	    .SetFallibility(FunctionFallibility::INFALLIBLE);
+	function.GetSignature()
+	    .AddParameter("x", bigint)
+	    .AddParameter("c", bigint)
+	    .SetReturnType(conn.GetFactory().ParseType("BOOLEAN"));
+	conn.Register(function);
+	conn.Execute("CREATE TABLE r AS SELECT range AS i FROM range(" + std::to_string(PRUNE_ROWS) + ")").Drain();
+	conn.Execute("SET disabled_optimizers = 'statistics_propagation'").Drain();
+
+	prune_rows = 0;
+	REQUIRE(CountOf(conn, "SELECT count(*) FROM r WHERE cpp_prune_lt(i, 1000)") == 1000);
+	REQUIRE(prune_rows.load() > 0);
+	REQUIRE(prune_rows.load() < PRUNE_ROWS);
+
+	REQUIRE(CountOf(conn, "SELECT count(*) FROM r WHERE NOT cpp_prune_lt(i, 1000)") == int64_t(PRUNE_ROWS - 1000));
 }
