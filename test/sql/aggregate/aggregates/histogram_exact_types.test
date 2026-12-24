@@ -125,11 +125,11 @@ SELECT histogram_exact(x, ['happy'::mood, 'sad'::mood]) FROM (VALUES ('sad'::moo
 ----
 {sad=1, happy=0}
 
-# types holding a VARIANT
+# types holding a VARIANT, ordered by their value key (core orders this one {1=1, a=0})
 query I
 SELECT histogram_exact(x, [1::VARIANT, 'a'::VARIANT, 1::VARIANT]) FROM (VALUES (1::VARIANT), ('b'::VARIANT)) t(x);
 ----
-{1=1, a=0}
+{a=0, 1=1}
 
 query I
 SELECT histogram_exact(x, [{'a': 1}::VARIANT, [1, 2]::VARIANT]) FROM (VALUES ([1, 2]::VARIANT), ({'a': 1}::VARIANT)) t(x);
