@@ -10909,6 +10909,11 @@ auto VirtualCatalog::SetOperatorPrefix(std::string_view prefix) & -> VirtualCata
 	return *this;
 }
 
+auto VirtualCatalog::SetValidatesAlterations(bool validates) & -> VirtualCatalog & {
+	CheckedAPICall(duckdb_v2_vcatalog_set_validates_alterations, handle(), validates);
+	return *this;
+}
+
 auto VirtualCatalog::PrepareRegistration() -> void {
 	// The attach function rides the C user_data slot so the attach callback can find it; the user's own data
 	// (SetUserData, moved out here) rides inside it.
@@ -11571,6 +11576,13 @@ auto VirtualSchemaEntry::TableAlterInput::GetUsingExpression() const -> std::opt
 		return std::nullopt;
 	}
 	return std::string_view(sql, sql_length);
+}
+
+auto VirtualSchemaEntry::TableAlterInput::GetIfExists() const -> bool {
+	bool if_exists = false;
+	CheckedAPICall(duckdb_v2_vcatalog_table_alter_get_if_exists,
+	               static_cast<duckdb_v2_vcatalog_table_alter_info_handle>(info), &if_exists);
+	return if_exists;
 }
 
 auto VirtualSchemaEntry::TableAlterInput::GetKeys() const -> std::vector<std::string_view> {

@@ -572,6 +572,12 @@ void MemSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 		new_name = std::string(input.GetNewName());
 	}
 	std::string record;
+	if ((kind == Alteration::ADD_COLUMN || kind == Alteration::DROP_COLUMN || kind == Alteration::ADD_FIELD ||
+	     kind == Alteration::DROP_FIELD) &&
+	    input.GetIfExists()) {
+		// only a catalog that validates alterations is asked for one its clause makes a no-op
+		record = "if exists: ";
+	}
 	switch (kind) {
 	case Alteration::RENAME_TABLE:
 		record = "rename " + table_name + " to " + new_name;
@@ -580,7 +586,7 @@ void MemSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 		record = "rename column " + column_name + " to " + new_name;
 		break;
 	case Alteration::ADD_COLUMN: {
-		record = "add " + new_name + " " + input.GetColumnType().ToText();
+		record += "add " + new_name + " " + input.GetColumnType().ToText();
 		auto column_default = input.GetColumnDefault();
 		if (column_default) {
 			record += " default " + std::string(*column_default);
@@ -588,7 +594,7 @@ void MemSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 		break;
 	}
 	case Alteration::DROP_COLUMN:
-		record = "drop " + column_name;
+		record += "drop " + column_name;
 		break;
 	default: {
 		// Recorded only: the table stays as it is
@@ -619,10 +625,10 @@ void MemSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 			record = "drop not null " + path;
 			break;
 		case Alteration::ADD_FIELD:
-			record = "add field " + path + " " + new_name + " " + input.GetColumnType().ToText();
+			record += "add field " + path + " " + new_name + " " + input.GetColumnType().ToText();
 			break;
 		case Alteration::DROP_FIELD:
-			record = "drop field " + path;
+			record += "drop field " + path;
 			break;
 		case Alteration::RENAME_FIELD:
 			record = "rename field " + path + " to " + new_name;
@@ -719,10 +725,13 @@ void MemSchema::DropIndex(VirtualIndexEntry &index, IndexDropInput &) {
 	indexes.erase(entry);
 }
 
-void RegisterMem(Connection &conn) {
+void RegisterMem(Connection &conn, bool validates_alterations = false) {
 	observed = MemObserved();
 	auto catalog = VirtualCatalog::Create<MemDatabase>(conn.GetFactory(), "vmem");
 	catalog.SetUserData<MemUserData>(MemUserData {"shared"});
+	if (validates_alterations) {
+		catalog.SetValidatesAlterations(true);
+	}
 	conn.Register(catalog);
 }
 
@@ -1353,6 +1362,30 @@ TEST_CASE("Stable C++API: virtual catalog alters columns, fields, partitioning a
 	                                  "partition by id", "sort by id DESC", "sort by"});
 	REQUIRE_THROWS_WITH(conn.Execute("ALTER TABLE mem.main.made DROP COLUMN s.q").Drain(),
 	                    Catch::Matchers::Contains("does not have a field"));
+}
+
+TEST_CASE("Stable C++API: a virtual catalog that validates alterations receives them unchecked",
+          "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterMem(conn, true);
+	conn.Execute("ATTACH 'x' AS mem (TYPE vmem)").Drain();
+	conn.Execute("CREATE TABLE mem.main.made (id BIGINT, s STRUCT(x BIGINT))").Drain();
+	// the catalog resolves IF EXISTS and IF NOT EXISTS itself, and sees the clause
+	conn.Execute("ALTER TABLE mem.main.made DROP COLUMN IF EXISTS gone").Drain();
+	conn.Execute("ALTER TABLE mem.main.made ADD COLUMN IF NOT EXISTS s.x BIGINT").Drain();
+	REQUIRE(observed.alterations ==
+	        std::vector<std::string> {"if exists: drop gone", "if exists: add field s x BIGINT"});
+	observed.alterations.clear();
+
+	conn.Execute("ALTER TABLE mem.main.made ALTER COLUMN gone TYPE INTEGER").Drain();
+	conn.Execute("ALTER TABLE mem.main.made DROP COLUMN s.q").Drain();
+	conn.Execute("ALTER TABLE mem.main.made ADD COLUMN id.y BIGINT").Drain();
+	conn.Execute("ALTER TABLE mem.main.made RENAME COLUMN gone TO other").Drain();
+	conn.Execute("COMMENT ON COLUMN mem.main.made.missing IS 'x'").Drain();
+	REQUIRE(observed.alterations == std::vector<std::string> {"set type gone INTEGER", "drop field s.q",
+	                                                          "add field id y BIGINT", "rename column gone to other"});
+	REQUIRE(observed.comments == std::vector<std::string> {"made.missing: none -> x"});
 }
 
 TEST_CASE("Stable C++API: virtual catalog tables are not altered unless the schema does",
