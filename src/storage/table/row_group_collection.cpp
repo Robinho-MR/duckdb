@@ -30,6 +30,7 @@
 #include "duckdb/transaction/duck_transaction_manager.hpp"
 #include "duckdb/common/storage_compatibility.hpp"
 #include "duckdb/common/type_visitor.hpp"
+#include "duckdb/storage/storage_manager.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/logging/log_type.hpp"
 #include "duckdb/logging/logger.hpp"
@@ -156,18 +157,28 @@ RowGroupCollection::RowGroupCollection(shared_ptr<DataTableInfo> info_p, BlockMa
       next_row_id(total_rows_p), info(std::move(info_p)), types(std::move(types_p)),
       owned_row_groups(make_shared_ptr<RowGroupSegmentTree>(*this, row_start)), allocation_size(0),
       row_group_append_mode(RowGroupAppendMode::APPEND_TO_EXISTING) {
+	// Lists from v2.1.0 on are checkpointed like arrays if they all have the same length
+	const bool lists_can_be_arrays = StorageManager::TargetAtLeastVersion(
+	    StorageVersion::V2_1_0, info->GetDB().GetStorageManager().GetStorageVersion());
 	for (auto &type : types) {
 		TypeVisitor::Contains(type, [&](const LogicalType &child) {
+			bool require_new = false;
 			switch (child.id()) {
 			case LogicalTypeId::VARIANT:
 			case LogicalTypeId::GEOMETRY:
 			case LogicalTypeId::GEOGRAPHY:
 				// Shredded types (variant / geometry) cannot append to an existing row group
-				row_group_append_mode = RowGroupAppendMode::REQUIRE_NEW;
-				can_append_to_checkpointed_row_group = false;
+				require_new = true;
+				break;
+			case LogicalTypeId::LIST:
+				require_new = lists_can_be_arrays;
 				break;
 			default:
 				break;
+			}
+			if (require_new) {
+				row_group_append_mode = RowGroupAppendMode::REQUIRE_NEW;
+				can_append_to_checkpointed_row_group = false;
 			}
 			if (RowGroup::RequiresScannedValueVerification(child.id())) {
 				requires_scanned_value_verification = true;
