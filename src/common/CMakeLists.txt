@@ -4,6 +4,7 @@ endif()
 
 add_subdirectory(allocator)
 add_subdirectory(arrow)
+add_subdirectory(compression)
 add_subdirectory(crypto)
 add_subdirectory(enums)
 add_subdirectory(exception)
@@ -37,9 +38,9 @@ add_library_unity(
   cgroups.cpp
   column_index.cpp
   csv_writer.cpp
-  compressed_file_system.cpp
   constants.cpp
   checksum.cpp
+  crc.cpp
   encryption_functions.cpp
   encryption_key_manager.cpp
   encryption_state.cpp
@@ -52,7 +53,6 @@ add_library_unity(
   filename_pattern.cpp
   path.cpp
   fsst.cpp
-  gzip_file_system.cpp
   hash_functions.cpp
   identifier.cpp
   memory_safety.cpp
@@ -73,7 +73,6 @@ add_library_unity(
   random_engine.cpp
   stacktrace.cpp
   string_util.cpp
-  enum_util.cpp
   storage_compatibility.cpp
   symbols.cpp
   render_tree.cpp
@@ -85,6 +84,8 @@ add_library_unity(
   clustered_aggregate.cpp
   virtual_file_system.cpp
   windows_util.cpp)
+target_sources(duckdb_common PRIVATE enum_util.cpp)
+
 set(ALL_OBJECT_FILES
     ${ALL_OBJECT_FILES} $<TARGET_OBJECTS:duckdb_common>
     PARENT_SCOPE)
