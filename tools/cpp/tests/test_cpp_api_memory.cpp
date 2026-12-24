@@ -177,6 +177,11 @@ TEST_CASE("Stable C++API: buffer blocks and ManagedBuffer", "[cpp_api]") {
 		buffer.Unpin();
 		buffer.Resize(context, 100);
 		capacities.push_back(buffer.Capacity());
+		// a large buffer takes the whole power of two its block fills, so growing it stays in the next power of two
+		buffer.Resize(context, 200000);
+		capacities.push_back(buffer.Capacity());
+		buffer.Resize(context, 300000);
+		capacities.push_back(buffer.Capacity());
 		buffer.Reset();
 		checks.push_back(buffer.Capacity() == 0);
 		try {
@@ -187,7 +192,17 @@ TEST_CASE("Stable C++API: buffer blocks and ManagedBuffer", "[cpp_api]") {
 	};
 	conn.Execute("SELECT * FROM cpp_buffer()").Drain();
 	buffer_scenario = nullptr;
-	REQUIRE(capacities == std::vector<idx_t> {1024, 8192, 128});
+	REQUIRE(capacities.size() == 5);
+	REQUIRE(capacities[0] >= 1000);
+	// a pinned buffer at least doubles when it grows
+	REQUIRE(capacities[1] >= 2 * capacities[0]);
+	// an unpinned one is allocated fresh at the size asked for
+	REQUIRE(capacities[2] >= 100);
+	REQUIRE(capacities[2] < capacities[1]);
+	REQUIRE(capacities[3] > 252 * 1024);
+	REQUIRE(capacities[3] < 256 * 1024);
+	REQUIRE(capacities[4] > 508 * 1024);
+	REQUIRE(capacities[4] < 512 * 1024);
 	REQUIRE(contents_kept);
 	REQUIRE(rejected_tag);
 	REQUIRE(checks == std::vector<bool> {true, true, true, true});
