@@ -109,6 +109,13 @@ struct VCatRecorder {
 	//! The column aliases and query the last view create callback was given
 	std::string last_view_create;
 	bool last_drop_cascade = false;
+	//! The kind of entry the statement of the last table or view drop named
+	DUCKDB_V2_VCATALOG_ENTRY_KIND last_drop_requested_kind = DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE;
+	//! Whether the schema drop callback could not read a requested kind
+	bool schema_drop_kind_refused = false;
+	//! Whether the table and view drop callbacks drop an entry of the other kind than the statement names, rather
+	//! than refuse it as a backing store with kinds of its own does
+	bool drop_any_kind = false;
 	//! Fail every create and drop callback
 	bool fail_ddl = false;
 	//! Return from every create callback without creating anything
@@ -1207,6 +1214,22 @@ bool BeginDrop(duckdb_v2_vcatalog_entry_drop_info_handle info, duckdb_v2_vcatalo
 	return true;
 }
 
+// Records the kind of entry a table or view drop names, and refuses it if it is not `kind`, as a backing store with
+// kinds of its own does. Returns whether to go on dropping.
+bool CheckDropKind(duckdb_v2_vcatalog_entry_drop_info_handle info, VCatRecorder &recorder,
+                   DUCKDB_V2_VCATALOG_ENTRY_KIND kind, duckdb_v2_error_info_handle *err) {
+	if (duckdb_v2_vcatalog_entry_drop_get_requested_kind(info, &recorder.last_drop_requested_kind, err) !=
+	    DUCKDB_V2_ERROR_NONE) {
+		return false;
+	}
+	if (recorder.last_drop_requested_kind != kind && !recorder.drop_any_kind) {
+		VCatalogFail(err, kind == DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE ? "backend: is not a view"
+		                                                              : "backend: is not a table");
+		return false;
+	}
+	return true;
+}
+
 void SchemaCreate(duckdb_v2_vcatalog_entry_create_info_handle info,
                   duckdb_v2_vcatalog_schema_create_info_handle schema_info, duckdb_v2_vcatalog_database_handle database,
                   duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_context_handle context,
@@ -1236,6 +1259,11 @@ void SchemaDrop(duckdb_v2_vcatalog_entry_drop_info_handle info, duckdb_v2_vcatal
 	if (!BeginDrop(info, database, transaction, context, recorder, state, guard, err)) {
 		return;
 	}
+	DUCKDB_V2_VCATALOG_ENTRY_KIND kind = DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE;
+	duckdb_v2_error_info_handle kind_err = nullptr;
+	recorder->schema_drop_kind_refused =
+	    duckdb_v2_vcatalog_entry_drop_get_requested_kind(info, &kind, &kind_err) != DUCKDB_V2_ERROR_NONE;
+	duckdb_v2_error_info_destroy(&kind_err);
 	for (auto entry = state->created_schemas.begin(); entry != state->created_schemas.end(); entry++) {
 		if (entry->schema == schema) {
 			recorder->schema_drops++;
@@ -1400,7 +1428,8 @@ void TableDrop(duckdb_v2_vcatalog_entry_drop_info_handle info, duckdb_v2_vcatalo
 	VCatRecorder *recorder = nullptr;
 	RecorderLock guard;
 	CatalogState *state = nullptr;
-	if (!BeginDrop(info, database, transaction, context, recorder, state, guard, err)) {
+	if (!BeginDrop(info, database, transaction, context, recorder, state, guard, err) ||
+	    !CheckDropKind(info, *recorder, DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE, err)) {
 		return;
 	}
 	for (auto entry = state->created_tables.begin(); entry != state->created_tables.end(); entry++) {
@@ -1464,7 +1493,8 @@ void ViewDrop(duckdb_v2_vcatalog_entry_drop_info_handle info, duckdb_v2_vcatalog
 	VCatRecorder *recorder = nullptr;
 	RecorderLock guard;
 	CatalogState *state = nullptr;
-	if (!BeginDrop(info, database, transaction, context, recorder, state, guard, err)) {
+	if (!BeginDrop(info, database, transaction, context, recorder, state, guard, err) ||
+	    !CheckDropKind(info, *recorder, DUCKDB_V2_VCATALOG_ENTRY_KIND_VIEW, err)) {
 		return;
 	}
 	for (auto entry = state->created_views.begin(); entry != state->created_views.end(); entry++) {
@@ -1557,8 +1587,13 @@ struct VCatalogFixture {
 	VCatRecorder recorder;
 	EnvFixture fx;
 
-	VCatalogFixture() {
-		REQUIRE(RegisterVCatalog(fx.conn, MakeVCatalog(fx.factory, TYPE_NAME, &recorder)) == DUCKDB_V2_ERROR_NONE);
+	//! `validates_drop_kinds`: whether the drop callbacks check the kind of entry a statement names
+	explicit VCatalogFixture(bool validates_drop_kinds = false) {
+		auto vcatalog = MakeVCatalog(fx.factory, TYPE_NAME, &recorder);
+		if (validates_drop_kinds) {
+			REQUIRE(duckdb_v2_vcatalog_set_validates_drop_kinds(vcatalog, true, nullptr) == DUCKDB_V2_ERROR_NONE);
+		}
+		REQUIRE(RegisterVCatalog(fx.conn, vcatalog) == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(RunSql(fx.conn, "SET immediate_transaction_mode = true") == DUCKDB_V2_ERROR_NONE);
 	}
 
@@ -2219,6 +2254,8 @@ TEST_CASE("V2 vcatalog: schemas are created and dropped through their callbacks"
 	SECTION("a schema is dropped") {
 		REQUIRE(RunSql(conn, "DROP SCHEMA v.s1") == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(recorder.schema_drops == 1);
+		// A schema drop names no kind of table or view
+		REQUIRE(recorder.schema_drop_kind_refused);
 		REQUIRE_FALSE(recorder.last_drop_cascade);
 		REQUIRE(CountRows(conn, "SELECT schema_name FROM duckdb_schemas() WHERE database_name = 'v'") == 2);
 		// Nothing is left to drop
@@ -2292,6 +2329,7 @@ TEST_CASE("V2 vcatalog: tables are created and dropped through their callbacks",
 	SECTION("a table is dropped") {
 		REQUIRE(RunSql(conn, "DROP TABLE v.main.c1") == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(recorder.table_drops == 1);
+		REQUIRE(recorder.last_drop_requested_kind == DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE);
 		REQUIRE(CountRows(conn, "SELECT table_name FROM duckdb_tables() WHERE database_name = 'v'") == 2);
 		// Nothing is left to drop
 		REQUIRE_FALSE(ErrorText(conn, "DROP TABLE v.main.c1").empty());
@@ -2345,6 +2383,7 @@ TEST_CASE("V2 vcatalog: views are created and dropped through their callbacks", 
 	SECTION("a view is dropped") {
 		REQUIRE(RunSql(conn, "DROP VIEW v.main.cv") == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(recorder.view_drops == 1);
+		REQUIRE(recorder.last_drop_requested_kind == DUCKDB_V2_VCATALOG_ENTRY_KIND_VIEW);
 		REQUIRE(CountRows(conn, "SELECT view_name FROM duckdb_views() WHERE database_name = 'v'") == 2);
 		REQUIRE(RunSql(conn, "DROP VIEW IF EXISTS v.main.cv") == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(recorder.view_drops == 1);
@@ -2448,6 +2487,75 @@ TEST_CASE("V2 vcatalog: nothing is created or dropped in a read-only database", 
 	REQUIRE(recorder.last_create.empty());
 }
 
+TEST_CASE("V2 vcatalog: drop callbacks that validate drop kinds see the kind the statement names",
+          "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx(true);
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "CREATE TABLE v.main.c1 (i INTEGER)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "CREATE VIEW v.main.cv AS SELECT 42 AS answer") == DUCKDB_V2_ERROR_NONE);
+
+	SECTION("a drop of the other kind reaches the callback of the entry's kind, which refuses it") {
+		auto error = ErrorText(conn, "DROP VIEW v.main.c1");
+		CAPTURE(error);
+		REQUIRE(Contains(error, "backend: is not a view"));
+		REQUIRE(recorder.last_drop_requested_kind == DUCKDB_V2_VCATALOG_ENTRY_KIND_VIEW);
+		error = ErrorText(conn, "DROP TABLE v.main.cv");
+		CAPTURE(error);
+		REQUIRE(Contains(error, "backend: is not a table"));
+		REQUIRE(recorder.last_drop_requested_kind == DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE);
+		REQUIRE(recorder.table_drops == 0);
+		REQUIRE(recorder.view_drops == 0);
+		// IF EXISTS does not make a drop of the other kind a no-op: the entry exists
+		REQUIRE(Contains(ErrorText(conn, "DROP VIEW IF EXISTS v.main.c1"), "backend: is not a view"));
+	}
+	SECTION("a drop of the entry's own kind is unchanged") {
+		REQUIRE(RunSql(conn, "DROP TABLE v.main.c1") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.table_drops == 1);
+		REQUIRE(recorder.last_drop_requested_kind == DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE);
+		REQUIRE(RunSql(conn, "DROP VIEW v.main.cv") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.view_drops == 1);
+		REQUIRE(recorder.last_drop_requested_kind == DUCKDB_V2_VCATALOG_ENTRY_KIND_VIEW);
+	}
+	SECTION("a missing entry is still resolved by DuckDB") {
+		auto error = ErrorText(conn, "DROP VIEW v.main.missing");
+		CAPTURE(error);
+		REQUIRE(Contains(error, "does not exist"));
+		REQUIRE(RunSql(conn, "DROP TABLE IF EXISTS v.main.missing") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(conn, "DROP VIEW IF EXISTS v.main.missing") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.table_drops == 0);
+		REQUIRE(recorder.view_drops == 0);
+	}
+	SECTION("OR REPLACE of the other kind drops through the callback of the entry's kind first") {
+		REQUIRE(
+		    Contains(ErrorText(conn, "CREATE OR REPLACE VIEW v.main.c1 AS SELECT 1 AS i"), "backend: is not a view"));
+		REQUIRE(recorder.view_creates == 1);
+		REQUIRE(Contains(ErrorText(conn, "CREATE OR REPLACE TABLE v.main.cv (i INTEGER)"), "backend: is not a table"));
+		REQUIRE(recorder.table_creates == 1);
+
+		// A backing store that drops an entry of either kind
+		recorder.drop_any_kind = true;
+		REQUIRE(RunSql(conn, "CREATE OR REPLACE VIEW v.main.c1 AS SELECT 1 AS i") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.table_drops == 1);
+		REQUIRE(recorder.last_drop_requested_kind == DUCKDB_V2_VCATALOG_ENTRY_KIND_VIEW);
+		REQUIRE(recorder.view_creates == 2);
+		REQUIRE(CountRows(conn, "SELECT i FROM v.main.c1") == 1);
+		REQUIRE(RunSql(conn, "CREATE OR REPLACE TABLE v.main.cv (i INTEGER)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.view_drops == 1);
+		REQUIRE(recorder.last_drop_requested_kind == DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE);
+		REQUIRE(recorder.table_creates == 2);
+	}
+	SECTION("a schema drop names no kind of table or view") {
+		REQUIRE(RunSql(conn, "CREATE SCHEMA v.s1") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(conn, "DROP SCHEMA v.s1") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.schema_drops == 1);
+		REQUIRE(recorder.schema_drop_kind_refused);
+	}
+	REQUIRE(recorder.states_seen);
+	REQUIRE(recorder.contexts_seen);
+}
+
 TEST_CASE("V2 vcatalog: create and drop arguments are checked", "[capi_v2][vcatalog]") {
 	const char *text = nullptr;
 	idx_t length = 0;
@@ -2478,6 +2586,10 @@ TEST_CASE("V2 vcatalog: create and drop arguments are checked", "[capi_v2][vcata
 	        DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_view_create_set_entry(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_entry_drop_is_cascade(nullptr, &flag, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_set_validates_drop_kinds(nullptr, true, nullptr) != DUCKDB_V2_ERROR_NONE);
+	DUCKDB_V2_VCATALOG_ENTRY_KIND kind = DUCKDB_V2_VCATALOG_ENTRY_KIND_VIEW;
+	REQUIRE(duckdb_v2_vcatalog_entry_drop_get_requested_kind(nullptr, &kind, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(kind == DUCKDB_V2_VCATALOG_ENTRY_KIND_VIEW);
 }
 
 } // namespace test_capi_v2

@@ -9776,6 +9776,11 @@ auto VirtualCatalog::CreateInternal(Factory &factory, const std::string &name, A
 	return result;
 }
 
+auto VirtualCatalog::SetValidatesDropKinds(bool validates) & -> VirtualCatalog & {
+	CheckedAPICall(duckdb_v2_vcatalog_set_validates_drop_kinds, handle(), validates);
+	return *this;
+}
+
 auto VirtualCatalog::PrepareRegistration() -> void {
 	// The attach function rides the C user_data slot so the attach callback can find it; the user's own data
 	// (SetUserData, moved out here) rides inside it.
@@ -9876,6 +9881,21 @@ auto VirtualCatalogDropInput::IsCascade() const -> bool {
 	CheckedAPICall(duckdb_v2_vcatalog_entry_drop_is_cascade,
 	               static_cast<duckdb_v2_vcatalog_entry_drop_info_handle>(info), &cascade);
 	return cascade;
+}
+
+auto VirtualCatalogDropInput::RequestsView() const -> bool {
+	DUCKDB_V2_VCATALOG_ENTRY_KIND kind = DUCKDB_V2_VCATALOG_ENTRY_KIND_TABLE;
+	CheckedAPICall(duckdb_v2_vcatalog_entry_drop_get_requested_kind,
+	               static_cast<duckdb_v2_vcatalog_entry_drop_info_handle>(info), &kind);
+	return kind == DUCKDB_V2_VCATALOG_ENTRY_KIND_VIEW;
+}
+
+auto VirtualSchemaEntry::TableDropInput::GetRequestedKind() const -> Kind {
+	return RequestsView() ? Kind::VIEW : Kind::TABLE;
+}
+
+auto VirtualSchemaEntry::ViewDropInput::GetRequestedKind() const -> Kind {
+	return RequestsView() ? Kind::VIEW : Kind::TABLE;
 }
 
 // --- Database ---
