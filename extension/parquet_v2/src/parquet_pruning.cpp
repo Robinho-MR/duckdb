@@ -647,8 +647,24 @@ public:
 			entry = column_stats.emplace(predicate.column_id, ColumnStats()).first;
 			entry->second.stats = Compute(predicate.column_id, entry->second.storage);
 		}
-		return entry->second.stats ? predicate.expression.CheckStatistics(context, *entry->second.stats)
-		                           : FilterPropagateResult::NO_PRUNING_POSSIBLE;
+		if (!entry->second.stats) {
+			return FilterPropagateResult::NO_PRUNING_POSSIBLE;
+		}
+		auto result = predicate.expression.CheckStatistics(context, *entry->second.stats);
+		if (result != FilterPropagateResult::NO_PRUNING_POSSIBLE ||
+		    TableFunction::IsVirtualColumn(predicate.column_id)) {
+			return result;
+		}
+		// [min, NaN] holds values neither domain of a floating point column has: each is checked on its own
+		auto &schema = file.GetRootSchema().children[predicate.column_id];
+		auto domains = GetRowGroupFloatDomainStats(context.GetFactory(), schema,
+		                                           file.GetFileMetadata().row_groups[row_group_idx], options);
+		if (!domains) {
+			return result;
+		}
+		auto bounds_result = predicate.expression.CheckStatistics(context, domains->bounds);
+		auto nan_result = predicate.expression.CheckStatistics(context, domains->nan);
+		return bounds_result == nan_result ? bounds_result : FilterPropagateResult::NO_PRUNING_POSSIBLE;
 	}
 
 private:

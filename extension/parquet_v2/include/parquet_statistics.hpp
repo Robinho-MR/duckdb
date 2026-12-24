@@ -85,6 +85,17 @@ const cxx::Stats *GetRowGroupStats(Factory &factory, const ParquetFile &file, co
                                    idx_t row_group_idx, const ParquetOptions &options,
                                    std::optional<cxx::Stats> &storage);
 
+//! The two domains of a FLOAT or DOUBLE column chunk that can hold NaN besides the values in its [min, max]
+struct FloatDomainStats {
+	cxx::Stats bounds;
+	cxx::Stats nan;
+};
+//! The domains of a floating point leaf column in a row group, checked one at a time: nothing when its statistics do
+//! not have both bounds, or it cannot hold NaN
+std::optional<FloatDomainStats> GetRowGroupFloatDomainStats(Factory &factory, const ParquetColumnSchema &schema,
+                                                            const duckdb_parquet::RowGroup &row_group,
+                                                            const ParquetOptions &options);
+
 //===--------------------------------------------------------------------===//
 // Bloom filters
 //===--------------------------------------------------------------------===//

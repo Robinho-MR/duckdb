@@ -1096,6 +1096,44 @@ const cxx::Stats *GetRowGroupStats(Factory &factory, const ParquetFile &file, co
 	return cached ? &*cached : nullptr;
 }
 
+std::optional<FloatDomainStats> GetRowGroupFloatDomainStats(Factory &factory, const ParquetColumnSchema &schema,
+                                                            const duckdb_parquet::RowGroup &row_group,
+                                                            const ParquetOptions &options) {
+	const auto type_id = schema.TypeId();
+	if (schema.schema_type != ParquetColumnSchemaType::COLUMN || !schema.children.empty() ||
+	    (type_id != LogicalTypeId::FLOAT && type_id != LogicalTypeId::DOUBLE) ||
+	    schema.column_index >= row_group.columns.size()) {
+		return std::nullopt;
+	}
+	auto &column_chunk = row_group.columns[schema.column_index];
+	if (!column_chunk.__isset.meta_data || !column_chunk.meta_data.__isset.statistics) {
+		return std::nullopt;
+	}
+	auto &statistics = column_chunk.meta_data.statistics;
+	if (!statistics.__isset.min_value || !statistics.__isset.max_value) {
+		return std::nullopt;
+	}
+	auto bounds = ParquetStatsBounds::FromStatistics(statistics);
+	const auto num_values = column_chunk.meta_data.num_values;
+	if (!StatsCanHaveNaN(bounds, options.can_have_nan) || (bounds.null_count && *bounds.null_count == num_values) ||
+	    (bounds.nan_count && bounds.null_count && *bounds.nan_count == num_values - *bounds.null_count)) {
+		return std::nullopt;
+	}
+	StatsFields bound_fields;
+	AddNumericBounds(factory, schema, bounds, true, bound_fields);
+	if (bound_fields.size() != 2) {
+		return std::nullopt;
+	}
+	StatsFields nan_fields;
+	nan_fields.emplace_back("min", NaNValue(factory, schema));
+	nan_fields.emplace_back("max", NaNValue(factory, schema));
+	FloatDomainStats result {cxx::Stats::Create(factory, schema.GetType()),
+	                         cxx::Stats::Create(factory, schema.GetType())};
+	result.bounds.SetValue(StatsStruct(factory, std::move(bound_fields)));
+	result.nan.SetValue(StatsStruct(factory, std::move(nan_fields)));
+	return result;
+}
+
 //===--------------------------------------------------------------------===//
 // File statistics of numeric columns
 //===--------------------------------------------------------------------===//
