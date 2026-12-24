@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -151,41 +152,31 @@ constexpr uint32_t SIGN_32 = uint32_t(1) << 31;
 
 //! A fixed-size value as a key whose unsigned order is the SQL order of the values: every NaN is one value after all
 //! numbers, and -0.0 is 0.0.
-uint64_t FixedKey(const KeyFormat &format, const char *value) {
-	switch (format.kind) {
-	case KeyKind::SIGNED: {
+template <KeyKind KIND, idx_t WIDTH>
+uint64_t FixedKeyOf(const char *value) {
+	if constexpr (KIND == KeyKind::SIGNED) {
 		int64_t number;
-		switch (format.width) {
-		case 1: {
+		if constexpr (WIDTH == 1) {
 			int8_t v;
 			std::memcpy(&v, value, sizeof(v));
 			number = v;
-			break;
-		}
-		case 2: {
+		} else if constexpr (WIDTH == 2) {
 			int16_t v;
 			std::memcpy(&v, value, sizeof(v));
 			number = v;
-			break;
-		}
-		case 4: {
+		} else if constexpr (WIDTH == 4) {
 			int32_t v;
 			std::memcpy(&v, value, sizeof(v));
 			number = v;
-			break;
-		}
-		default:
+		} else {
 			std::memcpy(&number, value, sizeof(number));
-			break;
 		}
 		return static_cast<uint64_t>(number) ^ SIGN_64;
-	}
-	case KeyKind::UNSIGNED: {
+	} else if constexpr (KIND == KeyKind::UNSIGNED) {
 		uint64_t number = 0;
-		std::memcpy(&number, value, format.width);
+		std::memcpy(&number, value, WIDTH);
 		return number;
-	}
-	case KeyKind::FLOAT: {
+	} else if constexpr (KIND == KeyKind::FLOAT) {
 		float number;
 		std::memcpy(&number, value, sizeof(number));
 		if (std::isnan(number)) {
@@ -196,8 +187,7 @@ uint64_t FixedKey(const KeyFormat &format, const char *value) {
 		uint32_t bits;
 		std::memcpy(&bits, &number, sizeof(bits));
 		return (bits & SIGN_32) ? ~bits : (bits | SIGN_32);
-	}
-	default: {
+	} else {
 		double number;
 		std::memcpy(&number, value, sizeof(number));
 		if (std::isnan(number)) {
@@ -209,7 +199,50 @@ uint64_t FixedKey(const KeyFormat &format, const char *value) {
 		std::memcpy(&bits, &number, sizeof(bits));
 		return (bits & SIGN_64) ? ~bits : (bits | SIGN_64);
 	}
+}
+
+template <KeyKind KIND>
+using Kind = std::integral_constant<KeyKind, KIND>;
+template <idx_t WIDTH>
+using Width = std::integral_constant<idx_t, WIDTH>;
+
+//! Calls `fun` with the kind and width of a fixed-size format as types, so that it reads keys without a dispatch
+template <class FUN>
+auto DispatchFixed(const KeyFormat &format, FUN &&fun) {
+	switch (format.kind) {
+	case KeyKind::SIGNED:
+		switch (format.width) {
+		case 1:
+			return fun(Kind<KeyKind::SIGNED> {}, Width<1> {});
+		case 2:
+			return fun(Kind<KeyKind::SIGNED> {}, Width<2> {});
+		case 4:
+			return fun(Kind<KeyKind::SIGNED> {}, Width<4> {});
+		default:
+			return fun(Kind<KeyKind::SIGNED> {}, Width<8> {});
+		}
+	case KeyKind::UNSIGNED:
+		switch (format.width) {
+		case 1:
+			return fun(Kind<KeyKind::UNSIGNED> {}, Width<1> {});
+		case 2:
+			return fun(Kind<KeyKind::UNSIGNED> {}, Width<2> {});
+		case 4:
+			return fun(Kind<KeyKind::UNSIGNED> {}, Width<4> {});
+		default:
+			return fun(Kind<KeyKind::UNSIGNED> {}, Width<8> {});
+		}
+	case KeyKind::FLOAT:
+		return fun(Kind<KeyKind::FLOAT> {}, Width<sizeof(float)> {});
+	default:
+		return fun(Kind<KeyKind::DOUBLE> {}, Width<sizeof(double)> {});
 	}
+}
+
+uint64_t FixedKey(const KeyFormat &format, const char *value) {
+	return DispatchFixed(format, [value](auto kind, auto width) {
+		return FixedKeyOf<decltype(kind)::value, decltype(width)::value>(value);
+	});
 }
 
 idx_t FixedSize(const KeyFormat &format) {
@@ -226,14 +259,19 @@ idx_t FixedSize(const KeyFormat &format) {
 constexpr idx_t WIDE_SIZE = 2 * sizeof(uint64_t);
 
 //! The key of a 128-bit integer stored as its low and then its high 64 bits; flipping the sign bit is its own inverse
-WideKey WideKeyOf(const KeyFormat &format, const char *value) {
+template <bool IS_SIGNED>
+WideKey WideKeyOf(const char *value) {
 	WideKey key;
 	std::memcpy(&key.lower, value, sizeof(uint64_t));
 	std::memcpy(&key.upper, value + sizeof(uint64_t), sizeof(uint64_t));
-	if (format.kind == KeyKind::SIGNED128) {
+	if (IS_SIGNED) {
 		key.upper ^= SIGN_64;
 	}
 	return key;
+}
+
+WideKey WideKeyOf(const KeyFormat &format, const char *value) {
+	return format.kind == KeyKind::SIGNED128 ? WideKeyOf<true>(value) : WideKeyOf<false>(value);
 }
 
 void WriteWideKey(const KeyFormat &format, WideKey key, char *out) {
@@ -244,17 +282,40 @@ void WriteWideKey(const KeyFormat &format, WideKey key, char *out) {
 	std::memcpy(out + sizeof(uint64_t), &key.upper, sizeof(uint64_t));
 }
 
+constexpr idx_t PREFIX_SIZE = sizeof(uint64_t);
+
+//! 8 bytes as a big-endian integer
+uint64_t BigEndianLoad(const char *data) {
+	uint64_t result = 0;
+	for (idx_t i = 0; i < PREFIX_SIZE; i++) {
+		result = (result << 8) | static_cast<uint8_t>(data[i]);
+	}
+	return result;
+}
+
 //! The first 8 bytes of a key, big-endian and zero-padded: a smaller prefix means a smaller key
 uint64_t BytesPrefix(std::string_view bytes) {
-	uint8_t buffer[sizeof(uint64_t)] = {};
+	char buffer[PREFIX_SIZE] = {};
 	if (!bytes.empty()) {
-		std::memcpy(buffer, bytes.data(), (std::min)(bytes.size(), sizeof(buffer)));
+		std::memcpy(buffer, bytes.data(), (std::min)(bytes.size(), PREFIX_SIZE));
 	}
-	uint64_t prefix = 0;
-	for (auto byte : buffer) {
-		prefix = (prefix << 8) | byte;
+	return BigEndianLoad(buffer);
+}
+
+//! `BytesPrefix` of a string read in place: a short inlined string is loaded with its padding, which is masked off
+uint64_t BlobPrefix(const cxx::blob_t &blob) {
+	const idx_t size = blob.size();
+	if (size >= PREFIX_SIZE) {
+		return BigEndianLoad(blob.data());
 	}
-	return prefix;
+	if (size == 0) {
+		return 0;
+	}
+	if (!blob.is_inlined()) {
+		return BytesPrefix(blob.view());
+	}
+	// the inlined bytes have room for 12, so 8 can be loaded
+	return BigEndianLoad(blob.value.inlined.inlined) & (~uint64_t(0) << ((PREFIX_SIZE - size) * 8));
 }
 
 //! Makes a vector readable through `GetView`: a layout without a read view (compressed or shredded) is flattened, and
@@ -274,6 +335,21 @@ public:
 			MakeReadable(vector, false);
 			view = vector.GetView();
 		}
+	}
+
+	//! Whether a row is valid, for every kind but VALUE_KEY
+	bool ViewIsValid(idx_t row) const {
+		return view.IsValid(row);
+	}
+
+	//! The bytes of the element a row reads, for an element of `size` bytes
+	const char *Element(idx_t row, idx_t size) const {
+		return view.Data<char>() + view.SelAt(row) * size;
+	}
+
+	//! The string a row reads, for the STRING kind
+	const cxx::blob_t &Blob(idx_t row) const {
+		return view.Data<cxx::blob_t>()[view.SelAt(row)];
 	}
 
 	bool IsValid(idx_t row) {
@@ -772,40 +848,51 @@ idx_t FindWideBin(const HistogramState &state, WideKey key) {
 	return entry != end && *entry == key ? static_cast<idx_t>(entry - state.wide_keys) : state.bin_count;
 }
 
-idx_t FindBytesBin(const HistogramState &state, std::string_view key) {
+//! Whether a bin orders before a key with the given prefix. With equal prefixes, a side of at most 8 bytes is a prefix
+//! of the other, so the sizes decide; otherwise the bytes after the prefix do.
+bool BinLess(const KeyBytes &bin, uint64_t prefix, std::string_view key) {
+	if (bin.prefix != prefix) {
+		return bin.prefix < prefix;
+	}
+	const auto min_size = (std::min)(bin.size, static_cast<idx_t>(key.size()));
+	if (min_size > PREFIX_SIZE) {
+		const auto cmp = std::memcmp(bin.data + PREFIX_SIZE, key.data() + PREFIX_SIZE, min_size - PREFIX_SIZE);
+		if (cmp != 0) {
+			return cmp < 0;
+		}
+	}
+	return bin.size < key.size();
+}
+
+bool BinEquals(const KeyBytes &bin, uint64_t prefix, std::string_view key) {
+	return bin.prefix == prefix && bin.size == key.size() &&
+	       (bin.size <= PREFIX_SIZE ||
+	        std::memcmp(bin.data + PREFIX_SIZE, key.data() + PREFIX_SIZE, bin.size - PREFIX_SIZE) == 0);
+}
+
+idx_t FindBytesBin(const HistogramState &state, uint64_t prefix, std::string_view key) {
 	const auto end = state.byte_keys + state.bin_count;
-	const auto prefix = BytesPrefix(key);
-	// equal prefixes leave the order to the bytes after them
 	const auto entry =
-	    std::lower_bound(state.byte_keys, end, key, [prefix](const KeyBytes &bin, std::string_view value) {
-		    return bin.prefix != prefix ? bin.prefix < prefix : bin.View() < value;
-	    });
-	return entry != end && entry->prefix == prefix && entry->View() == key ? static_cast<idx_t>(entry - state.byte_keys)
-	                                                                       : state.bin_count;
+	    std::lower_bound(state.byte_keys, end, key,
+	                     [prefix](const KeyBytes &bin, std::string_view value) { return BinLess(bin, prefix, value); });
+	return entry != end && BinEquals(*entry, prefix, key) ? static_cast<idx_t>(entry - state.byte_keys)
+	                                                      : state.bin_count;
 }
 
-//! The bin of a row of the argument
-idx_t FindBin(const KeyFormat &format, const HistogramState &state, KeyReader &keys, idx_t row) {
-	if (IsFixed(format.kind)) {
-		return FindFixedBin(state, keys.Fixed(row));
-	}
-	if (IsWide(format.kind)) {
-		return FindWideBin(state, keys.Wide(row));
-	}
-	return FindBytesBin(state, keys.Bytes(row));
+idx_t FindBytesBin(const HistogramState &state, std::string_view key) {
+	return FindBytesBin(state, BytesPrefix(key), key);
 }
 
-void HistogramUpdate(AggregateFunction::UpdateInput &input) {
-	const auto &data = input.GetBindData<HistogramBindData>();
-	const auto &format = data.format;
+//! Counts the rows of an update; `find_bin` gives the bin of a valid row, and is typed per key format so that the row
+//! loop has no dispatch
+template <bool VALUE_KEYS, class FIND_BIN>
+void UpdateRows(AggregateFunction::UpdateInput &input, const KeyFormat &format, KeyReader &keys, FIND_BIN &&find_bin) {
 	const auto row_count = input.GetRowCount();
 	auto states = input.GetStates();
-	auto arg = input.GetArg(ARG);
-	KeyReader keys(format, arg);
 	std::optional<BinsReader> bins;
 	std::optional<Arena> arena;
 	for (idx_t row = 0; row < row_count; row++) {
-		if (!keys.IsValid(row)) {
+		if (VALUE_KEYS ? !keys.IsValid(row) : !keys.ViewIsValid(row)) {
 			continue;
 		}
 		auto &state = *static_cast<HistogramState *>(states[row]);
@@ -816,7 +903,54 @@ void HistogramUpdate(AggregateFunction::UpdateInput &input) {
 			}
 			bins->Initialize(format, state, row, *arena);
 		}
-		state.counts[FindBin(format, state, keys, row)]++;
+		state.counts[find_bin(state, row)]++;
+	}
+}
+
+void HistogramUpdate(AggregateFunction::UpdateInput &input) {
+	const auto &data = input.GetBindData<HistogramBindData>();
+	const auto &format = data.format;
+	auto arg = input.GetArg(ARG);
+	KeyReader keys(format, arg);
+	switch (format.kind) {
+	case KeyKind::SIGNED:
+	case KeyKind::UNSIGNED:
+	case KeyKind::FLOAT:
+	case KeyKind::DOUBLE:
+		DispatchFixed(format, [&](auto kind, auto width) {
+			using KIND = decltype(kind);
+			using WIDTH = decltype(width);
+			UpdateRows<false>(input, format, keys, [&keys](const HistogramState &state, idx_t row) {
+				return FindFixedBin(state, FixedKeyOf<KIND::value, WIDTH::value>(keys.Element(row, WIDTH::value)));
+			});
+		});
+		break;
+	case KeyKind::SIGNED128:
+		UpdateRows<false>(input, format, keys, [&keys](const HistogramState &state, idx_t row) {
+			return FindWideBin(state, WideKeyOf<true>(keys.Element(row, WIDE_SIZE)));
+		});
+		break;
+	case KeyKind::UNSIGNED128:
+		UpdateRows<false>(input, format, keys, [&keys](const HistogramState &state, idx_t row) {
+			return FindWideBin(state, WideKeyOf<false>(keys.Element(row, WIDE_SIZE)));
+		});
+		break;
+	case KeyKind::STRING:
+		UpdateRows<false>(input, format, keys, [&keys](const HistogramState &state, idx_t row) {
+			const auto &blob = keys.Blob(row);
+			return FindBytesBin(state, BlobPrefix(blob), blob.view());
+		});
+		break;
+	case KeyKind::SORT_KEY:
+		UpdateRows<false>(input, format, keys, [&keys](const HistogramState &state, idx_t row) {
+			return FindBytesBin(state, keys.Bytes(row));
+		});
+		break;
+	case KeyKind::VALUE_KEY:
+		UpdateRows<true>(input, format, keys, [&keys](const HistogramState &state, idx_t row) {
+			return FindBytesBin(state, keys.Bytes(row));
+		});
+		break;
 	}
 }
 

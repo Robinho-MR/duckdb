@@ -149,6 +149,12 @@ SELECT histogram_exact(x, ['abcdefgh1', 'abcdefgh']) FROM (VALUES ('abcdefgh'), 
 ----
 {abcdefgh=1, abcdefgh1=2, ''=1}
 
+# an 8-byte key against a longer bin with the same first 8 bytes, and a 12-byte bin against a 13-byte one
+query I
+SELECT histogram_exact(x, ['abcdefgh_long_tail', 'abcdefghijklm', 'abcdefgh', 'abcdefghijkl']) FROM (VALUES ('abcdefgh'), ('abcdefgh_long_tail'), ('abcdefghijklm'), ('abcdefghijklm'), ('abcdefghijkl'), ('abcdefgh_long_taiL'), ('abcdefghijk')) t(x);
+----
+{abcdefgh=1, abcdefgh_long_tail=1, abcdefghijkl=1, abcdefghijklm=2, ''=2}
+
 # 128-bit integers on both sides of zero and of 2^64
 query I
 SELECT histogram_exact(x, [18446744073709551616::HUGEINT, -1, -18446744073709551617, 0, 1]) FROM (VALUES (-1::HUGEINT), (18446744073709551616::HUGEINT), (-18446744073709551617::HUGEINT), (2::HUGEINT)) t(x);
