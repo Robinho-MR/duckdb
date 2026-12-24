@@ -496,7 +496,8 @@ DUCKDB_V2_ERROR duckdb_v2_file_read_pinned(duckdb_v2_file_handle file, idx_t siz
 			}
 		} else if (size > 0) {
 			auto &buffer_manager = duckdb::BufferManager::GetBufferManager(f.query.GetDatabase());
-			auto handle = buffer_manager.Allocate(f.query, engine_tag, size, false);
+			// sized as the built-in readers size their uncached reads, so the blocks are reused as they are
+			auto handle = duckdb::AllocateUncachedReadBuffer(buffer_manager, size, engine_tag, f.query);
 			auto count = ReadAt(f, handle.GetDataMutable(), size, location);
 			if (count > 0) {
 				duckdb::vector<duckdb::FileBufferHandleGroup::MemoryHandle> parts;
