@@ -58,12 +58,14 @@ AllocatedData &AllocatedData::operator=(AllocatedData &&other) noexcept {
 		Reset();
 		pointer = other.pointer;
 		size = other.size;
+		capacity = other.capacity;
 		heap = std::move(other.heap);
 		account = std::move(other.account);
 		block = std::move(other.block);
 		pin = std::move(other.pin);
 		other.pointer = nullptr;
 		other.size = 0;
+		other.capacity = 0;
 	}
 	return *this;
 }
@@ -82,6 +84,7 @@ void AllocatedData::Reset() {
 	block.reset();
 	pointer = nullptr;
 	size = 0;
+	capacity = 0;
 }
 
 AllocatedData Allocator::Allocate(idx_t size) {
@@ -92,12 +95,14 @@ AllocatedData Allocator::Allocate(idx_t size) {
 		result.block = make_uniq<cxx::BufferBlock>(std::move(allocation.block));
 		result.pin = make_uniq<cxx::BufferPin>(std::move(allocation.pin));
 		result.pointer = result.pin->Data();
+		result.capacity = result.pin->Size();
 	} else {
 		// reserved before it is allocated, so a buffer over the limit fails before the memory is used
 		account->Grow(size);
 		result.account = account;
 		result.heap.reset(new uint8_t[MaxValue<idx_t>(size, 1)]);
 		result.pointer = result.heap.get();
+		result.capacity = size;
 	}
 	result.size = size;
 	return result;
@@ -109,7 +114,7 @@ AllocatedData Allocator::Allocate(idx_t size) {
 MemoryStream::MemoryStream(Allocator &allocator_p, idx_t capacity_p) : allocator(allocator_p) {
 	owned = allocator_p.Allocate(capacity_p);
 	data = owned.get();
-	capacity = capacity_p;
+	capacity = owned.GetCapacity();
 }
 
 MemoryStream::MemoryStream(data_ptr_t buffer, idx_t capacity_p) : data(buffer), capacity(capacity_p) {
@@ -148,7 +153,7 @@ void MemoryStream::WriteData(const_data_ptr_t buffer, idx_t write_size) {
 		}
 		owned = std::move(new_owned);
 		data = owned.get();
-		capacity = new_capacity;
+		capacity = owned.GetCapacity();
 	}
 	if (write_size > 0) {
 		std::memcpy(data + position, buffer, write_size);

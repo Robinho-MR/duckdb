@@ -428,6 +428,10 @@ public:
 	idx_t GetSize() const {
 		return size;
 	}
+	//! The bytes that can be used, at least GetSize(): a block may hold more than was asked for
+	idx_t GetCapacity() const {
+		return capacity;
+	}
 	bool IsSet() const {
 		return pointer != nullptr;
 	}
@@ -437,6 +441,7 @@ private:
 	friend class Allocator;
 	data_ptr_t pointer = nullptr;
 	idx_t size = 0;
+	idx_t capacity = 0;
 	unique_ptr<uint8_t[]> heap;
 	std::shared_ptr<ReservationAccount> account;
 	unique_ptr<cxx::BufferBlock> block;

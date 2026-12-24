@@ -414,7 +414,7 @@ unique_ptr<PreparedBuffer> ParquetWriter::Encrypt(const_data_ptr_t data, idx_t s
 	auto &context = CurrentContext();
 	auto &key = *options.footer_key;
 	const auto module_size = ParquetCrypto::FRAMING_BYTES + size;
-	auto stream = make_uniq<MemoryStream>(allocator, NextPowerOfTwo(module_size));
+	auto stream = make_uniq<MemoryStream>(allocator, module_size);
 	// the length counts the nonce, the ciphertext and the tag
 	stream->Write<uint32_t>(NumericCast<uint32_t>(module_size - ParquetCrypto::LENGTH_BYTES));
 	uint8_t nonce[ParquetCrypto::NONCE_BYTES];
