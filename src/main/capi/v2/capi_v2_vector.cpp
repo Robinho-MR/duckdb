@@ -230,10 +230,14 @@ DUCKDB_V2_ERROR duckdb_v2_vector_set_dictionary(duckdb_v2_vector_handle vector,
 			    "duckdb_v2_vector_set_dictionary: %llu rows exceed the vector's capacity",
 			    static_cast<unsigned long long>(count));
 		}
-		// an index past the values would read memory that is not theirs
+		// an index past the values would read memory that is not theirs: they are checked while they are copied
+		duckdb::SelectionVector sel(count);
+		auto sel_data = sel.data();
 		duckdb_v2_sel_t max_index = 0;
 		for (idx_t i = 0; i < count; i++) {
-			max_index = duckdb::MaxValue<duckdb_v2_sel_t>(max_index, indices[i]);
+			const auto index = indices[i];
+			sel_data[i] = index;
+			max_index = index > max_index ? index : max_index;
 		}
 		if (count > 0 && max_index >= values.size()) {
 			throw duckdb::InvalidInputException(
@@ -241,10 +245,6 @@ DUCKDB_V2_ERROR duckdb_v2_vector_set_dictionary(duckdb_v2_vector_handle vector,
 			    static_cast<unsigned long long>(max_index), static_cast<unsigned long long>(values.size()));
 		}
 		handle.sealed = true;
-		duckdb::SelectionVector sel(count);
-		if (count > 0) {
-			std::memcpy(sel.data(), indices, count * sizeof(duckdb_v2_sel_t));
-		}
 		vec->Dictionary(handle.entry, sel, count);
 	});
 }
