@@ -19,6 +19,8 @@ enum class PruneStats { PROVE, UNKNOWN, EMPTY };
 struct PruneMode {
 	PruneStats stats = PruneStats::PROVE;
 	bool infallible = true;
+	//! the bind declares each call site fallible
+	bool call_site_fallible = false;
 };
 
 std::atomic<idx_t> g_prune_rows {0};
@@ -150,6 +152,12 @@ void PruneStatsCb(duckdb_v2_scalar_function_stats_info_handle info, duckdb_v2_co
 	}
 }
 
+void PruneFallibleBindCb(duckdb_v2_function_bind_info_handle, duckdb_v2_scalar_function_bind_info_handle result,
+                         duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_scalar_function_bind_set_property(result, DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY,
+	                                            DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY_FALLIBLE, err);
+}
+
 void RegisterPrune(duckdb_v2_connection_handle conn, std::string_view name, PruneMode *mode) {
 	auto bigint = MakeType(FactoryOf(conn), DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
 	auto boolean = MakeType(FactoryOf(conn), DUCKDB_V2_LOGICAL_TYPE_ID_BOOLEAN);
@@ -170,6 +178,10 @@ void RegisterPrune(duckdb_v2_connection_handle conn, std::string_view name, Prun
 		REQUIRE(duckdb_v2_scalar_function_set_property(function, DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY,
 		                                               DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY_INFALLIBLE,
 		                                               nullptr) == DUCKDB_V2_ERROR_NONE);
+	}
+	if (mode->call_site_fallible) {
+		REQUIRE(duckdb_v2_scalar_function_set_bind_callback(function, PruneFallibleBindCb, nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
 	}
 	REQUIRE(duckdb_v2_scalar_function_set_exec_callback(function, PruneExecCb, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_scalar_function_set_stats_callback(function, PruneStatsCb, nullptr) == DUCKDB_V2_ERROR_NONE);
@@ -217,6 +229,9 @@ void PruneSetup(EnvFixture &fx) {
 	static PruneMode fallible;
 	fallible.infallible = false;
 	RegisterPrune(fx.conn, "prune_lt_fallible", &fallible);
+	static PruneMode call_site_fallible;
+	call_site_fallible.call_site_fallible = true;
+	RegisterPrune(fx.conn, "prune_lt_call_site_fallible", &call_site_fallible);
 }
 
 } // namespace
@@ -255,6 +270,16 @@ TEST_CASE("V2 stats: a fallible BOOLEAN function is not pruned", "[capi_v2][stat
 	PruneExec(fx.conn, "SET disabled_optimizers = 'statistics_propagation'");
 
 	REQUIRE(PruneCount(fx.conn, "SELECT count(*) FROM r WHERE prune_lt_fallible(i, 1000)") == 1000);
+	REQUIRE(g_prune_rows.load() == PRUNE_TABLE_ROWS);
+}
+
+TEST_CASE("V2 stats: a call site its bind declares fallible is not pruned", "[capi_v2][stats]") {
+	EnvFixture fx;
+	PruneSetup(fx);
+	PruneExec(fx.conn, "SET disabled_optimizers = 'statistics_propagation'");
+
+	// registered INFALLIBLE, but the bind of each call overrides it
+	REQUIRE(PruneCount(fx.conn, "SELECT count(*) FROM r WHERE prune_lt_call_site_fallible(i, 1000)") == 1000);
 	REQUIRE(g_prune_rows.load() == PRUNE_TABLE_ROWS);
 }
 
