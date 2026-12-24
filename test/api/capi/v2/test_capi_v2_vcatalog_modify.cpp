@@ -773,6 +773,86 @@ TEST_CASE("V2 vcatalog modify: modifications need the callbacks", "[capi_v2][vca
 	        DUCKDB_V2_ERROR_NONE);
 }
 
+// The JSON plan of a statement, which names the operators as they are
+std::string ExplainJson(duckdb_v2_connection_handle conn, std::string_view sql) {
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(Query(conn, "EXPLAIN (FORMAT json) " + std::string(sql), &result) == DUCKDB_V2_ERROR_NONE);
+	auto chunk = StepChunk(result);
+	REQUIRE(chunk != nullptr);
+	duckdb_v2_vector_handle vec = nullptr;
+	REQUIRE(duckdb_v2_data_chunk_get_vector(chunk, 1, &vec, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_vector_view view {};
+	REQUIRE(duckdb_v2_vector_get_view(vec, &view, nullptr) == DUCKDB_V2_ERROR_NONE);
+	auto plan = std::string(Convert(static_cast<const duckdb_v2_bytes *>(view.data)[SelAt(view.sel, 0)]));
+	duckdb_v2_data_chunk_destroy(&chunk);
+	duckdb_v2_result_destroy(&result);
+	return plan;
+}
+
+std::string SetPrefixError(duckdb_v2_vcatalog_handle vcatalog, std::string_view prefix) {
+	duckdb_v2_error_info_handle err = nullptr;
+	auto rc = duckdb_v2_vcatalog_set_operator_prefix(vcatalog, prefix.data(), prefix.size(), &err);
+	std::string message = rc == DUCKDB_V2_ERROR_NONE ? "" : "failed";
+	if (err) {
+		const char *text = nullptr;
+		idx_t text_length = 0;
+		if (duckdb_v2_error_info_get_text(err, &text, &text_length) == DUCKDB_V2_ERROR_NONE) {
+			message.assign(text, text_length);
+		}
+	}
+	duckdb_v2_error_info_destroy(&err);
+	return message;
+}
+
+TEST_CASE("V2 vcatalog modify: the operator prefix names the modify operators", "[capi_v2][vcatalog]") {
+	ModStore store;
+	EnvFixture fx;
+	auto vcatalog = MakeVCatalog(fx.factory, "vpre", store, true);
+
+	// Refused: the prefix keeps what it was
+	REQUIRE(SetPrefixError(vcatalog, "").find("must not be empty") != std::string::npos);
+	REQUIRE(duckdb_v2_vcatalog_set_operator_prefix(vcatalog, nullptr, 0, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(SetPrefixError(vcatalog, "vpre").find("\"vpre\"") != std::string::npos);
+	REQUIRE(SetPrefixError(vcatalog, "V PRE").find("\"V PRE\"") != std::string::npos);
+	REQUIRE(SetPrefixError(vcatalog, "V-1").find("\"V-1\"") != std::string::npos);
+	REQUIRE(duckdb_v2_vcatalog_set_operator_prefix(nullptr, "V", 1, nullptr) != DUCKDB_V2_ERROR_NONE);
+	// The last prefix set counts
+	REQUIRE(SetPrefixError(vcatalog, "FIRST") == "");
+	REQUIRE(SetPrefixError(vcatalog, "V_PRE2") == "");
+
+	REQUIRE(duckdb_v2_connection_register_vcatalog(fx.conn, vcatalog, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(fx.conn, "ATTACH 'x' AS db (TYPE vpre)") == DUCKDB_V2_ERROR_NONE);
+	auto insert = ExplainJson(fx.conn, "INSERT INTO db.keyed VALUES (4, 40)");
+	REQUIRE(insert.find("V_PRE2_INSERT") != std::string::npos);
+	REQUIRE(insert.find("FIRST") == std::string::npos);
+	REQUIRE(ExplainJson(fx.conn, "UPDATE db.keyed SET v = 1").find("V_PRE2_UPDATE") != std::string::npos);
+	REQUIRE(ExplainJson(fx.conn, "DELETE FROM db.by_rowid").find("V_PRE2_DELETE") != std::string::npos);
+	// Naming the operators changes nothing else
+	REQUIRE(Changed(fx.conn, "INSERT INTO db.keyed VALUES (4, 40)") == 1);
+	REQUIRE(Rows(store) == "1:10 2:20 3:30 4:40");
+
+	SECTION("without a prefix the operators keep their names") {
+		ModStore plain_store;
+		auto plain = MakeVCatalog(fx.factory, "vplain", plain_store, true);
+		REQUIRE(duckdb_v2_connection_register_vcatalog(fx.conn, plain, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(fx.conn, "ATTACH 'y' AS plain (TYPE vplain)") == DUCKDB_V2_ERROR_NONE);
+		auto plan = ExplainJson(fx.conn, "INSERT INTO plain.keyed VALUES (4, 40)");
+		REQUIRE(plan.find("\"INSERT\"") != std::string::npos);
+		REQUIRE(plan.find("V_PRE2") == std::string::npos);
+		REQUIRE(ExplainJson(fx.conn, "DELETE FROM plain.keyed").find("\"DELETE\"") != std::string::npos);
+	}
+	SECTION("a vcatalog without modify callbacks takes a prefix") {
+		ModStore read_store;
+		auto read_only = MakeVCatalog(fx.factory, "vpreread", read_store, false);
+		REQUIRE(SetPrefixError(read_only, "VREAD") == "");
+		REQUIRE(duckdb_v2_connection_register_vcatalog(fx.conn, read_only, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(fx.conn, "ATTACH 'z' AS r (TYPE vpreread)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(ErrorText(fx.conn, "INSERT INTO r.keyed VALUES (4, 40)").find("INSERT is not supported") !=
+		        std::string::npos);
+		REQUIRE(Rows(read_store) == "1:10 2:20 3:30");
+	}
+}
+
 } // namespace vcatalog_modify
 
 } // namespace test_capi_v2

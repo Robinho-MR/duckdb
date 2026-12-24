@@ -455,10 +455,20 @@ StoreTable &StoreSchema::Rebuild(const std::string &name, Factory &factory) {
 	return *slot;
 }
 
-void RegisterStore(Connection &conn) {
+void RegisterStore(Connection &conn, const std::string &name = "vstore", const std::string &prefix = "") {
 	store_observed = StoreObserved();
-	auto catalog = VirtualCatalog::Create<StoreDatabase>(conn.GetFactory(), "vstore");
+	auto catalog = VirtualCatalog::Create<StoreDatabase>(conn.GetFactory(), name);
+	if (!prefix.empty()) {
+		catalog.SetOperatorPrefix(prefix);
+	}
 	conn.Register(catalog);
+}
+
+std::string StoreExplainJson(Connection &conn, const std::string &sql) {
+	auto result = conn.Execute("EXPLAIN (FORMAT json) " + sql);
+	auto chunk = result.FetchChunk();
+	REQUIRE(static_cast<bool>(chunk));
+	return chunk.GetVector(1).GetValue(0).ToText();
 }
 
 } // namespace
@@ -662,6 +672,41 @@ TEST_CASE("Stable C++API: virtual catalog modifies rows", "[cpp_api][cpp_api_vca
 		                   .Drain());
 		REQUIRE(StoreQueryBigint(conn, "SELECT count(*) FROM store.items") == 3);
 		REQUIRE(store_observed.live_modifications == 0);
+	}
+}
+
+TEST_CASE("Stable C++API: virtual catalog operator prefix", "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+
+	SECTION("the prefix names the modify operators") {
+		RegisterStore(conn, "vstore", "VSTORE");
+		conn.Execute("ATTACH 'x' AS store (TYPE vstore)").Drain();
+		REQUIRE(StoreExplainJson(conn, "INSERT INTO store.items VALUES (4, 40)").find("VSTORE_INSERT") !=
+		        std::string::npos);
+		REQUIRE(StoreExplainJson(conn, "UPDATE store.items SET qty = 1").find("VSTORE_UPDATE") != std::string::npos);
+		REQUIRE(StoreExplainJson(conn, "DELETE FROM store.items").find("VSTORE_DELETE") != std::string::npos);
+		REQUIRE(StoreExplainJson(conn, "CREATE TABLE store.copy AS SELECT id::INTEGER AS id, qty FROM store.items")
+		            .find("VSTORE_CREATE_TABLE_AS") != std::string::npos);
+		// The statements themselves run as before
+		REQUIRE(StoreQueryBigint(conn, "INSERT INTO store.items VALUES (4, 40)") == 1);
+		REQUIRE(StoreQueryBigint(conn, "SELECT count(*) FROM store.items") == 4);
+	}
+
+	SECTION("without a prefix the names are DuckDB's") {
+		RegisterStore(conn);
+		conn.Execute("ATTACH 'x' AS store (TYPE vstore)").Drain();
+		auto plan = StoreExplainJson(conn, "INSERT INTO store.items VALUES (4, 40)");
+		REQUIRE(plan.find("\"INSERT\"") != std::string::npos);
+		REQUIRE(plan.find("VSTORE_") == std::string::npos);
+	}
+
+	SECTION("an invalid prefix is refused and named") {
+		auto catalog = VirtualCatalog::Create<StoreDatabase>(conn.GetFactory(), "vbad");
+		REQUIRE_THROWS_WITH(catalog.SetOperatorPrefix(""), Catch::Contains("must not be empty"));
+		REQUIRE_THROWS_WITH(catalog.SetOperatorPrefix("pg"), Catch::Contains("\"pg\""));
+		REQUIRE_THROWS_WITH(catalog.SetOperatorPrefix("PG.X"), Catch::Contains("\"PG.X\""));
+		catalog.SetOperatorPrefix("PG_2");
 	}
 }
 
