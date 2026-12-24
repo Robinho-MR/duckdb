@@ -18,8 +18,8 @@
 // histogram_exact, written against the stable C++ API. Its parameters are (T, LIST(T)): the binder unifies the
 // argument with the element type of the bins and casts both. The bins of a group are sorted and deduplicated as the
 // engine's binned histogram does: fixed-size values by their value (NaN after every number, -0.0 equal to 0.0),
-// strings by their bytes and every other type by its sort key, or a type holding a VARIANT by a key built from its
-// values. A value that matches no bin is counted in the "other values" bucket.
+// 128-bit integers by their value, strings by their bytes and every other type by its sort key, or a type holding a
+// VARIANT by a key built from its values. A value that matches no bin is counted in the "other values" bucket.
 
 namespace duckdb {
 namespace core_functions_v2 {
@@ -44,7 +44,7 @@ constexpr idx_t ARG = 0;
 constexpr idx_t BINS = 1;
 
 //! How the values of a type are compared and stored
-enum class KeyKind { SIGNED, UNSIGNED, FLOAT, DOUBLE, STRING, SORT_KEY, VALUE_KEY };
+enum class KeyKind { SIGNED, UNSIGNED, FLOAT, DOUBLE, SIGNED128, UNSIGNED128, STRING, SORT_KEY, VALUE_KEY };
 
 struct KeyFormat {
 	KeyKind kind;
@@ -86,6 +86,12 @@ KeyFormat KeyFormatOf(LogicalTypeId id) {
 		return {KeyKind::FLOAT};
 	case LogicalTypeId::DOUBLE:
 		return {KeyKind::DOUBLE};
+	case LogicalTypeId::HUGEINT:
+	case LogicalTypeId::UUID:
+		// a UUID is stored as an integer whose order is the UUID order
+		return {KeyKind::SIGNED128};
+	case LogicalTypeId::UHUGEINT:
+		return {KeyKind::UNSIGNED128};
 	case LogicalTypeId::VARCHAR:
 	case LogicalTypeId::BLOB:
 	case LogicalTypeId::BIT:
@@ -106,9 +112,8 @@ KeyFormat KeyFormatOf(const LogicalType &type) {
 	switch (type.GetTypeId()) {
 	case LogicalTypeId::DECIMAL: {
 		auto internal = type.GetDecimalInternalTypeId();
-		// a DECIMAL wider than 18 digits is binned by its sort key, as the engine's histogram does
-		return internal == LogicalTypeId::HUGEINT || internal == LogicalTypeId::BIGNUM ? KeyFormat {KeyKind::SORT_KEY}
-		                                                                               : KeyFormatOf(internal);
+		// a DECIMAL wider than 38 digits is binned by its sort key: its BIGNUM blob does not compare as bytes
+		return internal == LogicalTypeId::BIGNUM ? KeyFormat {KeyKind::SORT_KEY} : KeyFormatOf(internal);
 	}
 	case LogicalTypeId::ENUM:
 		return KeyFormatOf(type.GetEnumInternalTypeId());
@@ -120,6 +125,26 @@ KeyFormat KeyFormatOf(const LogicalType &type) {
 bool IsFixed(KeyKind kind) {
 	return kind == KeyKind::SIGNED || kind == KeyKind::UNSIGNED || kind == KeyKind::FLOAT || kind == KeyKind::DOUBLE;
 }
+
+bool IsWide(KeyKind kind) {
+	return kind == KeyKind::SIGNED128 || kind == KeyKind::UNSIGNED128;
+}
+
+//! A 128-bit integer as a key whose order is the order of the values
+struct WideKey {
+	uint64_t upper;
+	uint64_t lower;
+
+	bool operator<(const WideKey &other) const {
+		return upper != other.upper ? upper < other.upper : lower < other.lower;
+	}
+	bool operator==(const WideKey &other) const {
+		return upper == other.upper && lower == other.lower;
+	}
+	bool operator!=(const WideKey &other) const {
+		return !(*this == other);
+	}
+};
 
 constexpr uint64_t SIGN_64 = uint64_t(1) << 63;
 constexpr uint32_t SIGN_32 = uint32_t(1) << 31;
@@ -198,6 +223,40 @@ idx_t FixedSize(const KeyFormat &format) {
 	}
 }
 
+constexpr idx_t WIDE_SIZE = 2 * sizeof(uint64_t);
+
+//! The key of a 128-bit integer stored as its low and then its high 64 bits; flipping the sign bit is its own inverse
+WideKey WideKeyOf(const KeyFormat &format, const char *value) {
+	WideKey key;
+	std::memcpy(&key.lower, value, sizeof(uint64_t));
+	std::memcpy(&key.upper, value + sizeof(uint64_t), sizeof(uint64_t));
+	if (format.kind == KeyKind::SIGNED128) {
+		key.upper ^= SIGN_64;
+	}
+	return key;
+}
+
+void WriteWideKey(const KeyFormat &format, WideKey key, char *out) {
+	if (format.kind == KeyKind::SIGNED128) {
+		key.upper ^= SIGN_64;
+	}
+	std::memcpy(out, &key.lower, sizeof(uint64_t));
+	std::memcpy(out + sizeof(uint64_t), &key.upper, sizeof(uint64_t));
+}
+
+//! The first 8 bytes of a key, big-endian and zero-padded: a smaller prefix means a smaller key
+uint64_t BytesPrefix(std::string_view bytes) {
+	uint8_t buffer[sizeof(uint64_t)] = {};
+	if (!bytes.empty()) {
+		std::memcpy(buffer, bytes.data(), (std::min)(bytes.size(), sizeof(buffer)));
+	}
+	uint64_t prefix = 0;
+	for (auto byte : buffer) {
+		prefix = (prefix << 8) | byte;
+	}
+	return prefix;
+}
+
 //! Makes a vector readable through `GetView`: a layout without a read view (compressed or shredded) is flattened, and
 //! so is a DICTIONARY LIST, which is read through its entries
 void MakeReadable(const Vector &vector, bool is_list) {
@@ -236,6 +295,11 @@ public:
 		uint64_t bits = 0;
 		std::memcpy(&bits, FixedData(row), FixedSize(format));
 		return bits;
+	}
+
+	//! The key of a 128-bit integer
+	WideKey Wide(idx_t row) const {
+		return WideKeyOf(format, view.Data<char>() + view.SelAt(row) * WIDE_SIZE);
 	}
 
 	//! The key of a string, or the sort or value key of any other value, valid until the next call
@@ -292,6 +356,8 @@ private:
 struct KeyBytes {
 	const char *data;
 	idx_t size;
+	//! `BytesPrefix` of the bytes, compared first
+	uint64_t prefix;
 
 	std::string_view View() const {
 		return std::string_view(data, size);
@@ -309,6 +375,8 @@ struct HistogramState {
 	uint64_t *fixed_keys;
 	//! The bytes of fixed-size bins, as `KeyReader::FixedBits` reads them: -0.0 and 0.0 have one key, not one value
 	uint64_t *fixed_bits;
+	//! The keys of 128-bit integer bins
+	WideKey *wide_keys;
 	//! The keys of the other bins
 	KeyBytes *byte_keys;
 	//! bin_count + 1 counts: the last one counts the values that match no bin
@@ -329,11 +397,11 @@ T *AllocateArray(Arena &arena, idx_t count) {
 
 KeyBytes CopyBytes(Arena &arena, std::string_view bytes) {
 	if (bytes.empty()) {
-		return {nullptr, 0};
+		return {nullptr, 0, 0};
 	}
 	auto data = reinterpret_cast<char *>(arena.Allocate(bytes.size()));
 	std::memcpy(data, bytes.data(), bytes.size());
-	return {data, bytes.size()};
+	return {data, bytes.size(), BytesPrefix(bytes)};
 }
 
 //! The name of a type without an alias, for the types with an "other values" bucket
@@ -541,6 +609,7 @@ struct HistogramBindData {
 	std::optional<Value> other_value;
 	//! The comparison key of `other_value`, for the collision check
 	uint64_t other_fixed_key = 0;
+	WideKey other_wide_key {0, 0};
 	std::string other_bytes_key;
 	std::string other_sql;
 
@@ -565,6 +634,8 @@ void HistogramBind(AggregateFunction::BindInput &input) {
 		KeyReader keys(format, vector);
 		if (IsFixed(format.kind)) {
 			data.other_fixed_key = keys.Fixed(0);
+		} else if (IsWide(format.kind)) {
+			data.other_wide_key = keys.Wide(0);
 		} else {
 			data.other_bytes_key = std::string(keys.Bytes(0));
 		}
@@ -580,7 +651,7 @@ void HistogramSize(AggregateFunction::SizeInput &input) {
 void HistogramInit(AggregateFunction::InitInput &input) {
 	auto states = input.GetStates();
 	for (idx_t i = 0; i < input.GetStateCount(); i++) {
-		new (states[i]) HistogramState {false, 0, nullptr, nullptr, nullptr, nullptr, nullptr};
+		new (states[i]) HistogramState {false, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
 	}
 }
 
@@ -607,6 +678,8 @@ public:
 		}
 		if (IsFixed(format.kind)) {
 			InitializeFixed(state, entry, arena);
+		} else if (IsWide(format.kind)) {
+			InitializeWide(state, entry, arena);
 		} else {
 			InitializeBytes(format, state, entry, arena);
 		}
@@ -640,6 +713,18 @@ private:
 		}
 	}
 
+	void InitializeWide(HistogramState &state, const list_entry_t &entry, Arena &arena) {
+		wide.clear();
+		for (idx_t i = 0; i < entry.length; i++) {
+			wide.push_back(keys->Wide(entry.offset + i));
+		}
+		std::sort(wide.begin(), wide.end());
+		wide.erase(std::unique(wide.begin(), wide.end()), wide.end());
+		state.bin_count = wide.size();
+		state.wide_keys = AllocateArray<WideKey>(arena, wide.size());
+		std::copy(wide.begin(), wide.end(), state.wide_keys);
+	}
+
 	void InitializeBytes(const KeyFormat &format, HistogramState &state, const list_entry_t &entry, Arena &arena) {
 		bytes.clear();
 		for (idx_t i = 0; i < entry.length; i++) {
@@ -669,6 +754,7 @@ private:
 	std::optional<Vector> elements;
 	std::optional<KeyReader> keys;
 	std::vector<std::pair<uint64_t, uint64_t>> fixed;
+	std::vector<WideKey> wide;
 	std::vector<std::string> bytes;
 	std::vector<idx_t> order;
 };
@@ -680,11 +766,33 @@ idx_t FindFixedBin(const HistogramState &state, uint64_t key) {
 	return entry != end && *entry == key ? static_cast<idx_t>(entry - state.fixed_keys) : state.bin_count;
 }
 
+idx_t FindWideBin(const HistogramState &state, WideKey key) {
+	const auto end = state.wide_keys + state.bin_count;
+	const auto entry = std::lower_bound(state.wide_keys, end, key);
+	return entry != end && *entry == key ? static_cast<idx_t>(entry - state.wide_keys) : state.bin_count;
+}
+
 idx_t FindBytesBin(const HistogramState &state, std::string_view key) {
 	const auto end = state.byte_keys + state.bin_count;
-	const auto entry = std::lower_bound(state.byte_keys, end, key,
-	                                    [](const KeyBytes &bin, std::string_view value) { return bin.View() < value; });
-	return entry != end && entry->View() == key ? static_cast<idx_t>(entry - state.byte_keys) : state.bin_count;
+	const auto prefix = BytesPrefix(key);
+	// equal prefixes leave the order to the bytes after them
+	const auto entry =
+	    std::lower_bound(state.byte_keys, end, key, [prefix](const KeyBytes &bin, std::string_view value) {
+		    return bin.prefix != prefix ? bin.prefix < prefix : bin.View() < value;
+	    });
+	return entry != end && entry->prefix == prefix && entry->View() == key ? static_cast<idx_t>(entry - state.byte_keys)
+	                                                                       : state.bin_count;
+}
+
+//! The bin of a row of the argument
+idx_t FindBin(const KeyFormat &format, const HistogramState &state, KeyReader &keys, idx_t row) {
+	if (IsFixed(format.kind)) {
+		return FindFixedBin(state, keys.Fixed(row));
+	}
+	if (IsWide(format.kind)) {
+		return FindWideBin(state, keys.Wide(row));
+	}
+	return FindBytesBin(state, keys.Bytes(row));
 }
 
 void HistogramUpdate(AggregateFunction::UpdateInput &input) {
@@ -696,7 +804,6 @@ void HistogramUpdate(AggregateFunction::UpdateInput &input) {
 	KeyReader keys(format, arg);
 	std::optional<BinsReader> bins;
 	std::optional<Arena> arena;
-	const bool fixed = IsFixed(format.kind);
 	for (idx_t row = 0; row < row_count; row++) {
 		if (!keys.IsValid(row)) {
 			continue;
@@ -709,17 +816,19 @@ void HistogramUpdate(AggregateFunction::UpdateInput &input) {
 			}
 			bins->Initialize(format, state, row, *arena);
 		}
-		const auto bin = fixed ? FindFixedBin(state, keys.Fixed(row)) : FindBytesBin(state, keys.Bytes(row));
-		state.counts[bin]++;
+		state.counts[FindBin(format, state, keys, row)]++;
 	}
 }
 
-bool SameBins(const HistogramState &a, const HistogramState &b, bool fixed) {
+bool SameBins(const HistogramState &a, const HistogramState &b, KeyKind kind) {
 	if (a.bin_count != b.bin_count) {
 		return false;
 	}
 	for (idx_t i = 0; i < a.bin_count; i++) {
-		if (fixed ? a.fixed_keys[i] != b.fixed_keys[i] : a.byte_keys[i].View() != b.byte_keys[i].View()) {
+		const bool differ = IsFixed(kind)  ? a.fixed_keys[i] != b.fixed_keys[i]
+		                    : IsWide(kind) ? a.wide_keys[i] != b.wide_keys[i]
+		                                   : a.byte_keys[i].View() != b.byte_keys[i].View();
+		if (differ) {
 			return false;
 		}
 	}
@@ -728,7 +837,7 @@ bool SameBins(const HistogramState &a, const HistogramState &b, bool fixed) {
 
 void HistogramCombine(AggregateFunction::CombineInput &input) {
 	const auto &data = input.GetBindData<HistogramBindData>();
-	const bool fixed = IsFixed(data.format.kind);
+	const auto kind = data.format.kind;
 	auto sources = input.GetSources();
 	auto targets = input.GetTargets();
 	std::optional<Arena> arena;
@@ -744,11 +853,14 @@ void HistogramCombine(AggregateFunction::CombineInput &input) {
 				arena.emplace(input.GetArena());
 			}
 			target.bin_count = source.bin_count;
-			if (fixed) {
+			if (IsFixed(kind)) {
 				target.fixed_keys = AllocateArray<uint64_t>(*arena, source.bin_count);
 				std::copy(source.fixed_keys, source.fixed_keys + source.bin_count, target.fixed_keys);
 				target.fixed_bits = AllocateArray<uint64_t>(*arena, source.bin_count);
 				std::copy(source.fixed_bits, source.fixed_bits + source.bin_count, target.fixed_bits);
+			} else if (IsWide(kind)) {
+				target.wide_keys = AllocateArray<WideKey>(*arena, source.bin_count);
+				std::copy(source.wide_keys, source.wide_keys + source.bin_count, target.wide_keys);
 			} else {
 				target.byte_keys = AllocateArray<KeyBytes>(*arena, source.bin_count);
 				for (idx_t bin = 0; bin < source.bin_count; bin++) {
@@ -763,7 +875,7 @@ void HistogramCombine(AggregateFunction::CombineInput &input) {
 			target.is_set = true;
 			continue;
 		}
-		if (!SameBins(source, target, fixed)) {
+		if (!SameBins(source, target, kind)) {
 			throw cxx::NotImplementedException(
 			    "Histogram - cannot combine histograms with different bin boundaries. "
 			    "Bin boundaries must be the same for all histograms within the same group");
@@ -778,6 +890,9 @@ void HistogramCombine(AggregateFunction::CombineInput &input) {
 bool BinIsOtherKey(const HistogramBindData &data, const HistogramState &state) {
 	if (IsFixed(data.format.kind)) {
 		return FindFixedBin(state, data.other_fixed_key) != state.bin_count;
+	}
+	if (IsWide(data.format.kind)) {
+		return FindWideBin(state, data.other_wide_key) != state.bin_count;
 	}
 	return FindBytesBin(state, data.other_bytes_key) != state.bin_count;
 }
@@ -816,7 +931,8 @@ void HistogramFinalize(AggregateFunction::FinalizeInput &input) {
 	auto count_data = counts.GetDataMutable<uint64_t>();
 	auto list_data = result.GetDataMutable<list_entry_t>();
 	auto validity = result.GetValidityMutable();
-	char *fixed_data = IsFixed(format.kind) ? static_cast<char *>(keys.GetDataMutable()) : nullptr;
+	char *fixed_data =
+	    IsFixed(format.kind) || IsWide(format.kind) ? static_cast<char *>(keys.GetDataMutable()) : nullptr;
 	const auto fixed_size = FixedSize(format);
 	cxx::varchar_t *string_data = format.kind == KeyKind::STRING ? keys.GetDataMutable<cxx::varchar_t>() : nullptr;
 	std::optional<Arena> heap;
@@ -839,6 +955,10 @@ void HistogramFinalize(AggregateFunction::FinalizeInput &input) {
 			case KeyKind::FLOAT:
 			case KeyKind::DOUBLE:
 				std::memcpy(fixed_data + current * fixed_size, &state.fixed_bits[bin], fixed_size);
+				break;
+			case KeyKind::SIGNED128:
+			case KeyKind::UNSIGNED128:
+				WriteWideKey(format, state.wide_keys[bin], fixed_data + current * WIDE_SIZE);
 				break;
 			case KeyKind::STRING: {
 				if (!heap) {
