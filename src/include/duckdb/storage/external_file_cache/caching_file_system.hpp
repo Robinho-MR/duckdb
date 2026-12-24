@@ -10,6 +10,7 @@
 
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/enums/cache_validation_mode.hpp"
+#include "duckdb/common/enums/memory_tag.hpp"
 #include "duckdb/common/file_open_flags.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/open_file_info.hpp"
@@ -23,6 +24,7 @@ namespace duckdb {
 
 class Allocator;
 class BufferHandle;
+class BufferManager;
 class ClientContext;
 class DatabaseInstance;
 class FileOpenFlags;
@@ -31,6 +33,10 @@ struct FileHandle;
 struct NetworkThroughputEstimate;
 class Context;
 class CachingFileSystem;
+
+//! A buffer for a read the external file cache does not keep, sized to be reused by later reads
+DUCKDB_API BufferHandle AllocateUncachedReadBuffer(BufferManager &buffer_manager, idx_t size, MemoryTag tag,
+                                                   optional_ptr<Context> context = nullptr);
 
 struct ReadThroughputEstimator {
 	//! Record a timed read.
