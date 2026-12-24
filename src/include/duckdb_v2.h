@@ -26238,6 +26238,33 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_table_modify_finalize_callba
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Sets the prefix of the names of the operators that modify the tables of the vcatalog, as `EXPLAIN` and the profiler
+ * show them. With the prefix `PG`, an `INSERT` runs as `PG_INSERT`, a `CREATE TABLE ... AS` as `PG_CREATE_TABLE_AS`, an
+ * `UPDATE` as `PG_UPDATE` and a `DELETE` as `PG_DELETE`. Without a prefix they are named `INSERT`, `CREATE_TABLE_AS`,
+ * `UPDATE` and `DELETE`.
+ *
+ * The prefix only names the operators: it may be set on a vcatalog without modify callbacks, where it has no effect.
+ * Calling this again replaces the previous prefix.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the prefix of.
+ * @param prefix The prefix. Borrowed and copied. It must not be empty and may contain only upper-case ASCII letters,
+ * digits and underscores.
+ * @param prefix_length The length of `prefix` in bytes. `prefix` need not be null-terminated, and may be NULL only when
+ * this is 0.
+ * @param err Optional. On failure, including a prefix that is empty or contains another character, receives an opaque
+ * info handle the caller must destroy via `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_operator_prefix(duckdb_v2_vcatalog_handle vcatalog,
+                                                                    const char *prefix, idx_t prefix_length,
+                                                                    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Adds a virtual column to the table being built: a column the scan produces only when a statement asks for it, as the
  * `rowid` of a table of DuckDB. A statement can select it by name, but `*` does not include it, and neither `INSERT`
  * nor `UPDATE` writes it. It typically serves as (part of) the row identity, see
