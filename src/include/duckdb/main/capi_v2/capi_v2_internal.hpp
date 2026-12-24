@@ -316,13 +316,27 @@ void CheckDecimalWidthV2(CV2Factory &factory, const LogicalType &type);
 //! Whether the type is a wildcard of factory_create_wildcard_type: a DECIMAL, STRUCT, TUPLE or UNION without
 //! parameters, which accepts any type of its kind as a function parameter. Defined in capi_v2_logical_type.cpp.
 bool IsWildcardType(const LogicalType &type);
-//! Throws if the type is or holds a wildcard
-void CheckNoWildcardType(const LogicalType &type, const char *what);
+//! Throws if the type is or holds a wildcard, or a template unless `allow_template`: a type value (a type parameter)
+//! can hold a template, so that the parameter types of a signature can nest one
+void CheckNoWildcardType(const LogicalType &type, const char *what, bool allow_template = false);
 //! Whether a parameter of the signature has a wildcard type
 bool HasWildcardParameter(const FunctionSignature &signature);
 //! Throws if the signature has a parameter or a return type with a wildcard: only scalar and aggregate functions take
 //! them
 void CheckNoWildcardSignature(const FunctionSignature &signature, const char *function_kind);
+//! Throws if the signature has a parameter or a return type with a template: only scalar and aggregate functions take
+//! them
+void CheckNoTemplateSignature(const FunctionSignature &signature, const char *function_kind);
+//! Throws unless every template of the signature of a scalar or aggregate function is determined by a call: a
+//! parameter nests it in LIST, ARRAY, MAP or TUPLE only and has no default value, and the return type uses only
+//! templates that a parameter uses
+void CheckTemplateSignature(const FunctionSignature &signature);
+//! Whether the type is complete once its templates are bound to concrete types
+bool IsConcreteExceptTemplates(const LogicalType &type);
+//! The parameter type the signature declares for an argument of a bound call, whose arguments are laid out as
+//! [standard | *args | keyword-only | **kwargs]
+const LogicalType &GetDeclaredArgumentType(const BoundSimpleFunction &function, const FunctionSignature &signature,
+                                           idx_t index);
 //! Resolves the wildcard parameters of a bound call to the types of their arguments: an argument of the wildcard's
 //! kind gives its own type, a DECIMAL wildcard takes an integer argument as the DECIMAL that holds it, and any other
 //! argument fails the bind. An unresolved prepared statement parameter is left to the binder. Returns, per argument,

@@ -206,6 +206,34 @@ static auto ResolveWildcardArguments(BindAggregateFunctionInput &input) -> void 
 	}
 }
 
+//! Casts the arguments of templated parameters to the types the binder bound the templates to. The engine casts the
+//! arguments of an aggregate only after its bind, while the bind callback of a V2 aggregate reads the argument types
+static auto CastTemplateArguments(BindAggregateFunctionInput &input) -> void {
+	auto &bound_function = input.GetBoundFunction();
+	auto &signature = bound_function.GetDefinition()->GetSignature();
+	auto &arguments = input.GetArguments();
+	auto &argument_types = bound_function.GetArguments();
+	for (idx_t i = 0; i < arguments.size() && i < argument_types.size(); i++) {
+		if (!GetDeclaredArgumentType(bound_function, signature, i).IsTemplated()) {
+			continue;
+		}
+		const auto &source_type = arguments[i]->GetReturnType();
+		const auto &target_type = argument_types[i];
+		if (source_type.id() == LogicalTypeId::LAMBDA || source_type == target_type) {
+			continue;
+		}
+		if (!target_type.IsComplete()) {
+			if (source_type.id() == LogicalTypeId::UNKNOWN) {
+				// an unresolved prepared statement parameter: the binder binds the call again once it is known
+				throw ParameterNotResolvedException();
+			}
+			continue;
+		}
+		arguments[i] =
+		    BoundCastExpression::AddCastToType(input.GetClientContext(), std::move(arguments[i]), target_type);
+	}
+}
+
 //! Throws when the return type of the bound call is still the wildcard of the signature
 static auto CheckConcreteReturnType(const BoundAggregateFunction &bound_function) -> void {
 	if (IsWildcardType(bound_function.GetReturnType())) {
@@ -221,6 +249,7 @@ static auto CV2AggregateBind(BindAggregateFunctionInput &input) -> unique_ptr<Fu
 	auto result = make_uniq<CV2AggregateFunctionData>();
 	result->function = &info;
 	ResolveWildcardArguments(input);
+	CastTemplateArguments(input);
 	if (!info.bind_cb) {
 		return std::move(result);
 	}
@@ -447,12 +476,14 @@ public:
 			if (return_type.id() == LogicalTypeId::INVALID) {
 				throw InvalidInputException("Return type must be set for the function.");
 			}
-			if (!return_type.IsComplete()) {
+			// a template is concrete once a call binds it: the parameters it occurs in determine it
+			if (!IsConcreteExceptTemplates(return_type)) {
 				throw InvalidInputException("Return type must be a fully defined concrete type");
 			}
 		}
 
 		signature.Verify();
+		CheckTemplateSignature(signature);
 
 		AggregateFunction function(name, {}, return_type, CV2AggregateSize, CV2AggregateInit, CV2AggregateUpdate,
 		                           CV2AggregateCombine, CV2AggregateFinalize,
