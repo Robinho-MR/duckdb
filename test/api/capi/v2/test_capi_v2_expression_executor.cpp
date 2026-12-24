@@ -614,6 +614,104 @@ TEST_CASE("V2 expression executor: selecting on a dictionary input", "[capi_v2][
 	duckdb_v2_expression_executor_destroy(&executor);
 }
 
+namespace {
+
+//! Selects with the executor and returns the error text, failing the test if the call succeeds
+std::string SelectError(duckdb_v2_expression_executor_handle executor, const InputChunk &input, Sel sel_in) {
+	Sel sel_out(sel_in.size());
+	idx_t count = 0;
+	duckdb_v2_error_info_handle err = nullptr;
+	REQUIRE(duckdb_v2_expression_executor_select(executor, input.chunk, sel_in.data(), sel_in.size(), sel_out.data(),
+	                                             &count, &err) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	auto text = ExecutorErrorText(err);
+	duckdb_v2_error_info_destroy(&err);
+	return text;
+}
+
+} // namespace
+
+TEST_CASE("V2 expression executor: the selection is checked on a full vector", "[capi_v2][expression_executor]") {
+	EnvFixture fx;
+	Inputs inputs(fx.factory);
+	static constexpr idx_t ROWS = 2048;
+	std::vector<std::string> texts;
+	for (idx_t i = 0; i < ROWS; i++) {
+		texts.push_back(std::to_string(i % 7));
+	}
+	std::vector<const char *> a_rows;
+	for (auto &text : texts) {
+		a_rows.push_back(text.c_str());
+	}
+	InputChunk input(fx.factory, inputs, a_rows, {});
+	std::vector<duckdb_v2_sel_t> indices;
+	for (idx_t i = 0; i < ROWS; i++) {
+		indices.push_back(static_cast<duckdb_v2_sel_t>(i % 3));
+	}
+	SetDictionary(fx.factory, input.b, inputs.types[1], {"x", "y", nullptr}, indices);
+
+	for (auto expression : {"a > 3", "b <> 'y'"}) {
+		INFO(expression);
+		duckdb_v2_expression_executor_handle executor = nullptr;
+		REQUIRE(Create(fx.factory, inputs, expression, &executor) == DUCKDB_V2_ERROR_NONE);
+		const std::string name = "duckdb_v2_expression_executor_select: ";
+
+		// a row past the end, at the last row or before a row out of order: the first problem is reported
+		auto past_end = AllRows(ROWS);
+		past_end[ROWS - 1] = ROWS;
+		REQUIRE_THAT(
+		    SelectError(executor, input, past_end),
+		    Catch::Matchers::Contains(name + "row 2047 of the selection is 2048, but the chunk has 2048 rows"));
+		auto jump = AllRows(ROWS);
+		jump[1500] = 5000;
+		REQUIRE_THAT(
+		    SelectError(executor, input, jump),
+		    Catch::Matchers::Contains(name + "row 1500 of the selection is 5000, but the chunk has 2048 rows"));
+		// a row out of order comes before a row past the end
+		auto unordered = AllRows(ROWS);
+		unordered[100] = 50;
+		unordered[ROWS - 1] = ROWS + 10;
+		REQUIRE_THAT(SelectError(executor, input, unordered),
+		             Catch::Matchers::Contains(name + "the selection is not increasing at row 100"));
+		// a repeated row is not increasing
+		auto repeated = AllRows(ROWS);
+		repeated[ROWS - 1] = repeated[ROWS - 2];
+		REQUIRE_THAT(SelectError(executor, input, repeated),
+		             Catch::Matchers::Contains(name + "the selection is not increasing at row 2047"));
+
+		// the rows that pass, written to another array and in place
+		Sel expected;
+		for (idx_t i = 0; i < ROWS; i += 2) {
+			const bool keep = expression[0] == 'a' ? i % 7 > 3 : indices[i] == 0;
+			if (keep) {
+				expected.push_back(static_cast<duckdb_v2_sel_t>(i));
+			}
+		}
+		Sel even;
+		for (idx_t i = 0; i < ROWS; i += 2) {
+			even.push_back(static_cast<duckdb_v2_sel_t>(i));
+		}
+		REQUIRE(Select(executor, input, even, even.size()) == expected);
+		for (idx_t round = 0; round < 2; round++) {
+			auto in_place = even;
+			in_place.push_back(77);
+			idx_t count = 0;
+			REQUIRE(duckdb_v2_expression_executor_select(executor, input.chunk, in_place.data(), even.size(),
+			                                             in_place.data(), &count, nullptr) == DUCKDB_V2_ERROR_NONE);
+			REQUIRE(in_place[even.size()] == 77);
+			in_place.resize(count);
+			REQUIRE(in_place == expected);
+		}
+		// every row of the selection passes, in place
+		auto kept = expected;
+		idx_t count = 0;
+		REQUIRE(duckdb_v2_expression_executor_select(executor, input.chunk, kept.data(), kept.size(), kept.data(),
+		                                             &count, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(count == expected.size());
+		REQUIRE(kept == expected);
+		duckdb_v2_expression_executor_destroy(&executor);
+	}
+}
+
 TEST_CASE("V2 expression executor: a volatile predicate on a dictionary input", "[capi_v2][expression_executor]") {
 	EnvFixture fx;
 	Inputs inputs(fx.factory);
