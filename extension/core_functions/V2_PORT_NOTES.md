@@ -7,9 +7,9 @@ This change moves every function that **cannot** be ported with the API into cor
 left in `extension/core_functions` can be ported with the API of the integration branch `core-functions-v2-deps`. The
 port itself is a follow-up, one directory at a time.
 
-Audit: 299 `functions.json` entries. The first pass (API as of main `bef405e32c2`) moved 99 into core. 87 of them are
-back in the extension, unblocked by the component PRs below, so **12 stay in core**: 7 blocked by missing API calls
-and 5 by structural issues. 287 are in the extension.
+Audit: 299 `functions.json` entries. The first pass (API as of main `bef405e32c2`) moved 99 into core. 88 of them are
+back in the extension, unblocked by the component PRs below, so **11 stay in core**: 6 blocked by missing API calls
+and 5 by structural issues. 288 are in the extension.
 
 list_transform, list_filter and list_reduce (with their aliases) are the first functions back as stable C++ API code
 rather than main's engine code: `scalar/list/list_lambdas.cpp`, registered by `core_functions_v2.cpp`, which the
@@ -17,7 +17,8 @@ extension's `Load` runs as a statically linked V2 extension of the same name. Th
 include nothing of the engine. list_aggregate (with its aliases) follows in `scalar/list/list_aggregate.cpp`: the
 engine binds the catalog aggregate the call names and runs it over the lists of each chunk. list_distinct and
 list_unique (with their aliases) are in `scalar/list/list_distinct.cpp`, and `^@` (with its alias starts_with) in
-`scalar/string/starts_with.cpp`.
+`scalar/string/starts_with.cpp`. histogram_exact is the first aggregate back as stable C++ API code, in
+`aggregate/nested/histogram_exact.cpp`.
 
 ## API this port builds on
 
@@ -50,6 +51,7 @@ list_unique (with their aliases) are in `scalar/list/list_distinct.cpp`, and `^@
 | Robinho-MR/duckdb#654 | `function_bind_create_collation_key` and the `bound_expression` / `bound_expression_executor` handles (C++ `FunctionBindInput::CreateCollationKey`, `BoundExpression`, `BoundExpressionExecutor`): the key the engine sorts a type by (default_collation, NOCASE/ICU, INTERVAL normalization, nested types), run on windows of a vector without copying. A deserialized plan creates the key again under the settings in effect; V2 has no unbind hook for SQL export | list_sort, list_reverse_sort, list_grade_up. Equal elements keep their order through an explicit position tie-break for all three (core's Sort keeps it only while a list's elements fit one vector; Robinho-MR/duckdb#655) |
 | bound aggregate PR (number pending) | `function_bind_create_aggregate` and `bound_expression_executor_execute_aggregate` (C++ `FunctionBindInput::CreateAggregate`, `BoundExpressionExecutor::ExecuteAggregate` / `ExecuteAggregateOverLists`): a catalog aggregate bound by name over inputs of given types and the constant arguments of the call, run over groups of rows; the engine owns the states, updates them in vectorized batches and destroys them | list_aggregate (+ array_aggregate, list_aggr, array_aggr, aggregate) |
 | filter-prune bridge PR (number pending) | No new C symbol: a scalar function with a BOOLEAN return type and a stats callback also prunes filters (row groups, the whole scan) from the result statistics the callback derives, when the call cannot fail | `^@` (+ starts_with) |
+| template type PR (number pending, on #651) | `factory_create_template_type` (C++ `Factory::CreateTemplateType`): a template parameter type `T`, bare or nested in LIST, ARRAY, MAP or TUPLE parameters, that the binder deduces from the arguments, promotes to their common type, and substitutes in the parameter and return types, casting the arguments before the bind callback | histogram_exact; list_distinct (+ array_distinct) takes and returns `LIST(T)` without a resolve-types callback |
 | Robinho-MR/duckdb#544 with the vector_copy PR | No new API: elements compared by value (fixed-size types, NaN = NaN, -0.0 = 0.0), by bytes (VARCHAR, BLOB), by `SortKeyEncoder` key, or for types holding a VARIANT by a key built from their values (`value_key.cpp`), gathered with `Vector::CopyFrom` | list_distinct (+ array_distinct), list_unique (+ array_unique) |
 
 Splits: `avg.cpp` (with `favg`), `sum.cpp` (with `kahan_sum`) and `sum_helpers.hpp` are back in the extension as on
@@ -57,11 +59,12 @@ main. Files split by the first pass so that portable code stays in the extension
 `generic/system_functions.cpp` and `generic/type_functions.cpp` are whole again in the extension, as on main.
 `is_histogram_other_bin` moved out of `binned_histogram.cpp` (which stays in core with `histogram`) into
 `scalar/generic/is_histogram_other_bin.cpp`, with a copy of the two "other bin" helpers the histogram finalize shares.
-`histogram_exact` (the histogram's bin bind) stays in core with `histogram`. list_distinct and list_unique no longer
+`histogram_exact` is back in the extension on the stable C++ API; the binned `histogram` it shared a file with stays in
+core with the other `histogram` overloads. list_distinct and list_unique no longer
 use the histogram map: the port deduplicates each list itself and keeps the first occurrence of each element in list
 order, where core's order follows its unordered map.
 
-## Why the 12 functions stay in core
+## Why the 11 functions stay in core
 
 ### Missing API calls
 
@@ -71,7 +74,6 @@ Each row lists the blocker that is left; a function can have several.
 | --- | --- |
 | **Schema-qualified `ReplaceCall`** (today it only resolves names in the function's own schema) and zero-copy VARCHAR<->BLOB (no heap-reference API; `regex_range_filter.cpp` inserts `encode()` automatically) | encode, decode |
 | **Autoload an extension by setting name** (the value lookup itself works through `Config::TryGetOption`). Not added: `config_get_option_value` would have to autoload and report core's "unrecognized configuration parameter" error with its suggestions instead of `ERROR_INPUT_INVALID` "unknown configuration option", a change of its error contract; a separate autoload call would serve only this function | current_setting |
-| **Template parameter types**: `T` and `LIST(T)` unified by the binder, which casts both arguments to the common type (`histogram_exact(BIGINT, INTEGER[])`, `histogram_exact(1::INTEGER, [0.6])`). An aggregate cannot cast at exec time: its update gets no factory | histogram_exact |
 | **Full engine `VectorType`** (V2 collapses SEQUENCE/FSST/SHREDDED/... to OTHER) | vector_type |
 | **Rewrite the call into an arbitrary expression** (`bind_expression`; `ReplaceCall` only forwards a subset of the arguments) | switch (lazy CASE) |
 | **Flag the binder** (`Binder::SetExtractsEmptyMemberName`, checked by the storage manager) | union_extract |
@@ -87,11 +89,18 @@ Each row lists the blocker that is left; a function can have several.
 
 ## Caveats for the functions that stay (portable, but not free)
 
-- **No template types and no bind-time argument casts.** Functions with `TEMPLATE` unification (list_value,
-  list_has_*, map_*, flatten, list_distinct, ...) or incomplete `ARRAY(T, ?)` parameters (array_distance and
-  friends) must take ANY, compute the common type (`Factory::CreateCommonType`), and `Vector::Cast` in exec. The optimizer no longer sees those casts. When typed overloads exist next to the
-  ANY one, the ANY overload (cast score 5) wins over implicit casts. `set_arg_type` would have removed most of this,
-  but it was dropped from duckdb/duckdb#30446: use per-type overloads where the set of types is closed.
+- **Template types, but no bind-time argument casts.** `T` parameters (the template type PR) unify like core's
+  `TEMPLATE`: inference through LIST, ARRAY, MAP and TUPLE, promotion to the common type and casts the optimizer
+  sees. Registration rejects what core only fails at bind: a template that occurs only in the return type, nested in
+  a STRUCT, UNION or an aliased type, or a templated parameter with a default. An aggregate's templated arguments are
+  cast before its bind callback (core casts after the bind), so the bind reads the substituted types. Incomplete
+  `ARRAY(T, ?)` parameters (array_distance and friends) still have no V2 form: they take ANY, compute the common
+  type (`Factory::CreateCommonType`) and `Vector::Cast` in exec. `set_arg_type` (a bind-time cast to a type that is
+  not unification, e.g. avg(DATE) to TIMESTAMP) was dropped from duckdb/duckdb#30446: use per-type overloads where
+  the set of types is closed.
+- **histogram_exact** sorts the bins of a type holding a VARIANT by their value key (`value_key.cpp`), not by the
+  engine's sort key, so its map lists them in another order, and VARIANT objects that differ only in their field order
+  are one bin.
 - **Engine helpers have to be duplicated** (as ICU did): Date/Timestamp/Interval arithmetic, StrfTime, Hugeint and
   Decimal casts, sort keys, string utilities, `VectorOperations::Hash`, the client's PCG generator (`random()` seeds
   its own generator from `Context::NextRandomSeed`, so the values after `setseed()` only match core's if the
@@ -107,8 +116,8 @@ Each row lists the blocker that is left; a function can have several.
   counted against the memory limit. Its exported state stays `LIST(STRUCT(key, VARIANT))`, as core's.
 - **Sort keys and hashes** (arg_min/arg_max, approx_top_k, approx_count_distinct, list, least/greatest): the C++
   helpers make one C call per row and value, slower than the engine's vectorized `CreateSortKeyHelpers` and
-  `VectorOperations::Hash`. least/greatest also compute the common type (`Factory::CreateCommonType`) and cast in
-  exec. list loses its list-length result statistics unless the port computes them.
+  `VectorOperations::Hash`. least/greatest (still engine code) can take `*args T`, so a port of them casts at bind
+  rather than in exec. list loses its list-length result statistics unless the port computes them.
 - **Bind data written by a stats callback** (bitstring_agg, stats) is not serialized and is absent when statistics
   propagation does not run (e.g. with the optimizer disabled): bitstring_agg without explicit min/max then fails
   as it does in core when statistics are missing. `stats()` must render the statistics as core's `ToStruct` does

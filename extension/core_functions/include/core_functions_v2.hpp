@@ -74,6 +74,8 @@ void RegisterListAggregateFunctions(cxx::Extension &extension, cxx::Factory &fac
 void RegisterListDistinctFunctions(cxx::Extension &extension, cxx::Factory &factory);
 //! ^@, with its alias starts_with
 void RegisterStartsWithFunctions(cxx::Extension &extension, cxx::Factory &factory);
+//! histogram_exact
+void RegisterHistogramExactFunctions(cxx::Extension &extension, cxx::Factory &factory);
 
 } // namespace core_functions_v2
 } // namespace duckdb

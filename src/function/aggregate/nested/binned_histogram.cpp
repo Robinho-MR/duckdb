@@ -114,25 +114,9 @@ struct HistogramBinFunction {
 };
 
 struct HistogramRange {
-	static constexpr bool EXACT = false;
-
 	template <class T>
 	static idx_t GetBin(T value, const unsafe_arena_vector<T> &bin_boundaries) {
 		auto entry = std::lower_bound(bin_boundaries.begin(), bin_boundaries.end(), value, SQLValueLessThan<T>());
-		return UnsafeNumericCast<idx_t>(entry - bin_boundaries.begin());
-	}
-};
-
-struct HistogramExact {
-	static constexpr bool EXACT = true;
-
-	template <class T>
-	static idx_t GetBin(T value, const unsafe_arena_vector<T> &bin_boundaries) {
-		auto entry = std::lower_bound(bin_boundaries.begin(), bin_boundaries.end(), value, SQLValueLessThan<T>());
-		if (entry == bin_boundaries.end() || !SQLValueEquality<T>()(*entry, value)) {
-			// entry not found - return last bucket
-			return bin_boundaries.size();
-		}
 		return UnsafeNumericCast<idx_t>(entry - bin_boundaries.begin());
 	}
 };
@@ -320,7 +304,7 @@ template <class OP, class T, class HIST>
 AggregateFunction GetHistogramBinFunction(const LogicalType &type) {
 	using STATE_TYPE = HistogramBinState<T>;
 
-	const char *function_name = HIST::EXACT ? "histogram_exact" : "histogram";
+	const char *function_name = "histogram";
 
 	auto struct_type = LogicalType::MAP(type, LogicalType::UBIGINT);
 	AggregateFunction function(function_name, {}, struct_type, AggregateFunction::StateSize<STATE_TYPE>,
@@ -395,15 +379,6 @@ unique_ptr<FunctionData> HistogramBinBindFunction(BindAggregateFunctionInput &in
 AggregateFunction HistogramFun::BinnedHistogramFunction() {
 	AggregateFunction function("histogram", {}, LogicalTypeId::MAP, nullptr, nullptr, nullptr, nullptr, nullptr,
 	                           nullptr, HistogramBinBindFunction<HistogramRange>, nullptr);
-	function.GetSignature()
-	    .AddParameter("arg", LogicalType::TEMPLATE("T"))
-	    .AddParameter("bins", LogicalType::LIST(LogicalType::TEMPLATE("T")));
-	return function;
-}
-
-AggregateFunction HistogramExactFun::GetFunction() {
-	AggregateFunction function("histogram_exact", {}, LogicalTypeId::MAP, nullptr, nullptr, nullptr, nullptr, nullptr,
-	                           nullptr, HistogramBinBindFunction<HistogramExact>, nullptr);
 	function.GetSignature()
 	    .AddParameter("arg", LogicalType::TEMPLATE("T"))
 	    .AddParameter("bins", LogicalType::LIST(LogicalType::TEMPLATE("T")));

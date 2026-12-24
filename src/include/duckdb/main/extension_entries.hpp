@@ -267,6 +267,7 @@ static constexpr ExtensionFunctionEntry EXTENSION_FUNCTIONS[] = {
     {"group_concat", "core_functions", CatalogType::AGGREGATE_FUNCTION_ENTRY},
     {"hamming", "core_functions", CatalogType::SCALAR_FUNCTION_ENTRY},
     {"hex", "core_functions", CatalogType::SCALAR_FUNCTION_ENTRY},
+    {"histogram_exact", "core_functions", CatalogType::AGGREGATE_FUNCTION_ENTRY},
     {"hive_scan", "glue", CatalogType::TABLE_FUNCTION_ENTRY},
     {"hnsw_compact_index", "vss", CatalogType::PRAGMA_FUNCTION_ENTRY},
     {"hnsw_index_scan", "vss", CatalogType::TABLE_FUNCTION_ENTRY},

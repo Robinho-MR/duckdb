@@ -16,8 +16,12 @@ add_subdirectory(scalar)
 # of the C++ API.
 add_library(
   core_functions_v2 OBJECT
-  core_functions_v2.cpp value_key.cpp scalar/list/list_aggregate.cpp
-  scalar/list/list_distinct.cpp scalar/list/list_lambdas.cpp
+  core_functions_v2.cpp
+  value_key.cpp
+  aggregate/nested/histogram_exact.cpp
+  scalar/list/list_aggregate.cpp
+  scalar/list/list_distinct.cpp
+  scalar/list/list_lambdas.cpp
   scalar/string/starts_with.cpp)
 target_include_directories(core_functions_v2
                            PRIVATE ${DUCKDB_MODULE_BASE_DIR}/tools/cpp)

@@ -191,7 +191,6 @@ static const StaticFunctionDefinition function[] = {
 	DUCKDB_SCALAR_FUNCTION(HasErrorFun),
 	DUCKDB_SCALAR_FUNCTION(HashFun),
 	DUCKDB_AGGREGATE_FUNCTION_SET(HistogramFun),
-	DUCKDB_AGGREGATE_FUNCTION(HistogramExactFun),
 	DUCKDB_SCALAR_FUNCTION(HivePartitionComponentFun),
 	DUCKDB_SCALAR_FUNCTION(IlikeEscapeFun),
 	DUCKDB_SCALAR_FUNCTION(IndexKeyFun),

@@ -242,7 +242,7 @@ private:
 	std::unordered_set<std::string> strings;
 };
 
-//! The list argument, read as a FLAT or CONSTANT LIST vector. The LIST(ANY) parameter casts an array to a list.
+//! The list argument, read as a FLAT or CONSTANT LIST vector. The LIST parameter casts an array to a list.
 class ListArgument {
 public:
 	ListArgument(ScalarFunction::ExecInput &input, Vector list) : vector(std::move(list)), readable(input, vector) {
@@ -278,15 +278,6 @@ LogicalType ListOf(Factory &factory, const LogicalType &element) {
 	std::vector<cxx::TypeParam> params;
 	params.emplace_back(Value::Create(factory, element));
 	return factory.CreateType(LogicalTypeId::LIST, params);
-}
-
-void DistinctResolveTypes(ScalarFunction::ResolveTypesInput &input) {
-	auto list_type = input.GetArgType(LIST_ARGUMENT);
-	if (list_type.GetTypeId() == LogicalTypeId::ARRAY) {
-		input.SetReturnType(ListOf(input.GetContext().GetFactory(), list_type.GetArrayChildType()));
-		return;
-	}
-	input.SetReturnType(list_type);
 }
 
 void DistinctExec(ScalarFunction::ExecInput &input) {
@@ -383,6 +374,11 @@ LogicalType ListOfAny(Factory &factory) {
 	return ListOf(factory, factory.CreateType(LogicalTypeId::ANY));
 }
 
+//! LIST(T): an array argument binds T to its element type, and is cast to a list
+LogicalType ListOfTemplate(Factory &factory) {
+	return ListOf(factory, factory.CreateTemplateType("T"));
+}
+
 void Register(cxx::Extension &extension, Factory &factory, const char *name, const char *alias, bool distinct) {
 	for (auto function_name : {name, alias}) {
 		auto function = ScalarFunction::Create(factory);
@@ -391,18 +387,21 @@ void Register(cxx::Extension &extension, Factory &factory, const char *name, con
 			function.SetAliasOf(name);
 		}
 		function.SetFallibility(cxx::FunctionFallibility::INFALLIBLE);
-		function.GetSignature()
-		    .AddParameter("list", ListOfAny(factory))
-		    .SetReturnType(distinct ? factory.CreateType(LogicalTypeId::ANY)
-		                            : factory.CreateType(LogicalTypeId::UBIGINT));
+		if (distinct) {
+			function.GetSignature()
+			    .AddParameter("list", ListOfTemplate(factory))
+			    .SetReturnType(ListOfTemplate(factory));
+		} else {
+			function.GetSignature()
+			    .AddParameter("list", ListOfAny(factory))
+			    .SetReturnType(factory.CreateType(LogicalTypeId::UBIGINT));
+		}
 		auto docs = function.GetDocs();
 		if (distinct) {
 			docs.SetDescription("Removes all duplicates and `NULL` values from a list. Does not preserve the original "
 			                    "order.")
 			    .AddExample("", "list_distinct([1, 1, NULL, -3, 1, 5])");
-			function.SetResolveTypesCallback(DistinctResolveTypes)
-			    .SetExecCallback(DistinctExec)
-			    .SetStatsCallback(DistinctStats);
+			function.SetExecCallback(DistinctExec).SetStatsCallback(DistinctStats);
 		} else {
 			docs.SetDescription("Counts the unique elements of a `list`.")
 			    .AddExample("", "list_unique([1, 1, NULL, -3, 1, 5])");

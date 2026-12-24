@@ -11,6 +11,7 @@ void LoadFunctions(cxx::Extension &extension, cxx::Context &context) {
 	core_functions_v2::RegisterListAggregateFunctions(extension, context.GetFactory());
 	core_functions_v2::RegisterListDistinctFunctions(extension, context.GetFactory());
 	core_functions_v2::RegisterStartsWithFunctions(extension, context.GetFactory());
+	core_functions_v2::RegisterHistogramExactFunctions(extension, context.GetFactory());
 }
 
 } // namespace
