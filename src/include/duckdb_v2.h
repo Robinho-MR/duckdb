@@ -15293,7 +15293,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_memory_reservation_destroy(duckdb_v2_memo
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
- * Allocates a block of at least `size` bytes in the buffer manager of the database of the context, and pins it.
+ * Allocates a block of at least `size` bytes in the buffer manager of the database of the context, and pins it. The
+ * block may be larger than `size`, so that its memory can be reused as it is; `duckdb_v2_buffer_pin_get_data()` reports
+ * the bytes it holds.
  *
  * Use a block, rather than memory of your own with a `duckdb_v2_context_reserve_memory()` reservation, for buffers that
  * may be set aside between uses: an unpinned block can be written to the temporary directory when memory is needed,
