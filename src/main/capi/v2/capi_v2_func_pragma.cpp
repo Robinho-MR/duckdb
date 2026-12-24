@@ -94,6 +94,7 @@ public:
 		}
 
 		CheckNoWildcardSignature(signature, "pragma function");
+		CheckNoTemplateSignature(signature, "pragma function");
 		signature.Verify();
 
 		auto function = info.query_cb ? PragmaFunction::PragmaCall(name, CV2PragmaQuery, signature)

@@ -32,6 +32,7 @@ public:
 			throw InvalidInputException("A macro function cannot have variadic parameters.");
 		}
 		CheckNoWildcardSignature(signature, "macro");
+		CheckNoTemplateSignature(signature, "macro");
 		signature.Verify();
 
 		auto macro = ParseBody();

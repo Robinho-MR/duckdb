@@ -549,12 +549,14 @@ private:
 			if (return_type.id() == LogicalTypeId::INVALID) {
 				throw InvalidInputException("Return type must be set for the function.");
 			}
-			if (!return_type.IsComplete()) {
+			// a template is concrete once a call binds it: the parameters it occurs in determine it
+			if (!IsConcreteExceptTemplates(return_type)) {
 				throw InvalidInputException("Return type must be a fully defined concrete type");
 			}
 		}
 
 		signature.Verify();
+		CheckTemplateSignature(signature);
 		if (!signature.IsVariadic() && arg_properties.size() > signature.GetParameterCount()) {
 			throw InvalidInputException("Argument monotonicity was set for argument %llu, but the function has %llu "
 			                            "parameters",

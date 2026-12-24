@@ -1627,6 +1627,12 @@ auto Factory::CreateWildcardType(LogicalTypeId id) const -> LogicalType {
 	return detail::HandleFactory::Make<LogicalType>(type);
 }
 
+auto Factory::CreateTemplateType(std::string_view name) const -> LogicalType {
+	duckdb_v2_logical_type_handle type = nullptr;
+	CheckedAPICall(duckdb_v2_factory_create_template_type, handle(), name.data(), name.size(), &type);
+	return detail::HandleFactory::Make<LogicalType>(type);
+}
+
 auto Factory::CreateType(LogicalTypeId id, const std::vector<TypeParam> &params) const -> LogicalType {
 	TypeParamArrays split(params);
 	duckdb_v2_logical_type_handle type = nullptr;

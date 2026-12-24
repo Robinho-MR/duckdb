@@ -140,8 +140,11 @@ functions:
       Retrieves the type of the argument at the given index.
 
       The argument of a wildcard parameter (see `[[factory_create_wildcard_type]]`) has the type the wildcard resolved
-      to, e.g. DECIMAL(10,0) for an INTEGER passed to a DECIMAL wildcard. Fails if the index is out of bounds. The
-      returned type is owned by the caller and must be destroyed via `[[logical_type_destroy]]`.
+      to, e.g. DECIMAL(10,0) for an INTEGER passed to a DECIMAL wildcard. The argument of a templated parameter (see
+      `[[factory_create_template_type]]`) has the parameter type with the template replaced by the type the call bound
+      it to, also in the bind callback of an aggregate function, except in the resolve types callback of a scalar
+      function, which sees the arguments as they were passed. Fails if the index is out of bounds. The returned type is
+      owned by the caller and must be destroyed via `[[logical_type_destroy]]`.
     parameters:
       info:
         type: function_bind_info
