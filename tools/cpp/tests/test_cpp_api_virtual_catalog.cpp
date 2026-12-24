@@ -1621,7 +1621,7 @@ TEST_CASE("Stable C++API: virtual catalog query pushdown", "[cpp_api][cpp_api_vc
 // mem_pushed(columns): one row of BIGINT columns x0, x1, ..., with projection pushdown
 static void MemPushedBind(TableFunction::BindInput &input) {
 	auto &factory = input.GetContext().GetFactory();
-	auto columns = input.GetConstantArgument(0).GetInt64();
+	auto columns = input.GetConstantArgument(0).Get<int64_t>();
 	for (int64_t i = 0; i < columns; i++) {
 		input.AddResultColumn("x" + std::to_string(i), factory.ParseType("BIGINT"));
 	}
@@ -1677,6 +1677,6 @@ TEST_CASE("Stable C++API: virtual catalog query pushdown names the columns of th
 		auto result = conn.Execute("SELECT value AS v, value AS V FROM mem.main.numbers");
 		auto chunk = result.FetchChunk();
 		REQUIRE(chunk.GetRowCount() == 1);
-		REQUIRE(chunk.GetVector(1).GetValue(0).GetInt64() == 1);
+		REQUIRE(chunk.GetVector(1).GetValue(0).Get<int64_t>() == 1);
 	}
 }
