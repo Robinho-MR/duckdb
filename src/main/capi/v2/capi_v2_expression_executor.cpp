@@ -507,29 +507,41 @@ DUCKDB_V2_ERROR duckdb_v2_expression_executor_select(duckdb_v2_expression_execut
 		if (count_in == 0) {
 			return;
 		}
-		auto &current = exec.select_rows;
-		if (!current.IsSet() || current.Capacity() < count_in) {
-			current.Initialize(MaxValue<idx_t>(count_in, STANDARD_VECTOR_SIZE));
-		}
 		if (sel_in) {
-			for (idx_t i = 0; i < count_in; i++) {
-				if (sel_in[i] >= rows) {
-					throw InvalidInputException("%s: row %llu of the selection is %llu, but the chunk has %llu rows",
-					                            NAME, i, static_cast<idx_t>(sel_in[i]), rows);
-				}
-				if (i > 0 && sel_in[i] <= sel_in[i - 1]) {
-					throw InvalidInputException("%s: the selection is not increasing at row %llu", NAME, i);
+			// a strictly increasing selection is within the rows if its last row is
+			sel_t not_increasing = 0;
+			for (idx_t i = 1; i < count_in; i++) {
+				not_increasing |= static_cast<sel_t>(sel_in[i] <= sel_in[i - 1]);
+			}
+			if (not_increasing || sel_in[count_in - 1] >= rows) {
+				for (idx_t i = 0; i < count_in; i++) {
+					if (sel_in[i] >= rows) {
+						throw InvalidInputException(
+						    "%s: row %llu of the selection is %llu, but the chunk has %llu rows", NAME, i,
+						    static_cast<idx_t>(sel_in[i]), rows);
+					}
+					if (i > 0 && sel_in[i] <= sel_in[i - 1]) {
+						throw InvalidInputException("%s: the selection is not increasing at row %llu", NAME, i);
+					}
 				}
 			}
-			std::memcpy(current.data(), sel_in, count_in * sizeof(sel_t));
 		}
 		// a subset of the rows is evaluated through a selection, as the engine would otherwise resize the inputs
 		const bool subset = sel_in || count_in < rows;
-		if (!sel_in && subset) {
+		auto &current = exec.select_rows;
+		auto fill_current = [&]() {
+			if (!current.IsSet() || current.Capacity() < count_in) {
+				current.Initialize(MaxValue<idx_t>(count_in, STANDARD_VECTOR_SIZE));
+			}
+			if (sel_in) {
+				std::memcpy(current.data(), sel_in, count_in * sizeof(sel_t));
+				return;
+			}
 			for (idx_t i = 0; i < count_in; i++) {
 				current.set_index(i, i);
 			}
-		}
+		};
+		bool current_filled = false;
 		if (!exec.dictionary_filter_known) {
 			exec.dictionary_filter_known = true;
 			if (exec.referenced.size() == 1) {
@@ -547,7 +559,12 @@ DUCKDB_V2_ERROR duckdb_v2_expression_executor_select(duckdb_v2_expression_execut
 			auto &column = chunk.data[exec.referenced[0]];
 			// the filter caches which dictionary values pass, under the conditions of the storage scans
 			SelectionVector filtered;
-			if (subset) {
+			if (sel_in && sel_in == sel_out) {
+				// the filter reads the rows and writes the passing ones to a buffer of its own
+				filtered.Initialize(sel_out, count_in);
+			} else if (subset) {
+				fill_current();
+				current_filled = true;
 				filtered.Initialize(current);
 			}
 			idx_t count = count_in;
@@ -590,6 +607,9 @@ DUCKDB_V2_ERROR duckdb_v2_expression_executor_select(duckdb_v2_expression_execut
 		}
 		view.SetCardinality(rows);
 		// the rows to evaluate are in their own buffer, so the selected rows are written to sel_out directly
+		if (subset && !current_filled) {
+			fill_current();
+		}
 		SelectionVector selected(sel_out, count_in);
 		const auto count = exec.executor->SelectExpression(view, selected, subset ? &current : nullptr, count_in);
 		if (selected.data() != sel_out) {
