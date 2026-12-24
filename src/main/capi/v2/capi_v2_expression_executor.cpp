@@ -140,9 +140,8 @@ struct CV2ExpressionExecutor {
 	unique_ptr<Expression> dictionary_filter_expression;
 	unique_ptr<ExpressionFilterState> dictionary_filter;
 	bool dictionary_filter_known = false;
-	//! Select only: the selection buffers and the view of the input, kept across calls
+	//! Select only: the selection buffer and the view of the input, kept across calls
 	SelectionVector select_rows;
-	SelectionVector select_result;
 	DataChunk select_view;
 	//! Vectors that hold no data, which the view refers to between calls so that it keeps no input alive
 	DataChunk select_empty;
@@ -571,31 +570,31 @@ DUCKDB_V2_ERROR duckdb_v2_expression_executor_select(duckdb_v2_expression_execut
 			exec.select_empty.InitializeEmpty(exec.input_types);
 			exec.select_view_ready = true;
 		}
+		// only the columns the expression reads are referenced: the others stay empty
 		struct ViewRelease {
 			CV2ExpressionExecutor &exec;
 			~ViewRelease() {
-				for (idx_t i = 0; i < exec.select_view.ColumnCount(); i++) {
-					exec.select_view.data[i].Reference(exec.select_empty.data[i]);
+				for (auto column : exec.referenced) {
+					exec.select_view.data[column].Reference(exec.select_empty.data[column]);
 				}
 			}
 		} release {exec};
-		for (idx_t i = 0; i < view.ColumnCount(); i++) {
-			auto &source = chunk.data[i];
-			const bool read = std::find(exec.referenced.begin(), exec.referenced.end(), i) != exec.referenced.end();
-			if (subset && read && source.GetVectorType() == VectorType::CONSTANT_VECTOR) {
+		for (auto column : exec.referenced) {
+			auto &source = chunk.data[column];
+			if (subset && source.GetVectorType() == VectorType::CONSTANT_VECTOR) {
 				// a constant shares its size with the input: evaluate a copy of its value
-				view.data[i].Reference(source.GetValue(0), count_t(rows));
+				view.data[column].Reference(source.GetValue(0), count_t(rows));
 			} else {
-				view.data[i].Reference(source);
+				view.data[column].Reference(source);
 			}
 		}
 		view.SetCardinality(rows);
-		auto &selected = exec.select_result;
-		if (!selected.IsSet() || selected.Capacity() < count_in) {
-			selected.Initialize(MaxValue<idx_t>(count_in, STANDARD_VECTOR_SIZE));
-		}
+		// the rows to evaluate are in their own buffer, so the selected rows are written to sel_out directly
+		SelectionVector selected(sel_out, count_in);
 		const auto count = exec.executor->SelectExpression(view, selected, subset ? &current : nullptr, count_in);
-		std::memcpy(sel_out, selected.data(), count * sizeof(sel_t));
+		if (selected.data() != sel_out) {
+			std::memcpy(sel_out, selected.data(), count * sizeof(sel_t));
+		}
 		*count_out = count;
 	});
 }
