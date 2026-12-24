@@ -2465,6 +2465,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vector_copy)
 	(duckdb_v2_vector_handle source, const idx_t *rows, idx_t count, duckdb_v2_vector_handle target,
 	 idx_t target_offset, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_factory_create_template_type)
+	(duckdb_v2_factory_handle factory, const char *name, idx_t name_length, duckdb_v2_logical_type_handle *out_type,
+	 duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3552,6 +3555,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_scalar_function_set_lambda_callback = duckdb_v2_scalar_function_set_lambda_callback;
 	result.duckdb_v2_scalar_function_stats_get_lambda_stats = duckdb_v2_scalar_function_stats_get_lambda_stats;
 	result.duckdb_v2_vector_copy = duckdb_v2_vector_copy;
+	result.duckdb_v2_factory_create_template_type = duckdb_v2_factory_create_template_type;
 	return result;
 }
 

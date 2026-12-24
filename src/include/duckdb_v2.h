@@ -5109,8 +5109,11 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_function_bind_get_arg_count(duckdb_v2_fun
  * Retrieves the type of the argument at the given index.
  *
  * The argument of a wildcard parameter (see `duckdb_v2_factory_create_wildcard_type()`) has the type the wildcard
- * resolved to, e.g. DECIMAL(10,0) for an INTEGER passed to a DECIMAL wildcard. Fails if the index is out of bounds. The
- * returned type is owned by the caller and must be destroyed via `duckdb_v2_logical_type_destroy()`.
+ * resolved to, e.g. DECIMAL(10,0) for an INTEGER passed to a DECIMAL wildcard. The argument of a templated parameter
+ * (see `duckdb_v2_factory_create_template_type()`) has the parameter type with the template replaced by the type the
+ * call bound it to, also in the bind callback of an aggregate function, except in the resolve types callback of a
+ * scalar function, which sees the arguments as they were passed. Fails if the index is out of bounds. The returned type
+ * is owned by the caller and must be destroyed via `duckdb_v2_logical_type_destroy()`.
  *
  * history:
  * - unstable: v2.0.0
@@ -5394,9 +5397,10 @@ typedef struct _duckdb_v2_function_signature {
  * kinds can be added in any order. A default value makes the parameter optional; `*args` and `**kwargs` cannot have
  * one.
  *
- * A wildcard parameter cannot have a default value, and only scalar and aggregate functions take wildcards.
- * Registration fails when two parameters share a name, when the signature has more than one `*args` or `**kwargs`
- * parameter, or when a standard parameter without a default value follows one with a default value.
+ * A wildcard parameter, or a parameter that uses a template of `duckdb_v2_factory_create_template_type()`, cannot have
+ * a default value, and only scalar and aggregate functions take wildcards and templates. Registration fails when two
+ * parameters share a name, when the signature has more than one `*args` or `**kwargs` parameter, or when a standard
+ * parameter without a default value follows one with a default value.
  *
  * history:
  * - unstable: v2.0.0
@@ -5405,8 +5409,9 @@ typedef struct _duckdb_v2_function_signature {
  * @param name The parameter name. Borrowed and copied.
  * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
  * NULL only when this is 0.
- * @param type The parameter type. ANY accepts an argument of any type without casting it, and a wildcard of
- * `duckdb_v2_factory_create_wildcard_type()` an argument of any type of its kind. Borrowed and copied.
+ * @param type The parameter type. ANY accepts an argument of any type without casting it, a wildcard of
+ * `duckdb_v2_factory_create_wildcard_type()` an argument of any type of its kind, and a template of
+ * `duckdb_v2_factory_create_template_type()` the type the call binds it to. Borrowed and copied.
  * @param value Optional default value, borrowed and copied. Will be cast to the parameter type.
  * @param kind How a caller passes the argument for the parameter.
  * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
@@ -5424,8 +5429,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_function_signature_add_parameter(
  *
  * Sets the signature's return type. The type is borrowed and copied. Calling this again overwrites the previous return
  * type. An INVALID type is rejected with ERROR_INPUT_INVALID. Whether a concrete return type is required, and whether
- * ANY or a wildcard of `duckdb_v2_factory_create_wildcard_type()` is accepted, depends on the function family and is
- * enforced when the signature is registered with a builder.
+ * ANY, a wildcard of `duckdb_v2_factory_create_wildcard_type()` or a template of
+ * `duckdb_v2_factory_create_template_type()` is accepted, depends on the function family and is enforced when the
+ * signature is registered with a builder.
  *
  * history:
  * - unstable: v2.0.0
@@ -15720,6 +15726,9 @@ typedef enum DUCKDB_V2_LOGICAL_TYPE_ID {
 	//! ANY — used for functions that accept any type.
 	DUCKDB_V2_LOGICAL_TYPE_ID_ANY = 3,
 
+	//! A template parameter type of a function signature, created via factory_create_template_type.
+	DUCKDB_V2_LOGICAL_TYPE_ID_TEMPLATE = 5,
+
 	//! A type carried as a value (type parameters). Values of this type are built via value_create_type.
 	DUCKDB_V2_LOGICAL_TYPE_ID_TYPE = 6,
 	DUCKDB_V2_LOGICAL_TYPE_ID_BOOLEAN = 10,
@@ -15905,6 +15914,54 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_factory_create_type_from_id(
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_factory_create_wildcard_type(duckdb_v2_factory_handle factory,
                                                                     DUCKDB_V2_LOGICAL_TYPE_ID type_id,
+                                                                    duckdb_v2_logical_type_handle *out_type,
+                                                                    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Creates a template type: a placeholder in the signature of a scalar or aggregate function that a call binds to a
+ * concrete type, as the templates of the engine's own functions do, e.g. `list_contains(LIST(T), T)`.
+ *
+ * A template stands for one type per call. Every parameter that uses it determines it from its argument: a bare
+ * template takes the argument's type, and a template nested in a LIST, ARRAY, MAP or TUPLE parameter takes the type at
+ * the same place in the argument, where an ARRAY argument counts as a LIST and a LIST as an ARRAY. The types a template
+ * is inferred to be across its occurrences, in the order of the arguments, are promoted to their implicit common type,
+ * the type a list literal of their values would take. The arguments are then cast to the parameter types with the
+ * template replaced, which the optimizer sees like any implicit cast, and the return type gets the same replacement.
+ * The callbacks only ever see the replaced types: the bind, stats, update and exec callbacks, and the return type the
+ * resolve types callback starts from. The resolve types callback still sees the arguments before the cast, as for any
+ * parameter.
+ *
+ * When the types of the occurrences have no common type, or a template of the return type is not determined by any
+ * argument the call passes (e.g. a `*args` parameter that receives none), the overload does not match, and the bind
+ * fails with a binder error (ERROR_QUERY_BINDER) that names the template, unless another overload matches. A concrete
+ * overload is preferred over a templated one. Templates with the same name are the same template within one signature;
+ * names are compared case-insensitively.
+ *
+ * A template is only a parameter type or the return type of a scalar or aggregate function. Registering a function
+ * fails with ERROR_INPUT_INVALID when a template of its return type occurs in no parameter, when a parameter nests a
+ * template in another type than a LIST, ARRAY, MAP or TUPLE, or when a templated parameter has a default value.
+ * Everything else that takes a type rejects a template with ERROR_INPUT_INVALID, as it rejects a wildcard of
+ * `duckdb_v2_factory_create_wildcard_type()`. A template has no parameters: `duckdb_v2_logical_type_get_param_count()`
+ * reports 0, and `duckdb_v2_logical_type_to_text()` renders its name.
+ *
+ * Returns ERROR_INPUT_INVALID for an empty name. The returned logical type is caller-owned and must be destroyed via
+ * logical_type_destroy.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param factory The factory to create the type in.
+ * @param name The name of the template, e.g. `T`. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param out_type Receives the new logical type handle.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via error_info_destroy.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_factory_create_template_type(duckdb_v2_factory_handle factory, const char *name,
+                                                                    idx_t name_length,
                                                                     duckdb_v2_logical_type_handle *out_type,
                                                                     duckdb_v2_error_info_handle *err);
 #endif

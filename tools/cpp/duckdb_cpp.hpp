@@ -630,6 +630,13 @@ public:
 	/// @throws InvalidInputException For any other id.
 	auto CreateWildcardType(LogicalTypeId id) const -> LogicalType;
 
+	/// A template type, e.g. `T`: a placeholder in the parameter and return types of a scalar or aggregate function
+	/// that each call binds to the common type of the arguments it occurs in, casting them to it. The callbacks only
+	/// see the bound types. Unstable API.
+	/// @param name The name of the template; templates of the same name are the same within one signature.
+	/// @throws InvalidInputException For an empty name.
+	auto CreateTemplateType(std::string_view name) const -> LogicalType;
+
 	/// Starts composing a type step by step.
 	/// @return A `TypeBuilder` over this factory, for composing a nested type without assembling the parameter vector
 	/// by hand.
@@ -1870,6 +1877,7 @@ enum class LogicalTypeId : uint32_t {
 	SQLNULL = 1,
 	UNKNOWN = 2,
 	ANY = 3,
+	TEMPLATE = 5,
 	TYPE = 6,
 	BOOLEAN = 10,
 	TINYINT = 11,

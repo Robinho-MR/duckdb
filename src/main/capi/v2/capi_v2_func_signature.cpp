@@ -40,6 +40,10 @@ duckdb_v2_function_signature_add_parameter(duckdb_v2_function_signature_handle s
 			throw duckdb::InvalidInputException("A parameter of the wildcard type %s cannot have a default value",
 			                                    param_type->ToString());
 		}
+		if (default_value && param_type->IsTemplated()) {
+			throw duckdb::InvalidInputException("A parameter of the templated type %s cannot have a default value",
+			                                    param_type->ToString());
+		}
 		// parameters of different kinds can be added in any order, the signature orders them by kind
 		duckdb::CAPIFunctionSignature::AddParameter(
 		    signature,
