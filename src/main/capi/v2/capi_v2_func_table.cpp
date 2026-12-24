@@ -753,6 +753,7 @@ private:
 	//! The function running the callbacks of the configuration, short of its function info
 	TableFunction CreateFunction(FunctionSignature function_signature) const {
 		CheckNoWildcardSignature(function_signature, "table function");
+		CheckNoTemplateSignature(function_signature, "table function");
 		function_signature.Verify();
 		RejectLambdaParameters(function_signature, "table function");
 

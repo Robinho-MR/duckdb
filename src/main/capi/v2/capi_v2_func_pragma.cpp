@@ -95,6 +95,7 @@ public:
 		}
 
 		CheckNoWildcardSignature(signature, "pragma function");
+		CheckNoTemplateSignature(signature, "pragma function");
 		signature.Verify();
 		RejectLambdaParameters(signature, "pragma function");
 

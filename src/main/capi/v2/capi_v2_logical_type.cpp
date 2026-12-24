@@ -70,13 +70,14 @@ bool IsPrimitiveCreatable(LogicalTypeId id) {
 
 // Ids that never name a constructible type, with or without parameters:
 // the zero sentinel plus the ids that only exist inside the planner / UDF
-// binding paths. TYPE is reachable only through create_type_from_text.
+// binding paths. TYPE is reachable only through create_type_from_text, TEMPLATE only through create_template_type.
 bool IsNonConstructible(LogicalTypeId id) {
 	switch (id) {
 	case LogicalTypeId::INVALID:
 	case LogicalTypeId::SQLNULL:
 	case LogicalTypeId::UNKNOWN:
 	case LogicalTypeId::TYPE:
+	case LogicalTypeId::TEMPLATE:
 		return true;
 	default:
 		return false;
@@ -250,7 +251,7 @@ bool IsWildcardType(const LogicalType &type) {
 	}
 }
 
-void CheckNoWildcardType(const LogicalType &type, const char *what, bool allow_any) {
+void CheckNoWildcardType(const LogicalType &type, const char *what, bool allow_any, bool allow_template) {
 	if (TypeVisitor::Contains(type, LogicalTypeId::LAMBDA)) {
 		throw InvalidInputException("%s cannot be %s: LAMBDA is only the type of a scalar function's lambda parameter",
 		                            what, type.ToString());
@@ -261,6 +262,11 @@ void CheckNoWildcardType(const LogicalType &type, const char *what, bool allow_a
 	if (TypeVisitor::Contains(type, [](const LogicalType &child) { return IsWildcardType(child); })) {
 		throw InvalidInputException("%s cannot be the wildcard type %s: a wildcard is only a function parameter type, "
 		                            "or a return type that the function resolves",
+		                            what, type.ToString());
+	}
+	if (!allow_template && type.IsTemplated()) {
+		throw InvalidInputException("%s cannot be %s: a template is only a parameter or return type of a scalar or "
+		                            "aggregate function",
 		                            what, type.ToString());
 	}
 }
@@ -280,6 +286,111 @@ void CheckNoWildcardSignature(const FunctionSignature &signature, const char *fu
 		                            "do",
 		                            function_kind);
 	}
+}
+
+void CheckNoTemplateSignature(const FunctionSignature &signature, const char *function_kind) {
+	bool templated = signature.GetReturnType().IsTemplated();
+	for (auto &parameter : signature.GetParameters()) {
+		templated = templated || parameter.GetType().IsTemplated();
+	}
+	if (templated) {
+		throw InvalidInputException("A %s cannot take or return a template type: only scalar and aggregate functions "
+		                            "do",
+		                            function_kind);
+	}
+}
+
+//! Adds the names of the templates the type holds, compared case-insensitively as the binder does
+static void CollectTemplateNames(const LogicalType &type, case_insensitive_set_t &names) {
+	TypeVisitor::Contains(type, [&](const LogicalType &child) {
+		if (child.id() == LogicalTypeId::TEMPLATE) {
+			names.insert(TemplateType::GetName(child));
+		}
+		return false;
+	});
+}
+
+//! Whether the binder infers every template of a parameter type from its argument: it looks through LIST, ARRAY, MAP
+//! and TUPLE only
+static bool TemplatesAreInferable(const LogicalType &type) {
+	if (!type.IsTemplated()) {
+		return true;
+	}
+	if (type.HasAlias() || type.HasExtensionInfo()) {
+		return false;
+	}
+	switch (type.id()) {
+	case LogicalTypeId::TEMPLATE:
+		return true;
+	case LogicalTypeId::LIST:
+		return TemplatesAreInferable(ListType::GetChildType(type));
+	case LogicalTypeId::ARRAY:
+		return TemplatesAreInferable(ArrayType::GetChildType(type));
+	case LogicalTypeId::MAP:
+		return TemplatesAreInferable(MapType::KeyType(type)) && TemplatesAreInferable(MapType::ValueType(type));
+	case LogicalTypeId::TUPLE:
+		for (auto &child : StructType::GetChildTypes(type)) {
+			if (!TemplatesAreInferable(child.second)) {
+				return false;
+			}
+		}
+		return true;
+	default:
+		return false;
+	}
+}
+
+void CheckTemplateSignature(const FunctionSignature &signature) {
+	case_insensitive_set_t determined;
+	for (auto &parameter : signature.GetParameters()) {
+		auto &type = parameter.GetType();
+		if (!type.IsTemplated()) {
+			continue;
+		}
+		if (!TemplatesAreInferable(type)) {
+			throw InvalidInputException("Parameter %s has the type %s, which nests a template in another type than a "
+			                            "LIST, ARRAY, MAP or TUPLE: a call cannot determine it",
+			                            parameter.GetName(), type.ToString());
+		}
+		if (parameter.HasDefaultValue()) {
+			throw InvalidInputException("Parameter %s of the templated type %s cannot have a default value",
+			                            parameter.GetName(), type.ToString());
+		}
+		CollectTemplateNames(type, determined);
+	}
+	case_insensitive_set_t returned;
+	CollectTemplateNames(signature.GetReturnType(), returned);
+	for (auto &name : returned) {
+		if (determined.find(name) == determined.end()) {
+			throw InvalidInputException("The return type %s uses the template type '%s', which no parameter "
+			                            "determines",
+			                            signature.GetReturnType().ToString(), name);
+		}
+	}
+}
+
+bool IsConcreteExceptTemplates(const LogicalType &type) {
+	auto replaced = TypeVisitor::VisitReplace(type, [](const LogicalType &child) {
+		return child.id() == LogicalTypeId::TEMPLATE ? LogicalType::INTEGER : child;
+	});
+	return IsDataType(replaced);
+}
+
+const LogicalType &GetDeclaredArgumentType(const BoundSimpleFunction &function, const FunctionSignature &signature,
+                                           idx_t index) {
+	const auto positional_arguments = function.GetPositionalArgumentCount();
+	if (index < signature.GetPositionalParameterCount()) {
+		return signature.GetParameter(index).GetType();
+	}
+	if (index < positional_arguments) {
+		return signature.GetArgs()->GetType();
+	}
+	auto &name = function.GetNamedArguments()[index - positional_arguments];
+	auto parameter = signature.GetParameterIndexByName(name);
+	if (parameter.IsValid()) {
+		return signature.GetParameter(parameter.GetIndex()).GetType();
+	}
+	return signature.GetKwargs()->GetType();
 }
 
 vector<bool> ResolveWildcardParameters(const Identifier &function_name, vector<LogicalType> &parameter_types,
@@ -420,6 +531,22 @@ DUCKDB_V2_ERROR duckdb_v2_factory_create_wildcard_type(duckdb_v2_factory_handle 
 			    static_cast<int>(type_id));
 		}
 		*out_type = Convert(std::move(wildcard));
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_factory_create_template_type(duckdb_v2_factory_handle factory, const char *name,
+                                                       idx_t name_length, duckdb_v2_logical_type_handle *out_type,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(factory);
+	DUCKDB_CHECK_STR_ARG(name, name_length);
+	DUCKDB_CHECK_ARG(out_type);
+	*out_type = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto template_name = ConvertIdentifierName(name, name_length);
+		if (template_name.empty()) {
+			throw duckdb::InvalidInputException("duckdb_v2_factory_create_template_type: the name cannot be empty");
+		}
+		*out_type = Convert(duckdb::LogicalType::TEMPLATE(duckdb::string(template_name)));
 	});
 }
 
