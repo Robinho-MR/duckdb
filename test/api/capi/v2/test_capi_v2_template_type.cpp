@@ -20,12 +20,12 @@ duckdb_v2_logical_type_handle MakeTemplate(duckdb_v2_factory_handle factory, std
 	return type;
 }
 
-duckdb_v2_logical_type_handle MakeListOf(duckdb_v2_factory_handle factory, duckdb_v2_logical_type_handle child) {
+duckdb_v2_logical_type_handle TemplateListOf(duckdb_v2_factory_handle factory, duckdb_v2_logical_type_handle child) {
 	return MakeType(factory, "list", nullptr, {MakeTypeValue(factory, child)});
 }
 
 // The type of a result column, rendered as SQL text
-std::string ColumnTypeText(duckdb_v2_result_handle result, idx_t index) {
+std::string TemplateColumnTypeText(duckdb_v2_result_handle result, idx_t index) {
 	duckdb_v2_schema_handle schema = nullptr;
 	REQUIRE(duckdb_v2_result_get_schema(result, &schema, nullptr) == DUCKDB_V2_ERROR_NONE);
 	const char *name = nullptr;
@@ -38,11 +38,11 @@ std::string ColumnTypeText(duckdb_v2_result_handle result, idx_t index) {
 }
 
 // The argument types the bind callback of the last call saw
-std::vector<std::string> bound_types;
+std::vector<std::string> template_bound_types;
 
-void RecordBind(duckdb_v2_function_bind_info_handle info, duckdb_v2_scalar_function_bind_info_handle,
-                duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
-	bound_types.clear();
+void TemplateRecordBind(duckdb_v2_function_bind_info_handle info, duckdb_v2_scalar_function_bind_info_handle,
+                        duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
+	template_bound_types.clear();
 	idx_t fixed = 0;
 	idx_t variadic = 0;
 	if (duckdb_v2_function_bind_get_arg_count(info, &fixed, &variadic, nullptr, nullptr, err) != DUCKDB_V2_ERROR_NONE) {
@@ -53,14 +53,14 @@ void RecordBind(duckdb_v2_function_bind_info_handle info, duckdb_v2_scalar_funct
 		if (duckdb_v2_function_bind_get_arg_type(info, i, &type, err) != DUCKDB_V2_ERROR_NONE) {
 			return;
 		}
-		bound_types.push_back(Render(type));
+		template_bound_types.push_back(Render(type));
 		duckdb_v2_logical_type_destroy(&type);
 	}
 }
 
 // Writes NULL rows: the tests read the result types, not the values
-void NullExec(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_context_handle,
-              duckdb_v2_error_info_handle *err) {
+void TemplateNullExec(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_context_handle,
+                      duckdb_v2_error_info_handle *err) {
 	duckdb_v2_vector_handle result = nullptr;
 	if (duckdb_v2_scalar_function_exec_get_result(info, &result, err) != DUCKDB_V2_ERROR_NONE) {
 		return;
@@ -91,13 +91,13 @@ duckdb_v2_scalar_function_handle MakeScalar(duckdb_v2_connection_handle conn, st
 		            DUCKDB_V2_FUNCTION_PARAMETER_KIND_STANDARD, nullptr) == DUCKDB_V2_ERROR_NONE);
 	}
 	REQUIRE(duckdb_v2_function_signature_set_return_type(sig, return_type, nullptr) == DUCKDB_V2_ERROR_NONE);
-	REQUIRE(duckdb_v2_scalar_function_set_bind_callback(function, RecordBind, nullptr) == DUCKDB_V2_ERROR_NONE);
-	REQUIRE(duckdb_v2_scalar_function_set_exec_callback(function, NullExec, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_bind_callback(function, TemplateRecordBind, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_exec_callback(function, TemplateNullExec, nullptr) == DUCKDB_V2_ERROR_NONE);
 	return function;
 }
 
 // The text of the error a statement fails to bind with
-std::string BindErrorText(duckdb_v2_connection_handle conn, std::string_view sql, DUCKDB_V2_ERROR &rc) {
+std::string TemplateBindErrorText(duckdb_v2_connection_handle conn, std::string_view sql, DUCKDB_V2_ERROR &rc) {
 	duckdb_v2_error_info_handle err = nullptr;
 	QueryResult result;
 	rc = Query(conn, sql, &result, &err);
@@ -133,7 +133,7 @@ TEST_CASE("V2 template type: construction and inspection", "[capi_v2][template_t
 	REQUIRE(value == nullptr);
 
 	// a template nests in a type parameter
-	auto list = MakeListOf(fx.factory, t);
+	auto list = TemplateListOf(fx.factory, t);
 	REQUIRE(Render(list) == "T[]");
 	duckdb_v2_logical_type_destroy(&list);
 
@@ -154,7 +154,7 @@ TEST_CASE("V2 template type: construction and inspection", "[capi_v2][template_t
 TEST_CASE("V2 template type: rejected wherever data or a concrete type is made", "[capi_v2][template_type]") {
 	EnvFixture fx;
 	auto t = MakeTemplate(fx.factory, "T");
-	auto list = MakeListOf(fx.factory, t);
+	auto list = TemplateListOf(fx.factory, t);
 	auto integer = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
 
 	for (auto type : {t, list}) {
@@ -213,7 +213,7 @@ TEST_CASE("V2 template type: rejected wherever data or a concrete type is made",
 TEST_CASE("V2 template type: a scalar call binds the template to the common type", "[capi_v2][template_type]") {
 	EnvFixture fx;
 	auto t = MakeTemplate(fx.factory, "T");
-	auto list = MakeListOf(fx.factory, t);
+	auto list = TemplateListOf(fx.factory, t);
 	auto function = MakeScalar(fx.conn, "tmpl_with", {t, list}, list);
 	REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
 	duckdb_v2_scalar_function_destroy(&function);
@@ -223,22 +223,22 @@ TEST_CASE("V2 template type: a scalar call binds the template to the common type
 	{
 		QueryResult result;
 		REQUIRE(Query(fx.conn, "SELECT tmpl_with(1::INTEGER, [2.5::DECIMAL(3,1)])", &result) == DUCKDB_V2_ERROR_NONE);
-		REQUIRE(ColumnTypeText(result, 0) == "DECIMAL(11,1)[]");
+		REQUIRE(TemplateColumnTypeText(result, 0) == "DECIMAL(11,1)[]");
 	}
-	REQUIRE(bound_types == std::vector<std::string> {"DECIMAL(11,1)", "DECIMAL(11,1)[]"});
+	REQUIRE(template_bound_types == std::vector<std::string> {"DECIMAL(11,1)", "DECIMAL(11,1)[]"});
 
 	// an ARRAY reaches the LIST(T) parameter as a LIST
 	{
 		QueryResult result;
 		REQUIRE(Query(fx.conn, "SELECT tmpl_with(1::SMALLINT, [1, 2]::INTEGER[2])", &result) == DUCKDB_V2_ERROR_NONE);
-		REQUIRE(ColumnTypeText(result, 0) == "INTEGER[]");
+		REQUIRE(TemplateColumnTypeText(result, 0) == "INTEGER[]");
 	}
-	REQUIRE(bound_types == std::vector<std::string> {"INTEGER", "INTEGER[]"});
+	REQUIRE(template_bound_types == std::vector<std::string> {"INTEGER", "INTEGER[]"});
 	REQUIRE(RunSql(fx.conn, "SELECT tmpl_with(i, [i, 2]) FROM range(3) t(i)") == DUCKDB_V2_ERROR_NONE);
 
 	// the occurrences have no common type
 	DUCKDB_V2_ERROR rc = DUCKDB_V2_ERROR_NONE;
-	auto text = BindErrorText(fx.conn, "SELECT tmpl_with([1]::INTEGER[], [1]::INTEGER[])", rc);
+	auto text = TemplateBindErrorText(fx.conn, "SELECT tmpl_with([1]::INTEGER[], [1]::INTEGER[])", rc);
 	REQUIRE(rc == DUCKDB_V2_ERROR_QUERY_BINDER);
 	REQUIRE_THAT(text, Catch::Contains("Cannot deduce template type 'T', it was inferred to be:"));
 	REQUIRE_THAT(text, Catch::Contains("- 'INTEGER[]', from first occurrence"));
