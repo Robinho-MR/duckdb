@@ -2087,18 +2087,16 @@ auto ManagedBuffer::Resize(const Context &context, idx_t size) -> uint8_t * {
 	if (pin && size <= capacity) {
 		return data;
 	}
-	// an unpinned buffer is allocated fresh rather than read back, as its contents are discarded anyway
-	idx_t new_capacity = 1;
-	while (new_capacity < size) {
-		new_capacity <<= 1;
-	}
+	// a pinned buffer at least doubles, so that growing is amortized; an unpinned one is allocated fresh rather than
+	// read back, as its contents are discarded anyway
+	const auto request = pin ? std::max(size, capacity * 2) : size;
 	// released before allocating, so the old and the new block are not counted at once
 	Reset();
-	auto allocation = context.AllocateBuffer(tag, new_capacity);
+	auto allocation = context.AllocateBuffer(tag, request);
 	block = std::unique_ptr<BufferBlock>(new BufferBlock(std::move(allocation.block)));
 	pin = std::unique_ptr<BufferPin>(new BufferPin(std::move(allocation.pin)));
 	data = pin->Data();
-	capacity = new_capacity;
+	capacity = pin->Size();
 	return data;
 }
 
