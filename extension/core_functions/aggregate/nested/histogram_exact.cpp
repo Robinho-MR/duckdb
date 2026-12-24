@@ -125,7 +125,7 @@ constexpr uint64_t SIGN_64 = uint64_t(1) << 63;
 constexpr uint32_t SIGN_32 = uint32_t(1) << 31;
 
 //! A fixed-size value as a key whose unsigned order is the SQL order of the values: every NaN is one value after all
-//! numbers, and -0.0 is 0.0. The key gives the value back through `FixedValue`.
+//! numbers, and -0.0 is 0.0.
 uint64_t FixedKey(const KeyFormat &format, const char *value) {
 	switch (format.kind) {
 	case KeyKind::SIGNED: {
@@ -187,49 +187,6 @@ uint64_t FixedKey(const KeyFormat &format, const char *value) {
 	}
 }
 
-//! Writes the value of a key of `FixedKey` to `out`
-void FixedValue(const KeyFormat &format, uint64_t key, char *out) {
-	switch (format.kind) {
-	case KeyKind::SIGNED: {
-		const auto number = static_cast<int64_t>(key ^ SIGN_64);
-		switch (format.width) {
-		case 1: {
-			const auto v = static_cast<int8_t>(number);
-			std::memcpy(out, &v, sizeof(v));
-			return;
-		}
-		case 2: {
-			const auto v = static_cast<int16_t>(number);
-			std::memcpy(out, &v, sizeof(v));
-			return;
-		}
-		case 4: {
-			const auto v = static_cast<int32_t>(number);
-			std::memcpy(out, &v, sizeof(v));
-			return;
-		}
-		default:
-			std::memcpy(out, &number, sizeof(number));
-			return;
-		}
-	}
-	case KeyKind::UNSIGNED:
-		std::memcpy(out, &key, format.width);
-		return;
-	case KeyKind::FLOAT: {
-		const auto key_bits = static_cast<uint32_t>(key);
-		const uint32_t bits = (key_bits & SIGN_32) ? (key_bits ^ SIGN_32) : ~key_bits;
-		std::memcpy(out, &bits, sizeof(bits));
-		return;
-	}
-	default: {
-		const uint64_t bits = (key & SIGN_64) ? (key ^ SIGN_64) : ~key;
-		std::memcpy(out, &bits, sizeof(bits));
-		return;
-	}
-	}
-}
-
 idx_t FixedSize(const KeyFormat &format) {
 	switch (format.kind) {
 	case KeyKind::FLOAT:
@@ -271,7 +228,14 @@ public:
 
 	//! The key of a fixed-size value
 	uint64_t Fixed(idx_t row) const {
-		return FixedKey(format, view.Data<char>() + view.SelAt(row) * FixedSize(format));
+		return FixedKey(format, FixedData(row));
+	}
+
+	//! The bytes of a fixed-size value, zero-extended
+	uint64_t FixedBits(idx_t row) const {
+		uint64_t bits = 0;
+		std::memcpy(&bits, FixedData(row), FixedSize(format));
+		return bits;
 	}
 
 	//! The key of a string, or the sort or value key of any other value, valid until the next call
@@ -303,6 +267,10 @@ public:
 	}
 
 private:
+	const char *FixedData(idx_t row) const {
+		return view.Data<char>() + view.SelAt(row) * FixedSize(format);
+	}
+
 	const Value &Current(idx_t row) {
 		if (!value || value_row != row) {
 			value.emplace(vector.GetValue(row));
@@ -339,6 +307,8 @@ struct HistogramState {
 	idx_t bin_count;
 	//! The keys of fixed-size bins
 	uint64_t *fixed_keys;
+	//! The bytes of fixed-size bins, as `KeyReader::FixedBits` reads them: -0.0 and 0.0 have one key, not one value
+	uint64_t *fixed_bits;
 	//! The keys of the other bins
 	KeyBytes *byte_keys;
 	//! bin_count + 1 counts: the last one counts the values that match no bin
@@ -610,7 +580,7 @@ void HistogramSize(AggregateFunction::SizeInput &input) {
 void HistogramInit(AggregateFunction::InitInput &input) {
 	auto states = input.GetStates();
 	for (idx_t i = 0; i < input.GetStateCount(); i++) {
-		new (states[i]) HistogramState {false, 0, nullptr, nullptr, nullptr, nullptr};
+		new (states[i]) HistogramState {false, 0, nullptr, nullptr, nullptr, nullptr, nullptr};
 	}
 }
 
@@ -649,13 +619,25 @@ private:
 	void InitializeFixed(HistogramState &state, const list_entry_t &entry, Arena &arena) {
 		fixed.clear();
 		for (idx_t i = 0; i < entry.length; i++) {
-			fixed.push_back(keys->Fixed(entry.offset + i));
+			fixed.emplace_back(keys->Fixed(entry.offset + i), keys->FixedBits(entry.offset + i));
 		}
-		std::sort(fixed.begin(), fixed.end());
-		fixed.erase(std::unique(fixed.begin(), fixed.end()), fixed.end());
+		// equal keys keep the first bin in list order
+		std::stable_sort(fixed.begin(), fixed.end(),
+		                 [](const std::pair<uint64_t, uint64_t> &a, const std::pair<uint64_t, uint64_t> &b) {
+			                 return a.first < b.first;
+		                 });
+		fixed.erase(std::unique(fixed.begin(), fixed.end(),
+		                        [](const std::pair<uint64_t, uint64_t> &a, const std::pair<uint64_t, uint64_t> &b) {
+			                        return a.first == b.first;
+		                        }),
+		            fixed.end());
 		state.bin_count = fixed.size();
 		state.fixed_keys = AllocateArray<uint64_t>(arena, fixed.size());
-		std::copy(fixed.begin(), fixed.end(), state.fixed_keys);
+		state.fixed_bits = AllocateArray<uint64_t>(arena, fixed.size());
+		for (idx_t i = 0; i < fixed.size(); i++) {
+			state.fixed_keys[i] = fixed[i].first;
+			state.fixed_bits[i] = fixed[i].second;
+		}
 	}
 
 	void InitializeBytes(const KeyFormat &format, HistogramState &state, const list_entry_t &entry, Arena &arena) {
@@ -686,7 +668,7 @@ private:
 	VectorView view {};
 	std::optional<Vector> elements;
 	std::optional<KeyReader> keys;
-	std::vector<uint64_t> fixed;
+	std::vector<std::pair<uint64_t, uint64_t>> fixed;
 	std::vector<std::string> bytes;
 	std::vector<idx_t> order;
 };
@@ -765,6 +747,8 @@ void HistogramCombine(AggregateFunction::CombineInput &input) {
 			if (fixed) {
 				target.fixed_keys = AllocateArray<uint64_t>(*arena, source.bin_count);
 				std::copy(source.fixed_keys, source.fixed_keys + source.bin_count, target.fixed_keys);
+				target.fixed_bits = AllocateArray<uint64_t>(*arena, source.bin_count);
+				std::copy(source.fixed_bits, source.fixed_bits + source.bin_count, target.fixed_bits);
 			} else {
 				target.byte_keys = AllocateArray<KeyBytes>(*arena, source.bin_count);
 				for (idx_t bin = 0; bin < source.bin_count; bin++) {
@@ -854,7 +838,7 @@ void HistogramFinalize(AggregateFunction::FinalizeInput &input) {
 			case KeyKind::UNSIGNED:
 			case KeyKind::FLOAT:
 			case KeyKind::DOUBLE:
-				FixedValue(format, state.fixed_keys[bin], fixed_data + current * fixed_size);
+				std::memcpy(fixed_data + current * fixed_size, &state.fixed_bits[bin], fixed_size);
 				break;
 			case KeyKind::STRING: {
 				if (!heap) {
