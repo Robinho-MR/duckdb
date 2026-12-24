@@ -138,13 +138,21 @@ DUCKDB_V2_ERROR duckdb_v2_data_chunk_slice(duckdb_v2_data_chunk_handle chunk, co
 			                                    count, size);
 		}
 		duckdb::SelectionVector selection(count);
+		auto selection_data = selection.data();
+		duckdb_v2_sel_t max_row = 0;
 		for (idx_t i = 0; i < count; i++) {
-			if (sel[i] >= size) {
-				throw duckdb::InvalidInputException(
-				    "duckdb_v2_data_chunk_slice: row %llu of the selection is %llu, but the chunk has %llu rows", i,
-				    static_cast<idx_t>(sel[i]), size);
+			const auto row = sel[i];
+			selection_data[i] = row;
+			max_row = row > max_row ? row : max_row;
+		}
+		if (count > 0 && max_row >= size) {
+			for (idx_t i = 0; i < count; i++) {
+				if (sel[i] >= size) {
+					throw duckdb::InvalidInputException(
+					    "duckdb_v2_data_chunk_slice: row %llu of the selection is %llu, but the chunk has %llu rows", i,
+					    static_cast<idx_t>(sel[i]), size);
+				}
 			}
-			selection.set_index(i, sel[i]);
 		}
 		target.Slice(selection, count);
 	});

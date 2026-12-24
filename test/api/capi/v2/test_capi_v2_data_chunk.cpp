@@ -1501,6 +1501,46 @@ TEST_CASE("V2: data_chunk_slice keeps the selected rows of every vector", "[capi
 	duckdb_v2_result_destroy(&result);
 }
 
+TEST_CASE("V2: data_chunk_slice checks every row of a full selection", "[capi_v2][data_chunk]") {
+	EnvFixture fx;
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(Query(fx.conn, "SELECT i, 'v' || i AS s FROM range(2048) t(i)", &result) == DUCKDB_V2_ERROR_NONE);
+	auto chunk = StepChunk(result);
+	REQUIRE(chunk != nullptr);
+	const auto before = SliceRows(chunk);
+	REQUIRE(before.size() == 2048);
+	auto error_text = [&](const std::vector<duckdb_v2_sel_t> &bad) {
+		duckdb_v2_error_info_handle err = nullptr;
+		REQUIRE(duckdb_v2_data_chunk_slice(chunk, bad.data(), bad.size(), &err) == DUCKDB_V2_ERROR_INPUT_INVALID);
+		const char *text = nullptr;
+		idx_t length = 0;
+		REQUIRE(duckdb_v2_error_info_get_text(err, &text, &length) == DUCKDB_V2_ERROR_NONE);
+		std::string message(text, length);
+		duckdb_v2_error_info_destroy(&err);
+		return message;
+	};
+	std::vector<duckdb_v2_sel_t> reversed(2048);
+	for (idx_t i = 0; i < reversed.size(); i++) {
+		reversed[i] = static_cast<duckdb_v2_sel_t>(reversed.size() - 1 - i);
+	}
+	// the first row past the end is reported, and the chunk is left as it was
+	auto last = reversed;
+	last[2047] = 2048;
+	REQUIRE_THAT(error_text(last), Catch::Matchers::Contains("duckdb_v2_data_chunk_slice: row 2047 of the selection "
+	                                                         "is 2048, but the chunk has 2048 rows"));
+	auto two = reversed;
+	two[700] = 9000;
+	two[1500] = 2049;
+	REQUIRE_THAT(error_text(two), Catch::Matchers::Contains("duckdb_v2_data_chunk_slice: row 700 of the selection "
+	                                                        "is 9000, but the chunk has 2048 rows"));
+	REQUIRE(SliceRows(chunk) == before);
+
+	REQUIRE(duckdb_v2_data_chunk_slice(chunk, reversed.data(), reversed.size(), nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(SliceRows(chunk) == Pick(before, reversed));
+	duckdb_v2_data_chunk_destroy(&chunk);
+	duckdb_v2_result_destroy(&result);
+}
+
 TEST_CASE("V2: data_chunk_slice of a constant vector", "[capi_v2][data_chunk]") {
 	EnvFixture fx;
 	auto integer = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
