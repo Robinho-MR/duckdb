@@ -595,6 +595,10 @@ static auto CV2ConvertPartitionInfo(DUCKDB_V2_TABLE_PARTITION_INFO value) -> Tab
 	return static_cast<TablePartitionInfo>(value);
 }
 
+//! Marks a scan whose accepted filters live only in its bind data: a scan bound again from the call would lose them,
+//! so the plan cannot be serialized, copied or exported as SQL
+class CV2AcceptedFiltersInfo final : public TableFunctionInfo {};
+
 //! The optimizer hands over the predicates it would otherwise evaluate above the scan; whatever the callback accepts
 //! is removed from the list, and the engine keeps applying the rest itself.
 static auto CV2TableFilterPushdown(ClientContext &context, LogicalGet &get,
@@ -632,6 +636,9 @@ static auto CV2TableFilterPushdown(ClientContext &context, LogicalGet &get,
 	}
 	if (remaining.size() < filters.size()) {
 		get.bind_data.write().Cast<CV2TableFunctionData>().accepted_filters = true;
+		if (!get.bind_info) {
+			get.bind_info = make_shared_ptr<CV2AcceptedFiltersInfo>();
+		}
 	}
 	filters = std::move(remaining);
 }
