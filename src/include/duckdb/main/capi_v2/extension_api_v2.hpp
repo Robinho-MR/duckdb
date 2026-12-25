@@ -2859,6 +2859,9 @@ typedef struct {
 	(duckdb_v2_vcatalog_table_alter_info_handle info, bool *if_exists, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_begin_source_scans_target)
 	(duckdb_v2_vcatalog_table_modify_begin_info_handle info, bool *scans, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_register_secret)
+	(duckdb_v2_context_handle ctx, duckdb_v2_secret_handle secret, DUCKDB_V2_SECRET_ON_CONFLICT on_conflict,
+	 duckdb_v2_secret_handle *created, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_serialized_state)
 	(duckdb_v2_table_function_bind_info_handle info, duckdb_v2_value_handle *state, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_set_late_materialization)
@@ -4147,6 +4150,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_vcatalog_table_alter_get_if_exists = duckdb_v2_vcatalog_table_alter_get_if_exists;
 	result.duckdb_v2_vcatalog_table_modify_begin_source_scans_target =
 	    duckdb_v2_vcatalog_table_modify_begin_source_scans_target;
+	result.duckdb_v2_context_register_secret = duckdb_v2_context_register_secret;
 	result.duckdb_v2_table_function_bind_get_serialized_state = duckdb_v2_table_function_bind_get_serialized_state;
 	result.duckdb_v2_table_function_bind_set_late_materialization =
 	    duckdb_v2_table_function_bind_set_late_materialization;

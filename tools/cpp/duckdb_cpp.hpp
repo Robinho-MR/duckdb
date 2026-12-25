@@ -889,6 +889,12 @@ public:
 	/// Lists the secrets of every storage, as `duckdb_secrets()` does, with their values unredacted. Each secret's
 	/// `GetStorage` names the storage it lives in.
 	auto ListSecrets() const -> std::vector<Secret>;
+	/// Stores a secret as given, without running a secret function, in this context's transaction: for credentials
+	/// the extension holds already, e.g. ones a catalog vends. Its persist type must be `temporary` or `transaction`,
+	/// so it is never written to disk. Works when `enable_external_access` is off.
+	/// @return A copy of the secret that exists now, which with `SecretOnConflict::KEEP` is the existing one.
+	/// @throws Exception When the secret cannot be stored, e.g. its type is unknown or its persist type is another.
+	auto RegisterSecret(const Secret &secret, SecretOnConflict on_conflict = SecretOnConflict::FAIL) const -> Secret;
 
 	/// Gets the state of your own registered under a key on this context's connection, creating it with `create` first
 	/// when there is none. `T` must derive from `ContextState`. The state lives until `RemoveState` or until the

@@ -272,6 +272,118 @@ void RegisterProviders(EnvFixture &fx, idx_t &demo_calls, ProbeLog &log) {
 	duckdb_v2_secret_function_destroy(&probe);
 }
 
+// What `register_probe` registers, and what it saw.
+struct SecretRegisterProbe {
+	std::string name = "vended";
+	std::string persist = "temporary";
+	std::string storage;
+	DUCKDB_V2_SECRET_ON_CONFLICT on_conflict = DUCKDB_V2_SECRET_ON_CONFLICT_ERROR;
+	DUCKDB_V2_ERROR rc = DUCKDB_V2_ERROR_NONE;
+	std::string error;
+	std::string created_region;
+};
+
+SecretRegisterProbe secret_register_probe;
+
+// Registers a `demo` secret through the bind context, as an extension vending credentials would.
+void SecretRegisterBindCb(duckdb_v2_function_bind_info_handle, duckdb_v2_table_function_bind_info_handle result,
+                          duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	auto &probe = secret_register_probe;
+	duckdb_v2_factory_handle factory = nullptr;
+	if (duckdb_v2_context_get_factory(context, &factory, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_secret_handle secret = nullptr;
+	if (duckdb_v2_secret_create(factory, &secret, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_secret_set_property(secret, DUCKDB_V2_SECRET_PROPERTY_TYPE, "demo", 4, nullptr);
+	duckdb_v2_secret_set_property(secret, DUCKDB_V2_SECRET_PROPERTY_NAME, probe.name.data(), probe.name.size(),
+	                              nullptr);
+	duckdb_v2_secret_set_property(secret, DUCKDB_V2_SECRET_PROPERTY_PERSIST_TYPE, probe.persist.data(),
+	                              probe.persist.size(), nullptr);
+	if (!probe.storage.empty()) {
+		duckdb_v2_secret_set_property(secret, DUCKDB_V2_SECRET_PROPERTY_STORAGE, probe.storage.data(),
+		                              probe.storage.size(), nullptr);
+	}
+	auto region = MakeVarcharValue(factory, "vended-region");
+	duckdb_v2_secret_set_value(secret, "region", 6, region, nullptr);
+	duckdb_v2_value_destroy(&region);
+
+	duckdb_v2_error_info_handle register_err = nullptr;
+	duckdb_v2_secret_handle created = nullptr;
+	probe.rc = duckdb_v2_context_register_secret(context, secret, probe.on_conflict, &created, &register_err);
+	probe.error.clear();
+	if (register_err) {
+		const char *text = nullptr;
+		idx_t text_length = 0;
+		if (duckdb_v2_error_info_get_text(register_err, &text, &text_length) == DUCKDB_V2_ERROR_NONE) {
+			probe.error.assign(text, text_length);
+		}
+		duckdb_v2_error_info_destroy(&register_err);
+	}
+	probe.created_region = created ? GetOption(created, "region") : std::string();
+	duckdb_v2_secret_destroy(&created);
+	duckdb_v2_secret_destroy(&secret);
+
+	duckdb_v2_logical_type_handle bigint = nullptr;
+	if (duckdb_v2_factory_create_type_from_id(factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT, nullptr, nullptr, nullptr, 0,
+	                                          &bigint, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_table_function_bind_add_result_column(result, "i", 1, bigint, err);
+	duckdb_v2_logical_type_destroy(&bigint);
+}
+
+void SecretRegisterExecCb(duckdb_v2_data_source_exec_info_handle info, duckdb_v2_context_handle,
+                          duckdb_v2_error_info_handle *err) {
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	duckdb_v2_vector_handle vec = nullptr;
+	if (duckdb_v2_data_source_exec_get_output_chunk(info, &chunk, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_chunk_get_vector(chunk, 0, &vec, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_vector_set_size(vec, 0, err);
+}
+
+void RegisterSecretRegisterProbe(EnvFixture &fx) {
+	duckdb_v2_table_function_handle function = nullptr;
+	REQUIRE(TestCreateTable(fx.factory, &function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_name(function, "register_probe", 14, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(function, SecretRegisterBindCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_exec_callback(TestSourceOf(function), SecretRegisterExecCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(TestRegisterTable(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	TestDestroyTable(&function);
+}
+
+// The region of the secret of that name the connection sees, or empty when there is none.
+std::string SecretRegionOf(EnvFixture &fx, std::string_view name) {
+	duckdb_v2_secret_handle secret = nullptr;
+	REQUIRE(duckdb_v2_connection_get_secret_by_name(fx.conn, name.data(), name.size(), &secret, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	auto region = secret ? GetOption(secret, "region") : std::string();
+	duckdb_v2_secret_destroy(&secret);
+	return region;
+}
+
+// The storage of the secret of that name, or empty when there is none.
+std::string SecretStorageOf(EnvFixture &fx, std::string_view name) {
+	duckdb_v2_secret_handle secret = nullptr;
+	REQUIRE(duckdb_v2_connection_get_secret_by_name(fx.conn, name.data(), name.size(), &secret, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	std::string storage;
+	const char *text = nullptr;
+	idx_t text_length = 0;
+	if (secret && duckdb_v2_secret_get_property(secret, DUCKDB_V2_SECRET_PROPERTY_STORAGE, &text, &text_length,
+	                                            nullptr) == DUCKDB_V2_ERROR_NONE) {
+		storage.assign(text, text_length);
+	}
+	duckdb_v2_secret_destroy(&secret);
+	return storage;
+}
+
 } // namespace
 
 TEST_CASE("V2 secret: a registered provider creates secrets from SQL", "[capi_v2][secret]") {
@@ -820,6 +932,77 @@ TEST_CASE("V2 secret: a connection lists the secrets of every storage and scores
 
 	REQUIRE(duckdb_v2_connection_list_secrets(nullptr, &list, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
 	duckdb_v2_secret_list_destroy(nullptr);
+}
+
+TEST_CASE("V2 secret: an extension registers secrets it holds without external access", "[capi_v2][secret]") {
+	EnvFixture fx;
+	idx_t demo_calls = 0;
+	ProbeLog log;
+	RegisterProviders(fx, demo_calls, log);
+	RegisterSecretRegisterProbe(fx);
+	secret_register_probe = SecretRegisterProbe {};
+	// The secret manager loads its storages on first use, which reads the persistent one from disk
+	REQUIRE(RunSql(fx.conn, "SELECT count(*) FROM duckdb_secrets()") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(fx.conn, "SET enable_external_access = false") == DUCKDB_V2_ERROR_NONE);
+	// SQL cannot create secrets now
+	REQUIRE(RunSql(fx.conn, "CREATE SECRET x (TYPE demo)") == DUCKDB_V2_ERROR_CONFIGURATION_PERMISSION);
+
+	SECTION("a temporary secret is kept in memory, without the secret function") {
+		REQUIRE(RunSql(fx.conn, "SELECT * FROM register_probe()") == DUCKDB_V2_ERROR_NONE);
+		CAPTURE(secret_register_probe.error);
+		REQUIRE(secret_register_probe.rc == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(secret_register_probe.created_region == "vended-region");
+		REQUIRE(demo_calls == 0);
+		REQUIRE(SecretRegionOf(fx, "vended") == "vended-region");
+		REQUIRE(SecretStorageOf(fx, "vended") == "memory");
+
+		// A second one of that name conflicts, unless the conflict is ignored or replaced
+		REQUIRE(RunSql(fx.conn, "SELECT * FROM register_probe()") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(secret_register_probe.rc != DUCKDB_V2_ERROR_NONE);
+		secret_register_probe.on_conflict = DUCKDB_V2_SECRET_ON_CONFLICT_IGNORE;
+		REQUIRE(RunSql(fx.conn, "SELECT * FROM register_probe()") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(secret_register_probe.rc == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(secret_register_probe.created_region == "vended-region");
+		secret_register_probe.on_conflict = DUCKDB_V2_SECRET_ON_CONFLICT_REPLACE;
+		REQUIRE(RunSql(fx.conn, "SELECT * FROM register_probe()") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(secret_register_probe.rc == DUCKDB_V2_ERROR_NONE);
+	}
+	SECTION("a transaction secret ends with the transaction") {
+		secret_register_probe.persist = "transaction";
+		REQUIRE(RunSql(fx.conn, "BEGIN") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(fx.conn, "SELECT * FROM register_probe()") == DUCKDB_V2_ERROR_NONE);
+		CAPTURE(secret_register_probe.error);
+		REQUIRE(secret_register_probe.rc == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(SecretRegionOf(fx, "vended") == "vended-region");
+		REQUIRE(RunSql(fx.conn, "COMMIT") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(SecretRegionOf(fx, "vended").empty());
+	}
+	SECTION("a persistent secret is refused") {
+		secret_register_probe.persist = "persistent";
+		REQUIRE(RunSql(fx.conn, "SELECT * FROM register_probe()") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(secret_register_probe.rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+		CAPTURE(secret_register_probe.error);
+		REQUIRE(secret_register_probe.error.find("'temporary' or 'transaction' persist type") != std::string::npos);
+		REQUIRE(SecretRegionOf(fx, "vended").empty());
+	}
+	SECTION("the default persist type is refused, since a setting decides its storage") {
+		secret_register_probe.persist = "default";
+		REQUIRE(RunSql(fx.conn, "SELECT * FROM register_probe()") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(secret_register_probe.rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+		REQUIRE(SecretRegionOf(fx, "vended").empty());
+	}
+	SECTION("a temporary secret in another storage is refused") {
+		secret_register_probe.storage = "local_file";
+		REQUIRE(RunSql(fx.conn, "SELECT * FROM register_probe()") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(secret_register_probe.rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+		CAPTURE(secret_register_probe.error);
+		REQUIRE(secret_register_probe.error.find("storage") != std::string::npos);
+		REQUIRE(SecretRegionOf(fx, "vended").empty());
+	}
+	SECTION("arguments are checked") {
+		REQUIRE(duckdb_v2_context_register_secret(nullptr, nullptr, DUCKDB_V2_SECRET_ON_CONFLICT_ERROR, nullptr,
+		                                          nullptr) != DUCKDB_V2_ERROR_NONE);
+	}
 }
 
 } // namespace test_capi_v2

@@ -10781,6 +10781,45 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_create_secret(duckdb_v2_context_h
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Stores a secret as given, in the context's transaction, without running a secret function: for credentials an
+ * extension obtained itself, such as those a catalog vends for the files of a table, which the scans the extension
+ * plans then find through `duckdb_v2_context_lookup_secret()` like any other secret.
+ *
+ * The secret is stored with its type, provider, name, scopes, keys and redacted keys. Its type must be registered, by a
+ * secret function or an extension. An empty provider becomes the type's default provider, or `config`; an empty name
+ * becomes the default name of the type, as for `duckdb_v2_context_create_secret()`. `created` is optional: when given,
+ * it receives a copy of the secret that now exists, which with `SECRET_ON_CONFLICT_IGNORE` is the existing one. The
+ * copy is owned by the caller, to destroy via `duckdb_v2_secret_destroy()`.
+ *
+ * The secret is never written to disk: its persist type must be `temporary`, which keeps it in storage `memory` until
+ * the database closes, or `transaction`, which drops it at the end of the transaction. Any other persist type,
+ * including `default` (whose storage the `default_secret_storage` setting decides), and any other storage fail with
+ * `ERROR_INPUT_INVALID`. Unlike `duckdb_v2_context_create_secret()`, the call works when `enable_external_access` is
+ * off: that setting keeps SQL from creating secrets, while an extension registering credentials it holds already
+ * reaches no resource it could not reach itself. The secret manager loads its storages on first use, which reads the
+ * persistent storage from disk: with `enable_external_access` off before that, every secret call fails with a
+ * permission error, this one included.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param ctx The context to register the secret in.
+ * @param secret The secret to store. Borrowed.
+ * @param on_conflict What to do when a secret of the same name exists in the same storage.
+ * @param created Optional. Receives the secret. Owned by the caller.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_register_secret(duckdb_v2_context_handle ctx,
+                                                               duckdb_v2_secret_handle secret,
+                                                               DUCKDB_V2_SECRET_ON_CONFLICT on_conflict,
+                                                               duckdb_v2_secret_handle *created,
+                                                               duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Looks up the secret of a type that applies best to a path, the way DuckDB resolves the credentials of a file it
  * opens.
  *
