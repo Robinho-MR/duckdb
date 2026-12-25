@@ -113,6 +113,8 @@ struct VCatRecorder {
 	//! The column aliases and query the last view create callback was given
 	std::string last_view_create;
 	bool last_drop_cascade = false;
+	//! Whether the last drop callback was told a create of the same name follows
+	bool last_drop_replace = false;
 	//! Fail every create and drop callback
 	bool fail_ddl = false;
 	//! Return from every create callback without creating anything
@@ -1274,7 +1276,8 @@ bool BeginDrop(duckdb_v2_vcatalog_entry_drop_info_handle info, duckdb_v2_vcatalo
 	void *transaction_state = nullptr;
 	if (!GetStates(database, recorder, state, guard, err) ||
 	    duckdb_v2_vcatalog_transaction_get_state(transaction, &transaction_state, err) != DUCKDB_V2_ERROR_NONE ||
-	    duckdb_v2_vcatalog_entry_drop_is_cascade(info, &recorder->last_drop_cascade, err) != DUCKDB_V2_ERROR_NONE) {
+	    duckdb_v2_vcatalog_entry_drop_is_cascade(info, &recorder->last_drop_cascade, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_entry_drop_is_replace(info, &recorder->last_drop_replace, err) != DUCKDB_V2_ERROR_NONE) {
 		return false;
 	}
 	if (!context) {
@@ -2435,13 +2438,16 @@ TEST_CASE("V2 vcatalog: schemas are created and dropped through their callbacks"
 	SECTION("OR REPLACE drops the schema that exists first") {
 		REQUIRE(RunSql(conn, "CREATE OR REPLACE SCHEMA v.s1") == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(recorder.schema_drops == 1);
+		REQUIRE(recorder.last_drop_replace);
 		REQUIRE(recorder.schema_creates == 2);
+		REQUIRE(recorder.last_create_replace);
 		REQUIRE(CountRows(conn, "SELECT schema_name FROM duckdb_schemas() WHERE database_name = 'v'") == 3);
 	}
 	SECTION("a schema is dropped") {
 		REQUIRE(RunSql(conn, "DROP SCHEMA v.s1") == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(recorder.schema_drops == 1);
 		REQUIRE_FALSE(recorder.last_drop_cascade);
+		REQUIRE_FALSE(recorder.last_drop_replace);
 		REQUIRE(CountRows(conn, "SELECT schema_name FROM duckdb_schemas() WHERE database_name = 'v'") == 2);
 		// Nothing is left to drop
 		REQUIRE_FALSE(ErrorText(conn, "DROP SCHEMA v.s1").empty());
@@ -2451,6 +2457,7 @@ TEST_CASE("V2 vcatalog: schemas are created and dropped through their callbacks"
 	SECTION("CASCADE is passed on") {
 		REQUIRE(RunSql(conn, "DROP SCHEMA v.s1 CASCADE") == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(recorder.last_drop_cascade);
+		REQUIRE_FALSE(recorder.last_drop_replace);
 	}
 	SECTION("tables are created in a created schema") {
 		REQUIRE(RunSql(conn, "CREATE TABLE v.s1.c1 (i INTEGER)") == DUCKDB_V2_ERROR_NONE);
@@ -2507,6 +2514,9 @@ TEST_CASE("V2 vcatalog: tables are created and dropped through their callbacks",
 	SECTION("OR REPLACE drops the table that exists first") {
 		REQUIRE(RunSql(conn, "CREATE OR REPLACE TABLE v.main.c1 (i INTEGER)") == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(recorder.table_drops == 1);
+		// The drop is told that the create follows, so a catalog can replace the table in place
+		REQUIRE(recorder.last_drop_replace);
+		REQUIRE_FALSE(recorder.last_drop_cascade);
 		REQUIRE(recorder.table_creates == 2);
 		REQUIRE(recorder.last_create_replace);
 		// The callback is told of OR REPLACE when there was nothing to drop too
@@ -2518,6 +2528,14 @@ TEST_CASE("V2 vcatalog: tables are created and dropped through their callbacks",
 		REQUIRE(CountRows(conn, "SELECT * FROM pragma_table_info('v.main.c1')") == 1);
 		// A view is not replaced by a table
 		REQUIRE(Contains(ErrorText(conn, "CREATE OR REPLACE TABLE v.main.v1 (i INTEGER)"), "trying to replace"));
+		// before any callback ran
+		REQUIRE(recorder.table_drops == 1);
+		REQUIRE(recorder.view_drops == 0);
+		REQUIRE(recorder.table_creates == 4);
+		// A plain DROP is no replace
+		REQUIRE(RunSql(conn, "DROP TABLE v.main.c1") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.table_drops == 2);
+		REQUIRE_FALSE(recorder.last_drop_replace);
 	}
 	SECTION("a table is dropped") {
 		REQUIRE(RunSql(conn, "DROP TABLE v.main.c1") == DUCKDB_V2_ERROR_NONE);
@@ -2620,6 +2638,7 @@ TEST_CASE("V2 vcatalog: views are created and dropped through their callbacks", 
 	SECTION("OR REPLACE drops the view that exists first") {
 		REQUIRE(RunSql(conn, "CREATE OR REPLACE VIEW v.main.cv AS SELECT 42 AS answer") == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(recorder.view_drops == 1);
+		REQUIRE(recorder.last_drop_replace);
 		REQUIRE(recorder.view_creates == 2);
 		REQUIRE(CountRows(conn, "SELECT answer FROM v.main.cv WHERE answer = 42") == 1);
 		// A table is not replaced by a view
@@ -2628,6 +2647,7 @@ TEST_CASE("V2 vcatalog: views are created and dropped through their callbacks", 
 	SECTION("a view is dropped") {
 		REQUIRE(RunSql(conn, "DROP VIEW v.main.cv") == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(recorder.view_drops == 1);
+		REQUIRE_FALSE(recorder.last_drop_replace);
 		REQUIRE(CountRows(conn, "SELECT view_name FROM duckdb_views() WHERE database_name = 'v'") == 2);
 		REQUIRE(RunSql(conn, "DROP VIEW IF EXISTS v.main.cv") == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(recorder.view_drops == 1);
@@ -2716,6 +2736,7 @@ TEST_CASE("V2 vcatalog: a create callback reports what it created, or an error",
 		REQUIRE(Contains(ErrorText(conn, "DROP VIEW v.main.cv"), "drop refused"));
 		// A drop that fails keeps OR REPLACE from creating
 		REQUIRE(Contains(ErrorText(conn, "CREATE OR REPLACE TABLE v.main.c1 (i INTEGER)"), "drop refused"));
+		REQUIRE(recorder.last_drop_replace);
 		REQUIRE(recorder.table_creates == 1);
 	}
 }
@@ -2788,6 +2809,7 @@ TEST_CASE("V2 vcatalog: create and drop arguments are checked", "[capi_v2][vcata
 	        DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_view_create_set_entry(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_entry_drop_is_cascade(nullptr, &flag, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_entry_drop_is_replace(nullptr, &flag, nullptr) != DUCKDB_V2_ERROR_NONE);
 }
 
 TEST_CASE("V2 vcatalog: DETACH invokes the detach callback", "[capi_v2][vcatalog]") {

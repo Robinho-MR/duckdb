@@ -2738,6 +2738,8 @@ typedef struct {
 	 idx_t path_length, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_entry_create_is_replace)
 	(duckdb_v2_vcatalog_entry_create_info_handle info, bool *replace, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_entry_drop_is_replace)
+	(duckdb_v2_vcatalog_entry_drop_info_handle info, bool *replace, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -6234,6 +6236,9 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_entry_create_is_replace duckdb_ext_api.duckdb_v2_vcatalog_entry_create_is_replace
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_entry_drop_is_replace duckdb_ext_api.duckdb_v2_vcatalog_entry_drop_is_replace
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

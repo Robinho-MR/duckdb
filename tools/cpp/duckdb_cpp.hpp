@@ -9258,6 +9258,9 @@ class VirtualCatalogDropInput : public detail::VirtualCatalogInput {
 public:
 	/// Whether the statement asks to drop what depends on the entry too (`DROP ... CASCADE`).
 	auto IsCascade() const -> bool;
+	/// Whether the drop is the first half of a `CREATE OR REPLACE`: the create of the same kind and name follows, and
+	/// its `IsReplace()` is true. A catalog that replaces in place can defer the drop until then.
+	auto IsReplace() const -> bool;
 
 protected:
 	VirtualCatalogDropInput(void *info, void *transaction, void *context);
