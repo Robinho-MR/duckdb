@@ -1387,3 +1387,47 @@ TEST_CASE("Verification reports only installed scan expression removals", "[opti
 	REQUIRE(selected.get_index(0) == 0);
 	con.Rollback();
 }
+
+TEST_CASE("A table function is serialized with a serialization name only when it has one",
+          "[optimizer][serialization]") {
+	DuckDB db;
+	Connection con(db);
+	con.BeginTransaction();
+	Parser parser(*con.context);
+	parser.ParseQuery("SELECT * FROM range(3)");
+	Planner planner(*con.context);
+	planner.CreatePlan(std::move(parser.statements[0]));
+	auto &get = planner.plan->children[0]->Cast<LogicalGet>();
+
+	struct SerializedFunction {
+		const BoundTableFunction &function;
+		optional_ptr<const FunctionData> bind_data;
+		void Serialize(Serializer &serializer) const {
+			FunctionSerializer::Serialize(serializer, function, bind_data);
+		}
+	};
+	auto serialize = [&](const BoundTableFunction &function) {
+		MemoryStream stream;
+		SerializationOptions options;
+		options.storage_compatibility = StorageCompatibility::Latest();
+		BinarySerializer::Serialize(SerializedFunction {function, get.bind_data.get()}, stream, options);
+		return string(const_char_ptr_cast(stream.GetData()), stream.GetPosition());
+	};
+	// The binary serializer writes the id of a field as a little-endian uint16: 510 is FE 01
+	auto count_field = [](const string &bytes) {
+		idx_t count = 0;
+		for (idx_t i = 0; i + 1 < bytes.size(); i++) {
+			count += static_cast<uint8_t>(bytes[i]) == 0xFE && static_cast<uint8_t>(bytes[i + 1]) == 0x01;
+		}
+		return count;
+	};
+	REQUIRE_FALSE(get.function.serialization_name.IsSet());
+	auto unnamed = serialize(get.function);
+	BoundTableFunction named_function = get.function;
+	named_function.serialization_name = Identifier("range");
+	auto named = serialize(named_function);
+	// The plans of functions without one are written as before, so that older versions read them
+	REQUIRE(count_field(named) == count_field(unnamed) + 1);
+	REQUIRE(named.size() > unnamed.size());
+	con.Rollback();
+}
