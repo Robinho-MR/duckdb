@@ -1129,6 +1129,9 @@ void DeleteClaimGlobal(void *ptr) {
 
 // Whether the pushdown callback saw the user data it was registered with.
 bool claim_saw_user_data = false;
+// How often a serialize callback ran, and how often a bind read the state it reported.
+std::atomic<idx_t> claim_serializes {0};
+std::atomic<idx_t> claim_state_binds {0};
 int claim_user_data_marker = 0;
 
 void ClaimBindCb(duckdb_v2_function_bind_info_handle info, duckdb_v2_table_function_bind_info_handle result,
@@ -1161,8 +1164,49 @@ void ClaimBindCb(duckdb_v2_function_bind_info_handle info, duckdb_v2_table_funct
 	if (rc != DUCKDB_V2_ERROR_NONE) {
 		return;
 	}
-	duckdb_v2_opaque bind_data = {new ClaimBind {count, -1}, DeleteClaimBind, nullptr};
+	// The copy of a scan reads the bound the original accepted from the state its serialize callback reported
+	int64_t bound = -1;
+	duckdb_v2_value_handle state = nullptr;
+	if (duckdb_v2_table_function_bind_get_serialized_state(result, &state, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	if (state) {
+		claim_state_binds++;
+		rc = duckdb_v2_value_get_bigint(state, &bound, err);
+		duckdb_v2_value_destroy(&state);
+		if (rc != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+	}
+	duckdb_v2_opaque bind_data = {new ClaimBind {count, bound}, DeleteClaimBind, nullptr};
 	duckdb_v2_function_bind_set_bind_data(info, &bind_data, err);
+}
+
+// Reports the bound the scan accepted as the state of its copy
+void ClaimSerializeCb(duckdb_v2_table_function_serialize_info_handle info, duckdb_v2_error_info_handle *err) {
+	void *bind_ptr = nullptr;
+	duckdb_v2_factory_handle factory = nullptr;
+	if (duckdb_v2_table_function_serialize_get_bind_data(info, &bind_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_table_function_serialize_get_factory(info, &factory, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	claim_serializes++;
+	duckdb_v2_value_handle state = nullptr;
+	if (duckdb_v2_value_create_bigint(factory, static_cast<ClaimBind *>(bind_ptr)->bound, &state, err) !=
+	    DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_table_function_serialize_set_state(info, state, err);
+	duckdb_v2_value_destroy(&state);
+}
+
+void ClaimDeclineSerializeCb(duckdb_v2_table_function_serialize_info_handle, duckdb_v2_error_info_handle *err) {
+	claim_serializes++;
+	SetErrorInfo(err, DUCKDB_V2_ERROR_QUERY_NOT_IMPLEMENTED, "copies are turned off");
+}
+
+void ClaimFailSerializeCb(duckdb_v2_table_function_serialize_info_handle, duckdb_v2_error_info_handle *err) {
+	SetErrorInfo(err, DUCKDB_V2_ERROR_INPUT_INVALID, "serialize refused");
 }
 
 void ClaimPushdownCb(duckdb_v2_table_function_filter_pushdown_info_handle info, duckdb_v2_context_handle,
@@ -1283,7 +1327,7 @@ void FailingPushdownCb(duckdb_v2_table_function_filter_pushdown_info_handle, duc
 
 // A claim function without parameters is CONSISTENT_WITHIN_QUERY, so identical scans of it can be shared.
 void RegisterClaim(EnvFixture &fx, std::string_view name, duckdb_v2_table_function_filter_pushdown_callback_fn pushdown,
-                   bool with_parameter = true) {
+                   bool with_parameter = true, duckdb_v2_table_function_serialize_callback_fn serialize = nullptr) {
 	auto bigint = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
 	auto function = MakeTable(fx.conn, name);
 	if (with_parameter) {
@@ -1301,6 +1345,9 @@ void RegisterClaim(EnvFixture &fx, std::string_view name, duckdb_v2_table_functi
 	REQUIRE(duckdb_v2_data_source_set_exec_callback(TestSourceOf(function), ClaimExecCb, nullptr) ==
 	        DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_table_function_set_filter_pushdown_callback(function, pushdown, nullptr) == DUCKDB_V2_ERROR_NONE);
+	if (serialize) {
+		REQUIRE(duckdb_v2_table_function_set_serialize_callback(function, serialize, nullptr) == DUCKDB_V2_ERROR_NONE);
+	}
 	REQUIRE(TestRegisterTable(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
 	TestDestroyTable(&function);
 	duckdb_v2_logical_type_destroy(&bigint);
@@ -2496,6 +2543,66 @@ TEST_CASE("V2 table: a plan that copies a scan keeps the filters the scan accept
 	// Without an accepted filter, a copy binds the call again
 	REQUIRE(QueryCells(fx.conn, "SELECT min(c), max(c), count(*) FROM (SELECT count(*) OVER (PARTITION BY i % 2) AS c "
 	                            "FROM claim_copy(100) WHERE i > 90)") == std::vector<int64_t> {4, 5, 9});
+}
+
+TEST_CASE("V2 table: a serialize callback lets a plan copy a scan that accepted filters", "[capi_v2][table_function]") {
+	EnvFixture fx;
+	RegisterClaim(fx, "claim_state", ClaimPushdownCb, true, ClaimSerializeCb);
+	claim_serializes = 0;
+	claim_state_binds = 0;
+
+	// The copy is bound with the bound the original accepted: it reads the same twelve rows
+	REQUIRE(QueryCells(fx.conn, "SELECT min(c), max(c), count(*) FROM (SELECT count(*) OVER (PARTITION BY i % 2) AS c "
+	                            "FROM claim_state(100) WHERE i < 10)") == std::vector<int64_t> {6, 6, 12});
+	REQUIRE(QueryCells(fx.conn,
+	                   "SELECT min(c), max(c), count(*) FROM (SELECT (sum(i) OVER (PARTITION BY i % 2))::BIGINT "
+	                   "AS c FROM claim_state(100) WHERE i < 10)") == std::vector<int64_t> {30, 36, 12});
+	REQUIRE(ExplainContains(
+	    fx.conn, "EXPLAIN SELECT count(*) OVER (PARTITION BY i % 2) FROM claim_state(100) WHERE i < 10", "HASH_JOIN"));
+	REQUIRE(claim_serializes > 0);
+	REQUIRE(claim_state_binds > 0);
+	REQUIRE(QueryCells(fx.conn, "WITH c AS (SELECT i FROM claim_state(100) WHERE i < 10) SELECT count(*) FROM "
+	                            "(SELECT * FROM c a, c b LIMIT 1000)") == std::vector<int64_t> {144});
+	// A plan replaced by its deserialized copy reads the same rows
+	REQUIRE(RunSql(fx.conn, "SET debug_verify_serializer = true") == DUCKDB_V2_ERROR_NONE);
+	claim_state_binds = 0;
+	REQUIRE(QueryI64(fx.conn, "SELECT count(*) FROM claim_state(100) WHERE i < 10") == 12);
+	REQUIRE(QueryI64(fx.conn, "SELECT count(*) FROM claim_state(100)") == 100);
+	REQUIRE(claim_state_binds > 0);
+	REQUIRE(RunSql(fx.conn, "RESET debug_verify_serializer") == DUCKDB_V2_ERROR_NONE);
+	// A bind from the query has no state
+	REQUIRE(QueryI64(fx.conn, "SELECT count(*) FROM claim_state(5)") == 5);
+}
+
+TEST_CASE("V2 table: a serialize callback can decline a copy", "[capi_v2][table_function]") {
+	EnvFixture fx;
+	RegisterClaim(fx, "claim_decline", ClaimPushdownCb, true, ClaimDeclineSerializeCb);
+	RegisterClaim(fx, "claim_refuse", ClaimPushdownCb, true, ClaimFailSerializeCb);
+	claim_serializes = 0;
+	claim_state_binds = 0;
+
+	// Declining keeps the scan as it is, without binding it again
+	auto window_plan = "EXPLAIN SELECT count(*) OVER (PARTITION BY i % 2) FROM claim_decline(100) WHERE i ";
+	REQUIRE_FALSE(ExplainContains(fx.conn, std::string(window_plan) + "< 10", "HASH_JOIN"));
+	REQUIRE_FALSE(ExplainContains(fx.conn, std::string(window_plan) + "> 90", "HASH_JOIN"));
+	REQUIRE(claim_serializes > 0);
+	REQUIRE(QueryCells(fx.conn, "SELECT min(c), max(c), count(*) FROM (SELECT count(*) OVER (PARTITION BY i % 2) AS c "
+	                            "FROM claim_decline(100) WHERE i < 10)") == std::vector<int64_t> {6, 6, 12});
+	REQUIRE(QueryCells(fx.conn, "WITH c AS (SELECT i FROM claim_decline(100) WHERE i < 10) SELECT count(*) FROM "
+	                            "(SELECT * FROM c a, c b LIMIT 1000)") == std::vector<int64_t> {144});
+	REQUIRE(RunSql(fx.conn, "SET debug_verify_serializer = true") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(QueryI64(fx.conn, "SELECT count(*) FROM claim_decline(100) WHERE i < 10") == 12);
+	// Any other error fails the query
+	auto message = QueryError(fx.conn, "SELECT count(*) FROM claim_refuse(100) WHERE i < 10");
+	REQUIRE(message.find("serialize refused") != std::string::npos);
+	REQUIRE(RunSql(fx.conn, "RESET debug_verify_serializer") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(claim_state_binds == 0);
+
+	REQUIRE(duckdb_v2_table_function_set_serialize_callback(nullptr, ClaimSerializeCb, nullptr) !=
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_serialize_set_state(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_serialize_get_factory(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_bind_get_serialized_state(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
 }
 
 } // namespace test_capi_v2

@@ -22941,6 +22941,15 @@ typedef struct _duckdb_v2_table_function_to_string_info {
 } * duckdb_v2_table_function_to_string_info_handle;
 
 /*!
+ * A borrowed opaque handle to the arguments supplied to a table function when the engine serializes a bound call or
+ * scan of it, e.g. to copy a query plan. The "serialize" callback receives this handle and can use it to report the
+ * state the bind of the copy is given.
+ */
+typedef struct _duckdb_v2_table_function_serialize_info {
+	void *internal_ptr;
+} * duckdb_v2_table_function_serialize_info_handle;
+
+/*!
  * An owned opaque handle to a multi-file table function being built. A multi-file function wraps an already registered
  * table function that reads a single file, and adds everything that is needed to read many files at once on top of it:
  * globbing, lists of files, hive partitioning, the `filename` column, `union_by_name` and the like. Created with
@@ -22981,6 +22990,9 @@ typedef void (*duckdb_v2_table_function_get_bind_info_callback_fn)(
 typedef void (*duckdb_v2_table_function_stats_callback_fn)(duckdb_v2_table_function_stats_info_handle info,
                                                            duckdb_v2_context_handle context,
                                                            duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_table_function_serialize_callback_fn)(duckdb_v2_table_function_serialize_info_handle info,
+                                                               duckdb_v2_error_info_handle *err);
 
 typedef void (*duckdb_v2_table_function_to_string_callback_fn)(duckdb_v2_table_function_to_string_info_handle info,
                                                                duckdb_v2_error_info_handle *err);
@@ -24205,6 +24217,135 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_to_string_set(duckdb_v2_ta
                                                                     const char *key, idx_t key_length,
                                                                     const char *value, idx_t value_length,
                                                                     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional "serialize" callback of the table function, which lets the engine copy a query plan that scans the
+ * function: e.g. to inline a CTE that a query refers to twice, to turn a window aggregate into a self join, or to
+ * verify the serialization of a plan.
+ *
+ * Without the callback, a copy of a call binds the call again from its arguments, and a scan of a vcatalog table (see
+ * `duckdb_v2_vcatalog_scan_create()`) cannot be copied, so the plan keeps it as it is. With it, the engine invokes the
+ * callback with the bind data of the bound call or scan, and the callback reports the state the copy is bound with via
+ * `duckdb_v2_table_function_serialize_set_state()`. The copy is bound by the bind callback with the same arguments, or
+ * by the scan bind callback for the same table, which read the state via
+ * `duckdb_v2_table_function_bind_get_serialized_state()` or
+ * `duckdb_v2_vcatalog_table_scan_bind_get_serialized_state()`. The state must hold whatever the bind of the copy needs
+ * to read the rows the original reads, e.g. the snapshot it reads and the filters the filter pushdown callback
+ * accepted: without the callback, a call whose filter pushdown callback accepted a filter is not copied at all.
+ *
+ * A copy is bound in the transaction and the query of the original only. A copy of a scan of a vcatalog table finds the
+ * table by its name, without an `AT` clause, and must find a table with the same columns: e.g. the version a time
+ * travel scan reads must be in the state. A copy that cannot be bound so keeps the plan as it is, as does a scan in
+ * reader mode whose files were pruned by a filter. The callback may be invoked several times for the same bind data,
+ * e.g. to compare plans, so it must report the same state for it every time. Reporting `ERROR_QUERY_NOT_IMPLEMENTED`
+ * declines, e.g. for a setting that turns copies off; any other error fails the query. A function with an operator
+ * cannot have the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to set the callback of.
+ * @param callback The "serialize" callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_set_serialize_callback(
+    duckdb_v2_table_function_handle function, duckdb_v2_table_function_serialize_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the user data set via `duckdb_v2_table_function_set_user_data()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The serialize info handle.
+ * @param data Receives the user data pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_serialize_get_user_data(
+    duckdb_v2_table_function_serialize_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the bind data of the call or scan being serialized, as its bind callback or scan bind callback set it.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The serialize info handle.
+ * @param data Receives the bind data pointer, or null if none was set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_serialize_get_bind_data(
+    duckdb_v2_table_function_serialize_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Borrows a factory of the database the call or scan was bound in, to create the state with: the callback has no
+ * context. It knows the built-in types only. Valid for the callback duration.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The serialize info handle.
+ * @param factory Receives the borrowed factory.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_table_function_serialize_get_factory(duckdb_v2_table_function_serialize_info_handle info,
+                                               duckdb_v2_factory_handle *factory, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reports the state the bind of the copy reads. Without it, the copy is bound as a fresh call or scan is, without a
+ * state. Calling this again replaces the state.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The serialize info handle.
+ * @param state The state. Borrowed and copied.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR
+duckdb_v2_table_function_serialize_set_state(duckdb_v2_table_function_serialize_info_handle info,
+                                             duckdb_v2_value_handle state, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the state that the serialize callback (see `duckdb_v2_table_function_set_serialize_callback()`) reported
+ * for the call this bind copies. Receives null for a call that is bound from the query, and for a copy whose callback
+ * reported no state.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The bind info handle.
+ * @param state Receives the state, or null. Owned by the caller; destroy via `duckdb_v2_value_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_bind_get_serialized_state(
+    duckdb_v2_table_function_bind_info_handle info, duckdb_v2_value_handle *state, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -29049,6 +29190,26 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_scan_bind_set_order_preser
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_scan_bind_set_reader_option(
     duckdb_v2_vcatalog_table_scan_bind_info_handle info, const char *name, idx_t name_length,
     duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the state that the serialize callback of the scan function (see
+ * `duckdb_v2_table_function_set_serialize_callback()`) reported for the scan this bind copies. Receives null for a scan
+ * that is bound from the query, and for a copy whose callback reported no state.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The scan bind info handle.
+ * @param state Receives the state, or null. Owned by the caller; destroy via `duckdb_v2_value_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_scan_bind_get_serialized_state(
+    duckdb_v2_vcatalog_table_scan_bind_info_handle info, duckdb_v2_value_handle *state,
+    duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE

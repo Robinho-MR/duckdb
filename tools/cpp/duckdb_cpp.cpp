@@ -5337,6 +5337,7 @@ struct TableFunctionInfo {
 	TableFunction::StatsCallback stats_callback = nullptr;
 	TableFunction::MetricsCallback metrics_callback = nullptr;
 	TableFunction::ToStringCallback to_string_callback = nullptr;
+	TableFunction::SerializeCallback serialize_callback = nullptr;
 	detail::UserData user_data;
 
 	TableFunctionInfo(TableFunction::BindCallback bind_callback, TableFunction::InitGlobalCallback init_global_callback,
@@ -5367,7 +5368,7 @@ struct TableFunctionInfo {
 		       claim_batch_callback == other.claim_batch_callback &&
 		       get_bind_info_callback == other.get_bind_info_callback && stats_callback == other.stats_callback &&
 		       metrics_callback == other.metrics_callback && to_string_callback == other.to_string_callback &&
-		       user_data.get() == other.user_data.get();
+		       serialize_callback == other.serialize_callback && user_data.get() == other.user_data.get();
 	}
 };
 
@@ -5905,6 +5906,29 @@ auto TableFunction::SetToStringCallback(ToStringCallback callback) & -> TableFun
 	return *this;
 }
 
+auto TableFunction::SetSerializeCallback(SerializeCallback callback) & -> TableFunction & {
+	if (!callback) {
+		CheckedAPICall(duckdb_v2_table_function_set_serialize_callback, handle(), nullptr);
+		serialize_callback = nullptr;
+		return *this;
+	}
+
+	static auto trampoline = [](duckdb_v2_table_function_serialize_info_handle info, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *user_data = nullptr;
+			CheckedAPICall(duckdb_v2_table_function_serialize_get_user_data, info, &user_data);
+			const auto &function = *static_cast<TableFunctionInfo *>(user_data);
+
+			auto input = detail::HandleFactory::Make<SerializeInput>(static_cast<void *>(info));
+			function.serialize_callback(input);
+		});
+	};
+
+	CheckedAPICall(duckdb_v2_table_function_set_serialize_callback, handle(), trampoline);
+	serialize_callback = callback;
+	return *this;
+}
+
 auto TableFunction::PrepareRegistration() -> void {
 	if (has_operator) {
 		const char *scanning = init_global_callback       ? "an init global callback"
@@ -5927,6 +5951,7 @@ auto TableFunction::PrepareRegistration() -> void {
 	    filter_pushdown_callback, partition_data_callback, partitioning_callback, claim_batch_callback,
 	    get_bind_info_callback, stats_callback, metrics_callback, to_string_callback, std::move(user_data)));
 	info->bind_replace_callback = bind_replace_callback;
+	info->serialize_callback = serialize_callback;
 	duckdb_v2_opaque opaque {info.get(), detail::TypedDelete<TableFunctionInfo>,
 	                         detail::TypedEquals<TableFunctionInfo>};
 	CheckedAPICall(duckdb_v2_table_function_set_user_data, handle(), &opaque);
@@ -6004,6 +6029,16 @@ auto TableFunction::BindInput::SetReaderOption(const std::string &name, const Va
 auto TableFunction::BindInput::SetLateMaterialization(bool enabled) -> void {
 	CheckedAPICall(duckdb_v2_table_function_bind_set_late_materialization,
 	               static_cast<duckdb_v2_table_function_bind_info_handle>(result), enabled);
+}
+
+auto TableFunction::BindInput::GetSerializedState() const -> std::optional<Value> {
+	duckdb_v2_value_handle state = nullptr;
+	CheckedAPICall(duckdb_v2_table_function_bind_get_serialized_state,
+	               static_cast<duckdb_v2_table_function_bind_info_handle>(result), &state);
+	if (!state) {
+		return std::nullopt;
+	}
+	return detail::HandleFactory::Make<Value>(state);
 }
 
 auto TableFunction::BindInput::SetCardinality(idx_t cardinality, bool is_exact) -> void {
@@ -6573,6 +6608,39 @@ auto TableFunction::ToStringInput::Set(std::string_view key, std::string_view va
 	CheckedAPICall(duckdb_v2_table_function_to_string_set,
 	               static_cast<duckdb_v2_table_function_to_string_info_handle>(args), key.data(),
 	               static_cast<idx_t>(key.size()), value.data(), static_cast<idx_t>(value.size()));
+}
+
+namespace {
+auto GetSerializeFactory(void *info) -> void * {
+	duckdb_v2_factory_handle factory = nullptr;
+	CheckedAPICall(duckdb_v2_table_function_serialize_get_factory,
+	               static_cast<duckdb_v2_table_function_serialize_info_handle>(info), &factory);
+	return static_cast<void *>(factory);
+}
+} // namespace
+
+TableFunction::SerializeInput::SerializeInput(void *args)
+    : args(args), factory(detail::HandleFactory::Make<Factory>(GetSerializeFactory(args))) {
+}
+
+void *TableFunction::SerializeInput::GetBindDataInternal() const {
+	void *bind_data = nullptr;
+	CheckedAPICall(duckdb_v2_table_function_serialize_get_bind_data,
+	               static_cast<duckdb_v2_table_function_serialize_info_handle>(args), &bind_data);
+	return RequireTableBindData(bind_data);
+}
+
+void *TableFunction::SerializeInput::GetUserDataInternal() const {
+	void *user_data = nullptr;
+	CheckedAPICall(duckdb_v2_table_function_serialize_get_user_data,
+	               static_cast<duckdb_v2_table_function_serialize_info_handle>(args), &user_data);
+	const auto &function = *static_cast<const TableFunctionInfo *>(user_data);
+	return RequireTableUserData(function.user_data);
+}
+
+auto TableFunction::SerializeInput::SetState(const Value &state) -> void {
+	CheckedAPICall(duckdb_v2_table_function_serialize_set_state,
+	               static_cast<duckdb_v2_table_function_serialize_info_handle>(args), state.handle());
 }
 
 //----------------------------------------------------------------------------------------------------------------------
@@ -12703,6 +12771,16 @@ auto VirtualTableEntry::ScanBindInput::SetReaderOption(const std::string &name, 
 auto VirtualTableEntry::ScanBindInput::SetLateMaterialization(bool enabled) -> void {
 	CheckedAPICall(duckdb_v2_vcatalog_table_scan_bind_set_late_materialization,
 	               static_cast<duckdb_v2_vcatalog_table_scan_bind_info_handle>(info), enabled);
+}
+
+auto VirtualTableEntry::ScanBindInput::GetSerializedState() const -> std::optional<Value> {
+	duckdb_v2_value_handle state = nullptr;
+	CheckedAPICall(duckdb_v2_vcatalog_table_scan_bind_get_serialized_state,
+	               static_cast<duckdb_v2_vcatalog_table_scan_bind_info_handle>(info), &state);
+	if (!state) {
+		return std::nullopt;
+	}
+	return detail::HandleFactory::Make<Value>(state);
 }
 
 auto VirtualTableEntry::ScanBindInput::SetCardinality(idx_t cardinality, bool is_exact) -> void {

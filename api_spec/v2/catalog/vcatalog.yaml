@@ -3391,6 +3391,29 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_table_scan_bind_get_serialized_state:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-25"]
+    description: |
+      Retrieves the state that the serialize callback of the scan function (see
+      `[[table_function_set_serialize_callback]]`) reported for the scan this bind copies. Receives null for a scan that
+      is bound from the query, and for a copy whose callback reported no state.
+    parameters:
+      info:
+        type: vcatalog_table_scan_bind_info
+        description: The scan bind info handle.
+      state:
+        type: value
+        indirection: 1
+        kind: OUT
+        description: Receives the state, or null. Owned by the caller; destroy via `[[value_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_table_scan_bind_set_late_materialization:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-25"]

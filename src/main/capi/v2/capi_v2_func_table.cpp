@@ -21,6 +21,9 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/common/serializer/deserializer.hpp"
+#include "duckdb/common/serializer/serializer.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
 
 namespace duckdb::capiv2 {
 
@@ -48,6 +51,13 @@ public:
 	bool streaming_input = false;
 	//! Whether the filter pushdown callback accepted filters, which then live only in the bind data
 	bool accepted_filters = false;
+	//! For a function with a serialize callback: the arguments of the call, and the transaction and the query the
+	//! call or scan was bound in
+	vector<Value> call_parameters;
+	named_argument_map_t call_named_parameters;
+	transaction_t bound_transaction = 0;
+	idx_t bound_query = 0;
+	optional<reference<DatabaseInstance>> bound_database;
 
 	auto Copy() const -> unique_ptr<FunctionData> override {
 		auto copy = make_uniq<CV2TableFunctionData>();
@@ -60,6 +70,11 @@ public:
 		copy->column_names = column_names;
 		copy->streaming_input = streaming_input;
 		copy->accepted_filters = accepted_filters;
+		copy->call_parameters = call_parameters;
+		copy->call_named_parameters = call_named_parameters;
+		copy->bound_transaction = bound_transaction;
+		copy->bound_query = bound_query;
+		copy->bound_database = bound_database;
 		return std::move(copy);
 	}
 	auto Equals(const FunctionData &other) const -> bool override {
@@ -97,6 +112,8 @@ public:
 	optional_ptr<const TableFunction> in_reader;
 	named_argument_map_t out_reader_options;
 	optional<bool> out_late_materialization;
+	//! For a copy of a call: the state the serialize callback reported for the original
+	optional_ptr<const Value> in_serialized_state;
 };
 
 static auto Convert(duckdb_v2_table_function_bind_info_handle info) -> CV2TableBindInfo * {
@@ -146,6 +163,7 @@ public:
 	duckdb_v2_table_function_stats_callback_fn stats_cb = nullptr;
 	duckdb_v2_table_function_get_bind_info_callback_fn get_bind_info_cb = nullptr;
 	duckdb_v2_table_function_to_string_callback_fn to_string_cb = nullptr;
+	duckdb_v2_table_function_serialize_callback_fn serialize_cb = nullptr;
 	duckdb_v2_table_function_partitioning_callback_fn partitioning_cb = nullptr;
 	shared_ptr<CV2UserData> user_data = nullptr;
 	//! Whether the function can produce the file_row_number virtual column
@@ -250,6 +268,13 @@ static auto CV2TableToString(TableFunctionToStringInput &input) -> InsertionOrde
 	return std::move(args.out_entries);
 }
 
+//! A copy of a call or scan is bound in the transaction and the query of the original only
+static auto CV2RecordBinding(ClientContext &context, CV2TableFunctionData &data) -> void {
+	data.bound_transaction = MetaTransaction::Get(context).global_transaction_id;
+	data.bound_query = context.transaction.GetActiveQuery();
+	data.bound_database = *context.db;
+}
+
 //! Runs the bind callback for a call site, and takes over what it set. In reader mode, args.in_reader is the reader
 static auto CV2RunTableBind(ClientContext &context, TableFunctionBindInput &input, const CV2TableFunctionInfo &info,
                             CV2TableBindInfo &args) -> unique_ptr<CV2TableFunctionData> {
@@ -282,6 +307,11 @@ static auto CV2RunTableBind(ClientContext &context, TableFunctionBindInput &inpu
 	// columns arrive as input columns without parameters, also when a deserialized plan binds without the child plan.
 	result->streaming_input =
 	    input.input_plan ? bool(*input.input_plan) : input.inputs.empty() && !input.input_table_types.empty();
+	if (info.serialize_cb) {
+		result->call_parameters = input.inputs;
+		result->call_named_parameters = input.named_parameters;
+		CV2RecordBinding(context, *result);
+	}
 
 	if (err.HasError()) {
 		err.ThrowAsException();
@@ -289,10 +319,13 @@ static auto CV2RunTableBind(ClientContext &context, TableFunctionBindInput &inpu
 	return result;
 }
 
-static auto CV2TableBind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &return_types,
-                         vector<Identifier> &names) -> unique_ptr<FunctionData> {
+//! Binds a call, or the copy of one with the state the serialize callback reported for the original
+static auto CV2TableBindWithState(ClientContext &context, TableFunctionBindInput &input,
+                                  vector<LogicalType> &return_types, vector<Identifier> &names,
+                                  optional_ptr<const Value> state) -> unique_ptr<FunctionData> {
 	const auto &info = input.info->Cast<CV2TableFunctionInfo>();
 	CV2TableBindInfo args = {};
+	args.in_serialized_state = state;
 	auto result = CV2RunTableBind(context, input, info, args);
 
 	if (args.out_column_types.empty()) {
@@ -311,6 +344,11 @@ static auto CV2TableBind(ClientContext &context, TableFunctionBindInput &input, 
 	return_types = std::move(args.out_column_types);
 	names = std::move(args.out_column_names);
 	return std::move(result);
+}
+
+static auto CV2TableBind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &return_types,
+                         vector<Identifier> &names) -> unique_ptr<FunctionData> {
+	return CV2TableBindWithState(context, input, return_types, names, nullptr);
 }
 
 //! What a bind replace callback replaces the call with
@@ -674,7 +712,8 @@ static auto CV2ConvertPartitionInfo(DUCKDB_V2_TABLE_PARTITION_INFO value) -> Tab
 }
 
 //! Marks a scan whose accepted filters live only in its bind data: a scan bound again from the call would lose them,
-//! so the plan cannot be serialized, copied or exported as SQL
+//! so the plan cannot be serialized, copied or exported as SQL. A function with a serialize callback keeps them in the
+//! state it reports instead
 class CV2AcceptedFiltersInfo final : public TableFunctionInfo {};
 
 //! The optimizer hands over the predicates it would otherwise evaluate above the scan; whatever the callback accepts
@@ -721,7 +760,7 @@ static auto CV2TableFilterPushdown(ClientContext &context, LogicalGet &get,
 	}
 	if (remaining.size() < filters.size()) {
 		get.bind_data.write().Cast<CV2TableFunctionData>().accepted_filters = true;
-		if (!get.bind_info) {
+		if (!get.bind_info && !info.serialize_cb) {
 			get.bind_info = make_shared_ptr<CV2AcceptedFiltersInfo>();
 		}
 	}
@@ -814,6 +853,7 @@ auto CV2SetReaderOption(const TableFunction &reader, named_argument_map_t &optio
 
 static auto CV2ReaderBind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &return_types,
                           vector<Identifier> &names) -> unique_ptr<FunctionData>;
+static auto CV2DeserializeCall(Deserializer &deserializer, BoundTableFunction &function) -> unique_ptr<FunctionData>;
 
 //! A virtual catalog table's scan in reader mode is bound through the table, not by the name of its function
 static void CV2ReaderScanSerialize(Serializer &, const optional_ptr<const FunctionData>, const BoundTableFunction &) {
@@ -835,6 +875,10 @@ static auto CV2MakeReaderFunction(const TableFunction &reader, TableFunction lis
 	// a plan is restored by binding the call again, which lists the files anew
 	result.serialize = nullptr;
 	result.deserialize = nullptr;
+	if (list_function.function_info->Cast<CV2TableFunctionInfo>().serialize_cb) {
+		result.serialize = CV2SerializeScan;
+		result.deserialize = CV2DeserializeCall;
+	}
 	result.stability = list_function.stability;
 	auto info = make_shared_ptr<CV2ReaderInfo>();
 	info->file_type = file_type;
@@ -886,12 +930,14 @@ static auto CV2BindReader(ClientContext &context, BoundTableFunction &function,
 	return result;
 }
 
-static auto CV2ReaderBind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &return_types,
-                          vector<Identifier> &names) -> unique_ptr<FunctionData> {
+static auto CV2ReaderBindWithState(ClientContext &context, TableFunctionBindInput &input,
+                                   vector<LogicalType> &return_types, vector<Identifier> &names,
+                                   optional_ptr<const Value> state) -> unique_ptr<FunctionData> {
 	const auto &info = input.info->Cast<CV2ReaderInfo>();
 	const auto &list_info = info.list_function.function_info->Cast<CV2TableFunctionInfo>();
 	CV2TableBindInfo args = {};
 	args.in_reader = &info.reader;
+	args.in_serialized_state = state;
 	auto list_data = CV2RunTableBind(context, input, list_info, args);
 	if (!args.out_column_types.empty()) {
 		throw InvalidInputException("The bind callback of table function %s declared result columns, but the function "
@@ -911,6 +957,11 @@ static auto CV2ReaderBind(ClientContext &context, TableFunctionBindInput &input,
 	return result;
 }
 
+static auto CV2ReaderBind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &return_types,
+                          vector<Identifier> &names) -> unique_ptr<FunctionData> {
+	return CV2ReaderBindWithState(context, input, return_types, names, nullptr);
+}
+
 auto CV2SetReaderLateMaterialization(optional_ptr<const TableFunction> reader, optional<bool> &target, bool enabled)
     -> void {
 	if (!reader) {
@@ -920,6 +971,150 @@ auto CV2SetReaderLateMaterialization(optional_ptr<const TableFunction> reader, o
 		throw InvalidInputException("The reader %s does not support late materialization.", reader->name);
 	}
 	target = enabled;
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Serialization
+//----------------------------------------------------------------------------------------------------------------------
+//! What the "serialize" callback reports for a bound call or scan
+class CV2TableSerializeInfo {
+public:
+	void *in_user_data = nullptr;
+	void *in_bind_data = nullptr;
+	optional_ptr<CV2Factory> in_factory;
+
+	optional<Value> out_state;
+};
+
+static auto Convert(duckdb_v2_table_function_serialize_info_handle info) -> CV2TableSerializeInfo * {
+	return reinterpret_cast<CV2TableSerializeInfo *>(info);
+}
+static auto Convert(CV2TableSerializeInfo *info) -> duckdb_v2_table_function_serialize_info_handle {
+	return reinterpret_cast<duckdb_v2_table_function_serialize_info_handle>(info);
+}
+
+void CV2SerializedScan::Write(Serializer &serializer) const {
+	serializer.WriteProperty(100, "transaction", transaction);
+	serializer.WriteProperty(101, "query", query);
+	serializer.WriteProperty(102, "parameters", parameters);
+	serializer.WriteProperty(103, "named_parameters", named_parameters);
+	serializer.WriteProperty(104, "is_table", is_table);
+	serializer.WriteProperty(105, "table", table);
+	serializer.WriteProperty(106, "column_types", column_types);
+	serializer.WriteProperty(107, "has_state", has_state);
+	if (has_state) {
+		serializer.WriteProperty(108, "state", state);
+	}
+}
+
+auto CV2SerializedScan::Read(Deserializer &deserializer) -> CV2SerializedScan {
+	CV2SerializedScan result;
+	deserializer.ReadProperty(100, "transaction", result.transaction);
+	deserializer.ReadProperty(101, "query", result.query);
+	deserializer.ReadProperty(102, "parameters", result.parameters);
+	deserializer.ReadProperty(103, "named_parameters", result.named_parameters);
+	deserializer.ReadProperty(104, "is_table", result.is_table);
+	deserializer.ReadProperty(105, "table", result.table);
+	deserializer.ReadProperty(106, "column_types", result.column_types);
+	deserializer.ReadProperty(107, "has_state", result.has_state);
+	if (result.has_state) {
+		deserializer.ReadProperty(108, "state", result.state);
+	}
+	return result;
+}
+
+void CV2SerializedScan::CheckQuery(ClientContext &context) const {
+	if (transaction != MetaTransaction::Get(context).global_transaction_id ||
+	    query != context.transaction.GetActiveQuery()) {
+		throw NotImplementedException(
+		    "The scan of a C API table function can only be copied in the query that bound it");
+	}
+}
+
+void CV2SerializedScan::CheckColumns(const vector<LogicalType> &types, const Identifier &name) const {
+	if (types != column_types) {
+		throw NotImplementedException("The copy of the scan of %s binds other columns than the scan", name);
+	}
+}
+
+auto CV2HasSerializeCallback(const TableFunction &function) -> bool {
+	auto info = dynamic_cast<const CV2TableFunctionInfo *>(function.function_info.get());
+	return info && info->serialize_cb;
+}
+
+auto CV2SerializeScan(Serializer &serializer, const optional_ptr<const FunctionData> bind_data,
+                      const BoundTableFunction &function) -> void {
+	optional_ptr<const CV2TableFunctionData> data;
+	optional_ptr<const MultiFileBindData> files;
+	if (bind_data) {
+		data = dynamic_cast<const CV2TableFunctionData *>(bind_data.get());
+		files = dynamic_cast<const MultiFileBindData *>(bind_data.get());
+	}
+	if (files) {
+		// in reader mode, the list of files holds the bind data of the call, unless pruning replaced the list
+		auto list = dynamic_cast<const TableFunctionMultiFileList *>(files->file_list.get());
+		if (list && list->GetBindData()) {
+			data = dynamic_cast<const CV2TableFunctionData *>(list->GetBindData().get());
+		}
+	}
+	if (!data || !data->info->serialize_cb) {
+		throw NotImplementedException("This scan of %s cannot be serialized", function.GetName());
+	}
+	auto &info = *data->info;
+	CV2TableSerializeInfo args;
+	args.in_user_data = info.user_data ? info.user_data->GetData() : nullptr;
+	args.in_bind_data = data->handle ? data->handle->GetData() : nullptr;
+	CV2DatabaseFactory factory(data->bound_database->get());
+	args.in_factory = &factory;
+
+	CV2ErrorInfo err = {};
+	auto err_ptr = Convert(&err);
+	info.serialize_cb(Convert(&args), &err_ptr);
+	if (err.HasError()) {
+		// thrown as its class, which the optimizers catch to keep the plan as it is
+		if (err.code == DUCKDB_V2_ERROR_QUERY_NOT_IMPLEMENTED) {
+			throw NotImplementedException(err.raw_message ? *err.raw_message : err.message);
+		}
+		err.ThrowAsException();
+	}
+
+	CV2SerializedScan scan;
+	scan.transaction = data->bound_transaction;
+	scan.query = data->bound_query;
+	scan.parameters = data->call_parameters;
+	scan.named_parameters = data->call_named_parameters;
+	if (data->table) {
+		scan.is_table = true;
+		scan.table = data->table->schema.GetQualifiedName(data->table->name);
+	}
+	scan.column_types = files ? files->types : data->column_types;
+	if (args.out_state) {
+		scan.has_state = true;
+		scan.state = *args.out_state;
+	}
+	scan.Write(serializer);
+}
+
+//! Binds the copy of a call with the arguments and the state of the original
+static auto CV2DeserializeCall(Deserializer &deserializer, BoundTableFunction &function) -> unique_ptr<FunctionData> {
+	auto &context = deserializer.Get<ClientContext &>();
+	auto scan = CV2SerializedScan::Read(deserializer);
+	scan.CheckQuery(context);
+	vector<LogicalType> input_types;
+	vector<Identifier> input_names;
+	TableFunctionRef ref;
+	TableFunctionBindInput input(scan.parameters, scan.named_parameters, input_types, input_names,
+	                             function.function_info.get(), nullptr, function, ref, nullptr);
+	vector<LogicalType> types;
+	vector<Identifier> names;
+	unique_ptr<FunctionData> result;
+	if (dynamic_cast<const CV2ReaderInfo *>(function.function_info.get())) {
+		result = CV2ReaderBindWithState(context, input, types, names, scan.GetState());
+	} else {
+		result = CV2TableBindWithState(context, input, types, names, scan.GetState());
+	}
+	scan.CheckColumns(types, function.GetName());
+	return result;
 }
 
 //! The `schema` option that reads the columns of a table from the files by name
@@ -1117,6 +1312,10 @@ private:
 		if (info.to_string_cb) {
 			function.to_string = CV2TableToString;
 		}
+		if (info.serialize_cb) {
+			function.serialize = CV2SerializeScan;
+			function.deserialize = CV2DeserializeCall;
+		}
 		if (!info.op) {
 			info.source.ConfigureScan(function);
 		}
@@ -1194,6 +1393,7 @@ private:
 		reject(info.source.claim_batch_cb, "a claim batch callback");
 		reject(info.scan.projection_pushdown, "projection pushdown");
 		reject(info.file_row_number || info.scan.empty_column, "virtual columns");
+		reject(info.serialize_cb, "a serialize callback");
 		if (!info.op->execute_cb) {
 			throw InvalidInputException("Execute callback must be set for the operator of the function.");
 		}
@@ -1369,6 +1569,9 @@ auto CV2BindTableScan(ClientContext &context, TableFunction &function, TableCata
 	result->cardinality = bind.cardinality;
 	result->cardinality_is_exact = bind.cardinality_is_exact;
 	result->cardinality_set = bind.cardinality_set;
+	if (info.serialize_cb) {
+		CV2RecordBinding(context, *result);
+	}
 	if (bind.reader) {
 		return CV2BindTableScanReader(context, function, table, std::move(result), std::move(bind));
 	}
@@ -2183,6 +2386,55 @@ DUCKDB_V2_ERROR duckdb_v2_table_function_to_string_get_bind_data(duckdb_v2_table
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(data);
 	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_bind_data; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_set_serialize_callback(duckdb_v2_table_function_handle function,
+                                                                duckdb_v2_table_function_serialize_callback_fn callback,
+                                                                duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() { Convert(function)->info.serialize_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_serialize_get_user_data(duckdb_v2_table_function_serialize_info_handle info,
+                                                                 void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_user_data; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_serialize_get_bind_data(duckdb_v2_table_function_serialize_info_handle info,
+                                                                 void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_bind_data; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_serialize_get_factory(duckdb_v2_table_function_serialize_info_handle info,
+                                                               duckdb_v2_factory_handle *factory,
+                                                               duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(factory);
+	*factory = nullptr;
+	return WithErrorHandler(err, [&]() { *factory = Convert(Convert(info)->in_factory.get()); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_serialize_set_state(duckdb_v2_table_function_serialize_info_handle info,
+                                                             duckdb_v2_value_handle state,
+                                                             duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(state);
+	return WithErrorHandler(err, [&]() { Convert(info)->out_state = *Convert(state); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_bind_get_serialized_state(duckdb_v2_table_function_bind_info_handle info,
+                                                                   duckdb_v2_value_handle *state,
+                                                                   duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(state);
+	return WithErrorHandler(err, [&]() {
+		auto serialized_state = Convert(info)->in_serialized_state;
+		*state = serialized_state ? Convert(new duckdb::Value(*serialized_state)) : nullptr;
+	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_table_function_to_string_set(duckdb_v2_table_function_to_string_info_handle info,

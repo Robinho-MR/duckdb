@@ -8,6 +8,8 @@
 #include "duckdb/catalog/catalog_entry/scalar_macro_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
+#include "duckdb/common/serializer/deserializer.hpp"
+#include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/catalog/catalog_entry/table_macro_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
@@ -341,6 +343,9 @@ public:
 	}
 
 	TableFunction GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) override;
+	//! Binds a scan of the table, or the copy of one with the state the serialize callback reported for the original
+	TableFunction BindScan(ClientContext &context, unique_ptr<FunctionData> &bind_data,
+	                       optional_ptr<const Value> serialized_state);
 
 	//! The scan function produces the columns of the table, and the virtual columns the table was built with
 	virtual_column_map_t GetVirtualColumns() const override {
@@ -2897,6 +2902,57 @@ static unique_ptr<FunctionData> CV2VCatalogScanDeserialize(Deserializer &, Bound
 	throw NotImplementedException("Scans of virtual catalog tables cannot be deserialized");
 }
 
+//! The system function a serialized plan finds the scan of a table by, if its function has a serialize callback
+static constexpr const char *CV2_VCATALOG_SCAN_FUNCTION = "__v2_vcatalog_scan";
+
+//! Binds the copy of a scan: finds the table by its name, and binds its scan with the state of the original
+static unique_ptr<FunctionData> CV2VCatalogScanCopyDeserialize(Deserializer &deserializer,
+                                                               BoundTableFunction &function) {
+	auto &context = deserializer.Get<ClientContext &>();
+	auto scan = CV2SerializedScan::Read(deserializer);
+	scan.CheckQuery(context);
+	if (!scan.is_table) {
+		throw SerializationException("The serialized scan of a virtual catalog table names no table");
+	}
+	auto entry = Catalog::GetEntry<TableCatalogEntry>(context, scan.table, OnEntryNotFound::RETURN_NULL);
+	auto table = dynamic_cast<CV2VCatalogTable *>(entry.get());
+	if (!table) {
+		throw NotImplementedException("The table %s is no longer a table of a virtual catalog", scan.table.ToString());
+	}
+	vector<LogicalType> types;
+	for (auto &column : table->GetColumns().Logical()) {
+		types.push_back(column.Type());
+	}
+	scan.CheckColumns(types, table->name);
+	unique_ptr<FunctionData> result;
+	auto scan_function = table->BindScan(context, result, scan.GetState());
+	if (!scan_function.serialization_name.IsSet()) {
+		throw NotImplementedException("The scan of the table %s can no longer be copied", table->name);
+	}
+	function = BoundTableFunction(scan_function);
+	return result;
+}
+
+//! A scan of a table cannot be called by its name: it is bound through the table
+static auto CV2VCatalogScanNoBind(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &,
+                                  vector<Identifier> &) -> unique_ptr<FunctionData> {
+	throw BinderException("%s restores the scans of virtual catalog tables in serialized plans; it cannot be called",
+	                      CV2_VCATALOG_SCAN_FUNCTION);
+}
+
+//! Registers the system function serialized plans find the scans of tables by, once per database
+static void CV2RegisterVCatalogScanFunction(DatabaseInstance &db) {
+	TableFunction function(CV2_VCATALOG_SCAN_FUNCTION, {}, nullptr, CV2VCatalogScanNoBind);
+	function.serialize = CV2SerializeScan;
+	function.deserialize = CV2VCatalogScanCopyDeserialize;
+	CreateTableFunctionInfo info(std::move(function));
+	info.internal = true;
+	info.on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
+	auto &system_catalog = Catalog::GetSystemCatalog(db);
+	auto transaction = CatalogTransaction::GetSystemTransaction(db);
+	system_catalog.CreateFunction(transaction, info);
+}
+
 //----------------------------------------------------------------------------------------------------------------------
 // Insert Cast
 //----------------------------------------------------------------------------------------------------------------------
@@ -2972,6 +3028,11 @@ unique_ptr<Expression> CV2VCatalogTable::GetWriteExpressionForColumn(ClientConte
 }
 
 TableFunction CV2VCatalogTable::GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) {
+	return BindScan(context, bind_data, nullptr);
+}
+
+TableFunction CV2VCatalogTable::BindScan(ClientContext &context, unique_ptr<FunctionData> &bind_data,
+                                         optional_ptr<const Value> serialized_state) {
 	if (!scan || !scan->function) {
 		throw NotImplementedException("The table %s cannot be read: it has no scan.", name);
 	}
@@ -2979,6 +3040,7 @@ TableFunction CV2VCatalogTable::GetScanFunction(ClientContext &context, unique_p
 	CV2VCatalogTableScanBindInfo info(Transaction::Get(context, database).Cast<CV2VCatalogTransaction>(), *this);
 	// a scan function in reader mode is bound with the reader registered when the table is scanned
 	info.result.reader = CV2LookupTableScanReader(context, *scan->function);
+	info.result.serialized_state = serialized_state;
 	if (scan->bind_cb) {
 		auto bind_cb = scan->bind_cb;
 		InvokeCatalogCallback(context,
@@ -2992,6 +3054,13 @@ TableFunction CV2VCatalogTable::GetScanFunction(ClientContext &context, unique_p
 	function.SetDeserializeCallback(CV2VCatalogScanDeserialize);
 	function.verify_serialization = false;
 	bind_data = CV2BindTableScan(context, function, *this, std::move(info.result));
+	if (CV2HasSerializeCallback(*scan->function)) {
+		// a plan finds the scan by the system function, and shows it by the name of the scan function
+		function.serialize = CV2SerializeScan;
+		function.deserialize = CV2VCatalogScanCopyDeserialize;
+		function.serialization_name = Identifier(CV2_VCATALOG_SCAN_FUNCTION);
+		function.verify_serialization = true;
+	}
 	return function;
 }
 
@@ -4699,6 +4768,7 @@ public:
 		if (StorageExtension::Find(config, definition.name)) {
 			throw InvalidInputException("A database type named \"%s\" is already registered.", definition.name);
 		}
+		CV2RegisterVCatalogScanFunction(target);
 		auto extension = make_shared_ptr<StorageExtension>();
 		extension->attach = AttachVCatalog;
 		extension->create_transaction_manager = CreateVCatalogTransactionManager;
@@ -5690,6 +5760,18 @@ duckdb_v2_vcatalog_table_scan_bind_set_late_materialization(duckdb_v2_vcatalog_t
 	return WithErrorHandler(err, [&]() {
 		auto &result = Convert(info)->result;
 		CV2SetReaderLateMaterialization(result.reader.get(), result.late_materialization, enabled);
+	});
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_scan_bind_get_serialized_state(duckdb_v2_vcatalog_table_scan_bind_info_handle info,
+                                                        duckdb_v2_value_handle *state,
+                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(state);
+	return WithErrorHandler(err, [&]() {
+		auto serialized_state = Convert(info)->result.serialized_state;
+		*state = serialized_state ? Convert(new duckdb::Value(*serialized_state)) : nullptr;
 	});
 }
 

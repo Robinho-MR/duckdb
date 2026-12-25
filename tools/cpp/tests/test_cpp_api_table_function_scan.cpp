@@ -978,3 +978,72 @@ TEST_CASE("Stable C++API: table function blocks its scan on tasks", "[cpp_api]")
 		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM cpp_tasks(3, 2)").Drain(), Catch::Contains("the task threw"));
 	}
 }
+
+namespace {
+
+// How often the serialize callback ran, and how often a bind read the state it reported
+std::atomic<idx_t> serializes {0};
+std::atomic<idx_t> state_binds {0};
+
+// The copy of a call reads the number of rows from the state, not from the argument
+void CopiedBind(TableFunction::BindInput &input) {
+	input.AddResultColumn("i", input.GetContext().GetFactory().ParseType("BIGINT"));
+	input.AddResultColumn("j", input.GetContext().GetFactory().ParseType("BIGINT"));
+	auto count = input.GetConstantArgument(0).Get<int64_t>();
+	if (auto state = input.GetSerializedState()) {
+		state_binds++;
+		count = state->Get<int64_t>();
+	}
+	input.SetBindData<HintBind>(HintBind {count});
+}
+
+void CopiedSerialize(TableFunction::SerializeInput &input) {
+	serializes++;
+	input.SetState(Value::Create(input.GetFactory(), input.GetBindData<HintBind>().count));
+}
+
+void DecliningSerialize(TableFunction::SerializeInput &) {
+	serializes++;
+	throw NotImplementedException("copies are turned off");
+}
+
+void RegisterCopiedFunction(Connection &conn, const std::string &name, TableFunction::SerializeCallback callback) {
+	auto &factory = conn.GetFactory();
+	auto function = TableFunction::Create(factory);
+	function.SetName(name);
+	function.GetSignature().AddParameter("n", factory.ParseType("BIGINT"));
+	function.SetBindCallback(CopiedBind)
+	    .SetInitGlobalCallback(HintInitGlobal)
+	    .SetExecCallback(HintExec)
+	    .SetSerializeCallback(callback);
+	conn.Register(function);
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a serialize callback reports the state the copy of a call is bound with", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterCopiedFunction(conn, "cpp_copied", CopiedSerialize);
+	RegisterCopiedFunction(conn, "cpp_not_copied", DecliningSerialize);
+
+	// A plan replaced by its deserialized copy binds the call with the state
+	conn.Execute("SET debug_verify_serializer = true").Drain();
+	serializes = 0;
+	state_binds = 0;
+	REQUIRE(CollectSortedBigints(conn.Execute("SELECT i FROM cpp_copied(3)")) == std::vector<int64_t> {0, 1, 2});
+	REQUIRE(serializes > 0);
+	REQUIRE(state_binds > 0);
+
+	// Declining keeps the plan as it is
+	serializes = 0;
+	state_binds = 0;
+	REQUIRE(CollectSortedBigints(conn.Execute("SELECT i FROM cpp_not_copied(2)")) == std::vector<int64_t> {0, 1});
+	REQUIRE(serializes > 0);
+	REQUIRE(state_binds == 0);
+	conn.Execute("RESET debug_verify_serializer").Drain();
+
+	// A call bound from the query has no state
+	REQUIRE(CollectSortedBigints(conn.Execute("SELECT i FROM cpp_copied(1)")) == std::vector<int64_t> {0});
+	REQUIRE(state_binds == 0);
+}
