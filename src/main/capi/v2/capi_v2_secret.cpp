@@ -631,6 +631,80 @@ DUCKDB_V2_ERROR CreateSecret(CV2Context &ctx, duckdb_v2_secret_handle secret, DU
 	});
 }
 
+DUCKDB_V2_ERROR RegisterSecret(CV2Context &ctx, duckdb_v2_secret_handle secret,
+                               DUCKDB_V2_SECRET_ON_CONFLICT on_conflict, duckdb_v2_secret_handle *created,
+                               duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(secret);
+	if (created) {
+		*created = nullptr;
+	}
+	return WithErrorHandler(err, [&]() {
+		auto &self = *Convert(secret);
+		if (self.type.empty()) {
+			throw duckdb::InvalidInputException("A type must be set to register the secret.");
+		}
+		auto conflict = ConvertOnConflict(on_conflict);
+		// only storages that never write to disk: memory, or the transaction
+		auto persist_type = self.persist_type;
+		duckdb::Identifier storage(self.storage);
+		switch (persist_type) {
+		case duckdb::SecretPersistType::TRANSACTION:
+			if (!storage.empty() && storage != duckdb::SecretManager::TRANSACTION_STORAGE_NAME) {
+				throw duckdb::InvalidInputException("A transaction secret is not kept in storage '%s'.", self.storage);
+			}
+			storage = duckdb::Identifier();
+			break;
+		case duckdb::SecretPersistType::TEMPORARY:
+			if (!storage.empty() && storage != duckdb::SecretManager::TEMPORARY_STORAGE_NAME) {
+				throw duckdb::InvalidInputException("A registered temporary secret is kept in storage '%s', not '%s'.",
+				                                    duckdb::SecretManager::TEMPORARY_STORAGE_NAME, self.storage);
+			}
+			storage = duckdb::Identifier(duckdb::SecretManager::TEMPORARY_STORAGE_NAME);
+			break;
+		default:
+			throw duckdb::InvalidInputException(
+			    "A registered secret must have the 'temporary' or 'transaction' persist type, not '%s'.",
+			    duckdb::string(CV2Secret::PersistTypeName(persist_type)));
+		}
+		ctx.WithContext([&](duckdb::ClientContext &context) {
+			auto &manager = duckdb::SecretManager::Get(context);
+			duckdb::SecretType secret_type;
+			if (!manager.TryLookupType(self.type, secret_type)) {
+				throw duckdb::InvalidInputException("Secret type '%s' is not registered.", self.type);
+			}
+			auto provider = self.provider;
+			if (provider.empty()) {
+				provider = duckdb::Identifier(secret_type.default_provider.empty() ? duckdb::string("config")
+				                                                                   : secret_type.default_provider);
+			}
+			// an unnamed secret gets the default name of its type, as CREATE SECRET without a name does
+			auto name =
+			    self.name.empty()
+			        ? duckdb::Identifier("__default_" + duckdb::StringUtil::Lower(self.type.GetIdentifierName()))
+			        : self.name;
+			auto kv_secret = duckdb::make_uniq<duckdb::KeyValueSecret>(self.scope, self.type, provider, name);
+			kv_secret->secret_map = self.values;
+			kv_secret->redact_keys = self.redacted;
+			auto transaction = duckdb::CatalogTransaction::GetSystemCatalogTransaction(context);
+			auto storage_name = storage.empty() ? duckdb::string() : storage.GetIdentifierName();
+			auto entry =
+			    manager.RegisterSecret(transaction, std::move(kv_secret), conflict, persist_type, storage_name);
+			if (!created) {
+				return;
+			}
+			if (!entry) {
+				// the conflict was ignored: return the secret it was with
+				auto resolved_persist_type = persist_type;
+				auto resolved_storage = manager.ResolveSecretStorage(resolved_persist_type, storage);
+				entry = manager.GetSecretByName(transaction, name.GetIdentifierName(), resolved_storage);
+			}
+			if (entry) {
+				*created = Convert(CV2Secret::FromEntry(*entry).release());
+			}
+		});
+	});
+}
+
 } // namespace
 
 DUCKDB_V2_ERROR duckdb_v2_context_lookup_secret(duckdb_v2_context_handle ctx, const char *path, idx_t path_length,
@@ -667,6 +741,13 @@ DUCKDB_V2_ERROR duckdb_v2_context_create_secret(duckdb_v2_context_handle ctx, du
                                                 duckdb_v2_secret_handle *created, duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(ctx);
 	return CreateSecret(*Convert(ctx), secret, on_conflict, created, err);
+}
+
+DUCKDB_V2_ERROR duckdb_v2_context_register_secret(duckdb_v2_context_handle ctx, duckdb_v2_secret_handle secret,
+                                                  DUCKDB_V2_SECRET_ON_CONFLICT on_conflict,
+                                                  duckdb_v2_secret_handle *created, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(ctx);
+	return RegisterSecret(*Convert(ctx), secret, on_conflict, created, err);
 }
 
 DUCKDB_V2_ERROR duckdb_v2_connection_create_secret(duckdb_v2_connection_handle conn, duckdb_v2_secret_handle secret,

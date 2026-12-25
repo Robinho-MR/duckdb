@@ -8870,6 +8870,13 @@ auto Context::CreateSecret(const Secret &secret, SecretOnConflict on_conflict) c
 	return detail::HandleFactory::Make<Secret>(static_cast<void *>(created), true);
 }
 
+auto Context::RegisterSecret(const Secret &secret, SecretOnConflict on_conflict) const -> Secret {
+	duckdb_v2_secret_handle created = nullptr;
+	CheckedAPICall(duckdb_v2_context_register_secret, handle(), secret.handle(),
+	               static_cast<DUCKDB_V2_SECRET_ON_CONFLICT>(on_conflict), &created);
+	return detail::HandleFactory::Make<Secret>(static_cast<void *>(created), true);
+}
+
 auto Connection::LookupSecret(std::string_view path, std::string_view type) const -> std::optional<Secret> {
 	duckdb_v2_secret_handle secret = nullptr;
 	CheckedAPICall(duckdb_v2_connection_lookup_secret, handle(), path.data(), path.size(), type.data(), type.size(),
