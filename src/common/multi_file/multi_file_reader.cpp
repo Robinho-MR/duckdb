@@ -4,11 +4,13 @@
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/function/partition_stats.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
+#include "duckdb/storage/statistics/string_stats.hpp"
 #include "duckdb/storage/statistics/struct_stats.hpp"
 #include "duckdb/storage/statistics/list_stats.hpp"
 #include "duckdb/storage/statistics/array_stats.hpp"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/limits.hpp"
 #include "duckdb/common/hive_partitioning.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -1606,10 +1608,19 @@ static vector<string> ParseColumnStatisticsKey(const string &key) {
 	return path;
 }
 
-// Apply the statistics given for one (possibly nested) column to the statistics object of that column.
-static void ApplyColumnStatistics(Context &context, BaseStatistics &result, const Value &given, const string &key) {
+// Whether the statistic says the column holds NaN: 'has_nan' as RETURN_STATS reports it, or 'contains_nan'
+static bool IsNaNStatistic(const string &stat_name) {
+	return stat_name == "has_nan" || stat_name == "contains_nan";
+}
+
+// Apply the statistics given for one (possibly nested) column to the statistics object of that column. The bounds of
+// a floating point column leave out NaN, which sorts above every other value: with has_nan_out, whether it holds NaN
+// is reported there, otherwise the max becomes NaN.
+static void ApplyColumnStatistics(Context &context, BaseStatistics &result, const Value &given, const string &key,
+                                  optional_ptr<bool> has_nan_out = nullptr) {
 	Value min, max;
 	optional<idx_t> count, null_count, distinct_count;
+	bool has_nan = false;
 	for (auto &stat : MapValue::GetChildren(given)) {
 		auto &stat_key_value = StructValue::GetChildren(stat);
 		if (stat_key_value[0].IsNull() || stat_key_value[1].IsNull()) {
@@ -1636,8 +1647,16 @@ static void ApplyColumnStatistics(Context &context, BaseStatistics &result, cons
 			} else {
 				distinct_count = parsed_count;
 			}
+		} else if (IsNaNStatistic(stat_name)) {
+			string error;
+			auto parsed = stat_value.TryCastAs(context, LogicalType::BOOLEAN, &error);
+			if (!parsed) {
+				throw InvalidInputException("column_statistics: '%s' of '%s' must be a boolean, got '%s'", stat_name,
+				                            key, stat_value.ToString());
+			}
+			has_nan = has_nan || BooleanValue::Get(*parsed);
 		}
-		// other statistics a writer reports (column_size_bytes, has_nan, ...) say nothing the optimizer uses
+		// other statistics a writer reports (column_size_bytes, ...) say nothing the optimizer uses
 	}
 	// Only what is given is claimed: the rest is left unknown
 	if (null_count.has_value()) {
@@ -1650,10 +1669,41 @@ static void ApplyColumnStatistics(Context &context, BaseStatistics &result, cons
 	}
 	bool has_values = !count.has_value() || !null_count.has_value() || *null_count < *count;
 	auto &type = result.GetType();
-	if (has_values && !min.IsNull() && !max.IsNull() &&
-	    BaseStatistics::GetStatsType(type) == StatisticsType::NUMERIC_STATS) {
-		NumericStats::SetMin(result, min.CastAs(context, type, true));
-		NumericStats::SetMax(result, max.CastAs(context, type, true));
+	has_nan = has_nan && type.IsFloating();
+	if (has_nan && has_nan_out) {
+		*has_nan_out = true;
+	}
+	if (has_values && !min.IsNull() && !max.IsNull()) {
+		switch (BaseStatistics::GetStatsType(type)) {
+		case StatisticsType::NUMERIC_STATS:
+			NumericStats::SetMin(result, min.CastAs(context, type, true));
+			if (has_nan && !has_nan_out) {
+				NumericStats::SetMax(result,
+				                     Value::DOUBLE(std::numeric_limits<double>::quiet_NaN()).DefaultCastAs(type));
+			} else {
+				NumericStats::SetMax(result, max.CastAs(context, type, true));
+			}
+			break;
+		case StatisticsType::STRING_STATS: {
+			if (type.id() != LogicalTypeId::VARCHAR) {
+				// the text of a BLOB bound depends on the writer's notation
+				break;
+			}
+			// a writer may report bounds it truncated, which still bound the values; a bound that does not read back
+			// as the type (e.g. a BLOB in another notation) is left unknown
+			string error;
+			auto min_value = min.TryCastAs(context, type, &error, true);
+			auto max_value = max.TryCastAs(context, type, &error, true);
+			if (!min_value || !max_value || min_value->IsNull() || max_value->IsNull()) {
+				break;
+			}
+			StringStats::SetMin(result, string_t(StringValue::Get(*min_value)), StringStatsType::TRUNCATED_STATS);
+			StringStats::SetMax(result, string_t(StringValue::Get(*max_value)), StringStatsType::TRUNCATED_STATS);
+			break;
+		}
+		default:
+			break;
+		}
 	}
 	if (distinct_count.has_value() && *distinct_count > 0) {
 		result.SetDistinctCount(*distinct_count);
@@ -1739,7 +1789,8 @@ void MultiFileOptions::VerifyColumnStatistics(Context &context, const vector<Ide
 }
 
 unique_ptr<BaseStatistics> MultiFileOptions::GetColumnStatistics(Context &context, const Identifier &column_name,
-                                                                 const LogicalType &type) const {
+                                                                 const LogicalType &type,
+                                                                 optional_ptr<bool> has_nan) const {
 	if (column_statistics.IsNull()) {
 		return nullptr;
 	}
@@ -1764,7 +1815,8 @@ unique_ptr<BaseStatistics> MultiFileOptions::GetColumnStatistics(Context &contex
 			throw InvalidInputException("column_statistics: '%s' names no part of column \"%s\" of type %s", key,
 			                            column_name.GetIdentifierName(), type.ToString());
 		}
-		ApplyColumnStatistics(context, *target, key_value[1], key);
+		// only the top level of the column can be told apart from its NaNs
+		ApplyColumnStatistics(context, *target, key_value[1], key, path.size() == 1 ? has_nan : nullptr);
 	}
 	return result;
 }

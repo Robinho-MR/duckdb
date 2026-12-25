@@ -161,7 +161,8 @@ public:
 		result->bind_data = interface.InitializeBindData(*result, std::move(options_p));
 		result->interface = std::move(interface_p);
 
-		if (IsEmptyResult(*result)) {
+		// without files, a 'schema' option still gives the columns: binding it reads no file
+		if (IsEmptyResult(*result) && result->file_options.schema.empty()) {
 			result->types.emplace_back(LogicalType::BOOLEAN);
 			result->names.emplace_back("empty");
 			result->columns = MultiFileColumnDefinition::ColumnsFromNamesAndTypes(result->names, result->types);
@@ -427,6 +428,7 @@ public:
 			}
 		}
 		reader_data.file_state = MultiFileFileState::SKIPPED;
+		global_state.files_skipped++;
 		return true;
 	}
 
@@ -1584,6 +1586,10 @@ public:
 		}
 		auto files_loaded = gstate.files_opened.load();
 		input.operator_metrics.AddExtraInfo("Total Files Read", std::to_string(files_loaded));
+		auto files_skipped = gstate.files_skipped.load();
+		if (files_skipped > 0) {
+			input.operator_metrics.AddExtraInfo("Total Files Skipped", std::to_string(files_skipped));
+		}
 
 		constexpr size_t FILE_NAME_LIST_LIMIT = 5;
 		auto file_paths = gstate.file_list.GetDisplayFileList(FILE_NAME_LIST_LIMIT + 1);

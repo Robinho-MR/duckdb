@@ -23,6 +23,7 @@ class MultiFileList;
 class NodeStatistics;
 class TableFilterSet;
 struct MultiFileColumnDefinition;
+struct MultiFileDynamicPushdownInfo;
 struct MultiFileOptions;
 struct MultiFilePushdownInfo;
 struct MultiFileReaderData;
@@ -65,9 +66,10 @@ public:
 	                                        const Value &value, const LogicalType &type);
 	//! The row count of the file, if its options give one
 	DUCKDB_API static optional_idx GetRowCount(const OpenFileInfo &file);
-	//! The statistics the file gives for a column, or nullptr
+	//! The statistics the file gives for a column, or nullptr - see MultiFileOptions::GetColumnStatistics for has_nan
 	DUCKDB_API static unique_ptr<BaseStatistics> GetColumnStatistics(ClientContext &context, const OpenFileInfo &file,
-	                                                                 const Identifier &column, const LogicalType &type);
+	                                                                 const Identifier &column, const LogicalType &type,
+	                                                                 optional_ptr<bool> has_nan = nullptr);
 	//! The column a (global) column id of the scan refers to - a column of the scan or a declared virtual column
 	DUCKDB_API static optional_ptr<const MultiFileColumnDefinition>
 	GetColumn(const MultiFileOptions &options, const vector<MultiFileColumnDefinition> &columns, column_t column_id);
@@ -88,6 +90,13 @@ public:
 	DUCKDB_API static bool PruneFiles(ClientContext &context, const MultiFileOptions &options,
 	                                  MultiFilePushdownInfo &info, const vector<unique_ptr<Expression>> &filters,
 	                                  vector<OpenFileInfo> &files);
+	//! Whether a dynamic Top-N filter of the scan lets OrderFilesForTopN order its files: it is on a whole column, and
+	//! the scan does not read the file_index, which ordering the files changes
+	DUCKDB_API static bool HasTopNFileOrder(const MultiFileDynamicPushdownInfo &info);
+	//! Order the files for a dynamic Top-N filter, as the files that hold its first rows are read first then: by their
+	//! max descending when it keeps the high values, by their min ascending when it keeps the low ones - files without
+	//! statistics for the column last. Returns true if the order changed
+	DUCKDB_API static bool OrderFilesForTopN(const MultiFileDynamicPushdownInfo &info, vector<OpenFileInfo> &files);
 	//! One exact partition per file of the list, from their row counts - false if a file has no row count
 	DUCKDB_API static bool TryGetRowCountPartitionStats(const MultiFileList &files,
 	                                                    vector<PartitionStatistics> &result);
