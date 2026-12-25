@@ -104,6 +104,7 @@ struct VCatRecorder {
 	//! The name the last create callback was given
 	std::string last_create;
 	bool last_create_replace = false;
+	DUCKDB_V2_ON_CREATE_CONFLICT last_create_on_conflict = DUCKDB_V2_ON_CREATE_CONFLICT_ERROR;
 	//! The columns and constraints the last table create callback was given
 	std::string last_table_create;
 	//! The columns the table built by the last table create reports about itself
@@ -1249,7 +1250,9 @@ bool BeginCreate(duckdb_v2_vcatalog_entry_create_info_handle info, duckdb_v2_vca
 	if (!GetStates(database, recorder, state, guard, err) ||
 	    duckdb_v2_vcatalog_transaction_get_state(transaction, &transaction_state, err) != DUCKDB_V2_ERROR_NONE ||
 	    duckdb_v2_vcatalog_entry_create_get_name(info, &text, &text_length, err) != DUCKDB_V2_ERROR_NONE ||
-	    duckdb_v2_vcatalog_entry_create_is_replace(info, &recorder->last_create_replace, err) != DUCKDB_V2_ERROR_NONE) {
+	    duckdb_v2_vcatalog_entry_create_is_replace(info, &recorder->last_create_replace, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_entry_create_get_on_conflict(info, &recorder->last_create_on_conflict, err) !=
+	        DUCKDB_V2_ERROR_NONE) {
 		return false;
 	}
 	name.assign(text, text_length);
@@ -2413,6 +2416,44 @@ TEST_CASE("V2 vcatalog: table arguments are checked", "[capi_v2][vcatalog]") {
 	                                                                  nullptr) != DUCKDB_V2_ERROR_NONE);
 }
 
+TEST_CASE("V2 vcatalog: a create callback is told what the statement does on conflict", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+
+	REQUIRE(RunSql(conn, "CREATE SCHEMA v.s1") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(recorder.last_create == "s1");
+	REQUIRE(recorder.last_create_on_conflict == DUCKDB_V2_ON_CREATE_CONFLICT_ERROR);
+	REQUIRE(RunSql(conn, "CREATE SCHEMA IF NOT EXISTS v.s2") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(recorder.last_create == "s2");
+	REQUIRE(recorder.last_create_on_conflict == DUCKDB_V2_ON_CREATE_CONFLICT_IGNORE);
+	REQUIRE(RunSql(conn, "CREATE OR REPLACE SCHEMA v.s1") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(recorder.last_create == "s1");
+	REQUIRE(recorder.last_create_on_conflict == DUCKDB_V2_ON_CREATE_CONFLICT_REPLACE);
+	REQUIRE(recorder.last_create_replace);
+	// IF NOT EXISTS finds the schema, so the create callback does not run
+	auto schema_creates = recorder.schema_creates;
+	REQUIRE(RunSql(conn, "CREATE SCHEMA IF NOT EXISTS v.s1") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(recorder.schema_creates == schema_creates);
+
+	REQUIRE(RunSql(conn, "CREATE TABLE v.main.c1 (i INTEGER)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(recorder.last_create == "c1");
+	REQUIRE(recorder.last_create_on_conflict == DUCKDB_V2_ON_CREATE_CONFLICT_ERROR);
+	REQUIRE_FALSE(recorder.last_create_replace);
+	REQUIRE(RunSql(conn, "CREATE TABLE IF NOT EXISTS v.main.c2 (i INTEGER)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(recorder.last_create == "c2");
+	REQUIRE(recorder.last_create_on_conflict == DUCKDB_V2_ON_CREATE_CONFLICT_IGNORE);
+	REQUIRE_FALSE(recorder.last_create_replace);
+	REQUIRE(RunSql(conn, "CREATE OR REPLACE TABLE v.main.c1 (j INTEGER)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(recorder.last_create == "c1");
+	REQUIRE(recorder.last_create_on_conflict == DUCKDB_V2_ON_CREATE_CONFLICT_REPLACE);
+	REQUIRE(recorder.last_create_replace);
+	auto table_creates = recorder.table_creates;
+	REQUIRE(RunSql(conn, "CREATE TABLE IF NOT EXISTS v.main.c1 (k INTEGER)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(recorder.table_creates == table_creates);
+}
+
 TEST_CASE("V2 vcatalog: schemas are created and dropped through their callbacks", "[capi_v2][vcatalog]") {
 	VCatalogFixture vfx;
 	auto &recorder = vfx.recorder;
@@ -2768,6 +2809,9 @@ TEST_CASE("V2 vcatalog: create and drop arguments are checked", "[capi_v2][vcata
 	REQUIRE(duckdb_v2_vcatalog_set_view_drop_callback(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_entry_create_get_name(nullptr, &text, &length, nullptr) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_entry_create_is_replace(nullptr, &flag, nullptr) != DUCKDB_V2_ERROR_NONE);
+	DUCKDB_V2_ON_CREATE_CONFLICT on_conflict = DUCKDB_V2_ON_CREATE_CONFLICT_ERROR;
+	REQUIRE(duckdb_v2_vcatalog_entry_create_get_on_conflict(nullptr, &on_conflict, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_entry_create_get_on_conflict(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_transaction_get_state(nullptr, &state, nullptr) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_transaction_begin_is_auto_commit(nullptr, &flag, nullptr) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_schema_create_set_schema(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
