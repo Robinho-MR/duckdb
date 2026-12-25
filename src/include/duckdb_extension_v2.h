@@ -2950,6 +2950,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_serialize_callback)
 	(duckdb_v2_table_function_handle function, duckdb_v2_table_function_serialize_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_entry_create_get_on_conflict)
+	(duckdb_v2_vcatalog_entry_create_info_handle info, DUCKDB_V2_ON_CREATE_CONFLICT *on_conflict,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_entry_drop_is_replace)
 	(duckdb_v2_vcatalog_entry_drop_info_handle info, bool *replace, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_scan_bind_get_serialized_state)
@@ -6715,6 +6718,9 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_set_serialize_callback duckdb_ext_api.duckdb_v2_table_function_set_serialize_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_entry_create_get_on_conflict duckdb_ext_api.duckdb_v2_vcatalog_entry_create_get_on_conflict
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_entry_drop_is_replace duckdb_ext_api.duckdb_v2_vcatalog_entry_drop_is_replace

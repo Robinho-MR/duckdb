@@ -11543,11 +11543,17 @@ auto VirtualCatalogCreateInput::GetName() const -> std::string_view {
 	                    static_cast<duckdb_v2_vcatalog_entry_create_info_handle>(info));
 }
 
-auto VirtualCatalogCreateInput::IsReplace() const -> bool {
-	bool replace = false;
-	CheckedAPICall(duckdb_v2_vcatalog_entry_create_is_replace,
-	               static_cast<duckdb_v2_vcatalog_entry_create_info_handle>(info), &replace);
-	return replace;
+static_assert(static_cast<int>(CreateOnConflict::FAIL) == DUCKDB_V2_ON_CREATE_CONFLICT_ERROR &&
+                  static_cast<int>(CreateOnConflict::KEEP) == DUCKDB_V2_ON_CREATE_CONFLICT_IGNORE &&
+                  static_cast<int>(CreateOnConflict::REPLACE) == DUCKDB_V2_ON_CREATE_CONFLICT_REPLACE &&
+                  static_cast<int>(CreateOnConflict::ALTER) == DUCKDB_V2_ON_CREATE_CONFLICT_ALTER,
+              "CreateOnConflict must match DUCKDB_V2_ON_CREATE_CONFLICT");
+
+auto VirtualCatalogCreateInput::GetOnConflict() const -> CreateOnConflict {
+	DUCKDB_V2_ON_CREATE_CONFLICT on_conflict = DUCKDB_V2_ON_CREATE_CONFLICT_ERROR;
+	CheckedAPICall(duckdb_v2_vcatalog_entry_create_get_on_conflict,
+	               static_cast<duckdb_v2_vcatalog_entry_create_info_handle>(info), &on_conflict);
+	return static_cast<CreateOnConflict>(on_conflict);
 }
 
 VirtualCatalogDropInput::VirtualCatalogDropInput(void *info, void *transaction, void *context)

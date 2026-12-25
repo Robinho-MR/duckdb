@@ -26619,6 +26619,25 @@ typedef enum DUCKDB_V2_VCATALOG_ENTRY_KIND {
 } DUCKDB_V2_VCATALOG_ENTRY_KIND;
 
 /*!
+ * What a create statement does when an entry of that name already exists, reported by
+ * `duckdb_v2_vcatalog_entry_create_get_on_conflict()`.
+ */
+typedef enum DUCKDB_V2_ON_CREATE_CONFLICT {
+	//! Fail, as a plain `CREATE` does.
+	DUCKDB_V2_ON_CREATE_CONFLICT_ERROR = 0,
+
+	//! Keep the existing entry and succeed, as `CREATE ... IF NOT EXISTS` does.
+	DUCKDB_V2_ON_CREATE_CONFLICT_IGNORE = 1,
+
+	//! Replace the existing entry, as `CREATE OR REPLACE` does.
+	DUCKDB_V2_ON_CREATE_CONFLICT_REPLACE = 2,
+
+	//! Add to the existing entry, as creating an overload of a function does.
+	DUCKDB_V2_ON_CREATE_CONFLICT_ALTER = 3,
+	DUCKDB_V2_ON_CREATE_CONFLICT_MAX_ENUM = 0x7FFFFFFF,
+} DUCKDB_V2_ON_CREATE_CONFLICT;
+
+/*!
  * A clause of `CREATE TABLE` that only some backing stores take, see `duckdb_v2_vcatalog_set_table_clause_supported()`.
  */
 typedef enum DUCKDB_V2_VCATALOG_TABLE_CLAUSE {
@@ -29344,6 +29363,28 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_create_get_name(duckdb_v2_
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_create_is_replace(
     duckdb_v2_vcatalog_entry_create_info_handle info, bool *replace, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves what the statement does when an entry of that name exists: `ON_CREATE_CONFLICT_IGNORE` for `IF NOT EXISTS`,
+ * `ON_CREATE_CONFLICT_REPLACE` for `CREATE OR REPLACE` and `ON_CREATE_CONFLICT_ERROR` for a plain create. DuckDB has
+ * already resolved an entry the find callbacks report: with `IF NOT EXISTS` the create callback does not run, and with
+ * `OR REPLACE` the entry has been dropped. The value matters to a catalog whose backing store can hold an entry the
+ * find callbacks did not report, e.g. one created concurrently.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The create info handle.
+ * @param on_conflict Receives what the statement does when an entry of that name exists.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_create_get_on_conflict(
+    duckdb_v2_vcatalog_entry_create_info_handle info, DUCKDB_V2_ON_CREATE_CONFLICT *on_conflict,
+    duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
