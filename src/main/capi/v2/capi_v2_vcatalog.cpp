@@ -4307,6 +4307,16 @@ duckdb_v2_vcatalog_table_scan_bind_set_reader_option(duckdb_v2_vcatalog_table_sc
 	});
 }
 
+DUCKDB_V2_ERROR
+duckdb_v2_vcatalog_table_scan_bind_set_late_materialization(duckdb_v2_vcatalog_table_scan_bind_info_handle info,
+                                                            bool enabled, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() {
+		auto &result = Convert(info)->result;
+		CV2SetReaderLateMaterialization(result.reader.get(), result.late_materialization, enabled);
+	});
+}
+
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_schema_create_callback(duckdb_v2_vcatalog_handle vcatalog,
                                                               duckdb_v2_vcatalog_schema_create_callback_fn callback,
                                                               duckdb_v2_error_info_handle *err) {

@@ -141,6 +141,14 @@ unique_ptr<TableFunctionMultiFileList> TableFunctionMultiFileList::Restart() con
 	return result;
 }
 
+unique_ptr<MultiFileList> TableFunctionMultiFileList::Copy() const {
+	auto files = GetAllFiles();
+	auto result = Restart();
+	result->expanded_files = std::move(files);
+	result->all_files_expanded = true;
+	return std::move(result);
+}
+
 void TableFunctionMultiFileList::InitializeFunction() const {
 	if (initialized) {
 		return;

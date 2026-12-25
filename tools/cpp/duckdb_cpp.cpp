@@ -5771,6 +5771,11 @@ auto TableFunction::BindInput::SetReaderOption(const std::string &name, const Va
 	               value.handle());
 }
 
+auto TableFunction::BindInput::SetLateMaterialization(bool enabled) -> void {
+	CheckedAPICall(duckdb_v2_table_function_bind_set_late_materialization,
+	               static_cast<duckdb_v2_table_function_bind_info_handle>(result), enabled);
+}
+
 auto TableFunction::BindInput::SetCardinality(idx_t cardinality, bool is_exact) -> void {
 	CheckedAPICall(duckdb_v2_table_function_bind_set_cardinality,
 	               static_cast<duckdb_v2_table_function_bind_info_handle>(result), cardinality, is_exact);
@@ -11383,6 +11388,11 @@ auto VirtualTableEntry::ScanBindInput::SetReaderOption(const std::string &name, 
 	CheckedAPICall(duckdb_v2_vcatalog_table_scan_bind_set_reader_option,
 	               static_cast<duckdb_v2_vcatalog_table_scan_bind_info_handle>(info), name.data(), name.size(),
 	               value.handle());
+}
+
+auto VirtualTableEntry::ScanBindInput::SetLateMaterialization(bool enabled) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_table_scan_bind_set_late_materialization,
+	               static_cast<duckdb_v2_vcatalog_table_scan_bind_info_handle>(info), enabled);
 }
 
 auto VirtualTableEntry::ScanBindInput::SetCardinality(idx_t cardinality, bool is_exact) -> void {
