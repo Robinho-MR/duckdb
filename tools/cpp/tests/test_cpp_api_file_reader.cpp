@@ -678,7 +678,7 @@ TEST_CASE("Stable C++API: the scan bind of a virtual catalog table turns late ma
 	// the reader decides by default: parquet late-materializes, joining on the row identity of the table
 	parts_late_materialization = -1;
 	auto plan = Explain(conn, top_n);
-	REQUIRE_THAT(plan, Catch::Matchers::Contains("COMPARISON_JOIN"));
+	REQUIRE_THAT(plan, Catch::Matchers::Contains("Comparison Join"));
 	REQUIRE_THAT(plan, Catch::Matchers::Contains("filename"));
 	REQUIRE_THAT(plan, !Catch::Matchers::Contains("file_index"));
 	REQUIRE(QueryBigint(conn, top_n_sum) == 34);
@@ -687,11 +687,11 @@ TEST_CASE("Stable C++API: the scan bind of a virtual catalog table turns late ma
 	             Catch::Matchers::Contains("file_index"));
 
 	parts_late_materialization = 0;
-	REQUIRE_THAT(Explain(conn, top_n), !Catch::Matchers::Contains("COMPARISON_JOIN"));
+	REQUIRE_THAT(Explain(conn, top_n), !Catch::Matchers::Contains("Comparison Join"));
 	REQUIRE(QueryBigint(conn, top_n_sum) == 34);
 
 	parts_late_materialization = 1;
-	REQUIRE_THAT(Explain(conn, top_n), Catch::Matchers::Contains("COMPARISON_JOIN"));
+	REQUIRE_THAT(Explain(conn, top_n), Catch::Matchers::Contains("Comparison Join"));
 	REQUIRE(QueryBigint(conn, top_n_sum) == 34);
 	conn.Execute("SET disabled_optimizers = 'late_materialization'").Drain();
 	REQUIRE(QueryBigint(conn, top_n_sum) == 34);
@@ -699,7 +699,7 @@ TEST_CASE("Stable C++API: the scan bind of a virtual catalog table turns late ma
 
 	// a filter over a virtual column keeps the scan from being late-materialized
 	std::string filtered = "SELECT * FROM files.parquet_rows WHERE file_row_number = 0 ORDER BY i DESC LIMIT 2";
-	REQUIRE_THAT(Explain(conn, filtered), !Catch::Matchers::Contains("COMPARISON_JOIN"));
+	REQUIRE_THAT(Explain(conn, filtered), !Catch::Matchers::Contains("Comparison Join"));
 	REQUIRE(QueryBigint(conn, "SELECT sum(i + length(s))::BIGINT FROM (" + filtered + ")") == 33);
 	// a prepared statement binds the scan with the setting of each execution
 	conn.Execute("PREPARE late_top AS " + top_n_sum).Drain();
