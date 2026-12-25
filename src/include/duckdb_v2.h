@@ -7034,6 +7034,81 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_http_request_set_body(duckdb_v2_http_requ
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Sets the timeout of the request, in milliseconds, for connecting and for each read and write, in place of the
+ * `http_timeout` setting. 0, the default, keeps the setting.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param request The request.
+ * @param timeout_ms The timeout in milliseconds, or 0 for the `http_timeout` setting.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_http_request_set_timeout(duckdb_v2_http_request_handle request,
+                                                                uint64_t timeout_ms, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets how often the HTTP layer retries the request after a failed attempt, in place of the `http_retries` setting. 0
+ * sends it once. A throttled attempt (HTTP 429 or 503) may be retried up to 5 more times than the count, unless it is
+ * 0. Only methods that may be repeated are retried: POST is sent once either way.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param request The request.
+ * @param retries The number of retries.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_http_request_set_retries(duckdb_v2_http_request_handle request, uint64_t retries,
+                                                                duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets whether the HTTP layer follows redirects. By default it does; when it does not, a redirect is the response, with
+ * its status and `Location` header.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param request The request.
+ * @param follow Whether redirects are followed.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_http_request_set_follow_redirects(duckdb_v2_http_request_handle request,
+                                                                         bool follow, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Caps the body of the response at a number of bytes. A longer body is cut at the cap and the response reports it with
+ * `duckdb_v2_http_response_get_body_truncated()`; its status and headers are kept. A GET stops receiving at the cap;
+ * other methods receive the body first. 0, the default, keeps every byte.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param request The request.
+ * @param max_size The most bytes of body to keep, or 0 for no cap.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_http_request_set_max_response_size(duckdb_v2_http_request_handle request,
+                                                                          uint64_t max_size,
+                                                                          duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Destroys an HTTP request and sets it to NULL.
  *
  * history:
@@ -7184,6 +7259,24 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_http_response_get_header(duckdb_v2_http_r
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_http_response_get_body(duckdb_v2_http_response_handle response,
                                                               const void **data, idx_t *data_length,
                                                               duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Reads whether the body of the response was cut at the cap set with `duckdb_v2_http_request_set_max_response_size()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param response The response.
+ * @param truncated Receives whether the body was cut.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_http_response_get_body_truncated(duckdb_v2_http_response_handle response,
+                                                                        bool *truncated,
+                                                                        duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
