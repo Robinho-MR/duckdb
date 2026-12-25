@@ -2471,4 +2471,31 @@ TEST_CASE("V2 table: stability property", "[capi_v2][table_function]") {
 	duckdb_v2_logical_type_destroy(&bigint);
 }
 
+TEST_CASE("V2 table: a plan that copies a scan keeps the filters the scan accepted", "[capi_v2][table_function]") {
+	EnvFixture fx;
+	RegisterClaim(fx, "claim_copy", ClaimPushdownCb);
+
+	// The scan claims i < 10 and produces 0..11: six even and six odd rows. A window self join aggregates a copy of
+	// the scan, which must count the same twelve rows, not the hundred a scan bound again without the filter reads.
+	REQUIRE(QueryCells(fx.conn, "SELECT min(c), max(c), count(*) FROM (SELECT count(*) OVER (PARTITION BY i % 2) AS c "
+	                            "FROM claim_copy(100) WHERE i < 10)") == std::vector<int64_t> {6, 6, 12});
+	REQUIRE(QueryCells(fx.conn,
+	                   "SELECT min(c), max(c), count(*) FROM (SELECT (sum(i) OVER (PARTITION BY i % 2))::BIGINT "
+	                   "AS c FROM claim_copy(100) WHERE i < 10)") == std::vector<int64_t> {30, 36, 12});
+	// The window self join copies the scan only where it can copy it
+	auto window_plan = "EXPLAIN SELECT count(*) OVER (PARTITION BY i % 2) FROM claim_copy(100) WHERE i ";
+	REQUIRE_FALSE(ExplainContains(fx.conn, std::string(window_plan) + "< 10", "Hash Join"));
+	REQUIRE(ExplainContains(fx.conn, std::string(window_plan) + "> 90", "Hash Join"));
+	// A CTE referenced twice under a LIMIT is inlined only where the plan can copy it
+	REQUIRE(QueryCells(fx.conn, "WITH c AS (SELECT i FROM claim_copy(100) WHERE i < 10) SELECT count(*) FROM "
+	                            "(SELECT * FROM c a, c b LIMIT 1000)") == std::vector<int64_t> {144});
+	// Verifying the serialization of the plan keeps the plan: rebinding it would drop the filter
+	REQUIRE(RunSql(fx.conn, "SET debug_verify_serializer = true") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(QueryI64(fx.conn, "SELECT count(*) FROM claim_copy(100) WHERE i < 10") == 12);
+	REQUIRE(RunSql(fx.conn, "RESET debug_verify_serializer") == DUCKDB_V2_ERROR_NONE);
+	// Without an accepted filter, a copy binds the call again
+	REQUIRE(QueryCells(fx.conn, "SELECT min(c), max(c), count(*) FROM (SELECT count(*) OVER (PARTITION BY i % 2) AS c "
+	                            "FROM claim_copy(100) WHERE i > 90)") == std::vector<int64_t> {4, 5, 9});
+}
+
 } // namespace test_capi_v2
