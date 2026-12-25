@@ -61,6 +61,9 @@ struct MemObserved {
 	std::string created_view_query;
 	std::vector<std::string> created_view_aliases;
 	int cascade_drops = 0;
+	//! The drops that were told a create of the same name follows
+	int replace_drops = 0;
+	int plain_drops = 0;
 
 	//! Begins that received the context of a connection, and what they read through it
 	int begins_with_context = 0;
@@ -480,6 +483,11 @@ VirtualViewEntry &MemSchema::CreateView(ViewCreateInput &input) {
 void MemSchema::DropTable(VirtualTableEntry &table, TableDropInput &input) {
 	if (input.IsCascade()) {
 		observed.cascade_drops++;
+	}
+	if (input.IsReplace()) {
+		observed.replace_drops++;
+	} else {
+		observed.plain_drops++;
 	}
 	auto entry = tables.find(std::string(table.GetName()));
 	mem.dropped_entries.push_back(std::move(entry->second));
@@ -1083,12 +1091,19 @@ TEST_CASE("Stable C++API: virtual catalog DDL", "[cpp_api][cpp_api_vcatalog]") {
 		REQUIRE_FALSE(observed.created_replace);
 		conn.Execute("CREATE TABLE IF NOT EXISTS mem.main.made (other INTEGER)").Drain();
 		REQUIRE(observed.created_columns.size() == 2);
+		auto replace_drops = observed.replace_drops;
+		auto plain_drops = observed.plain_drops;
 		conn.Execute("CREATE OR REPLACE TABLE mem.main.made (other INTEGER)").Drain();
 		REQUIRE(observed.created_columns.size() == 1);
 		REQUIRE(observed.created_columns[0] == "other INTEGER");
 		REQUIRE(observed.created_replace);
+		// The drop before the create knew that it is the first half of the replace
+		REQUIRE(observed.replace_drops == replace_drops + 1);
+		REQUIRE(observed.plain_drops == plain_drops);
 
 		conn.Execute("DROP TABLE mem.main.made").Drain();
+		REQUIRE(observed.replace_drops == replace_drops + 1);
+		REQUIRE(observed.plain_drops == plain_drops + 1);
 		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM mem.main.made").Drain(),
 		                    Catch::Matchers::Contains("does not exist"));
 		// A table is not a view.

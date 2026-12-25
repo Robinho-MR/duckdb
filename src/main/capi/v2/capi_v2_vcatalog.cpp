@@ -725,7 +725,7 @@ private:
 	void DropSchema(ClientContext &context, DropInfo &info) override;
 
 	//! Drops an entry the find callbacks handed out, through the drop callback of its kind.
-	void DropEntry(CatalogTransaction transaction, CatalogEntry &entry, bool cascade);
+	void DropEntry(CatalogTransaction transaction, CatalogEntry &entry, bool cascade, bool replace);
 	//! Resolves a create finding `existing` under its name: throws unless the statement provides for it, and returns
 	//! whether to go on creating, having dropped the existing entry, rather than to keep it.
 	bool ReplaceExisting(CatalogTransaction transaction, CatalogEntry &existing, CatalogType type,
@@ -1890,12 +1890,14 @@ static auto Convert(CV2VCatalogViewCreateInfo *info) -> duckdb_v2_vcatalog_view_
 //! Backs the drop info handle every drop callback receives: what dropping a schema, a table and a view have in common.
 class CV2VCatalogEntryDropInfo {
 public:
-	CV2VCatalogEntryDropInfo(CV2VCatalogTransaction &transaction, bool cascade)
-	    : transaction(transaction), cascade(cascade) {
+	CV2VCatalogEntryDropInfo(CV2VCatalogTransaction &transaction, bool cascade, bool replace)
+	    : transaction(transaction), cascade(cascade), replace(replace) {
 	}
 
 	CV2VCatalogTransaction &transaction;
 	const bool cascade;
+	//! Whether a create of the same name follows, as the first half of a CREATE OR REPLACE
+	const bool replace;
 };
 
 static auto Convert(duckdb_v2_vcatalog_entry_drop_info_handle info) -> CV2VCatalogEntryDropInfo * {
@@ -1972,8 +1974,8 @@ static auto Convert(CV2VCatalogMacroCreateInfo *info) -> duckdb_v2_vcatalog_macr
 	return reinterpret_cast<duckdb_v2_vcatalog_macro_create_info_handle>(info);
 }
 
-void CV2VirtualCatalog::DropEntry(CatalogTransaction transaction, CatalogEntry &entry, bool cascade) {
-	CV2VCatalogEntryDropInfo info(GetTransaction(transaction), cascade);
+void CV2VirtualCatalog::DropEntry(CatalogTransaction transaction, CatalogEntry &entry, bool cascade, bool replace) {
+	CV2VCatalogEntryDropInfo info(GetTransaction(transaction), cascade, replace);
 	auto check = [&](auto drop_cb, const char *what) {
 		if (!drop_cb) {
 			throw NotImplementedException("Dropping %s is not supported in %s databases", what, definition.name);
@@ -2033,7 +2035,7 @@ bool CV2VirtualCatalog::ReplaceExisting(CatalogTransaction transaction, CatalogE
 			throw CatalogException("Existing object %s is of type %s, trying to replace with type %s", existing.name,
 			                       CatalogTypeToString(existing.type), CatalogTypeToString(type));
 		}
-		DropEntry(transaction, existing, false);
+		DropEntry(transaction, existing, false, true);
 		return true;
 	default:
 		throw CatalogException::EntryAlreadyExists(type, existing.name);
@@ -2073,7 +2075,7 @@ void CV2VirtualCatalog::DropSchema(ClientContext &context, DropInfo &info) {
 	if (!schema) {
 		return;
 	}
-	DropEntry(transaction, *schema, info.cascade);
+	DropEntry(transaction, *schema, info.cascade, false);
 }
 
 optional_ptr<CatalogEntry> CV2VirtualCatalog::CreateTable(CatalogTransaction transaction, CV2VCatalogSchema &schema,
@@ -2145,7 +2147,7 @@ void CV2VirtualCatalog::DropTableOrView(ClientContext &context, CV2VCatalogSchem
 		throw CatalogException("Existing object %s is of type %s, trying to drop type %s", name,
 		                       CatalogTypeToString(entry->type), CatalogTypeToString(info.type));
 	}
-	DropEntry(transaction, *entry, info.cascade);
+	DropEntry(transaction, *entry, info.cascade, false);
 }
 
 optional_ptr<CatalogEntry> CV2VirtualCatalog::CreateMacro(CatalogTransaction transaction, CV2VCatalogSchema &schema,
@@ -2186,7 +2188,7 @@ void CV2VirtualCatalog::DropFunction(ClientContext &context, CV2VCatalogSchema &
 		throw CatalogException("Existing object %s is of type %s, trying to drop type %s", name,
 		                       CatalogTypeToString(entry->type), CatalogTypeToString(info.type));
 	}
-	DropEntry(transaction, *entry, info.cascade);
+	DropEntry(transaction, *entry, info.cascade, false);
 }
 
 optional_ptr<CatalogEntry> CV2VCatalogSchema::CreateFunction(CatalogTransaction transaction, CreateFunctionInfo &info) {
@@ -6258,6 +6260,13 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_drop_is_cascade(duckdb_v2_vcatalog_entr
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(cascade);
 	return WithErrorHandler(err, [&]() { *cascade = Convert(info)->cascade; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_drop_is_replace(duckdb_v2_vcatalog_entry_drop_info_handle info, bool *replace,
+                                                         duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(replace);
+	return WithErrorHandler(err, [&]() { *replace = Convert(info)->replace; });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_connection_register_vcatalog(duckdb_v2_connection_handle conn,

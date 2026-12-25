@@ -29488,6 +29488,25 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_drop_is_cascade(duckdb_v2_
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves whether the drop is the first half of a `CREATE OR REPLACE`: the create callback of the same kind runs next
+ * for an entry of the same name, and its `duckdb_v2_vcatalog_entry_create_is_replace()` reports true. A catalog that
+ * replaces an entry in place, keeping what identifies it, can defer the drop until then. A plain `DROP` reports false.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The drop info handle.
+ * @param replace Receives whether a create of the same name follows the drop.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_drop_is_replace(duckdb_v2_vcatalog_entry_drop_info_handle info,
+                                                                      bool *replace, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Registers the vcatalog on the connection's instance, making its name available as a database type to `ATTACH` on
  * every connection.
  *

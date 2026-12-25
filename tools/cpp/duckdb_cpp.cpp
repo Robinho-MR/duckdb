@@ -11481,6 +11481,13 @@ auto VirtualCatalogDropInput::IsCascade() const -> bool {
 	return cascade;
 }
 
+auto VirtualCatalogDropInput::IsReplace() const -> bool {
+	bool replace = false;
+	CheckedAPICall(duckdb_v2_vcatalog_entry_drop_is_replace,
+	               static_cast<duckdb_v2_vcatalog_entry_drop_info_handle>(info), &replace);
+	return replace;
+}
+
 // --- Database ---
 
 VirtualDatabase::VirtualDatabase(VirtualCatalog::AttachInput &input) : database(input.database) {
