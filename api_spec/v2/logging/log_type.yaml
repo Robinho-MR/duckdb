@@ -1,0 +1,213 @@
+module: log type
+#
+# Log types of your own. A log type is built with the setters below and registered on an instance, which makes its name
+# known to DuckDB's logging: `CALL enable_logging('<name>')` accepts it, and the logging functions of `[[context_log]]`,
+# `[[instance_log]]` and `[[connection_log]]` write entries under it. Its entries are plain text, unless the log type
+# is given a message type with `[[log_type_set_message_type]]`.
+#
+# Registration is not transactional: a registered log type lives for as long as the instance does.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Handles
+#-----------------------------------------------------------------------------------------------------------------------
+handles:
+  log_type:
+    description: |
+      An owned opaque handle to a log type being built. Created with `[[log_type_create]]`, configured with
+      `[[log_type_set_name]]`, `[[log_type_set_level]]` and `[[log_type_set_message_type]]`, made available with
+      `[[instance_register_log_type]]` or `[[extension_register_log_type]]`, and destroyed with `[[log_type_destroy]]`.
+
+#-----------------------------------------------------------------------------------------------------------------------
+# Functions
+#-----------------------------------------------------------------------------------------------------------------------
+functions:
+  #---------------------------------------------------------------------------------------------------------------------
+  # Constructors
+  #---------------------------------------------------------------------------------------------------------------------
+  log_type_create:
+    lifecycle:
+      - ["unstable", "v2.0.0", "2026-12-14"]
+    description: |
+      Creates a new log type through a factory.
+
+      The log type starts out with the level `LOG_LEVEL_INFO` and no name: configure it with the setter functions, then
+      make it available with `[[instance_register_log_type]]` or `[[extension_register_log_type]]`. The caller owns the
+      returned handle and must destroy it with `[[log_type_destroy]]`, also after registration.
+
+      The log type can only be registered on the instance the factory belongs to.
+    role: constructor
+    belongs_to: log_type
+    parameters:
+      factory:
+        type: factory
+        description: The factory to create the log type through.
+      log_type:
+        type: log_type
+        indirection: 1
+        kind: OUT
+        description: On success, receives the newly created log type. Owned by the caller.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Properties
+  #---------------------------------------------------------------------------------------------------------------------
+  log_type_set_name:
+    lifecycle:
+      - ["unstable", "v2.0.0", "2026-12-14"]
+    description: |
+      Sets the name of the log type, which `enable_logging` and the logging functions refer to it by.
+
+      Names are matched case-sensitively. The name is borrowed and copied. Calling this again replaces the previous
+      name. A name must be set before registration.
+    parameters:
+      log_type:
+        type: log_type
+        description: The log type to set the name of.
+      name:
+        type: char
+        indirection: 1
+        const: true
+        kind: IN
+        description: The name to set. Borrowed and copied.
+      name_length:
+        type: idx
+        description: The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+          NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  log_type_set_level:
+    lifecycle:
+      - ["unstable", "v2.0.0", "2026-12-14"]
+    description: |
+      Sets the level the entries of the log type are written at.
+
+      An entry below the level the logging configuration allows is dropped. Calling this again replaces the previous
+      level. The default is `LOG_LEVEL_INFO`.
+    parameters:
+      log_type:
+        type: log_type
+        description: The log type to set the level of.
+      level:
+        type: LOG_LEVEL
+        description: The level to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  log_type_set_message_type:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-21"]
+    description: |
+      Makes the entries of the log type structured, with the fields of a STRUCT type.
+
+      A message written under a structured log type is the text of a value of `type`, as `[[value_to_string]]` renders a
+      STRUCT value, e.g. `{'catalog': lake, 'query': SELECT 1, 'elapsed_ms': 3}`. The logging functions write it as it
+      is given. `duckdb_logs_parsed('<name>')` casts it to `type` and returns its fields as columns, and
+      `duckdb_log_types()` reports the log type as structured. A message that does not cast to `type` fails the
+      `duckdb_logs_parsed` query that reads it, not the call that logged it.
+
+      `type` must be a STRUCT type and is copied. Other nested types are refused: `duckdb_logs_parsed` unnests the
+      parsed message, which turns the fields of a STRUCT into columns, but a LIST or an ARRAY into one row per element,
+      and a MAP or a UNION fails to bind.
+
+      The type applies when the log type is registered: a log type that is already registered keeps the type it was
+      registered with, and calling this afterwards is not an error. Calling this again replaces the previous type.
+      Without a call, the entries are plain text.
+    parameters:
+      log_type:
+        type: log_type
+        description: The log type to set the message type of.
+      type:
+        type: logical_type
+        description: The STRUCT type of the entries. Borrowed for the call only.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Register
+  #---------------------------------------------------------------------------------------------------------------------
+  instance_register_log_type:
+    lifecycle:
+      - ["unstable", "v2.0.0", "2026-12-14"]
+    description: |
+      Registers the log type on the instance, making it known to the logging configuration under its name.
+
+      Registering does not enable any logging by itself. Registration is not transactional, requires a name, and fails
+      when the name is taken: by a log type DuckDB provides itself or by one registered before. The log type must have
+      been created through a factory of the same instance. The caller still owns the handle after registration and must
+      destroy it with `[[log_type_destroy]]`, which does not affect the registered log type.
+    role: method
+    belongs_to: instance
+    parameters:
+      instance:
+        type: instance
+        description: The instance to register on.
+      log_type:
+        type: log_type
+        description: The log type to register.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  extension_register_log_type:
+    lifecycle:
+      - ["unstable", "v2.0.0", "2026-12-14"]
+    description: |
+      Registers the log type on the loading extension's instance, making it known to the logging configuration under its
+      name.
+
+      Use this from the extension's load callback. Registration follows the rules of `[[instance_register_log_type]]`,
+      and the log type is attributed to the extension.
+    role: method
+    belongs_to: extension
+    parameters:
+      extension:
+        type: extension
+        description: The loading extension.
+      log_type:
+        type: log_type
+        description: The log type to register.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Destroy
+  #---------------------------------------------------------------------------------------------------------------------
+  log_type_destroy:
+    lifecycle:
+      - ["unstable", "v2.0.0", "2026-12-14"]
+    description: |
+      Destroys the log type, releasing its resources.
+
+      Null-safe: passing a null pointer or null handle is a no-op. The handle is set to null on return to prevent
+      double-destruction. Destroying the handle after registration does not affect the registered log type.
+    parameters:
+      log_type:
+        type: log_type
+        description: The log type to destroy.
+        indirection: 1
+    return_type: ERROR
