@@ -159,6 +159,12 @@ handles:
       it in a query plan, e.g. for `EXPLAIN`. The "to string" callback receives this handle and can use it to report the
       key-value pairs the plan shows for the scan.
 
+  table_function_serialize_info:
+    description: |
+      A borrowed opaque handle to the arguments supplied to a table function when the engine serializes a bound call or
+      scan of it, e.g. to copy a query plan. The "serialize" callback receives this handle and can use it to report the
+      state the bind of the copy is given.
+
   multi_file_function:
     description: |
       An owned opaque handle to a multi-file table function being built. A multi-file function wraps an already
@@ -266,6 +272,19 @@ callbacks:
         type: error_info
         indirection: 1
         description: Borrowed error info handle to use to report errors that occur during the callback.
+    return_type: void
+
+  table_function_serialize_callback:
+    parameters:
+      info:
+        type: table_function_serialize_info
+        description: Borrowed opaque handle providing access to the information available to the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting
+          `ERROR_QUERY_NOT_IMPLEMENTED` declines: the plan keeps the scan as it is instead of copying it.
     return_type: void
 
   table_function_to_string_callback:
@@ -1728,6 +1747,154 @@ functions:
         type: idx
         description: The length of `value` in bytes. `value` need not be null-terminated and may be NULL only when this
           is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Serialization
+  #---------------------------------------------------------------------------------------------------------------------
+  table_function_set_serialize_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-25"]
+    description: |
+      Sets the optional "serialize" callback of the table function, which lets the engine copy a query plan that scans
+      the function: e.g. to inline a CTE that a query refers to twice, to turn a window aggregate into a self join, or
+      to verify the serialization of a plan.
+
+      Without the callback, a copy of a call binds the call again from its arguments, and a scan of a vcatalog table
+      (see `[[vcatalog_scan_create]]`) cannot be copied, so the plan keeps it as it is. With it, the engine invokes the
+      callback with the bind data of the bound call or scan, and the callback reports the state the copy is bound with
+      via `[[table_function_serialize_set_state]]`. The copy is bound by the bind callback with the same arguments, or
+      by the scan bind callback for the same table, which read the state via
+      `[[table_function_bind_get_serialized_state]]` or `[[vcatalog_table_scan_bind_get_serialized_state]]`. The state
+      must hold whatever the bind of the copy needs to read the rows the original reads, e.g. the snapshot it reads and
+      the filters the filter pushdown callback accepted: without the callback, a call whose filter pushdown callback
+      accepted a filter is not copied at all.
+
+      A copy is bound in the transaction and the query of the original only. A copy of a scan of a vcatalog table finds
+      the table by its name, without an `AT` clause, and must find a table with the same columns: e.g. the version a
+      time travel scan reads must be in the state. A copy that cannot be bound so keeps the plan as it is, as does a
+      scan in reader mode whose files were pruned by a filter. The callback may be invoked several times for the same
+      bind data, e.g. to compare plans, so it must report the same state for it every time. Reporting
+      `ERROR_QUERY_NOT_IMPLEMENTED` declines, e.g. for a setting that turns copies off; any other error fails the query.
+      A function with an operator cannot have the callback.
+    parameters:
+      function:
+        type: table_function
+        description: The function to set the callback of.
+      callback:
+        type: table_function_serialize_callback
+        description: The "serialize" callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_serialize_get_user_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-25"]
+    description: Retrieves the user data set via `[[table_function_set_user_data]]`.
+    parameters:
+      info:
+        type: table_function_serialize_info
+        description: The serialize info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the user data pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_serialize_get_bind_data:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-25"]
+    description: Retrieves the bind data of the call or scan being serialized, as its bind callback or scan bind
+      callback set it.
+    parameters:
+      info:
+        type: table_function_serialize_info
+        description: The serialize info handle.
+      data:
+        type: void
+        indirection: 2
+        kind: OUT
+        description: Receives the bind data pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_serialize_get_factory:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-25"]
+    description: |
+      Borrows a factory of the database the call or scan was bound in, to create the state with: the callback has no
+      context. It knows the built-in types only. Valid for the callback duration.
+    parameters:
+      info:
+        type: table_function_serialize_info
+        description: The serialize info handle.
+      factory:
+        type: factory
+        indirection: 1
+        kind: OUT
+        description: Receives the borrowed factory.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_serialize_set_state:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-25"]
+    description: |
+      Reports the state the bind of the copy reads. Without it, the copy is bound as a fresh call or scan is, without a
+      state. Calling this again replaces the state.
+    parameters:
+      info:
+        type: table_function_serialize_info
+        description: The serialize info handle.
+      state:
+        type: value
+        description: The state. Borrowed and copied.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  table_function_bind_get_serialized_state:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-25"]
+    description: |
+      Retrieves the state that the serialize callback (see `[[table_function_set_serialize_callback]]`) reported for the
+      call this bind copies. Receives null for a call that is bound from the query, and for a copy whose callback
+      reported no state.
+    parameters:
+      info:
+        type: table_function_bind_info
+        description: The bind info handle.
+      state:
+        type: value
+        indirection: 1
+        kind: OUT
+        description: Receives the state, or null. Owned by the caller; destroy via `[[value_destroy]]`.
       err:
         type: error_info
         indirection: 1

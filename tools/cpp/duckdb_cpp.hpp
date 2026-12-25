@@ -5287,6 +5287,7 @@ public:
 	class StatsInput;
 	class MetricsInput;
 	class ToStringInput;
+	class SerializeInput;
 
 	/// Whether, and how, the scan is partitioned by a set of columns. Reported from the partitioning callback.
 	enum class PartitionInfo : uint8_t {
@@ -5346,6 +5347,12 @@ public:
 	/// modify shared state without synchronization, and an error it throws there fails the query. Optional; unstable
 	/// API.
 	using ToStringCallback = void (*)(ToStringInput &input);
+	/// Called with the bind data of a bound call or scan when the engine copies a query plan that scans the function,
+	/// e.g. to inline a CTE or to verify the serialization of a plan, possibly more than once for the same bind data;
+	/// reports the state the copy is bound with via `SerializeInput::SetState`, the same every time. The bind of the
+	/// copy reads it via `BindInput::GetSerializedState` or `VirtualTableEntry::ScanBindInput::GetSerializedState`.
+	/// Throwing `NotImplementedException` declines: the plan keeps the scan as it is. Optional; unstable API.
+	using SerializeCallback = void (*)(SerializeInput &input);
 
 	/// A column a function can produce next to the columns it declares in bind: a query asks for it by name.
 	enum class VirtualColumn : uint8_t {
@@ -5461,6 +5468,10 @@ public:
 	/// Lets the function describe a bound call in query plans: see `ToStringCallback`. Unstable API.
 	auto SetToStringCallback(ToStringCallback callback) & -> TableFunction &;
 
+	/// Lets the engine copy query plans that scan the function: see `SerializeCallback`. A function with an operator
+	/// cannot have it. Unstable API.
+	auto SetSerializeCallback(SerializeCallback callback) & -> TableFunction &;
+
 	/// Makes the function list the files a registered multi-file reader reads, e.g. `read_parquet` or `read_csv`. The
 	/// exec callback produces one file per row, in a single column of `file_type`: a VARCHAR path, or a STRUCT with a
 	/// VARCHAR `filename` field whose other fields are the options to open the file with - next to the options of the
@@ -5522,6 +5533,7 @@ private:
 	StatsCallback stats_callback = nullptr;
 	MetricsCallback metrics_callback = nullptr;
 	ToStringCallback to_string_callback = nullptr;
+	SerializeCallback serialize_callback = nullptr;
 	detail::UserData user_data;
 	//! The data source the function scans with, which holds the callbacks of the scan
 	std::shared_ptr<void> data_source;
@@ -5635,6 +5647,9 @@ public:
 		/// @throws InvalidInputException When the function lists no files, or `enabled` is true for a reader that
 		/// cannot identify its rows.
 		auto SetLateMaterialization(bool enabled) -> void;
+		/// The state the serialize callback reported for the call this bind copies; none for a call bound from the
+		/// query. Unstable API.
+		auto GetSerializedState() const -> std::optional<Value>;
 
 	private:
 		BindInput(void *args, void *result, void *context) : FunctionBindInput(args, context), result(result) {
@@ -6326,6 +6341,43 @@ public:
 		}
 
 		void *args;
+
+		void *GetBindDataInternal() const;
+		void *GetUserDataInternal() const;
+	};
+
+	/// What the serialize callback works with. Borrowed, valid only for the callback duration. Unstable API.
+	class SerializeInput {
+		friend detail::HandleFactory;
+
+	public:
+		/// The bind data of the call or scan being copied.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetBindData() const -> const T & {
+			return *static_cast<const T *>(GetBindDataInternal());
+		}
+
+		/// The user data set via `TableFunction::SetUserData`.
+		/// @throws InvalidInputException When none was set.
+		template <class T>
+		auto GetUserData() const -> T & {
+			return *static_cast<T *>(GetUserDataInternal());
+		}
+
+		/// Reports the state the bind of the copy reads; setting it again replaces it.
+		auto SetState(const Value &state) -> void;
+		/// A factory of the database the call or scan was bound in, to create the state with: the callback has no
+		/// context. It knows the built-in types only.
+		auto GetFactory() -> Factory & {
+			return factory;
+		}
+
+	private:
+		explicit SerializeInput(void *args);
+
+		void *args;
+		Factory factory;
 
 		void *GetBindDataInternal() const;
 		void *GetUserDataInternal() const;
@@ -9901,6 +9953,9 @@ public:
 		/// @throws InvalidInputException When the scan function lists no files, or `enabled` is true for a reader that
 		/// cannot identify its rows.
 		auto SetLateMaterialization(bool enabled) -> void;
+		/// The state the serialize callback of the scan function reported for the scan this bind copies; none for a
+		/// scan bound from the query. Unstable API.
+		auto GetSerializedState() const -> std::optional<Value>;
 
 	private:
 		ScanBindInput(void *info, void *transaction, void *context);
