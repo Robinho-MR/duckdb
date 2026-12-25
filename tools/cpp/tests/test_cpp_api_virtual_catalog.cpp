@@ -1186,7 +1186,8 @@ TEST_CASE("Stable C++API: virtual catalog DDL", "[cpp_api][cpp_api_vcatalog]") {
 		conn.Execute("DROP SCHEMA IF EXISTS mem.extra").Drain();
 		// Only the lookups of CREATE SCHEMA and DROP SCHEMA are DDL lookups
 		REQUIRE_THROWS(conn.Execute("SELECT * FROM mem.extra.missing").Drain());
-		REQUIRE(observed.ddl_schema_finds == std::vector<std::string> {"extra", "extra", "extra", "extra", "extra"});
+		REQUIRE(observed.ddl_schema_finds == std::vector<std::string> {"extra", "extra", "extra", "extra2", "extra3",
+		                                                               "extra2", "extra3", "extra", "extra"});
 	}
 
 	SECTION("tables") {
