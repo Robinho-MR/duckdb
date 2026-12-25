@@ -2634,8 +2634,26 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_view_builder_set_column_comment)
 	(duckdb_v2_vcatalog_view_builder_handle builder, const char *name, idx_t name_length, const char *comment,
 	 idx_t comment_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_serialized_state)
+	(duckdb_v2_table_function_bind_info_handle info, duckdb_v2_value_handle *state, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_set_late_materialization)
 	(duckdb_v2_table_function_bind_info_handle info, bool enabled, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_serialize_get_bind_data)
+	(duckdb_v2_table_function_serialize_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_serialize_get_factory)
+	(duckdb_v2_table_function_serialize_info_handle info, duckdb_v2_factory_handle *factory,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_serialize_get_user_data)
+	(duckdb_v2_table_function_serialize_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_serialize_set_state)
+	(duckdb_v2_table_function_serialize_info_handle info, duckdb_v2_value_handle state,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_serialize_callback)
+	(duckdb_v2_table_function_handle function, duckdb_v2_table_function_serialize_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_scan_bind_get_serialized_state)
+	(duckdb_v2_vcatalog_table_scan_bind_info_handle info, duckdb_v2_value_handle *state,
+	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_scan_bind_set_late_materialization)
 	(duckdb_v2_vcatalog_table_scan_bind_info_handle info, bool enabled, duckdb_v2_error_info_handle *err);
 #endif
@@ -6006,8 +6024,31 @@ typedef struct {
 	duckdb_ext_api.duckdb_v2_vcatalog_view_builder_set_column_comment
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_bind_get_serialized_state                                                             \
+	duckdb_ext_api.duckdb_v2_table_function_bind_get_serialized_state
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_set_late_materialization                                                         \
 	duckdb_ext_api.duckdb_v2_table_function_bind_set_late_materialization
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_serialize_get_bind_data duckdb_ext_api.duckdb_v2_table_function_serialize_get_bind_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_serialize_get_factory duckdb_ext_api.duckdb_v2_table_function_serialize_get_factory
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_serialize_get_user_data duckdb_ext_api.duckdb_v2_table_function_serialize_get_user_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_serialize_set_state duckdb_ext_api.duckdb_v2_table_function_serialize_set_state
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_set_serialize_callback duckdb_ext_api.duckdb_v2_table_function_set_serialize_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_scan_bind_get_serialized_state                                                        \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_scan_bind_get_serialized_state
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_table_scan_bind_set_late_materialization                                                    \

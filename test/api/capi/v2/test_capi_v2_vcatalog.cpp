@@ -92,6 +92,13 @@ struct VCatRecorder {
 	idx_t scan_binds = 0;
 	idx_t scan_bind_data_destroyed = 0;
 	bool fail_scan_bind = false;
+	//! Give the scan function a serialize callback, which declines if `decline_scan_serialize` is set
+	bool serialize_scans = false;
+	bool decline_scan_serialize = false;
+	idx_t scan_serializes = 0;
+	//! Scan binds of a copy, and whether each read the state its original reported
+	idx_t scan_state_binds = 0;
+	bool scan_states_match = true;
 	//! Whether a scan bind could not set an order guarantee outside of the enum
 	bool invalid_order_rejected = false;
 	//! Whether a table function without an exec callback, and one with a parameter, were refused as scan functions
@@ -729,6 +736,22 @@ void ScanBind(duckdb_v2_vcatalog_table_scan_bind_info_handle info, duckdb_v2_vca
 		recorder->states_seen = false;
 		return;
 	}
+	// The copy of a scan reads the state of the original: the position of the table, plus 100
+	duckdb_v2_value_handle serialized_state = nullptr;
+	if (duckdb_v2_vcatalog_table_scan_bind_get_serialized_state(info, &serialized_state, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	if (serialized_state) {
+		recorder->scan_state_binds++;
+		int64_t position = 0;
+		auto rc = duckdb_v2_value_get_bigint(serialized_state, &position, err);
+		duckdb_v2_value_destroy(&serialized_state);
+		if (rc != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		recorder->scan_states_match =
+		    recorder->scan_states_match && position == static_cast<int64_t>(table_index) + 100;
+	}
 	// Set before failing, so a failed bind still has bind data to destroy
 	duckdb_v2_opaque bind_data = {new ScanBindData {recorder, table_index}, DestroyScanBindData, nullptr};
 	if (duckdb_v2_vcatalog_table_scan_bind_set_bind_data(info, &bind_data, err) != DUCKDB_V2_ERROR_NONE) {
@@ -746,6 +769,30 @@ void ScanBind(duckdb_v2_vcatalog_table_scan_bind_info_handle info, duckdb_v2_vca
 	if (recorder->fail_scan_bind) {
 		VCatalogFail(err, "scan bind refused");
 	}
+}
+
+// Reports the position of the scanned table, plus 100, as the state of the copy
+void ScanSerialize(duckdb_v2_table_function_serialize_info_handle info, duckdb_v2_error_info_handle *err) {
+	void *bind_ptr = nullptr;
+	duckdb_v2_factory_handle factory = nullptr;
+	if (duckdb_v2_table_function_serialize_get_bind_data(info, &bind_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_table_function_serialize_get_factory(info, &factory, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &data = *static_cast<ScanBindData *>(bind_ptr);
+	auto guard = LockRecorder(*data.recorder);
+	data.recorder->scan_serializes++;
+	if (data.recorder->decline_scan_serialize) {
+		SetErrorInfo(err, DUCKDB_V2_ERROR_QUERY_NOT_IMPLEMENTED, "copies are turned off");
+		return;
+	}
+	duckdb_v2_value_handle state = nullptr;
+	if (duckdb_v2_value_create_bigint(factory, static_cast<int64_t>(data.table_index) + 100, &state, err) !=
+	    DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_table_function_serialize_set_state(info, state, err);
+	duckdb_v2_value_destroy(&state);
 }
 
 struct ScanGlobal {
@@ -1080,6 +1127,11 @@ bool EnsureTables(duckdb_v2_vcatalog_database_handle database, duckdb_v2_context
 	}
 	auto scan_function = MakeScanFunction(factory, err);
 	if (!scan_function) {
+		return false;
+	}
+	if (state.recorder->serialize_scans &&
+	    duckdb_v2_table_function_set_serialize_callback(scan_function, ScanSerialize, err) != DUCKDB_V2_ERROR_NONE) {
+		duckdb_v2_table_function_destroy(&scan_function);
 		return false;
 	}
 	// The scan copies the function, so it need not outlive it
@@ -3302,6 +3354,32 @@ DUCKDB_V2_ERROR RegisterTTCatalog(duckdb_v2_connection_handle conn, duckdb_v2_fa
 	return rc;
 }
 
+// Whether a cell of the plan an EXPLAIN statement reports contains `needle`
+bool PlanContains(duckdb_v2_connection_handle conn, std::string_view sql, std::string_view needle) {
+	duckdb_v2_result_handle result = nullptr;
+	REQUIRE(Query(conn, sql, &result) == DUCKDB_V2_ERROR_NONE);
+	bool found = false;
+	while (auto chunk = StepChunk(result)) {
+		idx_t columns = 0;
+		idx_t rows = 0;
+		duckdb_v2_data_chunk_get_vector_count(chunk, &columns, nullptr);
+		duckdb_v2_data_chunk_get_size(chunk, &rows, nullptr);
+		for (idx_t col = 0; col < columns; col++) {
+			duckdb_v2_vector_handle vec = nullptr;
+			duckdb_v2_data_chunk_get_vector(chunk, col, &vec, nullptr);
+			duckdb_v2_vector_view view {};
+			duckdb_v2_vector_get_view(vec, &view, nullptr);
+			for (idx_t row = 0; row < rows; row++) {
+				auto bytes = static_cast<const duckdb_v2_bytes *>(view.data)[SelAt(view.sel, row)];
+				found = found || Convert(bytes).find(needle) != std::string_view::npos;
+			}
+		}
+		duckdb_v2_data_chunk_destroy(&chunk);
+	}
+	duckdb_v2_result_destroy(&result);
+	return found;
+}
+
 // The number of rows of a query whose single column holds `expected` in every row, or -1 if a row differs.
 int64_t CountRowsWith(duckdb_v2_connection_handle conn, std::string_view sql, std::string_view expected) {
 	return CountRows(conn, "SELECT * FROM (" + std::string(sql) + ") q(x) WHERE x::VARCHAR = '" +
@@ -3400,6 +3478,57 @@ TEST_CASE("V2 vcatalog: AT clause arguments are checked", "[capi_v2][vcatalog]")
 	REQUIRE(duckdb_v2_vcatalog_at_clause_get_value(nullptr, &value, nullptr) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_schema_find_get_at_clause(nullptr, &at_clause, nullptr) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_table_find_get_at_clause(nullptr, &at_clause, nullptr) != DUCKDB_V2_ERROR_NONE);
+}
+
+TEST_CASE("V2 vcatalog: a serialize callback lets a plan copy the scan of a table", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	recorder.serialize_scans = true;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+
+	// A CTE referenced twice under a LIMIT is inlined: each reference scans a copy, bound with the state
+	auto cte = std::string("WITH c AS (SELECT id FROM v.main.t1) SELECT * FROM c a, c b LIMIT 1000");
+	REQUIRE(CountRows(conn, cte) == 9);
+	REQUIRE(recorder.scan_serializes > 0);
+	REQUIRE(recorder.scan_state_binds > 0);
+	REQUIRE_FALSE(PlanContains(conn, "EXPLAIN " + cte, "CTE"));
+	// The plan shows the scan by the name of its function, not by the function a serialized plan finds it by
+	REQUIRE(PlanContains(conn, "EXPLAIN " + cte, "Vtest Scan"));
+	REQUIRE_FALSE(PlanContains(conn, "EXPLAIN " + cte, "V2 Vcatalog Scan"));
+	// A window self join aggregates a copy of the scan
+	auto window = std::string("SELECT count(*) OVER (PARTITION BY id % 2) AS c FROM v.main.t1");
+	REQUIRE(CountRows(conn, "SELECT * FROM (" + window + ") WHERE c = 2") == 2);
+	REQUIRE(PlanContains(conn, "EXPLAIN " + window, "Hash Join"));
+	// A plan replaced by its deserialized copy reads the same rows, of every table
+	REQUIRE(RunSql(conn, "SET debug_verify_serializer = true") == DUCKDB_V2_ERROR_NONE);
+	recorder.scan_state_binds = 0;
+	REQUIRE(CountRows(conn, "SELECT * FROM v.main.t1 WHERE id > 0") == 2);
+	REQUIRE(CountRows(conn, "SELECT * FROM v.main.t2") == 3);
+	REQUIRE(recorder.scan_state_binds >= 2);
+	REQUIRE(RunSql(conn, "RESET debug_verify_serializer") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(recorder.scan_states_match);
+	// The function a serialized plan finds the scans by cannot be called
+	REQUIRE(Contains(ErrorText(conn, "SELECT * FROM __v2_vcatalog_scan()"), "cannot be called"));
+
+	// Declining keeps the plan as it is
+	recorder.decline_scan_serialize = true;
+	recorder.scan_state_binds = 0;
+	REQUIRE(CountRows(conn, cte) == 9);
+	REQUIRE(PlanContains(conn, "EXPLAIN " + cte, "CTE"));
+	REQUIRE_FALSE(PlanContains(conn, "EXPLAIN " + window, "Hash Join"));
+	REQUIRE(recorder.scan_state_binds == 0);
+	REQUIRE(duckdb_v2_vcatalog_table_scan_bind_get_serialized_state(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
+}
+
+TEST_CASE("V2 vcatalog: without a serialize callback the scan of a table is not copied", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto conn = vfx.fx.conn;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+	auto cte = std::string("WITH c AS (SELECT id FROM v.main.t1) SELECT * FROM c a, c b LIMIT 1000");
+	REQUIRE(CountRows(conn, cte) == 9);
+	REQUIRE(PlanContains(conn, "EXPLAIN " + cte, "CTE"));
+	REQUIRE(vfx.recorder.scan_serializes == 0);
 }
 
 } // namespace test_capi_v2

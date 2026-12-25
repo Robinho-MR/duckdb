@@ -14,6 +14,7 @@
 #include "duckdb/function/function.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/function/scalar_function.hpp"
+#include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/parser/parsed_data/create_function_info.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 
@@ -212,6 +213,8 @@ struct CV2TableScanBindResult {
 	named_argument_map_t reader_options;
 	//! Whether the bind callback turned late materialization of the reader's scan on or off
 	optional<bool> late_materialization;
+	//! For a copy of a scan: the state the serialize callback reported for the original
+	optional_ptr<const Value> serialized_state;
 };
 
 //! Records a bind callback turning late materialization of the scan of a function in reader mode on or off
@@ -237,6 +240,39 @@ auto CV2BuildTableScanFunction(duckdb_v2_table_function_handle function, Databas
 //! with the reader's scan of the files the function lists
 auto CV2BindTableScan(ClientContext &context, TableFunction &function, TableCatalogEntry &table,
                       CV2TableScanBindResult result) -> unique_ptr<FunctionData>;
+
+//! What the serialized call or scan of a function with a serialize callback holds: what binds it again
+struct CV2SerializedScan {
+	//! The transaction and the query the call or scan was bound in: the only ones a copy is bound in
+	transaction_t transaction = 0;
+	idx_t query = 0;
+	vector<Value> parameters;
+	named_argument_map_t named_parameters;
+	//! For the scan of a catalog table: the table
+	bool is_table = false;
+	QualifiedName table;
+	vector<LogicalType> column_types;
+	//! The state the serialize callback reported, if any
+	bool has_state = false;
+	Value state;
+
+	void Write(Serializer &serializer) const;
+	static auto Read(Deserializer &deserializer) -> CV2SerializedScan;
+	//! @throws NotImplementedException Outside the transaction and the query the call or scan was bound in
+	void CheckQuery(ClientContext &context) const;
+	//! @throws NotImplementedException When the copy binds other columns than the original
+	void CheckColumns(const vector<LogicalType> &types, const Identifier &name) const;
+	auto GetState() const -> optional_ptr<const Value> {
+		return has_state ? &state : nullptr;
+	}
+};
+
+//! Whether a function built through the C API has a serialize callback
+auto CV2HasSerializeCallback(const TableFunction &function) -> bool;
+//! Serializes a bound call or scan of a function with a serialize callback
+//! @throws NotImplementedException When the callback declines, or the scan no longer holds the bind data of the call
+auto CV2SerializeScan(Serializer &serializer, const optional_ptr<const FunctionData> bind_data,
+                      const BoundTableFunction &function) -> void;
 //----------------------------------------------------------------------------------------------------------------------
 // Operators
 //----------------------------------------------------------------------------------------------------------------------
