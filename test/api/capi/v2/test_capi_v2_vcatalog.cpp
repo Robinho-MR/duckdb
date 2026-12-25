@@ -4317,12 +4317,12 @@ TEST_CASE("V2 vcatalog: a serialize callback lets a plan copy the scan of a tabl
 	REQUIRE(recorder.scan_state_binds > 0);
 	REQUIRE_FALSE(PlanContains(conn, "EXPLAIN " + cte, "CTE"));
 	// The plan shows the scan by the name of its function, not by the function a serialized plan finds it by
-	REQUIRE(PlanContains(conn, "EXPLAIN " + cte, "vtest_scan"));
-	REQUIRE_FALSE(PlanContains(conn, "EXPLAIN " + cte, "__v2_vcatalog_scan"));
+	REQUIRE(PlanContains(conn, "EXPLAIN " + cte, "Vtest Scan"));
+	REQUIRE_FALSE(PlanContains(conn, "EXPLAIN " + cte, "V2 Vcatalog Scan"));
 	// A window self join aggregates a copy of the scan
 	auto window = std::string("SELECT count(*) OVER (PARTITION BY id % 2) AS c FROM v.main.t1");
 	REQUIRE(CountRows(conn, "SELECT * FROM (" + window + ") WHERE c = 2") == 2);
-	REQUIRE(PlanContains(conn, "EXPLAIN " + window, "HASH_JOIN"));
+	REQUIRE(PlanContains(conn, "EXPLAIN " + window, "Hash Join"));
 	// A plan replaced by its deserialized copy reads the same rows, of every table
 	REQUIRE(RunSql(conn, "SET debug_verify_serializer = true") == DUCKDB_V2_ERROR_NONE);
 	recorder.scan_state_binds = 0;
@@ -4339,7 +4339,7 @@ TEST_CASE("V2 vcatalog: a serialize callback lets a plan copy the scan of a tabl
 	recorder.scan_state_binds = 0;
 	REQUIRE(CountRows(conn, cte) == 9);
 	REQUIRE(PlanContains(conn, "EXPLAIN " + cte, "CTE"));
-	REQUIRE_FALSE(PlanContains(conn, "EXPLAIN " + window, "HASH_JOIN"));
+	REQUIRE_FALSE(PlanContains(conn, "EXPLAIN " + window, "Hash Join"));
 	REQUIRE(recorder.scan_state_binds == 0);
 	REQUIRE(duckdb_v2_vcatalog_table_scan_bind_get_serialized_state(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
 }

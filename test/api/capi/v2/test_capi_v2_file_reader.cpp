@@ -656,20 +656,20 @@ TEST_CASE("V2 file reader: the bind callback turns late materialization on and o
 	std::string top_n_sum = "SELECT (sum(i) + sum(d) + sum(length(s)))::BIGINT FROM (" + top_n + ")";
 
 	// without the call, the scan does what the reader does: parquet late-materializes
-	REQUIRE_THAT(FileListExplain(conn, top_n), Catch::Contains("COMPARISON_JOIN"));
+	REQUIRE_THAT(FileListExplain(conn, top_n), Catch::Contains("Comparison Join"));
 	REQUIRE(FileListQueryI64(conn, top_n_sum) == 86);
 	file_list_probe.late_materialization = 0;
-	REQUIRE_THAT(FileListExplain(conn, top_n), !Catch::Contains("COMPARISON_JOIN"));
+	REQUIRE_THAT(FileListExplain(conn, top_n), !Catch::Contains("Comparison Join"));
 	REQUIRE(FileListQueryI64(conn, top_n_sum) == 86);
 	file_list_probe.late_materialization = 1;
-	REQUIRE_THAT(FileListExplain(conn, top_n), Catch::Contains("COMPARISON_JOIN"));
+	REQUIRE_THAT(FileListExplain(conn, top_n), Catch::Contains("Comparison Join"));
 	REQUIRE(FileListQueryI64(conn, top_n_sum) == 86);
 	// the files of the second scan are those of the first, in the same order
 	REQUIRE(FileListQueryI64(conn, "SELECT sum(file_index)::BIGINT FROM (SELECT file_index, s FROM list_files() "
 	                               "ORDER BY i DESC LIMIT 3)") == 5);
 	// a filter over a virtual column keeps the scan from being late-materialized
 	std::string filtered = "SELECT * FROM list_files() WHERE file_row_number = 0 ORDER BY i DESC LIMIT 2";
-	REQUIRE_THAT(FileListExplain(conn, filtered), !Catch::Contains("COMPARISON_JOIN"));
+	REQUIRE_THAT(FileListExplain(conn, filtered), !Catch::Contains("Comparison Join"));
 	REQUIRE(FileListQueryI64(conn, "SELECT sum(i)::BIGINT FROM (" + filtered + ")") == 30);
 
 	// only a function in reader mode can set it

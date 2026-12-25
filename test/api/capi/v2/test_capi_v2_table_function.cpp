@@ -2531,8 +2531,8 @@ TEST_CASE("V2 table: a plan that copies a scan keeps the filters the scan accept
 	                   "AS c FROM claim_copy(100) WHERE i < 10)") == std::vector<int64_t> {30, 36, 12});
 	// The window self join copies the scan only where it can copy it
 	auto window_plan = "EXPLAIN SELECT count(*) OVER (PARTITION BY i % 2) FROM claim_copy(100) WHERE i ";
-	REQUIRE_FALSE(ExplainContains(fx.conn, std::string(window_plan) + "< 10", "HASH_JOIN"));
-	REQUIRE(ExplainContains(fx.conn, std::string(window_plan) + "> 90", "HASH_JOIN"));
+	REQUIRE_FALSE(ExplainContains(fx.conn, std::string(window_plan) + "< 10", "Hash Join"));
+	REQUIRE(ExplainContains(fx.conn, std::string(window_plan) + "> 90", "Hash Join"));
 	// A CTE referenced twice under a LIMIT is inlined only where the plan can copy it
 	REQUIRE(QueryCells(fx.conn, "WITH c AS (SELECT i FROM claim_copy(100) WHERE i < 10) SELECT count(*) FROM "
 	                            "(SELECT * FROM c a, c b LIMIT 1000)") == std::vector<int64_t> {144});
@@ -2558,7 +2558,7 @@ TEST_CASE("V2 table: a serialize callback lets a plan copy a scan that accepted 
 	                   "SELECT min(c), max(c), count(*) FROM (SELECT (sum(i) OVER (PARTITION BY i % 2))::BIGINT "
 	                   "AS c FROM claim_state(100) WHERE i < 10)") == std::vector<int64_t> {30, 36, 12});
 	REQUIRE(ExplainContains(
-	    fx.conn, "EXPLAIN SELECT count(*) OVER (PARTITION BY i % 2) FROM claim_state(100) WHERE i < 10", "HASH_JOIN"));
+	    fx.conn, "EXPLAIN SELECT count(*) OVER (PARTITION BY i % 2) FROM claim_state(100) WHERE i < 10", "Hash Join"));
 	REQUIRE(claim_serializes > 0);
 	REQUIRE(claim_state_binds > 0);
 	REQUIRE(QueryCells(fx.conn, "WITH c AS (SELECT i FROM claim_state(100) WHERE i < 10) SELECT count(*) FROM "
@@ -2583,8 +2583,8 @@ TEST_CASE("V2 table: a serialize callback can decline a copy", "[capi_v2][table_
 
 	// Declining keeps the scan as it is, without binding it again
 	auto window_plan = "EXPLAIN SELECT count(*) OVER (PARTITION BY i % 2) FROM claim_decline(100) WHERE i ";
-	REQUIRE_FALSE(ExplainContains(fx.conn, std::string(window_plan) + "< 10", "HASH_JOIN"));
-	REQUIRE_FALSE(ExplainContains(fx.conn, std::string(window_plan) + "> 90", "HASH_JOIN"));
+	REQUIRE_FALSE(ExplainContains(fx.conn, std::string(window_plan) + "< 10", "Hash Join"));
+	REQUIRE_FALSE(ExplainContains(fx.conn, std::string(window_plan) + "> 90", "Hash Join"));
 	REQUIRE(claim_serializes > 0);
 	REQUIRE(QueryCells(fx.conn, "SELECT min(c), max(c), count(*) FROM (SELECT count(*) OVER (PARTITION BY i % 2) AS c "
 	                            "FROM claim_decline(100) WHERE i < 10)") == std::vector<int64_t> {6, 6, 12});
