@@ -56,6 +56,8 @@ struct MemObserved {
 	std::vector<std::string> created_partition_keys;
 	std::vector<std::string> created_sort_keys;
 	bool created_replace = false;
+	CreateOnConflict created_on_conflict = CreateOnConflict::FAIL;
+	CreateOnConflict schema_created_on_conflict = CreateOnConflict::FAIL;
 	std::vector<std::string> created_options;
 	std::string created_view_query;
 	std::vector<std::string> created_view_aliases;
@@ -367,6 +369,7 @@ public:
 
 	VirtualSchemaEntry &CreateSchema(SchemaCreateInput &input) override {
 		auto name = std::string(input.GetName());
+		observed.schema_created_on_conflict = input.GetOnConflict();
 		auto &slot = schemas[name];
 		slot = std::make_unique<MemSchema>(*this, name);
 		return *slot;
@@ -417,6 +420,7 @@ VirtualTableEntry &MemSchema::CreateTable(TableCreateInput &input) {
 	observed.created_partition_keys = input.GetKeys(TableClause::PARTITIONED_BY);
 	observed.created_sort_keys = input.GetKeys(TableClause::SORTED_BY);
 	observed.created_replace = input.IsReplace();
+	observed.created_on_conflict = input.GetOnConflict();
 	observed.created_options.clear();
 	for (auto &option : input.GetOptions()) {
 		observed.created_options.push_back(option.first + "=" + option.second.ToText() + " " +
@@ -968,9 +972,16 @@ TEST_CASE("Stable C++API: virtual catalog DDL", "[cpp_api][cpp_api_vcatalog]") {
 
 	SECTION("schemas") {
 		conn.Execute("CREATE SCHEMA mem.extra").Drain();
+		REQUIRE(observed.schema_created_on_conflict == CreateOnConflict::FAIL);
 		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'mem'") == 2);
 		conn.Execute("CREATE SCHEMA IF NOT EXISTS mem.extra").Drain();
 		REQUIRE_THROWS_AS(conn.Execute("CREATE SCHEMA mem.extra").Drain(), Exception);
+		conn.Execute("CREATE SCHEMA IF NOT EXISTS mem.extra2").Drain();
+		REQUIRE(observed.schema_created_on_conflict == CreateOnConflict::KEEP);
+		conn.Execute("CREATE OR REPLACE SCHEMA mem.extra3").Drain();
+		REQUIRE(observed.schema_created_on_conflict == CreateOnConflict::REPLACE);
+		conn.Execute("DROP SCHEMA mem.extra2").Drain();
+		conn.Execute("DROP SCHEMA mem.extra3").Drain();
 
 		conn.Execute("DROP SCHEMA mem.extra CASCADE").Drain();
 		REQUIRE(observed.cascade_drops == 1);
@@ -994,12 +1005,19 @@ TEST_CASE("Stable C++API: virtual catalog DDL", "[cpp_api][cpp_api_vcatalog]") {
 		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM pragma_table_info('mem.main.made') WHERE \"notnull\"") == 1);
 
 		REQUIRE_FALSE(observed.created_replace);
+		REQUIRE(observed.created_on_conflict == CreateOnConflict::FAIL);
 		conn.Execute("CREATE TABLE IF NOT EXISTS mem.main.made (other INTEGER)").Drain();
 		REQUIRE(observed.created_columns.size() == 2);
+		REQUIRE(observed.created_on_conflict == CreateOnConflict::FAIL);
 		conn.Execute("CREATE OR REPLACE TABLE mem.main.made (other INTEGER)").Drain();
 		REQUIRE(observed.created_columns.size() == 1);
 		REQUIRE(observed.created_columns[0] == "other INTEGER");
 		REQUIRE(observed.created_replace);
+		REQUIRE(observed.created_on_conflict == CreateOnConflict::REPLACE);
+		conn.Execute("CREATE TABLE IF NOT EXISTS mem.main.made_new (other INTEGER)").Drain();
+		REQUIRE_FALSE(observed.created_replace);
+		REQUIRE(observed.created_on_conflict == CreateOnConflict::KEEP);
+		conn.Execute("DROP TABLE mem.main.made_new").Drain();
 
 		conn.Execute("DROP TABLE mem.main.made").Drain();
 		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM mem.main.made").Drain(),

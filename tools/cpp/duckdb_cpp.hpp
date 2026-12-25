@@ -9173,6 +9173,19 @@ class ModifyPlanInput;
 class VirtualScanFunction;
 class VirtualCatalog;
 
+/// What a create statement does when an entry of that name exists, see `VirtualCatalogCreateInput::GetOnConflict`. The
+/// names stay clear of the `<windows.h>` macros.
+enum class CreateOnConflict : uint8_t {
+	/// Fail, as a plain `CREATE` does.
+	FAIL = 0,
+	/// Keep the existing entry and succeed, as `CREATE ... IF NOT EXISTS` does.
+	KEEP = 1,
+	/// Replace the existing entry, as `CREATE OR REPLACE` does.
+	REPLACE = 2,
+	/// Add to the existing entry, as creating an overload of a function does.
+	ALTER = 3,
+};
+
 /// A clause of `CREATE TABLE` that only some backing stores take, see `VirtualCatalog::SetTableClauseSupported`.
 enum class TableClause : uint8_t {
 	/// `PARTITIONED BY (...)`: keys, see `GetKeys` of the create input.
@@ -9242,9 +9255,14 @@ class VirtualCatalogCreateInput : public detail::VirtualCatalogInput {
 public:
 	/// The name of the entry to create. Borrowed, valid only for the call.
 	auto GetName() const -> std::string_view;
+	/// What the statement does when an entry of that name exists. DuckDB has already resolved an entry the find
+	/// callbacks report: with `IF NOT EXISTS` the create is not called, and with `OR REPLACE` the entry was dropped.
+	auto GetOnConflict() const -> CreateOnConflict;
 	/// Whether the statement is a `CREATE OR REPLACE`. DuckDB has already dropped an existing entry of that name
 	/// through the drop callback of its kind.
-	auto IsReplace() const -> bool;
+	auto IsReplace() const -> bool {
+		return GetOnConflict() == CreateOnConflict::REPLACE;
+	}
 
 protected:
 	VirtualCatalogCreateInput(void *info, void *transaction, void *context);

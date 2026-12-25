@@ -73,6 +73,25 @@ enums:
         value: 1
         description: A view, a query DuckDB runs in place of the reference to it.
 
+  ON_CREATE_CONFLICT:
+    description: |
+      What a create statement does when an entry of that name already exists, reported by
+      `[[vcatalog_entry_create_get_on_conflict]]`.
+    # The values match duckdb::OnCreateConflict
+    values:
+      ON_CREATE_CONFLICT_ERROR:
+        value: 0
+        description: Fail, as a plain `CREATE` does.
+      ON_CREATE_CONFLICT_IGNORE:
+        value: 1
+        description: Keep the existing entry and succeed, as `CREATE ... IF NOT EXISTS` does.
+      ON_CREATE_CONFLICT_REPLACE:
+        value: 2
+        description: Replace the existing entry, as `CREATE OR REPLACE` does.
+      ON_CREATE_CONFLICT_ALTER:
+        value: 3
+        description: Add to the existing entry, as creating an overload of a function does.
+
   VCATALOG_TABLE_CLAUSE:
     description: |
       A clause of `CREATE TABLE` that only some backing stores take, see `[[vcatalog_set_table_clause_supported]]`.
@@ -3210,6 +3229,31 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives whether the statement replaces an entry of that name.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_entry_create_get_on_conflict:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-25"]
+    description: |
+      Retrieves what the statement does when an entry of that name exists: `ON_CREATE_CONFLICT_IGNORE` for
+      `IF NOT EXISTS`, `ON_CREATE_CONFLICT_REPLACE` for `CREATE OR REPLACE` and `ON_CREATE_CONFLICT_ERROR` for a plain
+      create. DuckDB has already resolved an entry the find callbacks report: with `IF NOT EXISTS` the create callback
+      does not run, and with `OR REPLACE` the entry has been dropped. The value matters to a catalog whose backing store
+      can hold an entry the find callbacks did not report, e.g. one created concurrently.
+    parameters:
+      info:
+        type: vcatalog_entry_create_info
+        description: The create info handle.
+      on_conflict:
+        type: ON_CREATE_CONFLICT
+        indirection: 1
+        kind: OUT
+        description: Receives what the statement does when an entry of that name exists.
       err:
         type: error_info
         indirection: 1

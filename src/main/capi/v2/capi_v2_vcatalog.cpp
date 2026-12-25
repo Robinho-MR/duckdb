@@ -4700,6 +4700,31 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_create_is_replace(duckdb_v2_vcatalog_en
 	    err, [&]() { *replace = Convert(info)->on_conflict == duckdb::OnCreateConflict::REPLACE_ON_CONFLICT; });
 }
 
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_entry_create_get_on_conflict(duckdb_v2_vcatalog_entry_create_info_handle info,
+                                                                DUCKDB_V2_ON_CREATE_CONFLICT *on_conflict,
+                                                                duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(on_conflict);
+	return WithErrorHandler(err, [&]() {
+		switch (Convert(info)->on_conflict) {
+		case duckdb::OnCreateConflict::ERROR_ON_CONFLICT:
+			*on_conflict = DUCKDB_V2_ON_CREATE_CONFLICT_ERROR;
+			break;
+		case duckdb::OnCreateConflict::IGNORE_ON_CONFLICT:
+			*on_conflict = DUCKDB_V2_ON_CREATE_CONFLICT_IGNORE;
+			break;
+		case duckdb::OnCreateConflict::REPLACE_ON_CONFLICT:
+			*on_conflict = DUCKDB_V2_ON_CREATE_CONFLICT_REPLACE;
+			break;
+		case duckdb::OnCreateConflict::ALTER_ON_CONFLICT:
+			*on_conflict = DUCKDB_V2_ON_CREATE_CONFLICT_ALTER;
+			break;
+		default:
+			throw duckdb::InternalException("Unknown OnCreateConflict value");
+		}
+	});
+}
+
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_schema_create_set_schema(duckdb_v2_vcatalog_schema_create_info_handle info,
                                                             duckdb_v2_vcatalog_schema_handle schema,
                                                             duckdb_v2_error_info_handle *err) {
