@@ -8336,6 +8336,15 @@ struct HttpRequest {
 	std::string body;
 	/// The content type of a PUT body.
 	std::string content_type;
+	/// The timeout for connecting and for each read and write, in milliseconds; 0 keeps the `http_timeout` setting.
+	uint64_t timeout_ms = 0;
+	/// How often a failed attempt is retried, in place of the `http_retries` setting; 0 sends it once. A throttled
+	/// attempt (HTTP 429 or 503) may be retried up to 5 more times, unless this is 0. POST is never retried.
+	std::optional<uint64_t> retries;
+	/// Whether redirects are followed; when not, a redirect is the response.
+	bool follow_redirects = true;
+	/// The most bytes of the response body to keep, 0 for all. A GET stops receiving at the cap.
+	uint64_t max_response_size = 0;
 };
 
 /// What an HTTP request got back.
@@ -8346,6 +8355,8 @@ struct HttpResponse {
 	std::string error;
 	std::vector<std::pair<std::string, std::string>> headers;
 	std::string body;
+	/// Whether `body` was cut at `HttpRequest::max_response_size`.
+	bool body_truncated = false;
 };
 
 /// A weak reference to a database instance: it does not keep the database open, and once the database closes every

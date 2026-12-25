@@ -2378,6 +2378,16 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_request_set_follow_redirects)
+	(duckdb_v2_http_request_handle request, bool follow, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_request_set_max_response_size)
+	(duckdb_v2_http_request_handle request, uint64_t max_size, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_request_set_retries)
+	(duckdb_v2_http_request_handle request, uint64_t retries, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_request_set_timeout)
+	(duckdb_v2_http_request_handle request, uint64_t timeout_ms, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_http_response_get_body_truncated)
+	(duckdb_v2_http_response_handle response, bool *truncated, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5405,6 +5415,21 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_get_expected_column_type                                                         \
 	duckdb_ext_api.duckdb_v2_table_function_bind_get_expected_column_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_request_set_follow_redirects duckdb_ext_api.duckdb_v2_http_request_set_follow_redirects
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_request_set_max_response_size duckdb_ext_api.duckdb_v2_http_request_set_max_response_size
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_request_set_retries duckdb_ext_api.duckdb_v2_http_request_set_retries
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_request_set_timeout duckdb_ext_api.duckdb_v2_http_request_set_timeout
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_http_response_get_body_truncated duckdb_ext_api.duckdb_v2_http_response_get_body_truncated
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION
