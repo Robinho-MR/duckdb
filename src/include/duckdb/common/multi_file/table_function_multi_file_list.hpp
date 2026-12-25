@@ -52,6 +52,8 @@ public:
 	//! A list of the files of the same function with a copy of its bind data, which runs the function anew - e.g.
 	//! once the function narrowed down the files it produces to the filters of the scan
 	unique_ptr<TableFunctionMultiFileList> Restart() const;
+	//! A list of the same files in the same order, which keeps the bind data of the function: lists every file first
+	unique_ptr<MultiFileList> Copy() const override;
 
 protected:
 	bool ExpandNextPath() const override;

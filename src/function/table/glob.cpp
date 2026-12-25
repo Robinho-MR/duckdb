@@ -30,6 +30,13 @@ struct GlobFunctionBindData : public TableFunctionData {
 	bool SupportStatementCache() const override {
 		return false;
 	}
+
+	unique_ptr<FunctionData> Copy() const override {
+		auto result = make_uniq<GlobFunctionBindData>(glob_input);
+		result->globs = globs;
+		result->full_file_info = full_file_info;
+		return std::move(result);
+	}
 };
 
 static unique_ptr<FunctionData> GlobFunctionBind(ClientContext &context, TableFunctionBindInput &input,

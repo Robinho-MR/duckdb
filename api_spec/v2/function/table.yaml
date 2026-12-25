@@ -1880,6 +1880,33 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  table_function_bind_set_late_materialization:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-25"]
+    description: |
+      Turns late materialization of the call's scan on or off, for a function in reader mode (see
+      `[[table_function_set_file_reader]]`). With it, a query such as `SELECT * FROM f() ORDER BY x LIMIT 10` first
+      reads only the columns that select the rows, plus the columns that identify a row, and then reads the other
+      columns of the selected rows only, in a second scan of the same files. Without this call, the scan does what the
+      reader does: e.g. `read_parquet` late-materializes.
+
+      Turning it off is how a function keeps a call from being read twice, e.g. when its files may change between the
+      two scans, or when a second scan costs more than it saves. Fails with `ERROR_INPUT_INVALID` when the function is
+      not in reader mode, or when turning it on for a reader that cannot identify its rows.
+    parameters:
+      info:
+        type: table_function_bind_info
+        description: The bind info handle.
+      enabled:
+        type: bool
+        description: Whether the scan may be late-materialized.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Multi-file functions
   #---------------------------------------------------------------------------------------------------------------------
