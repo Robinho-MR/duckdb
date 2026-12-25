@@ -3,6 +3,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension_helper.hpp"
+#include "duckdb/main/http/http_transport_manager.hpp"
 #include "duckdb/main/http/http_util.hpp"
 
 namespace duckdb::capiv2 {
@@ -87,27 +88,28 @@ static RequestType ConvertMethod(DUCKDB_V2_HTTP_METHOD method) {
 //! Sends a request with the HTTP settings of the context when there is one, else with the global ones
 static unique_ptr<CV2HttpResponse> SendRequest(DatabaseInstance &db, optional_ptr<ClientContext> context,
                                                const CV2HttpRequest &request) {
-	auto &http_util = HTTPUtil::Get(db);
-	auto params = context ? http_util.InitializeParameters(*context, request.url)
-	                      : http_util.InitializeParameters(db, request.url);
-	if (!params->logger) {
-		params->logger = db.GetLogManager().GlobalLoggerReference();
+	// a transport-manager session leases pooled clients, so requests share connections with the rest of DuckDB
+	auto &transport_manager = db.config.GetHTTPTransportManager();
+	auto session = context ? transport_manager.CreateSession(*context, request.url)
+	                       : transport_manager.CreateSession(db, request.url);
+	auto &params = session.Parameters();
+	if (!params.logger) {
+		params.logger = db.GetLogManager().GlobalLoggerReference();
 	}
 	if (request.timeout_ms > 0) {
-		params->timeout = request.timeout_ms / 1000;
-		params->timeout_usec = (request.timeout_ms % 1000) * 1000;
+		params.timeout = request.timeout_ms / 1000;
+		params.timeout_usec = (request.timeout_ms % 1000) * 1000;
 	}
 	if (request.retries.IsValid()) {
-		params->retries = request.retries.GetIndex();
+		params.retries = request.retries.GetIndex();
 	}
-	params->follow_location = request.follow_redirects;
+	params.follow_location = request.follow_redirects;
 	const auto max_size = request.max_response_size;
 	HTTPHeaders headers(db);
 	for (auto &header : request.headers) {
 		headers.Set(header.first, header.second);
 	}
 
-	unique_ptr<HTTPClient> client;
 	unique_ptr<HTTPResponse> response;
 	string response_body;
 	bool truncated = false;
@@ -115,7 +117,7 @@ static unique_ptr<CV2HttpResponse> SendRequest(DatabaseInstance &db, optional_pt
 	unique_ptr<HTTPResponse> stopped_response;
 	// The budget core's retry loop would make, bound here so that an attempt can be told from the one before it: a
 	// retry is admitted before it is sent, so the count of admitted sends grows with every new attempt
-	HTTPRetryBudget retry_budget(*params);
+	HTTPRetryBudget retry_budget(params);
 	auto attempt_number = [&]() {
 		return retry_budget.RetriesUsed() + retry_budget.Corrections();
 	};
@@ -125,7 +127,7 @@ static unique_ptr<CV2HttpResponse> SendRequest(DatabaseInstance &db, optional_pt
 	switch (request.type) {
 	case RequestType::GET_REQUEST: {
 		GetRequestInfo info(
-		    request.url, headers, *params,
+		    request.url, headers, params,
 		    [&](const HTTPResponse &received) {
 			    if (truncated) {
 				    // a retry after the stop: keep the body cut before, do not receive it again
@@ -149,42 +151,41 @@ static unique_ptr<CV2HttpResponse> SendRequest(DatabaseInstance &db, optional_pt
 		    });
 		info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
 		info.retry_budget = retry_budget;
-		response = http_util.Request(info, client);
+		response = session.Request(info);
 		break;
 	}
 	case RequestType::POST_REQUEST: {
-		PostRequestInfo info(request.url, headers, *params, body, request.body.size());
+		PostRequestInfo info(request.url, headers, params, body, request.body.size());
 		info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
-		response = http_util.Request(info, client);
+		response = session.Request(info);
 		response_body = std::move(info.buffer_out);
 		break;
 	}
 	case RequestType::PUT_REQUEST: {
-		PutRequestInfo info(request.url, headers, *params, body, request.body.size(), request.content_type);
+		PutRequestInfo info(request.url, headers, params, body, request.body.size(), request.content_type);
 		info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
-		response = http_util.Request(info, client);
+		response = session.Request(info);
 		break;
 	}
 	case RequestType::HEAD_REQUEST: {
-		HeadRequestInfo info(request.url, headers, *params);
+		HeadRequestInfo info(request.url, headers, params);
 		info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
-		response = http_util.Request(info, client);
+		response = session.Request(info);
 		break;
 	}
 	case RequestType::DELETE_REQUEST: {
-		DeleteRequestInfo info(request.url, headers, *params);
+		DeleteRequestInfo info(request.url, headers, params);
 		info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
-		response = http_util.Request(info, client);
+		response = session.Request(info);
 		break;
 	}
 	default: {
-		OptionsRequestInfo info(request.url, headers, *params);
+		OptionsRequestInfo info(request.url, headers, params);
 		info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
-		response = http_util.Request(info, client);
+		response = session.Request(info);
 		break;
 	}
 	}
-	http_util.CloseClient(std::move(client));
 
 	auto result = make_uniq<CV2HttpResponse>();
 	if (truncated && stopped_response) {
