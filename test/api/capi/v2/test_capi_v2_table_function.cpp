@@ -2484,8 +2484,8 @@ TEST_CASE("V2 table: a plan that copies a scan keeps the filters the scan accept
 	                   "AS c FROM claim_copy(100) WHERE i < 10)") == std::vector<int64_t> {30, 36, 12});
 	// The window self join copies the scan only where it can copy it
 	auto window_plan = "EXPLAIN SELECT count(*) OVER (PARTITION BY i % 2) FROM claim_copy(100) WHERE i ";
-	REQUIRE_FALSE(ExplainContains(fx.conn, std::string(window_plan) + "< 10", "HASH_JOIN"));
-	REQUIRE(ExplainContains(fx.conn, std::string(window_plan) + "> 90", "HASH_JOIN"));
+	REQUIRE_FALSE(ExplainContains(fx.conn, std::string(window_plan) + "< 10", "Hash Join"));
+	REQUIRE(ExplainContains(fx.conn, std::string(window_plan) + "> 90", "Hash Join"));
 	// A CTE referenced twice under a LIMIT is inlined only where the plan can copy it
 	REQUIRE(QueryCells(fx.conn, "WITH c AS (SELECT i FROM claim_copy(100) WHERE i < 10) SELECT count(*) FROM "
 	                            "(SELECT * FROM c a, c b LIMIT 1000)") == std::vector<int64_t> {144});
