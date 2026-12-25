@@ -66,6 +66,7 @@ struct LoopbackServer {
 	int port = 0;
 	std::atomic<int> flaky_hits {0};
 	std::atomic<int> throttled_hits {0};
+	std::atomic<int> broken_hits {0};
 
 	LoopbackServer() {
 		auto slow = [](const duckdb_httplib::Request &, duckdb_httplib::Response &response) {
@@ -99,6 +100,28 @@ struct LoopbackServer {
 		server.Get("/redirect", redirect);
 		server.Get("/target", target);
 		server.Get("/big", big);
+		// announces 1000 bytes, sends 16 and closes the connection
+		// the first transfer breaks off after the status, the next ones answer after 1 s
+		server.Get("/broken_then_slow", [this](const duckdb_httplib::Request &, duckdb_httplib::Response &response) {
+			if (broken_hits++ > 0) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+				response.set_content("late", "text/plain");
+				return;
+			}
+			response.set_content_provider(1000, "application/octet-stream",
+			                              [](size_t offset, size_t, duckdb_httplib::DataSink &sink) {
+				                              return offset == 0 && sink.write("0123456789abcdef", 16);
+			                              });
+		});
+		server.Get("/broken", [](const duckdb_httplib::Request &, duckdb_httplib::Response &response) {
+			response.set_content_provider(1000, "application/octet-stream",
+			                              [](size_t offset, size_t, duckdb_httplib::DataSink &sink) {
+				                              if (offset > 0) {
+					                              return false;
+				                              }
+				                              return sink.write("0123456789abcdef", 16);
+			                              });
+		});
 		server.Put("/slow", slow);
 		server.Put("/flaky", flaky);
 		server.Put("/throttled", throttled);
@@ -141,6 +164,19 @@ public:
 		return Transform(client->Get(info.path, headers));
 	}
 	duckdb::unique_ptr<duckdb::HTTPResponse> Put(duckdb::PutRequestInfo &info) override {
+		if (info.path == "/broken_then_slow" && put_broken_attempts++ > 0) {
+			// a later attempt gets no response at all
+			auto result = duckdb::make_uniq<duckdb::HTTPResponse>(duckdb::HTTPStatusCode::INVALID);
+			result->request_error = {duckdb::HTTPRequestErrorType::TIMEOUT, "Read timeout"};
+			return result;
+		}
+		if (info.path == "/broken" || info.path == "/broken_then_slow") {
+			// as a transport that reports the status of a transfer that broke off after it, like httpfs
+			auto result = duckdb::make_uniq<duckdb::HTTPResponse>(duckdb::HTTPStatusCode::OK_200);
+			result->body = "0123456789abcdef";
+			result->request_error = {duckdb::HTTPRequestErrorType::TRANSPORT, "Failed to read connection"};
+			return result;
+		}
 		duckdb_httplib::Headers headers(info.headers.begin(), info.headers.end());
 		return Transform(client->Put(info.path, headers, duckdb::const_char_ptr_cast(info.buffer_in),
 		                             info.buffer_in_len, info.content_type));
@@ -174,7 +210,13 @@ private:
 	}
 
 	duckdb::unique_ptr<duckdb_httplib::Client> client;
+
+public:
+	//! Sends of PUT /broken_then_slow, across clients
+	static std::atomic<int> put_broken_attempts;
 };
+
+std::atomic<int> TestClient::put_broken_attempts {0};
 
 class TestTransport : public duckdb::HTTPUtil {
 public:
@@ -395,6 +437,48 @@ std::string TransportName(duckdb_v2_connection_handle conn) {
 	return name;
 }
 
+//! A transfer that broke off after the status keeps it, with the part of the body that arrived and the reason
+void CheckBrokenTransfer(duckdb_v2_connection_handle conn, DUCKDB_V2_HTTP_METHOD method) {
+	LoopbackServer server;
+	WithContext(conn, [&](duckdb_v2_context_handle context) {
+		for (bool through_ref : {false, true}) {
+			CAPTURE(through_ref);
+			Options once;
+			once.set_retries = true;
+			auto received = Send(context, through_ref, method, server.Url("/broken"), once);
+			REQUIRE(received.status == 200);
+			REQUIRE(!received.error.empty());
+			REQUIRE(received.body == "0123456789abcdef");
+			REQUIRE(!received.truncated);
+			Options capped;
+			capped.set_retries = true;
+			capped.max_size = 8;
+			received = Send(context, through_ref, method, server.Url("/broken"), capped);
+			REQUIRE(received.status == 200);
+			REQUIRE(received.body == "01234567");
+			REQUIRE(received.truncated);
+			// a GET stops at the cap before the break, which is no failure; other methods receive up to the break
+			REQUIRE(received.error.empty() == (method == DUCKDB_V2_HTTP_METHOD_GET));
+			// the response describes the last attempt: a retry that got no status leaves none of the first one's
+			Options retry;
+			retry.set_retries = true;
+			retry.retries = 1;
+			retry.timeout_ms = 300;
+			server.broken_hits = 0;
+			TestClient::put_broken_attempts = 0;
+			received = Send(context, through_ref, method, server.Url("/broken_then_slow"), retry);
+			REQUIRE(received.status == 0);
+			REQUIRE(!received.error.empty());
+			REQUIRE(received.body.empty());
+			REQUIRE((server.broken_hits + TestClient::put_broken_attempts) == 2);
+			// no response at all: status 0
+			received = Send(context, through_ref, method, "http://127.0.0.1:1/", once);
+			REQUIRE(received.status == 0);
+			REQUIRE(!received.error.empty());
+		}
+	});
+}
+
 } // namespace http_options
 
 TEST_CASE("V2 instance ref: the per-request HTTP options of a GET", "[capi_v2]") {
@@ -414,6 +498,23 @@ TEST_CASE("V2 instance ref: the per-request HTTP options of a PUT", "[capi_v2]")
 	con.context->db->config.SetHTTPUtil(duckdb::make_shared_ptr<http_options::TestTransport>());
 	REQUIRE(http_options::TransportName(fx.conn) == "capi-v2-test-transport");
 	http_options::CheckOptions(fx.conn, DUCKDB_V2_HTTP_METHOD_PUT);
+}
+
+TEST_CASE("V2 instance ref: a GET whose transfer broke off keeps its status", "[capi_v2]") {
+	EnvFixture fx;
+	http_options::RegisterContextPragma(fx.conn);
+	if (http_options::TransportName(fx.conn) != "Built-In") {
+		return;
+	}
+	http_options::CheckBrokenTransfer(fx.conn, DUCKDB_V2_HTTP_METHOD_GET);
+}
+
+TEST_CASE("V2 instance ref: a PUT whose transfer broke off keeps its status", "[capi_v2]") {
+	EnvFixture fx;
+	http_options::RegisterContextPragma(fx.conn);
+	auto &con = *reinterpret_cast<duckdb::Connection *>(fx.conn);
+	con.context->db->config.SetHTTPUtil(duckdb::make_shared_ptr<http_options::TestTransport>());
+	http_options::CheckBrokenTransfer(fx.conn, DUCKDB_V2_HTTP_METHOD_PUT);
 }
 
 TEST_CASE("V2 instance ref: the per-request HTTP options refuse null handles", "[capi_v2]") {

@@ -111,8 +111,16 @@ static unique_ptr<CV2HttpResponse> SendRequest(DatabaseInstance &db, optional_pt
 	unique_ptr<HTTPResponse> response;
 	string response_body;
 	bool truncated = false;
-	//! The status and headers of the response a GET stopped receiving at the cap
+	//! The status and headers of the response a GET received, for a transfer stopped at the cap or broken off
 	unique_ptr<HTTPResponse> stopped_response;
+	// The budget core's retry loop would make, bound here so that an attempt can be told from the one before it: a
+	// retry is admitted before it is sent, so the count of admitted sends grows with every new attempt
+	HTTPRetryBudget retry_budget(*params);
+	auto attempt_number = [&]() {
+		return retry_budget.RetriesUsed() + retry_budget.Corrections();
+	};
+	//! The attempt `stopped_response` comes from
+	idx_t stopped_attempt = 0;
 	auto body = const_data_ptr_cast(request.body.c_str());
 	switch (request.type) {
 	case RequestType::GET_REQUEST: {
@@ -124,6 +132,7 @@ static unique_ptr<CV2HttpResponse> SendRequest(DatabaseInstance &db, optional_pt
 				    return false;
 			    }
 			    response_body.clear();
+			    stopped_attempt = attempt_number();
 			    stopped_response = make_uniq<HTTPResponse>(received.status);
 			    stopped_response->headers = received.headers;
 			    stopped_response->reason = received.reason;
@@ -139,6 +148,7 @@ static unique_ptr<CV2HttpResponse> SendRequest(DatabaseInstance &db, optional_pt
 			    return true;
 		    });
 		info.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+		info.retry_budget = retry_budget;
 		response = http_util.Request(info, client);
 		break;
 	}
@@ -187,7 +197,15 @@ static unique_ptr<CV2HttpResponse> SendRequest(DatabaseInstance &db, optional_pt
 	}
 	if (response->status == HTTPStatusCode::INVALID) {
 		result->error = response->GetError();
-		return result;
+		if (!stopped_response || stopped_attempt != attempt_number()) {
+			// no status in the last attempt: what an earlier attempt received does not describe it
+			return result;
+		}
+		// the transfer broke off after the status: keep the status, headers and the part of the body that arrived
+		response = std::move(stopped_response);
+	} else if (response->HasRequestError()) {
+		// a transport that reports the status of a transfer that broke off later
+		result->error = response->GetError();
 	}
 	result->status = static_cast<int32_t>(response->status);
 	for (auto &header : response->headers) {

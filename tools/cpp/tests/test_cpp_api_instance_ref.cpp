@@ -84,6 +84,7 @@ struct OptionsServer {
 	std::thread listener;
 	int port = 0;
 	std::atomic<int> flaky_hits {0};
+	std::atomic<int> broken_hits {0};
 
 	OptionsServer() {
 		server.Get("/slow", [](const duckdb_httplib::Request &, duckdb_httplib::Response &response) {
@@ -103,6 +104,23 @@ struct OptionsServer {
 		});
 		server.Get("/big", [](const duckdb_httplib::Request &, duckdb_httplib::Response &response) {
 			response.set_content(std::string(10000, 'x'), "application/octet-stream");
+		});
+		server.Get("/broken_then_slow", [this](const duckdb_httplib::Request &, duckdb_httplib::Response &response) {
+			if (broken_hits++ > 0) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+				response.set_content("late", "text/plain");
+				return;
+			}
+			response.set_content_provider(1000, "application/octet-stream",
+			                              [](size_t offset, size_t, duckdb_httplib::DataSink &sink) {
+				                              return offset == 0 && sink.write("0123456789abcdef", 16);
+			                              });
+		});
+		server.Get("/broken", [](const duckdb_httplib::Request &, duckdb_httplib::Response &response) {
+			response.set_content_provider(1000, "application/octet-stream",
+			                              [](size_t offset, size_t, duckdb_httplib::DataSink &sink) {
+				                              return offset == 0 && sink.write("0123456789abcdef", 16);
+			                              });
 		});
 		port = server.bind_to_any_port("127.0.0.1");
 		REQUIRE(port > 0);
@@ -193,6 +211,25 @@ TEST_CASE("Stable C++API: HTTP requests set their own timeout, retries, redirect
 			REQUIRE(response.error.empty());
 			REQUIRE(response.body == std::string(64, 'x'));
 			REQUIRE(response.body_truncated);
+
+			// a transfer that broke off after the status keeps it, with the reason in `error`
+			request = server.Request("/broken");
+			request.retries = 0;
+			response = send(request);
+			REQUIRE(response.status == 200);
+			REQUIRE(!response.error.empty());
+			REQUIRE(response.body == "0123456789abcdef");
+
+			// the response describes the last attempt, which got no status here
+			request = server.Request("/broken_then_slow");
+			request.retries = 1;
+			request.timeout_ms = 300;
+			server.broken_hits = 0;
+			response = send(request);
+			REQUIRE(response.status == 0);
+			REQUIRE(!response.error.empty());
+			REQUIRE(response.body.empty());
+			REQUIRE(server.broken_hits == 2);
 		}
 	};
 	conn.Execute("PRAGMA cpp_http_options").Drain();
