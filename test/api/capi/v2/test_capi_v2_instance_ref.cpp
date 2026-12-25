@@ -9,6 +9,8 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 
@@ -67,6 +69,9 @@ struct LoopbackServer {
 	std::atomic<int> flaky_hits {0};
 	std::atomic<int> throttled_hits {0};
 	std::atomic<int> broken_hits {0};
+	//! The client ports GET /port was requested from
+	std::mutex ports_lock;
+	std::set<int> ports;
 
 	LoopbackServer() {
 		auto slow = [](const duckdb_httplib::Request &, duckdb_httplib::Response &response) {
@@ -100,6 +105,11 @@ struct LoopbackServer {
 		server.Get("/redirect", redirect);
 		server.Get("/target", target);
 		server.Get("/big", big);
+		server.Get("/port", [this](const duckdb_httplib::Request &request, duckdb_httplib::Response &response) {
+			std::lock_guard<std::mutex> guard(ports_lock);
+			ports.insert(request.remote_port);
+			response.set_content("port", "text/plain");
+		});
 		// announces 1000 bytes, sends 16 and closes the connection
 		// the first transfer breaks off after the status, the next ones answer after 1 s
 		server.Get("/broken_then_slow", [this](const duckdb_httplib::Request &, duckdb_httplib::Response &response) {
@@ -149,6 +159,10 @@ public:
 	TestClient(duckdb::HTTPParams &params, const std::string &proto_host_port) : HTTPClient(proto_host_port) {
 		client = duckdb::make_uniq<duckdb_httplib::Client>(proto_host_port);
 		Initialize(params);
+	}
+	bool CanReuse(const duckdb::HTTPParams &) const override {
+		// only a provider whose policy allows reuse gets a client back from the pool
+		return true;
 	}
 	void Initialize(duckdb::HTTPParams &params) override {
 		auto sec = static_cast<time_t>(params.timeout);
@@ -226,6 +240,14 @@ public:
 	duckdb::unique_ptr<duckdb::HTTPClient> InitializeClient(duckdb::HTTPParams &params,
 	                                                        const std::string &proto_host_port) override {
 		return duckdb::make_uniq<TestClient>(params, proto_host_port);
+	}
+};
+
+//! A transport whose clients the transport manager may hand to any session of the database
+class SharedTestTransport : public TestTransport {
+public:
+	duckdb::HTTPTransportReusePolicy GetTransportReusePolicy() const override {
+		return duckdb::HTTPTransportReusePolicy::SHARED;
 	}
 };
 
@@ -515,6 +537,39 @@ TEST_CASE("V2 instance ref: a PUT whose transfer broke off keeps its status", "[
 	auto &con = *reinterpret_cast<duckdb::Connection *>(fx.conn);
 	con.context->db->config.SetHTTPUtil(duckdb::make_shared_ptr<http_options::TestTransport>());
 	http_options::CheckBrokenTransfer(fx.conn, DUCKDB_V2_HTTP_METHOD_PUT);
+}
+
+TEST_CASE("V2 instance ref: HTTP requests share the pooled connections of the database", "[capi_v2]") {
+	EnvFixture fx;
+	http_options::RegisterContextPragma(fx.conn);
+	auto &con = *reinterpret_cast<duckdb::Connection *>(fx.conn);
+	con.context->db->config.SetHTTPUtil(duckdb::make_shared_ptr<http_options::SharedTestTransport>());
+	http_options::LoopbackServer server;
+	http_options::WithContext(fx.conn, [&](duckdb_v2_context_handle context) {
+		for (bool through_ref : {false, true, false}) {
+			auto received = http_options::Send(context, through_ref, DUCKDB_V2_HTTP_METHOD_GET, server.Url("/port"),
+			                                   http_options::Options());
+			REQUIRE(received.status == 200);
+		}
+	});
+	// a pooled client is leased again, not one connection per request
+	{
+		std::lock_guard<std::mutex> guard(server.ports_lock);
+		REQUIRE(server.ports.size() == 1);
+	}
+	// a transfer that broke off leaves no broken client in the pool: the next request still succeeds
+	http_options::WithContext(fx.conn, [&](duckdb_v2_context_handle context) {
+		http_options::Options once;
+		once.set_retries = true;
+		auto received = http_options::Send(context, false, DUCKDB_V2_HTTP_METHOD_GET, server.Url("/broken"), once);
+		REQUIRE(!received.error.empty());
+		for (bool through_ref : {false, true}) {
+			received = http_options::Send(context, through_ref, DUCKDB_V2_HTTP_METHOD_GET, server.Url("/port"), once);
+			REQUIRE(received.status == 200);
+			REQUIRE(received.error.empty());
+			REQUIRE(received.body == "port");
+		}
+	});
 }
 
 TEST_CASE("V2 instance ref: the per-request HTTP options refuse null handles", "[capi_v2]") {
