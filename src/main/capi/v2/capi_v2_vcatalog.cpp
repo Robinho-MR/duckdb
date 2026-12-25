@@ -4660,7 +4660,7 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_alter_get_option(duckdb_v2_vcatalog_tab
 	return WithErrorHandler(err, [&]() {
 		auto &options = Convert(info)->GetOptions();
 		if (index >= options.size()) {
-			throw InvalidInputException("Option index out of bounds.");
+			throw duckdb::InvalidInputException("Option index out of bounds.");
 		}
 		SetStringOut(name, name_length, options[index].first);
 		if (options[index].second) {
