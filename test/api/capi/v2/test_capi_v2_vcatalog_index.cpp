@@ -35,6 +35,8 @@ struct Store {
 	bool report_index = true;
 	//! Whether the database has a schema create callback
 	bool schema_create = true;
+	//! The constraints the table was created with
+	std::vector<std::string> table_constraints;
 };
 
 struct CatalogState {
@@ -237,6 +239,20 @@ void TableCreate(duckdb_v2_vcatalog_entry_create_info_handle info,
 	if (state->table || std::string_view(name, name_length) != state->store->table_name) {
 		Fail(err, "the store has a single table");
 		return;
+	}
+	idx_t constraint_count = 0;
+	if (duckdb_v2_vcatalog_table_create_get_constraint_count(table_info, &constraint_count, err) !=
+	    DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	for (idx_t i = 0; i < constraint_count; i++) {
+		const char *sql = nullptr;
+		idx_t sql_length = 0;
+		if (duckdb_v2_vcatalog_table_create_get_constraint(table_info, i, &sql, &sql_length, err) !=
+		    DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		state->store->table_constraints.emplace_back(sql, sql_length);
 	}
 	if (!BuildTable(database, context, *state, err)) {
 		return;
@@ -580,6 +596,20 @@ TEST_CASE("V2 vcatalog index: an existing schema needs no schema create callback
 	REQUIRE(f.store.table_exists);
 	REQUIRE(f.store.created == std::vector<std::string> {"CREATE INDEX i ON elsewhere.t(a)"});
 	REQUIRE(f.store.checks_passed);
+}
+
+TEST_CASE("V2 vcatalog index: the table a foreign key references gets its own constraints only",
+          "[capi_v2][vcatalog]") {
+	IndexFixture f(true, false);
+	auto conn = f.fx.conn;
+	REQUIRE(RunSql(conn, "ATTACH ':memory:' AS src") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "CREATE TABLE src.t (a BIGINT, b BIGINT, PRIMARY KEY (a, b))") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "CREATE TABLE src.child (a BIGINT, b BIGINT, FOREIGN KEY (a, b) REFERENCES src.t (a, b))") ==
+	        DUCKDB_V2_ERROR_NONE);
+	// t is created first, the store then refuses the second table
+	REQUIRE(Contains(ErrorText(conn, "COPY FROM DATABASE src TO db (SCHEMA)"), "the store has a single table"));
+	std::lock_guard<std::mutex> guard(f.store.lock);
+	REQUIRE(f.store.table_constraints == std::vector<std::string> {"PRIMARY KEY(a, b)"});
 }
 
 } // namespace vcatalog_index

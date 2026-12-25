@@ -1106,6 +1106,13 @@ public:
 				    UniqueConstraint(std::move(names), unique.IsPrimaryKey(), unique.check_mode).ToString());
 				break;
 			}
+			case ConstraintType::FOREIGN_KEY:
+				// the referenced side of a foreign key is implicit: the referencing table declares it
+				if (constraint->Cast<ForeignKeyConstraint>().info.type == ForeignKeyType::FK_TYPE_PRIMARY_KEY_TABLE) {
+					break;
+				}
+				constraints.push_back(constraint->ToString());
+				break;
 			default:
 				constraints.push_back(constraint->ToString());
 				break;
