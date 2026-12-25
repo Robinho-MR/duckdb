@@ -972,6 +972,8 @@ private:
 
 struct TreeObserved {
 	std::vector<std::string> finds;
+	//! The finds of CREATE SCHEMA and DROP SCHEMA that decide the statement
+	std::vector<std::string> ddl_finds;
 	std::string created_parent;
 };
 TreeObserved tree_observed;
@@ -993,7 +995,11 @@ public:
 	VirtualSchemaEntry *FindSchema(SchemaFindInput &input) override {
 		auto parent = static_cast<TreeSchema *>(input.GetParent());
 		auto name = std::string(input.GetName());
-		tree_observed.finds.push_back((parent ? std::string(parent->GetName()) + "." : std::string()) + name);
+		auto path = (parent ? std::string(parent->GetName()) + "." : std::string()) + name;
+		tree_observed.finds.push_back(path);
+		if (input.IsDDL()) {
+			tree_observed.ddl_finds.push_back(path);
+		}
 		if (!parent) {
 			return name == "main" ? main.get() : nullptr;
 		}
@@ -2437,6 +2443,23 @@ TEST_CASE("Stable C++API: virtual catalog nested schemas", "[cpp_api][cpp_api_vc
 		conn.Execute("DROP SCHEMA tree.main.a.c").Drain();
 		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'tree'") == 3);
 		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM tree.main.a.c.t").Drain(), Catch::Matchers::Contains("c"));
+	}
+	SECTION("only the find of the schema a nested CREATE or DROP SCHEMA names decides the statement") {
+		tree_observed.ddl_finds.clear();
+		conn.Execute("CREATE SCHEMA tree.main.a.c").Drain();
+		REQUIRE(tree_observed.ddl_finds == std::vector<std::string> {"a.c"});
+		tree_observed.finds.clear();
+		tree_observed.ddl_finds.clear();
+		conn.Execute("DROP SCHEMA tree.main.a.c").Drain();
+		// The parents are found as for any other statement, the schema to drop as the one the statement decides
+		auto &finds = tree_observed.finds;
+		REQUIRE(std::find(finds.begin(), finds.end(), "main") != finds.end());
+		REQUIRE(std::find(finds.begin(), finds.end(), "main.a") != finds.end());
+		REQUIRE(tree_observed.ddl_finds == std::vector<std::string> {"a.c"});
+		conn.Execute("DROP SCHEMA IF EXISTS tree.main.a.c").Drain();
+		REQUIRE_THROWS_WITH(conn.Execute("DROP SCHEMA tree.main.a.c").Drain(), Catch::Matchers::Contains("c"));
+		REQUIRE_THROWS_WITH(conn.Execute("DROP SCHEMA tree.main.nope.c").Drain(), Catch::Matchers::Contains("nope"));
+		conn.Execute("DROP SCHEMA IF EXISTS tree.main.nope.c").Drain();
 	}
 	SECTION("a top-level CREATE SCHEMA reaches the create callback without a parent") {
 		REQUIRE_THROWS_WITH(conn.Execute("CREATE SCHEMA tree.other").Drain(), Catch::Matchers::Contains("single root"));

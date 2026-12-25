@@ -2148,7 +2148,32 @@ optional_ptr<CatalogEntry> CV2VirtualCatalog::CreateSchema(CatalogTransaction tr
 void CV2VirtualCatalog::DropSchema(ClientContext &context, DropInfo &info) {
 	auto transaction = GetCatalogTransaction(context);
 	EntryLookupInfo lookup(CatalogType::SCHEMA_ENTRY, info.GetQualifiedName());
-	auto schema = LookupSchema(transaction, lookup, info.if_not_found, true);
+	// bound schema paths lead with the catalog; the last name is the schema to drop, the ones before it its parents
+	auto &path = info.GetQualifiedName().Path();
+	vector<Identifier> names;
+	for (idx_t i = path.size() > 1 ? 1 : 0; i < path.size(); i++) {
+		if (!path[i].empty()) {
+			names.push_back(path[i]);
+		}
+	}
+	optional_ptr<CatalogEntry> schema;
+	if (names.size() > 1 && SupportsNestedSchemas()) {
+		// as in CreateSchema, only the lookup of the schema to drop decides the statement
+		vector<Identifier> parent_path {Identifier(GetName())};
+		parent_path.insert(parent_path.end(), names.begin(), names.end() - 1);
+		EntryLookupInfo parent_lookup(CatalogType::SCHEMA_ENTRY, QualifiedName::FromPath(std::move(parent_path)));
+		auto parent = LookupSchema(transaction, parent_lookup, info.if_not_found);
+		if (!parent) {
+			return;
+		}
+		schema = ResolveSchema(transaction, names.back().GetIdentifierName(), nullptr,
+		                       &parent->Cast<CV2VCatalogSchema>(), true);
+		if (!schema && info.if_not_found == OnEntryNotFound::THROW_EXCEPTION) {
+			throw CatalogException::MissingEntry(EntryLookupInfo(lookup, QualifiedName(names.back())), string());
+		}
+	} else {
+		schema = LookupSchema(transaction, lookup, info.if_not_found, true).get();
+	}
 	if (!schema) {
 		return;
 	}
