@@ -1128,9 +1128,6 @@ bool TopNWindowElimination::CanUseLateMaterialization(const LogicalWindow &windo
 	if (!logical_get.function.late_materialization || !logical_get.function.get_row_id_columns) {
 		return false;
 	}
-	if (!LateMaterializationHelper::CanCopyFilters(logical_get)) {
-		return false;
-	}
 
 	const auto rowid_column_idxs = logical_get.function.get_row_id_columns(context, logical_get.bind_data.get());
 	for (const auto &col_idx : rowid_column_idxs) {

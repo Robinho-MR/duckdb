@@ -231,10 +231,6 @@ bool LateMaterialization::TryLateMaterialization(unique_ptr<LogicalOperator> &op
 		// this function does not support late materialization
 		return false;
 	}
-	if (!LateMaterializationHelper::CanCopyFilters(get)) {
-		// the scan of the row ids would get a filter over a virtual column as an optional filter only
-		return false;
-	}
 	if (get.extra_info.sample_options && !get.extra_info.sample_options->is_percentage) {
 		// we should not apply late materialization when row-count sampling is pushed down
 		// the sample scan is already fast and creating a semi-join would duplicate the full table scan

@@ -667,9 +667,8 @@ TEST_CASE("V2 file reader: the bind callback turns late materialization on and o
 	// the files of the second scan are those of the first, in the same order
 	REQUIRE(FileListQueryI64(conn, "SELECT sum(file_index)::BIGINT FROM (SELECT file_index, s FROM list_files() "
 	                               "ORDER BY i DESC LIMIT 3)") == 5);
-	// a filter over a virtual column keeps the scan from being late-materialized
+	// a filter over a virtual column is applied to the scan of the row ids too
 	std::string filtered = "SELECT * FROM list_files() WHERE file_row_number = 0 ORDER BY i DESC LIMIT 2";
-	REQUIRE_THAT(FileListExplain(conn, filtered), !Catch::Contains("Comparison Join"));
 	REQUIRE(FileListQueryI64(conn, "SELECT sum(i)::BIGINT FROM (" + filtered + ")") == 30);
 
 	// only a function in reader mode can set it

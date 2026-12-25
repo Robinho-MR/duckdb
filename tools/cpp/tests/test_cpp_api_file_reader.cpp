@@ -697,9 +697,8 @@ TEST_CASE("Stable C++API: the scan bind of a virtual catalog table turns late ma
 	REQUIRE(QueryBigint(conn, top_n_sum) == 34);
 	conn.Execute("RESET disabled_optimizers").Drain();
 
-	// a filter over a virtual column keeps the scan from being late-materialized
+	// a filter over a virtual column is applied to the scan of the row ids too
 	std::string filtered = "SELECT * FROM files.parquet_rows WHERE file_row_number = 0 ORDER BY i DESC LIMIT 2";
-	REQUIRE_THAT(Explain(conn, filtered), !Catch::Matchers::Contains("Comparison Join"));
 	REQUIRE(QueryBigint(conn, "SELECT sum(i + length(s))::BIGINT FROM (" + filtered + ")") == 33);
 	// a prepared statement binds the scan with the setting of each execution
 	conn.Execute("PREPARE late_top AS " + top_n_sum).Drain();
