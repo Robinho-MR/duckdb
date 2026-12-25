@@ -8720,7 +8720,8 @@ struct HttpRequest {
 struct HttpResponse {
 	/// The status code, or 0 when the request got no response.
 	int32_t status = 0;
-	/// Why the request got no response; empty when it got one.
+	/// Why the request got no response, or why its transfer broke off after `status`, with the part of the body that
+	/// arrived; empty when the response arrived whole.
 	std::string error;
 	std::vector<std::pair<std::string, std::string>> headers;
 	std::string body;

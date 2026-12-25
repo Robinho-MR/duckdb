@@ -7825,7 +7825,8 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_http_request_destroy(duckdb_v2_http_reque
  * Sends an HTTP request through the HTTP layer of the instance, once: with the HTTP settings of the instance, its
  * default headers under the request's, and its log. A response with an error status is a response, not an error; a
  * request that got no response at all, e.g. because the connection failed, returns a response of status 0 with the
- * reason as its error text. Runs on the calling thread, which need not be one of DuckDB's.
+ * reason as its error text, and one whose transfer broke off after the status keeps the status with the reason as its
+ * error text. Runs on the calling thread, which need not be one of DuckDB's.
  *
  * history:
  * - unstable: v2.1.0
@@ -7885,7 +7886,10 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_http_response_get_status(duckdb_v2_http_r
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
- * Reads why a request got no response, or an empty text when it got one.
+ * Reads why a request failed: it got no response, then its status is 0, or its transfer broke off after the status,
+ * then the response keeps the status, the headers and the part of the body that arrived. An empty text when the
+ * response arrived whole, also when its body was cut at the cap set with
+ * `duckdb_v2_http_request_set_max_response_size()`.
  *
  * history:
  * - unstable: v2.1.0
