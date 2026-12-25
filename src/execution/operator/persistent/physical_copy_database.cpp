@@ -73,13 +73,17 @@ SourceResultType PhysicalCopyDatabase::GetDataInternal(ExecutionContext &context
 			continue;
 		}
 		auto index_entry = catalog.CreateIndex(context.client, create_info->Cast<CreateIndexInfo>());
-		D_ASSERT(index_entry);
 
 		auto &create_index_info = create_info->Cast<CreateIndexInfo>();
 		// the table is in the schema of its index, which can be a nested one
 		auto table_name = QualifiedName::FromCatalogSchema(
 		    catalog.GetName(), create_index_info.GetQualifiedName().SchemaPath(), create_index_info.table);
 		auto &table_entry = catalog.GetEntry<TableCatalogEntry>(context.client, table_name);
+		if (!table_entry.IsDuckTable()) {
+			// the catalog has created the index itself, and need not report an entry for it
+			continue;
+		}
+		D_ASSERT(index_entry);
 		auto &data_table = table_entry.GetStorage();
 
 		IndexStorageInfo storage_info(create_index_info.GetIndexName());

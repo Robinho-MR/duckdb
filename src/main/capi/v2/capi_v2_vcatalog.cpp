@@ -1243,14 +1243,15 @@ bool CV2VirtualCatalog::ReplaceExisting(CatalogTransaction transaction, CatalogE
 
 optional_ptr<CatalogEntry> CV2VirtualCatalog::CreateSchema(CatalogTransaction transaction, CreateSchemaInfo &info) {
 	auto create_cb = definition.schema_create_cb;
-	if (!create_cb) {
-		throw NotImplementedException("Creating schemas is not supported in %s databases", definition.name);
-	}
 	if (info.IsNested()) {
 		throw NotImplementedException("Nested schemas are not supported in %s databases", definition.name);
 	}
 	auto &name = info.SchemaName();
 	auto existing = ResolveSchema(transaction, name.GetIdentifierName());
+	// an existing schema is resolved by the conflict mode, which needs no callback unless it is replaced
+	if (!create_cb && (!existing || info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT)) {
+		throw NotImplementedException("Creating schemas is not supported in %s databases", definition.name);
+	}
 	if (existing && !ReplaceExisting(transaction, *existing, CatalogType::SCHEMA_ENTRY, info.on_conflict)) {
 		return nullptr;
 	}
