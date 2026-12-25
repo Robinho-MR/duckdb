@@ -2664,6 +2664,8 @@ typedef struct {
 	 idx_t path_length, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_entry_create_is_replace)
 	(duckdb_v2_vcatalog_entry_create_info_handle info, bool *replace, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_entry_drop_is_replace)
+	(duckdb_v2_vcatalog_entry_drop_info_handle info, bool *replace, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3843,6 +3845,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	    duckdb_v2_vcatalog_table_modify_plan_set_write_option;
 	result.duckdb_v2_vcatalog_table_modify_plan_write_files = duckdb_v2_vcatalog_table_modify_plan_write_files;
 	result.duckdb_v2_vcatalog_entry_create_is_replace = duckdb_v2_vcatalog_entry_create_is_replace;
+	result.duckdb_v2_vcatalog_entry_drop_is_replace = duckdb_v2_vcatalog_entry_drop_is_replace;
 	return result;
 }
 
