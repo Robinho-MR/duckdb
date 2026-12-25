@@ -134,6 +134,10 @@ public:
 	virtual bool IsDuckCatalog() {
 		return false;
 	}
+	//! Whether COPY FROM DATABASE into this catalog skips, with a warning, the entries it declines to create
+	virtual bool CopyDatabaseSkipsUnsupported() const {
+		return false;
+	}
 
 	virtual void Initialize(bool load_builtin) = 0;
 	virtual void Initialize(optional_ptr<ClientContext> context, bool load_builtin);

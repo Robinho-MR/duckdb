@@ -2297,6 +2297,8 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_index_list_callback)
 	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_index_list_callback_fn callback,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_copy_database_skip_unsupported)
+	(duckdb_v2_vcatalog_handle vcatalog, bool skip_unsupported, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3308,6 +3310,8 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_vcatalog_set_index_drop_callback = duckdb_v2_vcatalog_set_index_drop_callback;
 	result.duckdb_v2_vcatalog_set_index_find_callback = duckdb_v2_vcatalog_set_index_find_callback;
 	result.duckdb_v2_vcatalog_set_index_list_callback = duckdb_v2_vcatalog_set_index_list_callback;
+	result.duckdb_v2_vcatalog_set_copy_database_skip_unsupported =
+	    duckdb_v2_vcatalog_set_copy_database_skip_unsupported;
 	return result;
 }
 

@@ -24050,6 +24050,34 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_name(duckdb_v2_vcatalog_hand
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Sets whether `COPY FROM DATABASE` into a database of this type skips the entries the database cannot store, instead
+ * of failing the statement. Off by default: the statement fails on the first entry it cannot create.
+ *
+ * When on, copying the schema skips each entry whose creation fails with ERROR_QUERY_NOT_IMPLEMENTED: the error DuckDB
+ * reports for a kind of entry the vcatalog has no create callback for, and the code a create callback reports to
+ * decline an entry. Every skipped entry is written to the DuckDB log as a warning, `COPY FROM DATABASE: skipped <kind>
+ * "<name>": <reason>`, with the first line of the error as the reason. The entries of a skipped schema and the indexes
+ * of a skipped table are skipped without a warning of their own. Any other error still fails the statement. Copying the
+ * data skips the tables that do not exist in the database, with the warning `COPY FROM DATABASE: skipped the rows of
+ * table "<name>": the table does not exist in the target database`, and the tables of a schema the database does not
+ * have without a warning.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the behaviour of.
+ * @param skip_unsupported Whether to skip the entries the database cannot store.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_copy_database_skip_unsupported(duckdb_v2_vcatalog_handle vcatalog,
+                                                                                   bool skip_unsupported,
+                                                                                   duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Sets arbitrary user data on the vcatalog.
  *
  * Associates an opaque pointer with the vcatalog, retrievable in each of its callbacks from the database they run on,

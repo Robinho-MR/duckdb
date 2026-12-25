@@ -63,6 +63,8 @@ struct CV2VCatalogDefinition {
 	duckdb_v2_vcatalog_index_list_callback_fn index_list_cb = nullptr;
 	duckdb_v2_vcatalog_index_create_callback_fn index_create_cb = nullptr;
 	duckdb_v2_vcatalog_index_drop_callback_fn index_drop_cb = nullptr;
+	//! Whether COPY FROM DATABASE into a database of the type skips the entries it declines
+	bool copy_database_skip_unsupported = false;
 	shared_ptr<CV2UserData> user_data;
 
 	void *GetUserData() const {
@@ -351,6 +353,10 @@ public:
 
 	string GetCatalogType() override {
 		return definition.name;
+	}
+
+	bool CopyDatabaseSkipsUnsupported() const override {
+		return definition.copy_database_skip_unsupported;
 	}
 
 	optional_ptr<CatalogEntry> CreateSchema(CatalogTransaction transaction, CreateSchemaInfo &info) override;
@@ -1927,6 +1933,14 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_name(duckdb_v2_vcatalog_handle vcatalog, 
 	DUCKDB_CHECK_STR_ARG(name, name_length);
 	return WithErrorHandler(
 	    err, [&]() { Convert(vcatalog)->definition.name = duckdb::string(ConvertIdentifierName(name, name_length)); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_copy_database_skip_unsupported(duckdb_v2_vcatalog_handle vcatalog,
+                                                                      bool skip_unsupported,
+                                                                      duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(vcatalog);
+	return WithErrorHandler(err,
+	                        [&]() { Convert(vcatalog)->definition.copy_database_skip_unsupported = skip_unsupported; });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_user_data(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_opaque *data,

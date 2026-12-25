@@ -644,6 +644,36 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_set_copy_database_skip_unsupported:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-25"]
+    description: |
+      Sets whether `COPY FROM DATABASE` into a database of this type skips the entries the database cannot store,
+      instead of failing the statement. Off by default: the statement fails on the first entry it cannot create.
+
+      When on, copying the schema skips each entry whose creation fails with ERROR_QUERY_NOT_IMPLEMENTED: the error
+      DuckDB reports for a kind of entry the vcatalog has no create callback for, and the code a create callback reports
+      to decline an entry. Every skipped entry is written to the DuckDB log as a warning,
+      `COPY FROM DATABASE: skipped <kind> "<name>": <reason>`, with the first line of the error as the reason. The
+      entries of a skipped schema and the indexes of a skipped table are skipped without a warning of their own. Any
+      other error still fails the statement. Copying the data skips the tables that do not exist in the database, with
+      the warning
+      `COPY FROM DATABASE: skipped the rows of table "<name>": the table does not exist in the target database`, and the
+      tables of a schema the database does not have without a warning.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the behaviour of.
+      skip_unsupported:
+        type: bool
+        description: Whether to skip the entries the database cannot store.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_set_user_data:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-11-04"]
