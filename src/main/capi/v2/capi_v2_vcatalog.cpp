@@ -2087,6 +2087,13 @@ public:
 				    UniqueConstraint(std::move(names), unique.IsPrimaryKey(), unique.check_mode).ToString());
 				break;
 			}
+			case ConstraintType::FOREIGN_KEY:
+				// the referenced side of a foreign key is implicit: the referencing table declares it
+				if (constraint->Cast<ForeignKeyConstraint>().info.type == ForeignKeyType::FK_TYPE_PRIMARY_KEY_TABLE) {
+					break;
+				}
+				constraints.push_back(constraint->ToString());
+				break;
 			default:
 				constraints.push_back(constraint->ToString());
 				break;
@@ -2317,9 +2324,6 @@ bool CV2VirtualCatalog::ReplaceExisting(CatalogTransaction transaction, CatalogE
 
 optional_ptr<CatalogEntry> CV2VirtualCatalog::CreateSchema(CatalogTransaction transaction, CreateSchemaInfo &info) {
 	auto create_cb = definition.schema_create_cb;
-	if (!create_cb) {
-		throw NotImplementedException("Creating schemas is not supported in %s databases", definition.name);
-	}
 	optional_ptr<CV2VCatalogSchema> parent;
 	if (info.IsNested()) {
 		if (!SupportsNestedSchemas()) {
@@ -2334,6 +2338,10 @@ optional_ptr<CatalogEntry> CV2VirtualCatalog::CreateSchema(CatalogTransaction tr
 	}
 	auto &name = info.SchemaName();
 	auto existing = ResolveSchema(transaction, name.GetIdentifierName(), nullptr, parent);
+	// an existing schema is resolved by the conflict mode, which needs no callback unless it is replaced
+	if (!create_cb && (!existing || info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT)) {
+		throw NotImplementedException("Creating schemas is not supported in %s databases", definition.name);
+	}
 	if (existing && !ReplaceExisting(transaction, *existing, CatalogType::SCHEMA_ENTRY, info.on_conflict)) {
 		return nullptr;
 	}

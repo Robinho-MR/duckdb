@@ -29,6 +29,14 @@ struct Store {
 	//! Whether the entry and info functions refused what does not apply
 	bool checks_passed = true;
 	bool fail_create = false;
+	//! Whether the table exists from the start, or is created by a CREATE TABLE
+	bool table_exists = true;
+	//! Whether the index create callback reports the entry it built, which is optional
+	bool report_index = true;
+	//! Whether the database has a schema create callback
+	bool schema_create = true;
+	//! The constraints the table was created with
+	std::vector<std::string> table_constraints;
 };
 
 struct CatalogState {
@@ -151,7 +159,7 @@ bool EnsureCatalog(duckdb_v2_vcatalog_database_handle database, duckdb_v2_contex
 		duckdb_v2_vcatalog_schema_builder_destroy(&builder);
 		return false;
 	}
-	return BuildTable(database, context, state, err);
+	return !state.store->table_exists || BuildTable(database, context, state, err);
 }
 
 void SchemaFind(duckdb_v2_vcatalog_schema_find_info_handle info, duckdb_v2_vcatalog_database_handle database,
@@ -193,7 +201,7 @@ void TableFind(duckdb_v2_vcatalog_table_find_info_handle info, duckdb_v2_vcatalo
 		return;
 	}
 	std::lock_guard<std::mutex> guard(state->store->lock);
-	if (std::string_view(name, name_length) == state->store->table_name) {
+	if (state->table && std::string_view(name, name_length) == state->store->table_name) {
 		duckdb_v2_vcatalog_table_find_set_entry(info, state->table, err);
 	}
 }
@@ -204,8 +212,54 @@ void TableList(duckdb_v2_vcatalog_table_list_info_handle info, duckdb_v2_vcatalo
 	auto state = GetState(database, err);
 	if (state) {
 		std::lock_guard<std::mutex> guard(state->store->lock);
-		duckdb_v2_vcatalog_table_list_add_entry(info, state->table, err);
+		if (state->table) {
+			duckdb_v2_vcatalog_table_list_add_entry(info, state->table, err);
+		}
 	}
+}
+
+// The store has the main schema only, which COPY FROM DATABASE finds before it calls this
+void SchemaCreate(duckdb_v2_vcatalog_entry_create_info_handle, duckdb_v2_vcatalog_schema_create_info_handle,
+                  duckdb_v2_vcatalog_database_handle, duckdb_v2_vcatalog_transaction_handle, duckdb_v2_context_handle,
+                  duckdb_v2_error_info_handle *err) {
+	Fail(err, "the store has a single schema");
+}
+
+// Creates the table of the store, which has the columns of the store whatever the statement asks for
+void TableCreate(duckdb_v2_vcatalog_entry_create_info_handle info,
+                 duckdb_v2_vcatalog_table_create_info_handle table_info, duckdb_v2_vcatalog_database_handle database,
+                 duckdb_v2_vcatalog_transaction_handle, duckdb_v2_vcatalog_schema_handle,
+                 duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	const char *name = nullptr;
+	idx_t name_length = 0;
+	auto state = GetState(database, err);
+	if (!state || duckdb_v2_vcatalog_entry_create_get_name(info, &name, &name_length, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	std::lock_guard<std::mutex> guard(state->store->lock);
+	if (state->table || std::string_view(name, name_length) != state->store->table_name) {
+		Fail(err, "the store has a single table");
+		return;
+	}
+	idx_t constraint_count = 0;
+	if (duckdb_v2_vcatalog_table_create_get_constraint_count(table_info, &constraint_count, err) !=
+	    DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	for (idx_t i = 0; i < constraint_count; i++) {
+		const char *sql = nullptr;
+		idx_t sql_length = 0;
+		if (duckdb_v2_vcatalog_table_create_get_constraint(table_info, i, &sql, &sql_length, err) !=
+		    DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		state->store->table_constraints.emplace_back(sql, sql_length);
+	}
+	if (!BuildTable(database, context, *state, err)) {
+		return;
+	}
+	state->store->table_exists = true;
+	duckdb_v2_vcatalog_table_create_set_entry(table_info, state->table, err);
 }
 
 std::string Text(const char *text, idx_t length) {
@@ -277,6 +331,11 @@ void IndexCreate(duckdb_v2_vcatalog_entry_create_info_handle info,
 	std::lock_guard<std::mutex> guard(store.lock);
 	if (store.fail_create) {
 		Fail(err, "the store refused the index");
+		return;
+	}
+	if (!store.report_index) {
+		store.created.push_back(std::string("CREATE ") + (unique ? "UNIQUE " : "") + "INDEX " +
+		                        Text(name, name_length));
 		return;
 	}
 	std::string expressions;
@@ -367,6 +426,10 @@ duckdb_v2_vcatalog_handle MakeVCatalog(duckdb_v2_factory_handle factory, Store &
 	REQUIRE(duckdb_v2_vcatalog_set_schema_list_callback(vcatalog, SchemaList, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_table_find_callback(vcatalog, TableFind, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_table_list_callback(vcatalog, TableList, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_set_table_create_callback(vcatalog, TableCreate, nullptr) == DUCKDB_V2_ERROR_NONE);
+	if (store.schema_create) {
+		REQUIRE(duckdb_v2_vcatalog_set_schema_create_callback(vcatalog, SchemaCreate, nullptr) == DUCKDB_V2_ERROR_NONE);
+	}
 	if (with_indexes) {
 		REQUIRE(duckdb_v2_vcatalog_set_index_find_callback(vcatalog, IndexFind, nullptr) == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(duckdb_v2_vcatalog_set_index_list_callback(vcatalog, IndexList, nullptr) == DUCKDB_V2_ERROR_NONE);
@@ -420,7 +483,9 @@ struct IndexFixture {
 	Store store;
 	EnvFixture fx;
 
-	explicit IndexFixture(bool with_indexes = true) {
+	explicit IndexFixture(bool with_indexes = true, bool table_exists = true, bool schema_create = true) {
+		store.table_exists = table_exists;
+		store.schema_create = schema_create;
 		auto vcatalog = MakeVCatalog(fx.factory, store, with_indexes);
 		auto rc = duckdb_v2_connection_register_vcatalog(fx.conn, vcatalog, nullptr);
 		duckdb_v2_vcatalog_destroy(&vcatalog);
@@ -491,6 +556,61 @@ TEST_CASE("V2 vcatalog index: what the callbacks cannot do fails", "[capi_v2][vc
 		REQUIRE(duckdb_v2_vcatalog_index_builder_destroy(nullptr) == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(duckdb_v2_vcatalog_index_create_is_unique(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
 	}
+}
+
+TEST_CASE("V2 vcatalog index: COPY FROM DATABASE creates the indexes through the index callback",
+          "[capi_v2][vcatalog]") {
+	auto report_index = GENERATE(true, false);
+	IndexFixture f(true, false);
+	f.store.report_index = report_index;
+	auto conn = f.fx.conn;
+	REQUIRE(RunSql(conn, "ATTACH ':memory:' AS src") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "CREATE TABLE src.t (a BIGINT, b BIGINT)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "CREATE INDEX i ON src.t (a)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "CREATE UNIQUE INDEX u ON src.t (b, a)") == DUCKDB_V2_ERROR_NONE);
+	// DuckDB builds no index storage of its own for a vcatalog table, and the entry is optional
+	REQUIRE(ErrorText(conn, "COPY FROM DATABASE src TO db (SCHEMA)").empty());
+	std::lock_guard<std::mutex> guard(f.store.lock);
+	REQUIRE(f.store.table_exists);
+	auto created = f.store.created;
+	std::sort(created.begin(), created.end());
+	if (report_index) {
+		REQUIRE(created == std::vector<std::string> {"CREATE INDEX i ON elsewhere.t(a)",
+		                                             "CREATE UNIQUE INDEX u ON elsewhere.t(b, a)"});
+	} else {
+		REQUIRE(created == std::vector<std::string> {"CREATE INDEX i", "CREATE UNIQUE INDEX u"});
+	}
+	REQUIRE(f.store.checks_passed);
+}
+
+TEST_CASE("V2 vcatalog index: an existing schema needs no schema create callback", "[capi_v2][vcatalog]") {
+	IndexFixture f(true, false, false);
+	auto conn = f.fx.conn;
+	REQUIRE(RunSql(conn, "CREATE SCHEMA IF NOT EXISTS db.main") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(Contains(ErrorText(conn, "CREATE SCHEMA db.main"), "already exists"));
+	REQUIRE(Contains(ErrorText(conn, "CREATE SCHEMA db.other"), "Creating schemas is not supported"));
+	REQUIRE(RunSql(conn, "ATTACH ':memory:' AS src") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "CREATE TABLE src.t (a BIGINT, b BIGINT)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "CREATE INDEX i ON src.t (a)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(ErrorText(conn, "COPY FROM DATABASE src TO db (SCHEMA)").empty());
+	std::lock_guard<std::mutex> guard(f.store.lock);
+	REQUIRE(f.store.table_exists);
+	REQUIRE(f.store.created == std::vector<std::string> {"CREATE INDEX i ON elsewhere.t(a)"});
+	REQUIRE(f.store.checks_passed);
+}
+
+TEST_CASE("V2 vcatalog index: the table a foreign key references gets its own constraints only",
+          "[capi_v2][vcatalog]") {
+	IndexFixture f(true, false);
+	auto conn = f.fx.conn;
+	REQUIRE(RunSql(conn, "ATTACH ':memory:' AS src") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "CREATE TABLE src.t (a BIGINT, b BIGINT, PRIMARY KEY (a, b))") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "CREATE TABLE src.child (a BIGINT, b BIGINT, FOREIGN KEY (a, b) REFERENCES src.t (a, b))") ==
+	        DUCKDB_V2_ERROR_NONE);
+	// t is created first, the store then refuses the second table
+	REQUIRE(Contains(ErrorText(conn, "COPY FROM DATABASE src TO db (SCHEMA)"), "the store has a single table"));
+	std::lock_guard<std::mutex> guard(f.store.lock);
+	REQUIRE(f.store.table_constraints == std::vector<std::string> {"PRIMARY KEY(a, b)"});
 }
 
 } // namespace vcatalog_index
