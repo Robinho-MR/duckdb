@@ -7,8 +7,9 @@ module: instance reference
 #
 # An HTTP request is built with `[[http_request_create]]` and sent through the HTTP layer of the instance (httpfs when
 # loaded): with `[[context_http_request]]` from a callback, with the HTTP settings and log of the connection, or with
-# `[[instance_ref_http_request]]` from any thread, with the global ones. A request is not interrupted with the
-# query that sends it: it ends with the HTTP timeouts of its settings.
+# `[[instance_ref_http_request]]` from any thread, with the global ones. A request can set its own timeout, retries,
+# redirect handling and response size cap, in place of those settings. A request is not interrupted with the query
+# that sends it: it ends with its HTTP timeout.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Enums
@@ -380,6 +381,96 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  http_request_set_timeout:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-25"]
+    description: |
+      Sets the timeout of the request, in milliseconds, for connecting and for each read and write, in place of the
+      `http_timeout` setting. 0, the default, keeps the setting.
+    role: setter
+    belongs_to: http_request
+    parameters:
+      request:
+        type: http_request
+        description: "The request."
+      timeout_ms:
+        type: u64
+        description: The timeout in milliseconds, or 0 for the `http_timeout` setting.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_request_set_retries:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-25"]
+    description: |
+      Sets how often the HTTP layer retries the request after a failed attempt, in place of the `http_retries` setting.
+      0 sends it once. A throttled attempt (HTTP 429 or 503) may be retried up to 5 more times than the count, unless it
+      is 0. Only methods that may be repeated are retried: POST is sent once either way.
+    role: setter
+    belongs_to: http_request
+    parameters:
+      request:
+        type: http_request
+        description: "The request."
+      retries:
+        type: u64
+        description: The number of retries.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_request_set_follow_redirects:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-25"]
+    description: |
+      Sets whether the HTTP layer follows redirects. By default it does; when it does not, a redirect is the response,
+      with its status and `Location` header.
+    role: setter
+    belongs_to: http_request
+    parameters:
+      request:
+        type: http_request
+        description: "The request."
+      follow:
+        type: bool
+        description: Whether redirects are followed.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_request_set_max_response_size:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-25"]
+    description: |
+      Caps the body of the response at a number of bytes. A longer body is cut at the cap and the response reports it
+      with `[[http_response_get_body_truncated]]`; its status and headers are kept. A GET stops receiving at the cap;
+      other methods receive the body first. 0, the default, keeps every byte.
+    role: setter
+    belongs_to: http_request
+    parameters:
+      request:
+        type: http_request
+        description: "The request."
+      max_size:
+        type: u64
+        description: The most bytes of body to keep, or 0 for no cap.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   http_request_destroy:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-17"]
@@ -586,6 +677,29 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives the length of the body in bytes.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  http_response_get_body_truncated:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-25"]
+    description: |
+      Reads whether the body of the response was cut at the cap set with `[[http_request_set_max_response_size]]`.
+    role: getter
+    belongs_to: http_response
+    parameters:
+      response:
+        type: http_response
+        description: "The response."
+      truncated:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the body was cut.
       err:
         type: error_info
         indirection: 1

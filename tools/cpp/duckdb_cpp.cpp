@@ -9633,6 +9633,12 @@ auto SendHttpRequestWith(const HttpRequest &request, SEND send) -> HttpResponse 
 	}
 	CheckedAPICall(duckdb_v2_http_request_set_body, c_request, static_cast<const void *>(request.body.data()),
 	               request.body.size(), request.content_type.data(), request.content_type.size());
+	CheckedAPICall(duckdb_v2_http_request_set_timeout, c_request, request.timeout_ms);
+	if (request.retries) {
+		CheckedAPICall(duckdb_v2_http_request_set_retries, c_request, *request.retries);
+	}
+	CheckedAPICall(duckdb_v2_http_request_set_follow_redirects, c_request, request.follow_redirects);
+	CheckedAPICall(duckdb_v2_http_request_set_max_response_size, c_request, request.max_response_size);
 
 	duckdb_v2_http_response_handle c_response = nullptr;
 	send(c_request, &c_response);
@@ -9663,6 +9669,7 @@ auto SendHttpRequestWith(const HttpRequest &request, SEND send) -> HttpResponse 
 	idx_t body_length = 0;
 	CheckedAPICall(duckdb_v2_http_response_get_body, c_response, &body, &body_length);
 	result.body.assign(static_cast<const char *>(body), body_length);
+	CheckedAPICall(duckdb_v2_http_response_get_body_truncated, c_response, &result.body_truncated);
 	return result;
 }
 

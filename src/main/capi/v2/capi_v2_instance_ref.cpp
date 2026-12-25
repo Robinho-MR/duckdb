@@ -35,6 +35,12 @@ struct CV2HttpRequest {
 	vector<pair<string, string>> headers;
 	string body;
 	string content_type;
+	//! 0 keeps the timeout of the settings
+	uint64_t timeout_ms = 0;
+	optional_idx retries;
+	bool follow_redirects = true;
+	//! 0 keeps every byte of the body
+	uint64_t max_response_size = 0;
 };
 
 static auto Convert(duckdb_v2_http_request_handle request) -> CV2HttpRequest * {
@@ -49,6 +55,7 @@ struct CV2HttpResponse {
 	string error;
 	vector<pair<string, string>> headers;
 	string body;
+	bool body_truncated = false;
 };
 
 static auto Convert(duckdb_v2_http_response_handle response) -> CV2HttpResponse * {
@@ -86,6 +93,15 @@ static unique_ptr<CV2HttpResponse> SendRequest(DatabaseInstance &db, optional_pt
 	if (!params->logger) {
 		params->logger = db.GetLogManager().GlobalLoggerReference();
 	}
+	if (request.timeout_ms > 0) {
+		params->timeout = request.timeout_ms / 1000;
+		params->timeout_usec = (request.timeout_ms % 1000) * 1000;
+	}
+	if (request.retries.IsValid()) {
+		params->retries = request.retries.GetIndex();
+	}
+	params->follow_location = request.follow_redirects;
+	const auto max_size = request.max_response_size;
 	HTTPHeaders headers(db);
 	for (auto &header : request.headers) {
 		headers.Set(header.first, header.second);
@@ -94,16 +110,31 @@ static unique_ptr<CV2HttpResponse> SendRequest(DatabaseInstance &db, optional_pt
 	unique_ptr<HTTPClient> client;
 	unique_ptr<HTTPResponse> response;
 	string response_body;
+	bool truncated = false;
+	//! The status and headers of the response a GET stopped receiving at the cap
+	unique_ptr<HTTPResponse> stopped_response;
 	auto body = const_data_ptr_cast(request.body.c_str());
 	switch (request.type) {
 	case RequestType::GET_REQUEST: {
 		GetRequestInfo info(
 		    request.url, headers, *params,
-		    [&](const HTTPResponse &) {
+		    [&](const HTTPResponse &received) {
+			    if (truncated) {
+				    // a retry after the stop: keep the body cut before, do not receive it again
+				    return false;
+			    }
 			    response_body.clear();
+			    stopped_response = make_uniq<HTTPResponse>(received.status);
+			    stopped_response->headers = received.headers;
+			    stopped_response->reason = received.reason;
 			    return true;
 		    },
 		    [&](const_data_ptr_t data, idx_t len) {
+			    if (max_size > 0 && response_body.size() + len > max_size) {
+				    response_body.append(const_char_ptr_cast(data), max_size - response_body.size());
+				    truncated = true;
+				    return false;
+			    }
 			    response_body.append(const_char_ptr_cast(data), len);
 			    return true;
 		    });
@@ -146,6 +177,10 @@ static unique_ptr<CV2HttpResponse> SendRequest(DatabaseInstance &db, optional_pt
 	http_util.CloseClient(std::move(client));
 
 	auto result = make_uniq<CV2HttpResponse>();
+	if (truncated && stopped_response) {
+		// a stop at the cap is not a failure, whatever the transport reports for the stopped transfer
+		response = std::move(stopped_response);
+	}
 	if (!response) {
 		result->error = "No response received";
 		return result;
@@ -158,10 +193,15 @@ static unique_ptr<CV2HttpResponse> SendRequest(DatabaseInstance &db, optional_pt
 	for (auto &header : response->headers) {
 		result->headers.emplace_back(header.first, header.second);
 	}
-	if (response_body.empty()) {
+	if (response_body.empty() && !truncated) {
 		response_body = std::move(response->body);
 	}
+	if (max_size > 0 && response_body.size() > max_size) {
+		response_body.resize(max_size);
+		truncated = true;
+	}
 	result->body = std::move(response_body);
+	result->body_truncated = truncated;
 	return result;
 }
 
@@ -311,6 +351,30 @@ DUCKDB_V2_ERROR duckdb_v2_http_request_set_body(duckdb_v2_http_request_handle re
 	});
 }
 
+DUCKDB_V2_ERROR duckdb_v2_http_request_set_timeout(duckdb_v2_http_request_handle request, uint64_t timeout_ms,
+                                                   duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(request);
+	return WithErrorHandler(err, [&]() { Convert(request)->timeout_ms = timeout_ms; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_http_request_set_retries(duckdb_v2_http_request_handle request, uint64_t retries,
+                                                   duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(request);
+	return WithErrorHandler(err, [&]() { Convert(request)->retries = retries; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_http_request_set_follow_redirects(duckdb_v2_http_request_handle request, bool follow,
+                                                            duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(request);
+	return WithErrorHandler(err, [&]() { Convert(request)->follow_redirects = follow; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_http_request_set_max_response_size(duckdb_v2_http_request_handle request, uint64_t max_size,
+                                                             duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(request);
+	return WithErrorHandler(err, [&]() { Convert(request)->max_response_size = max_size; });
+}
+
 DUCKDB_V2_ERROR duckdb_v2_http_request_destroy(duckdb_v2_http_request_handle *request) {
 	return WithErrorHandler(nullptr, [&]() {
 		if (!request) {
@@ -409,6 +473,13 @@ DUCKDB_V2_ERROR duckdb_v2_http_response_get_body(duckdb_v2_http_response_handle 
 		*data = body.data();
 		*data_length = body.size();
 	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_http_response_get_body_truncated(duckdb_v2_http_response_handle response, bool *truncated,
+                                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(response);
+	DUCKDB_CHECK_ARG(truncated);
+	return WithErrorHandler(err, [&]() { *truncated = Convert(response)->body_truncated; });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_http_response_destroy(duckdb_v2_http_response_handle *response) {
