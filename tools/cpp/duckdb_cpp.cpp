@@ -9808,6 +9808,11 @@ VirtualCatalog::~VirtualCatalog() {
 	duckdb_v2_vcatalog_destroy(&_h);
 }
 
+auto VirtualCatalog::SetCopyDatabaseSkipUnsupported(bool skip_unsupported) & -> VirtualCatalog & {
+	CheckedAPICall(duckdb_v2_vcatalog_set_copy_database_skip_unsupported, handle(), skip_unsupported);
+	return *this;
+}
+
 auto VirtualCatalog::CreateInternal(Factory &factory, const std::string &name, AttachFunction attach)
     -> VirtualCatalog {
 	using detail::VirtualCatalogAccess;
