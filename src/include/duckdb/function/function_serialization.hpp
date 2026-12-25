@@ -110,6 +110,10 @@ public:
 		if constexpr (std::is_base_of_v<BoundSimpleFunction, FUNC>) {
 			SerializeNamedArguments(serializer, function);
 		}
+		if constexpr (std::is_same_v<FUNC, BoundTableFunction>) {
+			// only written when set, so the plans of other functions stay readable by older versions
+			serializer.WritePropertyWithDefault(510, "serialization_name", function.serialization_name, Identifier());
+		}
 		if (has_serialize) {
 			serializer.WriteObject(504, "function_data",
 			                       [&](Serializer &obj) { function.GetSerializeCallback()(obj, bind_info, function); });
@@ -283,10 +287,16 @@ public:
 		auto has_serialize = deserializer.ReadProperty<bool>(503, "has_serialize");
 		auto positional_count = deserializer.ReadPropertyWithDefault<idx_t>(508, "positional_arguments");
 		auto named_arguments = deserializer.ReadPropertyWithDefault<vector<Identifier>>(509, "named_arguments");
+		auto serialization_name = deserializer.ReadPropertyWithDefault<Identifier>(510, "serialization_name");
 
 		RestoreErasedArguments(arguments, original_arguments);
 		if (named_arguments.empty()) {
 			positional_count = arguments.size();
+		}
+		if (serialization_name.IsSet()) {
+			// the function is not found by its own name: the system function of that name restores it
+			auto &system_catalog = Catalog::GetSystemCatalog(context);
+			qualified_name = QualifiedName(system_catalog.GetName(), Identifier::DefaultSchema(), serialization_name);
 		}
 
 		auto &func_catalog = Catalog::GetEntry(context, CatalogType::TABLE_FUNCTION_ENTRY, qualified_name);

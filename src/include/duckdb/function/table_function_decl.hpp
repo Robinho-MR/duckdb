@@ -298,6 +298,9 @@ public:
 
 	table_function_serialize_t serialize;
 	table_function_deserialize_t deserialize;
+	//! (Optional) the system table function a serialized plan finds this function by, in place of its own name, e.g.
+	//! for a function that is not in any catalog. Its deserialize callback restores this function
+	Identifier serialization_name;
 	bool verify_serialization = true;
 	//! Whether the bind reads the files of TableFunctionBindInput::file_list when it is set, as a multi-file reader
 	//! does
