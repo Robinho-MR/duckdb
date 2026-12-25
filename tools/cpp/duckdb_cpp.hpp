@@ -5787,6 +5787,11 @@ public:
 		/// declares for it, and validated when the reader binds, right after the bind callback. Unstable API.
 		/// @throws InvalidInputException When the function lists no files, or the reader has no such parameter.
 		auto SetReaderOption(const std::string &name, const Value &value) -> void;
+		/// Turns late materialization of the scan of a function that lists the files of a reader on or off. Without
+		/// it, the scan does what the reader does. Unstable API.
+		/// @throws InvalidInputException When the function lists no files, or `enabled` is true for a reader that
+		/// cannot identify its rows.
+		auto SetLateMaterialization(bool enabled) -> void;
 
 	private:
 		BindInput(void *args, void *result, void *context) : FunctionBindInput(args, context), result(result) {
@@ -10632,6 +10637,11 @@ public:
 		/// option, it reads them from the files by name. Unstable API.
 		/// @throws InvalidInputException When the scan function lists no files, or the reader has no such parameter.
 		auto SetReaderOption(const std::string &name, const Value &value) -> void;
+		/// Turns late materialization of the scan on or off, for a scan function that lists the files of a reader. A
+		/// row identity of the reader's virtual columns only identifies the rows of the two scans. Unstable API.
+		/// @throws InvalidInputException When the scan function lists no files, or `enabled` is true for a reader that
+		/// cannot identify its rows.
+		auto SetLateMaterialization(bool enabled) -> void;
 
 	private:
 		ScanBindInput(void *info, void *transaction, void *context);

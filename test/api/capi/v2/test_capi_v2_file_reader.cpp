@@ -33,6 +33,8 @@ struct FileListProbe {
 	bool accept_filters = false;
 	//! Whether the filter pushdown callback narrows the files down to the part a `part = <constant>` filter names
 	bool prune_by_part = false;
+	//! Whether the bind callback turns late materialization on (1) or off (0), or leaves it to the reader (-1)
+	int late_materialization = -1;
 
 	idx_t init_local_calls = 0;
 	idx_t pushdown_calls = 0;
@@ -63,6 +65,11 @@ void FileListBindCb(duckdb_v2_function_bind_info_handle info, duckdb_v2_table_fu
 		                                                    option.second, err) != DUCKDB_V2_ERROR_NONE) {
 			return;
 		}
+	}
+	if (file_list_probe.late_materialization >= 0 &&
+	    duckdb_v2_table_function_bind_set_late_materialization(result, file_list_probe.late_materialization == 1,
+	                                                           err) != DUCKDB_V2_ERROR_NONE) {
+		return;
 	}
 	if (file_list_probe.declare_column) {
 		duckdb_v2_factory_handle factory = nullptr;
@@ -635,6 +642,44 @@ TEST_CASE("V2 file reader: a Top-N reads the files that hold its first rows firs
 	}
 	// the file_index of a row stays the position of its file in the list
 	REQUIRE(FileListQueryI64(conn, "SELECT file_index::BIGINT FROM list_files() ORDER BY i DESC LIMIT 1") == 2);
+}
+
+TEST_CASE("V2 file reader: the bind callback turns late materialization on and off", "[capi_v2][file_reader]") {
+	FileListFixture fixture;
+	auto &conn = fixture.fx.conn;
+	if (FileListQueryI64(conn, "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'read_parquet'") == 0) {
+		return;
+	}
+	UseStatisticsFiles(fixture, "parquet");
+	REQUIRE(RunSql(conn, "SET explain_output = 'optimized_only'") == DUCKDB_V2_ERROR_NONE);
+	std::string top_n = "SELECT * FROM list_files() ORDER BY i DESC LIMIT 2";
+	std::string top_n_sum = "SELECT (sum(i) + sum(d) + sum(length(s)))::BIGINT FROM (" + top_n + ")";
+
+	// without the call, the scan does what the reader does: parquet late-materializes
+	REQUIRE_THAT(FileListExplain(conn, top_n), Catch::Contains("COMPARISON_JOIN"));
+	REQUIRE(FileListQueryI64(conn, top_n_sum) == 86);
+	file_list_probe.late_materialization = 0;
+	REQUIRE_THAT(FileListExplain(conn, top_n), !Catch::Contains("COMPARISON_JOIN"));
+	REQUIRE(FileListQueryI64(conn, top_n_sum) == 86);
+	file_list_probe.late_materialization = 1;
+	REQUIRE_THAT(FileListExplain(conn, top_n), Catch::Contains("COMPARISON_JOIN"));
+	REQUIRE(FileListQueryI64(conn, top_n_sum) == 86);
+	// the files of the second scan are those of the first, in the same order
+	REQUIRE(FileListQueryI64(conn, "SELECT sum(file_index)::BIGINT FROM (SELECT file_index, s FROM list_files() "
+	                               "ORDER BY i DESC LIMIT 3)") == 5);
+	// a filter over a virtual column keeps the scan from being late-materialized
+	std::string filtered = "SELECT * FROM list_files() WHERE file_row_number = 0 ORDER BY i DESC LIMIT 2";
+	REQUIRE_THAT(FileListExplain(conn, filtered), !Catch::Contains("COMPARISON_JOIN"));
+	REQUIRE(FileListQueryI64(conn, "SELECT sum(i)::BIGINT FROM (" + filtered + ")") == 30);
+
+	// only a function in reader mode can set it
+	file_list_probe.late_materialization = 0;
+	auto plain = fixture.CreateFunction("plain_list");
+	REQUIRE(TestRegisterTable(conn, plain, nullptr) == DUCKDB_V2_ERROR_NONE);
+	TestDestroyTable(&plain);
+	REQUIRE_THAT(FileListQueryError(conn, "SELECT * FROM plain_list()"), Catch::Contains("reader mode"));
+	file_list_probe.late_materialization = -1;
+	REQUIRE(duckdb_v2_table_function_bind_set_late_materialization(nullptr, true, nullptr) != DUCKDB_V2_ERROR_NONE);
 }
 
 TEST_CASE("V2 file reader: invalid configurations are rejected", "[capi_v2][file_reader]") {

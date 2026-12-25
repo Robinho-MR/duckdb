@@ -212,7 +212,14 @@ struct CV2TableScanBindResult {
 	//! For a scan function in reader mode: the reader, and the options the bind callback sets for it
 	shared_ptr<const TableFunction> reader;
 	named_argument_map_t reader_options;
+	//! Whether the bind callback turned late materialization of the reader's scan on or off
+	optional<bool> late_materialization;
 };
+
+//! Records a bind callback turning late materialization of the scan of a function in reader mode on or off
+//! @throws InvalidInputException Without a reader, or when turning it on for a reader that does not support it
+auto CV2SetReaderLateMaterialization(optional_ptr<const TableFunction> reader, optional<bool> &target, bool enabled)
+    -> void;
 
 //! Sets a named parameter of a multi-file reader, cast to the type the reader declares for it
 //! @throws InvalidInputException When the reader has no parameter of that name

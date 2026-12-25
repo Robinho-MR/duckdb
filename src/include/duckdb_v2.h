@@ -24330,6 +24330,31 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_bind_set_reader_option(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Turns late materialization of the call's scan on or off, for a function in reader mode (see
+ * `duckdb_v2_table_function_set_file_reader()`). With it, a query such as `SELECT * FROM f() ORDER BY x LIMIT 10` first
+ * reads only the columns that select the rows, plus the columns that identify a row, and then reads the other columns
+ * of the selected rows only, in a second scan of the same files. Without this call, the scan does what the reader does:
+ * e.g. `read_parquet` late-materializes.
+ *
+ * Turning it off is how a function keeps a call from being read twice, e.g. when its files may change between the two
+ * scans, or when a second scan costs more than it saves. Fails with `ERROR_INPUT_INVALID` when the function is not in
+ * reader mode, or when turning it on for a reader that cannot identify its rows.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The bind info handle.
+ * @param enabled Whether the scan may be late-materialized.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_table_function_bind_set_late_materialization(
+    duckdb_v2_table_function_bind_info_handle info, bool enabled, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Creates a new multi-file function through a factory.
  *
  * The function starts out empty: give it a name with `duckdb_v2_multi_file_function_set_name()` and the single-file
@@ -29024,6 +29049,28 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_scan_bind_set_order_preser
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_scan_bind_set_reader_option(
     duckdb_v2_vcatalog_table_scan_bind_info_handle info, const char *name, idx_t name_length,
     duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Turns late materialization of the scan on or off, for a scan function in reader mode, as
+ * `duckdb_v2_table_function_bind_set_late_materialization()` does for a call of the function. A late-materialized scan
+ * joins its two scans of the files on the columns that identify a row. When the row identity of the table (see
+ * `duckdb_v2_vcatalog_table_builder_set_row_identity()`) is made of the reader's virtual columns only, e.g. `filename`
+ * and `file_row_number`, those are the columns; otherwise, those of the reader. Fails with `ERROR_INPUT_INVALID` when
+ * the scan function is not in reader mode, or when turning it on for a reader that cannot identify its rows.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The scan bind info handle.
+ * @param enabled Whether the scan may be late-materialized.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_scan_bind_set_late_materialization(
+    duckdb_v2_vcatalog_table_scan_bind_info_handle info, bool enabled, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE

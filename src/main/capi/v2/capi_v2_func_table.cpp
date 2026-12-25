@@ -96,6 +96,7 @@ public:
 	//! For a function in reader mode: the reader, and the options the callback sets for it
 	optional_ptr<const TableFunction> in_reader;
 	named_argument_map_t out_reader_options;
+	optional<bool> out_late_materialization;
 };
 
 static auto Convert(duckdb_v2_table_function_bind_info_handle info) -> CV2TableBindInfo * {
@@ -895,8 +896,23 @@ static auto CV2ReaderBind(ClientContext &context, TableFunctionBindInput &input,
 	reader_input.binder = input.binder;
 	reader_input.expected_names = input.expected_names;
 	reader_input.expected_types = input.expected_types;
-	return CV2BindReader(context, input.table_function, std::move(list_data), std::move(reader_input), input.ref,
-	                     return_types, names);
+	auto result = CV2BindReader(context, input.table_function, std::move(list_data), std::move(reader_input), input.ref,
+	                            return_types, names);
+	if (args.out_late_materialization) {
+		input.table_function.late_materialization = *args.out_late_materialization;
+	}
+	return result;
+}
+
+auto CV2SetReaderLateMaterialization(optional_ptr<const TableFunction> reader, optional<bool> &target, bool enabled)
+    -> void {
+	if (!reader) {
+		throw InvalidInputException("Late materialization can only be set for a function in reader mode.");
+	}
+	if (enabled && !reader->get_row_id_columns) {
+		throw InvalidInputException("The reader %s does not support late materialization.", reader->name);
+	}
+	target = enabled;
 }
 
 //! The `schema` option that reads the columns of a table from the files by name
@@ -1258,6 +1274,12 @@ static auto CV2ReaderScanGetTableEntry(optional_ptr<const FunctionData> bind_dat
 	return list->GetBindData()->Cast<CV2TableFunctionData>().table;
 }
 
+//! The row identity of a table in reader mode whose identity is made of the reader's virtual columns only: it
+//! identifies a row the same way in every scan of the table, e.g. by its file name and its row number in the file
+static auto CV2ReaderScanRowIdColumns(ClientContext &, optional_ptr<const FunctionData> bind_data) -> vector<column_t> {
+	return CV2ReaderScanGetTableEntry(bind_data)->GetRowIdColumns();
+}
+
 //! Binds the reader of a scan function in reader mode over the files of `table`, which has the columns the reader
 //! produces
 static auto CV2BindTableScanReader(ClientContext &context, TableFunction &function, TableCatalogEntry &table,
@@ -1300,6 +1322,20 @@ static auto CV2BindTableScanReader(ClientContext &context, TableFunction &functi
 		}
 		throw InvalidInputException("The reader of table %s produces the columns (%s), not the columns of the table.",
 		                            table.name, reader_columns);
+	}
+	auto row_identity = table.GetRowIdColumns();
+	if (!row_identity.empty() && reader_function.get_row_id_columns && reader_function.get_virtual_columns) {
+		auto virtual_columns = reader_function.get_virtual_columns(context, result.get());
+		bool virtual_only = true;
+		for (auto column : row_identity) {
+			virtual_only = virtual_only && virtual_columns.find(column) != virtual_columns.end();
+		}
+		if (virtual_only) {
+			reader_function.get_row_id_columns = CV2ReaderScanRowIdColumns;
+		}
+	}
+	if (bind.late_materialization) {
+		reader_function.late_materialization = *bind.late_materialization;
 	}
 	function = std::move(reader_function);
 	return result;
@@ -1641,6 +1677,15 @@ DUCKDB_V2_ERROR duckdb_v2_table_function_bind_set_reader_option(duckdb_v2_table_
 		}
 		CV2SetReaderOption(*bind_info.in_reader, bind_info.out_reader_options,
 		                   duckdb::string(Convert(name, name_length)), *Convert(value));
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_bind_set_late_materialization(duckdb_v2_table_function_bind_info_handle info,
+                                                                       bool enabled, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() {
+		auto &bind_info = *Convert(info);
+		CV2SetReaderLateMaterialization(bind_info.in_reader, bind_info.out_late_materialization, enabled);
 	});
 }
 

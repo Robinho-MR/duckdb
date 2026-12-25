@@ -336,6 +336,9 @@ std::unique_ptr<VirtualTableModification> FileTable::BeginModification(ModifyBeg
 	return std::make_unique<FileDelete>();
 }
 
+//! Whether the scan bind of a PartsTable turns late materialization on (1) or off (0), or leaves it to the reader (-1)
+int parts_late_materialization = -1;
+
 //! The files of WriteFiles with their statistics, narrowed down by the filters of each scan
 class PartsTable final : public VirtualTableEntry {
 public:
@@ -347,6 +350,9 @@ public:
 		input.SetBindData<PartsData>(PartsData(data));
 		if (data.csv) {
 			input.SetReaderOption("header", Value::Create(input.GetContext().GetFactory(), true));
+		}
+		if (parts_late_materialization >= 0) {
+			input.SetLateMaterialization(parts_late_materialization == 1);
 		}
 	}
 
@@ -467,6 +473,15 @@ public:
 			parquet_parts.SetScanFunction(parquet_parts_scan);
 			main.tables["parquet_parts"] =
 			    std::make_unique<PartsTable>(main, parquet_parts, MakePartsData(topn_files, true));
+			// the same files, whose rows the reader's virtual columns identify
+			VirtualTableInfo parquet_rows("parquet_rows");
+			parquet_rows.AddColumn("i", factory.ParseType("BIGINT")).AddColumn("s", factory.ParseType("VARCHAR"));
+			parquet_rows.SetScanFunction(parquet_parts_scan);
+			auto row_file = parquet_rows.AddVirtualColumn("filename", factory.ParseType("VARCHAR"));
+			auto row_position = parquet_rows.AddVirtualColumn("file_row_number", factory.ParseType("BIGINT"));
+			parquet_rows.SetRowIdentity({row_file, row_position});
+			main.tables["parquet_rows"] =
+			    std::make_unique<PartsTable>(main, parquet_rows, MakePartsData(topn_files, true));
 		}
 	}
 
@@ -732,6 +747,62 @@ TEST_CASE("Stable C++API: a Top-N over a virtual catalog table reads the file of
 		REQUIRE_THAT(plan, Catch::Matchers::Contains("Total Files Read: 1"));
 		REQUIRE_THAT(plan, Catch::Matchers::Contains("Total Files Skipped: 1"));
 	}
+}
+
+TEST_CASE("Stable C++API: the scan bind of a virtual catalog table turns late materialization on and off",
+          "[cpp_api][cpp_api_file_reader]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	if (QueryBigint(conn, "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'read_parquet'") == 0) {
+		return;
+	}
+	auto files = WriteFiles(conn, "cpp_file_reader_late");
+	std::vector<std::string> parquet_files;
+	for (auto index : {1, 0}) {
+		auto path = files[index] + ".parquet";
+		conn.Execute("COPY (FROM read_csv('" + files[index] + "')) TO '" + path + "' (FORMAT parquet)").Drain();
+		parquet_files.push_back(path);
+	}
+	auto catalog = VirtualCatalog::Create<FileDatabase>(conn.GetFactory(), "vlate");
+	catalog.SetUserData<FileListUserData>(FileListUserData {files, parquet_files});
+	conn.Register(catalog);
+	conn.Execute("ATTACH 'somewhere' AS files (TYPE vlate)").Drain();
+	conn.Execute("SET explain_output = 'optimized_only'").Drain();
+
+	std::string top_n = "SELECT * FROM files.parquet_rows ORDER BY i DESC LIMIT 2";
+	std::string top_n_sum = "SELECT sum(i + length(s))::BIGINT FROM (" + top_n + ")";
+	// the reader decides by default: parquet late-materializes, joining on the row identity of the table
+	parts_late_materialization = -1;
+	auto plan = Explain(conn, top_n);
+	REQUIRE_THAT(plan, Catch::Matchers::Contains("COMPARISON_JOIN"));
+	REQUIRE_THAT(plan, Catch::Matchers::Contains("filename"));
+	REQUIRE_THAT(plan, !Catch::Matchers::Contains("file_index"));
+	REQUIRE(QueryBigint(conn, top_n_sum) == 34);
+	// a table whose row identity is not the reader's virtual columns joins on the reader's row ids
+	REQUIRE_THAT(Explain(conn, "SELECT * FROM files.parquet_parts ORDER BY i DESC LIMIT 2"),
+	             Catch::Matchers::Contains("file_index"));
+
+	parts_late_materialization = 0;
+	REQUIRE_THAT(Explain(conn, top_n), !Catch::Matchers::Contains("COMPARISON_JOIN"));
+	REQUIRE(QueryBigint(conn, top_n_sum) == 34);
+
+	parts_late_materialization = 1;
+	REQUIRE_THAT(Explain(conn, top_n), Catch::Matchers::Contains("COMPARISON_JOIN"));
+	REQUIRE(QueryBigint(conn, top_n_sum) == 34);
+	conn.Execute("SET disabled_optimizers = 'late_materialization'").Drain();
+	REQUIRE(QueryBigint(conn, top_n_sum) == 34);
+	conn.Execute("RESET disabled_optimizers").Drain();
+
+	// a filter over a virtual column keeps the scan from being late-materialized
+	std::string filtered = "SELECT * FROM files.parquet_rows WHERE file_row_number = 0 ORDER BY i DESC LIMIT 2";
+	REQUIRE_THAT(Explain(conn, filtered), !Catch::Matchers::Contains("COMPARISON_JOIN"));
+	REQUIRE(QueryBigint(conn, "SELECT sum(i + length(s))::BIGINT FROM (" + filtered + ")") == 33);
+	// a prepared statement binds the scan with the setting of each execution
+	conn.Execute("PREPARE late_top AS " + top_n_sum).Drain();
+	REQUIRE(QueryBigint(conn, "EXECUTE late_top") == 34);
+	parts_late_materialization = 0;
+	REQUIRE(QueryBigint(conn, "EXECUTE late_top") == 34);
+	parts_late_materialization = -1;
 }
 
 namespace {

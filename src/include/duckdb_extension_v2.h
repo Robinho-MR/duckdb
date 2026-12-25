@@ -2922,8 +2922,12 @@ typedef struct {
 	(duckdb_v2_vcatalog_table_alter_info_handle info, bool *if_exists, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_begin_source_scans_target)
 	(duckdb_v2_vcatalog_table_modify_begin_info_handle info, bool *scans, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_set_late_materialization)
+	(duckdb_v2_table_function_bind_info_handle info, bool enabled, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_entry_drop_is_replace)
 	(duckdb_v2_vcatalog_entry_drop_info_handle info, bool *replace, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_scan_bind_set_late_materialization)
+	(duckdb_v2_vcatalog_table_scan_bind_info_handle info, bool enabled, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -6649,7 +6653,15 @@ typedef struct {
 	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_begin_source_scans_target
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_bind_set_late_materialization                                                         \
+	duckdb_ext_api.duckdb_v2_table_function_bind_set_late_materialization
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_entry_drop_is_replace duckdb_ext_api.duckdb_v2_vcatalog_entry_drop_is_replace
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_scan_bind_set_late_materialization                                                    \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_scan_bind_set_late_materialization
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

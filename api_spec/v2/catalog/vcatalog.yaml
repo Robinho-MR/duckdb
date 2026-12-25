@@ -3391,6 +3391,30 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_table_scan_bind_set_late_materialization:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-25"]
+    description: |
+      Turns late materialization of the scan on or off, for a scan function in reader mode, as
+      `[[table_function_bind_set_late_materialization]]` does for a call of the function. A late-materialized scan joins
+      its two scans of the files on the columns that identify a row. When the row identity of the table (see
+      `[[vcatalog_table_builder_set_row_identity]]`) is made of the reader's virtual columns only, e.g. `filename` and
+      `file_row_number`, those are the columns; otherwise, those of the reader. Fails with `ERROR_INPUT_INVALID` when
+      the scan function is not in reader mode, or when turning it on for a reader that cannot identify its rows.
+    parameters:
+      info:
+        type: vcatalog_table_scan_bind_info
+        description: The scan bind info handle.
+      enabled:
+        type: bool
+        description: Whether the scan may be late-materialized.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Entry Create Info
   #---------------------------------------------------------------------------------------------------------------------

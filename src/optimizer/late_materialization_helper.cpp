@@ -4,6 +4,16 @@
 
 namespace duckdb {
 
+bool LateMaterializationHelper::CanCopyFilters(const LogicalGet &get) {
+	auto &column_ids = get.GetColumnIds();
+	for (auto &filter_entry : get.table_filters.ColumnFilters()) {
+		if (column_ids[filter_entry.GetIndex()].IsVirtualColumn()) {
+			return false;
+		}
+	}
+	return true;
+}
+
 unique_ptr<LogicalGet> LateMaterializationHelper::CreateLHSGet(const LogicalGet &rhs, Binder &binder) {
 	auto table_index = binder.GenerateTableIndex();
 	auto new_get = make_uniq<LogicalGet>(table_index, rhs.function, rhs.bind_data->Copy(), rhs.returned_types,
