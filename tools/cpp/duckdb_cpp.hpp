@@ -9324,6 +9324,10 @@ public:
 	/// `duckdb_v2_vcatalog_set_validates_alterations` for the checks it skips. `IF EXISTS` and `IF NOT EXISTS` of a
 	/// column or a field are then resolved by the callback too, see `TableAlterInput::GetIfExists`.
 	auto SetValidatesAlterations(bool validates) & -> VirtualCatalog &;
+	/// Sets whether `COPY FROM DATABASE` into a database of this type skips the entries it cannot store, each with a
+	/// warning in the DuckDB log, instead of failing the statement. Off by default. A create callback declines an entry
+	/// by failing with the error code `DUCKDB_V2_ERROR_QUERY_NOT_IMPLEMENTED`.
+	auto SetCopyDatabaseSkipUnsupported(bool skip_unsupported) & -> VirtualCatalog &;
 
 private:
 	using AttachFunction = std::unique_ptr<VirtualDatabase> (*)(AttachInput &input);

@@ -25,6 +25,7 @@
 #include "duckdb/catalog/dependency_manager.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/storage/storage_manager.hpp"
+#include "duckdb/logging/logger.hpp"
 
 namespace duckdb {
 
@@ -96,6 +97,8 @@ unique_ptr<LogicalOperator> Binder::BindCopyDatabaseSchema(Catalog &from_databas
 unique_ptr<LogicalOperator> Binder::BindCopyDatabaseData(Catalog &source_catalog,
                                                          const Identifier &target_database_name) {
 	auto entries = PhysicalExport::GetNaiveExportOrder(context, source_catalog);
+	auto &target_catalog = Catalog::GetCatalog(context, target_database_name);
+	auto target_transaction = target_catalog.GetCatalogTransaction(context);
 
 	vector<unique_ptr<LogicalOperator>> insert_nodes;
 	for (auto &table_ref : entries) {
@@ -103,6 +106,20 @@ unique_ptr<LogicalOperator> Binder::BindCopyDatabaseData(Catalog &source_catalog
 			continue;
 		}
 		auto &table = table_ref.get().Cast<TableCatalogEntry>();
+		if (target_catalog.CopyDatabaseSkipsUnsupported()) {
+			// copying the schema skipped what the target declined: the tables of a skipped schema without a warning
+			auto target_schema = target_catalog.GetSchema(target_transaction, table.ParentSchema().GetSchemaPath(),
+			                                              OnEntryNotFound::RETURN_NULL);
+			if (!target_schema) {
+				continue;
+			}
+			if (!target_schema->GetEntry(target_transaction, CatalogType::TABLE_ENTRY, table.name)) {
+				DUCKDB_LOG_WARNING(context, StringUtil::Format("COPY FROM DATABASE: skipped the rows of table \"%s\": "
+				                                               "the table does not exist in the target database",
+				                                               table.name.GetIdentifierName()));
+				continue;
+			}
+		}
 		// generate the insert statement
 		InsertStatement insert_stmt;
 		auto &insert_node = *insert_stmt.node;

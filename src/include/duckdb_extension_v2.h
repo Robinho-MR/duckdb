@@ -2892,6 +2892,8 @@ typedef struct {
 	(duckdb_v2_vcatalog_table_alter_info_handle info, bool *if_exists, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_operator_prefix)
 	(duckdb_v2_vcatalog_handle vcatalog, const char *prefix, idx_t prefix_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_copy_database_skip_unsupported)
+	(duckdb_v2_vcatalog_handle vcatalog, bool skip_unsupported, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -6571,6 +6573,10 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_set_operator_prefix duckdb_ext_api.duckdb_v2_vcatalog_set_operator_prefix
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_set_copy_database_skip_unsupported                                                          \
+	duckdb_ext_api.duckdb_v2_vcatalog_set_copy_database_skip_unsupported
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

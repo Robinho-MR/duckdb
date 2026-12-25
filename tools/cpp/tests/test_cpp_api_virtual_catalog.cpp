@@ -3062,3 +3062,30 @@ TEST_CASE("Stable C++API: virtual catalog query pushdown names the columns of th
 		REQUIRE(chunk.GetVector(1).GetValue(0).Get<int64_t>() == 1);
 	}
 }
+
+TEST_CASE("Stable C++API: virtual catalog COPY FROM DATABASE skips what the database declines when asked to",
+          "[cpp_api][cpp_api_vcatalog]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto failing = VirtualCatalog::Create<BareDatabase>(conn.GetFactory(), "vbare_copy");
+	conn.Register(failing);
+	auto skipping = VirtualCatalog::Create<BareDatabase>(conn.GetFactory(), "vbare_copy_skip");
+	skipping.SetCopyDatabaseSkipUnsupported(true);
+	conn.Register(skipping);
+	conn.Execute("ATTACH 'x' AS failing (TYPE vbare_copy)").Drain();
+	conn.Execute("ATTACH 'y' AS skipping (TYPE vbare_copy_skip)").Drain();
+	conn.Execute("ATTACH ':memory:' AS src").Drain();
+	conn.Execute("CREATE TABLE src.t (i BIGINT)").Drain();
+
+	// By default the statement fails on the first entry the database cannot create
+	REQUIRE_THROWS_WITH(conn.Execute("COPY FROM DATABASE src TO failing").Drain(),
+	                    Catch::Matchers::Contains("Creating tables is not supported"));
+
+	conn.Execute("CALL enable_logging(level = 'warning', storage = 'memory')").Drain();
+	conn.Execute("COPY FROM DATABASE src TO skipping").Drain();
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_logs() WHERE message LIKE 'COPY FROM DATABASE:%'") == 2);
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_logs() WHERE message = 'COPY FROM DATABASE: skipped table "
+	                          "\"t\": Creating tables is not supported in this database'") == 1);
+	REQUIRE(QueryBigint(conn, "SELECT count(*) FROM duckdb_logs() WHERE message = 'COPY FROM DATABASE: skipped the "
+	                          "rows of table \"t\": the table does not exist in the target database'") == 1);
+}

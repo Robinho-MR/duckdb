@@ -35,6 +35,8 @@ struct Store {
 	bool report_index = true;
 	//! Whether the database has a schema create callback
 	bool schema_create = true;
+	//! Whether COPY FROM DATABASE into the database skips the entries it declines
+	bool copy_skip_unsupported = false;
 	//! The constraints the table was created with
 	std::vector<std::string> table_constraints;
 };
@@ -64,8 +66,9 @@ void DestroyCatalogState(void *ptr) {
 	delete state;
 }
 
-void Fail(duckdb_v2_error_info_handle *err, std::string_view text) {
-	duckdb_v2_error_info_set_code(*err, DUCKDB_V2_ERROR_INPUT_INVALID);
+void Fail(duckdb_v2_error_info_handle *err, std::string_view text,
+          DUCKDB_V2_ERROR code = DUCKDB_V2_ERROR_INPUT_INVALID) {
+	duckdb_v2_error_info_set_code(*err, code);
 	duckdb_v2_error_info_set_text(*err, text.data(), text.size());
 }
 
@@ -222,7 +225,7 @@ void TableList(duckdb_v2_vcatalog_table_list_info_handle info, duckdb_v2_vcatalo
 void SchemaCreate(duckdb_v2_vcatalog_entry_create_info_handle, duckdb_v2_vcatalog_schema_create_info_handle,
                   duckdb_v2_vcatalog_database_handle, duckdb_v2_vcatalog_transaction_handle, duckdb_v2_context_handle,
                   duckdb_v2_error_info_handle *err) {
-	Fail(err, "the store has a single schema");
+	Fail(err, "the store has a single schema", DUCKDB_V2_ERROR_QUERY_NOT_IMPLEMENTED);
 }
 
 // Creates the table of the store, which has the columns of the store whatever the statement asks for
@@ -237,6 +240,11 @@ void TableCreate(duckdb_v2_vcatalog_entry_create_info_handle info,
 		return;
 	}
 	std::lock_guard<std::mutex> guard(state->store->lock);
+	if (std::string_view(name, name_length).rfind("unsupported", 0) == 0) {
+		// declines the table
+		Fail(err, "the store cannot store this table", DUCKDB_V2_ERROR_QUERY_NOT_IMPLEMENTED);
+		return;
+	}
 	if (state->table || std::string_view(name, name_length) != state->store->table_name) {
 		Fail(err, "the store has a single table");
 		return;
@@ -436,6 +444,9 @@ duckdb_v2_vcatalog_handle MakeVCatalog(duckdb_v2_factory_handle factory, Store &
 		REQUIRE(duckdb_v2_vcatalog_set_index_create_callback(vcatalog, IndexCreate, nullptr) == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(duckdb_v2_vcatalog_set_index_drop_callback(vcatalog, IndexDrop, nullptr) == DUCKDB_V2_ERROR_NONE);
 	}
+	if (store.copy_skip_unsupported) {
+		REQUIRE(duckdb_v2_vcatalog_set_copy_database_skip_unsupported(vcatalog, true, nullptr) == DUCKDB_V2_ERROR_NONE);
+	}
 	duckdb_v2_opaque data = {&store, nullptr, nullptr};
 	REQUIRE(duckdb_v2_vcatalog_set_user_data(vcatalog, &data, nullptr) == DUCKDB_V2_ERROR_NONE);
 	return vcatalog;
@@ -483,8 +494,10 @@ struct IndexFixture {
 	Store store;
 	EnvFixture fx;
 
-	explicit IndexFixture(bool with_indexes = true, bool table_exists = true, bool schema_create = true) {
+	explicit IndexFixture(bool with_indexes = true, bool table_exists = true, bool copy_skip_unsupported = false,
+	                      bool schema_create = true) {
 		store.table_exists = table_exists;
+		store.copy_skip_unsupported = copy_skip_unsupported;
 		store.schema_create = schema_create;
 		auto vcatalog = MakeVCatalog(fx.factory, store, with_indexes);
 		auto rc = duckdb_v2_connection_register_vcatalog(fx.conn, vcatalog, nullptr);
@@ -584,7 +597,7 @@ TEST_CASE("V2 vcatalog index: COPY FROM DATABASE creates the indexes through the
 }
 
 TEST_CASE("V2 vcatalog index: an existing schema needs no schema create callback", "[capi_v2][vcatalog]") {
-	IndexFixture f(true, false, false);
+	IndexFixture f(true, false, false, false);
 	auto conn = f.fx.conn;
 	REQUIRE(RunSql(conn, "CREATE SCHEMA IF NOT EXISTS db.main") == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(Contains(ErrorText(conn, "CREATE SCHEMA db.main"), "already exists"));
@@ -611,6 +624,81 @@ TEST_CASE("V2 vcatalog index: the table a foreign key references gets its own co
 	REQUIRE(Contains(ErrorText(conn, "COPY FROM DATABASE src TO db (SCHEMA)"), "the store has a single table"));
 	std::lock_guard<std::mutex> guard(f.store.lock);
 	REQUIRE(f.store.table_constraints == std::vector<std::string> {"PRIMARY KEY(a, b)"});
+}
+
+//! Fills src with what the vindex database cannot store, and with the table t and its index
+void FillCopySource(duckdb_v2_connection_handle conn) {
+	const char *statements[] = {"ATTACH ':memory:' AS src",
+	                            "CREATE SCHEMA src.other",
+	                            "CREATE TABLE src.other.o (i BIGINT)",
+	                            "CREATE INDEX oi ON src.other.o (i)",
+	                            "CREATE SEQUENCE src.seq",
+	                            "CREATE MACRO src.m(a) AS a + 1",
+	                            "CREATE TYPE src.mood AS ENUM ('happy')",
+	                            "CREATE TABLE src.t (a BIGINT, b BIGINT)",
+	                            "CREATE INDEX i ON src.t (a)",
+	                            "CREATE TABLE src.unsupported_t (a BIGINT)",
+	                            "CREATE INDEX ui ON src.unsupported_t (a)",
+	                            "CREATE VIEW src.v AS SELECT 42 AS x"};
+	for (auto statement : statements) {
+		REQUIRE(RunSql(conn, statement) == DUCKDB_V2_ERROR_NONE);
+	}
+}
+
+TEST_CASE("V2 vcatalog index: COPY FROM DATABASE skips what the database declines only when asked to",
+          "[capi_v2][vcatalog]") {
+	SECTION("by default the first entry the database cannot create fails the statement") {
+		IndexFixture f(true, false);
+		FillCopySource(f.fx.conn);
+		REQUIRE(!ErrorText(f.fx.conn, "COPY FROM DATABASE src TO db (SCHEMA)").empty());
+		REQUIRE(f.store.created.empty());
+	}
+	SECTION("with skipping, each declined entry is skipped with a warning") {
+		IndexFixture f(true, false, true);
+		auto conn = f.fx.conn;
+		FillCopySource(conn);
+		REQUIRE(RunSql(conn, "CALL enable_logging(level = 'warning', storage = 'memory')") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(ErrorText(conn, "COPY FROM DATABASE src TO db (SCHEMA)").empty());
+		{
+			std::lock_guard<std::mutex> guard(f.store.lock);
+			REQUIRE(f.store.created == std::vector<std::string> {"CREATE INDEX i ON elsewhere.t(a)"});
+		}
+		// the entries of the skipped schema and the index of the skipped table have no warning of their own
+		REQUIRE(Rows(conn, "SELECT 1 FROM duckdb_logs() WHERE message LIKE 'COPY FROM DATABASE:%'") == 6);
+		const char *expected[] = {
+		    "COPY FROM DATABASE: skipped schema \"other\": the store has a single schema",
+		    "COPY FROM DATABASE: skipped sequence \"seq\": Creating sequences is not supported in vindex databases",
+		    "COPY FROM DATABASE: skipped macro \"m\": Creating % is not supported in vindex databases",
+		    "COPY FROM DATABASE: skipped type \"mood\": Creating types is not supported in vindex databases",
+		    "COPY FROM DATABASE: skipped table \"unsupported_t\": the store cannot store this table",
+		    "COPY FROM DATABASE: skipped view \"v\": Creating views is not supported in vindex databases"};
+		// the messages of DuckDB's own refusals are matched loosely
+		for (auto message : expected) {
+			INFO(message);
+			REQUIRE(Rows(conn, std::string("SELECT 1 FROM duckdb_logs() WHERE message LIKE '") + message + "'") == 1);
+		}
+		// copying the data skips the tables the database does not have
+		REQUIRE(RunSql(conn, "CALL truncate_duckdb_logs()") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(conn, "ATTACH ':memory:' AS src2") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(conn, "CREATE SCHEMA src2.other") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(conn, "CREATE TABLE src2.other.o (i BIGINT)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(conn, "CREATE TABLE src2.missing_t (i BIGINT)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(ErrorText(conn, "COPY FROM DATABASE src2 TO db (DATA)").empty());
+		REQUIRE(Rows(conn, "SELECT 1 FROM duckdb_logs() WHERE message LIKE 'COPY FROM DATABASE:%'") == 1);
+		REQUIRE(Rows(conn, "SELECT 1 FROM duckdb_logs() WHERE message = 'COPY FROM DATABASE: skipped the rows of table "
+		                   "\"missing_t\": the table does not exist in the target database'") == 1);
+	}
+	SECTION("with skipping, other errors still fail the statement") {
+		IndexFixture f(true, false, true);
+		f.store.fail_create = true;
+		REQUIRE(RunSql(f.fx.conn, "ATTACH ':memory:' AS src") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(f.fx.conn, "CREATE TABLE src.t (a BIGINT, b BIGINT)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(f.fx.conn, "CREATE INDEX i ON src.t (a)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(Contains(ErrorText(f.fx.conn, "COPY FROM DATABASE src TO db (SCHEMA)"), "the store refused the index"));
+	}
+	SECTION("the setter checks its arguments") {
+		REQUIRE(duckdb_v2_vcatalog_set_copy_database_skip_unsupported(nullptr, true, nullptr) != DUCKDB_V2_ERROR_NONE);
+	}
 }
 
 } // namespace vcatalog_index
