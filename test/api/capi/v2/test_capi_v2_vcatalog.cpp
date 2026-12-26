@@ -1,5 +1,6 @@
 #include "test_capi_v2.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <mutex>
 #include <string>
@@ -50,6 +51,9 @@ struct VCatRecorder {
 	bool contexts_seen = true;
 	//! A schema of the first database whose schemas were created, while it is attached
 	duckdb_v2_vcatalog_schema_handle first_schema = nullptr;
+
+	//! When set, the table "fwd" of the schema "main" forwards to this name
+	std::string forward_target;
 
 	bool fail_attach = false;
 	bool fail_begin = false;
@@ -115,6 +119,33 @@ struct VCatRecorder {
 	bool skip_create_report = false;
 	//! Whether a view could not be built without a query, or from SQL that is not what a view is made of
 	bool invalid_views_rejected = false;
+	//! The instance the databases are attached on, for the callbacks to connect to
+	duckdb_v2_instance_handle instance = nullptr;
+	//! Begins, commits and rollbacks that received the context of a connection
+	idx_t begin_contexts = 0;
+	idx_t commit_contexts = 0;
+	idx_t rollback_contexts = 0;
+	//! The max_execution_time the last begin, commit and rollback read through their context
+	int64_t begin_setting = 0;
+	int64_t commit_setting = 0;
+	int64_t rollback_setting = 0;
+	//! The start time the last begin received
+	int64_t begin_start_time = 0;
+	//! Mark every database read-only from its attach callback
+	bool attach_set_read_only = false;
+	idx_t detaches = 0;
+	bool fail_detach = false;
+	//! A statement the detach callback runs on a connection of its own, and whether it succeeded
+	std::string detach_sql;
+	bool detach_sql_ok = false;
+	//! The number of catalog states destroyed when the last detach callback ran
+	idx_t catalog_states_destroyed_at_detach = 0;
+	idx_t checkpoints = 0;
+	bool last_checkpoint_force = false;
+	bool fail_checkpoint = false;
+	idx_t size_requests = 0;
+	uint64_t database_size = 0;
+	bool fail_database_size = false;
 };
 
 using RecorderLock = std::unique_lock<std::recursive_mutex>;
@@ -296,13 +327,32 @@ void Attach(duckdb_v2_vcatalog_attach_info_handle info, duckdb_v2_vcatalog_datab
 	if (catalog_state != state.ptr) {
 		recorder.states_seen = false;
 	}
+	if (recorder.attach_set_read_only && duckdb_v2_vcatalog_attach_set_read_only(info, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
 	if (recorder.fail_attach) {
 		VCatalogFail(err, "attach refused");
 	}
 }
 
+// The max_execution_time of a context, or 0 if it cannot be read.
+int64_t ReadSetting(duckdb_v2_context_handle context) {
+	duckdb_v2_config_handle config = nullptr;
+	duckdb_v2_value_handle value = nullptr;
+	DUCKDB_V2_SETTING_SCOPE scope = DUCKDB_V2_SETTING_SCOPE_DEFAULT;
+	std::string_view name = "max_execution_time";
+	int64_t result = 0;
+	if (duckdb_v2_context_get_config(context, &config, nullptr) == DUCKDB_V2_ERROR_NONE &&
+	    duckdb_v2_config_get_option_value(config, name.data(), name.size(), &value, &scope, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE) {
+		GetTypedValue(value, &result);
+	}
+	duckdb_v2_value_destroy(&value);
+	return result;
+}
+
 void Begin(duckdb_v2_vcatalog_transaction_begin_info_handle info, duckdb_v2_vcatalog_database_handle database,
-           duckdb_v2_error_info_handle *err) {
+           duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
 	void *user_data = nullptr;
 	void *catalog_state = nullptr;
 	if (duckdb_v2_vcatalog_database_get_user_data(database, &user_data, err) != DUCKDB_V2_ERROR_NONE ||
@@ -319,8 +369,14 @@ void Begin(duckdb_v2_vcatalog_transaction_begin_info_handle info, duckdb_v2_vcat
 	if (duckdb_v2_vcatalog_transaction_begin_is_read_only(info, &recorder.begin_read_only, err) !=
 	        DUCKDB_V2_ERROR_NONE ||
 	    duckdb_v2_vcatalog_transaction_begin_is_auto_commit(info, &recorder.begin_auto_commit, err) !=
+	        DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_transaction_begin_get_start_time(info, &recorder.begin_start_time, err) !=
 	        DUCKDB_V2_ERROR_NONE) {
 		return;
+	}
+	if (context) {
+		recorder.begin_contexts++;
+		recorder.begin_setting = ReadSetting(context);
 	}
 	// Set before failing, so a failed begin still has a state to destroy
 	duckdb_v2_opaque state = {new TransactionState {&recorder, catalog}, DestroyTransactionState, nullptr};
@@ -342,7 +398,7 @@ void CheckStates(VCatRecorder &recorder, void *catalog_state, void *transaction_
 }
 
 void Commit(duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_database_handle database,
-            duckdb_v2_error_info_handle *err) {
+            duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
 	void *user_data = nullptr;
 	void *catalog_state = nullptr;
 	void *transaction_state = nullptr;
@@ -354,6 +410,10 @@ void Commit(duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalo
 	auto &recorder = *static_cast<VCatRecorder *>(user_data);
 	auto guard = LockRecorder(recorder);
 	recorder.commits++;
+	if (context) {
+		recorder.commit_contexts++;
+		recorder.commit_setting = ReadSetting(context);
+	}
 	CheckStates(recorder, catalog_state, transaction_state);
 	if (recorder.fail_commit) {
 		VCatalogFail(err, "commit refused");
@@ -361,7 +421,7 @@ void Commit(duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalo
 }
 
 void Rollback(duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_database_handle database,
-              duckdb_v2_error_info_handle *err) {
+              duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
 	void *user_data = nullptr;
 	void *catalog_state = nullptr;
 	void *transaction_state = nullptr;
@@ -373,6 +433,10 @@ void Rollback(duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcata
 	auto &recorder = *static_cast<VCatRecorder *>(user_data);
 	auto guard = LockRecorder(recorder);
 	recorder.rollbacks++;
+	if (context) {
+		recorder.rollback_contexts++;
+		recorder.rollback_setting = ReadSetting(context);
+	}
 	CheckStates(recorder, catalog_state, transaction_state);
 	if (recorder.fail_rollback) {
 		VCatalogFail(err, "rollback refused");
@@ -1049,6 +1113,39 @@ bool FindCreated(CatalogState &state, duckdb_v2_vcatalog_schema_handle schema, s
 	return false;
 }
 
+// Builds the table "fwd", one INTEGER column `i`, forwarding to `target`, as a created table of `schema`.
+void FindForwarding(duckdb_v2_vcatalog_table_find_info_handle info, CatalogState &state,
+                    duckdb_v2_vcatalog_schema_handle schema, duckdb_v2_context_handle context,
+                    const std::string &target, duckdb_v2_error_info_handle *err) {
+	std::string_view name = "fwd";
+	duckdb_v2_factory_handle factory = nullptr;
+	duckdb_v2_vcatalog_table_builder_handle builder = nullptr;
+	duckdb_v2_qname_handle qname = nullptr;
+	duckdb_v2_vcatalog_entry_handle table = nullptr;
+	auto rc = duckdb_v2_context_get_factory(context, &factory, err);
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_table_builder_create(schema, name.data(), name.size(), &builder, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = AddColumn(builder, factory, {"i", DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER}, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_qname_parse(target.data(), target.size(), &qname, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_table_builder_set_forward(builder, qname, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_table_builder_build(&builder, &table, err);
+	}
+	duckdb_v2_qname_destroy(&qname);
+	duckdb_v2_vcatalog_table_builder_destroy(&builder);
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		state.created_tables.push_back({std::string(name), schema, table});
+		duckdb_v2_vcatalog_table_find_set_entry(info, table, err);
+	}
+}
+
 void TableFind(duckdb_v2_vcatalog_table_find_info_handle info, duckdb_v2_vcatalog_database_handle database,
                duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_vcatalog_schema_handle schema,
                duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
@@ -1077,6 +1174,10 @@ void TableFind(duckdb_v2_vcatalog_table_find_info_handle info, duckdb_v2_vcatalo
 	// The schema was handed out by the schema find callback, which built them
 	if (state->schemas.empty() || (schema != state->schemas[0] && !recorder->resolve_in_any_schema) ||
 	    !EnsureTables(database, context, *state, err)) {
+		return;
+	}
+	if (!recorder->forward_target.empty() && EqualsIgnoreCase(recorder->last_table_find, "fwd")) {
+		FindForwarding(info, *state, schema, context, recorder->forward_target, err);
 		return;
 	}
 	auto &specs = MainTables();
@@ -1478,6 +1579,85 @@ void ViewDrop(duckdb_v2_vcatalog_entry_drop_info_handle info, duckdb_v2_vcatalog
 	VCatalogFail(err, "the view is built in");
 }
 
+void Detach(duckdb_v2_vcatalog_database_handle database, duckdb_v2_context_handle context,
+            duckdb_v2_error_info_handle *err) {
+	VCatRecorder *recorder = nullptr;
+	RecorderLock guard;
+	CatalogState *state = nullptr;
+	if (!GetStates(database, recorder, state, guard, err)) {
+		return;
+	}
+	recorder->detaches++;
+	recorder->catalog_states_destroyed_at_detach = recorder->catalog_states_destroyed;
+	if (!context) {
+		recorder->contexts_seen = false;
+	}
+	// Taken, so a detach the statement causes runs none
+	auto sql = std::move(recorder->detach_sql);
+	recorder->detach_sql.clear();
+	if (!sql.empty()) {
+		// Not under the lock: the statement may run callbacks of other databases
+		guard.unlock();
+		duckdb_v2_connection_handle conn = nullptr;
+		auto ok = duckdb_v2_connection_create(recorder->instance, &conn, nullptr) == DUCKDB_V2_ERROR_NONE &&
+		          RunSql(conn, sql) == DUCKDB_V2_ERROR_NONE;
+		duckdb_v2_connection_destroy(&conn);
+		guard.lock();
+		recorder->detach_sql_ok = ok;
+	}
+	if (recorder->fail_detach) {
+		VCatalogFail(err, "detach refused");
+	}
+}
+
+void Checkpoint(duckdb_v2_vcatalog_database_handle database, bool force, duckdb_v2_context_handle context,
+                duckdb_v2_error_info_handle *err) {
+	VCatRecorder *recorder = nullptr;
+	RecorderLock guard;
+	CatalogState *state = nullptr;
+	if (!GetStates(database, recorder, state, guard, err)) {
+		return;
+	}
+	recorder->checkpoints++;
+	recorder->last_checkpoint_force = force;
+	if (!context) {
+		recorder->contexts_seen = false;
+	}
+	if (recorder->fail_checkpoint) {
+		VCatalogFail(err, "checkpoint refused");
+	}
+}
+
+void DatabaseSize(duckdb_v2_vcatalog_database_size_info_handle info, duckdb_v2_vcatalog_database_handle database,
+                  duckdb_v2_vcatalog_transaction_handle transaction, duckdb_v2_context_handle context,
+                  duckdb_v2_error_info_handle *err) {
+	VCatRecorder *recorder = nullptr;
+	RecorderLock guard;
+	CatalogState *state = nullptr;
+	void *transaction_state = nullptr;
+	if (!GetStates(database, recorder, state, guard, err) ||
+	    duckdb_v2_vcatalog_transaction_get_state(transaction, &transaction_state, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	recorder->size_requests++;
+	if (!context) {
+		recorder->contexts_seen = false;
+	}
+	// Runs in a transaction the begin callback began
+	if (!transaction_state || static_cast<TransactionState *>(transaction_state)->catalog != state) {
+		recorder->states_seen = false;
+	}
+	if (recorder->fail_database_size) {
+		VCatalogFail(err, "database size refused");
+		return;
+	}
+	// The last call wins
+	if (duckdb_v2_vcatalog_database_size_set_bytes(info, 1, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_vcatalog_database_size_set_bytes(info, recorder->database_size, err);
+}
+
 // A vcatalog with every callback set, recording into `recorder`.
 duckdb_v2_vcatalog_handle MakeVCatalog(duckdb_v2_factory_handle factory, std::string_view name,
                                        VCatRecorder *recorder) {
@@ -1500,6 +1680,9 @@ duckdb_v2_vcatalog_handle MakeVCatalog(duckdb_v2_factory_handle factory, std::st
 	REQUIRE(duckdb_v2_vcatalog_set_table_drop_callback(vcatalog, TableDrop, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_view_create_callback(vcatalog, ViewCreate, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_set_view_drop_callback(vcatalog, ViewDrop, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_set_detach_callback(vcatalog, Detach, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_set_checkpoint_callback(vcatalog, Checkpoint, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_set_database_size_callback(vcatalog, DatabaseSize, nullptr) == DUCKDB_V2_ERROR_NONE);
 	if (recorder) {
 		duckdb_v2_opaque data = {recorder, nullptr, nullptr};
 		REQUIRE(duckdb_v2_vcatalog_set_user_data(vcatalog, &data, nullptr) == DUCKDB_V2_ERROR_NONE);
@@ -1558,6 +1741,7 @@ struct VCatalogFixture {
 	EnvFixture fx;
 
 	VCatalogFixture() {
+		recorder.instance = fx.instance;
 		REQUIRE(RegisterVCatalog(fx.conn, MakeVCatalog(fx.factory, TYPE_NAME, &recorder)) == DUCKDB_V2_ERROR_NONE);
 		REQUIRE(RunSql(fx.conn, "SET immediate_transaction_mode = true") == DUCKDB_V2_ERROR_NONE);
 	}
@@ -1571,6 +1755,70 @@ struct VCatalogFixture {
 };
 
 } // namespace
+
+TEST_CASE("V2 vcatalog: statements on a forwarding table bind to its target", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	REQUIRE(RunSql(conn, "CREATE TABLE target (i INTEGER)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "INSERT INTO target VALUES (1), (2), (3)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "CREATE VIEW target_view AS SELECT 1 AS i") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+
+	SECTION("reads, under the name of the forwarding table") {
+		recorder.forward_target = "memory.main.target";
+		REQUIRE(CountRows(conn, "SELECT * FROM v.main.fwd") == 3);
+		REQUIRE(CountRows(conn, "SELECT v.main.fwd.i FROM v.main.fwd WHERE fwd.i > 1") == 2);
+		REQUIRE(CountRows(conn, "SELECT f.i FROM v.main.fwd f WHERE f.i = 3") == 1);
+		// Listed as a table of the vcatalog, with its own columns
+		REQUIRE(CountRows(conn, "SELECT * FROM duckdb_columns() WHERE database_name = 'v' AND table_name = 'fwd'") ==
+		        1);
+	}
+	SECTION("writes") {
+		recorder.forward_target = "memory.main.target";
+		REQUIRE(RunSql(conn, "INSERT INTO v.main.fwd VALUES (4)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(CountRows(conn, "SELECT * FROM target") == 4);
+		REQUIRE(CountRows(conn, "INSERT INTO v.main.fwd VALUES (5) RETURNING fwd.i") == 1);
+		REQUIRE(RunSql(conn, "UPDATE v.main.fwd SET i = i + 10 WHERE i = 1") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(CountRows(conn, "SELECT * FROM target WHERE i = 11") == 1);
+		REQUIRE(RunSql(conn, "DELETE FROM v.main.fwd WHERE fwd.i = 2") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(CountRows(conn, "SELECT * FROM target") == 4);
+		REQUIRE(RunSql(conn, "MERGE INTO v.main.fwd USING (SELECT 3 AS i) s ON fwd.i = s.i WHEN MATCHED THEN DELETE") ==
+		        DUCKDB_V2_ERROR_NONE);
+		REQUIRE(CountRows(conn, "SELECT * FROM target") == 3);
+	}
+	SECTION("DROP stays with the forwarding table") {
+		recorder.forward_target = "memory.main.target";
+		REQUIRE(CountRows(conn, "SELECT * FROM v.main.fwd") == 3);
+		REQUIRE(RunSql(conn, "DROP TABLE v.main.fwd") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(CountRows(conn, "SELECT * FROM target") == 3);
+	}
+	SECTION("a target that does not exist") {
+		recorder.forward_target = "memory.main.missing";
+		REQUIRE(Contains(ErrorText(conn, "SELECT * FROM v.main.fwd"), "missing"));
+		REQUIRE(Contains(ErrorText(conn, "INSERT INTO v.main.fwd VALUES (1)"), "missing"));
+	}
+	SECTION("a target that is a view") {
+		recorder.forward_target = "memory.main.target_view";
+		REQUIRE(Contains(ErrorText(conn, "SELECT * FROM v.main.fwd"), "which is not a table"));
+	}
+	SECTION("a target that is not fully qualified") {
+		recorder.forward_target = "main.target";
+		REQUIRE(Contains(ErrorText(conn, "SELECT * FROM v.main.fwd"), "a database, a schema and a table"));
+	}
+	SECTION("a target in the database of the forwarding table") {
+		recorder.forward_target = "v.main.t1";
+		REQUIRE(Contains(ErrorText(conn, "SELECT * FROM v.main.fwd"), "a table of another database"));
+	}
+}
+
+TEST_CASE("V2 vcatalog: the forward setter checks its arguments", "[capi_v2][vcatalog]") {
+	duckdb_v2_qname_handle qname = nullptr;
+	std::string_view text = "a.b.c";
+	REQUIRE(duckdb_v2_qname_parse(text.data(), text.size(), &qname, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_table_builder_set_forward(nullptr, qname, nullptr) != DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_qname_destroy(&qname);
+}
 
 TEST_CASE("V2 vcatalog: ATTACH invokes the attach callback", "[capi_v2][vcatalog]") {
 	VCatalogFixture vfx;
@@ -2478,6 +2726,720 @@ TEST_CASE("V2 vcatalog: create and drop arguments are checked", "[capi_v2][vcata
 	        DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_view_create_set_entry(nullptr, nullptr, nullptr) != DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_vcatalog_entry_drop_is_cascade(nullptr, &flag, nullptr) != DUCKDB_V2_ERROR_NONE);
+}
+
+// ---------------------------------------------------------------------------
+// Time travel: a toy versioned database type, "vtt". Its table t exists in the
+// schemas main and s at the versions 1 to 3, with one row per version: row r
+// holds r in column i and the version in column ver. A version resolves from
+// `VERSION => <n>`, `VERSION => 'first'` or `TIMESTAMP => <ts>` (version 2);
+// without an AT clause, t is at version 3. The view main.v selects from t.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr std::string_view TT_TYPE_NAME = "vtt";
+constexpr int64_t TT_CURRENT_VERSION = 3;
+
+// What a find callback received: the unit, type and text of the AT clause, or an empty unit without one.
+struct TTSeen {
+	std::string name;
+	std::string unit;
+	DUCKDB_V2_LOGICAL_TYPE_ID type = DUCKDB_V2_LOGICAL_TYPE_ID_INVALID;
+	std::string value;
+};
+
+struct TTRecorder {
+	std::recursive_mutex lock;
+	std::vector<TTSeen> schema_finds;
+	std::vector<TTSeen> table_finds;
+	//! Whether a find received something it could not read
+	bool at_clauses_readable = true;
+	idx_t catalog_states_destroyed = 0;
+};
+
+struct TTCatalogState {
+	TTRecorder *recorder;
+	duckdb_v2_vcatalog_scan_handle scan = nullptr;
+	duckdb_v2_vcatalog_schema_handle main = nullptr;
+	duckdb_v2_vcatalog_schema_handle s = nullptr;
+	//! t of a schema at a version: one entry per version, kept until DETACH
+	std::vector<std::pair<std::pair<duckdb_v2_vcatalog_schema_handle, int64_t>, duckdb_v2_vcatalog_entry_handle>>
+	    versions;
+	duckdb_v2_vcatalog_entry_handle view = nullptr;
+};
+
+void TTDestroyCatalogState(void *ptr) {
+	auto state = static_cast<TTCatalogState *>(ptr);
+	auto guard = RecorderLock(state->recorder->lock);
+	state->recorder->catalog_states_destroyed++;
+	for (auto &version : state->versions) {
+		duckdb_v2_vcatalog_entry_destroy(&version.second);
+	}
+	duckdb_v2_vcatalog_entry_destroy(&state->view);
+	duckdb_v2_vcatalog_schema_destroy(&state->main);
+	duckdb_v2_vcatalog_schema_destroy(&state->s);
+	duckdb_v2_vcatalog_scan_destroy(&state->scan);
+	delete state;
+}
+
+void TTDestroyVersion(void *ptr) {
+	delete static_cast<int64_t *>(ptr);
+}
+
+void TTAttach(duckdb_v2_vcatalog_attach_info_handle info, duckdb_v2_vcatalog_database_handle database,
+              duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
+	void *user_data = nullptr;
+	if (duckdb_v2_vcatalog_database_get_user_data(database, &user_data, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_opaque state = {new TTCatalogState {static_cast<TTRecorder *>(user_data)}, TTDestroyCatalogState,
+	                          nullptr};
+	if (duckdb_v2_vcatalog_attach_set_catalog_state(info, &state, err) != DUCKDB_V2_ERROR_NONE) {
+		TTDestroyCatalogState(state.ptr);
+	}
+}
+
+bool TTGetState(duckdb_v2_vcatalog_database_handle database, TTCatalogState *&state, RecorderLock &guard,
+                duckdb_v2_error_info_handle *err) {
+	void *catalog_state = nullptr;
+	if (duckdb_v2_vcatalog_database_get_catalog_state(database, &catalog_state, err) != DUCKDB_V2_ERROR_NONE) {
+		return false;
+	}
+	state = static_cast<TTCatalogState *>(catalog_state);
+	guard = RecorderLock(state->recorder->lock);
+	return true;
+}
+
+// Reads the AT clause into `seen`.
+bool TTRead(duckdb_v2_vcatalog_at_clause_handle at_clause, TTSeen &seen, duckdb_v2_error_info_handle *err) {
+	if (!at_clause) {
+		return true;
+	}
+	const char *unit = nullptr;
+	idx_t unit_length = 0;
+	duckdb_v2_value_handle value = nullptr;
+	duckdb_v2_logical_type_handle type = nullptr;
+	if (duckdb_v2_vcatalog_at_clause_get_unit(at_clause, &unit, &unit_length, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_at_clause_get_value(at_clause, &value, err) != DUCKDB_V2_ERROR_NONE) {
+		return false;
+	}
+	seen.unit.assign(unit, unit_length);
+	auto ok = duckdb_v2_value_get_logical_type(value, &type, err) == DUCKDB_V2_ERROR_NONE &&
+	          duckdb_v2_logical_type_get_id(type, &seen.type, err) == DUCKDB_V2_ERROR_NONE;
+	idx_t length = 0;
+	ok = ok && duckdb_v2_value_to_string(value, nullptr, 0, &length, err) == DUCKDB_V2_ERROR_NONE;
+	if (ok) {
+		std::vector<char> text(length + 1);
+		ok = duckdb_v2_value_to_string(value, text.data(), text.size(), &length, err) == DUCKDB_V2_ERROR_NONE;
+		seen.value.assign(text.data(), length);
+	}
+	duckdb_v2_logical_type_destroy(&type);
+	duckdb_v2_value_destroy(&value);
+	return ok;
+}
+
+bool TTEnsureSchemas(duckdb_v2_vcatalog_database_handle database, TTCatalogState &state,
+                     duckdb_v2_error_info_handle *err) {
+	if (state.main) {
+		return true;
+	}
+	for (auto entry :
+	     {std::make_pair(std::string_view("main"), &state.main), std::make_pair(std::string_view("s"), &state.s)}) {
+		duckdb_v2_vcatalog_schema_builder_handle builder = nullptr;
+		if (duckdb_v2_vcatalog_schema_builder_create(database, entry.first.data(), entry.first.size(), &builder, err) !=
+		        DUCKDB_V2_ERROR_NONE ||
+		    duckdb_v2_vcatalog_schema_builder_build(&builder, entry.second, err) != DUCKDB_V2_ERROR_NONE) {
+			duckdb_v2_vcatalog_schema_builder_destroy(&builder);
+			return false;
+		}
+	}
+	return true;
+}
+
+void TTSchemaFind(duckdb_v2_vcatalog_schema_find_info_handle info, duckdb_v2_vcatalog_database_handle database,
+                  duckdb_v2_vcatalog_transaction_handle, duckdb_v2_context_handle, duckdb_v2_error_info_handle *err) {
+	TTCatalogState *state = nullptr;
+	RecorderLock guard;
+	const char *name = nullptr;
+	idx_t name_length = 0;
+	duckdb_v2_vcatalog_at_clause_handle at_clause = nullptr;
+	if (!TTGetState(database, state, guard, err) ||
+	    duckdb_v2_vcatalog_schema_find_get_name(info, &name, &name_length, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_schema_find_get_at_clause(info, &at_clause, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	TTSeen seen;
+	seen.name.assign(name, name_length);
+	if (!TTRead(at_clause, seen, err)) {
+		state->recorder->at_clauses_readable = false;
+		return;
+	}
+	state->recorder->schema_finds.push_back(seen);
+	if (!TTEnsureSchemas(database, *state, err)) {
+		return;
+	}
+	if (EqualsIgnoreCase(seen.name, "main")) {
+		duckdb_v2_vcatalog_schema_find_set_schema(info, state->main, err);
+	} else if (EqualsIgnoreCase(seen.name, "s")) {
+		duckdb_v2_vcatalog_schema_find_set_schema(info, state->s, err);
+	}
+}
+
+// The version an AT clause resolves to, or -1 after reporting an error.
+int64_t TTResolveVersion(const TTSeen &seen, duckdb_v2_error_info_handle *err) {
+	if (seen.unit.empty()) {
+		return TT_CURRENT_VERSION;
+	}
+	if (EqualsIgnoreCase(seen.unit, "timestamp")) {
+		return 2;
+	}
+	if (!EqualsIgnoreCase(seen.unit, "version")) {
+		VCatalogFail(err, "unsupported unit " + seen.unit);
+		return -1;
+	}
+	if (seen.type == DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR) {
+		if (seen.value == "first") {
+			return 1;
+		}
+		VCatalogFail(err, "unknown tag " + seen.value);
+		return -1;
+	}
+	auto version = std::stoll(seen.value);
+	if (version < 1 || version > TT_CURRENT_VERSION) {
+		VCatalogFail(err, "no version " + seen.value);
+		return -1;
+	}
+	return version;
+}
+
+void TTScanBind(duckdb_v2_vcatalog_table_scan_bind_info_handle info, duckdb_v2_vcatalog_database_handle,
+                duckdb_v2_vcatalog_transaction_handle, duckdb_v2_vcatalog_entry_handle table, duckdb_v2_context_handle,
+                duckdb_v2_error_info_handle *err) {
+	void *version = nullptr;
+	if (duckdb_v2_vcatalog_entry_get_state(table, &version, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_opaque bind_data = {new int64_t(*static_cast<int64_t *>(version)), TTDestroyVersion, nullptr};
+	if (duckdb_v2_vcatalog_table_scan_bind_set_bind_data(info, &bind_data, err) != DUCKDB_V2_ERROR_NONE) {
+		TTDestroyVersion(bind_data.ptr);
+	}
+}
+
+void TTScanExec(duckdb_v2_data_source_exec_info_handle info, duckdb_v2_context_handle,
+                duckdb_v2_error_info_handle *err) {
+	void *bind_ptr = nullptr;
+	void *global_ptr = nullptr;
+	duckdb_v2_data_chunk_handle chunk = nullptr;
+	idx_t column_count = 0;
+	if (duckdb_v2_data_source_exec_get_bind_data(info, &bind_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_exec_get_global_state(info, &global_ptr, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_exec_get_output_chunk(info, &chunk, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_data_source_exec_get_column_count(info, &column_count, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto version = *static_cast<int64_t *>(bind_ptr);
+	auto &global = *static_cast<ScanGlobal *>(global_ptr);
+	auto rows = static_cast<idx_t>(version) - global.position;
+	for (idx_t i = 0; i < column_count; i++) {
+		idx_t column = 0;
+		duckdb_v2_vector_handle vec = nullptr;
+		void *raw = nullptr;
+		if (duckdb_v2_data_source_exec_get_column_index(info, i, &column, err) != DUCKDB_V2_ERROR_NONE ||
+		    duckdb_v2_data_chunk_get_vector(chunk, i, &vec, err) != DUCKDB_V2_ERROR_NONE ||
+		    duckdb_v2_vector_get_data_mutable(vec, &raw, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		for (idx_t row = 0; row < rows; row++) {
+			static_cast<int32_t *>(raw)[row] =
+			    static_cast<int32_t>(column == 0 ? global.position + row : static_cast<idx_t>(version));
+		}
+		if (i == 0 && duckdb_v2_vector_set_size(vec, rows, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+	}
+	global.position += rows;
+}
+
+bool TTEnsureScan(duckdb_v2_vcatalog_database_handle database, duckdb_v2_factory_handle factory, TTCatalogState &state,
+                  duckdb_v2_error_info_handle *err) {
+	if (state.scan) {
+		return true;
+	}
+	duckdb_v2_table_function_handle function = nullptr;
+	duckdb_v2_data_source_handle source = nullptr;
+	auto rc = duckdb_v2_table_function_create(factory, &function, err);
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_data_source_create(factory, &source, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_data_source_set_init_global_callback(source, ScanInitGlobal, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_data_source_set_exec_callback(source, TTScanExec, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_table_function_set_data_source(function, source, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_table_function_set_projection_pushdown(function, true, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_scan_create(database, function, &state.scan, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_scan_set_bind_callback(state.scan, TTScanBind, err);
+	}
+	duckdb_v2_data_source_destroy(&source);
+	duckdb_v2_table_function_destroy(&function);
+	return rc == DUCKDB_V2_ERROR_NONE;
+}
+
+// t of `schema` at `version`, built on first use.
+duckdb_v2_vcatalog_entry_handle TTGetVersion(duckdb_v2_vcatalog_database_handle database,
+                                             duckdb_v2_context_handle context, TTCatalogState &state,
+                                             duckdb_v2_vcatalog_schema_handle schema, int64_t version,
+                                             duckdb_v2_error_info_handle *err) {
+	for (auto &entry : state.versions) {
+		if (entry.first.first == schema && entry.first.second == version) {
+			return entry.second;
+		}
+	}
+	duckdb_v2_factory_handle factory = nullptr;
+	if (duckdb_v2_context_get_factory(context, &factory, err) != DUCKDB_V2_ERROR_NONE ||
+	    !TTEnsureScan(database, factory, state, err)) {
+		return nullptr;
+	}
+	std::string_view name = "t";
+	duckdb_v2_vcatalog_table_builder_handle builder = nullptr;
+	if (duckdb_v2_vcatalog_table_builder_create(schema, name.data(), name.size(), &builder, err) !=
+	    DUCKDB_V2_ERROR_NONE) {
+		return nullptr;
+	}
+	duckdb_v2_opaque table_state = {new int64_t(version), TTDestroyVersion, nullptr};
+	duckdb_v2_vcatalog_entry_handle table = nullptr;
+	auto rc = AddColumn(builder, factory, {"i", DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER}, err);
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = AddColumn(builder, factory, {"ver", DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER}, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_table_builder_set_scan(builder, state.scan, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_table_builder_set_state(builder, &table_state, err);
+	} else {
+		TTDestroyVersion(table_state.ptr);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		duckdb_v2_vcatalog_table_builder_build(&builder, &table, err);
+	}
+	duckdb_v2_vcatalog_table_builder_destroy(&builder);
+	if (table) {
+		state.versions.push_back({{schema, version}, table});
+	}
+	return table;
+}
+
+void TTTableFind(duckdb_v2_vcatalog_table_find_info_handle info, duckdb_v2_vcatalog_database_handle database,
+                 duckdb_v2_vcatalog_transaction_handle, duckdb_v2_vcatalog_schema_handle schema,
+                 duckdb_v2_context_handle context, duckdb_v2_error_info_handle *err) {
+	TTCatalogState *state = nullptr;
+	RecorderLock guard;
+	const char *name = nullptr;
+	idx_t name_length = 0;
+	duckdb_v2_vcatalog_at_clause_handle at_clause = nullptr;
+	if (!TTGetState(database, state, guard, err) ||
+	    duckdb_v2_vcatalog_table_find_get_name(info, &name, &name_length, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vcatalog_table_find_get_at_clause(info, &at_clause, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	TTSeen seen;
+	seen.name.assign(name, name_length);
+	if (!TTRead(at_clause, seen, err)) {
+		state->recorder->at_clauses_readable = false;
+		return;
+	}
+	state->recorder->table_finds.push_back(seen);
+	if (EqualsIgnoreCase(seen.name, "v") && schema == state->main) {
+		if (!state->view) {
+			std::string_view view_name = "v";
+			std::string_view query = "SELECT i, ver FROM t";
+			duckdb_v2_vcatalog_view_builder_handle builder = nullptr;
+			if (duckdb_v2_vcatalog_view_builder_create(schema, view_name.data(), view_name.size(), &builder, err) ==
+			        DUCKDB_V2_ERROR_NONE &&
+			    duckdb_v2_vcatalog_view_builder_set_query(builder, query.data(), query.size(), err) ==
+			        DUCKDB_V2_ERROR_NONE) {
+				duckdb_v2_vcatalog_view_builder_build(&builder, &state->view, err);
+			}
+			duckdb_v2_vcatalog_view_builder_destroy(&builder);
+		}
+		if (state->view) {
+			duckdb_v2_vcatalog_table_find_set_entry(info, state->view, err);
+		}
+		return;
+	}
+	if (!EqualsIgnoreCase(seen.name, "t")) {
+		return;
+	}
+	auto version = TTResolveVersion(seen, err);
+	if (version < 0) {
+		return;
+	}
+	auto table = TTGetVersion(database, context, *state, schema, version, err);
+	if (table) {
+		duckdb_v2_vcatalog_table_find_set_entry(info, table, err);
+	}
+}
+
+DUCKDB_V2_ERROR RegisterTTCatalog(duckdb_v2_connection_handle conn, duckdb_v2_factory_handle factory,
+                                  TTRecorder &recorder, bool time_travel) {
+	duckdb_v2_vcatalog_handle vcatalog = nullptr;
+	duckdb_v2_opaque data = {&recorder, nullptr, nullptr};
+	auto rc = duckdb_v2_vcatalog_create(factory, &vcatalog, nullptr);
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_set_name(vcatalog, TT_TYPE_NAME.data(), TT_TYPE_NAME.size(), nullptr);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_set_attach_callback(vcatalog, TTAttach, nullptr);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_set_schema_find_callback(vcatalog, TTSchemaFind, nullptr);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_set_table_find_callback(vcatalog, TTTableFind, nullptr);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_set_user_data(vcatalog, &data, nullptr);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_set_time_travel(vcatalog, time_travel, nullptr);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_connection_register_vcatalog(conn, vcatalog, nullptr);
+	}
+	duckdb_v2_vcatalog_destroy(&vcatalog);
+	return rc;
+}
+
+// The number of rows of a query whose single column holds `expected` in every row, or -1 if a row differs.
+int64_t CountRowsWith(duckdb_v2_connection_handle conn, std::string_view sql, std::string_view expected) {
+	return CountRows(conn, "SELECT * FROM (" + std::string(sql) + ") q(x) WHERE x::VARCHAR = '" +
+	                           std::string(expected) + "'") == CountRows(conn, sql)
+	           ? static_cast<int64_t>(CountRows(conn, sql))
+	           : -1;
+}
+
+} // namespace
+
+TEST_CASE("V2 vcatalog: an AT clause needs time travel", "[capi_v2][vcatalog]") {
+	TTRecorder recorder;
+	EnvFixture fx;
+	REQUIRE(RegisterTTCatalog(fx.conn, fx.factory, recorder, false) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(fx.conn, "ATTACH 'p' AS tt (TYPE vtt)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(CountRows(fx.conn, "FROM tt.main.t") == static_cast<idx_t>(TT_CURRENT_VERSION));
+	REQUIRE(Contains(ErrorText(fx.conn, "FROM tt.main.t AT (VERSION => 1)"), "does not support time travel"));
+	// The find callbacks are never asked with an AT clause
+	for (auto &seen : recorder.table_finds) {
+		REQUIRE(seen.unit.empty());
+	}
+}
+
+TEST_CASE("V2 vcatalog: the find callbacks receive the AT clause", "[capi_v2][vcatalog]") {
+	TTRecorder recorder;
+	EnvFixture fx;
+	REQUIRE(RegisterTTCatalog(fx.conn, fx.factory, recorder, true) == DUCKDB_V2_ERROR_NONE);
+	auto conn = fx.conn;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS tt (TYPE vtt)") == DUCKDB_V2_ERROR_NONE);
+
+	SECTION("without an AT clause, the table is at the current version") {
+		REQUIRE(CountRowsWith(conn, "SELECT ver FROM tt.main.t", "3") == TT_CURRENT_VERSION);
+		REQUIRE_FALSE(recorder.table_finds.empty());
+		REQUIRE(recorder.table_finds.back().unit.empty());
+	}
+	SECTION("VERSION with an integer") {
+		REQUIRE(CountRowsWith(conn, "SELECT ver FROM tt.main.t AT (VERSION => 1)", "1") == 1);
+		auto &seen = recorder.table_finds.back();
+		REQUIRE(seen.name == "t");
+		REQUIRE(seen.unit == "VERSION");
+		REQUIRE(seen.type == DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
+		REQUIRE(seen.value == "1");
+	}
+	SECTION("a VARCHAR value") {
+		REQUIRE(CountRowsWith(conn, "SELECT ver FROM tt.main.t AT (version => 'first')", "1") == 1);
+		auto &seen = recorder.table_finds.back();
+		REQUIRE(seen.unit == "VERSION");
+		REQUIRE(seen.type == DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+		REQUIRE(seen.value == "first");
+	}
+	SECTION("TIMESTAMP") {
+		REQUIRE(CountRowsWith(conn, "SELECT ver FROM tt.main.t AT (TIMESTAMP => TIMESTAMP '2026-01-01')", "2") == 2);
+		auto &seen = recorder.table_finds.back();
+		REQUIRE(seen.unit == "TIMESTAMP");
+		REQUIRE(seen.type == DUCKDB_V2_LOGICAL_TYPE_ID_TIMESTAMP);
+		REQUIRE(seen.value == "2026-01-01 00:00:00");
+	}
+	SECTION("the error of the find callback for a version it does not have") {
+		REQUIRE(Contains(ErrorText(conn, "FROM tt.main.t AT (VERSION => 'nope')"), "unknown tag nope"));
+		REQUIRE(Contains(ErrorText(conn, "FROM tt.main.t AT (VERSION => 7)"), "no version 7"));
+	}
+	SECTION("the schema find receives the AT clause too") {
+		REQUIRE(CountRowsWith(conn, "SELECT ver FROM tt.s.t AT (VERSION => 2)", "2") == 2);
+		auto with_clause = std::count_if(recorder.schema_finds.begin(), recorder.schema_finds.end(),
+		                                 [](const TTSeen &seen) { return seen.name == "s" && seen.value == "2"; });
+		REQUIRE(with_clause > 0);
+	}
+	SECTION("each version is an entry of its own") {
+		REQUIRE(CountRows(conn, "SELECT * FROM tt.main.t a JOIN tt.main.t b AT (VERSION => 1) ON a.i = b.i WHERE "
+		                        "a.ver = 3 AND b.ver = 1") == 1);
+		REQUIRE(CountRows(conn, "SELECT * FROM tt.main.t a, tt.main.t b AT (VERSION => 2)") == 6);
+	}
+	SECTION("the AT clause of a view applies to the tables of its query") {
+		recorder.table_finds.clear();
+		REQUIRE(CountRowsWith(conn, "SELECT ver FROM tt.main.v AT (VERSION => 1)", "1") == 1);
+		auto of_t = std::count_if(recorder.table_finds.begin(), recorder.table_finds.end(),
+		                          [](const TTSeen &seen) { return seen.name == "t" && seen.value == "1"; });
+		REQUIRE(of_t > 0);
+		REQUIRE(CountRowsWith(conn, "SELECT ver FROM tt.main.v", "3") == TT_CURRENT_VERSION);
+	}
+	SECTION("a CTE cannot have an AT clause") {
+		REQUIRE_FALSE(ErrorText(conn, "WITH c AS (FROM tt.main.t) FROM c AT (VERSION => 1)").empty());
+	}
+	REQUIRE(recorder.at_clauses_readable);
+	REQUIRE(RunSql(conn, "DETACH tt") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(recorder.catalog_states_destroyed == 1);
+}
+
+TEST_CASE("V2 vcatalog: AT clause arguments are checked", "[capi_v2][vcatalog]") {
+	const char *unit = nullptr;
+	idx_t unit_length = 0;
+	duckdb_v2_value_handle value = nullptr;
+	duckdb_v2_vcatalog_at_clause_handle at_clause = nullptr;
+	REQUIRE(duckdb_v2_vcatalog_set_time_travel(nullptr, true, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_at_clause_get_unit(nullptr, &unit, &unit_length, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_at_clause_get_value(nullptr, &value, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_schema_find_get_at_clause(nullptr, &at_clause, nullptr) != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_table_find_get_at_clause(nullptr, &at_clause, nullptr) != DUCKDB_V2_ERROR_NONE);
+}
+
+TEST_CASE("V2 vcatalog: DETACH invokes the detach callback", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+
+	SECTION("DETACH") {
+		REQUIRE(RunSql(conn, "DETACH v") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.detaches == 1);
+		// The callback runs before the catalog state is destroyed
+		REQUIRE(recorder.catalog_states_destroyed_at_detach == 0);
+		REQUIRE(recorder.catalog_states_destroyed == 1);
+	}
+	SECTION("ATTACH OR REPLACE detaches the replaced database, and only logs the error of the callback") {
+		recorder.fail_detach = true;
+		REQUIRE(RunSql(conn, "ATTACH OR REPLACE 'q' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.detaches == 1);
+		REQUIRE(recorder.catalog_states_destroyed == 1);
+		REQUIRE(recorder.attaches == 2);
+		recorder.fail_detach = false;
+	}
+	SECTION("an error of the callback fails the DETACH, which detaches all the same") {
+		recorder.fail_detach = true;
+		REQUIRE(Contains(ErrorText(conn, "DETACH v"), "detach refused"));
+		recorder.fail_detach = false;
+		REQUIRE(recorder.detaches == 1);
+		REQUIRE(CountRows(conn, "SELECT * FROM duckdb_databases() WHERE database_name = 'v'") == 0);
+		REQUIRE(recorder.catalog_states_destroyed == 1);
+		// The name is free again
+		REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+	}
+	SECTION("the callback detaches another database through a connection of its own") {
+		REQUIRE(RunSql(conn, "ATTACH 'p' AS helper (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+		recorder.detach_sql = "DETACH helper";
+		REQUIRE(RunSql(conn, "DETACH v") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.detach_sql_ok);
+		REQUIRE(recorder.detaches == 2);
+		REQUIRE(CountRows(conn, "SELECT * FROM duckdb_databases() WHERE database_name IN ('v', 'helper')") == 0);
+		REQUIRE(recorder.catalog_states_destroyed == 2);
+	}
+	SECTION("a transaction of another connection keeps using the detached database until it ends") {
+		duckdb_v2_connection_handle other = nullptr;
+		REQUIRE(duckdb_v2_connection_create(vfx.fx.instance, &other, nullptr) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(other, "BEGIN") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(CountRows(other, "SELECT * FROM v.main.t1") == TABLE_ROWS);
+		REQUIRE(RunSql(conn, "DETACH v") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.detaches == 1);
+		REQUIRE(recorder.catalog_states_destroyed == 0);
+		REQUIRE(CountRows(other, "SELECT * FROM v.main.t1") == TABLE_ROWS);
+		REQUIRE(RunSql(other, "COMMIT") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.catalog_states_destroyed == 1);
+		duckdb_v2_connection_destroy(&other);
+	}
+	REQUIRE(recorder.contexts_seen);
+	REQUIRE(recorder.states_seen);
+}
+
+TEST_CASE("V2 vcatalog: closing the instance and a failed ATTACH invoke no detach callback", "[capi_v2][vcatalog]") {
+	VCatRecorder recorder;
+	{
+		EnvFixture fx;
+		recorder.instance = fx.instance;
+		REQUIRE(RegisterVCatalog(fx.conn, MakeVCatalog(fx.factory, TYPE_NAME, &recorder)) == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(fx.conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+		recorder.fail_attach = true;
+		REQUIRE(Contains(ErrorText(fx.conn, "ATTACH 'p' AS w (TYPE vtest)"), "attach refused"));
+		REQUIRE(recorder.catalog_states_destroyed == 1);
+	}
+	REQUIRE(recorder.detaches == 0);
+	REQUIRE(recorder.catalog_states_destroyed == 2);
+}
+
+TEST_CASE("V2 vcatalog: CHECKPOINT invokes the checkpoint callback", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+
+	REQUIRE(RunSql(conn, "CHECKPOINT v") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(recorder.checkpoints == 1);
+	REQUIRE_FALSE(recorder.last_checkpoint_force);
+	REQUIRE(RunSql(conn, "FORCE CHECKPOINT v") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(recorder.checkpoints == 2);
+	REQUIRE(recorder.last_checkpoint_force);
+	recorder.fail_checkpoint = true;
+	REQUIRE(Contains(ErrorText(conn, "CHECKPOINT v"), "checkpoint refused"));
+	REQUIRE(recorder.checkpoints == 3);
+	REQUIRE(recorder.contexts_seen);
+}
+
+TEST_CASE("V2 vcatalog: the database size callback reports the size", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+
+	recorder.database_size = 1536;
+	REQUIRE(CountRows(conn,
+	                  "SELECT * FROM pragma_database_size() WHERE database_name = 'v' AND database_size = "
+	                  "'1.5 KiB' AND block_size = 0 AND total_blocks = 0 AND used_blocks = 0 AND free_blocks = 0") ==
+	        1);
+	REQUIRE(recorder.size_requests == 1);
+	REQUIRE(CountRows(conn, "PRAGMA database_size") == 2);
+	REQUIRE(recorder.size_requests == 2);
+	recorder.fail_database_size = true;
+	REQUIRE(Contains(ErrorText(conn, "SELECT * FROM pragma_database_size()"), "database size refused"));
+	REQUIRE(recorder.contexts_seen);
+	REQUIRE(recorder.states_seen);
+}
+
+TEST_CASE("V2 vcatalog: without lifecycle callbacks, DuckDB's defaults apply", "[capi_v2][vcatalog]") {
+	VCatRecorder recorder;
+	EnvFixture fx;
+	auto vcatalog = MakeVCatalog(fx.factory, TYPE_NAME, &recorder);
+	REQUIRE(duckdb_v2_vcatalog_set_detach_callback(vcatalog, nullptr, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_set_checkpoint_callback(vcatalog, nullptr, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_vcatalog_set_database_size_callback(vcatalog, nullptr, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RegisterVCatalog(fx.conn, vcatalog) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(fx.conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+
+	REQUIRE(RunSql(fx.conn, "CHECKPOINT v") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(fx.conn, "FORCE CHECKPOINT v") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(CountRows(fx.conn, "SELECT * FROM pragma_database_size() WHERE database_name = 'v' AND database_size = "
+	                           "'0 bytes' AND block_size = 0 AND total_blocks = 0") == 1);
+	REQUIRE(RunSql(fx.conn, "DETACH v") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(recorder.checkpoints + recorder.size_requests + recorder.detaches == 0);
+	REQUIRE(recorder.catalog_states_destroyed == 1);
+}
+
+TEST_CASE("V2 vcatalog: the attach callback marks a database read-only", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	recorder.attach_set_read_only = true;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+	// The ATTACH did not ask for it
+	REQUIRE_FALSE(recorder.attach_read_only);
+
+	REQUIRE(RunSql(conn, "BEGIN") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(recorder.begin_read_only);
+	REQUIRE(CountRows(conn, "SELECT * FROM v.main.t1") == TABLE_ROWS);
+	REQUIRE(RunSql(conn, "COMMIT") == DUCKDB_V2_ERROR_NONE);
+	for (auto sql : {"CREATE SCHEMA v.s1", "CREATE TABLE v.main.c1 (i INTEGER)", "CREATE VIEW v.main.cv AS SELECT 42",
+	                 "DROP TABLE v.main.t1"}) {
+		auto error = ErrorText(conn, sql);
+		CAPTURE(sql, error);
+		REQUIRE(Contains(error, "read-only"));
+	}
+	REQUIRE(RunSql(conn, "INSERT INTO v.main.t1 VALUES (1, 'x')") != DUCKDB_V2_ERROR_NONE);
+	REQUIRE(recorder.schema_creates + recorder.table_creates + recorder.view_creates + recorder.table_drops == 0);
+	REQUIRE(CountRows(conn, "SELECT * FROM duckdb_databases() WHERE database_name = 'v' AND readonly") == 1);
+}
+
+TEST_CASE("V2 vcatalog: begin, commit and rollback receive the context", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "SET max_execution_time = 123456") == DUCKDB_V2_ERROR_NONE);
+	vfx.ResetCounts();
+	recorder.begin_contexts = 0;
+	recorder.commit_contexts = 0;
+	recorder.rollback_contexts = 0;
+
+	SECTION("COMMIT") {
+		REQUIRE(RunSql(conn, "BEGIN") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.begin_contexts == 1);
+		REQUIRE(recorder.begin_setting == 123456);
+		REQUIRE(RunSql(conn, "COMMIT") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.commit_contexts == 1);
+		REQUIRE(recorder.commit_setting == 123456);
+	}
+	SECTION("ROLLBACK") {
+		REQUIRE(RunSql(conn, "BEGIN") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(RunSql(conn, "ROLLBACK") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(recorder.rollback_contexts == 1);
+		REQUIRE(recorder.rollback_setting == 123456);
+	}
+	SECTION("auto-commit") {
+		REQUIRE(CountRows(conn, "SELECT * FROM v.main.t1") == TABLE_ROWS);
+		REQUIRE(recorder.begin_contexts == 1);
+		REQUIRE(recorder.commit_contexts == 1);
+	}
+	SECTION("a failed commit rolls back with the context") {
+		recorder.fail_commit = true;
+		REQUIRE(RunSql(conn, "BEGIN") == DUCKDB_V2_ERROR_NONE);
+		REQUIRE(Contains(ErrorText(conn, "COMMIT"), "commit refused"));
+		REQUIRE(recorder.commit_contexts == 1);
+		REQUIRE(recorder.rollback_contexts == 1);
+		recorder.fail_commit = false;
+	}
+	REQUIRE(recorder.begin_contexts == recorder.begins);
+	REQUIRE(recorder.commit_contexts == recorder.commits);
+	REQUIRE(recorder.rollback_contexts == recorder.rollbacks);
+}
+
+TEST_CASE("V2 vcatalog: the begin callback receives the start time of the transaction", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "BEGIN") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(recorder.begin_start_time != 0);
+	auto sql = "SELECT 1 WHERE epoch_us(get_current_timestamp()) = " + std::to_string(recorder.begin_start_time);
+	REQUIRE(CountRows(conn, sql) == 1);
+	REQUIRE(RunSql(conn, "COMMIT") == DUCKDB_V2_ERROR_NONE);
+}
+
+TEST_CASE("V2 vcatalog: a prepared scan binds for every execution", "[capi_v2][vcatalog]") {
+	VCatalogFixture vfx;
+	auto &recorder = vfx.recorder;
+	auto conn = vfx.fx.conn;
+	REQUIRE(RunSql(conn, "ATTACH 'p' AS v (TYPE vtest)") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(conn, "PREPARE scan_t1 AS SELECT * FROM v.main.t1") == DUCKDB_V2_ERROR_NONE);
+	auto binds = recorder.scan_binds;
+	REQUIRE(CountRows(conn, "EXECUTE scan_t1") == TABLE_ROWS);
+	REQUIRE(CountRows(conn, "EXECUTE scan_t1") == TABLE_ROWS);
+	// Each execution runs in a transaction of its own, which the bind data may refer to
+	REQUIRE(recorder.scan_binds >= binds + 2);
 }
 
 } // namespace test_capi_v2

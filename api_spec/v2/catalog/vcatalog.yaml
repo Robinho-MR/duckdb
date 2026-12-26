@@ -7,8 +7,9 @@ module: vcatalog
 # State lives at three levels, each an opaque pointer bundled with an optional destructor:
 #   - The user data, set on the vcatalog and shared by every database attached with it. It lives as long as the
 #     instance does.
-#   - The catalog state, set by the attach callback for one attached database. It is destroyed when the database is
-#     detached, after every transaction state of that database.
+#   - The catalog state, set by the attach callback for one attached database. It is destroyed once the database is
+#     detached and no transaction uses it any longer, after every transaction state of that database, or when the
+#     instance closes.
 #   - The transaction state, set by the begin callback for one transaction on one attached database. It is destroyed
 #     once that transaction has been committed or rolled back.
 #
@@ -35,7 +36,10 @@ module: vcatalog
 #     or of the catalog state, is always late enough.
 #   - DuckDB recognizes an entry by its handle. Hand out the same handle for the same entry, at least within a
 #     transaction: two handles are two entries to DuckDB, e.g. two scans of one table are then not recognized as
-#     scanning the same table.
+#     scanning the same table. Conversely, an entry found at a version whose columns or rows differ from those of
+#     another entry is a different entry: hand out a handle per name and resolved version, see
+#     `[[vcatalog_set_time_travel]]`. Otherwise `t JOIN t AT (VERSION => 1)` looks to DuckDB like a join of one table
+#     with itself. Keeping the entries of each version in the transaction state satisfies the rule above.
 # An entry may be in use by several connections at once, so the implementation must synchronize its own access to the
 # state of an entry it shares.
 #
@@ -148,7 +152,7 @@ handles:
   vcatalog_schema_find_info:
     description: |
       A borrowed opaque handle to a request to find a schema by name, received by the schema find callback and valid
-      only for the duration of that call. It gives access to the name, and reports the schema found.
+      only for the duration of that call. It gives access to the name and the AT clause, and reports the schema found.
 
   vcatalog_schema_list_info:
     description: |
@@ -203,13 +207,24 @@ handles:
   vcatalog_table_find_info:
     description: |
       A borrowed opaque handle to a request to find a table or view of a schema by name, received by the table find
-      callback and valid only for the duration of that call. It gives access to the name, and reports the table or view
-      found.
+      callback and valid only for the duration of that call. It gives access to the name and the AT clause, and reports
+      the table or view found.
+
+  vcatalog_at_clause:
+    description: |
+      A borrowed opaque handle to the AT clause of a reference to a table, e.g. `t AT (VERSION => 3)`, received from a
+      find info and valid only for the duration of the find callback. It gives access to the unit and the value of the
+      clause, see `[[vcatalog_set_time_travel]]`.
 
   vcatalog_table_list_info:
     description: |
       A borrowed opaque handle to the listing of the tables and views of a schema, received by the table list callback
       and valid only for the duration of that call. It tells which kind of entry is listed, and receives them.
+
+  vcatalog_database_size_info:
+    description: |
+      A borrowed opaque handle to the size of a database being reported, received by the database size callback and
+      valid only for the duration of that call. It receives the size, see `[[vcatalog_database_size_set_bytes]]`.
 
 #-----------------------------------------------------------------------------------------------------------------------
 # Callbacks
@@ -242,6 +257,12 @@ callbacks:
       database:
         type: vcatalog_database
         description: Borrowed handle to the database the callback runs on.
+      context:
+        type: context
+        description: |
+          Borrowed handle to the context of the connection whose transaction begins, or null when no connection begins
+          it. It must not be used to run a statement on that connection, see
+          `[[vcatalog_set_transaction_begin_callback]]`.
       err:
         type: error_info
         indirection: 1
@@ -258,6 +279,11 @@ callbacks:
       database:
         type: vcatalog_database
         description: Borrowed handle to the database the callback runs on.
+      context:
+        type: context
+        description: |
+          Borrowed handle to the context of the connection whose transaction commits. Never null. Its transaction has
+          already ended, so it must not be used to run a statement on that connection.
       err:
         type: error_info
         indirection: 1
@@ -274,6 +300,11 @@ callbacks:
       database:
         type: vcatalog_database
         description: Borrowed handle to the database the callback runs on.
+      context:
+        type: context
+        description: |
+          Borrowed handle to the context of the connection whose transaction rolls back. Never null. Its transaction has
+          already ended, so it must not be used to run a statement on that connection.
       err:
         type: error_info
         indirection: 1
@@ -532,6 +563,63 @@ callbacks:
           the statement dropping the view.
     return_type: void
 
+  vcatalog_detach_callback:
+    parameters:
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database being detached.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection detaching the database. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the `DETACH`, but the database is detached all the same.
+    return_type: void
+
+  vcatalog_checkpoint_callback:
+    parameters:
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database to checkpoint.
+      force:
+        type: bool
+        description: Whether the statement is `FORCE CHECKPOINT`.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection running the checkpoint. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the checkpoint statement.
+    return_type: void
+
+  vcatalog_database_size_callback:
+    parameters:
+      info:
+        type: vcatalog_database_size_info
+        description: Borrowed opaque handle to the size being reported.
+      database:
+        type: vcatalog_database
+        description: Borrowed handle to the database the callback runs on.
+      transaction:
+        type: vcatalog_transaction
+        description: Borrowed handle to the transaction the callback runs in.
+      context:
+        type: context
+        description: Borrowed handle to the context of the connection asking for the size. Never null.
+      err:
+        type: error_info
+        indirection: 1
+        description: |
+          Borrowed error info handle to use to report errors that occur during the callback. Reporting an error fails
+          the statement asking for the size.
+    return_type: void
+
   vcatalog_table_scan_bind_callback:
     parameters:
       info:
@@ -699,9 +787,13 @@ functions:
 
       A transaction touches a database the first time it looks up, reads or writes anything in it, or at `BEGIN` for
       every attached database when `immediate_transaction_mode` is set. The callback runs while DuckDB holds the lock of
-      the transaction, so it receives no context and must return quickly: set the transaction state via
+      the transaction, so it must return quickly: set the transaction state via
       `[[vcatalog_transaction_begin_set_transaction_state]]`, and defer work on the backing store, such as beginning a
       transaction of its own, to the first callback that needs it.
+
+      The callback receives the context of the connection whose transaction begins, or null when no connection begins
+      it. Through the context it may read settings, secrets and the state of the connection, and log, but it must not
+      run a statement on that connection: its transaction is still beginning. A connection of its own may.
 
       Reporting an error fails the statement that touched the database. Neither the commit nor the rollback callback is
       then invoked for the transaction, and a transaction state set before the error is destroyed.
@@ -728,10 +820,11 @@ functions:
       Sets the optional commit callback of the vcatalog, invoked when a transaction that began on a database of its type
       commits: at `COMMIT`, or at the end of a statement in auto-commit mode.
 
-      The callback receives no context: the connection's transaction has already ended when its databases commit.
-      Reporting an error fails the commit. The rollback callback is then invoked for the same transaction, and the error
-      is reported to the client. A transaction spanning several attached databases commits them one after the other;
-      once one of them fails, the remaining ones are rolled back instead of committed.
+      The callback receives the context of the connection, e.g. to read its settings or to log. The connection's
+      transaction has already ended when its databases commit, so the callback must not run a statement on that
+      connection. Reporting an error fails the commit. The rollback callback is then invoked for the same transaction,
+      and the error is reported to the client. A transaction spanning several attached databases commits them one after
+      the other; once one of them fails, the remaining ones are rolled back instead of committed.
 
       The transaction state is destroyed after the transaction ends, whether it committed or not.
     parameters:
@@ -760,9 +853,10 @@ functions:
       connection closes with the transaction still open. A statement that fails inside an explicit transaction only
       invalidates the transaction: the callback is invoked once the transaction ends.
 
-      The callback runs on cleanup paths, so it receives no context, and an error it reports is passed on but does not
-      stop the transaction from ending. After a failed commit it is invoked for the same transaction, so it must cope
-      with a transaction of the backing store that the failed commit already ended.
+      The callback receives the context of the connection, whose transaction has already ended, so it must not run a
+      statement on that connection. It runs on cleanup paths: an error it reports is passed on but does not stop the
+      transaction from ending. After a failed commit it is invoked for the same transaction, so it must cope with a
+      transaction of the backing store that the failed commit already ended.
 
       The transaction state is destroyed after the callback returns.
     parameters:
@@ -1025,6 +1119,112 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_set_time_travel:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets whether the databases of the vcatalog can be read at a version other than the current one, with an AT clause
+      such as `FROM t AT (VERSION => 3)` or `FROM t AT (TIMESTAMP => TIMESTAMP '2026-01-01')`.
+
+      Without time travel, which is the default, DuckDB refuses a reference with an AT clause: "Catalog type does not
+      support time travel". With it, the schema and table find callbacks receive the AT clause of the reference, via
+      `[[vcatalog_schema_find_get_at_clause]]` and `[[vcatalog_table_find_get_at_clause]]`. The clause comes from the
+      reference itself or, for the tables a view refers to, from the reference to the view, as in `FROM v AT (...)`.
+      Listing callbacks never receive one.
+
+      The find callbacks resolve the version and hand out the entry of the table at that version: see the module notes
+      for when that is a different entry. The scan of the table receives no AT clause, so the entry carries what the
+      scan needs in its state.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set time travel for.
+      supported:
+        type: bool
+        description: Whether an AT clause is passed on to the find callbacks.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_detach_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the optional detach callback of the vcatalog, invoked once when `DETACH`, or `ATTACH OR REPLACE` of its name,
+      detaches a database of its type, with the context of the connection doing so.
+
+      The database can no longer be found by name when the callback runs, but transactions of other connections that use
+      it may still be running: the catalog state is destroyed only once they have ended. The callback may run statements
+      on connections other than the one detaching, e.g. to detach a database the implementation attached for its own
+      use. It is not invoked when the instance closes, nor for an `ATTACH` that failed: release what the database holds
+      in the destructor of the catalog state.
+
+      Reporting an error fails the `DETACH`, but the database is detached all the same. Under `ATTACH OR REPLACE` the
+      error does not fail the statement: it is logged as a warning.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_detach_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_checkpoint_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the optional checkpoint callback of the vcatalog, invoked for `CHECKPOINT <database>` and
+      `FORCE CHECKPOINT <database>` of a database of its type, with the context of the connection running it.
+
+      What a checkpoint does is up to the implementation, e.g. compacting or flushing the backing store. The callback
+      runs in no transaction of the database, and transactions of other connections may use the database while it runs.
+      Reporting an error fails the statement. Without a checkpoint callback, a checkpoint succeeds and does nothing.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_checkpoint_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_set_database_size_callback:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the optional database size callback of the vcatalog, invoked for `PRAGMA database_size` and
+      `pragma_database_size()` in the transaction of the connection on a database of its type.
+
+      The callback reports the size through the size info, e.g. via `[[vcatalog_database_size_set_bytes]]`. What it
+      leaves unset is reported as 0. Without a database size callback, every size of the database is reported as 0.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set the callback of.
+      callback:
+        type: vcatalog_database_size_callback
+        description: The callback to set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Attach Info
   #---------------------------------------------------------------------------------------------------------------------
@@ -1204,6 +1404,27 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_attach_set_read_only:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Marks the database being attached read-only, as if it had been attached with the `READ_ONLY` option, e.g. for a
+      database attached at a past version of the backing store.
+
+      Takes effect once the attach callback has returned successfully, and cannot be undone. Every transaction on the
+      database is then read-only, see `[[vcatalog_transaction_begin_is_read_only]]`, and DuckDB refuses statements that
+      write to it with its usual error. `[[vcatalog_attach_is_read_only]]` keeps reporting what the `ATTACH` asked for.
+    parameters:
+      info:
+        type: vcatalog_attach_info
+        description: The attach info handle.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Transaction Begin Info
   #---------------------------------------------------------------------------------------------------------------------
@@ -1244,6 +1465,28 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives whether the transaction commits automatically.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_transaction_begin_get_start_time:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves when the transaction of the connection began, the value `get_current_timestamp()` has in it, e.g. to
+      read the backing store as of that time. Every database a transaction touches receives the same start time.
+    parameters:
+      info:
+        type: vcatalog_transaction_begin_info
+        description: The begin info handle.
+      micros:
+        type: i64
+        indirection: 1
+        kind: OUT
+        description: Receives the start time, as a TIMESTAMP WITH TIME ZONE - microseconds since the epoch.
       err:
         type: error_info
         indirection: 1
@@ -1346,6 +1589,85 @@ functions:
         indirection: 2
         kind: OUT
         description: Receives the catalog state pointer, or null if none was set.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # AT Clause
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_at_clause_get_unit:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves the unit of the AT clause: `VERSION` or `TIMESTAMP` for what DuckDB's SQL dialect accepts today. Match
+      it case-insensitively, and report an error from the find callback for a unit the vcatalog does not support, so
+      that a unit DuckDB accepts later fails cleanly. The unit is borrowed and valid only for the duration of the
+      callback.
+    parameters:
+      at_clause:
+        type: vcatalog_at_clause
+        description: The AT clause.
+      unit:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the unit. Valid only for the duration of the callback.
+      unit_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*unit` in bytes. `*unit` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_at_clause_get_value:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves the value of the AT clause: a constant DuckDB evaluated, of the type it was written with, e.g. an
+      INTEGER for `VERSION => 3`, a VARCHAR for `VERSION => 'tag'` and a TIMESTAMP for
+      `TIMESTAMP => TIMESTAMP '2026-01-01'`. Cast it to the type the unit needs.
+    parameters:
+      at_clause:
+        type: vcatalog_at_clause
+        description: The AT clause.
+      value:
+        type: value
+        indirection: 1
+        kind: OUT
+        description: Receives the value. Owned by the caller; destroy via `[[value_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Database Size Info
+  #---------------------------------------------------------------------------------------------------------------------
+  vcatalog_database_size_set_bytes:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Sets the size of the database in bytes, reported as the `database_size` of `pragma_database_size()`. Calling this
+      again replaces the size.
+    parameters:
+      info:
+        type: vcatalog_database_size_info
+        description: The database size info handle.
+      bytes:
+        type: u64
+        description: The size of the database in bytes.
       err:
         type: error_info
         indirection: 1
@@ -1586,6 +1908,28 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_schema_find_get_at_clause:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves the AT clause of the reference the schema is found for, e.g. of `FROM v.s.t AT (VERSION => 3)`, or null
+      when the reference has none. Only a vcatalog with time travel receives one, see `[[vcatalog_set_time_travel]]`.
+    parameters:
+      info:
+        type: vcatalog_schema_find_info
+        description: The find info handle.
+      at_clause:
+        type: vcatalog_at_clause
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the borrowed AT clause, or null. Valid only for the duration of the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_schema_find_set_schema:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-11-05"]
@@ -1800,9 +2144,11 @@ functions:
       Sets the default of a column of the table being built, as the SQL of an expression, e.g. `5` or `now()`.
 
       This is the form the default of a column of a table to create is handed out in, see
-      `[[vcatalog_table_create_get_column_default]]`. DuckDB reports it e.g. in `DESCRIBE`; it never evaluates it, as
-      the scan function produces every row. Fails if the index is out of bounds or the SQL is not a single expression.
-      Calling this again for the same column replaces its default.
+      `[[vcatalog_table_create_get_column_default]]`. DuckDB reports it e.g. in `DESCRIBE`, and evaluates it for an
+      `INSERT` that leaves the column out and for `UPDATE ... SET column = DEFAULT`, handing the value to the sink
+      callback like any other (see the vcatalog_modify module). Reading the table never evaluates it: the scan function
+      produces every row. Fails if the index is out of bounds or the SQL is not a single expression. Calling this again
+      for the same column replaces its default.
     parameters:
       builder:
         type: vcatalog_table_builder
@@ -1919,6 +2265,38 @@ functions:
         type: idx
         description: The length of `comment` in bytes. `comment` must be valid UTF-8, need not be null-terminated, and
           may be NULL only when this is 0.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_builder_set_forward:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-18"]
+    description: |
+      Makes the table being built forward to a table of another attached database.
+
+      A statement that reads or writes a forwarding table -- `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `MERGE INTO` --
+      binds to the target instead: it scans, writes and checks the constraints of the target, and its `AT` clause
+      applies to the target. Column references still name the forwarding table, e.g. `cat.sch.tbl.col`. The target is
+      resolved each time a statement binds, so it may be attached by the find callback that returns the forwarding
+      table, e.g. through `[[connection_create_in_transaction]]`. A statement fails when the target does not exist, is a
+      view, belongs to the database of the forwarding table, or forwards itself.
+
+      Everything else stays with the forwarding table: listing it, its columns and comments, `DROP`, `ALTER` and
+      `COMMENT ON` reach this catalog's callbacks, as does `CREATE TABLE ... AS`, which writes the table it creates
+      through the modify callbacks. The scan, the virtual columns and the row identity of a forwarding table are not
+      used. Calling this again replaces the target.
+    parameters:
+      builder:
+        type: vcatalog_table_builder
+        description: The builder of the table.
+      target:
+        type: qname
+        description: The target, of exactly three parts -- database, schema and table -- whose database is not the one
+          of this catalog. Borrowed and copied.
       err:
         type: error_info
         indirection: 1
@@ -2189,6 +2567,29 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_find_get_at_clause:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-17"]
+    description: |
+      Retrieves the AT clause of the reference the table or view is found for, e.g. of `FROM t AT (VERSION => 3)`, or of
+      the reference to the view the table is referred to by, or null when there is none. Only a vcatalog with time
+      travel receives one, see `[[vcatalog_set_time_travel]]`.
+    parameters:
+      info:
+        type: vcatalog_table_find_info
+        description: The find info handle.
+      at_clause:
+        type: vcatalog_at_clause
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the borrowed AT clause, or null. Valid only for the duration of the callback.
       err:
         type: error_info
         indirection: 1

@@ -147,6 +147,29 @@ void Binder::SetSearchPath(Catalog &catalog, const vector<Identifier> &schema_pa
 	entry_retriever.SetSearchPath(std::move(search_path));
 }
 
+TableCatalogEntry &Binder::ResolveForwardedTable(TableCatalogEntry &table, optional_ptr<BoundAtClause> at_clause,
+                                                 QueryErrorContext error_context) {
+	auto target = table.GetForwardTarget();
+	if (!target) {
+		return table;
+	}
+	EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, *target, at_clause, error_context);
+	auto entry = entry_retriever.GetEntry(lookup, OnEntryNotFound::THROW_EXCEPTION);
+	if (entry->type != CatalogType::TABLE_ENTRY) {
+		throw BinderException(error_context, "Table \"%s\" forwards to %s, which is not a table", table.name,
+		                      target->ToString());
+	}
+	auto &result = entry->Cast<TableCatalogEntry>();
+	// a target in another database that does not forward itself: forwarding never cycles
+	if (&result.ParentCatalog() == &table.ParentCatalog() || result.GetForwardTarget()) {
+		throw BinderException(error_context,
+		                      "Table \"%s\" forwards to %s, which is not a table of another database that does not "
+		                      "forward",
+		                      table.name, target->ToString());
+	}
+	return result;
+}
+
 BoundStatement Binder::Bind(BaseTableRef &ref) {
 	QueryErrorContext error_context(ref.query_location);
 	// CTEs and views are also referred to using BaseTableRefs, hence need to distinguish here
@@ -271,7 +294,12 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 	case CatalogType::TABLE_ENTRY: {
 		// base table
 		auto table_index = GenerateTableIndex();
-		auto &table = table_or_view->Cast<TableCatalogEntry>();
+		auto &referenced_table = table_or_view->Cast<TableCatalogEntry>();
+		auto &table = ResolveForwardedTable(referenced_table, entry_at_clause, error_context);
+		if (&table != &referenced_table) {
+			table_lookup =
+			    EntryLookupInfo(CatalogType::TABLE_ENTRY, QualifiedName(table.name), entry_at_clause, error_context);
+		}
 
 		auto &properties = GetStatementProperties();
 		properties.RegisterDBRead(table.ParentCatalog(), context);
@@ -315,6 +343,10 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 		auto &col_ids = logical_get->GetMutableColumnIds();
 		if (!table_entry) {
 			bind_context.AddBaseTable(table_index, ref.alias, table_names, table_types, col_ids, ref.Table());
+		} else if (&table != &referenced_table && ref.alias.empty()) {
+			// a forwarded table is referenced under the name it was referenced by
+			bind_context.AddBaseTable(table_index, BindingAlias(referenced_table), table_names, table_types, col_ids,
+			                          *table_entry);
 		} else {
 			bind_context.AddBaseTable(table_index, ref.alias, table_names, table_types, col_ids, *table_entry);
 		}
