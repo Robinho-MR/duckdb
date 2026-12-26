@@ -52,6 +52,7 @@ add_library_unity(
   test_capi_v2_static_extension.cpp
   test_capi_v2_value.cpp
   test_capi_v2_vector_cast.cpp
+  test_capi_v2_vector_copy.cpp
   test_capi_v2_vector_write.cpp
   test_capi_v2_virtual_file_system.cpp)
 # The tests cover the whole surface, the unstable functions included.
