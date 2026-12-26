@@ -2805,6 +2805,7 @@ TEST_CASE("Stable C++API: virtual catalog renames views", "[cpp_api][cpp_api_vca
 	// What the schema throws is the error of the statement
 	REQUIRE_THROWS_WITH(conn.Execute("ALTER VIEW mem.main.renamed RENAME TO other").Drain(),
 	                    Catch::Matchers::Contains("cannot rebuild view renamed"));
+}
 
 TEST_CASE("Stable C++API: ATTACH OR REPLACE attaches a virtual catalog again when its options change",
           "[cpp_api][cpp_api_vcatalog]") {
