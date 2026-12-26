@@ -31,6 +31,7 @@ public:
 		if (signature.GetTypedKwargs()) {
 			throw InvalidInputException("A macro function cannot have variadic parameters.");
 		}
+		CheckNoWildcardSignature(signature, "macro");
 		signature.Verify();
 
 		auto macro = ParseBody();

@@ -93,6 +93,7 @@ public:
 			throw InvalidInputException("A pragma function signature cannot set a return type.");
 		}
 
+		CheckNoWildcardSignature(signature, "pragma function");
 		signature.Verify();
 
 		auto function = info.query_cb ? PragmaFunction::PragmaCall(name, CV2PragmaQuery, signature)

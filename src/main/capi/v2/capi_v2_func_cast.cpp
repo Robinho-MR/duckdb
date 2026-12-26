@@ -464,6 +464,8 @@ DUCKDB_V2_ERROR duckdb_v2_cast_get_implicit_cast_cost(duckdb_v2_factory_handle f
 		auto &self = *Convert(factory);
 		auto source = Convert(source_type);
 		auto target = Convert(target_type);
+		CheckNoWildcardType(*source, "the source type of a cast");
+		CheckNoWildcardType(*target, "the target type of a cast");
 		*cost = duckdb::CastFunctionSet::Get(self.GetDatabase())
 		            .ImplicitCastCost(self.TryGetClientContext(), *source, *target);
 	});

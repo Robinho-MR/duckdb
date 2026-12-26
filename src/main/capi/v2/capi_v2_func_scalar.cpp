@@ -83,13 +83,17 @@ static constexpr const char *SCALAR_BIND_DATA_ERROR =
 class CV2ResolveTypesBindInfo final : public CV2FunctionBindInfo {
 public:
 	CV2ResolveTypesBindInfo(const BoundScalarFunction &function, void *user_data,
-	                        const ResolveScalarFunctionTypesInput &input)
-	    : CV2FunctionBindInfo(function, user_data), input(input) {
+	                        const ResolveScalarFunctionTypesInput &input, vector<bool> converted_p)
+	    : CV2FunctionBindInfo(function, user_data), input(input), converted(std::move(converted_p)) {
 		D_ASSERT(GetArgCount() == input.GetArgumentCount());
 		bind_data_error = SCALAR_BIND_DATA_ERROR;
 	}
 
 	LogicalType GetArgType(idx_t index) const override {
+		if (index < converted.size() && converted[index]) {
+			// the argument of a wildcard parameter that the binder casts to the type the wildcard resolved to
+			return input.GetBoundFunction().GetArguments()[index];
+		}
 		return input.GetArgumentType(index);
 	}
 	Value GetArgValue(idx_t index) const override {
@@ -98,6 +102,8 @@ public:
 
 private:
 	const ResolveScalarFunctionTypesInput &input;
+	//! Per argument, whether its wildcard parameter resolved to another type than the argument's
+	vector<bool> converted;
 };
 
 class CV2BindInfo {
@@ -215,7 +221,14 @@ static auto CV2ScalarResolveTypes(ResolveScalarFunctionTypesInput &input) -> voi
 	auto &bound_function = input.GetBoundFunction();
 	const auto &info = bound_function.GetExtraFunctionInfo().Cast<CV2ScalarFunctionInfo>();
 
-	CV2ResolveTypesBindInfo bind_info(bound_function, info.user_data ? info.user_data->GetData() : nullptr, input);
+	auto converted =
+	    ResolveWildcardParameters(bound_function.GetName(), bound_function.GetArguments(), input.GetArguments());
+	if (!info.resolve_types_cb) {
+		return;
+	}
+
+	CV2ResolveTypesBindInfo bind_info(bound_function, info.user_data ? info.user_data->GetData() : nullptr, input,
+	                                  std::move(converted));
 	CV2ResolveTypesInfo result_info(bound_function);
 
 	CV2ErrorInfo err = {};
@@ -225,6 +238,11 @@ static auto CV2ScalarResolveTypes(ResolveScalarFunctionTypesInput &input) -> voi
 
 	if (err.HasError()) {
 		err.ThrowAsException();
+	}
+	if (IsWildcardType(bound_function.GetReturnType())) {
+		throw InvalidInputException("The resolve types callback of %s must set a concrete return type in place of its "
+		                            "wildcard return type %s",
+		                            bound_function.GetName(), bound_function.GetReturnType().ToString());
 	}
 }
 
@@ -517,12 +535,17 @@ private:
 
 		const auto &return_type = signature.GetReturnType();
 
-		// ANY is allowed as a placeholder return type only when a resolve types callback is present to resolve the
-		// actual type.
+		// ANY and the wildcards are allowed as a placeholder return type only when a resolve types callback is present
+		// to resolve the actual type.
 		if (return_type.id() == LogicalTypeId::ANY) {
 			if (info.resolve_types_cb == nullptr) {
 				throw InvalidInputException(
 				    "An ANY return type requires a resolve types callback to set the concrete return type.");
+			}
+		} else if (IsWildcardType(return_type)) {
+			if (info.resolve_types_cb == nullptr) {
+				throw InvalidInputException("A wildcard return type requires a resolve types callback to set the "
+				                            "concrete return type.");
 			}
 		} else {
 			if (return_type.id() == LogicalTypeId::INVALID) {
@@ -551,7 +574,7 @@ private:
 			function.SetArgProperties(arg_properties);
 		}
 
-		if (function_info.resolve_types_cb) {
+		if (function_info.resolve_types_cb || HasWildcardParameter(signature)) {
 			function.SetResolveTypesCallback(CV2ScalarResolveTypes);
 		}
 		if (function_info.bind_cb) {
@@ -754,6 +777,7 @@ duckdb_v2_scalar_function_resolve_types_set_return_type(duckdb_v2_scalar_functio
 	DUCKDB_CHECK_ARG(return_type);
 	return WithErrorHandler(err, [&]() {
 		auto type = Convert(return_type);
+		CheckNoWildcardType(*type, "the return type of a call");
 		Convert(info)->bound_function.SetReturnType(*type);
 	});
 }

@@ -51,6 +51,7 @@ static void CreateColumnDataCollection(DatabaseInstance &db, const duckdb_v2_log
 		if (TypeVisitor::Contains(type, LogicalTypeId::ANY)) {
 			throw InvalidInputException("logical type at index %llu cannot be ANY", i);
 		}
+		CheckNoWildcardType(type, "a column type");
 		types.push_back(type);
 	}
 	auto collection = make_uniq<ColumnDataCollection>(BufferManager::GetBufferManager(db), std::move(types));

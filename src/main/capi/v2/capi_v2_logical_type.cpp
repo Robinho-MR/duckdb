@@ -237,6 +237,77 @@ void CheckDecimalWidthV2(CV2Factory &factory, const LogicalType &type) {
 	});
 }
 
+bool IsWildcardType(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::DECIMAL:
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::TUPLE:
+	case LogicalTypeId::UNION:
+		return !type.HasParameters();
+	default:
+		return false;
+	}
+}
+
+void CheckNoWildcardType(const LogicalType &type, const char *what) {
+	if (TypeVisitor::Contains(type, [](const LogicalType &child) { return IsWildcardType(child); })) {
+		throw InvalidInputException("%s cannot be the wildcard type %s: a wildcard is only a function parameter type, "
+		                            "or a return type that the function resolves",
+		                            what, type.ToString());
+	}
+}
+
+bool HasWildcardParameter(const FunctionSignature &signature) {
+	for (auto &parameter : signature.GetParameters()) {
+		if (IsWildcardType(parameter.GetType())) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void CheckNoWildcardSignature(const FunctionSignature &signature, const char *function_kind) {
+	if (HasWildcardParameter(signature) || IsWildcardType(signature.GetReturnType())) {
+		throw InvalidInputException("A %s cannot take or return a wildcard type: only scalar and aggregate functions "
+		                            "do",
+		                            function_kind);
+	}
+}
+
+vector<bool> ResolveWildcardParameters(const Identifier &function_name, vector<LogicalType> &parameter_types,
+                                       const vector<unique_ptr<Expression>> &arguments) {
+	vector<bool> converted(arguments.size(), false);
+	for (idx_t i = 0; i < parameter_types.size() && i < arguments.size(); i++) {
+		auto &parameter_type = parameter_types[i];
+		if (!IsWildcardType(parameter_type)) {
+			continue;
+		}
+		const auto &argument_type = arguments[i]->GetReturnType();
+		if (argument_type.id() == LogicalTypeId::UNKNOWN) {
+			// an unresolved prepared statement parameter: the binder asks for its type
+			continue;
+		}
+		if (argument_type.id() == parameter_type.id() && argument_type.IsComplete()) {
+			parameter_type = argument_type;
+			continue;
+		}
+		// an integer literal has the type it would bind to on its own
+		const auto &integer_type = argument_type.id() == LogicalTypeId::INTEGER_LITERAL
+		                               ? IntegerLiteral::GetType(argument_type)
+		                               : argument_type;
+		uint32_t width, scale;
+		if (parameter_type.id() == LogicalTypeId::DECIMAL && integer_type.IsIntegral() &&
+		    integer_type.GetDecimalProperties(width, scale)) {
+			parameter_type = LogicalType::DECIMAL(width, scale);
+			converted[i] = true;
+			continue;
+		}
+		throw BinderException("%s: an argument of type %s cannot be passed to its %s parameter %llu", function_name,
+		                      argument_type.ToString(), parameter_type.ToString(), i + 1);
+	}
+	return converted;
+}
+
 auto ResolveCommonType(CV2Factory &factory, const vector<LogicalType> &types) -> LogicalType {
 	D_ASSERT(!types.empty());
 	auto context = factory.TryGetClientContext();
@@ -321,6 +392,26 @@ DUCKDB_V2_ERROR duckdb_v2_factory_create_type_from_id(duckdb_v2_factory_handle f
 		CreateLogicalTypeFromIdV2(*Convert(factory), type_id,
 		                          string_view_array(param_names, param_names_lengths, param_count), param_values,
 		                          param_count, out_type, fn);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_factory_create_wildcard_type(duckdb_v2_factory_handle factory,
+                                                       DUCKDB_V2_LOGICAL_TYPE_ID type_id,
+                                                       duckdb_v2_logical_type_handle *out_type,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(factory);
+	DUCKDB_CHECK_ARG(out_type);
+	*out_type = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto id = static_cast<duckdb::LogicalTypeId>(type_id);
+		duckdb::LogicalType wildcard(id);
+		if (!IsWildcardType(wildcard)) {
+			throw duckdb::InvalidInputException(
+			    "duckdb_v2_factory_create_wildcard_type: there is no wildcard of type id %d, only of DECIMAL, STRUCT, "
+			    "TUPLE and UNION",
+			    static_cast<int>(type_id));
+		}
+		*out_type = Convert(std::move(wildcard));
 	});
 }
 
@@ -465,7 +556,8 @@ DUCKDB_V2_ERROR duckdb_v2_logical_type_get_param_count(duckdb_v2_logical_type_ha
 	DUCKDB_CHECK_ARG(out_count);
 	return WithErrorHandler(err, [&]() {
 		auto lt = Convert(type);
-		*out_count = TypeParamCount(*lt);
+		// a wildcard has no parameters: it stands for every type of its kind
+		*out_count = IsWildcardType(*lt) ? 0 : TypeParamCount(*lt);
 	});
 }
 
@@ -482,7 +574,7 @@ DUCKDB_V2_ERROR duckdb_v2_logical_type_get_param(duckdb_v2_logical_type_handle t
 		*out_value = nullptr;
 		auto lt_ref = Convert(type);
 		auto &lt = *lt_ref;
-		if (index >= TypeParamCount(lt)) {
+		if (IsWildcardType(lt) || index >= TypeParamCount(lt)) {
 			throw duckdb::InvalidInputException("parameter index out of range in duckdb_v2_logical_type_get_param");
 		}
 		std::string_view name;
@@ -502,7 +594,10 @@ duckdb::LogicalType AliasOf(duckdb_v2_logical_type_handle base_type, std::string
 	if (name.empty()) {
 		throw duckdb::InvalidInputException("alias name cannot be empty");
 	}
-	return Convert(base_type)->WithAlias(std::string(name));
+	auto type_ref = Convert(base_type);
+	const auto &type = *type_ref;
+	CheckNoWildcardType(type, "the base type of an alias");
+	return type.WithAlias(std::string(name));
 }
 
 } // namespace
@@ -542,6 +637,7 @@ DUCKDB_V2_ERROR duckdb_v2_factory_create_common_type(duckdb_v2_factory_handle fa
 			if (type->id() == duckdb::LogicalTypeId::ANY) {
 				throw duckdb::InvalidInputException("cannot resolve the common type of ANY");
 			}
+			CheckNoWildcardType(*type, "an input of the common type");
 			input_types.push_back(*type);
 		}
 		*out_type = Convert(ResolveCommonType(*Convert(factory), input_types));
