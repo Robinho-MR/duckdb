@@ -917,4 +917,53 @@ TEST_CASE("V2 aggregate: named-only arguments reach update", "[capi_v2][aggregat
 	duckdb_v2_result_destroy(&result);
 }
 
+// ===========================================================================
+// A finalize writing NULL: every caller lets it address its result rows.
+// ===========================================================================
+
+namespace {
+
+// Finalizes every state to NULL through duckdb_v2_vector_set_null.
+void NullFinalize(duckdb_v2_aggregate_function_finalize_info_handle info, duckdb_v2_error_info_handle *err) {
+	idx_t count = 0;
+	idx_t offset = 0;
+	duckdb_v2_vector_handle result = nullptr;
+	if (duckdb_v2_aggregate_function_finalize_get_state_count(info, &count, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_finalize_get_result(info, &result, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_finalize_get_result_offset(info, &offset, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	for (idx_t i = 0; i < count; i++) {
+		if (duckdb_v2_vector_set_null(result, offset + i, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+	}
+}
+
+} // namespace
+
+TEST_CASE("V2 aggregate: finalize can write NULL in every kind of aggregate", "[capi_v2][aggregate_function]") {
+	EnvFixture fx;
+	RegisterSumAggregate(fx, "null_sum", NullFinalize);
+
+	// Ungrouped, over no rows and over rows.
+	REQUIRE(AggQueryI64(fx.conn, "SELECT (null_sum(r::INTEGER) IS NULL)::BIGINT FROM range(0) t(r)") == 1);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT (null_sum(r::INTEGER) IS NULL)::BIGINT FROM range(5000) t(r)") == 1);
+	// Grouped.
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FILTER (v IS NULL) FROM (SELECT null_sum(r::INTEGER) v FROM "
+	                             "range(5000) t(r) GROUP BY r % 3000)") == 3000);
+	// Windows: whole partition, streaming, framed and ordered.
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FILTER (v IS NULL) FROM (SELECT null_sum(r::INTEGER) OVER () v "
+	                             "FROM range(5000) t(r))") == 5000);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FILTER (v IS NULL) FROM (SELECT null_sum(r::INTEGER) OVER (ROWS "
+	                             "UNBOUNDED PRECEDING) v FROM range(5000) t(r))") == 5000);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FILTER (v IS NULL) FROM (SELECT null_sum(r::INTEGER) OVER (ORDER BY "
+	                             "r ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) v FROM range(5000) t(r))") == 5000);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FILTER (v IS NULL) FROM (SELECT null_sum(r::INTEGER) OVER "
+	                             "(PARTITION BY r % 10 ORDER BY r) v FROM range(5000) t(r))") == 5000);
+	// Ordered aggregate.
+	REQUIRE(AggQueryI64(fx.conn, "SELECT (null_sum(r::INTEGER ORDER BY r DESC) IS NULL)::BIGINT FROM range(5000) "
+	                             "t(r)") == 1);
+}
+
 } // namespace test_capi_v2
