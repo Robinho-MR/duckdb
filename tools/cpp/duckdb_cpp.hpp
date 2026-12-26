@@ -86,6 +86,8 @@ class Signature;
 class LogicalType;
 class Value;
 class Vector;
+class BoundExpression;
+class BoundExpressionExecutor;
 class VariantNode;
 class VariantReader;
 class VariantWriter;
@@ -3970,6 +3972,70 @@ struct ArgumentCounts {
 	}
 };
 
+//----------------------------------------------------------------------------------------------------------------------
+// Bound expressions
+//----------------------------------------------------------------------------------------------------------------------
+// Expressions the engine binds on a function's behalf, which the function keeps in its bind data and runs on its own
+// vectors, e.g. the collation key of a type from `FunctionBindInput::CreateCollationKey`. A function holding one in its
+// bind data does not serialize it: the engine binds the call again when it reads a serialized plan. Unstable API.
+
+/// An immutable expression bound by the engine over one input column. Copyable, comparable and safe to share between
+/// threads; run it through a `BoundExpressionExecutor`. Unstable API.
+class BoundExpression final : public detail::Handle<BoundExpression> {
+	friend detail::HandleFactory;
+
+public:
+	BoundExpression(const BoundExpression &other);
+	BoundExpression &operator=(const BoundExpression &other);
+	BoundExpression(BoundExpression &&) noexcept = default;
+	BoundExpression &operator=(BoundExpression &&) noexcept = default;
+
+	~BoundExpression() override;
+
+	/// The type the expression evaluates to: the type of the vector `BoundExpressionExecutor::Execute` writes.
+	auto GetReturnType() const -> LogicalType;
+
+	/// Whether both expressions compute the same result from the same input.
+	bool operator==(const BoundExpression &other) const;
+
+	bool operator!=(const BoundExpression &other) const {
+		return !(*this == other);
+	}
+
+private:
+	explicit BoundExpression(void *impl);
+};
+
+/// Runs a bound expression: the per-thread state, typically kept in a scalar function's init data. It holds its own
+/// copy of the expression and is used by one thread at a time. Unstable API.
+class BoundExpressionExecutor final : public detail::Handle<BoundExpressionExecutor> {
+	friend detail::HandleFactory;
+
+public:
+	/// @param expression The expression to run.
+	/// @param context The context to run in, e.g. the init callback's. The executor must not outlive its client.
+	BoundExpressionExecutor(const BoundExpression &expression, Context &context);
+	BoundExpressionExecutor(BoundExpressionExecutor &&) noexcept = default;
+	BoundExpressionExecutor &operator=(BoundExpressionExecutor &&) noexcept = default;
+
+	~BoundExpressionExecutor() override;
+
+	/// Runs the expression on the `count` rows of `input` starting at row `offset`, read in place from a vector of any
+	/// layout. `result` then holds exactly `count` rows, its size set to `count`: it is repointed at data the executor
+	/// allocated, or at the window of `input` when the expression is the input itself. A `count` of 0 does nothing.
+	/// @param input A vector of the expression's input type.
+	/// @param offset The first row of the window.
+	/// @param count The number of rows, at most the standard vector size: 2048 by default, and the capacity of a
+	/// `DataChunk` created through a factory.
+	/// @param result A vector of the expression's return type.
+	/// @throws InvalidInputException On a type mismatch, or a window outside `input` or larger than a vector; `result`
+	/// is then unchanged.
+	auto Execute(const Vector &input, idx_t offset, idx_t count, Vector &result) -> void;
+
+private:
+	explicit BoundExpressionExecutor(void *impl);
+};
+
 /// What every function's bind callback works with: the arguments of the call being bound, and the bind data.
 /// Borrowed, valid only for the callback duration.
 ///
@@ -4025,6 +4091,14 @@ public:
 
 	/// The binding context. Borrowed, valid only for the callback duration.
 	auto GetContext() -> Context &;
+
+	/// The collation key of a type: what the engine applies to a value of the type before it sorts or compares it,
+	/// as `ORDER BY` does, from the type's own collation or the `default_collation` setting, with `INTERVAL`
+	/// normalization and the same rules inside nested types. For a type without any, the key is the input itself.
+	/// Keep it in the bind data; it is created under the settings of the client binding the call. Unstable API.
+	/// @param type The type of the values to collate.
+	/// @throws InvalidInputException When the type contains ANY.
+	auto CreateCollationKey(const LogicalType &type) const -> BoundExpression;
 
 protected:
 	FunctionBindInput(void *args, void *context) : args(args), context(detail::HandleFactory::Make<Context>(context)) {

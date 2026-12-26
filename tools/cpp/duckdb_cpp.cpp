@@ -47,6 +47,14 @@ struct HandleTraits<OptionDescription> {
 	using handle = duckdb_v2_option_handle;
 };
 template <>
+struct HandleTraits<BoundExpression> {
+	using handle = duckdb_v2_bound_expression_handle;
+};
+template <>
+struct HandleTraits<BoundExpressionExecutor> {
+	using handle = duckdb_v2_bound_expression_executor_handle;
+};
+template <>
 struct HandleTraits<Context> {
 	using handle = duckdb_v2_context_handle;
 };
@@ -3771,6 +3779,79 @@ auto FunctionBindInput::FindArg(const std::string &name) const -> std::optional<
 
 auto FunctionBindInput::GetContext() -> Context & {
 	return context;
+}
+
+auto FunctionBindInput::CreateCollationKey(const LogicalType &type) const -> BoundExpression {
+	duckdb_v2_bound_expression_handle key = nullptr;
+	CheckedAPICall(duckdb_v2_function_bind_create_collation_key, BindInfo(args), type.handle(), &key);
+	return detail::HandleFactory::Make<BoundExpression>(key);
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Bound Expressions
+//----------------------------------------------------------------------------------------------------------------------
+
+BoundExpression::BoundExpression(void *impl) : detail::Handle<BoundExpression>(impl) {
+}
+
+static auto CopyBoundExpression(duckdb_v2_bound_expression_handle source) -> duckdb_v2_bound_expression_handle {
+	duckdb_v2_bound_expression_handle copy = nullptr;
+	CheckedAPICall(duckdb_v2_bound_expression_copy, source, &copy);
+	return copy;
+}
+
+BoundExpression::BoundExpression(const BoundExpression &other)
+    : detail::Handle<BoundExpression>(CopyBoundExpression(other.handle())) {
+}
+
+BoundExpression &BoundExpression::operator=(const BoundExpression &other) {
+	if (this != &other) {
+		BoundExpression copy(other);
+		*this = std::move(copy);
+	}
+	return *this;
+}
+
+BoundExpression::~BoundExpression() {
+	auto _h = handle();
+	duckdb_v2_bound_expression_destroy(&_h);
+}
+
+auto BoundExpression::GetReturnType() const -> LogicalType {
+	duckdb_v2_logical_type_handle type = nullptr;
+	CheckedAPICall(duckdb_v2_bound_expression_get_return_type, handle(), &type);
+	return detail::HandleFactory::Make<LogicalType>(type);
+}
+
+bool BoundExpression::operator==(const BoundExpression &other) const {
+	bool equal = false;
+	CheckedAPICall(duckdb_v2_bound_expression_is_equal, handle(), other.handle(), &equal);
+	return equal;
+}
+
+BoundExpressionExecutor::BoundExpressionExecutor(void *impl) : detail::Handle<BoundExpressionExecutor>(impl) {
+}
+
+static auto CreateBoundExpressionExecutor(duckdb_v2_bound_expression_handle expression,
+                                          duckdb_v2_context_handle context)
+    -> duckdb_v2_bound_expression_executor_handle {
+	duckdb_v2_bound_expression_executor_handle executor = nullptr;
+	CheckedAPICall(duckdb_v2_bound_expression_executor_create, expression, context, &executor);
+	return executor;
+}
+
+BoundExpressionExecutor::BoundExpressionExecutor(const BoundExpression &expression, Context &context)
+    : detail::Handle<BoundExpressionExecutor>(CreateBoundExpressionExecutor(expression.handle(), context.handle())) {
+}
+
+BoundExpressionExecutor::~BoundExpressionExecutor() {
+	auto _h = handle();
+	duckdb_v2_bound_expression_executor_destroy(&_h);
+}
+
+auto BoundExpressionExecutor::Execute(const Vector &input, idx_t offset, idx_t count, Vector &result) -> void {
+	CheckedAPICall(duckdb_v2_bound_expression_executor_execute, handle(), input.handle(), offset, count,
+	               result.handle());
 }
 
 auto FunctionSignature::SetReturnType(const LogicalType &type) -> FunctionSignature & {

@@ -95,6 +95,9 @@ public:
 	Value GetArgValue(idx_t index) const override {
 		return input.GetConstant(index);
 	}
+	ClientContext &GetClientContext() const override {
+		return input.GetClientContext();
+	}
 
 private:
 	const ResolveScalarFunctionTypesInput &input;
