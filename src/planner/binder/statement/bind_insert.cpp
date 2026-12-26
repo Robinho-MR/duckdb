@@ -831,6 +831,14 @@ static void BindInsertOverwrite(Binder &binder, ClientContext &context, InsertQu
 			entry.has_value = true;
 			entry.value = ExpressionExecutor::EvaluateScalar(context, *bound, true);
 			if (entry.column.IsValid()) {
+				// refused before the rows would fail the cast, so that the error names the PARTITION value
+				auto &target = table.GetColumn(entry.column);
+				string error;
+				if (!entry.value.DefaultTryCastAs(target.Type(), &error)) {
+					throw BinderException("PARTITION value %s cannot be used for column \"%s\" of type %s: %s",
+					                      entry.value.ToSQLString(), target.Name().GetIdentifierName(),
+					                      target.Type().ToString(), error);
+				}
 				static_columns.push_back(column_name);
 				static_values.push_back(entry.value);
 			}
@@ -870,6 +878,18 @@ static void BindInsertOverwrite(Binder &binder, ClientContext &context, InsertQu
 			}
 		}
 		return;
+	}
+	if (node.column_order == InsertColumnOrder::INSERT_BY_NAME) {
+		// the subquery below renames duplicate source names, which INSERT BY NAME refuses
+		auto names_binder = Binder::CreateBinder(context, &binder);
+		auto source = unique_ptr_cast<SQLStatement, SelectStatement>(node.select_statement->Copy());
+		auto source_names = names_binder->Bind(*source).names;
+		identifier_set_t seen;
+		for (auto &name : source_names) {
+			if (!seen.insert(name).second) {
+				throw BinderException("Duplicate column name %s in INSERT", name);
+			}
+		}
 	}
 	// SELECT *, <static values> FROM (<source>)
 	auto wrapper = make_uniq<SelectNode>();

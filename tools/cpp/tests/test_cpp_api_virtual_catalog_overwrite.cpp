@@ -196,7 +196,7 @@ TEST_CASE("Stable C++API: virtual catalog INSERT OVERWRITE", "[cpp_api][cpp_api_
 		        "OVERWRITE p:1=2::INTEGER");
 		REQUIRE(rows == std::vector<std::string> {"5|2|x"});
 		REQUIRE(RunOverwrite(conn, "INSERT INTO ow.t OVERWRITE PARTITION (p = NULL) VALUES (6, 'n')", rows) ==
-		        "OVERWRITE p:1=NULL::INTEGER");
+		        "OVERWRITE p:1=NULL::NULL");
 		REQUIRE(rows == std::vector<std::string> {"6|NULL|n"});
 	}
 
@@ -251,7 +251,7 @@ TEST_CASE("Stable C++API: virtual catalog INSERT OVERWRITE", "[cpp_api][cpp_api_
 	SECTION("EXPLAIN names the operator") {
 		auto result = conn.Execute("EXPLAIN INSERT INTO ow.t OVERWRITE VALUES (1, 2, 'a')");
 		auto chunk = result.FetchChunk();
-		REQUIRE(chunk.GetVector(1).GetValue(0).ToText().find("INSERT_OVERWRITE") != std::string::npos);
+		REQUIRE(chunk.GetVector(1).GetValue(0).ToText().find("Insert Overwrite") != std::string::npos);
 	}
 
 	SECTION("refused forms") {
