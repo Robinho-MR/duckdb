@@ -3,6 +3,9 @@
 #include "duckdb/main/capi_v2/capi_v2_function_internal.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/function/aggregate_function.hpp"
+#include "duckdb/function/aggregate_function_input.hpp"
+#include "duckdb/function/aggregate_state.hpp"
+#include "duckdb/function/aggregate_state_layout.hpp"
 #include "duckdb/parser/parsed_data/create_aggregate_function_info.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 
@@ -15,17 +18,23 @@ public:
 	const AggregateFunctionInfo *function = nullptr;
 	// The bind data set by the user
 	shared_ptr<CV2UserData> handle;
+	// The state type of the call site, and how the states relate to it
+	LogicalType state_type;
+	DUCKDB_V2_AGGREGATE_STATE_LAYOUT state_layout = DUCKDB_V2_AGGREGATE_STATE_LAYOUT_NONE;
 
 	auto Copy() const -> unique_ptr<FunctionData> override {
 		auto copy = make_uniq<CV2AggregateFunctionData>();
 		copy->function = function;
 		copy->handle = handle;
+		copy->state_type = state_type;
+		copy->state_layout = state_layout;
 		return std::move(copy);
 	}
 
 	auto Equals(const FunctionData &other) const -> bool override {
 		const auto &other_data = other.Cast<CV2AggregateFunctionData>();
-		if (function != other_data.function) {
+		if (function != other_data.function || state_layout != other_data.state_layout ||
+		    state_type != other_data.state_type) {
 			return false;
 		}
 		if (!handle && !other_data.handle) {
@@ -38,6 +47,8 @@ public:
 class CV2AggregateBindInfo {
 public:
 	BindAggregateFunctionInput *in_input = nullptr;
+	//! The bind data of the call site being bound, which carries its state type
+	CV2AggregateFunctionData *out_data = nullptr;
 };
 
 static auto Convert(duckdb_v2_aggregate_function_bind_info_handle info) -> CV2AggregateBindInfo * {
@@ -149,6 +160,23 @@ static auto Convert(CV2AggregateDestroyInfo *info) -> duckdb_v2_aggregate_functi
 	return reinterpret_cast<duckdb_v2_aggregate_function_destroy_info_handle>(info);
 }
 
+class CV2AggregateImportInfo {
+public:
+	void *in_user_data = nullptr;
+	void *in_bind_data = nullptr;
+
+	Vector *input = nullptr;
+	void **states = nullptr;
+	idx_t state_count = 0;
+};
+
+static auto Convert(duckdb_v2_aggregate_function_import_info_handle info) -> CV2AggregateImportInfo * {
+	return reinterpret_cast<CV2AggregateImportInfo *>(info);
+}
+static auto Convert(CV2AggregateImportInfo *info) -> duckdb_v2_aggregate_function_import_info_handle {
+	return reinterpret_cast<duckdb_v2_aggregate_function_import_info_handle>(info);
+}
+
 class CV2AggregateStatsInfo {
 public:
 	CV2AggregateStatsInfo(const BoundAggregateFunction &function, BaseStatistics &result)
@@ -181,8 +209,150 @@ public:
 	duckdb_v2_aggregate_function_finalize_callback_fn finalize_cb = nullptr;
 	duckdb_v2_aggregate_function_destroy_callback_fn destroy_cb = nullptr;
 	duckdb_v2_aggregate_function_stats_callback_fn stats_cb = nullptr;
+	duckdb_v2_aggregate_function_finalize_callback_fn export_cb = nullptr;
+	duckdb_v2_aggregate_function_import_callback_fn import_cb = nullptr;
 	shared_ptr<CV2UserData> user_data = nullptr;
+	//! The state type of every call site, unless the bind callback replaces it
+	LogicalType state_type;
+	DUCKDB_V2_AGGREGATE_STATE_LAYOUT state_layout = DUCKDB_V2_AGGREGATE_STATE_LAYOUT_NONE;
 };
+
+static auto CheckStateLayout(DUCKDB_V2_AGGREGATE_STATE_LAYOUT layout) -> void {
+	switch (layout) {
+	case DUCKDB_V2_AGGREGATE_STATE_LAYOUT_NONE:
+	case DUCKDB_V2_AGGREGATE_STATE_LAYOUT_VALUE:
+	case DUCKDB_V2_AGGREGATE_STATE_LAYOUT_OPTIONAL_VALUE:
+	case DUCKDB_V2_AGGREGATE_STATE_LAYOUT_CUSTOM:
+		return;
+	default:
+		throw InvalidInputException("Unknown aggregate state layout %d", static_cast<int>(layout));
+	}
+}
+
+static auto BuildValueField(const LogicalType &type) -> AggregateStateField;
+
+//! The state type to store for the layout; validates it unless the layout is NONE
+static auto CheckStateType(duckdb_v2_logical_type_handle state_type, DUCKDB_V2_AGGREGATE_STATE_LAYOUT layout)
+    -> LogicalType {
+	if (layout == DUCKDB_V2_AGGREGATE_STATE_LAYOUT_NONE) {
+		return LogicalType();
+	}
+	if (!state_type) {
+		throw InvalidInputException("A state type is required unless the state layout is NONE");
+	}
+	auto type_ref = Convert(state_type);
+	LogicalType type = *type_ref;
+	if (!type.IsComplete()) {
+		throw InvalidInputException("The state type must be a fully defined concrete type, got %s", type.ToString());
+	}
+	if (layout != DUCKDB_V2_AGGREGATE_STATE_LAYOUT_CUSTOM) {
+		BuildValueField(type);
+	}
+	return type;
+}
+
+//! Describes a value of the given constant-size type, laid out like the corresponding C struct
+static auto BuildValueField(const LogicalType &type) -> AggregateStateField {
+	AggregateStateField field;
+	if (type.id() == LogicalTypeId::STRUCT) {
+		field.kind = AggregateFieldKind::STRUCT;
+		idx_t offset = 0;
+		idx_t alignment = 1;
+		for (const auto &child_type : StructType::GetChildTypes(type)) {
+			auto child = BuildValueField(child_type.second);
+			offset = AlignValue<idx_t>(offset, child.field_alignment);
+			child.field_offset = offset;
+			offset += child.field_size;
+			alignment = MaxValue<idx_t>(alignment, child.field_alignment);
+			field.children.push_back(std::move(child));
+		}
+		field.field_size = AlignValue<idx_t>(offset, alignment);
+		field.field_alignment = alignment;
+		return field;
+	}
+	if (type.InternalType() == PhysicalType::STRUCT || !TypeIsConstantSize(type.InternalType())) {
+		throw InvalidInputException("The state type %s of a VALUE or OPTIONAL_VALUE state layout must have a constant "
+		                            "size: use the CUSTOM layout",
+		                            type.ToString());
+	}
+	field.field_size = GetTypeIdSize(type.InternalType());
+	field.field_alignment = AggregateStateField::GetPhysicalAlignment(type);
+	return field;
+}
+
+//! The field describing the states of the given layout, and the size of the C struct it describes
+static auto BuildStateField(const LogicalType &type, DUCKDB_V2_AGGREGATE_STATE_LAYOUT layout, idx_t &size)
+    -> AggregateStateField {
+	auto value = BuildValueField(type);
+	if (layout == DUCKDB_V2_AGGREGATE_STATE_LAYOUT_VALUE) {
+		size = value.field_size;
+		return value;
+	}
+	D_ASSERT(layout == DUCKDB_V2_AGGREGATE_STATE_LAYOUT_OPTIONAL_VALUE);
+	// struct { T value; bool is_set; }: the flag directly follows the value
+	AggregateStateField field;
+	field.kind = AggregateFieldKind::OPTIONAL_VALUE;
+	field.field_offset = value.field_size;
+	field.field_size = value.field_size + sizeof(bool);
+	size = AlignValue<idx_t>(field.field_size, value.field_alignment);
+	field.children.push_back(std::move(value));
+	return field;
+}
+
+static auto CV2AggregateGetStateType(AggregateLayoutInput &input) -> AggregateStateLayout {
+	const auto &data = input.bind_data->Cast<CV2AggregateFunctionData>();
+	D_ASSERT(data.state_layout != DUCKDB_V2_AGGREGATE_STATE_LAYOUT_NONE);
+	const auto state_size = AlignValue(input.function.GetStateSize(input.bind_data));
+	if (data.state_layout == DUCKDB_V2_AGGREGATE_STATE_LAYOUT_CUSTOM) {
+		// the export and import callbacks convert the states, the fields are not read
+		AggregateStateLayout result;
+		result.type = data.state_type;
+		result.total_state_size = state_size;
+		return result;
+	}
+	idx_t value_size = 0;
+	AggregateStateLayout result;
+	result.type = data.state_type;
+	result.field = BuildStateField(data.state_type, data.state_layout, value_size);
+	result.total_state_size = state_size;
+	return result;
+}
+
+static auto CV2AggregateExport(Vector &state, AggregateFinalizeInputData &finalize_input_data, Vector &result,
+                               idx_t count, idx_t offset) -> void;
+static auto CV2AggregateImport(AggregateImportInputData &input) -> void;
+
+//! Configures the state type of the call site on the bound function
+static auto ApplyStateType(BoundAggregateFunction &function, const CV2AggregateFunctionInfo &info,
+                           const CV2AggregateFunctionData &data) -> void {
+	auto &callbacks = function.GetCallbacks();
+	callbacks.get_state_type = nullptr;
+	callbacks.export_aggregate_state = nullptr;
+	callbacks.import_aggregate_state = nullptr;
+	switch (data.state_layout) {
+	case DUCKDB_V2_AGGREGATE_STATE_LAYOUT_NONE:
+		return;
+	case DUCKDB_V2_AGGREGATE_STATE_LAYOUT_CUSTOM:
+		if (!info.export_cb || !info.import_cb) {
+			throw InvalidInputException(
+			    "The CUSTOM state layout requires the state export and import callbacks of the function");
+		}
+		callbacks.export_aggregate_state = CV2AggregateExport;
+		callbacks.import_aggregate_state = CV2AggregateImport;
+		break;
+	default: {
+		idx_t value_size = 0;
+		BuildStateField(data.state_type, data.state_layout, value_size);
+		const auto state_size = function.GetStateSize(&data);
+		if (value_size > state_size) {
+			throw InvalidInputException("The state type %s needs %llu bytes, but the state size is %llu bytes",
+			                            data.state_type.ToString(), value_size, state_size);
+		}
+		break;
+	}
+	}
+	callbacks.get_state_type = CV2AggregateGetStateType;
+}
 
 static auto GetUserBindData(const FunctionData *bind_data) -> void * {
 	if (!bind_data) {
@@ -192,19 +362,47 @@ static auto GetUserBindData(const FunctionData *bind_data) -> void * {
 	return handle ? handle->GetData() : nullptr;
 }
 
+//! Resolves every canonical ANY parameter to the type of its argument, as the binds of core aggregates do. No cast is
+//! added, and an exported state then records `f(T)`, which rebinds the ANY overload with a NULL of type T.
+static auto ResolveAnyArguments(BindAggregateFunctionInput &input) -> void {
+	auto &argument_types = input.GetBoundFunction().GetArguments();
+	const auto &arguments = input.GetArguments();
+	for (idx_t i = 0; i < argument_types.size() && i < arguments.size(); i++) {
+		auto &type = argument_types[i];
+		if (type.id() != LogicalTypeId::ANY || AnyType::GetTargetType(type) != LogicalType::ANY) {
+			continue;
+		}
+		const auto &argument_type = arguments[i]->GetReturnType();
+		switch (argument_type.id()) {
+		case LogicalTypeId::ANY:
+		case LogicalTypeId::UNKNOWN:
+		case LogicalTypeId::LAMBDA:
+			// an unresolved prepared parameter still fails in the argument casts, as before
+			continue;
+		default:
+			type = argument_type;
+		}
+	}
+}
+
 static auto CV2AggregateBind(BindAggregateFunctionInput &input) -> unique_ptr<FunctionData> {
 	const auto &info = input.GetBoundFunction().GetExtraFunctionInfo().Cast<CV2AggregateFunctionInfo>();
 
 	auto result = make_uniq<CV2AggregateFunctionData>();
 	result->function = &info;
+	result->state_type = info.state_type;
+	result->state_layout = info.state_layout;
+	auto &bound_function = input.GetBoundFunction();
 	if (!info.bind_cb) {
+		ResolveAnyArguments(input);
+		ApplyStateType(bound_function, info, *result);
 		return std::move(result);
 	}
 
-	auto &bound_function = input.GetBoundFunction();
 	CV2ExpressionBindInfo bind_info(bound_function, info.user_data ? info.user_data->GetData() : nullptr, input);
 	CV2AggregateBindInfo result_info = {};
 	result_info.in_input = &input;
+	result_info.out_data = result.get();
 
 	CV2ErrorInfo err = {};
 	auto err_ptr = Convert(&err);
@@ -219,6 +417,8 @@ static auto CV2AggregateBind(BindAggregateFunctionInput &input) -> unique_ptr<Fu
 		err.ThrowAsException();
 	}
 
+	ResolveAnyArguments(input);
+	ApplyStateType(bound_function, info, *result);
 	return std::move(result);
 }
 
@@ -308,11 +508,23 @@ static auto CV2AggregateCombine(Vector &state, Vector &combined, AggregateInputD
 	}
 }
 
-static auto CV2AggregateFinalize(Vector &state, AggregateFinalizeInputData &finalize_input_data, Vector &result,
-                                 idx_t count, idx_t offset) -> void {
+//! Callers such as the ungrouped aggregate size the result only after the finalize, but the callback writes rows
+//! [offset, offset + count) through functions that check them against the vector's size
+static auto SizeFinalizeResult(Vector &result, idx_t size) -> void {
+	if (result.GetVectorType() != VectorType::FLAT_VECTOR || result.size() >= size ||
+	    FlatVector::GetCapacity(result) < size) {
+		return;
+	}
+	FlatVector::SetSize(result, size);
+}
+
+static auto RunFinalizeCallback(duckdb_v2_aggregate_function_finalize_callback_fn callback, Vector &state,
+                                AggregateFinalizeInputData &finalize_input_data, Vector &result, idx_t count,
+                                idx_t offset) -> void {
 	const auto &info = finalize_input_data.function.GetExtraFunctionInfo().Cast<CV2AggregateFunctionInfo>();
 
 	state.Flatten();
+	SizeFinalizeResult(result, offset + count);
 
 	CV2AggregateFinalizeInfo args = {};
 	args.in_user_data = info.user_data ? info.user_data->GetData() : nullptr;
@@ -324,7 +536,47 @@ static auto CV2AggregateFinalize(Vector &state, AggregateFinalizeInputData &fina
 
 	CV2ErrorInfo err = {};
 	auto err_ptr = Convert(&err);
-	info.finalize_cb(Convert(&args), &err_ptr);
+	callback(Convert(&args), &err_ptr);
+
+	if (err.HasError()) {
+		err.ThrowAsException();
+	}
+}
+
+static auto CV2AggregateFinalize(Vector &state, AggregateFinalizeInputData &finalize_input_data, Vector &result,
+                                 idx_t count, idx_t offset) -> void {
+	const auto &info = finalize_input_data.function.GetExtraFunctionInfo().Cast<CV2AggregateFunctionInfo>();
+	RunFinalizeCallback(info.finalize_cb, state, finalize_input_data, result, count, offset);
+}
+
+static auto CV2AggregateExport(Vector &state, AggregateFinalizeInputData &finalize_input_data, Vector &result,
+                               idx_t count, idx_t offset) -> void {
+	const auto &info = finalize_input_data.function.GetExtraFunctionInfo().Cast<CV2AggregateFunctionInfo>();
+	RunFinalizeCallback(info.export_cb, state, finalize_input_data, result, count, offset);
+}
+
+static auto CV2AggregateImport(AggregateImportInputData &input) -> void {
+	// the import input carries no function: the bind data tells which function it belongs to
+	D_ASSERT(input.bind_data);
+	const auto &info = input.bind_data->Cast<CV2AggregateFunctionData>().function->Cast<CV2AggregateFunctionInfo>();
+
+	const auto count = input.input_vec.size();
+	vector<void *> states(count);
+	for (idx_t i = 0; i < count; i++) {
+		states[i] = input.dest_buffer + i * input.layout.total_state_size;
+	}
+	auto input_vector = Vector::Ref(input.input_vec);
+
+	CV2AggregateImportInfo args = {};
+	args.in_user_data = info.user_data ? info.user_data->GetData() : nullptr;
+	args.in_bind_data = GetUserBindData(input.bind_data.get());
+	args.input = &input_vector;
+	args.states = states.data();
+	args.state_count = count;
+
+	CV2ErrorInfo err = {};
+	auto err_ptr = Convert(&err);
+	info.import_cb(Convert(&args), &err_ptr);
 
 	if (err.HasError()) {
 		err.ThrowAsException();
@@ -438,6 +690,16 @@ public:
 		}
 		if (info.stats_cb) {
 			function.SetStatisticsCallback(CV2AggregateStats);
+		}
+		if (!info.export_cb != !info.import_cb) {
+			throw InvalidInputException("The state export and import callbacks must be set together.");
+		}
+		if (info.state_layout == DUCKDB_V2_AGGREGATE_STATE_LAYOUT_CUSTOM && !info.export_cb) {
+			throw InvalidInputException("The CUSTOM state layout requires the state export and import callbacks.");
+		}
+		if (info.state_layout != DUCKDB_V2_AGGREGATE_STATE_LAYOUT_NONE || info.export_cb) {
+			// each bound call site keeps the callback only when it has a state type, see ApplyStateType
+			function.SetStructStateExport(CV2AggregateGetStateType);
 		}
 		function.SetExtraFunctionInfo<CV2AggregateFunctionInfo>(std::move(info));
 
@@ -605,6 +867,48 @@ DUCKDB_V2_ERROR duckdb_v2_aggregate_function_set_stats_callback(duckdb_v2_aggreg
                                                                 duckdb_v2_error_info_handle *err) {
 	DUCKDB_CHECK_ARG(function);
 	return WithErrorHandler(err, [&]() { Convert(function)->info.stats_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_set_state_type(duckdb_v2_aggregate_function_handle function,
+                                                            duckdb_v2_logical_type_handle state_type,
+                                                            DUCKDB_V2_AGGREGATE_STATE_LAYOUT layout,
+                                                            duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() {
+		auto &info = Convert(function)->info;
+		CheckStateLayout(layout);
+		info.state_type = CheckStateType(state_type, layout);
+		info.state_layout = layout;
+	});
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_set_state_export_callback(duckdb_v2_aggregate_function_handle function,
+                                                       duckdb_v2_aggregate_function_finalize_callback_fn callback,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() { Convert(function)->info.export_cb = callback; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_set_state_import_callback(duckdb_v2_aggregate_function_handle function,
+                                                       duckdb_v2_aggregate_function_import_callback_fn callback,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() { Convert(function)->info.import_cb = callback; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_bind_set_state_type(duckdb_v2_aggregate_function_bind_info_handle info,
+                                                                 duckdb_v2_logical_type_handle state_type,
+                                                                 DUCKDB_V2_AGGREGATE_STATE_LAYOUT layout,
+                                                                 duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() {
+		auto &data = *Convert(info)->out_data;
+		CheckStateLayout(layout);
+		data.state_type = CheckStateType(state_type, layout);
+		data.state_layout = layout;
+	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_aggregate_function_bind_set_return_type(duckdb_v2_aggregate_function_bind_info_handle info,
@@ -845,6 +1149,43 @@ DUCKDB_V2_ERROR duckdb_v2_aggregate_function_destroy_get_states(duckdb_v2_aggreg
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(states);
 	return WithErrorHandler(err, [&]() { *states = Convert(info)->states; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_import_get_user_data(duckdb_v2_aggregate_function_import_info_handle info,
+                                                                  void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_user_data; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_import_get_bind_data(duckdb_v2_aggregate_function_import_info_handle info,
+                                                                  void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_bind_data; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_aggregate_function_import_get_state_count(duckdb_v2_aggregate_function_import_info_handle info, idx_t *count,
+                                                    duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(info)->state_count; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_import_get_states(duckdb_v2_aggregate_function_import_info_handle info,
+                                                               void ***states, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(states);
+	return WithErrorHandler(err, [&]() { *states = Convert(info)->states; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_aggregate_function_import_get_input(duckdb_v2_aggregate_function_import_info_handle info,
+                                                              duckdb_v2_vector_handle *vector,
+                                                              duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(vector);
+	return WithErrorHandler(err, [&]() { *vector = Convert(Convert(info)->input); });
 }
 
 DUCKDB_V2_ERROR duckdb_v2_aggregate_function_stats_get_user_data(duckdb_v2_aggregate_function_stats_info_handle info,

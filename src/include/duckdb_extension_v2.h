@@ -2321,6 +2321,29 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_index_type_add_strategy)
 	(duckdb_v2_index_type_handle type, DUCKDB_V2_INDEX_STRATEGY_KIND kind, idx_t strategy_id,
 	 duckdb_v2_index_strategy_handle *out_strategy, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_bind_set_state_type)
+	(duckdb_v2_aggregate_function_bind_info_handle info, duckdb_v2_logical_type_handle state_type,
+	 DUCKDB_V2_AGGREGATE_STATE_LAYOUT layout, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_import_get_bind_data)
+	(duckdb_v2_aggregate_function_import_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_import_get_input)
+	(duckdb_v2_aggregate_function_import_info_handle info, duckdb_v2_vector_handle *vector,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_import_get_state_count)
+	(duckdb_v2_aggregate_function_import_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_import_get_states)
+	(duckdb_v2_aggregate_function_import_info_handle info, void ***states, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_import_get_user_data)
+	(duckdb_v2_aggregate_function_import_info_handle info, void **data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_set_state_export_callback)
+	(duckdb_v2_aggregate_function_handle function, duckdb_v2_aggregate_function_finalize_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_set_state_import_callback)
+	(duckdb_v2_aggregate_function_handle function, duckdb_v2_aggregate_function_import_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_set_state_type)
+	(duckdb_v2_aggregate_function_handle function, duckdb_v2_logical_type_handle state_type,
+	 DUCKDB_V2_AGGREGATE_STATE_LAYOUT layout, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_copy_from_set_table_function)
 	(duckdb_v2_copy_function_handle function, const char *name, idx_t name_length, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_count)
@@ -5283,6 +5306,38 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_index_type_add_strategy duckdb_ext_api.duckdb_v2_index_type_add_strategy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_bind_set_state_type duckdb_ext_api.duckdb_v2_aggregate_function_bind_set_state_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_import_get_bind_data                                                              \
+	duckdb_ext_api.duckdb_v2_aggregate_function_import_get_bind_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_import_get_input duckdb_ext_api.duckdb_v2_aggregate_function_import_get_input
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_import_get_state_count                                                            \
+	duckdb_ext_api.duckdb_v2_aggregate_function_import_get_state_count
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_import_get_states duckdb_ext_api.duckdb_v2_aggregate_function_import_get_states
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_import_get_user_data                                                              \
+	duckdb_ext_api.duckdb_v2_aggregate_function_import_get_user_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_set_state_export_callback                                                         \
+	duckdb_ext_api.duckdb_v2_aggregate_function_set_state_export_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_set_state_import_callback                                                         \
+	duckdb_ext_api.duckdb_v2_aggregate_function_set_state_import_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_aggregate_function_set_state_type duckdb_ext_api.duckdb_v2_aggregate_function_set_state_type
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_copy_from_set_table_function duckdb_ext_api.duckdb_v2_copy_from_set_table_function
