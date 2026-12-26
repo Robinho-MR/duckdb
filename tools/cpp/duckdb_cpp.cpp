@@ -6686,6 +6686,7 @@ struct CopyFunctionInfo {
 	CopyFunction::CopyToFinalizeCallback copy_to_finalize_callback = nullptr;
 	CopyFunction::CopyToStatisticsCallback copy_to_statistics_callback = nullptr;
 	CopyFunction::CopyToFileSizeCallback copy_to_file_size_callback = nullptr;
+	CopyFunction::CopyToBindStatsCallback copy_to_bind_stats_callback = nullptr;
 	detail::UserData user_data;
 
 	CopyFunctionInfo(CopyFunction::CopyToBindCallback copy_to_bind_callback,
@@ -6711,6 +6712,7 @@ struct CopyFunctionInfo {
 		       copy_to_finalize_callback == other.copy_to_finalize_callback &&
 		       copy_to_statistics_callback == other.copy_to_statistics_callback &&
 		       copy_to_file_size_callback == other.copy_to_file_size_callback &&
+		       copy_to_bind_stats_callback == other.copy_to_bind_stats_callback &&
 		       user_data.get() == other.user_data.get();
 	}
 };
@@ -7012,6 +7014,71 @@ auto CopyFunction::SetCopyFromTableFunction(const std::string &name) & -> CopyFu
 	return *this;
 }
 
+auto CopyFunction::AddOption(const std::string &name, const LogicalType &type, OptionMode mode) & -> CopyFunction & {
+	auto view = ToStr(name);
+	CheckedAPICall(duckdb_v2_copy_function_add_option, handle(), view.data(), view.size(), type.handle(),
+	               static_cast<DUCKDB_V2_COPY_OPTION_MODE>(mode));
+	return *this;
+}
+
+auto CopyFunction::SetCopyToBindStatsCallback(CopyToBindStatsCallback callback) & -> CopyFunction & {
+	if (!callback) {
+		CheckedAPICall(duckdb_v2_copy_to_set_bind_stats_callback, handle(), nullptr);
+		copy_to_bind_stats_callback = nullptr;
+		return *this;
+	}
+
+	static auto trampoline = [](duckdb_v2_copy_to_bind_stats_info_handle info, duckdb_v2_context_handle context,
+	                            duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *user_data = nullptr;
+			CheckedAPICall(duckdb_v2_copy_to_bind_stats_get_user_data, info, &user_data);
+			const auto &function = *static_cast<CopyFunctionInfo *>(user_data);
+
+			auto input = detail::HandleFactory::Make<CopyToBindStatsInput>(static_cast<void *>(info),
+			                                                               static_cast<void *>(context));
+			function.copy_to_bind_stats_callback(input);
+		});
+	};
+
+	CheckedAPICall(duckdb_v2_copy_to_set_bind_stats_callback, handle(), trampoline);
+	copy_to_bind_stats_callback = callback;
+	return *this;
+}
+
+void *CopyFunction::CopyToBindStatsInput::GetBindDataInternal() const {
+	void *data = nullptr;
+	CheckedAPICall(duckdb_v2_copy_to_bind_stats_get_bind_data,
+	               static_cast<duckdb_v2_copy_to_bind_stats_info_handle>(args), &data);
+	return RequireCopyBindData(data);
+}
+
+void *CopyFunction::CopyToBindStatsInput::GetUserDataInternal() const {
+	void *user_data = nullptr;
+	CheckedAPICall(duckdb_v2_copy_to_bind_stats_get_user_data,
+	               static_cast<duckdb_v2_copy_to_bind_stats_info_handle>(args), &user_data);
+	const auto &function = *static_cast<const CopyFunctionInfo *>(user_data);
+	return RequireCopyUserData(function.user_data);
+}
+
+auto CopyFunction::CopyToBindStatsInput::GetColumnCount() const -> idx_t {
+	idx_t count = 0;
+	CheckedAPICall(duckdb_v2_copy_to_bind_stats_get_column_count,
+	               static_cast<duckdb_v2_copy_to_bind_stats_info_handle>(args), &count);
+	return count;
+}
+
+auto CopyFunction::CopyToBindStatsInput::GetColumnStats(idx_t index) const -> Stats {
+	duckdb_v2_stats_handle stats = nullptr;
+	CheckedAPICall(duckdb_v2_copy_to_bind_stats_get_column_stats,
+	               static_cast<duckdb_v2_copy_to_bind_stats_info_handle>(args), index, &stats);
+	return detail::HandleFactory::Make<Stats>(stats);
+}
+
+auto CopyFunction::CopyToBindStatsInput::GetContext() -> Context & {
+	return context;
+}
+
 auto CopyFunction::PrepareRegistration() -> void {
 	// The callback table rides the C user_data slot so the trampolines can find
 	// it; the user's own data (SetUserData, moved out here) rides inside it.
@@ -7020,6 +7087,7 @@ auto CopyFunction::PrepareRegistration() -> void {
 	    copy_to_flush_callback, copy_to_finalize_callback, copy_to_statistics_callback, std::move(user_data)));
 	info->copy_to_file_size_callback = copy_to_file_size_callback;
 	info->copy_to_select_callback = copy_to_select_callback;
+	info->copy_to_bind_stats_callback = copy_to_bind_stats_callback;
 	duckdb_v2_opaque opaque {info.get(), detail::TypedDelete<CopyFunctionInfo>, detail::TypedEquals<CopyFunctionInfo>};
 	CheckedAPICall(duckdb_v2_copy_function_set_user_data, handle(), &opaque);
 	// The function owns the table now.
