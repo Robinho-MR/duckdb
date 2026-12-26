@@ -2471,4 +2471,135 @@ TEST_CASE("V2 table: stability property", "[capi_v2][table_function]") {
 	duckdb_v2_logical_type_destroy(&bigint);
 }
 
+namespace {
+
+void NoPartitionStatsCb(duckdb_v2_table_function_partition_stats_info_handle, duckdb_v2_context_handle,
+                        duckdb_v2_error_info_handle *) {
+}
+
+} // namespace
+
+TEST_CASE("V2 table: partition stats arguments", "[capi_v2][table_function]") {
+	EnvFixture fx;
+	auto function = MakeTable(fx.conn, "partition_stats_arguments");
+	REQUIRE(duckdb_v2_table_function_set_partition_stats_callback(function, NoPartitionStatsCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_partition_stats_callback(function, nullptr, nullptr) == DUCKDB_V2_ERROR_NONE);
+	TestDestroyTable(&function);
+
+	void *data = nullptr;
+	REQUIRE(duckdb_v2_table_function_set_partition_stats_callback(nullptr, NoPartitionStatsCb, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_table_function_partition_stats_get_user_data(nullptr, &data, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_table_function_partition_stats_get_bind_data(nullptr, &data, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_table_function_partition_stats_add_partition(nullptr, 10, true, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_table_function_partition_stats_set_partition_data(nullptr, &data, nullptr, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_value_handle file = nullptr;
+	REQUIRE(duckdb_v2_table_function_partition_stats_get_file(nullptr, &file, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_table_function_stats_get_partition_data(nullptr, &data, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_table_function_stats_set_min_max_exact(nullptr, true, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+}
+
+namespace {
+
+// partitioned_range(n): my_range, reported as one partition with data, whose column the stats callback describes
+std::atomic<idx_t> partition_data_destroyed {0};
+std::atomic<idx_t> partition_column_stats_calls {0};
+std::atomic<idx_t> whole_column_stats_calls {0};
+DUCKDB_V2_ERROR early_set_partition_data_rc = DUCKDB_V2_ERROR_NONE;
+DUCKDB_V2_ERROR get_file_rc = DUCKDB_V2_ERROR_NONE;
+DUCKDB_V2_ERROR whole_column_min_max_exact_rc = DUCKDB_V2_ERROR_NONE;
+
+void DestroyPartitionData(void *data) {
+	partition_data_destroyed++;
+	delete static_cast<int64_t *>(data);
+}
+
+void DataPartitionStatsCb(duckdb_v2_table_function_partition_stats_info_handle info, duckdb_v2_context_handle,
+                          duckdb_v2_error_info_handle *err) {
+	void *bind_ptr = nullptr;
+	if (duckdb_v2_table_function_partition_stats_get_bind_data(info, &bind_ptr, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto count = static_cast<RangeBind *>(bind_ptr)->count;
+	// data needs a partition to attach to, and is destroyed when it has none
+	duckdb_v2_error_info_handle early_err = nullptr;
+	early_set_partition_data_rc = duckdb_v2_table_function_partition_stats_set_partition_data(
+	    info, new int64_t(count), DestroyPartitionData, &early_err);
+	duckdb_v2_error_info_destroy(&early_err);
+	// a function that is not wrapped in a multi-file function is not asked about a file
+	duckdb_v2_value_handle file = nullptr;
+	duckdb_v2_error_info_handle file_err = nullptr;
+	get_file_rc = duckdb_v2_table_function_partition_stats_get_file(info, &file, &file_err);
+	duckdb_v2_error_info_destroy(&file_err);
+	if (duckdb_v2_table_function_partition_stats_add_partition(info, static_cast<idx_t>(count), true, err) !=
+	    DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_table_function_partition_stats_set_partition_data(info, new int64_t(count), DestroyPartitionData, err);
+}
+
+void DataColumnStatsCb(duckdb_v2_table_function_stats_info_handle info, duckdb_v2_context_handle,
+                       duckdb_v2_error_info_handle *err) {
+	void *data = nullptr;
+	if (duckdb_v2_table_function_stats_get_partition_data(info, &data, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	if (!data) {
+		whole_column_stats_calls++;
+		duckdb_v2_error_info_handle exact_err = nullptr;
+		whole_column_min_max_exact_rc = duckdb_v2_table_function_stats_set_min_max_exact(info, true, &exact_err);
+		duckdb_v2_error_info_destroy(&exact_err);
+		return;
+	}
+	partition_column_stats_calls++;
+	REQUIRE(*static_cast<int64_t *>(data) == 10);
+	duckdb_v2_stats_handle stats = nullptr;
+	if (duckdb_v2_table_function_stats_get_result_stats(info, &stats, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_stats_set_can_have_null(stats, false, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_table_function_stats_set_min_max_exact(info, true, err);
+}
+
+} // namespace
+
+TEST_CASE("V2 table: partition data reaches the stats callback", "[capi_v2][table_function]") {
+	EnvFixture fx;
+	auto bigint = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
+	auto function = MakeTable(fx.conn, "partitioned_range");
+	TableSigParam(SigOf(function), "n", bigint);
+	REQUIRE(duckdb_v2_table_function_set_bind_callback(function, RangeBindCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_init_global_callback(TestSourceOf(function), RangeInitGlobalCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_data_source_set_exec_callback(TestSourceOf(function), RangeExecCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_partition_stats_callback(function, DataPartitionStatsCb, nullptr) ==
+	        DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_table_function_set_stats_callback(function, DataColumnStatsCb, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(TestRegisterTable(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	TestDestroyTable(&function);
+	duckdb_v2_logical_type_destroy(&bigint);
+
+	partition_data_destroyed = 0;
+	partition_column_stats_calls = 0;
+	whole_column_stats_calls = 0;
+	REQUIRE(QueryI64(fx.conn, "SELECT max(i) FROM partitioned_range(10)") == 9);
+	REQUIRE(early_set_partition_data_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(get_file_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+	// the column of the partition is described by the stats callback, with the data of the partition
+	REQUIRE(partition_column_stats_calls > 0);
+	// only partitions have exact bounds
+	REQUIRE(whole_column_stats_calls > 0);
+	REQUIRE(whole_column_min_max_exact_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
+	// the data is destroyed, also the one that had no partition
+	REQUIRE(partition_data_destroyed > 1);
+}
+
 } // namespace test_capi_v2

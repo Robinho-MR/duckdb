@@ -8,6 +8,10 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -977,4 +981,375 @@ TEST_CASE("Stable C++API: table function blocks its scan on tasks", "[cpp_api]")
 		// an exception a task throws fails the query
 		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM cpp_tasks(3, 2)").Drain(), Catch::Contains("the task threw"));
 	}
+}
+
+namespace {
+
+// cpp_partitioned(n): cpp_hint's rows, reported as partitions of 5 rows each
+std::atomic<idx_t> partitioned_exec_calls {0};
+std::atomic<idx_t> partition_stats_calls {0};
+
+void PartitionedExec(TableFunction::ExecInput &input) {
+	partitioned_exec_calls++;
+	HintExec(input);
+}
+
+void ReportPartitions(TableFunction::PartitionStatsInput &input, bool is_exact) {
+	partition_stats_calls++;
+	auto remaining = static_cast<idx_t>(input.GetBindData<HintBind>().count);
+	while (remaining > 0) {
+		const auto rows = std::min<idx_t>(remaining, 5);
+		input.AddPartition(rows, is_exact);
+		remaining -= rows;
+	}
+}
+
+void ExactPartitions(TableFunction::PartitionStatsInput &input) {
+	ReportPartitions(input, true);
+}
+
+void EstimatedPartitions(TableFunction::PartitionStatsInput &input) {
+	ReportPartitions(input, false);
+}
+
+void FailingPartitions(TableFunction::PartitionStatsInput &) {
+	throw InvalidInputException("cannot count the partitions");
+}
+
+// Accepts every predicate, which it then ignores: only the rows it produces matter to the test
+void AcceptAllFilters(TableFunction::FilterPushdownInput &input) {
+	for (idx_t i = 0; i < input.GetFilterCount(); i++) {
+		input.Accept(i);
+	}
+}
+
+void RegisterPartitioned(Connection &conn, const std::string &name, TableFunction::PartitionStatsCallback callback,
+                         TableFunction::FilterPushdownCallback filter_pushdown = nullptr) {
+	auto &factory = conn.GetFactory();
+	auto function = TableFunction::Create(factory);
+	function.SetName(name);
+	function.GetSignature().AddParameter("n", factory.ParseType("BIGINT"));
+	function.SetBindCallback(HintBindFunction)
+	    .SetInitGlobalCallback(HintInitGlobal)
+	    .SetExecCallback(PartitionedExec)
+	    .SetPartitionStatsCallback(callback);
+	if (filter_pushdown) {
+		function.SetFilterPushdownCallback(filter_pushdown);
+	}
+	conn.Register(function);
+}
+
+void LinesPartitions(TableFunction::PartitionStatsInput &input) {
+	partition_stats_calls++;
+	input.AddPartition(input.GetBindData<LinesBind>().lines.size());
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: table function partition stats answer count(*)", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterPartitioned(conn, "cpp_partitioned", ExactPartitions);
+	RegisterPartitioned(conn, "cpp_partitioned_estimate", EstimatedPartitions);
+	RegisterPartitioned(conn, "cpp_partitioned_fails", FailingPartitions);
+	RegisterPartitioned(conn, "cpp_partitioned_filtered", ExactPartitions, AcceptAllFilters);
+
+	auto count = [&](const std::string &sql) {
+		partitioned_exec_calls = 0;
+		partition_stats_calls = 0;
+		return CollectBigints(conn.Execute(sql));
+	};
+
+	// Exact counts answer count(*) without a scan
+	REQUIRE(count("SELECT count(*) FROM cpp_partitioned(12)") == std::vector<int64_t> {12});
+	REQUIRE(partition_stats_calls > 0);
+	REQUIRE(partitioned_exec_calls == 0);
+	// No partitions tell the optimizer nothing
+	REQUIRE(count("SELECT count(*) FROM cpp_partitioned(0)") == std::vector<int64_t> {0});
+	REQUIRE(partitioned_exec_calls > 0);
+
+	// A filter or a sample the engine applies needs the rows
+	REQUIRE(count("SELECT count(*) FROM cpp_partitioned(12) WHERE i < 4") == std::vector<int64_t> {4});
+	REQUIRE(partitioned_exec_calls > 0);
+	REQUIRE(count("SELECT count(i) FROM cpp_partitioned(12)") == std::vector<int64_t> {12});
+	REQUIRE(partitioned_exec_calls > 0);
+
+	// Estimates do not answer a query
+	REQUIRE(count("SELECT count(*) FROM cpp_partitioned_estimate(12)") == std::vector<int64_t> {12});
+	REQUIRE(partitioned_exec_calls > 0);
+
+	// Not asked once the function applies a predicate itself: the counts would not account for it
+	REQUIRE(count("SELECT count(*) FROM cpp_partitioned_filtered(12) WHERE i < 4") == std::vector<int64_t> {12});
+	REQUIRE(partition_stats_calls == 0);
+	REQUIRE(partitioned_exec_calls > 0);
+	REQUIRE(count("SELECT count(*) FROM cpp_partitioned_filtered(12)") == std::vector<int64_t> {12});
+	REQUIRE(partitioned_exec_calls == 0);
+
+	// The errors of the callback fail the query
+	REQUIRE_THROWS_WITH(conn.Execute("SELECT count(*) FROM cpp_partitioned_fails(3)").Drain(),
+	                    Catch::Contains("cannot count the partitions"));
+	REQUIRE(count("SELECT i FROM cpp_partitioned_fails(2) ORDER BY i") == std::vector<int64_t> {0, 1});
+}
+
+TEST_CASE("Stable C++API: multi-file function uses the partition stats of a single file", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	const auto directory = std::filesystem::temp_directory_path() / "cpp_api_partition_stats";
+	std::filesystem::create_directories(directory);
+	const auto first = (directory / "a.lines").string();
+	const auto second = (directory / "b.lines").string();
+	std::ofstream(first) << "x is a long line\ny is a long line\nz is a long line\n";
+	std::ofstream(second) << "p is a long line\nq is a long line\n";
+
+	auto single = TableFunction::Create(factory);
+	single.SetName("cpp_lines_partitions");
+	single.GetSignature().AddParameter("file", factory.CreateType(LogicalTypeId::ANY));
+	single.SetBindCallback(LinesBindFunction)
+	    .SetInitGlobalCallback(LinesInitGlobal)
+	    .SetExecCallback(LinesExec)
+	    .SetProjectionPushdown(true)
+	    .SetPartitionStatsCallback(LinesPartitions);
+	conn.Register(single);
+
+	auto multi = MultiFileFunction::Create(factory);
+	multi.SetName("cpp_read_lines_partitions")
+	    .SetSingleFileFunction("cpp_lines_partitions")
+	    .SetReaderType("Lines")
+	    .SetFileExtension("lines");
+	conn.Register(multi);
+
+	auto count = [&](const std::string &files) {
+		lines_exec_calls = 0;
+		partition_stats_calls = 0;
+		return CollectBigints(conn.Execute("SELECT count(*) FROM cpp_read_lines_partitions(" + files + ")"));
+	};
+
+	REQUIRE(count("'" + first + "'") == std::vector<int64_t> {3});
+	REQUIRE(partition_stats_calls > 0);
+	REQUIRE(lines_exec_calls == 0);
+
+	// A scan of several files reads them
+	REQUIRE(count("['" + first + "', '" + second + "']") == std::vector<int64_t> {5});
+	REQUIRE(lines_exec_calls > 0);
+
+	std::filesystem::remove_all(directory);
+}
+
+namespace {
+
+// cpp_kv_file(file): a file of comma-separated BIGINT columns, named by its first line. Its bind keeps the bounds of
+// the columns in kv_cache, which its partition stats callback describes the files of a scan from without reading them
+struct KvSummary {
+	std::vector<std::string> names;
+	idx_t rows = 0;
+	std::vector<int64_t> min;
+	std::vector<int64_t> max;
+};
+struct KvBind {
+	std::vector<std::string> names;
+	std::vector<std::vector<int64_t>> rows;
+};
+using KvPartition = std::shared_ptr<const KvSummary>;
+
+std::mutex kv_cache_lock;
+std::map<std::string, KvPartition> kv_cache;
+std::atomic<idx_t> kv_exec_calls {0};
+
+std::vector<std::string> SplitKv(const std::string &line) {
+	std::vector<std::string> result;
+	std::stringstream stream(line);
+	std::string part;
+	while (std::getline(stream, part, ',')) {
+		result.push_back(part);
+	}
+	return result;
+}
+
+void KvBindFunction(TableFunction::BindInput &input) {
+	auto path = GetFilePath(input.GetConstantArgument(0));
+	std::ifstream file(path);
+	std::string line;
+	KvBind bind;
+	std::getline(file, line);
+	bind.names = SplitKv(line);
+	auto summary = std::make_shared<KvSummary>();
+	summary->names = bind.names;
+	summary->min.assign(bind.names.size(), std::numeric_limits<int64_t>::max());
+	summary->max.assign(bind.names.size(), std::numeric_limits<int64_t>::min());
+	while (std::getline(file, line)) {
+		std::vector<int64_t> row;
+		for (auto &part : SplitKv(line)) {
+			int64_t value = std::stoll(part);
+			summary->min[row.size()] = std::min(summary->min[row.size()], value);
+			summary->max[row.size()] = std::max(summary->max[row.size()], value);
+			row.push_back(value);
+		}
+		bind.rows.push_back(std::move(row));
+	}
+	summary->rows = bind.rows.size();
+	for (auto &name : bind.names) {
+		input.AddResultColumn(name, input.GetContext().GetFactory().ParseType("BIGINT"));
+	}
+	{
+		std::lock_guard<std::mutex> guard(kv_cache_lock);
+		kv_cache[path] = std::move(summary);
+	}
+	input.SetBindData<KvBind>(std::move(bind));
+}
+
+void KvExec(TableFunction::ExecInput &input) {
+	auto &bind = input.GetBindData<KvBind>();
+	auto &global = input.GetGlobalState<LinesGlobal>();
+	kv_exec_calls++;
+	auto chunk = input.GetOutputChunk();
+	const auto start = global.position.fetch_add(chunk.GetCapacity());
+	if (start >= bind.rows.size()) {
+		return;
+	}
+	const auto count = std::min<idx_t>(bind.rows.size() - start, chunk.GetCapacity());
+	for (idx_t v = 0; v < input.GetColumnCount(); v++) {
+		auto vector = chunk.GetVector(v);
+		vector.SetSize(count);
+		const auto column = input.GetColumnIndex(v);
+		if (TableFunction::IsVirtualColumn(column)) {
+			continue;
+		}
+		auto *data = vector.GetDataMutable<int64_t>();
+		for (idx_t row = 0; row < count; row++) {
+			data[row] = bind.rows[start + row][column];
+		}
+	}
+}
+
+// Describes a file from kv_cache: a file that is not in it is not described
+void KvPartitionStats(TableFunction::PartitionStatsInput &input) {
+	auto path = GetFilePath(input.GetFile());
+	KvPartition summary;
+	{
+		std::lock_guard<std::mutex> guard(kv_cache_lock);
+		auto entry = kv_cache.find(path);
+		if (entry == kv_cache.end()) {
+			return;
+		}
+		summary = entry->second;
+	}
+	input.AddPartition(summary->rows);
+	input.SetPartitionData<KvPartition>(std::move(summary));
+}
+
+// The bounds of a column of a partition, when the file has the column of the bind data at that position
+void KvStats(TableFunction::StatsInput &input) {
+	auto partition = input.GetPartitionData<KvPartition>();
+	if (!partition) {
+		return;
+	}
+	auto &summary = **partition;
+	auto column = input.GetColumnIndex();
+	auto &names = input.GetBindData<KvBind>().names;
+	if (column >= summary.names.size() || column >= names.size() || summary.names[column] != names[column] ||
+	    summary.rows == 0) {
+		return;
+	}
+	auto &factory = input.GetContext().GetFactory();
+	std::vector<std::pair<std::string, Value>> fields;
+	fields.emplace_back("min", Value::Create(factory, summary.min[column]));
+	fields.emplace_back("max", Value::Create(factory, summary.max[column]));
+	fields.emplace_back("has_null", Value::Create(factory, false));
+	input.GetResultStats().SetValue(Value::CreateStruct(factory, fields));
+	input.SetMinMaxExact(true);
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: multi-file function aggregates the partition stats of its files", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+
+	const auto directory = std::filesystem::temp_directory_path() / "cpp_api_file_partition_stats";
+	std::filesystem::remove_all(directory);
+	std::filesystem::create_directories(directory / "x=7");
+	std::filesystem::create_directories(directory / "x=8");
+	const auto a = (directory / "a.kv").string();
+	const auto b = (directory / "b.kv").string();
+	const auto swapped = (directory / "swapped.kv").string();
+	const auto hive = (directory / "x=7" / "h.kv").string();
+	const auto hive2 = (directory / "x=8" / "g.kv").string();
+	std::ofstream(a) << "x,y\n1,100\n2,200\n3,300\n";
+	std::ofstream(b) << "x,y\n10,1000\n20,2000\n";
+	std::ofstream(swapped) << "y,x\n5,50\n";
+	std::ofstream(hive) << "x,y\n1,1\n";
+	std::ofstream(hive2) << "x,y\n2,2\n";
+
+	auto single = TableFunction::Create(factory);
+	single.SetName("cpp_kv_file");
+	single.GetSignature().AddParameter("file", factory.CreateType(LogicalTypeId::ANY));
+	single.SetBindCallback(KvBindFunction)
+	    .SetInitGlobalCallback(LinesInitGlobal)
+	    .SetExecCallback(KvExec)
+	    .SetProjectionPushdown(true)
+	    .SetPartitionStatsCallback(KvPartitionStats)
+	    .SetStatsCallback(KvStats);
+	conn.Register(single);
+	auto multi = MultiFileFunction::Create(factory);
+	multi.SetName("cpp_read_kv").SetSingleFileFunction("cpp_kv_file").SetReaderType("KV").SetFileExtension("kv");
+	conn.Register(multi);
+
+	auto run = [&](const std::string &select, const std::string &files, const std::string &options = "") {
+		kv_exec_calls = 0;
+		auto result = conn.Execute("SELECT " + select + " FROM cpp_read_kv(" + files + options + ")");
+		// the BIGINT cells of the result, row by row
+		std::vector<int64_t> values;
+		while (auto chunk = result.FetchChunk()) {
+			for (idx_t row = 0; row < chunk.GetRowCount(); row++) {
+				for (idx_t column = 0; column < chunk.GetVectorCount(); column++) {
+					auto view = chunk.GetVector(column).GetView();
+					REQUIRE(view.IsValid(row));
+					values.push_back(view.Data<int64_t>()[view.SelAt(row)]);
+				}
+			}
+		}
+		return values;
+	};
+	const auto both = "['" + a + "', '" + b + "']";
+
+	// a single file is described from its bind data, without a scan
+	REQUIRE(run("min(x), max(y), count(*)", "'" + a + "'") == std::vector<int64_t> {1, 300, 3});
+	REQUIRE(kv_exec_calls == 0);
+
+	// several files the function holds the bounds of: the files are not read
+	REQUIRE(run("count(*)", both) == std::vector<int64_t> {5});
+	REQUIRE(run("min(x), max(x), min(y), max(y), count(*)", both) == std::vector<int64_t> {1, 20, 100, 2000, 5});
+	REQUIRE(kv_exec_calls == 0);
+
+	// a file the function cannot describe without reading it leaves the scan undescribed
+	{
+		std::lock_guard<std::mutex> guard(kv_cache_lock);
+		kv_cache.erase(b);
+	}
+	auto bind_count = run("count(*)", both);
+	REQUIRE(bind_count == std::vector<int64_t> {5});
+	// the binds of that scan described b again
+	REQUIRE(kv_exec_calls > 0);
+
+	// a file whose columns are at other positions: its bounds do not describe the columns of the scan
+	run("count(*)", "['" + a + "', '" + swapped + "']");
+	REQUIRE(run("min(x), max(x), count(*)", "['" + a + "', '" + swapped + "']") == std::vector<int64_t> {1, 50, 4});
+	REQUIRE(kv_exec_calls > 0);
+
+	// union_by_name: the row counts answer count(*), the columns are read
+	REQUIRE(run("count(*)", "['" + a + "', '" + swapped + "']", ", union_by_name=true") == std::vector<int64_t> {4});
+	REQUIRE(kv_exec_calls == 0);
+	REQUIRE(run("min(x), max(x)", "['" + a + "', '" + swapped + "']", ", union_by_name=true") ==
+	        std::vector<int64_t> {1, 50});
+	REQUIRE(kv_exec_calls > 0);
+
+	// a hive partition overrides the column of the file: its bounds are not those of the column
+	const auto hive_files = "['" + hive + "', '" + hive2 + "']";
+	REQUIRE(run("count(*)", hive_files, ", hive_partitioning=true") == std::vector<int64_t> {2});
+	REQUIRE(run("min(x), max(x)", hive_files, ", hive_partitioning=true") == std::vector<int64_t> {7, 8});
+
+	std::filesystem::remove_all(directory);
 }

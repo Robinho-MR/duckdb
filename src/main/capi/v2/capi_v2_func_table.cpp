@@ -8,6 +8,10 @@
 #include "duckdb/common/multi_file/base_file_reader.hpp"
 #include "duckdb/common/multi_file/multi_file_data.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
+#include "duckdb/common/mutex.hpp"
+#include "duckdb/common/open_file_info.hpp"
+#include "duckdb/common/unordered_map.hpp"
+#include "duckdb/function/partition_stats.hpp"
 #include "duckdb/main/capi/capi_function_signature.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -97,8 +101,12 @@ public:
 	void *in_user_data = nullptr;
 	void *in_bind_data = nullptr;
 	idx_t in_column_index = 0;
+	//! The data the partition stats callback attached to the partition asked about, null for the whole call
+	void *in_partition_data = nullptr;
 
 	CV2Stats result_stats;
+	//! Whether the bounds of the partition are values it holds, rather than bounds around them
+	bool out_min_max_exact = false;
 };
 
 static auto Convert(duckdb_v2_table_function_stats_info_handle info) -> CV2TableStatsInfo * {
@@ -129,6 +137,7 @@ public:
 	duckdb_v2_table_function_get_bind_info_callback_fn get_bind_info_cb = nullptr;
 	duckdb_v2_table_function_to_string_callback_fn to_string_cb = nullptr;
 	duckdb_v2_table_function_partitioning_callback_fn partitioning_cb = nullptr;
+	duckdb_v2_table_function_partition_stats_callback_fn partition_stats_cb = nullptr;
 	shared_ptr<CV2UserData> user_data = nullptr;
 	//! Whether the function can produce the file_row_number virtual column
 	bool file_row_number = false;
@@ -636,6 +645,155 @@ static auto CV2TableFilterPushdown(ClientContext &context, LogicalGet &get,
 	filters = std::move(remaining);
 }
 
+class CV2TablePartitionStatsInfo {
+public:
+	void *in_user_data = nullptr;
+	void *in_bind_data = nullptr;
+	//! The file the call describes, for a function wrapped in a multi-file function
+	optional_ptr<const OpenFileInfo> in_file;
+	//! Whether the callback asked which file the call describes
+	bool file_requested = false;
+
+	vector<PartitionStatistics> out_partitions;
+	//! The data attached to each partition, at the same position as the partition
+	vector<shared_ptr<CV2UserData>> out_partition_data;
+};
+
+static auto Convert(duckdb_v2_table_function_partition_stats_info_handle info) -> CV2TablePartitionStatsInfo * {
+	return reinterpret_cast<CV2TablePartitionStatsInfo *>(info);
+}
+static auto Convert(CV2TablePartitionStatsInfo *info) -> duckdb_v2_table_function_partition_stats_info_handle {
+	return reinterpret_cast<duckdb_v2_table_function_partition_stats_info_handle>(info);
+}
+
+//! The statistics of the columns of a partition the partition stats callback attached data to, asked from the stats
+//! callback with that data. Holds the bind data and the user data, so it may outlive the call it describes.
+class CV2PartitionRowGroup final : public PartitionRowGroup {
+public:
+	CV2PartitionRowGroup(ClientContext &context_p, const CV2TableFunctionInfo &info_p,
+	                     shared_ptr<CV2UserData> bind_data_p, vector<LogicalType> column_types_p,
+	                     shared_ptr<CV2UserData> partition_data_p)
+	    : context(context_p), info(info_p), user_data(info_p.user_data), bind_data(std::move(bind_data_p)),
+	      column_types(std::move(column_types_p)), partition_data(std::move(partition_data_p)) {
+	}
+
+	unique_ptr<BaseStatistics> GetColumnStatistics(const StorageIndex &storage_index) override {
+		auto column = GetColumn(storage_index.GetPrimaryIndex());
+		if (!column || !column->stats) {
+			return nullptr;
+		}
+		auto result = column->stats->ToUnique();
+		if (storage_index.IsPushdownExtract() && result->GetType().IsNested()) {
+			return result->PushdownExtract(storage_index.GetChildIndex(0));
+		}
+		return result;
+	}
+
+	bool MinMaxIsExact(const StorageIndex &storage_index) override {
+		if (storage_index.IsPushdownExtract()) {
+			// the callback only says whether the bounds of the whole column are exact
+			return false;
+		}
+		auto column = GetColumn(storage_index.GetPrimaryIndex());
+		return column && column->stats && column->min_max_exact;
+	}
+
+	bool HasPendingWrites() override {
+		return false;
+	}
+
+private:
+	struct ColumnStats {
+		unique_ptr<BaseStatistics> stats;
+		bool min_max_exact = false;
+	};
+
+	//! The statistics of a declared column, asked from the stats callback once
+	optional_ptr<ColumnStats> GetColumn(idx_t column_index);
+
+	ClientContext &context;
+	const CV2TableFunctionInfo &info;
+	shared_ptr<CV2UserData> user_data;
+	shared_ptr<CV2UserData> bind_data;
+	vector<LogicalType> column_types;
+	shared_ptr<CV2UserData> partition_data;
+	mutex lock;
+	unordered_map<idx_t, unique_ptr<ColumnStats>> columns;
+};
+
+auto CV2PartitionRowGroup::GetColumn(idx_t column_index) -> optional_ptr<ColumnStats> {
+	if (column_index >= column_types.size()) {
+		return nullptr;
+	}
+	lock_guard<mutex> guard(lock);
+	auto entry = columns.find(column_index);
+	if (entry != columns.end()) {
+		return entry->second.get();
+	}
+	auto result = make_uniq<ColumnStats>();
+	auto stats = BaseStatistics::CreateUnknown(column_types[column_index]);
+	CV2TableStatsInfo args(stats);
+	args.in_user_data = user_data ? user_data->GetData() : nullptr;
+	args.in_bind_data = bind_data ? bind_data->GetData() : nullptr;
+	args.in_column_index = column_index;
+	args.in_partition_data = partition_data->GetData();
+
+	CV2ErrorInfo err = {};
+	auto err_ptr = Convert(&err);
+	CV2CallbackContext callback_context(context);
+	info.stats_cb(Convert(&args), Convert(&callback_context), &err_ptr);
+	if (err.HasError()) {
+		err.ThrowAsException();
+	}
+	result->stats = stats.ToUnique();
+	result->min_max_exact = args.out_min_max_exact;
+	auto &column = *result;
+	columns.emplace(column_index, std::move(result));
+	return column;
+}
+
+static auto CV2TableGetPartitionStats(ClientContext &context, GetPartitionStatsInput &input)
+    -> vector<PartitionStatistics> {
+	if (!input.bind_data) {
+		return {};
+	}
+	const auto &bind_data = input.bind_data->Cast<CV2TableFunctionData>();
+	// The engine no longer sees the predicates the scan applies itself, so it cannot count what the scan produces
+	if (bind_data.accepted_filters) {
+		return {};
+	}
+	const auto &info = *bind_data.info;
+
+	CV2TablePartitionStatsInfo args;
+	args.in_user_data = info.user_data ? info.user_data->GetData() : nullptr;
+	args.in_bind_data = bind_data.handle ? bind_data.handle->GetData() : nullptr;
+	args.in_file = input.file;
+
+	CV2ErrorInfo err = {};
+	auto err_ptr = Convert(&err);
+	CV2CallbackContext callback_context(context);
+	info.partition_stats_cb(Convert(&args), Convert(&callback_context), &err_ptr);
+
+	if (err.HasError()) {
+		err.ThrowAsException();
+	}
+	if (!input.file_is_bound && !args.file_requested) {
+		// the callback described the file of the bind data, not the one asked about
+		return {};
+	}
+
+	if (info.stats_cb) {
+		// the stats callback describes the columns of the partitions that carry data
+		for (idx_t i = 0; i < args.out_partitions.size(); i++) {
+			if (args.out_partition_data[i]) {
+				args.out_partitions[i].partition_row_group = make_shared_ptr<CV2PartitionRowGroup>(
+				    context, info, bind_data.handle, bind_data.column_types, std::move(args.out_partition_data[i]));
+			}
+		}
+	}
+	return std::move(args.out_partitions);
+}
+
 //! Runs at plan time and must be deterministic: the optimizer may call it for a plan shape it later discards.
 static auto CV2TableGetPartitionInfo(ClientContext &context, TableFunctionPartitionInput &input) -> TablePartitionInfo {
 	const auto &bind_data = input.bind_data->Cast<CV2TableFunctionData>();
@@ -805,6 +963,9 @@ private:
 		} else if (info.scan.empty_column) {
 			function.get_virtual_columns = CV2TableGetVirtualColumns<false, true>;
 		}
+		if (info.partition_stats_cb) {
+			function.get_partition_stats = CV2TableGetPartitionStats;
+		}
 
 		// a function registered through the C API makes no stability promise unless one was declared
 		function.stability = stability;
@@ -838,6 +999,7 @@ private:
 		reject(info.scan.filter_pushdown_cb, "a filter pushdown callback");
 		reject(info.source.partition_data_cb, "a partition data callback");
 		reject(info.partitioning_cb, "a partitioning callback");
+		reject(info.partition_stats_cb, "a partition stats callback");
 		reject(info.source.claim_batch_cb, "a claim batch callback");
 		reject(info.scan.projection_pushdown, "projection pushdown");
 		reject(info.file_row_number || info.scan.empty_column, "virtual columns");
@@ -957,6 +1119,9 @@ public:
 			if (single_file.function_info->Cast<CV2TableFunctionInfo>().source.claim_batch_cb) {
 				settings.claim_batch = CV2DataSourceClaimBatch;
 			}
+			// a partition stats callback is told which file it describes, and reports none for a file it cannot
+			settings.partition_stats_per_file =
+			    single_file.function_info->Cast<CV2TableFunctionInfo>().partition_stats_cb != nullptr;
 		}
 		auto function = TableFunctionMultiFileWrapper::CreateFunctionSet(std::move(single_file), name, settings);
 		return function;
@@ -1194,6 +1359,26 @@ DUCKDB_V2_ERROR duckdb_v2_table_function_stats_get_result_stats(duckdb_v2_table_
 	DUCKDB_CHECK_ARG(info);
 	DUCKDB_CHECK_ARG(stats);
 	return WithErrorHandler(err, [&]() { *stats = Convert(&Convert(info)->result_stats); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_stats_get_partition_data(duckdb_v2_table_function_stats_info_handle info,
+                                                                  void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_partition_data; });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_table_function_stats_set_min_max_exact(duckdb_v2_table_function_stats_info_handle info,
+                                                                 bool exact, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() {
+		auto &args = *Convert(info);
+		if (!args.in_partition_data) {
+			throw duckdb::InvalidInputException("duckdb_v2_table_function_stats_set_min_max_exact: the statistics do "
+			                                    "not describe a partition");
+		}
+		args.out_min_max_exact = exact;
+	});
 }
 
 DUCKDB_V2_ERROR duckdb_v2_table_function_bind_get_input_column_count(duckdb_v2_table_function_bind_info_handle info,
@@ -1599,6 +1784,90 @@ DUCKDB_V2_ERROR duckdb_v2_table_function_to_string_set(duckdb_v2_table_function_
 		}
 		Convert(info)->out_entries[duckdb::string(Convert(key, key_length))] =
 		    duckdb::string(Convert(value, value_length));
+	});
+}
+
+//----------------------------------------------------------------------------------------------------------------------
+// Partition stats
+//----------------------------------------------------------------------------------------------------------------------
+
+DUCKDB_V2_ERROR
+duckdb_v2_table_function_set_partition_stats_callback(duckdb_v2_table_function_handle function,
+                                                      duckdb_v2_table_function_partition_stats_callback_fn callback,
+                                                      duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() { Convert(function)->info.partition_stats_cb = callback; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_table_function_partition_stats_get_user_data(duckdb_v2_table_function_partition_stats_info_handle info,
+                                                       void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_user_data; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_table_function_partition_stats_get_bind_data(duckdb_v2_table_function_partition_stats_info_handle info,
+                                                       void **data, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	return WithErrorHandler(err, [&]() { *data = Convert(info)->in_bind_data; });
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_table_function_partition_stats_add_partition(duckdb_v2_table_function_partition_stats_info_handle info,
+                                                       idx_t row_count, bool is_exact,
+                                                       duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	return WithErrorHandler(err, [&]() {
+		duckdb::PartitionStatistics partition;
+		partition.count = row_count;
+		partition.count_type = is_exact ? duckdb::CountType::COUNT_EXACT : duckdb::CountType::COUNT_APPROXIMATE;
+		auto &args = *Convert(info);
+		idx_t row_start = 0;
+		if (!args.out_partitions.empty()) {
+			auto &last = args.out_partitions.back();
+			row_start = last.row_start.GetIndex() + last.count;
+		}
+		partition.row_start = row_start;
+		args.out_partitions.push_back(std::move(partition));
+		args.out_partition_data.emplace_back();
+	});
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_table_function_partition_stats_set_partition_data(duckdb_v2_table_function_partition_stats_info_handle info,
+                                                            void *data, duckdb_v2_opaque_destroy_fn destroy,
+                                                            duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(data);
+	// owned from the start, so that it is destroyed when the call fails
+	auto owned = duckdb::make_shared_ptr<CV2UserData>(data, destroy);
+	return WithErrorHandler(err, [&]() {
+		auto &args = *Convert(info);
+		if (args.out_partitions.empty()) {
+			throw duckdb::InvalidInputException(
+			    "duckdb_v2_table_function_partition_stats_set_partition_data: no partition was added yet");
+		}
+		args.out_partition_data.back() = std::move(owned);
+	});
+}
+
+DUCKDB_V2_ERROR
+duckdb_v2_table_function_partition_stats_get_file(duckdb_v2_table_function_partition_stats_info_handle info,
+                                                  duckdb_v2_value_handle *file, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(file);
+	*file = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &args = *Convert(info);
+		if (!args.in_file) {
+			throw duckdb::InvalidInputException("duckdb_v2_table_function_partition_stats_get_file: the call does not "
+			                                    "describe a file of a multi-file function");
+		}
+		*file = Convert(new duckdb::Value(args.in_file->ToValue()));
+		args.file_requested = true;
 	});
 }
 

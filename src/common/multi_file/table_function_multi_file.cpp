@@ -5,6 +5,7 @@
 #include <algorithm>
 
 #include "duckdb/common/bind_helpers.hpp"
+#include "duckdb/common/multi_file/table_function_query_filter.hpp"
 
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/function/function_set.hpp"
@@ -922,24 +923,96 @@ static void TableFunctionMultiFileGetMetrics(TableFunctionGetMetricsInput &input
 	input.operator_metrics.total_row_groups_to_scan = scan_state.collected_total;
 }
 
+//! Whether the rows the scan reads from a file are not all of the rows of the file
+static bool FileHasDeletes(const OpenFileInfo &file) {
+	bool has_deletes = false;
+	if (file.extended_info) {
+		file.extended_info->TryGetOption("has_deletes", has_deletes);
+	}
+	// the filter query of a file decides which of its rows are scanned
+	return has_deletes || TableFunctionQueryFilter::HasFilterQuery(file);
+}
+
 vector<PartitionStatistics> TableFunctionMultiFileWrapper::GetPartitionStats(ClientContext &context,
                                                                              GetPartitionStatsInput &input) {
 	vector<PartitionStatistics> result;
 	auto &bind_data = input.bind_data->Cast<MultiFileBindData>();
-	if (bind_data.file_list->GetExpandResult() != FileExpandResult::SINGLE_FILE ||
-	    bind_data.union_readers.size() != 1) {
-		return result;
-	}
-	auto &file = bind_data.union_readers[0]->Cast<TableFunctionUnionData>();
 	DynamicCastCheck<TableFunctionMultiFileWrapper>(bind_data.interface.get());
 	auto &wrapper = static_cast<const TableFunctionMultiFileWrapper &>(*bind_data.interface);
 	auto &function = wrapper.function;
-	if (!function.get_partition_stats || !file.bind_data) {
+	if (!function.get_partition_stats) {
 		return result;
 	}
 	BoundTableFunction bound_function(function);
-	GetPartitionStatsInput file_input(bound_function, file.bind_data.get());
-	return function.get_partition_stats(context, file_input);
+	const auto expand_result = bind_data.file_list->GetExpandResult();
+	if (expand_result == FileExpandResult::SINGLE_FILE && bind_data.union_readers.size() == 1) {
+		auto &file = bind_data.union_readers[0]->Cast<TableFunctionUnionData>();
+		if (!file.bind_data || FileHasDeletes(file.file)) {
+			return result;
+		}
+		GetPartitionStatsInput file_input(bound_function, file.bind_data.get());
+		file_input.file = file.file;
+		result = function.get_partition_stats(context, file_input);
+		// the column statistics describe the columns of the file, which are those of the scan only when they map one
+		// to one
+		if (!bind_data.HasIdentityMapping(
+		        MultiFileColumnDefinition::ColumnsFromNamesAndTypes(StringsToIdentifiers(file.names), file.types))) {
+			for (auto &partition : result) {
+				partition.partition_row_group.reset();
+			}
+		}
+		return result;
+	}
+	if (expand_result != FileExpandResult::MULTIPLE_FILES || !wrapper.settings.partition_stats_per_file) {
+		return result;
+	}
+	// the function is asked about every file with the bind data of the file bound for the schema
+	optional_ptr<const FunctionData> schema_bind_data;
+	vector<MultiFileColumnDefinition> schema_columns;
+	if (!bind_data.union_readers.empty()) {
+		auto &file = bind_data.union_readers[0]->Cast<TableFunctionUnionData>();
+		schema_bind_data = file.bind_data.get();
+		schema_columns =
+		    MultiFileColumnDefinition::ColumnsFromNamesAndTypes(StringsToIdentifiers(file.names), file.types);
+	} else if (bind_data.initial_reader) {
+		auto &reader = bind_data.initial_reader->Cast<TableFunctionFileReader>();
+		schema_bind_data = reader.bind_data.get();
+		schema_columns = MultiFileColumnDefinition::ColumnsFromNamesAndTypes(reader.names, reader.types);
+	}
+	if (!schema_bind_data) {
+		return result;
+	}
+	// the column statistics of a file describe its columns by position: they can describe the scan only when its
+	// columns are those of the schema file, which the function checks the file against, and come from the files
+	const bool keep_column_stats =
+	    !bind_data.file_options.union_by_name && bind_data.file_options.bound_schema.empty() &&
+	    bind_data.reader_bind.hive_partitioning_indexes.empty() && bind_data.HasIdentityMapping(schema_columns);
+	idx_t row_start = 0;
+	for (auto &file : bind_data.file_list->Files()) {
+		if (FileHasDeletes(file)) {
+			return vector<PartitionStatistics>();
+		}
+		GetPartitionStatsInput file_input(bound_function, schema_bind_data);
+		file_input.file = file;
+		file_input.file_is_bound = false;
+		auto file_partitions = function.get_partition_stats(context, file_input);
+		if (file_partitions.empty()) {
+			// a file the function cannot describe leaves the scan undescribed
+			return vector<PartitionStatistics>();
+		}
+		for (auto &partition : file_partitions) {
+			partition.row_start = row_start + (partition.row_start.IsValid() ? partition.row_start.GetIndex() : 0);
+			if (!keep_column_stats) {
+				partition.partition_row_group.reset();
+			}
+		}
+		auto &last = file_partitions.back();
+		row_start = last.row_start.GetIndex() + last.count;
+		for (auto &partition : file_partitions) {
+			result.push_back(std::move(partition));
+		}
+	}
+	return result;
 }
 
 TableFunction TableFunctionMultiFileWrapper::CreateFunction(TableFunction single_file_function, Identifier name,

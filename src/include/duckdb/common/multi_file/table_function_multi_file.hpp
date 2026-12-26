@@ -222,6 +222,10 @@ struct TableFunctionMultiFileSettings {
 	bool reports_bytes_scanned = false;
 	//! Whether the function only produces the rows that TableFunctionFileInitInput::deletion_filter selects
 	bool supports_deletion_filter = false;
+	//! Whether get_partition_stats of the function can describe a file it did not bind: a scan of several files then
+	//! asks it about every file (GetPartitionStatsInput::file), with the bind data of the file bound for the schema.
+	//! It must not read such a file, and reports no partitions when it cannot describe it from what it holds already
+	bool partition_stats_per_file = false;
 };
 
 //! The function info of a multi-file wrapper - holds the single-file function that is wrapped
