@@ -53,8 +53,15 @@ void Binder::BindUpdateSet(TableIndex proj_index, unique_ptr<LogicalOperator> &r
 			                      candidates);
 		}
 		auto &column = table.GetColumn(colname);
-		if (column.Generated()) {
+		auto value_source = table.GetColumnValueSource(column.Logical());
+		if (column.Generated() || value_source == ColumnValueSource::REMOTE_GENERATED) {
 			throw BinderException("Cant update column %s because it is a generated column!", column.Name());
+		}
+		if (value_source == ColumnValueSource::REMOTE_DEFAULT &&
+		    expr->GetExpressionType() == ExpressionType::VALUE_DEFAULT) {
+			throw NotImplementedException("Setting the column %s to DEFAULT is not supported: its default is "
+			                              "evaluated by the storage of the table %s",
+			                              column.Name(), table.name);
 		}
 		if (std::find(columns.begin(), columns.end(), column.Physical()) != columns.end()) {
 			throw BinderException("Multiple assignments to same column %s", colname);
@@ -217,9 +224,7 @@ BoundStatement Binder::BindNode(UpdateQueryNode &node) {
 	}
 	update->capture_old_rows = capture_old_rows;
 	// bind the default values
-	auto &catalog_name = table.ParentCatalog().GetName();
-	BindDefaultValues(table.GetColumns(), update->bound_defaults, catalog_name.GetIdentifierName(),
-	                  table.ParentSchema().GetSchemaPath());
+	BindDefaultValues(table, update->bound_defaults);
 	update->bound_constraints = BindConstraints(table);
 
 	// project any additional columns required for the condition/expressions

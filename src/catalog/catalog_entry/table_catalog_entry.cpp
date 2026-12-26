@@ -417,6 +417,19 @@ vector<column_t> TableCatalogEntry::GetRowIdColumns() const {
 	return result;
 }
 
+ColumnValueSource TableCatalogEntry::GetColumnValueSource(LogicalIndex column) const {
+	return ColumnValueSource::DUCKDB_DEFAULT;
+}
+
+bool TableCatalogEntry::HasRemoteColumnValues() const {
+	for (auto &column : GetColumns().Physical()) {
+		if (GetColumnValueSource(column.Logical()) != ColumnValueSource::DUCKDB_DEFAULT) {
+			return true;
+		}
+	}
+	return false;
+}
+
 optional_ptr<CatalogEntry> TableCatalogEntry::CreateTrigger(CatalogTransaction transaction, CreateTriggerInfo &info) {
 	throw NotImplementedException("Triggers are not supported for this table type");
 }
