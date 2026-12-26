@@ -917,6 +917,32 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  aggregate_function_update_get_factory:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-26"]
+    description: |
+      Borrows the factory of the function's database, to create values and casts while updating, e.g. to encode a value
+      a state keeps exactly.
+
+      Aggregate callbacks can create values and casts for the function's database: the factory knows the built-in types
+      and casts and the casts registered on the database, but not its catalog. It is the same for every call of the
+      function, and getting it does not allocate.
+    parameters:
+      info:
+        type: aggregate_function_update_info
+        description: The update info handle.
+      out_factory:
+        type: factory
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the factory. Borrowed; valid only for the duration of the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Combine Callback Functions
   #---------------------------------------------------------------------------------------------------------------------
@@ -1020,6 +1046,27 @@ functions:
         kind: OUT
         description: Receives the array of target aggregate state pointers. Borrowed; valid only for the duration of the
           callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  aggregate_function_combine_get_factory:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-26"]
+    description: |
+      Borrows the factory of the function's database, see `[[aggregate_function_update_get_factory]]`.
+    parameters:
+      info:
+        type: aggregate_function_combine_info
+        description: The combine info handle.
+      out_factory:
+        type: factory
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the factory. Borrowed; valid only for the duration of the callback.
       err:
         type: error_info
         indirection: 1
@@ -1160,6 +1207,32 @@ functions:
         description: Optional. On failure, receives an opaque info handle the caller must destroy via
           `[[error_info_destroy]]`.
     return_type: ERROR
+
+  aggregate_function_finalize_get_factory:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-26"]
+    description: |
+      Borrows the factory of the function's database, see `[[aggregate_function_update_get_factory]]`, e.g. to build the
+      nested or VARIANT result values a state keeps encoded.
+    parameters:
+      info:
+        type: aggregate_function_finalize_info
+        description: The finalize info handle.
+      out_factory:
+        type: factory
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the factory. Borrowed; valid only for the duration of the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  #---------------------------------------------------------------------------------------------------------------------
+  # Destroy Callback Functions
+  #---------------------------------------------------------------------------------------------------------------------
 
   #---------------------------------------------------------------------------------------------------------------------
   # Destroy Callback Functions
