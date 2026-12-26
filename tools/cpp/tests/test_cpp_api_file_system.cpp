@@ -347,3 +347,34 @@ TEST_CASE("Stable C++API: file system glob, move and remove", "[cpp_api]") {
 	REQUIRE(fs.Remove(second));
 	REQUIRE(fs.Glob(pattern).empty());
 }
+
+TEST_CASE("Stable C++API: removing a directory only if empty", "[cpp_api]") {
+	using namespace duckdb::cxx;
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto fs = conn.GetFileSystem();
+
+	const auto root = duckdb::TestCreatePath("cpp_rmdir_if_empty");
+	const auto full = root + "/full";
+	const auto empty = root + "/empty";
+	fs.CreateDirectory(full);
+	fs.CreateDirectory(empty);
+	const auto file_path = full + "/data.txt";
+	{
+		auto file = fs.OpenFile(file_path, {FileFlags::WRITE, FileFlags::FILE_CREATE_NEW});
+		WriteAll(file, "x");
+	}
+
+	// A directory with a file keeps it; an empty one goes; a missing one is no error
+	REQUIRE_FALSE(fs.RemoveDirectoryIfEmpty(full));
+	REQUIRE(fs.Exists(file_path));
+	REQUIRE(fs.RemoveDirectoryIfEmpty(empty));
+	REQUIRE_FALSE(fs.Stat(empty).has_value());
+	REQUIRE_FALSE(fs.RemoveDirectoryIfEmpty(empty));
+	// Nor does it reach into the directories above
+	REQUIRE_FALSE(fs.RemoveDirectoryIfEmpty(root));
+	REQUIRE(fs.Remove(file_path));
+	REQUIRE(fs.RemoveDirectoryIfEmpty(full));
+	REQUIRE(fs.RemoveDirectoryIfEmpty(root));
+	REQUIRE_FALSE(fs.Stat(root).has_value());
+}

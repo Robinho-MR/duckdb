@@ -8022,6 +8022,14 @@ void FileSystem::RemoveDirectory(const std::string &path) const {
 	CheckedAPICall(duckdb_v2_file_system_remove_directory, handle(), path_str.data(), path_str.size());
 }
 
+auto FileSystem::RemoveDirectoryIfEmpty(const std::string &path) const -> bool {
+	auto path_str = ToStr(path);
+	bool removed = false;
+	CheckedAPICall(duckdb_v2_file_system_remove_directory_if_empty, handle(), path_str.data(), path_str.size(),
+	               &removed);
+	return removed;
+}
+
 //----------------------------------------------------------------------------------------------------------------------
 // File Metadata
 //----------------------------------------------------------------------------------------------------------------------
