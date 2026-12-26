@@ -2257,6 +2257,15 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_set_reader_option)
+	(duckdb_v2_table_function_bind_info_handle info, const char *name, idx_t name_length, duckdb_v2_value_handle value,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_file_reader)
+	(duckdb_v2_table_function_handle function, const char *reader_name, idx_t reader_name_length,
+	 duckdb_v2_logical_type_handle file_type, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_scan_bind_set_reader_option)
+	(duckdb_v2_vcatalog_table_scan_bind_info_handle info, const char *name, idx_t name_length,
+	 duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3253,6 +3262,9 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	    duckdb_v2_table_function_bind_get_expected_column_name;
 	result.duckdb_v2_table_function_bind_get_expected_column_type =
 	    duckdb_v2_table_function_bind_get_expected_column_type;
+	result.duckdb_v2_table_function_bind_set_reader_option = duckdb_v2_table_function_bind_set_reader_option;
+	result.duckdb_v2_table_function_set_file_reader = duckdb_v2_table_function_set_file_reader;
+	result.duckdb_v2_vcatalog_table_scan_bind_set_reader_option = duckdb_v2_vcatalog_table_scan_bind_set_reader_option;
 	return result;
 }
 

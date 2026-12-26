@@ -5425,6 +5425,12 @@ auto TableFunction::SetStatsCallback(StatsCallback callback) & -> TableFunction 
 	return *this;
 }
 
+auto TableFunction::SetFileReader(const std::string &reader, const LogicalType &file_type) & -> TableFunction & {
+	CheckedAPICall(duckdb_v2_table_function_set_file_reader, handle(), reader.data(), reader.size(),
+	               file_type.handle());
+	return *this;
+}
+
 auto TableFunction::SetProjectionPushdown(bool enable) & -> TableFunction & {
 	CheckedAPICall(duckdb_v2_table_function_set_projection_pushdown, handle(), enable);
 	return *this;
@@ -5595,6 +5601,12 @@ auto TableFunction::BindInput::GetExpectedColumnType(idx_t index) const -> Logic
 	CheckedAPICall(duckdb_v2_table_function_bind_get_expected_column_type,
 	               static_cast<duckdb_v2_table_function_bind_info_handle>(result), index, &type);
 	return detail::HandleFactory::Make<LogicalType>(type);
+}
+
+auto TableFunction::BindInput::SetReaderOption(const std::string &name, const Value &value) -> void {
+	CheckedAPICall(duckdb_v2_table_function_bind_set_reader_option,
+	               static_cast<duckdb_v2_table_function_bind_info_handle>(result), name.data(), name.size(),
+	               value.handle());
 }
 
 auto TableFunction::BindInput::SetCardinality(idx_t cardinality, bool is_exact) -> void {
@@ -10177,6 +10189,12 @@ void VirtualTableEntry::ScanBindInput::SetBindDataInternal(void *data, bool (*eq
 	duckdb_v2_opaque opaque {data, destructor, equals};
 	CheckedAPICall(duckdb_v2_vcatalog_table_scan_bind_set_bind_data,
 	               static_cast<duckdb_v2_vcatalog_table_scan_bind_info_handle>(info), &opaque);
+}
+
+auto VirtualTableEntry::ScanBindInput::SetReaderOption(const std::string &name, const Value &value) -> void {
+	CheckedAPICall(duckdb_v2_vcatalog_table_scan_bind_set_reader_option,
+	               static_cast<duckdb_v2_vcatalog_table_scan_bind_info_handle>(info), name.data(), name.size(),
+	               value.handle());
 }
 
 auto VirtualTableEntry::ScanBindInput::SetCardinality(idx_t cardinality, bool is_exact) -> void {

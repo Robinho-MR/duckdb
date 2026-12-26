@@ -81,6 +81,8 @@ struct TableFunctionBindInput {
 	//! (Optional) The columns the caller wants the function to produce, e.g. the columns of the target of a COPY FROM
 	optional_ptr<const vector<Identifier>> expected_names;
 	optional_ptr<const vector<LogicalType>> expected_types;
+	//! (Optional) The files a multi-file reader reads, in place of the files its first input names
+	shared_ptr<MultiFileList> file_list;
 };
 
 struct TableFunctionInitInput {

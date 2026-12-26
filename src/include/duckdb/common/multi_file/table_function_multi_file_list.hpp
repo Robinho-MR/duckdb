@@ -11,6 +11,7 @@
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/parallel/thread_context.hpp"
 
 namespace duckdb {
 
@@ -18,7 +19,7 @@ namespace duckdb {
 //! a time - as files are requested. The first column the function produces holds the files: a VARCHAR path, or a
 //! file struct (a STRUCT or VARIANT) that holds the options to open the file with - see OpenFileInfo::FromValue.
 //! An optional second column of type MAP(VARCHAR, ...) holds (further) options to open the file with.
-//! The function is run outside of a pipeline, so it cannot have a local state
+//! The function is run outside of a pipeline, on one thread, with one global and one local state
 class TableFunctionMultiFileList : public LazyMultiFileList {
 public:
 	//! Look up the built-in table function in the system catalog, bind it over the given inputs and list the files it
@@ -40,6 +41,17 @@ public:
 
 	//! Displays the files the function was called with (e.g. the globs), rather than the files they expand to
 	vector<OpenFileInfo> GetDisplayFileList(optional_idx max_files = optional_idx()) const override;
+	//! Lets the function narrow down the files it produces to the filters of the scan, if it has a filter pushdown
+	//! callback, then prunes the files it then produces as any list does
+	unique_ptr<MultiFileList> ComplexFilterPushdown(ClientContext &context, const MultiFileOptions &options,
+	                                                MultiFilePushdownInfo &info,
+	                                                vector<unique_ptr<Expression>> &filters) const override;
+	//! The cardinality the function estimates for the scan of its files, if it has a cardinality callback
+	unique_ptr<NodeStatistics> GetCardinality(ClientContext &context) const override;
+
+	//! A list of the files of the same function with a copy of its bind data, which runs the function anew - e.g.
+	//! once the function narrowed down the files it produces to the filters of the scan
+	unique_ptr<TableFunctionMultiFileList> Restart() const;
 
 protected:
 	bool ExpandNextPath() const override;
@@ -63,6 +75,9 @@ private:
 
 	mutable bool initialized = false;
 	mutable unique_ptr<GlobalTableFunctionState> global_state;
+	//! The thread the local state of the function is initialized for
+	mutable unique_ptr<ThreadContext> thread_context;
+	mutable unique_ptr<LocalTableFunctionState> local_state;
 	mutable DataChunk chunk;
 };
 

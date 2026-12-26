@@ -2331,6 +2331,15 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_set_reader_option)
+	(duckdb_v2_table_function_bind_info_handle info, const char *name, idx_t name_length, duckdb_v2_value_handle value,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_table_function_set_file_reader)
+	(duckdb_v2_table_function_handle function, const char *reader_name, idx_t reader_name_length,
+	 duckdb_v2_logical_type_handle file_type, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_scan_bind_set_reader_option)
+	(duckdb_v2_vcatalog_table_scan_bind_info_handle info, const char *name, idx_t name_length,
+	 duckdb_v2_value_handle value, duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5298,6 +5307,16 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_get_expected_column_type                                                         \
 	duckdb_ext_api.duckdb_v2_table_function_bind_get_expected_column_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_bind_set_reader_option duckdb_ext_api.duckdb_v2_table_function_bind_set_reader_option
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_table_function_set_file_reader duckdb_ext_api.duckdb_v2_table_function_set_file_reader
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_scan_bind_set_reader_option                                                           \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_scan_bind_set_reader_option
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION
