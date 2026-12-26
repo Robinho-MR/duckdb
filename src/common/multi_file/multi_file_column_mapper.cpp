@@ -1,4 +1,5 @@
 #include "duckdb/common/multi_file/multi_file_column_mapper.hpp"
+#include "duckdb/common/type_visitor.hpp"
 #include "duckdb/function/cast/cast_function_set.hpp"
 #include "duckdb/function/cast/default_casts.hpp"
 #include "duckdb/function/builtin_function_lookup.hpp"
@@ -955,7 +956,7 @@ ResultColumnMapping MultiFileColumnMapper::CreateColumnMappingByMapper(const Col
 		}
 
 		const auto &global_column = *global_column_p;
-		if (reader.UseCastMap() && !reader_data.try_cast) {
+		if (reader.UseCastMap() && !reader_data.try_cast && !reader_data.timestamp_as_utc) {
 			// reader is responsible for converting types - perform a top-level match only
 			auto entry = mapper.Find(global_column);
 			if (!entry.IsValid()) {
@@ -986,6 +987,11 @@ ResultColumnMapping MultiFileColumnMapper::CreateColumnMappingByMapper(const Col
 		    global_id.IsPushdownExtract()
 		        ? GetPushdownExtractMapping(context, global_column, global_id, local_columns, mapper, true)
 		        : PushdownExtractMapping::PUSHDOWN;
+		if (extract_mapping == PushdownExtractMapping::PUSHDOWN && global_id.IsPushdownExtract() &&
+		    reader_data.timestamp_as_utc && TypeVisitor::Contains(global_column.type, LogicalTypeId::TIMESTAMP_TZ)) {
+			// an extracted field is converted by the reader, so map the whole column to convert it after the read
+			extract_mapping = PushdownExtractMapping::WHOLE_COLUMN;
+		}
 		if (extract_mapping == PushdownExtractMapping::NULL_VALUE) {
 			reader_data.expressions.push_back(make_uniq<BoundConstantExpression>(Value(global_id.GetScanType())));
 			continue;
@@ -1608,9 +1614,70 @@ void MultiFileColumnMapper::MapMultiColumnFilters(const ResultColumnMapping &map
 	}
 }
 
+static bool IsNaiveTimestamp(const LogicalType &type) {
+	return type.id() == LogicalTypeId::TIMESTAMP || type.id() == LogicalTypeId::TIMESTAMP_NS;
+}
+
+static bool ReadsNaiveTimestampAsInstant(const LogicalType &source, const LogicalType &target) {
+	return TypeVisitor::Contains(source, IsNaiveTimestamp) &&
+	       TypeVisitor::Contains(target, LogicalTypeId::TIMESTAMP_TZ);
+}
+
+struct NaiveTimestampAsUtcCastInfo : public BindCastInfo {
+	explicit NaiveTimestampAsUtcCastInfo(ClientContext &context) : context(context) {
+	}
+	ClientContext &context;
+};
+
+//! The built-in cast for a naive timestamp to TIMESTAMP WITH TIME ZONE, the configured cast for anything else
+static BoundCastInfo BindNaiveTimestampAsUtcCast(BindCastInput &input, const LogicalType &source,
+                                                 const LogicalType &target) {
+	if (ReadsNaiveTimestampAsInstant(source, target)) {
+		return nullptr;
+	}
+	auto &context = input.info->Cast<NaiveTimestampAsUtcCastInfo>().context;
+	GetCastFunctionInput get_input(context);
+	return CastFunctionSet::Get(context).GetCastFunction(source, target, get_input);
+}
+
+//! Bind the conversions of naive timestamps to TIMESTAMP WITH TIME ZONE with the built-in casts, which take the stored
+//! value as a UTC instant, instead of the configured ones (ICU's convert in the session time zone)
+static void ReadNaiveTimestampsAsUtc(ClientContext &context, unique_ptr<Expression> &expr) {
+	if (BoundCastExpression::IsCast(*expr)) {
+		auto &cast = expr->Cast<BoundFunctionExpression>();
+		auto source = BoundCastExpression::SourceType(cast);
+		auto target = BoundCastExpression::TargetType(cast);
+		if (ReadsNaiveTimestampAsInstant(source, target)) {
+			auto try_cast = BoundCastExpression::IsTryCast(cast);
+			// nested casts bind their children through the same set
+			CastFunctionSet utc_casts;
+			utc_casts.RegisterCastFunction(LogicalType::ANY, LogicalType::ANY, BindNaiveTimestampAsUtcCast,
+			                               make_shared_ptr<NaiveTimestampAsUtcCastInfo>(context));
+			GetCastFunctionInput get_input(context);
+			auto bound_cast = utc_casts.GetCastFunction(source, target, get_input);
+			expr = BoundCastExpression::Create(std::move(BoundCastExpression::ChildMutable(cast)), target,
+			                                   std::move(bound_cast), try_cast);
+		}
+	}
+	ExpressionIterator::EnumerateChildren(
+	    *expr, [&](unique_ptr<Expression> &child) { ReadNaiveTimestampsAsUtc(context, child); });
+}
+
 ReaderInitializeType MultiFileColumnMapper::CreateMapping(MultiFileColumnMappingMode mapping_mode) {
 	// copy global columns and inject any different defaults
 	auto result = CreateColumnMapping(mapping_mode);
+	if (reader_data.timestamp_as_utc) {
+		for (auto &expr : reader_data.expressions) {
+			ReadNaiveTimestampsAsUtc(context, expr);
+		}
+		for (auto &entry : result.global_to_local) {
+			auto &map_entry = entry.second;
+			if (ReadsNaiveTimestampAsInstant(map_entry.local_type, map_entry.global_type)) {
+				// a filter cast to the file's type would go through the session time zone
+				map_entry.filter_conversion = FilterConversionType::CANNOT_CONVERT;
+			}
+		}
+	}
 	//! Evaluate the filters against the column(s) that are constant for this file (not present in the local schema)
 	//! If any of these fail, the file can be skipped entirely
 	map<MultiFileGlobalIndex, reference<TableFilter>> remaining_filters;
