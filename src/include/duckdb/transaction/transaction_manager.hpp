@@ -35,6 +35,10 @@ public:
 
 	//! Start a new transaction as part of the given meta transaction
 	virtual Transaction &StartTransaction(Context &context, MetaTransaction &meta_transaction) = 0;
+	//! Called before the transaction commits, while it is still open, for a transaction that wrote to the database.
+	//! Throwing aborts the commit of the whole meta transaction, which is then rolled back.
+	virtual void PreCommitTransaction(ClientContext &context, Transaction &transaction) {
+	}
 	//! Commit the given transaction. Returns a non-empty error message on failure.
 	virtual ErrorData CommitTransaction(ClientContext &context, Transaction &transaction) = 0;
 	//! Rollback the given transaction

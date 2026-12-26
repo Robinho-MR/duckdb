@@ -23888,6 +23888,14 @@ typedef struct _duckdb_v2_vcatalog_table_list_info {
 	void *internal_ptr;
 } * duckdb_v2_vcatalog_table_list_info_handle;
 
+/*!
+ * A borrowed opaque handle to the size of a database being reported, received by the database size callback and valid
+ * only for the duration of that call. It receives the size, see `duckdb_v2_vcatalog_database_size_set_bytes()`.
+ */
+typedef struct _duckdb_v2_vcatalog_database_size_info {
+	void *internal_ptr;
+} * duckdb_v2_vcatalog_database_size_info_handle;
+
 /* --- Constants for vcatalog --- */
 
 /* --- Function pointer typedefs for vcatalog --- */
@@ -23899,15 +23907,23 @@ typedef void (*duckdb_v2_vcatalog_attach_callback_fn)(duckdb_v2_vcatalog_attach_
 
 typedef void (*duckdb_v2_vcatalog_transaction_begin_callback_fn)(duckdb_v2_vcatalog_transaction_begin_info_handle info,
                                                                  duckdb_v2_vcatalog_database_handle database,
+                                                                 duckdb_v2_context_handle context,
                                                                  duckdb_v2_error_info_handle *err);
 
 typedef void (*duckdb_v2_vcatalog_transaction_commit_callback_fn)(duckdb_v2_vcatalog_transaction_handle transaction,
                                                                   duckdb_v2_vcatalog_database_handle database,
+                                                                  duckdb_v2_context_handle context,
                                                                   duckdb_v2_error_info_handle *err);
 
 typedef void (*duckdb_v2_vcatalog_transaction_rollback_callback_fn)(duckdb_v2_vcatalog_transaction_handle transaction,
                                                                     duckdb_v2_vcatalog_database_handle database,
+                                                                    duckdb_v2_context_handle context,
                                                                     duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_vcatalog_transaction_precommit_callback_fn)(duckdb_v2_vcatalog_transaction_handle transaction,
+                                                                     duckdb_v2_vcatalog_database_handle database,
+                                                                     duckdb_v2_context_handle context,
+                                                                     duckdb_v2_error_info_handle *err);
 
 typedef void (*duckdb_v2_vcatalog_schema_find_callback_fn)(duckdb_v2_vcatalog_schema_find_info_handle info,
                                                            duckdb_v2_vcatalog_database_handle database,
@@ -23972,6 +23988,20 @@ typedef void (*duckdb_v2_vcatalog_view_drop_callback_fn)(duckdb_v2_vcatalog_entr
                                                          duckdb_v2_vcatalog_entry_handle view,
                                                          duckdb_v2_context_handle context,
                                                          duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_vcatalog_detach_callback_fn)(duckdb_v2_vcatalog_database_handle database,
+                                                      duckdb_v2_context_handle context,
+                                                      duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_vcatalog_checkpoint_callback_fn)(duckdb_v2_vcatalog_database_handle database, bool force,
+                                                          duckdb_v2_context_handle context,
+                                                          duckdb_v2_error_info_handle *err);
+
+typedef void (*duckdb_v2_vcatalog_database_size_callback_fn)(duckdb_v2_vcatalog_database_size_info_handle info,
+                                                             duckdb_v2_vcatalog_database_handle database,
+                                                             duckdb_v2_vcatalog_transaction_handle transaction,
+                                                             duckdb_v2_context_handle context,
+                                                             duckdb_v2_error_info_handle *err);
 
 typedef void (*duckdb_v2_vcatalog_table_scan_bind_callback_fn)(duckdb_v2_vcatalog_table_scan_bind_info_handle info,
                                                                duckdb_v2_vcatalog_database_handle database,
@@ -24097,9 +24127,13 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_attach_callback(duckdb_v2_vc
  *
  * A transaction touches a database the first time it looks up, reads or writes anything in it, or at `BEGIN` for every
  * attached database when `immediate_transaction_mode` is set. The callback runs while DuckDB holds the lock of the
- * transaction, so it receives no context and must return quickly: set the transaction state via
+ * transaction, so it must return quickly: set the transaction state via
  * `duckdb_v2_vcatalog_transaction_begin_set_transaction_state()`, and defer work on the backing store, such as
  * beginning a transaction of its own, to the first callback that needs it.
+ *
+ * The callback receives the context of the connection whose transaction begins, or null when no connection begins it.
+ * Through the context it may read settings, secrets and the state of the connection, and log, but it must not run a
+ * statement on that connection: its transaction is still beginning. A connection of its own may.
  *
  * Reporting an error fails the statement that touched the database. Neither the commit nor the rollback callback is
  * then invoked for the transaction, and a transaction state set before the error is destroyed.
@@ -24125,10 +24159,13 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_transaction_begin_callback(
  * Sets the optional commit callback of the vcatalog, invoked when a transaction that began on a database of its type
  * commits: at `COMMIT`, or at the end of a statement in auto-commit mode.
  *
- * The callback receives no context: the connection's transaction has already ended when its databases commit. Reporting
- * an error fails the commit. The rollback callback is then invoked for the same transaction, and the error is reported
- * to the client. A transaction spanning several attached databases commits them one after the other; once one of them
- * fails, the remaining ones are rolled back instead of committed.
+ * The callback receives the context of the connection, e.g. to read its settings or to log. The connection's
+ * transaction has already ended when its databases commit, so the callback must not run a statement on that connection:
+ * statements that belong to the commit run in the pre-commit callback, see
+ * `duckdb_v2_vcatalog_set_transaction_precommit_callback()`. Reporting an error fails the commit. The rollback callback
+ * is then invoked for the same transaction, and the error is reported to the client. A transaction spanning several
+ * attached databases commits them one after the other; once one of them fails, the remaining ones are rolled back
+ * instead of committed.
  *
  * The transaction state is destroyed after the transaction ends, whether it committed or not.
  *
@@ -24156,8 +24193,9 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_transaction_commit_callback(
  * with the transaction still open. A statement that fails inside an explicit transaction only invalidates the
  * transaction: the callback is invoked once the transaction ends.
  *
- * The callback runs on cleanup paths, so it receives no context, and an error it reports is passed on but does not stop
- * the transaction from ending. After a failed commit it is invoked for the same transaction, so it must cope with a
+ * The callback receives the context of the connection, whose transaction has already ended, so it must not run a
+ * statement on that connection. It runs on cleanup paths: an error it reports is passed on but does not stop the
+ * transaction from ending. After a failed commit it is invoked for the same transaction, so it must cope with a
  * transaction of the backing store that the failed commit already ended.
  *
  * The transaction state is destroyed after the callback returns.
@@ -24173,6 +24211,40 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_transaction_commit_callback(
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_transaction_rollback_callback(
     duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_transaction_rollback_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional pre-commit callback of the vcatalog, invoked before a transaction that wrote to a database of its
+ * type commits: at `COMMIT`, or at the end of a statement in auto-commit mode.
+ *
+ * It is the last point at which the transaction is still open. The callback may run statements in the transaction
+ * through a connection from `duckdb_v2_connection_create_in_transaction()`, e.g. to read state the transaction wrote,
+ * to call a function of another attached database, or to write the rest of what the commit needs to this database. It
+ * must destroy that connection before it returns. Statements it runs may write to this database only: a transaction
+ * writes to at most one attached database.
+ *
+ * The callback runs before any database of the transaction commits, for each database the transaction wrote to, in the
+ * reverse order of the databases' first use, as the commits do. A transaction that wrote to no database of the type
+ * does not invoke it, nor does `ROLLBACK`, nor a `COMMIT` of a transaction a failed statement invalidated. In a
+ * transaction several connections share, it is invoked once, by the last connection to commit; in one a connection from
+ * `duckdb_v2_connection_create_in_transaction()` takes part in, by the connection that owns it.
+ *
+ * Reporting an error aborts the commit: no database of the transaction commits, the rollback callbacks are invoked
+ * instead of the commit callbacks, and the error is reported to the client.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the pre-commit callback of.
+ * @param callback The pre-commit callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_transaction_precommit_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_transaction_precommit_callback_fn callback,
     duckdb_v2_error_info_handle *err);
 #endif
 
@@ -24413,6 +24485,79 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_view_drop_callback(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Sets the optional detach callback of the vcatalog, invoked once when `DETACH`, or `ATTACH OR REPLACE` of its name,
+ * detaches a database of its type, with the context of the connection doing so.
+ *
+ * The database can no longer be found by name when the callback runs, but transactions of other connections that use it
+ * may still be running: the catalog state is destroyed only once they have ended. The callback may run statements on
+ * connections other than the one detaching, e.g. to detach a database the implementation attached for its own use. It
+ * is not invoked when the instance closes, nor for an `ATTACH` that failed: release what the database holds in the
+ * destructor of the catalog state.
+ *
+ * Reporting an error fails the `DETACH`, but the database is detached all the same. Under `ATTACH OR REPLACE` the error
+ * does not fail the statement: it is logged as a warning.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_detach_callback(duckdb_v2_vcatalog_handle vcatalog,
+                                                                    duckdb_v2_vcatalog_detach_callback_fn callback,
+                                                                    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional checkpoint callback of the vcatalog, invoked for `CHECKPOINT <database>` and `FORCE CHECKPOINT
+ * <database>` of a database of its type, with the context of the connection running it.
+ *
+ * What a checkpoint does is up to the implementation, e.g. compacting or flushing the backing store. The callback runs
+ * in no transaction of the database, and transactions of other connections may use the database while it runs.
+ * Reporting an error fails the statement. Without a checkpoint callback, a checkpoint succeeds and does nothing.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_checkpoint_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_checkpoint_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the optional database size callback of the vcatalog, invoked for `PRAGMA database_size` and
+ * `pragma_database_size()` in the transaction of the connection on a database of its type.
+ *
+ * The callback reports the size through the size info, e.g. via `duckdb_v2_vcatalog_database_size_set_bytes()`. What it
+ * leaves unset is reported as 0. Without a database size callback, every size of the database is reported as 0.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set the callback of.
+ * @param callback The callback to set.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_database_size_callback(
+    duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_database_size_callback_fn callback,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves the name the database is attached under: the alias of `ATTACH ... AS <alias>`, or else the name DuckDB
  * derived from the path. The name is borrowed and valid only for the duration of the callback.
  *
@@ -24549,6 +24694,28 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_set_default_schema(duckdb
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Marks the database being attached read-only, as if it had been attached with the `READ_ONLY` option, e.g. for a
+ * database attached at a past version of the backing store.
+ *
+ * Takes effect once the attach callback has returned successfully, and cannot be undone. Every transaction on the
+ * database is then read-only, see `duckdb_v2_vcatalog_transaction_begin_is_read_only()`, and DuckDB refuses statements
+ * that write to it with its usual error. `duckdb_v2_vcatalog_attach_is_read_only()` keeps reporting what the `ATTACH`
+ * asked for.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The attach info handle.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_attach_set_read_only(duckdb_v2_vcatalog_attach_info_handle info,
+                                                                     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves whether the transaction cannot write to the database: because the database is attached read-only, or
  * because the transaction was started with `BEGIN TRANSACTION READ ONLY`. A transaction that can write need not.
  *
@@ -24581,6 +24748,24 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_transaction_begin_is_read_only(
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_transaction_begin_is_auto_commit(
     duckdb_v2_vcatalog_transaction_begin_info_handle info, bool *auto_commit, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves when the transaction of the connection began, the value `get_current_timestamp()` has in it, e.g. to read
+ * the backing store as of that time. Every database a transaction touches receives the same start time.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The begin info handle.
+ * @param micros Receives the start time, as a TIMESTAMP WITH TIME ZONE - microseconds since the epoch.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_transaction_begin_get_start_time(
+    duckdb_v2_vcatalog_transaction_begin_info_handle info, int64_t *micros, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -24658,6 +24843,24 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_get_user_data(duckdb_v2
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_get_catalog_state(duckdb_v2_vcatalog_database_handle database,
                                                                            void **data,
                                                                            duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Sets the size of the database in bytes, reported as the `database_size` of `pragma_database_size()`. Calling this
+ * again replaces the size.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The database size info handle.
+ * @param bytes The size of the database in bytes.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_database_size_set_bytes(
+    duckdb_v2_vcatalog_database_size_info_handle info, uint64_t bytes, duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
