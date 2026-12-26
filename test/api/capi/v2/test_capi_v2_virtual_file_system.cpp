@@ -167,7 +167,7 @@ void MemOpen(duckdb_v2_vfs_info_handle info, duckdb_v2_vfs_file_open_info_handle
 	// Walk the complete flag list first: an open carrying a flag this file system does not know is refused.
 	fs.last_open_flags.assign(flags, flags + flag_count);
 	for (idx_t i = 0; i < flag_count; i++) {
-		if (flags[i] > DUCKDB_V2_FILE_FLAG_DISABLE_LOGGING) {
+		if (flags[i] > DUCKDB_V2_FILE_FLAG_NULL_IF_NOT_EXISTS) {
 			VfsFail(err, DUCKDB_V2_ERROR_QUERY_NOT_IMPLEMENTED, "mem: unknown file flag");
 			return;
 		}
@@ -1870,6 +1870,13 @@ TEST_CASE("V2 virtual file system: the open callback sees flags and attached val
 	                                                                 DUCKDB_V2_FILE_FLAG_CREATE,
 	                                                                 DUCKDB_V2_FILE_FLAG_PRIVATE});
 	duckdb_v2_file_destroy(&handle);
+
+	// The open sees that its caller takes a missing file as no file, and still reports the file missing.
+	REQUIRE(VfsTryOpen(fs, "mem://absent.txt", {DUCKDB_V2_FILE_FLAG_READ, DUCKDB_V2_FILE_FLAG_NULL_IF_NOT_EXISTS},
+	                   &handle) == DUCKDB_V2_ERROR_IO_FILE_NOT_FOUND);
+	REQUIRE(handle == nullptr);
+	REQUIRE(mem.last_open_flags ==
+	        std::vector<DUCKDB_V2_FILE_FLAG> {DUCKDB_V2_FILE_FLAG_READ, DUCKDB_V2_FILE_FLAG_NULL_IF_NOT_EXISTS});
 }
 
 TEST_CASE("V2 virtual file system: user data outlives the builder and dies with the database", "[capi_v2][vfs]") {
