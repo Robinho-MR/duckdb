@@ -10,6 +10,7 @@
 #include "duckdb/main/query_profiler.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/database_path_and_type.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/extension_helper.hpp"
 #include "duckdb/parser/parsed_data/alter_database_info.hpp"
 #include "duckdb/storage/storage_extension.hpp"
@@ -252,7 +253,12 @@ optional_ptr<AttachedDatabase> DatabaseManager::FinalizeAttach(ClientContext &co
 		}
 		auto deleter = detached_db->ExtractDeleter();
 		meta_transaction.DetachDatabase(*detached_db);
-		detached_db->OnDetach(context);
+		// The replacement is already in effect, so a failed detach of the replaced database must not abort the swap
+		try {
+			detached_db->OnDetach(context);
+		} catch (std::exception &ex) {
+			DUCKDB_LOG_WARNING(context, ErrorData(ex).Message());
+		}
 		detached_db->MarkDetached(AttachedDatabase::GetDetachCloseAction(context));
 		AttachedDatabase::InvokeCloseIfLastReference(detached_db, context);
 		// Best-effort teardown: the replacement is already in effect, so a deleter failure must not
@@ -298,7 +304,13 @@ void DatabaseManager::DetachDatabase(ClientContext &context, const Identifier &n
 
 	auto deleter = attached_db->ExtractDeleter();
 	MetaTransaction::Get(context).DetachDatabase(*attached_db);
-	attached_db->OnDetach(context);
+	// The database is no longer reachable by name, so the detach completes also when the catalog's hook fails
+	ErrorData detach_error;
+	try {
+		attached_db->OnDetach(context);
+	} catch (std::exception &ex) {
+		detach_error = ErrorData(ex);
+	}
 	attached_db->MarkDetached(AttachedDatabase::GetDetachCloseAction(context));
 
 	// DetachInternal removes the AttachedDatabase from the list of databases that can be referenced.
@@ -308,6 +320,9 @@ void DatabaseManager::DetachDatabase(ClientContext &context, const Identifier &n
 	// and a teardown failure surfaces with instructions to retry it manually.
 	if (deleter) {
 		deleter->Delete();
+	}
+	if (detach_error.HasError()) {
+		detach_error.Throw();
 	}
 }
 

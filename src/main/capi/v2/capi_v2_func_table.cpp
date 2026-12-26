@@ -64,6 +64,10 @@ public:
 	auto IsIdentifiedByCall() const -> bool override {
 		return !accepted_filters && !table;
 	}
+	//! The scan of a catalog table is bound for every execution: its bind data may refer to its transaction
+	auto SupportStatementCache() const -> bool override {
+		return !table;
+	}
 };
 
 class CV2TableBindInfo {
