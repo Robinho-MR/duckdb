@@ -40,6 +40,7 @@
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
+#include "duckdb/transaction/transaction.hpp"
 #include "duckdb/function/built_in_functions.hpp"
 #include "duckdb/catalog/similar_catalog_entry.hpp"
 #include "duckdb/catalog/schema_scan_filters.hpp"
@@ -949,6 +950,11 @@ CatalogException Catalog::CreateMissingEntryException(CatalogEntryRetriever &ret
 			continue;
 		}
 		auto &catalog = database->GetCatalog();
+		if (!catalog.IsDuckCatalog() &&
+		    (!context.transaction.HasActiveTransaction() || !Transaction::TryGet(context, *database))) {
+			// a hint must not begin a transaction in an external catalog, which may run (and fail) lookups of its own
+			continue;
+		}
 		auto current_schemas = catalog.GetSchemas(context);
 		for (auto &current_schema : current_schemas) {
 			if (unseen_schemas.size() >= max_schema_count) {
