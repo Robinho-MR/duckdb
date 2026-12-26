@@ -116,3 +116,36 @@ DUCKDB_V2_ERROR duckdb_v2_data_chunk_get_vector(duckdb_v2_data_chunk_handle chun
 		*out_vector = Convert(&c->data[index]);
 	});
 }
+
+DUCKDB_V2_ERROR duckdb_v2_data_chunk_slice(duckdb_v2_data_chunk_handle chunk, const duckdb_v2_sel_t *sel, idx_t count,
+                                           duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(chunk);
+	if (count > 0) {
+		DUCKDB_CHECK_ARG(sel);
+	}
+	return WithErrorHandler(err, [&]() {
+		auto &target = *Convert(chunk);
+		const auto size = target.size();
+		for (idx_t c = 0; c < target.ColumnCount(); c++) {
+			if (target.data[c].size() != size) {
+				throw duckdb::InvalidInputException(
+				    "duckdb_v2_data_chunk_slice: vector %llu has %llu rows, the chunk %llu", c, target.data[c].size(),
+				    size);
+			}
+		}
+		if (count > size) {
+			throw duckdb::InvalidInputException("duckdb_v2_data_chunk_slice: %llu rows to keep, but the chunk has %llu",
+			                                    count, size);
+		}
+		duckdb::SelectionVector selection(count);
+		for (idx_t i = 0; i < count; i++) {
+			if (sel[i] >= size) {
+				throw duckdb::InvalidInputException(
+				    "duckdb_v2_data_chunk_slice: row %llu of the selection is %llu, but the chunk has %llu rows", i,
+				    static_cast<idx_t>(sel[i]), size);
+			}
+			selection.set_index(i, sel[i]);
+		}
+		target.Slice(selection, count);
+	});
+}
