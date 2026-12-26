@@ -960,6 +960,11 @@
         "id": 115,
         "name": "try_cast",
         "type": "bool"
+      },
+      {
+        "id": 116,
+        "name": "computed_virtual_columns",
+        "type": "Value"
       }
     ],
     "pointer_type": "none"
