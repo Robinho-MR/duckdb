@@ -27520,6 +27520,36 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_view_drop_callback(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Sets whether the tables of the vcatalog take `INSERT INTO t OVERWRITE [PARTITION (c [= value], ...)] ...`, an insert
+ * whose rows replace rows of the table. Which rows they replace is up to the vcatalog: all of them, or those of the
+ * partitions the PARTITION clause names, for instance.
+ *
+ * Without it, which is the default, DuckDB refuses the clause: "INSERT OVERWRITE is not supported for tables in a ...
+ * catalog". With it, the insert runs as any other, and the plan and the begin callbacks read the clause with
+ * `duckdb_v2_vcatalog_table_modify_plan_is_overwrite()` and `duckdb_v2_vcatalog_table_modify_begin_is_overwrite()`.
+ *
+ * DuckDB binds the PARTITION clause: a column with a value is static. The rows get the value, cast to the type of the
+ * column, and the query supplies the other columns: in table order, or as the column list or `BY NAME` maps them. A
+ * column without a value only marks the column. A name that is no column of the table is passed on too, for the plan
+ * callback to refuse with an error of its own; the statement fails if it does not. `DEFAULT VALUES`, `ON CONFLICT`, `OR
+ * REPLACE`, `OR IGNORE`, `RETURNING` and a data-modifying statement in its WITH clause are refused, as is the clause in
+ * a WITH clause.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param vcatalog The vcatalog to set it for.
+ * @param supported Whether the tables take `INSERT ... OVERWRITE`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_set_insert_overwrite(duckdb_v2_vcatalog_handle vcatalog, bool supported,
+                                                                     duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Sets whether the databases of the vcatalog can be read at a version other than the current one, with an AT clause
  * such as `FROM t AT (VERSION => 3)` or `FROM t AT (TIMESTAMP => TIMESTAMP '2026-01-01')`.
  *
@@ -31838,6 +31868,92 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_is_returning(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves whether the insert is an `INSERT ... OVERWRITE`, whose rows replace rows of the table, see
+ * `duckdb_v2_vcatalog_set_insert_overwrite()`. The plan callback sees the same clause, which a prepared statement
+ * reuses unless a parameter makes it plan again.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param is_overwrite Receives whether the insert is an `INSERT ... OVERWRITE`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_is_overwrite(
+    duckdb_v2_vcatalog_table_modify_begin_info_handle info, bool *is_overwrite, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the number of entries of the PARTITION clause of an `INSERT ... OVERWRITE`: 0 without one, and for any
+ * other statement.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param count Receives the number of entries.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_get_overwrite_entry_count(
+    duckdb_v2_vcatalog_table_modify_begin_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves an entry of the PARTITION clause of an `INSERT ... OVERWRITE`, in the order of the clause: the name as
+ * written, the column of the table it names, if any, and whether it gives a value. Refuse a name that is no column of
+ * the table with an error, or the statement fails after the plan callback. Fails if the index is out of bounds. The
+ * name is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param index The index of the entry, in `[0, count)`.
+ * @param name Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+ * @param is_column Receives whether the name is a column of the table.
+ * @param column Receives the index of the column, as `duckdb_v2_vcatalog_table_builder_add_column()` numbers them. 0
+ * when `*is_column` is false.
+ * @param has_value Receives whether the entry gives a value, see
+ * `duckdb_v2_vcatalog_table_modify_begin_get_overwrite_value()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_get_overwrite_entry(
+    duckdb_v2_vcatalog_table_modify_begin_info_handle info, idx_t index, const char **name, idx_t *name_length,
+    bool *is_column, idx_t *column, bool *has_value, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the value an entry of the PARTITION clause gives, in the type DuckDB bound it in, before the cast to the
+ * type of the column: `PARTITION (p = '1.5')` gives a VARCHAR. A parameter gives the value of the execution, and makes
+ * each execution plan again. Fails if the index is out of bounds or the entry gives no value.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param index The index of the entry, in `[0, count)`.
+ * @param value Receives the value. Owned by the caller; destroy via `duckdb_v2_value_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_begin_get_overwrite_value(
+    duckdb_v2_vcatalog_table_modify_begin_info_handle info, idx_t index, duckdb_v2_value_handle *value,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves how many columns of the table the modification writes: for an insert every column of the table except those
  * the backing store fills in and the statement leaves out (see `duckdb_v2_vcatalog_table_builder_set_column_value()`),
  * the columns the `SET` clause assigns for an update, and none for a delete. The sink callback receives them first,
@@ -32398,6 +32514,92 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_get_create_inf
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_get_table_name(
     duckdb_v2_vcatalog_table_modify_plan_info_handle info, const char **name, idx_t *name_length,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves whether the insert is an `INSERT ... OVERWRITE`, whose rows replace rows of the table, see
+ * `duckdb_v2_vcatalog_set_insert_overwrite()`. Plain `EXPLAIN` runs the plan callback too, so an error it raises for
+ * the clause shows there as well.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param is_overwrite Receives whether the insert is an `INSERT ... OVERWRITE`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_is_overwrite(
+    duckdb_v2_vcatalog_table_modify_plan_info_handle info, bool *is_overwrite, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the number of entries of the PARTITION clause of an `INSERT ... OVERWRITE`: 0 without one, and for any
+ * other statement.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param count Receives the number of entries.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_get_overwrite_entry_count(
+    duckdb_v2_vcatalog_table_modify_plan_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves an entry of the PARTITION clause of an `INSERT ... OVERWRITE`, in the order of the clause: the name as
+ * written, the column of the table it names, if any, and whether it gives a value. Refuse a name that is no column of
+ * the table with an error, or the statement fails after the plan callback. Fails if the index is out of bounds. The
+ * name is borrowed and valid only for the duration of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param index The index of the entry, in `[0, count)`.
+ * @param name Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+ * @param is_column Receives whether the name is a column of the table.
+ * @param column Receives the index of the column, as `duckdb_v2_vcatalog_table_builder_add_column()` numbers them. 0
+ * when `*is_column` is false.
+ * @param has_value Receives whether the entry gives a value, see
+ * `duckdb_v2_vcatalog_table_modify_plan_get_overwrite_value()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_get_overwrite_entry(
+    duckdb_v2_vcatalog_table_modify_plan_info_handle info, idx_t index, const char **name, idx_t *name_length,
+    bool *is_column, idx_t *column, bool *has_value, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Retrieves the value an entry of the PARTITION clause gives, in the type DuckDB bound it in, before the cast to the
+ * type of the column: `PARTITION (p = '1.5')` gives a VARCHAR. A parameter gives the value of the execution, and makes
+ * each execution plan again. Fails if the index is out of bounds or the entry gives no value.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The info handle.
+ * @param index The index of the entry, in `[0, count)`.
+ * @param value Receives the value. Owned by the caller; destroy via `duckdb_v2_value_destroy()`.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_modify_plan_get_overwrite_value(
+    duckdb_v2_vcatalog_table_modify_plan_info_handle info, idx_t index, duckdb_v2_value_handle *value,
     duckdb_v2_error_info_handle *err);
 #endif
 

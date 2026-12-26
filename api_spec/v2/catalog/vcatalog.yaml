@@ -1235,6 +1235,38 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_set_insert_overwrite:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-26"]
+    description: |
+      Sets whether the tables of the vcatalog take `INSERT INTO t OVERWRITE [PARTITION (c [= value], ...)] ...`, an
+      insert whose rows replace rows of the table. Which rows they replace is up to the vcatalog: all of them, or those
+      of the partitions the PARTITION clause names, for instance.
+
+      Without it, which is the default, DuckDB refuses the clause: "INSERT OVERWRITE is not supported for tables in a
+      ... catalog". With it, the insert runs as any other, and the plan and the begin callbacks read the clause with
+      `[[vcatalog_table_modify_plan_is_overwrite]]` and `[[vcatalog_table_modify_begin_is_overwrite]]`.
+
+      DuckDB binds the PARTITION clause: a column with a value is static. The rows get the value, cast to the type of
+      the column, and the query supplies the other columns: in table order, or as the column list or `BY NAME` maps
+      them. A column without a value only marks the column. A name that is no column of the table is passed on too, for
+      the plan callback to refuse with an error of its own; the statement fails if it does not. `DEFAULT VALUES`,
+      `ON CONFLICT`, `OR REPLACE`, `OR IGNORE`, `RETURNING` and a data-modifying statement in its WITH clause are
+      refused, as is the clause in a WITH clause.
+    parameters:
+      vcatalog:
+        type: vcatalog
+        description: The vcatalog to set it for.
+      supported:
+        type: bool
+        description: Whether the tables take `INSERT ... OVERWRITE`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_set_time_travel:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-17"]

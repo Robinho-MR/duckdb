@@ -393,6 +393,7 @@ BareLabelKeyword <- 'abort' /
 'out' /
 'overlay' /
 'overriding' /
+'overwrite' /
 'owned' /
 'owner' /
 'parallel' /
@@ -942,6 +943,7 @@ UnreservedKeyword <- 'ABORT' /
 'OTHERS' /
 'OVER' /
 'OVERRIDING' /
+'OVERWRITE' /
 'OWNED' /
 'OWNER' /
 'PARALLEL' /
@@ -2050,7 +2052,7 @@ ExternalResourceSource <- ExternalResourceCreateClause / ExternalResourceReferen
 ExternalResourceCreateClause <- 'NEW' 'TEMPORARY' ExternalResourceKeyword ExternalResourceType ExternalResourceCreationOptions?
 ExternalResourceReferenceClause <- ExternalResourceKeyword ColId
 
-InsertStatement <- WithClause? 'INSERT' OrAction? 'INTO' InsertTarget ByNameOrPosition? InsertColumnList? OverridingClause? InsertValues OnConflictClause? ReturningClause?
+InsertStatement <- WithClause? 'INSERT' OrAction? 'INTO' InsertTarget InsertOverwriteClause? ByNameOrPosition? InsertColumnList? OverridingClause? InsertValues OnConflictClause? ReturningClause?
 
 OrAction <- InsertOrReplace / InsertOrIgnore
 InsertOrReplace <- 'OR' 'REPLACE'
@@ -2065,6 +2067,11 @@ OverridingScope <- 'USER' / 'SYSTEM'
 
 InsertTarget <- BaseTableName InsertAlias?
 InsertAlias <- 'AS' Identifier
+
+InsertOverwriteClause <- 'OVERWRITE' InsertPartitionClause?
+InsertPartitionClause <- 'PARTITION' Parens(List(InsertPartitionEntry))
+InsertPartitionEntry <- ColId InsertPartitionValue?
+InsertPartitionValue <- '=' Expression
 
 ColumnList <- List(ColId)
 InsertColumnList <- Parens(ColumnList)

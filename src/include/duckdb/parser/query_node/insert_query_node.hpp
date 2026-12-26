@@ -23,6 +23,27 @@ class SelectStatement;
 
 enum class InsertColumnOrder : uint8_t;
 
+//! The OVERWRITE clause of an INSERT: the rows replace those of the table, or of the partitions of its PARTITION
+//! clause. What replacing means is up to the catalog of the table.
+class InsertOverwriteInfo {
+public:
+	InsertOverwriteInfo();
+
+	//! The columns of the PARTITION clause, as written
+	vector<Identifier> partition_columns;
+	//! The value of each column of the PARTITION clause, null for a column the rows supply
+	vector<unique_ptr<ParsedExpression>> partition_values;
+
+public:
+	unique_ptr<InsertOverwriteInfo> Copy() const;
+	static bool Equals(const unique_ptr<InsertOverwriteInfo> &left, const unique_ptr<InsertOverwriteInfo> &right);
+	//! The clause as written after the table name, without a leading space
+	string ToString() const;
+
+	void Serialize(Serializer &serializer) const;
+	static unique_ptr<InsertOverwriteInfo> Deserialize(Deserializer &deserializer);
+};
+
 //! InsertQueryNode represents an INSERT DML statement as a QueryNode,
 //! enabling serialization and use as a CTE body.
 class InsertQueryNode : public QueryNode {
@@ -49,6 +70,8 @@ public:
 
 	unique_ptr<OnConflictInfo> on_conflict_info;
 	unique_ptr<TableRef> table_ref;
+	//! The OVERWRITE clause, if any
+	unique_ptr<InsertOverwriteInfo> overwrite;
 
 	//! Whether or not this a DEFAULT VALUES
 	bool default_values = false;

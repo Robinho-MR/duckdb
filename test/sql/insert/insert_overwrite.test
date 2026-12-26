@@ -1,0 +1,100 @@
+# name: test/sql/insert/insert_overwrite.test
+# description: INSERT ... OVERWRITE parses everywhere, and DuckDB tables refuse it
+# group: [insert]
+
+statement ok
+CREATE TABLE t (id INTEGER, p INTEGER, v VARCHAR);
+
+# OVERWRITE stays usable as a name
+statement ok
+CREATE TABLE overwrite (overwrite INTEGER);
+
+statement ok
+INSERT INTO overwrite VALUES (1);
+
+query I
+SELECT overwrite FROM overwrite;
+----
+1
+
+statement error
+INSERT INTO t OVERWRITE VALUES (1, 2, 'a');
+----
+Binder Error: INSERT OVERWRITE is not supported for tables in a duckdb catalog
+
+statement error
+INSERT INTO t OVERWRITE PARTITION (p = 1) VALUES (1, 'a');
+----
+Binder Error: INSERT OVERWRITE is not supported for tables in a duckdb catalog
+
+statement error
+INSERT INTO t OVERWRITE PARTITION (p) BY NAME SELECT 1 AS id, 2 AS p;
+----
+Binder Error: INSERT OVERWRITE is not supported for tables in a duckdb catalog
+
+statement error
+PREPARE s AS INSERT INTO t OVERWRITE PARTITION (p = $1) VALUES ($2, 'a');
+----
+Binder Error: INSERT OVERWRITE is not supported for tables in a duckdb catalog
+
+statement error
+EXPLAIN INSERT INTO t OVERWRITE VALUES (1, 2, 'a');
+----
+Binder Error: INSERT OVERWRITE is not supported for tables in a duckdb catalog
+
+# the clauses it cannot be combined with are refused first
+statement error
+INSERT INTO t OVERWRITE DEFAULT VALUES;
+----
+Binder Error: INSERT OVERWRITE cannot be combined with DEFAULT VALUES
+
+statement error
+INSERT OR REPLACE INTO t OVERWRITE VALUES (1, 2, 'a');
+----
+Binder Error: INSERT OVERWRITE cannot be combined with ON CONFLICT, OR REPLACE or OR IGNORE
+
+statement error
+INSERT INTO t OVERWRITE VALUES (1, 2, 'a') ON CONFLICT DO NOTHING;
+----
+Binder Error: INSERT OVERWRITE cannot be combined with ON CONFLICT, OR REPLACE or OR IGNORE
+
+statement error
+INSERT INTO t OVERWRITE VALUES (1, 2, 'a') RETURNING id;
+----
+Binder Error: INSERT OVERWRITE cannot be combined with RETURNING
+
+statement error
+WITH w AS (DELETE FROM t RETURNING id) INSERT INTO t OVERWRITE SELECT id, 1, 'x' FROM w;
+----
+Binder Error: INSERT OVERWRITE cannot be combined with a data-modifying statement in its WITH clause
+
+statement error
+WITH w AS (INSERT INTO t OVERWRITE VALUES (1, 2, 'a')) SELECT 1;
+----
+Parser Error: INSERT OVERWRITE cannot be used in a WITH clause
+
+# a column is named once in the PARTITION clause, whatever its case
+statement error
+INSERT INTO t OVERWRITE PARTITION (p = 1, p = 2) VALUES (1, 'a');
+----
+Parser Error: PARTITION clause names column "p" more than once
+
+statement error
+INSERT INTO t OVERWRITE PARTITION (p = 1, P) VALUES (1, 'a');
+----
+Parser Error: PARTITION clause names column "P" more than once
+
+statement error
+INSERT INTO t OVERWRITE PARTITION () VALUES (1, 'a');
+----
+Parser Error
+
+statement error
+INSERT INTO t OVERWRITE PARTITION p = 1 VALUES (1, 'a');
+----
+Parser Error
+
+query I
+SELECT count(*) FROM t;
+----
+0

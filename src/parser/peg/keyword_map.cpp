@@ -288,6 +288,7 @@ DefaultKeywordMaps DuckDBKeywordHelper::InitializeKeywordMaps() {
 	unreserved_keyword_map.insert("others");
 	unreserved_keyword_map.insert("over");
 	unreserved_keyword_map.insert("overriding");
+	unreserved_keyword_map.insert("overwrite");
 	unreserved_keyword_map.insert("owned");
 	unreserved_keyword_map.insert("owner");
 	unreserved_keyword_map.insert("parallel");
@@ -766,6 +767,7 @@ DefaultKeywordMaps DuckDBKeywordHelper::InitializeKeywordMaps() {
 	bare_label_keyword_map.insert("out");
 	bare_label_keyword_map.insert("overlay");
 	bare_label_keyword_map.insert("overriding");
+	bare_label_keyword_map.insert("overwrite");
 	bare_label_keyword_map.insert("owned");
 	bare_label_keyword_map.insert("owner");
 	bare_label_keyword_map.insert("parallel");

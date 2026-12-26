@@ -132,6 +132,9 @@ void InsertQueryNode::Serialize(Serializer &serializer) const {
 	if (serializer.ShouldSerialize(StorageVersion::V2_0_0) || (qualified_name.Path().size() > 3)) {
 		serializer.WriteProperty<QualifiedName>(210, "qualified_name", qualified_name);
 	}
+	if (serializer.ShouldSerialize(StorageVersion::V2_1_0)) {
+		serializer.WritePropertyWithDefault<unique_ptr<InsertOverwriteInfo>>(211, "overwrite", overwrite);
+	}
 }
 
 unique_ptr<QueryNode> InsertQueryNode::Deserialize(Deserializer &deserializer) {
@@ -147,6 +150,7 @@ unique_ptr<QueryNode> InsertQueryNode::Deserialize(Deserializer &deserializer) {
 	deserializer.ReadPropertyWithExplicitDefault<bool>(208, "default_values", result->default_values, false);
 	deserializer.ReadPropertyWithExplicitDefault<InsertColumnOrder>(209, "column_order", result->column_order, InsertColumnOrder::INSERT_BY_POSITION);
 	auto qualified_name = deserializer.ReadPropertyWithExplicitDefault<QualifiedName>(210, "qualified_name", QualifiedName());
+	deserializer.ReadPropertyWithDefault<unique_ptr<InsertOverwriteInfo>>(211, "overwrite", result->overwrite);
 	result->SetQualifiedName(std::move(catalog), std::move(schema), std::move(table));
 	if (!qualified_name.Path().empty()) {
 		result->qualified_name = std::move(qualified_name);

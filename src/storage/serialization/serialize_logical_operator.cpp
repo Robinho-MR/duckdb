@@ -219,6 +219,22 @@ unique_ptr<LogicalOperator> LogicalOperator::Deserialize(Deserializer &deseriali
 	return result;
 }
 
+void BoundInsertOverwriteEntry::Serialize(Serializer &serializer) const {
+	serializer.WritePropertyWithDefault<Identifier>(100, "name", name);
+	serializer.WriteProperty<LogicalIndex>(101, "column", column);
+	serializer.WritePropertyWithDefault<bool>(102, "has_value", has_value);
+	serializer.WriteProperty<Value>(103, "value", value);
+}
+
+BoundInsertOverwriteEntry BoundInsertOverwriteEntry::Deserialize(Deserializer &deserializer) {
+	BoundInsertOverwriteEntry result;
+	deserializer.ReadPropertyWithDefault<Identifier>(100, "name", result.name);
+	deserializer.ReadProperty<LogicalIndex>(101, "column", result.column);
+	deserializer.ReadPropertyWithDefault<bool>(102, "has_value", result.has_value);
+	deserializer.ReadProperty<Value>(103, "value", result.value);
+	return result;
+}
+
 void BoundMergeIntoAction::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty<MergeActionType>(200, "action_type", action_type);
 	serializer.WritePropertyWithDefault<unique_ptr<Expression>>(201, "condition", condition);
@@ -658,6 +674,8 @@ void LogicalInsert::Serialize(Serializer &serializer) const {
 	serializer.WritePropertyWithDefault<vector<column_t>>(216, "source_columns", on_conflict_info.source_columns);
 	serializer.WritePropertyWithDefault<vector<unique_ptr<Expression>>>(217, "expressions", expressions);
 	serializer.WritePropertyWithDefault<bool>(218, "update_is_del_and_insert", on_conflict_info.update_is_del_and_insert, false);
+	serializer.WritePropertyWithDefault<bool>(219, "is_overwrite", is_overwrite, false);
+	serializer.WritePropertyWithDefault<vector<BoundInsertOverwriteEntry>>(220, "overwrite_entries", overwrite_entries);
 }
 
 unique_ptr<LogicalOperator> LogicalInsert::Deserialize(Deserializer &deserializer) {
@@ -681,6 +699,8 @@ unique_ptr<LogicalOperator> LogicalInsert::Deserialize(Deserializer &deserialize
 	deserializer.ReadPropertyWithDefault<vector<column_t>>(216, "source_columns", result->on_conflict_info.source_columns);
 	deserializer.ReadPropertyWithDefault<vector<unique_ptr<Expression>>>(217, "expressions", result->expressions);
 	deserializer.ReadPropertyWithExplicitDefault<bool>(218, "update_is_del_and_insert", result->on_conflict_info.update_is_del_and_insert, false);
+	deserializer.ReadPropertyWithExplicitDefault<bool>(219, "is_overwrite", result->is_overwrite, false);
+	deserializer.ReadPropertyWithDefault<vector<BoundInsertOverwriteEntry>>(220, "overwrite_entries", result->overwrite_entries);
 	return std::move(result);
 }
 
