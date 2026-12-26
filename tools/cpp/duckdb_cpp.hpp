@@ -869,6 +869,9 @@ public:
 	auto Log(LogLevel level, std::string_view message, std::string_view log_type = {}) const -> void;
 	/// Whether `Log` would record an entry of `log_type` at `level`. Check it before building an expensive message.
 	auto ShouldLog(LogLevel level, std::string_view log_type = {}) const -> bool;
+	/// The id of the query this context runs, as the `query_id` of its entries in `duckdb_logs`; nothing when it runs
+	/// none.
+	auto GetQueryId() const -> std::optional<idx_t>;
 
 	/// Looks up the secret of a type that applies best to a path, the way DuckDB resolves the credentials of a file it
 	/// opens: of the secrets of the type visible to this context's transaction, the one whose scope is the longest

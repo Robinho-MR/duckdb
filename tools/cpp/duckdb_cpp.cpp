@@ -1847,6 +1847,16 @@ auto Context::ShouldLog(LogLevel level, std::string_view log_type) const -> bool
 	return should_log;
 }
 
+auto Context::GetQueryId() const -> std::optional<idx_t> {
+	idx_t query_id = 0;
+	bool present = false;
+	CheckedAPICall(duckdb_v2_context_get_query_id, handle(), &query_id, &present);
+	if (!present) {
+		return std::nullopt;
+	}
+	return query_id;
+}
+
 auto Connection::Log(LogLevel level, std::string_view message, std::string_view log_type) const -> void {
 	auto log_type_str = ToStr(log_type);
 	auto message_str = ToStr(message);

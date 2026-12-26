@@ -2889,6 +2889,8 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_scan_bind_set_late_materialization)
 	(duckdb_v2_vcatalog_table_scan_bind_info_handle info, bool enabled, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_context_get_query_id)
+	(duckdb_v2_context_handle ctx, idx_t *query_id, bool *present, duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -4165,6 +4167,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	    duckdb_v2_vcatalog_table_scan_bind_get_serialized_state;
 	result.duckdb_v2_vcatalog_table_scan_bind_set_late_materialization =
 	    duckdb_v2_vcatalog_table_scan_bind_set_late_materialization;
+	result.duckdb_v2_context_get_query_id = duckdb_v2_context_get_query_id;
 	return result;
 }
 

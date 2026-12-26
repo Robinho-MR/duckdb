@@ -8497,6 +8497,27 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_should_log(duckdb_v2_context_hand
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves the id of the query the context runs: the `query_id` its log entries carry in `duckdb_logs`, e.g. to tag a
+ * request sent elsewhere so that log entries written there can be matched with this query's.
+ *
+ * A context that runs no query has none: `present` then receives false and `query_id` receives 0.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param ctx The context.
+ * @param query_id Receives the id of the query, or 0 when there is none.
+ * @param present Receives whether the context runs a query.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_context_get_query_id(duckdb_v2_context_handle ctx, idx_t *query_id,
+                                                            bool *present, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Writes a message to DuckDB's log.
  *
  * The entry is attributed to the database scope: it carries no connection or query ids. Whether it is recorded at all
