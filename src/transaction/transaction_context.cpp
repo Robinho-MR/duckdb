@@ -6,6 +6,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/error_manager.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/settings/transaction.hpp"
@@ -267,7 +268,7 @@ void TransactionContext::InheritTransaction(ClientContext &source) {
 	invalidation_policy = source.transaction.GetInvalidationPolicy();
 	EnterTransaction(source.transaction.GetCurrentTransaction(), true,
 	                 "cannot inherit the transaction of a connection that has no active transaction",
-	                 "cannot inherit the transaction: it was aborted");
+	                 ErrorManager::FormatException(context, ErrorType::INVALIDATED_TRANSACTION));
 }
 
 void TransactionContext::EnterTransaction(shared_ptr<MetaTransaction> transaction, bool inherit,
