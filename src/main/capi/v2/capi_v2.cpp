@@ -108,6 +108,8 @@ auto GetErrorCodeFromExceptionType(ExceptionType type) -> DUCKDB_V2_ERROR {
 		return DUCKDB_V2_ERROR_RUNTIME_INTERRUPT;
 	case ExceptionType::NULL_POINTER:
 		return DUCKDB_V2_ERROR_RUNTIME_NULL_POINTER;
+	case ExceptionType::INVALID:
+		return DUCKDB_V2_ERROR_RUNTIME_GENERAL;
 	default:
 		return DUCKDB_V2_ERROR_API;
 	}
@@ -257,6 +259,8 @@ auto TryGetExceptionTypeFromErrorCode(DUCKDB_V2_ERROR code) -> optional<Exceptio
 
 	case DUCKDB_V2_ERROR_RUNTIME_NULL_POINTER:
 		return ExceptionType::NULL_POINTER;
+	case DUCKDB_V2_ERROR_RUNTIME_GENERAL:
+		return ExceptionType::INVALID;
 	default:
 		return {};
 	}

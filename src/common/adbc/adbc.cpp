@@ -4617,6 +4617,7 @@ static void ReleaseErrorWithDuckDBDetails(struct AdbcError *error) {
 static const char *DuckDBErrorTypeToString(DUCKDB_V2_ERROR type) {
 	switch (type) {
 	case DUCKDB_V2_ERROR_API:
+	case DUCKDB_V2_ERROR_RUNTIME_GENERAL:
 		// An error that has no kind of its own
 		return "Invalid";
 	case DUCKDB_V2_ERROR_INPUT_OUT_OF_RANGE:
