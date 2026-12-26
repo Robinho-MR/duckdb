@@ -215,10 +215,11 @@ functions:
       Adds a statement rule to the grammar extension.
 
       The definition follows the rules of `[[grammar_extension_add_rule]]`. The rule becomes an alternative of
-      `Statement`, tried before DuckDB's own statements and before the statement rules of the extension added earlier.
-      When a statement matches it, the callback is invoked with the match and sets the SQL text the statement stands for
-      via `[[grammar_statement_set_sql]]`. The callback runs during parsing: it must not run queries, and it may run
-      several times for one statement, e.g. when a prepared statement is parsed again.
+      `Statement`, tried before DuckDB's own statements and before the statement rules of the extension added earlier,
+      and it parses after `EXPLAIN` as well. When a statement matches it, the callback is invoked with the match and
+      sets the SQL text the statement stands for via `[[grammar_statement_set_sql]]`. The callback runs during parsing:
+      it must not run queries, and it may run several times for one statement, e.g. when a prepared statement is parsed
+      again.
     parameters:
       grammar_extension:
         type: grammar_extension

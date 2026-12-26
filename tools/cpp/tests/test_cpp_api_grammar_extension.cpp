@@ -107,6 +107,29 @@ TEST_CASE("Stable C++API: grammar extension rewrites a statement", "[cpp_api]") 
 	REQUIRE(grammar_observed.shift_first_child == "SHIFT");
 }
 
+TEST_CASE("Stable C++API: grammar extension statements parse under EXPLAIN", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+
+	auto grammar = GrammarExtension::Create(conn.GetFactory());
+	grammar.SetName("cpp_list")
+	    .AddRule("CppTerm <- Expression")
+	    .AddRule("CppShift <- 'SHIFT' CppTerm")
+	    .AddStatement("CppListStatement <- 'CPPLIST' List(CppTerm) CppShift?", ListStatement);
+	db.Register(grammar);
+	conn.Execute("SET active_grammar_extensions = ['cpp_list']").Drain();
+
+	// EXPLAIN plans the SQL the statement stands for, and EXPLAIN ANALYZE runs it
+	grammar_observed = GrammarObserved();
+	conn.Execute("EXPLAIN CPPLIST 1, 2").Drain();
+	REQUIRE(grammar_observed.terms == std::vector<std::string> {"1", "2"});
+	conn.Execute("EXPLAIN ANALYZE CPPLIST 3 SHIFT 1").Drain();
+	REQUIRE(grammar_observed.offset == "1");
+	// Inactive again, the statement does not parse under EXPLAIN either
+	conn.Execute("SET active_grammar_extensions = []").Drain();
+	REQUIRE_THROWS(conn.Execute("EXPLAIN CPPLIST 1").Drain());
+}
+
 TEST_CASE("Stable C++API: grammar extension callbacks throw and carry user data", "[cpp_api]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
