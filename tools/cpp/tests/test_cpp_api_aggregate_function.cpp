@@ -302,6 +302,62 @@ TEST_CASE("Stable C++API: aggregate function registers and executes", "[cpp_api]
 	REQUIRE(destroy_runs >= 1);
 }
 
+namespace {
+
+void SumPlusTenFinalize(AggregateFunction::FinalizeInput &input) {
+	SumFinalize(input);
+	auto *out = input.GetResult().GetDataMutable<int64_t>();
+	for (idx_t i = 0; i < input.GetStateCount(); i++) {
+		out[input.GetResultOffset() + i] += 10;
+	}
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: registering an aggregate under an existing name adds an overload", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	const auto integer = factory.ParseType("INTEGER");
+	const auto bigint = factory.ParseType("BIGINT");
+
+	// cpp_ovl_sum(a INTEGER [, b INTEGER]) sums a; the two-argument overload adds ten
+	auto register_overload = [&](bool two_arguments, void (*finalize)(AggregateFunction::FinalizeInput &)) {
+		auto function = AggregateFunction::Create(conn.GetFactory());
+		function.SetName("cpp_ovl_sum")
+		    .SetSizeCallback(SumSize)
+		    .SetInitCallback(SumInit)
+		    .SetUpdateCallback(SumUpdate)
+		    .SetCombineCallback(SumCombine)
+		    .SetFinalizeCallback(finalize);
+		auto sig = function.GetSignature();
+		sig.AddParameter("a", integer);
+		if (two_arguments) {
+			sig.AddParameter("b", integer);
+		}
+		sig.SetReturnType(bigint);
+		conn.Register(function);
+	};
+	register_overload(false, SumFinalize);
+	register_overload(true, SumPlusTenFinalize);
+
+	REQUIRE(CollectBigInts(conn.Execute("SELECT cpp_ovl_sum(r::INTEGER) FROM range(10) t(r)")) ==
+	        std::vector<int64_t> {45});
+	REQUIRE(CollectBigInts(conn.Execute("SELECT cpp_ovl_sum(r::INTEGER, 0) FROM range(10) t(r)")) ==
+	        std::vector<int64_t> {55});
+
+	// a signature that is already registered is refused, and the first overload stays
+	REQUIRE_THROWS_WITH(register_overload(true, SumFinalize),
+	                    Catch::Contains("cpp_ovl_sum") && Catch::Contains("already exists"));
+	REQUIRE(CollectBigInts(conn.Execute("SELECT cpp_ovl_sum(r::INTEGER, 0) FROM range(10) t(r)")) ==
+	        std::vector<int64_t> {55});
+
+	// both overloads bind again from a serialized plan
+	conn.Execute("SET debug_verify_serializer = true").Drain();
+	REQUIRE(CollectBigInts(conn.Execute("SELECT cpp_ovl_sum(r::INTEGER) + cpp_ovl_sum(r::INTEGER, 1) "
+	                                    "FROM range(10) t(r)")) == std::vector<int64_t> {100});
+}
+
 TEST_CASE("Stable C++API: aggregate function data flows user->bind->callbacks", "[cpp_api]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
