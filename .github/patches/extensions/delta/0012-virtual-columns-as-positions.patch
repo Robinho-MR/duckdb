@@ -1,0 +1,224 @@
+diff --git a/src/functions/delta_scan/delta_multi_file_reader.cpp b/src/functions/delta_scan/delta_multi_file_reader.cpp
+index 6d528ab..d5be811 100644
+--- a/src/functions/delta_scan/delta_multi_file_reader.cpp
++++ b/src/functions/delta_scan/delta_multi_file_reader.cpp
+@@ -24,7 +24,7 @@
+ 
+ namespace duckdb {
+ 
+-constexpr column_t DeltaMultiFileReader::DELTA_FILE_NUMBER_COLUMN_ID;
++constexpr MultiFileVirtualColumn DeltaMultiFileReader::DELTA_FILE_NUMBER_COLUMN;
+ 
+ struct DeltaDeleteFilter : public DeleteFilter {
+ public:
+@@ -71,24 +71,25 @@ void FinalizeBindBaseOverride(MultiFileReaderData &reader_data, const MultiFileO
+ 		auto global_idx = MultiFileGlobalIndex(i);
+ 		auto &col_id = global_column_ids[i];
+ 		auto column_id = col_id.GetPrimaryIndex();
++		const auto is_virtual = options.virtual_columns.IsVirtual(column_id);
+ 		if ((options.filename_idx.IsValid() && column_id == options.filename_idx.GetIndex()) ||
+-		    column_id == MultiFileReader::COLUMN_IDENTIFIER_FILENAME) {
++		    (is_virtual && options.virtual_columns.GetId(column_id) == MultiFileVirtualColumn::FILENAME)) {
+ 			// filename
+ 			reader_data.constant_map.Add(global_idx, Value(filename));
+ 			continue;
+ 		}
+-		if (column_id == MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX) {
++		if (is_virtual && options.virtual_columns.GetId(column_id) == MultiFileVirtualColumn::FILE_INDEX) {
+ 			// filename
+ 			reader_data.constant_map.Add(global_idx, Value::UBIGINT(reader_data.reader->file_list_idx.GetIndex()));
+ 			continue;
+ 		}
+-		if (column_id == DeltaMultiFileReader::DELTA_FILE_NUMBER_COLUMN_ID) {
++		if (is_virtual && options.virtual_columns.GetId(column_id) == DeltaMultiFileReader::DELTA_FILE_NUMBER_COLUMN) {
+ 			// filename
+ 			reader_data.constant_map.Add(global_idx, Value::UBIGINT(7));
+ 			continue;
+ 		}
+ 
+-		if (IsVirtualColumn(column_id)) {
++		if (is_virtual) {
+ 			continue;
+ 		}
+ 		if (file_options.union_by_name) {
+@@ -302,7 +303,8 @@ ReaderInitializeType DeltaMultiFileReader::InitializeReader(MultiFileReaderData
+ 	if (file_row_number_idx.IsValid()) {
+ 		for (auto &column_id : column_ids) {
+ 			if (column_id.GetPrimaryIndex() == file_row_number_idx.GetIndex()) {
+-				column_id = ColumnIndex(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
++				column_id = ColumnIndex(
++				    bind_data.reader_bind.virtual_columns.GetPosition(MultiFileVirtualColumn::FILE_ROW_NUMBER));
+ 			}
+ 		}
+ 	}
+@@ -333,7 +335,7 @@ ReaderInitializeType DeltaMultiFileReader::InitializeReader(MultiFileReaderData
+ 	}
+ 
+ 	auto result = CreateMapping(context, reader_data, overridden_global_columns, column_ids, table_filters,
+-	                            gstate.file_list, bind_data.reader_bind, bind_data.virtual_columns, mapping_mode);
++	                            gstate.file_list, bind_data.reader_bind, mapping_mode);
+ 	for (auto &expr : reader_data.expressions) {
+ 		CastNaiveTimestampsAsUtc(expr);
+ 	}
+@@ -363,7 +365,7 @@ void DeltaMultiFileReader::FinalizeBind(MultiFileReaderData &reader_data, const
+ 			column_t col_id = global_column_ids[i].GetPrimaryIndex();
+ 
+ 			// Neither a virtual column nor the generated filename column has a global column behind it.
+-			if (IsVirtualColumn(col_id) || options.filename_idx == col_id) {
++			if (options.virtual_columns.IsVirtual(col_id) || options.filename_idx == col_id) {
+ 				continue;
+ 			}
+ 
+diff --git a/src/functions/delta_scan/delta_scan.cpp b/src/functions/delta_scan/delta_scan.cpp
+index 2dcba78..f773d31 100644
+--- a/src/functions/delta_scan/delta_scan.cpp
++++ b/src/functions/delta_scan/delta_scan.cpp
+@@ -2,6 +2,8 @@
+ #include "functions/delta_scan/delta_scan.hpp"
+ #include "functions/delta_scan/delta_multi_file_reader.hpp"
+ 
++#include <atomic>
++
+ #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
+ #include "duckdb/common/multi_file/multi_file_states.hpp"
+ #include "duckdb/common/type_visitor.hpp"
+@@ -56,20 +58,49 @@ static InsertionOrderPreservingMap<string> DeltaFunctionToString(TableFunctionTo
+ 	return result;
+ }
+ 
+-virtual_column_map_t DeltaVirtualColumns(ClientContext &, optional_ptr<FunctionData> bind_data_p) {
++static virtual_column_map_t DeltaVirtualColumnMap() {
+ 	virtual_column_map_t result;
++	result.insert(make_pair(MultiFileVirtualColumn::FILENAME, TableColumn("filename", LogicalType::VARCHAR)));
+ 	result.insert(
+-	    make_pair(MultiFileReader::COLUMN_IDENTIFIER_FILENAME, TableColumn("filename", LogicalType::VARCHAR)));
+-	result.insert(make_pair(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER,
+-	                        TableColumn("file_row_number", LogicalType::BIGINT)));
+-	result.insert(make_pair(COLUMN_IDENTIFIER_ROW_ID, TableColumn("rowid", LogicalType::BIGINT)));
+-	result.insert(make_pair(COLUMN_IDENTIFIER_EMPTY, TableColumn("", LogicalType::BOOLEAN)));
+-
+-	result.insert(make_pair(DeltaMultiFileReader::DELTA_FILE_NUMBER_COLUMN_ID,
++	    make_pair(MultiFileVirtualColumn::FILE_ROW_NUMBER, TableColumn("file_row_number", LogicalType::BIGINT)));
++	result.insert(make_pair(MultiFileVirtualColumn::FILE_INDEX, TableColumn("file_index", LogicalType::UBIGINT)));
++	result.insert(
++	    make_pair(MultiFileVirtualColumn::ROW_ID, TableColumn("rowid", LogicalType::BIGINT, ColumnKind::ROW_ID)));
++	result.insert(make_pair(MultiFileVirtualColumn::EMPTY, TableColumn("", LogicalType::BOOLEAN, ColumnKind::EMPTY)));
++	result.insert(make_pair(DeltaMultiFileReader::DELTA_FILE_NUMBER_COLUMN,
+ 	                        TableColumn("delta_file_number", LogicalType::UBIGINT)));
++	return result;
++}
+ 
+-	auto &bind_data = bind_data_p->Cast<MultiFileBindData>();
+-	bind_data.virtual_columns = result;
++vector<TableColumn> DeltaVirtualColumns() {
++	vector<TableColumn> result;
++	for (auto &entry : DeltaVirtualColumnMap()) {
++		result.push_back(entry.second);
++	}
++	return result;
++}
++
++// The bind of the parquet scan that delta_scan is built from
++static std::atomic<table_function_bind_t> parquet_scan_bind {nullptr};
++
++// Binds like the parquet scan, but emits the virtual columns of a delta scan instead of those of a parquet scan
++static unique_ptr<FunctionData> DeltaScanBind(ClientContext &context, TableFunctionBindInput &input,
++                                              vector<LogicalType> &return_types, vector<Identifier> &names) {
++	auto result = parquet_scan_bind.load()(context, input, return_types, names);
++	auto &virtual_columns = result->CastNoConst<MultiFileBindData>().reader_bind.virtual_columns;
++	if (input.column_kinds.size() <= virtual_columns.first_position) {
++		// the bind did not emit virtual columns
++		return result;
++	}
++	const auto first_position = virtual_columns.first_position;
++	return_types.erase(return_types.begin() + NumericCast<ptrdiff_t>(first_position), return_types.end());
++	names.erase(names.begin() + NumericCast<ptrdiff_t>(first_position), names.end());
++	input.column_kinds.clear();
++	virtual_columns.Set(first_position, DeltaVirtualColumnMap());
++	for (auto &column : virtual_columns.columns) {
++		input.AddColumn(return_types, names, column.name, column.type,
++		                column.kind == ColumnKind::REGULAR ? ColumnKind::VIRTUAL : column.kind);
++	}
+ 	return result;
+ }
+ 
+@@ -114,7 +145,8 @@ TableFunctionSet DeltaFunctions::GetDeltaScanFunction(ExtensionLoader &loader) {
+ 		function.statistics = nullptr;
+ 		function.table_scan_progress = nullptr;
+ 		function.get_bind_info = nullptr;
+-		function.get_virtual_columns = DeltaVirtualColumns;
++		parquet_scan_bind = function.bind;
++		function.bind = DeltaScanBind;
+ 		function.supports_pushdown_extract = DeltaScanSupportsPushdownExtract;
+ 		function.late_materialization = false;
+ 
+diff --git a/src/include/functions/delta_scan/delta_multi_file_reader.hpp b/src/include/functions/delta_scan/delta_multi_file_reader.hpp
+index 3478986..5b031ae 100644
+--- a/src/include/functions/delta_scan/delta_multi_file_reader.hpp
++++ b/src/include/functions/delta_scan/delta_multi_file_reader.hpp
+@@ -26,7 +26,7 @@ struct DeltaMultiFileReaderGlobalState : public MultiFileReaderGlobalState {
+ };
+ 
+ struct DeltaMultiFileReader : public MultiFileReader {
+-	static constexpr column_t DELTA_FILE_NUMBER_COLUMN_ID = UINT64_C(10000000000000000000);
++	static constexpr MultiFileVirtualColumn DELTA_FILE_NUMBER_COLUMN = CustomVirtualColumn(0);
+ 
+ 	static unique_ptr<MultiFileReader> CreateInstance(const BoundTableFunction &table_function);
+ 	//! Return a DeltaMultiFileList
+diff --git a/src/include/functions/delta_scan/delta_scan.hpp b/src/include/functions/delta_scan/delta_scan.hpp
+index 63ed1fa..8384c9d 100644
+--- a/src/include/functions/delta_scan/delta_scan.hpp
++++ b/src/include/functions/delta_scan/delta_scan.hpp
+@@ -27,6 +27,9 @@ struct DeltaEnumUtils {
+ 	static string ToString(const DeltaFilterPushdownMode &mode);
+ };
+ 
++//! The virtual columns of a delta scan, in the order the scan emits them after its columns
++vector<TableColumn> DeltaVirtualColumns();
++
+ struct DeltaFunctionInfo : public TableFunctionInfo {
+ 	shared_ptr<DeltaMultiFileList> snapshot;
+ 	string expected_path;
+diff --git a/src/include/storage/delta_table_entry.hpp b/src/include/storage/delta_table_entry.hpp
+index 8a9569e..ba3a002 100644
+--- a/src/include/storage/delta_table_entry.hpp
++++ b/src/include/storage/delta_table_entry.hpp
+@@ -33,6 +33,8 @@ public:
+ 
+ 	TableStorageInfo GetStorageInfo(ClientContext &context) override;
+ 
++	vector<TableColumn> GetVirtualColumns() const override;
++
+ 	void BindUpdateConstraints(Binder &binder, LogicalGet &get, LogicalProjection &proj, LogicalUpdate &update,
+ 	                           ClientContext &context) override;
+ 
+diff --git a/src/storage/delta_table_entry.cpp b/src/storage/delta_table_entry.cpp
+index bf7bb2a..73933e4 100644
+--- a/src/storage/delta_table_entry.cpp
++++ b/src/storage/delta_table_entry.cpp
+@@ -3,6 +3,7 @@
+ #include "storage/delta_table_entry.hpp"
+ #include "storage/delta_transaction.hpp"
+ 
++#include "duckdb/common/multi_file/multi_file_states.hpp"
+ #include "duckdb/storage/statistics/base_statistics.hpp"
+ #include "duckdb/storage/table_storage_info.hpp"
+ #include "duckdb/main/database.hpp"
+@@ -96,10 +97,17 @@ TableFunction DeltaTableEntry::GetScanFunctionInternal(ClientContext &context, u
+ 
+ 	auto result = delta_scan_function.bind(context, bind_input, return_types, names);
+ 	bind_data = std::move(result);
++	// the scan emits its virtual columns after the columns of the table
++	D_ASSERT(bind_data->Cast<MultiFileBindData>().reader_bind.virtual_columns.first_position ==
++	         GetColumns().LogicalColumnCount());
+ 
+ 	return delta_scan_function;
+ }
+ 
++vector<TableColumn> DeltaTableEntry::GetVirtualColumns() const {
++	return DeltaVirtualColumns();
++}
++
+ case_insensitive_map_t<vector<NestedNotNullConstraint>> DeltaTableEntry::GetNotNullConstraints() const {
+ 	case_insensitive_map_t<vector<NestedNotNullConstraint>> result;
+ 	for (auto &constraint : snapshot->GetNestedNotNullConstraints()) {

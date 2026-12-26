@@ -41,7 +41,7 @@ bool RowNumberRewriter::CanOptimize(LogicalOperator &op) {
 	auto &get = window_ch->Cast<LogicalGet>();
 
 	// the get must support the row_number virtual column
-	if (get.virtual_columns.find(COLUMN_IDENTIFIER_ROW_NUMBER) == get.virtual_columns.end()) {
+	if (!get.FindColumnOfKind(ColumnKind::ROW_NUMBER).IsValid()) {
 		return false;
 	}
 
@@ -84,7 +84,7 @@ unique_ptr<LogicalOperator> RowNumberRewriter::RewriteGet(unique_ptr<LogicalOper
 	auto &get = child->Cast<LogicalGet>();
 
 	// Add virtual row_number column to the LogicalGet
-	auto proj_index = get.AddColumnId(COLUMN_IDENTIFIER_ROW_NUMBER);
+	auto proj_index = get.AddColumnId(get.FindColumnOfKind(ColumnKind::ROW_NUMBER).GetIndex());
 	if (!get.projection_ids.empty()) {
 		get.projection_ids.push_back(proj_index);
 	}

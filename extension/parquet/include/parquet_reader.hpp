@@ -28,6 +28,7 @@
 #include "duckdb/common/multi_file/base_file_reader.hpp"
 #include "duckdb/common/multi_file/multi_file_adaptive_filter_cache.hpp"
 #include "duckdb/common/multi_file/multi_file_options.hpp"
+#include "duckdb/common/multi_file/multi_file_reader.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "column_reader.hpp"
@@ -401,7 +402,7 @@ struct ParquetReaderProjectionExpression {
 class ParquetReader : public BaseFileReader {
 public:
 	//! Virtual column identifier for the "file_row_group_number" column (the file-relative row group index of each row)
-	static constexpr column_t COLUMN_IDENTIFIER_FILE_ROW_GROUP_NUMBER = UINT64_C(9223372036854775820);
+	static constexpr MultiFileVirtualColumn FILE_ROW_GROUP_NUMBER = CustomVirtualColumn(0);
 
 public:
 	ParquetReader(ClientContext &context, OpenFileInfo file, ParquetOptions parquet_options,
@@ -485,14 +486,15 @@ public:
 	static unique_ptr<BaseStatistics> ReadVirtualColumnStatistics(ClientContext &context,
 	                                                              const ParquetOptions &parquet_options,
 	                                                              const shared_ptr<ParquetFileMetadataCache> &metadata,
-	                                                              column_t virtual_column_id);
-	unique_ptr<BaseStatistics> GetVirtualColumnStatistics(ClientContext &context, column_t virtual_column_id) override;
+	                                                              MultiFileVirtualColumn virtual_column);
+	unique_ptr<BaseStatistics> GetVirtualColumnStatistics(ClientContext &context,
+	                                                      MultiFileVirtualColumn virtual_column) override;
 
 	LogicalType DeriveLogicalType(const SchemaElement &s_ele, ParquetColumnSchema &schema) const;
 	static LogicalType DeriveLogicalType(const SchemaElement &s_ele, const ParquetOptions &options,
 	                                     ParquetColumnSchema &schema);
 
-	void AddVirtualColumn(column_t virtual_column_id) override;
+	void AddVirtualColumn(MultiFileVirtualColumn virtual_column) override;
 
 	void GetPartitionStats(vector<PartitionStatistics> &result);
 	//! Construct a reader over the metadata of a file without opening the file - it can describe the schema and the

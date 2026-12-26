@@ -199,7 +199,7 @@ bool ScanColumn(const LogicalGet &get, ProjectionIndex binding, column_t &column
 		return false;
 	}
 	auto &id = column_ids[position];
-	if (id.IsVirtualColumn() || id.HasChildren()) {
+	if (get.IsVirtualColumn(id) || id.HasChildren()) {
 		return false;
 	}
 	column = id.GetPrimaryIndex();

@@ -88,11 +88,10 @@ void FindGetsAndProjections(LogicalOperator &op, Analyses &analyses, Projections
 }
 
 // A column binding into a GET is an index into its column ids, not a column id
-// itself. Virtual columns (e.g. "filename") have no entry in returned_types, so
-// nothing can be pushed into them.
+// itself. Nothing can be pushed into virtual columns (e.g. "filename").
 static bool IsRealGetColumn(const LogicalGet &get, ProjectionIndex column_index) {
 	const auto &column_ids = get.GetColumnIds();
-	return column_index < column_ids.size() && !column_ids[column_index].IsVirtualColumn();
+	return column_index < column_ids.size() && !get.IsVirtualColumn(column_ids[column_index]);
 }
 
 optional<GetBinding> Resolve(ColumnBinding binding, Analyses &analyses, const Projections &projections) {

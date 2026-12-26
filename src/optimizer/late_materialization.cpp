@@ -246,11 +246,10 @@ bool LateMaterialization::TryLateMaterialization(unique_ptr<LogicalOperator> &op
 	}
 	row_id_columns.clear();
 	for (auto &col_id : row_id_column_ids) {
-		auto entry = get.virtual_columns.find(col_id);
-		if (entry == get.virtual_columns.end()) {
+		if (col_id >= get.returned_types.size() || !get.IsVirtualColumn(ColumnIndex(col_id))) {
 			throw InternalException("Row id column id not found in virtual column list");
 		}
-		row_id_columns.push_back(entry->second);
+		row_id_columns.push_back(get.GetColumn(col_id));
 	}
 	// we benefit from late materialization
 	// we need to transform this plan into a semi-join with the row-id

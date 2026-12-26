@@ -880,14 +880,15 @@ public:
 		                                               make_uniq<RowIdFilterBindData>(vector<int64_t> {3, 4, 5, 7, 9}));
 
 		// Ensure ROW_ID is in the scan's column list
-		auto row_id_index = get.TryGetProjectionIndex(COLUMN_IDENTIFIER_ROW_ID);
+		const auto row_id_column = get.FindColumnOfKind(ColumnKind::ROW_ID).GetIndex();
+		auto row_id_index = get.TryGetProjectionIndex(row_id_column);
 		if (!row_id_index.IsValid()) {
 			if (get.projection_ids.empty()) {
 				for (idx_t i = 0; i < get.GetColumnIds().size(); i++) {
 					get.projection_ids.emplace_back(i);
 				}
 			}
-			row_id_index = get.AddColumnId(COLUMN_IDENTIFIER_ROW_ID);
+			row_id_index = get.AddColumnId(row_id_column);
 		}
 
 		// Push the filter on the ROW_ID column

@@ -21,7 +21,9 @@ BoundStatement Binder::Bind(ExtensionStatement &stmt) {
 	auto &get = result.plan->Cast<LogicalGet>();
 	get.ClearColumnIds();
 	for (idx_t i = 0; i < get.returned_types.size(); i++) {
-		get.AddColumnId(i);
+		if (!get.IsVirtualColumn(ColumnIndex(i))) {
+			get.AddColumnId(i);
+		}
 	}
 	return result;
 }

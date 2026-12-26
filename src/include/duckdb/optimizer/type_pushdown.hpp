@@ -122,7 +122,7 @@ unique_ptr<LogicalOperator> PushdownOptimize(ClientContext &context, unique_ptr<
 				continue;
 			}
 			// Resolve() never yields a virtual column as a candidate
-			D_ASSERT(!analysis.get.GetColumnIds()[column_index].IsVirtualColumn());
+			D_ASSERT(!analysis.get.IsVirtualColumn(analysis.get.GetColumnIds()[column_index]));
 			TableFunctionProjectionExpressionInput input {analysis.get, *expr, column_index};
 			if (analysis.get.function.projection_expression_pushdown(context, input)) {
 				analysis.get.has_pushed_projection = true;

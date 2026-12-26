@@ -50,30 +50,6 @@ const LogicalType &ColumnIndex::GetType() const {
 void ColumnIndex::AddChildIndex(ColumnIndex new_index) {
 	this->child_indexes.push_back(std::move(new_index));
 }
-bool ColumnIndex::IsRowIdColumn() const {
-	if (!has_index) {
-		return false;
-	}
-	return index == COLUMN_IDENTIFIER_ROW_ID;
-}
-bool ColumnIndex::IsRowNumberColumn() const {
-	if (!has_index) {
-		return false;
-	}
-	return index == COLUMN_IDENTIFIER_ROW_NUMBER;
-}
-bool ColumnIndex::IsEmptyColumn() const {
-	if (!has_index) {
-		return false;
-	}
-	return index == COLUMN_IDENTIFIER_EMPTY;
-}
-bool ColumnIndex::IsVirtualColumn() const {
-	if (!has_index) {
-		return false;
-	}
-	return index >= VIRTUAL_COLUMN_START;
-}
 void ColumnIndex::VerifySinglePath() const {
 	if (child_indexes.empty()) {
 		return;

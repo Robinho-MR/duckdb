@@ -898,7 +898,8 @@ TEST_CASE("Native supplied and restored mapped filters respect virtual column ca
 	planner.CreatePlan(std::move(parser.statements[0]));
 	auto plan = std::move(planner.plan->children[0]);
 	auto &get = plan->Cast<LogicalGet>();
-	auto column = get.AddColumnId(row_number ? COLUMN_IDENTIFIER_ROW_NUMBER : COLUMN_IDENTIFIER_ROW_ID);
+	auto column =
+	    get.AddColumnId(get.FindColumnOfKind(row_number ? ColumnKind::ROW_NUMBER : ColumnKind::ROW_ID).GetIndex());
 	get.table_filters.PushFilter(
 	    ProjectionIndex(0), ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_EQUAL, Value::BIGINT(42)));
 	get.table_filters.PushFilter(make_uniq<ExpressionFilter>(
@@ -952,7 +953,8 @@ TEST_CASE("Native scans retain unused virtual mapped inputs when an index is ava
 	planner.CreatePlan(std::move(parser.statements[0]));
 	auto plan = std::move(planner.plan->children[0]);
 	auto &get = plan->Cast<LogicalGet>();
-	auto unused = get.AddColumnId(row_number ? COLUMN_IDENTIFIER_ROW_NUMBER : COLUMN_IDENTIFIER_ROW_ID);
+	auto unused =
+	    get.AddColumnId(get.FindColumnOfKind(row_number ? ColumnKind::ROW_NUMBER : ColumnKind::ROW_ID).GetIndex());
 	get.table_filters.PushFilter(
 	    ProjectionIndex(0), ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_EQUAL, Value::BIGINT(42)));
 	get.table_filters.PushFilter(make_uniq<ExpressionFilter>(

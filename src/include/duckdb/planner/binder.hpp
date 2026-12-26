@@ -656,7 +656,7 @@ private:
 	BoundStatement BindReturning(vector<unique_ptr<ParsedExpression>> returning_list, TableCatalogEntry &table,
 	                             const Identifier &alias, TableIndex update_table_index,
 	                             unique_ptr<LogicalOperator> child_operator,
-	                             virtual_column_map_t virtual_columns = virtual_column_map_t());
+	                             vector<TableColumn> virtual_columns = vector<TableColumn>());
 
 	unique_ptr<QueryNode> BindTableMacro(FunctionExpression &function, TableMacroCatalogEntry &macro_func, idx_t depth);
 

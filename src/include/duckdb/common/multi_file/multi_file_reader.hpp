@@ -13,6 +13,7 @@
 #include "duckdb/common/table_column.hpp"
 #include "duckdb/execution/partition_info.hpp"
 #include "duckdb/common/multi_file/multi_file_options.hpp"
+#include "duckdb/common/multi_file/multi_file_virtual_columns.hpp"
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -43,6 +44,27 @@ struct MultiFileDynamicPushdownInfo {
 	TableFilterSet &filters;
 };
 
+//! A column a reader is asked to produce: a column of its file (by local id), or a virtual column
+struct MultiFileLocalColumn {
+public:
+	static MultiFileLocalColumn Regular(idx_t local_id) {
+		return MultiFileLocalColumn(false, local_id, MultiFileVirtualColumn::EMPTY);
+	}
+	static MultiFileLocalColumn Virtual(MultiFileVirtualColumn virtual_column) {
+		return MultiFileLocalColumn(true, 0, virtual_column);
+	}
+
+public:
+	bool is_virtual;
+	idx_t local_id;
+	MultiFileVirtualColumn virtual_column;
+
+private:
+	MultiFileLocalColumn(bool is_virtual_p, idx_t local_id_p, MultiFileVirtualColumn virtual_column_p)
+	    : is_virtual(is_virtual_p), local_id(local_id_p), virtual_column(virtual_column_p) {
+	}
+};
+
 struct MultiFileReaderVirtualColumnBinding {
 public:
 	enum class VirtualColumnBindingType : uint8_t { COLUMN_REFERENCE, EXPRESSION, CONSTANT };
@@ -51,9 +73,8 @@ public:
 	explicit MultiFileReaderVirtualColumnBinding(Value constant)
 	    : type(VirtualColumnBindingType::CONSTANT), constant(std::move(constant)) {
 	}
-	MultiFileReaderVirtualColumnBinding(unique_ptr<Expression> &&expr, vector<idx_t> &&virtual_column_ids)
-	    : type(VirtualColumnBindingType::EXPRESSION), expression(std::move(expr)),
-	      local_virtual_column_ids(std::move(virtual_column_ids)) {
+	MultiFileReaderVirtualColumnBinding(unique_ptr<Expression> &&expr, vector<MultiFileLocalColumn> &&columns)
+	    : type(VirtualColumnBindingType::EXPRESSION), expression(std::move(expr)), local_columns(std::move(columns)) {
 	}
 	explicit MultiFileReaderVirtualColumnBinding(const MultiFileColumnDefinition &column_ref)
 	    : type(VirtualColumnBindingType::COLUMN_REFERENCE), global_column_reference(column_ref) {
@@ -73,9 +94,9 @@ public:
 	//! EXPRESSION state:
 	//! The expression to replace the virtual column with
 	unique_ptr<Expression> expression;
-	//! The column id(s) to provide to the reader to produce the input(s) for the 'expression'
-	vector<idx_t> local_virtual_column_ids;
-	vector<idx_t> local_column_ids;
+	//! The column(s) to provide to the reader to produce the input(s) for the 'expression' - at most one of them is
+	//! a virtual column
+	vector<MultiFileLocalColumn> local_columns;
 
 	//! COLUMN_REFERENCE state:
 	//! The column reference to replace the virtual column with
@@ -85,9 +106,6 @@ public:
 //! The MultiFileReader class provides a set of helper methods to handle scanning from multiple files
 struct MultiFileReader {
 public:
-	static constexpr column_t COLUMN_IDENTIFIER_FILENAME = UINT64_C(9223372036854775808);
-	static constexpr column_t COLUMN_IDENTIFIER_FILE_ROW_NUMBER = UINT64_C(9223372036854775809);
-	static constexpr column_t COLUMN_IDENTIFIER_FILE_INDEX = UINT64_C(9223372036854775810);
 	// Reserved field id used for the "_file" field according to the iceberg spec (used for file_row_number)
 	static constexpr int32_t ORDINAL_FIELD_ID = 2147483645;
 	// Reserved field id used for the "_pos" field according to the iceberg spec (used for file_row_number)
@@ -190,14 +208,14 @@ public:
 	CreateMapping(ClientContext &context, MultiFileReaderData &reader_data,
 	              const vector<MultiFileColumnDefinition> &global_columns, const vector<ColumnIndex> &global_column_ids,
 	              optional_ptr<TableFilterSet> filters, MultiFileList &multi_file_list,
-	              const MultiFileReaderBindData &bind_data, const virtual_column_map_t &virtual_columns,
-	              MultiFileColumnMappingMode mapping_mode);
+	              const MultiFileReaderBindData &bind_data, MultiFileColumnMappingMode mapping_mode);
 
-	DUCKDB_API virtual ReaderInitializeType
-	CreateMapping(ClientContext &context, MultiFileReaderData &reader_data,
-	              const vector<MultiFileColumnDefinition> &global_columns, const vector<ColumnIndex> &global_column_ids,
-	              optional_ptr<TableFilterSet> filters, MultiFileList &multi_file_list,
-	              const MultiFileReaderBindData &bind_data, const virtual_column_map_t &virtual_columns);
+	DUCKDB_API virtual ReaderInitializeType CreateMapping(ClientContext &context, MultiFileReaderData &reader_data,
+	                                                      const vector<MultiFileColumnDefinition> &global_columns,
+	                                                      const vector<ColumnIndex> &global_column_ids,
+	                                                      optional_ptr<TableFilterSet> filters,
+	                                                      MultiFileList &multi_file_list,
+	                                                      const MultiFileReaderBindData &bind_data);
 
 	//! Finalize the reading of a chunk - applying any constants that are required
 	DUCKDB_API virtual void FinalizeChunk(ClientContext &context, const MultiFileBindData &bind_data,
@@ -271,13 +289,13 @@ public:
 
 	//! Get a constant expression for the given virtual column, if this can be handled by the MultiFileReader
 	//! This expression is constant for the entire file
-	DUCKDB_API virtual unique_ptr<Expression> GetConstantVirtualColumn(MultiFileReaderData &reader_data,
-	                                                                   idx_t column_id, const LogicalType &type);
+	DUCKDB_API virtual unique_ptr<Expression>
+	GetConstantVirtualColumn(MultiFileReaderData &reader_data, MultiFileVirtualColumn column, const LogicalType &type);
 
 	//! Gets an expression to evaluate the given virtual column
 	DUCKDB_API virtual MultiFileReaderVirtualColumnBinding
 	GetVirtualColumnExpression(ClientContext &context, MultiFileReaderData &reader_data,
-	                           const vector<MultiFileColumnDefinition> &local_columns, const idx_t column_id,
+	                           const vector<MultiFileColumnDefinition> &local_columns, MultiFileVirtualColumn column,
 	                           const LogicalType &type, MultiFileLocalIndex local_index);
 
 	DUCKDB_API virtual unique_ptr<MultiFileReader> Copy() const;

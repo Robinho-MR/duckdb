@@ -554,7 +554,7 @@ void DataTable::RebuildIndexes() {
 			scan_column_ids.emplace_back(col_id);
 			scan_types.push_back(types[col_id]);
 		}
-		scan_column_ids.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
+		scan_column_ids.emplace_back(STORAGE_COLUMN_ROW_ID);
 		scan_types.push_back(LogicalType::ROW_TYPE);
 
 		DataChunk scan_chunk;
@@ -589,14 +589,14 @@ void DataTable::ScanTransactionDeletes(DuckTransaction &transaction, const vecto
                                        const std::function<void(DataChunk &chunk, Vector &row_ids)> &callback) {
 	auto &types = row_groups->GetTypes();
 	auto scan_column_ids = column_ids;
-	scan_column_ids.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
+	scan_column_ids.emplace_back(STORAGE_COLUMN_ROW_ID);
 	vector<LogicalType> scan_types;
 	for (auto &column_id : column_ids) {
 		scan_types.push_back(types[column_id.GetPrimaryIndex()]);
 	}
 	scan_types.push_back(LogicalType::ROW_TYPE);
 	vector<StorageIndex> row_id_column;
-	row_id_column.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
+	row_id_column.emplace_back(STORAGE_COLUMN_ROW_ID);
 
 	// the rows the transaction deleted are scanned when its deletes are omitted, but not under its snapshot
 	Context &context = db.GetContext();
@@ -1564,7 +1564,7 @@ void DataTable::AppendToDeleteIndexes(TableDeleteState &state, ClientContext &co
 		fetch_types.push_back(types[column]);
 	}
 	// the row ids come along, as rows that are no longer visible are skipped
-	column_ids.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
+	column_ids.emplace_back(STORAGE_COLUMN_ROW_ID);
 	fetch_types.push_back(LogicalType::ROW_TYPE);
 	DataChunk fetch_chunk;
 	fetch_chunk.Initialize(Allocator::Get(db), fetch_types, count);
@@ -1883,7 +1883,7 @@ unique_ptr<BaseStatistics> DataTable::GetStatistics(ClientContext &context, cons
 }
 
 void DataTable::SetDistinct(column_t column_id, unique_ptr<DistinctStatistics> distinct_stats) {
-	D_ASSERT(column_id != COLUMN_IDENTIFIER_ROW_ID);
+	D_ASSERT(column_id != STORAGE_COLUMN_ROW_ID);
 	row_groups->SetDistinct(column_id, std::move(distinct_stats));
 }
 

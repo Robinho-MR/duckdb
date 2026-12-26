@@ -284,6 +284,10 @@ BoundStatement Binder::BindTableFunctionInternal(BoundTableFunction &table_funct
 	unique_ptr<FunctionData> bind_data;
 	vector<LogicalType> return_types;
 	vector<Identifier> return_names;
+	vector<ColumnKind> column_kinds;
+	// the columns of the function including the virtual ones - return_types and return_names only hold the others
+	vector<LogicalType> all_types;
+	vector<Identifier> all_names;
 	auto constexpr ordinality_name = "ordinality";
 	string ordinality_column_name = ordinality_name;
 	optional_idx ordinality_column_id;
@@ -337,6 +341,7 @@ BoundStatement Binder::BindTableFunctionInternal(BoundTableFunction &table_funct
 			                      table_function.GetName());
 		}
 		bind_data = table_function.bind(context, bind_input, return_types, return_names);
+		column_kinds = std::move(bind_input.column_kinds);
 		if (ref.with_ordinality == OrdinalityType::WITH_ORDINALITY) {
 			// check if column name 'ordinality' already exists and if so, replace it iteratively until free name is
 			// found
@@ -368,6 +373,40 @@ BoundStatement Binder::BindTableFunctionInternal(BoundTableFunction &table_funct
 	if (return_types.size() != return_names.size()) {
 		throw InternalException("Failed to bind %s: return_types/names must have same size", table_function.GetName());
 	}
+	if (column_kinds.size() > return_types.size()) {
+		throw InternalException("Failed to bind %s: more column kinds than columns", table_function.GetName());
+	}
+	// the virtual columns are returned together with the other columns - they are not part of the result of the call
+	vector<TableColumn> virtual_columns;
+	vector<column_t> column_positions;
+	vector<column_t> visible_positions;
+	for (idx_t i = 0; i < return_types.size(); i++) {
+		auto kind = i < column_kinds.size() ? column_kinds[i] : ColumnKind::REGULAR;
+		if (kind == ColumnKind::REGULAR) {
+			visible_positions.push_back(i);
+		} else {
+			virtual_columns.emplace_back(return_names[i], return_types[i], kind);
+			column_positions.push_back(i);
+		}
+	}
+	if (!virtual_columns.empty()) {
+		if (!table_function.projection_pushdown) {
+			throw InternalException("Failed to bind %s: a function with virtual columns requires projection pushdown",
+			                        table_function.GetName());
+		}
+		vector<LogicalType> visible_types;
+		vector<Identifier> visible_names;
+		for (auto position : visible_positions) {
+			visible_types.push_back(return_types[position]);
+			visible_names.push_back(return_names[position]);
+		}
+		// the binding exposes the columns that are not virtual, followed by the virtual columns
+		column_positions.insert(column_positions.begin(), visible_positions.begin(), visible_positions.end());
+		all_types = std::move(return_types);
+		all_names = std::move(return_names);
+		return_types = std::move(visible_types);
+		return_names = std::move(visible_names);
+	}
 	if (return_types.empty()) {
 		throw InternalException("Failed to bind %s: Table function must return at least one column",
 		                        table_function.GetName());
@@ -382,13 +421,17 @@ BoundStatement Binder::BindTableFunctionInternal(BoundTableFunction &table_funct
 	for (idx_t i = 0; i < column_name_alias.size() && i < return_names.size(); i++) {
 		return_names[i] = column_name_alias[i];
 	}
-	virtual_column_map_t virtual_columns;
-	if (table_function.get_virtual_columns) {
-		virtual_columns = table_function.get_virtual_columns(context, bind_data.get());
+	if (virtual_columns.empty()) {
+		all_types = return_types;
+		all_names = return_names;
+	} else {
+		for (idx_t i = 0; i < return_names.size(); i++) {
+			all_names[column_positions[i]] = return_names[i];
+		}
 	}
 
-	auto get = make_uniq<LogicalGet>(bind_index, table_function, std::move(bind_data), return_types, return_names,
-	                                 virtual_columns);
+	auto get = make_uniq<LogicalGet>(bind_index, table_function, std::move(bind_data), std::move(all_types),
+	                                 std::move(all_names), std::move(column_kinds));
 	get->bind_info = ref.bind_info;
 	get->parameters = std::move(parameters);
 	get->named_parameters = std::move(named_parameters);
@@ -400,13 +443,14 @@ BoundStatement Binder::BindTableFunctionInternal(BoundTableFunction &table_funct
 	}
 	if (table_function.in_out_function) {
 		for (idx_t i = 0; i < return_types.size(); i++) {
-			get->AddColumnId(i);
+			get->AddColumnId(virtual_columns.empty() ? i : column_positions[i]);
 		}
 	}
 
 	if (ref.with_ordinality == OrdinalityType::WITH_ORDINALITY && correlated_columns.empty()) {
 		bind_context.AddTableFunction(bind_index, Identifier(function_name), return_names, return_types,
-		                              get->GetMutableColumnIds(), get->GetTable().get(), std::move(virtual_columns));
+		                              get->GetMutableColumnIds(), get->GetTable().get(), std::move(virtual_columns),
+		                              std::move(column_positions));
 		AddPostgresSetofColumnAlias(bind_context, bind_index, setof_column_name);
 
 		auto window_index = GenerateTableIndex();
@@ -438,7 +482,8 @@ BoundStatement Binder::BindTableFunctionInternal(BoundTableFunction &table_funct
 	// now add the table function to the bind context so its columns can be bound
 	BoundStatement result;
 	bind_context.AddTableFunction(bind_index, Identifier(function_name), return_names, return_types,
-	                              get->GetMutableColumnIds(), get->GetTable().get(), std::move(virtual_columns));
+	                              get->GetMutableColumnIds(), get->GetTable().get(), std::move(virtual_columns),
+	                              std::move(column_positions));
 	AddPostgresSetofColumnAlias(bind_context, bind_index, setof_column_name);
 	result.names = std::move(return_names);
 	result.types = std::move(return_types);

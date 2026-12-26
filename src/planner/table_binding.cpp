@@ -170,25 +170,19 @@ optional_ptr<StandardEntry> EntryBinding::GetStandardEntry() {
 
 TableBinding::TableBinding(const Identifier &alias, vector<LogicalType> types_p, vector<Identifier> names_p,
                            vector<ColumnIndex> &bound_column_ids, optional_ptr<StandardEntry> entry, TableIndex index,
-                           virtual_column_map_t virtual_columns_p)
+                           vector<TableColumn> virtual_columns_p, vector<column_t> column_positions_p)
     : Binding(BindingType::TABLE, GetAlias(alias, entry), std::move(types_p), std::move(names_p), index),
-      bound_column_ids(bound_column_ids), entry(entry), virtual_columns(std::move(virtual_columns_p)) {
-	for (auto &ventry : virtual_columns) {
-		auto idx = ventry.first;
-		auto &name = ventry.second.name;
-		if (idx < VIRTUAL_COLUMN_START) {
-			throw BinderException(
-			    "Virtual column index must be larger than VIRTUAL_COLUMN_START - found %d for column %s", idx, name);
-		}
-		if (idx == COLUMN_IDENTIFIER_EMPTY) {
-			// the empty column cannot be queried by the user
+      bound_column_ids(bound_column_ids), entry(entry), virtual_columns(std::move(virtual_columns_p)),
+      column_positions(std::move(column_positions_p)) {
+	D_ASSERT(column_positions.empty() || column_positions.size() == types.size() + virtual_columns.size());
+	for (idx_t i = 0; i < virtual_columns.size(); i++) {
+		auto &column = virtual_columns[i];
+		if (!IsUserVisibleColumnKind(column.kind)) {
+			// e.g. the row number and empty columns cannot be queried by the user
 			continue;
 		}
-		if (idx == COLUMN_IDENTIFIER_ROW_NUMBER) {
-			// the row_number column cannot be queried by the user
-			continue;
-		}
-		name_map.emplace(name, idx);
+		// a column of the schema takes precedence over a virtual column of the same name
+		name_map.emplace(column.name, types.size() + i);
 	}
 }
 
@@ -243,18 +237,17 @@ const vector<ColumnIndex> &TableBinding::GetBoundColumnIds() const {
 #ifdef DEBUG
 	unordered_set<idx_t> column_ids;
 	for (auto &col_id : bound_column_ids) {
-		idx_t id = col_id.IsRowIdColumn() ? DConstants::INVALID_INDEX : col_id.GetPrimaryIndex();
-		auto result = column_ids.insert(id);
+		auto result = column_ids.insert(col_id.GetPrimaryIndex());
 		// assert that all entries in the bound_column_ids are unique
 		D_ASSERT(result.second);
-		auto it = std::find_if(name_map.begin(), name_map.end(),
-		                       [&](const std::pair<const Identifier, idx_t> &it) { return it.second == id; });
-		// assert that every id appears in the name_map
-		D_ASSERT(it != name_map.end());
 		// the order that they appear in is not guaranteed to be sequential
 	}
 #endif
 	return bound_column_ids;
+}
+
+column_t TableBinding::GetColumnId(column_t binding_index) const {
+	return column_positions.empty() ? binding_index : column_positions[binding_index];
 }
 
 ColumnBinding TableBinding::GetColumnBinding(column_t column_index) {
@@ -288,7 +281,8 @@ BindResult TableBinding::Bind(const ColumnRefExpression &colref, idx_t depth) {
 		return BindResult(ColumnNotFoundError(column_name));
 	}
 	auto entry = GetStandardEntry();
-	if (entry && !IsVirtualColumn(column_index)) {
+	const bool is_virtual = column_index >= types.size();
+	if (entry && !is_virtual) {
 		D_ASSERT(entry->type == CatalogType::TABLE_ENTRY);
 		// Either there is no table, or the columns category has to be standard
 		auto &table_entry = entry->Cast<TableCatalogEntry>();
@@ -300,17 +294,16 @@ BindResult TableBinding::Bind(const ColumnRefExpression &colref, idx_t depth) {
 	// fetch the type of the column
 	LogicalType col_type;
 	Identifier name;
-	auto ventry = virtual_columns.find(column_index);
-	if (ventry != virtual_columns.end()) {
+	if (is_virtual) {
 		// virtual column - fetch type from there
-		col_type = ventry->second.type;
+		col_type = virtual_columns[column_index - types.size()].type;
 		name = colref.GetName();
 	} else {
 		// normal column: fetch type from base column
 		col_type = types[column_index];
 		name = GetBoundColumnName(colref);
 	}
-	ColumnBinding binding = GetColumnBinding(column_index);
+	ColumnBinding binding = GetColumnBinding(GetColumnId(column_index));
 	return BindResult(make_uniq<BoundColumnRefExpression>(std::move(name), col_type, binding, depth));
 }
 

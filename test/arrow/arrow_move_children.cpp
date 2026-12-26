@@ -94,12 +94,9 @@ TEST_CASE("Test move children", "[arrow]") {
 	// Scan every column
 	ArrowStreamParameters parameters;
 	for (idx_t idx = 0; idx < names.size(); idx++) {
-		auto col_idx = idx;
 		auto &name = names[idx];
-		if (col_idx != COLUMN_IDENTIFIER_ROW_ID) {
-			parameters.projected_columns.projection_map[idx] = name;
-			parameters.projected_columns.columns.emplace_back(name);
-		}
+		parameters.projected_columns.projection_map[idx] = name;
+		parameters.projected_columns.columns.emplace_back(name);
 	}
 	auto res_names = names;
 	auto res_types = types;

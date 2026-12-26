@@ -960,12 +960,14 @@ StrpTimeFormat StrpTimeFormat::Deserialize(Deserializer &deserializer) {
 void TableColumn::Serialize(Serializer &serializer) const {
 	serializer.WritePropertyWithDefault<Identifier>(100, "name", name);
 	serializer.WriteProperty<LogicalType>(101, "type", type);
+	serializer.WritePropertyWithDefault<ColumnKind>(102, "kind", kind, ColumnKind::REGULAR);
 }
 
 TableColumn TableColumn::Deserialize(Deserializer &deserializer) {
 	auto name = deserializer.ReadPropertyWithDefault<Identifier>(100, "name");
 	auto type = deserializer.ReadProperty<LogicalType>(101, "type");
-	TableColumn result(std::move(name), std::move(type));
+	auto kind = deserializer.ReadPropertyWithExplicitDefault<ColumnKind>(102, "kind", ColumnKind::REGULAR);
+	TableColumn result(std::move(name), std::move(type), kind);
 	return result;
 }
 

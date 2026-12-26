@@ -47,7 +47,7 @@ TEST_CASE("Field-id mapping requires a match or an explicit default", "[multifil
 	vector<MultiFileColumnDefinition> columns;
 	columns.push_back(Field("required_field", LogicalType::INTEGER, 42));
 	vector<ColumnIndex> indexes {ColumnIndex(0)};
-	virtual_column_map_t virtual_columns;
+	MultiFileVirtualColumns virtual_columns;
 	MultiFileColumnMapper mapper(*con.context, multi_file_reader, reader_data, columns, indexes, nullptr, files,
 	                             virtual_columns);
 

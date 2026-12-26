@@ -32,7 +32,7 @@ MultiFileColumnMapper::MultiFileColumnMapper(ClientContext &context, MultiFileRe
                                              const vector<MultiFileColumnDefinition> &global_columns,
                                              const vector<ColumnIndex> &global_column_ids,
                                              optional_ptr<TableFilterSet> filters, MultiFileList &multi_file_list,
-                                             const virtual_column_map_t &virtual_columns)
+                                             const MultiFileVirtualColumns &virtual_columns)
     : context(context), multi_file_reader(multi_file_reader), multi_file_list(multi_file_list),
       reader_data(reader_data), global_columns(global_columns), global_column_ids(global_column_ids),
       global_filters(filters), virtual_columns(virtual_columns) {
@@ -936,16 +936,14 @@ ResultColumnMapping MultiFileColumnMapper::CreateColumnMappingByMapper(const Col
 
 		optional_ptr<const MultiFileColumnDefinition> global_column_p;
 		auto local_idx = MultiFileLocalIndex(reader.column_ids.size());
-		if (IsVirtualColumn(global_column_id)) {
-			// virtual column - look it up in the virtual column entry map
-			auto virtual_entry = virtual_columns.find(global_column_id);
-			if (virtual_entry == virtual_columns.end()) {
-				throw InternalException("Virtual column id %d not found in virtual columns map", global_column_id);
-			}
-			auto &virtual_column_type = virtual_entry->second.type;
+		if (virtual_columns.IsVirtual(global_column_id)) {
+			// virtual column - look it up in the virtual columns of the scan
+			const auto virtual_column = virtual_columns.GetId(global_column_id);
+			auto &virtual_entry = virtual_columns.GetColumn(global_column_id);
+			auto &virtual_column_type = virtual_entry.type;
 			// check if this column is constant for the entire file
 			auto constant_expr =
-			    multi_file_reader.GetConstantVirtualColumn(reader_data, global_column_id, virtual_column_type);
+			    multi_file_reader.GetConstantVirtualColumn(reader_data, virtual_column, virtual_column_type);
 			if (constant_expr) {
 				// the column is constant for the entire file - handle it
 				expressions.push_back(std::move(constant_expr));
@@ -954,7 +952,7 @@ ResultColumnMapping MultiFileColumnMapper::CreateColumnMappingByMapper(const Col
 			// the column is not constant for the file
 			// get the expression to evaluate the column OR the global column to read into
 			auto virtual_column_bind_result = multi_file_reader.GetVirtualColumnExpression(
-			    context, reader_data, local_columns, global_column_id, virtual_column_type, local_idx);
+			    context, reader_data, local_columns, virtual_column, virtual_column_type, local_idx);
 			auto bind_result_type = virtual_column_bind_result.GetType();
 			switch (bind_result_type) {
 			case MultiFileReaderVirtualColumnBinding::VirtualColumnBindingType::CONSTANT: {
@@ -963,31 +961,31 @@ ResultColumnMapping MultiFileColumnMapper::CreateColumnMappingByMapper(const Col
 			}
 			case MultiFileReaderVirtualColumnBinding::VirtualColumnBindingType::EXPRESSION: {
 				auto &expr = virtual_column_bind_result.expression;
-				auto &column_ids = virtual_column_bind_result.local_virtual_column_ids;
+				auto &local_columns_to_read = virtual_column_bind_result.local_columns;
 
 				auto is_reference = expr->GetExpressionType() == ExpressionType::BOUND_REF;
 				expressions.push_back(std::move(expr));
 
-				// add the virtual column to the reader
+				// add the columns to the reader
 				bool seen_virtual_column = false;
-				for (auto &id : column_ids) {
-					if (!IsVirtualColumn(id)) {
-						reader.column_ids.push_back(MultiFileLocalColumnId(id));
-						reader.column_indexes.push_back(global_id.RemapRootIndex(id));
+				for (auto &local_column : local_columns_to_read) {
+					if (!local_column.is_virtual) {
+						reader.column_ids.push_back(MultiFileLocalColumnId(local_column.local_id));
+						reader.column_indexes.push_back(global_id.RemapRootIndex(local_column.local_id));
 						continue;
 					}
 					if (seen_virtual_column) {
 						throw InternalException("GetVirtualColumnExpression is only allowed to return one virtual "
-						                        "column id for the EXPRESSION result");
+						                        "column for the EXPRESSION result");
 					}
 					seen_virtual_column = true;
 					MultiFileLocalColumnId local_id(reader.columns.size());
 					auto local_index = global_id.RemapRootIndex(local_id.GetId());
 
-					reader.columns.emplace_back(virtual_entry->second.name.GetIdentifierName(), virtual_column_type);
+					reader.columns.emplace_back(virtual_entry.name.GetIdentifierName(), virtual_column_type);
 					reader.column_ids.push_back(local_id);
 					reader.column_indexes.push_back(std::move(local_index));
-					reader.AddVirtualColumn(id);
+					reader.AddVirtualColumn(local_column.virtual_column);
 				}
 
 				// set it as being projected in this spot

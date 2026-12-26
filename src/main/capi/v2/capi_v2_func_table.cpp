@@ -130,8 +130,6 @@ public:
 	duckdb_v2_table_function_to_string_callback_fn to_string_cb = nullptr;
 	duckdb_v2_table_function_partitioning_callback_fn partitioning_cb = nullptr;
 	shared_ptr<CV2UserData> user_data = nullptr;
-	//! Whether the function can produce the file_row_number virtual column
-	bool file_row_number = false;
 	//! How the scan runs, as decided at plan time
 	CV2ScanOptions scan;
 	//! The data source the function scans with. The bind data of a call refers to it, which the function outlives.
@@ -275,8 +273,16 @@ static auto CV2TableBind(ClientContext &context, TableFunctionBindInput &input, 
 
 	result->column_types = args.out_column_types;
 	result->column_names = args.out_column_names;
-	return_types = std::move(args.out_column_types);
-	names = std::move(args.out_column_names);
+	for (idx_t i = 0; i < result->column_types.size(); i++) {
+		input.AddColumn(return_types, names, result->column_names[i], result->column_types[i]);
+	}
+	// the virtual columns the function can produce follow the declared columns
+	if (info.scan.file_row_number) {
+		input.AddColumn(return_types, names, Identifier("file_row_number"), LogicalType::BIGINT, ColumnKind::VIRTUAL);
+	}
+	if (info.scan.empty_column) {
+		input.AddColumn(return_types, names, Identifier(""), LogicalType::BOOLEAN, ColumnKind::EMPTY);
+	}
 	return std::move(result);
 }
 
@@ -535,7 +541,7 @@ static auto CV2TableStats(ClientContext &context, TableFunctionGetStatisticsInpu
 
 	// The callback only describes whole declared columns, not virtual columns or fields extracted from a column
 	const auto &column_index = input.column_index;
-	if (!column_index.HasPrimaryIndex() || column_index.HasChildren() || column_index.IsVirtualColumn() ||
+	if (!column_index.HasPrimaryIndex() || column_index.HasChildren() ||
 	    column_index.GetPrimaryIndex() >= data.column_types.size()) {
 		return nullptr;
 	}
@@ -611,7 +617,8 @@ static auto CV2TableFilterPushdown(ClientContext &context, LogicalGet &get,
 	args.in_bind_data = bind_data.handle ? bind_data.handle->GetData() : nullptr;
 	args.in_filters = &filters;
 	for (auto &column : get.GetColumnIds()) {
-		args.in_column_ids.push_back(CV2ScanColumnIndex(column.GetPrimaryIndex(), nullptr));
+		args.in_column_ids.push_back(
+		    CV2ScanColumnIndex(column.GetPrimaryIndex(), nullptr, bind_data.column_types.size(), info.scan));
 	}
 	args.out_handled.resize(filters.size(), false);
 
@@ -656,20 +663,6 @@ static auto CV2TableGetPartitionInfo(ClientContext &context, TableFunctionPartit
 	}
 
 	return args.out_partition_info;
-}
-
-//! Registered only for functions that declared virtual columns, which is all there is to know
-template <bool FILE_ROW_NUMBER, bool EMPTY>
-static auto CV2TableGetVirtualColumns(ClientContext &, optional_ptr<FunctionData>) -> virtual_column_map_t {
-	virtual_column_map_t result;
-	if (FILE_ROW_NUMBER) {
-		result.insert(make_pair(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER,
-		                        TableColumn("file_row_number", LogicalType::BIGINT)));
-	}
-	if (EMPTY) {
-		result.insert(make_pair(COLUMN_IDENTIFIER_EMPTY, TableColumn("", LogicalType::BOOLEAN)));
-	}
-	return result;
 }
 
 static auto CV2TableScanGetTableEntry(optional_ptr<const FunctionData> bind_data) -> optional_ptr<TableCatalogEntry>;
@@ -739,7 +732,7 @@ private:
 		}
 		// Virtual columns are told apart from the declared columns by their place among the columns the scan was asked
 		// for
-		if ((info.file_row_number || info.scan.empty_column) && !info.scan.projection_pushdown) {
+		if ((info.scan.file_row_number || info.scan.empty_column) && !info.scan.projection_pushdown) {
 			throw InvalidInputException(
 			    "A table function that produces a virtual column requires projection pushdown.");
 		}
@@ -798,14 +791,6 @@ private:
 			// The engine applies the filters to what the function produces, so they only need to reach the scan
 			function.filter_pushdown = true;
 		}
-		if (info.file_row_number && info.scan.empty_column) {
-			function.get_virtual_columns = CV2TableGetVirtualColumns<true, true>;
-		} else if (info.file_row_number) {
-			function.get_virtual_columns = CV2TableGetVirtualColumns<true, false>;
-		} else if (info.scan.empty_column) {
-			function.get_virtual_columns = CV2TableGetVirtualColumns<false, true>;
-		}
-
 		// a function registered through the C API makes no stability promise unless one was declared
 		function.stability = stability;
 		function.return_type = return_type;
@@ -840,7 +825,7 @@ private:
 		reject(info.partitioning_cb, "a partitioning callback");
 		reject(info.source.claim_batch_cb, "a claim batch callback");
 		reject(info.scan.projection_pushdown, "projection pushdown");
-		reject(info.file_row_number || info.scan.empty_column, "virtual columns");
+		reject(info.scan.file_row_number || info.scan.empty_column, "virtual columns");
 		if (!info.op->execute_cb) {
 			throw InvalidInputException("Execute callback must be set for the operator of the function.");
 		}
@@ -956,6 +941,18 @@ public:
 			// the multi-file scan claims the batches of a C API function that scans one batch at a time
 			if (single_file.function_info->Cast<CV2TableFunctionInfo>().source.claim_batch_cb) {
 				settings.claim_batch = CV2DataSourceClaimBatch;
+			}
+		}
+		if (single_file.function == CV2DataSourceExec && single_file.function_info) {
+			// the wrapper reads the virtual columns the single-file function can produce
+			auto &scan = single_file.function_info->Cast<CV2TableFunctionInfo>().scan;
+			if (scan.file_row_number) {
+				settings.virtual_columns.insert(make_pair(MultiFileVirtualColumn::FILE_ROW_NUMBER,
+				                                          TableColumn("file_row_number", LogicalType::BIGINT)));
+			}
+			if (scan.empty_column) {
+				settings.virtual_columns.insert(
+				    make_pair(MultiFileVirtualColumn::EMPTY, TableColumn("", LogicalType::BOOLEAN, ColumnKind::EMPTY)));
 			}
 		}
 		auto function = TableFunctionMultiFileWrapper::CreateFunctionSet(std::move(single_file), name, settings);
@@ -1094,7 +1091,7 @@ DUCKDB_V2_ERROR duckdb_v2_table_function_add_virtual_column(duckdb_v2_table_func
 	return WithErrorHandler(err, [&]() {
 		switch (column) {
 		case DUCKDB_V2_TABLE_VIRTUAL_COLUMN_FILE_ROW_NUMBER:
-			Convert(function)->info.file_row_number = true;
+			Convert(function)->info.scan.file_row_number = true;
 			break;
 		case DUCKDB_V2_TABLE_VIRTUAL_COLUMN_EMPTY:
 			Convert(function)->info.scan.empty_column = true;

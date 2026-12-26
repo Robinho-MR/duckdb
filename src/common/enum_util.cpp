@@ -106,6 +106,7 @@
 #include "duckdb/common/printer.hpp"
 #include "duckdb/common/sorting/sort_key.hpp"
 #include "duckdb/common/sorting/topn_heap.hpp"
+#include "duckdb/common/table_column.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/column/column_data_collection_segment.hpp"
 #include "duckdb/common/types/column/column_data_scan_states.hpp"
@@ -1613,6 +1614,27 @@ struct EnumStringInfo<ColumnIndexType> {
 
 template const char *EnumUtil::ToChars<ColumnIndexType>(ColumnIndexType value);
 template ColumnIndexType EnumUtil::FromString<ColumnIndexType>(const char *value);
+
+namespace {
+template <>
+struct EnumStringInfo<ColumnKind> {
+	static constexpr const char *NAME = "ColumnKind";
+	static constexpr uint32_t COUNT = 5;
+	static const StringUtil::EnumStringLiteral *Values() {
+	static constexpr StringUtil::EnumStringLiteral values[] {
+		{ static_cast<uint32_t>(ColumnKind::REGULAR), "REGULAR" },
+		{ static_cast<uint32_t>(ColumnKind::VIRTUAL), "VIRTUAL" },
+		{ static_cast<uint32_t>(ColumnKind::ROW_ID), "ROW_ID" },
+		{ static_cast<uint32_t>(ColumnKind::ROW_NUMBER), "ROW_NUMBER" },
+		{ static_cast<uint32_t>(ColumnKind::EMPTY), "EMPTY" }
+	};
+	return values;
+	}
+};
+}
+
+template const char *EnumUtil::ToChars<ColumnKind>(ColumnKind value);
+template ColumnKind EnumUtil::FromString<ColumnKind>(const char *value);
 
 namespace {
 template <>

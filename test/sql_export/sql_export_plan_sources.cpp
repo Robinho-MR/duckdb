@@ -223,7 +223,7 @@ TEST_CASE("Logical plan SQL export retains bound source arguments and reopens fi
 	auto count_plan = OptimizeLogicalPlanExportQueryWithRepeatedPruning(connection, count_sql);
 	auto &count_get = FindLogicalPlanExportOperator(*count_plan, LogicalOperatorType::LOGICAL_GET)->Cast<LogicalGet>();
 	REQUIRE(count_get.GetColumnIds().size() == 1);
-	REQUIRE(count_get.GetColumnIds()[0].IsEmptyColumn());
+	REQUIRE(count_get.GetColumnKind(count_get.GetColumnIds()[0]) == ColumnKind::EMPTY);
 	auto count_export = LogicalPlanSQLExporter::Export(*connection.context, *count_plan);
 	REQUIRE(count_export.IsSuccess());
 	auto count_direct = connection.Query(count_sql);

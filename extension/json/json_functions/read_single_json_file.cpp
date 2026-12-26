@@ -162,9 +162,6 @@ static unique_ptr<GlobalTableFunctionState> ReadSingleJSONFileInitGlobal(ClientC
 	for (idx_t col_idx = 0; col_idx < input.column_indexes.size(); col_idx++) {
 		auto &column_index = input.column_indexes[col_idx];
 		const auto col_id = column_index.GetPrimaryIndex();
-		if (IsVirtualColumn(col_id)) {
-			continue;
-		}
 		gstate.names.push_back(json_data.key_names[col_id]);
 		gstate.column_ids.push_back(col_idx);
 		gstate.column_indices.push_back(column_index);

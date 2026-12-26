@@ -1131,8 +1131,7 @@ bool TopNWindowElimination::CanUseLateMaterialization(const LogicalWindow &windo
 
 	const auto rowid_column_idxs = logical_get.function.get_row_id_columns(context, logical_get.bind_data.get());
 	for (const auto &col_idx : rowid_column_idxs) {
-		auto entry = logical_get.virtual_columns.find(col_idx);
-		if (entry == logical_get.virtual_columns.end()) {
+		if (col_idx >= logical_get.returned_types.size() || !logical_get.IsVirtualColumn(ColumnIndex(col_idx))) {
 			return false;
 		}
 	}
@@ -1180,7 +1179,7 @@ TopNWindowElimination::TryPrepareLateMaterialization(const LogicalWindow &window
 
 	vector<TableColumn> rhs_rowid_columns;
 	for (const auto &col_idx : rhs_rowid_column_idxs) {
-		rhs_rowid_columns.push_back(rhs_get.virtual_columns[col_idx]);
+		rhs_rowid_columns.push_back(rhs_get.GetColumn(col_idx));
 	}
 	auto rhs_rowid_idxs =
 	    LateMaterializationHelper::GetOrInsertRowIds(rhs_get, rhs_rowid_column_idxs, rhs_rowid_columns);
@@ -1264,7 +1263,7 @@ unique_ptr<LogicalOperator> TopNWindowElimination::ConstructLHS(LogicalGet &rhs,
 	const auto lhs_rowid_column_idxs = lhs_get->function.get_row_id_columns(context, lhs_get->bind_data.get());
 	vector<TableColumn> lhs_rowid_columns;
 	for (const auto &col_idx : lhs_rowid_column_idxs) {
-		lhs_rowid_columns.push_back(rhs.virtual_columns[col_idx]);
+		lhs_rowid_columns.push_back(rhs.GetColumn(col_idx));
 	}
 
 	const auto lhs_rowid_idxs =

@@ -606,7 +606,7 @@ TEST_CASE("Mapped scans preserve sampled rows and dense row numbers", "[storage]
 	auto &table = Catalog::GetEntry<TableCatalogEntry>(*con.context, QualifiedName::Parse("committed_mapped"));
 	auto &transaction = DuckTransaction::Get(*con.context, table.ParentCatalog());
 	auto &collection = *table.GetStorage().GetRowGroupCollection();
-	vector<StorageIndex> columns {StorageIndex(dense_row_number ? COLUMN_IDENTIFIER_ROW_NUMBER : 0), StorageIndex(1),
+	vector<StorageIndex> columns {StorageIndex(dense_row_number ? STORAGE_COLUMN_ROW_NUMBER : 0), StorageIndex(1),
 	                              StorageIndex(2)};
 	TableFilterSet filters;
 	filters.PushFilter(make_uniq<ExpressionFilter>(

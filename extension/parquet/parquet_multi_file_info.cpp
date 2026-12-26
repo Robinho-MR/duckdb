@@ -157,9 +157,10 @@ static bool ParquetScanSupportPushdownExtract(const FunctionData &bind_data_p, c
 }
 
 static vector<column_t> ParquetGetRowIdColumns(ClientContext &context, optional_ptr<const FunctionData> bind_data) {
+	auto &data = bind_data->Cast<MultiFileBindData>();
 	vector<column_t> result;
-	result.emplace_back(MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX);
-	result.emplace_back(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER);
+	result.emplace_back(data.reader_bind.virtual_columns.GetPosition(MultiFileVirtualColumn::FILE_INDEX));
+	result.emplace_back(data.reader_bind.virtual_columns.GetPosition(MultiFileVirtualColumn::FILE_ROW_NUMBER));
 	return result;
 }
 
@@ -583,10 +584,10 @@ double ParquetReader::GetProgressInFile(ClientContext &context) {
 }
 
 void ParquetMultiFileInfo::GetVirtualColumns(ClientContext &, MultiFileBindData &, virtual_column_map_t &result) {
-	result.insert(make_pair(MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER,
-	                        TableColumn("file_row_number", LogicalType::BIGINT)));
-	result.insert(make_pair(ParquetReader::COLUMN_IDENTIFIER_FILE_ROW_GROUP_NUMBER,
-	                        TableColumn("file_row_group_number", LogicalType::UBIGINT)));
+	result.insert(
+	    make_pair(MultiFileVirtualColumn::FILE_ROW_NUMBER, TableColumn("file_row_number", LogicalType::BIGINT)));
+	result.insert(
+	    make_pair(ParquetReader::FILE_ROW_GROUP_NUMBER, TableColumn("file_row_group_number", LogicalType::UBIGINT)));
 }
 
 shared_ptr<BaseFileReader> ParquetMultiFileInfo::CreateReader(ClientContext &context, GlobalTableFunctionState &,

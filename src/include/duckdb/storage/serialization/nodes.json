@@ -1692,12 +1692,19 @@
         "id": 101,
         "name": "type",
         "type": "LogicalType"
+      },
+      {
+        "id": 102,
+        "name": "kind",
+        "type": "ColumnKind",
+        "default": "ColumnKind::REGULAR"
       }
     ],
     "pointer_type": "none",
     "constructor": [
       "name",
-      "type"
+      "type",
+      "kind"
     ]
   },
   {

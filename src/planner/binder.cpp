@@ -522,7 +522,7 @@ void Binder::BindDeleteReturningColumns(TableCatalogEntry &table, LogicalGet &ge
 	// First, map columns already in the scan to their storage indices
 	for (idx_t chunk_idx = 0; chunk_idx < column_ids.size(); chunk_idx++) {
 		auto &col_id = column_ids[chunk_idx];
-		if (col_id.IsVirtualColumn()) {
+		if (get.IsVirtualColumn(col_id)) {
 			continue;
 		}
 		// Get the column by logical index, then get its storage index
@@ -599,7 +599,7 @@ void Binder::BindDeleteIndexColumns(TableCatalogEntry &table, LogicalGet &get, v
 	// First, map columns already in the scan to their storage indices
 	for (idx_t chunk_idx = 0; chunk_idx < column_ids.size(); chunk_idx++) {
 		auto &col_id = column_ids[chunk_idx];
-		if (col_id.IsVirtualColumn()) {
+		if (get.IsVirtualColumn(col_id)) {
 			continue;
 		}
 		auto logical_idx = col_id.GetPrimaryIndex();
@@ -641,7 +641,7 @@ void Binder::BindDeleteIndexColumns(TableCatalogEntry &table, LogicalGet &get, v
 
 BoundStatement Binder::BindReturning(vector<unique_ptr<ParsedExpression>> returning_list, TableCatalogEntry &table,
                                      const Identifier &alias, TableIndex update_table_index,
-                                     unique_ptr<LogicalOperator> child_operator, virtual_column_map_t virtual_columns) {
+                                     unique_ptr<LogicalOperator> child_operator, vector<TableColumn> virtual_columns) {
 	auto types = vector<LogicalType>::WithCapacity(table.GetColumns().LogicalColumnCount());
 	auto names = vector<Identifier>::WithCapacity(table.GetColumns().LogicalColumnCount());
 

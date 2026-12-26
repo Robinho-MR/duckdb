@@ -14,6 +14,7 @@
 #include "duckdb/common/column_index.hpp"
 #include "duckdb/planner/table_filter_set.hpp"
 #include "duckdb/common/optional_idx.hpp"
+#include "duckdb/common/multi_file/multi_file_virtual_columns.hpp"
 #include "duckdb/common/multi_file/multi_file_data.hpp"
 #include "duckdb/planner/expression.hpp"
 #include "duckdb/common/open_file_info.hpp"
@@ -90,7 +91,7 @@ public:
 		return false;
 	}
 	//! Adds a virtual column to be projected at the end
-	virtual void AddVirtualColumn(column_t virtual_column_id) {
+	virtual void AddVirtualColumn(MultiFileVirtualColumn virtual_column) {
 		throw InternalException("Reader %s does not support AddVirtualColumn", GetReaderType());
 	}
 
@@ -100,7 +101,7 @@ public:
 	DUCKDB_API virtual unique_ptr<BaseStatistics> GetStatistics(ClientContext &context, const Identifier &name);
 	//! Get statistics for a virtual column the reader produces (e.g. the row number of every row within the file)
 	DUCKDB_API virtual unique_ptr<BaseStatistics> GetVirtualColumnStatistics(ClientContext &context,
-	                                                                         column_t virtual_column_id);
+	                                                                         MultiFileVirtualColumn virtual_column);
 	//! Prepare reader for scanning
 	DUCKDB_API virtual void PrepareReader(ClientContext &context, GlobalTableFunctionState &);
 	//! Called after opening when the scan is driven by read-ahead, lets the reader pre-open scan resources
@@ -194,7 +195,7 @@ public:
 	}
 	virtual unique_ptr<BaseStatistics> GetStatistics(ClientContext &context, const Identifier &name);
 	DUCKDB_API virtual unique_ptr<BaseStatistics> GetVirtualColumnStatistics(ClientContext &context,
-	                                                                         column_t virtual_column_id);
+	                                                                         MultiFileVirtualColumn virtual_column);
 
 public:
 	template <class TARGET>

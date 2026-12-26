@@ -24,14 +24,13 @@ PhysicalTableScan::PhysicalTableScan(PhysicalPlan &physical_plan, vector<Logical
                                      vector<LogicalType> returned_types_p, vector<ColumnIndex> column_ids_p,
                                      vector<idx_t> projection_ids_p, vector<string> names_p,
                                      unique_ptr<TableFilterSet> table_filters_p, idx_t estimated_cardinality,
-                                     ExtraOperatorInfo extra_info, vector<Value> parameters_p,
-                                     virtual_column_map_t virtual_columns_p)
+                                     ExtraOperatorInfo extra_info, vector<Value> parameters_p)
     : PhysicalOperator(physical_plan, PhysicalOperatorType::TABLE_SCAN, std::move(types), estimated_cardinality),
 
       function(std::move(function_p)), bind_data(std::move(bind_data_p)), returned_types(std::move(returned_types_p)),
       column_ids(std::move(column_ids_p)), projection_ids(std::move(projection_ids_p)), names(std::move(names_p)),
-      table_filters(std::move(table_filters_p)), extra_info(std::move(extra_info)), parameters(std::move(parameters_p)),
-      virtual_columns(std::move(virtual_columns_p)) {
+      table_filters(std::move(table_filters_p)), extra_info(std::move(extra_info)),
+      parameters(std::move(parameters_p)) {
 }
 
 class TableScanGlobalSourceState : public GlobalSourceState {
@@ -317,17 +316,8 @@ string PhysicalTableScan::GetFilterInfo(const TableFilterSet &filter_set) const 
 			first_item = false;
 
 			auto &column_id = column_ids[filter_idx];
-			const auto col_id = column_id.GetPrimaryIndex();
-			if (IsVirtualColumn(col_id)) {
-				auto entry = virtual_columns.find(col_id);
-				if (entry == virtual_columns.end()) {
-					throw InternalException("Virtual column not found");
-				}
-				filters_info += filter.ToString(entry->second.name.GetIdentifierName());
-			} else {
-				auto column_name = column_id.GetName(names[col_id]);
-				filters_info += filter.ToString(column_name);
-			}
+			auto column_name = column_id.GetName(names[column_id.GetPrimaryIndex()]);
+			filters_info += filter.ToString(column_name);
 		}
 	}
 	for (const auto &entry : filter_set.GetMultiColumnFilters()) {
@@ -340,12 +330,6 @@ string PhysicalTableScan::GetFilterInfo(const TableFilterSet &filter_set) const 
 			const auto &id = column_ids[column];
 			if (!id.HasPrimaryIndex()) {
 				input_names.push_back(id.GetFieldName());
-			} else if (id.IsVirtualColumn()) {
-				auto column = virtual_columns.find(id.GetPrimaryIndex());
-				if (column == virtual_columns.end()) {
-					throw InternalException("Virtual column not found");
-				}
-				input_names.push_back(column->second.name.GetIdentifierName());
 			} else {
 				input_names.push_back(id.GetName(names[id.GetPrimaryIndex()]));
 			}
@@ -377,7 +361,8 @@ InsertionOrderPreservingMap<string> PhysicalTableScan::ParamsToString() const {
 			auto base_index = function.filter_prune ? projection_ids[i] : i;
 			auto &column_index = column_ids[base_index];
 			auto column_id = column_index.GetPrimaryIndex();
-			if (column_id >= names.size()) {
+			if (column_id >= names.size() ||
+			    (column_id < column_kinds.size() && IsVirtualColumnKind(column_kinds[column_id]))) {
 				continue;
 			}
 			AddProjectionNames(column_index, names[column_id], returned_types[column_id], projections);

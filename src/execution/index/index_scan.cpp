@@ -118,7 +118,8 @@ public:
 private:
 	//! The scan column in terms of the index: a key, an indexed column, or nullptr if it is neither
 	unique_ptr<Expression> MapScanColumn(const ColumnIndex &scan_column) const {
-		if (scan_column.IsVirtualColumn()) {
+		if (scan_column.HasPrimaryIndex() && scan_column.GetPrimaryIndex() >= input.columns.LogicalColumnCount()) {
+			// a virtual column
 			return nullptr;
 		}
 		const auto ordinal = GetIndexedColumn(scan_column.ToLogical());

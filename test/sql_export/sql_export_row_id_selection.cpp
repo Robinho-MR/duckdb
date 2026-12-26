@@ -25,22 +25,24 @@ using namespace logical_plan_sql_export_test;
 
 namespace {
 
-//! The row-id layout a catalog exposes: which row-id columns exist and what they are called.
+//! The row-id layout a catalog exposes: the virtual columns, and which of them (by index among the virtual columns)
+//! are row-id columns.
 struct RowIdLayout {
-	vector<column_t> row_ids;
-	virtual_column_map_t virtual_columns;
+	vector<idx_t> row_ids;
+	vector<TableColumn> virtual_columns;
 };
 
-const column_t FILE_COLUMN = COLUMN_IDENTIFIER_ROW_ID - 2;
-const column_t FILE_INDEX_COLUMN = COLUMN_IDENTIFIER_ROW_ID - 3;
-const column_t POSITION_COLUMN = COLUMN_IDENTIFIER_ROW_ID - 4;
+const idx_t ROW_ID_COLUMN = 0;
+const idx_t FILE_COLUMN = 1;
+const idx_t FILE_INDEX_COLUMN = 2;
+const idx_t POSITION_COLUMN = 3;
 
-virtual_column_map_t LakehouseVirtualColumns() {
-	virtual_column_map_t result;
-	result.insert(make_pair(COLUMN_IDENTIFIER_ROW_ID, TableColumn("rowid", LogicalType::BIGINT)));
-	result.insert(make_pair(FILE_COLUMN, TableColumn("filename", LogicalType::VARCHAR)));
-	result.insert(make_pair(FILE_INDEX_COLUMN, TableColumn("file_index", LogicalType::BIGINT)));
-	result.insert(make_pair(POSITION_COLUMN, TableColumn("file_row_number", LogicalType::BIGINT)));
+vector<TableColumn> LakehouseVirtualColumns() {
+	vector<TableColumn> result;
+	result.emplace_back("rowid", LogicalType::BIGINT, ColumnKind::ROW_ID);
+	result.emplace_back("filename", LogicalType::VARCHAR, ColumnKind::VIRTUAL);
+	result.emplace_back("file_index", LogicalType::BIGINT, ColumnKind::VIRTUAL);
+	result.emplace_back("file_row_number", LogicalType::BIGINT, ColumnKind::VIRTUAL);
 	return result;
 }
 
@@ -66,9 +68,13 @@ public:
 		return TableStorageInfo();
 	}
 	vector<column_t> GetRowIdColumns() const override {
-		return layout.row_ids;
+		vector<column_t> result;
+		for (auto row_id : layout.row_ids) {
+			result.push_back(table_columns.LogicalColumnCount() + row_id);
+		}
+		return result;
 	}
-	virtual_column_map_t GetVirtualColumns() const override {
+	vector<TableColumn> GetVirtualColumns() const override {
 		return layout.virtual_columns;
 	}
 
@@ -83,8 +89,8 @@ unique_ptr<Expression> RowConstant(Value value) {
 
 //! A distinct source value per coordinate, so a key built from the wrong source slot cannot
 //! accidentally carry the logical row id's value.
-Value LayoutConstant(column_t row_id) {
-	if (row_id == COLUMN_IDENTIFIER_ROW_ID) {
+Value LayoutConstant(idx_t row_id) {
+	if (row_id == ROW_ID_COLUMN) {
 		return Value::BIGINT(1);
 	}
 	if (row_id == FILE_COLUMN) {
@@ -105,9 +111,9 @@ LogicalPlanSQLExportResult ExportDeleteFor(ClientContext &context, MultiRowIdTab
 	const TableIndex proj_index(100);
 	// a row id the layout does not name still needs a source slot, since the refusal under test
 	// happens in the exporter rather than in this plan construction
-	auto column_for = [&](column_t row_id) {
-		auto entry = layout.virtual_columns.find(row_id);
-		return entry != layout.virtual_columns.end() ? entry->second : TableColumn("unnamed", LogicalType::BIGINT);
+	auto column_for = [&](idx_t row_id) {
+		return row_id < layout.virtual_columns.size() ? layout.virtual_columns[row_id]
+		                                              : TableColumn("unnamed", LogicalType::BIGINT);
 	};
 	vector<unique_ptr<Expression>> source_row;
 	for (auto &row_id : layout.row_ids) {
@@ -162,7 +168,7 @@ TEST_CASE("Exported row-id key selection", "[sql_export]") {
 	};
 
 	SECTION("a single row-id column keys the statement by itself") {
-		auto exported = export_for({{COLUMN_IDENTIFIER_ROW_ID}, LakehouseVirtualColumns()});
+		auto exported = export_for({{ROW_ID_COLUMN}, LakehouseVirtualColumns()});
 		REQUIRE(exported.IsSuccess());
 		REQUIRE(exported.GetValue().query->ToString().find("rowid") != string::npos);
 	}
@@ -174,8 +180,7 @@ TEST_CASE("Exported row-id key selection", "[sql_export]") {
 	}
 
 	SECTION("the logical row id is selected among several row-id columns") {
-		auto exported =
-		    export_for({{FILE_COLUMN, POSITION_COLUMN, COLUMN_IDENTIFIER_ROW_ID}, LakehouseVirtualColumns()});
+		auto exported = export_for({{FILE_COLUMN, POSITION_COLUMN, ROW_ID_COLUMN}, LakehouseVirtualColumns()});
 		REQUIRE(exported.IsSuccess());
 		auto text = exported.GetValue().query->ToString();
 		REQUIRE(text.find("rowid") != string::npos);
@@ -192,16 +197,16 @@ TEST_CASE("Exported row-id key selection", "[sql_export]") {
 	}
 
 	SECTION("a selected row id missing from the virtual columns has no key") {
-		virtual_column_map_t without_rowid;
-		without_rowid.insert(make_pair(FILE_COLUMN, TableColumn("filename", LogicalType::VARCHAR)));
-		auto exported = export_for({{COLUMN_IDENTIFIER_ROW_ID}, without_rowid});
+		vector<TableColumn> without_rowid;
+		without_rowid.emplace_back("filename", LogicalType::VARCHAR);
+		auto exported = export_for({{FILE_COLUMN}, without_rowid});
 		REQUIRE_FALSE(exported.IsSuccess());
 	}
 
 	SECTION("a physical column shadowing the row-id name has no key") {
-		virtual_column_map_t shadowed;
-		shadowed.insert(make_pair(COLUMN_IDENTIFIER_ROW_ID, TableColumn("i", LogicalType::BIGINT)));
-		auto exported = export_for({{COLUMN_IDENTIFIER_ROW_ID}, shadowed});
+		vector<TableColumn> shadowed;
+		shadowed.emplace_back("i", LogicalType::BIGINT, ColumnKind::ROW_ID);
+		auto exported = export_for({{ROW_ID_COLUMN}, shadowed});
 		REQUIRE_FALSE(exported.IsSuccess());
 	}
 }
@@ -220,12 +225,11 @@ TEST_CASE("Exported row-id position with physical coordinates around the logical
 	info.columns.AddColumn(ColumnDefinition(Identifier("i"), LogicalType::INTEGER));
 	info.columns.AddColumn(ColumnDefinition(Identifier("v"), LogicalType::INTEGER));
 
-	const RowIdLayout singleton_layout {{COLUMN_IDENTIFIER_ROW_ID}, LakehouseVirtualColumns()};
-	const RowIdLayout leading_layout {{COLUMN_IDENTIFIER_ROW_ID, FILE_COLUMN, FILE_INDEX_COLUMN, POSITION_COLUMN},
+	const RowIdLayout singleton_layout {{ROW_ID_COLUMN}, LakehouseVirtualColumns()};
+	const RowIdLayout leading_layout {{ROW_ID_COLUMN, FILE_COLUMN, FILE_INDEX_COLUMN, POSITION_COLUMN},
 	                                  LakehouseVirtualColumns()};
-	const RowIdLayout trailing_three_layout {{FILE_COLUMN, POSITION_COLUMN, COLUMN_IDENTIFIER_ROW_ID},
-	                                         LakehouseVirtualColumns()};
-	const RowIdLayout trailing_layout {{FILE_COLUMN, FILE_INDEX_COLUMN, POSITION_COLUMN, COLUMN_IDENTIFIER_ROW_ID},
+	const RowIdLayout trailing_three_layout {{FILE_COLUMN, POSITION_COLUMN, ROW_ID_COLUMN}, LakehouseVirtualColumns()};
+	const RowIdLayout trailing_layout {{FILE_COLUMN, FILE_INDEX_COLUMN, POSITION_COLUMN, ROW_ID_COLUMN},
 	                                   LakehouseVirtualColumns()};
 
 	const TableIndex proj_index(100);

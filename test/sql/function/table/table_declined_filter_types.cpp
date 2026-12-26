@@ -49,7 +49,7 @@ unique_ptr<GlobalTableFunctionState> DeclinedFilterInit(ClientContext &, TableFu
 	return make_uniq<DeclinedFilterScanState>(input);
 }
 
-//! A table whose scan has no get_virtual_columns, so its rowid comes from TableCatalogEntry::GetVirtualColumns,
+//! A table whose rowid is the virtual column TableCatalogEntry::GetVirtualColumns reports after its regular column,
 //! as in the SQLite scanner. Rows are (i, rowid): (10, 0), (20, 1), (30, 2).
 class DeclinedFilterTableEntry : public TableCatalogEntry {
 public:
@@ -104,7 +104,8 @@ private:
 		}
 		auto count = MinValue<idx_t>(ROW_COUNT - state.offset, STANDARD_VECTOR_SIZE);
 		for (idx_t col_idx = 0; col_idx < state.output_columns.size(); col_idx++) {
-			auto is_rowid = state.output_columns[col_idx].IsRowIdColumn();
+			// the table has a single regular column, so the rowid follows it
+			auto is_rowid = state.output_columns[col_idx].GetPrimaryIndex() == 1;
 			auto writer = FlatVector::Writer<int64_t>(output.data[col_idx], count);
 			for (idx_t row = state.offset; row < state.offset + count; row++) {
 				auto rowid = NumericCast<int64_t>(row);

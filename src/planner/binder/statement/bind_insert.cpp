@@ -330,7 +330,7 @@ void Binder::BindInsertColumnList(TableCatalogEntry &table, vector<Identifier> &
 				throw BinderException("Duplicate column name %s in INSERT", columns[i]);
 			}
 			auto column_index = table.GetColumnIndex(columns[i]);
-			if (column_index.index == COLUMN_IDENTIFIER_ROW_ID) {
+			if (column_index.index == ColumnList::ROW_ID_INDEX) {
 				throw BinderException("Cannot explicitly insert values into rowid column");
 			}
 			auto &col = table.GetColumn(column_index);
@@ -480,7 +480,7 @@ unique_ptr<MergeIntoStatement> Binder::GenerateMergeInto(InsertQueryNode &node, 
 		for (idx_t i = 0; i < on_conflict_info.indexed_columns.size(); i++) {
 			specified_columns[on_conflict_info.indexed_columns[i]] = i;
 			auto column_index = table.GetColumnIndex(on_conflict_info.indexed_columns[i]);
-			if (column_index.index == COLUMN_IDENTIFIER_ROW_ID) {
+			if (column_index.index == ColumnList::ROW_ID_INDEX) {
 				throw BinderException("Cannot specify ROWID as ON CONFLICT target");
 			}
 			auto &col = columns.GetColumn(column_index);

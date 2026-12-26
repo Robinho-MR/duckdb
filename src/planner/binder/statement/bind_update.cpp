@@ -105,13 +105,11 @@ unique_ptr<LogicalOperator> Binder::BindUpdateSet(LogicalOperator &op, unique_pt
 
 void Binder::BindRowIdColumns(TableCatalogEntry &table, LogicalGet &get, vector<unique_ptr<Expression>> &expressions) {
 	auto row_id_columns = table.GetRowIdColumns();
-	auto virtual_columns = table.GetVirtualColumns();
 	auto &column_ids = get.GetColumnIds();
 	for (auto &row_id_column : row_id_columns) {
-		auto row_id_entry = virtual_columns.find(row_id_column);
-		if (row_id_entry == virtual_columns.end()) {
-			throw InternalException(
-			    "BindRowIdColumns could not find the row id column in the virtual columns list of the table");
+		if (row_id_column >= get.returned_types.size() || !get.IsVirtualColumn(ColumnIndex(row_id_column))) {
+			throw InternalException("BindRowIdColumns could not find the row id column in the virtual columns of the "
+			                        "scan of the table");
 		}
 		// check if this column has already been projected
 		idx_t column_idx;
@@ -122,7 +120,7 @@ void Binder::BindRowIdColumns(TableCatalogEntry &table, LogicalGet &get, vector<
 			}
 		}
 		auto row_id_expr =
-		    make_uniq<BoundColumnRefExpression>(row_id_entry->second.name, row_id_entry->second.type,
+		    make_uniq<BoundColumnRefExpression>(get.names[row_id_column], get.returned_types[row_id_column],
 		                                        ColumnBinding(get.table_index, ProjectionIndex(column_idx)));
 		expressions.push_back(std::move(row_id_expr));
 		if (column_idx == column_ids.size()) {

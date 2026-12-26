@@ -5028,7 +5028,7 @@ TEST_CASE("Domain restriction choices use shared grouping aliases", "[optimizer]
 			auto &op = operators[index].get();
 			if (op.type == LogicalOperatorType::LOGICAL_GET) {
 				auto &get = op.Cast<LogicalGet>();
-				const bool input = get.returned_types.size() == 2;
+				const bool input = get.GetRegularColumnCount() == 2;
 				const idx_t distinct = input ? 64 : (string(keys) == "half_keys" ? 32 : 16);
 				auto provider = CreateDomainProvider(get.table_index, input ? 256 : distinct,
 				                                     DistinctCount(distinct, DistinctCountSource::HLL));

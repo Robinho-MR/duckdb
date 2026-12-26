@@ -281,18 +281,18 @@ static Identifier GetReturningAlias(const QueryNode &node) {
 }
 
 // Virtual columns exposed to RETURNING — only DELETE, mirroring the no-trigger path.
-static virtual_column_map_t ReturningVirtualColumns(const QueryNode &node, const TableCatalogEntry &table) {
+static vector<TableColumn> ReturningVirtualColumns(const QueryNode &node, const TableCatalogEntry &table) {
 	if (node.type == QueryNodeType::DELETE_QUERY_NODE) {
 		return table.GetVirtualColumns();
 	}
-	return virtual_column_map_t();
+	return vector<TableColumn>();
 }
 
 // Virtual columns the RETURNING list references, so the base CTE can materialise them (RETURNING *
 // does not include rowid).  Matched on the trailing identifier — the only table in scope is the
-// target.  Returns (id, name) pairs, deduplicated.
+// target.  Returns (column id, name) pairs, deduplicated.
 static vector<pair<column_t, Identifier>> ReferencedVirtualColumns(vector<unique_ptr<ParsedExpression>> &returning_list,
-                                                                   const virtual_column_map_t &virtual_cols,
+                                                                   const vector<TableColumn> &virtual_cols,
                                                                    const TableCatalogEntry &table) {
 	vector<pair<column_t, Identifier>> result;
 	if (virtual_cols.empty()) {
@@ -311,12 +311,15 @@ static vector<pair<column_t, Identifier>> ReferencedVirtualColumns(vector<unique
 			if (cn.empty()) {
 				return;
 			}
-			for (auto &vc : virtual_cols) {
-				if (real_names.find(vc.second.name) != real_names.end()) {
+			for (idx_t i = 0; i < virtual_cols.size(); i++) {
+				auto &vc = virtual_cols[i];
+				if (real_names.find(vc.name) != real_names.end()) {
 					continue;
 				}
-				if (cn.back() == vc.second.name && seen.insert(vc.first).second) {
-					result.emplace_back(vc.first, vc.second.name);
+				// virtual columns are scanned after the columns of the table
+				const column_t column_id = table.GetColumns().LogicalColumnCount() + i;
+				if (cn.back() == vc.name && seen.insert(column_id).second) {
+					result.emplace_back(column_id, vc.name);
 				}
 			}
 		});
