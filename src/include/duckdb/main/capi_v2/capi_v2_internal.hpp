@@ -459,10 +459,18 @@ public:
 	//! Runs `fn` with a transaction active on the context.
 	virtual void WithContext(const std::function<void(ClientContext &)> &fn) = 0;
 
+	//! The file system handle context_get_file_system borrows: the state's own while a context state's init runs on
+	//! this context, so that it outlives the callback
+	CV2FileSystem &BorrowFileSystem() {
+		return state_file_system ? *state_file_system : file_system;
+	}
+
 	ClientContext &context;
 	CV2ContextFactory factory;
 	CV2ClientConfig config_handle;
 	CV2FileSystem file_system;
+	//! Set while a context state's init runs on this context
+	optional_ptr<CV2FileSystem> state_file_system;
 };
 
 inline DatabaseInstance &CV2ContextFactory::GetDatabase() {
