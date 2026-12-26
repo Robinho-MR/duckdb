@@ -2754,22 +2754,10 @@ public:
 	/// Builds the type, by id when one was set and by name otherwise. The builder keeps its name, id and parameters, so
 	/// a later `Build` repeats the same type.
 	auto Build() -> LogicalType {
-		if constexpr (std::is_same_v<CTX, Connection>) {
-			if (type_id != LogicalTypeId::INVALID) {
-				return ctx.CreateType(type_id, params);
-			} else {
-				return ctx.CreateType(name, params);
-			}
-		} else if constexpr (std::is_same_v<CTX, Context>) {
-			if (type_id != LogicalTypeId::INVALID) {
-				return ctx.CreateType(type_id, params);
-			} else {
-				return ctx.CreateType(name, params);
-			}
-		} else {
-			static_assert(detail::always_false<CTX>::value, "TypeBuilder can only be used with Connection or Context");
-			return ctx.CreateType(name, params);
+		if (type_id != LogicalTypeId::INVALID) {
+			return ctx.CreateType(type_id, params);
 		}
+		return ctx.CreateType(std::string_view(name), params);
 	}
 
 private:
