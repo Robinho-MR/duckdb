@@ -1622,4 +1622,36 @@ TEST_CASE("V2 scalar: argument monotonicity of an argument the function lacks", 
 	REQUIRE(bind_past_end_monotonicity_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
 }
 
+TEST_CASE("V2 scalar: argument integer rounding", "[capi_v2][scalar_function]") {
+	EnvFixture fx;
+	auto rounding = MakeIntFunction(fx, "c_rounding", 1, DoubleExec);
+	REQUIRE(duckdb_v2_scalar_function_set_argument_integer_rounding(rounding, 0,
+	                                                                static_cast<DUCKDB_V2_FUNCTION_INTEGER_ROUNDING>(9),
+	                                                                nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_scalar_function_set_argument_integer_rounding(rounding, static_cast<idx_t>(-1),
+	                                                                DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_FLOOR,
+	                                                                nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_scalar_function_set_argument_integer_rounding(
+	            rounding, 0, DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_CEIL, nullptr) == DUCKDB_V2_ERROR_NONE);
+	// the rounding refines a non-decreasing monotonicity, which is missing
+	REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, rounding, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_scalar_function_set_argument_monotonicity(
+	            rounding, 0, DUCKDB_V2_FUNCTION_MONOTONICITY_STRICTLY_INCREASING, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, rounding, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_scalar_function_set_argument_monotonicity(
+	            rounding, 0, DUCKDB_V2_FUNCTION_MONOTONICITY_NON_DECREASING, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, rounding, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_scalar_function_destroy(&rounding);
+	REQUIRE(QueryI32(fx.conn, "SELECT c_rounding(21)") == 42);
+
+	// a function of one parameter has no argument 2
+	auto past_end = MakeIntFunction(fx, "c_rounding_past_end", 1, DoubleExec);
+	REQUIRE(duckdb_v2_scalar_function_set_argument_monotonicity(
+	            past_end, 2, DUCKDB_V2_FUNCTION_MONOTONICITY_NON_DECREASING, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_argument_integer_rounding(
+	            past_end, 2, DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_TRUNCATE, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, past_end, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_scalar_function_destroy(&past_end);
+}
+
 } // namespace test_capi_v2

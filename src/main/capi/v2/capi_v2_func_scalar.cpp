@@ -535,9 +535,18 @@ private:
 
 		signature.Verify();
 		if (!signature.IsVariadic() && arg_properties.size() > signature.GetParameterCount()) {
-			throw InvalidInputException("Argument monotonicity was set for argument %llu, but the function has %llu "
-			                            "parameters",
-			                            arg_properties.size() - 1, signature.GetParameterCount());
+			throw InvalidInputException(
+			    "Argument monotonicity or integer rounding was set for argument %llu, but the function has %llu "
+			    "parameters",
+			    arg_properties.size() - 1, signature.GetParameterCount());
+		}
+		for (idx_t i = 0; i < arg_properties.size(); i++) {
+			if (arg_properties[i].integer_rounding != IntegerRounding::UNKNOWN &&
+			    arg_properties[i].monotonicity != Monotonicity::NON_DECREASING) {
+				throw InvalidInputException("An integer rounding was declared for argument %llu, which is not declared "
+				                            "non-decreasing",
+				                            i);
+			}
 		}
 	}
 
@@ -598,6 +607,21 @@ static auto ConvertMonotonicity(DUCKDB_V2_FUNCTION_MONOTONICITY monotonicity) ->
 		return Monotonicity::STRICTLY_DECREASING;
 	default:
 		throw InvalidInputException("Unknown function monotonicity %d", static_cast<int>(monotonicity));
+	}
+}
+
+static auto ConvertIntegerRounding(DUCKDB_V2_FUNCTION_INTEGER_ROUNDING rounding) -> IntegerRounding {
+	switch (rounding) {
+	case DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_UNKNOWN:
+		return IntegerRounding::UNKNOWN;
+	case DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_FLOOR:
+		return IntegerRounding::FLOOR;
+	case DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_CEIL:
+		return IntegerRounding::CEIL;
+	case DUCKDB_V2_FUNCTION_INTEGER_ROUNDING_TRUNCATE:
+		return IntegerRounding::TRUNCATE;
+	default:
+		throw InvalidInputException("Unknown function integer rounding %d", static_cast<int>(rounding));
 	}
 }
 
@@ -783,6 +807,24 @@ DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_argument_monotonicity(duckdb_v2_sc
 			props.resize(index + 1);
 		}
 		props[index].monotonicity = value;
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_argument_integer_rounding(duckdb_v2_scalar_function_handle function,
+                                                                        idx_t index,
+                                                                        DUCKDB_V2_FUNCTION_INTEGER_ROUNDING rounding,
+                                                                        duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(function);
+	return WithErrorHandler(err, [&]() {
+		if (index == duckdb::NumericLimits<idx_t>::Maximum()) {
+			throw duckdb::InvalidInputException("Argument index %llu of the integer rounding is out of range", index);
+		}
+		auto value = ConvertIntegerRounding(rounding);
+		auto &props = Convert(function)->arg_properties;
+		if (props.size() <= index) {
+			props.resize(index + 1);
+		}
+		props[index].integer_rounding = value;
 	});
 }
 
