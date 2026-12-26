@@ -2736,8 +2736,13 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_plan_write_files)
 	(duckdb_v2_vcatalog_table_modify_plan_info_handle info, const char *format, idx_t format_length, const char *path,
 	 idx_t path_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_entry_create_is_if_not_exists)
+	(duckdb_v2_vcatalog_entry_create_info_handle info, bool *if_not_exists, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_entry_create_is_replace)
 	(duckdb_v2_vcatalog_entry_create_info_handle info, bool *replace, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_table_create_exists_callback)
+	(duckdb_v2_vcatalog_handle vcatalog, duckdb_v2_vcatalog_table_create_callback_fn callback,
+	 duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -6233,7 +6238,14 @@ typedef struct {
 #define duckdb_v2_vcatalog_table_modify_plan_write_files duckdb_ext_api.duckdb_v2_vcatalog_table_modify_plan_write_files
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_entry_create_is_if_not_exists duckdb_ext_api.duckdb_v2_vcatalog_entry_create_is_if_not_exists
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_entry_create_is_replace duckdb_ext_api.duckdb_v2_vcatalog_entry_create_is_replace
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_set_table_create_exists_callback                                                            \
+	duckdb_ext_api.duckdb_v2_vcatalog_set_table_create_exists_callback
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION

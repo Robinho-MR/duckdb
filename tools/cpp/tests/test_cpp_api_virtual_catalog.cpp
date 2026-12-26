@@ -51,11 +51,15 @@ struct MemObserved {
 	int view_lists = 0;
 
 	std::vector<std::string> created_columns;
+	//! The column count of each IF NOT EXISTS create of a table that exists
+	std::vector<idx_t> create_exists_columns;
 	std::vector<std::string> built_columns;
 	std::vector<std::string> created_constraints;
 	std::vector<std::string> created_partition_keys;
 	std::vector<std::string> created_sort_keys;
 	bool created_replace = false;
+	bool created_if_not_exists = false;
+	bool create_exists_if_not_exists = false;
 	std::vector<std::string> created_options;
 	std::string created_view_query;
 	std::vector<std::string> created_view_aliases;
@@ -220,6 +224,15 @@ public:
 	}
 
 	VirtualTableEntry &CreateTable(TableCreateInput &input) override;
+	void CheckCreateTableExists(TableCreateInput &input) override {
+		observed.create_exists_columns.push_back(input.GetColumnCount());
+		observed.create_exists_if_not_exists = input.IsIfNotExists();
+		for (idx_t i = 0; i < input.GetColumnCount(); i++) {
+			if (input.GetColumnName(i) == "refused") {
+				throw InvalidInputException("column refused even though the table exists");
+			}
+		}
+	}
 	VirtualViewEntry &CreateView(ViewCreateInput &input) override;
 	void DropTable(VirtualTableEntry &table, TableDropInput &input) override;
 	void DropView(VirtualViewEntry &view, ViewDropInput &input) override;
@@ -417,6 +430,7 @@ VirtualTableEntry &MemSchema::CreateTable(TableCreateInput &input) {
 	observed.created_partition_keys = input.GetKeys(TableClause::PARTITIONED_BY);
 	observed.created_sort_keys = input.GetKeys(TableClause::SORTED_BY);
 	observed.created_replace = input.IsReplace();
+	observed.created_if_not_exists = input.IsIfNotExists();
 	observed.created_options.clear();
 	for (auto &option : input.GetOptions()) {
 		observed.created_options.push_back(option.first + "=" + option.second.ToText() + " " +
@@ -994,16 +1008,27 @@ TEST_CASE("Stable C++API: virtual catalog DDL", "[cpp_api][cpp_api_vcatalog]") {
 		REQUIRE(QueryBigint(conn, "SELECT count(*) FROM pragma_table_info('mem.main.made') WHERE \"notnull\"") == 1);
 
 		REQUIRE_FALSE(observed.created_replace);
+		REQUIRE_FALSE(observed.created_if_not_exists);
 		conn.Execute("CREATE TABLE IF NOT EXISTS mem.main.made (other INTEGER)").Drain();
+		REQUIRE(observed.created_columns.size() == 2);
+		REQUIRE(observed.create_exists_columns == std::vector<idx_t> {1});
+		REQUIRE(observed.create_exists_if_not_exists);
+		REQUIRE_THROWS_WITH(conn.Execute("CREATE TABLE IF NOT EXISTS mem.main.made AS SELECT 1 AS refused").Drain(),
+		                    Catch::Matchers::Contains("column refused even though the table exists"));
 		REQUIRE(observed.created_columns.size() == 2);
 		conn.Execute("CREATE OR REPLACE TABLE mem.main.made (other INTEGER)").Drain();
 		REQUIRE(observed.created_columns.size() == 1);
 		REQUIRE(observed.created_columns[0] == "other INTEGER");
 		REQUIRE(observed.created_replace);
+		REQUIRE_FALSE(observed.created_if_not_exists);
 
 		conn.Execute("DROP TABLE mem.main.made").Drain();
 		REQUIRE_THROWS_WITH(conn.Execute("SELECT * FROM mem.main.made").Drain(),
 		                    Catch::Matchers::Contains("does not exist"));
+		// The create of a name the lookup did not find is told of IF NOT EXISTS too
+		conn.Execute("CREATE TABLE IF NOT EXISTS mem.main.made (other INTEGER)").Drain();
+		REQUIRE(observed.created_if_not_exists);
+		REQUIRE_FALSE(observed.created_replace);
 		// A table is not a view.
 		REQUIRE_THROWS_AS(conn.Execute("DROP VIEW mem.main.numbers").Drain(), Exception);
 	}
