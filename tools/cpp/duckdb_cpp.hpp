@@ -9028,6 +9028,10 @@ public:
 		SET_PARTITIONED_BY = 11,
 		/// `SET SORTED BY` / `RESET SORTED BY`: the keys are `TableAlterInput::GetKeys`.
 		SET_SORTED_BY = 12,
+		/// `SET (name = value, ...)`: the options are `TableAlterInput::GetOptions`.
+		SET_OPTIONS = 13,
+		/// `RESET (name, ...)`: the options are `TableAlterInput::GetOptionNames`.
+		RESET_OPTIONS = 14,
 	};
 
 	/// The database the schema belongs to.
@@ -9202,6 +9206,11 @@ public:
 		/// The partition keys or sort keys (`ORDER BY` items) as SQL text; empty for a `RESET`. Borrowed, valid only
 		/// for the call.
 		auto GetKeys() const -> std::vector<std::string_view>;
+		/// The options `SET_OPTIONS` sets, sorted by name, each with its value folded to a constant as the named
+		/// parameters of a table function are: a bare name gives its text as a VARCHAR, a missing value NULL.
+		auto GetOptions() const -> std::vector<std::pair<std::string, Value>>;
+		/// The names of the options `SET_OPTIONS` sets or `RESET_OPTIONS` resets, sorted.
+		auto GetOptionNames() const -> std::vector<std::string>;
 
 	private:
 		TableAlterInput(void *info, void *transaction, void *context)

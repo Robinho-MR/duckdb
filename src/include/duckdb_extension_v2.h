@@ -2359,6 +2359,11 @@ typedef struct {
 	 duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_key_count)
 	(duckdb_v2_vcatalog_table_alter_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_option)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, idx_t index, const char **name, idx_t *name_length,
+	 duckdb_v2_value_handle *value, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_option_count)
+	(duckdb_v2_vcatalog_table_alter_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_alter_get_using_expression)
 	(duckdb_v2_vcatalog_table_alter_info_handle info, const char **sql, idx_t *sql_length, bool *present,
 	 duckdb_v2_error_info_handle *err);
@@ -5362,6 +5367,12 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_table_alter_get_key_count duckdb_ext_api.duckdb_v2_vcatalog_table_alter_get_key_count
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_alter_get_option duckdb_ext_api.duckdb_v2_vcatalog_table_alter_get_option
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_alter_get_option_count duckdb_ext_api.duckdb_v2_vcatalog_table_alter_get_option_count
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_table_alter_get_using_expression                                                            \
