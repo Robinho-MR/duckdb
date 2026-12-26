@@ -176,6 +176,16 @@ string ExtensionHelper::AddExtensionInstallHintToErrorMsg(DatabaseInstance &db, 
 }
 
 // autoloading only ever targets core extensions, so it trusts the core keys exclusively
+//! Whether an extension is linked into this binary, so it loads without being installed
+static bool IsLinkedExtension(DatabaseInstance &db, const string &extension_name) {
+	for (auto &linked : DBConfig::GetConfig(db).linked_extensions) {
+		if (linked.load && StringUtil::CIEquals(linked.name, extension_name)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static ExtensionLoadOptions AutoLoadOptions(const string &extension_name) {
 	ExtensionLoadOptions options(extension_name);
 	options.core_only = true;
@@ -187,7 +197,8 @@ bool ExtensionHelper::TryAutoLoadExtension(ClientContext &context, const string 
 		return true;
 	}
 	try {
-		if (Settings::Get<AutoinstallKnownExtensionsSetting>(context)) {
+		if (Settings::Get<AutoinstallKnownExtensionsSetting>(context) &&
+		    !IsLinkedExtension(*context.db, extension_name)) {
 			auto autoinstall_repo = GetAutoinstallRepository(*context.db);
 			ExtensionInstallOptions options;
 			options.repository = autoinstall_repo;
@@ -218,7 +229,8 @@ bool ExtensionHelper::TryAutoLoadExtension(DatabaseInstance &instance, const str
 	}
 	try {
 		auto &fs = FileSystem::GetFileSystem(instance);
-		if (Settings::Get<AutoinstallKnownExtensionsSetting>(instance)) {
+		if (Settings::Get<AutoinstallKnownExtensionsSetting>(instance) &&
+		    !IsLinkedExtension(instance, extension_name)) {
 			auto autoinstall_repo = GetAutoinstallRepository(instance);
 			ExtensionInstallOptions options;
 			options.repository = autoinstall_repo;
@@ -471,7 +483,7 @@ void ExtensionHelper::AutoLoadExtension(DatabaseInstance &db, const string &exte
 	try {
 		auto &fs = FileSystem::GetLocal(db);
 #ifndef DUCKDB_WASM
-		if (Settings::Get<AutoinstallKnownExtensionsSetting>(db)) {
+		if (Settings::Get<AutoinstallKnownExtensionsSetting>(db) && !IsLinkedExtension(db, extension_name)) {
 			auto autoinstall_repo = GetAutoinstallRepository(db);
 			ExtensionInstallOptions options;
 			options.repository = autoinstall_repo;
