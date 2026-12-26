@@ -1622,4 +1622,116 @@ TEST_CASE("V2 scalar: argument monotonicity of an argument the function lacks", 
 	REQUIRE(bind_past_end_monotonicity_rc == DUCKDB_V2_ERROR_INPUT_INVALID);
 }
 
+// ===========================================================================
+// The result is sized to the input before the exec callback: rows can be written cell by cell without a
+// set_size, and a callback that sizes the result itself or replaces it is unaffected.
+// ===========================================================================
+
+namespace {
+
+enum class CellWriteMode : uint8_t { CELLS, SIZED_CELLS, CONSTANT, REFERENCE };
+
+struct CellWriteState {
+	CellWriteMode mode = CellWriteMode::CELLS;
+	idx_t dictionary_inputs = 0;
+};
+
+// out = s, written as the mode says; NULL rows of s are written with set_null
+void CellWriteExec(duckdb_v2_scalar_function_exec_info_handle info, duckdb_v2_context_handle,
+                   duckdb_v2_error_info_handle *err) {
+	duckdb_v2_vector_handle input = nullptr;
+	duckdb_v2_vector_handle output = nullptr;
+	idx_t count = 0;
+	void *user_data = nullptr;
+	if (duckdb_v2_scalar_function_exec_get_user_data(info, &user_data, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_exec_get_arg(info, 0, &input, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_exec_get_result(info, &output, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_scalar_function_exec_get_row_count(info, &count, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	auto &state = *static_cast<CellWriteState *>(user_data);
+	DUCKDB_V2_VECTOR_TYPE input_type;
+	if (duckdb_v2_vector_get_vector_type(input, &input_type, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	if (input_type == DUCKDB_V2_VECTOR_TYPE_DICTIONARY) {
+		state.dictionary_inputs++;
+	}
+	switch (state.mode) {
+	case CellWriteMode::REFERENCE:
+		duckdb_v2_vector_reference(output, input, err);
+		return;
+	case CellWriteMode::CONSTANT: {
+		if (count == 0) {
+			return;
+		}
+		duckdb_v2_value_handle first = nullptr;
+		if (duckdb_v2_vector_get_value(input, 0, &first, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		duckdb_v2_vector_make_constant(output, first, count, err);
+		duckdb_v2_value_destroy(&first);
+		return;
+	}
+	case CellWriteMode::SIZED_CELLS:
+		if (duckdb_v2_vector_set_size(output, count, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		break;
+	case CellWriteMode::CELLS:
+		break;
+	}
+	for (idx_t row = 0; row < count; row++) {
+		duckdb_v2_value_handle value = nullptr;
+		if (duckdb_v2_vector_get_value(input, row, &value, err) != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+		bool is_null = false;
+		duckdb_v2_value_is_null(value, &is_null, nullptr);
+		auto rc =
+		    is_null ? duckdb_v2_vector_set_null(output, row, err) : duckdb_v2_vector_set_value(output, row, value, err);
+		duckdb_v2_value_destroy(&value);
+		if (rc != DUCKDB_V2_ERROR_NONE) {
+			return;
+		}
+	}
+}
+
+} // namespace
+
+TEST_CASE("V2 scalar: rows are written cell by cell without sizing the result", "[capi_v2][scalar_function]") {
+	EnvFixture fx;
+	auto varchar = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_VARCHAR);
+	CellWriteState state;
+	auto function = MakeScalar(fx.conn, "cell_write");
+	auto sig = SigOf(function);
+	SigParam(sig, "s", varchar);
+	REQUIRE(duckdb_v2_function_signature_set_return_type(sig, varchar, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_opaque user_data = {&state, nullptr, nullptr};
+	REQUIRE(duckdb_v2_scalar_function_set_user_data(function, &user_data, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_property(function, DUCKDB_V2_FUNCTION_PROPERTY_STABILITY,
+	                                               DUCKDB_V2_FUNCTION_PROPERTY_STABILITY_VOLATILE,
+	                                               nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_scalar_function_set_exec_callback(function, CellWriteExec, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_connection_register_scalar_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
+	duckdb_v2_scalar_function_destroy(&function);
+	duckdb_v2_logical_type_destroy(&varchar);
+
+	REQUIRE(RunSql(fx.conn, "SET threads=1") == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(RunSql(fx.conn, "CREATE TABLE words AS SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE "
+	                        "'word number ' || i END AS s FROM range(5000) t(i)") == DUCKDB_V2_ERROR_NONE);
+	const std::string check = "SELECT bool_and(cell_write(s) IS NOT DISTINCT FROM s)::INTEGER FROM words";
+	for (auto mode : {CellWriteMode::CELLS, CellWriteMode::SIZED_CELLS, CellWriteMode::REFERENCE}) {
+		state = CellWriteState {mode, 0};
+		INFO("mode " << static_cast<int>(mode));
+		REQUIRE(QueryI32(fx.conn, check) == 1);
+		// a filtered input reaches the callback as a dictionary
+		REQUIRE(QueryI32(fx.conn, check + " WHERE i % 3 <> 0") == 1);
+		REQUIRE(state.dictionary_inputs > 0);
+	}
+	state = CellWriteState {CellWriteMode::CONSTANT, 0};
+	REQUIRE(QueryI32(fx.conn, "SELECT (count(*) FILTER (WHERE cell_write(s) = 'word number 1'))::INTEGER FROM words "
+	                          "WHERE i % 2 = 1 AND i < 2048") == 1024);
+}
+
 } // namespace test_capi_v2

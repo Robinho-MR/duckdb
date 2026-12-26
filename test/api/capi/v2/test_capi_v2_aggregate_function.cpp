@@ -461,6 +461,66 @@ TEST_CASE("V2 aggregate: register on connection and execute", "[capi_v2][aggrega
 }
 
 // ===========================================================================
+// A finalize that writes NULLs cell by cell, without sizing the result itself.
+// ===========================================================================
+
+namespace {
+
+// my_odd_sum: the sum, NULL where it is even
+void OddSumFinalize(duckdb_v2_aggregate_function_finalize_info_handle info, duckdb_v2_error_info_handle *err) {
+	void **states = nullptr;
+	idx_t count = 0;
+	idx_t offset = 0;
+	duckdb_v2_vector_handle result = nullptr;
+	void *raw = nullptr;
+	if (duckdb_v2_aggregate_function_finalize_get_states(info, &states, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_finalize_get_state_count(info, &count, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_finalize_get_result(info, &result, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_aggregate_function_finalize_get_result_offset(info, &offset, err) != DUCKDB_V2_ERROR_NONE ||
+	    duckdb_v2_vector_get_data_mutable(result, &raw, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	for (idx_t i = 0; i < count; i++) {
+		auto sum = *static_cast<const int64_t *>(states[i]);
+		if (sum % 2 == 0) {
+			if (duckdb_v2_vector_set_null(result, offset + i, err) != DUCKDB_V2_ERROR_NONE) {
+				return;
+			}
+			continue;
+		}
+		static_cast<int64_t *>(raw)[offset + i] = sum;
+	}
+}
+
+} // namespace
+
+TEST_CASE("V2 aggregate: finalize writes NULLs cell by cell wherever it runs", "[capi_v2][aggregate_function]") {
+	EnvFixture fx;
+	RegisterSumAggregate(fx, "my_odd_sum", OddSumFinalize);
+
+	// ungrouped
+	REQUIRE(AggQueryI64(fx.conn, "SELECT (my_odd_sum(r::INTEGER) IS NULL)::BIGINT FROM range(4) t(r)") == 1);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT my_odd_sum(r::INTEGER) FROM range(3) t(r) WHERE r < 2") == 1);
+	// an empty input with only the empty grouping set
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FROM (SELECT my_odd_sum(r::INTEGER) AS s FROM range(0) t(r) "
+	                             "GROUP BY GROUPING SETS (())) WHERE s IS NULL") == 1);
+	// grouped: as many NULLs as even group sums
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FROM (SELECT my_odd_sum(r::INTEGER) AS s FROM range(3000) t(r) "
+	                             "GROUP BY r % 1000) WHERE s IS NULL") ==
+	        AggQueryI64(fx.conn, "SELECT count(*) FROM (SELECT sum(r) AS s FROM range(3000) t(r) GROUP BY r % 1000) "
+	                             "WHERE s % 2 = 0"));
+	// windows: a running sum (streaming), a whole partition and a frame
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FROM (SELECT my_odd_sum(r::INTEGER) OVER (ROWS UNBOUNDED PRECEDING) "
+	                             "AS s FROM range(3000) t(r)) WHERE s IS NULL") ==
+	        AggQueryI64(fx.conn, "SELECT count(*) FROM (SELECT sum(r) OVER (ROWS UNBOUNDED PRECEDING) AS s "
+	                             "FROM range(3000) t(r)) WHERE s % 2 = 0"));
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FROM (SELECT my_odd_sum(r::INTEGER) OVER () AS s "
+	                             "FROM range(3000) t(r)) WHERE s IS NULL") == 3000);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FROM (SELECT my_odd_sum(r::INTEGER) OVER (ORDER BY r ROWS BETWEEN 1 "
+	                             "PRECEDING AND CURRENT ROW) AS s FROM range(3000) t(r)) WHERE s IS NULL") == 1);
+}
+
+// ===========================================================================
 // Different aggregates with the same signature stay separate in one query.
 // ===========================================================================
 
