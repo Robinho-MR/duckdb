@@ -78,6 +78,9 @@ struct VariantStatsVisitor {
 	}
 	static void VisitGeography(const string_t &geog, VariantShreddingStats &stats, idx_t stats_column_index) {
 	}
+	static void VisitType(const UnifiedVariantVectorData &variant, idx_t row, uint32_t values_idx, idx_t depth,
+	                      VariantShreddingStats &stats, idx_t stats_column_index) {
+	}
 	static void VisitBitstring(const string_t &bits, VariantShreddingStats &stats, idx_t stats_column_index) {
 	}
 
@@ -377,6 +380,10 @@ bool VariantShreddingStats::GetShreddedTypeInternal(const VariantColumnStatsData
 	for (uint8_t i = 1; i < static_cast<uint8_t>(VariantLogicalType::ENUM_SIZE); i++) {
 		if (i == static_cast<uint8_t>(VariantLogicalType::DECIMAL) && !column.decimal_consistent) {
 			//! Can't shred on DECIMAL, not consistent
+			continue;
+		}
+		if (i == static_cast<uint8_t>(VariantLogicalType::TYPE)) {
+			//! TYPE values are not shredded
 			continue;
 		}
 		idx_t count = column.type_counts[i] + null_count;

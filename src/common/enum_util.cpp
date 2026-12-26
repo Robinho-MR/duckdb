@@ -7983,7 +7983,7 @@ namespace {
 template <>
 struct EnumStringInfo<VariantComparisonType> {
 	static constexpr const char *NAME = "VariantComparisonType";
-	static constexpr uint32_t COUNT = 17;
+	static constexpr uint32_t COUNT = 18;
 	static const StringUtil::EnumStringLiteral *Values() {
 	static constexpr StringUtil::EnumStringLiteral values[] {
 		{ static_cast<uint32_t>(VariantComparisonType::BOOLEAN), "BOOLEAN" },
@@ -8002,6 +8002,7 @@ struct EnumStringInfo<VariantComparisonType> {
 		{ static_cast<uint32_t>(VariantComparisonType::BITSTRING), "BITSTRING" },
 		{ static_cast<uint32_t>(VariantComparisonType::ARRAY), "ARRAY" },
 		{ static_cast<uint32_t>(VariantComparisonType::OBJECT), "OBJECT" },
+		{ static_cast<uint32_t>(VariantComparisonType::TYPE), "TYPE" },
 		{ static_cast<uint32_t>(VariantComparisonType::NULL_VALUE), "NULL_VALUE" }
 	};
 	return values;
@@ -8055,6 +8056,7 @@ struct EnumStringInfo<VariantLogicalType> {
 		{ static_cast<uint32_t>(VariantLogicalType::GEOMETRY), "GEOMETRY" },
 		{ static_cast<uint32_t>(VariantLogicalType::TIMESTAMP_NANOS_TZ), "TIMESTAMP_NANOS_TZ" },
 		{ static_cast<uint32_t>(VariantLogicalType::GEOGRAPHY), "GEOGRAPHY" },
+		{ static_cast<uint32_t>(VariantLogicalType::TYPE), "TYPE" },
 		{ static_cast<uint32_t>(VariantLogicalType::ENUM_SIZE), "ENUM_SIZE" }
 	};
 	return values;
