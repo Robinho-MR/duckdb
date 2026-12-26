@@ -854,6 +854,13 @@
         "default_value": "50"
     },
     {
+        "name": "enable_approximate_index_scan",
+        "description": "Allow an index whose order is approximate to answer a top-k query (ORDER BY ... LIMIT k), such as a vector similarity search, whose result may then differ from that of a table scan.",
+        "type": "BOOLEAN",
+        "default_scope": "global",
+        "default_value": "true"
+    },
+    {
         "name": "enable_block_allocator",
         "description": "Enable new allocations from the fixed-size block pool (64-bit only; disabled by default on MinGW). Disabling preserves existing allocations and the virtual memory reservation.",
         "type": "BOOLEAN",

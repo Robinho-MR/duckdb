@@ -273,3 +273,221 @@ TEST_CASE("Stable C++API: an index type with a class", "[cpp_api]") {
 	REQUIRE(shared.destroys == 1);
 	REQUIRE(VisitSorted(conn, probe) == std::vector<std::string> {"memory.main.tbl.sorted_idx rows=3 sorted=1"});
 }
+
+// ---------------------------------------------------------------------------
+// An index type with an order strategy: the indexes answer
+// ORDER BY cpp_dist(k, q) LIMIT n through a GrowingIndexScan, exactly, so the
+// results equal those of a copy of the table without the index.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr idx_t NEAREST_ASC = 1;
+constexpr idx_t NEAREST_EQUAL = 2;
+
+auto CppDist(int32_t a, int32_t b) -> double {
+	auto diff = static_cast<double>(a) - static_cast<double>(b);
+	return 2 * (diff < 0 ? -diff : diff) + (a > b ? 1 : 0);
+}
+
+void CppDistExec(ScalarFunction::ExecInput &input) {
+	const auto a = input.GetArg(0).GetView();
+	const auto b = input.GetArg(1).GetView();
+	auto result = input.GetResult();
+	auto *out = result.GetDataMutable<double>();
+	auto validity = result.GetValidityMutable();
+	for (idx_t i = 0; i < input.GetRowCount(); i++) {
+		if (!a.IsValid(i) || !b.IsValid(i)) {
+			validity.SetInvalid(i);
+			continue;
+		}
+		out[i] = CppDist(a.Data<int32_t>()[a.SelAt(i)], b.Data<int32_t>()[b.SelAt(i)]);
+	}
+}
+
+struct NearestShared {
+	idx_t ordered_scans = 0;
+	idx_t filter_scans = 0;
+	idx_t searches = 0;
+	idx_t last_limit = 0;
+	int64_t last_threads = 0;
+	std::vector<idx_t> search_sizes;
+	bool order_ok = false;
+	bool filter_scan_ok = false;
+};
+
+class NearestScan : public GrowingIndexScan {
+public:
+	NearestScan(const IndexScanInit &init, std::vector<std::pair<int32_t, int64_t>> rows_p, int32_t q,
+	            NearestShared &shared)
+	    : GrowingIndexScan(init), rows(std::move(rows_p)), q(q), shared(shared) {
+	}
+
+protected:
+	auto Search(idx_t k) -> std::vector<int64_t> override {
+		shared.searches++;
+		shared.search_sizes.push_back(k);
+		auto sorted = rows;
+		std::sort(sorted.begin(), sorted.end(),
+		          [&](const std::pair<int32_t, int64_t> &x, const std::pair<int32_t, int64_t> &y) {
+			          return CppDist(x.first, q) < CppDist(y.first, q);
+		          });
+		std::vector<int64_t> result;
+		for (idx_t i = 0; i < sorted.size() && i < k; i++) {
+			result.push_back(sorted[i].second);
+		}
+		return result;
+	}
+
+private:
+	std::vector<std::pair<int32_t, int64_t>> rows;
+	int32_t q;
+	NearestShared &shared;
+};
+
+NearestShared *nearest_shared = nullptr;
+
+class NearestIndex : public Index {
+public:
+	explicit NearestIndex(IndexType::CreateInput &input) : shared(input.GetUserData<NearestShared>()) {
+		nearest_shared = &shared;
+	}
+
+	auto Append(const DataChunk &keys, const Vector &row_ids) -> void override {
+		auto key_view = keys.GetVector(0).GetView();
+		auto row_id_view = row_ids.GetView();
+		for (idx_t i = 0; i < keys.GetRowCount(); i++) {
+			rows.emplace_back(key_view.Data<int32_t>()[key_view.SelAt(i)],
+			                  row_id_view.Data<int64_t>()[row_id_view.SelAt(i)]);
+		}
+	}
+	auto Delete(const DataChunk &keys, const Vector &row_ids) -> void override {
+		auto key_view = keys.GetVector(0).GetView();
+		auto row_id_view = row_ids.GetView();
+		for (idx_t i = 0; i < keys.GetRowCount(); i++) {
+			auto row = std::make_pair(key_view.Data<int32_t>()[key_view.SelAt(i)],
+			                          row_id_view.Data<int64_t>()[row_id_view.SelAt(i)]);
+			rows.erase(std::remove(rows.begin(), rows.end(), row), rows.end());
+		}
+	}
+	auto Clear() -> void override {
+		rows.clear();
+	}
+	auto InitScan(IndexScanInit &init) const -> std::unique_ptr<IndexScan> override {
+		auto order = init.GetOrder();
+		if (!order) {
+			shared.filter_scans++;
+			shared.filter_scan_ok = !init.GetLimit() && init.GetScanKeys().size() == 1;
+			return nullptr;
+		}
+		shared.ordered_scans++;
+		shared.last_limit = init.GetLimit().value_or(0);
+		shared.last_threads = init.GetContext().GetConfig().GetOption("threads").value.Get<int64_t>();
+		shared.order_ok = order->strategy_id == NEAREST_ASC && order->key_index == 0 && !order->optional &&
+		                  order->arguments.size() == 1 && init.GetLimit().has_value();
+		if (!shared.order_ok || order->arguments[0].IsNull()) {
+			return nullptr;
+		}
+		return std::make_unique<NearestScan>(init, rows, order->arguments[0].Get<int32_t>(), shared);
+	}
+
+	NearestShared &shared;
+	std::vector<std::pair<int32_t, int64_t>> rows;
+};
+
+std::vector<int32_t> CollectNearestInts(Connection &conn, const std::string &sql) {
+	std::vector<int32_t> out;
+	auto result = conn.Execute(sql);
+	while (auto chunk = result.FetchChunk()) {
+		auto view = chunk.GetVector(0).GetView();
+		for (idx_t i = 0; i < chunk.GetRowCount(); i++) {
+			out.push_back(view.IsValid(i) ? view.Data<int32_t>()[view.SelAt(i)] : INT32_MIN);
+		}
+	}
+	return out;
+}
+
+// The query over `tbl`, after checking that it returns the same over `plain`.
+std::vector<int32_t> CollectBoth(Connection &conn, const std::string &sql_over_tbl, const std::string &sql_over_plain) {
+	auto indexed = CollectNearestInts(conn, sql_over_tbl);
+	REQUIRE(indexed == CollectNearestInts(conn, sql_over_plain));
+	return indexed;
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: an index type with an order strategy", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	const auto integer = factory.ParseType("INTEGER");
+	{
+		auto function = ScalarFunction::Create(conn.GetFactory());
+		function.SetName("cpp_dist").SetExecCallback(CppDistExec);
+		function.GetSignature()
+		    .AddParameter("a", integer)
+		    .AddParameter("b", integer)
+		    .SetReturnType(factory.ParseType("DOUBLE"));
+		conn.Register(function);
+	}
+	{
+		auto index_type = IndexType::Create<NearestIndex>(db.GetFactory(), "cpp_nearest");
+		index_type.SetUserData<NearestShared>();
+		index_type.AddOrderStrategy(NEAREST_ASC, "cpp_dist").AddArgumentType(integer).AddArgumentType(integer);
+		index_type.AddFilterStrategy(NEAREST_EQUAL, "=");
+		db.Register(index_type);
+	}
+	conn.Execute("CREATE TABLE tbl (k INTEGER, v INTEGER)").Drain();
+	conn.Execute("INSERT INTO tbl SELECT (i * 37) % 100, ((i * 37) % 100) * 10 FROM range(100) t(i)").Drain();
+	conn.Execute("INSERT INTO tbl VALUES (NULL, -1)").Drain();
+	conn.Execute("CREATE TABLE plain AS SELECT * FROM tbl").Drain();
+	nearest_shared = nullptr;
+	conn.Execute("CREATE INDEX nearest_idx ON tbl USING cpp_nearest (k)").Drain();
+	REQUIRE(nearest_shared);
+	auto &shared = *nearest_shared;
+
+	REQUIRE(CollectBoth(conn, "SELECT v FROM tbl ORDER BY cpp_dist(k, 42) LIMIT 3",
+	                    "SELECT v FROM plain ORDER BY cpp_dist(k, 42) LIMIT 3") ==
+	        std::vector<int32_t> {420, 410, 430});
+	REQUIRE(shared.ordered_scans == 1);
+	REQUIRE(shared.order_ok);
+	REQUIRE(shared.last_limit == 3);
+	REQUIRE(shared.search_sizes == std::vector<idx_t> {3});
+
+	// A filter makes the scan search again with a larger k, returning each row once.
+	REQUIRE(CollectBoth(conn, "SELECT v FROM tbl WHERE v % 40 = 0 ORDER BY cpp_dist(k, 42) LIMIT 3",
+	                    "SELECT v FROM plain WHERE v % 40 = 0 ORDER BY cpp_dist(k, 42) LIMIT 3") ==
+	        std::vector<int32_t> {400, 440, 360});
+	REQUIRE(shared.ordered_scans == 2);
+	REQUIRE(shared.search_sizes == std::vector<idx_t> {3, 3, 6, 12});
+
+	// More rows than the index holds: the scan runs out, and the table is scanned.
+	REQUIRE(CollectBoth(conn, "SELECT v FROM tbl ORDER BY cpp_dist(k, 0) LIMIT 150",
+	                    "SELECT v FROM plain ORDER BY cpp_dist(k, 0) LIMIT 150")
+	            .size() == 101);
+	REQUIRE(shared.ordered_scans == 3);
+
+	// min_by with k.
+	REQUIRE(CollectBoth(conn, "SELECT unnest(min_by(v, cpp_dist(k, 7), 2)) FROM tbl",
+	                    "SELECT unnest(min_by(v, cpp_dist(k, 7), 2)) FROM plain") == std::vector<int32_t> {70, 60});
+	REQUIRE(shared.ordered_scans == 4);
+
+	// The scan reads the settings of its query through its context.
+	conn.Execute("SET threads = 3").Drain();
+	CollectNearestInts(conn, "SELECT v FROM tbl ORDER BY cpp_dist(k, 42) LIMIT 3");
+	REQUIRE(shared.ordered_scans == 5);
+	REQUIRE(shared.last_threads == 3);
+
+	// A scan of filters only is declined.
+	REQUIRE(CollectBoth(conn, "SELECT v FROM tbl WHERE k = 5", "SELECT v FROM plain WHERE k = 5") ==
+	        std::vector<int32_t> {50});
+	REQUIRE(shared.filter_scans == 1);
+	REQUIRE(shared.filter_scan_ok);
+
+	// Turned off, the order strategy is not used.
+	conn.Execute("SET disabled_optimizers = 'index_order_scan'").Drain();
+	REQUIRE(CollectBoth(conn, "SELECT v FROM tbl ORDER BY cpp_dist(k, 42) LIMIT 3",
+	                    "SELECT v FROM plain ORDER BY cpp_dist(k, 42) LIMIT 3") ==
+	        std::vector<int32_t> {420, 410, 430});
+	REQUIRE(shared.ordered_scans == 5);
+}
