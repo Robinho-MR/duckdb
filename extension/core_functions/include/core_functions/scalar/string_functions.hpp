@@ -15,22 +15,6 @@
 
 namespace duckdb {
 
-struct StartsWithOperatorFun {
-	static constexpr const char *Name = "^@";
-	static constexpr const char *Parameters = "string,search_string";
-	static constexpr const char *Description = "Returns `true` if `string` begins with `search_string`.";
-	static constexpr const char *Example = "starts_with('abc', 'a')";
-	static constexpr const char *Categories = "string";
-
-	static ScalarFunction GetFunction();
-};
-
-struct StartsWithFun {
-	using ALIAS = StartsWithOperatorFun;
-
-	static constexpr const char *Name = "starts_with";
-};
-
 struct ASCIIFun {
 	static constexpr const char *Name = "ascii";
 	static constexpr const char *Parameters = "string";

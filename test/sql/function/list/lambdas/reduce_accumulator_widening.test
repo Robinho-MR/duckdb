@@ -1,0 +1,32 @@
+# name: test/sql/function/list/lambdas/reduce_accumulator_widening.test
+# description: list_reduce widens its accumulator to the type of the lambda result and binds the lambda again
+# group: [lambdas]
+
+# DATE elements, a TIMESTAMP accumulator
+query II
+SELECT list_reduce(['2024-01-01'::DATE, '2024-01-05'::DATE], lambda acc, x: acc + INTERVAL 1 DAY) AS r, typeof(r);
+----
+2024-01-02 00:00:00	TIMESTAMP
+
+query II
+SELECT reduce(['2024-01-01'::DATE], lambda acc, x: acc + INTERVAL 1 DAY, '2023-12-31'::DATE) AS r, typeof(r);
+----
+2024-01-01 00:00:00	TIMESTAMP
+
+# INTEGER elements, a BIGINT accumulator
+query II
+SELECT list_reduce([1, 2, 3], lambda acc, x: acc + x::BIGINT * 1000000000000) AS r, typeof(r);
+----
+5000000000001	BIGINT
+
+# the accumulator keeps the type of the widest of the initial value and the lambda result
+query II
+SELECT list_reduce([1, 2], lambda acc, x: acc + x, 10::TINYINT) AS r, typeof(r);
+----
+13	INTEGER
+
+# the BIGINT index widens an INTEGER accumulator
+query II
+SELECT list_reduce([1, 2], lambda acc, x, i: acc + x * i) AS r, typeof(r);
+----
+5	BIGINT

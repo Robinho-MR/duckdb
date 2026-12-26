@@ -21,13 +21,6 @@
         "type": "aggregate_function_set"
     },
     {
-        "name": "mode",
-        "parameters": "x",
-        "description": "Returns the most frequent value for the values within x. NULL values are ignored.",
-        "example": "",
-        "type": "aggregate_function_set"
-    },
-    {
         "name": "quantile_disc",
         "parameters": "x,quantile",
         "description": "Returns the exact quantile number between 0 and 1 . If pos is a LIST of FLOATs, then the result is a LIST of the corresponding exact quantiles.",

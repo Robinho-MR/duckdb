@@ -1,6 +1,5 @@
-#include "core_functions/aggregate/histogram_helpers.hpp"
-#include "core_functions/aggregate/nested_functions.hpp"
-#include "core_functions/scalar/generic_functions.hpp"
+#include "duckdb/function/aggregate/histogram_helpers.hpp"
+#include "duckdb/function/aggregate/nested_functions.hpp"
 #include "duckdb/common/algorithm.hpp"
 #include "duckdb/common/arena_containers/arena_vector.hpp"
 #include "duckdb/common/smaller_binary.hpp"
@@ -115,25 +114,9 @@ struct HistogramBinFunction {
 };
 
 struct HistogramRange {
-	static constexpr bool EXACT = false;
-
 	template <class T>
 	static idx_t GetBin(T value, const unsafe_arena_vector<T> &bin_boundaries) {
 		auto entry = std::lower_bound(bin_boundaries.begin(), bin_boundaries.end(), value, SQLValueLessThan<T>());
-		return UnsafeNumericCast<idx_t>(entry - bin_boundaries.begin());
-	}
-};
-
-struct HistogramExact {
-	static constexpr bool EXACT = true;
-
-	template <class T>
-	static idx_t GetBin(T value, const unsafe_arena_vector<T> &bin_boundaries) {
-		auto entry = std::lower_bound(bin_boundaries.begin(), bin_boundaries.end(), value, SQLValueLessThan<T>());
-		if (entry == bin_boundaries.end() || !SQLValueEquality<T>()(*entry, value)) {
-			// entry not found - return last bucket
-			return bin_boundaries.size();
-		}
 		return UnsafeNumericCast<idx_t>(entry - bin_boundaries.begin());
 	}
 };
@@ -246,30 +229,6 @@ Value OtherBucketValue(const LogicalType &type) {
 	}
 }
 
-void IsHistogramOtherBinFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &input_type = args.data[0].GetType();
-	if (!SupportsOtherBucket(input_type)) {
-		result.Reference(Value::BOOLEAN(false), count_t(args.size()));
-		return;
-	}
-	auto v = OtherBucketValue(input_type);
-	Vector ref(v, count_t(args.size()));
-	VectorOperations::NotDistinctFrom(args.data[0], ref, result);
-
-	// Set NULL if input is NULL.
-	UnifiedVectorFormat input_data;
-	args.data[0].ToUnifiedFormat(input_data);
-	if (!input_data.validity.CannotHaveNull()) {
-		auto &result_validity = FlatVector::ValidityMutable(result);
-		for (idx_t idx = 0; idx < args.size(); ++idx) {
-			auto input_idx = input_data.sel->get_index(idx);
-			if (!input_data.validity.RowIsValid(input_idx)) {
-				result_validity.SetInvalid(idx);
-			}
-		}
-	}
-}
-
 template <class OP, class T>
 void HistogramBinFinalizeFunction(Vector &state_vector, AggregateFinalizeInputData &, Vector &result, idx_t count,
                                   idx_t offset) {
@@ -345,7 +304,7 @@ template <class OP, class T, class HIST>
 AggregateFunction GetHistogramBinFunction(const LogicalType &type) {
 	using STATE_TYPE = HistogramBinState<T>;
 
-	const char *function_name = HIST::EXACT ? "histogram_exact" : "histogram";
+	const char *function_name = "histogram";
 
 	auto struct_type = LogicalType::MAP(type, LogicalType::UBIGINT);
 	AggregateFunction function(function_name, {}, struct_type, AggregateFunction::StateSize<STATE_TYPE>,
@@ -424,21 +383,6 @@ AggregateFunction HistogramFun::BinnedHistogramFunction() {
 	    .AddParameter("arg", LogicalType::TEMPLATE("T"))
 	    .AddParameter("bins", LogicalType::LIST(LogicalType::TEMPLATE("T")));
 	return function;
-}
-
-AggregateFunction HistogramExactFun::GetFunction() {
-	AggregateFunction function("histogram_exact", {}, LogicalTypeId::MAP, nullptr, nullptr, nullptr, nullptr, nullptr,
-	                           nullptr, HistogramBinBindFunction<HistogramExact>, nullptr);
-	function.GetSignature()
-	    .AddParameter("arg", LogicalType::TEMPLATE("T"))
-	    .AddParameter("bins", LogicalType::LIST(LogicalType::TEMPLATE("T")));
-	return function;
-}
-
-ScalarFunction IsHistogramOtherBinFun::GetFunction() {
-	ScalarFunction fun("is_histogram_other_bin", {}, LogicalType::BOOLEAN, IsHistogramOtherBinFunction);
-	fun.GetSignature().AddParameter("val", LogicalType::ANY);
-	return fun;
 }
 
 } // namespace duckdb

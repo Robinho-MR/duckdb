@@ -1,0 +1,9 @@
+[
+    {
+        "name": "union_extract",
+        "parameters": "union,tag",
+        "description": "Extract the value with the named tags from the union. NULL if the tag is not currently selected",
+        "example": "union_extract(s, 'k')",
+        "type": "scalar_function"
+    }
+]

@@ -185,16 +185,6 @@ struct CountifFun {
 	static constexpr const char *Name = "countif";
 };
 
-struct EntropyFun {
-	static constexpr const char *Name = "entropy";
-	static constexpr const char *Parameters = "x";
-	static constexpr const char *Description = "Returns the log-2 entropy of count input-values.";
-	static constexpr const char *Example = "";
-	static constexpr const char *Categories = "";
-
-	static AggregateFunctionSet GetFunctions();
-};
-
 struct KahanSumFun {
 	static constexpr const char *Name = "kahan_sum";
 	static constexpr const char *Parameters = "arg";

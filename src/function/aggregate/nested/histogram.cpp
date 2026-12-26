@@ -1,5 +1,5 @@
-#include "core_functions/aggregate/histogram_helpers.hpp"
-#include "core_functions/aggregate/nested_functions.hpp"
+#include "duckdb/function/aggregate/histogram_helpers.hpp"
+#include "duckdb/function/aggregate/nested_functions.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/common/arena_containers/arena_sql_value_map.hpp"

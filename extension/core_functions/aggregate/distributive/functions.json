@@ -101,13 +101,6 @@
         "aliases": ["countif"]
     },
     {
-        "name": "entropy",
-        "parameters": "x",
-        "description": "Returns the log-2 entropy of count input-values.",
-        "example": "",
-        "type": "aggregate_function_set"
-    },
-    {
         "name": "kahan_sum",
         "parameters": "arg",
         "description": "Calculates the sum using a more accurate floating point summation (Kahan Sum).",

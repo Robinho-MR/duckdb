@@ -15,26 +15,6 @@
 
 namespace duckdb {
 
-struct AliasFun {
-	static constexpr const char *Name = "alias";
-	static constexpr const char *Parameters = "expr";
-	static constexpr const char *Description = "Returns the name of a given expression";
-	static constexpr const char *Example = "alias(42 + 1)";
-	static constexpr const char *Categories = "";
-
-	static ScalarFunction GetFunction();
-};
-
-struct CurrentSettingFun {
-	static constexpr const char *Name = "current_setting";
-	static constexpr const char *Parameters = "setting_name";
-	static constexpr const char *Description = "Returns the current value of the configuration setting";
-	static constexpr const char *Example = "current_setting('access_mode')";
-	static constexpr const char *Categories = "";
-
-	static ScalarFunction GetFunction();
-};
-
 struct LeastFun {
 	static constexpr const char *Name = "least";
 	static constexpr const char *Parameters = "arg1,...";

@@ -331,3 +331,30 @@ TEST_CASE("Stable C++API: a lambda function prunes row groups by the statistics 
 	REQUIRE(LambdaAnalyzedPlan(conn, "SELECT count(*)" + with_index).find("Row Groups Scanned: 1 / 3") ==
 	        std::string::npos);
 }
+
+TEST_CASE("Stable C++API: list_reduce sets the fields of a NULL STRUCT row to NULL", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	const std::string lists = "(VALUES (1, [{'s': 'a string too long to be inlined', 'n': 1}, {'s': 'b', 'n': 2}]), "
+	                          "(2, NULL), (3, [{'s': 'c', 'n': 3}])) t(i, l)";
+	const char *reductions[] = {
+	    "list_reduce(l, lambda a, b: {'s': a.s || b.s, 'n': a.n + b.n})",
+	    "list_reduce(l, lambda a, b: {'s': a.s || b.s, 'n': a.n + b.n}, {'s': 'init', 'n': 0})",
+	};
+	for (auto reduction : reductions) {
+		auto result = conn.Execute("SELECT " + std::string(reduction) + " FROM " + lists + " ORDER BY i");
+		auto chunk = result.FetchChunk();
+		REQUIRE(chunk);
+		REQUIRE(chunk.GetRowCount() == 3);
+		auto structs = chunk.GetVector(0);
+		REQUIRE_FALSE(structs.GetValue(0).IsNull());
+		REQUIRE(structs.GetValue(1).IsNull());
+		REQUIRE_FALSE(structs.GetValue(2).IsNull());
+		for (idx_t field = 0; field < 2; field++) {
+			auto child = structs.GetChild(field);
+			REQUIRE_FALSE(child.GetValue(0).IsNull());
+			REQUIRE(child.GetValue(1).IsNull());
+			REQUIRE_FALSE(child.GetValue(2).IsNull());
+		}
+	}
+}

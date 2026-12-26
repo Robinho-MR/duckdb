@@ -64,5 +64,12 @@
         "example": "combine_aggr(state_column)",
         "type": "aggregate_function_set",
         "extra_functions": ["static AggregateFunction GetFunction();"]
+    },
+    {
+        "name": "entropy",
+        "parameters": "x",
+        "description": "Returns the log-2 entropy of count input-values.",
+        "example": "",
+        "type": "aggregate_function_set"
     }
 ]

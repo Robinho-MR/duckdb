@@ -1,4 +1,4 @@
-#include "core_functions/scalar/blob_functions.hpp"
+#include "duckdb/function/scalar/blob_functions.hpp"
 #include "utf8proc_wrapper.hpp"
 #include "duckdb/function/encoding_function.hpp"
 #include "duckdb/common/string_util.hpp"

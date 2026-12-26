@@ -1,5 +1,5 @@
-#include "core_functions/aggregate/distributive_functions.hpp"
-#include "core_functions/aggregate/holistic_functions.hpp"
+#include "duckdb/function/aggregate/distributive_functions.hpp"
+#include "duckdb/function/aggregate/holistic_functions.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
 #include "duckdb/common/arena_containers/arena_sql_value_map.hpp"

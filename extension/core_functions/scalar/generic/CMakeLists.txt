@@ -1,11 +1,10 @@
 add_library_unity(
   duckdb_core_functions_generic
   OBJECT
-  alias.cpp
   binning.cpp
   cast_to_type.cpp
   can_implicitly_cast.cpp
-  current_setting.cpp
+  is_histogram_other_bin.cpp
   least.cpp
   replace_type.cpp
   stats.cpp
