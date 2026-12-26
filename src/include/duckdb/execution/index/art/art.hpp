@@ -15,7 +15,6 @@
 
 namespace duckdb {
 
-enum class VerifyExistenceType : uint8_t { APPEND = 0, APPEND_FK = 1, DELETE_FK = 2 };
 enum class ARTConflictType : uint8_t { NO_CONFLICT = 0, CONSTRAINT = 1 };
 enum class ARTSerializationFormat : uint8_t { V1_0_0 = 0, CURRENT = 1 };
 
@@ -84,6 +83,12 @@ public:
 		auto art = make_uniq<ART>(input.name, input.constraint_type, input.column_ids, input.table_io_manager,
 		                          input.unbound_expressions, input.db, nullptr, input.storage_info);
 		return std::move(art);
+	}
+
+	//! Create the index backing a PRIMARY KEY, UNIQUE or FOREIGN KEY constraint.
+	static unique_ptr<BoundIndex> CreateConstraint(CreateConstraintIndexInput &input) {
+		return make_uniq<ART>(input.name, input.constraint_type, input.column_ids, input.table_io_manager,
+		                      input.unbound_expressions, input.db, nullptr, input.storage_info);
 	}
 
 	static IndexType GetARTIndexType();
@@ -178,6 +183,9 @@ public:
 	idx_t GetInMemorySize(IndexLock &index_lock) const override DUCKDB_REQUIRES(index_lock);
 
 	bool SupportsDeltaIndexes() const override;
+	bool SupportsVacuumRebuild() const override;
+	//! Remap regenerates keys from column values, which cannot reproduce legacy-encoded geometry keys.
+	bool SupportsVacuumRemap() const override;
 
 protected:
 	unique_ptr<BoundIndex> CreateEmptyCopy(IndexConstraintType constraint_type) const override;

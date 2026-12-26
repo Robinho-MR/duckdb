@@ -20,7 +20,7 @@
 
 namespace duckdb {
 
-enum class VerifyExistenceType : uint8_t;
+enum class VerifyExistenceType : uint8_t { APPEND = 0, APPEND_FK = 1, DELETE_FK = 2 };
 class BoundIndex;
 
 class ClientContext;
@@ -168,6 +168,10 @@ public:
 
 	//! Whether or not the index supports delta indexes, used by checkpoints and online index builds
 	virtual bool SupportsDeltaIndexes() const;
+	//! Whether vacuum can rebuild the index from the remaining rows
+	virtual bool SupportsVacuumRebuild() const;
+	//! Whether vacuum can remap the row IDs of the index by regenerating its keys from the column values
+	virtual bool SupportsVacuumRemap() const;
 
 	//! Returns an estimate of the allocated in-memory bytes of the index. The index lock must be held
 	virtual idx_t GetInMemorySize(IndexLock &state) const DUCKDB_REQUIRES(state) = 0;

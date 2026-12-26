@@ -16,7 +16,6 @@
 #include "duckdb/storage/index_storage_info.hpp"
 #include "duckdb/storage/storage_info.hpp"
 #include "duckdb/storage/table/append_state.hpp"
-#include "duckdb/execution/index/art/art.hpp"
 #include "duckdb/execution/index/unbound_index.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/planner/expression_binder/index_binder.hpp"
@@ -315,7 +314,7 @@ void TableIndexList::VerifyUniqueIndexes(optional_ptr<const TableIndexList> dele
 	annotated_shared_lock lock(index_entries_lock);
 	if (!manager) {
 		for (const auto &entry : index_entries) {
-			if (!entry->IsUnique() || entry->IsDeferred() || entry->GetIndexType() != ART::TYPE_NAME) {
+			if (!entry->IsUnique() || entry->IsDeferred() || !entry->SupportsConstraints()) {
 				continue;
 			}
 			auto delete_entry = delete_indexes ? delete_indexes->FindEntry(*entry) : nullptr;
@@ -329,7 +328,7 @@ void TableIndexList::VerifyUniqueIndexes(optional_ptr<const TableIndexList> dele
 	for (const auto &entry : index_entries) {
 		auto index_info = entry->GetStorageInfo();
 		if (!index_info.is_unique || index_info.check_mode == ConstraintCheckMode::DEFERRED ||
-		    entry->GetIndexType() != ART::TYPE_NAME ||
+		    !entry->SupportsConstraints() ||
 		    !conflict_info.ConflictTargetMatches(index_info.is_unique, index_info.column_set)) {
 			continue;
 		}
@@ -348,7 +347,7 @@ void TableIndexList::VerifyUniqueIndexes(optional_ptr<const TableIndexList> dele
 	// Scan the other indexes and throw if there are any conflicts.
 	manager->SetMode(ConflictManagerMode::THROW);
 	for (const auto &entry : index_entries) {
-		if (!entry->IsUnique() || entry->IsDeferred() || entry->GetIndexType() != ART::TYPE_NAME ||
+		if (!entry->IsUnique() || entry->IsDeferred() || !entry->SupportsConstraints() ||
 		    manager->IndexMatches(entry)) {
 			continue;
 		}
@@ -416,10 +415,14 @@ unordered_set<string> TableIndexList::DistinctIndexTypes() const {
 	return result;
 }
 
-bool TableIndexList::AllIndexesBoundOfType(const string &index_type) const {
+bool TableIndexList::AllIndexesSupportVacuumRebuild() const {
 	annotated_shared_lock lock(index_entries_lock);
 	for (const auto &entry : index_entries) {
-		if (entry->GetBindState() != IndexBindState::BOUND || entry->GetIndexType() != index_type) {
+		if (entry->GetBindState() != IndexBindState::BOUND) {
+			return false;
+		}
+		const auto index = entry->GetReadHandle<BoundIndex>();
+		if (!index->SupportsVacuumRebuild()) {
 			return false;
 		}
 	}

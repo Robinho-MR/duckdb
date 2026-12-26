@@ -8,7 +8,7 @@
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/type_visitor.hpp"
 #include "duckdb/common/unordered_set.hpp"
-#include "duckdb/execution/index/art/art.hpp"
+#include "duckdb/execution/index/bound_index.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/database_manager.hpp"
