@@ -201,6 +201,27 @@ TEST_CASE("Stable C++API: scalar function registers and executes", "[cpp_api]") 
 	        std::vector<int32_t> {1, 2, 3, 4});
 }
 
+TEST_CASE("Stable C++API: scalar function alias reports the function it is an alias of", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	const auto integer = factory.ParseType("INTEGER");
+
+	for (auto name : {"plus_one", "plus_one_alias"}) {
+		auto function = ScalarFunction::Create(conn.GetFactory());
+		function.SetName(name).SetExecCallback(PlusOneExec);
+		if (std::string(name) != "plus_one") {
+			function.SetAliasOf("plus_one");
+		}
+		function.GetSignature().AddParameter("a", integer).SetReturnType(integer);
+		conn.Register(function);
+	}
+
+	REQUIRE(CollectInts(conn.Execute("SELECT plus_one_alias(41)")) == std::vector<int32_t> {42});
+	REQUIRE(CollectInts(conn.Execute("SELECT count(*)::INTEGER FROM duckdb_functions() WHERE function_name = "
+	                                 "'plus_one_alias' AND alias_of = 'plus_one'")) == std::vector<int32_t> {1});
+}
+
 TEST_CASE("Stable C++API: scalar function data flows user->bind->init->exec", "[cpp_api]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();

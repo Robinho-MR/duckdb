@@ -3969,6 +3969,12 @@ auto ScalarFunction::SetName(const std::string &name) & -> ScalarFunction & {
 	return *this;
 }
 
+auto ScalarFunction::SetAliasOf(const std::string &name) & -> ScalarFunction & {
+	auto view = ToStr(name);
+	CheckedAPICall(duckdb_v2_scalar_function_set_alias_of, handle(), view.data(), view.size());
+	return *this;
+}
+
 auto ScalarFunction::SetSchema(const std::string &schema) & -> ScalarFunction & {
 	auto view = ToStr(schema);
 	CheckedAPICall(duckdb_v2_scalar_function_set_schema, handle(), view.data(), view.size());
@@ -4458,6 +4464,12 @@ auto AggregateFunction::Create(Factory &factory) -> AggregateFunction {
 auto AggregateFunction::SetName(const std::string &name) & -> AggregateFunction & {
 	auto view = ToStr(name);
 	CheckedAPICall(duckdb_v2_aggregate_function_set_name, handle(), view.data(), view.size());
+	return *this;
+}
+
+auto AggregateFunction::SetAliasOf(const std::string &name) & -> AggregateFunction & {
+	auto view = ToStr(name);
+	CheckedAPICall(duckdb_v2_aggregate_function_set_alias_of, handle(), view.data(), view.size());
 	return *this;
 }
 

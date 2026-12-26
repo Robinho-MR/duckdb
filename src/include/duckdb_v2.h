@@ -10469,6 +10469,33 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_set_name(duckdb_v2_agg
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Marks the aggregate function as an alias of another function, by that function's name.
+ *
+ * The name is borrowed and copied. Calling this again replaces it; an empty name clears it. Register an alias as a
+ * function of its own, with its own name and the same callbacks as the function it is an alias of. The alias then
+ * behaves as that function, and `duckdb_functions()` reports the name in its `alias_of` column, as for the engine's own
+ * aliases. Rewrites that the engine applies to a function by name also apply to its aliases, e.g. a list comprehension,
+ * which calls `list_apply`, is rewritten as one of `list_transform`. The function named need not exist when the alias
+ * is registered.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to mark as an alias.
+ * @param name The name of the function this one is an alias of, in the same schema. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_set_alias_of(duckdb_v2_aggregate_function_handle function,
+                                                                       const char *name, idx_t name_length,
+                                                                       duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Returns the documentation of the function so it can be filled in.
  *
  * Set a description with `duckdb_v2_function_docs_set_description()`, and add examples and categories with
@@ -15590,6 +15617,33 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_name(duckdb_v2_scalar
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_schema(duckdb_v2_scalar_function_handle function,
                                                                   const char *schema, idx_t schema_length,
                                                                   duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Marks the scalar function as an alias of another function, by that function's name.
+ *
+ * The name is borrowed and copied. Calling this again replaces it; an empty name clears it. Register an alias as a
+ * function of its own, with its own name and the same callbacks as the function it is an alias of. The alias then
+ * behaves as that function, and `duckdb_functions()` reports the name in its `alias_of` column, as for the engine's own
+ * aliases. Rewrites that the engine applies to a function by name also apply to its aliases, e.g. a list comprehension,
+ * which calls `list_apply`, is rewritten as one of `list_transform`. The function named need not exist when the alias
+ * is registered.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param function The function to mark as an alias.
+ * @param name The name of the function this one is an alias of, in the same schema. Borrowed and copied.
+ * @param name_length The length of `name` in bytes. `name` must be valid UTF-8, need not be null-terminated, and may be
+ * NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_scalar_function_set_alias_of(duckdb_v2_scalar_function_handle function,
+                                                                    const char *name, idx_t name_length,
+                                                                    duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE

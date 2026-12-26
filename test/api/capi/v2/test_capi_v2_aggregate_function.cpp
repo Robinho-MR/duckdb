@@ -164,7 +164,8 @@ void SumPlusOneFinalize(duckdb_v2_aggregate_function_finalize_info_handle info, 
 // Registers a sum aggregate `name`(INTEGER) -> BIGINT with the given finalize callback, and destroys the builder
 // handle.
 void RegisterSumAggregate(EnvFixture &fx, std::string_view name,
-                          duckdb_v2_aggregate_function_finalize_callback_fn finalize = SumFinalize) {
+                          duckdb_v2_aggregate_function_finalize_callback_fn finalize = SumFinalize,
+                          std::string_view alias_of = std::string_view()) {
 	auto integer = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
 	auto bigint = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
 
@@ -177,6 +178,10 @@ void RegisterSumAggregate(EnvFixture &fx, std::string_view name,
 	REQUIRE(duckdb_v2_aggregate_function_set_update_callback(function, SumUpdate, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_aggregate_function_set_combine_callback(function, SumCombine, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_aggregate_function_set_finalize_callback(function, finalize, nullptr) == DUCKDB_V2_ERROR_NONE);
+	if (!alias_of.empty()) {
+		REQUIRE(duckdb_v2_aggregate_function_set_alias_of(function, alias_of.data(), alias_of.size(), nullptr) ==
+		        DUCKDB_V2_ERROR_NONE);
+	}
 
 	REQUIRE(duckdb_v2_connection_register_aggregate_function(fx.conn, function, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_aggregate_function_destroy(&function) == DUCKDB_V2_ERROR_NONE);
@@ -463,6 +468,18 @@ TEST_CASE("V2 aggregate: register on connection and execute", "[capi_v2][aggrega
 // ===========================================================================
 // Different aggregates with the same signature stay separate in one query.
 // ===========================================================================
+
+TEST_CASE("V2 aggregate: an alias reports the function it is an alias of", "[capi_v2][aggregate_function]") {
+	EnvFixture fx;
+	RegisterSumAggregate(fx, "alias_sum");
+	RegisterSumAggregate(fx, "alias_sum_alias", SumFinalize, "alias_sum");
+	REQUIRE(AggQueryI64(fx.conn, "SELECT alias_sum_alias(r::INTEGER) FROM range(10) t(r)") == 45);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'alias_sum_alias' AND "
+	                             "alias_of = 'alias_sum' AND function_type = 'aggregate'") == 1);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'alias_sum' AND "
+	                             "alias_of IS NULL") == 1);
+	REQUIRE(duckdb_v2_aggregate_function_set_alias_of(nullptr, "x", 1, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+}
 
 TEST_CASE("V2 aggregate: different aggregates over the same arguments are not merged",
           "[capi_v2][aggregate_function]") {
