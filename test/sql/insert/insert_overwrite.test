@@ -46,7 +46,7 @@ Binder Error: INSERT OVERWRITE is not supported for tables in a duckdb catalog
 statement error
 INSERT INTO t OVERWRITE DEFAULT VALUES;
 ----
-Binder Error: INSERT OVERWRITE cannot be combined with DEFAULT VALUES
+Parser Error: INSERT OVERWRITE needs a query, DEFAULT VALUES is not supported
 
 statement error
 INSERT OR REPLACE INTO t OVERWRITE VALUES (1, 2, 'a');

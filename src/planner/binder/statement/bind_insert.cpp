@@ -770,9 +770,8 @@ unique_ptr<MergeIntoStatement> Binder::GenerateMergeInto(InsertQueryNode &node, 
 
 //! Throws if INSERT ... OVERWRITE is combined with a clause it does not take, or the table does not take it
 static void CheckInsertOverwrite(const InsertQueryNode &node, TableCatalogEntry &table) {
-	if (node.default_values) {
-		throw BinderException("INSERT OVERWRITE cannot be combined with DEFAULT VALUES");
-	}
+	// the parser refuses DEFAULT VALUES
+	D_ASSERT(!node.default_values);
 	if (node.on_conflict_info) {
 		throw BinderException("INSERT OVERWRITE cannot be combined with ON CONFLICT, OR REPLACE or OR IGNORE");
 	}
