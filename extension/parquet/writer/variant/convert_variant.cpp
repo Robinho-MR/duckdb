@@ -8,16 +8,13 @@
 #include "parquet_column_schema.hpp"
 #include "parquet_types.h"
 #include "duckdb/common/types/variant/parquet_variant_iterator.hpp"
-#include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/common/types.hpp"
-#include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/vector_iterator.hpp"
 #include "duckdb/function/scalar_function.hpp"
-#include "duckdb/planner/expression_binder.hpp"
 
 namespace duckdb {
 
@@ -95,90 +92,10 @@ idx_t VariantColumnWriter::FinalizeSchema(duckdb_parquet::SchemaElementList &sch
 	return unique_columns;
 }
 
-LogicalType VariantColumnWriter::TransformTypedValueRecursive(const LogicalType &type) {
-	switch (type.id()) {
-	case LogicalTypeId::STRUCT: {
-		//! Wrap all fields of the struct in a struct with 'value' and 'typed_value' fields
-		auto &child_types = StructType::GetChildTypes(type);
-		child_list_t<LogicalType> replaced_types;
-		for (auto &entry : child_types) {
-			child_list_t<LogicalType> child_children;
-			child_children.emplace_back("value", LogicalType::BLOB);
-			if (entry.second.id() != LogicalTypeId::VARIANT && entry.second.id() != LogicalTypeId::SQLNULL) {
-				child_children.emplace_back("typed_value", TransformTypedValueRecursive(entry.second));
-			}
-			replaced_types.emplace_back(entry.first, LogicalType::STRUCT(child_children));
-		}
-		return LogicalType::STRUCT(replaced_types);
-	}
-	case LogicalTypeId::LIST: {
-		auto &child_type = ListType::GetChildType(type);
-		child_list_t<LogicalType> replaced_types;
-		replaced_types.emplace_back("value", LogicalType::BLOB);
-		if (child_type.id() != LogicalTypeId::VARIANT && child_type.id() != LogicalTypeId::SQLNULL) {
-			replaced_types.emplace_back("typed_value", TransformTypedValueRecursive(child_type));
-		}
-		return LogicalType::LIST(LogicalType::STRUCT(replaced_types));
-	}
-	case LogicalTypeId::UNION:
-	case LogicalTypeId::MAP:
-	case LogicalTypeId::VARIANT:
-	case LogicalTypeId::ARRAY:
-		throw BinderException("'%s' can't appear inside a 'typed_value' shredded type!", type.ToString());
-	default:
-		return type;
-	}
-}
-
-LogicalType VariantColumnWriter::GetParquetVariantType(optional_ptr<LogicalType> shredding) {
-	child_list_t<LogicalType> children;
-	children.emplace_back("metadata", LogicalType::BLOB);
-	children.emplace_back("value", LogicalType::BLOB);
-	if (shredding && shredding->id() != LogicalTypeId::VARIANT) {
-		children.emplace_back("typed_value", VariantColumnWriter::TransformTypedValueRecursive(*shredding));
-	}
-	return LogicalType::STRUCT(std::move(children)).WithAlias("PARQUET_VARIANT");
-}
-
-static unique_ptr<FunctionData> BindTransform(BindScalarFunctionInput &input) {
-	auto &context = input.GetClientContext();
-	auto &bound_function = input.GetBoundFunction();
-	auto &arguments = input.GetArguments();
-	if (arguments.empty()) {
-		return nullptr;
-	}
-	auto type = ExpressionBinder::GetExpressionReturnType(*arguments[0]);
-
-	if (arguments.size() == 2) {
-		auto &shredding = *arguments[1];
-		auto expr_return_type = ExpressionBinder::GetExpressionReturnType(shredding);
-		expr_return_type = LogicalType::NormalizeType(expr_return_type);
-		if (expr_return_type.id() != LogicalTypeId::VARCHAR) {
-			throw BinderException("Optional second argument 'shredding' has to be of type VARCHAR, i.e: "
-			                      "'STRUCT(my_field BOOLEAN)', found type: '%s' instead",
-			                      expr_return_type);
-		}
-		auto type_str = input.GetNonNullConstant(1);
-		// the shredding type is bound within the decimal width limit of the bind
-		const auto decimal_width_limit = input.GetDecimalWidthLimit();
-		auto shredded_type = TransformStringToLogicalType(type_str.GetValue<string>(), context, &decimal_width_limit);
-		bound_function.SetReturnType(VariantColumnWriter::GetParquetVariantType(shredded_type));
-	} else {
-		bound_function.SetReturnType(VariantColumnWriter::GetParquetVariantType());
-	}
-
-	return nullptr;
-}
-
-//! The conversion itself lives in core (ParquetVariantConversion::ToParquetVariant), so the
-//! arrow.parquet.variant extension type can call it directly without going through the binder.
-static void ToParquetVariantFunction(DataChunk &input, ExpressionState &state, Vector &result) {
-	ParquetVariantConversion::ToParquetVariant(input.data[0], input.size(), result);
-}
-
+//! The conversion itself lives in core (ParquetVariantConversion::ToParquetVariant), shared with the SQL function
+//! and the arrow.parquet.variant extension type. Unlike them, a NULL VARIANT is written as a NULL group.
 static void ToParquetVariantWriteFunction(DataChunk &input, ExpressionState &state, Vector &result) {
-	ToParquetVariantFunction(input, state, result);
-	// Preserve SQL NULL at the VARIANT group.
+	ParquetVariantConversion::ToParquetVariant(input.data[0], input.size(), result);
 	auto validity = input.data[0].Validity();
 	if (validity.CannotHaveNull()) {
 		return;
@@ -190,26 +107,13 @@ static void ToParquetVariantWriteFunction(DataChunk &input, ExpressionState &sta
 	}
 }
 
-ScalarFunction VariantColumnWriter::GetTransformFunction(bool preserve_nulls) {
-	auto function = preserve_nulls ? ToParquetVariantWriteFunction : ToParquetVariantFunction;
-	ScalarFunction transform("variant_to_parquet_variant", {}, LogicalType::ANY, function, BindTransform);
+ScalarFunction VariantColumnWriter::GetTransformFunction() {
+	ScalarFunction transform("variant_to_parquet_variant", {}, LogicalType::ANY, ToParquetVariantWriteFunction);
 	transform.GetSignature().AddParameter("variant", LogicalType::VARIANT());
 	transform.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	// throws for values that are out of range for the parquet variant encoding
 	transform.SetFallible();
 	return transform;
-}
-
-static void VariantBytesToVariantFunction(DataChunk &input, ExpressionState &state, Vector &result) {
-	ParquetVariantConversion::ConvertBinary(input.data[0], result, input.size());
-}
-
-ScalarFunction VariantColumnWriter::GetBytesToVariantFunction() {
-	ScalarFunction function("variant_bytes_to_variant", {}, LogicalType::VARIANT(), VariantBytesToVariantFunction);
-	function.GetSignature().AddParameter("blob", LogicalType::BLOB);
-	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-	function.SetFallible();
-	return function;
 }
 
 } // namespace duckdb

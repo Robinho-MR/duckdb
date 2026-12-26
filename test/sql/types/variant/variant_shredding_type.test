@@ -1,0 +1,54 @@
+# name: test/sql/types/variant/variant_shredding_type.test
+# description: The variant_shredding_type aggregate
+# group: [variant]
+
+query I
+SELECT variant_shredding_type(v) FROM (VALUES (1::VARIANT), (2::VARIANT), (NULL)) t(v)
+----
+INTEGER
+
+query I
+SELECT variant_shredding_type(v) FROM (VALUES ({'a': 1, 'b': 'x'}::VARIANT), ({'a': 2, 'b': 'y'}::VARIANT)) t(v)
+----
+STRUCT(a INTEGER, b VARCHAR)
+
+query I
+SELECT variant_shredding_type(v) FROM (VALUES ([1, 2]::VARIANT), ([3]::VARIANT)) t(v)
+----
+INTEGER[]
+
+# no rows
+query I
+SELECT variant_shredding_type(NULL::VARIANT) FROM range(0)
+----
+NULL
+
+# only NULLs: shredded on INTEGER, as the Parquet writer does
+query I
+SELECT variant_shredding_type(NULL::VARIANT) FROM range(3)
+----
+INTEGER
+
+# per group, and the same over parallel partial aggregates
+query II
+SELECT i % 2 AS g, variant_shredding_type(CASE WHEN i % 2 = 0 THEN i::VARIANT ELSE ('s' || i::VARCHAR)::VARIANT END)
+FROM range(100000) t(i) GROUP BY g ORDER BY g
+----
+0	BIGINT
+1	VARCHAR
+
+query I
+SELECT variant_shredding_type({'k': i}::VARIANT) FROM range(100000) t(i)
+----
+STRUCT(k BIGINT)
+
+# the result is accepted as the shredding of variant_to_parquet_variant
+query I
+SELECT variant_to_parquet_variant({'a': 1}::VARIANT, 'STRUCT(a INTEGER)')::STRUCT(metadata BLOB, "value" BLOB, typed_value STRUCT(a STRUCT("value" BLOB, typed_value INTEGER)))
+----
+{'metadata': '\\x01\\x01\\x00\\x01a', 'value': NULL, 'typed_value': {'a': {'value': NULL, 'typed_value': 1}}}
+
+query I
+SELECT variant_shredding_type(v) FROM (VALUES ({'it''s': 1}::VARIANT)) t(v)
+----
+STRUCT("it's" INTEGER)
