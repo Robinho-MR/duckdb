@@ -162,6 +162,46 @@ void SumPlusOneFinalize(duckdb_v2_aggregate_function_finalize_info_handle info, 
 	}
 }
 
+// The factories the update and combine callbacks were handed, and whether every call got the same one.
+struct AggFactoryProbe {
+	duckdb_v2_factory_handle update = nullptr;
+	duckdb_v2_factory_handle combine = nullptr;
+	bool consistent = true;
+};
+AggFactoryProbe agg_factory_probe;
+
+void LatchFactory(duckdb_v2_factory_handle factory, duckdb_v2_factory_handle &latched) {
+	if (!factory || (latched && latched != factory)) {
+		agg_factory_probe.consistent = false;
+	}
+	latched = factory;
+}
+
+// SumUpdate, after taking the factory and creating a value with it.
+void FactoryProbeUpdate(duckdb_v2_aggregate_function_update_info_handle info, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_factory_handle factory = nullptr;
+	if (duckdb_v2_aggregate_function_update_get_factory(info, &factory, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	LatchFactory(factory, agg_factory_probe.update);
+	duckdb_v2_value_handle value = nullptr;
+	if (duckdb_v2_value_create_bigint(factory, 1, &value, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	duckdb_v2_value_destroy(&value);
+	SumUpdate(info, err);
+}
+
+// SumCombine, after taking the factory.
+void FactoryProbeCombine(duckdb_v2_aggregate_function_combine_info_handle info, duckdb_v2_error_info_handle *err) {
+	duckdb_v2_factory_handle factory = nullptr;
+	if (duckdb_v2_aggregate_function_combine_get_factory(info, &factory, err) != DUCKDB_V2_ERROR_NONE) {
+		return;
+	}
+	LatchFactory(factory, agg_factory_probe.combine);
+	SumCombine(info, err);
+}
+
 // Like SumFinalize, but writes every row as a value built with the finalize callback's factory.
 void SumThroughFactoryFinalize(duckdb_v2_aggregate_function_finalize_info_handle info,
                                duckdb_v2_error_info_handle *err) {
@@ -195,7 +235,9 @@ void SumThroughFactoryFinalize(duckdb_v2_aggregate_function_finalize_info_handle
 // handle.
 void RegisterSumAggregate(EnvFixture &fx, std::string_view name,
                           duckdb_v2_aggregate_function_finalize_callback_fn finalize = SumFinalize,
-                          std::string_view alias_of = std::string_view()) {
+                          std::string_view alias_of = std::string_view(),
+                          duckdb_v2_aggregate_function_update_callback_fn update = SumUpdate,
+                          duckdb_v2_aggregate_function_combine_callback_fn combine = SumCombine) {
 	auto integer = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
 	auto bigint = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
 
@@ -205,8 +247,8 @@ void RegisterSumAggregate(EnvFixture &fx, std::string_view name,
 	REQUIRE(duckdb_v2_function_signature_set_return_type(sig, bigint, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_aggregate_function_set_size_callback(function, SumSize, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_aggregate_function_set_init_callback(function, SumInit, nullptr) == DUCKDB_V2_ERROR_NONE);
-	REQUIRE(duckdb_v2_aggregate_function_set_update_callback(function, SumUpdate, nullptr) == DUCKDB_V2_ERROR_NONE);
-	REQUIRE(duckdb_v2_aggregate_function_set_combine_callback(function, SumCombine, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_update_callback(function, update, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_aggregate_function_set_combine_callback(function, combine, nullptr) == DUCKDB_V2_ERROR_NONE);
 	REQUIRE(duckdb_v2_aggregate_function_set_finalize_callback(function, finalize, nullptr) == DUCKDB_V2_ERROR_NONE);
 	if (!alias_of.empty()) {
 		REQUIRE(duckdb_v2_aggregate_function_set_alias_of(function, alias_of.data(), alias_of.size(), nullptr) ==
@@ -1156,12 +1198,21 @@ TEST_CASE("V2 aggregate: a CUSTOM state type exports through the callbacks", "[c
 	REQUIRE(agg_import_probe.bind_data == nullptr);
 }
 
-TEST_CASE("V2 aggregate: only the finalize callback gets a factory", "[capi_v2][aggregate_function]") {
+TEST_CASE("V2 aggregate: update, combine and finalize callbacks get a factory, export does not",
+          "[capi_v2][aggregate_function]") {
 	EnvFixture fx;
-	RegisterSumAggregate(fx, "factory_sum", SumThroughFactoryFinalize);
+	agg_factory_probe = {};
+	RegisterSumAggregate(fx, "factory_sum", SumThroughFactoryFinalize, std::string_view(), FactoryProbeUpdate,
+	                     FactoryProbeCombine);
 	REQUIRE(AggQueryI64(fx.conn, "SELECT factory_sum(r::INTEGER) FROM range(5000) t(r)") == 5000LL * 4999 / 2);
 	REQUIRE(AggQueryI64(fx.conn, "SELECT sum(s)::BIGINT FROM (SELECT factory_sum(r::INTEGER) AS s "
 	                             "FROM range(5000) t(r) GROUP BY r % 3000)") == 5000LL * 4999 / 2);
+	// the segment tree of a window combines states
+	REQUIRE(AggQueryI64(fx.conn, "SELECT sum(s)::BIGINT FROM (SELECT factory_sum(r::INTEGER) OVER (ORDER BY r ROWS "
+	                             "BETWEEN 100 PRECEDING AND CURRENT ROW) AS s FROM range(5000) t(r))") > 0);
+	REQUIRE(agg_factory_probe.consistent);
+	REQUIRE(agg_factory_probe.update != nullptr);
+	REQUIRE(agg_factory_probe.combine == agg_factory_probe.update);
 
 	RegisterStateSum(fx, "probe_export_sum", DUCKDB_V2_AGGREGATE_STATE_LAYOUT_CUSTOM, nullptr, FactoryProbeExport);
 	agg_export_factory_code = DUCKDB_V2_ERROR_NONE;
@@ -1171,6 +1222,10 @@ TEST_CASE("V2 aggregate: only the finalize callback gets a factory", "[capi_v2][
 
 	duckdb_v2_factory_handle factory = nullptr;
 	REQUIRE(duckdb_v2_aggregate_function_finalize_get_factory(nullptr, &factory, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_aggregate_function_update_get_factory(nullptr, &factory, nullptr) ==
+	        DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_aggregate_function_combine_get_factory(nullptr, &factory, nullptr) ==
 	        DUCKDB_V2_ERROR_INPUT_INVALID);
 }
 

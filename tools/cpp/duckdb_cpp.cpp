@@ -2642,6 +2642,17 @@ auto Arena::Allocate(idx_t byte_len) -> uint8_t * {
 	return ptr;
 }
 
+auto Arena::AllocateAligned(void *impl, idx_t byte_len, idx_t alignment) -> void * {
+	if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+		throw InvalidInputException("the alignment of an arena allocation must be a power of two");
+	}
+	uint8_t *ptr = nullptr;
+	CheckedAPICall(duckdb_v2_arena_allocate, static_cast<duckdb_v2_arena_handle>(impl), byte_len + alignment - 1, &ptr);
+	const auto address = reinterpret_cast<uintptr_t>(ptr);
+	const auto aligned = (address + alignment - 1) & ~static_cast<uintptr_t>(alignment - 1);
+	return reinterpret_cast<void *>(aligned);
+}
+
 auto Arena::ThrowStringTooLong(idx_t size) -> void {
 	throw Exception(DUCKDB_V2_ERROR_INPUT_OUT_OF_RANGE, "Out of Range Error: string length " + std::to_string(size) +
 	                                                        " exceeds the maximum a duckdb_v2_bytes can hold");
@@ -5451,11 +5462,25 @@ auto AggregateFunction::CombineInput::GetSources() const -> void ** {
 	return states;
 }
 
+auto AggregateFunction::UpdateInput::GetFactory() const -> Factory {
+	duckdb_v2_factory_handle factory = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_update_get_factory,
+	               static_cast<duckdb_v2_aggregate_function_update_info_handle>(args), &factory);
+	return detail::HandleFactory::Make<Factory>(factory);
+}
+
 auto AggregateFunction::UpdateInput::GetArena() const -> Arena {
 	duckdb_v2_arena_handle arena = nullptr;
 	CheckedAPICall(duckdb_v2_aggregate_function_update_get_arena,
 	               static_cast<duckdb_v2_aggregate_function_update_info_handle>(args), &arena);
 	return detail::HandleFactory::Make<Arena>(arena);
+}
+
+auto AggregateFunction::CombineInput::GetFactory() const -> Factory {
+	duckdb_v2_factory_handle factory = nullptr;
+	CheckedAPICall(duckdb_v2_aggregate_function_combine_get_factory,
+	               static_cast<duckdb_v2_aggregate_function_combine_info_handle>(args), &factory);
+	return detail::HandleFactory::Make<Factory>(factory);
 }
 
 auto AggregateFunction::CombineInput::GetArena() const -> Arena {

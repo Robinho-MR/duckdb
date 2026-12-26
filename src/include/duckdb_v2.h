@@ -11712,6 +11712,29 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_update_get_states(
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Borrows the factory of the function's database, to create values and casts while updating, e.g. to encode a value a
+ * state keeps exactly.
+ *
+ * Aggregate callbacks can create values and casts for the function's database: the factory knows the built-in types and
+ * casts and the casts registered on the database, but not its catalog. It is the same for every call of the function,
+ * and getting it does not allocate.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The update info handle.
+ * @param out_factory Receives the factory. Borrowed; valid only for the duration of the callback.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_update_get_factory(
+    duckdb_v2_aggregate_function_update_info_handle info, duckdb_v2_factory_handle *out_factory,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Borrows the arena that owns the memory of the states being updated, to allocate the variable-size parts of a state,
  * e.g. the bytes of a string it keeps.
  *
@@ -11821,6 +11844,24 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_combine_get_sources(
  */
 DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_combine_get_targets(
     duckdb_v2_aggregate_function_combine_info_handle info, void ***states, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
+ * Borrows the factory of the function's database, see `duckdb_v2_aggregate_function_update_get_factory()`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The combine info handle.
+ * @param out_factory Receives the factory. Borrowed; valid only for the duration of the callback.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_combine_get_factory(
+    duckdb_v2_aggregate_function_combine_info_handle info, duckdb_v2_factory_handle *out_factory,
+    duckdb_v2_error_info_handle *err);
 #endif
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
@@ -11956,12 +11997,10 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_finalize_get_result_of
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
- * Borrows a factory to create values and types with while finalizing, e.g. to build the nested or VARIANT values a
- * state keeps in an encoded form.
+ * Borrows the factory of the function's database, see `duckdb_v2_aggregate_function_update_get_factory()`, e.g. to
+ * build the nested or VARIANT result values a state keeps encoded.
  *
- * The factory is the database's: it knows the built-in types and casts and the casts registered on the database, but
- * not its catalog. Only the finalize callback has one; the export callback set with
- * `duckdb_v2_aggregate_function_set_state_export_callback()` gets an error.
+ * The export callback set with `duckdb_v2_aggregate_function_set_state_export_callback()` gets an error instead.
  *
  * history:
  * - unstable: v2.1.0
