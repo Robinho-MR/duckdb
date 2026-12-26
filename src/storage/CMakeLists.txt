@@ -25,6 +25,8 @@ add_library_unity(
   magic_bytes.cpp
   object_cache.cpp
   storage_manager.cpp
+  in_memory_storage_manager.cpp
+  single_file_storage_manager.cpp
   standard_buffer_manager.cpp
   temporary_file_manager.cpp
   table_index_list.cpp
