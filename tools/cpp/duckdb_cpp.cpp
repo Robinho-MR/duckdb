@@ -5000,6 +5000,7 @@ struct TableFunctionInfo {
 	TableFunction::PartitionDataCallback partition_data_callback = nullptr;
 	TableFunction::PartitioningCallback partitioning_callback = nullptr;
 	TableFunction::ClaimBatchCallback claim_batch_callback = nullptr;
+	TableFunction::ScheduleIOCallback schedule_io_callback = nullptr;
 	TableFunction::GetBindInfoCallback get_bind_info_callback = nullptr;
 	TableFunction::StatsCallback stats_callback = nullptr;
 	TableFunction::MetricsCallback metrics_callback = nullptr;
@@ -5013,6 +5014,7 @@ struct TableFunctionInfo {
 	                  TableFunction::PartitionDataCallback partition_data_callback,
 	                  TableFunction::PartitioningCallback partitioning_callback,
 	                  TableFunction::ClaimBatchCallback claim_batch_callback,
+	                  TableFunction::ScheduleIOCallback schedule_io_callback,
 	                  TableFunction::GetBindInfoCallback get_bind_info_callback,
 	                  TableFunction::StatsCallback stats_callback, TableFunction::MetricsCallback metrics_callback,
 	                  TableFunction::ToStringCallback to_string_callback, detail::UserData user_data)
@@ -5020,8 +5022,9 @@ struct TableFunctionInfo {
 	      init_local_callback(init_local_callback), exec_callback(exec_callback), progress_callback(progress_callback),
 	      filter_pushdown_callback(filter_pushdown_callback), partition_data_callback(partition_data_callback),
 	      partitioning_callback(partitioning_callback), claim_batch_callback(claim_batch_callback),
-	      get_bind_info_callback(get_bind_info_callback), stats_callback(stats_callback),
-	      metrics_callback(metrics_callback), to_string_callback(to_string_callback), user_data(std::move(user_data)) {
+	      schedule_io_callback(schedule_io_callback), get_bind_info_callback(get_bind_info_callback),
+	      stats_callback(stats_callback), metrics_callback(metrics_callback), to_string_callback(to_string_callback),
+	      user_data(std::move(user_data)) {
 	}
 
 	bool operator==(const TableFunctionInfo &other) const {
@@ -5032,6 +5035,7 @@ struct TableFunctionInfo {
 		       partition_data_callback == other.partition_data_callback &&
 		       partitioning_callback == other.partitioning_callback &&
 		       claim_batch_callback == other.claim_batch_callback &&
+		       schedule_io_callback == other.schedule_io_callback &&
 		       get_bind_info_callback == other.get_bind_info_callback && stats_callback == other.stats_callback &&
 		       metrics_callback == other.metrics_callback && to_string_callback == other.to_string_callback &&
 		       user_data.get() == other.user_data.get();
@@ -5375,6 +5379,33 @@ auto TableFunction::SetClaimBatchCallback(ClaimBatchCallback callback) & -> Tabl
 	return *this;
 }
 
+auto TableFunction::SetScheduleIOCallback(ScheduleIOCallback callback) & -> TableFunction & {
+	if (!callback) {
+		CheckedAPICall(duckdb_v2_data_source_set_schedule_io_callback,
+		               static_cast<duckdb_v2_data_source_handle>(DataSourceHandle()), nullptr);
+		schedule_io_callback = nullptr;
+		return *this;
+	}
+
+	static auto trampoline = [](duckdb_v2_data_source_schedule_io_info_handle info, duckdb_v2_context_handle context,
+	                            duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			void *user_data = nullptr;
+			CheckedAPICall(duckdb_v2_data_source_schedule_io_get_user_data, info, &user_data);
+			const auto &function = *static_cast<TableFunctionInfo *>(user_data);
+
+			auto input =
+			    detail::HandleFactory::Make<ScheduleIOInput>(static_cast<void *>(info), static_cast<void *>(context));
+			function.schedule_io_callback(input);
+		});
+	};
+
+	CheckedAPICall(duckdb_v2_data_source_set_schedule_io_callback,
+	               static_cast<duckdb_v2_data_source_handle>(DataSourceHandle()), trampoline);
+	schedule_io_callback = callback;
+	return *this;
+}
+
 auto TableFunction::SetGetBindInfoCallback(GetBindInfoCallback callback) & -> TableFunction & {
 	if (!callback) {
 		CheckedAPICall(duckdb_v2_table_function_set_get_bind_info_callback, handle(), nullptr);
@@ -5517,6 +5548,7 @@ auto TableFunction::PrepareRegistration() -> void {
 		                       : partition_data_callback  ? "a partition data callback"
 		                       : partitioning_callback    ? "a partitioning callback"
 		                       : claim_batch_callback     ? "a claim batch callback"
+		                       : schedule_io_callback     ? "a schedule I/O callback"
 		                       : metrics_callback         ? "a metrics callback"
 		                                                  : nullptr;
 		if (scanning) {
@@ -5525,10 +5557,11 @@ auto TableFunction::PrepareRegistration() -> void {
 	}
 	// The callback table rides the C user_data slot so the trampolines can find
 	// it; the user's own data (SetUserData, moved out here) rides inside it.
-	auto info = std::unique_ptr<TableFunctionInfo>(new TableFunctionInfo(
-	    bind_callback, init_global_callback, init_local_callback, exec_callback, progress_callback,
-	    filter_pushdown_callback, partition_data_callback, partitioning_callback, claim_batch_callback,
-	    get_bind_info_callback, stats_callback, metrics_callback, to_string_callback, std::move(user_data)));
+	auto info = std::unique_ptr<TableFunctionInfo>(
+	    new TableFunctionInfo(bind_callback, init_global_callback, init_local_callback, exec_callback,
+	                          progress_callback, filter_pushdown_callback, partition_data_callback,
+	                          partitioning_callback, claim_batch_callback, schedule_io_callback, get_bind_info_callback,
+	                          stats_callback, metrics_callback, to_string_callback, std::move(user_data)));
 	duckdb_v2_opaque opaque {info.get(), detail::TypedDelete<TableFunctionInfo>,
 	                         detail::TypedEquals<TableFunctionInfo>};
 	CheckedAPICall(duckdb_v2_table_function_set_user_data, handle(), &opaque);
@@ -6040,6 +6073,52 @@ auto TableFunction::PartitioningInput::SetPartitionInfo(PartitionInfo partition_
 }
 
 auto TableFunction::PartitioningInput::GetContext() -> Context & {
+	return context;
+}
+
+void *TableFunction::ScheduleIOInput::GetBindDataInternal() const {
+	void *bind_data = nullptr;
+	CheckedAPICall(duckdb_v2_data_source_schedule_io_get_bind_data,
+	               static_cast<duckdb_v2_data_source_schedule_io_info_handle>(args), &bind_data);
+	return RequireTableBindData(bind_data);
+}
+
+void *TableFunction::ScheduleIOInput::GetGlobalStateInternal() const {
+	void *global_state = nullptr;
+	CheckedAPICall(duckdb_v2_data_source_schedule_io_get_global_state,
+	               static_cast<duckdb_v2_data_source_schedule_io_info_handle>(args), &global_state);
+	return RequireGlobalState(global_state);
+}
+
+void *TableFunction::ScheduleIOInput::GetLocalStateInternal() const {
+	void *local_state = nullptr;
+	CheckedAPICall(duckdb_v2_data_source_schedule_io_get_local_state,
+	               static_cast<duckdb_v2_data_source_schedule_io_info_handle>(args), &local_state);
+	return RequireLocalState(local_state);
+}
+
+void *TableFunction::ScheduleIOInput::GetUserDataInternal() const {
+	void *user_data = nullptr;
+	CheckedAPICall(duckdb_v2_data_source_schedule_io_get_user_data,
+	               static_cast<duckdb_v2_data_source_schedule_io_info_handle>(args), &user_data);
+	const auto &function = *static_cast<const TableFunctionInfo *>(user_data);
+	return RequireTableUserData(function.user_data);
+}
+
+auto TableFunction::ScheduleIOInput::AddTask(std::function<void()> task, idx_t io_size) -> void {
+	duckdb_v2_opaque data {new std::function<void()>(std::move(task)), detail::TypedDelete<std::function<void()>>,
+	                       nullptr};
+	// the call takes the data over, also when it fails
+	CheckedAPICall(duckdb_v2_data_source_schedule_io_add_task,
+	               static_cast<duckdb_v2_data_source_schedule_io_info_handle>(args), RunScanTask, &data, io_size);
+}
+
+auto TableFunction::ScheduleIOInput::AddResidentSize(idx_t size) -> void {
+	CheckedAPICall(duckdb_v2_data_source_schedule_io_add_resident_size,
+	               static_cast<duckdb_v2_data_source_schedule_io_info_handle>(args), size);
+}
+
+auto TableFunction::ScheduleIOInput::GetContext() -> Context & {
 	return context;
 }
 

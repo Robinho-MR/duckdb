@@ -26,6 +26,7 @@ public:
 	duckdb_v2_data_source_progress_callback_fn progress_cb = nullptr;
 	duckdb_v2_data_source_partition_data_callback_fn partition_data_cb = nullptr;
 	duckdb_v2_data_source_claim_batch_callback_fn claim_batch_cb = nullptr;
+	duckdb_v2_data_source_schedule_io_callback_fn schedule_io_cb = nullptr;
 	duckdb_v2_data_source_metrics_callback_fn metrics_cb = nullptr;
 	//! What the callbacks of the data source receive as their user data
 	shared_ptr<CV2UserData> user_data;
@@ -140,6 +141,8 @@ auto CV2DataSourceInitLocal(ExecutionContext &context, TableFunctionInitInput &i
 auto CV2DataSourceExec(ClientContext &context, TableFunctionInput &input, DataChunk &output) -> void;
 //! Claims the next batch for the scanning thread, for a multi-file scan that claims the batches itself
 auto CV2DataSourceClaimBatch(ClientContext &context, TableFunctionInput &input) -> bool;
+//! Schedules the I/O of the batch a multi-file scan claimed, ahead of scanning it
+auto CV2DataSourceScheduleIO(ClientContext &context, TableFunctionInput &input) -> AsyncResult;
 //! The progress the data source's progress callback reports for a scan with the given global state, as a percentage
 auto CV2DataSourceReportProgress(ClientContext &context, const CV2DataSourceBindData &data, void *global_state)
     -> double;

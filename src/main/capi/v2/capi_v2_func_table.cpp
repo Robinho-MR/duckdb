@@ -839,6 +839,7 @@ private:
 		reject(info.source.partition_data_cb, "a partition data callback");
 		reject(info.partitioning_cb, "a partitioning callback");
 		reject(info.source.claim_batch_cb, "a claim batch callback");
+		reject(info.source.schedule_io_cb, "a schedule I/O callback");
 		reject(info.scan.projection_pushdown, "projection pushdown");
 		reject(info.file_row_number || info.scan.empty_column, "virtual columns");
 		if (!info.op->execute_cb) {
@@ -954,8 +955,16 @@ public:
 		auto single_file = SelectSingleFileFunction(std::move(single_file_overloads));
 		if (single_file.function == CV2DataSourceExec && single_file.function_info) {
 			// the multi-file scan claims the batches of a C API function that scans one batch at a time
-			if (single_file.function_info->Cast<CV2TableFunctionInfo>().source.claim_batch_cb) {
+			auto &source = single_file.function_info->Cast<CV2TableFunctionInfo>().source;
+			if (source.claim_batch_cb) {
 				settings.claim_batch = CV2DataSourceClaimBatch;
+			}
+			// with a schedule I/O callback the multi-file scan claims batches ahead and schedules their I/O
+			if (source.schedule_io_cb) {
+				settings.schedule_io = CV2DataSourceScheduleIO;
+				settings.supports_read_ahead = [](optional_ptr<const FunctionData>) {
+					return true;
+				};
 			}
 		}
 		auto function = TableFunctionMultiFileWrapper::CreateFunctionSet(std::move(single_file), name, settings);
