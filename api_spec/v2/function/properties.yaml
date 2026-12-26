@@ -94,7 +94,8 @@ enums:
       FUNCTION_PROPERTY_FALLIBILITY_INFALLIBLE:
         value: 0x010200
         description: "The function never raises a runtime error. Declaring this promises that the callbacks never report an
-          error; an error reported anyway becomes an internal error."
+          error: the engine may compute the function on rows the query would otherwise skip, and turns an execution error
+          a scalar function reports anyway into an internal error."
       FUNCTION_PROPERTY_FALLIBILITY_FALLIBLE:
         value: 0x010201
         description: "The function may raise a runtime error for some inputs."

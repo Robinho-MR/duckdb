@@ -608,17 +608,29 @@ functions:
       Sets a property of the call being bound, overriding the one the function was registered with
       (`[[scalar_function_set_property]]`) for this call only.
 
-      Only `FUNCTION_PROPERTY_STABILITY` can be set: a function whose result depends on a setting for some arguments
-      only, e.g. on the time zone for some formats, declares `FUNCTION_PROPERTY_STABILITY_CONSISTENT` at registration
-      and `FUNCTION_PROPERTY_STABILITY_CONSISTENT_WITHIN_QUERY` for the calls that read the setting, or the other way
-      around. Any other key, or a value that does not belong to the key, results in an error.
+      Two properties can be set:
+
+      - `FUNCTION_PROPERTY_STABILITY`: a function whose result depends on a setting for some arguments only, e.g. on the
+        time zone for some formats, declares `FUNCTION_PROPERTY_STABILITY_CONSISTENT` at registration and
+        `FUNCTION_PROPERTY_STABILITY_CONSISTENT_WITHIN_QUERY` for the calls that read the setting, or the other way
+        around.
+      - `FUNCTION_PROPERTY_FALLIBILITY`: a function whose errors depend on a constant argument, e.g. a format that the
+        bind validates when it is a constant, declares itself fallible at registration and
+        `FUNCTION_PROPERTY_FALLIBILITY_INFALLIBLE` for the calls whose constant arguments rule every error out. Some
+        rewrites, e.g. reordering filters, apply only to infallible calls. A call declared infallible must never report
+        an error: the engine may compute it on rows the query would otherwise skip, and an execution error it reports
+        anyway becomes an internal error.
+
+      When the callback also replaces the call (e.g. with `[[scalar_function_bind_replace_call]]`), the fallibility of
+      the replacement applies, and the fallibility set here is ignored. Any other key, or a value that does not belong
+      to the key, results in an error.
     parameters:
       info:
         type: scalar_function_bind_info
         description: The bind info handle.
       key:
         type: FUNCTION_PROPERTY_KEY
-        description: The property to set. Must be `FUNCTION_PROPERTY_STABILITY`.
+        description: The property to set. Must be `FUNCTION_PROPERTY_STABILITY` or `FUNCTION_PROPERTY_FALLIBILITY`.
       value:
         type: FUNCTION_PROPERTY_VALUE
         description: The value to set for the property. Must belong to `key`.

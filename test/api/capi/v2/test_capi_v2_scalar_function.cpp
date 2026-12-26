@@ -1480,7 +1480,7 @@ void PropertyBind(duckdb_v2_function_bind_info_handle, duckdb_v2_scalar_function
 	    result, DUCKDB_V2_FUNCTION_PROPERTY_STABILITY, DUCKDB_V2_FUNCTION_PROPERTY_STABILITY_CONSISTENT_WITHIN_QUERY,
 	    nullptr);
 	bind_bad_property_rc = duckdb_v2_scalar_function_bind_set_property(
-	    result, DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY, DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY_FALLIBLE, nullptr);
+	    result, DUCKDB_V2_FUNCTION_PROPERTY_NULL_HANDLING, DUCKDB_V2_FUNCTION_PROPERTY_NULL_HANDLING_DEFAULT, nullptr);
 	bind_monotonicity_rc = duckdb_v2_scalar_function_bind_set_argument_monotonicity(
 	    result, 0, DUCKDB_V2_FUNCTION_MONOTONICITY_UNKNOWN, nullptr);
 }

@@ -4151,6 +4151,12 @@ auto ScalarFunction::BindInput::SetStability(FunctionStability value) -> void {
 	               DUCKDB_V2_FUNCTION_PROPERTY_STABILITY, ToCValue(value));
 }
 
+auto ScalarFunction::BindInput::SetFallibility(FunctionFallibility value) -> void {
+	CheckedAPICall(duckdb_v2_scalar_function_bind_set_property,
+	               static_cast<duckdb_v2_scalar_function_bind_info_handle>(result),
+	               DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY, ToCValue(value));
+}
+
 auto ScalarFunction::BindInput::SetArgumentMonotonicity(idx_t index, FunctionMonotonicity value) -> void {
 	CheckedAPICall(duckdb_v2_scalar_function_bind_set_argument_monotonicity,
 	               static_cast<duckdb_v2_scalar_function_bind_info_handle>(result), index, ToCValue(value));
@@ -4731,6 +4737,12 @@ auto AggregateFunction::BindInput::SetReturnType(const LogicalType &type) -> voi
 	               static_cast<duckdb_v2_aggregate_function_bind_info_handle>(result), type.handle());
 }
 
+auto AggregateFunction::BindInput::SetFallibility(FunctionFallibility value) -> void {
+	CheckedAPICall(duckdb_v2_aggregate_function_bind_set_property,
+	               static_cast<duckdb_v2_aggregate_function_bind_info_handle>(result),
+	               DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY, ToCValue(value));
+}
+
 void *AggregateFunction::SizeInput::GetBindDataInternal() const {
 	void *bind_data = nullptr;
 	CheckedAPICall(duckdb_v2_aggregate_function_size_get_bind_data,
@@ -4975,6 +4987,12 @@ auto AggregateFunction::StatsInput::GetResultStats() const -> Stats {
 	CheckedAPICall(duckdb_v2_aggregate_function_stats_get_result_stats,
 	               static_cast<duckdb_v2_aggregate_function_stats_info_handle>(args), &stats);
 	return detail::HandleFactory::Make<Stats>(stats);
+}
+
+auto AggregateFunction::StatsInput::SetFallibility(FunctionFallibility value) -> void {
+	CheckedAPICall(duckdb_v2_aggregate_function_stats_set_property,
+	               static_cast<duckdb_v2_aggregate_function_stats_info_handle>(args),
+	               DUCKDB_V2_FUNCTION_PROPERTY_FALLIBILITY, ToCValue(value));
 }
 
 auto AggregateFunction::StatsInput::GetContext() -> Context & {

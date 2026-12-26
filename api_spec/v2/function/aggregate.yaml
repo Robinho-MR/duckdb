@@ -609,6 +609,36 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  aggregate_function_bind_set_property:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Sets a property of the call site being bound, overriding the one the function was registered with
+      (`[[aggregate_function_set_property]]`) for this call site only.
+
+      Only `FUNCTION_PROPERTY_FALLIBILITY` can be set: an aggregate whose errors depend on its argument types, e.g. a
+      sum whose accumulator can only overflow for the widest input type, declares itself fallible at registration and
+      `FUNCTION_PROPERTY_FALLIBILITY_INFALLIBLE` for the call sites that cannot fail, or the other way around. Some
+      rewrites, e.g. pushing a partial aggregate below a join, apply only to infallible aggregates. A call site declared
+      infallible must never report an error: the engine may compute it on rows the query would otherwise skip. Any other
+      key, or a value that does not belong to the key, results in an error.
+    parameters:
+      info:
+        type: aggregate_function_bind_info
+        description: The bind info handle.
+      key:
+        type: FUNCTION_PROPERTY_KEY
+        description: The property to set. Must be `FUNCTION_PROPERTY_FALLIBILITY`.
+      value:
+        type: FUNCTION_PROPERTY_VALUE
+        description: The value to set for the property. Must belong to `key`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Size Callback Functions
   #---------------------------------------------------------------------------------------------------------------------
@@ -1378,6 +1408,37 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives the borrowed, writable statistics of the call site's result.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  aggregate_function_stats_set_property:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Sets a property of the call site from the statistics of its arguments, overriding the one the function was
+      registered with or the bind set (`[[aggregate_function_bind_set_property]]`).
+
+      Only `FUNCTION_PROPERTY_FALLIBILITY` can be set: an aggregate that can only fail on some inputs, e.g. a sum whose
+      accumulator overflows, declares `FUNCTION_PROPERTY_FALLIBILITY_INFALLIBLE` when the statistics rule the failure
+      out, e.g. when the bounds of the argument times the number of rows fit the accumulator, and
+      `FUNCTION_PROPERTY_FALLIBILITY_FALLIBLE` otherwise. The engine may compute the statistics of a call site more than
+      once; the value of the latest run applies. It takes effect only when the callback succeeds. A call site declared
+      infallible must never report an error: the engine may compute it on rows the query would otherwise skip. Any other
+      key, or a value that does not belong to the key, results in an error.
+    parameters:
+      info:
+        type: aggregate_function_stats_info
+        description: The stats info handle.
+      key:
+        type: FUNCTION_PROPERTY_KEY
+        description: The property to set. Must be `FUNCTION_PROPERTY_FALLIBILITY`.
+      value:
+        type: FUNCTION_PROPERTY_VALUE
+        description: The value to set for the property. Must belong to `key`.
       err:
         type: error_info
         indirection: 1
