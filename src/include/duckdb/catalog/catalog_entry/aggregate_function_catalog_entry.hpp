@@ -27,6 +27,7 @@ public:
 	//! The aggregate functions
 	AggregateFunctionSet functions;
 
-private:
+public:
+	unique_ptr<CatalogEntry> AlterEntry(CatalogTransaction transaction, AlterInfo &info) override;
 };
 } // namespace duckdb

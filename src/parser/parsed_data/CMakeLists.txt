@@ -2,6 +2,7 @@ add_library_unity(
   duckdb_parsed_data
   OBJECT
   alter_info.cpp
+  alter_aggregate_function_info.cpp
   alter_scalar_function_info.cpp
   alter_table_function_info.cpp
   alter_table_info.cpp

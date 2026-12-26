@@ -485,6 +485,70 @@ TEST_CASE("V2 aggregate: different aggregates over the same arguments are not me
 }
 
 // ===========================================================================
+// Registering under an existing name adds an overload.
+// ===========================================================================
+
+TEST_CASE("V2 aggregate: registering under an existing name adds an overload", "[capi_v2][aggregate_function]") {
+	EnvFixture fx;
+	// ovl_sum(x INTEGER [, y INTEGER]) sums x; the two-argument overload adds one
+	auto register_overload = [&](idx_t parameter_count, duckdb_v2_aggregate_function_finalize_callback_fn finalize,
+	                             std::string *error) {
+		auto integer = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_INTEGER);
+		auto bigint = MakeType(fx.factory, DUCKDB_V2_LOGICAL_TYPE_ID_BIGINT);
+		auto function = MakeAggregate(fx.conn, "ovl_sum");
+		auto sig = AggSigOf(function);
+		AggSigParam(sig, "x", integer);
+		if (parameter_count == 2) {
+			AggSigParam(sig, "y", integer);
+		}
+		REQUIRE(duckdb_v2_function_signature_set_return_type(sig, bigint, nullptr) == DUCKDB_V2_ERROR_NONE);
+		duckdb_v2_aggregate_function_set_size_callback(function, SumSize, nullptr);
+		duckdb_v2_aggregate_function_set_init_callback(function, SumInit, nullptr);
+		duckdb_v2_aggregate_function_set_update_callback(function, SumUpdate, nullptr);
+		duckdb_v2_aggregate_function_set_combine_callback(function, SumCombine, nullptr);
+		duckdb_v2_aggregate_function_set_finalize_callback(function, finalize, nullptr);
+		duckdb_v2_error_info_handle err = nullptr;
+		auto rc = duckdb_v2_connection_register_aggregate_function(fx.conn, function, &err);
+		if (err) {
+			const char *text = nullptr;
+			idx_t text_length = 0;
+			REQUIRE(duckdb_v2_error_info_get_text(err, &text, &text_length) == DUCKDB_V2_ERROR_NONE);
+			*error = std::string(text, text_length);
+			duckdb_v2_error_info_destroy(&err);
+		}
+		duckdb_v2_aggregate_function_destroy(&function);
+		duckdb_v2_logical_type_destroy(&integer);
+		duckdb_v2_logical_type_destroy(&bigint);
+		return rc;
+	};
+
+	std::string error;
+	REQUIRE(register_overload(1, SumFinalize, &error) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(register_overload(2, SumPlusOneFinalize, &error) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(error.empty());
+
+	REQUIRE(AggQueryI64(fx.conn, "SELECT ovl_sum(r::INTEGER) FROM range(10) t(r)") == 45);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT ovl_sum(r::INTEGER, 0) FROM range(10) t(r)") == 46);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'ovl_sum' AND "
+	                             "function_type = 'aggregate'") == 2);
+
+	// a signature that is already registered is refused, and both overloads stay
+	REQUIRE(register_overload(1, SumPlusOneFinalize, &error) != DUCKDB_V2_ERROR_NONE);
+	INFO(error);
+	REQUIRE(error.find("ovl_sum") != std::string::npos);
+	REQUIRE(error.find("already exists") != std::string::npos);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT ovl_sum(r::INTEGER) FROM range(10) t(r)") == 45);
+
+	// both overloads bind again from a serialized plan
+	ExecSQL(fx.conn, "SET debug_verify_serializer = true");
+	const char *both = "SELECT ovl_sum(r::INTEGER), ovl_sum(r::INTEGER, 1) FROM range(10) t(r)";
+	REQUIRE(AggQueryI64(fx.conn, both, 0) == 45);
+	REQUIRE(AggQueryI64(fx.conn, both, 1) == 46);
+	REQUIRE(AggQueryI64(fx.conn, "SELECT sum(s)::BIGINT FROM (SELECT ovl_sum(r::INTEGER, 1) AS s FROM range(10) t(r) "
+	                             "GROUP BY r % 3)") == 48);
+}
+
+// ===========================================================================
 // Bind resolves an ANY return type; bind data reaches every later callback.
 // ===========================================================================
 
