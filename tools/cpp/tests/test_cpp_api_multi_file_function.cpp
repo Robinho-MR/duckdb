@@ -312,3 +312,112 @@ TEST_CASE("Stable C++API: multi-file function refusals", "[cpp_api][multi_file]"
 	REQUIRE(binds_without_expected == 1);
 	REQUIRE(binds_with_expected == 0);
 }
+
+namespace {
+
+// What the binds of the file-bind-context function saw
+std::atomic<int> ctx_parses {0};
+std::atomic<int> ctx_reused {0};
+std::atomic<int> ctx_schema_only {0};
+std::atomic<int> ctx_multi_file {0};
+std::atomic<int> ctx_binds {0};
+
+void ResetContextObserved() {
+	ctx_parses = 0;
+	ctx_reused = 0;
+	ctx_schema_only = 0;
+	ctx_multi_file = 0;
+	ctx_binds = 0;
+}
+
+// Parses the columns of the file only when no earlier bind of the same file did
+void KvContextBind(TableFunction::BindInput &input) {
+	ctx_binds++;
+	ctx_schema_only += input.IsSchemaOnly() ? 1 : 0;
+	ctx_multi_file += input.IsMultiFileScan() ? 1 : 0;
+	auto path = GetFilePath(input.GetConstantArgument(0));
+	KvBind bind;
+	auto earlier = input.TryGetFileBindData<KvBind>();
+	if (earlier) {
+		ctx_reused++;
+		bind.file_columns = earlier->file_columns;
+	} else {
+		ctx_parses++;
+		bind.file_columns = ColumnsOfFile(path);
+	}
+	if (input.GetExpectedColumnCount() > 0) {
+		for (idx_t i = 0; i < input.GetExpectedColumnCount(); i++) {
+			bind.columns.push_back(input.GetExpectedColumnName(i));
+		}
+	} else {
+		bind.columns = bind.file_columns;
+	}
+	auto bigint = input.GetContext().GetFactory().ParseType("BIGINT");
+	for (auto &column : bind.columns) {
+		input.AddResultColumn(column, bigint);
+	}
+	input.SetBindData<KvBind>(std::move(bind));
+}
+
+void RegisterKvContext(Connection &conn) {
+	auto &factory = conn.GetFactory();
+	auto single = TableFunction::Create(factory);
+	single.SetName("cpp_kv_ctx_single");
+	single.WithSignature([&](FunctionSignature &sig) {
+		sig.AddParameter("file", factory.CreateType(LogicalTypeId::ANY), FunctionParameterKind::POSITIONAL_ONLY);
+	});
+	single.SetBindCallback(KvContextBind)
+	    .SetInitGlobalCallback(KvInitGlobal)
+	    .SetExecCallback(KvExec)
+	    .SetProjectionPushdown(true);
+	auto multi = MultiFileFunction::Create(factory);
+	multi.SetSingleFileFunction(single);
+	multi.SetName("cpp_kv_ctx").SetFileExtension("kv");
+	conn.Register(multi);
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: a file bound for the schema is not parsed again for the scan", "[cpp_api][multi_file]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	RegisterKvContext(conn);
+	KvFiles files;
+	auto single_file = files.Glob().substr(0, files.Glob().size() - 4) + "c_d.kv";
+
+	// the schema bind parses the file, the scan bind of the same file takes what it parsed
+	ResetContextObserved();
+	REQUIRE(CollectKvRow(conn.Execute("SELECT c, d FROM cpp_kv_ctx('" + single_file + "')"), 2) ==
+	        std::vector<int64_t> {1, 1});
+	REQUIRE(ctx_parses == 1);
+	REQUIRE(ctx_binds == ctx_parses + ctx_reused);
+	REQUIRE(ctx_schema_only >= 1);
+	REQUIRE(ctx_multi_file == 0);
+
+	// with several files, only the first one was bound before: the others have no earlier bind data
+	ResetContextObserved();
+	REQUIRE(CollectKvRow(conn.Execute("SELECT a FROM cpp_kv_ctx('" + files.Glob() + "') ORDER BY a"), 1) ==
+	        std::vector<int64_t> {0, 0, 1});
+	REQUIRE(ctx_parses == 3);
+	REQUIRE(ctx_binds == ctx_parses + ctx_reused);
+	REQUIRE(ctx_multi_file >= 3);
+}
+
+TEST_CASE("Stable C++API: no file bind context outside of a multi-file scan", "[cpp_api][multi_file]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto single = TableFunction::Create(conn.GetFactory());
+	single.SetName("cpp_kv_ctx_direct");
+	single.WithSignature([&](FunctionSignature &sig) {
+		sig.AddParameter("file", conn.GetFactory().CreateType(LogicalTypeId::ANY),
+		                 FunctionParameterKind::POSITIONAL_ONLY);
+	});
+	single.SetBindCallback(KvContextBind).SetInitGlobalCallback(KvInitGlobal).SetExecCallback(KvExec);
+	conn.Register(single);
+	ResetContextObserved();
+	REQUIRE(CollectKvRow(conn.Execute("SELECT * FROM cpp_kv_ctx_direct('x_y.kv')"), 2) == std::vector<int64_t> {1, 1});
+	REQUIRE(ctx_parses == 1);
+	REQUIRE(ctx_reused == 0);
+	REQUIRE(ctx_schema_only == 0);
+	REQUIRE(ctx_multi_file == 0);
+}
