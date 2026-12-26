@@ -554,6 +554,7 @@ functions:
       - ENUM one per dictionary entry.
       - VARCHAR 1 when a collation is set, else 0.
       - GEOMETRY and GEOGRAPHY 1 when a coordinate system is set, else 0.
+      - a custom type with parameters (see `[[custom_type_add_parameter]]`) one per parameter, positional.
       - everything else 0.
 
       A bound type reports only what it actually carries, so a bind-time modifier that is not retained — an ignored
@@ -587,7 +588,8 @@ functions:
       or an empty name for a positional parameter. A non-empty view is valid until the logical type is destroyed.
       out_value receives an owned value, destroyed via value_destroy: child types come back as TYPE values (unwrap them
       with value_get_type), DECIMAL width and scale as UINTEGER, ARRAY size as BIGINT, and ENUM dictionary entries and
-      collations as VARCHAR. An out-of-range index returns ERROR_INPUT_INVALID. Each call allocates one owned value.
+      collations as VARCHAR, and the parameters of a custom type in the types of its parameters. An out-of-range index
+      returns ERROR_INPUT_INVALID. Each call allocates one owned value.
     role: getter
     belongs_to: logical_type
     parameters:

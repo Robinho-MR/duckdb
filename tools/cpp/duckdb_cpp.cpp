@@ -6664,7 +6664,37 @@ auto CustomType::SetBaseType(const LogicalType &type) & -> CustomType & {
 	return *this;
 }
 
+auto CustomType::AddParameter(const std::string &name, const LogicalType &type) & -> CustomType & {
+	auto name_str = ToStr(name);
+	CheckedAPICall(duckdb_v2_custom_type_add_parameter, handle(), name_str.data(), name_str.size(), type.handle());
+	return *this;
+}
+
+auto CustomType::SetBindCallback(BindCallback callback) & -> CustomType & {
+	bind_callback = callback;
+	return *this;
+}
+
 auto CustomType::PrepareRegistration() -> void {
+	if (!bind_callback) {
+		CheckedAPICall(duckdb_v2_custom_type_set_bind_callback, handle(), nullptr);
+		return;
+	}
+	// The user's callback rides the C user_data slot of one shared trampoline.
+	static auto trampoline = [](duckdb_v2_logical_type_handle type, void *user_data, duckdb_v2_error_info_handle *err) {
+		WithExceptionGuard(err, [&]() {
+			duckdb_v2_logical_type_handle owned = nullptr;
+			CheckedAPICall(duckdb_v2_logical_type_copy, type, &owned);
+			auto bound = detail::HandleFactory::Make<LogicalType>(owned);
+			(*static_cast<const BindCallback *>(user_data))(bound);
+		});
+	};
+	auto info = std::unique_ptr<BindCallback>(new BindCallback(bind_callback));
+	duckdb_v2_opaque opaque {info.get(), detail::TypedDelete<BindCallback>, nullptr};
+	CheckedAPICall(duckdb_v2_custom_type_set_user_data, handle(), &opaque);
+	// The type owns the callback now.
+	info.release(); // NOLINT(bugprone-unused-return-value)
+	CheckedAPICall(duckdb_v2_custom_type_set_bind_callback, handle(), trampoline);
 }
 
 //----------------------------------------------------------------------------------------------------------------------
