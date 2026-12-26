@@ -95,6 +95,12 @@ public:
 	Value GetArgValue(idx_t index) const override {
 		return input.GetConstant(index);
 	}
+	ClientContext &GetClientContext() const override {
+		return input.GetClientContext();
+	}
+	DecimalWidthLimit GetDecimalWidthLimit() const override {
+		return input.GetDecimalWidthLimit();
+	}
 
 private:
 	const ResolveScalarFunctionTypesInput &input;

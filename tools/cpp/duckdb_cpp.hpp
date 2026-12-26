@@ -4023,6 +4023,11 @@ public:
 	/// @param name The name to look up.
 	auto FindArg(const std::string &name) const -> std::optional<idx_t>;
 
+	/// The widest DECIMAL width the call may construct: the max_decimal_width setting, or the fixed width the engine
+	/// binds the call within (an index key, a call rebound from a serialized plan). At least 38, and UINT32_MAX when
+	/// nothing bounds the width.
+	auto GetDecimalWidthLimit() const -> uint32_t;
+
 	/// The binding context. Borrowed, valid only for the callback duration.
 	auto GetContext() -> Context &;
 

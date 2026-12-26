@@ -33,10 +33,10 @@ Value CV2ExpressionBindInfo::GetArgValue(idx_t index) const {
 	return input.GetConstant(index);
 }
 
-CV2ConstantBindInfo::CV2ConstantBindInfo(const BoundSimpleFunction &function, const FunctionSignature &signature,
-                                         void *user_data, const vector<Value> &positional,
-                                         const named_argument_map_t &named)
-    : CV2FunctionBindInfo(function, signature, user_data), positional(positional), named(named) {
+CV2ConstantBindInfo::CV2ConstantBindInfo(ClientContext &context, const BoundSimpleFunction &function,
+                                         const FunctionSignature &signature, void *user_data,
+                                         const vector<Value> &positional, const named_argument_map_t &named)
+    : CV2FunctionBindInfo(function, signature, user_data), context(context), positional(positional), named(named) {
 	// a table in-out function that takes its input from its arguments receives them as input rows, not here
 	D_ASSERT(positional.empty() || function.GetPositionalArgumentCount() == positional.size());
 }
@@ -176,4 +176,11 @@ DUCKDB_V2_ERROR duckdb_v2_function_bind_get_arg_index(duckdb_v2_function_bind_in
 			*index = entry.GetIndex();
 		}
 	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_function_bind_get_decimal_width_limit(duckdb_v2_function_bind_info_handle info,
+                                                                uint32_t *width, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(width);
+	return WithErrorHandler(err, [&]() { *width = Convert(info)->GetDecimalWidthLimit().width; });
 }
