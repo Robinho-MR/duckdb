@@ -1068,12 +1068,22 @@ static auto Convert(CV2VCatalogTableCreateInfo *info) -> duckdb_v2_vcatalog_tabl
 class CV2VCatalogViewCreateInfo {
 public:
 	CV2VCatalogViewCreateInfo(CV2VCatalogSchema &schema, const CreateViewInfo &info)
-	    : schema(schema), query(info.query->ToString()), aliases(info.aliases) {
+	    : schema(schema), query(info.query->ToString()), aliases(info.aliases), names(info.names), types(info.types) {
+	}
+
+	idx_t BoundColumn(idx_t index) const {
+		if (index >= types.size()) {
+			throw duckdb::InvalidInputException("Column index out of bounds.");
+		}
+		return index;
 	}
 
 	CV2VCatalogSchema &schema;
 	const string query;
 	const vector<Identifier> &aliases;
+	//! The columns the query was bound to, empty when it was not bound
+	const vector<Identifier> &names;
+	const vector<LogicalType> &types;
 	optional_ptr<CatalogEntry> result;
 };
 
@@ -2439,6 +2449,37 @@ DUCKDB_V2_ERROR duckdb_v2_vcatalog_view_create_get_column_alias(duckdb_v2_vcatal
 			throw duckdb::InvalidInputException("Column alias index out of bounds.");
 		}
 		SetStringOut(name, name_length, aliases[index]);
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_view_create_get_column_count(duckdb_v2_vcatalog_view_create_info_handle info,
+                                                                idx_t *count, duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(count);
+	return WithErrorHandler(err, [&]() { *count = Convert(info)->types.size(); });
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_view_create_get_column_name(duckdb_v2_vcatalog_view_create_info_handle info,
+                                                               idx_t index, const char **name, idx_t *name_length,
+                                                               duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(name);
+	DUCKDB_CHECK_ARG(name_length);
+	return WithErrorHandler(err, [&]() {
+		auto &request = *Convert(info);
+		SetStringOut(name, name_length, request.names[request.BoundColumn(index)].GetIdentifierName());
+	});
+}
+
+DUCKDB_V2_ERROR duckdb_v2_vcatalog_view_create_get_column_type(duckdb_v2_vcatalog_view_create_info_handle info,
+                                                               idx_t index, duckdb_v2_logical_type_handle *type,
+                                                               duckdb_v2_error_info_handle *err) {
+	DUCKDB_CHECK_ARG(info);
+	DUCKDB_CHECK_ARG(type);
+	*type = nullptr;
+	return WithErrorHandler(err, [&]() {
+		auto &request = *Convert(info);
+		*type = Convert(request.types[request.BoundColumn(index)]);
 	});
 }
 
