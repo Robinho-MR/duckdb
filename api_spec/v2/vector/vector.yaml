@@ -171,6 +171,15 @@ enums:
           through the error slot once the batch is written; the error is swallowed, the rows the callback wrote stay,
           and the cast reports that not every row converted. A callback that leaves a row NULL without reporting an
           error tells the engine the row converted.
+callbacks:
+  vector_keep_alive_destroy_callback:
+    parameters:
+      data:
+        type: void
+        indirection: 1
+        description: The `data` passed to `[[vector_keep_alive]]`.
+    return_type: void
+
 functions:
   # -----------------------------------------------------------------------
   # Vector-level introspection
@@ -708,6 +717,50 @@ functions:
         indirection: 1
         kind: OUT_BORROW
         description: Receives the borrowed arena handle.
+      err:
+        type: error_info
+        indirection: 1
+        kind: OUT
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          error_info_destroy.
+    return_type: ERROR
+  vector_keep_alive:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-23"]
+    description: |
+      Makes a string-backed vector's string storage keep memory of the caller alive, so its strings can point into that
+      memory without a copy into its arena.
+
+      The keep-alive belongs to the vector's string storage, not to the vector handle: it survives everything that
+      shares that storage (a slice, a dictionary over the vector, a reference or a shallow copy), but not a deep copy,
+      which copies the strings themselves into storage of its own.
+
+      The vector takes ownership of `data`: it calls `destroy(data)` exactly once, when the last holder of its string
+      storage releases it. That can be long after the call, on any thread, and after the producer has finished: when the
+      vector is reset or destroyed, and only once every vector, sorted run or materialized result that shares the
+      storage has let go of it. Until `destroy` runs, `data` and every byte the vector's strings point into must stay
+      valid and must not be modified, and `destroy` must not call back into DuckDB.
+
+      A producer that hands out views of one buffer over several output chunks, a page that spans chunks for instance,
+      adds one keep-alive per output chunk, e.g. a reference count it increments per call and `destroy` decrements.
+
+      The vector must be FLAT or CONSTANT with a string-backed physical type (VARCHAR, BLOB, BIT, BIGNUM, GEOMETRY or
+      GEOGRAPHY); any other vector fails with `ERROR_INPUT_INVALID`. On every failure but a NULL `destroy`,
+      `destroy(data)` has already run when the call returns, so ownership is never ambiguous. A NULL `destroy` is
+      refused with `ERROR_INPUT_INVALID` and `data` stays the caller's.
+    role: method
+    belongs_to: vector
+    parameters:
+      vector:
+        type: vector
+        description: The vector whose strings may point into the memory `data` keeps alive.
+      data:
+        type: void
+        indirection: 1
+        description: Opaque owner of the memory, passed to `destroy`. May be NULL; `destroy` still runs.
+      destroy:
+        type: vector_keep_alive_destroy_callback
+        description: Called exactly once with `data` when the vector's string storage is released. Must not be NULL.
       err:
         type: error_info
         indirection: 1

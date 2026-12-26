@@ -2718,6 +2718,13 @@ auto Vector::GetHeap() -> Arena {
 	return detail::HandleFactory::Make<Arena>(heap);
 }
 
+auto Vector::KeepAlive(std::shared_ptr<const void> owner) -> void {
+	auto data = new std::shared_ptr<const void>(std::move(owner));
+	CheckedAPICall(
+	    duckdb_v2_vector_keep_alive, handle(), data,
+	    +[](void *p) { delete static_cast<std::shared_ptr<const void> *>(p); });
+}
+
 auto Vector::SetString(idx_t index, varchar_t value) -> void {
 	CheckWriteRange(index, 1);
 	GetDataMutable<varchar_t>()[index] = value;
