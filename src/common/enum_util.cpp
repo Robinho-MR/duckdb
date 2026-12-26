@@ -205,6 +205,7 @@
 #include "duckdb/parser/expression/window_expression.hpp"
 #include "duckdb/parser/grammar_change.hpp"
 #include "duckdb/parser/literal.hpp"
+#include "duckdb/parser/parsed_data/alter_aggregate_function_info.hpp"
 #include "duckdb/parser/parsed_data/alter_database_info.hpp"
 #include "duckdb/parser/parsed_data/alter_info.hpp"
 #include "duckdb/parser/parsed_data/alter_macro_info.hpp"
@@ -618,6 +619,24 @@ template AllowParserOverride EnumUtil::FromString<AllowParserOverride>(const cha
 
 namespace {
 template <>
+struct EnumStringInfo<AlterAggregateFunctionType> {
+	static constexpr const char *NAME = "AlterAggregateFunctionType";
+	static constexpr uint32_t COUNT = 2;
+	static const StringUtil::EnumStringLiteral *Values() {
+	static constexpr StringUtil::EnumStringLiteral values[] {
+		{ static_cast<uint32_t>(AlterAggregateFunctionType::INVALID), "INVALID" },
+		{ static_cast<uint32_t>(AlterAggregateFunctionType::ADD_FUNCTION_OVERLOADS), "ADD_FUNCTION_OVERLOADS" }
+	};
+	return values;
+	}
+};
+}
+
+template const char *EnumUtil::ToChars<AlterAggregateFunctionType>(AlterAggregateFunctionType value);
+template AlterAggregateFunctionType EnumUtil::FromString<AlterAggregateFunctionType>(const char *value);
+
+namespace {
+template <>
 struct EnumStringInfo<AlterDatabaseType> {
 	static constexpr const char *NAME = "AlterDatabaseType";
 	static constexpr uint32_t COUNT = 1;
@@ -763,7 +782,7 @@ namespace {
 template <>
 struct EnumStringInfo<AlterType> {
 	static constexpr const char *NAME = "AlterType";
-	static constexpr uint32_t COUNT = 12;
+	static constexpr uint32_t COUNT = 13;
 	static const StringUtil::EnumStringLiteral *Values() {
 	static constexpr StringUtil::EnumStringLiteral values[] {
 		{ static_cast<uint32_t>(AlterType::INVALID), "INVALID" },
@@ -777,7 +796,8 @@ struct EnumStringInfo<AlterType> {
 		{ static_cast<uint32_t>(AlterType::SET_COLUMN_COMMENT), "SET_COLUMN_COMMENT" },
 		{ static_cast<uint32_t>(AlterType::ALTER_DATABASE), "ALTER_DATABASE" },
 		{ static_cast<uint32_t>(AlterType::ALTER_SCHEMA), "ALTER_SCHEMA" },
-		{ static_cast<uint32_t>(AlterType::ALTER_MACRO), "ALTER_MACRO" }
+		{ static_cast<uint32_t>(AlterType::ALTER_MACRO), "ALTER_MACRO" },
+		{ static_cast<uint32_t>(AlterType::ALTER_AGGREGATE_FUNCTION), "ALTER_AGGREGATE_FUNCTION" }
 	};
 	return values;
 	}

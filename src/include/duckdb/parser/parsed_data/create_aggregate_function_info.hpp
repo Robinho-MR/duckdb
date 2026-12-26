@@ -21,6 +21,7 @@ struct CreateAggregateFunctionInfo : public CreateFunctionInfo {
 
 public:
 	unique_ptr<CreateInfo> Copy() const override;
+	unique_ptr<AlterInfo> GetAlterInfo() const override;
 };
 
 } // namespace duckdb
