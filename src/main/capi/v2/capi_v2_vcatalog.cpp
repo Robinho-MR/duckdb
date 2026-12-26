@@ -4725,8 +4725,8 @@ PhysicalOperator &CV2VirtualCatalog::PlanInsert(ClientContext &context, Physical
 	for (auto &entry : op.overwrite_entries) {
 		// the plan callback rejects the names it does not take with its own error
 		if (!entry.column.IsValid()) {
-			throw BinderException("PARTITION clause names \"%s\", which is not a column of table \"%s\"", entry.name,
-			                      table.name);
+			throw BinderException("PARTITION clause names \"%s\", which is not a column of table \"%s\"",
+			                      entry.name.GetIdentifierName(), table.name.GetIdentifierName());
 		}
 	}
 	auto &result =

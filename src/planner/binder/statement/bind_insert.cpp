@@ -826,7 +826,7 @@ static void BindInsertOverwrite(Binder &binder, ClientContext &context, InsertQu
 			}
 			if (!bound->IsFoldable()) {
 				throw BinderException("PARTITION value %s of column \"%s\" is not a constant", value->ToString(),
-				                      entry.name);
+				                      entry.name.GetIdentifierName());
 			}
 			entry.has_value = true;
 			entry.value = ExpressionExecutor::EvaluateScalar(context, *bound, true);
@@ -854,7 +854,7 @@ static void BindInsertOverwrite(Binder &binder, ClientContext &context, InsertQu
 			for (auto &column : node.columns) {
 				if (static_set.find(column) != static_set.end()) {
 					throw BinderException("Static partition column \"%s\" is also specified in the column list",
-					                      column);
+					                      column.GetIdentifierName());
 				}
 			}
 		}
