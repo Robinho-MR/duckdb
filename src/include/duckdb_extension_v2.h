@@ -2331,6 +2331,31 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_table_function_bind_get_expected_column_type)
 	(duckdb_v2_table_function_bind_info_handle info, idx_t index, duckdb_v2_logical_type_handle *type,
 	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_coordinate_system_info_set)
+	(duckdb_v2_coordinate_system_info_handle info, const char *auth_name, idx_t auth_name_length, const char *code,
+	 idx_t code_length, const char *projjson, idx_t projjson_length, const char *wkt2, idx_t wkt2_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_coordinate_system_list_add_name)
+	(duckdb_v2_coordinate_system_list_handle list, const char *name, idx_t name_length,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_coordinate_system_provider_create)
+	(duckdb_v2_coordinate_system_provider_handle *provider, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_coordinate_system_provider_destroy)
+	(duckdb_v2_coordinate_system_provider_handle *provider);
+	DUCKDB_V2_ERROR(*duckdb_v2_coordinate_system_provider_set_list_callback)
+	(duckdb_v2_coordinate_system_provider_handle provider,
+	 duckdb_v2_coordinate_system_provider_list_callback_fn callback, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_coordinate_system_provider_set_lookup_callback)
+	(duckdb_v2_coordinate_system_provider_handle provider,
+	 duckdb_v2_coordinate_system_provider_lookup_callback_fn callback, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_coordinate_system_provider_set_user_data)
+	(duckdb_v2_coordinate_system_provider_handle provider, duckdb_v2_opaque *data, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_extension_register_coordinate_system_provider)
+	(duckdb_v2_extension_handle extension, duckdb_v2_coordinate_system_provider_handle provider,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_instance_register_coordinate_system_provider)
+	(duckdb_v2_instance_handle instance, duckdb_v2_coordinate_system_provider_handle provider,
+	 duckdb_v2_error_info_handle *err);
 #endif
 	// capigen:end appended
 } duckdb_ext_api_v2;
@@ -5298,6 +5323,38 @@ typedef struct {
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_table_function_bind_get_expected_column_type                                                         \
 	duckdb_ext_api.duckdb_v2_table_function_bind_get_expected_column_type
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_coordinate_system_info_set duckdb_ext_api.duckdb_v2_coordinate_system_info_set
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_coordinate_system_list_add_name duckdb_ext_api.duckdb_v2_coordinate_system_list_add_name
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_coordinate_system_provider_create duckdb_ext_api.duckdb_v2_coordinate_system_provider_create
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_coordinate_system_provider_destroy duckdb_ext_api.duckdb_v2_coordinate_system_provider_destroy
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_coordinate_system_provider_set_list_callback                                                         \
+	duckdb_ext_api.duckdb_v2_coordinate_system_provider_set_list_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_coordinate_system_provider_set_lookup_callback                                                       \
+	duckdb_ext_api.duckdb_v2_coordinate_system_provider_set_lookup_callback
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_coordinate_system_provider_set_user_data                                                             \
+	duckdb_ext_api.duckdb_v2_coordinate_system_provider_set_user_data
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_extension_register_coordinate_system_provider                                                        \
+	duckdb_ext_api.duckdb_v2_extension_register_coordinate_system_provider
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_instance_register_coordinate_system_provider                                                         \
+	duckdb_ext_api.duckdb_v2_instance_register_coordinate_system_provider
 #endif
 // capigen:end appended
 #endif // DUCKDB_BUILD_STATIC_EXTENSION
