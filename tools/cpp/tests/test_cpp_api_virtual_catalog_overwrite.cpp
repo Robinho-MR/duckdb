@@ -271,7 +271,7 @@ TEST_CASE("Stable C++API: virtual catalog INSERT OVERWRITE", "[cpp_api][cpp_api_
 		REQUIRE_THROWS_WITH(conn.Execute("INSERT OR REPLACE INTO ow.t OVERWRITE VALUES (1, 2, 'a')"),
 		                    Catch::Contains("INSERT OVERWRITE cannot be combined with ON CONFLICT"));
 		REQUIRE_THROWS_WITH(conn.Execute("INSERT INTO ow.t OVERWRITE DEFAULT VALUES"),
-		                    Catch::Contains("INSERT OVERWRITE cannot be combined with DEFAULT VALUES"));
+		                    Catch::Contains("INSERT OVERWRITE needs a query, DEFAULT VALUES is not supported"));
 		REQUIRE_THROWS_WITH(
 		    conn.Execute("WITH w AS (INSERT INTO ow.unchecked VALUES (1, 2, 'a') RETURNING id) INSERT INTO ow.t "
 		                 "OVERWRITE SELECT id, 1, 'x' FROM w"),

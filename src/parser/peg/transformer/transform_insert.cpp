@@ -31,6 +31,9 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformInsertStatement(
 		throw ParserException("OVERRIDING SYSTEM|USER VALUE can not be combined with DEFAULT VALUES, "
 		                      "please remove one of the two");
 	}
+	if (insert_overwrite_clause && insert_values.default_values) {
+		throw ParserException("INSERT OVERWRITE needs a query, DEFAULT VALUES is not supported");
+	}
 	if (insert_values.default_values) {
 		node.default_values = true;
 	}
