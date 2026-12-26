@@ -5315,6 +5315,14 @@ public:
 		/// @param index Argument index in [0, GetArgCount()).
 		auto SetStateConstant(idx_t index, const Value &value) -> void;
 
+		/// Declares that the call is computed from the frequencies of its argument's values. A `GROUP BY` or an
+		/// ungrouped aggregate then always computes it as `expression`, an expression over aggregates of `$value`
+		/// and `$frequency`, from the count of each value; windows and the other callers run the callbacks.
+		/// @param expression The SQL for calls without an `ORDER BY`, or for every call without an ordered form.
+		/// @param ordered_expression The SQL for calls with an `ORDER BY`, which may also read `$order_key`, or empty.
+		/// @throws Exception When it was already set for the call.
+		auto SetFrequencyExpression(std::string_view expression, std::string_view ordered_expression = {}) -> void;
+
 	private:
 		BindInput(void *args, void *result, void *context) : FunctionBindInput(args, context), result(result) {
 		}

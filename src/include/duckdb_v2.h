@@ -11421,6 +11421,55 @@ duckdb_v2_aggregate_function_bind_set_state_constant(duckdb_v2_aggregate_functio
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Declares that the call site is computed from the frequencies of its argument's values, by a SQL expression.
+ *
+ * An aggregate such as a mode, an entropy or a histogram only depends on how often each value occurs. Wherever a `GROUP
+ * BY` or an ungrouped aggregate computes such a call, the engine then always plans it as two aggregates, also with the
+ * optimizer disabled: the first counts the rows of each value per group, and the second computes `expression` per group
+ * from those counts. Both run like any other grouped aggregate, in parallel and spilling to disk. A window,
+ * `list_aggregate`, an exported state and any other place the engine does not plan this way run the function's own
+ * callbacks, which must compute the same result.
+ *
+ * `expression` is a scalar expression over aggregates, e.g. `COALESCE(max($frequency), 0)`. It reads its input through
+ * three names, each only inside an aggregate:
+ *
+ * - `$value`: a distinct value of the argument, of the argument's type. NULL values are not counted.
+ * - `$frequency`: the number of rows with that value, a BIGINT; 1 for a DISTINCT call.
+ * - `$order_key`: the smallest sort key, a BLOB, of the call's `ORDER BY` among the rows with that value. Only
+ * `ordered_expression` may read it.
+ *
+ * The call's FILTER applies to every aggregate in the expression. A call with an `ORDER BY` is computed by
+ * `ordered_expression`; when that is empty, the frequencies do not depend on the order and `expression` computes every
+ * call. Function names resolve as in a query; qualify them (`system.main.max`) to pin them.
+ *
+ * Both expressions are parsed and bound when the bind callback returns, so a syntax error, an unknown name, a type
+ * other than the call's return type, a column, a subquery, a window function, a nested aggregate or an aggregate with
+ * DISTINCT, FILTER or ORDER BY fails the bind with an error that names the function. The call must have exactly one
+ * argument. Set this at most once per call site: calling it again fails with `ERROR_INPUT_INVALID`.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The bind info handle.
+ * @param expression The SQL text of the expression for calls without an `ORDER BY`, or for every call when
+ * `ordered_expression` is empty. Borrowed and copied.
+ * @param expression_length The length of `expression` in bytes. Must not be 0. `expression` need not be
+ * null-terminated.
+ * @param ordered_expression The SQL text of the expression for calls with an `ORDER BY`, which may read `$order_key`,
+ * or empty. Borrowed and copied.
+ * @param ordered_expression_length The length of `ordered_expression` in bytes. `ordered_expression` need not be
+ * null-terminated and may be NULL only when this is 0.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_aggregate_function_bind_set_frequency_expression(
+    duckdb_v2_aggregate_function_bind_info_handle info, const char *expression, idx_t expression_length,
+    const char *ordered_expression, idx_t ordered_expression_length, duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves the user data set via `duckdb_v2_aggregate_function_set_user_data()`.
  *
  * history:

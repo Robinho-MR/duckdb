@@ -5318,6 +5318,13 @@ auto AggregateFunction::BindInput::ClearStateType() -> void {
 	               DUCKDB_V2_AGGREGATE_STATE_LAYOUT_NONE);
 }
 
+auto AggregateFunction::BindInput::SetFrequencyExpression(std::string_view expression,
+                                                          std::string_view ordered_expression) -> void {
+	CheckedAPICall(duckdb_v2_aggregate_function_bind_set_frequency_expression,
+	               static_cast<duckdb_v2_aggregate_function_bind_info_handle>(result), expression.data(),
+	               expression.size(), ordered_expression.data(), ordered_expression.size());
+}
+
 void *AggregateFunction::SizeInput::GetBindDataInternal() const {
 	void *bind_data = nullptr;
 	CheckedAPICall(duckdb_v2_aggregate_function_size_get_bind_data,
