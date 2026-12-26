@@ -986,14 +986,15 @@ TEST_CASE("Stable C++API: virtual catalog refuses DML on tables with constraints
 		const char *error;
 	};
 	const Refused statements[] = {
-	    {"INSERT INTO v.main.t VALUES (1)", "INSERT is not supported in vconstrained databases"},
-	    {"DELETE FROM v.main.t", "DELETE is not supported in vconstrained databases"},
-	    {"DELETE FROM v.main.t WHERE value = 1", "DELETE is not supported in vconstrained databases"},
-	    {"UPDATE v.main.t SET value = 2", "UPDATE is not supported in vconstrained databases"},
-	    {"TRUNCATE v.main.t", "DELETE is not supported in vconstrained databases"},
+	    {"INSERT INTO v.main.t VALUES (1)", "Inserting rows is not supported in this database"},
+	    {"DELETE FROM v.main.t", "DELETE is not supported for the table \"t\", which has no row identity"},
+	    {"DELETE FROM v.main.t WHERE value = 1",
+	     "DELETE is not supported for the table \"t\", which has no row identity"},
+	    {"UPDATE v.main.t SET value = 2", "UPDATE is not supported for the table \"t\", which has no row identity"},
+	    {"TRUNCATE v.main.t", "DELETE is not supported for the table \"t\", which has no row identity"},
 	    {"MERGE INTO v.main.t USING (SELECT 1 AS id) s ON value = id WHEN MATCHED THEN DELETE "
 	     "WHEN NOT MATCHED THEN INSERT VALUES (id)",
-	     "MERGE INTO is not supported in vconstrained databases"},
+	     "is not supported for the table \"t\", which has no row identity"},
 	    {"CREATE INDEX idx ON v.main.t (value)", "Creating indexes is not supported in vconstrained databases"}};
 	for (auto constraint : constraints) {
 		conn.Execute(std::string("ATTACH 'x' AS v (TYPE vconstrained, constraint '") + constraint + "')").Drain();
@@ -1261,14 +1262,14 @@ TEST_CASE("Stable C++API: virtual catalog CHECKs bind where they are used, not w
 	conn.Execute("CREATE MACRO positive(x) AS x > 0").Drain();
 	conn.Execute("ATTACH 'x' AS mem (TYPE vmem, check 'CHECK (positive(value))')").Drain();
 	REQUIRE_THROWS_WITH(conn.Execute("INSERT INTO mem.main.checked VALUES (1)").Drain(),
-	                    Catch::Matchers::Contains("INSERT is not supported in vmem databases"));
+	                    Catch::Matchers::Contains("Inserting rows is not supported in this database"));
 	conn.Execute("DROP MACRO positive").Drain();
 	REQUIRE_THROWS_WITH(conn.Execute("INSERT INTO mem.main.checked VALUES (1)").Drain(),
 	                    Catch::Matchers::Contains("positive does not exist"));
 	REQUIRE(QueryBigint(conn, "SELECT sum(value)::BIGINT FROM mem.main.checked") == 33);
 	conn.Execute("CREATE MACRO positive(x) AS x > 0").Drain();
 	REQUIRE_THROWS_WITH(conn.Execute("INSERT INTO mem.main.checked VALUES (1)").Drain(),
-	                    Catch::Matchers::Contains("INSERT is not supported in vmem databases"));
+	                    Catch::Matchers::Contains("Inserting rows is not supported in this database"));
 }
 
 TEST_CASE("Stable C++API: virtual catalog constraints are refused as CREATE TABLE refuses them",
