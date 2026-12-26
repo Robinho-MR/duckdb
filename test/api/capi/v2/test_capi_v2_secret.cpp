@@ -750,4 +750,22 @@ TEST_CASE("V2 secret: a persistent secret of an API-defined type survives a rest
 	REQUIRE(RunSql(fx.conn, "DROP PERSISTENT SECRET kept") == DUCKDB_V2_ERROR_NONE);
 }
 
+TEST_CASE("V2 secret: a secret storage handle is built and destroyed", "[capi_v2][secret]") {
+	EnvFixture fx;
+	duckdb_v2_secret_storage_handle storage = nullptr;
+	REQUIRE(duckdb_v2_secret_storage_create(nullptr, &storage, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_secret_storage_create(fx.factory, &storage, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(storage != nullptr);
+	REQUIRE(duckdb_v2_secret_storage_set_name(storage, "s", 1, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_secret_storage_set_name(storage, nullptr, 1, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_secret_storage_set_tie_break_offset(storage, 150, nullptr) == DUCKDB_V2_ERROR_NONE);
+	REQUIRE(duckdb_v2_secret_storage_set_lookup_callback(nullptr, nullptr, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_secret_storage_set_user_data(storage, nullptr, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	REQUIRE(duckdb_v2_extension_register_secret_storage(nullptr, storage, nullptr) == DUCKDB_V2_ERROR_INPUT_INVALID);
+	duckdb_v2_secret_storage_destroy(&storage);
+	REQUIRE(storage == nullptr);
+	duckdb_v2_secret_storage_destroy(&storage);
+	duckdb_v2_secret_storage_destroy(nullptr);
+}
+
 } // namespace test_capi_v2

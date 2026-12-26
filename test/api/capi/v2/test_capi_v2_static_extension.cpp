@@ -3,8 +3,12 @@
 
 #include "duckdb/main/database.hpp"
 
+#include <string>
+
 //! Defined by test/api/capi/v2/static_extension/cpp_api_static_demo.cpp, built as a static V2 C API extension.
 extern "C" void cpp_api_static_demo_init_c_api_v2(struct duckdb_v2_extension_input *input);
+//! What registering a second storage under the tie-break offset of the first threw, in the demo.
+extern std::string cpp_api_static_demo_storage_offset_error;
 
 using namespace duckdb;
 
@@ -69,4 +73,62 @@ TEST_CASE("Test loading a statically linked V2 C API extension", "[capi_v2]") {
 
 	// Loading it a second time is a no-op rather than an error
 	db.LoadStaticCAPIExtensionV2("cpp_api_static_demo", cpp_api_static_demo_init_c_api_v2);
+}
+
+TEST_CASE("Test the secret storage of a statically linked V2 C API extension", "[capi_v2]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	db.LoadStaticCAPIExtensionV2("cpp_api_static_demo", cpp_api_static_demo_init_c_api_v2);
+	auto require_error = [&](const string &sql, const string &expected) {
+		auto result = con.Query(sql);
+		REQUIRE(result->HasError());
+		INFO(result->GetError());
+		REQUIRE(StringUtil::Contains(result->GetError(), expected));
+	};
+
+	// the storage was given the lowest free tie-break offset, so a second storage asking for it was refused
+	REQUIRE(StringUtil::Contains(cpp_api_static_demo_storage_offset_error, "tie break score collides"));
+
+	REQUIRE_NO_FAIL(con.Query("CREATE SECRET t1 IN cpp_demo_store (TYPE cpp_demo_token, TOKEN 'abc', "
+	                          "SCOPE 'demo://a')"));
+	REQUIRE_NO_FAIL(con.Query("CREATE SECRET t2 (TYPE cpp_demo_token, TOKEN 'def', SCOPE 'demo://a/b')"));
+
+	auto listed = con.Query("SELECT name, provider, persistent, storage FROM duckdb_secrets() ORDER BY name");
+	REQUIRE(CHECK_COLUMN(listed, 0, {"t1", "t2"}));
+	REQUIRE(CHECK_COLUMN(listed, 1, {"config", "config"}));
+	REQUIRE(CHECK_COLUMN(listed, 2, {false, false}));
+	REQUIRE(CHECK_COLUMN(listed, 3, {"cpp_demo_store", "memory"}));
+	// the storage saw the secret and its context, and the token stays redacted
+	auto stamped = con.Query("SELECT secret_string LIKE '%stored_persist_type=temporary%', secret_string LIKE "
+	                         "'%stored_with_context=true%', secret_string LIKE '%token=redacted%' FROM "
+	                         "duckdb_secrets() WHERE name = 't1'");
+	REQUIRE(CHECK_COLUMN(stamped, 0, {true}));
+	REQUIRE(CHECK_COLUMN(stamped, 1, {true}));
+	REQUIRE(CHECK_COLUMN(stamped, 2, {true}));
+
+	// lookups pick the best scope across the storages
+	auto best = con.Query("SELECT name, storage FROM which_secret('demo://a/b/c', 'cpp_demo_token')");
+	REQUIRE(CHECK_COLUMN(best, 0, {"t2"}));
+	auto scoped = con.Query("SELECT name, storage FROM which_secret('demo://a/x', 'cpp_demo_token')");
+	REQUIRE(CHECK_COLUMN(scoped, 0, {"t1"}));
+	REQUIRE(CHECK_COLUMN(scoped, 1, {"cpp_demo_store"}));
+
+	// the storage is temporary, and decides on conflicts itself
+	require_error("CREATE PERSISTENT SECRET t3 IN cpp_demo_store (TYPE cpp_demo_token, TOKEN 'x')",
+	              "temporary secret storage");
+	require_error("CREATE SECRET t1 IN cpp_demo_store (TYPE cpp_demo_token, TOKEN 'x')",
+	              "cpp_demo_store already holds t1");
+	REQUIRE_NO_FAIL(con.Query("CREATE SECRET IF NOT EXISTS t1 IN cpp_demo_store (TYPE cpp_demo_token, TOKEN 'x')"));
+	auto kept = con.Query("SELECT scope FROM duckdb_secrets() WHERE name = 't1'");
+	REQUIRE(CHECK_COLUMN(kept, 0, {Value::LIST({Value("demo://a")})}));
+	REQUIRE_NO_FAIL(
+	    con.Query("CREATE OR REPLACE SECRET t1 IN cpp_demo_store (TYPE cpp_demo_token, TOKEN 'x', SCOPE 'demo://z')"));
+	auto replaced = con.Query("SELECT scope FROM duckdb_secrets() WHERE name = 't1'");
+	REQUIRE(CHECK_COLUMN(replaced, 0, {Value::LIST({Value("demo://z")})}));
+
+	REQUIRE_NO_FAIL(con.Query("DROP SECRET t1 FROM cpp_demo_store"));
+	require_error("DROP SECRET t1 FROM cpp_demo_store", "t1");
+	REQUIRE_NO_FAIL(con.Query("DROP SECRET IF EXISTS t1 FROM cpp_demo_store"));
+	auto remaining = con.Query("SELECT name FROM duckdb_secrets()");
+	REQUIRE(CHECK_COLUMN(remaining, 0, {"t2"}));
 }

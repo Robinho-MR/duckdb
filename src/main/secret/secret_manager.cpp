@@ -83,6 +83,24 @@ void SecretManager::LoadSecretStorage(unique_ptr<SecretStorage> storage) {
 	return LoadSecretStorageInternal(std::move(storage));
 }
 
+void SecretManager::LoadSecretStorage(const std::function<unique_ptr<SecretStorage>(int64_t)> &create,
+                                      int64_t min_offset) {
+	lock_guard<mutex> lck(manager_lock);
+	auto offset = min_offset;
+	bool taken = true;
+	while (taken) {
+		taken = false;
+		for (const auto &storage_ptr : secret_storages) {
+			if (storage_ptr.second->tie_break_offset == offset) {
+				taken = true;
+				offset++;
+				break;
+			}
+		}
+	}
+	LoadSecretStorageInternal(create(offset));
+}
+
 void SecretManager::LoadSecretStorageInternal(unique_ptr<SecretStorage> storage) {
 	if (StringUtil::CIEquals(storage->GetName(), TRANSACTION_STORAGE_NAME)) {
 		throw InvalidConfigurationException("Secret Storage name '%s' is reserved!", storage->GetName());
