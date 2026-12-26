@@ -406,6 +406,10 @@ public:
 	virtual bool SupportsMultipleDMLCTEs() const {
 		return false;
 	}
+	//! Whether the tables of the catalog take INSERT ... OVERWRITE
+	virtual bool SupportsInsertOverwrite() const {
+		return false;
+	}
 	virtual bool IsEncrypted() const {
 		return false;
 	}

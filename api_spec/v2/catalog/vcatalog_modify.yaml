@@ -818,6 +818,127 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  vcatalog_table_modify_begin_is_overwrite:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-26"]
+    description: |
+      Retrieves whether the insert is an `INSERT ... OVERWRITE`, whose rows replace rows of the table, see
+      `[[vcatalog_set_insert_overwrite]]`. The plan callback sees the same clause, which a prepared statement reuses
+      unless a parameter makes it plan again.
+    parameters:
+      info:
+        type: vcatalog_table_modify_begin_info
+        description: The info handle.
+      is_overwrite:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the insert is an `INSERT ... OVERWRITE`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_begin_get_overwrite_entry_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-26"]
+    description: |
+      Retrieves the number of entries of the PARTITION clause of an `INSERT ... OVERWRITE`: 0 without one, and for any
+      other statement.
+    parameters:
+      info:
+        type: vcatalog_table_modify_begin_info
+        description: The info handle.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of entries.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_begin_get_overwrite_entry:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-26"]
+    description: |
+      Retrieves an entry of the PARTITION clause of an `INSERT ... OVERWRITE`, in the order of the clause: the name as
+      written, the column of the table it names, if any, and whether it gives a value. Refuse a name that is no column
+      of the table with an error, or the statement fails after the plan callback. Fails if the index is out of bounds.
+      The name is borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_table_modify_begin_info
+        description: The info handle.
+      index:
+        type: idx
+        description: The index of the entry, in `[0, count)`.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      is_column:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the name is a column of the table.
+      column:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the index of the column, as `[[vcatalog_table_builder_add_column]]` numbers them. 0 when
+          `*is_column` is false.
+      has_value:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the entry gives a value, see
+          `[[vcatalog_table_modify_begin_get_overwrite_value]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_begin_get_overwrite_value:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-26"]
+    description: |
+      Retrieves the value an entry of the PARTITION clause gives, in the type DuckDB bound it in, before the cast to the
+      type of the column: `PARTITION (p = '1.5')` gives a VARCHAR. A parameter gives the value of the execution, and
+      makes each execution plan again. Fails if the index is out of bounds or the entry gives no value.
+    parameters:
+      info:
+        type: vcatalog_table_modify_begin_info
+        description: The info handle.
+      index:
+        type: idx
+        description: The index of the entry, in `[0, count)`.
+      value:
+        type: value
+        indirection: 1
+        kind: OUT
+        description: Receives the value. Owned by the caller; destroy via `[[value_destroy]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   vcatalog_table_modify_begin_get_column_count:
     lifecycle:
       - ["unstable", "v2.1.0", "2026-12-17"]
@@ -1495,6 +1616,126 @@ functions:
         indirection: 1
         kind: OUT
         description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_plan_is_overwrite:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-26"]
+    description: |
+      Retrieves whether the insert is an `INSERT ... OVERWRITE`, whose rows replace rows of the table, see
+      `[[vcatalog_set_insert_overwrite]]`. Plain `EXPLAIN` runs the plan callback too, so an error it raises for the
+      clause shows there as well.
+    parameters:
+      info:
+        type: vcatalog_table_modify_plan_info
+        description: The info handle.
+      is_overwrite:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the insert is an `INSERT ... OVERWRITE`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_plan_get_overwrite_entry_count:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-26"]
+    description: |
+      Retrieves the number of entries of the PARTITION clause of an `INSERT ... OVERWRITE`: 0 without one, and for any
+      other statement.
+    parameters:
+      info:
+        type: vcatalog_table_modify_plan_info
+        description: The info handle.
+      count:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the number of entries.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_plan_get_overwrite_entry:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-26"]
+    description: |
+      Retrieves an entry of the PARTITION clause of an `INSERT ... OVERWRITE`, in the order of the clause: the name as
+      written, the column of the table it names, if any, and whether it gives a value. Refuse a name that is no column
+      of the table with an error, or the statement fails after the plan callback. Fails if the index is out of bounds.
+      The name is borrowed and valid only for the duration of the callback.
+    parameters:
+      info:
+        type: vcatalog_table_modify_plan_info
+        description: The info handle.
+      index:
+        type: idx
+        description: The index of the entry, in `[0, count)`.
+      name:
+        type: char
+        indirection: 2
+        const: true
+        kind: OUT_BORROW
+        description: Receives a borrowed pointer to the name. Valid only for the duration of the callback.
+      name_length:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+      is_column:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the name is a column of the table.
+      column:
+        type: idx
+        indirection: 1
+        kind: OUT
+        description: Receives the index of the column, as `[[vcatalog_table_builder_add_column]]` numbers them. 0 when
+          `*is_column` is false.
+      has_value:
+        type: bool
+        indirection: 1
+        kind: OUT
+        description: Receives whether the entry gives a value, see `[[vcatalog_table_modify_plan_get_overwrite_value]]`.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
+  vcatalog_table_modify_plan_get_overwrite_value:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-26"]
+    description: |
+      Retrieves the value an entry of the PARTITION clause gives, in the type DuckDB bound it in, before the cast to the
+      type of the column: `PARTITION (p = '1.5')` gives a VARCHAR. A parameter gives the value of the execution, and
+      makes each execution plan again. Fails if the index is out of bounds or the entry gives no value.
+    parameters:
+      info:
+        type: vcatalog_table_modify_plan_info
+        description: The info handle.
+      index:
+        type: idx
+        description: The index of the entry, in `[0, count)`.
+      value:
+        type: value
+        indirection: 1
+        kind: OUT
+        description: Receives the value. Owned by the caller; destroy via `[[value_destroy]]`.
       err:
         type: error_info
         indirection: 1

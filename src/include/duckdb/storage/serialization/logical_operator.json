@@ -896,11 +896,48 @@
         "type": "bool",
         "default": "false",
         "property": "on_conflict_info.update_is_del_and_insert"
+      },
+      {
+        "id": 219,
+        "name": "is_overwrite",
+        "type": "bool",
+        "default": "false"
+      },
+      {
+        "id": 220,
+        "name": "overwrite_entries",
+        "type": "vector<BoundInsertOverwriteEntry>"
       }
     ],
     "constructor": [
       "$ClientContext",
       "table_info"
+    ]
+  },
+  {
+    "class": "BoundInsertOverwriteEntry",
+    "pointer_type": "none",
+    "members": [
+      {
+        "id": 100,
+        "name": "name",
+        "type": "Identifier"
+      },
+      {
+        "id": 101,
+        "name": "column",
+        "type": "LogicalIndex"
+      },
+      {
+        "id": 102,
+        "name": "has_value",
+        "type": "bool"
+      },
+      {
+        "id": 103,
+        "name": "value",
+        "type": "Value"
+      }
     ]
   },
   {

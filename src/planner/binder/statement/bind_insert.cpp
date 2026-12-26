@@ -42,6 +42,7 @@
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/expression/lambda_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/planner/expression_binder/constant_binder.hpp"
 
 namespace duckdb {
 
@@ -767,6 +768,138 @@ unique_ptr<MergeIntoStatement> Binder::GenerateMergeInto(InsertQueryNode &node, 
 	return merge_into;
 }
 
+//! Throws if INSERT ... OVERWRITE is combined with a clause it does not take, or the table does not take it
+static void CheckInsertOverwrite(const InsertQueryNode &node, TableCatalogEntry &table) {
+	if (node.default_values) {
+		throw BinderException("INSERT OVERWRITE cannot be combined with DEFAULT VALUES");
+	}
+	if (node.on_conflict_info) {
+		throw BinderException("INSERT OVERWRITE cannot be combined with ON CONFLICT, OR REPLACE or OR IGNORE");
+	}
+	if (!node.returning_list.empty()) {
+		throw BinderException("INSERT OVERWRITE cannot be combined with RETURNING");
+	}
+	for (auto &cte : node.cte_map.map) {
+		switch (cte.second->query_node->type) {
+		case QueryNodeType::INSERT_QUERY_NODE:
+		case QueryNodeType::UPDATE_QUERY_NODE:
+		case QueryNodeType::DELETE_QUERY_NODE:
+		case QueryNodeType::MERGE_QUERY_NODE:
+		case QueryNodeType::COPY_QUERY_NODE:
+			// the statement would have two effects in no defined order
+			throw BinderException("INSERT OVERWRITE cannot be combined with a data-modifying statement in its WITH "
+			                      "clause");
+		default:
+			break;
+		}
+	}
+	if (!table.catalog.SupportsInsertOverwrite()) {
+		throw BinderException("INSERT OVERWRITE is not supported for tables in a %s catalog",
+		                      table.catalog.GetCatalogType());
+	}
+}
+
+//! Binds the PARTITION clause of INSERT ... OVERWRITE. The static values are added to the rows the statement
+//! inserts, and the columns they fill are left out of the mapping of the source columns. With BY NAME they are
+//! returned in `by_name_values`, to be added once the source is bound.
+static void BindInsertOverwrite(Binder &binder, ClientContext &context, InsertQueryNode &node, TableCatalogEntry &table,
+                                LogicalInsert &insert, vector<pair<Identifier, Value>> &by_name_values) {
+	auto &overwrite = *node.overwrite;
+	D_ASSERT(overwrite.partition_columns.size() == overwrite.partition_values.size());
+	insert.is_overwrite = true;
+	vector<Identifier> static_columns;
+	vector<Value> static_values;
+	for (idx_t i = 0; i < overwrite.partition_columns.size(); i++) {
+		BoundInsertOverwriteEntry entry;
+		entry.name = overwrite.partition_columns[i];
+		auto column_name = entry.name;
+		auto column = table.GetColumnIndex(column_name, true);
+		if (column.IsValid() && column.index != COLUMN_IDENTIFIER_ROW_ID) {
+			entry.column = column;
+		}
+		auto &value = overwrite.partition_values[i];
+		if (value) {
+			ConstantBinder value_binder(binder, context, "PARTITION values");
+			auto bound = value_binder.Bind(*value);
+			if (bound->HasParameter()) {
+				// the value reaches the catalog at plan time, so each execution plans again
+				binder.SetAlwaysRequireRebind();
+			}
+			if (!bound->IsFoldable()) {
+				throw BinderException("PARTITION value %s of column \"%s\" is not a constant", value->ToString(),
+				                      entry.name.GetIdentifierName());
+			}
+			entry.has_value = true;
+			entry.value = ExpressionExecutor::EvaluateScalar(context, *bound, true);
+			if (entry.column.IsValid()) {
+				// refused before the rows would fail the cast, so that the error names the PARTITION value
+				auto &target = table.GetColumn(entry.column);
+				string error;
+				if (!entry.value.DefaultTryCastAs(target.Type(), &error)) {
+					throw BinderException("PARTITION value %s cannot be used for column \"%s\" of type %s: %s",
+					                      entry.value.ToSQLString(), target.Name().GetIdentifierName(),
+					                      target.Type().ToString(), error);
+				}
+				static_columns.push_back(column_name);
+				static_values.push_back(entry.value);
+			}
+		}
+		insert.overwrite_entries.push_back(std::move(entry));
+	}
+	if (static_columns.empty()) {
+		return;
+	}
+	if (node.column_order == InsertColumnOrder::INSERT_BY_POSITION) {
+		identifier_set_t static_set(static_columns.begin(), static_columns.end());
+		if (node.columns.empty()) {
+			// the source supplies the other columns, in table order
+			for (auto &col : table.GetColumns().Physical()) {
+				if (static_set.find(col.Name()) == static_set.end() &&
+				    table.GetColumnValueSource(col.Logical()) != ColumnValueSource::REMOTE_GENERATED) {
+					node.columns.push_back(col.Name());
+				}
+			}
+		} else {
+			for (auto &column : node.columns) {
+				if (static_set.find(column) != static_set.end()) {
+					throw BinderException("Static partition column \"%s\" is also specified in the column list",
+					                      column.GetIdentifierName());
+				}
+			}
+		}
+		for (auto &column : static_columns) {
+			node.columns.push_back(column);
+		}
+	}
+	auto values_list = node.GetValuesList();
+	if (values_list) {
+		for (auto &row : values_list->values) {
+			for (auto &value : static_values) {
+				row.push_back(ConstantExpression::FromValue(value));
+			}
+		}
+		return;
+	}
+	if (node.column_order == InsertColumnOrder::INSERT_BY_NAME) {
+		// a subquery around the source would rename duplicate names, which INSERT BY NAME refuses
+		for (idx_t i = 0; i < static_columns.size(); i++) {
+			by_name_values.emplace_back(static_columns[i], static_values[i]);
+		}
+		return;
+	}
+	// SELECT *, <static values> FROM (<source>)
+	auto wrapper = make_uniq<SelectNode>();
+	wrapper->select_list.push_back(make_uniq<StarExpression>());
+	for (idx_t i = 0; i < static_columns.size(); i++) {
+		auto value = ConstantExpression::FromValue(static_values[i]);
+		value->SetAlias(static_columns[i]);
+		wrapper->select_list.push_back(std::move(value));
+	}
+	wrapper->from_table = make_uniq<SubqueryRef>(std::move(node.select_statement));
+	node.select_statement = make_uniq<SelectStatement>();
+	node.select_statement->node = std::move(wrapper);
+}
+
 BoundStatement Binder::Bind(InsertStatement &stmt) {
 	return Bind(*stmt.node);
 }
@@ -784,6 +917,9 @@ BoundStatement Binder::BindNode(InsertQueryNode &node) {
 		                       TableCatalogEntry::Name);
 	}
 	auto &table = table_entry.Cast<TableCatalogEntry>();
+	if (node.overwrite) {
+		CheckInsertOverwrite(node, table);
+	}
 
 	if (auto expanded = TryExpandTriggers(node, table, TriggerEventType::INSERT_EVENT)) {
 		return std::move(*expanded);
@@ -812,6 +948,11 @@ BoundStatement Binder::BindNode(InsertQueryNode &node) {
 
 	auto insert = make_uniq<LogicalInsert>(table, GenerateTableIndex());
 
+	// the static values of an OVERWRITE change the source, so they are bound first
+	vector<pair<Identifier, Value>> by_name_values;
+	if (node.overwrite) {
+		BindInsertOverwrite(*this, context, node, table, *insert, by_name_values);
+	}
 	auto values_list = node.GetValuesList();
 
 	// bind the root select node (if any)
@@ -823,6 +964,26 @@ BoundStatement Binder::BindNode(InsertQueryNode &node) {
 		root_select = select_binder->Bind(*node.select_statement);
 		MoveCorrelatedExpressions(*select_binder);
 
+		if (!by_name_values.empty()) {
+			// the static values of an OVERWRITE follow the columns of the source
+			auto bindings = root_select.plan->GetColumnBindings();
+			if (bindings.size() != root_select.types.size()) {
+				throw InternalException("INSERT OVERWRITE BY NAME: the source plan has %d columns for %d names",
+				                        bindings.size(), root_select.types.size());
+			}
+			vector<unique_ptr<Expression>> expressions;
+			for (idx_t i = 0; i < bindings.size(); i++) {
+				expressions.push_back(make_uniq<BoundColumnRefExpression>(root_select.types[i], bindings[i]));
+			}
+			for (auto &entry : by_name_values) {
+				root_select.names.push_back(entry.first);
+				root_select.types.push_back(entry.second.type());
+				expressions.push_back(make_uniq<BoundConstantExpression>(entry.second));
+			}
+			auto projection = make_uniq<LogicalProjection>(GenerateTableIndex(), std::move(expressions));
+			projection->AddChild(std::move(root_select.plan));
+			root_select.plan = std::move(projection);
+		}
 		node.columns = root_select.names;
 	}
 

@@ -69,6 +69,24 @@
     ]
   },
   {
+    "class": "InsertOverwriteInfo",
+    "includes": [
+      "duckdb/parser/query_node/insert_query_node.hpp"
+    ],
+    "members": [
+      {
+        "id": 100,
+        "name": "partition_columns",
+        "type": "vector<Identifier>"
+      },
+      {
+        "id": 101,
+        "name": "partition_values",
+        "type": "vector<ParsedExpression*>"
+      }
+    ]
+  },
+  {
     "class": "MergeIntoAction",
     "includes": [
       "duckdb/parser/statement/merge_into_statement.hpp"

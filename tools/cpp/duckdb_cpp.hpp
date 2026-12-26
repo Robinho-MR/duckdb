@@ -9599,6 +9599,16 @@ class ModifyPlanInput;
 class VirtualScanFunction;
 class VirtualCatalog;
 
+/// An entry of the PARTITION clause of `INSERT ... OVERWRITE`, see `VirtualCatalog::SetInsertOverwrite`.
+struct OverwriteEntry {
+	/// The name as written.
+	std::string name;
+	/// The column of the table the name refers to; none when it names no column.
+	std::optional<idx_t> column;
+	/// The value of a static entry, in the type DuckDB bound it in; none for an entry that only names a column.
+	std::optional<Value> value;
+};
+
 /// What a create statement does when an entry of that name exists, see `VirtualCatalogCreateInput::GetOnConflict`. The
 /// names stay clear of the `<windows.h>` macros.
 enum class CreateOnConflict : uint8_t {
@@ -9791,6 +9801,11 @@ public:
 	/// Off by default, in which case DuckDB refuses the clause. When on, `FindSchema` and `FindTable` receive it, and
 	/// hand out the entry of the version it resolves to: a table at another version is another object.
 	auto SetTimeTravel(bool supported) & -> VirtualCatalog &;
+	/// Sets whether the tables take `INSERT INTO t OVERWRITE [PARTITION (c [= value], ...)] ...`. Off by default, in
+	/// which case DuckDB refuses the clause. When on, `ModifyPlanInput` and `ModifyBeginInput` report the clause with
+	/// `IsOverwrite` and `GetOverwriteEntries`; a static column takes its value in every row, and the query supplies
+	/// the other columns. Which rows the insert replaces is up to the implementation.
+	auto SetInsertOverwrite(bool supported) & -> VirtualCatalog &;
 	/// Sets whether schemas can hold schemas, as in `CREATE SCHEMA v.s1.s2` and `FROM s1.s2.t`. Off by default, in
 	/// which case DuckDB refuses nested schema paths. When on, a schema built with a parent is nested in it,
 	/// `FindSchema` and `CreateSchema` receive the schema the name is resolved or created in, and `ListSchemas` adds
@@ -10841,6 +10856,10 @@ public:
 		/// Whether the statement returns the rows it changes (`RETURNING`): `Sink` then reports them with
 		/// `SinkInput::GetReturningChunk`.
 		auto IsReturning() const -> bool;
+		/// Whether the insert is an `INSERT ... OVERWRITE`, see `VirtualCatalog::SetInsertOverwrite`.
+		auto IsOverwrite() const -> bool;
+		/// The entries of the PARTITION clause of an `INSERT ... OVERWRITE`, in their order; empty without one.
+		auto GetOverwriteEntries() const -> std::vector<OverwriteEntry>;
 		/// Sets on how many threads at most the modification runs, which defaults to 1. With more than one, `Sink`
 		/// runs concurrently on several threads, each with the local state `VirtualTableModification::InitLocal`
 		/// made for it. The engine may use fewer threads, e.g. one for an ordered insert without batch indexes.
@@ -11050,6 +11069,12 @@ public:
 	/// The name of the table the rows are inserted into: the one `CREATE TABLE ... AS` creates, or the table of an
 	/// insert. Borrowed, valid only for the call.
 	auto GetTableName() const -> std::string_view;
+	/// Whether the insert is an `INSERT ... OVERWRITE`, see `VirtualCatalog::SetInsertOverwrite`. An error thrown for
+	/// its PARTITION clause here shows under plain `EXPLAIN` as well.
+	auto IsOverwrite() const -> bool;
+	/// The entries of the PARTITION clause of an `INSERT ... OVERWRITE`, in their order; empty without one. Throw for
+	/// an entry the table does not take: one without a column fails the statement otherwise.
+	auto GetOverwriteEntries() const -> std::vector<OverwriteEntry>;
 
 private:
 	ModifyPlanInput(void *info, void *transaction, void *context);

@@ -2965,6 +2965,28 @@ typedef struct {
 	(duckdb_v2_vcatalog_table_scan_bind_info_handle info, bool enabled, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_context_get_query_id)
 	(duckdb_v2_context_handle ctx, idx_t *query_id, bool *present, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_set_insert_overwrite)
+	(duckdb_v2_vcatalog_handle vcatalog, bool supported, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_begin_get_overwrite_entry)
+	(duckdb_v2_vcatalog_table_modify_begin_info_handle info, idx_t index, const char **name, idx_t *name_length,
+	 bool *is_column, idx_t *column, bool *has_value, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_begin_get_overwrite_entry_count)
+	(duckdb_v2_vcatalog_table_modify_begin_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_begin_get_overwrite_value)
+	(duckdb_v2_vcatalog_table_modify_begin_info_handle info, idx_t index, duckdb_v2_value_handle *value,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_begin_is_overwrite)
+	(duckdb_v2_vcatalog_table_modify_begin_info_handle info, bool *is_overwrite, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_plan_get_overwrite_entry)
+	(duckdb_v2_vcatalog_table_modify_plan_info_handle info, idx_t index, const char **name, idx_t *name_length,
+	 bool *is_column, idx_t *column, bool *has_value, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_plan_get_overwrite_entry_count)
+	(duckdb_v2_vcatalog_table_modify_plan_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_plan_get_overwrite_value)
+	(duckdb_v2_vcatalog_table_modify_plan_info_handle info, idx_t index, duckdb_v2_value_handle *value,
+	 duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_table_modify_plan_is_overwrite)
+	(duckdb_v2_vcatalog_table_modify_plan_info_handle info, bool *is_overwrite, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_view_create_get_column_count)
 	(duckdb_v2_vcatalog_view_create_info_handle info, idx_t *count, duckdb_v2_error_info_handle *err);
 	DUCKDB_V2_ERROR(*duckdb_v2_vcatalog_view_create_get_column_name)
@@ -6751,6 +6773,41 @@ typedef struct {
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_context_get_query_id duckdb_ext_api.duckdb_v2_context_get_query_id
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_set_insert_overwrite duckdb_ext_api.duckdb_v2_vcatalog_set_insert_overwrite
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_begin_get_overwrite_entry                                                      \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_begin_get_overwrite_entry
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_begin_get_overwrite_entry_count                                                \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_begin_get_overwrite_entry_count
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_begin_get_overwrite_value                                                      \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_begin_get_overwrite_value
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_begin_is_overwrite                                                             \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_begin_is_overwrite
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_plan_get_overwrite_entry                                                       \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_plan_get_overwrite_entry
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_plan_get_overwrite_entry_count                                                 \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_plan_get_overwrite_entry_count
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_plan_get_overwrite_value                                                       \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_plan_get_overwrite_value
+#endif
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+#define duckdb_v2_vcatalog_table_modify_plan_is_overwrite                                                              \
+	duckdb_ext_api.duckdb_v2_vcatalog_table_modify_plan_is_overwrite
 #endif
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 #define duckdb_v2_vcatalog_view_create_get_column_count duckdb_ext_api.duckdb_v2_vcatalog_view_create_get_column_count
