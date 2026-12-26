@@ -800,9 +800,10 @@ static void CheckInsertOverwrite(const InsertQueryNode &node, TableCatalogEntry 
 }
 
 //! Binds the PARTITION clause of INSERT ... OVERWRITE. The static values are added to the rows the statement
-//! inserts, and the columns they fill are left out of the mapping of the source columns.
+//! inserts, and the columns they fill are left out of the mapping of the source columns. With BY NAME they are
+//! returned in `by_name_values`, to be added once the source is bound.
 static void BindInsertOverwrite(Binder &binder, ClientContext &context, InsertQueryNode &node, TableCatalogEntry &table,
-                                LogicalInsert &insert) {
+                                LogicalInsert &insert, vector<pair<Identifier, Value>> &by_name_values) {
 	auto &overwrite = *node.overwrite;
 	D_ASSERT(overwrite.partition_columns.size() == overwrite.partition_values.size());
 	insert.is_overwrite = true;
@@ -880,16 +881,11 @@ static void BindInsertOverwrite(Binder &binder, ClientContext &context, InsertQu
 		return;
 	}
 	if (node.column_order == InsertColumnOrder::INSERT_BY_NAME) {
-		// the subquery below renames duplicate source names, which INSERT BY NAME refuses
-		auto names_binder = Binder::CreateBinder(context, &binder);
-		auto source = node.select_statement->Copy();
-		auto source_names = names_binder->Bind(*source).names;
-		identifier_set_t seen;
-		for (auto &name : source_names) {
-			if (!seen.insert(name).second) {
-				throw BinderException("Duplicate column name %s in INSERT", name);
-			}
+		// a subquery around the source would rename duplicate names, which INSERT BY NAME refuses
+		for (idx_t i = 0; i < static_columns.size(); i++) {
+			by_name_values.emplace_back(static_columns[i], static_values[i]);
 		}
+		return;
 	}
 	// SELECT *, <static values> FROM (<source>)
 	auto wrapper = make_uniq<SelectNode>();
@@ -953,8 +949,9 @@ BoundStatement Binder::BindNode(InsertQueryNode &node) {
 	auto insert = make_uniq<LogicalInsert>(table, GenerateTableIndex());
 
 	// the static values of an OVERWRITE change the source, so they are bound first
+	vector<pair<Identifier, Value>> by_name_values;
 	if (node.overwrite) {
-		BindInsertOverwrite(*this, context, node, table, *insert);
+		BindInsertOverwrite(*this, context, node, table, *insert, by_name_values);
 	}
 	auto values_list = node.GetValuesList();
 
@@ -967,6 +964,26 @@ BoundStatement Binder::BindNode(InsertQueryNode &node) {
 		root_select = select_binder->Bind(*node.select_statement);
 		MoveCorrelatedExpressions(*select_binder);
 
+		if (!by_name_values.empty()) {
+			// the static values of an OVERWRITE follow the columns of the source
+			auto bindings = root_select.plan->GetColumnBindings();
+			if (bindings.size() != root_select.types.size()) {
+				throw InternalException("INSERT OVERWRITE BY NAME: the source plan has %d columns for %d names",
+				                        bindings.size(), root_select.types.size());
+			}
+			vector<unique_ptr<Expression>> expressions;
+			for (idx_t i = 0; i < bindings.size(); i++) {
+				expressions.push_back(make_uniq<BoundColumnRefExpression>(root_select.types[i], bindings[i]));
+			}
+			for (auto &entry : by_name_values) {
+				root_select.names.push_back(entry.first);
+				root_select.types.push_back(entry.second.type());
+				expressions.push_back(make_uniq<BoundConstantExpression>(entry.second));
+			}
+			auto projection = make_uniq<LogicalProjection>(GenerateTableIndex(), std::move(expressions));
+			projection->AddChild(std::move(root_select.plan));
+			root_select.plan = std::move(projection);
+		}
 		node.columns = root_select.names;
 	}
 
