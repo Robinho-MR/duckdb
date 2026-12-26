@@ -1275,6 +1275,9 @@ DUCKDB_V2_ERROR AddCreatedColumn(duckdb_v2_vcatalog_table_create_info_handle tab
 	const char *generated_sql = nullptr;
 	idx_t generated_sql_length = 0;
 	bool is_generated = false;
+	const char *compression = nullptr;
+	idx_t compression_length = 0;
+	bool has_compression = false;
 	auto rc = duckdb_v2_vcatalog_table_create_get_column_name(table_info, index, &name, &name_length, err);
 	if (rc == DUCKDB_V2_ERROR_NONE) {
 		rc = duckdb_v2_vcatalog_table_create_get_column_type(table_info, index, &type, err);
@@ -1289,6 +1292,10 @@ DUCKDB_V2_ERROR AddCreatedColumn(duckdb_v2_vcatalog_table_create_info_handle tab
 	if (rc == DUCKDB_V2_ERROR_NONE) {
 		rc = duckdb_v2_vcatalog_table_create_get_column_generated(table_info, index, &generated_sql,
 		                                                          &generated_sql_length, &is_generated, err);
+	}
+	if (rc == DUCKDB_V2_ERROR_NONE) {
+		rc = duckdb_v2_vcatalog_table_create_get_column_compression(table_info, index, &compression,
+		                                                            &compression_length, &has_compression, err);
 	}
 	if (rc == DUCKDB_V2_ERROR_NONE) {
 		rc = duckdb_v2_vcatalog_table_builder_add_column(builder, name, name_length, type, err);
@@ -1309,6 +1316,9 @@ DUCKDB_V2_ERROR AddCreatedColumn(duckdb_v2_vcatalog_table_create_info_handle tab
 		}
 		if (is_generated) {
 			description += " AS (" + std::string(generated_sql, generated_sql_length) + ")";
+		}
+		if (has_compression) {
+			description += " USING COMPRESSION " + std::string(compression, compression_length);
 		}
 	}
 	duckdb_v2_logical_type_destroy(&type);
@@ -2320,6 +2330,21 @@ TEST_CASE("V2 vcatalog: tables are created and dropped through their callbacks",
 		REQUIRE(Contains(recorder.last_table_create, "j INTEGER AS ((i + 1))"));
 		REQUIRE(Contains(recorder.last_table_create, "k INTEGER AS ((i * 2))"));
 		REQUIRE(recorder.table_creates == 2);
+	}
+	SECTION("a column reports its compression method") {
+		REQUIRE(RunSql(conn, "CREATE TABLE v.main.z (i INTEGER USING COMPRESSION rle, j INTEGER USING COMPRESSION "
+		                     "uncompressed, k VARCHAR)") == DUCKDB_V2_ERROR_NONE);
+		CAPTURE(recorder.last_table_create);
+		REQUIRE(Contains(recorder.last_table_create, "i INTEGER USING COMPRESSION rle"));
+		REQUIRE(Contains(recorder.last_table_create, "j INTEGER USING COMPRESSION uncompressed"));
+		REQUIRE(Contains(recorder.last_table_create, "k VARCHAR"));
+		REQUIRE_FALSE(Contains(recorder.last_table_create, "k VARCHAR USING"));
+		// A null info fails
+		const char *name = nullptr;
+		idx_t name_length = 0;
+		bool present = false;
+		REQUIRE(duckdb_v2_vcatalog_table_create_get_column_compression(nullptr, 0, &name, &name_length, &present,
+		                                                               nullptr) != DUCKDB_V2_ERROR_NONE);
 	}
 	SECTION("what the callbacks cannot be given") {
 		REQUIRE(Contains(ErrorText(conn, "CREATE TABLE v.main.a AS SELECT 42 AS i"), "not supported"));

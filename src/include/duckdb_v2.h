@@ -25916,6 +25916,32 @@ DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_create_get_column_generate
 
 #if DUCKDB_V2_API_ALLOW_UNSTABLE
 /*!
+ * Retrieves the compression method a column of the table being created is declared with (`USING COMPRESSION`), as the
+ * lower-case name of the method, e.g. `rle`, `bitpacking` or `uncompressed`; the names are those of `USING COMPRESSION`
+ * and of the `force_compression` setting. Fails if the index is out of bounds. A column declared without one has none:
+ * `present` then receives false and `name` is left untouched. DuckDB does not apply the method to a vcatalog table: a
+ * backing store that cannot honour it typically refuses the table. The name is borrowed and valid only for the duration
+ * of the callback.
+ *
+ * history:
+ * - unstable: v2.1.0
+ *
+ * @param info The table create info handle.
+ * @param index The index of the column.
+ * @param name Receives a borrowed pointer to the name of the method. Valid only for the duration of the callback.
+ * @param name_length Receives the length of `*name` in bytes. `*name` is not guaranteed to be null-terminated.
+ * @param present Receives whether the column is declared with a compression method.
+ * @param err Optional. On failure, receives an opaque info handle the caller must destroy via
+ * `duckdb_v2_error_info_destroy()`.
+ * @return DUCKDB_V2_ERROR
+ */
+DUCKDB_C_API DUCKDB_V2_ERROR duckdb_v2_vcatalog_table_create_get_column_compression(
+    duckdb_v2_vcatalog_table_create_info_handle info, idx_t index, const char **name, idx_t *name_length, bool *present,
+    duckdb_v2_error_info_handle *err);
+#endif
+
+#if DUCKDB_V2_API_ALLOW_UNSTABLE
+/*!
  * Retrieves the number of constraints of the table to create, other than the `NOT NULL` of its columns: its `PRIMARY
  * KEY`, `UNIQUE`, `CHECK` and `FOREIGN KEY` constraints, whether the statement declares them on a column or on the
  * table.

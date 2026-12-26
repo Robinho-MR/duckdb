@@ -36,6 +36,8 @@ struct StoreObserved {
 	bool returning = false;
 	//! The generated columns of the last table created, as "name: expression"
 	std::vector<std::string> generated;
+	//! The compression methods of the last table created, as "name: method"
+	std::vector<std::string> compressions;
 };
 StoreObserved store_observed;
 
@@ -390,6 +392,7 @@ public:
 		auto name = std::string(input.GetName());
 		auto stored = std::make_unique<StoreData>();
 		store_observed.generated.clear();
+		store_observed.compressions.clear();
 		for (idx_t i = 0; i < input.GetColumnCount(); i++) {
 			stored->columns.emplace_back(input.GetColumnName(i));
 			auto column_default = input.GetColumnDefault(i);
@@ -399,6 +402,9 @@ public:
 			                                        : VirtualTableInfo::ColumnValue::DUCKDB_DEFAULT);
 			if (generated) {
 				store_observed.generated.push_back(stored->columns.back() + ": " + std::string(*generated));
+			}
+			if (auto compression = input.GetColumnCompression(i)) {
+				store_observed.compressions.push_back(stored->columns.back() + ": " + std::string(*compression));
 			}
 		}
 		for (idx_t i = 0; i < input.GetConstraintCount(); i++) {
@@ -818,4 +824,11 @@ TEST_CASE("Stable C++API: virtual catalog columns the store fills in", "[cpp_api
 	REQUIRE(StoreQueryBigint(conn, "INSERT INTO store.gen VALUES (4)") == 1);
 	REQUIRE(store_observed.sunk_columns == std::vector<std::string> {"a"});
 	REQUIRE(StoreQueryBigint(conn, "SELECT b FROM store.gen") == 8);
+	REQUIRE(store_observed.compressions.empty());
+
+	// The compression method a column declares is handed out
+	conn.Execute("CREATE TABLE store.packed (a BIGINT USING COMPRESSION bitpacking, b VARCHAR, c VARCHAR USING "
+	             "COMPRESSION uncompressed)")
+	    .Drain();
+	REQUIRE(store_observed.compressions == std::vector<std::string> {"a: bitpacking", "c: uncompressed"});
 }
