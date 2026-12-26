@@ -2471,6 +2471,9 @@ typedef struct {
 	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_bind_set_frequency_expression)
 	(duckdb_v2_aggregate_function_bind_info_handle info, const char *expression, idx_t expression_length,
 	 const char *ordered_expression, idx_t ordered_expression_length, duckdb_v2_error_info_handle *err);
+	DUCKDB_V2_ERROR(*duckdb_v2_aggregate_function_finalize_get_factory)
+	(duckdb_v2_aggregate_function_finalize_info_handle info, duckdb_v2_factory_handle *out_factory,
+	 duckdb_v2_error_info_handle *err);
 } duckdb_ext_api_v2;
 
 //===--------------------------------------------------------------------===//
@@ -3561,6 +3564,7 @@ inline duckdb_ext_api_v2 CreateAPIv2(void) {
 	result.duckdb_v2_factory_create_template_type = duckdb_v2_factory_create_template_type;
 	result.duckdb_v2_aggregate_function_bind_set_frequency_expression =
 	    duckdb_v2_aggregate_function_bind_set_frequency_expression;
+	result.duckdb_v2_aggregate_function_finalize_get_factory = duckdb_v2_aggregate_function_finalize_get_factory;
 	return result;
 }
 

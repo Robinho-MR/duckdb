@@ -5530,6 +5530,12 @@ public:
 		/// `GetResultOffset() + i`.
 		auto GetResultOffset() const -> idx_t;
 
+		/// A factory to build result values with, e.g. nested or VARIANT values a state keeps encoded. It knows the
+		/// built-in types and casts and those registered on the database, not its catalog. Borrowed, valid only for
+		/// the callback duration. Unstable API.
+		/// @throws InvalidInputException In the export callback, which has none.
+		auto GetFactory() const -> Factory;
+
 	private:
 		explicit FinalizeInput(void *args) : args(args) {
 		}

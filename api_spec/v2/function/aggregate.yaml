@@ -1686,6 +1686,32 @@ functions:
           `[[error_info_destroy]]`.
     return_type: ERROR
 
+  aggregate_function_finalize_get_factory:
+    lifecycle:
+      - ["unstable", "v2.1.0", "2026-12-26"]
+    description: |
+      Borrows a factory to create values and types with while finalizing, e.g. to build the nested or VARIANT values a
+      state keeps in an encoded form.
+
+      The factory is the database's: it knows the built-in types and casts and the casts registered on the database, but
+      not its catalog. Only the finalize callback has one; the export callback set with
+      `[[aggregate_function_set_state_export_callback]]` gets an error.
+    parameters:
+      info:
+        type: aggregate_function_finalize_info
+        description: The finalize info handle.
+      out_factory:
+        type: factory
+        indirection: 1
+        kind: OUT_BORROW
+        description: Receives the factory. Borrowed; valid only for the duration of the callback.
+      err:
+        type: error_info
+        indirection: 1
+        description: Optional. On failure, receives an opaque info handle the caller must destroy via
+          `[[error_info_destroy]]`.
+    return_type: ERROR
+
   #---------------------------------------------------------------------------------------------------------------------
   # Destroy Callback Functions
   #---------------------------------------------------------------------------------------------------------------------

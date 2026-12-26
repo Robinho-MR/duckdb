@@ -358,6 +358,45 @@ TEST_CASE("Stable C++API: registering an aggregate under an existing name adds a
 	                                    "FROM range(10) t(r)")) == std::vector<int64_t> {100});
 }
 
+namespace {
+
+// Finalizes the sum as a VARIANT built through the finalize callback's factory.
+void SumAsVariantFinalize(AggregateFunction::FinalizeInput &input) {
+	auto factory = input.GetFactory();
+	const auto variant = factory.ParseType("VARIANT");
+	auto result = input.GetResult();
+	auto **states = input.GetStates();
+	for (idx_t i = 0; i < input.GetStateCount(); i++) {
+		const auto sum = *static_cast<const int64_t *>(states[i]);
+		result.SetValue(input.GetResultOffset() + i, Value::Create(factory, sum).Cast(factory, variant));
+	}
+}
+
+} // namespace
+
+TEST_CASE("Stable C++API: an aggregate finalizes through its factory", "[cpp_api]") {
+	auto db = Instance(":memory:");
+	auto conn = db.Connect();
+	auto &factory = conn.GetFactory();
+	auto function = AggregateFunction::Create(factory);
+	function.SetName("cpp_variant_sum")
+	    .SetSizeCallback(SumSize)
+	    .SetInitCallback(SumInit)
+	    .SetUpdateCallback(SumUpdate)
+	    .SetCombineCallback(SumCombine)
+	    .SetFinalizeCallback(SumAsVariantFinalize);
+	auto sig = function.GetSignature();
+	sig.AddParameter("a", factory.ParseType("INTEGER"));
+	sig.SetReturnType(factory.ParseType("VARIANT"));
+	conn.Register(function);
+
+	REQUIRE(CollectBigInts(conn.Execute("SELECT cpp_variant_sum(r::INTEGER)::BIGINT FROM range(5000) t(r)")) ==
+	        std::vector<int64_t> {5000LL * 4999 / 2});
+	REQUIRE(CollectBigInts(conn.Execute("SELECT count(*) FROM (SELECT cpp_variant_sum(r::INTEGER) v FROM range(5000) "
+	                                    "t(r) GROUP BY r % 7) WHERE variant_typeof(v) = 'INT64'")) ==
+	        std::vector<int64_t> {7});
+}
+
 TEST_CASE("Stable C++API: aggregate function data flows user->bind->callbacks", "[cpp_api]") {
 	auto db = Instance(":memory:");
 	auto conn = db.Connect();
